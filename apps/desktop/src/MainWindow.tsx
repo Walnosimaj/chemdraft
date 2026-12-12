@@ -4469,8 +4469,12 @@ export function MainWindow({
         return label === undefined ? current : setBracketRepeatLabel(current, bracket.objectId, label);
       });
     }
+    // A flush base (the document from before a held preview) is stamped with updatedAt at write time
+    // (R-HD-03a round 9b): its own stamp is stale, possibly document-workflow-core's fixed phase4Timestamp.
+    // Nothing else changes, and the dirty rule ignores updatedAt. The live document keeps its stamp.
+    if (start === interactionSessions.flushBaseDocument()) current = { ...current, updatedAt: new Date().toISOString() };
     return current as T;
-  }, [documentWithTableDraft]);
+  }, [documentWithTableDraft, interactionSessions]);
 
   // The one dirty rule: a tab with a written (or known-clean) document is unsaved exactly when its flush
   // base — the document before the earliest active preview, else the live document — differs in content
