@@ -99,12 +99,24 @@ describe("Avogadro 3D generated module behavior probe", () => {
     .split(/\r?\n/)
     .filter(line => line.trim() !== "");
 
-  function probe(glue = vendoredGlue, wasm = vendoredWasm) {
-    return probeModule({ glue, wasm, handshakeLines });
+  function probe(glue = vendoredGlue, wasm = vendoredWasm, lines = handshakeLines) {
+    return probeModule({ glue, wasm, handshakeLines: lines });
   }
 
-  it("passes all three runs on the vendored files", async () => {
+  it("passes all probe runs on the vendored files", async () => {
     expect(await probe()).toEqual([]);
+  });
+
+  it("provides worker globals without Node or CommonJS globals", async () => {
+    const changedGlue = `${vendoredGlue}\n
+      if (self !== globalThis || location.href !== "https://app.example/worker.js" || typeof URL !== "function") {
+        throw new Error("Missing ordinary worker globals");
+      }
+      for (const name of ["process", "require", "module", "exports"]) {
+        if (typeof globalThis[name] !== "undefined") throw new Error("Unexpected host global: " + name);
+      }
+    `;
+    expect(await probe(changedGlue)).toEqual([]);
   });
 
   it("rejects top-level new Function as an EvalError", async () => {
@@ -147,12 +159,62 @@ describe("Avogadro 3D generated module behavior probe", () => {
     expect(failures).toContain("https://drift.invalid/other.wasm");
   });
 
+  it("rejects a loader that ignores the supplied locateFile callback", async () => {
+    const changedGlue = vendoredGlue.replace('if(Module["locateFile"]){return Module["locateFile"](path,scriptDirectory)}', "if(false){}");
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(default loader\) locateFile must be called exactly once/);
+    expect(failures).toContain("https://app.example/avogadro3d.wasm");
+  });
+
+  it("rejects a loader that asks locateFile for the wrong filename", async () => {
+    const changedGlue = vendoredGlue.replace('locateFile("avogadro3d.wasm")', 'locateFile("other.wasm")');
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(default loader\) locateFile must be called exactly once with "avogadro3d\.wasm"/);
+    expect(failures).toContain("other.wasm");
+  });
+
+  it("rejects credentialed cross-origin fetch options", async () => {
+    const changedGlue = vendoredGlue.replaceAll('credentials:"same-origin"', 'credentials:"include"');
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(default loader\) fetch credentials must be "same-origin" or omitted; got "include"/);
+    expect(failures).toMatch(/Run B \(fetch failure fallback\) fetch credentials/);
+  });
+
+  it("rejects a fallback that is not an XMLHttpRequest GET", async () => {
+    const changedGlue = vendoredGlue.replace('xhr.open("GET",url,false)', 'xhr.open("POST",url,false)');
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(fetch failure fallback\) expected exactly one XMLHttpRequest GET fallback/);
+  });
+
+  it.each([{ lines: [] }, { lines: [" \t", "\r"] }])("rejects an empty or whitespace-only handshake fixture: %j", async ({ lines }) => {
+    const failures = (await probe(vendoredGlue, vendoredWasm, lines)).join("\n");
+    expect(failures).toContain("requires a non-empty handshake fixture with at least one non-whitespace line");
+  });
+
+  it("rejects a protocol error response", async () => {
+    const changedHandshake = handshakeLines.map(line => line.replace('"type":"ping"', '"type":"unsupported"'));
+    expect(changedHandshake).not.toEqual(handshakeLines);
+    const failures = (await probe(vendoredGlue, vendoredWasm, changedHandshake)).join("\n");
+    expect(failures).toMatch(/Run A \(provided wasmBinary\) unsupported returned an error response/);
+    expect(failures).toContain("handshake fixture is missing a ping request");
+  });
+
   it("rejects a removed allowlisted import function name", async () => {
     const changedGlue = vendoredGlue.replace("g:_fd_write}", "g:(...args)=>_fd_write(...args)}");
     expect(changedGlue).not.toBe(vendoredGlue);
     const failures = (await probe(changedGlue)).join("\n");
     expect(failures).toMatch(/Run C import function names differ from the 23-name drift allowlist/);
     expect(failures).toContain("_fd_write");
+  });
+
+  it("ignores an extra offered function that the wasm does not import", async () => {
+    const changedGlue = vendoredGlue.replace("g:_fd_write};", "g:_fd_write,unusedExtra:()=>{}};");
+    expect(changedGlue).not.toBe(vendoredGlue);
+    expect(await probe(changedGlue)).toEqual([]);
   });
 
   it("rejects a non-function wasm import", async () => {
@@ -163,6 +225,21 @@ describe("Avogadro 3D generated module behavior probe", () => {
     expect(failures).toMatch(/WebAssembly\.Module\.imports must all have kind "function"/);
     expect(failures).toContain("env.memory (memory)");
   });
+
+  it("rejects a shared exported memory", async () => {
+    const sharedMemoryExport = Uint8Array.from([
+      0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+      5, 4, 1, 3, 1, 1,
+      7, 10, 1, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 2, 0
+    ]);
+    const module = new WebAssembly.Module(sharedMemoryExport);
+    const instance = new WebAssembly.Instance(module);
+    expect(instance.exports.memory).toBeInstanceOf(WebAssembly.Memory);
+    expect((instance.exports.memory as WebAssembly.Memory).buffer).toBeInstanceOf(SharedArrayBuffer);
+
+    const failures = (await probe(vendoredGlue, sharedMemoryExport)).join("\n");
+    expect(failures).toContain("Run C expected the exported memory's buffer not to be a SharedArrayBuffer.");
+  });
 });
 
 describe("Avogadro 3D generated-output drift markers", () => {
@@ -171,7 +248,7 @@ describe("Avogadro 3D generated-output drift markers", () => {
     expect(auditGeneratedOutputMarkers(glue)).toEqual([]);
   });
 
-  it("rejects a real filesystem build", () => {
+  it("reports classic filesystem generated-output drift markers", () => {
     const glue = readFileSync(new URL("../packages/rdkit-adapter/vendor/RDKit_minimal.js", import.meta.url), "utf8");
     const failures = auditGeneratedOutputMarkers(glue).join("\n");
     expect(failures).toMatch(/Generated-output drift marker:.*MEMFS/);

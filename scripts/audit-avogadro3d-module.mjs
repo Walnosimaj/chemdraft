@@ -129,73 +129,102 @@ const expectedImportNames = [
   "_fd_write"
 ];
 
-const defaultWasmUrl = "https://module.chemdraft.invalid/avogadro3d.wasm";
+const workerOrigin = "https://app.example";
+const workerUrl = `${workerOrigin}/worker.js`;
+const defaultWasmUrl = `${workerOrigin}/assets/avogadro3d-a05f1250.wasm`;
+const requiredHandshakeTypes = ["createSession", "ping", "commit", "dispose"];
 
-function createWorkerContext(wasm) {
-  const requests = [];
-  const record = (kind, url) => requests.push({ kind, url: String(url) });
-  const response = () => new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
-
-  class XMLHttpRequest {
-    open(_method, url) {
-      this.url = url;
-    }
-
-    send() {
-      record("XMLHttpRequest", this.url);
-      this.response = wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
-    }
-  }
-
-  class WebSocket {
-    constructor(url) {
-      record("WebSocket", url);
-    }
-  }
-
-  class EventSource {
-    constructor(url) {
-      record("EventSource", url);
-    }
-  }
-
-  class Worker {
-    constructor(url) {
-      record("Worker", url);
-    }
-  }
-
-  const globals = {
-    WorkerGlobalScope: class WorkerGlobalScope {},
-    self: { location: { href: "https://module.chemdraft.invalid/worker.js" } },
-    console: { log() {}, error() {}, warn() {} },
-    TextDecoder,
-    TextEncoder,
-    performance,
-    setTimeout,
-    fetch(url) {
-      record("fetch", url);
-      return Promise.resolve(response());
+function createWorkerContext(wasm, { failFetch = false } = {}) {
+  const context = vm.createContext(
+    {
+      __wasm: wasm,
+      __failFetch: failFetch,
+      __Response: Response,
+      TextDecoder,
+      TextEncoder,
+      URL,
+      performance,
+      setTimeout
     },
-    XMLHttpRequest,
-    WebSocket,
-    EventSource,
-    Worker,
-    importScripts(...urls) {
-      for (const url of urls) record("importScripts", url);
-    },
-    navigator: {
-      sendBeacon(url) {
-        record("navigator.sendBeacon", url);
-        return true;
+    { codeGeneration: { strings: false, wasm: true } }
+  );
+
+  // Define the worker objects in the VM realm so disabled string code generation covers them too.
+  // Node's vm does not supply realm-native Web API constructors, timers, or Response, so those
+  // implementations and the input byte array necessarily cross from the host realm.
+  const requests = vm.runInContext(
+    `(() => {
+      const wasm = globalThis.__wasm;
+      const failFetch = globalThis.__failFetch;
+      const HostResponse = globalThis.__Response;
+      const requests = [];
+      const record = (kind, url, details = {}) => requests.push({ kind, url: String(url), ...details });
+      const response = () => new HostResponse(wasm, {
+        status: failFetch ? 503 : 200,
+        headers: { "Content-Type": "application/wasm" }
+      });
+
+      class WorkerGlobalScope {}
+      class XMLHttpRequest {
+        open(method, url) {
+          this.method = method;
+          this.url = url;
+        }
+
+        send() {
+          record("XMLHttpRequest", this.url, { method: this.method });
+          this.response = wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
+        }
       }
-    }
-  };
 
-  return {
-    context: vm.createContext(globals, { codeGeneration: { strings: false, wasm: true } }),
-    requests
-  };
+      class WebSocket {
+        constructor(url) {
+          record("WebSocket", url);
+        }
+      }
+
+      class EventSource {
+        constructor(url) {
+          record("EventSource", url);
+        }
+      }
+
+      class Worker {
+        constructor(url) {
+          record("Worker", url);
+        }
+      }
+
+      globalThis.self = globalThis;
+      globalThis.location = new URL(${JSON.stringify(workerUrl)});
+      globalThis.WorkerGlobalScope = WorkerGlobalScope;
+      globalThis.console = { log() {}, error() {}, warn() {} };
+      globalThis.fetch = (url, options) => {
+        record("fetch", url, { options });
+        return Promise.resolve(response());
+      };
+      globalThis.XMLHttpRequest = XMLHttpRequest;
+      globalThis.WebSocket = WebSocket;
+      globalThis.EventSource = EventSource;
+      globalThis.Worker = Worker;
+      globalThis.importScripts = (...urls) => {
+        for (const url of urls) record("importScripts", url);
+      };
+      globalThis.navigator = {
+        sendBeacon(url) {
+          record("navigator.sendBeacon", url);
+          return true;
+        }
+      };
+      return requests;
+    })()`,
+    context
+  );
+  delete context.__wasm;
+  delete context.__failFetch;
+  delete context.__Response;
+
+  return { context, requests };
 }
 
 function loadFactory(glue, context) {
@@ -231,13 +260,13 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
     await factory({
       wasmBinary: bytes,
       instantiateWasm(imports, receiveInstance) {
-        for (const namespace of Object.values(imports)) {
-          for (const imported of Object.values(namespace)) {
-            if (typeof imported === "function") importNames.push(imported.name);
-          }
+        compiledModule = new WebAssembly.Module(bytes);
+        for (const descriptor of WebAssembly.Module.imports(compiledModule)) {
+          if (descriptor.kind !== "function") continue;
+          const imported = imports[descriptor.module]?.[descriptor.name];
+          if (typeof imported === "function") importNames.push(imported.name);
         }
         importNames.sort();
-        compiledModule = new WebAssembly.Module(bytes);
         instance = new WebAssembly.Instance(compiledModule, imports);
         receiveInstance(instance, compiledModule);
         return instance.exports;
@@ -281,23 +310,62 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
   // on C also avoids Emscripten's rejected internal readyPromise when its default instantiation fails.
   if (!runCSucceeded) return failures;
 
+  const activeHandshakeLines = handshakeLines.filter(line => line.trim() !== "");
+  if (activeHandshakeLines.length === 0) {
+    failures.push("Run A (provided wasmBinary) requires a non-empty handshake fixture with at least one non-whitespace line.");
+  }
+
   const runA = createWorkerContext(bytes);
+  const handshakeRequestTypes = new Set();
+  const successfulHandshakeTypes = new Set();
   let session;
-  try {
-    const factory = loadFactory(glue, runA.context);
-    const Module = await factory({ wasmBinary: bytes });
-    session = new Module.Engine3dSession();
-    for (const line of handshakeLines) session.handle(line);
-    session.takeDiagnostics();
-    JSON.parse(Module.buildInfo());
-  } catch (error) {
-    failures.push(probeError("Run A (provided wasmBinary)", error));
-  } finally {
-    if (session) {
-      try {
-        session.delete();
-      } catch (error) {
-        failures.push(probeError("Run A session.delete()", error));
+  if (activeHandshakeLines.length > 0) {
+    try {
+      const factory = loadFactory(glue, runA.context);
+      const Module = await factory({ wasmBinary: bytes });
+      session = new Module.Engine3dSession();
+      for (const line of activeHandshakeLines) {
+        const request = JSON.parse(line);
+        handshakeRequestTypes.add(request.type);
+        let sawResponse = false;
+        for (const responseLine of session.handle(line).split(/\r?\n/).filter(responseLine => responseLine.trim() !== "")) {
+          const message = JSON.parse(responseLine);
+          if (message.type !== "response") continue;
+          sawResponse = true;
+          if (message.requestId !== request.requestId) {
+            failures.push(
+              `Run A (provided wasmBinary) ${request.type} response requestId ${JSON.stringify(message.requestId)} does not match ${JSON.stringify(request.requestId)}.`
+            );
+          }
+          if (message.ok !== true) {
+            failures.push(
+              `Run A (provided wasmBinary) ${request.type} returned an error response: ${message.error || "ok was not true"}.`
+            );
+          } else if (message.requestId === request.requestId && requiredHandshakeTypes.includes(request.type)) {
+            successfulHandshakeTypes.add(request.type);
+          }
+        }
+        if (!sawResponse) failures.push(`Run A (provided wasmBinary) ${request.type} returned no protocol response.`);
+      }
+      session.takeDiagnostics();
+      JSON.parse(Module.buildInfo());
+    } catch (error) {
+      failures.push(probeError("Run A (provided wasmBinary)", error));
+    } finally {
+      if (session) {
+        try {
+          session.delete();
+        } catch (error) {
+          failures.push(probeError("Run A session.delete()", error));
+        }
+      }
+    }
+
+    for (const type of requiredHandshakeTypes) {
+      if (!handshakeRequestTypes.has(type)) {
+        failures.push(`Run A (provided wasmBinary) handshake fixture is missing a ${type} request.`);
+      } else if (!successfulHandshakeTypes.has(type)) {
+        failures.push(`Run A (provided wasmBinary) did not receive a successful ${type} response.`);
       }
     }
   }
@@ -305,21 +373,53 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
     failures.push(`Run A (provided wasmBinary) expected zero requests; observed ${requestList(runA.requests)}.`);
   }
 
-  const runB = createWorkerContext(bytes);
-  try {
-    const factory = loadFactory(glue, runB.context);
-    await factory({ locateFile: () => defaultWasmUrl });
-  } catch (error) {
-    failures.push(probeError("Run B (default loader)", error));
-  }
-  if (runB.requests.length === 0) {
-    failures.push("Run B (default loader) expected at least one request for its wasm.");
-  }
-  const unexpectedRequests = runB.requests.filter(request => request.kind !== "fetch" || request.url !== defaultWasmUrl);
-  if (unexpectedRequests.length > 0) {
-    failures.push(
-      `Run B (default loader) expected every request to be fetch of ${defaultWasmUrl}; unexpected ${requestList(unexpectedRequests)}.`
-    );
+  for (const [run, failFetch] of [["Run B (default loader)", false], ["Run B (fetch failure fallback)", true]]) {
+    const loader = createWorkerContext(bytes, { failFetch });
+    const locateFileNames = [];
+    try {
+      const factory = loadFactory(glue, loader.context);
+      await factory({
+        locateFile(filename) {
+          locateFileNames.push(filename);
+          return defaultWasmUrl;
+        }
+      });
+    } catch (error) {
+      failures.push(probeError(run, error));
+    }
+    if (JSON.stringify(locateFileNames) !== JSON.stringify(["avogadro3d.wasm"])) {
+      failures.push(`${run} locateFile must be called exactly once with "avogadro3d.wasm"; got ${locateFileNames.join(", ") || "none"}.`);
+    }
+    if (loader.requests.length === 0) failures.push(`${run} expected at least one request for its wasm.`);
+
+    for (const request of loader.requests.filter(request => request.kind === "fetch")) {
+      const credentials = request.options?.credentials;
+      if (credentials !== undefined && credentials !== "same-origin") {
+        failures.push(`${run} fetch credentials must be "same-origin" or omitted; got ${JSON.stringify(credentials)}.`);
+      }
+    }
+
+    if (!failFetch) {
+      const unexpectedRequests = loader.requests.filter(request => request.kind !== "fetch" || request.url !== defaultWasmUrl);
+      if (unexpectedRequests.length > 0) {
+        failures.push(
+          `${run} expected every request to be fetch of ${defaultWasmUrl}; unexpected ${requestList(unexpectedRequests)}.`
+        );
+      }
+      // This fetch-only result covers the success path; the next run forces the fallback.
+    } else {
+      const fallbackRequests = loader.requests.filter(request => request.kind !== "fetch" || request.url !== defaultWasmUrl);
+      if (
+        fallbackRequests.length !== 1 ||
+        fallbackRequests[0].kind !== "XMLHttpRequest" ||
+        fallbackRequests[0].method !== "GET" ||
+        fallbackRequests[0].url !== defaultWasmUrl
+      ) {
+        failures.push(
+          `${run} expected exactly one XMLHttpRequest GET fallback to ${defaultWasmUrl} and no other non-fetch requests; observed ${requestList(fallbackRequests) || "none"}.`
+        );
+      }
+    }
   }
 
   return failures;
@@ -327,6 +427,7 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
 
 export function auditGeneratedOutputMarkers(glue) {
   const failures = [];
+  // These generated-output markers are drift hints, not proof of the effective filesystem configuration.
   for (const marker of ["MEMFS", "SYSCALLS"]) {
     if (glue.includes(marker)) {
       failures.push(`Generated-output drift marker: avogadro3d.js contains ${marker}; the filesystem runtime must remain disabled.`);
@@ -367,7 +468,7 @@ async function audit() {
   } catch {
     failures.push("Missing required Avogadro 3D module file: packages/avogadro3d-adapter/vendor/avogadro3d.wasm");
   }
-  if (glue && wasm && handshake) {
+  if (glue && wasm) {
     const handshakeLines = handshake.split(/\r?\n/).filter(line => line.trim() !== "");
     failures.push(...await probeModule({ glue, wasm, handshakeLines }));
   }
