@@ -770,17 +770,21 @@ impl Pipeline {
                 }
                 Arg::Placeholder(prefix, name) => (prefix, name),
             };
-            // Paths reach the companion as `companion_path_text`; `rendered.output` keeps the
-            // path ChemDraft itself checks and reads.
+            // File placeholders ({outputFile:ext}, {previousOutput}) reach the companion as
+            // `companion_path_text`; `rendered.output` keeps the path ChemDraft itself checks
+            // and reads. Directory placeholders ({inputDir}, {workspaceDir}) keep the path as
+            // given, so a verbatim (`\\?\`) folder stays verbatim: the companion builds longer
+            // paths beneath it, and MAX_PATH applies to those. A folder short enough for its
+            // ordinary form can still hold files past MAX_PATH, which Win32 refuses without
+            // long-path support; the verbatim form reaches them.
             let mut arg = OsString::from(prefix);
             match name {
                 "inputDir" if self.input_extension().is_some() || self.named_inputs().is_some() => {
-                    arg.push(companion_path::companion_path_text(directory))
+                    arg.push(directory)
                 }
                 "inputStem" if self.input_extension().is_some() => arg.push(stem),
                 "workspaceDir" => {
-                    let workspace = workspace.ok_or("The companion workspace is unavailable.")?;
-                    arg.push(companion_path::companion_path_text(workspace));
+                    arg.push(workspace.ok_or("The companion workspace is unavailable.")?);
                 }
                 _ if name.strip_prefix("inputStem.").is_some_and(|stem| {
                     self.named_inputs()

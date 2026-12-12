@@ -4969,6 +4969,76 @@ function carriesRadicalElectron(mark: ElectronMarkObject): boolean {
   return mark.markKind === "radical-dot" || (mark.markKind === "charge" && mark.radical === true);
 }
 
+/** The gap between an atom label's glyph box and the centre of a radical dot placed beside it, in px. */
+export const nativeRadicalDotLabelGapPx = 4;
+
+/**
+ * Where a radical dot goes beside an atom that draws a label (O, N, CH3): its centre just outside the
+ * label's glyph box (`nativeRadicalDotLabelGapPx` beyond it), and its 18 px frame clear of the atom's
+ * own point, as a charge sign sits beside its label, never out at the next bond position where it
+ * would float between its atom and a neighbour. Of 16 directions it takes the one farthest from the
+ * atom's bonds and other atoms, as charge placement scores them, whose frame stays where `frameAt`
+ * puts it (not moved by a page clamp) and is `clear` of placed marks, and whose dot is nearer its own
+ * atom than any other atom of the molecule or any other atom's label (`radicalDotOverlapsAtomText`).
+ * Undefined when no direction qualifies, for the caller's ordinary placement. Page coordinates.
+ */
+function radicalDotPointBesideLabel(
+  molecule: MoleculeObject,
+  atom: MoleculeAtom,
+  label: AtomLabelPlan,
+  labels: readonly AtomLabelPlan[],
+  frameAt: (point: LayoutPoint) => { x: number; y: number },
+  clear: (frame: { x: number; y: number }) => boolean
+): LayoutPoint | undefined {
+  const boxOf = (plan: AtomLabelPlan) => {
+    const glyph = atomLabelGlyphBounds(plan);
+    return [glyph.x, glyph.y, glyph.width, glyph.height].every(Number.isFinite) ? { left: plan.anchor.x + glyph.x,
+      top: plan.anchor.y + glyph.y, right: plan.anchor.x + glyph.x + glyph.width, bottom: plan.anchor.y + glyph.y + glyph.height } : undefined;
+  };
+  const box = boxOf(label);
+  if (!box) return undefined;
+  const otherBoxes = labels.filter(plan => plan.atom.id !== atom.id).flatMap(plan => boxOf(plan) ?? []);
+  const gapTo = (point: LayoutPoint, other: typeof box) => Math.hypot(Math.max(other.left - point.x, 0, point.x - other.right),
+    Math.max(other.top - point.y, 0, point.y - other.bottom));
+  const inside = atom.x >= box.left && atom.x <= box.right && atom.y >= box.top && atom.y <= box.bottom;
+  const half = nativeChargeMarkSizePx / 2;
+  const bondLength = ChemDraftSyntheticStylePreset.drawing.bondLengthPx;
+  const others = molecule.atoms.filter(candidate => candidate.id !== atom.id);
+  const neighborAngles = molecule.bonds
+    .filter(bond => bond.fromAtomId === atom.id || bond.toAtomId === atom.id)
+    .map(bond => molecule.atoms.find(candidate => candidate.id === (bond.fromAtomId === atom.id ? bond.toAtomId : bond.fromAtomId)))
+    .filter((candidate): candidate is MoleculeAtom => candidate !== undefined)
+    .map(neighbor => Math.atan2(neighbor.y - atom.y, neighbor.x - atom.x));
+  const separation = (left: number, right: number) => {
+    const delta = Math.abs(left - right) % (2 * Math.PI);
+    return Math.min(delta, 2 * Math.PI - delta);
+  };
+  let best: { point: LayoutPoint; score: number } | undefined;
+  for (let index = 0; index < 16; index++) {
+    const angle = -Math.PI + index * Math.PI / 8;
+    const dx = Math.cos(angle);
+    const dy = Math.sin(angle);
+    // How far along this direction the label's box reaches from the atom.
+    const exit = !inside ? 0 : Math.min(
+      Math.abs(dx) < 1e-12 ? Infinity : (dx > 0 ? box.right - atom.x : atom.x - box.left) / Math.abs(dx),
+      Math.abs(dy) < 1e-12 ? Infinity : (dy > 0 ? box.bottom - atom.y : atom.y - box.top) / Math.abs(dy));
+    // The frame must not hold the atom's own point, which would read as the dot covering its atom.
+    const reach = Math.max(exit + nativeRadicalDotLabelGapPx, (half + 1) / Math.max(Math.abs(dx), Math.abs(dy)));
+    const local = { x: atom.x + dx * reach, y: atom.y + dy * reach };
+    if (others.some(other => distance(local, other) <= reach) || otherBoxes.some(other => gapTo(local, other) <= reach)) continue;
+    const point = transformPointForObject(molecule, local);
+    const frame = frameAt(point);
+    if (Math.abs(frame.x + half - point.x) > 1e-6 || Math.abs(frame.y + half - point.y) > 1e-6 || !clear(frame)) continue;
+    const bondSeparation = neighborAngles.length === 0 ? Math.PI : Math.min(...neighborAngles.map(neighbor => separation(angle, neighbor)));
+    const atomDistanceScore = others.reduce((sum, other) => sum + Math.min(1, distance(local, other) / (bondLength * 1.5)), 0);
+    // Without bonds, prefer the upper right, as charge placement does.
+    const preferred = 1 - separation(angle, -Math.PI / 4) / Math.PI;
+    const score = bondSeparation * 1000 + atomDistanceScore * 20 + preferred;
+    if (!best || score > best.score) best = { point, score };
+  }
+  return best?.point;
+}
+
 /**
  * Place a native radical dot for each unpaired electron (`markRadicals`) the page does not carry yet
  * on each of the molecule's atoms. Dots are placed one after another, each clearing the marks placed
@@ -4979,11 +5049,15 @@ function carriesRadicalElectron(mark: ElectronMarkObject): boolean {
  * Every dot clears the frames of all marks already on the page and all dots placed before it, of any
  * atom, also after it is clamped to the page edge. A dot that cannot sit near its atom (an atom at or
  * past the page edge) is marked `distant`, so the caller can warn about it.
+ *
+ * `besideLabels` (desktop single SMILES paste only) puts a labelled atom's dot just outside its label
+ * (`radicalDotPointBesideLabel`); without it, every dot takes the ordinary placement.
  */
 export function planNativeRadicalDots(
   molecule: MoleculeObject,
   objects: readonly DocumentObject[],
-  page: { width: number; height: number } | "unbounded"
+  page: { width: number; height: number } | "unbounded",
+  options: { besideLabels?: boolean } = {}
 ): NativeRadicalDotPlacement[] {
   const plans: NativeRadicalDotPlacement[] = [];
   if (!molecule.atoms.some(atom => (atom.markRadicals ?? 0) > 0)) return plans;
@@ -5027,6 +5101,9 @@ export function planNativeRadicalDots(
   const occupied: MarkFrame[] = placementObjects.flatMap(object => object.type === "electron-mark"
     ? [{ x: object.x, y: object.y, width: object.width, height: object.height }] : []);
   const nearDistance = nativeRadicalDotNearDistancePx(molecule);
+  // Every drawn label: a labelled radical atom's dot sits beside its own label and clear of the others.
+  const labelPlans = options.besideLabels === true ? planMoleculeAtomLabels(placementMolecule) : [];
+  const labels = new Map(labelPlans.map(plan => [plan.atom.id, plan]));
   for (const [atomIndex, atom] of placementMolecule.atoms.entries()) {
     const radicals = atom.markRadicals ?? 0;
     if (radicals <= 0) continue;
@@ -5037,8 +5114,11 @@ export function planNativeRadicalDots(
     const distanceOf = (frame: { x: number; y: number }) => Math.hypot(frame.x + size / 2 - anchor.x, frame.y + size / 2 - anchor.y);
     const clear = (frame: { x: number; y: number }) =>
       !occupied.some(other => markFramesOverlap({ ...frame, width: size, height: size }, other));
+    const label = labels.get(atom.id);
     for (let ordinal = carried + 1; ordinal <= radicals; ordinal++) {
-      const found = nativeRadicalPlacementPointForAtom(placementMolecule, atom.id, placement, width, height);
+      // A labelled atom's dot sits just outside its label; an unlabelled vertex's takes the open slot a charge would.
+      const found = (label && radicalDotPointBesideLabel(placementMolecule, atom, label, labelPlans, frameAt, clear))
+        ?? nativeRadicalPlacementPointForAtom(placementMolecule, atom.id, placement, width, height);
       let frame = frameAt(found ?? nativeRadicalDotFallbackPoint(placementMolecule, atom, ordinal));
       let defaulted = found === undefined;
       if (defaulted || !clear(frame) || distanceOf(frame) > nearDistance) {

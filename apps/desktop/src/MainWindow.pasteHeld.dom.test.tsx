@@ -6,10 +6,12 @@
 // document, both stacks, the dirty flag and the selection stay as they were, and the press keeps its
 // pointer. The release then commits the press as one Undo step; Escape leaves none. A paste is not queued.
 import { act } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChemDraftDocument } from "@chemdraft/chem-core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChemDraftDocument, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
+import { ensureOclResources } from "@chemdraft/ocl-adapter";
 import type { ClipboardReadPayload } from "@chemdraft/clipboard-adapter";
 import { readClipboardPayload } from "./clipboard";
+import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { readState, withSessionHost } from "./testSupport/sessionAssertions";
 import { sessionDriver, type SessionHost } from "./testSupport/sessionDrivers";
 
@@ -24,6 +26,9 @@ const PAYLOAD: ClipboardReadPayload = { types: ["text/plain"], textItems: [{ typ
 
 /** The clipboard read, held open until the test resolves it. */
 let resolveRead: (payload: ClipboardReadPayload) => void = () => undefined;
+
+// The radical paste below runs the real depiction worker and identity check, as MainWindow.radicalPasteWarning does.
+beforeAll(async () => { installDomRdkitLoader(); await ensureOclResources(); }, 20_000);
 
 beforeEach(() => {
   vi.mocked(readClipboardPayload).mockReset().mockImplementation(() =>
@@ -108,4 +113,61 @@ describe.each(PLATFORMS)("a paste whose read resolves during a hold on %s", plat
       expect(host.dirty()).toBe(false);
       expect(texts(host.document())).toEqual([]);
     }));
+});
+
+const TEMPO = "CC1(C)CCCC(C)(C)N1[O]";
+const TEMPO_PAYLOAD: ClipboardReadPayload = { types: ["text/plain"], textItems: [{ type: "text/plain", text: TEMPO }] };
+
+function radicalDots(document: ChemDraftDocument): ElectronMarkObject[] {
+  return document.pages.flatMap(page => page.objects).filter((object): object is ElectronMarkObject =>
+    object.type === "electron-mark" && object.markKind === "radical-dot");
+}
+
+function molecules(document: ChemDraftDocument): MoleculeObject[] {
+  return document.pages.flatMap(page => page.objects).filter((object): object is MoleculeObject => object.type === "molecule");
+}
+
+// The single-SMILES radical paste (the replaceRadicalDots path) is a paste like any other: while a gesture is held
+// it is refused with the same status, applying no molecule and no dot, and after the release the same paste lands.
+describe.each(PLATFORMS)("a single SMILES radical paste during a hold on %s", platform => {
+  it("is refused while the gesture is held, and the same paste lands with its dot after the release", () =>
+    mount("placement-bond-on-page", platform, async (host, doc0) => {
+      const driver = sessionDriver("placement-bond-on-page");
+      await startPaste(host);
+      const gesture = await driver.begin(host);
+      const held = readState(host);
+      await act(async () => { resolveRead(TEMPO_PAYLOAD); });
+      for (let round = 0; round < 20; round += 1) await act(async () => { await Promise.resolve(); });
+      await host.flushFrames();
+      const refused = readState(host);
+      expect(refused.status).toBe(HELD);
+      expect(refused.document).toBe(held.document);
+      expect(refused.canUndo).toBe(held.canUndo);
+      expect(refused.canRedo).toBe(held.canRedo);
+      expect(refused.dirty).toBe(false);
+      expect(radicalDots(refused.document)).toHaveLength(0);
+      expect(molecules(refused.document)).toHaveLength(molecules(held.document).length);
+      expect(host.captures.owner(gesture.pointerId)).toBeDefined();
+      await gesture.release();
+      driver.checkRelease(host, doc0, gesture);
+      const released = host.document();
+      expect(radicalDots(released)).toHaveLength(0);
+      const releasedMolecules = molecules(released).length;
+
+      // Nothing is held now: the same paste is not refused and brings its dot, in one Undo step.
+      await host.command("clipboard.paste");
+      expect(readClipboardPayload).toHaveBeenCalledTimes(2);
+      await act(async () => { resolveRead(TEMPO_PAYLOAD); });
+      await vi.waitFor(async () => {
+        await act(async () => { await Promise.resolve(); });
+        expect(host.status()).toContain("Pasted SMILES structure");
+      }, { timeout: 15_000, interval: 50 });
+      await host.flushFrames();
+      const pasted = host.document();
+      expect(molecules(pasted)).toHaveLength(releasedMolecules + 1);
+      expect(radicalDots(pasted)).toHaveLength(1);
+      await host.command("edit.undo");
+      expect(host.document()).toEqual(released);
+      expect(radicalDots(host.document())).toHaveLength(0);
+    }), 30_000);
 });

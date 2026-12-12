@@ -1,6 +1,8 @@
 import {
   applyPatches,
+  atomicNumberForElementSymbol,
   atomImpliedRadicalCount,
+  elementSymbolForAtomicNumber,
   type ChemDraftDocument,
   type DocumentObject,
   type DocumentPage,
@@ -13,26 +15,39 @@ import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import type { ExportWarning } from "@chemdraft/export-engine";
 import { planNativeRadicalDots, radicalDotOverlapsAtomText } from "@chemdraft/layout-engine";
 import { moleculeSmiles, type ComputeStructureIdentifiers } from "./moleculeSmiles";
+import { drawnRadicalCount, elementDrawsRadicals, isRadicalDrawingElement } from "./radicalRepresentationRule";
 import { phase4Timestamp } from "./shared";
+
+export { drawnRadicalCount, elementDrawsRadicals, isRadicalDrawingElement };
 
 export interface RadicalAtomState {
   radicals: number;
 }
 
-type EngineAtom = Partial<Record<"nRad", number>>;
+type EngineAtom = Partial<Record<"nRad" | "z", number>>;
+type EngineGraph = { defaults?: { atom?: EngineAtom }; molecules?: { atoms?: EngineAtom[] }[] };
 
 /** Read RDKit's per-atom radical electron counts in input order, including hydrogen atoms kept in the graph. */
 export function radicalAtomStatesFromEngineJson(json: string): RadicalAtomState[] {
-  return radicalAtomStatesFromEngineGraph(JSON.parse(json) as Parameters<typeof radicalAtomStatesFromEngineGraph>[0]);
+  return radicalAtomStatesFromEngineGraph(JSON.parse(json) as EngineGraph);
 }
 
 /** The same reading as `radicalAtomStatesFromEngineJson`, from an already parsed engine graph. */
-export function radicalAtomStatesFromEngineGraph(graph: {
-  defaults?: { atom?: EngineAtom };
-  molecules?: { atoms?: EngineAtom[] }[];
-}): RadicalAtomState[] {
+export function radicalAtomStatesFromEngineGraph(graph: EngineGraph): RadicalAtomState[] {
   const fallback = graph.defaults?.atom?.nRad ?? 0;
   return (graph.molecules?.[0]?.atoms ?? []).map(atom => ({ radicals: atom.nRad ?? fallback }));
+}
+
+/**
+ * Each atom's atomic number and drawn radical count (`drawnRadicalCount`: every metal closed-shell),
+ * as RDKit reads the graph. Desktop single SMILES paste only (depicted with radicals: "verified").
+ */
+export function radicalAtomCountsFromEngineGraph(graph: EngineGraph): RadicalAtomCount[] {
+  const defaults = graph.defaults?.atom;
+  return (graph.molecules?.[0]?.atoms ?? []).map(atom => {
+    const atomicNumber = atom.z ?? defaults?.z ?? 6;
+    return { atomicNumber, radicals: drawnRadicalCount(atomicNumber, atom.nRad ?? defaults?.nRad ?? 0) };
+  });
 }
 
 export class RadicalRepresentationError extends Error {
@@ -53,6 +68,95 @@ export function refuseUnrepresentableRadicals(states: readonly RadicalAtomState[
   }
 }
 
+function radicalElectrons(count: number): string {
+  return `${count} radical electron${count === 1 ? "" : "s"}`;
+}
+
+/** One atom's atomic number and radical electron count, as RDKit reads it (or as a drawing carries it). */
+export interface RadicalAtomCount {
+  atomicNumber: number;
+  radicals: number;
+}
+
+/**
+ * Compare RDKit's per-atom radical counts on the input SMILES with the drawing's (`output` undefined
+ * when RDKit could not read the drawing back), whether or not either side carries a radical. Canonical
+ * SMILES cannot be relied on for this: [Cu] canonicalizes to [Cu] with or without its unpaired
+ * electron, and RDKit's molblock omits the radical of an atom with no default valence ([Cu], [Ga+]).
+ * Desktop single SMILES paste only (the CLI keeps its own copy, without the metal rule). Radicals are compared atom by atom, so the
+ * drawing's atoms must correspond one to one, in order and element, with the input's. When they do
+ * not (a different atom count or order), a radical-bearing input is refused, because a radical moved
+ * to another atom of the same element would otherwise pass; closed-shell input passes only if the
+ * drawing carries no radical either. A difference is refused, naming the atom.
+ */
+export function compareRadicalAtomCounts(
+  smiles: string,
+  input: readonly RadicalAtomCount[],
+  output: readonly RadicalAtomCount[] | undefined,
+  drawnElements: readonly string[] = []
+): void {
+  // Callers may pass RDKit's raw counts: a metal is closed-shell on both sides (`drawnRadicalCount`).
+  const ruled = (atoms: readonly RadicalAtomCount[]) => atoms.map(atom => ({ ...atom, radicals: drawnRadicalCount(atom.atomicNumber, atom.radicals) }));
+  input = ruled(input);
+  output = output && ruled(output);
+  const inputRadical = input.findIndex(atom => atom.radicals > 0);
+  const symbol = (atomicNumber: number) => elementSymbolForAtomicNumber(atomicNumber) ?? String(atomicNumber);
+  if (!output) {
+    if (inputRadical === -1) return;
+    throw new RadicalRepresentationError(
+      `SMILES "${smiles}": atom ${inputRadical + 1} carries ${radicalElectrons(input[inputRadical]!.radicals)}, ` +
+      "but RDKit could not read the drawn structure back to verify it."
+    );
+  }
+  if (input.length === output.length && input.every((atom, index) => atom.atomicNumber === output[index]!.atomicNumber)) {
+    const index = input.findIndex((atom, position) => atom.radicals !== output[position]!.radicals);
+    if (index === -1) return;
+    throw new RadicalRepresentationError(
+      `SMILES "${smiles}": atom ${index + 1} (${drawnElements[index] ?? symbol(output[index]!.atomicNumber)}) carries ` +
+      `${radicalElectrons(input[index]!.radicals)}, but the drawing would carry ${output[index]!.radicals}; ` +
+      "ChemDraft refuses rather than change the radical."
+    );
+  }
+  if (inputRadical !== -1) {
+    throw new RadicalRepresentationError(
+      `SMILES "${smiles}": atom ${inputRadical + 1} (${symbol(input[inputRadical]!.atomicNumber)}) carries ` +
+      `${radicalElectrons(input[inputRadical]!.radicals)}, but the drawing's atoms (${output.length}) cannot be matched ` +
+      `one to one with the input's (${input.length}), so ChemDraft cannot verify that each radical stays on its atom and refuses.`
+    );
+  }
+  const outputRadical = output.findIndex(atom => atom.radicals > 0);
+  if (outputRadical === -1) return;
+  throw new RadicalRepresentationError(
+    `SMILES "${smiles}" carries no radical, but the drawing would carry ${radicalElectrons(output[outputRadical]!.radicals)} ` +
+    `on its atom ${outputRadical + 1} (${symbol(output[outputRadical]!.atomicNumber)}); ChemDraft refuses rather than add a radical.`
+  );
+}
+
+/**
+ * What in a SMILES text only RDKit's reading can check for radicals, named with its atom number and
+ * 1-based character position, or undefined when nothing does. Atoms outside brackets are organic-subset
+ * atoms, closed-shell by definition; a bracket atom may be a radical ([CH3], [Cl], [Na]) and a CXSMILES
+ * "|" field may state one. A bracket metal never needs the reading: it is never drawn as a radical
+ * (`isRadicalDrawingElement`). A plain character scan, not a parser, so nothing (a ring-closure "%",
+ * whitespace) hides a bracket from it; it decides nothing about valence or hydrogens (AGENTS.md section 8).
+ */
+export function smilesTextNeedingRadicalReading(smiles: string): string | undefined {
+  let atomNumber = 0;
+  for (const match of smiles.matchAll(/\[[^\]]*\]?|\||Cl|Br|[BCNOPSFI*bcnops]/g)) {
+    const token = match[0];
+    const position = `at character ${match.index + 1}`;
+    if (token === "|") return `the CXSMILES "|" ${position} ("${smiles.slice(match.index).trim()}")`;
+    atomNumber += 1;
+    if (!token.startsWith("[")) continue;
+    const symbol = /^\[\d*(se|as|te|[A-Z][a-z]?|[bcnops])/.exec(token)?.[1];
+    const element = symbol && symbol[0]!.toUpperCase() + symbol.slice(1);
+    const atomicNumber = element ? atomicNumberForElementSymbol(element) : undefined;
+    if (atomicNumber !== undefined && !isRadicalDrawingElement(atomicNumber)) continue;
+    return `atom ${atomNumber}${element ? ` (${element})` : ""}, the bracket "${token}" ${position}`;
+  }
+  return undefined;
+}
+
 /**
  * Whether a molfile describes a radical anywhere ChemDraft reads one: an `M  RAD` entry, a V2000
  * atom-block radical charge code (4), a V3000 `RAD=` field, a singlet radical code, or a lone,
@@ -60,8 +164,13 @@ export function refuseUnrepresentableRadicals(states: readonly RadicalAtomState[
  * (`atomImpliedRadicalCount`). A molfile the parser cannot read is judged on its radical fields alone.
  * `impliedHydrogenRadicals: false` leaves out the lone H, D or T, for a caller that knows from the
  * input graph that it is H2, D2 or T2 ([HH], [2HH], [3HH]), which a molfile writes as a lone atom.
+ * `closedShellMetals` (desktop single SMILES paste only) ignores a radical stated on a metal, which is
+ * never drawn (`elementDrawsRadicals`).
  */
-export function molfileDescribesRadical(molfile: string, options: { impliedHydrogenRadicals?: boolean } = {}): boolean {
+export function molfileDescribesRadical(
+  molfile: string,
+  options: { impliedHydrogenRadicals?: boolean; closedShellMetals?: boolean } = {}
+): boolean {
   let graph: ReturnType<typeof parseMolfileGraph>;
   try {
     graph = parseMolfileGraph(molfile);
@@ -71,7 +180,8 @@ export function molfileDescribesRadical(molfile: string, options: { impliedHydro
   if (graph.warnings.some(warning => warning.code === "clipboard.radical_singlet_unsupported")) return true;
   const bonds = graph.bonds as unknown as readonly MoleculeBond[];
   const implied = options.impliedHydrogenRadicals !== false;
-  return graph.atoms.some(atom => (atom.markRadicals ?? 0) > 0 ||
+  // With `closedShellMetals`, a radical stated on a metal ([Sn] in Cl[Sn]Cl: RDKit writes `M  RAD`) is never drawn.
+  return graph.atoms.some(atom => ((atom.markRadicals ?? 0) > 0 && (options.closedShellMetals !== true || elementDrawsRadicals(atom.element))) ||
     (implied && atomImpliedRadicalCount(atom as unknown as MoleculeAtom, bonds) > 0));
 }
 
@@ -95,16 +205,23 @@ export function promoteImpliedHydrogenRadicals(atoms: readonly MoleculeAtom[], b
  * placement, every dot is checked once against every atom of every molecule on the page (this
  * molecule at its current coordinates included; `radicalDotOverlapsAtomText`); a dot that covers an
  * atom, or lies nearer another atom or another atom's label than its own atom, stays where it is and
- * gets a warning naming its atom. Crowding never refuses a valid structure.
+ * gets a warning naming its atom. Crowding never refuses a valid structure. `besideLabels` (desktop
+ * single SMILES paste only) puts a labelled atom's dot just outside its label (`planNativeRadicalDots`).
  */
+export interface RadicalDotPlacementOptions {
+  unbounded?: boolean;
+  besideLabels?: boolean;
+}
+
 export function radicalDotMarksForMolecule(
   page: DocumentPage,
   molecule: MoleculeObject,
-  options?: { unbounded?: boolean }
+  options?: RadicalDotPlacementOptions
 ): { marks: ElectronMarkObject[]; warnings: string[] } {
   const marks: ElectronMarkObject[] = [];
   const warnings: string[] = [];
-  const plans = planNativeRadicalDots(molecule, page.objects, options?.unbounded === true ? "unbounded" : page);
+  const plans = planNativeRadicalDots(molecule, page.objects, options?.unbounded === true ? "unbounded" : page,
+    options?.besideLabels === true ? { besideLabels: true } : undefined);
   if (plans.length === 0) return { marks, warnings };
   const ids = new Set(page.objects.map(object => object.id));
   ids.add(molecule.id);
@@ -208,7 +325,7 @@ export function recordRadicalPlacementWarnings(molecule: MoleculeObject, warning
 export function placeRadicalDotsForMolecule(
   document: ChemDraftDocument,
   moleculeId: string,
-  options?: { unbounded?: boolean }
+  options?: RadicalDotPlacementOptions
 ): { document: ChemDraftDocument; warnings: string[] } {
   const pageIndex = document.pages.findIndex(page => page.objects.some(object => object.id === moleculeId));
   const page = document.pages[pageIndex];
@@ -225,6 +342,54 @@ export function placeRadicalDotsForMolecule(
       { now: phase4Timestamp }),
     warnings
   };
+}
+
+/**
+ * After pasted objects are moved into place (`before` is the document as inserted, `after` the same
+ * objects moved): re-place, beside its atoms where they now stand, each inserted molecule's radical
+ * dots that were placed automatically before the move, and record the placement warnings of the final
+ * spot instead of those of the first. A repeat paste is inserted over the previous one and then
+ * offset, so dots placed there would dodge the previous paste's dots and warn about its atoms. Dots
+ * are re-placed only when they sit exactly where `radicalDotMarksForMolecule` put them before the
+ * move, so a dot a user placed (a copied molecule's, say) is moved with its molecule and kept.
+ * Desktop single SMILES paste only: its dots were placed with `besideLabels`, and are re-placed so.
+ */
+export function replaceMovedRadicalDots(
+  before: ChemDraftDocument,
+  after: ChemDraftDocument,
+  insertedIds: readonly string[]
+): ChemDraftDocument {
+  const inserted = new Set(insertedIds);
+  const patches: Parameters<typeof applyPatches>[1] = [];
+  for (const page of after.pages) {
+    const pageBefore = before.pages.find(candidate => candidate.id === page.id);
+    if (!pageBefore) continue;
+    for (const molecule of page.objects) {
+      if (molecule.type !== "molecule" || !inserted.has(molecule.id) || !molecule.atoms.some(atom => (atom.markRadicals ?? 0) > 0)) continue;
+      const moleculeBefore = pageBefore.objects.find((object): object is MoleculeObject => object.id === molecule.id && object.type === "molecule");
+      const dotIds = new Set(pageBefore.objects.filter(object => inserted.has(object.id) && object.type === "electron-mark" &&
+        object.markKind === "radical-dot" && object.anchor.kind === "atom" && object.anchor.objectId === molecule.id).map(object => object.id));
+      if (!moleculeBefore || dotIds.size === 0) continue;
+      const planned = radicalDotMarksForMolecule({ ...pageBefore, objects: pageBefore.objects.filter(object => !dotIds.has(object.id)) },
+        moleculeBefore, { besideLabels: true }).marks;
+      const placedAutomatically = planned.length === dotIds.size && planned.every(mark => pageBefore.objects.some(object =>
+        dotIds.has(object.id) && object.type === "electron-mark" && object.anchor.kind === "atom" && object.anchor.atomId === mark.anchor.atomId &&
+        object.x === mark.x && object.y === mark.y && object.width === mark.width && object.height === mark.height));
+      if (!placedAutomatically) continue;
+      const { marks, warnings } = radicalDotMarksForMolecule({ ...page, objects: page.objects.filter(object => !dotIds.has(object.id)) }, molecule,
+        { besideLabels: true });
+      // The warnings recorded for the first spot give way to those of the final one.
+      const previous = molecule.compatibility?.warnings ?? [];
+      const kept = previous.filter(warning => warning.code !== RADICAL_MARK_DEFAULT_PLACEMENT_CODE);
+      const recorded = recordRadicalPlacementWarnings(molecule.compatibility && kept.length !== previous.length
+        ? { ...molecule, compatibility: { ...molecule.compatibility, warnings: kept } } : molecule, warnings);
+      patches.push(...[...dotIds].map(objectId => ({ op: "removeObject" as const, objectId })),
+        ...(recorded === molecule ? []
+          : [{ op: "updateObject" as const, objectId: molecule.id, changes: { compatibility: recorded.compatibility } }]),
+        ...marks.map(object => ({ op: "addObject" as const, pageId: page.id, object })));
+    }
+  }
+  return patches.length ? applyPatches(after, patches, { now: phase4Timestamp }) : after;
 }
 
 function carriesRadical(mark: ElectronMarkObject): boolean {

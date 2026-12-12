@@ -15,7 +15,7 @@ returns coordinates from Avogadro's built-in BSD UFF optimizer rather than the
 earlier React/WASM live-tug path. The implementation target is:
 
 ```text
-OpenChemistry/avogadrolibs@416651ddaef33a4e20392392e7c0b505d446491b
+OpenChemistry/avogadrolibs@5153158525a7752c309925001d7bf6ac63154c58
 ```
 
 Milestone 1 native build rules:
@@ -37,12 +37,12 @@ Fetch local source dependencies into the ignored `_deps` directory:
 # back to its fixed version (only Avogadro::version() uses it, and the sidecar never links that).
 git init -q native/avogadro3d-sidecar/_deps/avogadrolibs
 git -C native/avogadro3d-sidecar/_deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
-git -C native/avogadro3d-sidecar/_deps/avogadrolibs fetch --no-tags --depth 1 origin 416651ddaef33a4e20392392e7c0b505d446491b
+git -C native/avogadro3d-sidecar/_deps/avogadrolibs fetch --no-tags --depth 1 origin 5153158525a7752c309925001d7bf6ac63154c58
 git -C native/avogadro3d-sidecar/_deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
-# Eigen 3.4.0 by its commit, not by the tag name, which upstream could move.
+# Eigen 5.0.1 by its commit, not by the tag name, which upstream could move.
 git init -q native/avogadro3d-sidecar/_deps/eigen
 git -C native/avogadro3d-sidecar/_deps/eigen remote add origin https://gitlab.com/libeigen/eigen.git
-git -C native/avogadro3d-sidecar/_deps/eigen fetch --no-tags --depth 1 origin 3147391d946bb4b6c68edd901f2add6ac1f31f8c
+git -C native/avogadro3d-sidecar/_deps/eigen fetch --no-tags --depth 1 origin bc3b39870ecb690a623a3f49149a358b95c5781d
 git -C native/avogadro3d-sidecar/_deps/eigen -c advice.detachedHead=false checkout FETCH_HEAD
 ```
 
@@ -137,7 +137,7 @@ made explicitly for protocol debugging only:
 ```bash
 mkdir -p native/avogadro3d-sidecar/build/protocol-scout
 c++ -std=c++17 \
-  '-DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT="416651ddaef33a4e20392392e7c0b505d446491b"' \
+  '-DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT="5153158525a7752c309925001d7bf6ac63154c58"' \
   native/avogadro3d-sidecar/src/main.cpp \
   -o native/avogadro3d-sidecar/build/protocol-scout/avogadro3d-sidecar
 ```

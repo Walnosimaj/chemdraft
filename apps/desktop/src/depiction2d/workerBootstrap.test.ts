@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const boot = vi.hoisted(() => ({ init: vi.fn(), generate: vi.fn(), oclLoaded: false, failOcl: false }));
 vi.mock("@chemdraft/rdkit-adapter", () => ({ ensureRdkit: boot.init, generateSmiles2DMolfile: boot.generate }));
@@ -144,4 +144,48 @@ it("registers synchronously on a WebKit-style transport that drops messages with
   expect(scope.postMessage.mock.calls.map(([reply]) => [reply.id, reply.stage]))
     .toEqual([[0, "ready"], [7, "result"]]);
   expect(boot.generate).toHaveBeenCalledOnce();
+});
+
+describe("the single-paste radicals opt-in across the worker boundary (runtime.ts)", () => {
+  const TEMPO = "CC1(C)CCCC(C)(C)N1[O]";
+  /** A stub RDKit that reads `[CH3]` as one carbon with one unpaired electron, as the real one does. */
+  const methylReadingRdkit = () => ({ get_mol: () => ({
+    get_json: () => JSON.stringify({ defaults: { atom: { z: 6, nRad: 0 } }, molecules: [{ atoms: [{ nRad: 1 }] }] }), delete: () => undefined
+  }) });
+
+  async function startedWorker() {
+    const scope = { postMessage: vi.fn(), onmessage: vi.fn() };
+    vi.stubGlobal("self", scope);
+    await import("./worker");
+    await waitForReady(scope.postMessage);
+    return scope;
+  }
+
+  it("forwards radicals: 'verified', so the worker draws the radical release draws without it", async () => {
+    const ocl = await vi.importActual<typeof import("@chemdraft/ocl-adapter")>("@chemdraft/ocl-adapter");
+    boot.init.mockResolvedValue(methylReadingRdkit());
+    boot.generate.mockResolvedValue(ocl.depictSmiles2D("[CH3]").molfile);
+    const scope = await startedWorker();
+    await scope.onmessage({ data: { id: 1, smiles: "[CH3]", standardOnly: true, radicals: "verified" } });
+    expect(scope.postMessage.mock.lastCall?.[0]).toMatchObject({ id: 1, stage: "result",
+      result: { depiction: { atoms: [{ element: "C", markRadicals: 1 }] } } });
+    await scope.onmessage({ data: { id: 2, smiles: "[CH3]", standardOnly: true } });
+    const plain = scope.postMessage.mock.lastCall?.[0];
+    expect(plain).toMatchObject({ id: 2, stage: "result", result: { depiction: { atoms: [{ element: "C" }] } } });
+    expect(plain.result.depiction.atoms[0].markRadicals).toBeUndefined();
+  });
+
+  it("with RDKit unavailable, draws TEMPO and [Cu+2] as release does, with no radical mark", async () => {
+    boot.init.mockRejectedValue(new Error("stub RDKit WASM init failure"));
+    const scope = await startedWorker();
+    await scope.onmessage({ data: { id: 1, smiles: TEMPO, radicals: "verified" } });
+    const tempo = scope.postMessage.mock.lastCall?.[0];
+    expect(tempo).toMatchObject({ id: 1, stage: "result" });
+    expect(tempo.result.depiction.atoms.every((atom: { markRadicals?: number }) => atom.markRadicals === undefined)).toBe(true);
+    await scope.onmessage({ data: { id: 2, smiles: "[Cu+2]", radicals: "verified" } });
+    const reply = scope.postMessage.mock.lastCall?.[0];
+    expect(reply).toMatchObject({ id: 2, stage: "result", result: { depiction: { atoms: [{ element: "Cu", charge: 2 }] } } });
+    expect(reply.result.depiction.atoms[0].markRadicals).toBeUndefined();
+    expect(boot.generate).not.toHaveBeenCalled();
+  });
 });

@@ -223,3 +223,59 @@ describe("radical placement on a page without a finite size", () => {
     expect(nativeRadicalPlacementPointForAtom(molecule, "atom", [molecule, dot("first", 291, 270)], NaN, 612)).toBeUndefined();
   });
 });
+
+describe("a radical dot on a labelled atom (besideLabels: desktop single SMILES paste only)", () => {
+  /** A nitroxide fragment C–N(–C)–O•, the O at (`x`, `y`), bond length 28: the O draws the label "O". */
+  function nitroxide(x: number, y: number): MoleculeObject {
+    const atoms = [
+      { id: "o", element: "O", formalCharge: 0, x, y, markRadicals: 1 },
+      { id: "n", element: "N", formalCharge: 0, x, y: y + 28 },
+      { id: "c1", element: "C", formalCharge: 0, x: x - 24.2, y: y + 42 },
+      { id: "c2", element: "C", formalCharge: 0, x: x + 24.2, y: y + 42 },
+      // A methyl on c1, toward the slot a charge on O would take (the next bond position).
+      { id: "m", element: "C", formalCharge: 0, x: x - 30, y: y + 14 }
+    ];
+    return { id: "molecule", type: "molecule", x: x - 30, y, width: 55, height: 42, rotation: 0, style: { bondLengthPx: 28 },
+      structureFormat: "smiles", structure: "", atoms, superatoms: [], rGroups: [], bonds: [
+        { id: "b1", fromAtomId: "o", toAtomId: "n", order: "single" },
+        { id: "b2", fromAtomId: "n", toAtomId: "c1", order: "single" },
+        { id: "b3", fromAtomId: "n", toAtomId: "c2", order: "single" },
+        { id: "b4", fromAtomId: "c1", toAtomId: "m", order: "single" }
+      ] };
+  }
+
+  it("sits just outside the label, at the mark distance, not a bond length out between its atom and a neighbour", () => {
+    const molecule = nitroxide(300, 300);
+    const [plan, ...rest] = planNativeRadicalDots(molecule, [], { width: 792, height: 612 }, { besideLabels: true });
+    expect(rest).toEqual([]);
+    const centre = { x: plan!.x + 9, y: plan!.y + 9 };
+    const own = Math.hypot(centre.x - 300, centre.y - 300);
+    expect(plan).toMatchObject({ atomId: "o", defaulted: false, distant: false, crowded: false, clamped: false });
+    expect(own).toBeGreaterThanOrEqual(10);
+    expect(own).toBeLessThan(16);
+    expect(own).toBeLessThan(28 * 0.75);
+    for (const atom of molecule.atoms.slice(1)) expect(Math.hypot(centre.x - atom.x, centre.y - atom.y)).toBeGreaterThan(own * 1.5);
+    // Its frame clears the atom's own point, so nothing reads it as covering its atom.
+    expect(radicalDotOverlapsAtomText(plan!, [molecule], { moleculeId: "molecule", atomId: "o" })).toBe(false);
+  });
+
+  it("places the dot exactly as release does without besideLabels", () => {
+    const molecule = nitroxide(300, 300);
+    const page = { width: 792, height: 612 };
+    expect(planNativeRadicalDots(molecule, [], page)).toEqual(planNativeRadicalDots(molecule, [], page, {}));
+    expect(planNativeRadicalDots(molecule, [], page)[0]).toEqual(expect.objectContaining({ atomId: "o" }));
+    expect(planNativeRadicalDots(molecule, [], page)).not.toEqual(planNativeRadicalDots(molecule, [], page, { besideLabels: true }));
+  });
+
+  it("gives each of two unpaired electrons on a bare labelled atom its own dot beside the label", () => {
+    const oxygen: MoleculeObject = { ...carbene(300, 300, 0), atoms: [{ id: "atom", element: "O", formalCharge: 0, x: 300, y: 300, markRadicals: 2 }],
+      bonds: [] };
+    const plans = planNativeRadicalDots(oxygen, [], { width: 792, height: 612 }, { besideLabels: true });
+    expect(plans).toHaveLength(2);
+    expect(overlaps(plans[0]!, plans[1]!)).toBe(false);
+    for (const plan of plans) {
+      expect(Math.hypot(plan.x + 9 - 300, plan.y + 9 - 300)).toBeLessThan(16);
+      expect(plan.defaulted).toBe(false);
+    }
+  });
+});

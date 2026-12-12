@@ -143,10 +143,10 @@ describe("readOutsideMolText", () => {
   it("reads a V3000 molfile titled '123 V2000' as V3000, never refusing its line 1", () => {
     const text = ["123 V2000", ...X.slice(1)].join("\n");
     expect(outsideRecordFormat(text)).toBe("molfile-v3000");
-    const issue = refusal(readOutsideMolText(text));
-    expect(issue.code).toBe("clipboard.outside_reader_incomplete");
-    expect(issue.detail).toBe("the strict MOL reader cannot read V3000 tables yet.");
-    expect(issue.line).toBeUndefined();
+    const result = readOutsideMolText(text);
+    if (result.kind !== "mol") throw new Error(`expected a MOL record, got ${result.kind}`);
+    expect(result.record.graph.atoms.map((atom) => [atom.element, atom.formalCharge])).toEqual([["Cl", 0]]);
+    expect(result.record.graph.bonds).toHaveLength(0);
   });
 
   it("takes a title that is a standard V2000 counts line as the counts line, so a V3000 record under it is refused as V2000", () => {

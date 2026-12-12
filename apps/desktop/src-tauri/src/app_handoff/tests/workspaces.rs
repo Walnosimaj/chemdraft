@@ -1,5 +1,5 @@
+use super::super::command_line::RenderedStep;
 use super::super::wire::{Candidate, CandidateResult, OpenRequest, OpenResult};
-use super::super::{command_line::RenderedStep, companion_path::companion_path_text};
 use super::*;
 
 fn workspace_pipeline() -> Pipeline {
@@ -114,13 +114,12 @@ fn workspace_placeholder_renders_a_single_argument_and_workspace_survives_cache_
             Some(&workspace),
         )
         .unwrap();
-    // `prepare` canonicalizes, which on Windows yields a verbatim path; the companion gets the
-    // ordinary form of the same folder.
-    let text = companion_path_text(&workspace);
+    // `prepare` canonicalizes, which on Windows yields a verbatim path; the companion gets that
+    // folder as is, verbatim prefix included, because it builds longer paths beneath it.
     let mut prefixed = OsString::from("workspace=");
-    prefixed.push(&text);
+    prefixed.push(&workspace);
     assert_eq!(rendered.args[1], prefixed);
-    assert_eq!(rendered.args[2], text);
+    assert_eq!(rendered.args[2], workspace.as_os_str());
     drop(files);
     temp_files::clean(&cache, SystemTime::now() + Duration::from_secs(100_000));
     assert_eq!(
@@ -185,31 +184,31 @@ fn texts(rendered: &RenderedStep) -> Vec<&str> {
 
 #[cfg(windows)]
 #[test]
-fn verbatim_run_folders_reach_the_companion_in_their_ordinary_form() {
+fn verbatim_run_folders_stay_verbatim_and_their_files_reach_the_companion_in_ordinary_form() {
     let pipeline = path_pipeline();
-    for (directory, workspace, ordinary_directory, ordinary_workspace) in [
+    for (directory, workspace, ordinary_directory) in [
         (
             r"\\?\C:\Users\test\run",
             r"\\?\C:\Users\test\workspace",
             r"C:\Users\test\run",
-            r"C:\Users\test\workspace",
         ),
         (
             r"\\?\UNC\srv\share\run",
             r"\\?\UNC\srv\share\workspace",
             r"\\srv\share\run",
-            r"\\srv\share\workspace",
         ),
     ] {
         let (build, next) = render_paths(&pipeline, Path::new(directory), Path::new(workspace));
         let output = format!(r"{ordinary_directory}\output-build.cif");
+        // Folders keep the verbatim prefix: the companion builds longer paths beneath them, and
+        // MAX_PATH applies to those. Files get the ordinary form.
         assert_eq!(
             texts(&build),
             [
-                ordinary_directory.to_owned(),
-                format!("bb_dir={ordinary_directory}"),
-                ordinary_workspace.to_owned(),
-                format!("workspace={ordinary_workspace}"),
+                directory.to_owned(),
+                format!("bb_dir={directory}"),
+                workspace.to_owned(),
+                format!("workspace={workspace}"),
                 output.clone(),
                 format!("out={output}"),
             ],
@@ -234,12 +233,14 @@ fn verbatim_run_folders_reach_the_companion_in_their_ordinary_form() {
         assert!(next.reads_previous);
         assert_eq!(next.output, None);
     }
-    // A verbatim path whose ordinary form would name another file reaches the companion as is.
+    // A verbatim file path whose ordinary form would name another file reaches the companion as
+    // is.
     let kept = r"\\?\C:\Users\test\run.";
     let (build, _) = render_paths(&pipeline, Path::new(kept), Path::new(kept));
+    let kept_output = format!(r"{kept}\output-build.cif");
     assert_eq!(
-        texts(&build)[..2],
-        [kept.to_owned(), format!("bb_dir={kept}")]
+        texts(&build)[4..],
+        [kept_output.clone(), format!("out={kept_output}")]
     );
 }
 

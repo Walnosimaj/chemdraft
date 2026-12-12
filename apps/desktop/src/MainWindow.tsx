@@ -367,7 +367,7 @@ import { createRdkitAdapter } from "@chemdraft/rdkit-adapter/adapter";
 import { buildAnalysisReport, type AnalysisReport, type AnalysisRun } from "@chemdraft/analysis-core";
 import { analysisClient } from "./analysisClient";
 import { clipboardChemistrySizeRefusal, guardClipboardPayload, inspectClipboardPayload, isVectorArtworkType, looksLikeSmiles, smilesListCandidates, type ClipboardDetectedPayload } from "@chemdraft/clipboard-adapter";
-import { atomMapStereoLossStatus, verifySmilesPaste, verifySmilesPasteInput, verifySmilesGridEntries } from "./smilesPasteIdentity";
+import { atomMapStereoLossStatus, pastedRadicalWarnings, verifySmilesPaste, verifySmilesPasteInput, verifySmilesGridEntries } from "./smilesPasteIdentity";
 import {
   SmilesListPasteError, depictSmilesForPaste, depictSmilesListForPaste, smilesListAtomMapNotes, smilesListFailureStatus
 } from "./smilesListPaste";
@@ -705,7 +705,7 @@ import {
   insertSmilesMoleculeGridStatus,
   visibleSkippedItems,
   insertSmilesMolecule,
-  SMILES_PASTE_OPTIONS,
+  SMILES_PASTE_RADICAL_OPTIONS,
   insertSmilesMoleculeGrid,
   documentObjectProjectedPlaneTilt,
   nativeBondStyleForToolCommand,
@@ -8147,7 +8147,7 @@ export function MainWindow({
   // Record the committed snapshot only after insertion; async SMILES preparation must not
   // clear the preceding paste's placement while loading/verifying its depiction.
   const commitClipboardPaste = useCallback((nextDocument: ChemDraftDocument, anchor: ReturnType<typeof captureClipboardPasteAnchor>, label?: string,
-    nativePayload?: ChemDraftSelectionClipboardPayload): boolean => {
+    nativePayload?: ChemDraftSelectionClipboardPayload, options?: { replaceRadicalDots?: boolean }): boolean => {
     if (refusePasteDuringHeldGesture()) return false;
     const before = documentRef.current;
     if (nextDocument === before) return false;
@@ -8165,7 +8165,7 @@ export function MainWindow({
     const existingIds = new Set(page.objects.map(object => object.id));
     const insertedIds = nextDocument.pages[0]!.objects.filter(object => !existingIds.has(object.id)).map(object => object.id);
     const placed = translateInsertedDocumentObjects(nextDocument, insertedIds,
-      placement.point.x - payload.bounds.centerX, placement.point.y - payload.bounds.centerY);
+      placement.point.x - payload.bounds.centerX, placement.point.y - payload.bounds.centerY, options);
     // The funnel checks the placed, normalized document: only here is it known which molecule a
     // pasted object lands beside (a loose "+" there may otherwise be re-attributed to it).
     if (!commitDocumentChange(placed, label, false, undefined, preserveChemistry("paste"), true)) return false;
@@ -8220,7 +8220,7 @@ export function MainWindow({
       if (terminal) return terminal;
       const layoutDocument = documentRef.current;
       const point = anchor.point;
-      const parsed = await depictSmilesForPaste(pasteSmiles, { signal }, {
+      const parsed = await depictSmilesForPaste(pasteSmiles, { signal, radicals: "verified" }, {
         document: layoutDocument, centre: point, reservedObjectIds: new Set<string>()
       });
       terminal = terminalResult();
@@ -8251,7 +8251,7 @@ export function MainWindow({
         point,
         depiction,
         pasteSmiles,
-        SMILES_PASTE_OPTIONS
+        SMILES_PASTE_RADICAL_OPTIONS
       ), status: undefined };
       const nextDocument = inserted.document;
       let stereoStatus = "";
@@ -8275,11 +8275,11 @@ export function MainWindow({
       terminal = terminalResult();
       if (terminal) return terminal;
       if (documentRef.current !== pasteDocument) throw new Error("The document changed while preparing SMILES paste; paste again.");
-      if (!commitClipboardPaste(nextDocument, anchor, "Paste SMILES")) return { outcome: "terminal" };
+      if (!commitClipboardPaste(nextDocument, anchor, "Paste SMILES", undefined, { replaceRadicalDots: true })) return { outcome: "terminal" };
       resetPasteUiState();
       setPageFitPrompt(undefined);
       const pasteStatus = `Pasted SMILES structure — ${depiction.atoms.length} atoms${stereoStatus}`;
-      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []), ...stereoWarnings, ...atomMapNotes].join("; "));
+      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
       return { outcome: "success" };
     } catch (error) {
       const terminal = terminalResult();

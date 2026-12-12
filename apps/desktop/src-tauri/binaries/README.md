@@ -51,6 +51,8 @@ The Intel app also needs an x86_64 OPSIN runtime built with
 is generated, never committed. Build and package architectures sequentially
 because both use `resources/opsin/jre`. The release checker at
 `tools/release/verify-macos-app.mjs` rejects missing/wrong-architecture runtimes
-and sidecar placeholders by default. The advisory Intel CI job may explicitly
-permit the known sidecar placeholder while skipping its smokes; that is not
-release acceptance.
+and sidecar placeholders by default. The committed Intel sidecar is a real build
+(avogadrolibs 5153158, Eigen 5.0.1, built with `EIGEN_MPL2_ONLY`, like the other
+real binaries), not a placeholder. The advisory `macos-intel-smoke` CI job inspects
+its Mach-O architecture, replays its conformance transcripts and runs the real-sidecar
+smokes against it; that job is advisory, not release acceptance.

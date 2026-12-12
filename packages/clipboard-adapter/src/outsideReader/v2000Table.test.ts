@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseMolfileGraph, type ParsedMolfileGraph } from "../index";
-import { readOutsideMolfileGraph } from "./api";
+import { assertMolfilePasteCounts, readMolfileCtab, readOutsideMolfileGraph } from "./api";
 import { OutsideReaderError } from "./issues";
 import { readOutsideMolText } from "./read";
 import type { OutsideMolRecord, OutsideReadResult, ReaderIssue } from "./result";
@@ -68,7 +68,12 @@ function record(result: OutsideReadResult): OutsideMolRecord {
   return result.record;
 }
 
-const read = (text: string, depth = false) => readOutsideMolText(text, { hasDepth: () => depth });
+/** Every text read through `read`, for the framing parity check at the end of this file. */
+const READ_TEXTS: string[] = [];
+const read = (text: string, depth = false) => {
+  READ_TEXTS.push(text);
+  return readOutsideMolText(text, { hasDepth: () => depth });
+};
 const refusedWith = (text: string, depth = false) => refusal(read(text, depth));
 const graphOf = (text: string): ParsedMolfileGraph => record(read(text)).graph;
 const codes = (graph: ParsedMolfileGraph) => graph.warnings.map((warning) => warning.code);
@@ -353,13 +358,20 @@ describe("depth", () => {
     expect(issueField(issue)).toBe("z");
   });
 
-  it("refuses a missing or blank z without depth as invalid coordinates, naming the z field", () => {
-    for (const text of [mol([counts(1, 0), "    0.5000    0.0000", "M  END"]), loose("          ")]) {
-      const issue = refusedWith(text);
-      expect(issue.code).toBe("clipboard.atom_coordinate_invalid");
-      expect(issue.line).toBe(5);
-      expect(issueField(issue)).toBe("z");
-    }
+  it("refuses a missing z without depth as invalid coordinates, naming the z field", () => {
+    const issue = refusedWith(mol([counts(1, 0), "    0.5000    0.0000", "M  END"]));
+    expect(issue.code).toBe("clipboard.atom_coordinate_invalid");
+    expect(issue.message).toBe("V2000 atom 1 has invalid coordinates.");
+    expect(issue.line).toBe(5);
+    expect(issueField(issue)).toBe("z");
+  });
+
+  it("reads an entirely blank z without depth as 0, as ChemDraft 1.2.4 read it (the master's decision)", () => {
+    const rec = record(read(loose("          ")));
+    expect(rec.graph.atoms).toEqual([{ id: "atom_001", element: "C", x: 0, y: 0, formalCharge: 0 }]);
+    expect(rec.graph.warnings).toEqual([]);
+    expect(rec.frame.z).toEqual([undefined]);
+    expect(rec.depth).toBe(false);
   });
 
   it("refuses the loose row '0.5 0 C' by its x field, with or without depth", () => {
@@ -838,6 +850,61 @@ describe("the property hook", () => {
     expect(issue.code).toBe("clipboard.count_entries");
     expect(issue.message).toBe("V2000 header: counts line field sss declares 1 Stext entry (2 lines, two per entry) but only 1 line remains " +
       "before M  END; the counts must agree.");
+  });
+
+  it("reads an A or G record's text line that says M  END as text: the record continues to the real M  END, in the helpers too", () => {
+    const alias = mol([counts(1, 0), atom(0, 0, "C"), "A    1", "M  END", "M  CHG  1   1   1", "M  END"]);
+    const result = record(readOutsideMolText(alias));
+    expect(result.graph.atoms.map((item) => [item.element, item.formalCharge])).toEqual([["C", 1]]);
+    expect(result.metadata.aliases).toEqual([{ atom: 1, text: "M  END" }]);
+    expect(result.graph.warnings).toEqual([{
+      code: "clipboard.text_line_not_applied",
+      message: 'V2000 properties: line 7 ("M  END"), the text line of the A record on line 6, looks like the M  END record; ' +
+        "it was read as text and not applied."
+    }]);
+    const ctab = readMolfileCtab(alias);
+    expect([ctab.begin, ctab.end]).toEqual([3, 8]);
+    expect(ctab.records).toEqual([
+      { line: 5, text: atom(0, 0, "C") }, { line: 6, text: "A    1" }, { line: 7, text: "M  END", data: true }, { line: 8, text: "M  CHG  1   1   1" }
+    ]);
+    expect(() => assertMolfilePasteCounts(alias, { atoms: [1], bonds: [] })).not.toThrow();
+    // A text line that is itself `A  ` owns no text line: the M  END after it ends the table.
+    const chained = mol([counts(1, 0), atom(0, 0, "C"), "A    1", "A    1", "M  END"]);
+    expect(record(readOutsideMolText(chained)).metadata.aliases).toEqual([{ atom: 1, text: "A    1" }]);
+    expect(readMolfileCtab(chained).end).toBe(7);
+    const group = mol([counts(1, 0), atom(0, 0, "C"), "G    1  1", "M  END", "M  END"]);
+    expect(record(readOutsideMolText(group)).graph.warnings.map((warning) => warning.code)).toEqual([
+      "clipboard.presentation_field_not_kept", "clipboard.text_line_not_applied"
+    ]);
+    expect(readMolfileCtab(group).end).toBe(7);
+  });
+
+  it("refuses an A record whose text line is the only M  END, naming the A record, in the helpers too", () => {
+    const text = mol([counts(1, 0), atom(0, 0, "C"), "A    1", "M  END"]);
+    const issue = refusal(readOutsideMolText(text));
+    expect([issue.code, issue.line, issue.message]).toEqual([
+      "clipboard.record_unknown", 6,
+      'MOL paste refused: line 6 ("A    1") is not a listed V2000 property record; the paste was refused rather than dropping it.'
+    ]);
+    for (const run of [() => readMolfileCtab(text), () => assertMolfilePasteCounts(text, { atoms: [1], bonds: [] })]) {
+      const helper = helperIssue(run);
+      expect(helper && [helper.code, helper.line, helper.message]).toEqual([issue.code, issue.line, issue.message]);
+    }
+  });
+
+  it("refuses a second tagged table after a valid property record, in the helpers too; an alias text that reads as a counts line is text", () => {
+    const text = mol([counts(1, 0), atom(0, 0, "C"), "M  CHG  1   1   1", counts(1, 0), atom(0, 0, "O"), "M  END"]);
+    const issue = refusal(readOutsideMolText(text));
+    expect([issue.code, issue.line, issue.message]).toEqual([
+      "clipboard.multiple_ctabs", 7, "The MOL block contains multiple connection tables before its terminator."
+    ]);
+    for (const run of [() => readMolfileCtab(text), () => assertMolfilePasteCounts(text, { atoms: [1], bonds: [] })]) {
+      const helper = helperIssue(run);
+      expect(helper && [helper.code, helper.line, helper.message]).toEqual([issue.code, issue.line, issue.message]);
+    }
+    const aliased = mol([counts(1, 0), atom(0, 0, "C"), "A    1", counts(1, 0), "M  END"]);
+    expect(record(readOutsideMolText(aliased)).metadata.aliases).toEqual([{ atom: 1, text: counts(1, 0) }]);
+    expect(readMolfileCtab(aliased).records.at(-1)).toEqual({ line: 7, text: counts(1, 0), data: true });
   });
 
   it("applies hook charges and supersession before stated hydrogens", () => {
@@ -1484,9 +1551,9 @@ describe("Sol round-7 review inputs", () => {
     });
   });
 
-  it("HIGH: refuses a blank z '    0.0000    0.0000           C', with and without depth", () => {
+  it("HIGH, changed by the master's 1.2.4 decision: reads a blank z '    0.0000    0.0000           C' as 0 when flat, refuses it under depth", () => {
     const text = methanolWith(5, "    0.0000    0.0000           C");
-    expectRefusal(refusedWith(text), "clipboard.atom_coordinate_invalid", 5, "z", "V2000 atom 1 has invalid coordinates.");
+    expect(graphOf(text).atoms.map((entry) => [entry.element, entry.x, entry.y])).toEqual([["C", 0, 0], ["O", 1.5, 0]]);
     expectRefusal(refusedWith(text, true), "clipboard.atom_depth_invalid", 5, "z", "3D MOL paste refused: atom 1 has blank depth.");
   });
 
@@ -1925,5 +1992,594 @@ describe("round 9 review inputs", () => {
     it.each([[-3, 9], [4, 16]])("reads mass difference %d on carbon as isotope %d", (mass, isotope) => {
       expect(graphOf(methanolRows([atom(0, 0, "C", { mass }), atom(1.5, 0, "O"), bond(1, 2)])).atoms[0]).toMatchObject({ isotope });
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The two V2000 shapes ChemDraft 1.2.4 pasted with the right chemistry, which the master decided
+// the strict reader reads the same way, and their near misses, which it still refuses.
+
+describe("ChemDraft 1.2.4 shapes", () => {
+  const OXYGEN = atom(1.5, 0, "O", { z: 2 });
+  /** apps/desktop/src/molPaste3d.test.ts blankDepthMappedRow: columns 21-30 blank, map 7 in columns 61-63. */
+  const BLANK_DEPTH_MAPPED = OXYGEN.slice(0, 20) + " ".repeat(10) + OXYGEN.slice(30, 60) + "  7" + OXYGEN.slice(63);
+  const blankDepth = (row: string) => mol([counts(2, 1), atom(0, 0, "C", { z: 2 }), row, bond(1, 2), "M  END"]);
+  /** The flat rule of the app: depth only when the stated z values spread. */
+  const spread = (atoms: readonly { z?: number }[]) => {
+    const zs = atoms.flatMap((entry) => (entry.z === undefined ? [] : [entry.z]));
+    return zs.length > 0 && Math.max(...zs) - Math.min(...zs) > 0.0001;
+  };
+
+  it("(i) reads a z field that is entirely blank as 0: C and O, map 7 on O", () => {
+    const rec = record(readOutsideMolText(blankDepth(BLANK_DEPTH_MAPPED), { hasDepth: spread }));
+    expect(rec.graph.atoms).toEqual([
+      { id: "atom_001", element: "C", x: 0, y: 0, formalCharge: 0 },
+      { id: "atom_002", element: "O", x: 1.5, y: 0, formalCharge: 0 }
+    ]);
+    expect(rec.graph.bonds).toEqual([{ id: "bond_001", fromAtomId: "atom_001", toAtomId: "atom_002", order: "single" }]);
+    expect(rec.graph.warnings).toEqual([]);
+    expect(rec.atomMaps).toEqual([7]);
+    expect(rec.frame).toMatchObject({ maps: true, z: [2, undefined] });
+    expect(rec.depth).toBe(false);
+  });
+
+  it("(i) refuses the blank z under depth, naming the atom and its z field", () => {
+    const issue = refusedWith(blankDepth(BLANK_DEPTH_MAPPED), true);
+    expect(issue).toMatchObject({ code: "clipboard.atom_depth_invalid", message: "3D MOL paste refused: atom 2 has blank depth.", line: 6, atom: 2 });
+    expect(issueField(issue)).toBe("z");
+  });
+
+  it.each([
+    ["a partly blank z", OXYGEN.slice(0, 20) + "    2     " + OXYGEN.slice(30), "atom z"],
+    ["a z of two decimals", OXYGEN.slice(0, 20) + "      2.00" + OXYGEN.slice(30), "atom z"],
+    ["a blank z with a shifted symbol", OXYGEN.slice(0, 20) + " ".repeat(11) + " O" + OXYGEN.slice(33), "atom symbol"]
+  ])("(i) still refuses %s, naming the row", (_name, row, where) => {
+    expectNotFixed(refusedWith(blankDepth(row)), 6, where);
+  });
+
+  it("(i) still refuses a row that ends inside the blank z", () => {
+    const issue = refusedWith(blankDepth("    1.5000    0.0000     "));
+    expect(issue).toMatchObject({ code: "clipboard.atom_coordinate_invalid", message: "V2000 atom 2 has invalid coordinates.", line: 6 });
+    expect(issueField(issue)).toBe("z");
+  });
+
+  /** apps/desktop/src/molPaste3d.test.ts: x, y and z, a tab in column 31, O, charge code 3, map 7. */
+  const TABBED = "    0.0000".repeat(3) + "\tO    " + "  3  0" + " ".repeat(18) + "  7  0  0";
+
+  it("(ii) reads the headerless '1 0 V2000' record with a tab in column 31: O, charge +1 (code 3), no isotope, map 7", () => {
+    const rec = record(read(["1 0 V2000", TABBED, "M  END"].join("\n")));
+    expect(rec.graph.atoms).toEqual([{ id: "atom_001", element: "O", x: 0, y: 0, formalCharge: 1 }]);
+    expect(rec.graph.atoms[0]).not.toHaveProperty("isotope");
+    expect(rec.graph.warnings).toEqual([]);
+    expect(rec.atomMaps).toEqual([7]);
+    expect(rec.frame).toMatchObject({ header: false, maps: true, z: [0] });
+    expect(locateOutsideV2000Counts(["1 0 V2000", TABBED, "M  END"])).toMatchObject({ index: 0, atoms: 1, bonds: 0, header: false, release124: true });
+  });
+
+  it("(ii) reads every declared row of that shape, and the bond rows in their columns", () => {
+    const second = "    1.5000" + TABBED.slice(10).replace("\tO", "\tC").replace("  3  0", "  0  0").replace("  7  0  0", "  0  0  0");
+    const rec = record(read(["2 1 V2000", TABBED, second, bond(1, 2), "M  END"].join("\n")));
+    expect(rec.graph.atoms.map((entry) => [entry.element, entry.x, entry.formalCharge])).toEqual([["O", 0, 1], ["C", 1.5, 0]]);
+    expect(rec.graph.bonds).toEqual([{ id: "bond_001", fromAtomId: "atom_001", toAtomId: "atom_002", order: "single" }]);
+    expect(rec.atomMaps).toEqual([7]);
+  });
+
+  it.each([
+    ["a tab elsewhere in the row (the charge field)", "    0.0000".repeat(3) + " O    " + "\t 3  0" + " ".repeat(18) + "  7  0  0"],
+    ["two tabs", "    0.0000".repeat(3) + "\tO    " + "\t 3  0" + " ".repeat(18) + "  7  0  0"],
+    ["a tab after the element", "    0.0000".repeat(3) + " O\t   " + "  3  0" + " ".repeat(18) + "  7  0  0"],
+    ["a tab in column 31 and after the element", "    0.0000".repeat(3) + "\tO\t   " + "  3  0" + " ".repeat(18) + "  7  0  0"]
+  ])("(ii) still refuses %s under '1 0 V2000', naming line 1", (_name, row) => {
+    expectNotFixed(refusedWith(["1 0 V2000", row, "M  END"].join("\n")), 1, "counts aaa");
+  });
+
+  it("(ii) still refuses the counts line spaced otherwise, a second row of another shape, and the tab under a standard counts line", () => {
+    expectNotFixed(refusedWith(["1  0 V2000", TABBED, "M  END"].join("\n")), 1, "counts aaa");
+    expectNotFixed(refusedWith(["1 0 0 V2000", TABBED, "M  END"].join("\n")), 1, "counts aaa");
+    // Four lines: the counts line's place is line 4, the terminator, so there is none.
+    expect(refusedWith(["2 0 V2000", TABBED, atom(1.5, 0, "C"), "M  END"].join("\n"))).toMatchObject({
+      code: "clipboard.v2000_counts_missing", message: "V2000 molfile is missing its atom/bond counts line."
+    });
+    const standard = refusedWith(["  1  0  0  0  0  0  0  0  0  0999 V2000", TABBED, "M  END"].join("\n"));
+    expectNotFixed(standard, 2, "atom column 31");
+  });
+
+  it("(ii) reads a header whose title is '1 0 V2000' over such a row from its standard counts line at line 4", () => {
+    const standardCounts = "  1  0  0  0  0  0  0  0  0  0999 V2000";
+    const carbon = atom(0, 0, "C");
+    const lines = ["1 0 V2000", TABBED, "", standardCounts, carbon, "M  END"];
+    const rec = record(read(lines.join("\n")));
+    expect(rec.graph.atoms).toEqual([{ id: "atom_001", element: "C", x: 0, y: 0, formalCharge: 0 }]);
+    expect(rec.graph.bonds).toEqual([]);
+    expect(rec.graph.warnings).toEqual([]);
+    expect(rec.atomMaps).toEqual([]);
+    expect(rec.frame).toMatchObject({ header: true, z: [0] });
+    expect(rec.ctab).toEqual({ begin: 3, end: 5, records: [{ line: 5, text: carbon }] });
+    const located = locateOutsideV2000Counts(lines);
+    expect(located).toMatchObject({ index: 3, atoms: 1, bonds: 0, header: true });
+    expect(located).not.toHaveProperty("release124");
+    // Line 4 a bond row (it passes the counts columns) whose declared bond rows do not follow: the 1.2.4 reading stands.
+    expect(locateOutsideV2000Counts(["1 0 V2000", TABBED, "", bond(1, 2), carbon, "M  END"])).toMatchObject({ index: 0, release124: true });
+  });
+
+  it("(ii) reads a header whose title is '1 0 V2000' over such a row from an untagged counts line at line 4", () => {
+    const untagged = "  1  0  0  0  0  0  0  0  0  0999";
+    const carbon = atom(0, 0, "C");
+    const lines = ["1 0 V2000", TABBED, "", untagged, carbon, "M  END"];
+    const rec = record(read(lines.join("\n")));
+    expect(rec.graph.atoms).toEqual([{ id: "atom_001", element: "C", x: 0, y: 0, formalCharge: 0 }]);
+    expect(rec.graph.warnings).toEqual([]);
+    expect(rec.atomMaps).toEqual([]);
+    expect(rec.frame).toMatchObject({ header: true });
+    expect(rec.ctab).toEqual({ begin: 3, end: 5, records: [{ line: 5, text: carbon }] });
+    const located = locateOutsideV2000Counts(lines);
+    expect(located).toMatchObject({ index: 3, atoms: 1, bonds: 0, header: true });
+    expect(located).not.toHaveProperty("release124");
+    expect(readMolfileCtab(lines.join("\n"))).toMatchObject({ format: "molfile-v2000", begin: 3, end: 5 });
+  });
+
+  it("(ii) reads a header whose title is '1 0 V2000' over such a row from a V3000 header at line 4", () => {
+    const lines = ["1 0 V2000", TABBED, "", "  0  0  0     0  0            999 V3000", "M  V30 BEGIN CTAB", "M  V30 COUNTS 1 0 0 0 0",
+      "M  V30 BEGIN ATOM", "M  V30 1 N 1.5 0 0 0", "M  V30 END ATOM", "M  V30 END CTAB", "M  END"];
+    const text = lines.join("\n");
+    const rec = record(read(text));
+    expect(rec.format).toBe("molfile-v3000");
+    expect(rec.graph.atoms).toEqual([{ id: "atom_001", element: "N", x: 1.5, y: 0, formalCharge: 0 }]);
+    expect(rec.atomMaps).toEqual([]);
+    expect(locateOutsideV2000Counts(lines)).toBeUndefined();
+    expect(readMolfileCtab(text)).toMatchObject({ format: "molfile-v3000", begin: 4, end: 10 });
+  });
+
+  it("(ii) still reads a headerless record whose line 4 is one of its tabbed atom rows, or a bond row over another bond row", () => {
+    const second = "    1.5000" + TABBED.slice(10).replace("\tO", "\tC").replace("  3  0", "  0  0").replace("  7  0  0", "  0  0  0");
+    const third = "    3.0000" + TABBED.slice(10).replace("\tO", "\tC").replace("  3  0", "  0  0").replace("  7  0  0", "  0  0  0");
+    const lines = ["3 2 V2000", TABBED, second, third, bond(1, 2), bond(2, 3), "M  END"];
+    expect(locateOutsideV2000Counts(lines)).toMatchObject({ index: 0, atoms: 3, bonds: 2, release124: true });
+    const two = ["2 2 V2000", TABBED, second, bond(1, 2), bond(2, 1, 2), "M  END"];
+    expect(locateOutsideV2000Counts(two)).toMatchObject({ index: 0, atoms: 2, bonds: 2, release124: true });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Framing parity: every refusal fixture above (each text through `read`) whose refusal is a
+// framing refusal is refused by readMolfileCtab and assertMolfilePasteCounts with the same code,
+// line and message; and they refuse nothing the full reader reads.
+
+/** The table framing's refusals: the counts line or BEGIN CTAB, the declared spans, the V3000 structure, second tables, the terminator. */
+const FRAMING_CODES: ReadonlySet<string> = new Set([
+  "clipboard.second_ctab",
+  "clipboard.multiple_ctabs",
+  "clipboard.v2000_end_invalid",
+  "clipboard.v2000_counts_missing",
+  "clipboard.v2000_counts_unreadable",
+  "clipboard.v2000_header_line_missing",
+  "clipboard.v2000_counts_zero_with_atoms",
+  "clipboard.v2000_blank_declared_row",
+  "clipboard.v2000_bond_in_atom_span",
+  "clipboard.v2000_undeclared_atom",
+  "clipboard.v2000_undeclared_bond",
+  "clipboard.v2000_stext_coordinates_invalid",
+  "clipboard.v3000_indented_record",
+  "clipboard.v3000_continuation",
+  "clipboard.v3000_record_before_ctab",
+  "clipboard.v3000_counts_line_invalid",
+  "clipboard.v3000_end_atom_missing",
+  "clipboard.v3000_end_bond_missing",
+  "clipboard.v3000_end_ctab_missing",
+  "clipboard.v3000_end_block_missing"
+]);
+
+/** A framing refusal by its code; a V2000 record_unknown is no framing refusal (the helpers hand such lines on). */
+const isFramingRefusal = (_text: string, issue: ReaderIssue) => FRAMING_CODES.has(issue.code);
+
+const MIN_FRAMING_FIXTURES = 30;
+
+type FramingFixture = { name: string; code: string; line: number; lines: readonly string[] };
+
+/**
+ * The framing refusal fixtures of this file, built before any test runs: the refusal the full
+ * reader gives each (code and 1-based line), which readMolfileCtab and assertMolfilePasteCounts
+ * must give too. The cases above read the same texts; the parity check below runs on this list
+ * alone (with `-t`) as well as with every text they read.
+ */
+const FRAMING_FIXTURES: readonly FramingFixture[] = [
+  { name: "refuses a missing counts line with the release text", code: "clipboard.v2000_counts_missing", line: 4, lines: [
+    "title",
+    "",
+    "",
+    "M  END",
+    ""
+  ] },
+  { name: "refuses a tagged counts line with no readable counts", code: "clipboard.v2000_counts_unreadable", line: 4, lines: [
+    ...HEADER,
+    "  x  y  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses zero atoms followed by atom records, keeping leading whitespace in the quote", code: "clipboard.v2000_counts_zero_with_atoms", line: 4, lines: [
+    ...HEADER,
+    "  0  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses zero atoms followed by atom records, keeping leading whitespace in the quote (2)", code: "clipboard.v2000_counts_zero_with_atoms", line: 1, lines: [
+    "  0  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses an undeclared atom and an undeclared bond after the declared rows", code: "clipboard.v2000_undeclared_atom", line: 6, lines: [
+    ...HEADER,
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses an undeclared atom and an undeclared bond after the declared rows (2)", code: "clipboard.v2000_undeclared_bond", line: 7, lines: [
+    ...HEADER,
+    "  2  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses a blank line in the declared atom span before any undeclared check", code: "clipboard.v2000_blank_declared_row", line: 6, lines: [
+    ...HEADER,
+    "  2  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses a blank line in the declared atom span before any undeclared check (2)", code: "clipboard.v2000_blank_declared_row", line: 5, lines: [
+    ...HEADER,
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses an undeclared O row after a blank line under the standard tagged headerless counts, naming line 4", code: "clipboard.v2000_undeclared_atom", line: 4, lines: [
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses at a single-space M END followed by a V2000 table", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M END",
+    "second",
+    "  ChemDraft",
+    "",
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses at a single-space M END followed by a V3000 table", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M END",
+    "second",
+    "  ChemDraft",
+    "",
+    "  0  0  0     0  0            999 V3000",
+    "M  V30 BEGIN CTAB",
+    "M  V30 COUNTS 1 0 0 0 0",
+    "M  V30 BEGIN ATOM",
+    "M  V30 1 Cl 0 0 0 0",
+    "M  V30 END ATOM",
+    "M  V30 END CTAB",
+    "M  END"
+  ] },
+  { name: "refuses a second V2000 table before the first one's M  END", code: "clipboard.second_ctab", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses a V3000 header and table merged before one M  END", code: "clipboard.multiple_ctabs", line: 11, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "second",
+    "  ChemDraft",
+    "",
+    "  0  0  0     0  0            999 V3000",
+    "M  V30 BEGIN CTAB",
+    "M  V30 COUNTS 1 0 0 0 0",
+    "M  V30 BEGIN ATOM",
+    "M  V30 1 Cl 0 0 0 0",
+    "M  V30 END ATOM",
+    "M  V30 END CTAB",
+    "M  END"
+  ] },
+  { name: "refuses an indented M  V30 line, SD data and a zero-atom table", code: "clipboard.v3000_indented_record", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "  M  V30 COUNTS 1 0 0 0 0",
+    "M  END"
+  ] },
+  { name: "refuses a blank line inside the declared bond span, naming it, as in the atom span", code: "clipboard.v2000_blank_declared_row", line: 9, lines: [
+    ...HEADER,
+    "  3  2  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    3.0000    0.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "",
+    "  2  3  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses an undeclared fixed bond row that ends in V2000", code: "clipboard.v2000_undeclared_bond", line: 7, lines: [
+    ...HEADER,
+    "  2  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1 V2000",
+    "M  END"
+  ] },
+  { name: "refuses the blank line in the declared bond span before a loose row after it, naming the blank line", code: "clipboard.v2000_blank_declared_row", line: 9, lines: [
+    ...HEADER,
+    "  3  3  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    3.0000    0.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "",
+    "1 3 1 bad",
+    "M  END"
+  ] },
+  { name: "takes line 1 only when it is a standard tagged counts line, else line 4, never another line", code: "clipboard.v2000_counts_missing", line: 4, lines: [
+    "",
+    "title",
+    "  ChemDraft         2D",
+    "",
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses an M  END on line 4 as a missing counts line, naming line 4", code: "clipboard.v2000_counts_missing", line: 4, lines: [
+    "title",
+    "  ChemDraft",
+    "",
+    "M  END"
+  ] },
+  { name: "refuses it under zero counts as atoms under zero counts", code: "clipboard.v2000_counts_zero_with_atoms", line: 4, lines: [
+    ...HEADER,
+    "  0  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C",
+    "M  END"
+  ] },
+  { name: "refuses it after the declared rows as an undeclared atom, naming line 6", code: "clipboard.v2000_undeclared_atom", line: 6, lines: [
+    ...HEADER,
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O",
+    "M  END"
+  ] },
+  { name: "refuses a second table starting with it as a second connection table, naming line 6", code: "clipboard.second_ctab", line: 6, lines: [
+    ...HEADER,
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 Cl",
+    "M  END"
+  ] },
+  { name: "refuses the methanol bond on line 7 replaced by a blank line, naming line 7", code: "clipboard.v2000_blank_declared_row", line: 7, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "",
+    "M  END"
+  ] },
+  { name: "refuses a malformed terminator after M  CHG naming it", code: "clipboard.v2000_end_invalid", line: 9, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  CHG  1   1   1",
+    "M END"
+  ] },
+  { name: "names line 7, where atom 3 is declared, never the counts line", code: "clipboard.v2000_bond_in_atom_span", line: 7, lines: [
+    ...HEADER,
+    "  3  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "names line 7, never the valid bond row after it as undeclared", code: "clipboard.v2000_bond_in_atom_span", line: 7, lines: [
+    ...HEADER,
+    "  3  0  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "  2  3  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "names the first bond row when the atom rows stop two atoms early", code: "clipboard.v2000_bond_in_atom_span", line: 6, lines: [
+    ...HEADER,
+    "  3  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "  1  3  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses \" M  END\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    " M  END"
+  ] },
+  { name: "refuses \"   M  END\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "   M  END"
+  ] },
+  { name: "refuses \"\\tM  END\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "\tM  END"
+  ] },
+  { name: "refuses \"\u00a0M  END\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "\u00a0M  END"
+  ] },
+  { name: "refuses \"M  END\\t\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END\t"
+  ] },
+  { name: "refuses \"M  END  \u00a0\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END  \u00a0"
+  ] },
+  { name: "refuses \"M  END\u2028\", naming line 8", code: "clipboard.v2000_end_invalid", line: 8, lines: [
+    ...HEADER,
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END\u2028"
+  ] },
+  { name: "refuses methanol without its blank title line, naming line 3", code: "clipboard.v2000_header_line_missing", line: 3, lines: [
+    "  ChemDraft         2D",
+    "",
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "refuses methanol without its blank title line, naming line 3 (2)", code: "clipboard.v2000_header_line_missing", line: 3, lines: [
+    "title",
+    "  ChemDraft         2D",
+    "  2  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  2  1  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "writes '1 atom and 1 bond' in the undeclared-record refusal", code: "clipboard.v2000_undeclared_atom", line: 7, lines: [
+    ...HEADER,
+    "  1  1  0  0  0  0  0  0  0  0999 V2000",
+    "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "  1  1  1",
+    "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  { name: "(ii) still refuses the counts line spaced otherwise, a second row of another shape, and the tab under a standard counts line", code: "clipboard.v2000_counts_missing", line: 4, lines: [
+    "2 0 V2000",
+    "    0.0000    0.0000    0.0000\tO      3  0                    7  0  0",
+    "    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+    "M  END"
+  ] },
+  // An alias record whose text line says M  END, with no real terminator after it.
+  { name: "refuses an A record whose text line is the only M  END, naming the A record", code: "clipboard.record_unknown", line: 6, lines: [
+    ...HEADER, counts(1, 0), atom(0, 0, "C"), "A    1", "M  END"
+  ] },
+  { name: "refuses a G record whose text line is the only M  END, naming the G record", code: "clipboard.record_unknown", line: 6, lines: [
+    ...HEADER, counts(1, 0), atom(0, 0, "C"), "G    1  1", "M  END"
+  ] },
+  // A second tagged table after a valid property record.
+  { name: "refuses a second V2000 table after an M  CHG record, naming its counts line", code: "clipboard.multiple_ctabs", line: 7, lines: [
+    ...HEADER, counts(1, 0), atom(0, 0, "C"), "M  CHG  1   1   1", counts(1, 0), atom(0, 0, "O"), "M  END"
+  ] },
+  { name: "refuses a V3000 header after an alias record and its text, naming it", code: "clipboard.multiple_ctabs", line: 8, lines: [
+    ...HEADER, counts(1, 0), atom(0, 0, "C"), "A    1", "Me", "  0  0  0     0  0            999 V3000", "M  END"
+  ] }
+];
+
+describe("framing refusal fixtures", () => {
+  it.each(FRAMING_FIXTURES)("$name: the full reader and both helpers refuse with $code on line $line", ({ code, line, lines }) => {
+    const text = lines.join("\n");
+    const full = refusal(readOutsideMolText(text));
+    expect([full.code, full.line]).toEqual([code, line]);
+    for (const run of [() => readMolfileCtab(text), () => assertMolfilePasteCounts(text, { atoms: [], bonds: [] })]) {
+      const issue = helperIssue(run);
+      expect(issue && [issue.code, issue.line, issue.message]).toEqual([full.code, full.line, full.message]);
+    }
+  });
+});
+
+function helperIssue(run: () => unknown): ReaderIssue | undefined {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    if (error instanceof OutsideReaderError) return error.issue;
+    throw error;
+  }
+}
+
+describe("framing parity with readMolfileCtab and assertMolfilePasteCounts", () => {
+  it("refuses every framing refusal fixture of this file as the full reader does, and nothing it reads", () => {
+    const facts = (issue: ReaderIssue | undefined) => issue && [issue.code, issue.line, issue.message];
+    let framing = 0;
+    for (const text of new Set([...FRAMING_FIXTURES.map((fixture) => fixture.lines.join("\n")), ...READ_TEXTS])) {
+      const full = readOutsideMolText(text);
+      const ctab = helperIssue(() => readMolfileCtab(text));
+      const counts = helperIssue(() => assertMolfilePasteCounts(text, { atoms: [], bonds: [] }));
+      if (full.kind !== "refusal") {
+        expect(ctab, text).toBeUndefined();
+        continue;
+      }
+      if (isFramingRefusal(text, full.issue)) {
+        framing += 1;
+        expect(facts(ctab), text).toEqual(facts(full.issue));
+        expect(facts(counts), text).toEqual(facts(full.issue));
+      } else if (ctab) {
+        // The helpers refuse only by the full reader's framing: the same refusal, or a second table
+        // the full reader names only after a malformed row of the first table (an earlier line).
+        if (ctab.code === "clipboard.second_ctab" && full.issue.code !== ctab.code) {
+          expect(full.issue.line ?? Infinity, text).toBeLessThan(ctab.line ?? 0);
+        } else {
+          expect(facts(ctab), text).toEqual(facts(full.issue));
+        }
+      }
+    }
+    expect(framing).toBeGreaterThanOrEqual(MIN_FRAMING_FIXTURES);
   });
 });

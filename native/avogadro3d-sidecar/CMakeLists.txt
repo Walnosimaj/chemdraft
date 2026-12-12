@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(CHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT
-    "416651ddaef33a4e20392392e7c0b505d446491b"
+    "5153158525a7752c309925001d7bf6ac63154c58"
     CACHE STRING "Pinned OpenChemistry/avogadrolibs commit for the interactive 3D sidecar")
 
 option(CHEMDRAFT_AVOGADRO3D_USE_QT "Enable Qt 6 offscreen rendering integration" ON)
@@ -71,7 +71,7 @@ if(CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC)
       "endif()\n"
       "set(Eigen3_FOUND TRUE)\n"
       "set(EIGEN3_INCLUDE_DIR \"${_chemdraft_eigen_source}\")\n"
-      "set(EIGEN3_VERSION_STRING \"3.4.0\")\n")
+      "set(EIGEN3_VERSION_STRING \"5.0.1\")\n")
     set(Eigen3_DIR "${_chemdraft_eigen_config_dir}" CACHE PATH "Local Eigen3 config" FORCE)
   endif()
 

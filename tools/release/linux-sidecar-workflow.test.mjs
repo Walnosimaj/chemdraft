@@ -32,8 +32,8 @@ test("the Linux sidecar workflow builds the pinned sources, checks them, and upl
   assert.ok(smokes.every((smoke) => audit < smoke && smoke < stage) && stage < upload && upload < summary);
   assert.match(sidecar, /echo "- run id: \\`\$GITHUB_RUN_ID\\`"/);
   assert.match(sidecar, /echo "- SHA-256: \\`\$SHA256\\`"/);
-  // Eigen 3.4.0 by commit, verified, never by the movable tag name.
-  assert.match(sidecar, /eigen=3147391d946bb4b6c68edd901f2add6ac1f31f8c/);
+  // Eigen 5.0.1 by commit, verified, never by the movable tag name.
+  assert.match(sidecar, /eigen=bc3b39870ecb690a623a3f49149a358b95c5781d/);
   assert.match(sidecar, /\[ "\$\(git -C _deps\/eigen rev-parse HEAD\)" = "\$eigen" \]/);
   assert.doesNotMatch(sidecar, /--branch 3\.4\.0/);
   // The commit comes from CMakeLists.txt, the one place it is pinned.

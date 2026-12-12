@@ -56,15 +56,15 @@ process.stdin.on("data", (chunk) => {
 
   const failures = (stderr: string) => stderr.split("\n").filter((line) => line.startsWith("::error::"));
 
-  it("passes a helper that streams each line, and asks it to open the 900-carbon chain", () => {
+  it("passes a helper that streams each line, and asks it to open the strained 125-carbon lattice", () => {
     const result = check("streams", [RESPONSE, READY, EMBED], [RELAXED, ENERGY]);
     expect(failures(result.stderr)).toEqual([]);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain(`initial-relax took ${RELAX_MS} ms`);
     const request = JSON.parse(readFileSync(result.requestPath, "utf8"));
     expect(request.type).toBe("createSession");
-    expect(request.input.atomIdByMolfileIndex).toHaveLength(900);
-    expect(request.input.molfile).toContain("\n900899  0");
+    expect(request.input.atomIdByMolfileIndex).toHaveLength(125);
+    expect(request.input.molfile).toContain("\n124125  1  0");
   });
 
   it("fails a helper that writes embed only after the relaxation", () => {

@@ -1,27 +1,40 @@
 #!/usr/bin/env node
 // Checks that a built avogadro3d-sidecar writes each line the moment it is emitted: createSession's
 // response, ready and embed lines must arrive, in that order, before the initial relaxation runs. A
-// byte comparison after exit cannot see that, so this times the lines of one large createSession (a
-// 900-carbon zigzag chain, long enough to relax visibly) as they arrive.
+// byte comparison after exit cannot see that, so this times the lines of one createSession as they
+// arrive. The molecule is a strained 5 x 5 x 5 simple-cubic carbon lattice: 125 atoms, each bonded to its
+// lattice neighbours (up to six bonds per carbon, 300 bonds in all), laid out 1.3 A apart. That is far
+// from any UFF optimum, and the sidecar's initial relaxation (one capped chunk of 18 iterations) takes
+// hundreds of ms on it; a 900-carbon zigzag chain starts near its optimum and relaxes in a few ms,
+// however long it is. The coordinates follow the atom index, with no randomness.
 // Node built-ins only. Usage: HELPER=<path to avogadro3d-sidecar> node scripts/check-engine3d-streaming.mjs
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 const helper = process.env.HELPER;
-const count = 900;
+const side = 5;
+const count = side ** 3;
+const spacing = 1.3;
 const ids = [];
 const coords = {};
 const atomLines = [];
 const bondLines = [];
 const pad = (value, width) => String(value).padStart(width);
-for (let index = 0; index < count; index += 1) {
-  const x = index * 1.299038;
-  const y = index % 2 === 0 ? 0 : 0.75;
-  ids.push(`a${index + 1}`);
-  coords[`a${index + 1}`] = { x, y, z: 0 };
-  atomLines.push(`${pad(x.toFixed(4), 10)}${pad(y.toFixed(4), 10)}${pad((0).toFixed(4), 10)} C   0  0  0  0  0  0  0  0  0  0  0  0`);
-  if (index > 0) bondLines.push(`${pad(index, 3)}${pad(index + 1, 3)}  1  0`);
+const atomNumber = (i, j, k) => (i * side + j) * side + k + 1;
+for (let i = 0; i < side; i += 1) {
+  for (let j = 0; j < side; j += 1) {
+    for (let k = 0; k < side; k += 1) {
+      const number = atomNumber(i, j, k);
+      const [x, y, z] = [i * spacing, j * spacing, k * spacing];
+      ids.push(`a${number}`);
+      coords[`a${number}`] = { x, y, z };
+      atomLines.push(`${pad(x.toFixed(4), 10)}${pad(y.toFixed(4), 10)}${pad(z.toFixed(4), 10)} C   0  0  0  0  0  0  0  0  0  0  0  0`);
+      if (i > 0) bondLines.push(`${pad(atomNumber(i - 1, j, k), 3)}${pad(number, 3)}  1  0`);
+      if (j > 0) bondLines.push(`${pad(atomNumber(i, j - 1, k), 3)}${pad(number, 3)}  1  0`);
+      if (k > 0) bondLines.push(`${pad(atomNumber(i, j, k - 1), 3)}${pad(number, 3)}  1  0`);
+    }
+  }
 }
-const molfile = ["chain900", "  ChemDraft", "", `${pad(count, 3)}${pad(count - 1, 3)}  0  0  0  0  0  0  0  0999 V2000`, ...atomLines, ...bondLines, "M  END"].join("\n");
+const molfile = ["lattice125", "  ChemDraft", "", `${pad(count, 3)}${pad(bondLines.length, 3)}  0  0  0  0  0  0  0  0999 V2000`, ...atomLines, ...bondLines, "M  END"].join("\n");
 const request = {
   protocolVersion: 2,
   type: "createSession",
@@ -30,8 +43,8 @@ const request = {
     molfile,
     format: "molfile-v2000",
     atomIdByMolfileIndex: ids,
-    graphSignature: "graph:chain900",
-    bondSignature: "bond:chain900",
+    graphSignature: "graph:lattice125",
+    bondSignature: "bond:lattice125",
     selectedAtomIds: ["a1"],
     coords3dByAtomId: coords
   }

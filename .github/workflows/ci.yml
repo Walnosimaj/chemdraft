@@ -34,19 +34,6 @@ jobs:
       # here rather than resolving to something nobody reviewed.
       - run: pnpm install --frozen-lockfile
 
-      # Interactive 3D conformance: the committed helper must print each committed transcript's golden byte
-      # for byte. A missing or differing golden is recorded under engine3d-recorded and uploaded below.
-      - name: Replay the committed 3D helper's transcripts
-        run: node scripts/engine3d-conformance.mjs --replay --platform x86_64-unknown-linux-gnu --out engine3d-recorded
-
-      - name: Upload what the 3D helper printed
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: engine3d-goldens-x86_64-unknown-linux-gnu
-          path: engine3d-recorded
-          if-no-files-found: ignore
-
       # `pnpm lint` is `tsc -p tsconfig.json --noEmit`. It is the only thing that typechecks tests —
       # vitest does not — and it has already caught an invalid option in a test that ran green.
       - run: pnpm lint
@@ -130,6 +117,31 @@ jobs:
       # 52 tests that no automated gate has ever run. `--locked` fails on a stale Cargo.lock rather
       # than silently resolving new versions.
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  engine3d-linux:
+    name: Linux 3D conformance
+    # Pinned to ubuntu-22.04 because the Linux goldens are recorded on the glibc (2.35) the Linux sidecar targets, the same runner as native-parity.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Replay needs only node: built-ins, so no pnpm install.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      # Interactive 3D conformance: the committed helper must print each committed transcript's golden byte
+      # for byte. A missing or differing golden is recorded under engine3d-recorded and uploaded below.
+      - name: Replay the committed 3D helper's transcripts
+        run: node scripts/engine3d-conformance.mjs --replay --platform x86_64-unknown-linux-gnu --out engine3d-recorded
+
+      - name: Upload what the 3D helper printed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engine3d-goldens-x86_64-unknown-linux-gnu
+          path: engine3d-recorded
+          if-no-files-found: ignore
 
   windows:
     name: Windows types, tests, Rust

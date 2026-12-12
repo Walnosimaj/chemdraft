@@ -20,7 +20,7 @@ const requiredCmakeSnippets = [
   // Makes any LGPL-licensed Eigen module a compile error, which is what lets NOTICE call the
   // sidecar's Eigen MPL-2.0 only.
   "add_compile_definitions(EIGEN_MPL2_ONLY)",
-  "416651ddaef33a4e20392392e7c0b505d446491b"
+  "5153158525a7752c309925001d7bf6ac63154c58"
 ];
 
 for (const snippet of requiredCmakeSnippets) {

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { inspectClipboardPayload, parseMolfileGraph } from "@chemdraft/clipboard-adapter";
+import { assertMolfilePasteCounts, inspectClipboardPayload, parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { serializeDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { chemicalIdentitySource, molfileAtomMapNumbers, molfileHasDepth } from "@chemdraft/document-workflow-core";
 import * as rdkitAdapter from "@chemdraft/rdkit-adapter";
@@ -278,6 +278,14 @@ it("reads charge and mass with spaced equals signs and the map after a padded qu
   expect(getSelectedMolecule(result.document)?.atoms[1]).toMatchObject({ element: "O", formalCharge: -1, isotope: 18 });
   expect(molfileAtomMapNumbers(text)).toEqual([7]);
   expect(result.status).toContain("atom-map numbers");
+});
+
+it("checks the source counts even when a different reader supplied the graph", () => {
+  const v2 = v2000("Test", [[0, 0, 0, "C"]], []);
+  expect(() => assertMolfilePasteCounts(v2, parseMolfileGraph(flatV3000)))
+    .toThrow(/declares 1 atom and 0 bonds.*produced 2 atoms and 1 bond/);
+  expect(() => assertMolfilePasteCounts(flatV3000, parseMolfileGraph(v2)))
+    .toThrow(/declares 2 atoms and 1 bond.*produced 1 atom and 0 bonds/);
 });
 
 it("reads a continued V3000 COUNTS declaration", () => {

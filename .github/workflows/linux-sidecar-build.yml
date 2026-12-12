@@ -61,17 +61,17 @@ jobs:
           git -C _deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
           git -C _deps/avogadrolibs fetch --no-tags --depth 1 origin "$commit"
           git -C _deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
-          # Eigen 3.4.0 by its commit, not by the tag name, which upstream could move.
-          eigen=3147391d946bb4b6c68edd901f2add6ac1f31f8c
+          # Eigen 5.0.1 by its commit, not by the tag name, which upstream could move.
+          eigen=bc3b39870ecb690a623a3f49149a358b95c5781d
           git init -q _deps/eigen
           git -C _deps/eigen remote add origin https://gitlab.com/libeigen/eigen.git
           git -C _deps/eigen fetch --no-tags --depth 1 origin "$eigen"
           git -C _deps/eigen -c advice.detachedHead=false checkout FETCH_HEAD
           [ "$(git -C _deps/avogadrolibs rev-parse HEAD)" = "$commit" ] || { echo "::error::avogadrolibs is not at $commit."; exit 1; }
           [ -z "$(git -C _deps/avogadrolibs tag)" ] || { echo '::error::The avogadrolibs checkout has tags; git describe must not see any.'; exit 1; }
-          [ "$(git -C _deps/eigen rev-parse HEAD)" = "$eigen" ] || { echo "::error::Eigen is not at $eigen (3.4.0)."; exit 1; }
-          test -f _deps/eigen/Eigen/Core || { echo '::error::Eigen 3.4.0 checkout has no Eigen/Core.'; exit 1; }
-          echo "avogadrolibs $commit; Eigen 3.4.0 $(git -C _deps/eigen rev-parse HEAD)"
+          [ "$(git -C _deps/eigen rev-parse HEAD)" = "$eigen" ] || { echo "::error::Eigen is not at $eigen (5.0.1)."; exit 1; }
+          test -f _deps/eigen/Eigen/Core || { echo '::error::Eigen 5.0.1 checkout has no Eigen/Core.'; exit 1; }
+          echo "avogadrolibs $commit; Eigen 5.0.1 $(git -C _deps/eigen rev-parse HEAD)"
           echo "avogadrolibs=$commit" >> "$GITHUB_OUTPUT"
           echo "eigen=$eigen" >> "$GITHUB_OUTPUT"
 
@@ -141,7 +141,7 @@ jobs:
             echo "- run id: \`$GITHUB_RUN_ID\`"
             echo "- SHA-256: \`$SHA256\`"
             echo "- source commit: \`$GITHUB_SHA\` ($GITHUB_REF)"
-            echo "- avogadrolibs: \`$AVOGADROLIBS\`; Eigen 3.4.0: \`$EIGEN\`"
+            echo "- avogadrolibs: \`$AVOGADROLIBS\`; Eigen 5.0.1: \`$EIGEN\`"
             echo
             echo 'Commit the artifact `engine3d-sidecar-linux-x86_64` as'
             echo '`apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-unknown-linux-gnu` (mode 0755), set'

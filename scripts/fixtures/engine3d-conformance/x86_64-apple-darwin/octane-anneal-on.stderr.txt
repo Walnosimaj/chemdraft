@@ -1,8 +1,8 @@
-[engine3d-timing] phase=initial-relax ms=0.219 atoms=8
-[engine3d-timing] phase=updateDrag ms=0.014 atoms=8
-[engine3d-timing] phase=updateDrag ms=0.013 atoms=8
-[engine3d-timing] phase=updateDrag ms=0.014 atoms=8
-[engine3d-timing] phase=updateDrag ms=0.013 atoms=8
-[engine3d-timing] phase=updateDrag ms=0.013 atoms=8
-[engine3d-timing] phase=endDrag-settle ms=0.304 atoms=8
-[engine3d-timing] phase=endDrag-anneal ms=1.906 atoms=8 trials=12
+[engine3d-timing] phase=initial-relax ms=0.451 atoms=8
+[engine3d-timing] phase=updateDrag ms=0.024 atoms=8
+[engine3d-timing] phase=updateDrag ms=0.033 atoms=8
+[engine3d-timing] phase=updateDrag ms=0.032 atoms=8
+[engine3d-timing] phase=updateDrag ms=0.373 atoms=8
+[engine3d-timing] phase=updateDrag ms=0.073 atoms=8
+[engine3d-timing] phase=endDrag-settle ms=0.725 atoms=8
+[engine3d-timing] phase=endDrag-anneal ms=4.874 atoms=8 trials=12

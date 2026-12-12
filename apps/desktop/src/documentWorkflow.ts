@@ -7,7 +7,7 @@ import {
   atomProblem, nativeAtomProblemDisplayState, NativeTypedAcReadAsActiniumCode, readNativeDocumentContents, formulaSpansFromText,
   nativeElectronMarkAtomKey, nativeElectronMarkAssignments, electronMarkAtomContribution, isEditableNativeMoleculeGraph,
   nativeChargeValue, nativeChargeMarkCenter, nativeChargeAssociationRadiusPx, nativeChargeMarkMaxMagnitude,
-  committedElectronMarkAssignments, type NativeElectronMarkAssignmentOptions
+  committedElectronMarkAssignments, replaceMovedRadicalDots, type NativeElectronMarkAssignmentOptions
 } from "@chemdraft/document-workflow-core";
 export {
   isEditableNativeMoleculeGraph, nativeChargeMarkCenter, nativeChargeAssociationRadiusPx, nativeChargeMarkMaxMagnitude,
@@ -5809,6 +5809,11 @@ export function createNativeMolfileMolecule(
 
 /** Single and grid paste must verify the same open-E/Z graph they commit. */
 export const SMILES_PASTE_OPTIONS = { openUnspecifiedDoubleBonds: true } as const;
+/**
+ * Single SMILES paste only (depicted with radicals: "verified"): a verified radical becomes an editable dot,
+ * placed beside its atom's label. List and grid paste keep SMILES_PASTE_OPTIONS, as on release.
+ */
+export const SMILES_PASTE_RADICAL_OPTIONS = { ...SMILES_PASTE_OPTIONS, radicals: true, radicalDotsBesideLabels: true } as const;
 
 export function insertSmilesMoleculeGrid(
   document: ChemDraftDocument,
@@ -16369,9 +16374,12 @@ export function canvasSelectionMovePairs(
 }
 
 /** Translate precisely the new objects in a plugin insertion. Unlike selection dragging,
- * never expand groups/anchors into pre-existing objects outside the write's scope. */
+ * never expand groups/anchors into pre-existing objects outside the write's scope.
+ * `replaceRadicalDots` (desktop single SMILES paste only): re-place the radical dots the paste placed
+ * automatically beside their atoms at the final spot (`replaceMovedRadicalDots`). */
 export function translateInsertedDocumentObjects(
-  document: ChemDraftDocument, ids: readonly string[], dx: number, dy: number
+  document: ChemDraftDocument, ids: readonly string[], dx: number, dy: number,
+  options: { replaceRadicalDots?: boolean } = {}
 ): ChemDraftDocument {
   const inserted = new Set(ids);
   const patches = document.pages.flatMap(page => page.objects.flatMap(object => inserted.has(object.id)
@@ -16381,7 +16389,9 @@ export function translateInsertedDocumentObjects(
       preserveChargeAnchor: object.type === "electron-mark" && object.anchor.kind === "atom" &&
         object.anchor.objectId !== undefined && inserted.has(object.anchor.objectId)
     }) : []));
-  return patches.length ? applyPatches(document, patches, { now: phase4Timestamp }) : document;
+  if (!patches.length) return document;
+  const translated = applyPatches(document, patches, { now: phase4Timestamp });
+  return options.replaceRadicalDots === true ? replaceMovedRadicalDots(document, translated, ids) : translated;
 }
 
 /** Host-owned page enlargement: translate every frame and absolute coordinate exactly once.

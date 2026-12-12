@@ -156,7 +156,7 @@ describe("packaged sidecar mode", () => {
 });
 
 describe("handshake", () => {
-  const commit = "416651ddaef33a4e20392392e7c0b505d446491b";
+  const commit = "5153158525a7752c309925001d7bf6ac63154c58";
   // The lines native/avogadro3d-sidecar/src/main.cpp writes for handshakeRequests(), in order: every
   // message carries the session, events answer "<requestId>.event", and the commit metadata sits
   // inside the commit response's result (Engine3DCommitResult in packages/engine3d-api).

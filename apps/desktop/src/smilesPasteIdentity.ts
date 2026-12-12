@@ -1,6 +1,7 @@
 import { createEmptyDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
 import {
   assertMoleculeMatchesSmiles, atomMapStereoLossMessage, ChemicalIdentityMismatchError,
+  RADICAL_MARK_DEFAULT_PLACEMENT_CODE,
   type InspectChemicalIdentity,
   type PagePoint, type PastedStructureDepiction
 } from "@chemdraft/document-workflow-core";
@@ -36,6 +37,16 @@ export function createPasteIdentityInspector(
   };
 }
 const inspectPasteIdentity = createPasteIdentityInspector();
+
+/** Radical-dot placement warnings the paste recorded on the just-pasted (selected) molecules, for the status line. */
+export function pastedRadicalWarnings(document: ChemDraftDocument): string[] {
+  const selected = new Set(document.selection.objectIds);
+  return document.pages.flatMap(page => page.objects).flatMap(object =>
+    object.type === "molecule" && selected.has(object.id)
+      ? (object.compatibility?.warnings ?? []).filter(warning => warning.code === RADICAL_MARK_DEFAULT_PLACEMENT_CODE)
+        .map(warning => warning.message)
+      : []);
+}
 
 export class SmilesPasteIdentityError extends Error {
   constructor(smiles: string, cause: unknown) {

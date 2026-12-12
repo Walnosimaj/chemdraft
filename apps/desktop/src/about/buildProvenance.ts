@@ -171,13 +171,13 @@ const noticeAliases: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Telex Regular /, "Telex Regular (font embedded in the RDKit MinimalLib WASM)"],
   [/^Bundled Java runtime/, "OpenJDK runtime (jlink)"],
   [/^Avogadro libraries/, "avogadrolibs (Avogadro Core + Calc)"],
-  [/^Eigen 3\.4\.0/, "Eigen 3.4.0"],
+  [/^Eigen 5\.0\.1/, "Eigen 5.0.1"],
   [/^Wikidata chemical names/, "Wikidata chemical dictionary (2026-10-27)"],
   [/^MSV msv-core and xsdlib/, "MSV msv-core and xsdlib (2022.7)"]
 ];
 
 function inventoryExclusion(row: InventoryRow): string | undefined {
-  if (/development|build dependency/i.test(row.scope) && !/runtime/i.test(row.scope) && row.name !== "Eigen 3.4.0") return "Development or build tooling";
+  if (/development|build dependency/i.test(row.scope) && !/runtime/i.test(row.scope) && row.name !== "Eigen 5.0.1") return "Development or build tooling";
   if (/not bundled|not core|user-installed|host-managed|optional runtime|optional installer|optional model/i.test(row.scope)) return "Distributed separately";
   return undefined;
 }

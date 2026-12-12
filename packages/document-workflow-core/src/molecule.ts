@@ -29,6 +29,7 @@ import {
 import { documentDrawingDefaults, type DocumentDrawingDefaults } from "./drawingDefaults";
 import { pageConstrainedShift } from "./pageConstraint";
 import { placeRadicalDotsForMolecule, promoteImpliedHydrogenRadicals, RadicalRepresentationError } from "./radicalRepresentation";
+import { elementDrawsRadicals } from "./radicalRepresentationRule";
 
 export type NativeDoubleBondSide = NonNullable<MoleculeBond["display"]>["doubleBondSide"];
 
@@ -61,10 +62,12 @@ export interface PastedStructureDepiction {
  * Read a generated 2D molfile into the structural depiction consumed by SMILES paste. Keeping
  * this conversion beside `insertSmilesMolecule` means RDKit and the OpenChemLib fallback share
  * the app's existing molfile parser, including its fixed-column and wedge-direction handling.
+ * `closedShellMetals` (desktop single SMILES paste only) keeps no radical on a metal, whatever the
+ * molfile states (`elementDrawsRadicals`).
  */
 export function pastedStructureDepictionFromMolfile(
   molfile: string,
-  options: { radicals?: boolean } = {}
+  options: { radicals?: boolean; closedShellMetals?: boolean } = {}
 ): PastedStructureDepiction {
   const graph = parseMolfileGraph(molfile);
   if (options.radicals) {
@@ -76,7 +79,8 @@ export function pastedStructureDepictionFromMolfile(
     atoms: graph.atoms.map((atom) => ({
       element: atom.element,
       ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }),
-      ...(options.radicals && atom.markRadicals !== undefined ? { markRadicals: atom.markRadicals } : {}),
+      ...(options.radicals && atom.markRadicals !== undefined &&
+        (options.closedShellMetals !== true || elementDrawsRadicals(atom.element)) ? { markRadicals: atom.markRadicals } : {}),
       x: atom.x,
       y: atom.y,
       charge: atom.formalCharge
@@ -159,6 +163,11 @@ export interface SmilesMoleculeOptions {
    * first and then places them once with `placeRadicalDotsForMolecule`.
    */
   deferRadicalDots?: boolean;
+  /**
+   * `insertSmilesMolecule` only, desktop single SMILES paste: place a labelled atom's radical dot just
+   * outside its label (`radicalDotMarksForMolecule`'s `besideLabels`).
+   */
+  radicalDotsBesideLabels?: boolean;
 }
 
 /**
@@ -331,7 +340,8 @@ export function insertSmilesMolecule(
     ],
     { now: phase4Timestamp }
   );
-  return options.deferRadicalDots ? inserted : placeRadicalDotsForMolecule(inserted, object.id).document;
+  return options.deferRadicalDots ? inserted : placeRadicalDotsForMolecule(inserted, object.id,
+    options.radicalDotsBesideLabels === true ? { besideLabels: true } : undefined).document;
 }
 
 export function applyMoleculeTargetBondLength(

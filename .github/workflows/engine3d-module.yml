@@ -22,6 +22,7 @@ on:
       - native/avogadro3d-sidecar/**
       - .github/workflows/engine3d-module.yml
       - scripts/check-engine3d-streaming.mjs
+      - scripts/check-engine3d-relax-energy.mjs
       - scripts/check-engine3d-sidecar.mjs
       - scripts/engine3d-conformance.mjs
       - scripts/engine3d-conformance-lib.mjs
@@ -36,6 +37,7 @@ on:
       - native/avogadro3d-sidecar/**
       - .github/workflows/engine3d-module.yml
       - scripts/check-engine3d-streaming.mjs
+      - scripts/check-engine3d-relax-energy.mjs
       - scripts/check-engine3d-sidecar.mjs
       - scripts/engine3d-conformance.mjs
       - scripts/engine3d-conformance-lib.mjs
@@ -88,17 +90,17 @@ jobs:
           git -C _deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
           git -C _deps/avogadrolibs fetch --no-tags --depth 1 origin "$commit"
           git -C _deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
-          # Eigen 3.4.0 by its commit, not by the tag name, which upstream could move.
-          eigen=3147391d946bb4b6c68edd901f2add6ac1f31f8c
+          # Eigen 5.0.1 by its commit, not by the tag name, which upstream could move.
+          eigen=bc3b39870ecb690a623a3f49149a358b95c5781d
           git init -q _deps/eigen
           git -C _deps/eigen remote add origin https://gitlab.com/libeigen/eigen.git
           git -C _deps/eigen fetch --no-tags --depth 1 origin "$eigen"
           git -C _deps/eigen -c advice.detachedHead=false checkout FETCH_HEAD
           [ "$(git -C _deps/avogadrolibs rev-parse HEAD)" = "$commit" ] || { echo "::error::avogadrolibs is not at $commit."; exit 1; }
           [ -z "$(git -C _deps/avogadrolibs tag)" ] || { echo '::error::The avogadrolibs checkout has tags; git describe must not see any.'; exit 1; }
-          [ "$(git -C _deps/eigen rev-parse HEAD)" = "$eigen" ] || { echo "::error::Eigen is not at $eigen (3.4.0)."; exit 1; }
-          test -f _deps/eigen/Eigen/Core || { echo '::error::Eigen 3.4.0 checkout has no Eigen/Core.'; exit 1; }
-          echo "avogadrolibs $commit; Eigen 3.4.0 $(git -C _deps/eigen rev-parse HEAD)"
+          [ "$(git -C _deps/eigen rev-parse HEAD)" = "$eigen" ] || { echo "::error::Eigen is not at $eigen (5.0.1)."; exit 1; }
+          test -f _deps/eigen/Eigen/Core || { echo '::error::Eigen 5.0.1 checkout has no Eigen/Core.'; exit 1; }
+          echo "avogadrolibs $commit; Eigen 5.0.1 $(git -C _deps/eigen rev-parse HEAD)"
 
       - name: Build the x86_64 Linux 3D helper
         working-directory: native/avogadro3d-sidecar
@@ -119,11 +121,19 @@ jobs:
       # The native helper must write each line the moment it is emitted: createSession's response,
       # ready and embed lines reach the app before the initial relaxation runs. A byte comparison
       # after exit cannot see that, so time the lines of one large createSession as they arrive.
-      # A 900-carbon zigzag chain (1.5 Å single bonds) makes the relaxation long enough to see.
+      # A strained 5x5x5 simple-cubic carbon lattice (125 atoms, 1.3 Å apart) is far from any optimum,
+      # so its initial relaxation is long enough to see.
       - name: Native helper streams createSession's first lines
         env:
           HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
         run: node scripts/check-engine3d-streaming.mjs
+
+      # The rebuilt optimizer is much faster; this pins that it still reaches the energy the previous
+      # sidecar build reached on a 900-carbon chain (within 0.05%), not an earlier, worse stop.
+      - name: Native helper relaxes the 900-carbon chain to the reference energy
+        env:
+          HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
+        run: node scripts/check-engine3d-relax-energy.mjs
 
       - name: Upload the rebuilt helper's output
         if: failure()
