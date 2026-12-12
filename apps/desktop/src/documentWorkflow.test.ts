@@ -899,6 +899,38 @@ function expectAromaticDoubleBondsAreInternalPerimeterBonds(molecule: MoleculeOb
   });
 }
 
+/**
+ * Every carbon carries exactly one double bond (a full Kekulé structure), and each double bond's
+ * second line is drawn inside a six-membered ring it belongs to. Unlike the internal-perimeter
+ * check, a double bond may sit on a fusion bond (job pk-b-02: a fusion keeps the clicked drawn
+ * double bond where it was drawn).
+ */
+function expectKekuleDoubleBondsInsideRings(molecule: MoleculeObject): void {
+  const rings = testSixMemberCarbonRings(molecule);
+  molecule.atoms.forEach((atom) => {
+    expect(molecule.bonds.filter((bond) => bond.order === "double" &&
+      (bond.fromAtomId === atom.id || bond.toAtomId === atom.id)), `atom ${atom.id}`).toHaveLength(1);
+  });
+  molecule.bonds.filter((bond) => bond.order === "double").forEach((bond) => {
+    const owning = rings.filter((ring) => ring.bondIds.includes(bond.id));
+    expect(owning.length, `bond ${bond.id}`).toBeGreaterThan(0);
+    const sides = owning.map((ring) => expectedDoubleBondSideTowardPoint(
+      molecule, bond.id, pointCentroid(ring.atomIds.map((atomId) => moleculeAtom(molecule, atomId)))
+    ));
+    expect(sides, `bond ${bond.id}`).toContain(bond.display?.doubleBondSide);
+  });
+}
+
+const periFusionWarning = "Fused ring is not benzene: a ring carbon has no double bond (sp3). Check the structure.";
+
+/** Ring carbons of an all-carbon polycycle that carry no double bond. */
+function carbonsWithoutDoubleBond(molecule: MoleculeObject): string[] {
+  return molecule.atoms
+    .filter((atom) => atom.element === "C" && !molecule.bonds.some((bond) =>
+      bond.order === "double" && (bond.fromAtomId === atom.id || bond.toAtomId === atom.id)))
+    .map((atom) => atom.id);
+}
+
 function moleculeBondTarget(molecule: MoleculeObject, bondId: string) {
   const bond = moleculeBond(molecule, bondId);
   return {
@@ -13452,8 +13484,11 @@ describe("Phase 4 document workflow", () => {
     naphthalene.bonds.forEach((bond) => {
       expect(moleculeBondLength(naphthalene, bond.id)).toBeCloseTo(nativeBondLengthPx, 2);
     });
-    expect(moleculeBond(naphthalene, "bond_001").order).toBe("single");
-    expectAromaticDoubleBondsAreInternalPerimeterBonds(naphthalene);
+    // Job pk-b-02: the template benzene draws bond_001 double. Every fusion candidate is ranked,
+    // and among the benzene ones the fewest drawn bonds changed wins, so the clicked double bond
+    // stays double on the fusion bond (it used to be re-paired single, moving five drawn bonds).
+    expect(moleculeBond(naphthalene, "bond_001").order).toBe("double");
+    expectKekuleDoubleBondsInsideRings(naphthalene);
     expectNoDuplicateAtomPositions(naphthalene);
 
     const naphthaleneExtensionBondId = rightmostSixMemberRingPerimeterBondId(naphthalene);
@@ -13473,8 +13508,9 @@ describe("Phase 4 document workflow", () => {
     anthracene.bonds.forEach((bond) => {
       expect(moleculeBondLength(anthracene, bond.id)).toBeCloseTo(nativeBondLengthPx, 2);
     });
-    expect(moleculeBond(anthracene, naphthaleneExtensionBondId).order).toBe("single");
-    expectAromaticDoubleBondsAreInternalPerimeterBonds(anthracene);
+    // Job pk-b-02: the extension bond keeps its drawn order (see naphthalene above).
+    expect(moleculeBond(anthracene, naphthaleneExtensionBondId).order).toBe(moleculeBond(naphthalene, naphthaleneExtensionBondId).order);
+    expectKekuleDoubleBondsInsideRings(anthracene);
     expectNoDuplicateAtomPositions(anthracene);
 
     const anthraceneExtensionBondId = rightmostSixMemberRingPerimeterBondId(anthracene);
@@ -13491,8 +13527,8 @@ describe("Phase 4 document workflow", () => {
     expect(tetracene.bonds).toHaveLength(21);
     expect(tetracene.bonds.filter((bond) => bond.order === "double")).toHaveLength(9);
     expect(tetracene.chemistry).toMatchObject({ formula: "C18H12", atomCount: 18, bondCount: 21 });
-    expect(moleculeBond(tetracene, anthraceneExtensionBondId).order).toBe("single");
-    expectAromaticDoubleBondsAreInternalPerimeterBonds(tetracene);
+    expect(moleculeBond(tetracene, anthraceneExtensionBondId).order).toBe(moleculeBond(anthracene, anthraceneExtensionBondId).order);
+    expectKekuleDoubleBondsInsideRings(tetracene);
     expectNoDuplicateAtomPositions(tetracene);
   });
 
@@ -13526,6 +13562,12 @@ describe("Phase 4 document workflow", () => {
     expect(plan?.addedAtomIds).toHaveLength(3);
     expect(plan?.addedBondIds.length).toBeGreaterThan(0);
     expect(nativeMoleculeInvalidAtomStates(plan!.molecule)).toEqual([]);
+    // Job pk-b-02: this peri closure must leave one carbon without a double bond; it is one the
+    // tool added (never a drawn carbon that had one), and the status line says so.
+    const wormGaps = carbonsWithoutDoubleBond(plan!.molecule);
+    expect(wormGaps).toHaveLength(1);
+    expect(plan!.addedAtomIds).toContain(wormGaps[0]);
+    expect(plan!.fusionWarning).toBe(periFusionWarning);
 
     const extended = selectedMolecule(applyNativeTemplatePlacementPlan(document, plan!));
     expect(extended.atoms.length).toBe(molecule.atoms.length + 3);
@@ -13811,6 +13853,12 @@ describe("Phase 4 document workflow", () => {
     );
     expect(plan?.kind).toBe("fused-closure");
     expect(plan?.addedAtomIds).toHaveLength(3);
+    // Job pk-b-02: the odd (phenalene) closure's carbon without a double bond is one this step
+    // added, and the status line says so.
+    const rimGaps = carbonsWithoutDoubleBond(plan!.molecule);
+    expect(rimGaps).toHaveLength(1);
+    expect(plan!.addedAtomIds).toContain(rimGaps[0]);
+    expect(plan!.fusionWarning).toBe(periFusionWarning);
 
     const closed = selectedMolecule(applyNativeTemplatePlacementPlan(document, plan!));
     expect(closed.atoms).toHaveLength(13);
@@ -13825,6 +13873,23 @@ describe("Phase 4 document workflow", () => {
     for (let bondIndex = 1; bondIndex <= 6; bondIndex += 1) {
       const central = selectedMolecule(document);
       const bondId = `bond_00${bondIndex}`;
+      const plan = planNativeTemplatePlacement(
+        document,
+        { point: moleculeBondMidpoint(central, bondId), target: moleculeBondTarget(central, bondId) },
+        "benzene"
+      );
+      // Job pk-b-02: steps 2 and 4 close odd (phenalene-type) systems, so one carbon must stay
+      // without a double bond; it is one that step added, and the status line says so. The
+      // other steps leave none and stay silent.
+      const gaps = carbonsWithoutDoubleBond(plan!.molecule);
+      if (bondIndex === 2 || bondIndex === 4) {
+        expect(gaps, `step ${bondIndex}`).toHaveLength(1);
+        expect(plan!.addedAtomIds, `step ${bondIndex}`).toContain(gaps[0]);
+        expect(plan!.fusionWarning, `step ${bondIndex}`).toBe(periFusionWarning);
+      } else {
+        expect(gaps, `step ${bondIndex}`).toEqual([]);
+        expect(plan!.fusionWarning, `step ${bondIndex}`).toBeUndefined();
+      }
       document = applyNativeTemplateToolAtTarget(
         document,
         moleculeBondTarget(central, bondId),
@@ -13856,6 +13921,24 @@ describe("Phase 4 document workflow", () => {
     });
     // Coronene's Kekulé needs exactly 12 double bonds across 24 carbons.
     expect(coronene.bonds.filter((bond) => bond.order === "double")).toHaveLength(12);
+  });
+
+  it.each([
+    ["coronene by alternate central bonds", ["bond_001", "bond_003", "bond_005", "bond_002", "bond_004", "bond_006"]],
+    ["pyrene by three central bonds", ["bond_001", "bond_003", "bond_002"]]
+  ] as const)("builds %s from benzene without ever leaving a carbon without a double bond (job pk-b-02)", (_name, bondIds) => {
+    let document = insertNativeTemplateMolecule(createPhase4Document("Sequence"), { x: 400, y: 360 }, "benzene");
+    for (const bondId of bondIds) {
+      const molecule = selectedMolecule(document);
+      const plan = planNativeTemplatePlacement(
+        document,
+        { point: moleculeBondMidpoint(molecule, bondId), target: moleculeBondTarget(molecule, bondId) },
+        "benzene"
+      );
+      expect(carbonsWithoutDoubleBond(plan!.molecule), bondId).toEqual([]);
+      expect(plan!.fusionWarning, bondId).toBeUndefined();
+      document = applyNativeTemplatePlacementPlan(document, plan!);
+    }
   });
 
   it("fuses benzene onto saturated cyclohexane as an aromatic ring with internal double bonds", () => {
@@ -17351,7 +17434,7 @@ describe("ring placement chemistry warnings", () => {
     );
   });
 
-  it("fuses benzene with warnings when Kekule orders overfill an endpoint", () => {
+  it("closes benzene across an s-cis diene's central bond instead of overfilling an endpoint", () => {
     // s-cis buta-1,3-diene, both terminal CH2 above the central bond; the ring goes below it.
     const butadiene = () => guardDocument([
       ["c1", "C", 300 - L / 2, 300 - L * Math.sqrt(3) / 2], ["a", "C", 300, 300],
@@ -17359,10 +17442,20 @@ describe("ring placement chemistry warnings", () => {
     ], [["c1", "a", "double"], ["a", "b"], ["b", "c4", "double"]]);
     const below = { x: 300 + L / 2, y: 300 + L };
     const { document, molecule } = butadiene();
-    // Each endpoint has room for the one ring bond it gains (2 + 1 + 1 = 4); only the template's
-    // re-Kekulization, which doubles the shared a-b bond, would push them to five.
+    // Each endpoint has room for the one ring bond it gains (2 + 1 + 1 = 4); only doubling the
+    // shared a-b bond would push them to five. Changed by job pk-b-02 (it used to commit the
+    // overfilled pairing below the bond): both sides of the clicked bond are ranked by one rule.
+    // Below, no carbon may gain a second multiple bond, so the ring there cannot be a benzene;
+    // above, the hexagon closes onto both terminal CH2 and the diene's C=C bonds complete a
+    // benzene, which wins: C6H6, every valence valid, no warning.
     const benzenePlan = bondPlan(document, molecule, "gb2", "benzene", below);
-    expectAttachedWithWarning(document, molecule, benzenePlan, "bond-atom-no-free-valence");
+    expect(benzenePlan?.kind).toBe("fused-closure");
+    expect(benzenePlan?.fallbackReason).toBeUndefined();
+    expect(benzenePlan!.addedAtomIds).toHaveLength(2);
+    expect(nativeMoleculeInvalidAtomStates(benzenePlan!.molecule)).toEqual([]);
+    expect(benzenePlan!.molecule.chemistry?.formula).toBe("C6H6");
+    expect(moleculeBond(benzenePlan!.molecule, "gb2").order).toBe("single");
+    expect(benzenePlan!.fusionWarning).toBeUndefined();
 
     // The same bond takes a saturated ring: no order changes, both endpoints end at four.
     const cyclohexanePlan = bondPlan(document, molecule, "gb2", "cyclohexane", below);
