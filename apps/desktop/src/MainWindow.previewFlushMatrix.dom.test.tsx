@@ -26,6 +26,8 @@ import { CHEMDRAFT_SELECTION_CLIPBOARD_TYPE, clearNativeArrowStyleDefaults, copy
   selectDocumentObjects, serializeSelectionClipboardPayload } from "./documentWorkflow";
 import { toggleBracketRepeatUnit } from "./bracketCommands";
 import { setNativePromptProvider } from "./nativePrompt";
+import type { ExportOptions } from "./dialogs/exportOptions";
+import { exportFixture } from "./dialogs/exportTestFixtures";
 import { RUNTIME_BUILD_STATUS_FILE } from "./runtimeBuildStatus";
 import { selectionClipboardImageItems } from "./selectionClipboard";
 import { copyAsMolfileForExport } from "./structureListExport";
@@ -36,6 +38,7 @@ import { PALETTE_COMMAND_CANCEL_EVENT, PALETTE_COMMAND_COMMIT_EVENT, PALETTE_COM
   type QuitFlushPhase } from "./window-manager";
 
 const SAVE_PATH = "/tmp/matrix.chemdraft";
+const SAVE_AS_PATH = "/tmp/elsewhere/matrix-copy.chemdraft";
 const SAVED = "Saved matrix.chemdraft";
 const QUIT_PROMPT = "Save changes before quitting?";
 const HELD_REFUSAL = "Finish or cancel the current drag first";
@@ -46,8 +49,24 @@ const native = vi.hoisted(() => ({
   writeFile: vi.fn<(path: string, contents: string) => Promise<void>>(),
   quitFlush: undefined as undefined | ((phase: QuitFlushPhase, requestId: number) => Promise<void>),
   promptQuit: undefined as undefined | ((id: number) => Promise<void>),
-  quit: vi.fn()
+  quit: vi.fn(),
+  /** What the native Save panel returns next. */
+  savePath: "/tmp/matrix.chemdraft",
+  /** The handlers MainWindow gave its dialog coordinator. */
+  dialogOwner: undefined as undefined | { previewExport: (tabId: string, options: ExportOptions, live: () => boolean) => Promise<unknown> }
 }));
+// The Export dialog's automatic preview is on, as in the app's default settings.
+vi.mock("./dialogs/useExportPreviewEnabled", () => ({ useExportPreviewEnabled: () => true }));
+vi.mock("./dialogs/DialogCoordinator", async original => {
+  const mod = await original<typeof import("./dialogs/DialogCoordinator")>();
+  class RecordingDialogCoordinator extends mod.DialogCoordinator {
+    constructor(...args: ConstructorParameters<typeof mod.DialogCoordinator>) {
+      super(...args);
+      native.dialogOwner = args[1] as typeof native.dialogOwner;
+    }
+  }
+  return { ...mod, DialogCoordinator: RecordingDialogCoordinator };
+});
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("@scena/react-ruler", () => ({ default: () => <canvas /> }));
 vi.mock("./clipboard", async original => ({
@@ -81,7 +100,7 @@ vi.mock("./window-manager", async original => ({
   confirmQuitAfterFlush: native.quit,
   confirmPromptedQuit: native.quit
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ save: async () => SAVE_PATH }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: async () => native.savePath }));
 vi.mock("@tauri-apps/plugin-fs", async original => ({
   ...await original<typeof import("@tauri-apps/plugin-fs")>(), writeTextFile: native.writeFile
 }));
@@ -112,8 +131,8 @@ function asSession(document: ChemDraftDocument) {
   return reopenPages(createDocumentSessionSource(document).contents);
 }
 function fileWrites(): string[] {
-  for (const [path] of native.writeFile.mock.calls) expect([SAVE_PATH, RUNTIME_BUILD_STATUS_FILE]).toContain(path);
-  return native.writeFile.mock.calls.filter(([path]) => path === SAVE_PATH).map(([, contents]) => contents);
+  for (const [path] of native.writeFile.mock.calls) expect([SAVE_PATH, SAVE_AS_PATH, RUNTIME_BUILD_STATUS_FILE]).toContain(path);
+  return native.writeFile.mock.calls.filter(([path]) => path === SAVE_PATH || path === SAVE_AS_PATH).map(([, contents]) => contents);
 }
 async function settle() {
   await act(async () => {
@@ -560,6 +579,7 @@ const READERS: readonly Reader[] = [
 
 async function withMatrixHost(source: Source, platform: SessionPlatform, body: (host: SessionHost) => Promise<void>) {
   vi.clearAllMocks();
+  native.savePath = SAVE_PATH;
   native.writeFile.mockReset().mockResolvedValue();
   native.saveSession.mockReset().mockResolvedValue();
   vi.mocked(selectionClipboardImageItems).mockReset().mockImplementation(async (_source, payload) => ({
@@ -1851,6 +1871,8 @@ describe.each(["macos", "windows"] as const)("round 8: background flushes and an
         const original = cellText(host.document().pages);
         const valid = original.slice(0, -1);
         await typeTableCell(host, valid);
+        const destination = command === "Save" ? SAVE_PATH : SAVE_AS_PATH;
+        native.savePath = destination;
         let release!: () => void;
         native.writeFile.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
         const before = native.writeFile.mock.calls.length;
@@ -1874,15 +1896,62 @@ describe.each(["macos", "windows"] as const)("round 8: background flushes and an
           window.removeEventListener("error", onError);
         }
         expect(errors).toEqual([]);
+        expect(native.writeFile.mock.calls.filter(([path]) => path !== RUNTIME_BUILD_STATUS_FILE).at(-1)![0], "written to the chosen path").toBe(destination);
         expect(cellText(reopenPages(fileWrites().at(-1)!)), "the captured draft was written").toBe(valid);
-        expect(host.status().startsWith(SAVED), host.status()).toBe(true);
+        expect(host.status().startsWith(command === "Save" ? SAVED : "Saved matrix-copy.chemdraft"), host.status()).toBe(true);
         expect(host.dirty(), "the over-limit draft is not in the file").toBe(true);
         expect(host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!.value).toBe(`${original}!`);
-        // The baseline is the written document: autosave records the tab at SAVE_PATH.
+        // The baseline is the written document: autosave records the tab at the chosen path
+        // (Save As: a new one, distinct from the fixture's SAVE_PATH).
         native.saveSession.mockClear();
         await host.command("view.zoomIn");
         await advanceAutosave();
         const call = native.saveSession.mock.calls.at(-1)![0];
-        expect(call.tabs?.[0]?.path).toBe(SAVE_PATH);
+        expect(call.tabs?.[0]?.path).toBe(destination);
+        if (command === "Save As") expect(destination).not.toBe(SAVE_PATH);
       }));
+
+  it("a valid autosave between two over-limit drafts with the same text resets the notice", () =>
+    withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
+      const original = cellText(host.document().pages);
+      const editor = () => host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!;
+      const typeDraft = async (text: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor(), text);
+        editor().dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "x" }));
+      });
+      await typeTableCell(host, `${original}!`);
+      await host.command("view.zoomIn");
+      await advanceAutosave();
+      expect(host.status()).toBe(AUTOSAVE_SKIPPED);
+      // A valid value: the autosave includes the draft.
+      await typeDraft(original.slice(0, -1));
+      await host.command("view.zoomOut");
+      const zoomStatus = host.status();
+      native.saveSession.mockClear();
+      await advanceAutosave();
+      expect(native.saveSession).toHaveBeenCalled();
+      expect(cellText(lastSessionTab(0).pages), "the valid draft is written").toBe(original.slice(0, -1));
+      expect(host.status()).toBe(zoomStatus);
+      // The same oversized value again: a new omission, so the notice shows again. (Save's refusal
+      // replaces the status first, so a stale notice cannot pass; zoom leaves the status alone.)
+      await typeDraft(`${original}!`);
+      await host.command("document.save");
+      await host.command("view.zoomIn");
+      expect(host.status()).toContain("maxTableCharacters");
+      await advanceAutosave();
+      expect(host.status()).toBe(AUTOSAVE_SKIPPED);
+    }));
+
+  it("the Export dialog's automatic preview renders the committed drawing despite an over-limit draft", () =>
+    withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
+      const original = cellText(host.document().pages);
+      await typeTableCell(host, `${original}!`);
+      expect(native.dialogOwner, "MainWindow built its dialog coordinator").toBeDefined();
+      const preview = await act(async () => native.dialogOwner!.previewExport(host.activeTabId(), { ...exportFixture(), format: "svg", filename: "Drawing.svg" }, () => true));
+      expect(preview).toBeDefined();
+      expect(host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!.value, "the draft stays open").toBe(`${original}!`);
+      // The user's own Export still refuses: Save stands in for every strict reader here.
+      await host.command("document.save");
+      expect(host.status()).toContain("maxTableCharacters");
+    }));
 });

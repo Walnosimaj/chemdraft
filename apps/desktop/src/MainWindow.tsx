@@ -2337,6 +2337,7 @@ export function MainWindow({
   const tableCellEditRef = useRef(tableCellEdit); tableCellEditRef.current = tableCellEdit;
   // The draft the autosave last reported leaving out (R-HD-03a round 8): the message shows once per draft.
   const autosaveDroppedDraftRef = useRef<{ edit: unknown; text: string } | undefined>(undefined);
+  const autosaveTableDraftDroppedRef = useRef(false);
   const tableCellEditorRef = useRef<TableCellEditorHandle>(null);
   const [tableResizePreview, setTableResizePreview] = useState<TableObject>();
   // A column edge being dragged shows its preview table here; read by the held-gesture edit guard.
@@ -11793,6 +11794,7 @@ export function MainWindow({
   const reportAutosaveDroppedDraft = useCallback((kind: string, error: unknown) => {
     console.warn(`Autosave left out the ${kind} draft`, error);
     if (kind !== "table") return;
+    autosaveTableDraftDroppedRef.current = true;
     const edit = tableCellEditRef.current;
     const text = JSON.stringify(tableCellEditorRef.current?.draft() ?? null);
     const last = autosaveDroppedDraftRef.current;
@@ -11824,8 +11826,12 @@ export function MainWindow({
     }
     try {
       snapshotDocumentTab(false);
+      autosaveTableDraftDroppedRef.current = false;
       const flushed = committedDraft?.tabId === activeDocumentTabIdRef.current
         ? committedDraft.document : documentForFlush(reportAutosaveDroppedDraft);
+      // An autosave that kept the table draft (or had none to drop) resets the once-per-draft
+      // notice, so a later over-limit value reports again (R-HD-03a round 9).
+      if (!autosaveTableDraftDroppedRef.current) autosaveDroppedDraftRef.current = undefined;
       // View changes and quitting an untouched startup blank are not new document work.
       // The sticky pristine marker also recognizes edit-then-undo and explicit Save of a blank.
       if (skippedSessionRestoreRef.current
@@ -12559,7 +12565,7 @@ export function MainWindow({
 
   previewExportRef.current = async (tabId, options, live) => {
     if (!exportPreviewEnabledRef.current || !live()) throw new Error("Preview is unavailable.");
-    const source = tabId === activeDocumentTabIdRef.current ? documentForFlush() : documentTabSnapshotsRef.current.get(tabId)?.history.present;
+    const source = tabId === activeDocumentTabIdRef.current ? documentForFlush(() => undefined) /* preview: render without an invalid draft (round 9) */ : documentTabSnapshotsRef.current.get(tabId)?.history.present;
     if (!source) throw new Error("The originating drawing was closed.");
     const result = await createDialogExportPreview(source, options, () => exportPreviewEnabledRef.current && live());
     if (!exportPreviewEnabledRef.current || !live()) throw new Error("Preview was superseded.");
