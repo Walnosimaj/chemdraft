@@ -1415,31 +1415,41 @@ function fullTableDocument(): ChemDraftDocument {
 }
 
 describe.each(["macos", "windows"] as const)("round 5 group 3: drafts in the flush and Copy As only (%s)", platform => {
-  it("a table draft over the 200,000-character limit with a hover open never throws; Save writes the table without it", () =>
-    withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
-      const original = cellText(host.document().pages);
-      await typeTableCell(host, `${original}!`);
-      const errors: unknown[] = [];
-      const onError = (event: ErrorEvent) => { errors.push(event.error); };
-      window.addEventListener("error", onError);
-      try {
-        await palette(PALETTE_COMMAND_PREVIEW_EVENT, objectCustomColorCommandId("#0000ff"));
-        await host.flushFrames();
-        const editor = host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea");
-        expect(editor, "the editor stays open").not.toBeNull();
-        expect(editor!.value, "the draft stays editable").toBe(`${original}!`);
-        const saved = await saveNow(host);
-        expect(cellText(saved), "the invalid draft is left out").toBe(original);
-        native.saveSession.mockClear();
-        await advanceAutosave();
-        expect(cellText(lastSessionTab().pages)).toBe(original);
-        expect(host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!.value).toBe(`${original}!`);
-        await palette(PALETTE_COMMAND_CANCEL_EVENT, "palette.preview.cancel");
-      } finally {
-        window.removeEventListener("error", onError);
-      }
-      expect(errors, "no uncaught error").toEqual([]);
-    }));
+  // Round 7 flips the round-5 expectation here: Save no longer writes the table without the over-limit
+  // draft and reports Saved; it refuses with the table-limit message and the tab stays unsaved, which
+  // restores the 195e71e6 behavior. Autosave (which passes a listener) still leaves the draft out quietly.
+  it.each(["no preview", "a hover open"] as const)(
+    "a table draft over the 200,000-character limit with %s: Save refuses with the limit message, writes nothing, the tab stays unsaved", when =>
+      withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
+        const original = cellText(host.document().pages);
+        await typeTableCell(host, `${original}!`);
+        const errors: unknown[] = [];
+        const onError = (event: ErrorEvent) => { errors.push(event.error); };
+        window.addEventListener("error", onError);
+        try {
+          if (when === "a hover open") {
+            await palette(PALETTE_COMMAND_PREVIEW_EVENT, objectCustomColorCommandId("#0000ff"));
+            await host.flushFrames();
+          }
+          const editor = () => host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea");
+          expect(editor(), "the editor stays open").not.toBeNull();
+          expect(editor()!.value, "the draft stays editable").toBe(`${original}!`);
+          const dirtyBefore = host.dirty();
+          const before = fileWrites().length;
+          await host.command("document.save");
+          await host.flushFrames();
+          expect(fileWrites().length, "nothing written").toBe(before);
+          expect(host.status()).toContain("maxTableCharacters is 200000; actual value is 200001");
+          expect(host.status()).not.toBe(SAVED);
+          expect(host.dirty(), "Save never marks the tab clean").toBe(dirtyBefore);
+          expect(editor(), "the editor stays open").not.toBeNull();
+          expect(editor()!.value).toBe(`${original}!`);
+          if (when === "a hover open") await palette(PALETTE_COMMAND_CANCEL_EVENT, "palette.preview.cancel");
+        } finally {
+          window.removeEventListener("error", onError);
+        }
+        expect(errors, "no uncaught error").toEqual([]);
+      }));
 
   it.each(["after a Save", "with no Save"] as const)(
     "Escape in the table editor while a hover is open sets the flag by the round-3 rule (%s)", when =>

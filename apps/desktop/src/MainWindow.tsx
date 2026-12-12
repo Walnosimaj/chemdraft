@@ -4439,18 +4439,21 @@ export function MainWindow({
   // The table and repeat-label drafts live outside the document, so they apply the same way onto the live
   // document and onto a flush base: a preview showing never drops one from a flush (R-HD-03a round 4). Read
   // ONLY by `documentForFlush` and Copy As (round 5). A draft that fails validation (a table over its
-  // character limit...) never throws: it is left out, as with no preview showing, and stays open in its
-  // editor; `onDroppedDraft` hears about it. No document (no preview showing, when the caller passes the
+  // character limit...) throws when no `onDroppedDraft` is passed (round 7); with one, it is left out and
+  // stays open in its editor, and `onDroppedDraft` hears about it. Render and effect paths pass one. No document (no preview showing, when the caller passes the
   // flush base): nothing.
   const documentWithPrivateDrafts = useCallback(<T extends ChemDraftDocument | undefined,>(start: T,
     onDroppedDraft?: (kind: string, error: unknown) => void): T => {
     if (!start) return start;
     let current: ChemDraftDocument = start;
     const includeDraft = (kind: string, apply: () => ChemDraftDocument) => {
+      // No listener (Save, Save As, Copy As, export): the validation error propagates, so Save refuses
+      // with the table-limit message and the tab stays unsaved, as at 195e71e6 (R-HD-03a round 7).
+      if (!onDroppedDraft) return apply();
       try {
         return apply();
       } catch (error) {
-        onDroppedDraft?.(kind, error);
+        onDroppedDraft(kind, error);
         return current;
       }
     };
@@ -12528,7 +12531,7 @@ export function MainWindow({
     if (!exportPreviewEnabled) { coordinator.cancelExportPreviews(); return; }
     for (const tab of documentTabs) {
       if (!coordinator.exportSessionId(tab.id)) continue;
-      const source = tab.id === activeDocumentTabIdRef.current ? documentForFlush() : documentTabSnapshotsRef.current.get(tab.id)?.history.present;
+      const source = tab.id === activeDocumentTabIdRef.current ? documentForFlush(() => undefined) : documentTabSnapshotsRef.current.get(tab.id)?.history.present;
       if (source) void coordinator.updateExportFrame(tab.id, exportDialogFrame(source)).catch(error => setStatus(`Export preview update failed: ${String(error)}`));
     }
   }, [document, documentTabs, exportPreviewEnabled, activeAtomLabelEdit]);
@@ -12620,7 +12623,7 @@ export function MainWindow({
 
   const browserExportSource = exportPreviewEnabled && exportDialog
     ? browserExportTabRef.current === activeDocumentTabIdRef.current
-      ? documentForFlush()
+      ? documentForFlush(() => undefined) // render path: never throw (round 7)
       : documentTabSnapshotsRef.current.get(browserExportTabRef.current ?? "")?.history.present
     : undefined;
 
