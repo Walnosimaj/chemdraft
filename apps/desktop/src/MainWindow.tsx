@@ -1552,6 +1552,7 @@ function commitChemistryRefusal(
   return messages.length > 0 ? chemistryRefusalStatus(messages) : undefined;
 }
 const TABLE_DRAFT_RECOVERY_WARNING = "session.tableDraftDropped";
+const AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS = "Autosave skipped the open table entry: it is over the size limit.";
 
 function clearTableDraftRecoveryWarnings(report: OpenWarningsReport | undefined): OpenWarningsReport | undefined {
   if (!report?.warnings.some(warning => warning.code === TABLE_DRAFT_RECOVERY_WARNING)) return report;
@@ -2334,6 +2335,8 @@ export function MainWindow({
   const [activeTableCellState, setActiveTableCell] = useState<ActiveTableCell>();
   const [tableCellEdit, setTableCellEdit] = useState<ActiveTableText>();
   const tableCellEditRef = useRef(tableCellEdit); tableCellEditRef.current = tableCellEdit;
+  // The draft the autosave last reported leaving out (R-HD-03a round 8): the message shows once per draft.
+  const autosaveDroppedDraftRef = useRef<{ edit: unknown; text: string } | undefined>(undefined);
   const tableCellEditorRef = useRef<TableCellEditorHandle>(null);
   const [tableResizePreview, setTableResizePreview] = useState<TableObject>();
   // A column edge being dragged shows its preview table here; read by the held-gesture edit guard.
@@ -11785,6 +11788,19 @@ export function MainWindow({
   // so the startup blank can't clobber the previous session before the restore above has read it.
   // Quit and the updater use strict mode so neither treats a failed write as a saved session.
   // This includes the hydration gate when skipping the write would lose work.
+  // Background flush (autosave): never abort the session write over one invalid draft (R-HD-03a round 8).
+  // Leave it out and say so once per draft: again only after it changes or is closed and reopened.
+  const reportAutosaveDroppedDraft = useCallback((kind: string, error: unknown) => {
+    console.warn(`Autosave left out the ${kind} draft`, error);
+    if (kind !== "table") return;
+    const edit = tableCellEditRef.current;
+    const text = JSON.stringify(tableCellEditorRef.current?.draft() ?? null);
+    const last = autosaveDroppedDraftRef.current;
+    if (last && last.edit === edit && last.text === text) return;
+    autosaveDroppedDraftRef.current = { edit, text };
+    setStatus(AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS);
+  }, []);
+
   const writeDocumentSessionNow = useCallback(async (options?: { strict?: boolean }) => {
     const committedDraft = committedQuitDraftRef.current;
     if (!documentSessionHydratedRef.current || !documentSessionSaveEnabledRef.current) {
@@ -11809,7 +11825,7 @@ export function MainWindow({
     try {
       snapshotDocumentTab(false);
       const flushed = committedDraft?.tabId === activeDocumentTabIdRef.current
-        ? committedDraft.document : documentForFlush();
+        ? committedDraft.document : documentForFlush(reportAutosaveDroppedDraft);
       // View changes and quitting an untouched startup blank are not new document work.
       // The sticky pristine marker also recognizes edit-then-undo and explicit Save of a blank.
       if (skippedSessionRestoreRef.current
@@ -11860,7 +11876,7 @@ export function MainWindow({
       }
       // Background autosave leaves the previous session in place if a write fails.
     }
-  }, [documentForFlush, interactionSessions, snapshotDocumentTab]);
+  }, [documentForFlush, interactionSessions, reportAutosaveDroppedDraft, snapshotDocumentTab]);
 
   // Autosave (debounced) so a relaunch — or a crash — resumes the last edited state with no
   // explicit save.
@@ -12263,6 +12279,8 @@ export function MainWindow({
     const savingDocument = active ? documentRef.current : snapshot?.history.present;
     const savingFileState = active ? fileStateRef.current : snapshot?.file;
     if (!savingDocument || !savingFileState) return false;
+    // User-initiated Save validates here, BEFORE the write: an over-limit draft refuses (R-HD-03a round 7).
+    // Nothing after the write revalidates or throws (round 8).
     const savedDocument = active ? documentForFlush() : savingDocument;
     // The baseline and payload describe the same single draft snapshot.
     let payload = createDocumentFileSave(savedDocument);
@@ -12275,9 +12293,12 @@ export function MainWindow({
       // The dirty rule: compared with the flush base now, not with what the tab shows. A Save during a held
       // preview writes the start document and leaves the tab clean; the preview's end decides again. The
       // editor may have committed/cancelled (or its tab switched) while the write awaited I/O.
-      const currentDocument = savingShowing ? documentForFlush() :
+      // Post-write: never throws (round 8). A draft that went invalid while the write was pending is left
+      // out of the comparison and keeps the tab dirty, since its edit is not in the file.
+      let draftDropped = false;
+      const currentDocument = savingShowing ? documentForFlush(() => { draftDropped = true; }) :
         documentTabSnapshotsRef.current.get(savingTabId)?.history.present;
-      const dirty = !currentDocument || !assistantDocumentContentUnchanged(savedDocument, currentDocument);
+      const dirty = draftDropped || !currentDocument || !assistantDocumentContentUnchanged(savedDocument, currentDocument);
       const nextFileState = { path: destination?.path ?? savingFileState.path, dirty };
       const displayName = destination?.displayName ?? payload.filename;
       const warningsReport: OpenWarningsReport | undefined = payload.warnings.length > 0 ? {

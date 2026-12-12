@@ -1444,6 +1444,12 @@ describe.each(["macos", "windows"] as const)("round 5 group 3: drafts in the flu
           expect(host.dirty(), "Save never marks the tab clean").toBe(dirtyBefore);
           expect(editor(), "the editor stays open").not.toBeNull();
           expect(editor()!.value).toBe(`${original}!`);
+          // Restored (round 8): autosave still writes, leaving only the invalid draft out.
+          native.saveSession.mockClear();
+          await host.command("view.zoomIn");
+          await advanceAutosave();
+          expect(cellText(lastSessionTab().pages)).toBe(original);
+          expect(editor()!.value).toBe(`${original}!`);
           if (when === "a hover open") await palette(PALETTE_COMMAND_CANCEL_EVENT, "palette.preview.cancel");
         } finally {
           window.removeEventListener("error", onError);
@@ -1784,4 +1790,99 @@ describe.each(["macos", "windows"] as const)("round 6 fix 6: a hover refused dur
       await first.cancel();
       expect(same(host.document(), base)).toBe(true);
     }));
+});
+
+const AUTOSAVE_SKIPPED = "Autosave skipped the open table entry: it is over the size limit.";
+
+describe.each(["macos", "windows"] as const)("round 8: background flushes and an over-limit table draft (%s)", platform => {
+  it("autosave with another dirty tab still writes the session, leaves the draft out, and says so once per draft", () =>
+    withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
+      const original = cellText(host.document().pages);
+      await host.command("document.new");
+      const other = host.activeTabId();
+      await host.command(bondDriver.tool);
+      const gesture = await bondDriver.begin(host, { pointerId: 1 });
+      await host.pointerToOwner("pointerup", gesture.end, 1);
+      expect(host.dirty(), "the other tab is dirty").toBe(true);
+      const otherObjects = host.document().pages[0]!.objects.length;
+      await host.command("document.activateTab.initial");
+      expect(host.activeTabId()).toBe("initial");
+      await host.command("tool.select");
+      await typeTableCell(host, `${original}!`);
+      native.saveSession.mockClear();
+      await host.command("view.zoomIn");
+      await advanceAutosave();
+      expect(native.saveSession, "the session is written").toHaveBeenCalled();
+      const call = native.saveSession.mock.calls.at(-1)![0];
+      expect(call.tabs).toHaveLength(2);
+      expect(cellText(lastSessionTab(0).pages), "the draft is left out").toBe(original);
+      const parked = lastSessionTab(1);
+      expect(parked.dirty, "the other tab is current").toBe(true);
+      expect(parked.pages[0]!.objects).toHaveLength(otherObjects);
+      expect(other).not.toBe("initial");
+      expect(host.status()).toBe(AUTOSAVE_SKIPPED);
+      const editor = () => host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea");
+      expect(editor()!.value).toBe(`${original}!`);
+      // A later autosave tick with the same draft: written again, no second message. (Save's refusal
+      // replaces the status first, so a repeat would be visible.)
+      await host.command("document.save");
+      await host.command("view.zoomOut");
+      const zoomStatus = host.status();
+      expect(zoomStatus).toContain("maxTableCharacters");
+      native.saveSession.mockClear();
+      await advanceAutosave();
+      expect(native.saveSession).toHaveBeenCalled();
+      expect(host.status(), "the message is not repeated").toBe(zoomStatus);
+      expect(zoomStatus).not.toBe(AUTOSAVE_SKIPPED);
+      // The draft changes: the message shows again.
+      await act(async () => {
+        const text = `${original}!!`;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor(), text);
+        editor()!.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "!" }));
+      });
+      await host.command("view.zoomIn");
+      await advanceAutosave();
+      expect(host.status()).toBe(AUTOSAVE_SKIPPED);
+    }));
+
+  it.each(["Save", "Save As"] as const)(
+    "%s: the draft crosses the limit while the write is pending; Saved, the path and baseline follow the written file", command =>
+      withMatrixHost(fixture(fullTableDocument, "tool.select", false), platform, async host => {
+        const original = cellText(host.document().pages);
+        const valid = original.slice(0, -1);
+        await typeTableCell(host, valid);
+        let release!: () => void;
+        native.writeFile.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+        const before = native.writeFile.mock.calls.length;
+        const errors: unknown[] = [];
+        const onError = (event: ErrorEvent) => { errors.push(event.error); };
+        window.addEventListener("error", onError);
+        try {
+          await host.command(command === "Save" ? "document.save" : "document.saveAs");
+          for (let round = 0; round < 40 && native.writeFile.mock.calls.length === before; round += 1) await settle();
+          expect(native.writeFile.mock.calls.length, "the write is pending").toBe(before + 1);
+          const editor = host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!;
+          await act(async () => {
+            const text = `${original}!`;
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, text);
+            editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "!" }));
+          });
+          await act(async () => { release(); });
+          await settle();
+          await host.flushFrames();
+        } finally {
+          window.removeEventListener("error", onError);
+        }
+        expect(errors).toEqual([]);
+        expect(cellText(reopenPages(fileWrites().at(-1)!)), "the captured draft was written").toBe(valid);
+        expect(host.status().startsWith(SAVED), host.status()).toBe(true);
+        expect(host.dirty(), "the over-limit draft is not in the file").toBe(true);
+        expect(host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")!.value).toBe(`${original}!`);
+        // The baseline is the written document: autosave records the tab at SAVE_PATH.
+        native.saveSession.mockClear();
+        await host.command("view.zoomIn");
+        await advanceAutosave();
+        const call = native.saveSession.mock.calls.at(-1)![0];
+        expect(call.tabs?.[0]?.path).toBe(SAVE_PATH);
+      }));
 });
