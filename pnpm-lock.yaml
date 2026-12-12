@@ -53,6 +53,9 @@ importers:
       '@chemdraft/art-engine':
         specifier: workspace:*
         version: link:../../packages/art-engine
+      '@chemdraft/avogadro3d-adapter':
+        specifier: workspace:*
+        version: link:../../packages/avogadro3d-adapter
       '@chemdraft/cdx-compat':
         specifier: workspace:*
         version: link:../../packages/cdx-compat
