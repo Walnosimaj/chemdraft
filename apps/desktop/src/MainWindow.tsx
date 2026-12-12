@@ -1384,6 +1384,23 @@ type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
 const HELD_GESTURE_EDIT_STATUS = "Finish or cancel the current drag first";
+/**
+ * A copy of a pointerdown, to send again in its place (the one-gesture gate, when ending a stranded gesture removed
+ * the element pressed). A PointerEvent where the WebView has one; otherwise a MouseEvent carrying the pointer fields.
+ */
+function clonedPointerDown(source: globalThis.PointerEvent): globalThis.PointerEvent {
+  const init: MouseEventInit = { bubbles: true, cancelable: true, composed: true, button: source.button,
+    buttons: source.buttons, clientX: source.clientX, clientY: source.clientY, screenX: source.screenX,
+    screenY: source.screenY, detail: source.detail, ctrlKey: source.ctrlKey, shiftKey: source.shiftKey,
+    altKey: source.altKey, metaKey: source.metaKey };
+  const pointer = { pointerId: source.pointerId, pointerType: source.pointerType, isPrimary: source.isPrimary,
+    pressure: source.pressure, width: source.width, height: source.height, tiltX: source.tiltX, tiltY: source.tiltY };
+  if (typeof globalThis.PointerEvent === "function") return new globalThis.PointerEvent("pointerdown", { ...init, ...pointer });
+  const event = new MouseEvent("pointerdown", init);
+  Object.defineProperties(event, Object.fromEntries(Object.entries(pointer).map(([key, value]) => [key, { value }])));
+  return event as globalThis.PointerEvent;
+}
+
 /** Owner decision 3 (2026-12-04): a write that still lands during a held drag keeps the drag as its own Undo step. */
 const DRAG_STOPPED_BY_EDIT_STATUS = "Drag stopped by another edit. Undo steps back through it";
 
@@ -1898,9 +1915,12 @@ export function MainWindow({
   // Pointers whose press the one-gesture gate refused, or whose stranded gesture it ended
   // (`admitCanvasPointerPress`): their later moves and their release do nothing on the canvas.
   const ignoredCanvasPointerIdsRef = useRef(new Set<number>());
-  // Whether each of the last two canvas presses was refused by the one-gesture gate: a double-click is made of
-  // them, and one whose presses were refused does nothing (R-HD-03a round 5).
-  const canvasPressRefusalsRef = useRef<boolean[]>([]);
+  // For each pointer, whether each of its last two canvas presses was refused by the one-gesture gate: a
+  // double-click is made of two presses of one pointer, and one whose presses were refused does nothing
+  // (R-HD-03a rounds 5 and 6). Another pointer's refusal, or its admitted press in between, never counts.
+  const canvasPressRefusalsRef = useRef(new Map<number, boolean[]>());
+  // The pointer released last: a double-click follows the release of its second press.
+  const lastReleasedPointerIdRef = useRef<number | undefined>(undefined);
   const captureGesturePointer = useCallback((owner: Element | null | undefined, pointerId: number) => {
     if (!owner) return;
     // Drop owners whose browser capture already ended on pointerup/cancel.
@@ -2816,6 +2836,17 @@ export function MainWindow({
     if (column && column.pointerId !== pointerId && column.captured()) return true;
     return pointerGestures().some(gesture => gesture.pointerId !== pointerId && gesture.captured);
   }, [pointerGestures]);
+  /**
+   * Whether the one-gesture press gate (`admitCanvasPointerPress`) refuses this press: another pointer holds a
+   * canvas gesture. Read without side effects, so a listener that runs before the gate (the table cell editor's
+   * outside-press commit, in document capture) can leave a refused press alone. Ending stranded gestures, the
+   * gate's first step, never changes the answer: a stranded gesture is one this rule does not count.
+   */
+  const canvasPressRefusedByHold = useCallback((event: globalThis.PointerEvent): boolean => {
+    if (typeof event.pointerId !== "number") return false;
+    if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return false;
+    return pointerGestureHeld(event.pointerId);
+  }, [pointerGestureHeld]);
   // Forward reference to the drag-command dispatcher (defined below the spin pointer handlers),
   // so those handlers stay stable and free of a temporal-dead-zone dependency.
   const sendInteractive3dDragCommandRef = useRef<
@@ -9783,8 +9814,9 @@ export function MainWindow({
   }, [interactionSessions]);
 
   const previewObjectStyleCommand = useCallback((commandId: string) => {
-    // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12).
-    if (pointerGestureHeld()) return;
+    // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12),
+    // and says why with the #674 message, as a refused press does.
+    if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; }
     settleOtherPalettePreview(commandId);
     // Keep an open rotate/stretch entry before this preview takes its start document; kept later,
     // inside this preview's own write, it would settle the preview it just opened.
@@ -10309,7 +10341,7 @@ export function MainWindow({
   }, [applyMoleculeInspectorCommandToDocument, commitDocumentChange]);
 
   const previewMoleculeInspectorCommand = useCallback((commandId: string) => {
-    if (pointerGestureHeld()) return; // As in `previewObjectStyleCommand`.
+    if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; } // As in `previewObjectStyleCommand`.
     settleOtherPalettePreview(commandId);
     keepNumericInputPreviewsRef.current(); // As in `previewObjectStyleCommand`.
     const session = moleculeInspectorPreviewRef.current;
@@ -16366,25 +16398,31 @@ export function MainWindow({
 
   // The one-gesture press gate (owner ruling 2026-12-12; see `pointerGestureHeld`), run first by the canvas
   // region's pointerdown capture so no start handler ever sees a refused press. First every stranded gesture
-  // (its pointer's capture is gone, and no usable lostpointercapture ended it) ends, as its own cancel ends it,
-  // with nothing written and no Undo step: another pointer's, and one this same pointer left behind (a
-  // pointer that presses again has released whatever it held). The ending renders at once (`flushSync`), so
-  // the start handlers this press reaches next read the restored document, never the stranded preview their
-  // render closed over. Then the plain rule: while another pointer still holds a canvas gesture (or a table
-  // column edge), this press is refused with the #674 message: nothing starts, the document and history are
-  // untouched, and the held gesture goes on to its own release or cancel. A refused or ended pointer's later
-  // moves and its release are ignored on the canvas (`ignoredCanvasPointerIdsRef`) until it presses again, and
-  // a double-click whose presses were refused does nothing (`canvasPressRefusalsRef`). Presses on the Spin 3D
-  // overlay keep Spin's own rules. False: the press was refused.
+  // ends, as its own cancel ends it, with nothing written and no Undo step. Stranded means: another pointer's
+  // gesture whose capture is gone (and no usable lostpointercapture ended it), or ANY gesture of this same
+  // pointer, whatever its capture says now. A pointer cannot press twice without releasing, so a gesture still
+  // registered to the pointer that presses is left over from before; the capture it seems to have may be this
+  // press's own fresh implicit capture (R-HD-03a round 6). Ending one also forgets the double-press samples, so
+  // a retry on the same handle starts a drag and opens no entry. The ending renders at once (`flushSync`), so the
+  // start handlers this press reaches next read the restored document, never the stranded preview their render
+  // closed over; and when the ending removed the element pressed (a stranded placement's own atom), the press is
+  // sent again to what is under the pointer now, so it still starts the tool's press there. Then the plain rule
+  // (`canvasPressRefusedByHold`): while another pointer still holds a canvas gesture (or a table column edge),
+  // this press is refused with the #674 message: nothing starts, the document and history are untouched, and the
+  // held gesture goes on to its own release or cancel. A refused or ended pointer's later moves and its release
+  // are ignored on the canvas (`ignoredCanvasPointerIdsRef`) until it presses again, and a double-click one of
+  // whose two presses (by that pointer) was refused does nothing (`canvasPressRefusalsRef`). Presses on the
+  // Spin 3D overlay keep Spin's own rules. False: the press was refused, or sent again in its place.
   const admitCanvasPointerPress = useCallback((event: PointerEvent<HTMLElement>): boolean => {
     const pointerId = event.pointerId;
     if (typeof pointerId !== "number") return true;
     ignoredCanvasPointerIdsRef.current.delete(pointerId);
     if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return true;
     const column = tableColumnHoldRef.current;
-    const strandedColumn = column && !column.captured() ? column : undefined;
-    const stranded = pointerGestures().filter(gesture => !gesture.captured);
-    if (strandedColumn || stranded.length > 0) {
+    const strandedColumn = column && (column.pointerId === pointerId || !column.captured()) ? column : undefined;
+    const stranded = pointerGestures().filter(gesture => gesture.pointerId === pointerId || !gesture.captured);
+    const ended = Boolean(strandedColumn) || stranded.length > 0;
+    if (ended) {
       flushSync(() => {
         if (strandedColumn) {
           strandedColumn.cancel();
@@ -16396,9 +16434,33 @@ export function MainWindow({
           if (gesture.pointerId !== pointerId) ignoredCanvasPointerIdsRef.current.add(gesture.pointerId);
         }
       });
+      lastTransformHandlePressRef.current = undefined;
+      lastSelectionPressRef.current = undefined;
     }
-    const refused = pointerGestureHeld(pointerId);
-    canvasPressRefusalsRef.current = [...canvasPressRefusalsRef.current.slice(-1), refused];
+    const refused = canvasPressRefusedByHold(event.nativeEvent);
+    const target = event.target;
+    if (ended && !refused && target instanceof Node && !target.isConnected) {
+      // The ending removed the element pressed: React would deliver this press to no handler. Send it again, in
+      // its place, to what is under the pointer now (the page when nothing else is); that replay passes this gate
+      // as the press, so this pass records nothing.
+      event.stopPropagation();
+      const region = canvasRegionRef.current;
+      const under = typeof globalThis.document.elementFromPoint === "function"
+        ? globalThis.document.elementFromPoint(event.clientX, event.clientY) : null;
+      const destination = under && region?.contains(under) ? under : pageRef.current;
+      const replay = clonedPointerDown(event.nativeEvent);
+      if (destination?.isConnected) destination.dispatchEvent(replay);
+      // A handler that cancels the replay's default (page tools keep focus) cancels the press's own.
+      if (replay.defaultPrevented) event.preventDefault();
+      return false;
+    }
+    const refusals = canvasPressRefusalsRef.current;
+    const lastTwo = [...(refusals.get(pointerId) ?? []).slice(-1), refused];
+    // Only a record with a refusal matters to a double-click; the rest are dropped, and so are the oldest when
+    // many pointers (each new touch or pen contact has its own id) left refusals behind.
+    refusals.delete(pointerId);
+    if (lastTwo.some(Boolean)) refusals.set(pointerId, lastTwo);
+    if (refusals.size > 16) refusals.delete(refusals.keys().next().value!);
     if (refused) {
       event.preventDefault();
       event.stopPropagation();
@@ -16407,7 +16469,16 @@ export function MainWindow({
       return false;
     }
     return true;
-  }, [cancelPointerGesture, pointerGestureHeld, pointerGestures, releaseGesturePointer]);
+  }, [canvasPressRefusedByHold, cancelPointerGesture, pointerGestures, releaseGesturePointer]);
+
+  useEffect(() => {
+    // In window capture, so a release a handle stops (a column edge's) is still seen.
+    const released = (event: globalThis.PointerEvent) => {
+      if (typeof event.pointerId === "number") lastReleasedPointerIdRef.current = event.pointerId;
+    };
+    window.addEventListener("pointerup", released, true);
+    return () => window.removeEventListener("pointerup", released, true);
+  }, []);
 
   // Something outside the app (an app switch while the button is held) can take a held pointer away,
   // so that no pointerup or pointercancel ever reaches the drag: its ref would stay set and Undo and
@@ -24885,8 +24956,9 @@ export function MainWindow({
           onDoubleClickCapture={event => {
             // A double-click whose presses the one-gesture gate refused does nothing (Auto-fit on a column edge,
             // the page's and objects' double-click edits).
-            if (canvasPressRefusalsRef.current.some(Boolean)) {
-              canvasPressRefusalsRef.current = [];
+            const releasedPointerId = lastReleasedPointerIdRef.current;
+            if (releasedPointerId !== undefined && canvasPressRefusalsRef.current.get(releasedPointerId)?.some(Boolean)) {
+              canvasPressRefusalsRef.current.delete(releasedPointerId);
               event.preventDefault(); event.stopPropagation();
               return;
             }
@@ -24968,7 +25040,9 @@ export function MainWindow({
                         metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey })}
                       onFinish={finishTableCellEdit} onDraftChange={markDocumentDirty}
                       onHistoryCommand={restoreDocumentHistory} onError={setStatus}
-                      onOutsidePress={() => tabHoverRollbackRef.current()} /> : null}
+                      onOutsidePress={() => tabHoverRollbackRef.current()}
+                      refusesPress={event => event.target instanceof Node &&
+                        Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
                   </>;
                 })()}
                 {bracketLabelEdit?.tabId === activeDocumentTabId ? (() => {

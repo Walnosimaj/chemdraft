@@ -1119,6 +1119,7 @@ function moleculeAndArrow(): ChemDraftDocument {
   const withArrow = insertNativeArtGraphicObject(molecule, { x: 520, y: 420 }, "tool.art.arrow");
   return selectDocumentObjects(withArrow, withArrow.pages[0]!.id, [...molecule.selection.objectIds]);
 }
+const zRotationEntry = (host: SessionHost) => host.container.querySelector('[aria-label="Z rotation degrees"]');
 const moleculeOf = (document: ChemDraftDocument) => document.pages[0]!.objects.find(object => object.type === "molecule") as MoleculeObject;
 
 describe.each(["macos", "windows"] as const)("round 5 group 1: the plain one-gesture rule (%s)", platform => {
@@ -1181,13 +1182,13 @@ describe.each(["macos", "windows"] as const)("round 5 group 2a: a stranded hold 
 
   it("Astra: the same pointer id presses the rotate handle again; the earlier rotation is gone and Save writes the base", () =>
     withMatrixHost(fixture(rotateDriver.document, rotateDriver.tool), platform, async host => {
-      const { base } = await strandedRotate(host);
+      const { base, first } = await strandedRotate(host);
       const handle = host.container.querySelector('[data-selection-rotate-handle="true"]')!;
-      const molecule = moleculeOf(base);
-      const point = { x: molecule.x + molecule.width / 2, y: molecule.y - 30 };
-      host.separatePresses();
+      // Round 6: the retry is inside the double-press window (same point, at once), so it opens no Z entry either.
+      const point = first.start;
       await host.pointer(handle, "pointerdown", point, 1);
       expect(same(host.document(), base), "the stranded rotate ended").toBe(true);
+      expect(zRotationEntry(host), "no Z rotation entry").toBeNull();
       await host.pointerToOwner("pointerup", point, 1);
       await host.flushFrames();
       expect(same(host.document(), base)).toBe(true);
@@ -1554,5 +1555,223 @@ describe.each(["macos", "windows"] as const)("round 5 group 4: finding 4 by real
       } finally {
         clearNativeArrowStyleDefaults();
       }
+    }));
+});
+
+// ── R-HD-03a round 6: the review findings of round 5, each with its regression ────────────────────────
+
+const allCellTexts = (document: ChemDraftDocument) => tableOf(document.pages).rows.flatMap(row => row.cells.map(cell => cell.text));
+
+describe.each(["macos", "windows"] as const)("round 6 fix 1: a press by the pointer that holds a gesture ends that gesture (%s)", platform => {
+  it("rotate: the same pointer presses the blank page with a fresh implicit capture; the stranded rotation is never committed", () =>
+    withMatrixHost(fixture(rotateDriver.document, rotateDriver.tool), platform, async host => {
+      const { base } = await strandedRotate(host);
+      const point = { x: 700, y: 500 };
+      host.separatePresses();
+      // A pen's press captures the pointer implicitly: the page has pointer 1's capture as the press arrives.
+      host.page().setPointerCapture(1);
+      await host.pointer(host.page(), "pointerdown", point, 1);
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      expect(same(host.document(), base), "the stranded rotate ended at the press").toBe(true);
+      await host.pointerToOwner("pointerup", point, 1);
+      await host.flushFrames();
+      expect(moleculeOf(host.document()).transform?.rotationDegrees ?? 0, "no rotation").toBe(0);
+      expect(host.canUndo(), "no Undo entry").toBe(false);
+      expect(await saveNow(host), "the file is the base").toEqual(asSaved(base));
+      expect(host.dirty()).toBe(false);
+    }));
+
+  it("column: the same pointer presses the same edge with a fresh implicit capture; the new drag starts from the committed width", () =>
+    withMatrixHost(fixture(tableDocumentWith(true), "tool.select"), platform, async host => {
+      await selectTable(host);
+      const base = host.document();
+      expect(columnWidthOf(base)).toEqual({ mode: "fixed", px: 120 });
+      await dragColumn(host, 1);
+      // Stranded at a 40 px preview: the capture ends with no lostpointercapture.
+      columnEdge(host).releasePointerCapture(1);
+      const press = { x: 200, y: 120 };
+      columnEdge(host).setPointerCapture(1);
+      await host.pointer(columnEdge(host), "pointerdown", press, 1);
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      await host.pointerToOwner("pointermove", { x: press.x + 20, y: press.y }, 1);
+      await host.flushFrames();
+      await host.pointerToOwner("pointerup", { x: press.x + 20, y: press.y }, 1);
+      await host.flushFrames();
+      expect(columnWidthOf(host.document()), "120 px and the new 20 px, never the stranded 40 px").toEqual({ mode: "fixed", px: 140 });
+      await host.command("edit.undo");
+      expect(same(host.document(), base), "one Undo step: the new drag").toBe(true);
+      expect(host.canUndo()).toBe(false);
+    }));
+});
+
+describe.each(["macos", "windows"] as const)("round 6 fix 2: ending a stranded rotate forgets its double-press sample (%s)", platform => {
+  it("a retry on the same rotate handle within the double-press window drags; no Z rotation entry opens", () =>
+    withMatrixHost(fixture(rotateDriver.document, rotateDriver.tool), platform, async host => {
+      const { base, first } = await strandedRotate(host);
+      const handle = host.container.querySelector('[data-selection-rotate-handle="true"]')!;
+      // No separatePresses: the same point, at once, so the earlier press's sample would make this a double press.
+      await host.pointer(handle, "pointerdown", first.start, 1);
+      expect(zRotationEntry(host), "no Z rotation entry").toBeNull();
+      expect(same(host.document(), base), "the stranded rotate ended").toBe(true);
+      const end = await dragBy(host, first.start, 1);
+      expect(same(host.document(), base), "the retry rotates").toBe(false);
+      await host.pointerToOwner("pointerup", end, 1);
+      await host.flushFrames();
+      expect(zRotationEntry(host)).toBeNull();
+      await host.command("edit.undo");
+      expect(same(host.document(), base), "one Undo step: the retried rotate").toBe(true);
+      expect(host.canUndo()).toBe(false);
+    }));
+});
+
+describe.each(["macos", "windows"] as const)("round 6 fix 3: the press that ends a stranded placement still starts the tool there (%s)", platform => {
+  it.each([1, 2])("pointer %i presses the stranded Bond placement's own atom; a Bond is drawn from that press", pointerId =>
+    withMatrixHost(fixture(bondDriver.document, bondDriver.tool), platform, async host => {
+      const base = host.document();
+      const count = base.pages[0]!.objects.length;
+      await host.pointer(host.page(), "pointerdown", { x: 500, y: 400 }, 1);
+      await host.flushFrames();
+      const preview = host.document().pages[0]!.objects.find(object =>
+        !base.pages[0]!.objects.some(existing => existing.id === object.id)) as MoleculeObject | undefined;
+      expect(preview, "pointer 1's placement previews a molecule").toBeDefined();
+      const owner = host.captures.owner(1);
+      expect(owner).toBeDefined();
+      owner!.releasePointerCapture(1);
+      const atom = preview!.atoms[0]!;
+      const point = { x: atom.x, y: atom.y };
+      const target = host.objectElement(preview!.id);
+      host.separatePresses();
+      await host.pointer(target, "pointerdown", point, pointerId);
+      expect(target.isConnected, "the rollback removed the pressed atom's molecule").toBe(false);
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      await host.flushFrames();
+      await host.pointerToOwner("pointerup", point, pointerId);
+      await host.flushFrames();
+      const drawn = host.document();
+      expect(drawn.pages[0]!.objects, "a Bond is drawn from the press").toHaveLength(count + 1);
+      expect(host.dirty()).toBe(true);
+      await host.command("edit.undo");
+      expect(same(host.document(), base), "one Undo step: the new Bond").toBe(true);
+      expect(host.canUndo()).toBe(false);
+    }));
+});
+
+/** Pointer `pointerId` presses, releases and clicks `target` at `point` (one half of a double-click). */
+async function clickOnce(host: SessionHost, target: Element, point: { x: number; y: number }, pointerId: number, detail: number) {
+  await host.pointer(target, "pointerdown", point, pointerId, { detail });
+  await host.pointer(target, "pointerup", point, pointerId, { detail });
+  await act(async () => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail,
+    clientX: point.x, clientY: point.y })); });
+}
+async function dblclick(host: SessionHost, target: Element, point: { x: number; y: number }) {
+  await act(async () => { target.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, detail: 2,
+    clientX: point.x, clientY: point.y })); });
+  await host.flushFrames();
+}
+
+describe.each(["macos", "windows"] as const)("round 6 fix 4: a double-click is swallowed only for its own pointer's refusal (%s)", platform => {
+  it("another pointer's refusal during the mouse's first click does not swallow the mouse's Auto-fit", () =>
+    withMatrixHost(fixture(tableDocumentWith(true), "tool.select"), platform, async host => {
+      await selectTable(host);
+      const base = host.document();
+      const edgePoint = { x: 200, y: 120 };
+      // The mouse's first press holds the column edge; a pen press elsewhere is refused meanwhile.
+      await host.pointer(columnEdge(host), "pointerdown", edgePoint, 1, { detail: 1 });
+      await host.pointer(host.page(), "pointerdown", { x: 700, y: 500 }, 2);
+      expect(host.status()).toBe(HELD_REFUSAL);
+      await host.pointerToOwner("pointerup", { x: 700, y: 500 }, 2);
+      await host.pointerToOwner("pointerup", edgePoint, 1, { detail: 1 });
+      await act(async () => { columnEdge(host).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1,
+        clientX: edgePoint.x, clientY: edgePoint.y })); });
+      await clickOnce(host, columnEdge(host), edgePoint, 1, 2);
+      await dblclick(host, columnEdge(host), edgePoint);
+      expect(columnWidthOf(host.document()).mode, "Auto-fit ran").toBe("auto");
+      await host.command("edit.undo");
+      expect(same(host.document(), base), "one Undo step: Auto-fit").toBe(true);
+    }));
+
+  it("an admitted press of another pointer between a refused first click and the second does not let Auto-fit run", () =>
+    withMatrixHost(fixture(tableDocumentWith(true), "tool.select"), platform, async host => {
+      await selectTable(host);
+      const base = host.document();
+      const hit = host.container.querySelector("[data-table-hit-target]")!;
+      const edgePoint = { x: 200, y: 120 };
+      host.separatePresses();
+      // Pointer 3 holds the table, so the mouse's first click on the edge is refused.
+      await host.pointer(hit, "pointerdown", { x: 150, y: 100 }, 3);
+      await clickOnce(host, columnEdge(host), edgePoint, 1, 1);
+      expect(host.status()).toBe(HELD_REFUSAL);
+      await host.pointerToOwner("pointerup", { x: 150, y: 100 }, 3);
+      await host.flushFrames();
+      // A pen press, admitted, between the two mouse clicks.
+      host.separatePresses();
+      await host.pointer(hit, "pointerdown", { x: 150, y: 100 }, 2);
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      await host.pointerToOwner("pointerup", { x: 150, y: 100 }, 2);
+      await host.flushFrames();
+      // The mouse's second click is admitted; the double-click it completes is still swallowed.
+      await clickOnce(host, columnEdge(host), edgePoint, 1, 2);
+      await dblclick(host, columnEdge(host), edgePoint);
+      expect(columnWidthOf(host.document()).mode, "Auto-fit did not run").toBe("fixed");
+      expect(same(host.document(), base)).toBe(true);
+      expect(host.canUndo(), "no Auto-fit Undo step").toBe(false);
+    }));
+});
+
+describe.each(["macos", "windows"] as const)("round 6 fix 5: a refused press leaves an open table draft alone (%s)", platform => {
+  it("a held bare marquee, Enter, typing: pointer 2's refused press commits nothing; an admitted press then commits the cell", () =>
+    withMatrixHost(fixture(tableDocument, "tool.select"), platform, async host => {
+      await selectTable(host);
+      const base = host.document();
+      host.separatePresses();
+      await host.pointer(host.page(), "pointerdown", { x: 700, y: 500 }, 1);
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      await host.key("Enter", { code: "Enter" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      const editor = host.container.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea");
+      expect(editor, "Enter opens the cell editor").not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "Hello");
+        editor!.setSelectionRange(5, 5);
+        editor!.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "Hello" }));
+      });
+      await host.pointer(host.page(), "pointerdown", { x: 650, y: 450 }, 2);
+      expect(host.status()).toBe(HELD_REFUSAL);
+      expect(host.container.querySelector("[data-table-cell-editor] textarea"), "the editor stays open").toBe(editor);
+      expect(editor!.value).toBe("Hello");
+      expect(allCellTexts(host.document()), "the draft is not committed").toEqual(allCellTexts(base));
+      expect(host.canUndo(), "no Undo entry").toBe(false);
+      await host.pointerToOwner("pointerup", { x: 650, y: 450 }, 2);
+      await host.flushFrames();
+      expect(host.canUndo()).toBe(false);
+      // Discriminating: once pointer 1's marquee is canceled, the same press is admitted and commits the cell.
+      await host.pointerToOwner("pointercancel", { x: 700, y: 500 }, 1);
+      await host.flushFrames();
+      expect(host.container.querySelector("[data-table-cell-editor] textarea"), "the editor is still open").toBe(editor);
+      host.separatePresses();
+      await host.pointer(host.page(), "pointerdown", { x: 650, y: 450 }, 2);
+      await host.pointerToOwner("pointerup", { x: 650, y: 450 }, 2);
+      await host.flushFrames();
+      expect(allCellTexts(host.document())).toContain("Hello");
+      expect(host.canUndo()).toBe(true);
+    }));
+});
+
+describe.each(["macos", "windows"] as const)("round 6 fix 6: a hover refused during a hold says why (%s)", platform => {
+  it.each([
+    ["Drawn Structure bond color", moleculeStructureBondColorCommandId("#0000ff")],
+    ["object color", objectCustomColorCommandId("#0000ff")]
+  ])("%s: the status shows the #674 message and the document is unchanged", (_label, commandId) =>
+    withMatrixHost(fixture(rotateDriver.document, rotateDriver.tool, false), platform, async host => {
+      await rotateDriver.prepare?.(host);
+      const base = host.document();
+      const first = await rotateDriver.begin(host, { pointerId: 1 });
+      const rotated = host.document();
+      expect(host.status()).not.toBe(HELD_REFUSAL);
+      await palette(PALETTE_COMMAND_PREVIEW_EVENT, commandId);
+      expect(host.document(), "the hover shows nothing").toBe(rotated);
+      expect(host.status()).toBe(HELD_REFUSAL);
+      await first.cancel();
+      expect(same(host.document(), base)).toBe(true);
     }));
 });

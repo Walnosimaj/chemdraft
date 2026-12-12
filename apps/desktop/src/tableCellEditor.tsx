@@ -40,8 +40,14 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
    * so the commit never records it (R-HD-03a finding 4: the New tab button, Open, close, a tab by click).
    */
   onOutsidePress?(): void;
+  /**
+   * Whether the window refuses this press outside the editor (its one-gesture gate: another pointer holds a canvas
+   * gesture). A refused press neither commits the draft nor rolls anything back: it does nothing (R-HD-03a round 6).
+   */
+  refusesPress?(event: globalThis.PointerEvent): boolean;
 }>(function TableCellEditor({ document: nativeDocument, table, cell, scale, platform = detectDesktopShortcutPlatform(),
-  readOnly = false, renderText, resolveShortcut, onFinish, onDraftChange, onHistoryCommand, onError, onOutsidePress }, ref) {
+  readOnly = false, renderText, resolveShortcut, onFinish, onDraftChange, onHistoryCommand, onError, onOutsidePress,
+  refusesPress }, ref) {
   const isNote = "kind" in cell;
   const row = isNote ? -1 : table.rows.findIndex(item => item.id === cell.rowId);
   const column = isNote ? -1 : table.columns.findIndex(item => item.id === cell.columnId);
@@ -65,6 +71,7 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
   const emptyFormat = useRef<TextSpan>({ text: "", script: "normal", style: {} });
   const finishRef = useRef(onFinish); finishRef.current = onFinish;
   const outsidePressRef = useRef(onOutsidePress); outsidePressRef.current = onOutsidePress;
+  const refusesPressRef = useRef(refusesPress); refusesPressRef.current = refusesPress;
 
   const scratchFor = (object: TextObject): ChemDraftDocument => ({ ...nativeDocument,
     pages: [{ ...nativeDocument.pages[0], objects: [object] }],
@@ -198,6 +205,7 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     const outside = (event: globalThis.PointerEvent) => {
       const editor = editorRef.current;
       if (!editor || editor.readOnly || editor.parentElement?.contains(event.target as Node)) return;
+      if (refusesPressRef.current?.(event)) return;
       outsidePressRef.current?.();
       if (composing.current) {
         deferredOutside.current = true; event.preventDefault(); event.stopImmediatePropagation(); return;
