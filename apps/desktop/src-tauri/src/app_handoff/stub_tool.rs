@@ -139,6 +139,8 @@ fn main() {
             write_ticks("parent");
         }
         "writing-descendant" => write_ticks("descendant"),
+        // Leaves a file in its working folder, so a test can tell whether it ran at all.
+        "mark" => fs::write("marked", "").unwrap(),
         "report-bytes" => println!("\"{}\"", "x".repeat(950_000)),
         "report-nodes" => println!("[{}0]", "0,".repeat(125_000)),
         "pipes" => {

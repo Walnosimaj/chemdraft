@@ -15,13 +15,12 @@
 
 use super::super::{
     arming::{lock_wait, test_clock, Arm},
-    runner::ExitPoll,
+    runner::{Child, ExitPoll},
 };
 use super::*;
 use std::{
     io::{self, BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    process::Child,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
     thread,
 };
@@ -1398,4 +1397,224 @@ fn an_assistant_output_open_that_expires_waiting_for_the_install_gate_opens_noth
     assert_eq!(asked, 0, "an expired click asked to open its output");
     assert_eq!(opened, 0, "an expired click opened its output");
     assert_eq!(ended, stopped_after(None));
+}
+
+/// On macOS a companion step starts suspended and runs only once its process is confirmed to run
+/// the bytes the launch has just hashed (`runner::spawn_verify`). Each test reads the chosen app
+/// as a consent does, starts its companion the way a build step does, and changes the companion
+/// right after the start's own hash, on the launching thread (`identity::hashing`).
+#[cfg(target_os = "macos")]
+mod confirmed_start {
+    use super::*;
+    use crate::app_handoff::{identity::hashing, runner::spawn_verify};
+    use std::{
+        io::{Seek, SeekFrom},
+        os::unix::fs::PermissionsExt,
+        process::Command,
+    };
+
+    const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>App</string><key>CFBundleIdentifier</key><string>org.test.app</string></dict></plist>"#;
+
+    /// An app bundle whose declared companion is a copy of the stub, signed ad hoc. Returns the
+    /// bundle and the companion's canonical path.
+    fn app_with_signed_companion(dir: &Path) -> (PathBuf, PathBuf) {
+        let app = dir.join("Chosen app.app");
+        let contents = app.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::write(contents.join("Info.plist"), PLIST).unwrap();
+        fs::write(contents.join("MacOS").join("App"), b"#!/bin/sh\nexit 0\n").unwrap();
+        let tool = app.join(pipeline().tool_path(Platform::Mac).unwrap());
+        signed_stub(&tool, "org.test.companion");
+        (app, tool.canonicalize().unwrap())
+    }
+
+    /// Copies the stub to `path` and signs the copy ad hoc as `identifier`.
+    fn signed_stub(path: &Path, identifier: &str) {
+        fs::copy(rust_stub(), path).unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f", "--identifier", identifier])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            signed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+    }
+
+    /// Reads `app` as a consent does, then starts its companion with `args` in `cwd` the way a
+    /// build step does, calling `change` right after the start has hashed the companion again.
+    fn start(
+        app: &Path,
+        args: &[&str],
+        cwd: &Path,
+        change: impl Fn() + 'static,
+    ) -> Result<ChildProcess, runner::Failure> {
+        let pipeline = pipeline();
+        let target = App::read(Platform::Mac, app, Some(&pipeline)).unwrap();
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        hashing::on_hash(change);
+        let started = target.with_verified_launch(Platform::Mac, Some(&pipeline), |current| {
+            let program = current
+                .tool_for_spawn()
+                .map_err(|error| runner::Failure::new(RunCode::AppChanged, error.message()))?;
+            ChildProcess::spawn_before(
+                program,
+                &args,
+                cwd,
+                Instant::now() + GUARD,
+                &AtomicBool::new(false),
+            )
+        });
+        hashing::on_hash(|| {});
+        started.unwrap()
+    }
+
+    fn refused(started: Result<ChildProcess, runner::Failure>) -> runner::Failure {
+        started.err().expect("the companion process was let run")
+    }
+
+    fn work_folder(dir: &Path) -> PathBuf {
+        let work = dir.join("work");
+        fs::create_dir(&work).unwrap();
+        work
+    }
+
+    /// A stub that ran with `mark` leaves `marked` within milliseconds. A refused process was
+    /// killed while suspended, so none appears.
+    fn assert_never_marked(work: &Path) {
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !work.join("marked").exists(),
+            "a refused companion process ran"
+        );
+    }
+
+    /// Starts `program` without any check, as only the tests can, and waits for it to mark `work`.
+    fn assert_runs_unchecked(program: &Path, work: &Path) {
+        let mut child = ChildProcess::spawn(program, &["mark".into()], work).unwrap();
+        let output = child.capture(GUARD, &AtomicBool::new(false)).unwrap();
+        assert!(output.status.success());
+        assert!(work.join("marked").exists());
+    }
+
+    #[test]
+    fn a_signed_companion_runs_once_its_process_is_confirmed() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, _) = app_with_signed_companion(&dir.0);
+        let mut child = start(&app, &["capabilities"], &dir.0, || {})
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        let output = child.capture(GUARD, &AtomicBool::new(false)).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            r#"{"version":"1.1.1"}"#
+        );
+        let work = work_folder(&dir.0);
+        let mut child = start(&app, &["mark"], &work, || {}).unwrap();
+        assert!(child
+            .capture(GUARD, &AtomicBool::new(false))
+            .unwrap()
+            .status
+            .success());
+        assert!(work.join("marked").exists());
+    }
+
+    /// Another signed program takes the companion's path after the hash: its process is stopped
+    /// before it runs. Started on its own, the same program does run.
+    #[test]
+    fn a_companion_replaced_after_its_hash_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_signed_companion(&dir.0);
+        let replacement = dir.0.join("replacement");
+        signed_stub(&replacement, "org.test.replacement");
+        let work = work_folder(&dir.0);
+        let (from, to) = (replacement, tool.clone());
+        let failure = refused(start(&app, &["mark"], &work, move || {
+            fs::rename(&from, &to).unwrap()
+        }));
+        assert_eq!(failure.code, RunCode::AppChanged);
+        assert_eq!(failure.message, spawn_verify::OTHER_FILE);
+        assert_never_marked(&work);
+        assert_runs_unchecked(&tool, &work);
+    }
+
+    /// The companion file itself is written after the hash: the same file runs, with other bytes,
+    /// so its process is stopped before it runs.
+    #[test]
+    fn a_companion_written_in_place_after_its_hash_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_signed_companion(&dir.0);
+        let work = work_folder(&dir.0);
+        let path = tool.clone();
+        let failure = refused(start(&app, &["mark"], &work, move || {
+            // One byte of the stub's text, rewritten through a handle on the same file.
+            let text = b"unexpected arguments";
+            let at = fs::read(&path)
+                .unwrap()
+                .windows(text.len())
+                .position(|part| part == text)
+                .expect("the stub's panic text");
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(at as u64)).unwrap();
+            file.write_all(b"U").unwrap();
+        }));
+        assert_eq!(failure.code, RunCode::AppChanged);
+        assert_eq!(failure.message, spawn_verify::CHANGED);
+        assert_never_marked(&work);
+        assert_runs_unchecked(&tool, &work);
+    }
+
+    /// The companion's path becomes a script whose interpreter line names the hashed file by a
+    /// second name made before the hash: the kernel would run the hashed file, with other
+    /// arguments, so its process is stopped before it runs.
+    #[test]
+    fn a_companion_started_through_an_interpreter_line_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_signed_companion(&dir.0);
+        let alias = dir.0.join("alias");
+        fs::hard_link(&tool, &alias).unwrap();
+        // Run as `alias mark <tool> mark`, the stub would mark.
+        let script = dir.0.join("script");
+        fs::write(&script, format!("#!{} mark\n", alias.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let work = work_folder(&dir.0);
+        let (from, to) = (script, tool.clone());
+        let failure = refused(start(&app, &["mark"], &work, move || {
+            fs::rename(&from, &to).unwrap()
+        }));
+        assert_eq!(failure.code, RunCode::AppChanged);
+        assert_eq!(failure.message, spawn_verify::NOT_DIRECT);
+        assert_never_marked(&work);
+        assert_runs_unchecked(&tool, &work);
+    }
+
+    /// A companion that is a script is refused before anything starts, though a consent may
+    /// record it. (An unsigned Mach-O program fails the strict signature check when the app is
+    /// chosen; `spawn_verify` refuses one at the start as well.)
+    #[test]
+    fn a_companion_script_never_starts() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_signed_companion(&dir.0);
+        let work = work_folder(&dir.0);
+        let script = dir.0.join("script");
+        fs::write(&script, b"#!/bin/sh\n/usr/bin/touch marked\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&script, &tool).unwrap();
+        let failure = refused(start(&app, &["mark"], &work, || {}));
+        assert_eq!(failure.code, RunCode::ToolMissing);
+        assert_eq!(failure.message, spawn_verify::NOT_NATIVE);
+        assert_never_marked(&work);
+    }
 }

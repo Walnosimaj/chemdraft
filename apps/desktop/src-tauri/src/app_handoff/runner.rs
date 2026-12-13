@@ -8,6 +8,10 @@ use super::{
 #[cfg(unix)]
 use crate::local_engine::platform;
 use serde_json::Value;
+#[cfg(target_os = "macos")]
+use spawn_verify::Command as Spawn;
+#[cfg(not(target_os = "macos"))]
+use std::process::Command as Spawn;
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -15,7 +19,7 @@ use std::{
     io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::ExitStatus,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError, Weak,
@@ -23,6 +27,16 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "macos")]
+#[path = "spawn_verify.rs"]
+pub(super) mod spawn_verify;
+
+/// A started companion process. macOS starts it suspended (`spawn_verify`).
+#[cfg(target_os = "macos")]
+pub(super) use spawn_verify::Child;
+#[cfg(not(target_os = "macos"))]
+pub(super) use std::process::Child;
 
 #[derive(Debug)]
 pub(super) struct Failure {
@@ -474,8 +488,114 @@ pub(super) fn verified_output(directory: &Path, path: &Path) -> bool {
             .is_some_and(|relative| temp_files::plain_path(directory, relative, false).is_ok())
 }
 
-fn isolated_command(program: &Path, args: &[OsString], cwd: &Path) -> Command {
-    let mut command = Command::new(program);
+/// The executable a companion step starts. On macOS a start outside the tests always carries what
+/// its process must be confirmed to run before it runs (`spawn_verify::Expected`); Windows keeps
+/// the hashed file's handles open, denying writes and replacement, until the process has started.
+pub(super) struct Program<'a> {
+    path: &'a Path,
+    #[cfg(target_os = "macos")]
+    check: Check,
+}
+
+#[cfg(target_os = "macos")]
+enum Check {
+    Confirm(spawn_verify::Expected),
+    /// A test fixture started by its path alone.
+    #[cfg(test)]
+    Unchecked,
+}
+
+impl<'a> Program<'a> {
+    #[cfg(target_os = "macos")]
+    pub(super) fn confirmed(path: &'a Path, expected: spawn_verify::Expected) -> Self {
+        Self {
+            path,
+            check: Check::Confirm(expected),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn held(path: &'a Path) -> Self {
+        Self { path }
+    }
+
+    /// Refuses, before anything starts, a program no started process could be confirmed to run.
+    #[cfg(target_os = "macos")]
+    fn startable(&self) -> Result<(), Failure> {
+        match &self.check {
+            Check::Confirm(expected) => expected
+                .startable()
+                .map_err(|reason| Failure::new(RunCode::ToolMissing, reason)),
+            #[cfg(test)]
+            Check::Unchecked => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for Program<'a> {
+    fn from(path: &'a P) -> Self {
+        Self {
+            path: path.as_ref(),
+            #[cfg(target_os = "macos")]
+            check: Check::Unchecked,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for Program<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<PathBuf> for Program<'_> {
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.path == other
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Program<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("Program").field(&self.path).finish()
+    }
+}
+
+const START_FAILED: &str = "ChemDraft could not start the declared companion executable.";
+
+/// The failure for a start that did not run its process.
+#[cfg(target_os = "macos")]
+fn start_failure(error: &io::Error) -> Failure {
+    match spawn_verify::refusal(error) {
+        Some(reason) => Failure::new(RunCode::AppChanged, reason),
+        None => Failure::new(RunCode::ToolMissing, START_FAILED),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_failure(_: &io::Error) -> Failure {
+    Failure::new(RunCode::ToolMissing, START_FAILED)
+}
+
+#[cfg(target_os = "macos")]
+fn isolated_command(program: &Path, args: &[OsString], cwd: &Path) -> Spawn {
+    let keys = ["HOME", "TMPDIR", "LANG"];
+    let env = std::iter::once(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()))
+        .chain(
+            keys.iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| ((*key).into(), value))),
+        )
+        .collect();
+    Spawn::new(program, args, cwd, env)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn isolated_command(program: &Path, args: &[OsString], cwd: &Path) -> Spawn {
+    use std::process::Stdio;
+    let mut command = Spawn::new(program);
     command
         .args(args)
         .current_dir(cwd)
@@ -669,29 +789,52 @@ impl CaptureLimits<'_> {
 }
 
 impl ChildProcess {
-    pub(super) fn spawn_before(
-        program: &Path,
+    pub(super) fn spawn_before<'a>(
+        program: impl Into<Program<'a>>,
         args: &[OsString],
         cwd: &Path,
         deadline: Instant,
         stopped: &dyn Stop,
     ) -> Result<Self, Failure> {
-        let command = isolated_command(program, args, cwd);
+        let program = program.into();
+        #[cfg(target_os = "macos")]
+        program.startable()?;
+        let command = isolated_command(program.path, args, cwd);
         check_launch_time(deadline, stopped)?;
-        Self::spawn_command(command).map_err(|_| {
-            Failure::new(
-                RunCode::ToolMissing,
-                "ChemDraft could not start the declared companion executable.",
-            )
-        })
+        Self::spawn_program(command, program).map_err(|error| start_failure(&error))
     }
 
     #[cfg(test)]
     pub(super) fn spawn(program: &Path, args: &[OsString], cwd: &Path) -> io::Result<Self> {
-        Self::spawn_command(isolated_command(program, args, cwd))
+        Self::spawn_program(isolated_command(program, args, cwd), program.into())
     }
 
-    fn spawn_command(command: Command) -> io::Result<Self> {
+    /// Starts `command`, built for `program`. On macOS its process runs only once confirmed to
+    /// run the program's checked bytes.
+    #[cfg(target_os = "macos")]
+    fn spawn_program(command: Spawn, program: Program<'_>) -> io::Result<Self> {
+        let argv = command.argv().to_vec();
+        let (child, ()) = Self::start(
+            command,
+            |child| match &program.check {
+                Check::Confirm(expected) => expected
+                    .confirm(child, &argv)
+                    .map_err(spawn_verify::refused),
+                #[cfg(test)]
+                Check::Unchecked => Ok(()),
+            },
+            Box::new(Child::try_wait),
+        )?;
+        Ok(Self {
+            tree: Arc::new(Mutex::new(ProcessTree {
+                child,
+                reaped: None,
+            })),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn_program(command: Spawn, _: Program<'_>) -> io::Result<Self> {
         #[cfg(windows)]
         let (child, job) = Self::start(
             command,
@@ -728,17 +871,20 @@ impl ChildProcess {
     }
 
     /// Starts `command`, then runs `setup`, which must succeed before the child may run: on Windows
-    /// the child is created suspended, and `setup` attaches its job and resumes it. This runs in
-    /// the click's launch gate, under the consent store lock (and the stage lock on a first
-    /// launch). So when `setup` fails, the child is only asked to end here, never waited for; it
-    /// is reaped outside every lock (`discard`). It is never resumed, and `setup`'s error is
-    /// returned as it is.
+    /// the child is created suspended, and `setup` attaches its job and resumes it; on macOS the
+    /// child is created suspended too, `setup` confirms what it runs, and the child is resumed
+    /// once `setup` has passed. This runs in the click's launch gate, under the consent store
+    /// lock (and the stage lock on a first launch). So when `setup` fails, the child is only
+    /// asked to end here, never waited for; it is reaped outside every lock (`discard`). It is
+    /// never resumed, and `setup`'s error is returned as it is.
     fn start<S>(
-        mut command: Command,
+        mut command: Spawn,
         setup: impl FnOnce(&Child) -> io::Result<S>,
         poll: ExitPoll,
     ) -> io::Result<(Child, S)> {
         let mut child = command.spawn()?;
+        #[cfg(target_os = "macos")]
+        let setup = |child: &Child| setup(child).and_then(|ready| child.resume().map(|()| ready));
         match setup(&child) {
             Ok(ready) => Ok((child, ready)),
             Err(error) => {

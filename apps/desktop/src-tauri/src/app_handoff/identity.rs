@@ -2,9 +2,13 @@
 //! immediately before spawning `/usr/bin/open`. The bundle or Info.plist can change after its
 //! final lookup, and executable bytes can change during or after the final hash, until
 //! LaunchServices resolves the request and loads the executable.
+//!
+//! A companion step starts its executable by path as well, but on macOS the process starts
+//! suspended and runs only once it is confirmed to run the bytes `tool_for_spawn` read and
+//! hashed for it (`runner::spawn_verify`).
 use super::{
     command_line::{self, OpenRoute, Pipeline, Platform},
-    temp_files,
+    runner, temp_files,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +63,25 @@ impl ExecutableIdentity {
         #[cfg(test)]
         hashing::hashed();
         Ok(())
+    }
+
+    /// Reads the executable again through one handle, whole, and checks that its bytes still hash
+    /// to the recorded digest. The handle and those bytes' code directory hashes go to the start,
+    /// which confirms that its process runs this very file.
+    #[cfg(target_os = "macos")]
+    fn reread(&self) -> Result<runner::spawn_verify::Expected, Error> {
+        use runner::spawn_verify::{Expected, Unread, TOO_LARGE};
+        if self.path.canonicalize().map_err(|_| Error::Changed)? != self.path {
+            return Err(Error::Changed);
+        }
+        let file = temp_files::open_plain_file(&self.path).map_err(|_| Error::Changed)?;
+        let expected = Expected::read(file, &self.sha256).map_err(|unread| match unread {
+            Unread::Changed => Error::Changed,
+            Unread::TooLarge => Error::Signature(TOO_LARGE),
+        })?;
+        #[cfg(test)]
+        hashing::hashed();
+        Ok(expected)
     }
 
     fn measure(
@@ -290,13 +313,16 @@ impl App {
             .map(|companion| companion.path.as_path())
     }
 
-    pub(super) fn tool_for_spawn(&self) -> Result<&Path, Error> {
+    pub(super) fn tool_for_spawn(&self) -> Result<runner::Program<'_>, Error> {
         let companion = self.identity.companion.as_ref().ok_or(Error::ToolMissing)?;
         // Called inside the process registry's start callback. On Windows the handles from
-        // with_verified_launch still deny replacement; macOS needs a fresh path lookup and hash.
+        // with_verified_launch still deny replacement until the process has started. macOS needs
+        // a fresh path lookup and hash, and the start confirms its process runs those bytes.
         #[cfg(target_os = "macos")]
-        companion.recheck_bytes()?;
-        Ok(&companion.path)
+        let program = runner::Program::confirmed(&companion.path, companion.reread()?);
+        #[cfg(not(target_os = "macos"))]
+        let program = runner::Program::held(&companion.path);
+        Ok(program)
     }
 
     pub(super) fn with_verified_launch<T>(
@@ -464,7 +490,7 @@ impl App {
 
 /// Lets a test act on the thread that rereads and hashes an executable, right after the hash.
 #[cfg(all(test, target_os = "macos"))]
-mod hashing {
+pub(super) mod hashing {
     use std::cell::RefCell;
 
     thread_local! {
@@ -472,7 +498,7 @@ mod hashing {
     }
 
     /// Calls `hook` each time this thread finishes hashing an executable again before a launch.
-    pub(super) fn on_hash(hook: impl Fn() + 'static) {
+    pub(in crate::app_handoff) fn on_hash(hook: impl Fn() + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
