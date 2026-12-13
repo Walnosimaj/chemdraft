@@ -32,6 +32,7 @@ mod local_engine;
 mod macos_quit;
 #[cfg(target_os = "macos")]
 mod macos_single_instance;
+mod macos_version;
 mod main_window_placement;
 mod monitor_query;
 mod naming_engine;
@@ -2001,6 +2002,7 @@ pub fn run() {
             external_tools::external_tool_conversation_clear,
             diagnose_download_host,
             plugin_starter_computer,
+            macos_version::macos_product_version,
             plugin_package::read_plugin_package,
             dialog_windows::dialog_open,
             dialog_windows::dialog_request,
