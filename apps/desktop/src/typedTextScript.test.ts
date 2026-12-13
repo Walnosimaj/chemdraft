@@ -64,7 +64,8 @@ describe("script toggled at a collapsed caret", () => {
     expect(text(plain).spans).toEqual([{ text: "H2", script: "normal", style: {} }]);
     expect(text(typed).spans).toEqual([{ text: "H", script: "normal", style: {} }, { text: "2", script: "subscript", style: {} }]);
     expect(textScriptForTypingAt(text(typed), 2)).toBe("subscript");
-    expect(textScriptForTypingAt(text(typed), 1)).toBe("subscript");
+    // Caret rule: typing takes the style of the letter to the left of the caret (offset 1 is right after "H").
+    expect(textScriptForTypingAt(text(typed), 1)).toBe("normal");
     expect(textScriptForTypingAt(text(typed), 0)).toBe("normal");
   });
 
