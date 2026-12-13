@@ -24,6 +24,7 @@ import {
   stereoLinesWithReach,
   stereoScanFrames
 } from "./engine3d-conformance-lib.mjs";
+import { readModuleBounds } from "./engine3d-smoke-lib.mjs";
 
 type Message = Record<string, unknown>;
 type Coordinate = { x: number; y: number; z: number };
@@ -164,6 +165,19 @@ describe("transcript comparison", () => {
     const text = crafted().map(message => `${JSON.stringify(message)}\n`).join("");
     expect(compareTranscripts(text, text, { b, be })).toEqual([]);
     expect(compareTranscripts(text, `${text}not json\n`, { b, be })).toHaveLength(1);
+  });
+
+  it("applies the module bounds: just under b and be passes, just over either fails", () => {
+    const module = readModuleBounds();
+    const step = 1e-6;
+    const moved = (distance: number) => edited(m => { at(m, 6).result.coords3dByAtomId.atom_1.x = distance; });
+    const heated = (difference: number) => edited(m => { at(m, 3).energy = 12.5 + difference; });
+    expect(compareTranscripts(crafted(), moved(module.b - step), module)).toEqual([]);
+    expect(compareTranscripts(crafted(), heated(module.be - step), module)).toEqual([]);
+    expect(compareTranscripts(crafted(), moved(module.b + step), module).map(problem => problem.path))
+      .toEqual(["result.coords3dByAtomId.atom_1"]);
+    expect(compareTranscripts(crafted(), heated(module.be + step), module).map(problem => problem.path))
+      .toEqual(["energy"]);
   });
 
   it("formats energies through the app's own label: 3 decimals", () => {
@@ -409,6 +423,10 @@ describe("native goldens", () => {
     expect(bounds.natives).toEqual([...RELEASE_NATIVES]);
     expect(bounds.transcripts).toEqual(TRANSCRIPTS.map(entry => entry.name));
     console.log(`B = ${measured.b}, Be = ${measured.be}`);
+    // The module entry is set by hand: finite, sourced, and no tighter than the natives' own spread.
+    const module = readModuleBounds();
+    expect(module.b).toBeGreaterThanOrEqual(bounds.b);
+    expect(module.be).toBeGreaterThanOrEqual(bounds.be);
   });
 
   it("timing writes stderr only: the timing-1 variants print the same stdout as their defaults", () => {

@@ -30,7 +30,7 @@ hit-testing never goes through it.
 |---|---|
 | H1 | The stored height changes only when the content's extent changes: the number of wrapped lines, or the bottom of the lowest drawn line (H2). Ordinary typing, which keeps the line count and the fonts, scripts and sizes in use, never changes the height, in either wrap mode. A larger run or a subscript that reaches below the lines' nominal height can grow the box without adding a line, and removing it shrinks the box back. |
 | H2 | The height never shrinks below its content, in either wrap mode: it is at least the height of the rendered lines, and at least the bottom of the lowest drawn line (a small line height, a large run or a subscript can reach below the nominal line height). This holds at the page edges too: the page never caps the height, and the box is neither moved nor given a smaller font. Near the bottom, the box reaches past the bottom of the page. |
-| H3 | Auto width never wraps: its lines are only the typed paragraphs, even when the width is capped at the page edge. Its height counts only those lines and never claims a wrap that the SVG does not draw. |
+| H3 | Only a new box wraps at the page's right margin. A new box is one the user placed with the Text tool in this session; a box loaded from a file, pasted, duplicated, or imported from CDX or CDXML is not new. When a new auto-width box is typed past its limit, it becomes a fixed-width box as wide as the limit, rounded down to a hundredth of a pixel, and it wraps there (W1). The limit is measured as the page caps an auto width: the aligned point of the box's top edge stays put and the box grows from it along its line, but the page's right edge is moved in to the right margin. The other three edges stay at the page edges, since only the right margin is used. So a left-aligned box wraps with its right edge at the right margin. A right-aligned box grows to the left and wraps when its left edge reaches the page's left edge, not the left margin. A centered box grows both ways and wraps at twice the distance from its center to the nearer of the page's left edge and the right margin. A rotated box wraps where its turned frame first reaches the right margin or the page's left, top or bottom edge. A box turned 90 degrees runs down the page and wraps at the page's bottom edge, and the right margin plays no part. If the limit is less than 36 px (the minimum box width), as for a box placed inside the right margin or less than 36 px left of it, the box uses the page's own cap instead and wraps at the page edge. If that cap is also less than 36 px, so the box is less than 36 px from the page edge along its line, the box never wraps: it stays auto-width and runs past the page edge. A left-aligned box placed 36 px or a little more left of the margin wraps into a column that narrow, although the margin (72 px on the default page) lies beyond it. The box stays fixed-width if the text is later shortened. Undo of the edit that made it wrap returns it to auto width at its old width. Every other auto-width box never wraps: its lines are only the typed paragraphs, even when the width is capped at the page edge. Its height counts only those lines and never claims a wrap that the SVG does not draw. A fixed-width box keeps its own width; the page never caps it, so a rotated box flush to the right edge does not shrink when it is edited. |
 | C1 | The drawn caret is where the next character will go: on the rendered line that will receive it, at the boundary between the rendered glyphs. This holds at the end of wrapped text, mid-line, and after a soft wrap. |
 | C2 | Clicking over a rendered glyph puts the caret at the nearest glyph boundary on that rendered line. This holds for right-to-left runs, whose glyph boundaries run from right to left. |
 | S1 | A drag over the rendered text selects exactly the text that is highlighted, which is the model range between the press and the release. Typing then replaces only that range. Every selected range on a line is highlighted with a nonzero width, in either direction. |
@@ -47,8 +47,16 @@ hit-testing never goes through it.
 
 ## Kept on purpose
 
-- Auto width does not wrap at the page edge. The line runs on past the edge, as in 1.2.2. Only the
-  height bug (H1, H3) is fixed.
+- An auto-width box that is not new (H3) does not wrap at the page edge. The line runs on past the
+  edge, as in 1.2.2, so existing documents and imported captions keep their layout. Only the height
+  bug (H1, H3) is fixed for them.
+- Whether a box is new is known only in memory, from its object identity (chem-core
+  `objectIdentity`); nothing about it is saved. Edits, moves, undo and redo keep a new box new.
+- Formatting a range (font size, weight, script, color) or setting the whole box's script
+  re-measures the box, as typing does (H1); a fixed-width box keeps its width and an auto box keeps
+  its baseline anchor. Such a format that does not change the measured size (a color, say) leaves
+  the stored frame alone, so an imported box keeps its stored size. Only typing makes a new box wrap
+  at the margin (H3); formatting does not.
 - Inside an open edit, undo is the platform's native textarea undo. The document gets one "Edit Text"
   entry when the edit finishes (`textEditUndo.dom.test.ts`).
 - A newly placed box still selects its "Text" placeholder, so the first key replaces it.
@@ -129,6 +137,7 @@ key, paste and IME events.
 | Line | Test (`textbox123*`, both platforms) | d872d570d (RC4) | 1.2.2 | Now |
 |---|---|---|---|---|
 | H1, H3 | `H1/H3` (auto width) | Fails: two lines' height after "it shou" (bug 3) | Same | Passes |
+| H3 | `H3: a box placed with the Text tool wraps …`, `H3: Undo of the edit that made a new box wrap …` (new boxes; model: `new text boxes wrap at the right margin (H3)` in `documentWorkflow.textBoxFrame.test.ts`, with right-aligned, 90-degree, inside-the-margin and page-edge boxes) | Not run: the new-box rule is from 1.2.5 | Same | Passes |
 | H1, H2 | `H1/H2` (fixed width) | Passes | Differs: height from a width estimate, below the drawn lines; the SVG did not wrap | Passes |
 | C1 | `C1` (both modes) | Fails: no caret drawn from the model (bug 2) | Same | Passes |
 | C2 | `C2` (both modes), `C2 … measured page viewport` | Fails: no hit-testing of the rendered lines | Same | Passes; the viewport test fails at 31a98c10a, one character off |

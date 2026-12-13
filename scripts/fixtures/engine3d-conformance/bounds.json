@@ -25,5 +25,10 @@
     "reseed",
     "refusals",
     "stereo"
-  ]
+  ],
+  "module": {
+    "b": 0.01,
+    "be": 0.005,
+    "source": "Module-vs-native bounds, set 2026-12-13. Natives' own spread (top-level b, be): 0.00507 A, 0.00227 kJ/mol. Largest module-vs-native difference measured that day: 0.00362 A, 0.00221 kJ/mol (octane-fold.anneal-settle-1 vs x86_64-pc-windows-msvc). Margin: about 2x the natives' spread, rounded to 0.01 A and 0.005 kJ/mol."
+  }
 }
