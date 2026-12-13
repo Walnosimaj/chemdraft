@@ -525,6 +525,7 @@ import {
   interactive3dPhaseLabel,
   interactive3dSessionStatus,
   spin3dViewCanceledStatus,
+  spin3dViewClosedByEditStatus,
   type Interactive3dPhase
 } from "./interactive3dStatus";
 import type { Engine3DCoordinate } from "@chemdraft/engine3d-api";
@@ -2000,6 +2001,11 @@ export function MainWindow({
   const moleculeInspectorPreviewRef = useRef<{ startDocument: ChemDraftDocument; undoLabel: string; commandKey: string; commandId: string;
     chemistry?: CommitChemistryPolicy } | null>(null);
   const settlePalettePreviewRef = useRef<(reason: string) => void>(() => undefined);
+  // Spin 3D (or Interactive 3D) open while a write replaces the spun molecule (`installDocumentHistory`):
+  // the view closes without flattening (`closeSpin3dForEditRef`, assigned beside `cancelSpin3dSession`).
+  // Flatten's own commit is exempt by the exact document it approved (`spinFlattenDocumentsRef`).
+  const closeSpin3dForEditRef = useRef<(drawingChanged: boolean) => void>(() => undefined);
+  const spinFlattenDocumentsRef = useRef(new WeakSet<ChemDraftDocument>());
   const palettePreviewSettlingRef = useRef(false);
   const palettePreviewHandlersRef = useRef<{
     preview: (commandId: string) => void;
@@ -2810,15 +2816,19 @@ export function MainWindow({
   // work then, as in 1.2.2. Once it crosses the threshold it is held: its drag has begun, or its pointer has
   // moved the threshold's distance from the press (a move that reached a handler which did not start the
   // drag still crosses it). A placement press stays held: it previews on press.
-  const heldGestureRefusesEdits = useCallback((): boolean => {
-    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined || spin3dRotationHeld()) return true;
-    const objectPressBelowThreshold = (slot: unknown): boolean => {
+  // `countSpin` false leaves out Spin 3D's own holds (a held rotation or tug), for the assistant's amend.
+  const heldGestureHolds = useCallback((countSpin: boolean): boolean => {
+    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined ||
+        (countSpin && spin3dRotationHeld())) return true;
+    const notHeld = (slot: unknown): boolean => {
+      if (!countSpin && slot === spin3dTugDragRef) return true;
       const press = slot === objectDragRef ? objectDragRef.current : slot === nativePartDragRef ? nativePartDragRef.current : null;
       return !!press && !press.dragging && press.startDocument === documentHistoryRef.current.present &&
         clientPointDistance(press.startPoint, press.latestPoint) < OBJECT_DRAG_THRESHOLD;
     };
-    return interactionSessions.undoRedoIsBlockedBySession(objectPressBelowThreshold);
+    return interactionSessions.undoRedoIsBlockedBySession(notHeld);
   }, [interactionSessions, spin3dRotationHeld]);
+  const heldGestureRefusesEdits = useCallback((): boolean => heldGestureHolds(true), [heldGestureHolds]);
   // One pointer gesture at a time (R-HD-03a, owner ruling 2026-12-12; the palm rule of round 4 is dropped in
   // round 5). Every snapshot gesture assumes it is the only uncommitted thing in the document between its press
   // and its release, so while ANY pointer holds a canvas gesture, a press from another pointer starts nothing:
@@ -3692,6 +3702,20 @@ export function MainWindow({
     // refuses before its own side effects, so this is only the last line.
     if (!switchingTabs) history = endHeldDragBeforeForeignWrite(previous, history, write);
     if (history === previous) return;
+    // Design C (spinhandle round 4): every edit lands, and Spin 3D or Interactive 3D gives way to it. A write
+    // that replaces the spun molecule object (the same test flatten refuses on, so it never fires where a
+    // flatten would still work) closes the view first, without flattening: the write was computed against the
+    // 2D drawing, and flatten is async and may ask the page-size question. Flatten's own commit is exempt by
+    // the document it approved. A tab switch cancels Spin on its own.
+    const spin = spin3dStateRef.current;
+    if (spin && !switchingTabs) {
+      // The exemption is one-shot: a later re-install of the same document (a transcript Undo) is an edit.
+      if (spinFlattenDocumentsRef.current.has(history.present)) {
+        spinFlattenDocumentsRef.current.delete(history.present);
+      } else if (findDocumentObject(history.present, spin.objectId) !== spin.sourceMolecule) {
+        closeSpin3dForEditRef.current(true);
+      }
+    }
     if (selectionClipboardPasteStateRef.current?.document && history.present !== previous.present) {
       selectionClipboardPasteStateRef.current = undefined;
     }
@@ -4153,11 +4177,13 @@ export function MainWindow({
         // included, `select`, the transcript's Undo) that reaches a held placement press is refused whole
         // before the typing checkpoint or anything else changes. One that changes nothing installs nothing.
         // The hold wins (2026-12-11): an amend (`amend`, an amending `commitRequest`) is refused the same way
-        // during ANY held gesture (`heldGestureRefusesEdits`, decision 2's predicate), a part move or rotate
+        // during ANY held gesture (`heldGestureHolds`, decision 2's predicate), a part move or rotate
         // included. It records no Undo entry of its own, so decision 3 cannot keep the drag as its own step
         // under it: it would replace the drag's preview, which the next pointer move rebuilds from the drag's
         // start document, and the release would record only the drag, losing the amend.
-        if (placementPressHeld() || (amending && heldGestureRefusesEdits())) {
+        // A held Spin 3D rotation or tug does not count: the amend reaches the funnel, which closes Spin when
+        // it replaces the spun molecule (design C), so a request is never cut in half on Spin's account.
+        if (placementPressHeld() || (amending && heldGestureHolds(false))) {
           const current = documentHistoryRef.current;
           const next = update(current);
           if (next === current || sameDocumentContent(next.present, current.present)) return;
@@ -4312,7 +4338,7 @@ export function MainWindow({
         return undone;
       }
     };
-  }, [heldGestureRefusesEdits, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
+  }, [heldGestureHolds, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
     setSelectedNativeMoleculePart]);
   const assistantTransactions = useMemo(() => getAssistantTransactions(assistantHistoryPort), [assistantHistoryPort]);
   useEffect(() => {
@@ -4419,11 +4445,15 @@ export function MainWindow({
       setStatus("Art style QA stress could not create graphics");
     }
   }, [artStyleQaRunCount, commitDocumentChange]);
+  // A typed rotate or scale entry that opens under Spin 3D would open hidden (the selection frame is hidden
+  // while Spin is open): Spin closes first, as for an edit (design C, hook point 5).
   const updateRotationInput = useCallback((nextInput: RotationInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     rotationInputRef.current = nextInput;
     setRotationInput(nextInput);
   }, []);
   const updateObjectResizeInput = useCallback((nextInput: ObjectResizeInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     objectResizeInputRef.current = nextInput;
     setObjectResizeInput(nextInput);
   }, []);
@@ -5911,6 +5941,16 @@ export function MainWindow({
       interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId));
   }, []);
 
+  // Design C's closer (`installDocumentHistory`, typed entries): cancels the open view and never commits it.
+  // The status names the view, set once now; a later status from the action itself may replace it.
+  closeSpin3dForEditRef.current = (drawingChanged: boolean) => {
+    const objectId = spin3dStateRef.current?.objectId;
+    const message = spin3dViewClosedByEditStatus(objectId !== undefined && (
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId), drawingChanged);
+    if (!cancelSpin3dSession()) return;
+    setStatus(message);
+  };
+
   useEffect(() => {
     if (!spin3dState) return;
     const spinObject = findDocumentObject(document, spin3dState.objectId);
@@ -6070,12 +6110,16 @@ export function MainWindow({
       }, present => {
         try {
           assertSpin3dDocumentIdentity(sourceDocument, present, stereoReference);
+          // The exact document this commit installs: the design C hook lets it through while Spin is open.
+          spinFlattenDocumentsRef.current.add(present);
         } catch (error) {
           const message = `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`;
           reportSpin3dError(message);
           throw new Error(message);
         }
-      });
+        // A Spin session cancelled while the page-size question was open (Esc, Undo, a tab switch, an edit)
+        // never commits: checked before the deferred write, not after it.
+      }, undefined, () => spin3dSessionGenerationRef.current === sessionGeneration);
     } catch (error) {
       reportSpin3dError(error instanceof Error ? error.message : String(error));
     }
@@ -9896,6 +9940,8 @@ export function MainWindow({
     // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12),
     // and says why with the #674 message, as a refused press does.
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; }
+    // Under Spin 3D a hover previews nothing (it would close Spin); the click still applies and closes it.
+    if (spin3dStateRef.current) return;
     settleOtherPalettePreview(commandId);
     // Keep an open rotate/stretch entry before this preview takes its start document; kept later,
     // inside this preview's own write, it would settle the preview it just opened.
@@ -10421,6 +10467,7 @@ export function MainWindow({
 
   const previewMoleculeInspectorCommand = useCallback((commandId: string) => {
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; } // As in `previewObjectStyleCommand`.
+    if (spin3dStateRef.current) return; // As in `previewObjectStyleCommand`.
     settleOtherPalettePreview(commandId);
     keepNumericInputPreviewsRef.current(); // As in `previewObjectStyleCommand`.
     const session = moleculeInspectorPreviewRef.current;
@@ -10755,6 +10802,8 @@ export function MainWindow({
     settlePalettePreviewRef.current("tab cleanup");
     smilesListPasteAbortRef.current?.abort();
     clearObjectTransformPreview();
+    // Spin closes first, with its tab-switch behaviour: the rollback below is not an edit that closes it.
+    cancelSpin3dSession(undefined, { clearModelCache: true });
     // Roll back every preview while its source document is still installed: to the flush base (the
     // document before the earliest active preview), else the first active slot in the registry's rollback
     // order (a drag whose preview is not in the document).
@@ -25368,8 +25417,8 @@ export function MainWindow({
                   const inGroupSelection = groupSelectionBounds !== undefined &&
                     resolvedSelectionIdSet.has(object.id);
                   // While this molecule is being spun in 3D, its real 2D drawing is faded
-                  // to a faint ghost (the live overlay paints on top). The selection box
-                  // and rotate handle are separate chrome and stay fully visible.
+                  // to a faint ghost (the live overlay paints on top). Selection handles are
+                  // hidden while Spin 3D is open (see transformHandlesEnabled).
                   const spinning = activeSpin3dState?.objectId === object.id;
                   const objectRenderKey = object.type === "molecule"
                     ? `${object.id}:${selected ? "selected" : "idle"}:${inGroupSelection ? "grouped" : "solo"}:${nativeSelectionRenderKey(selectedPart)}:${spinning ? "spinning" : "static"}`
@@ -25426,7 +25475,9 @@ export function MainWindow({
                           : undefined
                       }
                       selectedPart={selectedPart}
-                      transformHandlesEnabled={selectionChromeActive}
+                      // While Spin 3D is open no selection handle may start a 2D gesture: they are hidden, so a
+                      // press there reaches the full-page Spin overlay beneath and rotates the model.
+                      transformHandlesEnabled={selectionChromeActive && !activeSpin3dState}
                       editingText={activeTextEditObjectId === object.id}
                       inlineEditorReadOnly={quitCommitted &&
                         (activeTextEditObjectId === object.id || activeAtomLabelEdit?.objectId === object.id)}
@@ -25463,7 +25514,7 @@ export function MainWindow({
                     />
                   );
                 })}
-                {groupSelectionBounds ? (
+                {groupSelectionBounds && !activeSpin3dState ? (
                   <PageInteractionPortal target={handleLayer ?? interactionLayer}>
                   <GroupSelectionOverlay
                     bounds={groupSelectionBounds}
