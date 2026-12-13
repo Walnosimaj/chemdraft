@@ -80,6 +80,47 @@ export function documentZoomAnchorLayout(
   return { scrollLeft: next.scroll.x, scrollTop: next.scroll.y, translateX: next.translate.x, translateY: next.translate.y };
 }
 
+/** The page point a pointer zoom (wheel, pinch) kept under the pointer, for the next notch. */
+export interface DocumentZoomPointerAnchor {
+  focalPagePoint: Point;
+  clientPoint: Point;
+  documentIdentity: number;
+}
+
+/**
+ * How far, in client px on either axis, the page point measured under the pointer may sit from the
+ * one the previous notch anchored there and still count as the same point: more than a scroll
+ * snapped to whole device pixels can move it (under 1 px), less than any deliberate scroll.
+ */
+export const DOCUMENT_ZOOM_POINTER_ANCHOR_TOLERANCE_PX = 1.5;
+
+/**
+ * The page point a pointer zoom keeps under `clientPoint`. `measured` is the point under it in the
+ * page as laid out now, at `scale`. WebView2 snaps the scroll a zoom sets to whole pixels, always
+ * the same way, so the laid-out page sits up to a pixel off where the previous notch put it;
+ * re-measuring every notch made each notch start from the last one's error, and the errors added
+ * up (zoom-wheel-residual-creep). So a notch at the same pointer, in the same document, whose
+ * measured point is within the snapping tolerance of the previous anchor keeps that anchor's page
+ * point. Anything else (the pointer moved, the user scrolled, another document) uses `measured`.
+ */
+export function documentZoomPointerFocalPoint(
+  measured: Point,
+  clientPoint: Point,
+  documentIdentity: number,
+  scale: number,
+  previous: DocumentZoomPointerAnchor | undefined
+): Point {
+  if (!previous || previous.documentIdentity !== documentIdentity ||
+      previous.clientPoint.x !== clientPoint.x || previous.clientPoint.y !== clientPoint.y) {
+    return measured;
+  }
+  const dx = Math.abs(measured.x - previous.focalPagePoint.x) * scale;
+  const dy = Math.abs(measured.y - previous.focalPagePoint.y) * scale;
+  return dx <= DOCUMENT_ZOOM_POINTER_ANCHOR_TOLERANCE_PX && dy <= DOCUMENT_ZOOM_POINTER_ANCHOR_TOLERANCE_PX
+    ? previous.focalPagePoint
+    : measured;
+}
+
 /**
  * The stage's reach shift (its offset from the scroll origin) and the scroll range it allows by
  * itself, without any translate: the layout restingView needs to put a saved view's page at its

@@ -68,10 +68,23 @@ vi.mock("./window-manager", async original => ({
 
 /** The `.page-stage` numbers App.css gives, with the rulers off and on. */
 function stageCss() {
-  const css = readFileSync("apps/desktop/src/App.css", "utf8");
+  /** A clear failure, not a TypeError, when App.css no longer has what this model reads. */
+  const missing = (what: string): never => {
+    throw new Error(`App.css no longer has ${what}; update the .page-stage model in zoomCentreRulers.dom.test.tsx to match it`);
+  };
+  // Relative to the repository root, as PaletteWindow.syntheticHover.dom.test.tsx reads it (jsdom's
+  // import.meta.url is not a file URL), so vitest has to start there.
+  const cssPath = "apps/desktop/src/App.css";
+  let css: string;
+  try {
+    css = readFileSync(cssPath, "utf8");
+  } catch (error) {
+    throw new Error(`Couldn't read ${cssPath} (${String(error)}); run vitest from the repository root`);
+  }
+  const found = (match: RegExpExecArray | null, what: string): RegExpExecArray => match ?? missing(what);
   const block = (selector: string) => {
     const start = css.indexOf(`\n${selector} {`);
-    expect(start, selector).toBeGreaterThanOrEqual(0);
+    if (start < 0) missing(`a top-level "${selector} {" rule`);
     return css.slice(start, css.indexOf("\n}", start));
   };
   const px = (text: string, name: string): number | undefined => {
@@ -79,19 +92,24 @@ function stageCss() {
     if (!match) return undefined;
     return match[1] === undefined ? ruler : Number(match[1]);
   };
-  const ruler = Number(/--ruler-thickness:\s*([\d.]+)px/.exec(block(".canvas-region"))![1]);
+  const ruler = Number(found(/--ruler-thickness:\s*([\d.]+)px/.exec(block(".canvas-region")), "--ruler-thickness in .canvas-region")[1]);
   const base = block(".page-stage"), on = block(".canvas-region.rulers-visible .page-stage");
   type Pads = { top: number; right: number; bottom: number; left: number; floor: number };
-  const pads = (text: string, fallback?: Pads): Pads => ({
-    top: px(text, "--page-stage-pad-top") ?? fallback!.top,
-    right: px(text, "--page-stage-pad-right") ?? fallback!.right,
-    bottom: px(text, "--page-stage-pad-bottom") ?? fallback!.bottom,
-    left: px(text, "--page-stage-pad-left") ?? fallback!.left,
-    floor: px(text, "--page-stage-floor") ?? fallback!.floor
-  });
+  const pads = (text: string, fallback?: Pads): Pads => {
+    const pad = (name: string, key: keyof Pads) => px(text, name) ?? fallback?.[key] ?? missing(`${name} in .page-stage`);
+    return {
+      top: pad("--page-stage-pad-top", "top"),
+      right: pad("--page-stage-pad-right", "right"),
+      bottom: pad("--page-stage-pad-bottom", "bottom"),
+      left: pad("--page-stage-pad-left", "left"),
+      floor: pad("--page-stage-floor", "floor")
+    };
+  };
   const off = pads(base);
-  const widthTerms = /--page-stage-width:\s*max\(100%,\s*([\d.]+)px,\s*calc\(\(var\(--page-layout-width\) \* var\(--page-scale\)\)\s*\+\s*([\d.]+)px\)\)/.exec(base)!;
-  const heightTerms = /min-height:\s*max\(100%,\s*([\d.]+)px,\s*calc\(\(var\(--page-layout-height\) \* var\(--page-scale\)\)\s*\+\s*([\d.]+)px\)\)/.exec(base)!;
+  const widthTerms = found(/--page-stage-width:\s*max\(100%,\s*([\d.]+)px,\s*calc\(\(var\(--page-layout-width\) \* var\(--page-scale\)\)\s*\+\s*([\d.]+)px\)\)/.exec(base),
+    "the --page-stage-width max(100%, …px, calc(page width + …px)) in .page-stage");
+  const heightTerms = found(/min-height:\s*max\(100%,\s*([\d.]+)px,\s*calc\(\(var\(--page-layout-height\) \* var\(--page-scale\)\)\s*\+\s*([\d.]+)px\)\)/.exec(base),
+    "the min-height max(100%, …px, calc(page height + …px)) in .page-stage");
   // The reach-shift formulas this model implements; fail loudly if App.css changes them.
   expect(base.replace(/\s+/g, " ")).toContain("left: max(0px, calc(var(--page-stage-floor) - var(--page-translate-x, 0px) - (var(--page-stage-width) + var(--page-stage-pad-left) - var(--page-stage-pad-right) - (var(--page-layout-width) * var(--page-scale))) / 2));");
   expect(base.replace(/\s+/g, " ")).toContain("top: max(0px, calc(var(--page-stage-floor) - var(--page-stage-pad-top) - var(--page-translate-y, 0px)));");

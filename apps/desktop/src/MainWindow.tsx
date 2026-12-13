@@ -69,7 +69,10 @@ import { assistantDocumentContentUnchanged, guardWithWriteBase, registerAssistan
 import { getAssistantTransactions } from "./assistant/assistantTransaction";
 import { offerUserEditCommitForTests } from "./testing/userEditCommit";
 import { documentZoomCenterAnchor, documentZoomScaleForCommand, documentZoomStepScale, documentZoomVisibleRect, normalizeDocumentZoomRange } from "./documentZoom";
-import { applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomStageLayout, useDocumentZoomFitReset } from "./zoomAnchor";
+import {
+  applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomPointerFocalPoint, documentZoomStageLayout,
+  useDocumentZoomFitReset, type DocumentZoomPointerAnchor
+} from "./zoomAnchor";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { onFileDialogRefused } from "./fileDialogGuard";
@@ -4799,13 +4802,29 @@ export function MainWindow({
     documentIdentity: number;
   } | undefined>(undefined);
 
+  // The last pointer zoom's anchor: consecutive notches at the same pointer keep its page point, so
+  // the scroll's whole-pixel snapping does not add up across notches (documentZoomPointerFocalPoint).
+  const lastPointerZoomAnchorRef = useRef<DocumentZoomPointerAnchor | undefined>(undefined);
+
   const zoomCanvasAtClientPoint = useCallback((nextScale: number, clientPoint: ClientPoint, centerRulerInset?: number) => {
     const page = pageRef.current;
-    pendingZoomAnchorRef.current = canvasRegionRef.current && page ? {
-      focalPagePoint: clientToPage(clientPoint, { pageRect: page.getBoundingClientRect(), scale: renderedViewportScaleRef.current }),
+    const documentIdentity = documentIdentityRef.current;
+    const measured = canvasRegionRef.current && page
+      ? clientToPage(clientPoint, { pageRect: page.getBoundingClientRect(), scale: renderedViewportScaleRef.current })
+      : undefined;
+    const pointerZoom = centerRulerInset === undefined;
+    const focalPagePoint = measured && pointerZoom
+      ? documentZoomPointerFocalPoint(measured, clientPoint, documentIdentity, renderedViewportScaleRef.current,
+        lastPointerZoomAnchorRef.current)
+      : measured;
+    lastPointerZoomAnchorRef.current = focalPagePoint && pointerZoom
+      ? { focalPagePoint, clientPoint: { x: clientPoint.x, y: clientPoint.y }, documentIdentity }
+      : undefined;
+    pendingZoomAnchorRef.current = focalPagePoint ? {
+      focalPagePoint,
       clientPoint,
       centerRulerInset,
-      documentIdentity: documentIdentityRef.current
+      documentIdentity
     } : undefined;
     setViewport((current) => {
       const next = setViewportScale(current, nextScale);
