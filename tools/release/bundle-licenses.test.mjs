@@ -58,6 +58,26 @@ test("base and every platform overlay map repository licences to top-level licen
   }
 });
 
+test("every Avogadro 3D module licence text is listed under a top-level avogadro3d-module- target", () => {
+  const folder = "packages/avogadro3d-adapter/vendor/licenses";
+  const files = readdirSync(join(root, folder)).filter((name) => statSync(join(root, folder, name)).isFile());
+  assert.ok(files.length > 0, `${folder} must hold the module's licence texts`);
+  for (const file of files) {
+    const expected = `licenses/avogadro3d-module-${file.endsWith(".txt") ? file : `${file}.txt`}`;
+    assert.deepEqual(
+      requiredLicenseFiles.filter(({ source }) => source === `${folder}/${file}`).map(({ target }) => target),
+      [expected],
+      `${folder}/${file} must be listed once with target ${expected}`
+    );
+  }
+  const targets = requiredLicenseFiles.map(({ target }) => target);
+  assert.equal(new Set(targets).size, targets.length, "no two licence files may install at the same target");
+  // The helper still ships beside the module, with its own three texts.
+  for (const file of ["avogadrolibs-LICENSE.txt", "Eigen-COPYING.MPL2.txt", "cppoptlib-LICENSE.txt"]) {
+    assert.ok(requiredLicenseFiles.some(({ source, target }) => source === `native/avogadro3d-sidecar/licenses/${file}` && target === `licenses/${file}`));
+  }
+});
+
 test("Windows release resource staging requires every licence file at its installed target", () => {
   const root = mkdtempSync(join(tmpdir(), "chemdraft-windows-licenses-"));
   try {

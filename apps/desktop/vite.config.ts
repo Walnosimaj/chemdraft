@@ -7,7 +7,7 @@ import { defineConfig, type Plugin } from "vite";
 import { appDataRoot, STABLE_BUNDLE_ID } from "../../scripts/app-data-root.mjs";
 import { labelFromEnv } from "../../scripts/worktree-identity.mjs";
 import { workerChunksGuard, workerRuntimeChunks } from "../../tools/worker-chunks/workerChunks";
-import { avogadro3dPinGuard } from "../../tools/engine3d-module/pinGuard";
+import { avogadro3dPinGuard, createEngine3dWorkerGuard } from "../../tools/engine3d-module/pinGuard";
 import { avogadro3dGlueModule } from "./src/engine3dWasm/avogadro3dGlueModule";
 import { buildAboutProvenance } from "./src/about/buildProvenance";
 
@@ -19,6 +19,9 @@ import {
 } from "./src/plugins/installedPluginAssetPath";
 
 const { components, licenseTexts } = buildAboutProvenance();
+// One guard for both halves of a build: the worker build checks the engine3d worker's wasm, glue
+// and a handshake on them against the pins; the app build fails when no engine3d worker passed.
+const engine3dWorkerGuard = createEngine3dWorkerGuard();
 
 // fileURLToPath (not URL.pathname) so a checkout path containing spaces — e.g. a git worktree at
 // ".../chemdraw-structure inspector" — decodes to a real filesystem path instead of a "%20" one
@@ -168,7 +171,7 @@ export default defineConfig({
   // MainWindow.tsx, and much faster transforms in both dev HMR and production builds.
   // avogadro3dGlueModule: the Interactive 3D glue as an ES module, never evaluated from a string.
   // Here for dev (where these plugins also serve workers) and in `worker.plugins` for builds.
-  plugins: [react(), serveInstalledPluginsInDev(), avogadro3dPinGuard(), avogadro3dGlueModule()],
+  plugins: [react(), serveInstalledPluginsInDev(), avogadro3dPinGuard(), avogadro3dGlueModule(), engine3dWorkerGuard.mainPlugin()],
   // ES-module workers are required now that a plugin's *execution* runs in a per-plugin Web Worker
   // (ADR-0029, M34): such workers may spawn a nested worker or use dynamic import() (mass analysis
   // does the latter for OpenChemLib), and both force code-splitting *inside* the worker bundle —
@@ -185,7 +188,7 @@ export default defineConfig({
         onlyExplicitManualChunks: true
       }
     },
-    plugins: () => [workerChunksGuard(), avogadro3dGlueModule()]
+    plugins: () => [workerChunksGuard(), engine3dWorkerGuard.workerPlugin(), avogadro3dGlueModule()]
   },
   define: {
     __ABOUT_PROVENANCE__: JSON.stringify({ components, licenseTexts }),
