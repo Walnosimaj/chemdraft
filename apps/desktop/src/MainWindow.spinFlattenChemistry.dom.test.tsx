@@ -246,8 +246,8 @@ describe("Spin 3D flatten chemistry refusals", () => {
 
   // Clean Up while Spin 3D is open used to redraw the hidden 2D molecule under the overlay, so every later click
   // outside refused ("the drawing changed while Spin 3D was open") until the stale overlay closed (#304, a Linux
-  // beta tester's video). An open Spin 3D overlay now counts as held for the edit guard: Clean Up is refused with
-  // "Close Spin 3D first", changes nothing, and the click outside flattens as usual.
+  // beta tester's video). Design C (spinhandle round 4): Clean Up lands as it does without Spin, and the overlay
+  // closes first, without flattening, saying so; the stale-flatten refusal is never reached.
   describe("Clean Up while Spin 3D is open", () => {
     // A bent butane that Clean Up redraws.
     async function mountBentButane() {
@@ -275,7 +275,7 @@ describe("Spin 3D flatten chemistry refusals", () => {
       await waitRendered(() => expect(status()).not.toBe(before), 5000);
     }
 
-    it("is refused with the Spin message and changes nothing; the click outside then flattens", async () => {
+    it("lands, closes the overlay without flattening and says so; Spin 3D reopened on the cleaned molecule flattens", async () => {
       await mountBentButane();
       await command("structure.spin3d");
       const spin = overlay();
@@ -283,12 +283,15 @@ describe("Spin 3D flatten chemistry refusals", () => {
       const before = snapshot();
 
       await command("structure.cleanup2d");
-      for (let round = 0; round < 5; round += 1) await act(async () => { await Promise.resolve(); });
+      await waitRendered(() => expect(status()).toMatch(/^Cleaned up/));
+      expect(status()).toContain("Spin 3D closed without flattening: the drawing changed");
+      expect(status()).not.toContain("Couldn't flatten");
+      expect(overlay()).toBeNull();
+      const cleaned = snapshot();
+      expect(getSelectedMolecule(cleaned)!.atoms).not.toEqual(getSelectedMolecule(before)!.atoms);
 
-      expect(status()).toBe("Close Spin 3D first");
-      expect(snapshot()).toEqual(before);
-      expect(overlay()).toBe(spin);
-
+      await command("structure.spin3d");
+      await waitRendered(() => expect(overlay(), status()).not.toBeNull());
       await clickOutsideSpin();
       expect(status()).toMatch(/^Flattened /);
       expect(overlay()).toBeNull();

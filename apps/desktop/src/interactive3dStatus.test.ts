@@ -14,7 +14,7 @@ import {
   updateEngine3dWorkspaceDrag
 } from "./engine3dSidecar";
 import { createEngine3dTestTransport } from "./engine3dTestTransport";
-import { interactive3dPhaseLabel, interactive3dSessionStatus, spin3dViewCanceledStatus } from "./interactive3dStatus";
+import { interactive3dPhaseLabel, interactive3dSessionStatus, spin3dViewCanceledStatus, spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -137,6 +137,11 @@ describe("Interactive 3D status line", () => {
     // Linux 1.2.2 retest: Esc in Interactive 3D said "Spin canceled".
     expect(spin3dViewCanceledStatus(true)).toBe("Interactive 3D canceled");
     expect(spin3dViewCanceledStatus(false)).toBe("Spin canceled");
+  });
+
+  it("names the view an edit closes without flattening", () => {
+    expect(spin3dViewClosedByEditStatus(true)).toBe("Interactive 3D closed without flattening: the drawing changed");
+    expect(spin3dViewClosedByEditStatus(false)).toBe("Spin 3D closed without flattening: the drawing changed");
   });
 });
 

@@ -522,6 +522,7 @@ import {
   interactive3dPhaseLabel,
   interactive3dSessionStatus,
   spin3dViewCanceledStatus,
+  spin3dViewClosedByEditStatus,
   type Interactive3dPhase
 } from "./interactive3dStatus";
 import type { Engine3DCoordinate } from "@chemdraft/engine3d-api";
@@ -1438,25 +1439,6 @@ function commandRunsDuringHeldGesture(commandId: string): boolean {
   return documentZoomScaleForCommand(id) !== undefined || id.startsWith(TOOLSET_TOGGLE_COMMAND_PREFIX);
 }
 
-// While the Spin 3D overlay is open the 2D molecule beneath it is hidden, and any edit to the drawing makes the
-// flatten refuse ("the drawing changed while Spin 3D was open"). So an open overlay is a held state for owner
-// decision 2's edit guard (`editRefusalStatus`): the same refusals reach the command dispatcher, the keys, the
-// native clipboard events, a paste's apply step and an assistant amend, with the same focused-field exemption,
-// and say SPIN3D_OPEN_EDIT_STATUS. Spin is a long-lived mode, not a drag, so beside the commands that run during
-// a held gesture these run too, none of which changes the drawing: Spin's own (Spin 3D, Interactive 3D), Copy
-// and Copy As (the document under the overlay is the 2D drawing; no preview is in it), plugin diagnostics,
-// About, Report a Bug, the tour's opener and Check for Updates. Plugin commands also run (`invokeUnmeasured`).
-// Spin's own controls are not commands: Escape and Undo cancel it, a click outside flattens it.
-const SPIN3D_OPEN_EDIT_STATUS = "Close Spin 3D first";
-const SPIN3D_OPEN_COMMAND_IDS: ReadonlySet<string> = new Set([
-  structureSpin3dCommandId, structureInteractive3dCommandId, "clipboard.copy", PLUGIN_DIAGNOSTICS_COMMAND_ID,
-  aboutCommand.id, REPORT_BUG_COMMAND_ID, SHOW_TOUR_COMMAND, APP_CHECK_FOR_UPDATES_COMMAND_ID
-]);
-function commandRunsWithSpin3dOpen(commandId: string): boolean {
-  const id = isForcedDocumentHistoryCommandId(commandId) ? stripForcedDocumentHistorySuffix(commandId) : commandId;
-  return commandRunsDuringHeldGesture(id) || SPIN3D_OPEN_COMMAND_IDS.has(id) || id.startsWith("clipboard.copyAs.");
-}
-
 function snapshotSpinOverlayPointer({ pointerId, clientX, clientY, currentTarget }: SpinOverlayPointer): SpinOverlayPointer {
   return { pointerId, clientX, clientY, currentTarget };
 }
@@ -1487,6 +1469,13 @@ let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
 const spin3dDrawingChangedMessage =
   "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
+// The status after an edit closed Spin 3D (design C): the action's own status, if it set one, then the closed
+// message, so an action's message or warning is not lost.
+function joinSpinClosedStatus(current: string, closed: string): string {
+  if (current === closed || current.includes(closed)) return current;
+  const action = current.trim().replace(/[.\s]+$/u, "");
+  return action ? `${action}. ${closed}` : closed;
+}
 
 async function loadSpin3dRdkit(): Promise<RdkitMinimalModule> {
   if (spin3dRdkit) return spin3dRdkit;
@@ -2014,6 +2003,11 @@ export function MainWindow({
   const moleculeInspectorPreviewRef = useRef<{ startDocument: ChemDraftDocument; undoLabel: string; commandKey: string; commandId: string;
     chemistry?: CommitChemistryPolicy } | null>(null);
   const settlePalettePreviewRef = useRef<(reason: string) => void>(() => undefined);
+  // Spin 3D (or Interactive 3D) open while a write replaces the spun molecule (`installDocumentHistory`):
+  // the view closes without flattening (`closeSpin3dForEditRef`, assigned beside `cancelSpin3dSession`).
+  // Flatten's own commit is exempt by the exact document it approved (`spinFlattenDocumentsRef`).
+  const closeSpin3dForEditRef = useRef<() => void>(() => undefined);
+  const spinFlattenDocumentsRef = useRef(new WeakSet<ChemDraftDocument>());
   const palettePreviewSettlingRef = useRef(false);
   const palettePreviewHandlersRef = useRef<{
     preview: (commandId: string) => void;
@@ -2824,25 +2818,19 @@ export function MainWindow({
   // work then, as in 1.2.2. Once it crosses the threshold it is held: its drag has begun, or its pointer has
   // moved the threshold's distance from the press (a move that reached a handler which did not start the
   // drag still crosses it). A placement press stays held: it previews on press.
-  const heldGestureHolds = useCallback((): boolean => {
-    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined || spin3dRotationHeld()) return true;
-    const objectPressBelowThreshold = (slot: unknown): boolean => {
+  // `countSpin` false leaves out Spin 3D's own holds (a held rotation or tug), for the assistant's amend.
+  const heldGestureHolds = useCallback((countSpin: boolean): boolean => {
+    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined ||
+        (countSpin && spin3dRotationHeld())) return true;
+    const notHeld = (slot: unknown): boolean => {
+      if (!countSpin && slot === spin3dTugDragRef) return true;
       const press = slot === objectDragRef ? objectDragRef.current : slot === nativePartDragRef ? nativePartDragRef.current : null;
       return !!press && !press.dragging && press.startDocument === documentHistoryRef.current.present &&
         clientPointDistance(press.startPoint, press.latestPoint) < OBJECT_DRAG_THRESHOLD;
     };
-    return interactionSessions.undoRedoIsBlockedBySession(objectPressBelowThreshold);
+    return interactionSessions.undoRedoIsBlockedBySession(notHeld);
   }, [interactionSessions, spin3dRotationHeld]);
-  // The edit guard every decision-2 refusal reads: the status a refused edit says now, or undefined when edits
-  // run. A held gesture (`heldGestureHolds`) says HELD_GESTURE_EDIT_STATUS; an open Spin 3D overlay with no
-  // gesture held counts as held too and says SPIN3D_OPEN_EDIT_STATUS (see `commandRunsWithSpin3dOpen` for the
-  // commands that still run then, Copy included). Undo and Redo keep their own guard (`restoreDocumentHistory`):
-  // during Spin they cancel it.
-  const editRefusalStatus = useCallback((): string | undefined => {
-    if (heldGestureHolds()) return HELD_GESTURE_EDIT_STATUS;
-    return spin3dStateRef.current ? SPIN3D_OPEN_EDIT_STATUS : undefined;
-  }, [heldGestureHolds]);
-  const heldGestureRefusesEdits = useCallback((): boolean => editRefusalStatus() !== undefined, [editRefusalStatus]);
+  const heldGestureRefusesEdits = useCallback((): boolean => heldGestureHolds(true), [heldGestureHolds]);
   // One pointer gesture at a time (R-HD-03a, owner ruling 2026-12-12; the palm rule of round 4 is dropped in
   // round 5). Every snapshot gesture assumes it is the only uncommitted thing in the document between its press
   // and its release, so while ANY pointer holds a canvas gesture, a press from another pointer starts nothing:
@@ -3708,6 +3696,16 @@ export function MainWindow({
     // refuses before its own side effects, so this is only the last line.
     if (!switchingTabs) history = endHeldDragBeforeForeignWrite(previous, history, write);
     if (history === previous) return;
+    // Design C (spinhandle round 4): every edit lands, and Spin 3D or Interactive 3D gives way to it. A write
+    // that replaces the spun molecule object (the same test flatten refuses on, so it never fires where a
+    // flatten would still work) closes the view first, without flattening: the write was computed against the
+    // 2D drawing, and flatten is async and may ask the page-size question. Flatten's own commit is exempt by
+    // the document it approved. A tab switch cancels Spin on its own.
+    const spin = spin3dStateRef.current;
+    if (spin && !switchingTabs && !spinFlattenDocumentsRef.current.has(history.present) &&
+        findDocumentObject(history.present, spin.objectId) !== spin.sourceMolecule) {
+      closeSpin3dForEditRef.current();
+    }
     if (selectionClipboardPasteStateRef.current?.document && history.present !== previous.present) {
       selectionClipboardPasteStateRef.current = undefined;
     }
@@ -4169,11 +4167,13 @@ export function MainWindow({
         // included, `select`, the transcript's Undo) that reaches a held placement press is refused whole
         // before the typing checkpoint or anything else changes. One that changes nothing installs nothing.
         // The hold wins (2026-12-11): an amend (`amend`, an amending `commitRequest`) is refused the same way
-        // during ANY held gesture (`heldGestureRefusesEdits`, decision 2's predicate), a part move or rotate
+        // during ANY held gesture (`heldGestureHolds`, decision 2's predicate), a part move or rotate
         // included. It records no Undo entry of its own, so decision 3 cannot keep the drag as its own step
         // under it: it would replace the drag's preview, which the next pointer move rebuilds from the drag's
         // start document, and the release would record only the drag, losing the amend.
-        if (placementPressHeld() || (amending && heldGestureRefusesEdits())) {
+        // A held Spin 3D rotation or tug does not count: the amend reaches the funnel, which closes Spin when
+        // it replaces the spun molecule (design C), so a request is never cut in half on Spin's account.
+        if (placementPressHeld() || (amending && heldGestureHolds(false))) {
           const current = documentHistoryRef.current;
           const next = update(current);
           if (next === current || sameDocumentContent(next.present, current.present)) return;
@@ -4328,7 +4328,7 @@ export function MainWindow({
         return undone;
       }
     };
-  }, [heldGestureRefusesEdits, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
+  }, [heldGestureHolds, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
     setSelectedNativeMoleculePart]);
   const assistantTransactions = useMemo(() => getAssistantTransactions(assistantHistoryPort), [assistantHistoryPort]);
   useEffect(() => {
@@ -4435,11 +4435,15 @@ export function MainWindow({
       setStatus("Art style QA stress could not create graphics");
     }
   }, [artStyleQaRunCount, commitDocumentChange]);
+  // A typed rotate or scale entry that opens under Spin 3D would open hidden (the selection frame is hidden
+  // while Spin is open): Spin closes first, as for an edit (design C, hook point 5).
   const updateRotationInput = useCallback((nextInput: RotationInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current();
     rotationInputRef.current = nextInput;
     setRotationInput(nextInput);
   }, []);
   const updateObjectResizeInput = useCallback((nextInput: ObjectResizeInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current();
     objectResizeInputRef.current = nextInput;
     setObjectResizeInput(nextInput);
   }, []);
@@ -5911,6 +5915,17 @@ export function MainWindow({
       interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId));
   }, []);
 
+  // Design C's closer (`installDocumentHistory`, typed entries): cancels the open view and never commits it.
+  // The status names the view; the action's own status, set after its write lands, is kept and joined to it
+  // (as DRAG_STOPPED_BY_EDIT_STATUS survives the write that stopped the drag), so no message or warning is lost.
+  closeSpin3dForEditRef.current = () => {
+    const objectId = spin3dStateRef.current?.objectId;
+    const message = spin3dViewClosedByEditStatus(objectId !== undefined && (
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId));
+    if (!cancelSpin3dSession(message)) return;
+    queueMicrotask(() => setStatus(current => joinSpinClosedStatus(current, message)));
+  };
+
   useEffect(() => {
     if (!spin3dState) return;
     const spinObject = findDocumentObject(document, spin3dState.objectId);
@@ -6070,6 +6085,8 @@ export function MainWindow({
       }, present => {
         try {
           assertSpin3dDocumentIdentity(sourceDocument, present, stereoReference);
+          // The exact document this commit installs: the design C hook lets it through while Spin is open.
+          spinFlattenDocumentsRef.current.add(present);
         } catch (error) {
           const message = `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`;
           reportSpin3dError(message);
@@ -8163,13 +8180,12 @@ export function MainWindow({
     return refusal !== undefined;
   }, []);
   // Owner decision 2 at a paste's apply steps: a paste whose clipboard read (or depiction) resolves while a
-  // gesture is held, or while Spin 3D is open, is refused with the guard's status and applies nothing. It is not queued.
+  // gesture is held is refused with HELD_GESTURE_EDIT_STATUS and applies nothing. It is not queued.
   const refusePasteDuringHeldGesture = useCallback((): boolean => {
-    const refusal = editRefusalStatus();
-    if (!refusal) return false;
-    setStatus(refusal);
+    if (!heldGestureRefusesEdits()) return false;
+    setStatus(HELD_GESTURE_EDIT_STATUS);
     return true;
-  }, [editRefusalStatus]);
+  }, [heldGestureRefusesEdits]);
   // All clipboard insertions share the native repeat-paste placement and one undo entry.
   // Record the committed snapshot only after insertion; async SMILES preparation must not
   // clear the preceding paste's placement while loading/verifying its depiction.
@@ -9052,9 +9068,8 @@ export function MainWindow({
   }, [activeTextEditObjectId, finishActiveNativeTextEdit]);
 
   const startTextObjectEdit = useCallback((objectId: string) => {
-    const refusal = editRefusalStatus();
-    if (refusal) {
-      setStatus(refusal);
+    if (heldGestureRefusesEdits()) {
+      setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
     // Settle any chooser or numeric preview first, so the snapshot below is the settled document
@@ -9099,8 +9114,8 @@ export function MainWindow({
     setNativeDoubleBondSidePreview(undefined);
     focusTextObjectEditor(objectId);
     setStatus("Editing text");
-  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, editRefusalStatus, finishActiveNativeTextEdit, focusTextObjectEditor,
-    replacePresentDocument]);
+  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, finishActiveNativeTextEdit, focusTextObjectEditor,
+    heldGestureRefusesEdits, replacePresentDocument]);
 
   const handleTextDoubleClick = useCallback((objectId: string, event: ObjectMouseEvent) => {
     if (activeToolState.activeCommandId !== "tool.select" && activeToolState.activeCommandId !== "tool.text") {
@@ -9119,9 +9134,8 @@ export function MainWindow({
   }, [activeToolState.activeCommandId, startTextObjectEdit]);
 
   const startTableCellEdit = useCallback((table: TableObject, cell: ActiveTableText) => {
-    const refusal = editRefusalStatus();
-    if (refusal) {
-      setStatus(refusal);
+    if (heldGestureRefusesEdits()) {
+      setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
     clearScheduledTextEditorFocus();
@@ -9140,7 +9154,7 @@ export function MainWindow({
     setTableCellEdit(cell);
     scheduleInlineEditorFocus(() => pageRef.current?.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")?.focus({ preventScroll: true }));
     setStatus("kind" in cell ? `Editing table ${cell.kind}` : "Editing table cell");
-  }, [clearScheduledTextEditorFocus, editRefusalStatus, replacePresentDocument, scheduleInlineEditorFocus]);
+  }, [clearScheduledTextEditorFocus, heldGestureRefusesEdits, replacePresentDocument, scheduleInlineEditorFocus]);
 
   const commitTableObject = useCallback((table: TableObject, label: string) => {
     commitDocumentChange(current => applyTableObjectEdit(current, table), label);
@@ -9866,6 +9880,8 @@ export function MainWindow({
     // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12),
     // and says why with the #674 message, as a refused press does.
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; }
+    // Under Spin 3D a hover previews nothing (it would close Spin); the click still applies and closes it.
+    if (spin3dStateRef.current) return;
     settleOtherPalettePreview(commandId);
     // Keep an open rotate/stretch entry before this preview takes its start document; kept later,
     // inside this preview's own write, it would settle the preview it just opened.
@@ -10391,6 +10407,7 @@ export function MainWindow({
 
   const previewMoleculeInspectorCommand = useCallback((commandId: string) => {
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; } // As in `previewObjectStyleCommand`.
+    if (spin3dStateRef.current) return; // As in `previewObjectStyleCommand`.
     settleOtherPalettePreview(commandId);
     keepNumericInputPreviewsRef.current(); // As in `previewObjectStyleCommand`.
     const session = moleculeInspectorPreviewRef.current;
@@ -15040,16 +15057,12 @@ export function MainWindow({
     // the selection (menu, shortcut, toolbar, hover key, tool key, nudge, Select All, Copy and Copy As
     // included, so a preview never reaches the clipboard) is refused and changes nothing; the release then
     // commits exactly the gesture. A focused text field's own Select All, Cut, Copy and Paste are its own.
-    // An open Spin 3D overlay is held the same way (`editRefusalStatus`), with its own longer list of commands
-    // that run (`commandRunsWithSpin3dOpen`) and plugin commands, whose writes keep their own admission.
-    const editRefusal = editRefusalStatus();
-    if (editRefusal && !commandRunsDuringHeldGesture(commandId) &&
-        !(editRefusal === SPIN3D_OPEN_EDIT_STATUS && (commandRunsWithSpin3dOpen(commandId) || pluginCommandExists(commandId))) &&
+    if (heldGestureRefusesEdits() && !commandRunsDuringHeldGesture(commandId) &&
         !((commandId === "edit.selectAll" || shouldLetSystemClipboardHandleCommand(commandId)) &&
           isEditableTarget(globalThis.document.activeElement))) {
       if (isSelectionNudgeCommand(commandId)) arrowNudgeBurstRef.current = undefined;
       arrowCommandTargetRef.current = undefined;
-      setStatus(editRefusal);
+      setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
     const tableDimensions = parseTableInsertCommandId(commandId);
@@ -15306,7 +15319,7 @@ export function MainWindow({
     applyObjectStyleCommand,
     applyTextStyleCommand,
     clearAnalyzerNoticeFor,
-    editRefusalStatus,
+    heldGestureRefusesEdits,
     exportMoleculeInspectorTemplate,
     importMoleculeInspectorTemplate,
     invokePluginCommand,
@@ -15796,12 +15809,10 @@ export function MainWindow({
       if (!targetsCanvasClipboard(event, mode === "copy" ? "c" : "x")) {
         return false;
       }
-      // Owner decision 2: a held gesture's preview never reaches the clipboard, and Cut changes nothing. With
-      // Spin 3D open, Cut is refused the same way; Copy copies the 2D drawing under the overlay, which holds no preview.
-      const refusal = editRefusalStatus();
-      if (refusal && (mode === "cut" || refusal !== SPIN3D_OPEN_EDIT_STATUS)) {
+      // Owner decision 2: a held gesture's preview never reaches the clipboard, and Cut changes nothing.
+      if (heldGestureRefusesEdits()) {
         event.preventDefault();
-        setStatus(refusal);
+        setStatus(HELD_GESTURE_EDIT_STATUS);
         return false;
       }
 
@@ -15871,11 +15882,10 @@ export function MainWindow({
       if (!targetsCanvasClipboard(event, "v")) {
         return;
       }
-      // Owner decision 2: nothing is pasted while a gesture is held or Spin 3D is open.
-      const refusal = editRefusalStatus();
-      if (refusal) {
+      // Owner decision 2: nothing is pasted while a gesture is held.
+      if (heldGestureRefusesEdits()) {
         event.preventDefault();
-        setStatus(refusal);
+        setStatus(HELD_GESTURE_EDIT_STATUS);
         return;
       }
 
@@ -15938,7 +15948,7 @@ export function MainWindow({
       window.removeEventListener("paste", handlePaste);
     };
   }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardPasteAnchor, copySelectionToClipboard,
-    deleteSelectionAfterClipboardCut, editRefusalStatus, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
+    deleteSelectionAfterClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
 
   const clearFreehandArtPreview = useCallback(() => {
     if (freehandArtPreviewFrameRef.current !== undefined) {
@@ -16893,21 +16903,19 @@ export function MainWindow({
       if (!commandId) {
         // Owner decision 2: during a held gesture every other typing key does nothing and says so, a hover
         // key with nothing hovered included (one with a hovered target is refused by the dispatcher above).
-        const refusal = event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey ? editRefusalStatus() : undefined;
-        if (refusal) {
+        if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey && heldGestureRefusesEdits()) {
           event.preventDefault();
-          setStatus(refusal);
+          setStatus(HELD_GESTURE_EDIT_STATUS);
         }
         return;
       }
       // Owner decision 2: an arrow key during any held gesture (a marquee, lasso, tape measure, Spin 3D
       // tug or column drag included, not only the snapshot drags) is refused and nudges nothing.
       // A tool key (a letter, Space) too: the palette's and the menu's tool choices still run.
-      const keyRefusal = isSelectionNudgeCommand(commandId) || commandId.startsWith("tool.") ? editRefusalStatus() : undefined;
-      if (keyRefusal) {
+      if ((isSelectionNudgeCommand(commandId) || commandId.startsWith("tool.")) && heldGestureRefusesEdits()) {
         event.preventDefault();
         arrowNudgeBurstRef.current = undefined;
-        setStatus(keyRefusal);
+        setStatus(HELD_GESTURE_EDIT_STATUS);
         return;
       }
       if (isSelectionNudgeCommand(commandId) &&
@@ -16952,7 +16960,7 @@ export function MainWindow({
     clearProjectedPlaneTiltDrag,
     clearTapeMeasureDrag,
     finishNativePathArtDraw,
-    editRefusalStatus,
+    heldGestureRefusesEdits,
     isSnapshotSessionActive,
     replacePresentDocument,
     restoreToolAfterEyedropper,

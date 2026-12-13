@@ -513,67 +513,63 @@ describe("Spin 3D on the canvas", () => {
       expect(handles()).toEqual(shown);
     });
 
-    // Review of round 1: menu and keyboard transforms still edited the hidden 2D drawing under the overlay, so
-    // the flatten then refused, and Rotate Molecule opened a hidden typed entry that surfaced after Escape.
-    it.each([
-      "layout.flipHorizontal", "layout.flipVertical", "layout.rotateMolecule", "layout.rotate90", "edit.selectAll"
-    ])("%s while Spin 3D is open changes nothing and flatten still works", async commandId => {
-      const initial = modeledDrawing();
-      await mount(initial, platform);
-      await command("structure.spin3d");
-      await vi.waitFor(() => expect(overlay()).toBeTruthy());
-      const svg = overlay()!;
-      svg.getBoundingClientRect = () => rectFor(initial);
-      const before = snapshot();
-      const history = canUndoRedo();
-      await command(commandId);
-      expect(snapshot()).toEqual(before);
-      expect(canUndoRedo()).toEqual(history);
-      expect(overlay()).toBe(svg);
-      expect(status()).toBe("Close Spin 3D first");
-      expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
-
-      await act(async () => pointer(svg, "pointerdown", 20, 20));
-      expect(status()).toContain("Flattened");
-      expect(overlay()).toBeNull();
-      expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
+    // Design C (spinhandle round 4): an edit under Spin 3D lands and closes the overlay without flattening.
+    // Rounds 2 and 3 refused these ("Close Spin 3D first"); round 1 hid the selection frame while Spin is open.
+    const CLOSED = "Spin 3D closed without flattening: the drawing changed";
+    const handles = () => ({
+      frame: !!container.querySelector("[data-molecule-transform-frame]"),
+      resize: !!container.querySelector("[data-object-resize-corner]")
     });
 
-    it("Rotate Molecule during Spin 3D leaves no typed entry to appear after Escape", async () => {
+    // Item 10 of the round 4 test list: the frame and its handles come back when an edit closes Spin.
+    it.each(["layout.flipHorizontal", "layout.flipVertical", "layout.rotate90"])(
+      "%s while Spin 3D is open lands, closes the overlay, and the selection frame and handles return", async commandId => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      const shown = handles();
+      expect(shown).toEqual({ frame: true, resize: true });
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      expect(handles()).toEqual({ frame: false, resize: false });
+      const before = snapshot();
+      await command(commandId);
+      expect(overlay()).toBeNull();
+      await act(async () => { await Promise.resolve(); });
+      expect(status()).toContain(CLOSED);
+      expect(snapshot().pages).not.toEqual(before.pages);
+      expect(handles()).toEqual(shown);
+      await command("edit.undo");
+      expect(snapshot().pages).toEqual(before.pages);
+    });
+
+    // Item 8: Rotate Molecule opens a typed entry without writing; under Spin it would open hidden (the frame is
+    // hidden), so Spin closes first and the entry shows and works.
+    it("Rotate Molecule while Spin 3D is open closes Spin and opens a working typed entry", async () => {
       const initial = modeledDrawing();
       await mount(initial, platform);
       await command("structure.spin3d");
       await vi.waitFor(() => expect(overlay()).toBeTruthy());
       const before = snapshot();
       await command("layout.rotateMolecule");
-      await act(async () => {
-        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-      });
       expect(overlay()).toBeNull();
+      await act(async () => { await Promise.resolve(); });
+      expect(status()).toContain(CLOSED);
+      const popover = container.querySelector("[data-rotation-input-popover]");
+      expect(popover).not.toBeNull();
+      const input = container.querySelector<HTMLInputElement>('[aria-label="Z rotation degrees"]')!;
+      expect(input).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "30");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const previewed = snapshot();
+      expect(getSelectedMolecule(previewed)!.atoms).not.toEqual(getSelectedMolecule(before)!.atoms);
+      const form = container.querySelector<HTMLFormElement>("form[data-rotation-input-popover]") ?? input.form!;
+      await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
       expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
-      expect(snapshot()).toEqual(before);
-    });
-
-    it("an arrow-key nudge while Spin 3D is open changes nothing and flatten still works", async () => {
-      const initial = modeledDrawing();
-      await mount(initial, platform);
-      await command("structure.spin3d");
-      await vi.waitFor(() => expect(overlay()).toBeTruthy());
-      const svg = overlay()!;
-      svg.getBoundingClientRect = () => rectFor(initial);
-      const before = snapshot();
-      const history = canUndoRedo();
-      const canvas = container.querySelector<HTMLElement>(".canvas-region")!;
-      canvas.focus();
-      for (const shiftKey of [false, true]) {
-        await act(async () => canvas.dispatchEvent(new KeyboardEvent("keydown",
-          { key: "ArrowRight", shiftKey, bubbles: true, cancelable: true })));
-      }
-      expect(snapshot()).toEqual(before);
-      expect(canUndoRedo()).toEqual(history);
-      expect(overlay()).toBe(svg);
-      await act(async () => pointer(svg, "pointerdown", 20, 20));
-      expect(status()).toContain("Flattened");
+      expect(getSelectedMolecule(snapshot())!.atoms).toEqual(getSelectedMolecule(previewed)!.atoms);
+      await command("edit.undo");
+      expect(snapshot().pages).toEqual(before.pages);
     });
 
     it.each(["tug on pointer 2", "queued press on pointer 3"] as const)(
@@ -751,6 +747,54 @@ describe("Spin 3D on the canvas", () => {
     expect(status()).toContain("Spin canceled");
     expect(status()).not.toContain("Interactive 3D");
     expect(snapshot()).toEqual(before);
+  });
+
+  // Item 11 of the spinhandle round 4 test list: Interactive 3D rides the Spin 3D overlay and follows the same
+  // rule under its own name. An edit to the molecule lands and closes it without flattening; an edit elsewhere
+  // leaves it open.
+  describe.each(["macos", "windows"] as const)("an edit while Interactive 3D is open on %s", platform => {
+    async function openInteractive3d() {
+      const initial = modeledDrawing();
+      const ids = getSelectedMolecule(initial)!.atoms.map(atom => atom.id);
+      fakeShell({ available: true, source: "bundled", logEnabled: false }, async request => {
+        const output = { stdoutLines: [] as string[] };
+        if (request?.type !== "createSession") return output;
+        const envelope = { protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId };
+        output.stdoutLines.push(
+          JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } }),
+          JSON.stringify({ ...envelope, type: "event", eventType: "coordinatesChanged", reason: "embed",
+            coordinateRevision: 1, coords3dByAtomId: positionMap(ids, seed) })
+        );
+        return output;
+      });
+      await mount(initial, platform);
+      await command("structure.openInteractive3d");
+      await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
+      expect(overlay()).toBeTruthy();
+    }
+
+    it("Flip Horizontal lands and closes Interactive 3D, named as Interactive 3D; one Undo undoes it", async () => {
+      await openInteractive3d();
+      const before = snapshot();
+      await command("layout.flipHorizontal");
+      expect(overlay()).toBeNull();
+      await act(async () => { await Promise.resolve(); });
+      expect(status()).toContain("Interactive 3D closed without flattening: the drawing changed");
+      expect(status()).not.toContain("Spin 3D closed");
+      expect(snapshot().pages).not.toEqual(before.pages);
+      await command("edit.undo");
+      expect(snapshot().pages).toEqual(before.pages);
+    });
+
+    it("Page orientation (an edit that leaves the molecule) keeps Interactive 3D open", async () => {
+      await openInteractive3d();
+      const svg = overlay();
+      const before = snapshot();
+      await command("page.setOrientation.landscape");
+      expect(snapshot().pages[0].width).not.toBe(before.pages[0].width);
+      expect(overlay()).toBe(svg);
+      expect(status()).not.toContain("closed without flattening");
+    });
   });
 
   it.each(["outside click", "second grab", "second grab and outside click", "settle timeout",
