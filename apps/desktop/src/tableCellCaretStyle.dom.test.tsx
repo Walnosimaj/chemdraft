@@ -118,4 +118,50 @@ describe.each(["macos", "windows"] as const)("table cell caret insertion style (
     expect(cell().text).toBe("H22");
     expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
   });
+
+  async function paste(text: string) {
+    await act(async () => {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+      editor()!.dispatchEvent(event);
+    });
+  }
+  const letterWeights = () => cell().spans.flatMap(span =>
+    [...span.text].map(letter => [letter, span.style.fontWeight === 700 ? 700 : 400]));
+
+  // A change that REPLACES a selection is not an insertion at the caret, even when the text before and
+  // after looks like one: "bbb" over the first two b's of "abbbx" reads as one "b" typed at offset 3.
+  // ChemDraft styled it, before the caret placement (release/1.2.5), with the fourth b bold.
+  it.each(["paste", "textarea input"] as const)(
+    "a %s over a selection that looks like a one-letter insertion keeps the replaced styles", async path => {
+      await mount(); await open();
+      await typeValue("abbbx");
+      await selectRange(1, 2);
+      await command("text.bold");
+      await selectRange(3, 4);
+      await command("text.bold");
+      await selectRange(1, 3);
+      if (path === "paste") await paste("bbb");
+      else {
+        // Dictation or a text substitution: the textarea changes itself. The keyup records the selection.
+        await act(async () => editor()!.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true })));
+        await typeValue("abbbbx", 4);
+      }
+      expect(editor()!.value).toBe("abbbbx");
+      await key("Enter"); await key("Escape");
+      expect(cell().text).toBe("abbbbx");
+      expect(letterWeights()).toEqual([["a", 400], ["b", 700], ["b", 400], ["b", 700], ["b", 700], ["x", 400]]);
+    });
+
+  it("a paste at a collapsed caret still takes the letter to its left", async () => {
+    await mount(); await open();
+    await typeValue("H2");
+    await selectRange(1, 2);
+    await command("text.script.subscript");
+    await selectRange(1, 1);
+    await paste("2");
+    await key("Enter"); await key("Escape");
+    expect(cell().text).toBe("H22");
+    expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
+  });
 });
