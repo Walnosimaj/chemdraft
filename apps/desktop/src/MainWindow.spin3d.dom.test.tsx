@@ -447,6 +447,39 @@ describe("Spin 3D on the canvas", () => {
       return [main.getAttribute("data-can-undo"), main.getAttribute("data-can-redo")];
     };
 
+    // Ledger spin3d-overlay-resize-handle-active: a press on the selection's resize corner while Spin 3D is open
+    // started an ordinary 2D resize under the overlay (the hidden molecule shrank and Undo gained an entry).
+    it("a press and drag on the selection's resize corner while Spin 3D is open changes nothing in 2D", async () => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      expect(container.querySelector("[data-object-resize-corner='bottom-right']")).toBeTruthy();
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const svg = overlay()!;
+      svg.getBoundingClientRect = () => rectFor(initial);
+      const before = snapshot();
+      const history = canUndoRedo();
+      const molecule = getSelectedMolecule(initial)!;
+      const corner = { x: molecule.x + molecule.width, y: molecule.y + molecule.height };
+      // Whatever sits on top at the corner takes the press: a selection handle if one is shown, else the overlay.
+      const target = container.querySelector("[data-object-resize-corner='bottom-right']") ?? svg;
+      const dragTarget = target === svg ? svg : page();
+      await act(async () => {
+        pointer(target, "pointerdown", corner.x, corner.y);
+        pointer(dragTarget, "pointermove", corner.x - 30, corner.y - 30);
+        pointer(dragTarget, "pointermove", corner.x - 60, corner.y - 60);
+        pointer(dragTarget, "pointerup", corner.x - 60, corner.y - 60);
+      });
+      expect(snapshot()).toEqual(before);
+      expect(canUndoRedo()).toEqual(history);
+      expect(overlay()).toBe(svg);
+      expect(status() ?? "").not.toContain("Resized");
+
+      await act(async () => pointer(svg, "pointerdown", 20, 20));
+      expect(status()).toContain("Flattened");
+      expect(overlay()).toBeNull();
+    });
+
     it.each(["tug on pointer 2", "queued press on pointer 3"] as const)(
       "a rotation whose own pointer loses its capture ends even while another pointer is held (%s)", async variant => {
       // Round 3: the held-elsewhere early return left the rotation dragging, so Undo and Redo stayed refused.

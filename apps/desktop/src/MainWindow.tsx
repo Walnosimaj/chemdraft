@@ -25275,8 +25275,8 @@ export function MainWindow({
                   const inGroupSelection = groupSelectionBounds !== undefined &&
                     resolvedSelectionIdSet.has(object.id);
                   // While this molecule is being spun in 3D, its real 2D drawing is faded
-                  // to a faint ghost (the live overlay paints on top). The selection box
-                  // and rotate handle are separate chrome and stay fully visible.
+                  // to a faint ghost (the live overlay paints on top). Selection handles are
+                  // hidden while Spin 3D is open (see transformHandlesEnabled).
                   const spinning = activeSpin3dState?.objectId === object.id;
                   const objectRenderKey = object.type === "molecule"
                     ? `${object.id}:${selected ? "selected" : "idle"}:${inGroupSelection ? "grouped" : "solo"}:${nativeSelectionRenderKey(selectedPart)}:${spinning ? "spinning" : "static"}`
@@ -25333,7 +25333,9 @@ export function MainWindow({
                           : undefined
                       }
                       selectedPart={selectedPart}
-                      transformHandlesEnabled={selectionChromeActive}
+                      // While Spin 3D is open no selection handle may start a 2D gesture: they are hidden, so a
+                      // press there reaches the full-page Spin overlay beneath and rotates the model.
+                      transformHandlesEnabled={selectionChromeActive && !activeSpin3dState}
                       editingText={activeTextEditObjectId === object.id}
                       inlineEditorReadOnly={quitCommitted &&
                         (activeTextEditObjectId === object.id || activeAtomLabelEdit?.objectId === object.id)}
@@ -25370,7 +25372,7 @@ export function MainWindow({
                     />
                   );
                 })}
-                {groupSelectionBounds ? (
+                {groupSelectionBounds && !activeSpin3dState ? (
                   <PageInteractionPortal target={handleLayer ?? interactionLayer}>
                   <GroupSelectionOverlay
                     bounds={groupSelectionBounds}
