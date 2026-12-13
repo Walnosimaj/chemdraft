@@ -188,7 +188,13 @@ describe.each(["macos", "windows"] as const)("Cut during a preview deletes from 
     return withCutHost(() => driver.document(), "tool.select", platform, async host => {
       const base = host.document();
       const couldUndo = host.canUndo();
-      await host.command("layout.rotateMolecule");
+      // The entry reclaims focus on timers (0/16/80/250 ms after it opens). Open it under fake timers and run
+      // those reclaims to completion here, so none can refocus the field between cutByChord's blur and its Cut.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await host.command("layout.rotateMolecule");
+        await act(async () => { vi.runAllTimers(); });
+      } finally { vi.useRealTimers(); }
       const input = host.container.querySelector<HTMLInputElement>('[aria-label="Z rotation degrees"]');
       expect(input).not.toBeNull();
       await act(async () => {
