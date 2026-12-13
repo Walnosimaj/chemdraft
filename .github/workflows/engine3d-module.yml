@@ -18,28 +18,18 @@ name: Interactive 3D engine module
 # trigger gives the release branch a run whose artifact a later package can take.
 
 on:
+  # No paths filter on pull_request: wasm-pin is a required check, and a filtered-out workflow
+  # never reports it. The changes job below decides whether the module jobs run.
   pull_request:
-    paths:
-      - native/avogadro3d-sidecar/**
-      - .github/workflows/engine3d-module.yml
-      - .github/engine3d-module/**
-      - scripts/check-engine3d-streaming.mjs
-      - scripts/check-engine3d-relax-energy.mjs
-      - scripts/check-engine3d-sidecar.mjs
-      - scripts/audit-avogadro3d-module.mjs
-      - scripts/engine3d-conformance.mjs
-      - scripts/engine3d-conformance-lib.mjs
-      - scripts/fixtures/engine3d-conformance/**
-      - packages/avogadro3d-adapter/vendor/cmake/**
-      - packages/avogadro3d-adapter/vendor/avogadro3d.js
-      - packages/avogadro3d-adapter/vendor/avogadro3d.wasm
-      - packages/avogadro3d-adapter/vendor/link-map.txt
-      - packages/avogadro3d-adapter/vendor/licenses/**
-      - packages/avogadro3d-adapter/src/pins.ts
-      - packages/rdkit-adapter/vendor/RDKit_minimal.wasm
-      - packages/isospec-adapter/vendor/IsoSpec.wasm
+    # edited is here so that retargeting the pull request to another base branch re-runs the gate
+    # (title and body edits re-run it too, cheaply). Do not trim it: the default types miss a retarget.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [release/1.2.5]
+    # Keep this list and the patterns list in the changes job's "Decide" step identical, in the
+    # same order: they must change together, and the changes job fails when they differ. Write one
+    # "- path" per line at this indent, unquoted, with no blank lines or comments inside the list:
+    # the changes job reads it strictly and fails on any other line.
     paths:
       - native/avogadro3d-sidecar/**
       - .github/workflows/engine3d-module.yml
@@ -68,7 +58,161 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the module jobs run. On a pull request it lists the files the pull request
+  # changes (merge base to head, so commits that reached the base branch since it branched never
+  # count) and matches them against the push trigger's paths. A push already passed that filter.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # Full history, so the merge base of the pull request's base and head is present. Commits
+          # and trees only: blobs are fetched on demand, and git diff --name-only needs none.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Decide whether any Avogadro 3D module input changed
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/engine3d-module.yml
+          # Keep this list and on.push.paths above identical, in the same order: they must change
+          # together. Only exact paths and a trailing /** are supported.
+          patterns=(
+            'native/avogadro3d-sidecar/**'
+            '.github/workflows/engine3d-module.yml'
+            '.github/engine3d-module/**'
+            'scripts/check-engine3d-streaming.mjs'
+            'scripts/check-engine3d-relax-energy.mjs'
+            'scripts/check-engine3d-sidecar.mjs'
+            'scripts/audit-avogadro3d-module.mjs'
+            'scripts/engine3d-conformance.mjs'
+            'scripts/engine3d-conformance-lib.mjs'
+            'scripts/fixtures/engine3d-conformance/**'
+            'packages/avogadro3d-adapter/vendor/cmake/**'
+            'packages/avogadro3d-adapter/vendor/avogadro3d.js'
+            'packages/avogadro3d-adapter/vendor/avogadro3d.wasm'
+            'packages/avogadro3d-adapter/vendor/link-map.txt'
+            'packages/avogadro3d-adapter/vendor/licenses/**'
+            'packages/avogadro3d-adapter/src/pins.ts'
+            'packages/rdkit-adapter/vendor/RDKit_minimal.wasm'
+            'packages/isospec-adapter/vendor/IsoSpec.wasm'
+          )
+
+          # Drift check: the push trigger's paths, read from this workflow file, must equal the list.
+          # The reader is strict: it takes every line of the on.push.paths block (up to the first
+          # line indented no deeper than "paths:" that is not a list item) and accepts only
+          # "      - <path>"; a blank line or comment inside the list, an inline comment, a quoted
+          # entry, another indent or a flow list fails the job rather than being skipped. Blank
+          # lines and shallow comments are allowed only after the last item.
+          if ! awk '
+            function fail(line, why) {
+              printf "%s:%d: %s\n", FILENAME, line, why > "/dev/stderr"
+              bad = 1
+              exit 1
+            }
+            !in_paths && /^on:[[:space:]]*$/ { in_on = 1; next }
+            !in_paths && in_on && /^[^ #]/ { exit }
+            !in_paths && in_on && /^  push:[[:space:]]*$/ { in_push = 1; next }
+            !in_paths && in_push && /^  [^ #]/ { exit }
+            !in_paths && in_push && /^    paths:[[:space:]]*$/ { in_paths = 1; found = 1; next }
+            !in_paths { next }
+            /^[[:space:]]*$/ { if (!gap) gap = NR; next }
+            {
+              match($0, /^[ \t]*/)
+              lead = substr($0, 1, RLENGTH)
+              indent = RLENGTH
+              first = substr($0, indent + 1, 1)
+              if (lead ~ /\t/) fail(NR, "tab in the indentation")
+              if (first == "#") {
+                if (indent > 4) fail(NR, "comment inside the list")
+                if (!gap) gap = NR
+                next
+              }
+              if (indent <= 4 && first != "-") exit
+              if (gap) fail(gap, "blank line or comment inside the list")
+              if ($0 !~ /^      - [A-Za-z0-9._][A-Za-z0-9._\/*-]*$/) fail(NR, "not of the form \"      - <path>\"")
+              print substr($0, 9)
+              count++
+            }
+            END {
+              if (bad) exit 1
+              if (!found) { printf "%s: no on.push.paths block\n", FILENAME > "/dev/stderr"; exit 1 }
+              if (!count) { printf "%s: the on.push.paths block is empty\n", FILENAME > "/dev/stderr"; exit 1 }
+            }
+          ' "$workflow" > "$RUNNER_TEMP/push-paths"; then
+            echo "::error::on.push.paths in $workflow could not be read (reason above). Every line of the list must be \"      - <path>\": no blank lines, comments, quotes or other indents inside it."
+            exit 1
+          fi
+          printf '%s\n' "${patterns[@]}" > "$RUNNER_TEMP/patterns"
+          if [ ! -s "$RUNNER_TEMP/push-paths" ] || ! diff -u "$RUNNER_TEMP/push-paths" "$RUNNER_TEMP/patterns"; then
+            echo "::error::on.push.paths in $workflow and the patterns in the changes job differ (diff above: - push filter, + changes job). Change them together."
+            exit 1
+          fi
+          for pattern in "${patterns[@]}"; do
+            literal=${pattern%/\*\*}
+            case "$literal" in
+              ''|*[\*\?\[\]\{\}\!\+]*)
+                echo "::error::Unsupported path pattern in the changes job: $pattern (only exact paths and a trailing /** are matched)."
+                exit 1
+                ;;
+            esac
+          done
+
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "$EVENT_NAME event: the push trigger's paths filter already decided; the module jobs run."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::The pull_request event carries no base or head commit."
+            exit 1
+          fi
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "::error::Commit $sha is not in the checkout."
+              exit 1
+            fi
+          done
+          merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          echo "Base $BASE_SHA, head $HEAD_SHA, merge base $merge_base."
+          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed"
+
+          matched=()
+          changed_count=0
+          while IFS= read -r -d '' file; do
+            changed_count=$((changed_count + 1))
+            for pattern in "${patterns[@]}"; do
+              case "$pattern" in
+                */\*\*) [[ "$file" == "${pattern%\*\*}"* ]] || continue ;;
+                *) [[ "$file" == "$pattern" ]] || continue ;;
+              esac
+              matched+=("$file")
+              break
+            done
+          done < "$RUNNER_TEMP/changed"
+
+          echo "The pull request changes $changed_count files; ${#matched[@]} are Avogadro 3D module inputs."
+          if [ "${#matched[@]}" -gt 0 ]; then
+            printf '  %q\n' "${matched[@]}"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Avogadro 3D module inputs changed: native-parity and wasm-build are skipped."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   native-parity:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain that built the committed x86_64
     # Linux helper and its goldens.
     runs-on: ubuntu-22.04
@@ -157,6 +301,8 @@ jobs:
           if-no-files-found: ignore
 
   wasm-build:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # The recipe is packages/avogadro3d-adapter/vendor/BUILD.md; keep the two in step.
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -629,20 +775,57 @@ jobs:
           echo "::error::Pin the emsdk image: set PINNED_EMSDK_IMAGE_DIGEST in packages/avogadro3d-adapter/src/pins.ts to $IMAGE_DIGEST."
           exit 1
 
+  # A required check, so it is never skipped (a skipped job passes a required check): it always
+  # runs and fails unless changes succeeded and either no module input changed or wasm-build
+  # succeeded. A cancelled job counts as failed.
   wasm-pin:
-    needs: wasm-build
+    needs: [changes, wasm-build]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Decide whether to compare the vendored module
+        id: gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUN: ${{ needs.changes.outputs.run }}
+          BUILD_RESULT: ${{ needs.wasm-build.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::The changes job did not succeed (result: ${CHANGES_RESULT:-none}), so it is unknown whether the module must be checked."
+            exit 1
+          fi
+          case "$CHANGES_RUN" in
+            false)
+              echo "No Avogadro 3D module inputs changed: nothing to compare."
+              echo "check=false" >> "$GITHUB_OUTPUT"
+              ;;
+            true)
+              if [ "$BUILD_RESULT" != success ]; then
+                echo "::error::wasm-build did not succeed (result: ${BUILD_RESULT:-none}), so the vendored module cannot be compared with a rebuild."
+                exit 1
+              fi
+              echo "check=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::The changes job gave no run decision (run: '${CHANGES_RUN}')."
+              exit 1
+              ;;
+          esac
+
+      - if: steps.gate.outputs.check == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - if: steps.gate.outputs.check == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: avogadro3d-wasm
           path: _wasm/artifact
 
       - name: Require the vendored bytes from this rebuild
+        if: steps.gate.outputs.check == 'true'
         run: |
           set -euo pipefail
           for file in avogadro3d.js avogadro3d.wasm link-map.txt; do
