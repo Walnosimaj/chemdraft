@@ -15699,6 +15699,46 @@ mod tests {
     }
 
     #[test]
+    fn toolset_recovery_reads_saved_state_without_queued_overlay() {
+        // win-toolbar-fit-edge-cases: only the Windows content fit (resize_toolset_window) overlays
+        // a queued drag position; recovery and restore read the saved file as it is.
+        let source = include_str!("lib.rs");
+        let overlay_call = concat!("content_fit_saved_", "toolset_state(app");
+        let fn_start = |name: &str| {
+            source
+                .find(&format!("\nfn {name}"))
+                .unwrap_or_else(|| panic!("{name} not found"))
+        };
+        let body = |name: &str| {
+            let rest = &source[fn_start(name) + 1..];
+            let end = rest[1..].find("\nfn ").map_or(rest.len(), |at| at + 1);
+            &rest[..end]
+        };
+        let callers: Vec<usize> = source
+            .match_indices(overlay_call)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            callers.len(),
+            1,
+            "one content-fit caller of the queued overlay"
+        );
+        let resize = fn_start("resize_toolset_window(");
+        let next = resize + 1 + source[resize + 1..].find("\nfn ").unwrap();
+        assert!(resize < callers[0] && callers[0] < next);
+        let recover = body("recover_offscreen_toolset_window<");
+        assert!(recover.contains(".then(|| saved_toolset_state(app, label))"));
+        assert!(!recover.contains(overlay_call));
+        for name in [
+            "restore_utility_window<",
+            "restore_utility_labels<",
+            "buffer_utility_recovery_position<",
+        ] {
+            assert!(!body(name).contains(overlay_call), "{name}");
+        }
+    }
+
+    #[test]
     fn main_window_starts_hidden_so_setup_can_place_it_before_showing() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("Tauri config");

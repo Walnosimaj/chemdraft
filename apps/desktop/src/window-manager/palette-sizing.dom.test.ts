@@ -1048,6 +1048,30 @@ describe("palette work-area sizing", () => {
       }
     });
 
+    it.each(["macos", "linux"] as const)("still verifies an earlier target settling after a later failed request on %s", async platform => {
+      // win-toolbar-fit-edge-cases (round 3): the failed-attempt target reset is Windows-only (the
+      // WebView2 refresh failure). Elsewhere the first attempt's frame settles during the second,
+      // failed request and is verified as fitted, as before.
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { live, settle, unmount } = await mountMain({
+        platform, initial: { width: 200, height: 400 }, shouldApply: attempt => attempt > 1
+      });
+      const applyFrame = native.resize.getMockImplementation()!;
+      native.resize.mockImplementation((size: ToolsetWindowSize) => {
+        const target = applyFrame(size);
+        if (native.resize.mock.calls.length === 2) throw new Error("resize request failed");
+        return target;
+      });
+      try {
+        await settle();
+        expect(live()).toEqual({ width: 2600, height: 120 });
+        expect(native.resize).toHaveBeenCalledTimes(2);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        await unmount();
+      }
+    });
+
     it("refits an unchanged Windows shell after a page-only ratio change", async () => {
       const oldQuery = new EventTarget();
       const newQuery = new EventTarget();
