@@ -6657,6 +6657,58 @@ export function isNewNativeTextBox(object: TextObject): boolean {
   return newNativeTextBoxIdentities.has(objectIdentity(object));
 }
 
+/** A text box's frame and sizing mode (absent when the style does not state one), as one state of an open editor left it (H3). */
+export interface NativeTextEditFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sizingMode?: TextObject["style"]["textBoxSizingMode"];
+}
+
+export function nativeTextEditFrame(object: TextObject): NativeTextEditFrame {
+  const { x, y, width, height } = object;
+  return Object.hasOwn(object.style, "textBoxSizingMode")
+    ? { x, y, width, height, sizingMode: object.style.textBoxSizingMode }
+    : { x, y, width, height };
+}
+
+export function sameNativeTextEditFrame(a: NativeTextEditFrame, b: NativeTextEditFrame): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height &&
+    Object.hasOwn(a, "sizingMode") === Object.hasOwn(b, "sizingMode") && a.sizingMode === b.sizingMode;
+}
+
+/**
+ * Put back a text box's frame and sizing mode exactly as recorded, as an undo inside the editor
+ * returns a new box to a state from before it wrapped at the margin (H3).
+ */
+export function restoreNativeTextEditFrame(
+  document: ChemDraftDocument,
+  objectId: string,
+  frame: NativeTextEditFrame
+): ChemDraftDocument {
+  const location = findTextObjectLocation(document, objectId);
+  if (!location || sameNativeTextEditFrame(nativeTextEditFrame(location.object), frame)) {
+    return document;
+  }
+  const { textBoxSizingMode: _sizingMode, ...style } = location.object.style;
+  return applyPatch(
+    document,
+    {
+      op: "updateObject",
+      objectId,
+      changes: {
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+        style: Object.hasOwn(frame, "sizingMode") ? { ...style, textBoxSizingMode: frame.sizingMode } : style
+      }
+    },
+    { now: phase4Timestamp }
+  );
+}
+
 type NativeTextObjectFrame = Pick<TextObject, "x" | "y" | "width" | "height">;
 
 /**

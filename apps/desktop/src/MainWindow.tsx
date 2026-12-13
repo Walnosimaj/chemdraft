@@ -7,7 +7,7 @@ import { buildObjectCanvasMenu, pageCanvasMenu, SET_DEFAULT_ARROW_STYLE_COMMAND_
 import { editRotationEntryField, rotationEntryKeyAction } from "./rotationEntryKeys";
 import {
   effectiveTypedScriptAtCaret, pendingTypedScriptStatus, pendingTypedScriptSurvivesSelection, recordTextEditFormatting, stepTextEditFormatting,
-  toggledPendingTypedScript, typedScriptInsertion, type PendingTypedScript, type TextEditFormattingTimeline
+  toggledPendingTypedScript, typedScriptInsertion, type PendingTypedScript, type TextEditFormattingState, type TextEditFormattingTimeline
 } from "./typedTextScript";
 import { CONTEXT_STEREO_DEADLINE_MS, resolveContextStereo, stereoReadoutRequest } from "./stereoReadout";
 import { cleanUpNativeIdentityRefusal, cleanUpSkipStatus, loadCleanUpStereoReader, waitForCleanUpStereoEngine, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
@@ -807,6 +807,11 @@ import {
   updateNativeTextObjectScriptRange,
   textScriptForTypingAt,
   textObjectFormattingRuns,
+  isNewNativeTextBox,
+  nativeTextEditFrame,
+  restoreNativeTextEditFrame,
+  sameNativeTextEditFrame,
+  type NativeTextEditFrame,
   updateNativeTextObjectStyle,
   updateNativeTextObjectStyleRange,
   convertNativeTextObjectToAtomResult,
@@ -1689,6 +1694,40 @@ function molecularInspectorSubject(molecule: MoleculeObject, document: ChemDraft
       ...(display?.bondStyle && (isDativeBond({ ...bond, display }) || ["wedge", "hashed", "wavy"].includes(display.bondStyle))
         ? { display: { bondStyle: display.bondStyle } } : {}) }))
   }, document) + JSON.stringify([molecule.structureFormat, molecule.structure]);
+}
+
+/**
+ * One step of an open editor's own undo stack, with the frame and sizing mode a new box had at that
+ * step (docs/plans/textbox-behavior.md H3). Frames are kept by step, never by text, so the same text
+ * reached twice (typed, then deleted back to) has two records and neither overwrites the other.
+ * Only new boxes keep a frame: every other box is re-measured on an undo, as before.
+ */
+type TextEditState = TextEditFormattingState & { frame?: NativeTextEditFrame };
+
+function textEditStateFrame(object: TextObject): NativeTextEditFrame | undefined {
+  return isNewNativeTextBox(object) ? nativeTextEditFrame(object) : undefined;
+}
+
+/**
+ * The timeline with `current` (the box as the document holds it now) at its present step. A frame
+ * change since the last text step (a handle resize, a new font size) is no text edit, so no text undo
+ * or redo may take it back: the present step takes the new frame, and every other step forgets its
+ * frame and is re-measured from the box as it then is.
+ */
+function textEditTimelineWithCurrentFrame(
+  timeline: TextEditFormattingTimeline | undefined,
+  objectId: string,
+  current: TextEditState
+): TextEditFormattingTimeline | undefined {
+  const present = timeline?.objectId === objectId ? timeline.states[timeline.index] as TextEditState | undefined : undefined;
+  if (!timeline || !present?.frame || !current.frame || present.text !== current.text ||
+    sameNativeTextEditFrame(present.frame, current.frame)) {
+    return timeline;
+  }
+  return {
+    ...timeline,
+    states: timeline.states.map((state, index) => index === timeline.index ? current : { ...state, frame: undefined })
+  };
 }
 
 export function MainWindow({
@@ -8855,22 +8894,42 @@ export function MainWindow({
     const previous = findDocumentObject(documentRef.current, objectId);
     const previousText = previous?.type === "text" ? normalizeTextLineBreaks(previous.text) : undefined;
     const nextText = normalizeTextLineBreaks(text);
-    const before = previous?.type === "text" && previousText !== undefined
-      ? { text: previousText, spans: textObjectFormattingRuns(previous), pending: pendingTypedScriptRef.current }
+    const before: TextEditState | undefined = previous?.type === "text" && previousText !== undefined
+      ? { text: previousText, spans: textObjectFormattingRuns(previous), pending: pendingTypedScriptRef.current,
+        frame: textEditStateFrame(previous) }
       : undefined;
+    const timeline = before
+      ? textEditTimelineWithCurrentFrame(textEditFormattingRef.current, objectId, before)
+      : textEditFormattingRef.current;
     // The textarea's own undo and redo put back only characters. Return to the formatting runs
-    // (and the script pending at the caret) that state had when the edit left it.
+    // (and the script pending at the caret) that state had when the edit left it, and a new box to
+    // the frame and sizing mode it had then (H3): re-measured, a box that wrapped at the margin would
+    // stay fixed-width there.
     const historyDirection = change?.inputType === "historyUndo" ? "undo"
       : change?.inputType === "historyRedo" ? "redo" : undefined;
     const historyStep = historyDirection && before
-      ? stepTextEditFormatting(textEditFormattingRef.current, objectId, historyDirection, before, nextText)
+      ? stepTextEditFormatting(timeline, objectId, historyDirection, before, nextText)
       : undefined;
     if (historyStep) {
+      const { frame, spans, pending } = historyStep.state as TextEditState;
       textEditFormattingRef.current = historyStep.timeline;
-      setPendingTypedScript(historyStep.state.pending);
-      if (replacePresentDocument((current) =>
-        updateNativeTextObjectText(current, objectId, text, originalFrame, undefined, historyStep.state.spans), false, undefined, true)) {
+      setPendingTypedScript(pending);
+      const stepped: { edited?: DocumentObject } = {};
+      if (replacePresentDocument((current) => {
+        const restored = updateNativeTextObjectText(current, objectId, text, originalFrame, undefined, spans);
+        const next = frame ? restoreNativeTextEditFrame(restored, objectId, frame) : restored;
+        stepped.edited = findDocumentObject(next, objectId);
+        return next;
+      }, false, undefined, true)) {
         reconcileSavedDocumentDirtyState();
+      }
+      // A step that had forgotten its frame (re-measured) records the frame it landed on.
+      const landed = stepped.edited?.type === "text" ? textEditStateFrame(stepped.edited) : undefined;
+      if (!frame && landed) {
+        const { states, index } = historyStep.timeline;
+        textEditFormattingRef.current = {
+          ...historyStep.timeline, states: states.map((state, at) => at === index ? { ...state, frame: landed } : state)
+        };
       }
       return;
     }
@@ -8899,8 +8958,10 @@ export function MainWindow({
     }
     const { edited } = result;
     if (before && edited?.type === "text" && nextText !== before.text) {
-      textEditFormattingRef.current = recordTextEditFormatting(textEditFormattingRef.current, objectId, before,
-        { text: nextText, spans: textObjectFormattingRuns(edited), pending: pendingTypedScriptRef.current });
+      const after: TextEditState = {
+        text: nextText, spans: textObjectFormattingRuns(edited), pending: pendingTypedScriptRef.current, frame: textEditStateFrame(edited)
+      };
+      textEditFormattingRef.current = recordTextEditFormatting(timeline, objectId, before, after);
     }
   }, [reconcileSavedDocumentDirtyState, replacePresentDocument, setPendingTypedScript]);
 
