@@ -55,6 +55,7 @@ import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
 import { CLEAN_UP_STEREO_READER_UNAVAILABLE, CleanUpStereoEngineTimeoutError, cleanUpDrawingMayCarryStereo, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
 import { pasteOutsideMolText, type OutsideMolPasteKit } from "./outsideMolPaste";
 import { nativeDocumentExportWarnings, nativeMoleculeExportWarnings } from "@chemdraft/document-workflow-core";
+import { objectIdentity, type ObjectIdentity } from "@chemdraft/chem-core";
 import {
   ATOM_MAPS_NOT_KEPT_NOTICE, ATOM_MAPS_NOT_KEPT_OPEN_CODE, atomMapsDroppedMessage, atomMapsNotKeptOpenWarnings, molfileAtomMapNumbers,
   moleculeSourceHasAtomMaps, pushAtomMapsDroppedWarning
@@ -294,7 +295,7 @@ import {
   findSingleCycleAtomIds,
   firstPage,
   insertNativeReactionArrow,
-  insertNativeTextObject,
+  insertNativeTextObject as insertCoreNativeTextObject,
   longestNativePath,
   moleculeGeometryFromAtoms,
   moleculeObjectChanges,
@@ -352,7 +353,6 @@ export {
   createNativeTextObject,
   createSmilesMolecule,
   insertNativeReactionArrow,
-  insertNativeTextObject,
   insertSmilesMolecule,
   nativeAtomLabelContextInMolecule,
   nativeAtomValidationState,
@@ -5644,7 +5644,7 @@ export function insertNativeSymbolGlyph(
   // A stamp lands centred on the click, the way brackets and art shapes do. Plain text keeps the
   // click as its top-left instead, because that is where its caret starts.
   const size = nativeTextObjectSizeForText(glyph, textStyleToObjectStyle(style));
-  return insertNativeTextObject(
+  return insertCoreNativeTextObject(
     document,
     { x: point.x - size.width / 2, y: point.y - size.height / 2 },
     glyph,
@@ -6457,7 +6457,7 @@ export function applyClipboardPastePayload(
   }
 
   if (payload.kind === "plain-text") {
-    const nextDocument = insertNativeTextObject(document, point, payload.text, textStyle);
+    const nextDocument = insertCoreNativeTextObject(document, point, payload.text, textStyle);
     const selected = getSelectedTextObject(nextDocument);
     return {
       document: nextDocument,
@@ -6625,6 +6625,183 @@ export function getSelectedTextObject(document: ChemDraftDocument): TextObject |
   return object?.type === "text" ? object : undefined;
 }
 
+/**
+ * Text boxes the user placed with the Text tool in this session (docs/plans/textbox-behavior.md H3):
+ * only these wrap at the page's right margin when typed past it. A box is known by its host-owned
+ * object identity (chem-core `objectIdentity`), which lives only in memory: it is never saved, so a
+ * box loaded from a file, pasted, duplicated or imported (CDX/CDXML) gets a fresh identity and is
+ * not new, while an edit, a move, undo and redo keep the box's identity and so its "new" mark.
+ */
+const newNativeTextBoxIdentities = new Set<ObjectIdentity>();
+
+/**
+ * Place a new text box with the Text tool, selected, and mark it new (H3). The desktop's text
+ * placement; pasted text and symbol stamps use the core insertion and are not marked.
+ */
+export function insertNativeTextObject(
+  document: ChemDraftDocument,
+  point: PagePoint,
+  text = "Text",
+  style: Partial<NativeTextStyle> = {}
+): ChemDraftDocument {
+  const next = insertCoreNativeTextObject(document, point, text, style);
+  const inserted = getSelectedTextObject(next);
+  if (inserted) {
+    newNativeTextBoxIdentities.add(objectIdentity(inserted));
+  }
+  return next;
+}
+
+/** Whether `object` is a text box the user placed in this session (H3). */
+export function isNewNativeTextBox(object: TextObject): boolean {
+  return newNativeTextBoxIdentities.has(objectIdentity(object));
+}
+
+type NativeTextObjectFrame = Pick<TextObject, "x" | "y" | "width" | "height">;
+
+/**
+ * Steps per pixel for an auto box's anchor shift: 2^30, about 1e-9 px per step, well inside the
+ * anchor's own precision. A multiple of 2^-30 added to a coordinate below 2^23 px is exact unless
+ * the sum crosses a power of two upward.
+ */
+const nativeTextAnchorShiftSteps = 2 ** 30;
+
+/** The power-of-two band of `value`'s magnitude: e for 2^e <= |value| < 2^(e+1). */
+function binaryExponent(value: number): number {
+  const magnitude = Math.abs(value);
+  if (magnitude === 0) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  let exponent = Math.floor(Math.log2(magnitude));
+  if (2 ** exponent > magnitude) {
+    exponent -= 1;
+  } else if (2 ** (exponent + 1) <= magnitude) {
+    exponent += 1;
+  }
+  return exponent;
+}
+
+/**
+ * `value`, moved from `previous` by an anchor shift. When the move came down past a power of two
+ * and `value` is within two units in the last place of a value with at most six decimals, that
+ * value instead: the bit an earlier move up past that power of two lost.
+ */
+function nativeTextCoordinateWithoutRoundoff(previous: number, value: number): number {
+  const exponent = binaryExponent(value);
+  if (exponent >= binaryExponent(previous)) {
+    return value;
+  }
+  const decimal = Math.round(value * 1e6) / 1e6;
+  return Math.abs(value - decimal) <= 2 * 2 ** (exponent - 52) ? decimal : value;
+}
+
+/**
+ * The frame a text box takes for `text` and `spans`, measured from its stored frame and sizing mode.
+ * A fixed-width box keeps its x, y and width (never capped by the page) and re-measures its height;
+ * a fixed-size box also keeps its height. An auto box re-measures both, capped at the page edge, and
+ * moves so its rotated baseline anchor stays put. With `wrapAtMargin`, an auto box whose line
+ * passes the page's right margin becomes fixed-width at the margin and wraps there (H3, new boxes).
+ */
+function nativeTextObjectMeasuredFrame(
+  object: TextObject,
+  page: DocumentPage,
+  text: string,
+  spans: TextSpan[],
+  options: { originalFrame?: NativeTextObjectFrame; wrapAtMargin?: boolean } = {}
+): NativeTextObjectFrame & { wrapsAtMargin: boolean } {
+  const fixedWidth = object.style.textBoxSizingMode === "fixed-width" || object.style.textBoxSizingMode === "fixed-size";
+  const fixedSize = object.style.textBoxSizingMode === "fixed-size";
+  const minimumHeight = nativeTextObjectMinimumDimensions.height;
+  if (fixedWidth) {
+    // The box's own width is never capped by the page: a rotated box flush to the right edge has
+    // its unrotated x + width past the page, and capping it shrank the box on its next edit.
+    const size = nativeTextObjectSizeForText(text, object.style, {
+      spans,
+      width: object.width,
+      height: fixedSize ? object.height : undefined,
+      maxWidth: Number.POSITIVE_INFINITY,
+      maxHeight: fixedSize ? Math.max(minimumHeight, page.height - object.y) : undefined
+    });
+    return { x: object.x, y: object.y, ...size, wrapsAtMargin: false };
+  }
+
+  const frame = { ...object, x: 0, y: 0 };
+  // The height is never capped at the page bottom (H2): the box reaches past it instead. Auto
+  // width never wraps (H3), so its height does not depend on the width the page leaves it.
+  const contentHeight = nativeTextObjectSizeForText(text, object.style, { spans }).height;
+  const limits = textAutoSizePageLimits(object, page, minimumHeight, contentHeight);
+  let size = nativeTextObjectSizeForText(text, object.style, { spans, maxWidth: limits.maxWidth });
+  let resizedStyle = object.style;
+  let wrapsAtMargin = false;
+  if (options.wrapAtMargin) {
+    const naturalWidth = nativeTextObjectSizeForText(text, object.style, { spans, maxWidth: Number.POSITIVE_INFINITY }).width;
+    // The room left of the right margin, as the auto width's own page limit measures it (rotation
+    // and alignment included). A box placed inside the margin falls back to the page edge.
+    const marginWidth = textAutoSizePageLimits(object,
+      { width: page.width - pageMarginFromLayout(page.layout).right, height: page.height },
+      minimumHeight, contentHeight).maxWidth;
+    const wrapWidth = marginWidth >= nativeTextObjectMinimumDimensions.width ? marginWidth : limits.maxWidth;
+    if (wrapWidth >= nativeTextObjectMinimumDimensions.width && naturalWidth > wrapWidth) {
+      resizedStyle = { ...object.style, textBoxSizingMode: "fixed-width" };
+      size = nativeTextObjectSizeForText(text, resizedStyle, { spans, width: wrapWidth, maxWidth: Number.POSITIVE_INFINITY });
+      wrapsAtMargin = true;
+    }
+  }
+
+  // The same size keeps the frame exactly: `x + a - a` need not give back `x` in floating point.
+  if (!wrapsAtMargin && size.width === object.width && size.height === object.height) {
+    return { x: object.x, y: object.y, ...size, wrapsAtMargin };
+  }
+
+  // The SVG baseline rotates around the frame center, which moves when either dimension changes.
+  const resizedFrame = { ...frame, ...size, style: resizedStyle };
+  const anchor = transformPointForObject(frame, planTextObjectPlacement(frame));
+  const resizedAnchor = transformPointForObject(resizedFrame, planTextObjectPlacement(resizedFrame));
+  // The shift is rounded to a dyadic step, symmetrically about zero. Resizing back (a format
+  // toggled off) then shifts by exactly the negated amount, and adding a multiple of that step to
+  // a coordinate is exact (see nativeTextAnchorShiftSteps), so the box returns to its old x and y
+  // bit for bit. The step is far below anything drawn.
+  const reversibleShift = (shift: number) =>
+    Math.sign(shift) * Math.round(Math.abs(shift) * nativeTextAnchorShiftSteps) / nativeTextAnchorShiftSteps;
+  let x = object.x + reversibleShift(anchor.x - resizedAnchor.x);
+  let y = object.y + reversibleShift(anchor.y - resizedAnchor.y);
+  // A shift below a millionth of a pixel is roundoff: keep the stored value exactly.
+  if (Math.abs(x - object.x) < 1e-6) x = object.x;
+  if (Math.abs(y - object.y) < 1e-6) y = object.y;
+  // The sum is inexact only when it moves a coordinate up past a power of two, where its last
+  // bit can be lost (127.29 shifted past 128), so the way back comes down one bit off. On a way
+  // down past a power of two, a coordinate that far from a value with at most six decimals (a
+  // typed or rounded one, such as 127.29) is snapped to it.
+  x = nativeTextCoordinateWithoutRoundoff(object.x, x);
+  y = nativeTextCoordinateWithoutRoundoff(object.y, y);
+  // Returning to the original frame should not create an undo entry for floating-point roundoff.
+  const originalFrame = options.originalFrame;
+  if (originalFrame && size.width === originalFrame.width && size.height === originalFrame.height &&
+      Math.abs(x - originalFrame.x) < 1e-9 && Math.abs(y - originalFrame.y) < 1e-9) {
+    ({ x, y } = originalFrame);
+  }
+  return { x, y, ...size, wrapsAtMargin };
+}
+
+/**
+ * The frame changes a run format needs (H1): re-measured from the new runs, but only when they
+ * measure differently from the old ones. A format that changes nothing about size (a color, say)
+ * leaves the stored frame alone, so an imported box whose stored size differs from the estimate
+ * keeps it.
+ */
+function nativeTextObjectFrameChangesForRuns(
+  object: TextObject,
+  page: DocumentPage,
+  spans: TextSpan[]
+): Partial<NativeTextObjectFrame> {
+  const before = nativeTextObjectMeasuredFrame(object, page, object.text, textObjectSpansForWorkflow(object));
+  const after = nativeTextObjectMeasuredFrame(object, page, object.text, spans);
+  if (before.width === after.width && before.height === after.height) {
+    return {};
+  }
+  return { x: after.x, y: after.y, width: after.width, height: after.height };
+}
+
 export function updateNativeTextObjectText(
   document: ChemDraftDocument,
   objectId: string,
@@ -6661,37 +6838,9 @@ export function updateNativeTextObjectText(
     ? updateTextObjectSpansInRange({ ...object, text, spans: changedSpans }, typedScript.range,
       (span) => ({ ...span, script: typedScript.script }))
     : changedSpans;
-  const fixedWidth = object.style.textBoxSizingMode === "fixed-width" || object.style.textBoxSizingMode === "fixed-size";
-  const fixedSize = object.style.textBoxSizingMode === "fixed-size";
-  const frame = { ...object, x: 0, y: 0 };
-  const placement = planTextObjectPlacement(frame);
-  const minimumHeight = nativeTextObjectMinimumDimensions.height;
-  // The height is never capped at the page bottom (H2): the box reaches past it instead. Auto
-  // width never wraps (H3), so its height does not depend on the width the page leaves it.
-  const limits = fixedWidth ? undefined : textAutoSizePageLimits(object, page, minimumHeight,
-    nativeTextObjectSizeForText(text, object.style, { spans }).height);
-  const size = nativeTextObjectSizeForText(text, object.style, {
-    spans,
-    width: fixedWidth ? object.width : undefined,
-    height: fixedSize ? object.height : undefined,
-    maxWidth: limits?.maxWidth ?? page.width - object.x,
-    maxHeight: fixedSize ? Math.max(minimumHeight, page.height - object.y) : undefined
-  });
-
-  let { x, y } = object;
-  if (!fixedWidth) {
-    // The SVG baseline rotates around the frame center, which moves when either dimension changes.
-    const resizedFrame = { ...frame, ...size };
-    const anchor = transformPointForObject(frame, placement);
-    const resizedAnchor = transformPointForObject(resizedFrame, planTextObjectPlacement(resizedFrame));
-    x += anchor.x - resizedAnchor.x;
-    y += anchor.y - resizedAnchor.y;
-    // Returning to the original frame should not create an undo entry for floating-point roundoff.
-    if (originalFrame && size.width === originalFrame.width && size.height === originalFrame.height &&
-        Math.abs(x - originalFrame.x) < 1e-9 && Math.abs(y - originalFrame.y) < 1e-9) {
-      ({ x, y } = originalFrame);
-    }
-  }
+  // A box the user placed in this session wraps at the page's right margin once typed past it (H3).
+  const frame = nativeTextObjectMeasuredFrame(object, page, text, spans,
+    { originalFrame, wrapAtMargin: isNewNativeTextBox(object) });
 
   return applyPatch(
     document,
@@ -6700,11 +6849,12 @@ export function updateNativeTextObjectText(
       objectId,
       changes: {
         text,
-        x,
-        y,
-        width: size.width,
-        height: size.height,
-        spans
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+        spans,
+        ...(frame.wrapsAtMargin ? { style: { ...object.style, textBoxSizingMode: "fixed-width" } } : {})
       }
     },
     { now: phase4Timestamp }
@@ -6788,7 +6938,9 @@ export function updateNativeTextObjectStyle(
     spans: spans ?? object.spans,
     width: fixedWidth ? object.width : undefined,
     height: fixedSize ? object.height : undefined,
-    maxWidth: Math.max(nativeTextObjectMinimumDimensions.width, page.width - object.x),
+    // A fixed-width box keeps its own width: the page never caps it (a rotated box flush to the
+    // right edge has its unrotated x + width past the page).
+    maxWidth: fixedWidth ? Number.POSITIVE_INFINITY : Math.max(nativeTextObjectMinimumDimensions.width, page.width - object.x),
     maxHeight: Math.max(nativeTextObjectMinimumDimensions.height, page.height - object.y)
   });
   return applyPatch(
@@ -6823,6 +6975,9 @@ export function updateNativeTextObjectScript(
   // An older CRLF object is stored with LF, its runs on the same characters (N1).
   const object = textObjectWithNormalizedLineBreaks(location.object);
   const spans = textObjectSpansForWorkflow(object);
+  const scriptSpans = spans.length > 0
+    ? normalizeTextSpans(spans.map(span => ({ ...span, script })))
+    : [{ text: object.text, script, style: {} }];
 
   return applyPatch(
     document,
@@ -6831,9 +6986,9 @@ export function updateNativeTextObjectScript(
       objectId,
       changes: {
         ...(object === location.object ? {} : { text: object.text }),
-        spans: spans.length > 0
-          ? normalizeTextSpans(spans.map(span => ({ ...span, script })))
-          : [{ text: object.text, script, style: {} }]
+        spans: scriptSpans,
+        // Smaller script glyphs, or a subscript reaching below the line, change the box's size (H1).
+        ...nativeTextObjectFrameChangesForRuns(object, location.page, scriptSpans)
       }
     },
     { now: phase4Timestamp }
@@ -6883,7 +7038,11 @@ export function updateNativeTextObjectScriptRange(
     {
       op: "updateObject",
       objectId,
-      changes: object === location.object ? { spans } : { text: object.text, spans }
+      changes: {
+        ...(object === location.object ? {} : { text: object.text }),
+        spans,
+        ...nativeTextObjectFrameChangesForRuns(object, location.page, spans)
+      }
     },
     { now: phase4Timestamp }
   );
@@ -6915,7 +7074,12 @@ export function updateNativeTextObjectStyleRange(
     {
       op: "updateObject",
       objectId,
-      changes: object === location.object ? { spans } : { text: object.text, spans }
+      changes: {
+        ...(object === location.object ? {} : { text: object.text }),
+        spans,
+        // A larger font or a bolder run can add a wrapped line; a color leaves the size alone.
+        ...nativeTextObjectFrameChangesForRuns(object, location.page, spans)
+      }
     },
     { now: phase4Timestamp }
   );
