@@ -1295,9 +1295,10 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
 }
 
 /** Request a fit and get the physical client size to verify, or null if the window is minimized.
- * Windows: `rescaled` marks a fit that follows a page-ratio change (a live Text size or display
- * scale change). Native placement then moves a toolbar that grew past its work area back inside,
- * unless it already ran past before it grew (resize_toolset_window). */
+ * Windows: `rescaled` marks a fit that follows a page-ratio change (a live Text size change).
+ * Native placement then moves a toolbar that grew past its work area back inside, unless it already
+ * ran past before it grew (resize_toolset_window). A display-scale change is not covered: Windows
+ * has already resized the window for its new DPI, so native judges the grown size as the old one. */
 export async function fitCurrentPaletteWindow(
   size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean }
 ): Promise<ToolsetWindowSize | null> {

@@ -184,7 +184,10 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const recover = nativeSource.split("#[cfg(windows)]\nfn recover_offscreen_toolset_window<")[1]
       ?.split("fn persisted_toolset_position<")[0] ?? "";
-    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*ToolsetFrameOrigin::Physical\([\s\S]*panel_full_size::apply\(&window, placement,/);
+    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*plan_windows_toolset_recovery\([\s\S]*position: physical,[\s\S]*panel_full_size::apply\(&window, placement,/);
+    const plan = nativeSource.split("fn plan_windows_toolset_recovery(")[1]
+      ?.split("fn recover_offscreen_toolset_window<")[0] ?? "";
+    expect(plan).toMatch(/ToolsetFrameOrigin::Physical\(physical, scale\)/);
   });
 
   it("samples the visible native palette instead of persisting queued move coordinates", () => {

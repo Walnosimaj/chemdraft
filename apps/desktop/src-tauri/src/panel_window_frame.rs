@@ -404,15 +404,19 @@ const RESCALE_INSIDE_TOLERANCE: f64 = 1.0;
 /// `previous_size` lay inside `area`, and at the size `placement` gives it no longer does, move it
 /// up/left just far enough to fit ([`fit_frame_in_work_area`]; one larger than the work area starts
 /// at its top-left). A palette that already ran past the work area before it grew (the user left it
-/// partly off-screen) keeps its place.
+/// partly off-screen) keeps its place. Like every other move ChemDraft makes, the move keeps the
+/// palette's title strip (its grip rail and close control) out from under `toolbar`, the Main
+/// toolbar ([`super::toolset_fit::frame_clear_of_toolbar`], as the Windows recovery does).
 ///
 /// `position` and `previous_size` are physical, in `placement.scale`, like `placement`; `area` is
-/// that monitor's logical work area. The result is a physical outer position.
+/// that monitor's logical work area and `toolbar` is in the same logical space. The result is a
+/// physical outer position.
 pub(super) fn toolset_position_after_rescale(
     position: (i32, i32),
     previous_size: (u32, u32),
     placement: &Placement,
     area: ScreenRect,
+    toolbar: Option<ScreenRect>,
 ) -> Option<(i32, i32)> {
     let scale = placement.scale;
     if !scale.is_finite() || scale <= 0.0 || previous_size.0 == 0 || previous_size.1 == 0 {
@@ -442,6 +446,25 @@ pub(super) fn toolset_position_after_rescale(
         return None;
     }
     let fitted = fit_frame_in_work_area(after, area, (width, height))?;
+    let fitted = ToolsetWindowPosition {
+        x: fitted.x,
+        y: fitted.y,
+    };
+    let fitted = match toolbar {
+        Some(toolbar) => {
+            super::toolset_fit::frame_clear_of_toolbar(
+                fitted,
+                (width, height),
+                false,
+                area,
+                toolbar,
+                super::TOOLSET_TITLE_HEIGHT,
+                0.0,
+            )
+            .0
+        }
+        None => fitted,
+    };
     let moved = tauri::LogicalPosition::new(fitted.x, fitted.y).to_physical::<i32>(scale);
     ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
 }
@@ -1191,7 +1214,13 @@ mod tests {
         // 268 high ends at 2068, past it. It moves up just enough, and keeps its x.
         let placement = rescaled_text_toolbar((400, 1800));
         assert_eq!(
-            toolset_position_after_rescale((400, 1800), (1069, 224), &placement, rescale_area()),
+            toolset_position_after_rescale(
+                (400, 1800),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                None
+            ),
             Some((400, 2064 - 268))
         );
         // Past the right edge too: it moves left just enough as well.
@@ -1201,7 +1230,8 @@ mod tests {
                 (3840 - 1100, 1800),
                 (1069, 224),
                 &placement,
-                rescale_area()
+                rescale_area(),
+                None
             ),
             Some((3840 - 1282, 2064 - 268))
         );
@@ -1211,8 +1241,44 @@ mod tests {
             ..rescaled_text_toolbar((400, 100))
         };
         assert_eq!(
-            toolset_position_after_rescale((400, 100), (1069, 1800), &placement, rescale_area()),
+            toolset_position_after_rescale(
+                (400, 100),
+                (1069, 1800),
+                &placement,
+                rescale_area(),
+                None
+            ),
             Some((400, 0))
+        );
+    }
+
+    #[test]
+    fn a_rescale_move_keeps_the_title_strip_out_from_under_the_main_toolbar() {
+        // Moving up just enough (y 898 logical) would put the grip rail and close control under a
+        // Main toolbar at y 880-920. There is no room below it, so the toolbar goes above it.
+        let placement = rescaled_text_toolbar((400, 1800));
+        let main = rect(300.0, 880.0, 1000.0, 40.0);
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 1800),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                Some(main)
+            ),
+            Some((400, (880 - 134) * 2))
+        );
+        // A Main toolbar clear of the moved title strip changes nothing.
+        let main = rect(300.0, 0.0, 1000.0, 40.0);
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 1800),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                Some(main)
+            ),
+            Some((400, 2064 - 268))
         );
     }
 
@@ -1221,19 +1287,37 @@ mod tests {
         // Before: 224 high at y 1900 already ended at 2124, past the 2064 work area.
         let placement = rescaled_text_toolbar((400, 1900));
         assert_eq!(
-            toolset_position_after_rescale((400, 1900), (1069, 224), &placement, rescale_area()),
+            toolset_position_after_rescale(
+                (400, 1900),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                None
+            ),
             None
         );
         // Partly off the left edge.
         let placement = rescaled_text_toolbar((-200, 1800));
         assert_eq!(
-            toolset_position_after_rescale((-200, 1800), (1069, 224), &placement, rescale_area()),
+            toolset_position_after_rescale(
+                (-200, 1800),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                None
+            ),
             None
         );
         // A grown toolbar that still fits stays where it is.
         let placement = rescaled_text_toolbar((400, 400));
         assert_eq!(
-            toolset_position_after_rescale((400, 400), (1069, 224), &placement, rescale_area()),
+            toolset_position_after_rescale(
+                (400, 400),
+                (1069, 224),
+                &placement,
+                rescale_area(),
+                None
+            ),
             None
         );
     }

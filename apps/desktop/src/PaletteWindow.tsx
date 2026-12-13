@@ -205,6 +205,10 @@ export function PaletteWindow({
   const settlingBeforeForwardRef = useRef(false);
   const lastLoggedSizeRef = useRef<string>("");
   const sizeAnimationFrameRef = useRef<number | undefined>(undefined);
+  // Windows: the page ratio of the last fit native accepted. Kept outside the sizing effect, so an
+  // effect restart (a fallback size or the color picker) cannot lose a ratio change it had not
+  // fitted yet.
+  const fittedRatioRef = useRef<number | undefined>(undefined);
   const compoundLayoutSettings = useCompoundLayoutSettings();
   const compoundLayoutsEnabled = compoundLayoutSettings.enabled;
   const [unfilteredToolsetRegistry, setToolsetRegistry] = useState(() => initialRegistry ?? desktopToolsetRegistry);
@@ -632,10 +636,11 @@ export function PaletteWindow({
     let verifiedFit: { key: string; target: ToolsetWindowSize } | undefined;
     let failedKey: string | undefined;
     let handledPlacementKey: string | undefined;
-    // Windows: the page ratio of the last fit native accepted. A fit at another ratio follows a UI
-    // scale change (Text size or display scale), and says so, so native placement can bring a
-    // toolbar that grew past its work area back inside it.
-    let fittedRatio: number | undefined;
+    // Windows: a fit at another page ratio than the last accepted one (fittedRatioRef) follows a
+    // live Text size change, and says so (`rescaled`), so native placement can bring a toolbar that
+    // grew past its work area back inside it. A display-scale change moves the ratio too, but
+    // Windows has already resized the window for its new DPI by then, so native sees the grown size
+    // as the size before and does not move the toolbar.
     const readClientSize = () => currentPaletteWindowSize().catch(() => undefined);
     const applySize = async () => {
       if (disposed) return;
@@ -717,6 +722,7 @@ export function PaletteWindow({
         let live: ToolsetWindowSize | undefined;
         let nativeFits = false;
         let resizeError: string | undefined;
+        const fittedRatio = fittedRatioRef.current;
         const rescaled = pageRatio !== undefined && fittedRatio !== undefined && pageRatio !== fittedRatio;
         const windowsSizing = pageRatio === undefined ? undefined
           : rescaled ? { pixelRatio: pageRatio, rescaled } : { pixelRatio: pageRatio };
@@ -725,7 +731,7 @@ export function PaletteWindow({
             const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
             if (!requested) return; // Minimized. A restore or work-area event can try again.
             target = requested;
-            if (pageRatio !== undefined) fittedRatio = pageRatio;
+            if (pageRatio !== undefined) fittedRatioRef.current = pageRatio;
             resizeError = undefined;
           } catch (error) {
             resizeError = String(error).replace(/\s+/g, " ");

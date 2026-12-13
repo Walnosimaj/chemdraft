@@ -46,12 +46,22 @@ pub(crate) enum FitEventDecision {
 
 /// Fitted palettes by window label, until the user moves or resizes them or ChemDraft restores
 /// their saved frame.
-#[derive(Debug, Default)]
+/// A palette ChemDraft moved because a UI scale change grew it past its work area, in physical
+/// pixels ([`ToolsetFitMemory::set_rescaled_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RescaledFrom {
+    /// Its client size before the rescale grew it.
+    pub size: (u32, u32),
+    /// The outer position the move started from: the user's saved position, or for a palette with
+    /// none saved (never dragged), where it was before ChemDraft moved it.
+    pub position: (i32, i32),
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ToolsetFitMemory {
     frames: HashMap<String, FittedFrame>,
-    /// The client size (physical) a fitted palette had before a UI scale change grew it past its
-    /// work area, for palettes ChemDraft moved because of that ([`Self::set_rescaled_from`]).
-    rescaled_from: HashMap<String, (u32, u32)>,
+    /// Fitted palettes ChemDraft moved for a UI scale change ([`Self::set_rescaled_from`]).
+    rescaled_from: HashMap<String, RescaledFrom>,
 }
 
 impl ToolsetFitMemory {
@@ -70,16 +80,17 @@ impl ToolsetFitMemory {
     }
 
     /// Remember the size a fitted palette had at the user's position before a UI scale change
-    /// grew it, so later fits from that saved position judge it at that size: it stays moved while
-    /// the grown frame does not fit there, and goes back once it does. Ignored for a palette that
-    /// is not fitted, and kept until the palette is forgotten or the user moves or resizes it.
-    pub fn set_rescaled_from(&mut self, label: &str, size: (u32, u32)) {
+    /// grew it, and that position, so later fits and recoveries (content fit, dialog restore,
+    /// reopen) start from there and judge it at that size: it stays moved while the grown frame
+    /// does not fit there, and goes back once it does. Ignored for a palette that is not fitted,
+    /// and kept until the palette is forgotten or the user moves or resizes it.
+    pub fn set_rescaled_from(&mut self, label: &str, rescaled: RescaledFrom) {
         if self.is_fitted(label) {
-            self.rescaled_from.insert(label.to_string(), size);
+            self.rescaled_from.insert(label.to_string(), rescaled);
         }
     }
 
-    pub fn rescaled_from(&self, label: &str) -> Option<(u32, u32)> {
+    pub fn rescaled_from(&self, label: &str) -> Option<RescaledFrom> {
         self.frames
             .contains_key(label)
             .then(|| self.rescaled_from.get(label).copied())
@@ -389,11 +400,16 @@ mod tests {
         assert!(!memory.is_fitted("toolset-a"));
     }
 
+    const RESCALED: RescaledFrom = RescaledFrom {
+        size: (1069, 224),
+        position: (400, 1800),
+    };
+
     #[test]
     fn the_size_before_a_rescale_is_kept_only_while_the_palette_is_fitted() {
         let mut memory = ToolsetFitMemory::default();
         // Not fitted: nothing to remember.
-        memory.set_rescaled_from("toolset-a", (1069, 224));
+        memory.set_rescaled_from("toolset-a", RESCALED);
         assert_eq!(memory.rescaled_from("toolset-a"), None);
 
         // Text 125% -> 150% moved the toolbar up from 400,1800 to 400,1796.
@@ -401,14 +417,14 @@ mod tests {
             "toolset-a",
             frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
         );
-        memory.set_rescaled_from("toolset-a", (1069, 224));
-        assert_eq!(memory.rescaled_from("toolset-a"), Some((1069, 224)));
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
         // A later fit recording a new frame keeps it.
         memory.record(
             "toolset-a",
             frame((400, 1796), (400, 1700), (1282, 268), (1282, 364)),
         );
-        assert_eq!(memory.rescaled_from("toolset-a"), Some((1069, 224)));
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
         // The user's own drag makes the frame theirs: forget it.
         assert_eq!(
             memory.moved("toolset-a", (100, 100)),
@@ -420,7 +436,7 @@ mod tests {
             "toolset-a",
             frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
         );
-        memory.set_rescaled_from("toolset-a", (1069, 224));
+        memory.set_rescaled_from("toolset-a", RESCALED);
         assert_eq!(
             memory.resized("toolset-a", (900, 268)),
             FitEventDecision::PersistFrame
@@ -431,7 +447,7 @@ mod tests {
             "toolset-a",
             frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
         );
-        memory.set_rescaled_from("toolset-a", (1069, 224));
+        memory.set_rescaled_from("toolset-a", RESCALED);
         memory.forget("toolset-a");
         memory.record(
             "toolset-a",
