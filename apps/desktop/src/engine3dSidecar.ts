@@ -67,10 +67,10 @@ export interface Engine3dSessionHandle {
 }
 
 /**
- * How the session functions reach the 3D engine. The Tauri transport sends each request to the
- * native helper through the shell's four session commands and runs every session; the module's
- * transport (`createDefaultEngine3dTransport`) is built in but chosen only by a status `source`
- * of exactly "module", which the shell never reports.
+ * How the session functions reach the 3D engine: the WebAssembly module's transport
+ * (`createDefaultEngine3dTransport`), one worker per session, unless a test installs its own. A
+ * session keeps the transport it started on for every later call
+ * (`Engine3dWorkspaceSessionState.transport`).
  */
 export interface Engine3dTransport {
   start(lines: string[], options: { tabId?: string }): Promise<{ handle: Engine3dSessionHandle; output: Engine3dSidecarSessionOutput }>;
@@ -78,11 +78,10 @@ export interface Engine3dTransport {
   poll(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
   stop(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
   /**
-   * True while a request is unanswered or held by the transport. The Tauri transport holds
-   * nothing: the helper processes every update. A transport that replaces a held updateDrag with
-   * a newer one changes the path the engine relaxes along, so the settled shape can differ; that
-   * may happen only when a reply takes over 250 ms, and each replacement must be counted in the
-   * diagnostic log.
+   * True while a request is unanswered or held by the transport. A transport that replaces a held
+   * updateDrag with a newer one changes the path the engine relaxes along, so the settled shape can
+   * differ; that may happen only when a reply takes over 250 ms, and each replacement must be
+   * counted in the diagnostic log.
    */
   busy(handle: Engine3dSessionHandle): boolean;
 }
@@ -91,6 +90,11 @@ export interface Engine3dWorkspaceSessionState {
   processSessionId: string;
   /** The transport's handle for this session; a state built by hand has none until its first call. */
   handle?: Engine3dSessionHandle;
+  /**
+   * The transport the session started on. Every later poll, send and stop uses it, never a
+   * transport chosen anew; a state built by hand takes the current one at its first call and keeps it.
+   */
+  transport?: Engine3dTransport;
   /** The document tab the session was opened for. */
   tabId?: string;
   /** The `seq` of the newest reply applied. */
@@ -148,26 +152,46 @@ const WorkspaceSeedRefinementWarning = "Could not refine the 3D starting shape. 
 const Engine3dSettleTimedOutReason = "the sidecar timed out settling the tug";
 
 let engine3dDiagnosticsEnabled = false;
-// Whether the last status read selected the WebAssembly module. The shell's `source` is only ever
-// "missing", "environment" or "bundled", so this stays false and the native helper runs every
-// session. It is a value read at run time, not a constant, so the bundler keeps the worker branch
-// and every build emits the engine3d worker.
-let engine3dStatusSelectsModule = false;
 
-/** Which engine a status reply's `source` selects: the module only for exactly `"module"`. */
-export function engine3dEngineForStatusSource(source: unknown): "native" | "module" {
-  return source === "module" ? "module" : "native";
+/** The only target whose native Structure menu can leave Interactive 3D out (no helper ships for it). */
+const Interactive3dShellDecidedTarget = "aarch64-unknown-linux-gnu";
+
+/**
+ * Whether Interactive 3D is offered on a build target. The WebAssembly module runs on every target,
+ * so it is, except on aarch64 Linux: there the native Structure menu still reads the helper's status
+ * (`interactive3d_menu_item_shown` in the shell) until the Rust bridge is removed, so the toolbar and
+ * the menu follow the shell's answer together.
+ */
+export function interactive3dAvailableForTarget(targetTriple: string, shellAvailable: boolean): boolean {
+  return targetTriple === Interactive3dShellDecidedTarget ? shellAvailable : true;
 }
 
+/**
+ * Interactive 3D's status, from the build target the shell reports: the engine is the WebAssembly
+ * module built into the app, not the helper the shell resolves, so the helper's paths and source
+ * never reach the window. `undefined` without a desktop shell (the browser build) or a usable reply.
+ */
 export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus | undefined> {
+  let reply: unknown;
   try {
-    const status = await invoke<Engine3dSidecarStatus>("engine3d_sidecar_status");
-    engine3dDiagnosticsEnabled = status?.logEnabled === true;
-    engine3dStatusSelectsModule = engine3dEngineForStatusSource(status?.source) === "module";
-    return status;
+    reply = await invoke<unknown>("engine3d_sidecar_status");
   } catch {
     return undefined;
   }
+  const shell = isRecord(reply) ? reply as Partial<Engine3dSidecarStatus> : undefined;
+  engine3dDiagnosticsEnabled = shell?.logEnabled === true;
+  if (!shell) return undefined;
+  const targetTriple = typeof shell.targetTriple === "string" ? shell.targetTriple : "";
+  const available = interactive3dAvailableForTarget(targetTriple, shell.available === true);
+  return {
+    available,
+    protocolVersion: Engine3DProtocolVersion,
+    source: available ? "bundled" : "missing",
+    envVar: typeof shell.envVar === "string" ? shell.envVar : "",
+    bundledBinaryName: "avogadro3d.wasm",
+    targetTriple,
+    logEnabled: shell.logEnabled === true
+  };
 }
 
 /**
@@ -186,10 +210,10 @@ export function logEngine3dDiagnostic(line: string): void {
 
 /**
  * Why Interactive 3D cannot start, or `undefined` when it can (or when there is no desktop shell to
- * ask). The shell reports `available: false` when the bundled sidecar is missing or is one of the
- * `binaries/` placeholders (the files carrying "avogadro3d-sidecar placeholder"), on every platform.
- * Toolbars and menus then leave Interactive 3D out (`sessionUnavailableCommandIds`); this reason is
- * the status line for a click that arrives before the status did.
+ * ask). `readEngine3dSidecarStatus` reports `available: false` only on aarch64 Linux, when the shell
+ * finds no runnable helper there (`interactive3dAvailableForTarget`). Toolbars and menus then leave
+ * Interactive 3D out (`sessionUnavailableCommandIds`); this reason is the status line for a click
+ * that arrives before the status did.
  */
 export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | undefined): string | undefined {
   if (!status || status.available) return undefined;
@@ -204,71 +228,10 @@ export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | un
   return `Interactive 3D isn't available in this ${platform}build yet`;
 }
 
-async function startEngine3dSidecarSession(lines: string[] = []): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_start_session", { lines });
-}
-
-async function sendEngine3dSidecarSession(
-  processSessionId: string,
-  lines: string[]
-): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_send_session", { processSessionId, lines });
-}
-
-async function pollEngine3dSidecarSession(processSessionId: string): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_poll_session", { processSessionId });
-}
-
-async function stopEngine3dSidecarSession(processSessionId: string): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_stop_session", { processSessionId });
-}
-
-/** The Tauri handle carries its own request counter, so each session numbers its replies from 1. */
-interface TauriEngine3dSessionHandle extends Engine3dSessionHandle {
-  replies?: number;
-}
-
 /**
- * Number a request on its handle as it is dispatched, and give its reply that number when it
- * arrives: a reply that arrives after the reply to a later request is then stale.
- */
-async function numberTauriEngine3dReply(
-  handle: TauriEngine3dSessionHandle, reply: () => Promise<Engine3dSidecarSessionOutput>
-): Promise<Engine3dSidecarSessionOutput> {
-  handle.replies = (handle.replies ?? 0) + 1;
-  const seq = handle.replies;
-  return { ...await reply(), seq };
-}
-
-/**
- * The shell's four session commands, unchanged. The helper answers every request, so the
- * transport holds nothing (never busy) and has no deadline of its own (never `timedOut`).
- */
-export const tauriEngine3dTransport: Engine3dTransport = {
-  async start(lines) {
-    const output = await startEngine3dSidecarSession(lines);
-    // The start is the handle's first request: nothing else can be sent before it has answered.
-    const handle: TauriEngine3dSessionHandle = { processSessionId: output.processSessionId, replies: 1 };
-    return { handle, output: { ...output, seq: 1 } };
-  },
-  send(handle, lines) {
-    return numberTauriEngine3dReply(handle, () => sendEngine3dSidecarSession(handle.processSessionId, lines));
-  },
-  poll(handle) {
-    return numberTauriEngine3dReply(handle, () => pollEngine3dSidecarSession(handle.processSessionId));
-  },
-  stop(handle) {
-    return numberTauriEngine3dReply(handle, () => stopEngine3dSidecarSession(handle.processSessionId));
-  },
-  busy() {
-    return false;
-  }
-};
-
-/**
- * The WebAssembly module's transport: each session in a worker of its own running the vendored
- * module, logging through `logEngine3dDiagnostic` and stopping a session that does not answer
- * within the same 12 s the helper's start gets. The worker factory's default is the literal
+ * The WebAssembly module's transport, the default: each session in a worker of its own running the
+ * vendored module, logging through `logEngine3dDiagnostic` and stopping a session that does not
+ * answer within 12 s. The worker factory's default is the literal
  * `new Worker(new URL("./engine3dWorker.ts", import.meta.url), { type: "module" })`
  * (`createEngine3dModuleWorker`), the one form Vite bundles a worker from.
  */
@@ -276,24 +239,30 @@ export function createDefaultEngine3dTransport(workerFactory: () => Worker = cre
   return createEngine3dModuleTransport({ workerFactory, log: logEngine3dDiagnostic, deadlineMs: Engine3dWorkspaceReadyTimeoutMs });
 }
 
-// Which transport. Each value holds a transport object, never a session: sessions and their
-// handles live in the caller's state.
+// Which transport a new session starts on. Each value holds a transport object, never a session:
+// sessions, their handles and the transport each started on live in the caller's state.
 let engine3dTestTransport: Engine3dTransport | undefined;
-let engine3dModuleTransport: Engine3dTransport | undefined;
+let engine3dDefaultTransport: Engine3dTransport | undefined;
 
-/** Install a transport for tests; without an argument, restore the default choice (the Tauri transport). */
+/**
+ * Install a transport for tests; without an argument, drop it, and the default transport too, so
+ * the next session starts on a fresh module transport. A session already open keeps its own.
+ */
 export function setEngine3dTransportForTesting(transport?: Engine3dTransport): void {
   engine3dTestTransport = transport;
+  if (!transport) engine3dDefaultTransport = undefined;
 }
 
-/** A test's transport; else the module's when the last status read selected it; else the Tauri transport. */
-function currentEngine3dTransport(): Engine3dTransport {
+/** The transport a new session starts on: a test's, else the module's. */
+function engine3dTransportForNewSession(): Engine3dTransport {
   if (engine3dTestTransport) return engine3dTestTransport;
-  if (engine3dStatusSelectsModule) {
-    engine3dModuleTransport ??= createDefaultEngine3dTransport();
-    return engine3dModuleTransport;
-  }
-  return tauriEngine3dTransport;
+  engine3dDefaultTransport ??= createDefaultEngine3dTransport();
+  return engine3dDefaultTransport;
+}
+
+/** The transport the session started on; a state built by hand takes the one a new session would. */
+function engine3dSessionTransport(state: Engine3dWorkspaceSessionState): Engine3dTransport {
+  return state.transport ?? engine3dTransportForNewSession();
 }
 
 /** The state's handle, or one for a state built by hand around its process session id. */
@@ -349,7 +318,7 @@ export async function openEngine3dWorkspaceSession(
     requestId: "engine3d-1",
     input
   };
-  const transport = currentEngine3dTransport();
+  const transport = engine3dTransportForNewSession();
   // A start cannot be stopped before it answers: until then there is no handle to stop.
   const { handle, output: started } = await transport.start(
     [engine3dProtocolLine(createRequest)], tabId === undefined ? {} : { tabId });
@@ -365,6 +334,7 @@ export async function openEngine3dWorkspaceSession(
   let state = reduceEngine3dSidecarOutput({
     ...createInitialEngine3dWorkspaceSessionState(started.processSessionId),
     handle,
+    transport,
     ...(tabId === undefined ? {} : { tabId }),
     warnings,
     stereo: options.checkStereo ? {
@@ -451,7 +421,8 @@ export async function pollEngine3dWorkspaceSessionState(
     return state;
   }
   const handle = engine3dSessionHandle(state);
-  return reduceEngine3dSidecarOutput({ ...state, handle }, await currentEngine3dTransport().poll(handle));
+  const transport = engine3dSessionTransport(state);
+  return reduceEngine3dSidecarOutput({ ...state, handle, transport }, await transport.poll(handle));
 }
 
 export async function beginEngine3dWorkspaceDrag(
@@ -647,9 +618,9 @@ export function engine3dCoordsInAtomOrder(
 export async function closeEngine3dWorkspaceSession(
   state: Engine3dWorkspaceSessionState
 ): Promise<Engine3dWorkspaceSessionState> {
-  const transport = currentEngine3dTransport();
+  const transport = engine3dSessionTransport(state);
   const handle = engine3dSessionHandle(state);
-  let nextState = state.handle ? state : { ...state, handle };
+  let nextState = state.handle && state.transport ? state : { ...state, handle, transport };
   // A busy transport is still working on (or holding) a request; stop alone ends the session.
   if (state.sessionId && !state.closed && !state.exited && !transport.busy(handle)) {
     const request: Engine3DSessionRequest = {
@@ -917,8 +888,9 @@ async function sendEngine3dWorkspaceRequest(
   request: Engine3DRequest
 ): Promise<Engine3dWorkspaceSessionState> {
   const handle = engine3dSessionHandle(state);
-  const nextState = { ...state, handle, requestSerial: state.requestSerial + 1 };
-  const output = await currentEngine3dTransport().send(handle, [engine3dProtocolLine(request)]);
+  const transport = engine3dSessionTransport(state);
+  const nextState = { ...state, handle, transport, requestSerial: state.requestSerial + 1 };
+  const output = await transport.send(handle, [engine3dProtocolLine(request)]);
   return reduceEngine3dSidecarOutput(nextState, output);
 }
 

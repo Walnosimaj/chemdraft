@@ -442,56 +442,107 @@ interface ModuleSessionRecord {
 
 /** A message the window sent or received, parsed once so that each frame is one object throughout. */
 interface ModuleMessage {
-  type?: string; eventType?: string; requestId?: string; reason?: string; coordinateRevision?: number;
+  type?: string; eventType?: string; requestId?: string; reason?: string; coordinateRevision?: number; ok?: boolean;
   coords3dByAtomId?: Record<string, Engine3DCoordinate>;
   input?: { coords3dByAtomId?: Record<string, Engine3DCoordinate> };
 }
 
 /**
- * What happened, in order: each request the window sent, each line the module returned, and each
- * press the test made on the overlay (a press starts a gesture: beginEngine3dWorkspaceDrag).
+ * What happened, in order: each request the window sent, each line the module returned, each press
+ * the test made on the overlay (a press starts a gesture: beginEngine3dWorkspaceDrag), and each
+ * output that reported the session ended (exited or timed out).
  */
-type ModuleLogEntry = { kind: "request" | "reply"; message: ModuleMessage } | { kind: "press" };
+type ModuleLogEntry = { kind: "request" | "reply"; message: ModuleMessage } | { kind: "press" } | { kind: "exit" };
 
 const isFrame = (message: ModuleMessage) => message.type === "event" &&
   (message.eventType === "ready" || message.eventType === "coordinatesChanged") && message.coords3dByAtomId !== undefined;
 
-/** One reseed attempt (a createSession after the first): its seed, its frames and whether it cleared needsReseed. */
-interface ReseedAttempt { requestId: string; seed?: Record<string, Engine3DCoordinate>; frames: ModuleMessage[]; succeeded?: boolean }
+type ModuleCoords = Record<string, Engine3DCoordinate>;
+
+/**
+ * One reseed attempt (a createSession after the first): its seed, the seed the reseed rule
+ * prescribes for it, its frames, whether its reply was terminal (an error, a closed event, or the
+ * session ending) and whether it succeeded: its whole reply left needsReseed clear and was not terminal.
+ */
+interface ReseedAttempt {
+  requestId: string; seed?: ModuleCoords; expectedSeed?: ModuleCoords; frames: ModuleMessage[];
+  terminal: boolean; succeeded?: boolean;
+}
+
+/** One reseed: its attempts in order, and whether the window stopped while the rule still required another attempt. */
+interface ReseedRecord { attempts: ReseedAttempt[]; missedRetry: boolean }
+
+/** engine3dSidecar.ts's sameEngine3dCoords: every atom at exactly the same place. */
+function sameCoords(a: ModuleCoords, b: ModuleCoords): boolean {
+  return Object.entries(a).every(([id, point]) => {
+    const other = b[id];
+    return other !== undefined && point.x === other.x && point.y === other.y && point.z === other.z;
+  });
+}
 
 /**
  * The geometry the window keeps, replayed from the log with the window's own check, as
  * engine3dSidecar.ts reduces it (reduceEngine3dCoordinates, beginEngine3dWorkspaceDrag,
  * reseedEngine3dWorkspaceIfNeeded):
- * - a frame the check accepts becomes the shown geometry and clears needsReseed; a rejected one
- *   counts (a reseed's repeated embed of the same revision excepted) and sets it; from two
+ * - a frame the check accepts becomes the shown geometry and clears needsReseed, and the shown
+ *   geometry it replaces, when different, becomes the previous valid one; a rejected frame counts
+ *   (a reseed's repeated embed of the same revision excepted) and sets needsReseed; from two
  *   rejections on the tug is blocked and frames are ignored; a press resets the count;
- * - a createSession after the first is a reseed attempt: it starts with the count at 0 and
- *   succeeded when its frames, all of them, leave needsReseed clear. The window then restores the
- *   count from before the reseed. When every attempt of a reseed failed (the window's next request
- *   is not another attempt), it shows the last valid geometry from before the reseed, blocked.
+ * - a createSession after the first is a reseed attempt. It starts with the count at 0. It is judged
+ *   from its whole reply: terminal when the reply carries an error response, an error or closed
+ *   event, or the session ends; succeeded when it is not terminal and its frames, all of them, leave
+ *   needsReseed clear. The window then restores the count from before the reseed;
+ * - the reseed rule fixes each attempt's seed: the last valid frame, then the most recent distinct
+ *   validated frame before it (both as they were when the reseed began), skipping any seed in the
+ *   failed-seed cache (the last two seeds whose attempts failed without a terminal reply). An attempt
+ *   that failed without a terminal reply must be followed by the next such seed while one remains;
+ *   a terminal reply ends the reseed;
+ * - when a reseed ends without success (the window's next request is not another attempt), the
+ *   window shows the last valid geometry from before the reseed, blocked, with the previous valid
+ *   geometry from before it.
  */
 function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleMessage) => boolean) {
   let shown: ModuleMessage | undefined;
+  let previousValid: ModuleCoords | undefined;
   let rejected = 0;
   let needsReseed = false;
   let revision = 0;
   let creates = 0;
-  let reseed: { lastValid: ModuleMessage | undefined; rejectedBefore: number } | undefined;
+  let failedSeeds: ModuleCoords[] = [];
+  let reseed: {
+    lastValid: ModuleMessage | undefined; previousValid: ModuleCoords | undefined; rejectedBefore: number;
+    candidates: ModuleCoords[]; record: ReseedRecord;
+  } | undefined;
   let attempt: ReseedAttempt | undefined;
   const attempts: ReseedAttempt[] = [];
+  const reseeds: ReseedRecord[] = [];
+  /** The next seed the rule allows, taken from the reseed's remaining candidates. */
+  const nextSeed = (): ModuleCoords | undefined => {
+    while (reseed && reseed.candidates.length > 0) {
+      const candidate = reseed.candidates.shift()!;
+      if (!failedSeeds.some(failed => sameCoords(failed, candidate))) return candidate;
+    }
+    return undefined;
+  };
   const endAttempt = () => {
     if (!attempt) return;
-    attempt.succeeded = !needsReseed;
+    attempt.succeeded = !needsReseed && !attempt.terminal;
     if (attempt.succeeded) {
       rejected = reseed!.rejectedBefore;
       reseed = undefined;
+    } else if (!attempt.terminal && attempt.seed) {
+      failedSeeds = [...failedSeeds.slice(-1), attempt.seed];
+    } else {
+      reseed!.candidates = [];
     }
     attempt = undefined;
   };
   const giveUp = () => {
     if (!reseed) return;
+    // The rule required another attempt if a candidate not in the cache remains.
+    reseed.record.missedRetry = reseed.candidates.some(candidate => !failedSeeds.some(failed => sameCoords(failed, candidate)));
     shown = reseed.lastValid;
+    previousValid = reseed.previousValid;
     rejected = 2;
     needsReseed = true;
     reseed = undefined;
@@ -499,6 +550,10 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
   for (const entry of log) {
     if (entry.kind === "press") {
       rejected = 0;
+      continue;
+    }
+    if (entry.kind === "exit") {
+      if (attempt) attempt.terminal = true;
       continue;
     }
     const { message } = entry;
@@ -510,18 +565,30 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
       }
       creates += 1;
       if (creates === 1) continue;
-      reseed ??= { lastValid: shown, rejectedBefore: rejected };
-      attempt = { requestId: message.requestId!, seed: message.input?.coords3dByAtomId, frames: [] };
+      if (!reseed) {
+        const candidates = [shown?.coords3dByAtomId, previousValid].filter((coords): coords is ModuleCoords => coords !== undefined);
+        reseed = { lastValid: shown, previousValid, rejectedBefore: rejected, candidates, record: { attempts: [], missedRetry: false } };
+        reseeds.push(reseed.record);
+      }
+      attempt = {
+        requestId: message.requestId!, seed: message.input?.coords3dByAtomId, expectedSeed: nextSeed(), frames: [], terminal: false
+      };
       attempts.push(attempt);
+      reseed.record.attempts.push(attempt);
       rejected = 0;
       needsReseed = true;
       continue;
+    }
+    if (attempt && ((message.type === "response" && message.ok === false) ||
+        (message.type === "event" && (message.eventType === "error" || message.eventType === "closed")))) {
+      attempt.terminal = true;
     }
     if (!isFrame(message)) continue;
     if (attempt && message.requestId === `${attempt.requestId}.event`) attempt.frames.push(message);
     const nextRevision = message.coordinateRevision ?? revision;
     if (rejected < 2) {
       if (accepts(message)) {
+        if (shown && !sameCoords(shown.coords3dByAtomId!, message.coords3dByAtomId!)) previousValid = shown.coords3dByAtomId;
         shown = message;
         needsReseed = false;
       } else {
@@ -534,15 +601,19 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
   }
   endAttempt();
   giveUp();
-  return { shown, blocked: rejected >= 2, attempts };
+  return { shown, blocked: rejected >= 2, attempts, reseeds };
 }
 
 /**
  * The module transport, wrapped to record what the window sends (its own targets, refined seed and
  * reseeds) and every line the module returns, per session and in one ordered log. It forwards every
- * call unchanged.
+ * call unchanged, except with `rejectFirstReseed`: every frame answering the window's first reseed
+ * (its second createSession) reaches the window with the coordinates `rejectFirstReseed` returns
+ * then, a geometry the window's check rejects, so that reseed fails whatever the module computed.
+ * The sessions' reply lines stay the module's own (they are replayed byte for byte below); the log
+ * has what the window received.
  */
-function createRecordingModuleTransport() {
+function createRecordingModuleTransport({ rejectFirstReseed }: { rejectFirstReseed?: () => ModuleCoords } = {}) {
   const inner = createEngine3dModuleTransport({ workerFactory: createEngine3dNodeWorkerFactory(), log: () => {} });
   const sessions: ModuleSessionRecord[] = [];
   const byProcess = new Map<string, ModuleSessionRecord>();
@@ -550,23 +621,36 @@ function createRecordingModuleTransport() {
   const log: ModuleLogEntry[] = [];
   const typeById = new Map<string, string>();
   const answeredIds = new Set<string>();
+  let creates = 0;
+  let injected: { requestId: string; coords: ModuleCoords } | undefined;
   const recordRequests = (record: ModuleSessionRecord, lines: readonly string[]) => {
     for (const line of lines) {
       record.requests.push(line);
       const request = JSON.parse(line) as ModuleMessage;
       log.push({ kind: "request", message: request });
       if (typeof request.requestId === "string" && typeof request.type === "string") typeById.set(request.requestId, request.type);
+      if (request.type === "createSession" && (creates += 1) === 2 && rejectFirstReseed) {
+        injected = { requestId: `${request.requestId}.event`, coords: rejectFirstReseed() };
+      }
     }
   };
   const recordReplies = (handle: Engine3dSessionHandle, output: Engine3dSidecarSessionOutput) => {
     const record = byProcess.get(handle.processSessionId);
+    const delivered: string[] = [];
     for (const line of output.stdoutLines) {
       record?.replies.push(line);
-      const message = JSON.parse(line) as ModuleMessage;
+      let message = JSON.parse(line) as ModuleMessage;
+      let sent = line;
+      if (injected && message.requestId === injected.requestId && isFrame(message)) {
+        message = { ...message, coords3dByAtomId: injected.coords };
+        sent = JSON.stringify(message);
+      }
+      delivered.push(sent);
       log.push({ kind: "reply", message });
       if (message.type === "response" && typeof message.requestId === "string") answeredIds.add(message.requestId);
     }
-    return output;
+    if (output.exited || output.timedOut) log.push({ kind: "exit" });
+    return { ...output, stdoutLines: delivered };
   };
   const transport: Engine3dTransport = {
     async start(lines, options) {
@@ -677,7 +761,13 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     return vi.mocked(writeClipboardText).mock.calls[0][0];
   }
 
-  it.each(TRANSCRIPTS)("%s: the pull, settle and flatten keep the structure, consume the last accepted module frame, and replay byte for byte", async transcript => {
+  /**
+   * The window opens the drawing, pulls, releases and flattens on the module, recovering from each
+   * rejection by the reseed rule. With `failFirstReseed`, the first reseed's frames are rejected
+   * (createRecordingModuleTransport), so the window must retry from the most recent distinct
+   * validated frame.
+   */
+  async function runModuleFlatten(transcript: (typeof TRANSCRIPTS)[number], { failFirstReseed = false } = {}) {
     // The drawing and gestures of the replay case; the golden supplies only the molfile, seed and gesture counts.
     const golden = readEngine3dGolden(RELEASE_NATIVES[0], transcript);
     const create = golden.requests[0].request as Engine3DCreateSessionRequest;
@@ -721,7 +811,10 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     page().getBoundingClientRect = () => rectFor(initial);
     const smilesBefore = await copySmiles();
 
-    const recorder = createRecordingModuleTransport();
+    const recorder = createRecordingModuleTransport(failFirstReseed ? {
+      // The geometry of the frame whose rejection started the reseed.
+      rejectFirstReseed: () => recorder.frames().filter(frame => !accepts(frame)).at(-1)!.coords3dByAtomId!
+    } : {});
     const frames = recorder.frames;
     setEngine3dTransportForTesting(recorder.transport);
     await command("structure.openInteractive3d");
@@ -802,6 +895,23 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       if (attempts.length === 2) {
         expect(attempts[1].seed).not.toEqual(attempts[0].seed);
         expect(all.slice(0, firstRejected).filter(accepts).map(frame => frame.coords3dByAtomId)).toContainEqual(attempts[1].seed);
+      }
+      // Each attempt was seeded as the reseed rule prescribes, judged from its whole reply, and the
+      // window made every attempt the rule required: it never gave up while a seed remained.
+      const reseed = windowGeometry(recorder.log, accepts).reseeds.at(-1)!;
+      expect(reseed.attempts).toEqual(attempts);
+      for (const [index, attempt] of attempts.entries()) {
+        expect(attempt.expectedSeed, `module/${transcript}: reseed attempt ${index + 1} has no seed left under the rule`).toBeDefined();
+        expect(attempt.seed, `module/${transcript}: reseed attempt ${index + 1} is not seeded by the rule`).toEqual(attempt.expectedSeed);
+      }
+      expect(reseed.missedRetry, `module/${transcript}: the window gave up while the reseed rule required another attempt`).toBe(false);
+      if (failFirstReseed) {
+        // The injected failure: the first attempt, from the last valid frame, failed on its frames
+        // alone, and the window retried from the most recent distinct validated frame before it.
+        expect(attempts[0].seed).toEqual(lastValid!.coords3dByAtomId);
+        expect([attempts[0].succeeded, attempts[0].terminal]).toEqual([false, false]);
+        expect(attempts).toHaveLength(2);
+        expect(sameCoords(attempts[1].seed!, attempts[0].seed!)).toBe(false);
       }
 
       if (succeeded) {
@@ -936,5 +1046,11 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       `rejected ${rejected.map(frame => `${frame.requestId} ${frame.reason}`).join(", ") || "none"}` +
       `; reseed ${geometry.attempts.map(attempt => `${attempt.requestId} ${attempt.succeeded ? "succeeded" : "failed"}`).join(", ")}` +
       `${geometry.blocked ? "; tug blocked" : ""}`);
-  }, 120_000);
+  }
+
+  it.each(TRANSCRIPTS)("%s: the pull, settle and flatten keep the structure, consume the last accepted module frame, and replay byte for byte",
+    transcript => runModuleFlatten(transcript), 120_000);
+
+  it.each(TRANSCRIPTS)("%s: when the first reseed fails, the window retries from the most recent distinct validated frame before it flattens",
+    transcript => runModuleFlatten(transcript, { failFirstReseed: true }), 120_000);
 });

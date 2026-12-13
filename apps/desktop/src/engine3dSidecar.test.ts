@@ -22,9 +22,9 @@ import {
   createEngine3dSessionInputFromMolecule,
   describeEngine3dWorkspaceSession,
   engine3dCoordsInAtomOrder,
-  engine3dEngineForStatusSource,
   engine3dSidecarDisabledReason,
   initialEngine3dCoordsFromMolecule2d,
+  interactive3dAvailableForTarget,
   openEngine3dWorkspaceSession,
   readEngine3dSidecarStatus,
   reduceEngine3dSidecarOutput,
@@ -347,60 +347,78 @@ describe("engine3d sidecar disabled reason", () => {
   });
 });
 
-describe("The WebAssembly module stays switched off", () => {
-  it("chooses the module only for the exact status source \"module\"", () => {
-    for (const source of ["bundled", "environment", "missing", "Module", "", undefined]) {
-      expect(engine3dEngineForStatusSource(source)).toBe("native");
-    }
-    expect(engine3dEngineForStatusSource("module")).toBe("module");
+describe("Interactive 3D status from the build target", () => {
+  const helperReply = (targetTriple: string, patch: Record<string, unknown> = {}) => ({
+    available: false,
+    protocolVersion: 2,
+    source: "missing",
+    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
+    bundledBinaryName: `avogadro3d-sidecar-${targetTriple}`,
+    targetTriple,
+    logEnabled: false,
+    ...patch
   });
-
-  it("returns the shell's bundled status unchanged and still opens the session through the helper", async () => {
-    const reply: Engine3dSidecarStatus = {
-      available: true,
-      protocolVersion: 2,
-      source: "bundled",
-      envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-      bundledBinaryName: "avogadro3d-sidecar-x86_64-apple-darwin",
-      targetTriple: "x86_64-apple-darwin",
-      logEnabled: false
-    };
-    const frame = (requestId: string, body: object) => JSON.stringify({
-      protocolVersion: Engine3DProtocolVersion, sessionId: "session_1", requestId, ...body
+  const moduleStatus = (targetTriple: string, patch: Partial<Engine3dSidecarStatus> = {}): Engine3dSidecarStatus => ({
+    available: true,
+    protocolVersion: 2,
+    source: "bundled",
+    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
+    bundledBinaryName: "avogadro3d.wasm",
+    targetTriple,
+    logEnabled: false,
+    ...patch
+  });
+  const statusFor = async (reply: unknown) => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async name => {
+      if (name === "engine3d_sidecar_status") return reply;
+      throw new Error(`${name} is not a status command`);
     });
-    vi.mocked(invoke).mockImplementation(async (name, args) => {
-      if (name === "engine3d_sidecar_status") return { ...reply };
-      const lines = (args as { lines?: string[] } | undefined)?.lines ?? [];
-      const request = lines[0] ? JSON.parse(lines[0]) as Engine3DCreateSessionRequest : undefined;
-      const stdoutLines = name === "engine3d_sidecar_start_session" && request
-        ? [
-          frame(request.requestId, { type: "response", ok: true, result: { sessionId: "session_1" } }),
-          frame(request.requestId, {
-            type: "event", eventType: "coordinatesChanged", reason: "embed", coordinateRevision: 1,
-            coords3dByAtomId: { a1: { x: 0, y: 0, z: 0 }, a2: { x: 1.4, y: 0, z: 0 } }
-          })
-        ]
-        : [];
-      return { processSessionId: "process_1", stdoutLines, stderr: "", exited: false } satisfies Engine3dSidecarSessionOutput;
-    });
-    const refineSeed = vi.spyOn(conformerClient, "refineWorkspaceSeed").mockResolvedValue({ status: "skipped" } as never);
-    setEngine3dTransportForTesting();
     try {
-      expect(await readEngine3dSidecarStatus()).toEqual(reply);
-      const session = await openEngine3dWorkspaceSession({ input: createEngine3dSessionInputFromMolecule(molecule) });
-      expect(session.errors).toEqual([]);
-      expect(session.sessionId).toBe("session_1");
-      const names = vi.mocked(invoke).mock.calls.map(([name]) => name);
-      expect(names).toContain("engine3d_sidecar_start_session");
-      expect(names.indexOf("engine3d_sidecar_start_session")).toBeGreaterThan(names.indexOf("engine3d_sidecar_status"));
+      return await readEngine3dSidecarStatus();
     } finally {
-      refineSeed.mockRestore();
       vi.mocked(invoke).mockReset();
     }
+  };
+
+  it.each(["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "unknown"])(
+    "%s: the module is available whatever the helper status says", async triple => {
+      expect(await statusFor(helperReply(triple))).toEqual(moduleStatus(triple));
+      // A helper the shell found, or an override, changes nothing, and none of its paths come through.
+      expect(await statusFor(helperReply(triple, {
+        available: true, source: "environment", envOverridePath: "/tmp/sidecar", resolvedPath: "/tmp/sidecar"
+      }))).toEqual(moduleStatus(triple));
+      expect(interactive3dAvailableForTarget(triple, false)).toBe(true);
+    });
+
+  it("aarch64-unknown-linux-gnu keeps the shell's answer, as the native Structure menu does", async () => {
+    const triple = "aarch64-unknown-linux-gnu";
+    // A helper override that runs shows Interactive 3D in the menu, so the toolbar shows it too.
+    expect(await statusFor(helperReply(triple, {
+      available: true, source: "environment", envOverridePath: "local-build/avogadro3d-sidecar",
+      resolvedPath: "local-build/avogadro3d-sidecar", logEnabled: true
+    }))).toEqual(moduleStatus(triple, { logEnabled: true }));
+    // No helper: the menu leaves it out, and so does the toolbar, with the Linux reason.
+    const missing = await statusFor(helperReply(triple));
+    expect(missing).toEqual(moduleStatus(triple, { available: false, source: "missing" }));
+    expect(engine3dSidecarDisabledReason(missing)).toBe("Interactive 3D isn't available in this Linux build yet");
+    expect(interactive3dAvailableForTarget(triple, true)).toBe(true);
+    expect(interactive3dAvailableForTarget(triple, false)).toBe(false);
+  });
+
+  it("is undefined without a shell answer", async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockRejectedValue(new Error("no desktop shell"));
+    try {
+      expect(await readEngine3dSidecarStatus()).toBeUndefined();
+    } finally {
+      vi.mocked(invoke).mockReset();
+    }
+    expect(await statusFor(undefined)).toBeUndefined();
   });
 });
 
-describe("The module transport built in but switched off", () => {
+describe("The module transport", () => {
   it("runs each session in a worker from the factory with the 12 s deadline", async () => {
     vi.useFakeTimers();
     const posted: unknown[] = [];

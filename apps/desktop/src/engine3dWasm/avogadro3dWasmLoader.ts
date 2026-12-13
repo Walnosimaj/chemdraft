@@ -8,7 +8,9 @@
  * still allows it. The `.wasm` comes from `?url`, and its bytes are fetched here and passed as
  * `wasmBinary`, because `WebAssembly.instantiateStreaming` rejects in the packaged Tauri build,
  * whose asset protocol serves no `application/wasm` Content-Type. A failed fetch fails the load:
- * there is no fallback to the glue's own streaming fetch.
+ * there is no fallback to the glue's own streaming fetch. The bytes are compiled and instantiated
+ * through `loadAvogadro3dModule`, so a module that fails to load (or aborts) rejects the session's
+ * load, which the worker reports as an ordinary engine failure, and no rejection escapes unhandled.
  *
  * The module loads when a session starts (AGENTS.md section 13), once per session's worker.
  */
@@ -20,6 +22,7 @@ import {
 } from "@chemdraft/avogadro3d-adapter";
 import initAvogadro3dModule from "../../node_modules/@chemdraft/avogadro3d-adapter/vendor/avogadro3d.js?avogadro3d-module";
 import avogadro3dWasmUrl from "../../node_modules/@chemdraft/avogadro3d-adapter/vendor/avogadro3d.wasm?url";
+import { loadAvogadro3dModule } from "./avogadro3dModuleLoad";
 
 async function fetchAvogadro3dWasm(): Promise<Uint8Array> {
   const response = await fetch(avogadro3dWasmUrl);
@@ -31,11 +34,14 @@ async function fetchAvogadro3dWasm(): Promise<Uint8Array> {
 
 const avogadro3dWasmModuleFactory: Avogadro3dModuleFactory = async (options = {}) => {
   const wasmBinary = await fetchAvogadro3dWasm();
-  return initAvogadro3dModule({
+  // The glue is called here, by its own name and with `wasmBinary` written out: the build's worker
+  // guard finds the module factory as emitted by exactly this call (tools/engine3d-module/pinGuard.ts).
+  return loadAvogadro3dModule(wasmBinary, hooks => initAvogadro3dModule({
     ...options,
+    ...hooks,
     wasmBinary,
     locateFile: (file: string) => (file.endsWith(".wasm") ? avogadro3dWasmUrl : file)
-  });
+  }));
 };
 
 export function createAvogadro3dWasmSession(switches: Avogadro3dSwitches = {}): Promise<Avogadro3dSession> {
