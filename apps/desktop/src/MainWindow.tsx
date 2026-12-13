@@ -7675,12 +7675,6 @@ export function MainWindow({
       return false;
     }
 
-    // A clean restored file may not have been saved in this run. Keep its pre-typing baseline.
-    const tabId = activeDocumentTabIdRef.current;
-    if (!fileStateRef.current.dirty && !savedDocumentsRef.current.has(tabId)) {
-      savedDocumentsRef.current.set(tabId, currentDocument);
-    }
-
     // Moving straight from one label edit to another keeps the first edit's record: the selection
     // on screen now is that edit's own atom, not what the user had selected.
     const selectionBefore = activeAtomLabelEditRef.current?.selectionBefore ?? {
@@ -9151,12 +9145,6 @@ export function MainWindow({
       void invokeCommandRef.current("arrow.conditions"); return;
     }
 
-    // Opened/restored clean files may not have an explicit save in this session yet.
-    const tabId = activeDocumentTabIdRef.current;
-    if (!fileStateRef.current.dirty && !savedDocumentsRef.current.has(tabId)) {
-      savedDocumentsRef.current.set(tabId, currentDocument);
-    }
-
     // Own the session before arming its snapshot: a checkpoint never sees a snapshot without its owner.
     activeTextEditObjectIdRef.current = objectId;
     if (!textPlacementsAwaitingAutoConversionRef.current.has(objectId) &&
@@ -9206,12 +9194,6 @@ export function MainWindow({
     setActiveEditorObjectId(undefined);
     replacePresentDocument(current => selectDocumentObject(current, table.id));
     if (!("kind" in cell)) setActiveTableCell(cell);
-    // A clean opened/restored file may not have been saved during this session. Its current
-    // content is still a trustworthy baseline; draft typing must not lose that clean state.
-    const tabId = activeDocumentTabIdRef.current;
-    if (!fileStateRef.current.dirty && !savedDocumentsRef.current.has(tabId)) {
-      savedDocumentsRef.current.set(tabId, documentRef.current);
-    }
     tableCellEditRef.current = cell;
     setTableCellEdit(cell);
     scheduleInlineEditorFocus(() => pageRef.current?.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")?.focus({ preventScroll: true }));
@@ -13197,9 +13179,6 @@ export function MainWindow({
           setActiveTextEditObjectId(undefined);
           setActiveAtomLabelEdit(undefined);
           const tabId = activeDocumentTabIdRef.current;
-          if (!fileStateRef.current.dirty && !savedDocumentsRef.current.has(tabId)) {
-            savedDocumentsRef.current.set(tabId, documentRef.current);
-          }
           const edit = { objectId: closing.id, tabId };
           bracketLabelEditRef.current = edit;
           setBracketLabelEdit(edit);
