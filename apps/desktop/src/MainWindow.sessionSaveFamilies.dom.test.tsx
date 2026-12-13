@@ -2,8 +2,9 @@
 // Which document File > Save writes while each preview family the session drivers can hold is held (the start
 // document or the live preview), and what release, Escape and pointercancel then leave: the drawing, the unsaved
 // flag, the status, the capture and the history. F-save-during-preview: every family writes the start document,
-// and the dirty rule (unsaved exactly when the flush base differs from the file) leaves the tab clean after it. Rows pin today's behavior, defects
-// included: F-arrow-edit-cancel flips the mechanism-handle pointercancel row to a restore with no history. Real gestures and the command event, on macOS:
+// and the dirty rule (unsaved exactly when the flush base differs from the file) leaves the tab clean after it.
+// The mechanism-handle pointercancel row restores with no history (arrow-handle-cancel-commits-curve, fixed).
+// Real gestures and the command event, on macOS:
 // the Save command has no key and no platform branch, and Escape is the same key everywhere. The molecule rotate
 // and resize on three platforms, and Save by key, are MainWindow.sessionSave.dom.test.tsx's.
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -171,9 +172,10 @@ const ROWS: readonly FamilyRow[] = [
   { id: "rotate-graphic", written: "start", escapeStatus: "Rotate canceled" },
   { id: "object-drag-molecule", written: "start", escapeStatus: "Move canceled" },
   { id: "rotate-molecule", written: "start" },
+  // Regression for arrow-handle-cancel-commits-curve: pointercancel joins Escape in restoring the start.
   { id: "mechanism-handle", written: "start", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
     warning: "cdxml.mechanism_payload_only", escapeStatus: "Electron push arrow edit canceled",
-    cancelStatus: "Adjusted electron push arrow" },
+    cancelStatus: "Electron push arrow edit canceled" },
   { id: "tilt-graphic", written: "start", heldStatus: SAVED_WARNED, warning: "cdxml.graphic_tilt_payload_only",
     escapeStatus: "3D rotate canceled", cancelStatus: "3D rotate canceled" },
   { id: "corner-radius", written: "start", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
@@ -250,7 +252,7 @@ function titleOf(row: FamilyRow, ending: Ending): string {
   }
   const way = ending === "escape" ? "Escape" : "pointercancel";
   if (row.id === "mechanism-handle" && ending === "pointercancel") {
-    return "mechanism-handle: Save then pointercancel commits the handle edit (arrow-handle-cancel-commits-curve, defect, pinned)";
+    return "mechanism-handle: Save then pointercancel restores the handle edit with no Undo step (arrow-handle-cancel-commits-curve, fixed)";
   }
   return row.written === "start" ? `${row.id}: Save then ${way} leaves the file and the tab at the start document`
     : `${row.id}: Save then ${way} leaves the file holding the preview and the tab saved, defect, pinned`;
@@ -340,7 +342,6 @@ async function familyRow(row: FamilyRow, ending: Ending) {
       return;
     }
 
-    const commits = row.id === "mechanism-handle" && ending === "pointercancel";
     if (ending === "escape") {
       expect((await keyWitnessed(host, "Escape")).defaultPrevented).toBe(true);
       expect(host.status()).toBe(row.escapeStatus);
@@ -349,15 +350,6 @@ async function familyRow(row: FamilyRow, ending: Ending) {
       expect(host.dirty()).toBe(false);
       await expectNoWrite(host, 1);
       expectQuiet(host, { absent: driver.previewSelector ? [driver.previewSelector] : [] });
-    } else if (commits) {
-      await gesture.cancel();
-      expect(host.status()).toBe("Adjusted electron push arrow");
-      expectReleased(host, gesture.pointerId, "pointercancel");
-      // The file holds the start document; the committed handle edit is unsaved.
-      expect(written.pages).not.toEqual(asSaved(host.document()).pages);
-      expect(host.dirty()).toBe(true);
-      await expectNoWrite(host, 1);
-      expectQuiet(host, { absent: driver.previewSelector ? [driver.previewSelector] : [], readouts: "ignore" });
     } else {
       await gesture.cancel();
       expectReleased(host, gesture.pointerId, driver.cancelCapture === "implicit" ? "pointercancel" : "release");
@@ -384,9 +376,7 @@ async function familyRow(row: FamilyRow, ending: Ending) {
     expectSameChemistry(host.document(), baseline);
     expectSameChemistry(written, baseline, writtenDelta);
     if (row.written === "live") expectWrittenPlacement(row, written, baseline);
-    await expectHistory(host, commits
-      ? { past: 1, future: 0, undo: ["Undid last document change"], redo: ["Redid document change"] }
-      : { past: 0, future: 0 });
+    await expectHistory(host, { past: 0, future: 0 });
   });
 }
 

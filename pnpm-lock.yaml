@@ -236,7 +236,11 @@ importers:
         specifier: 2.2.1
         version: 2.2.1
 
-  packages/avogadro3d-adapter: {}
+  packages/avogadro3d-adapter:
+    dependencies:
+      '@chemdraft/engine3d-api':
+        specifier: workspace:*
+        version: link:../engine3d-api
 
   packages/cdx-compat:
     dependencies:

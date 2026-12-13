@@ -20,10 +20,42 @@ Under `__EMSCRIPTEN__` only, `main.cpp` adds the bindings and `buildInfo()` and 
 `runStdio`, `main` and the Windows `_setmode` calls; every native byte is unchanged (the
 `native-parity` job proves it).
 
-**The artifact is not vendored yet.** The `wasm-build` job in
-`.github/workflows/engine3d-module.yml` builds it and uploads it as the `avogadro3d-wasm`
-workflow artifact; a later package commits it with its pins and license rows (AGENTS.md
-section 4.7) and loads it lazily in a worker (section 13). Nothing in the app uses it yet.
+The `wasm-build` job in `.github/workflows/engine3d-module.yml` builds the module and uploads it
+as the `avogadro3d-wasm` workflow artifact. The bytes are committed here; nothing in the app loads
+them yet. A later package loads the module lazily in a worker (AGENTS.md section 13).
+
+## Vendored artifact
+
+The committed bytes are the `avogadro3d-wasm` artifact from `wasm-build` run **49015546449**,
+built with `-sDYNAMIC_EXECUTION=0 -sEMBIND_AOT=1`. Its build manifest names the ChemDraft source and
+the avogadrolibs, image and Eigen pins below. That run predates the two-build check: its
+`"reproducible": true` compared two links within one build. The wasm and link map are
+byte-identical to those from the earlier `wasm-build` run 48851834023.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `avogadro3d.js` | 48,886 | `291ce5cc5d1930325b49608f7c562d672cf27215374de27ec9b007eea0f4b2bd` |
+| `avogadro3d.wasm` | 831,098 | `57e8d444363ebf5904845b5d9ada1e2792205d6ce84179f57f4dc92573beb9f8` |
+
+`link-map.txt` records the objects in that link. `licenses/` carries the corresponding texts:
+`avogadrolibs-LICENSE.txt`, `cppoptlib-LICENSE.txt`, `Eigen-COPYING.MPL2.txt`,
+`emscripten-LICENSE.txt`, `musl-COPYRIGHT.txt`, `libcxx-LICENSE.txt`,
+`libcxxabi-LICENSE.txt`, `compiler-rt-LICENSE.txt`, `libunwind-LICENSE.txt`, and
+`dlmalloc-NOTICE.txt`. `NOTICE` and `docs/architecture/dependency-inventory.md` record each
+component. `avogadro3d.pins.test.ts` checks the hashes and records;
+`audit-avogadro3d-module.mjs` checks the link-map-to-license mapping.
+
+The audit checks properties and drift of the built module by behaviour; tampering is covered by wasm-pin and review.
+The `wasm-pin` rebuild from pinned inputs and the hashes in `src/pins.ts` prove the vendored bytes;
+`audit-avogadro3d-module.mjs` checks the built module's runtime properties and link-map-to-license mapping,
+while its CMake, workflow and generated-output text checks are drift hints rather than tamper checks.
+
+To replace the bytes, take both module files and `link-map.txt` from a green `wasm-build` run's
+`avogadro3d-wasm` artifact (its `build-manifest.json` has `"reproducible": true` only when the two
+whole builds gave equal bytes), update `PINNED_AVOGADRO3D_GLUE_SHA256` and
+`PINNED_AVOGADRO3D_WASM_SHA256` in `src/pins.ts`, and update this file's run id, hashes and sizes.
+Update the license texts and records if the new link map changes the component set. The `wasm-pin`
+job compares the committed bytes with the rebuild from the same change.
 
 ## Pins
 
@@ -83,10 +115,12 @@ tar -xzf _wasm/cmake-3.31.6-linux-x86_64.tar.gz -C _wasm && mv _wasm/cmake-3.31.
 printf '{"type":"commonjs"}\n' > _wasm/package.json
 ```
 
-In the image (`docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src <image> bash -euo pipefail -c …`,
-which hands `_wasm/` back to the runner user when it exits):
+In the image, under `setarch -R` (see [Reproducibility](#reproducibility) for the
+`docker run`; the job's script also hands `_wasm/` back to the runner user when it exits):
 
 ```sh
+# Fails unless /proc/self/personality has ADDR_NO_RANDOMIZE (0x0040000) set.
+uname -r; ulimit -s; env -0 | wc -c    # the address-layout inputs, recorded in build-manifest.json
 git config --global --add safe.directory '*'   # avogadrolibs' version reads its HEAD commit
 export PATH="/src/_wasm/cmake/bin:$PATH"
 command -v ninja || { apt-get -qq update && apt-get -qq install -y --no-install-recommends ninja-build; }
@@ -114,15 +148,19 @@ emcmake cmake -S _wasm/avogadrolibs/tests/wasm -B _wasm/build-smoke -G Ninja -DC
   -DCMAKE_CXX_FLAGS=-fwasm-exceptions -DCMAKE_EXE_LINKER_FLAGS=-fwasm-exceptions
 cmake --build _wasm/build-smoke && node _wasm/build-smoke/smoke.js
 
-# The module, twice, from clean folders.
-for dir in build-module build-module-2; do
-  emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B _wasm/$dir -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
-    -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=5153158525a7752c309925001d7bf6ac63154c58 \
-    -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
-  cmake --build _wasm/$dir 2>&1 | tee _wasm/$dir.log
-done
+# The module.
+emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B _wasm/build-module -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
+  -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=5153158525a7752c309925001d7bf6ac63154c58 \
+  -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
+cmake --build _wasm/build-module 2>&1 | tee _wasm/build-module.log
 ```
+
+Back on the runner, `_wasm/info/link-map.txt` is written from that log: wasm-ld's `--trace` lines,
+then a line naming the glue. The job runs the whole image part twice, each time in its own
+`docker run` with every build folder (`eigen-build`, `eigen`, `build-avo`, `stage`, `build-smoke`,
+`build-module`, `info`) new: the first build is moved to `_wasm/first/`, and the second, built at
+the same paths (the link map records them), is the one checked and uploaded.
 
 `CMAKE_C_FLAGS` is the one addition to upstream's configure besides the exception and Eigen
 flags. Some of avogadrolibs' third-party code is C, and CMake appends the C compiler's implicit
@@ -133,8 +171,9 @@ and the link fails with duplicate symbols against the exception-enabled runtime
 
 The job then checks, uploads, and fails on any of these:
 
-1. **Two links.** `avogadro3d.js` and `avogadro3d.wasm` from `_wasm/build-module` and
-   `_wasm/build-module-2` must have equal SHA-256 (`The two links of the module differ.`).
+1. **Two builds.** `avogadro3d.wasm`, `avogadro3d.js` and `link-map.txt` from the first and
+   second builds must have equal SHA-256 (`The two builds of the module differ: <file> …`). On a
+   mismatch, both builds' copies of each differing file are uploaded as `avogadro3d-wasm-mismatch`.
 2. **Handshake.** In the image's node, the glue is loaded with `createRequire`,
    `await initAvogadro3dModule({ wasmBinary })` is called, and each line of
    `scripts/fixtures/engine3d-conformance/inputs/handshake.jsonl` (the ethanol createSession,
@@ -149,9 +188,9 @@ The job then checks, uploads, and fails on any of these:
    A file is `exnref` if an instruction line starts with `try_table`, `legacy` if one starts
    with `try` (names and strings do not count), else `none`. All three must be the same kind.
 4. **Artifact.** `_wasm/artifact/` holds `avogadro3d.js`, `avogadro3d.wasm`, their `.sha256`
-   files, `link-map.txt` (wasm-ld's `--trace` lines from the first link, then a line naming the
+   files, `link-map.txt` (wasm-ld's `--trace` lines from the second build, then a line naming the
    glue) and `build-manifest.json` (sources, image, tool versions, flags, exception kind,
-   hashes, run id). It is uploaded as `avogadro3d-wasm` on every run that gets as far as
+   address-layout inputs, hashes, run id). It is uploaded as `avogadro3d-wasm` on every run that gets as far as
    linking, whatever the hashes.
 
 ### The pin check in `cmake/CMakeLists.txt`
@@ -160,6 +199,49 @@ The job then checks, uploads, and fails on any of these:
 characters long (`string(LENGTH …)`), then match `^[0-9a-f]+$`; anything else is a
 `FATAL_ERROR`. CMake's regular expressions have no counted repetition, so a `{40}` pattern
 would refuse every valid pin.
+
+## Reproducibility
+
+Two builds from the same inputs did not always give the same `avogadro3d.wasm`. Experiments found
+`main.cpp.o` and every `wasm-opt` step deterministic, and four avogadrolibs objects (`avogadro/core`
+`molecule.cpp.o`, `slaterset.cpp.o`, `internalcoordinates.cpp.o` and `avogadro/calc`
+`energyoptimizer.cpp.o`) compiling to two to four different outputs in six compiles under every
+flag tried. With ASLR disabled for the compiler they compiled to one output: clang's output for
+these objects depends on where ASLR places its memory.
+
+So every compile and link runs under `setarch "$(uname -m)" -R` in the emsdk container, which sets
+`ADDR_NO_RANDOMIZE` in the personality every process in the container inherits; no compiler, linker
+or optimizer flag changes. That needs the `personality(0x0040000)` system call, which Docker's
+default seccomp profile refuses (it allows `personality` only with 0x0, 0x8, 0x20000, 0x20008 and
+0xffffffff). Rather than `seccomp=unconfined`, the build containers run with
+`.github/engine3d-module/seccomp-personality.json`: Docker's default profile
+(`moby/profiles` `seccomp/v0.3.0`, the one docker-v29 builds in) plus one rule allowing
+`personality(0x0040000)`, and nothing else. The job copies the profile to `$RUNNER_TEMP`, outside
+the workspace the build containers mount, checks that copy against the upstream file (SHA-256
+`6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6`) on every run, and gives
+that copy to both builds. The in-image script is mounted read-only from `$RUNNER_TEMP` too, not
+passed in the environment, so no compiler inherits it.
+
+With ASLR off the output is stable for one address layout, which the kernel, the stack limit and
+the size of the environment set. Two builds in one job share all three, so the two-build check
+cannot see them change; `build-manifest.json` records them under `layout` (`kernel`,
+`stackLimit`, `environmentBytes`) so that a later change of hash can be traced to one of them.
+
+To reproduce one build locally (an x86_64 Linux Docker host; after the runner steps above, with
+`build-in-image.sh` in the checkout holding the image commands of the recipe), from the checkout:
+
+```sh
+docker run --rm --security-opt seccomp=.github/engine3d-module/seccomp-personality.json \
+  -v "$PWD:/src" -w /src -e HOST_IDS="$(id -u):$(id -g)" \
+  emscripten/emsdk@sha256:8acec700a48dbff5250afc1e3ee545b7c002b689043ee82c277de6481a237fd7 \
+  bash -c 'setarch "$(uname -m)" -R bash -euo pipefail build-in-image.sh; status=$?; chown -R "$HOST_IDS" _wasm; exit $status'
+```
+
+The build runs as root in the image (it may install `ninja-build`); the last step hands `_wasm/`
+back to you whether or not it succeeded. `HOST_IDS` is read by that step only, not by the recipe.
+
+Run it twice, moving `_wasm/`'s build folders aside in between, and compare the outputs with
+`sha256sum`.
 
 ## Flags and why
 
@@ -170,7 +252,8 @@ Compile (avogadrolibs, C and C++): `-fwasm-exceptions -DEIGEN_MPL2_ONLY -ffile-p
 
 Link: `-O3 -fwasm-exceptions --bind -sMODULARIZE=1 -sEXPORT_NAME=initAvogadro3dModule
 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB -sSTACK_OVERFLOW_CHECK=1
--sENVIRONMENT=web,worker,node -sFILESYSTEM=0 -sEXPORTED_RUNTIME_METHODS=ENV`.
+-sENVIRONMENT=web,worker,node -sFILESYSTEM=0 -sDYNAMIC_EXECUTION=0 -sEMBIND_AOT=1
+-sEXPORTED_RUNTIME_METHODS=ENV`.
 
 - **`-fwasm-exceptions` on every compile and link**, avogadrolibs, the smoke test and the
   module alike. This gives real WebAssembly exceptions, as in the vendored RDKit and IsoSpec
@@ -197,18 +280,20 @@ Link: `-O3 -fwasm-exceptions --bind -sMODULARIZE=1 -sEXPORT_NAME=initAvogadro3dM
   from its environment.
 - The link needed no `--no-entry`: Emscripten links a module without `main` as it is.
 - `-ffile-prefix-map` keeps checkout paths out of the output. Together with the pinned image
-  and sources, that lets two links from different folders give the same bytes.
+  and sources and ASLR off (see Reproducibility), that lets two builds give the same bytes.
 
 ## Licenses
 
 - avogadrolibs (Core, Calc): BSD-3-Clause.
 - cppoptlib (the optimizer avogadrolibs Calc includes): MIT.
 - Eigen: MPL-2.0, restricted to its MPL-2.0 parts by `EIGEN_MPL2_ONLY`.
-- Emscripten's runtime (the JavaScript glue, libc++/libc++abi, musl, compiler-rt pieces linked
-  in): MIT or University of Illinois/NCSA.
+- Emscripten's JavaScript glue and embind-rtti, stubs and noexit objects: MIT or University of
+  Illinois/NCSA.
+- musl libc: MIT; libc++, libc++abi, compiler-rt and libunwind: Apache-2.0 WITH LLVM-exception;
+  dlmalloc: CC0-1.0 public-domain notice.
 
-The license texts, `NOTICE` lines and inventory rows come with the package that vendors the
-artifact.
+The corresponding texts are committed in `licenses/`; `NOTICE` and the dependency inventory name
+every component.
 
 ## Credit
 

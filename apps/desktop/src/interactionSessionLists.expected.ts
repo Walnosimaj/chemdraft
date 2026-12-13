@@ -291,9 +291,9 @@ export const EXPECTED_QUIT_UNSAVED_BASELINE_SLOTS = [
 ] as const;
 
 // ── Path draw (`finishNativePathArtDraw`) ──────────────────────────────────────────────────────────
-// KNOWN DEFECT, pinned: a polyline finish builds its path from `draw.startDocument`, so it restores an
-// object that was undone while the draw was open. F-path-draw-after-undo flips these, without adding
-// pathArtDrawRef to snapshotDragRefs: a path draw has no pointerId, so a disarm could not release it.
+// R-HD-03b fix: both path constructors build from `documentRef.current`, so finishing after Undo does
+// not restore the undone object. pathArtDrawRef stays outside snapshotDragRefs: a path draw has no
+// pointerId, so a disarm could not release it.
 
 /** Snapshot-bearing refs that `snapshotDragRefs` does not list (the pointerCancelCoverage scan, minus the drags). */
 export const EXPECTED_SNAPSHOT_SLOTS_NOT_DISARMED = [
@@ -302,20 +302,20 @@ export const EXPECTED_SNAPSHOT_SLOTS_NOT_DISARMED = [
 
 /** The first argument of the bezier and the polyline constructor in `finishNativePathArtDraw`, in that order. */
 export const EXPECTED_PATH_DRAW_COMMIT_BASES = [
-  "draw.startDocument",
-  "draw.startDocument"
+  "documentRef.current",
+  "documentRef.current"
 ] as const;
 
 // ── Mechanism handle wiring (`objectViewHandlers`) ─────────────────────────────────────────────────
-// KNOWN DEFECT, pinned: pointer cancel ends the mechanism-handle drag through the release path, which
-// commits the preview. F-arrow-edit-cancel flips Cancel.
+// R-HD-03b fix: pointer cancel restores the start curve through cancelMechanismHandleDrag instead of
+// committing the preview through the release path.
 
 /** The four `onMechanismHandlePointer*` fields and the handler each is wired to. */
 export const EXPECTED_MECHANISM_HANDLE_WIRING = {
   Down: "startMechanismHandleDrag",
   Move: "moveMechanismHandleDrag",
   Up: "endMechanismHandleDrag",
-  Cancel: "endMechanismHandleDrag"
+  Cancel: "cancelMechanismHandleDrag"
 } as const;
 
 // ── Direct names in the page and object handlers ───────────────────────────────────────────────────
@@ -379,10 +379,16 @@ export const EXPECTED_HISTORY_HELD_GESTURES = [
   "spin3dTugDragRef"
 ] as const;
 
-/** The dragging terms that follow `heldGestures` in the Undo / Redo guard: a bare press holds nothing. */
+/** The family-owned region terms; sessionRegistry.test.ts maps these back to their two families. */
 export const EXPECTED_HISTORY_REGION_TERMS = [
   "selectionMarqueeRef.current?.dragging",
   "selectionLassoRef.current?.dragging"
+] as const;
+
+/** R-HD-03b fix: the non-registry holds that complete the four-term Undo / Redo region guard. */
+export const EXPECTED_HISTORY_NON_REGISTRY_TERMS = [
+  "tableColumnHoldRef.current !== undefined",
+  "spin3dRotationHeld()"
 ] as const;
 
 /**
