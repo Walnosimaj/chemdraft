@@ -496,4 +496,56 @@ describe.each(SESSION_PLATFORMS)("Cmd/Ctrl+S with Spin 3D open (%s)", platform =
       expectSameChemistry(written, baseline);
     });
   });
+
+  // Save leaves the drawing as it is, so it never closes Spin 3D (design C closes it only for a write that
+  // replaces the spun molecule): after a drag-rotation, File > Save writes the 2D drawing from before Spin opened, never the
+  // rotated view, and the overlay stays open; the click outside then flattens the rotation, unsaved.
+  it("File > Save after a drag-rotation in Spin 3D writes the pre-Spin drawing and keeps the overlay open", async () => {
+    resetNative();
+    const fixture = modeledButene();
+    const baseline = structuredClone(fixture);
+    await withSessionHost({ document: fixture, platform, tool: "tool.select" }, async host => {
+      await seedSave(host);
+      const doc0 = host.document();
+      await host.command("structure.spin3d");
+      const overlay = () => host.container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
+      await vi.waitFor(async () => {
+        await host.flushFrames();
+        expect(overlay()).not.toBeNull();
+      });
+      const svg = overlay()!;
+      const { width, height } = doc0.pages[0];
+      svg.getBoundingClientRect = () => new DOMRect(0, 0, width, height);
+      const molecule = getSelectedMolecule(doc0)!;
+      const start = { x: molecule.x + molecule.width / 2, y: molecule.y + molecule.height / 2 };
+      const paint = svg.innerHTML;
+      await host.pointer(svg, "pointerdown", start, 1);
+      await host.pointer(svg, "pointermove", { x: start.x + 40, y: start.y + 25 }, 1);
+      await host.pointer(svg, "pointermove", { x: start.x + 80, y: start.y + 50 }, 1);
+      await host.pointer(svg, "pointerup", { x: start.x + 80, y: start.y + 50 }, 1);
+      await host.flushFrames();
+      expect(svg.innerHTML).not.toBe(paint);
+      expect(host.document().pages).toEqual(doc0.pages);
+
+      await host.command("document.save");
+      const written = await awaitWrite(host, 1);
+      const savedStart = asSaved(doc0);
+      expect(written.pages).toEqual(savedStart.pages);
+      expect(Object.keys(atomPoints(written)).length).toBeGreaterThan(0);
+      expect(atomPoints(written)).toEqual(atomPoints(savedStart));
+      expectSameChemistry(written, baseline);
+      expect(host.dirty()).toBe(false);
+      expect(overlay()).toBe(svg);
+
+      await host.pointer(svg, "pointerdown", { x: 20, y: 20 }, 2);
+      await vi.waitFor(async () => {
+        await host.flushFrames();
+        expect(host.status()).toMatch(/^Flattened /);
+      });
+      expect(overlay()).toBeNull();
+      expect(atomPoints(host.document())).not.toEqual(atomPoints(doc0));
+      expect(host.dirty()).toBe(true);
+      await expectNoWrite(host, 1);
+    });
+  });
 });
