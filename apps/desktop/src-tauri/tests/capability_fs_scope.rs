@@ -1,23 +1,47 @@
-//! Invariant: no webview filesystem scope can reach the external-tools folder.
+//! Invariant: the deny entries in every scoped filesystem permission protect the existing files and
+//! folders under `<app data>/external-tools` from every webview scope.
 //!
-//! The external-tools folder (`<app local data>/external-tools`) is owned by native commands only.
-//! Every capability file that grants a filesystem permission to any window must either not allow a
-//! path inside that folder, or carry a matching deny entry. The check resolves each scope variable
-//! to a concrete directory for macOS and Windows and then matches the glob patterns, so a broad
-//! allow such as `$HOME/**` is judged against the deny list of the same permission block.
+//! The external-tools folder is owned by native commands only. Every capability that gives a window
+//! a scoped `fs:` permission must, for each representative path in that folder, either not allow it
+//! or carry a deny entry that matches it. A broad allow such as `$HOME/**` is therefore judged
+//! against the deny list of the same permission block.
+//!
+//! One exception is deliberate: a bare `fs:allow-read` takes no path. It reads from a handle
+//! (resource id) that an earlier call already opened, so it reaches only what `fs:allow-open` can
+//! open, and `fs:allow-open` carries the same deny entries. No other `fs:` permission may be
+//! granted without a scope.
+//!
+//! The inventory is the generated ACL data that `build.rs` hands to `generate_context!()`: every
+//! capability file Tauri read (nested folders, TOML and capability lists included), plus the locked
+//! plugin manifests. Patterns are matched with the `glob` crate and the match options Tauri's fs
+//! scope uses, which ignore ASCII case on every platform. A `dir/**` pattern does not match `dir`
+//! itself, so every protected folder is asserted both as the root and as a descendant.
 
-use serde_json::Value;
-use std::fs;
-use std::path::PathBuf;
+use glob::{MatchOptions, Pattern};
+use std::collections::BTreeMap;
+use tauri::utils::acl::{
+    capability::{Capability, PermissionEntry},
+    manifest::Manifest,
+    Value as AclValue,
+};
 
 const BUNDLE_IDENTIFIERS: [&str; 2] = ["org.chemdraft.desktop", "org.chemdraft.desktop.dev"];
 
 /// Filesystem permissions that carry no path scope (they act on an already open handle).
-const SCOPE_FREE_PERMISSIONS: [&str; 1] = ["fs:allow-read"];
+const HANDLE_ONLY_PERMISSIONS: [&str; 1] = ["allow-read"];
+
+/// The options Tauri's fs scope matches with (`MatchOptions::default()` ignores ASCII case), with
+/// the leading-dot rule off so a dot-prefixed folder name can never hide an allow.
+fn match_options() -> MatchOptions {
+    MatchOptions {
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+        ..Default::default()
+    }
+}
 
 struct Platform {
     name: &'static str,
-    case_insensitive: bool,
     /// Scope variables, as written in the capability files, mapped to a concrete directory.
     variables: Vec<(&'static str, String)>,
 }
@@ -28,183 +52,205 @@ fn platforms(identifier: &str) -> Vec<Platform> {
     let win_home = "C:/Users/tester";
     let win_roaming = format!("{win_home}/AppData/Roaming");
     let win_local = format!("{win_home}/AppData/Local");
+    // The macOS volume is modelled as case-insensitive, as a default install is.
     vec![
         Platform {
             name: "macos",
-            case_insensitive: false,
             variables: vec![
-                ("$HOME", mac_home.to_string()),
-                ("$DOCUMENT", format!("{mac_home}/Documents")),
-                ("$DESKTOP", format!("{mac_home}/Desktop")),
-                ("$DOWNLOAD", format!("{mac_home}/Downloads")),
-                ("$TEMP", "/var/folders/xx/T".to_string()),
-                ("$APPDATA", format!("{mac_support}/{identifier}")),
-                ("$APPLOCALDATA", format!("{mac_support}/{identifier}")),
-                ("$DATA", mac_support.clone()),
-                ("$LOCALDATA", mac_support),
+                ("HOME", mac_home.to_string()),
+                ("DOCUMENT", format!("{mac_home}/Documents")),
+                ("DESKTOP", format!("{mac_home}/Desktop")),
+                ("DOWNLOAD", format!("{mac_home}/Downloads")),
+                ("TEMP", "/var/folders/xx/T".to_string()),
+                ("APPDATA", format!("{mac_support}/{identifier}")),
+                ("APPLOCALDATA", format!("{mac_support}/{identifier}")),
+                ("DATA", mac_support.clone()),
+                ("LOCALDATA", mac_support),
             ],
         },
         Platform {
             name: "windows",
-            case_insensitive: true,
             variables: vec![
-                ("$HOME", win_home.to_string()),
-                ("$DOCUMENT", format!("{win_home}/Documents")),
-                ("$DESKTOP", format!("{win_home}/Desktop")),
-                ("$DOWNLOAD", format!("{win_home}/Downloads")),
-                ("$TEMP", format!("{win_local}/Temp")),
-                ("$APPDATA", format!("{win_roaming}/{identifier}")),
-                ("$APPLOCALDATA", format!("{win_local}/{identifier}")),
-                ("$DATA", win_roaming),
-                ("$LOCALDATA", win_local),
+                ("HOME", win_home.to_string()),
+                ("DOCUMENT", format!("{win_home}/Documents")),
+                ("DESKTOP", format!("{win_home}/Desktop")),
+                ("DOWNLOAD", format!("{win_home}/Downloads")),
+                ("TEMP", format!("{win_local}/Temp")),
+                ("APPDATA", format!("{win_roaming}/{identifier}")),
+                ("APPLOCALDATA", format!("{win_local}/{identifier}")),
+                ("DATA", win_roaming),
+                ("LOCALDATA", win_local),
             ],
         },
     ]
 }
 
+/// Expands a leading `$VARIABLE`. Any variable this table does not know, or a `$` anywhere else,
+/// panics: an unresolved scope would otherwise be skipped silently.
 fn resolve(platform: &Platform, pattern: &str) -> String {
-    let mut resolved = pattern.replace('\\', "/");
-    // Longest names first so `$APPLOCALDATA` is not read as `$APP` plus text.
-    let mut variables: Vec<_> = platform.variables.iter().collect();
-    variables.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    for (name, value) in variables {
-        if resolved.starts_with(name) {
-            resolved = format!("{value}{}", &resolved[name.len()..]);
-            break;
-        }
-    }
-    resolved
-}
-
-fn segment_matches(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
-}
-
-fn components_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| components_match(rest, &path[skip..])),
-        Some((first, rest)) => match path.split_first() {
-            Some((head, tail)) => segment_matches(first, head) && components_match(rest, tail),
-            None => false,
-        },
-    }
-}
-
-fn glob_matches(platform: &Platform, pattern: &str, path: &str) -> bool {
-    let (pattern, path) = if platform.case_insensitive {
-        (pattern.to_lowercase(), path.to_lowercase())
-    } else {
-        (pattern.to_string(), path.to_string())
+    let pattern = pattern.replace('\\', "/");
+    let Some(rest) = pattern.strip_prefix('$') else {
+        assert!(!pattern.contains('$'), "unsupported `$` in scope {pattern}");
+        return pattern;
     };
-    let pattern_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    components_match(&pattern_parts, &path_parts)
+    let end = rest.find(|c: char| c != '_' && !c.is_ascii_alphanumeric());
+    let (name, tail) = rest.split_at(end.unwrap_or(rest.len()));
+    let Some((_, value)) = platform.variables.iter().find(|(known, _)| *known == name) else {
+        panic!(
+            "scope variable ${name} in {pattern} is not modelled for {}",
+            platform.name
+        );
+    };
+    assert!(!tail.contains('$'), "unsupported `$` in scope {pattern}");
+    format!("{value}{tail}")
 }
 
-fn entry_path(entry: &Value) -> Option<&str> {
-    entry.as_str().or_else(|| entry["path"].as_str())
+fn matches(platform: &Platform, entries: &[String], target: &str) -> bool {
+    entries.iter().any(|entry| {
+        Pattern::new(&resolve(platform, entry))
+            .unwrap_or_else(|e| panic!("scope {entry}: {e}"))
+            .matches_with(target, match_options())
+    })
 }
 
-fn capability_files() -> Vec<(String, Value)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("capabilities");
-    let mut files: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let text = fs::read_to_string(&path).unwrap();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-            (name, value)
-        })
-        .collect()
+fn entry_path(entry: &AclValue) -> String {
+    match entry {
+        AclValue::String(path) => Some(path),
+        AclValue::Map(map) => match map.get("path") {
+            Some(AclValue::String(path)) => Some(path),
+            _ => None,
+        },
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("scope entry without a path: {entry:?}"))
+    .clone()
 }
 
-/// Folders and files inside external-tools that a scope must never reach.
+/// One `fs:` permission of one capability that carries an allow list.
+struct ScopedBlock {
+    capability: String,
+    identifier: String,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+/// Reads the generated ACL data and returns every scoped `fs:` permission. Also asserts, for every
+/// `fs:` permission any capability grants, that it is a plain command permission with no built-in
+/// scope, and that an unscoped grant is one of the handle-only permissions.
+fn scoped_fs_blocks() -> Vec<ScopedBlock> {
+    let acl: BTreeMap<String, Manifest> = serde_json::from_str(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/acl-manifests.json"
+    )))
+    .expect("generated permission manifests");
+    let capabilities: BTreeMap<String, Capability> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/capabilities.json")))
+            .expect("generated app capabilities");
+    let fs_manifest = acl.get("fs").expect("fs plugin manifest");
+    let mut blocks = Vec::new();
+    for (name, capability) in &capabilities {
+        for entry in &capability.permissions {
+            let identifier = entry.identifier();
+            if identifier.get_prefix() != Some("fs") {
+                continue;
+            }
+            let base = identifier.get_base();
+            let label = format!("{name}: {}", identifier.get());
+            assert!(
+                !fs_manifest.permission_sets.contains_key(base),
+                "{label} is a permission set; grant command permissions with explicit scopes"
+            );
+            let permission = fs_manifest
+                .permissions
+                .get(base)
+                .unwrap_or_else(|| panic!("{label} is not a known fs permission"));
+            assert!(
+                !permission.commands.allow.is_empty(),
+                "{label} is not a command permission"
+            );
+            assert!(
+                permission.scope.allow.as_ref().is_none_or(Vec::is_empty)
+                    && permission.scope.deny.as_ref().is_none_or(Vec::is_empty),
+                "{label} carries a built-in scope"
+            );
+            let allow = match entry {
+                PermissionEntry::ExtendedPermission { scope, .. } => scope.allow.as_ref(),
+                PermissionEntry::PermissionRef(_) => None,
+            };
+            let Some(allow) = allow.filter(|allow| !allow.is_empty()) else {
+                // A bare grant must be one that takes no path; anything else would bypass every
+                // deny list.
+                assert!(
+                    HANDLE_ONLY_PERMISSIONS.contains(&base),
+                    "{label} is granted without a scope"
+                );
+                continue;
+            };
+            let deny = match entry {
+                PermissionEntry::ExtendedPermission { scope, .. } => scope.deny.as_ref(),
+                PermissionEntry::PermissionRef(_) => None,
+            };
+            blocks.push(ScopedBlock {
+                capability: name.clone(),
+                identifier: identifier.get().to_owned(),
+                allow: allow.iter().map(entry_path).collect(),
+                deny: deny.into_iter().flatten().map(entry_path).collect(),
+            });
+        }
+    }
+    blocks
+}
+
+/// Existing files and folders inside external-tools that a scope must never reach, laid out as the
+/// native code writes them: `conversation_dir` (`runs/<plugin>/<conversation>`), the managed
+/// installs (`<tool>/<version>`, `<tool>/<version>.partial`) and the consent store.
 fn protected_paths(platform: &Platform) -> Vec<String> {
     let mut paths = Vec::new();
     for root in ["$APPLOCALDATA", "$APPDATA"] {
         let base = resolve(platform, &format!("{root}/external-tools"));
-        paths.push(base.clone());
-        paths.push(format!("{base}/conversation/claude-mcp.json"));
-        paths.push(format!("{base}/consents.json"));
-        paths.push(format!("{base}/tools/codex/bin/codex"));
+        let conversation = format!("{base}/runs/org.example.notes/c0ffee0123456789");
+        paths.extend([
+            base.clone(),
+            format!("{base}/consents.json"),
+            format!("{base}/runs"),
+            format!("{base}/runs/org.example.notes"),
+            conversation.clone(),
+            format!("{conversation}/claude-mcp.json"),
+            format!("{conversation}/system-prompt.md"),
+        ]);
+        for (tool, version) in [("claude", "2.1.308"), ("codex", "0.163.0")] {
+            paths.extend([
+                format!("{base}/{tool}"),
+                format!("{base}/{tool}/{version}"),
+                format!("{base}/{tool}/{version}/{tool}"),
+                format!("{base}/{tool}/{version}.partial"),
+                format!("{base}/{tool}/{version}.partial/download"),
+            ]);
+        }
     }
     paths
 }
 
 #[test]
 fn no_webview_fs_scope_reaches_the_external_tools_folder() {
-    let mut checked_blocks = 0;
-    for (file, capability) in capability_files() {
-        let permissions = capability["permissions"].as_array().expect(&file);
-        for permission in permissions {
-            let Some(identifier) = permission
-                .as_str()
-                .or_else(|| permission["identifier"].as_str())
-            else {
-                continue;
-            };
-            if !identifier.starts_with("fs:") {
-                continue;
-            }
-            let Some(allow) = permission["allow"].as_array() else {
-                // A bare filesystem permission must be one that carries no path scope; anything
-                // else (a default set, a global scope grant) would bypass every deny list.
-                assert!(
-                    SCOPE_FREE_PERMISSIONS.contains(&identifier),
-                    "{file}: {identifier} is granted without a scope"
-                );
-                continue;
-            };
-            assert!(
-                permission["identifier"].is_string(),
-                "{file}: scoped entry without identifier"
-            );
-            let deny = permission["deny"].as_array().cloned().unwrap_or_default();
-            checked_blocks += 1;
-            for bundle in BUNDLE_IDENTIFIERS {
-                for platform in platforms(bundle) {
-                    for target in protected_paths(&platform) {
-                        let matching = |entries: &[Value]| {
-                            entries.iter().filter_map(entry_path).any(|pattern| {
-                                glob_matches(&platform, &resolve(&platform, pattern), &target)
-                            })
-                        };
-                        assert!(
-                            !matching(allow.as_slice()) || matching(deny.as_slice()),
-                            "{file}: {identifier} reaches {target} on {} ({bundle}) without a deny",
-                            platform.name
-                        );
-                    }
+    let blocks = scoped_fs_blocks();
+    assert!(!blocks.is_empty(), "no scoped filesystem permission found");
+    for block in &blocks {
+        for bundle in BUNDLE_IDENTIFIERS {
+            for platform in platforms(bundle) {
+                for target in protected_paths(&platform) {
+                    assert!(
+                        !matches(&platform, &block.allow, &target)
+                            || matches(&platform, &block.deny, &target),
+                        "{}: {} reaches {target} on {} ({bundle}) without a deny",
+                        block.capability,
+                        block.identifier,
+                        platform.name
+                    );
                 }
             }
         }
     }
-    assert!(checked_blocks > 0, "no scoped filesystem permission found");
 }
 
 #[test]
@@ -217,28 +263,16 @@ fn every_scoped_fs_block_names_the_external_tools_deny_entries() {
         "$DATA/org.chemdraft.desktop",
         "$DATA/org.chemdraft.desktop.dev",
     ];
-    for (file, capability) in capability_files() {
-        for permission in capability["permissions"].as_array().unwrap() {
-            let Some(identifier) = permission["identifier"]
-                .as_str()
-                .filter(|id| id.starts_with("fs:"))
-            else {
-                continue;
-            };
-            if permission["allow"].as_array().is_none() {
-                continue;
-            }
-            let deny = permission["deny"].as_array().cloned().unwrap_or_default();
-            for root in required {
-                for suffix in ["external-tools", "external-tools/**"] {
-                    let path = format!("{root}/{suffix}");
-                    assert!(
-                        deny.iter()
-                            .filter_map(entry_path)
-                            .any(|entry| entry == path),
-                        "{file}: {identifier} must deny {path}"
-                    );
-                }
+    for block in scoped_fs_blocks() {
+        for root in required {
+            for suffix in ["external-tools", "external-tools/**"] {
+                let path = format!("{root}/{suffix}");
+                assert!(
+                    block.deny.contains(&path),
+                    "{}: {} must deny {path}",
+                    block.capability,
+                    block.identifier
+                );
             }
         }
     }
@@ -246,26 +280,43 @@ fn every_scoped_fs_block_names_the_external_tools_deny_entries() {
 
 #[test]
 fn glob_matching_follows_the_scope_rules_the_checks_rely_on() {
-    let mac = &platforms("org.chemdraft.desktop")[0];
-    let win = &platforms("org.chemdraft.desktop")[1];
-    let home_all = resolve(mac, "$HOME/**");
-    assert!(glob_matches(
-        mac,
-        &home_all,
-        "/Users/tester/Library/Application Support/org.chemdraft.desktop/external-tools/a"
+    let all = platforms("org.chemdraft.desktop");
+    let (mac, win) = (&all[0], &all[1]);
+    let options = match_options();
+    let home_all = Pattern::new(&resolve(mac, "$HOME/**")).unwrap();
+    assert!(home_all.matches_with(
+        "/Users/tester/Library/Application Support/org.chemdraft.desktop/external-tools/a",
+        options
     ));
-    assert!(!glob_matches(mac, &home_all, "/Users/other/file"));
-    let deny = resolve(win, "$APPLOCALDATA/external-tools/**");
-    assert!(glob_matches(
-        win,
-        &deny,
-        "C:/Users/Tester/AppData/Local/org.chemdraft.desktop/External-Tools/x/y"
+    assert!(!home_all.matches_with("/Users/other/file", options));
+    // `dir/**` does not match `dir` itself, which is why roots are asserted separately.
+    let deny = Pattern::new(&resolve(win, "$APPLOCALDATA/external-tools/**")).unwrap();
+    assert!(!deny.matches_with(
+        "C:/Users/tester/AppData/Local/org.chemdraft.desktop/external-tools",
+        options
     ));
-    assert!(!glob_matches(
-        win,
-        &deny,
-        "C:/Users/tester/AppData/Local/org.chemdraft.desktop/installed-plugins/x"
+    // ASCII case is ignored on every platform, macOS included.
+    assert!(deny.matches_with(
+        "C:/Users/Tester/AppData/Local/org.chemdraft.desktop/External-Tools/x/y",
+        options
     ));
-    assert!(glob_matches(mac, "/a/*.json", "/a/b.json"));
-    assert!(!glob_matches(mac, "/a/*.json", "/a/b/c.json"));
+    assert!(!deny.matches_with(
+        "C:/Users/tester/AppData/Local/org.chemdraft.desktop/installed-plugins/x",
+        options
+    ));
+    assert!(Pattern::new("/a/*.json")
+        .unwrap()
+        .matches_with("/A/B.JSON", options));
+    assert!(!Pattern::new("/a/*.json")
+        .unwrap()
+        .matches_with("/a/b/c.json", options));
+}
+
+#[test]
+#[should_panic(expected = "is not modelled")]
+fn resolve_rejects_an_unknown_variable() {
+    resolve(
+        &platforms("org.chemdraft.desktop")[0],
+        "$APPLOG/external-tools",
+    );
 }
