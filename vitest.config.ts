@@ -35,6 +35,8 @@ export default defineConfig({
       "@chemdraft/cdx-compat": workspacePackage("./packages/cdx-compat/src/index.ts"),
       "@chemdraft/clipboard-adapter": workspacePackage("./packages/clipboard-adapter/src/index.ts"),
       "@chemdraft/engine3d-api": workspacePackage("./packages/engine3d-api/src/index.ts"),
+      "@chemdraft/avogadro3d-adapter/node": workspacePackage("./packages/avogadro3d-adapter/src/node.ts"),
+      "@chemdraft/avogadro3d-adapter": workspacePackage("./packages/avogadro3d-adapter/src/index.ts"),
       "@chemdraft/export-engine/pdf": workspacePackage("./packages/export-engine/src/pdf.ts"),
       "@chemdraft/export-engine": workspacePackage("./packages/export-engine/src/index.ts"),
       "@chemdraft/fixtures": workspacePackage("./packages/fixtures/src/index.ts"),
