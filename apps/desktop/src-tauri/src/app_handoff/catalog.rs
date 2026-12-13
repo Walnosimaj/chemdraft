@@ -318,9 +318,12 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
             install_id: record.handoff_install_id.clone(),
         },
         manifest,
-        handoff_install_id: record.handoff_install_id.clone().unwrap_or_else(|| {
-            format!("legacy:{}:{}", record.installed_at, record.source_checksum)
-        }),
+        // The one derivation of an install's identity, shared with external-tool consent.
+        handoff_install_id: crate::external_tools::identity::record_install_id(
+            record.handoff_install_id.as_deref(),
+            &record.installed_at,
+            &record.source_checksum,
+        ),
         developer_sideload: sideload,
     })
 }

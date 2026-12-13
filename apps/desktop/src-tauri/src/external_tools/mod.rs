@@ -4,6 +4,7 @@ pub mod catalog;
 mod codex_auth;
 pub mod consent;
 pub mod env;
+pub(crate) mod identity;
 pub mod install;
 #[cfg(test)]
 mod install_tests;
@@ -214,8 +215,15 @@ pub struct ExternalToolsState {
     /// Serializes filesystem mutations, consent replacement and run starts/clears.
     mutation: Mutex<()>,
     consent_lock: Mutex<()>,
+    /// App data directory holding the installed-plugin catalog; set by the commands. Unset (tests
+    /// only), every plugin is the bundled copy.
+    catalog_dir: std::sync::OnceLock<PathBuf>,
 }
 impl ExternalToolsState {
+    /// The install identity a consent for `plugin_id` must carry right now.
+    fn install_identity(&self, plugin_id: &str) -> Result<String, String> {
+        identity::current(self.catalog_dir.get().map(PathBuf::as_path), plugin_id)
+    }
     /// The command layer must check permissions/consent and render a host-owned template first.
     pub fn start(
         &self,
@@ -421,6 +429,22 @@ pub fn remove_stale_runs(base: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The external-tools state, told where the installed-plugin catalog lives so consent can be
+/// bound to the install it was given to.
+fn prepared_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<tauri::State<'_, ExternalToolsState>, String> {
+    let state = app.state::<ExternalToolsState>();
+    if state.catalog_dir.get().is_none() {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "ChemDraft's installed plugin catalog is unavailable.")?;
+        let _ = state.catalog_dir.set(dir);
+    }
+    Ok(state)
+}
+
 fn base_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {
     app.path()
         .app_local_data_dir()
@@ -476,7 +500,7 @@ fn status_prepared_impl(
         let _consent = state.consent_lock.lock().unwrap();
         status.consented = match plugin_id {
             Some(id) if valid_plugin_id(id) => consent::ConsentStore::new(base)
-                .get(tool, id)
+                .get(tool, id, &state.install_identity(id)?)
                 .map_err(|e| e.to_string())?,
             Some(_) => return Err("Invalid plugin id.".into()),
             None => false,
@@ -586,7 +610,7 @@ pub async fn external_tool_status<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         status_impl(
             &base_dir(&app)?,
-            &app.state::<ExternalToolsState>(),
+            &*prepared_state(&app)?,
             tool,
             refresh.unwrap_or(false),
             plugin_id.as_deref(),
@@ -777,11 +801,12 @@ pub async fn external_tool_consent_set<R: Runtime>(
     granted: bool,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<ExternalToolsState>();
+        let state = prepared_state(&app)?;
         let _mutation = state.mutation.lock().unwrap();
         let _consent = state.consent_lock.lock().unwrap();
+        let install_id = state.install_identity(&plugin_id)?;
         consent::ConsentStore::new(&base_dir(&app)?)
-            .set(tool, &plugin_id, granted)
+            .set(tool, &plugin_id, &install_id, granted)
             .map_err(|e| e.to_string())?;
         if !granted {
             let runs: Vec<_> = state
@@ -857,10 +882,10 @@ pub async fn external_tool_consent_list<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<consent::Consent>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<ExternalToolsState>();
+        let state = prepared_state(&app)?;
         let _consent = state.consent_lock.lock().unwrap();
         consent::ConsentStore::new(&base_dir(&app)?)
-            .list()
+            .list(&|plugin_id| state.install_identity(plugin_id).ok())
             .map_err(|e| e.to_string())
     })
     .await
@@ -912,6 +937,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Whether the plugin's current install holds a grant for the requested tool.
+fn consent_granted(
+    base: &Path,
+    state: &ExternalToolsState,
+    request: &ExternalToolRunRequest,
+) -> Result<bool, ExternalToolRunError> {
+    let spawn_failed = |e: String| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e);
+    let install_id = state
+        .install_identity(&request.plugin_id)
+        .map_err(spawn_failed)?;
+    consent::ConsentStore::new(base)
+        .get(request.tool, &request.plugin_id, &install_id)
+        .map_err(|e| spawn_failed(e.to_string()))
+}
+
 fn run_start_impl(
     base: &Path,
     state: &ExternalToolsState,
@@ -922,10 +962,7 @@ fn run_start_impl(
     let binding = bind_mcp_session(&request)?;
     {
         let _consent = state.consent_lock.lock().unwrap();
-        if !consent::ConsentStore::new(base)
-            .get(request.tool, &request.plugin_id)
-            .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e.to_string()))?
-        {
+        if !consent_granted(base, state, &request)? {
             return Err(ExternalToolRunError::new(
                 RunErrorCode::NotConsented,
                 "Plugin has no consent for this tool.",
@@ -939,10 +976,7 @@ fn run_start_impl(
     // Probing may execute vendor code for seconds. Serialize only the commit, and
     // re-check consent and executable availability after taking the mutation lock.
     let _mutation = state.mutation.lock().unwrap();
-    if !consent::ConsentStore::new(base)
-        .get(request.tool, &request.plugin_id)
-        .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e.to_string()))?
-    {
+    if !consent_granted(base, state, &request)? {
         return Err(ExternalToolRunError::new(
             RunErrorCode::NotConsented,
             "Plugin has no consent for this tool.",
@@ -1063,12 +1097,9 @@ pub async fn external_tool_run_start<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let base =
             base_dir(&app).map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e))?;
-        run_start_impl(
-            &base,
-            &app.state::<ExternalToolsState>(),
-            request,
-            &std::env::vars().collect(),
-        )
+        let state = prepared_state(&app)
+            .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e))?;
+        run_start_impl(&base, &state, request, &std::env::vars().collect())
     })
     .await
     .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e.to_string()))?

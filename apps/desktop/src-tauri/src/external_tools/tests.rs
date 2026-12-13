@@ -2274,15 +2274,21 @@ fn uninstall_only_removes_managed_tree_and_preserves_consent_and_user_binary() {
     fs::create_dir_all(temp.0.join("claude/version")).unwrap();
     fs::write(temp.0.join("claude/version/claude"), b"managed").unwrap();
     consent::ConsentStore::new(&temp.0)
-        .set(ToolId::Claude, "plugin.test", true)
+        .set(ToolId::Claude, "plugin.test", identity::BUNDLED, true)
         .unwrap();
     uninstall_impl(&temp.0, &state, ToolId::Claude).unwrap();
     assert!(!temp.0.join("claude").exists());
     assert_eq!(fs::read(user_binary).unwrap(), b"user install");
     assert!(consent::ConsentStore::new(&temp.0)
-        .get(ToolId::Claude, "plugin.test")
+        .get(ToolId::Claude, "plugin.test", identity::BUNDLED)
         .unwrap());
-    assert_eq!(consent::ConsentStore::new(&temp.0).list().unwrap().len(), 1);
+    assert_eq!(
+        consent::ConsentStore::new(&temp.0)
+            .list(&bundled)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -2328,7 +2334,7 @@ fn codex_run_uses_cached_binary_without_rediscovery_or_real_home() {
     let mut req = request(ToolId::Codex, "cached_codex");
     req.mcp_session_id.clear();
     consent::ConsentStore::new(&temp.0)
-        .set(req.tool, &req.plugin_id, true)
+        .set(req.tool, &req.plugin_id, identity::BUNDLED, true)
         .unwrap();
     let parent = test_support::fake_parent(&temp.0);
     let started = run_start_impl(&temp.0, &state, req, &parent).unwrap();
@@ -2477,7 +2483,7 @@ fn command_start_renders_and_stages_host_inputs_and_tracks_session() {
     let mut req = request(ToolId::Claude, "converse_1");
     req.mcp_session_id.clear();
     consent::ConsentStore::new(&temp.0)
-        .set(req.tool, &req.plugin_id, true)
+        .set(req.tool, &req.plugin_id, identity::BUNDLED, true)
         .unwrap();
     let status = status_impl(
         &temp.0,
@@ -2530,7 +2536,7 @@ fn command_busy_refuses_to_overwrite_live_inputs_and_uninstall_stops_run() {
     let mut req = request(ToolId::Claude, "converse_1");
     req.mcp_session_id.clear();
     consent::ConsentStore::new(&temp.0)
-        .set(req.tool, &req.plugin_id, true)
+        .set(req.tool, &req.plugin_id, identity::BUNDLED, true)
         .unwrap();
     let started = state
         .start(
@@ -2715,22 +2721,42 @@ fn terminal_scripts_and_windows_command_are_injectable() {
         assert!(terminal::windows_login_line(&spec).is_err());
     }
 }
+fn bundled(_: &str) -> Option<String> {
+    Some(identity::BUNDLED.into())
+}
+
 #[test]
 fn consent_round_trip_revocation_and_plugin_clear() {
     let temp = TempDir::new();
     let store = consent::ConsentStore::new(&temp.0);
-    assert!(!store.get(ToolId::Claude, "org.test").unwrap());
-    store.set(ToolId::Claude, "org.test", true).unwrap();
-    store.set(ToolId::Codex, "org.test", true).unwrap();
-    store.set(ToolId::Codex, "org.other", true).unwrap();
-    assert!(consent::ConsentStore::new(&temp.0)
-        .get(ToolId::Claude, "org.test")
+    assert!(!store
+        .get(ToolId::Claude, "org.test", identity::BUNDLED)
         .unwrap());
-    store.revoke(ToolId::Claude, "org.test").unwrap();
-    assert!(!store.get(ToolId::Claude, "org.test").unwrap());
+    store
+        .set(ToolId::Claude, "org.test", identity::BUNDLED, true)
+        .unwrap();
+    store
+        .set(ToolId::Codex, "org.test", identity::BUNDLED, true)
+        .unwrap();
+    store
+        .set(ToolId::Codex, "org.other", identity::BUNDLED, true)
+        .unwrap();
+    assert!(consent::ConsentStore::new(&temp.0)
+        .get(ToolId::Claude, "org.test", identity::BUNDLED)
+        .unwrap());
+    store
+        .revoke(ToolId::Claude, "org.test", identity::BUNDLED)
+        .unwrap();
+    assert!(!store
+        .get(ToolId::Claude, "org.test", identity::BUNDLED)
+        .unwrap());
     store.clear_for_plugin("org.test").unwrap();
-    assert!(!store.get(ToolId::Codex, "org.test").unwrap());
-    assert!(store.get(ToolId::Codex, "org.other").unwrap());
+    assert!(!store
+        .get(ToolId::Codex, "org.test", identity::BUNDLED)
+        .unwrap());
+    assert!(store
+        .get(ToolId::Codex, "org.other", identity::BUNDLED)
+        .unwrap());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2743,9 +2769,10 @@ fn consent_round_trip_revocation_and_plugin_clear() {
             0o600
         );
     }
-    let entries: Vec<consent::Consent> =
+    let entries: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(temp.0.join("consents.json")).unwrap()).unwrap();
     assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["installId"], identity::BUNDLED);
 }
 
 #[test]
@@ -2759,7 +2786,12 @@ fn consent_transactions_serialize_across_store_instances() {
             thread::spawn(move || {
                 barrier.wait();
                 store
-                    .set(ToolId::Claude, &format!("org.test.plugin{i}"), true)
+                    .set(
+                        ToolId::Claude,
+                        &format!("org.test.plugin{i}"),
+                        identity::BUNDLED,
+                        true,
+                    )
                     .unwrap();
             })
         })
@@ -2768,15 +2800,22 @@ fn consent_transactions_serialize_across_store_instances() {
         thread.join().unwrap();
     }
     assert_eq!(
-        consent::ConsentStore::new(&temp.0).list().unwrap().len(),
+        consent::ConsentStore::new(&temp.0)
+            .list(&bundled)
+            .unwrap()
+            .len(),
         16
     );
     let state = ExternalToolsState::default();
     consent_clear_plugin_impl(&temp.0, &state, "org.test.plugin0").unwrap();
     let store = consent::ConsentStore::new(&temp.0);
-    assert_eq!(store.list().unwrap().len(), 15);
-    assert!(!store.get(ToolId::Claude, "org.test.plugin0").unwrap());
-    assert!(store.get(ToolId::Claude, "org.test.plugin1").unwrap());
+    assert_eq!(store.list(&bundled).unwrap().len(), 15);
+    assert!(!store
+        .get(ToolId::Claude, "org.test.plugin0", identity::BUNDLED)
+        .unwrap());
+    assert!(store
+        .get(ToolId::Claude, "org.test.plugin1", identity::BUNDLED)
+        .unwrap());
 }
 
 #[test]
@@ -2788,7 +2827,7 @@ fn clearing_plugin_consent_cancels_only_that_plugins_runs() {
     other.plugin_id = "org.test.other".into();
     for req in [&first, &other] {
         consent::ConsentStore::new(&temp.0)
-            .set(req.tool, &req.plugin_id, true)
+            .set(req.tool, &req.plugin_id, identity::BUNDLED, true)
             .unwrap();
     }
     let first_run = state
@@ -2824,8 +2863,12 @@ fn clearing_plugin_consent_cancels_only_that_plugins_runs() {
         .status()
         .is_running());
     let store = consent::ConsentStore::new(&temp.0);
-    assert!(!store.get(first.tool, &first.plugin_id).unwrap());
-    assert!(store.get(other.tool, &other.plugin_id).unwrap());
+    assert!(!store
+        .get(first.tool, &first.plugin_id, identity::BUNDLED)
+        .unwrap());
+    assert!(store
+        .get(other.tool, &other.plugin_id, identity::BUNDLED)
+        .unwrap());
     state.shutdown();
 }
 
@@ -3133,7 +3176,7 @@ async fn live_mcp_run_binding_ownership_credentials_and_cleanup() {
     for tool in [ToolId::Claude, ToolId::Codex] {
         cached_stub(&state, tool);
         consent::ConsentStore::new(&temp.0)
-            .set(tool, plugin, true)
+            .set(tool, plugin, identity::BUNDLED, true)
             .unwrap();
     }
     let mut req = request(ToolId::Claude, "mcp_conversation");
@@ -3285,7 +3328,7 @@ fn failed_run_preparation_and_spawn_release_mcp_binding() {
     let state = ExternalToolsState::default();
     cached_stub(&state, req.tool);
     consent::ConsentStore::new(&temp.0)
-        .set(req.tool, &req.plugin_id, true)
+        .set(req.tool, &req.plugin_id, identity::BUNDLED, true)
         .unwrap();
     let cwd = conversation_dir(&temp.0, &req.plugin_id, &req.conversation_id).unwrap();
     for failure in ["missing executable", "render", "busy", "limit", "shutdown"] {
@@ -3382,4 +3425,285 @@ fn failed_run_preparation_and_spawn_release_mcp_binding() {
     );
     drop(session::bind_session(&req.mcp_session_id, &req.plugin_id, "after-spawn-failed").unwrap());
     manager.close(&req.mcp_session_id);
+}
+
+fn write_catalog(dir: &Path, records: &[(&str, Option<&str>, &str, &str)]) {
+    let plugins: Vec<_> = records
+        .iter()
+        .map(|(id, install_id, installed_at, checksum)| {
+            let mut record = serde_json::json!({
+                "id": id,
+                "version": "1.0.0",
+                "stagedPath": format!("installed-plugins/{id}"),
+                "sourceChecksum": checksum,
+                "installedAt": installed_at,
+            });
+            if let Some(install_id) = install_id {
+                record["handoffInstallId"] = serde_json::json!(install_id);
+            }
+            record
+        })
+        .collect();
+    fs::write(
+        dir.join("installed-plugins.json"),
+        serde_json::to_vec(&serde_json::json!({ "version": 1, "plugins": plugins })).unwrap(),
+    )
+    .unwrap();
+}
+
+fn state_with_catalog(dir: &Path) -> ExternalToolsState {
+    let state = ExternalToolsState::default();
+    state.catalog_dir.set(dir.to_path_buf()).unwrap();
+    state
+}
+
+/// Grants the request's tool to whatever install currently holds the request's plugin id.
+fn grant_current(base: &Path, state: &ExternalToolsState, req: &ExternalToolRunRequest) {
+    let install_id = state.install_identity(&req.plugin_id).unwrap();
+    consent::ConsentStore::new(base)
+        .set(req.tool, &req.plugin_id, &install_id, true)
+        .unwrap();
+}
+
+#[test]
+fn install_identity_is_bundled_without_a_record_and_follows_the_record_otherwise() {
+    let temp = TempDir::new();
+    let catalog = temp.0.join("catalog");
+    fs::create_dir_all(&catalog).unwrap();
+    assert_eq!(identity::current(None, "org.test").unwrap(), "bundled");
+    assert_eq!(
+        identity::current(Some(&catalog), "org.test").unwrap(),
+        "bundled"
+    );
+    write_catalog(
+        &catalog,
+        &[
+            ("org.test", Some("install-a"), "2026-01-01T00:00:00Z", "aa"),
+            ("org.legacy", None, "2026-02-02T00:00:00Z", "bb"),
+        ],
+    );
+    assert_eq!(
+        identity::current(Some(&catalog), "org.test").unwrap(),
+        "installed:install-a"
+    );
+    assert_eq!(
+        identity::current(Some(&catalog), "org.legacy").unwrap(),
+        "installed:legacy:2026-02-02T00:00:00Z:bb"
+    );
+    assert_eq!(
+        identity::current(Some(&catalog), "org.other").unwrap(),
+        "bundled"
+    );
+    // The app handoff consent derives the same text from the same record fields.
+    assert_eq!(
+        identity::record_install_id(None, "2026-02-02T00:00:00Z", "bb"),
+        "legacy:2026-02-02T00:00:00Z:bb"
+    );
+}
+
+#[test]
+fn install_identity_refuses_an_unreadable_ambiguous_or_unsupported_catalog() {
+    let temp = TempDir::new();
+    let path = temp.0.join("installed-plugins.json");
+    fs::write(&path, b"not json").unwrap();
+    assert!(identity::current(Some(&temp.0), "org.test").is_err());
+    fs::write(&path, br#"{"version":2,"plugins":[]}"#).unwrap();
+    assert!(identity::current(Some(&temp.0), "org.test").is_err());
+    write_catalog(
+        &temp.0,
+        &[
+            ("org.test", Some("one"), "2026-01-01T00:00:00Z", "aa"),
+            ("org.test", Some("two"), "2026-01-02T00:00:00Z", "bb"),
+        ],
+    );
+    assert!(identity::current(Some(&temp.0), "org.test").is_err());
+}
+
+#[test]
+fn a_grant_applies_only_to_the_install_it_was_given_to() {
+    let temp = TempDir::new();
+    let store = consent::ConsentStore::new(&temp.0);
+    store
+        .set(ToolId::Claude, "org.test", "installed:one", true)
+        .unwrap();
+    assert!(store
+        .get(ToolId::Claude, "org.test", "installed:one")
+        .unwrap());
+    assert!(!store
+        .get(ToolId::Claude, "org.test", "installed:two")
+        .unwrap());
+    assert!(!store
+        .get(ToolId::Claude, "org.test", identity::BUNDLED)
+        .unwrap());
+    assert!(!store
+        .get(ToolId::Codex, "org.test", "installed:one")
+        .unwrap());
+    assert!(!store
+        .get(ToolId::Claude, "org.other", "installed:one")
+        .unwrap());
+}
+
+#[test]
+fn a_bundled_plugin_and_an_installed_package_with_one_id_keep_separate_grants() {
+    let temp = TempDir::new();
+    let catalog = temp.0.join("catalog");
+    fs::create_dir_all(&catalog).unwrap();
+    let base = temp.0.join("tools");
+    fs::create_dir_all(&base).unwrap();
+    let req = request(ToolId::Claude, "conversation_1");
+
+    // Granted to the bundled copy: a package installed later with the same id starts without it.
+    let state = state_with_catalog(&catalog);
+    grant_current(&base, &state, &req);
+    assert!(consent_granted(&base, &state, &req).unwrap());
+    write_catalog(
+        &catalog,
+        &[(
+            &req.plugin_id,
+            Some("install-a"),
+            "2026-01-01T00:00:00Z",
+            "aa",
+        )],
+    );
+    assert!(!consent_granted(&base, &state, &req).unwrap());
+
+    // Granted to the package: the bundled copy gets nothing once the package is gone.
+    grant_current(&base, &state, &req);
+    assert!(consent_granted(&base, &state, &req).unwrap());
+    fs::remove_file(catalog.join("installed-plugins.json")).unwrap();
+    assert!(!consent_granted(&base, &state, &req).unwrap());
+}
+
+#[test]
+fn an_update_keeps_grants_only_when_it_keeps_the_install_identity() {
+    let temp = TempDir::new();
+    let catalog = temp.0.join("catalog");
+    fs::create_dir_all(&catalog).unwrap();
+    let base = temp.0.join("tools");
+    fs::create_dir_all(&base).unwrap();
+    let state = state_with_catalog(&catalog);
+    let req = request(ToolId::Claude, "conversation_1");
+    let id = req.plugin_id.as_str();
+
+    write_catalog(
+        &catalog,
+        &[(id, Some("install-a"), "2026-01-01T00:00:00Z", "aa")],
+    );
+    grant_current(&base, &state, &req);
+    assert!(consent_granted(&base, &state, &req).unwrap());
+
+    // New version and checksum, same install identity: the grant stays.
+    write_catalog(
+        &catalog,
+        &[(id, Some("install-a"), "2026-03-03T00:00:00Z", "cc")],
+    );
+    assert!(consent_granted(&base, &state, &req).unwrap());
+
+    // A fresh install of the same package is a different install: ask again.
+    write_catalog(
+        &catalog,
+        &[(id, Some("install-b"), "2026-03-03T00:00:00Z", "cc")],
+    );
+    assert!(!consent_granted(&base, &state, &req).unwrap());
+
+    // A record without an install ID is identified by its install time and checksum.
+    write_catalog(&catalog, &[(id, None, "2026-04-04T00:00:00Z", "dd")]);
+    grant_current(&base, &state, &req);
+    assert!(consent_granted(&base, &state, &req).unwrap());
+    write_catalog(&catalog, &[(id, None, "2026-04-04T00:00:00Z", "ee")]);
+    assert!(!consent_granted(&base, &state, &req).unwrap());
+}
+
+#[test]
+fn rows_without_an_install_identity_load_but_are_not_honoured() {
+    let temp = TempDir::new();
+    let path = temp.0.join("consents.json");
+    let legacy = br#"[{"tool":"claude","pluginId":"org.legacy","granted":true,"at":"2026-01-01T00:00:00Z"},{"tool":"codex","pluginId":"org.other","granted":true,"at":"2026-01-02T00:00:00Z"}]"#;
+    fs::write(&path, legacy).unwrap();
+    let store = consent::ConsentStore::new(&temp.0);
+    for install_id in [identity::BUNDLED, "installed:one", ""] {
+        assert!(!store.get(ToolId::Claude, "org.legacy", install_id).unwrap());
+        assert!(!store.get(ToolId::Codex, "org.other", install_id).unwrap());
+    }
+    assert!(store.list(&bundled).unwrap().is_empty());
+
+    // Deciding for one plugin keeps the other plugin's unrelated row exactly as it was.
+    store
+        .set(ToolId::Claude, "org.legacy", identity::BUNDLED, true)
+        .unwrap();
+    assert!(store
+        .get(ToolId::Claude, "org.legacy", identity::BUNDLED)
+        .unwrap());
+    let rows: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let kept = rows.iter().find(|r| r["pluginId"] == "org.other").unwrap();
+    assert_eq!(kept["at"], "2026-01-02T00:00:00Z");
+    assert!(kept.get("installId").is_none());
+    assert!(!store
+        .get(ToolId::Codex, "org.other", identity::BUNDLED)
+        .unwrap());
+}
+
+#[test]
+fn consent_rows_still_reject_unknown_fields() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("consents.json"),
+        br#"[{"tool":"claude","pluginId":"org.test","installId":"x","granted":true,"at":"t","extra":1}]"#,
+    )
+    .unwrap();
+    let store = consent::ConsentStore::new(&temp.0);
+    assert!(store.get(ToolId::Claude, "org.test", "x").is_err());
+}
+
+#[test]
+fn listing_revoking_and_clearing_act_on_the_current_install_rows() {
+    let temp = TempDir::new();
+    let store = consent::ConsentStore::new(&temp.0);
+    store
+        .set(ToolId::Claude, "org.test", "installed:one", true)
+        .unwrap();
+    store
+        .set(ToolId::Codex, "org.test", "installed:one", true)
+        .unwrap();
+    store
+        .set(ToolId::Codex, "org.other", "installed:two", true)
+        .unwrap();
+    let current = |id: &str| match id {
+        "org.test" => Some("installed:one".to_string()),
+        "org.other" => Some("installed:three".to_string()),
+        _ => None,
+    };
+    let listed = store.list(&current).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|row| row.plugin_id == "org.test"));
+
+    store
+        .revoke(ToolId::Claude, "org.test", "installed:one")
+        .unwrap();
+    assert!(!store
+        .get(ToolId::Claude, "org.test", "installed:one")
+        .unwrap());
+    assert!(store
+        .get(ToolId::Codex, "org.test", "installed:one")
+        .unwrap());
+    let listed = store.list(&current).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .any(|row| row.tool == ToolId::Claude && !row.granted));
+
+    // Clearing a plugin removes its rows for every install, listed or not.
+    store
+        .set(ToolId::Claude, "org.test", "installed:old", true)
+        .unwrap();
+    store.clear_for_plugin("org.test").unwrap();
+    for install_id in ["installed:one", "installed:old"] {
+        assert!(!store.get(ToolId::Codex, "org.test", install_id).unwrap());
+        assert!(!store.get(ToolId::Claude, "org.test", install_id).unwrap());
+    }
+    assert!(store
+        .get(ToolId::Codex, "org.other", "installed:two")
+        .unwrap());
 }

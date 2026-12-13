@@ -41,6 +41,7 @@ import {
   PluginInstallErrorCodes,
   inspectPluginPackage,
   installPluginPackage,
+  isCommittedUninstallError,
   loadInstalledPlugins,
   pruneOrphanedPluginPackages,
   uninstallPlugin,
@@ -1016,6 +1017,22 @@ describe("installed app handoff lifecycle", () => {
     expect(f.rows).toEqual(new Set(["org.chemdraft.other"]));
   });
 
+  it("reports a failed external-tool clear and a failed handoff clear together", async () => {
+    const f = await fixture();
+    const { result } = await installFixture({ ...f, provenance });
+    vi.spyOn(f.runtime.externalTools, "consentClearPlugin").mockRejectedValueOnce(new Error("tool store is unavailable"));
+    f.clearPlugin.mockRejectedValueOnce(new Error("handoff store is unavailable"));
+
+    const failure = await uninstallPlugin({ ...f, pluginId: id, descriptor: result.descriptor })
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toMatchObject({ code: PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed });
+    expect((failure as Error).message).toContain("external-tool permissions could not be deleted: tool store is unavailable");
+    expect((failure as Error).message).toContain("app handoff consents could not be deleted: handoff store is unavailable");
+    expect(isCommittedUninstallError(failure)).toBe(true);
+    expect(await loadInstalledPluginRecords(f.fs)).toEqual([]);
+  });
+
   it("assigns a new handoff install ID when reinstalling the same package after consent cleanup fails", async () => {
     const f = await fixture();
     const options = { ...f, provenance, installedAt: new Date("2026-11-24T00:00:00Z") };
@@ -1197,24 +1214,24 @@ describe("pruneOrphanedPluginPackages", () => {
 
 describe("uninstallPlugin", () => {
   // Criterion 5
-  it("always attempts consent cleanup, and a cleanup failure never blocks uninstall", async () => {
+  it("always attempts consent cleanup, and a cleanup failure finishes the uninstall but is reported with its own code", async () => {
     const { fs, runtime, result, worker } = await installFixture();
     expect(runtime.host.getPlugin(PLUGIN_ID)).toBeDefined();
     const clearConsent = vi
       .spyOn(runtime.externalTools, "consentClearPlugin")
       .mockRejectedValueOnce(new Error("consents.json could not be written"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const cancelRuns = vi.spyOn(runtime.externalTools, "cancelAllForPlugin");
 
-    await expect(
-      uninstallPlugin({ runtime, fs, pluginId: PLUGIN_ID, descriptor: result.descriptor })
-    ).resolves.toBeUndefined();
+    const failure = await uninstallPlugin({ runtime, fs, pluginId: PLUGIN_ID, descriptor: result.descriptor })
+      .then(() => undefined, (error: unknown) => error);
 
+    expect(failure).toBeInstanceOf(PluginInstallError);
+    expect(failure).toMatchObject({
+      code: "PLUGIN_UNINSTALL_EXTERNAL_TOOL_CONSENT_CLEAR_FAILED",
+      message: expect.stringContaining("was uninstalled, but its external-tool permissions could not be deleted: consents.json could not be written")
+    });
+    expect(isCommittedUninstallError(failure)).toBe(true);
     expect(clearConsent).toHaveBeenCalledWith(PLUGIN_ID);
-    expect(warn).toHaveBeenCalledWith(
-      `Uninstalling "${PLUGIN_ID}": could not clear external-tool consent.`,
-      expect.objectContaining({ message: "consents.json could not be written" })
-    );
     expect(cancelRuns).toHaveBeenCalledWith(PLUGIN_ID);
     expect(worker.terminated()).toBe(true);
     expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
@@ -1222,7 +1239,6 @@ describe("uninstallPlugin", () => {
     expect(runtime.host.listMenuContributions().some((menu) => menu.contribution.commandId === COMMAND_ID)).toBe(false);
     expect(fs.pathsUnder(`installed-plugins/${PLUGIN_ID}/`)).toEqual([]);
     expect(await loadInstalledPluginRecords(fs)).toEqual([]);
-    warn.mockRestore();
   });
 
   it("clears external-tool consent for a plugin that can hold it", async () => {
@@ -1266,28 +1282,44 @@ describe("uninstallPlugin", () => {
     expect(clearConsent).toHaveBeenCalledWith(PLUGIN_ID);
   });
 
-  it("completes uninstall when external-tool consent cleanup rejects", async () => {
+  it("reports a failed external-tool consent clear only after the runtime, package and catalog are gone", async () => {
     const zip = await createPackage({
       manifest: manifestDocument({ permissions: ["ui.menu", "ui.panel", "assistant.run", "native.execute"] })
     });
     const { fs, runtime, result, worker } = await installFixture({ zip });
     const clearConsent = vi
       .spyOn(runtime.externalTools, "consentClearPlugin")
-      .mockRejectedValueOnce(new Error("consents.json could not be written"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      .mockImplementationOnce(async () => {
+        expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
+        expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+        throw new Error("consents.json could not be written");
+      });
 
-    await expect(uninstallPlugin({ runtime, fs, pluginId: PLUGIN_ID, descriptor: result.descriptor })).resolves.toBeUndefined();
+    await expect(uninstallPlugin({ runtime, fs, pluginId: PLUGIN_ID, descriptor: result.descriptor }))
+      .rejects.toMatchObject({ code: PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed });
 
     expect(clearConsent).toHaveBeenCalledWith(PLUGIN_ID);
-    expect(warn).toHaveBeenCalledWith(
-      `Uninstalling "${PLUGIN_ID}": could not clear external-tool consent.`,
-      expect.objectContaining({ message: "consents.json could not be written" })
-    );
     expect(worker.terminated()).toBe(true);
-    expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
     expect(runtime.host.commands.has(COMMAND_ID)).toBe(false);
-    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
-    warn.mockRestore();
+    expect(fs.pathsUnder(`installed-plugins/${PLUGIN_ID}/`)).toEqual([]);
+  });
+
+  it("binds a package that declares assistant.run to its own install, and keeps that binding across a retaining update", async () => {
+    const permissions = ["ui.menu", "ui.panel", "assistant.run", "native.execute"] as PluginManifest["permissions"];
+    const zip = await createPackage({ manifest: manifestDocument({ permissions }) });
+    const { fs, runtime, result } = await installFixture({ zip });
+    expect(result.record.handoffInstallId).toEqual(expect.any(String));
+
+    const kept = await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(result), disabled: false, origin: ORIGIN,
+      inspection: await updateInspection("2.1.0", { permissions }),
+      createWorker: () => createFakeWorker().handle
+    });
+    expect(kept.record.handoffInstallId).toBe(result.record.handoffInstallId);
+
+    const reinstalled = await installFixture({ zip, fs: new MemoryStagingFs() });
+    expect(reinstalled.result.record.handoffInstallId).toEqual(expect.any(String));
+    expect(reinstalled.result.record.handoffInstallId).not.toBe(result.record.handoffInstallId);
   });
 
   it("leaves the terminated bridge inert, so nothing can arrive from the plugin afterwards", async () => {
