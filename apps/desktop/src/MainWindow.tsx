@@ -1469,6 +1469,8 @@ function cleanUpStereoReader() {
 }
 let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
+const VALIDATION_RESULT_DISCARDED_STATUS =
+  "Validation result discarded: the drawing changed while it was running. Run it again.";
 const spin3dDrawingChangedMessage =
   "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
 
@@ -13335,7 +13337,13 @@ export function MainWindow({
           return;
         }
         if (action.id === "chemistry.validateSelection") {
-          const molecule = getSelectedMolecule(document);
+          // The tab and document the validation reads. Its result lands only on that same document: an
+          // edit, a write, a replace or a tab switch during the analysis discards the result instead of
+          // being overwritten by it (`validationResultStillCurrent`).
+          const validatedTabId = activeDocumentTabIdRef.current;
+          const validatedIdentity = documentIdentityRef.current;
+          const validatedDocument = documentRef.current;
+          const molecule = getSelectedMolecule(validatedDocument);
           if (!molecule) {
             setStatus("No selected structure");
             return;
@@ -13359,9 +13367,19 @@ export function MainWindow({
           // The live graph, expanded the way the Molecular Inspector reads it — never the stored
           // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
           // placeholder graph's formula over the drawing's (validationFacingStructure).
-          const bracketRefusal = analysisFacingStructure(molecule, document).refusalReason;
+          const bracketRefusal = analysisFacingStructure(molecule, validatedDocument).refusalReason;
           if (bracketRefusal) { setStatus(bracketRefusal); return; }
           const analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
+          // Same tab, same document, the same content (selection aside) and the same molecule selected.
+          const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
+            !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
+            documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
+            assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
+          if (!mountedRef.current) return;
+          if (!validationResultStillCurrent(documentRef.current)) {
+            setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
+            return;
+          }
           setLastAnalysis(analysis);
           publishAnalysisWindow(
             VALIDATION_RESULT_WINDOW_ID,
@@ -13372,8 +13390,10 @@ export function MainWindow({
 
           if (analysis.validation.valid) {
             const unspellableLabels = nativeMoleculeUnspellableLabels(molecule);
-            const analyzed = applyAnalysisToSelectedMolecule(document, analysis);
-            commitDocumentChange(analyzed);
+            // Applied to the present document, which the check above found equal to the validated one;
+            // the check runs again where the commit installs, so nothing else can be overwritten.
+            commitDocumentChange(present => validationResultStillCurrent(present)
+              ? applyAnalysisToSelectedMolecule(present, analysis) : present);
             const placeholderNote = nativePlaceholderAtomStatus(unspellableLabels);
             setStatus(placeholderNote ? `Validated with ${placeholderNote}` : formatAnalysisStatus(analysis));
             return;
