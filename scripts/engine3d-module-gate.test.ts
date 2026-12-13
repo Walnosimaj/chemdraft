@@ -3,8 +3,10 @@
 // values: unchanged it passes; one atom moved just past the module's b, one energy just past its be,
 // or one energy label changed where all three natives agree, and it exits 1 naming what moved.
 // The one label difference it allows is a rounding straddle: the module's energy within be of every
-// native's, with a rounding boundary of the last displayed digit between them (hold200.continuous
-// line 541 on the vendored module); a label changed any other way still fails.
+// native's, and its displayed number one step of the last displayed digit from theirs
+// (hold200.continuous line 541 on the vendored module); two steps or more, or a label changed any
+// other way, still fails. Each candidate carries its diagnostics (the Apple-silicon golden's stderr
+// unless a test changes them), and a candidate that ignores a switch fails.
 // The bounds are read from bounds.json's module entry, never typed here.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +23,7 @@ import {
   gateModuleTranscript,
   moduleEngineValues,
   readGolden,
+  readGoldenStderr,
   stdoutLines
 } from "./engine3d-conformance-lib.mjs";
 import { readModuleBounds } from "./engine3d-smoke-lib.mjs";
@@ -48,13 +51,30 @@ function candidate(): Record<string, Message[]> {
     message.type === "response" && message.result?.engine ? { ...message, result: { ...message.result, engine: moduleEngine } } : message)]));
 }
 
-function writeCandidate(transcripts: Record<string, Message[]>): string {
+/** A golden's recorded diagnostics (stderr); every transcript has them, empty or not. */
+function goldenStderr(triple: string, name: string): string {
+  const stderr = readGoldenStderr(triple, name);
+  if (stderr === undefined) throw new Error(`No recorded stderr for ${triple}/${name}.`);
+  return stderr;
+}
+
+/** Writes each transcript's stdout and its diagnostics: the Apple-silicon golden's unless `diagnostics` names it. */
+function writeCandidate(transcripts: Record<string, Message[]>, diagnostics: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "engine3d-module-gate-"));
   dirs.push(dir);
   for (const [name, messages] of Object.entries(transcripts)) {
     writeFileSync(join(dir, `${name}.jsonl`), messages.map(message => `${JSON.stringify(message)}\n`).join(""));
+    writeFileSync(join(dir, `${name}.stderr.txt`), diagnostics[name] ?? goldenStderr(APPLE, name));
   }
   return dir;
+}
+
+/** The gate's references for one transcript, read straight from all three natives' goldens. */
+function gateInputs(name: string) {
+  return {
+    references: Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, readGolden(triple, name)!.stdout])),
+    referenceDiagnostics: Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, goldenStderr(triple, name)]))
+  };
 }
 
 function gate(candidateDir: string, boundsFile?: string) {
@@ -187,9 +207,9 @@ describe("the energy label's rounding straddle", () => {
     const handLabel = (state: Engine3dWorkspaceSessionState) =>
       state.forceField?.energy === nudged.forceField.energy ? shownByHand : interactive3dEnergyLabel(state);
 
-    const references = Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, readGolden(triple, "structure43")!.stdout]));
+    const inputs = gateInputs("structure43");
     const problems = await gateModuleTranscript("structure43", messages.map(message => JSON.stringify(message)), {
-      references, b: moduleBounds.b, be: moduleBounds.be, moduleEngine, energyLabel: handLabel
+      ...inputs, moduleDiagnostics: "", b: moduleBounds.b, be: moduleBounds.be, moduleEngine, energyLabel: handLabel
     });
     expect(problems.map((problem: { message: string }) => problem.message)).toEqual([
       `structure43 line ${index + 1} energyLabel: energy label ${JSON.stringify(shownByHand)}, ` +
@@ -199,7 +219,7 @@ describe("the energy label's rounding straddle", () => {
 
     // The same candidate with the app's own label passes: the hand-changed label is the only problem.
     expect(await gateModuleTranscript("structure43", messages.map(message => JSON.stringify(message)), {
-      references, b: moduleBounds.b, be: moduleBounds.be, moduleEngine
+      ...inputs, moduleDiagnostics: "", b: moduleBounds.b, be: moduleBounds.be, moduleEngine
     })).toEqual([]);
   });
 
@@ -210,10 +230,9 @@ describe("the energy label's rounding straddle", () => {
     const index = straddleIndex();
     const messages = candidate()["hold200.continuous"];
     messages[index] = atEnergy(messages[index], MODULE_ENERGY);
-    const references = Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, readGolden(triple, "hold200.continuous")!.stdout]));
     const be = 5e-6;
     const problems = await gateModuleTranscript("hold200.continuous", messages.map(message => JSON.stringify(message)), {
-      references, b: moduleBounds.b, be, moduleEngine
+      ...gateInputs("hold200.continuous"), moduleDiagnostics: "", b: moduleBounds.b, be, moduleEngine
     });
     const labelProblems = problems.filter((problem: { field?: string }) => problem.field === "energyLabel");
     expect(labelProblems.map((problem: { message: string }) => problem.message)).toEqual([
@@ -222,4 +241,98 @@ describe("the energy label's rounding straddle", () => {
       `energy ${MODULE_ENERGY} is more than be ${be} from a native's 7842.454503`
     ]);
   });
+
+  it("fails a label two displayed steps from the natives' even though the energy is within be", { timeout: 120_000 }, () => {
+    // 7842.4528 is 0.0017 kJ/mol from the nearest native (inside be 0.005) and shows .453 where the
+    // natives show .455: two steps of the last displayed digit.
+    const index = straddleIndex();
+    const transcripts = candidate();
+    const twoSteps = 7842.4528;
+    expect(Math.abs(twoSteps - 7842.454508)).toBeLessThan(moduleBounds.be);
+    const event = atEnergy(transcripts["hold200.continuous"][index], twoSteps);
+    expect(label(event)).toBe("UFF running · 7842.453 kJ/mol");
+    transcripts["hold200.continuous"][index] = event;
+    const { status, output } = gate(writeCandidate(transcripts));
+    expect(status, output).toBe(1);
+    expect(output).toContain(`hold200.continuous line ${index + 1} energyLabel: energy label "UFF running · 7842.453 kJ/mol", ` +
+      `where all three release natives show "UFF running · 7842.455 kJ/mol"; not a rounding straddle: ` +
+      "the module's 7842.453 is not one step of the last displayed digit from the natives' 7842.455");
+    expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
+
+  it("fails both line 541 energies at 7842.449600: .450 against the natives' .455, five steps, inside be", { timeout: 120_000 }, () => {
+    const index = straddleIndex();
+    const transcripts = candidate();
+    const energy = 7842.4496;
+    expect(Math.abs(energy - 7842.454508)).toBeLessThan(moduleBounds.be);
+    const event = atEnergy(transcripts["hold200.continuous"][index], energy);
+    expect(label(event)).toBe("UFF running · 7842.450 kJ/mol");
+    transcripts["hold200.continuous"][index] = event;
+    const { status, output } = gate(writeCandidate(transcripts));
+    expect(status, output).toBe(1);
+    expect(output).toContain(`hold200.continuous line ${index + 1} energyLabel: energy label "UFF running · 7842.450 kJ/mol", ` +
+      `where all three release natives show "UFF running · 7842.455 kJ/mol"; not a rounding straddle: ` +
+      "the module's 7842.450 is not one step of the last displayed digit from the natives' 7842.455");
+    expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
 });
+
+describe("the switch variants", () => {
+  it("fails a candidate that ignores CHEMDRAFT_ENGINE3D_TIMING: no timing markers where the natives print them", { timeout: 120_000 }, () => {
+    // The timing variants' stdout equals the default's on every native; only the markers show the switch.
+    expect(goldenStderr(APPLE, "structure43.timing-1")).toContain("[engine3d-timing] phase=initial-relax");
+    const { status, output } = gate(writeCandidate(candidate(), { "structure43.timing-1": "" }));
+    expect(status, output).toBe(1);
+    expect(output).toContain("structure43.timing-1 diagnostics: timing marker 1 is null where the native's is " +
+      `"phase=initial-relax atoms=43" (0 timing markers, the native has 7; CHEMDRAFT_ENGINE3D_TIMING not honoured)`);
+    expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
+
+  it("fails a candidate that prints timing markers with CHEMDRAFT_ENGINE3D_TIMING off", { timeout: 120_000 }, () => {
+    expect(goldenStderr(APPLE, "octane-fold")).toBe("");
+    const { status, output } = gate(writeCandidate(candidate(), { "octane-fold": goldenStderr(APPLE, "octane-fold.timing-1") }));
+    expect(status, output).toBe(1);
+    expect(output).toContain("octane-fold diagnostics: timing marker 1 is \"phase=initial-relax atoms=8\" where the native's is null");
+    expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
+
+  it("passes timing markers whose elapsed times differ from the natives'", { timeout: 120_000 }, () => {
+    const slower = goldenStderr(APPLE, "structure43.timing-1").replace(/ ms=[0-9.]+/g, " ms=999.999");
+    expect(slower).not.toBe(goldenStderr(APPLE, "structure43.timing-1"));
+    const { status, output } = gate(writeCandidate(candidate(), { "structure43.timing-1": slower }));
+    expect(status, output).toBe(0);
+  });
+
+  it("fails a candidate that ignores CHEMDRAFT_ENGINE3D_CONTINUOUS_DRAG or ANNEAL_SETTLE: the default run's stdout", { timeout: 120_000 }, () => {
+    const transcripts = candidate();
+    transcripts["octane-fold.continuous-drag-0"] = transcripts["octane-fold"];
+    transcripts["octane-fold.anneal-settle-1"] = transcripts["octane-fold"];
+    const { status, output } = gate(writeCandidate(transcripts));
+    expect(status, output).toBe(1);
+    expect(output).toContain("::error::module octane-fold.continuous-drag-0 ");
+    expect(output).toContain("::error::module octane-fold.anneal-settle-1 ");
+    expect(output).toContain(`2 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
+
+  it("CHEMDRAFT_ENGINE3D_NO_REUSE has no observable effect in the goldens, so the gate has nothing to check it by", () => {
+    // Recorded here so the gap is visible: if a native ever shows the switch, this fails and the gate
+    // must learn to check it.
+    for (const triple of RELEASE_NATIVES) {
+      for (const name of ["structure43", "octane-fold"]) {
+        expect(readGolden(triple, `${name}.no-reuse-1`)!.stdout).toBe(readGolden(triple, name)!.stdout);
+        expect(goldenStderr(triple, `${name}.no-reuse-1`)).toBe("");
+      }
+    }
+  });
+
+  it("refuses to gate without the module's or a native's diagnostics", async () => {
+    const lines = candidate().structure43.map(message => JSON.stringify(message));
+    const inputs = gateInputs("structure43");
+    await expect(gateModuleTranscript("structure43", lines, { ...inputs, b: moduleBounds.b, be: moduleBounds.be, moduleEngine }))
+      .rejects.toThrow("needs the module's diagnostics");
+    await expect(gateModuleTranscript("structure43", lines, {
+      references: inputs.references, moduleDiagnostics: "", b: moduleBounds.b, be: moduleBounds.be, moduleEngine
+    })).rejects.toThrow("needs every release native's diagnostics");
+  });
+});
+

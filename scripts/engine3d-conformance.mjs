@@ -14,9 +14,11 @@
 // gateModuleTranscript: message order and every exact field; each engine's own engine values;
 // every atom of every coordinate frame and commit within the `module` entry's b of bounds.json, and
 // every energy within its be; the app's energy label equal wherever the three natives' labels are,
-// unless the module's energy is within be of theirs and only rounds across a displayed digit.
-// It exits 1 on any problem. For tests only: --candidate <dir> gates <dir>/<transcript>.jsonl
-// (recorded module stdout) instead of running the module, and --bounds-file <path> reads another
+// unless the module's energy is within be of theirs and its displayed number one step of the last
+// displayed digit from theirs; and the timing markers in its diagnostics equal to each native's (so
+// the timing switch is honoured). It exits 1 on any problem. For tests only: --candidate <dir> gates
+// <dir>/<transcript>.jsonl (recorded module stdout) and <dir>/<transcript>.stderr.txt (its
+// diagnostics, required) instead of running the module, and --bounds-file <path> reads another
 // bounds.json (default the committed one).
 //
 // --bounds measures the top-level b and be again from the goldens and keeps the `module` entry, which
@@ -48,6 +50,7 @@ import {
   measureBounds,
   moduleEngineValues,
   readGolden,
+  readGoldenStderr,
   readGoldensByPlatform,
   readInputLines,
   runTranscript,
@@ -152,20 +155,28 @@ async function replayModule() {
   let problemCount = 0;
   for (const entry of TRANSCRIPTS) {
     const references = {};
+    const referenceDiagnostics = {};
     for (const triple of RELEASE_NATIVES) {
       const golden = readGolden(triple, entry.name);
       if (!golden) fail(`No golden for ${triple}/${entry.name}.`);
       references[triple] = golden.stdout;
+      const stderr = readGoldenStderr(triple, entry.name);
+      if (stderr === undefined) fail(`No recorded diagnostics for ${triple}/${entry.name}.`);
+      referenceDiagnostics[triple] = stderr;
     }
     let stdout;
+    let diagnostics;
     if (candidateDir) {
       const path = join(resolve(candidateDir), `${entry.name}.jsonl`);
-      if (!existsSync(path)) {
-        console.log(`::error::module ${entry.name}: no candidate at ${path}.`);
+      const stderrPath = join(resolve(candidateDir), `${entry.name}.stderr.txt`);
+      const absent = [path, stderrPath].filter((each) => !existsSync(each));
+      if (absent.length > 0) {
+        console.log(`::error::module ${entry.name}: no candidate at ${absent.join(", ")}.`);
         failed += 1;
         continue;
       }
       stdout = readFileSync(path, "utf8");
+      diagnostics = readFileSync(stderrPath, "utf8");
     } else {
       // All four switches removed, then the transcript's set, as for a helper.
       const env = { ...Object.fromEntries(SWITCHES.map((name) => [name, undefined])), ...entry.env };
@@ -176,15 +187,19 @@ async function replayModule() {
         continue;
       }
       stdout = result.stdout;
+      diagnostics = result.stderr;
     }
-    const problems = await gateModuleTranscript(entry.name, stdout, { references, b, be, moduleEngine, energyLabel });
+    const problems = await gateModuleTranscript(entry.name, stdout, {
+      references, referenceDiagnostics, moduleDiagnostics: diagnostics, b, be, moduleEngine, energyLabel
+    });
     if (problems.length > 0) {
       for (const problem of problems) console.log(`::error::module ${problem.message}`);
       failed += 1;
       problemCount += problems.length;
     } else {
       console.log(`module ${entry.name}: every exact field matches all three release natives, coordinates within ${b} A, ` +
-        `energies within ${be} kJ/mol, energy labels equal where the natives agree (or a rounding straddle within be).`);
+        `energies within ${be} kJ/mol, energy labels equal where the natives agree (or one displayed step apart within be), ` +
+        "timing markers as the natives'.");
     }
   }
   if (failed > 0) {

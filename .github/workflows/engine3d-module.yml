@@ -786,10 +786,11 @@ jobs:
           exit 1
 
   # A required check, so it is never skipped (a skipped job passes a required check): it always
-  # runs and fails unless changes succeeded and either no module input changed or wasm-build
-  # succeeded. A cancelled job counts as failed.
+  # runs and fails unless changes succeeded and either no module input changed or both wasm-build
+  # and the parity gate on its fresh build (wasm-gate) succeeded. A cancelled job counts as failed.
+  # engine3d-report is not in its needs: the report never gates.
   wasm-pin:
-    needs: [changes, wasm-build]
+    needs: [changes, wasm-build, wasm-gate]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -799,6 +800,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CHANGES_RUN: ${{ needs.changes.outputs.run }}
           BUILD_RESULT: ${{ needs.wasm-build.result }}
+          GATE_RESULT: ${{ needs.wasm-gate.result }}
         run: |
           set -euo pipefail
           if [ "$CHANGES_RESULT" != success ]; then
@@ -813,6 +815,10 @@ jobs:
             true)
               if [ "$BUILD_RESULT" != success ]; then
                 echo "::error::wasm-build did not succeed (result: ${BUILD_RESULT:-none}), so the vendored module cannot be compared with a rebuild."
+                exit 1
+              fi
+              if [ "$GATE_RESULT" != success ]; then
+                echo "::error::The module parity gate on the fresh build (wasm-gate) did not succeed (result: ${GATE_RESULT:-none})."
                 exit 1
               fi
               echo "check=true" >> "$GITHUB_OUTPUT"
@@ -891,12 +897,15 @@ jobs:
       - name: Interactive 3D module parity gate on the fresh build
         run: pnpm contract:engine3d --engine module
 
-  # Not gating: only a failed build or setup step fails it. It explains a gate failure by putting
+  # Not gating: it runs with continue-on-error and is not in wasm-pin's needs, so even a failed
+  # build or setup step here fails nothing. It explains a gate failure by putting
   # the three engines side by side on every transcript: the committed x86_64 Linux helper (old), a
   # helper built here at the adapter's pinned avogadrolibs commit against Eigen 5.0.1 (new, the
   # module's sources and Eigen), and the fresh module.
   engine3d-report:
     needs: wasm-build
+    # Never gating: a failure here shows on the run but does not fail it, and wasm-pin ignores it.
+    continue-on-error: true
     # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain of the committed x86_64 Linux helper.
     runs-on: ubuntu-22.04
     timeout-minutes: 90

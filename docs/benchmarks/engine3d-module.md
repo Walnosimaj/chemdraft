@@ -25,14 +25,22 @@ transcripts on the vendored module. It then checks each one with `gateModuleTran
 - **Energies:** every energy within the module bound **be** of each native.
 - **Energy label:** wherever all three natives show the same `interactive3dEnergyLabel` text, the
   module must show that text too, with one exception, a rounding straddle: the module's energy is
-  within **be** of every native's, a rounding boundary of the last displayed digit lies between
-  them, and the rest of the label (force field, status, units) is identical. The gate judges this
-  with the app's own label code, by swapping only the energies between the module's and each
-  native's state. Example: hold200.continuous line 541, where the module's 7842.454495 kJ/mol shows
+  within **be** of every native's, its displayed number is one step of the last displayed digit
+  from theirs, and the rest of the label (force field, status, units) is identical. The gate
+  judges this with the app's own label code: it swaps only the energies between the module's and
+  each native's state, and compares the numbers as `interactive3dEnergyLabel` prints them.
+  Example: hold200.continuous line 541, where the module's 7842.454495 kJ/mol shows
   `UFF running · 7842.454 kJ/mol` and the natives' 7842.454503 to 7842.454508 show `7842.455`, about
-  1e-5 kJ/mol apart. Any other label difference fails.
+  1e-5 kJ/mol apart. Two steps or more fail even inside **be** (`7842.450` or `7842.453` against
+  `7842.455`), and so does any other label difference.
 - **Switches:** each switch variant runs with that switch set in the module's `ENV` and is compared
-  with the same variant's golden.
+  with the same variant's golden. The timing variants' stdout equals the default's, so the gate
+  also compares the timing markers in the module's diagnostics with each native's recorded stderr:
+  each `[engine3d-timing]` line's phase and atom count, never its elapsed time. They must be
+  present exactly when `CHEMDRAFT_ENGINE3D_TIMING` is on. `CHEMDRAFT_ENGINE3D_NO_REUSE` has no
+  observable effect in the goldens (its stdout equals the default's, its stderr is empty), so the
+  gate has nothing more to check it by. A `--candidate` directory must hold each transcript's
+  `<name>.stderr.txt` beside its `<name>.jsonl`.
 
 Each problem names its transcript, line, field and reference native. Any problem exits 1.
 
@@ -63,8 +71,10 @@ moved.
   the vendored module. It fails the job.
 - **`engine3d-module.yml`, `wasm-gate` job:** the same gate on every fresh `wasm-build`. The
   artifact's `avogadro3d.js` and `avogadro3d.wasm` are copied over the vendored files in the job's
-  own checkout and never committed.
-- **`engine3d-module.yml`, `engine3d-report` job:** does not gate. It builds the x86_64 Linux helper
+  own checkout and never committed. The required `wasm-pin` check needs it: whenever a rebuild was
+  requested, `wasm-pin` fails unless `wasm-gate` succeeded.
+- **`engine3d-module.yml`, `engine3d-report` job:** does not gate (`continue-on-error`, and not in
+  `wasm-pin`'s needs). It builds the x86_64 Linux helper
   at the adapter's pinned commit against Eigen 5.0.1. Then it uploads `engine3d-attribution`: for
   each transcript and checkpoint, the largest per-atom distance from the committed Linux helper to
   the new build and from the new build to the fresh module, plus the energy differences

@@ -127,6 +127,12 @@ export function readGolden(triple, name, fixturesDir = FIXTURES_DIR) {
   return existsSync(path) ? parseGolden(readFileSync(path, "utf8")) : undefined;
 }
 
+/** A golden's recorded diagnostics (the helper's stderr), or undefined when none was recorded. */
+export function readGoldenStderr(triple, name, fixturesDir = FIXTURES_DIR) {
+  const path = join(fixturesDir, triple, `${name}.stderr.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+}
+
 /** stdout split into its lines; every line the helper prints ends with a newline. */
 export function stdoutLines(stdout) {
   if (stdout === "") return [];
@@ -753,17 +759,45 @@ function withEnergiesOf(state, source) {
   return next;
 }
 
+// A number as the app's label prints it: toFixed (`7842.455`, `-0.001`) or toExponential
+// (`1.234e+4`), as formatInteractive3dEnergy writes them.
+const LABEL_NUMBER = /-?\d+(?:\.\d+)?(?:e[+-]\d+)?/g;
+
+/** A label split into its numbers (as printed) and the text around them. */
+function labelParts(text) {
+  return { numbers: text.match(LABEL_NUMBER) ?? [], text: text.split(LABEL_NUMBER) };
+}
+
+/**
+ * Whether two numbers as the label prints them are exactly one step of the last displayed digit
+ * apart: the same notation, the same number of decimals and the same exponent, with the printed
+ * digits (sign included) differing by exactly 1 as integers. Two printings of different precision
+ * or exponent are never adjacent here, which errs toward failing the gate.
+ */
+function oneDisplayedStep(left, right) {
+  const parse = (number) => {
+    const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(number);
+    if (!match) return undefined;
+    const [, sign, whole, fraction = "", exponent = ""] = match;
+    return { digits: BigInt(`${sign}${whole}${fraction}`), decimals: fraction.length, exponent };
+  };
+  const [a, b] = [parse(left), parse(right)];
+  if (!a || !b || a.decimals !== b.decimals || a.exponent !== b.exponent) return false;
+  const step = a.digits - b.digits;
+  return step === 1n || step === -1n;
+}
+
 /**
  * Why a module label that differs from the label all natives agree on is not a rounding straddle,
- * or undefined when it is one. A straddle needs both:
+ * or undefined when it is one. A straddle needs all of:
  * - every energy the label state carries (`energy`, `forceField.energy`) within `be` of each
  *   native's at that checkpoint;
- * - a rounding boundary of the displayed precision between the module's energy and each native's:
- *   the app's own label (`appLabel`, never a hand-written format) gives the module's label for the
- *   module's state and the natives' label for each native's, and swapping only the energies between
- *   the two states swaps the labels. Monotone rounding then means the texts differ only because the
- *   values fall either side of a boundary of the last displayed digit, and every other part of the
- *   label (force field, status, units) matches exactly.
+ * - the app's own label (`appLabel`, never a hand-written format) giving the module's text for the
+ *   module's state and the natives' text for each native's, and swapping only the energies between
+ *   the two states swapping the texts, so the energy is the only thing the texts differ by;
+ * - every part of the two texts other than their numbers identical (force field, status, units),
+ *   and the one number that differs exactly one step of the last displayed digit apart as the app
+ *   prints it (`7842.454` against `7842.455`). Two steps or more fail, even inside `be`.
  */
 function notRoundingStraddle(moduleState, moduleText, nativeStates, nativeText, be, appLabel) {
   for (const nativeState of nativeStates) {
@@ -780,7 +814,29 @@ function notRoundingStraddle(moduleState, moduleText, nativeStates, nativeText, 
       return "the labels differ in more than the rounding of the energy";
     }
   }
+  const [mine, theirs] = [labelParts(moduleText), labelParts(nativeText)];
+  if (!deepEqual(mine.text, theirs.text) || mine.numbers.length !== theirs.numbers.length) {
+    return "the labels differ in more than the rounding of the energy";
+  }
+  const differing = mine.numbers.map((number, index) => [number, theirs.numbers[index]]).filter(([a, b]) => a !== b);
+  if (differing.length !== 1) return "the labels differ in more than the rounding of the energy";
+  const [[shownByModule, shownByNatives]] = differing;
+  if (!oneDisplayedStep(shownByModule, shownByNatives)) {
+    return `the module's ${shownByModule} is not one step of the last displayed digit from the natives' ${shownByNatives}`;
+  }
   return undefined;
+}
+
+/** The timing markers in a run's diagnostics: each `[engine3d-timing]` line's phase and atom count, never its time. */
+export function timingMarkers(diagnostics) {
+  const markers = [];
+  for (const line of String(diagnostics ?? "").split("\n")) {
+    if (!line.startsWith("[engine3d-timing]")) continue;
+    const phase = /\bphase=(\S+)/.exec(line)?.[1];
+    const atoms = /\batoms=(\S+)/.exec(line)?.[1];
+    markers.push(`phase=${phase ?? "?"} atoms=${atoms ?? "?"}`);
+  }
+  return markers;
 }
 
 /**
@@ -794,22 +850,35 @@ function notRoundingStraddle(moduleState, moduleText, nativeStates, nativeText, 
  * - Every atom of every coordinate frame (embed, initial-relax, drag, settle, ready) and of the
  *   commit within `b` of each native; every energy within `be`.
  * - The app's energy label equal to the natives' wherever all three natives' labels are equal,
- *   except a rounding straddle: the module's energy within `be` of every native's, with a rounding
- *   boundary of the last displayed digit between them and every other part of the label equal
- *   (notRoundingStraddle). `energyLabel` (default: the app's) computes the labels shown; the
- *   straddle is always judged with the app's own label code.
+ *   except a rounding straddle: the module's energy within `be` of every native's, its displayed
+ *   number exactly one step of the last displayed digit from theirs and every other part of the
+ *   label equal (notRoundingStraddle). `energyLabel` (default: the app's) computes the labels
+ *   shown; the straddle is always judged with the app's own label code.
+ * - The switches the module was run with honoured, where the goldens show it: the timing markers
+ *   in the module's diagnostics (each `[engine3d-timing]` line's phase and atom count, never its
+ *   time) equal each native's, so they are present exactly when CHEMDRAFT_ENGINE3D_TIMING is on.
+ *   CHEMDRAFT_ENGINE3D_NO_REUSE has no observable effect in the goldens (its stdout equals the
+ *   default's, its diagnostics are empty), so beyond the empty diagnostics nothing checks it.
  *
- * `references` is `{ [triple]: stdout }` with every release native; `moduleLines` is the module's
- * stdout, as text or as an array of lines. `b` and `be` come from bounds.json's module entry; the
- * gate refuses to run without them. Returns every problem found, each
- * `{ transcript, reference, line, field, message }`; an empty list is a pass.
+ * `references` is `{ [triple]: stdout }` with every release native, and `referenceDiagnostics`
+ * `{ [triple]: stderr }` likewise; `moduleLines` is the module's stdout, as text or as an array of
+ * lines, and `moduleDiagnostics` its diagnostics (stderr). `b` and `be` come from bounds.json's
+ * module entry; the gate refuses to run without them or without the diagnostics. Returns every
+ * problem found, each `{ transcript, reference, line, field, message }`; an empty list is a pass.
  */
-export async function gateModuleTranscript(transcript, moduleLines, { references, b, be, moduleEngine, energyLabel } = {}) {
+export async function gateModuleTranscript(transcript, moduleLines, {
+  references, referenceDiagnostics, moduleDiagnostics, b, be, moduleEngine, energyLabel
+} = {}) {
   for (const [name, value] of [["b", b], ["be", be]]) {
     if (!Number.isFinite(value) || !(value > 0)) throw new Error(`gateModuleTranscript needs a finite ${name} above 0, from bounds.json's module entry.`);
   }
   const missing = RELEASE_NATIVES.filter((triple) => typeof references?.[triple] !== "string");
   if (missing.length > 0) throw new Error(`gateModuleTranscript needs every release native's golden for ${transcript}; missing ${missing.join(", ")}.`);
+  const missingDiagnostics = RELEASE_NATIVES.filter((triple) => typeof referenceDiagnostics?.[triple] !== "string");
+  if (missingDiagnostics.length > 0) {
+    throw new Error(`gateModuleTranscript needs every release native's diagnostics for ${transcript}; missing ${missingDiagnostics.join(", ")}.`);
+  }
+  if (typeof moduleDiagnostics !== "string") throw new Error(`gateModuleTranscript needs the module's diagnostics for ${transcript}.`);
   const engine = moduleEngine ?? await moduleEngineValues();
   const label = energyLabel ?? await appEnergyLabel();
   const candidateText = Array.isArray(moduleLines) ? moduleLines.map((line) => `${line}\n`).join("") : moduleLines;
@@ -817,7 +886,7 @@ export async function gateModuleTranscript(transcript, moduleLines, { references
   const problems = [];
   const add = (reference, line, field, message) => problems.push({
     transcript, reference, line, field,
-    message: `${transcript} line ${line}${field ? ` ${field}` : ""}: ${message}${reference ? ` (vs ${reference})` : ""}`
+    message: `${transcript}${line === undefined ? "" : ` line ${line}`}${field ? ` ${field}` : ""}: ${message}${reference ? ` (vs ${reference})` : ""}`
   });
 
   const nativeLines = {};
@@ -860,6 +929,18 @@ export async function gateModuleTranscript(transcript, moduleLines, { references
     add(undefined, index + 1, "energyLabel",
       `energy label ${shown === undefined ? "missing" : show(shown)}, where all three release natives show ${show(text)}` +
       (why ? `; not a rounding straddle: ${why}` : ""));
+  }
+
+  // The switches: the timing markers (phase and atom count, never elapsed time) as each native's.
+  const moduleMarkers = timingMarkers(moduleDiagnostics);
+  for (const triple of RELEASE_NATIVES) {
+    const nativeMarkers = timingMarkers(referenceDiagnostics[triple]);
+    if (deepEqual(moduleMarkers, nativeMarkers)) continue;
+    const at = moduleMarkers.findIndex((marker, index) => marker !== nativeMarkers[index]);
+    const index = at === -1 ? moduleMarkers.length : at;
+    add(triple, undefined, "diagnostics",
+      `timing marker ${index + 1} is ${show(moduleMarkers[index] ?? null)} where the native's is ${show(nativeMarkers[index] ?? null)} ` +
+      `(${moduleMarkers.length} timing markers, the native has ${nativeMarkers.length}; CHEMDRAFT_ENGINE3D_TIMING not honoured)`);
   }
   return problems;
 }
