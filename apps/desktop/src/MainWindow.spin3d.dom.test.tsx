@@ -13,7 +13,9 @@ import { activateDocumentTabCommandId, closeDocumentTabCommandId } from "./comma
 import { analysisFacingStructure, assertSpin3dDocumentIdentity, attachSpin3dModelFromConformer, createPhase4Document, getSelectedMolecule,
   insertNativeMolfileMolecule, normalizeCommittedDocument, spin3dModelCoordsForMolecule, validSpin3dModelFor } from "./documentWorkflow";
 import { setEngine3dTransportForTesting } from "./engine3dSidecar";
-import { createEngine3dTestTransport, type Engine3dTestReply, type Engine3dTestTransportOptions } from "./engine3dTestTransport";
+import {
+  createEngine3dTestTransport, type Engine3dTestReply, type Engine3dTestTransport, type Engine3dTestTransportOptions
+} from "./engine3dTestTransport";
 import { interactive3dPhaseLabel, spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 import { serializeSpin3dMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
@@ -88,7 +90,23 @@ function fakeShell(
   vi.mocked(invoke).mockImplementation(async name => name === "engine3d_sidecar_status" ? status : undefined);
   const transport = createEngine3dTestTransport(request => handler(request), options);
   setEngine3dTransportForTesting(transport);
+  fakeShellTransports.push(transport);
   return transport;
+}
+
+/** Every transport fakeShell made in the running test. */
+const fakeShellTransports: Engine3dTestTransport[] = [];
+
+/**
+ * The sessions on a transport that began a drag and never ended it: their last beginDrag has no
+ * endDrag after it, and they were neither stopped nor disposed (a closed session owes no endDrag).
+ */
+function sessionsHoldingADrag(transport: Engine3dTestTransport): string[] {
+  return transport.sessionIds().filter(id => {
+    const log = transport.sessionLog(id);
+    if (log.includes("stop") || log.includes("send dispose")) return false;
+    return log.lastIndexOf("send beginDrag") > log.lastIndexOf("send endDrag");
+  });
 }
 
 function rectFor(document: ChemDraftDocument): DOMRect {
@@ -121,6 +139,13 @@ describe("Spin 3D on the canvas", () => {
     root = createRoot(container);
   });
   afterEach(async () => {
+    // Every drag a test began ends with endDrag before the test leaves it, unless its session closed.
+    const transports = fakeShellTransports.splice(0);
+    await vi.waitFor(() => {
+      for (const transport of transports) {
+        expect(sessionsHoldingADrag(transport), "a session still holds a drag it began: no endDrag followed its beginDrag").toEqual([]);
+      }
+    }, { timeout: 3_000 });
     await act(async () => root.unmount());
     container.remove();
     window.history.replaceState(null, "", "/");
@@ -906,16 +931,21 @@ describe("Spin 3D on the canvas", () => {
     });
     if (blockFirstTug) {
       expect(status()).toContain("would change its Z geometry");
-      expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag"]);
+      // The release ends the blocked drag on the session: it restarts from the last valid frame, then
+      // ends the drag there, and the window takes the settle.
+      expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag",
+        "createSession", "beginDrag", "endDrag"]);
+      expect(requests[3]).toMatchObject({ type: "createSession", input: { coords3dByAtomId: positionMap(ids, seed) } });
+      // A quick grab after it is a gesture of its own, on the atom where the settle put it.
       await act(async () => {
-        pointer(svg, "pointerdown", firstGrab.sx, firstGrab.sy);
-        pointer(svg, "pointermove", firstGrab.sx, firstGrab.sy - 4);
-        pointer(svg, "pointerup", firstGrab.sx, firstGrab.sy - 4);
+        pointer(svg, "pointerdown", secondGrab.sx, secondGrab.sy);
+        pointer(svg, "pointermove", secondGrab.sx, secondGrab.sy - 4);
+        pointer(svg, "pointerup", secondGrab.sx, secondGrab.sy - 4);
       });
-      expect(requests.slice(3).map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
-      const update = requests[5];
+      expect(requests.slice(6).map(request => request.type)).toEqual(["beginDrag", "updateDrag", "endDrag"]);
+      const update = requests[7];
       expect(update).toMatchObject({ type: "updateDrag", atomId: ids[0] });
-      if (update.type === "updateDrag") expect(update.target.y).toBeCloseTo(seed[1] + 4 / placement.scale);
+      if (update.type === "updateDrag") expect(update.target.y).toBeCloseTo(settled[1] + 4 / placement.scale);
       return;
     }
     expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);

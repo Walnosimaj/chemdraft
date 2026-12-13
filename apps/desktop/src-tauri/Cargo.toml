@@ -127,6 +127,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSSavePanel", "NSScrollView", "NSText",
   "NSTextContainer", "NSTextView", "NSView", "NSWindow", "block2",
 ] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSString", "NSGeometry", "NSNotification", "NSOperation", "NSTimer", "NSURL", "block2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSString", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSTimer", "NSURL", "block2"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebView", "objc2-app-kit"] }
 tauri-plugin-sparkle-updater = "=0.2.4"

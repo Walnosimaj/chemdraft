@@ -5,6 +5,7 @@ export * from "./exportWarnings";
 export * from "./cleanupSelection";
 export * from "./formulaText";
 export * from "./atoms";
+export * from "./benzeneFusionConditions";
 export * from "./documentInventory";
 export * from "./nativeDocument";
 export * from "./loneHydrogenCache";

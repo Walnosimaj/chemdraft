@@ -20,7 +20,8 @@
 // ended the drag whenever it does, and no longer does.
 import { act } from "react";
 import { describe, expect, it } from "vitest";
-import type { TableObject } from "@chemdraft/chem-core";
+import type { ChemDraftDocument, TableObject } from "@chemdraft/chem-core";
+import { commitUserEditForTests } from "./testing/userEditCommit";
 import { HELD_GESTURE_UNDO_STATUS, mountSessionHost, sessionDriver, type SessionHost } from "./testSupport/sessionDrivers";
 
 const PLATFORMS = ["macos", "windows"] as const;
@@ -151,6 +152,64 @@ describe.each(PLATFORMS)("table column edge, real mouse moves in bursts (%s)", p
       await host.command("edit.undo");
       expect(host.status()).toBe("Undid Resize column");
       expect(tableOf(host).columns[0].width).toEqual({ mode: "fixed", px: 100 });
+    } finally { await host.dispose(); }
+  });
+
+  // table-column-guard-blind-during-preview: after several bursts of the drag's own previews (all ignored by the
+  // guard), a write to the DOCUMENT's table that leaves the preview showing still ends the drag, on React's own
+  // scheduler as in a browser: the preview clears, the release commits nothing, and the outside change survives.
+  it("an outside write to the table after several bursts of previews ends the drag with nothing committed", async () => {
+    const driver = sessionDriver("table-column-drag");
+    const host = await mountSessionHost({ document: driver.document(), platform, tool: driver.tool });
+    try {
+      const handle = resizer(host);
+      await act(async () => {
+        fire(handle, "pointerover", 200, 100, 0);
+        fire(handle, "pointermove", 200, 100, 0);
+        fire(handle, "pointerdown", 200, 100, 1);
+      });
+      await act(async () => { fire(handle, "gotpointercapture", 200, 100, 1); });
+      let x = 200;
+      await withBrowserScheduling(host, async ({ frame, slice, settle }) => {
+        for (const burst of [6, 6]) {
+          for (let frameIndex = 0; frameIndex < 4; frameIndex += 1) {
+            for (let move = 0; move < burst; move += 1) {
+              x += 1;
+              fire(host.captures.owner(POINTER) ?? handle, "pointermove", x, 100, 1);
+            }
+            frame();
+            await slice();
+          }
+          frame();
+          await settle();
+          expect(resizer(host).style.left).toBe(`${97 + (x - 200)}px`);
+        }
+        const document: ChemDraftDocument = host.document();
+        const written = { ...document, pages: document.pages.map((page, index) => index !== 0 ? page : { ...page,
+          objects: page.objects.map(object => object.type !== "table" ? object : { ...object,
+            columns: object.columns.map((column, columnIndex) => columnIndex !== 0 ? column
+              : { ...column, width: { mode: "fixed" as const, px: 150 } }) }) }) };
+        expect(commitUserEditForTests(written, "Outside resize")).toBe(true);
+        await settle();
+        // The drag ended: the window shows the document's table, and more moves preview nothing.
+        expect(resizer(host).style.left).toBe("147px");
+        for (let move = 0; move < 6; move += 1) {
+          x += 1;
+          fire(host.captures.owner(POINTER) ?? handle, "pointermove", x, 100, 1);
+        }
+        frame();
+        await settle();
+        expect(resizer(host).style.left).toBe("147px");
+      });
+      const landed = host.document();
+      await act(async () => { fire(host.captures.owner(POINTER) ?? handle, "pointerup", x, 100, 0); });
+      if (host.captures.owner(POINTER) === handle) await host.loseCapture(POINTER, handle);
+      await act(async () => { fire(handle, "click", x, 100, 0, false); });
+      await host.flushFrames();
+      expect(host.document()).toBe(landed);
+      expect(tableOf(host).columns[0].width).toEqual({ mode: "fixed", px: 150 });
+      expect(host.status()).not.toBe("Resize column");
+      await host.historyStacks({ past: 1, future: 0 });
     } finally { await host.dispose(); }
   });
 });

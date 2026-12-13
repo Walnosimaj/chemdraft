@@ -84,9 +84,10 @@ const STEREO_FIRST_REJECTED = "req_drag_5";
  * What the window sends against the stereo golden. The move after the rejection reseeds right there
  * (createSession, then beginDrag again) before it sends its own updateDrag; that sixth updateDrag is
  * answered by the golden's sixth, req_drag_6, from the golden's unreseeded pull, so the guard rejects
- * it too and blocks the tug: no further updateDrag, and no endDrag. The golden's own post-reseed
- * gesture (req_drag_reseed, req_end_2) cannot be reached: after that second rejection any new gesture
- * would reseed again, and the golden has no third createSession.
+ * it too and blocks the tug: no further updateDrag. The release then restarts the session from the
+ * last valid frame before it ends the drag, but the golden has no third createSession: the replay
+ * refuses it, so no endDrag goes out. The golden's own post-reseed gesture (req_drag_reseed,
+ * req_end_2) cannot be reached for the same reason.
  */
 const STEREO_WINDOW_REQUESTS = ["req_1", "req_begin", "req_drag_1", "req_drag_2", "req_drag_3", "req_drag_4", "req_drag_5",
   "req_reseed", "req_begin_2", "req_drag_6", "req_dispose"];
@@ -170,6 +171,14 @@ function molfileAtomProperty(molfile: string, tag: "CHG" | "ISO" | "RAD"): Map<n
     for (let i = 0; i + 1 < fields.length; i += 2) values.set(fields[i] - 1, fields[i + 1]);
   }
   return values;
+}
+
+/**
+ * Whether one session's requests, in order, leave a drag the engine began without its endDrag: the
+ * last beginDrag has no endDrag after it. A session that is still open owes that endDrag.
+ */
+function holdsADrag(types: readonly (string | undefined)[]): boolean {
+  return types.lastIndexOf("beginDrag") > types.lastIndexOf("endDrag");
 }
 
 describe("Interactive 3D flatten against the release natives' goldens", () => {
@@ -279,7 +288,19 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
       expect(smilesBefore).toContain("[CH2]");
 
       const replay = createEngine3dReplayTransport(golden);
-      setEngine3dTransportForTesting(replay);
+      /** The type of each request the replay refused: one the golden has no answer for. */
+      const refused: string[] = [];
+      setEngine3dTransportForTesting({
+        ...replay,
+        send: async (handle, lines) => {
+          try {
+            return await replay.send(handle, lines);
+          } catch (error) {
+            refused.push(...lines.map(line => (JSON.parse(line) as { type: string }).type));
+            throw error;
+          }
+        }
+      });
       await command("structure.openInteractive3d");
       await eventually(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
       const svg = overlay()!;
@@ -366,10 +387,14 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
         await eventually(() => expect(status())
           .toBe("Interactive 3D kept the last valid geometry because the stereocenter at C2 would invert."));
 
-        // Blocked: a further move and the release send nothing more. The session's dispose, queued
-        // behind the release, is the window's next request (checked with the full order below).
+        // Blocked: a further move sends nothing more. The release restarts the session from the last
+        // valid frame before it ends the drag; the golden has no third createSession, so the replay
+        // refuses it and the release keeps the blocked geometry. The session's dispose is the next
+        // request the replay answers (checked with the full order below).
         await act(async () => pointer(svg, "pointermove", grab.sx + 3 * 7, grab.sy - 4 * 7));
+        expect(refused).toEqual([]);
         await act(async () => pointer(svg, "pointerup", grab.sx + 3 * 7, grab.sy - 4 * 7));
+        await eventually(() => expect(refused).toEqual(["createSession"]));
       }
 
       const consumed = replay.frames.filter(accepts).at(-1);
@@ -924,13 +949,20 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
           expect(recorder.allAnswered()).toBe(true);
           expect(status()).toMatch(new RegExp(`${interactive3dPhaseLabel("ready")}|^Interactive 3D kept the last valid geometry because `));
         });
+        expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       } else {
-        // Blocked: a further move and the release send nothing more.
+        // Blocked: a further move sends nothing. The release would restart the session, but every
+        // seed the reseed rule allows has already failed, so it sends only the endDrag a begun drag
+        // is owed (none when the reseed failed at the press, before any beginDrag); the stereo guard
+        // keeps the last valid frame whatever the settle returns.
         const sent = recorder.requests().length;
+        const types = recorder.requests().map(request => request.type);
+        const owed = types.lastIndexOf("beginDrag") > types.lastIndexOf("endDrag");
         await act(async () => pointer(svg, "pointermove", ...at(step + 1)));
         await act(async () => pointer(svg, "pointerup", ...at(step + 1)));
         await eventually(() => expect(recorder.allAnswered()).toBe(true));
-        expect(recorder.requests().length).toBe(sent);
+        expect(recorder.requests().slice(sent).map(request => request.type)).toEqual(owed ? ["endDrag"] : []);
+        expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       }
       return { lastValid: lastValid!, reseedFrom, succeeded };
     }
@@ -956,6 +988,7 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       const beforeRelease = frames().length;
       await act(async () => pointer(svg, "pointerup", grab.sx + 3 * updates, grab.sy - 4 * updates));
       await eventually(() => expect(recorder.answered("endDrag")).toBe(gesture + 1));
+      expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       expect(status()).not.toContain(interactive3dPhaseLabel("pulling"));
       expect(recorder.answered("updateDrag")).toBe(sent + updates);
       if (rejectedSince(beforeRelease)) {
@@ -1140,6 +1173,21 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       };
     }
 
+    /** Every worker the running test started. */
+    const scriptedWorkers: ScriptedModuleWorker[] = [];
+    // Every drag a test began ends with endDrag before the test leaves it, unless its session closed
+    // (its worker was terminated or sent dispose). Runs before the window unmounts.
+    afterEach(async () => {
+      const started = scriptedWorkers.splice(0);
+      await eventually(() => {
+        for (const worker of started) {
+          const types = worker.requestTypes();
+          if (worker.terminated || types.includes("dispose")) continue;
+          expect(holdsADrag(types), `a session still holds a drag it began: ${types.join(", ")}`).toBe(false);
+        }
+      });
+    });
+
     const canceled = "Interactive 3D canceled";
     const escape = () => act(async () => {
       document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -1148,12 +1196,13 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     const pastReplyWait = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
 
     /**
-     * structure43 in the window on the module transport, each session's worker answering as
-     * `answers` says for that session (the last entry for every later one). Returns the workers in
-     * the order the sessions started them, and where the window draws atom 0.
+     * A golden's drawing (structure43 unless `transcript` says otherwise) in the window on the module
+     * transport, each session's worker answering as `answers` says for that session (the last entry
+     * for every later one). Returns the workers in the order the sessions started them, where the
+     * window draws atom 0, and the drawn molecule with its projection.
      */
-    async function mountOnScriptedModule(answers: Answer[]) {
-      const golden = readEngine3dGolden(RELEASE_NATIVES[0], "structure43");
+    async function mountOnScriptedModule(answers: Answer[], transcript: (typeof TRANSCRIPTS)[number] = "structure43") {
+      const golden = readEngine3dGolden(RELEASE_NATIVES[0], transcript);
       const create = golden.requests[0].request as Engine3DCreateSessionRequest;
       const { atomIdByMolfileIndex: goldenIds, coords3dByAtomId: goldenSeed } = create.input;
       const drawn = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 }, create.input.molfile, "molfile-v2000");
@@ -1183,6 +1232,7 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
         workerFactory: () => {
           const worker = new ScriptedModuleWorker(answers[Math.min(workers.length, answers.length - 1)]);
           workers.push(worker);
+          scriptedWorkers.push(worker);
           return worker as unknown as Worker;
         },
         log: () => {}
@@ -1196,7 +1246,7 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
         svg.getBoundingClientRect = () => rectFor(initial);
         return svg;
       };
-      return { workers, grab, open };
+      return { workers, grab, open, molecule, seed, pairs, placement };
     }
 
     /** Presses atom 0 and pulls it once; resolves when the window has sent that updateDrag. */
@@ -1260,6 +1310,10 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       expect(status()).not.toContain(canceled);
       expect(status()).not.toMatch(/failed|kept the last valid geometry/);
       expect(workers[0].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
+
+      // The new session's pull ends as any does: its release sends the endDrag.
+      await act(async () => pointer(svg, "pointerup", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[1].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
     }, 60_000);
 
     it("Esc during a start that never answers ends the worker at once; the next start does not wait on it", async () => {
@@ -1287,5 +1341,151 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       expect(workers[1].terminated).toBe(0);
       expect(workers[0].requestTypes()).toEqual(["createSession"]);
     }, 60_000);
+
+    // The Windows report on 5cbfa527: a pull the stereo guard blocked after a reseed mid-drag
+    // (createSession, ready, initial-relax, beginDrag, and no updateDrag after it) was released with no
+    // endDrag. The engine kept holding the drag, the session kept ignoring its frames, and every later
+    // flatten checked that stale geometry.
+    describe("a pull the stereo guard blocks", () => {
+      const moved = (coords: ModuleCoords, at: (point: Engine3DCoordinate) => Engine3DCoordinate): ModuleCoords =>
+        Object.fromEntries(Object.entries(coords).map(([id, point]) => [id, at(point)]));
+
+      /**
+       * The report's pull on the module protocol. Every frame is the latest createSession's seed,
+       * except: the first updateDrag answers with the seed's mirror image (rejected once: the next move
+       * reseeds), the beginDrag that reseed sends answers with the mirror image again (rejected twice:
+       * the tug is blocked), and the settle is the seed moved 0.05 Å along x (accepted, and told apart
+       * from every earlier frame). `rejectedBegins` lists the beginDrags (from 1) answered with the
+       * mirror image; the third is the one the release's restart sends.
+       */
+      function guardedPull(rejectedBegins: readonly number[] = [2]) {
+        let revision = 0;
+        let coords: ModuleCoords | undefined;
+        let begins = 0;
+        const script: { settled?: ModuleCoords; answer: Answer } = {
+          answer: request => {
+            const line = (body: object) => JSON.stringify({
+              protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId, ...body
+            });
+            const ok = line({ type: "response", ok: true, result: { sessionId: "session" } });
+            const frame = (reason: string, at = coords) => line({
+              type: "event", eventType: "coordinatesChanged", reason, coordinateRevision: ++revision, coords3dByAtomId: at
+            });
+            const mirrored = () => moved(coords!, point => ({ ...point, z: -point.z }));
+            switch (request.type) {
+              case "createSession":
+                coords = request.input?.coords3dByAtomId;
+                return [ok, line({
+                  type: "event", eventType: "ready", coordinateRevision: revision, coords3dByAtomId: coords,
+                  capabilities: { headlessPhysics: true, worldSpaceDrag: true, frontendRendering: true, autoOptimize: true, forceField: "UFF" }
+                }), frame("initial-relax")];
+              case "beginDrag":
+                begins += 1;
+                return rejectedBegins.includes(begins) ? [ok, frame("drag", mirrored())] : [ok];
+              case "updateDrag":
+                return [ok, frame("drag", mirrored())];
+              case "endDrag":
+                script.settled = moved(coords!, point => ({ ...point, x: point.x + 0.05 }));
+                return [ok, frame("settle", script.settled)];
+              default:
+                return [ok];
+            }
+          }
+        };
+        return script;
+      }
+
+      async function releaseBlockedPullThenRotateAndFlatten(rejectedBegins?: readonly number[]) {
+        const script = guardedPull(rejectedBegins);
+        const { workers, grab, open, molecule, seed, pairs, placement } = await mountOnScriptedModule([script.answer], "stereo");
+        const originalStereo = stereoDescriptors(molecule);
+        expect(originalStereo.centers.some(center => center.isStereoCenter)).toBe(true);
+        const projected = projectSpin(seed, pairs, orientation, placement).atoms;
+        const svg = await open();
+        expect(workers).toHaveLength(1);
+        const worker = workers[0];
+
+        // The pull: its first move is rejected once, its next reseeds mid-drag and is blocked.
+        await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag"]));
+        await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag"]));
+        await act(async () => pointer(svg, "pointermove", grab.sx + 30, grab.sy - 40));
+        await eventually(() => {
+          expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "createSession", "beginDrag"]);
+          expect(status()).toBe("Interactive 3D kept the last valid geometry because the stereocenter at C2 would invert.");
+        });
+        // Blocked: a further move sends nothing.
+        await act(async () => pointer(svg, "pointermove", grab.sx + 60, grab.sy - 80));
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+        expect(worker.requestTypes()).toHaveLength(5);
+
+        // The release ends the drag on the live session: it restarts from the last valid frame, and
+        // the beginDrag and endDrag after it settle there, even when the guard rejects that beginDrag's
+        // frame. The guard's message stays until the next press.
+        await act(async () => pointer(svg, "pointerup", grab.sx + 60, grab.sy - 80));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag",
+          "createSession", "beginDrag", "createSession", "beginDrag", "endDrag"]));
+        // The session holds no drag: nothing it began is left without its endDrag.
+        expect(holdsADrag(worker.requestTypes())).toBe(false);
+        expect(worker.terminated).toBe(0);
+        expect(workers).toHaveLength(1);
+        const lines = worker.posted.flatMap(message => message.kind === "lines" ? message.lines.map(line => JSON.parse(line) as ModuleMessage) : []);
+        const creates = lines.filter(request => request.type === "createSession");
+        // The release's restart is seeded with the last frame the guard accepted: the reseed's own.
+        expect(creates[2].input?.coords3dByAtomId).toEqual(creates[1].input?.coords3dByAtomId);
+        expect(script.settled).toBeDefined();
+
+        // A rotation then turns the view.
+        const box = { x: molecule.x, y: molecule.y, width: molecule.width, height: molecule.height };
+        const hitRadius = 0.5 * placement.scale * Math.min(...pairs.map(([a, b]) => Math.hypot(
+          seed[3 * a] - seed[3 * b], seed[3 * a + 1] - seed[3 * b + 1], seed[3 * a + 2] - seed[3 * b + 2])));
+        let press = { x: box.x, y: box.y, clearance: -Infinity };
+        for (let gx = box.x - 10; gx <= box.x + box.width + 10; gx += 2) {
+          for (let gy = box.y - 10; gy <= box.y + box.height + 10; gy += 2) {
+            const clearance = Math.min(...projected.map(atom => Math.hypot(atom.sx - gx, atom.sy - gy)));
+            if (clearance > press.clearance) press = { x: gx, y: gy, clearance };
+          }
+        }
+        expect(press.clearance).toBeGreaterThan(Math.max(6, hitRadius) + 4);
+        const viewBefore = svg.innerHTML;
+        await act(async () => pointer(svg, "pointerdown", press.x, press.y));
+        for (let step = 1; step <= 4; step += 1) {
+          await act(async () => pointer(svg, "pointermove", press.x + 8 * step, press.y + 3 * step));
+          await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        }
+        await act(async () => pointer(svg, "pointerup", press.x + 32, press.y + 12));
+        await eventually(() => expect(svg.innerHTML).not.toBe(viewBefore));
+        // The press cleared the guard's message: the session is ready again, not held in a pull or a settle.
+        expect(status()).toContain(interactive3dPhaseLabel("ready"));
+        // Rotating is the view's alone: the session was sent nothing for it.
+        expect(worker.requestTypes()).toHaveLength(8);
+
+        // The flatten, from that view, commits with the drawing's stereo and the settled geometry.
+        await act(async () => {
+          pointer(svg, "pointerdown", 20, 20);
+          pointer(svg, "pointerup", 20, 20);
+        });
+        await eventually(() => expect(overlay()).toBeNull());
+        expect(status()).toContain("Flattened");
+        const flattened = getSelectedMolecule(snapshot())!;
+        expect(stereoDescriptors(flattened)).toEqual(originalStereo);
+        const coords = spin3dModelCoordsForMolecule(validSpin3dModelFor(flattened)!, flattened)!;
+        flattened.atoms.forEach((atom, i) => {
+          expect({ x: coords[3 * i], y: coords[3 * i + 1], z: coords[3 * i + 2] }).toEqual(script.settled![atom.id]);
+        });
+      }
+
+      it("the release ends the drag on the live session; the view then rotates and flattens with stereo kept", async () => {
+        await releaseBlockedPullThenRotateAndFlatten();
+      }, 60_000);
+
+      // Review of round 3: the release's restart sends a beginDrag, and when the guard rejected that
+      // beginDrag's frame the release returned before its endDrag. The engine kept holding the drag
+      // (the Windows hands-on trace stopped at exactly that block).
+      it("the release ends the drag even when the guard rejects its restart's beginDrag; the view then rotates and flattens with stereo kept", async () => {
+        await releaseBlockedPullThenRotateAndFlatten([2, 3]);
+      }, 60_000);
+    });
   });
 });
