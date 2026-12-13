@@ -8,7 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
-import type { Engine3DCoordinate, Engine3DCreateSessionRequest } from "@chemdraft/engine3d-api";
+import { Engine3DProtocolVersion, type Engine3DCoordinate, type Engine3DCreateSessionRequest } from "@chemdraft/engine3d-api";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -21,6 +21,7 @@ import { createNodeAvogadro3dSession } from "@chemdraft/avogadro3d-adapter/node"
 import { perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
 import { createEngine3dModuleTransport } from "./engine3dWasm/engine3dModuleHost";
 import { createEngine3dNodeWorkerFactory } from "./engine3dWasm/engine3dNodeWorker";
+import type { Engine3dWorkerRequest, Engine3dWorkerResponse } from "./engine3dWasm/engine3dWorkerCore";
 import { engine3dCoordsInAtomOrder, setEngine3dTransportForTesting, type Engine3dSessionHandle,
   type Engine3dSidecarSessionOutput, type Engine3dTransport } from "./engine3dSidecar";
 import { createEngine3dReplayTransport, readEngine3dGolden, type Engine3dReplayFrame } from "./engine3dReplayTransport";
@@ -1053,4 +1054,238 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
 
   it.each(TRANSCRIPTS)("%s: when the first reseed fails, the window retries from the most recent distinct validated frame before it flattens",
     transcript => runModuleFlatten(transcript, { failFirstReseed: true }), 120_000);
+
+  // Closing Interactive 3D (Esc here) ends a busy engine in the same task. These go through the
+  // window's own command queue and the real module transport; only the worker is scripted.
+  describe("closing a busy session", () => {
+    /** The answer to one request's line, or `undefined` to leave its batch unanswered for good. */
+    type Answer = (request: ModuleMessage) => string[] | undefined;
+
+    /**
+     * A module worker that records what it is sent and counts `terminate`. It answers each batch on a
+     * microtask, as a worker's message arrives after the post returns, unless `answer` leaves a line
+     * of it unanswered.
+     */
+    class ScriptedModuleWorker {
+      readonly posted: Engine3dWorkerRequest[] = [];
+      terminated = 0;
+      /** What the window had sent when the worker was terminated. */
+      sentAtTermination?: string[];
+      private answered = 0;
+      private readonly listeners = new Set<(event: { data?: unknown }) => void>();
+
+      constructor(private readonly answer: Answer) {}
+
+      postMessage(message: Engine3dWorkerRequest): void {
+        this.posted.push(structuredClone(message));
+        if (message.kind !== "lines") return;
+        const replies = message.lines.map(line => this.answer(JSON.parse(line) as ModuleMessage));
+        if (replies.some(reply => reply === undefined)) return;
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          this.answered += 1;
+          const data: Engine3dWorkerResponse = { kind: "output", seq: this.answered, lines: replies.flatMap(reply => reply!), diagnostics: "" };
+          for (const listener of this.listeners) listener({ data });
+        });
+      }
+
+      terminate(): void {
+        this.terminated += 1;
+        this.sentAtTermination ??= this.requestTypes();
+      }
+
+      addEventListener(type: string, listener: (event: { data?: unknown }) => void): void {
+        if (type === "message") this.listeners.add(listener);
+      }
+
+      removeEventListener(): void {}
+
+      /** The type of every request line the window sent, in order. */
+      requestTypes(): string[] {
+        return this.posted.flatMap(message => message.kind === "lines" ? message.lines.map(line => JSON.parse(line).type as string) : []);
+      }
+    }
+
+    /**
+     * The module's protocol, with the window's own seed as every frame (so the window's stereo check
+     * accepts each one and the atoms stay where they are drawn); requests of an `unanswered` type
+     * never answer.
+     */
+    function answering(unanswered: readonly string[] = []): Answer {
+      let revision = 0;
+      let coords: ModuleCoords | undefined;
+      return request => {
+        if (unanswered.includes(request.type ?? "")) return undefined;
+        const line = (body: object) => JSON.stringify({
+          protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId, ...body
+        });
+        const ok = line({ type: "response", ok: true, result: { sessionId: "session" } });
+        const frame = (reason: string) => line({
+          type: "event", eventType: "coordinatesChanged", reason, coordinateRevision: ++revision, coords3dByAtomId: coords
+        });
+        switch (request.type) {
+          case "createSession":
+            coords = request.input?.coords3dByAtomId;
+            return [ok, line({
+              type: "event", eventType: "ready", coordinateRevision: revision, coords3dByAtomId: coords,
+              capabilities: { headlessPhysics: true, worldSpaceDrag: true, frontendRendering: true, autoOptimize: true, forceField: "UFF" }
+            }), frame("initial-relax")];
+          case "updateDrag":
+            return [ok, frame("drag")];
+          case "endDrag":
+            return [ok, frame("settle")];
+          default:
+            return [ok];
+        }
+      };
+    }
+
+    const canceled = "Interactive 3D canceled";
+    const escape = () => act(async () => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    /** Real time passes with the window's timers running, past the transport's 250 ms reply wait. */
+    const pastReplyWait = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+
+    /**
+     * structure43 in the window on the module transport, each session's worker answering as
+     * `answers` says for that session (the last entry for every later one). Returns the workers in
+     * the order the sessions started them, and where the window draws atom 0.
+     */
+    async function mountOnScriptedModule(answers: Answer[]) {
+      const golden = readEngine3dGolden(RELEASE_NATIVES[0], "structure43");
+      const create = golden.requests[0].request as Engine3DCreateSessionRequest;
+      const { atomIdByMolfileIndex: goldenIds, coords3dByAtomId: goldenSeed } = create.input;
+      const drawn = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 }, create.input.molfile, "molfile-v2000");
+      const drawnMolecule = getSelectedMolecule(drawn)!;
+      const seed = Float64Array.from(goldenIds.flatMap(id => {
+        const point = goldenSeed![id];
+        return [point.x, point.y, point.z];
+      }));
+      const initial = attachSpin3dModelFromConformer(drawn, drawnMolecule.id, { coords3d: seed, orientation });
+      const molecule = getSelectedMolecule(initial)!;
+      const ids = molecule.atoms.map(atom => atom.id);
+      const pairs: [number, number][] = molecule.bonds.map(bond => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)]);
+      const placement = {
+        centerX: molecule.atoms.reduce((sum, a) => sum + a.x, 0) / ids.length,
+        centerY: molecule.atoms.reduce((sum, a) => sum + a.y, 0) / ids.length,
+        scale: orientedOverlayScale(molecule.atoms, seed, pairs, quatToViewMatrix(orientation))
+      };
+      const grab = projectSpin(seed, pairs, orientation, placement).atoms[0];
+
+      await act(async () => root.render(createElement(MainWindow, {
+        initialDocument: initial, initialActiveToolCommandId: "tool.select", initialPaletteMode: "hidden",
+        initialRulersVisible: false, initialCrosshairsVisible: false, nativePalette: true
+      })));
+      page().getBoundingClientRect = () => rectFor(initial);
+      const workers: ScriptedModuleWorker[] = [];
+      setEngine3dTransportForTesting(createEngine3dModuleTransport({
+        workerFactory: () => {
+          const worker = new ScriptedModuleWorker(answers[Math.min(workers.length, answers.length - 1)]);
+          workers.push(worker);
+          return worker as unknown as Worker;
+        },
+        log: () => {}
+      }));
+      /** Opens Interactive 3D and, unless `ready` is false, waits until its session is ready. */
+      const open = async (ready = true) => {
+        await command("structure.openInteractive3d");
+        if (ready) await eventually(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
+        const svg = overlay()!;
+        expect(svg).toBeTruthy();
+        svg.getBoundingClientRect = () => rectFor(initial);
+        return svg;
+      };
+      return { workers, grab, open };
+    }
+
+    /** Presses atom 0 and pulls it once; resolves when the window has sent that updateDrag. */
+    async function pull(svg: SVGSVGElement, worker: ScriptedModuleWorker, grab: { sx: number; sy: number }) {
+      await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+      await eventually(() => expect(worker.requestTypes()).toContain("beginDrag"));
+      await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(worker.requestTypes()).toContain("updateDrag"));
+    }
+
+    it("Esc during a pull that has not answered ends the worker at once and drops the pull", async () => {
+      const { workers, grab, open } = await mountOnScriptedModule([answering(["updateDrag"])]);
+      const svg = await open();
+      await pull(svg, workers[0], grab);
+
+      await escape();
+      // No timer has run since the Esc: the close did not wait behind the pull in the queue.
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+      // The engine was busy, so stop alone ended it: no dispose, nothing after the pull.
+      expect(workers[0].sentAtTermination).toEqual(["createSession", "beginDrag", "updateDrag"]);
+
+      // The pull's answer never comes; its call returns with the ended session and changes nothing.
+      await pastReplyWait();
+      expect(status()).toContain(canceled);
+      expect(overlay()).toBeNull();
+      expect(workers[0].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag"]);
+      expect(workers).toHaveLength(1);
+    }, 60_000);
+
+    it("Esc during a settle that never answers ends the worker at once; the next session's first pull does not wait on it", async () => {
+      const { workers, grab, open } = await mountOnScriptedModule([answering(["endDrag"]), answering()]);
+      let svg = await open();
+      await pull(svg, workers[0], grab);
+      await eventually(() => expect(status()).toContain(interactive3dPhaseLabel("pulling")));
+      await act(async () => pointer(svg, "pointerup", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[0].requestTypes()).toContain("endDrag"));
+
+      await escape();
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+      expect(workers[0].sentAtTermination).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
+
+      // A new session, and its first pull at once: the canceled settle (which its own 2 s bound
+      // would otherwise have held for) holds neither the press nor the window's queue.
+      svg = await open();
+      expect(workers).toHaveLength(2);
+      const pressedAt = performance.now();
+      await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+      await eventually(() => expect(workers[1].requestTypes()).toContain("beginDrag"));
+      expect(performance.now() - pressedAt).toBeLessThan(1_000);
+      await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[1].requestTypes()).toContain("updateDrag"));
+      expect(performance.now() - pressedAt).toBeLessThan(1_000);
+      expect(workers[1].terminated).toBe(0);
+
+      // The closed session's settle never changes the window, now the new session's.
+      await pastReplyWait();
+      expect(status()).not.toContain(canceled);
+      expect(status()).not.toMatch(/failed|kept the last valid geometry/);
+      expect(workers[0].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
+    }, 60_000);
+
+    it("Esc during a start that never answers ends the worker at once; the next start does not wait on it", async () => {
+      const { workers, open } = await mountOnScriptedModule([answering(["createSession"]), answering()]);
+      await open(false);
+      await eventually(() => {
+        expect(workers).toHaveLength(1);
+        expect(workers[0].requestTypes()).toEqual(["createSession"]);
+      });
+      expect(status()).not.toContain(interactive3dPhaseLabel("ready"));
+
+      await escape();
+      // Without the window's signal the start would have held its worker until the 12 s deadline.
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+
+      // The abandoned start fails quietly: Esc's status stays.
+      await pastReplyWait();
+      expect(status()).toContain(canceled);
+      expect(status()).not.toMatch(/failed|timed out/);
+
+      await open();
+      expect(workers).toHaveLength(2);
+      expect(workers[1].terminated).toBe(0);
+      expect(workers[0].requestTypes()).toEqual(["createSession"]);
+    }, 60_000);
+  });
 });

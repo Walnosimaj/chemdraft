@@ -2727,6 +2727,10 @@ export function MainWindow({
   const interactive3dWorkspaceRef = useRef<Interactive3dWorkspaceState | undefined>(undefined);
   const interactive3dCommandQueueRef = useRef<Promise<void>>(Promise.resolve());
   const interactive3dReleaseRef = useRef<Promise<void> | undefined>(undefined);
+  // Abandons the session start in progress, if any (closeInteractive3dSession aborts it).
+  const interactive3dStartAbortRef = useRef<AbortController | undefined>(undefined);
+  // Replaced on every close: a command holding an older one belongs to a closed session.
+  const interactive3dSessionLaneRef = useRef<object>({});
   const deferredSpinGesturesRef = useRef<DeferredSpinGesture[]>([]);
   const interactive3dOpenSerialRef = useRef(0);
   const interactive3dDragGenerationRef = useRef(0);
@@ -7086,21 +7090,27 @@ export function MainWindow({
     setInteractive3dWorkspace(updateWorkspace);
   }, []);
 
-  const queueInteractive3dSessionClose = useCallback((
-    session: Engine3dWorkspaceSessionState | undefined,
-    dragScheduler = interactive3dDragSchedulerRef.current
-  ) => {
-    if (!session) {
-      return;
-    }
-    interactive3dCommandQueueRef.current = interactive3dCommandQueueRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        await dragScheduler?.updatePromise?.catch(() => undefined);
-        return closeEngine3dWorkspaceSession(session).then(() => undefined);
-      })
-      .catch(() => undefined);
+  const abandonInteractive3dStart = useCallback(() => {
+    const start = interactive3dStartAbortRef.current;
+    interactive3dStartAbortRef.current = undefined;
+    start?.abort();
   }, []);
+
+  // Closes the window's Interactive 3D session at once (Esc, unmount, or a new session replacing it):
+  // it never waits behind the session's command queue, a pending drag update or a settle, and it
+  // abandons a start that has not answered. The caller has already cancelled the drag scheduler, so
+  // the closed session's queued and in-flight commands drop out without touching the window; its
+  // queue and release are retired here, so the next session waits on nothing of it.
+  const closeInteractive3dSession = useCallback((session: Engine3dWorkspaceSessionState | undefined) => {
+    abandonInteractive3dStart();
+    interactive3dSessionLaneRef.current = {};
+    interactive3dCommandQueueRef.current = Promise.resolve();
+    interactive3dReleaseRef.current = undefined;
+    if (session) {
+      // A busy engine is stopped without dispose (closeEngine3dWorkspaceSession), in this same task.
+      void closeEngine3dWorkspaceSession(session).catch(() => undefined);
+    }
+  }, [abandonInteractive3dStart]);
 
   const runInteractive3dDragUpdate = useCallback((scheduler: Interactive3dDragSchedulerState) => {
     if (
@@ -7278,9 +7288,9 @@ export function MainWindow({
   }, [selectedNativeMoleculePart, startSpin3d]);
 
   useEffect(() => () => {
-    const closingDragScheduler = cancelInteractive3dDragScheduler();
-    queueInteractive3dSessionClose(interactive3dWorkspaceRef.current?.session, closingDragScheduler);
-  }, [cancelInteractive3dDragScheduler, queueInteractive3dSessionClose]);
+    cancelInteractive3dDragScheduler();
+    closeInteractive3dSession(interactive3dWorkspaceRef.current?.session);
+  }, [cancelInteractive3dDragScheduler, closeInteractive3dSession]);
 
   // Open a headless sidecar tug session for the armed molecule, seeded from the LIVE spin
   // conformer (a real 3D embed, engine frame). The session is invisible; its coordinate
@@ -7322,11 +7332,19 @@ export function MainWindow({
     const spinGeneration = spin3dSessionGenerationRef.current;
     const stillOpening = () => interactive3dOpenSerialRef.current === openId &&
       spin3dSessionGenerationRef.current === spinGeneration;
-    const closingScheduler = cancelInteractive3dDragScheduler();
-    queueInteractive3dSessionClose(existing?.session, closingScheduler);
+    cancelInteractive3dDragScheduler();
+    closeInteractive3dSession(existing?.session);
+    const startAbort = new AbortController();
+    interactive3dStartAbortRef.current = startAbort;
+    const startEnded = () => {
+      if (interactive3dStartAbortRef.current === startAbort) interactive3dStartAbortRef.current = undefined;
+    };
 
     const status = await readEngine3dSidecarStatus();
-    if (!stillOpening()) return;
+    if (!stillOpening() || startAbort.signal.aborted) {
+      startEnded();
+      return;
+    }
     logEngine3dDiagnostic(`phase attaching: ${molecule.atoms.length} atoms, sidecar ${status?.source ?? "unknown"}`);
     setInteractive3dWorkspace({
       openId,
@@ -7342,7 +7360,7 @@ export function MainWindow({
       const warnings: string[] = [];
       const sessionInput = createEngine3dSessionInputFromMolecule(molecule, { coords3dByAtomId: seedCoords, warnings });
       const session = await openEngine3dWorkspaceSession({
-        input: sessionInput, warnings,
+        input: sessionInput, warnings, signal: startAbort.signal,
         checkStereo: (positions) => {
           const coords = engine3dCoordsInAtomOrder(idByIndex, positions);
           return coords ? spin.stereoReference?.checkGeometry(coords, true) : "the atom coordinates don't match the drawing";
@@ -7350,8 +7368,10 @@ export function MainWindow({
       });
       // The overlay may end or another attach may start before React publishes the workspace.
       // Close the freshly opened session if its overlay was replaced during startup.
+      startEnded();
       if (!stillOpening()) {
-        queueInteractive3dSessionClose(session);
+        // The queue now serves whatever replaced this start: stop the session without retiring it.
+        void closeEngine3dWorkspaceSession(session).catch(() => undefined);
         return;
       }
       logEngine3dDiagnostic(`phase ready: ${describeEngine3dWorkspaceSession(session)}`);
@@ -7361,11 +7381,14 @@ export function MainWindow({
       pollInteractive3dSessionAfterOpen(openId, session);
       setStatus("Interactive 3D: drag an atom to tug · drag empty space to rotate · click outside to flatten · Esc to cancel" + (warnings.length ? ` — ${warnings.join(" ")}` : ""));
     } catch (error) {
+      startEnded();
       logEngine3dDiagnostic(`phase failed: ${error instanceof Error ? error.message : String(error)}`);
+      // Abandoned by a close: the close already put the window in order.
+      if (startAbort.signal.aborted) return;
       setInteractive3dWorkspace((current) => current?.openId === openId ? undefined : current);
       if (stillOpening()) setStatus(`Interactive 3D sidecar session failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [cancelInteractive3dDragScheduler, pollInteractive3dSessionAfterOpen, queueInteractive3dSessionClose]);
+  }, [cancelInteractive3dDragScheduler, closeInteractive3dSession, pollInteractive3dSessionAfterOpen]);
 
   // Fire the attach once the spin overlay is live for the armed molecule (covers both the
   // async fresh-embed path — spin3dState becomes defined — and the reuse path — only the arm
@@ -7381,15 +7404,20 @@ export function MainWindow({
   // down. Flatten has already committed the tugged geometry via the overlay's coords3d, so
   // there is nothing to persist here.
   useEffect(() => {
-    if (spin3dState || !interactive3dWorkspaceRef.current) {
+    if (spin3dState) {
+      return;
+    }
+    if (!interactive3dWorkspaceRef.current) {
+      // A start whose workspace the window has not rendered yet.
+      abandonInteractive3dStart();
       return;
     }
     interactive3dArmRef.current = undefined;
     const session = interactive3dWorkspaceRef.current.session;
-    const closingScheduler = cancelInteractive3dDragScheduler();
+    cancelInteractive3dDragScheduler();
     setInteractive3dWorkspace(undefined);
-    queueInteractive3dSessionClose(session, closingScheduler);
-  }, [spin3dState, cancelInteractive3dDragScheduler, queueInteractive3dSessionClose]);
+    closeInteractive3dSession(session);
+  }, [spin3dState, abandonInteractive3dStart, cancelInteractive3dDragScheduler, closeInteractive3dSession]);
 
   // Stream sidecar coordinates back into the spin overlay: rebuild the conformer's coords3d
   // from the latest snapshot (dragged atom pinned to its live cursor target for zero lag) and
@@ -7473,6 +7501,7 @@ export function MainWindow({
         lastSentAt: 0
       };
       interactive3dDragSchedulerRef.current = scheduler;
+      const lane = interactive3dSessionLaneRef.current;
       setInteractive3dWorkspace((workspace) => workspace?.openId === current.openId
         ? {
             ...workspace,
@@ -7496,6 +7525,8 @@ export function MainWindow({
           updateInteractive3dWorkspaceSession(scheduler.openId, session, { phase: scheduler.ending ? "settling" : "pulling" });
         })
         .catch((error) => {
+          // The session was closed meanwhile: its failure is not the window's.
+          if (lane !== interactive3dSessionLaneRef.current) return;
           if (interactive3dDragSchedulerRef.current === scheduler) {
             interactive3dDragSchedulerRef.current = undefined;
           }

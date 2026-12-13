@@ -73,7 +73,12 @@ export interface Engine3dSessionHandle {
  * (`Engine3dWorkspaceSessionState.transport`).
  */
 export interface Engine3dTransport {
-  start(lines: string[], options: { tabId?: string }): Promise<{ handle: Engine3dSessionHandle; output: Engine3dSidecarSessionOutput }>;
+  /**
+   * `signal`, when given, abandons the session: a transport that can end it before the start answers
+   * (the module's) does so as soon as the signal aborts, at any time until the session ends, and a
+   * start still out then resolves with the ended session.
+   */
+  start(lines: string[], options: { tabId?: string; signal?: AbortSignal }): Promise<{ handle: Engine3dSessionHandle; output: Engine3dSidecarSessionOutput }>;
   send(handle: Engine3dSessionHandle, lines: string[]): Promise<Engine3dSidecarSessionOutput>;
   poll(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
   stop(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
@@ -319,9 +324,11 @@ export async function openEngine3dWorkspaceSession(
     input
   };
   const transport = engine3dTransportForNewSession();
-  // A start cannot be stopped before it answers: until then there is no handle to stop.
+  // Until the start answers there is no handle to stop: the transport takes the signal and ends the
+  // session itself when it aborts (the module transport does, at once, here and during the polls
+  // below; one that cannot is stopped at the next check after it answers).
   const { handle, output: started } = await transport.start(
-    [engine3dProtocolLine(createRequest)], tabId === undefined ? {} : { tabId });
+    [engine3dProtocolLine(createRequest)], { ...(tabId === undefined ? {} : { tabId }), ...(signal ? { signal } : {}) });
   const abandon = async () => {
     try {
       await transport.stop(handle);

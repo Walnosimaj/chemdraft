@@ -57,8 +57,10 @@ function recordInvokes(): string[] {
   return names;
 }
 
-function openEthanol() {
-  return openEngine3dWorkspaceSession({ input: createEngine3dSessionInputFromMolecule(ethanol), checkStereo: () => undefined });
+function openEthanol(signal?: AbortSignal) {
+  return openEngine3dWorkspaceSession({
+    input: createEngine3dSessionInputFromMolecule(ethanol), checkStereo: () => undefined, ...(signal ? { signal } : {})
+  });
 }
 
 type Listener = (event: { data?: unknown }) => void;
@@ -193,6 +195,57 @@ describe("Interactive 3D without the native bridge", () => {
     expect(opened).toBe(true);
     expect((await second).coords3dByAtomId).toEqual(relaxed);
     expect(workers[0].terminated).toBe(1);
+  });
+
+  it("abandons a start that never answers at once when its signal aborts", async () => {
+    vi.useFakeTimers();
+    const workers: ScriptedWorker[] = [];
+    setEngine3dTransportForTesting(createDefaultEngine3dTransport(() => {
+      const worker = new ScriptedWorker(workers.length === 0 ? () => undefined : answering());
+      workers.push(worker);
+      return worker as unknown as Worker;
+    }));
+
+    const controller = new AbortController();
+    const opening = openEthanol(controller.signal).then(() => undefined, (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(workers).toHaveLength(1);
+    expect(workers[0].batches).toHaveLength(1);
+    controller.abort();
+    // The worker ended in the same task as the abort, not at the 12 s deadline.
+    expect(workers[0].terminated).toBe(1);
+    expect(await opening).toBe("Interactive 3D sidecar failed to start: the sidecar session closed before sending coordinates");
+
+    // The next session starts on a worker of its own and waits on nothing of the abandoned one.
+    const second = openEthanol();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await second).coords3dByAtomId).toEqual(relaxed);
+    expect(workers).toHaveLength(2);
+    expect(workers[1].terminated).toBe(0);
+  });
+
+  it("stops a start still waiting for coordinates as soon as its signal aborts, between polls", async () => {
+    vi.useFakeTimers();
+    const workers: ScriptedWorker[] = [];
+    // The start answers, but with no coordinates: the session polls for them.
+    setEngine3dTransportForTesting(createDefaultEngine3dTransport(() => {
+      const worker = new ScriptedWorker(request => request.type === "createSession"
+        ? [JSON.stringify({ protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId,
+          type: "response", ok: true, result: { sessionId: "session" } })]
+        : undefined);
+      workers.push(worker);
+      return worker as unknown as Worker;
+    }));
+
+    const controller = new AbortController();
+    const opening = openEthanol(controller.signal).then(() => undefined, (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(workers[0].terminated).toBe(0);
+    controller.abort();
+    expect(workers[0].terminated).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await opening).toBe("Interactive 3D sidecar failed to start: the sidecar session closed before sending coordinates");
+    expect(workers[0].batches).toHaveLength(1);
   });
 
   it("retires a session whose settle never answers", async () => {
