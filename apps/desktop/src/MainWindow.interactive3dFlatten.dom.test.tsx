@@ -8,7 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
-import type { Engine3DCoordinate, Engine3DCreateSessionRequest } from "@chemdraft/engine3d-api";
+import { Engine3DProtocolVersion, type Engine3DCoordinate, type Engine3DCreateSessionRequest } from "@chemdraft/engine3d-api";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -21,6 +21,7 @@ import { createNodeAvogadro3dSession } from "@chemdraft/avogadro3d-adapter/node"
 import { perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
 import { createEngine3dModuleTransport } from "./engine3dWasm/engine3dModuleHost";
 import { createEngine3dNodeWorkerFactory } from "./engine3dWasm/engine3dNodeWorker";
+import type { Engine3dWorkerRequest, Engine3dWorkerResponse } from "./engine3dWasm/engine3dWorkerCore";
 import { engine3dCoordsInAtomOrder, setEngine3dTransportForTesting, type Engine3dSessionHandle,
   type Engine3dSidecarSessionOutput, type Engine3dTransport } from "./engine3dSidecar";
 import { createEngine3dReplayTransport, readEngine3dGolden, type Engine3dReplayFrame } from "./engine3dReplayTransport";
@@ -83,9 +84,10 @@ const STEREO_FIRST_REJECTED = "req_drag_5";
  * What the window sends against the stereo golden. The move after the rejection reseeds right there
  * (createSession, then beginDrag again) before it sends its own updateDrag; that sixth updateDrag is
  * answered by the golden's sixth, req_drag_6, from the golden's unreseeded pull, so the guard rejects
- * it too and blocks the tug: no further updateDrag, and no endDrag. The golden's own post-reseed
- * gesture (req_drag_reseed, req_end_2) cannot be reached: after that second rejection any new gesture
- * would reseed again, and the golden has no third createSession.
+ * it too and blocks the tug: no further updateDrag. The release then restarts the session from the
+ * last valid frame before it ends the drag, but the golden has no third createSession: the replay
+ * refuses it, so no endDrag goes out. The golden's own post-reseed gesture (req_drag_reseed,
+ * req_end_2) cannot be reached for the same reason.
  */
 const STEREO_WINDOW_REQUESTS = ["req_1", "req_begin", "req_drag_1", "req_drag_2", "req_drag_3", "req_drag_4", "req_drag_5",
   "req_reseed", "req_begin_2", "req_drag_6", "req_dispose"];
@@ -169,6 +171,14 @@ function molfileAtomProperty(molfile: string, tag: "CHG" | "ISO" | "RAD"): Map<n
     for (let i = 0; i + 1 < fields.length; i += 2) values.set(fields[i] - 1, fields[i + 1]);
   }
   return values;
+}
+
+/**
+ * Whether one session's requests, in order, leave a drag the engine began without its endDrag: the
+ * last beginDrag has no endDrag after it. A session that is still open owes that endDrag.
+ */
+function holdsADrag(types: readonly (string | undefined)[]): boolean {
+  return types.lastIndexOf("beginDrag") > types.lastIndexOf("endDrag");
 }
 
 describe("Interactive 3D flatten against the release natives' goldens", () => {
@@ -278,7 +288,19 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
       expect(smilesBefore).toContain("[CH2]");
 
       const replay = createEngine3dReplayTransport(golden);
-      setEngine3dTransportForTesting(replay);
+      /** The type of each request the replay refused: one the golden has no answer for. */
+      const refused: string[] = [];
+      setEngine3dTransportForTesting({
+        ...replay,
+        send: async (handle, lines) => {
+          try {
+            return await replay.send(handle, lines);
+          } catch (error) {
+            refused.push(...lines.map(line => (JSON.parse(line) as { type: string }).type));
+            throw error;
+          }
+        }
+      });
       await command("structure.openInteractive3d");
       await eventually(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
       const svg = overlay()!;
@@ -365,10 +387,14 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
         await eventually(() => expect(status())
           .toBe("Interactive 3D kept the last valid geometry because the stereocenter at C2 would invert."));
 
-        // Blocked: a further move and the release send nothing more. The session's dispose, queued
-        // behind the release, is the window's next request (checked with the full order below).
+        // Blocked: a further move sends nothing more. The release restarts the session from the last
+        // valid frame before it ends the drag; the golden has no third createSession, so the replay
+        // refuses it and the release keeps the blocked geometry. The session's dispose is the next
+        // request the replay answers (checked with the full order below).
         await act(async () => pointer(svg, "pointermove", grab.sx + 3 * 7, grab.sy - 4 * 7));
+        expect(refused).toEqual([]);
         await act(async () => pointer(svg, "pointerup", grab.sx + 3 * 7, grab.sy - 4 * 7));
+        await eventually(() => expect(refused).toEqual(["createSession"]));
       }
 
       const consumed = replay.frames.filter(accepts).at(-1);
@@ -442,56 +468,107 @@ interface ModuleSessionRecord {
 
 /** A message the window sent or received, parsed once so that each frame is one object throughout. */
 interface ModuleMessage {
-  type?: string; eventType?: string; requestId?: string; reason?: string; coordinateRevision?: number;
+  type?: string; eventType?: string; requestId?: string; reason?: string; coordinateRevision?: number; ok?: boolean;
   coords3dByAtomId?: Record<string, Engine3DCoordinate>;
   input?: { coords3dByAtomId?: Record<string, Engine3DCoordinate> };
 }
 
 /**
- * What happened, in order: each request the window sent, each line the module returned, and each
- * press the test made on the overlay (a press starts a gesture: beginEngine3dWorkspaceDrag).
+ * What happened, in order: each request the window sent, each line the module returned, each press
+ * the test made on the overlay (a press starts a gesture: beginEngine3dWorkspaceDrag), and each
+ * output that reported the session ended (exited or timed out).
  */
-type ModuleLogEntry = { kind: "request" | "reply"; message: ModuleMessage } | { kind: "press" };
+type ModuleLogEntry = { kind: "request" | "reply"; message: ModuleMessage } | { kind: "press" } | { kind: "exit" };
 
 const isFrame = (message: ModuleMessage) => message.type === "event" &&
   (message.eventType === "ready" || message.eventType === "coordinatesChanged") && message.coords3dByAtomId !== undefined;
 
-/** One reseed attempt (a createSession after the first): its seed, its frames and whether it cleared needsReseed. */
-interface ReseedAttempt { requestId: string; seed?: Record<string, Engine3DCoordinate>; frames: ModuleMessage[]; succeeded?: boolean }
+type ModuleCoords = Record<string, Engine3DCoordinate>;
+
+/**
+ * One reseed attempt (a createSession after the first): its seed, the seed the reseed rule
+ * prescribes for it, its frames, whether its reply was terminal (an error, a closed event, or the
+ * session ending) and whether it succeeded: its whole reply left needsReseed clear and was not terminal.
+ */
+interface ReseedAttempt {
+  requestId: string; seed?: ModuleCoords; expectedSeed?: ModuleCoords; frames: ModuleMessage[];
+  terminal: boolean; succeeded?: boolean;
+}
+
+/** One reseed: its attempts in order, and whether the window stopped while the rule still required another attempt. */
+interface ReseedRecord { attempts: ReseedAttempt[]; missedRetry: boolean }
+
+/** engine3dSidecar.ts's sameEngine3dCoords: every atom at exactly the same place. */
+function sameCoords(a: ModuleCoords, b: ModuleCoords): boolean {
+  return Object.entries(a).every(([id, point]) => {
+    const other = b[id];
+    return other !== undefined && point.x === other.x && point.y === other.y && point.z === other.z;
+  });
+}
 
 /**
  * The geometry the window keeps, replayed from the log with the window's own check, as
  * engine3dSidecar.ts reduces it (reduceEngine3dCoordinates, beginEngine3dWorkspaceDrag,
  * reseedEngine3dWorkspaceIfNeeded):
- * - a frame the check accepts becomes the shown geometry and clears needsReseed; a rejected one
- *   counts (a reseed's repeated embed of the same revision excepted) and sets it; from two
+ * - a frame the check accepts becomes the shown geometry and clears needsReseed, and the shown
+ *   geometry it replaces, when different, becomes the previous valid one; a rejected frame counts
+ *   (a reseed's repeated embed of the same revision excepted) and sets needsReseed; from two
  *   rejections on the tug is blocked and frames are ignored; a press resets the count;
- * - a createSession after the first is a reseed attempt: it starts with the count at 0 and
- *   succeeded when its frames, all of them, leave needsReseed clear. The window then restores the
- *   count from before the reseed. When every attempt of a reseed failed (the window's next request
- *   is not another attempt), it shows the last valid geometry from before the reseed, blocked.
+ * - a createSession after the first is a reseed attempt. It starts with the count at 0. It is judged
+ *   from its whole reply: terminal when the reply carries an error response, an error or closed
+ *   event, or the session ends; succeeded when it is not terminal and its frames, all of them, leave
+ *   needsReseed clear. The window then restores the count from before the reseed;
+ * - the reseed rule fixes each attempt's seed: the last valid frame, then the most recent distinct
+ *   validated frame before it (both as they were when the reseed began), skipping any seed in the
+ *   failed-seed cache (the last two seeds whose attempts failed without a terminal reply). An attempt
+ *   that failed without a terminal reply must be followed by the next such seed while one remains;
+ *   a terminal reply ends the reseed;
+ * - when a reseed ends without success (the window's next request is not another attempt), the
+ *   window shows the last valid geometry from before the reseed, blocked, with the previous valid
+ *   geometry from before it.
  */
 function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleMessage) => boolean) {
   let shown: ModuleMessage | undefined;
+  let previousValid: ModuleCoords | undefined;
   let rejected = 0;
   let needsReseed = false;
   let revision = 0;
   let creates = 0;
-  let reseed: { lastValid: ModuleMessage | undefined; rejectedBefore: number } | undefined;
+  let failedSeeds: ModuleCoords[] = [];
+  let reseed: {
+    lastValid: ModuleMessage | undefined; previousValid: ModuleCoords | undefined; rejectedBefore: number;
+    candidates: ModuleCoords[]; record: ReseedRecord;
+  } | undefined;
   let attempt: ReseedAttempt | undefined;
   const attempts: ReseedAttempt[] = [];
+  const reseeds: ReseedRecord[] = [];
+  /** The next seed the rule allows, taken from the reseed's remaining candidates. */
+  const nextSeed = (): ModuleCoords | undefined => {
+    while (reseed && reseed.candidates.length > 0) {
+      const candidate = reseed.candidates.shift()!;
+      if (!failedSeeds.some(failed => sameCoords(failed, candidate))) return candidate;
+    }
+    return undefined;
+  };
   const endAttempt = () => {
     if (!attempt) return;
-    attempt.succeeded = !needsReseed;
+    attempt.succeeded = !needsReseed && !attempt.terminal;
     if (attempt.succeeded) {
       rejected = reseed!.rejectedBefore;
       reseed = undefined;
+    } else if (!attempt.terminal && attempt.seed) {
+      failedSeeds = [...failedSeeds.slice(-1), attempt.seed];
+    } else {
+      reseed!.candidates = [];
     }
     attempt = undefined;
   };
   const giveUp = () => {
     if (!reseed) return;
+    // The rule required another attempt if a candidate not in the cache remains.
+    reseed.record.missedRetry = reseed.candidates.some(candidate => !failedSeeds.some(failed => sameCoords(failed, candidate)));
     shown = reseed.lastValid;
+    previousValid = reseed.previousValid;
     rejected = 2;
     needsReseed = true;
     reseed = undefined;
@@ -499,6 +576,10 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
   for (const entry of log) {
     if (entry.kind === "press") {
       rejected = 0;
+      continue;
+    }
+    if (entry.kind === "exit") {
+      if (attempt) attempt.terminal = true;
       continue;
     }
     const { message } = entry;
@@ -510,18 +591,30 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
       }
       creates += 1;
       if (creates === 1) continue;
-      reseed ??= { lastValid: shown, rejectedBefore: rejected };
-      attempt = { requestId: message.requestId!, seed: message.input?.coords3dByAtomId, frames: [] };
+      if (!reseed) {
+        const candidates = [shown?.coords3dByAtomId, previousValid].filter((coords): coords is ModuleCoords => coords !== undefined);
+        reseed = { lastValid: shown, previousValid, rejectedBefore: rejected, candidates, record: { attempts: [], missedRetry: false } };
+        reseeds.push(reseed.record);
+      }
+      attempt = {
+        requestId: message.requestId!, seed: message.input?.coords3dByAtomId, expectedSeed: nextSeed(), frames: [], terminal: false
+      };
       attempts.push(attempt);
+      reseed.record.attempts.push(attempt);
       rejected = 0;
       needsReseed = true;
       continue;
+    }
+    if (attempt && ((message.type === "response" && message.ok === false) ||
+        (message.type === "event" && (message.eventType === "error" || message.eventType === "closed")))) {
+      attempt.terminal = true;
     }
     if (!isFrame(message)) continue;
     if (attempt && message.requestId === `${attempt.requestId}.event`) attempt.frames.push(message);
     const nextRevision = message.coordinateRevision ?? revision;
     if (rejected < 2) {
       if (accepts(message)) {
+        if (shown && !sameCoords(shown.coords3dByAtomId!, message.coords3dByAtomId!)) previousValid = shown.coords3dByAtomId;
         shown = message;
         needsReseed = false;
       } else {
@@ -534,15 +627,19 @@ function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleM
   }
   endAttempt();
   giveUp();
-  return { shown, blocked: rejected >= 2, attempts };
+  return { shown, blocked: rejected >= 2, attempts, reseeds };
 }
 
 /**
  * The module transport, wrapped to record what the window sends (its own targets, refined seed and
  * reseeds) and every line the module returns, per session and in one ordered log. It forwards every
- * call unchanged.
+ * call unchanged, except with `rejectFirstReseed`: every frame answering the window's first reseed
+ * (its second createSession) reaches the window with the coordinates `rejectFirstReseed` returns
+ * then, a geometry the window's check rejects, so that reseed fails whatever the module computed.
+ * The sessions' reply lines stay the module's own (they are replayed byte for byte below); the log
+ * has what the window received.
  */
-function createRecordingModuleTransport() {
+function createRecordingModuleTransport({ rejectFirstReseed }: { rejectFirstReseed?: () => ModuleCoords } = {}) {
   const inner = createEngine3dModuleTransport({ workerFactory: createEngine3dNodeWorkerFactory(), log: () => {} });
   const sessions: ModuleSessionRecord[] = [];
   const byProcess = new Map<string, ModuleSessionRecord>();
@@ -550,23 +647,36 @@ function createRecordingModuleTransport() {
   const log: ModuleLogEntry[] = [];
   const typeById = new Map<string, string>();
   const answeredIds = new Set<string>();
+  let creates = 0;
+  let injected: { requestId: string; coords: ModuleCoords } | undefined;
   const recordRequests = (record: ModuleSessionRecord, lines: readonly string[]) => {
     for (const line of lines) {
       record.requests.push(line);
       const request = JSON.parse(line) as ModuleMessage;
       log.push({ kind: "request", message: request });
       if (typeof request.requestId === "string" && typeof request.type === "string") typeById.set(request.requestId, request.type);
+      if (request.type === "createSession" && (creates += 1) === 2 && rejectFirstReseed) {
+        injected = { requestId: `${request.requestId}.event`, coords: rejectFirstReseed() };
+      }
     }
   };
   const recordReplies = (handle: Engine3dSessionHandle, output: Engine3dSidecarSessionOutput) => {
     const record = byProcess.get(handle.processSessionId);
+    const delivered: string[] = [];
     for (const line of output.stdoutLines) {
       record?.replies.push(line);
-      const message = JSON.parse(line) as ModuleMessage;
+      let message = JSON.parse(line) as ModuleMessage;
+      let sent = line;
+      if (injected && message.requestId === injected.requestId && isFrame(message)) {
+        message = { ...message, coords3dByAtomId: injected.coords };
+        sent = JSON.stringify(message);
+      }
+      delivered.push(sent);
       log.push({ kind: "reply", message });
       if (message.type === "response" && typeof message.requestId === "string") answeredIds.add(message.requestId);
     }
-    return output;
+    if (output.exited || output.timedOut) log.push({ kind: "exit" });
+    return { ...output, stdoutLines: delivered };
   };
   const transport: Engine3dTransport = {
     async start(lines, options) {
@@ -677,7 +787,13 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     return vi.mocked(writeClipboardText).mock.calls[0][0];
   }
 
-  it.each(TRANSCRIPTS)("%s: the pull, settle and flatten keep the structure, consume the last accepted module frame, and replay byte for byte", async transcript => {
+  /**
+   * The window opens the drawing, pulls, releases and flattens on the module, recovering from each
+   * rejection by the reseed rule. With `failFirstReseed`, the first reseed's frames are rejected
+   * (createRecordingModuleTransport), so the window must retry from the most recent distinct
+   * validated frame.
+   */
+  async function runModuleFlatten(transcript: (typeof TRANSCRIPTS)[number], { failFirstReseed = false } = {}) {
     // The drawing and gestures of the replay case; the golden supplies only the molfile, seed and gesture counts.
     const golden = readEngine3dGolden(RELEASE_NATIVES[0], transcript);
     const create = golden.requests[0].request as Engine3DCreateSessionRequest;
@@ -721,7 +837,10 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     page().getBoundingClientRect = () => rectFor(initial);
     const smilesBefore = await copySmiles();
 
-    const recorder = createRecordingModuleTransport();
+    const recorder = createRecordingModuleTransport(failFirstReseed ? {
+      // The geometry of the frame whose rejection started the reseed.
+      rejectFirstReseed: () => recorder.frames().filter(frame => !accepts(frame)).at(-1)!.coords3dByAtomId!
+    } : {});
     const frames = recorder.frames;
     setEngine3dTransportForTesting(recorder.transport);
     await command("structure.openInteractive3d");
@@ -803,6 +922,23 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
         expect(attempts[1].seed).not.toEqual(attempts[0].seed);
         expect(all.slice(0, firstRejected).filter(accepts).map(frame => frame.coords3dByAtomId)).toContainEqual(attempts[1].seed);
       }
+      // Each attempt was seeded as the reseed rule prescribes, judged from its whole reply, and the
+      // window made every attempt the rule required: it never gave up while a seed remained.
+      const reseed = windowGeometry(recorder.log, accepts).reseeds.at(-1)!;
+      expect(reseed.attempts).toEqual(attempts);
+      for (const [index, attempt] of attempts.entries()) {
+        expect(attempt.expectedSeed, `module/${transcript}: reseed attempt ${index + 1} has no seed left under the rule`).toBeDefined();
+        expect(attempt.seed, `module/${transcript}: reseed attempt ${index + 1} is not seeded by the rule`).toEqual(attempt.expectedSeed);
+      }
+      expect(reseed.missedRetry, `module/${transcript}: the window gave up while the reseed rule required another attempt`).toBe(false);
+      if (failFirstReseed) {
+        // The injected failure: the first attempt, from the last valid frame, failed on its frames
+        // alone, and the window retried from the most recent distinct validated frame before it.
+        expect(attempts[0].seed).toEqual(lastValid!.coords3dByAtomId);
+        expect([attempts[0].succeeded, attempts[0].terminal]).toEqual([false, false]);
+        expect(attempts).toHaveLength(2);
+        expect(sameCoords(attempts[1].seed!, attempts[0].seed!)).toBe(false);
+      }
 
       if (succeeded) {
         // After the reseed the window sent the move itself, in this order.
@@ -813,13 +949,20 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
           expect(recorder.allAnswered()).toBe(true);
           expect(status()).toMatch(new RegExp(`${interactive3dPhaseLabel("ready")}|^Interactive 3D kept the last valid geometry because `));
         });
+        expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       } else {
-        // Blocked: a further move and the release send nothing more.
+        // Blocked: a further move sends nothing. The release would restart the session, but every
+        // seed the reseed rule allows has already failed, so it sends only the endDrag a begun drag
+        // is owed (none when the reseed failed at the press, before any beginDrag); the stereo guard
+        // keeps the last valid frame whatever the settle returns.
         const sent = recorder.requests().length;
+        const types = recorder.requests().map(request => request.type);
+        const owed = types.lastIndexOf("beginDrag") > types.lastIndexOf("endDrag");
         await act(async () => pointer(svg, "pointermove", ...at(step + 1)));
         await act(async () => pointer(svg, "pointerup", ...at(step + 1)));
         await eventually(() => expect(recorder.allAnswered()).toBe(true));
-        expect(recorder.requests().length).toBe(sent);
+        expect(recorder.requests().slice(sent).map(request => request.type)).toEqual(owed ? ["endDrag"] : []);
+        expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       }
       return { lastValid: lastValid!, reseedFrom, succeeded };
     }
@@ -845,6 +988,7 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       const beforeRelease = frames().length;
       await act(async () => pointer(svg, "pointerup", grab.sx + 3 * updates, grab.sy - 4 * updates));
       await eventually(() => expect(recorder.answered("endDrag")).toBe(gesture + 1));
+      expect(holdsADrag(recorder.requests().map(request => request.type))).toBe(false);
       expect(status()).not.toContain(interactive3dPhaseLabel("pulling"));
       expect(recorder.answered("updateDrag")).toBe(sent + updates);
       if (rejectedSince(beforeRelease)) {
@@ -936,5 +1080,412 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
       `rejected ${rejected.map(frame => `${frame.requestId} ${frame.reason}`).join(", ") || "none"}` +
       `; reseed ${geometry.attempts.map(attempt => `${attempt.requestId} ${attempt.succeeded ? "succeeded" : "failed"}`).join(", ")}` +
       `${geometry.blocked ? "; tug blocked" : ""}`);
-  }, 120_000);
+  }
+
+  it.each(TRANSCRIPTS)("%s: the pull, settle and flatten keep the structure, consume the last accepted module frame, and replay byte for byte",
+    transcript => runModuleFlatten(transcript), 120_000);
+
+  it.each(TRANSCRIPTS)("%s: when the first reseed fails, the window retries from the most recent distinct validated frame before it flattens",
+    transcript => runModuleFlatten(transcript, { failFirstReseed: true }), 120_000);
+
+  // Closing Interactive 3D (Esc here) ends a busy engine in the same task. These go through the
+  // window's own command queue and the real module transport; only the worker is scripted.
+  describe("closing a busy session", () => {
+    /** The answer to one request's line, or `undefined` to leave its batch unanswered for good. */
+    type Answer = (request: ModuleMessage) => string[] | undefined;
+
+    /**
+     * A module worker that records what it is sent and counts `terminate`. It answers each batch on a
+     * microtask, as a worker's message arrives after the post returns, unless `answer` leaves a line
+     * of it unanswered.
+     */
+    class ScriptedModuleWorker {
+      readonly posted: Engine3dWorkerRequest[] = [];
+      terminated = 0;
+      /** What the window had sent when the worker was terminated. */
+      sentAtTermination?: string[];
+      private answered = 0;
+      private readonly listeners = new Set<(event: { data?: unknown }) => void>();
+
+      constructor(private readonly answer: Answer) {}
+
+      postMessage(message: Engine3dWorkerRequest): void {
+        this.posted.push(structuredClone(message));
+        if (message.kind !== "lines") return;
+        const replies = message.lines.map(line => this.answer(JSON.parse(line) as ModuleMessage));
+        if (replies.some(reply => reply === undefined)) return;
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          this.answered += 1;
+          const data: Engine3dWorkerResponse = { kind: "output", seq: this.answered, lines: replies.flatMap(reply => reply!), diagnostics: "" };
+          for (const listener of this.listeners) listener({ data });
+        });
+      }
+
+      terminate(): void {
+        this.terminated += 1;
+        this.sentAtTermination ??= this.requestTypes();
+      }
+
+      addEventListener(type: string, listener: (event: { data?: unknown }) => void): void {
+        if (type === "message") this.listeners.add(listener);
+      }
+
+      removeEventListener(): void {}
+
+      /** The type of every request line the window sent, in order. */
+      requestTypes(): string[] {
+        return this.posted.flatMap(message => message.kind === "lines" ? message.lines.map(line => JSON.parse(line).type as string) : []);
+      }
+    }
+
+    /**
+     * The module's protocol, with the window's own seed as every frame (so the window's stereo check
+     * accepts each one and the atoms stay where they are drawn); requests of an `unanswered` type
+     * never answer.
+     */
+    function answering(unanswered: readonly string[] = []): Answer {
+      let revision = 0;
+      let coords: ModuleCoords | undefined;
+      return request => {
+        if (unanswered.includes(request.type ?? "")) return undefined;
+        const line = (body: object) => JSON.stringify({
+          protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId, ...body
+        });
+        const ok = line({ type: "response", ok: true, result: { sessionId: "session" } });
+        const frame = (reason: string) => line({
+          type: "event", eventType: "coordinatesChanged", reason, coordinateRevision: ++revision, coords3dByAtomId: coords
+        });
+        switch (request.type) {
+          case "createSession":
+            coords = request.input?.coords3dByAtomId;
+            return [ok, line({
+              type: "event", eventType: "ready", coordinateRevision: revision, coords3dByAtomId: coords,
+              capabilities: { headlessPhysics: true, worldSpaceDrag: true, frontendRendering: true, autoOptimize: true, forceField: "UFF" }
+            }), frame("initial-relax")];
+          case "updateDrag":
+            return [ok, frame("drag")];
+          case "endDrag":
+            return [ok, frame("settle")];
+          default:
+            return [ok];
+        }
+      };
+    }
+
+    /** Every worker the running test started. */
+    const scriptedWorkers: ScriptedModuleWorker[] = [];
+    // Every drag a test began ends with endDrag before the test leaves it, unless its session closed
+    // (its worker was terminated or sent dispose). Runs before the window unmounts.
+    afterEach(async () => {
+      const started = scriptedWorkers.splice(0);
+      await eventually(() => {
+        for (const worker of started) {
+          const types = worker.requestTypes();
+          if (worker.terminated || types.includes("dispose")) continue;
+          expect(holdsADrag(types), `a session still holds a drag it began: ${types.join(", ")}`).toBe(false);
+        }
+      });
+    });
+
+    const canceled = "Interactive 3D canceled";
+    const escape = () => act(async () => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    /** Real time passes with the window's timers running, past the transport's 250 ms reply wait. */
+    const pastReplyWait = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+
+    /**
+     * A golden's drawing (structure43 unless `transcript` says otherwise) in the window on the module
+     * transport, each session's worker answering as `answers` says for that session (the last entry
+     * for every later one). Returns the workers in the order the sessions started them, where the
+     * window draws atom 0, and the drawn molecule with its projection.
+     */
+    async function mountOnScriptedModule(answers: Answer[], transcript: (typeof TRANSCRIPTS)[number] = "structure43") {
+      const golden = readEngine3dGolden(RELEASE_NATIVES[0], transcript);
+      const create = golden.requests[0].request as Engine3DCreateSessionRequest;
+      const { atomIdByMolfileIndex: goldenIds, coords3dByAtomId: goldenSeed } = create.input;
+      const drawn = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 }, create.input.molfile, "molfile-v2000");
+      const drawnMolecule = getSelectedMolecule(drawn)!;
+      const seed = Float64Array.from(goldenIds.flatMap(id => {
+        const point = goldenSeed![id];
+        return [point.x, point.y, point.z];
+      }));
+      const initial = attachSpin3dModelFromConformer(drawn, drawnMolecule.id, { coords3d: seed, orientation });
+      const molecule = getSelectedMolecule(initial)!;
+      const ids = molecule.atoms.map(atom => atom.id);
+      const pairs: [number, number][] = molecule.bonds.map(bond => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)]);
+      const placement = {
+        centerX: molecule.atoms.reduce((sum, a) => sum + a.x, 0) / ids.length,
+        centerY: molecule.atoms.reduce((sum, a) => sum + a.y, 0) / ids.length,
+        scale: orientedOverlayScale(molecule.atoms, seed, pairs, quatToViewMatrix(orientation))
+      };
+      const grab = projectSpin(seed, pairs, orientation, placement).atoms[0];
+
+      await act(async () => root.render(createElement(MainWindow, {
+        initialDocument: initial, initialActiveToolCommandId: "tool.select", initialPaletteMode: "hidden",
+        initialRulersVisible: false, initialCrosshairsVisible: false, nativePalette: true
+      })));
+      page().getBoundingClientRect = () => rectFor(initial);
+      const workers: ScriptedModuleWorker[] = [];
+      setEngine3dTransportForTesting(createEngine3dModuleTransport({
+        workerFactory: () => {
+          const worker = new ScriptedModuleWorker(answers[Math.min(workers.length, answers.length - 1)]);
+          workers.push(worker);
+          scriptedWorkers.push(worker);
+          return worker as unknown as Worker;
+        },
+        log: () => {}
+      }));
+      /** Opens Interactive 3D and, unless `ready` is false, waits until its session is ready. */
+      const open = async (ready = true) => {
+        await command("structure.openInteractive3d");
+        if (ready) await eventually(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
+        const svg = overlay()!;
+        expect(svg).toBeTruthy();
+        svg.getBoundingClientRect = () => rectFor(initial);
+        return svg;
+      };
+      return { workers, grab, open, molecule, seed, pairs, placement };
+    }
+
+    /** Presses atom 0 and pulls it once; resolves when the window has sent that updateDrag. */
+    async function pull(svg: SVGSVGElement, worker: ScriptedModuleWorker, grab: { sx: number; sy: number }) {
+      await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+      await eventually(() => expect(worker.requestTypes()).toContain("beginDrag"));
+      await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(worker.requestTypes()).toContain("updateDrag"));
+    }
+
+    it("Esc during a pull that has not answered ends the worker at once and drops the pull", async () => {
+      const { workers, grab, open } = await mountOnScriptedModule([answering(["updateDrag"])]);
+      const svg = await open();
+      await pull(svg, workers[0], grab);
+
+      await escape();
+      // No timer has run since the Esc: the close did not wait behind the pull in the queue.
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+      // The engine was busy, so stop alone ended it: no dispose, nothing after the pull.
+      expect(workers[0].sentAtTermination).toEqual(["createSession", "beginDrag", "updateDrag"]);
+
+      // The pull's answer never comes; its call returns with the ended session and changes nothing.
+      await pastReplyWait();
+      expect(status()).toContain(canceled);
+      expect(overlay()).toBeNull();
+      expect(workers[0].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag"]);
+      expect(workers).toHaveLength(1);
+    }, 60_000);
+
+    it("Esc during a settle that never answers ends the worker at once; the next session's first pull does not wait on it", async () => {
+      const { workers, grab, open } = await mountOnScriptedModule([answering(["endDrag"]), answering()]);
+      let svg = await open();
+      await pull(svg, workers[0], grab);
+      await eventually(() => expect(status()).toContain(interactive3dPhaseLabel("pulling")));
+      await act(async () => pointer(svg, "pointerup", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[0].requestTypes()).toContain("endDrag"));
+
+      await escape();
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+      expect(workers[0].sentAtTermination).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
+
+      // A new session, and its first pull at once: the canceled settle (which its own 2 s bound
+      // would otherwise have held for) holds neither the press nor the window's queue.
+      svg = await open();
+      expect(workers).toHaveLength(2);
+      const pressedAt = performance.now();
+      await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+      await eventually(() => expect(workers[1].requestTypes()).toContain("beginDrag"));
+      expect(performance.now() - pressedAt).toBeLessThan(1_000);
+      await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[1].requestTypes()).toContain("updateDrag"));
+      expect(performance.now() - pressedAt).toBeLessThan(1_000);
+      expect(workers[1].terminated).toBe(0);
+
+      // The closed session's settle never changes the window, now the new session's.
+      await pastReplyWait();
+      expect(status()).not.toContain(canceled);
+      expect(status()).not.toMatch(/failed|kept the last valid geometry/);
+      expect(workers[0].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
+
+      // The new session's pull ends as any does: its release sends the endDrag.
+      await act(async () => pointer(svg, "pointerup", grab.sx + 3, grab.sy - 4));
+      await eventually(() => expect(workers[1].requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
+    }, 60_000);
+
+    it("Esc during a start that never answers ends the worker at once; the next start does not wait on it", async () => {
+      const { workers, open } = await mountOnScriptedModule([answering(["createSession"]), answering()]);
+      await open(false);
+      await eventually(() => {
+        expect(workers).toHaveLength(1);
+        expect(workers[0].requestTypes()).toEqual(["createSession"]);
+      });
+      expect(status()).not.toContain(interactive3dPhaseLabel("ready"));
+
+      await escape();
+      // Without the window's signal the start would have held its worker until the 12 s deadline.
+      expect(workers[0].terminated).toBe(1);
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(canceled);
+
+      // The abandoned start fails quietly: Esc's status stays.
+      await pastReplyWait();
+      expect(status()).toContain(canceled);
+      expect(status()).not.toMatch(/failed|timed out/);
+
+      await open();
+      expect(workers).toHaveLength(2);
+      expect(workers[1].terminated).toBe(0);
+      expect(workers[0].requestTypes()).toEqual(["createSession"]);
+    }, 60_000);
+
+    // The Windows report on 5cbfa527: a pull the stereo guard blocked after a reseed mid-drag
+    // (createSession, ready, initial-relax, beginDrag, and no updateDrag after it) was released with no
+    // endDrag. The engine kept holding the drag, the session kept ignoring its frames, and every later
+    // flatten checked that stale geometry.
+    describe("a pull the stereo guard blocks", () => {
+      const moved = (coords: ModuleCoords, at: (point: Engine3DCoordinate) => Engine3DCoordinate): ModuleCoords =>
+        Object.fromEntries(Object.entries(coords).map(([id, point]) => [id, at(point)]));
+
+      /**
+       * The report's pull on the module protocol. Every frame is the latest createSession's seed,
+       * except: the first updateDrag answers with the seed's mirror image (rejected once: the next move
+       * reseeds), the beginDrag that reseed sends answers with the mirror image again (rejected twice:
+       * the tug is blocked), and the settle is the seed moved 0.05 Å along x (accepted, and told apart
+       * from every earlier frame). `rejectedBegins` lists the beginDrags (from 1) answered with the
+       * mirror image; the third is the one the release's restart sends.
+       */
+      function guardedPull(rejectedBegins: readonly number[] = [2]) {
+        let revision = 0;
+        let coords: ModuleCoords | undefined;
+        let begins = 0;
+        const script: { settled?: ModuleCoords; answer: Answer } = {
+          answer: request => {
+            const line = (body: object) => JSON.stringify({
+              protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId, ...body
+            });
+            const ok = line({ type: "response", ok: true, result: { sessionId: "session" } });
+            const frame = (reason: string, at = coords) => line({
+              type: "event", eventType: "coordinatesChanged", reason, coordinateRevision: ++revision, coords3dByAtomId: at
+            });
+            const mirrored = () => moved(coords!, point => ({ ...point, z: -point.z }));
+            switch (request.type) {
+              case "createSession":
+                coords = request.input?.coords3dByAtomId;
+                return [ok, line({
+                  type: "event", eventType: "ready", coordinateRevision: revision, coords3dByAtomId: coords,
+                  capabilities: { headlessPhysics: true, worldSpaceDrag: true, frontendRendering: true, autoOptimize: true, forceField: "UFF" }
+                }), frame("initial-relax")];
+              case "beginDrag":
+                begins += 1;
+                return rejectedBegins.includes(begins) ? [ok, frame("drag", mirrored())] : [ok];
+              case "updateDrag":
+                return [ok, frame("drag", mirrored())];
+              case "endDrag":
+                script.settled = moved(coords!, point => ({ ...point, x: point.x + 0.05 }));
+                return [ok, frame("settle", script.settled)];
+              default:
+                return [ok];
+            }
+          }
+        };
+        return script;
+      }
+
+      async function releaseBlockedPullThenRotateAndFlatten(rejectedBegins?: readonly number[]) {
+        const script = guardedPull(rejectedBegins);
+        const { workers, grab, open, molecule, seed, pairs, placement } = await mountOnScriptedModule([script.answer], "stereo");
+        const originalStereo = stereoDescriptors(molecule);
+        expect(originalStereo.centers.some(center => center.isStereoCenter)).toBe(true);
+        const projected = projectSpin(seed, pairs, orientation, placement).atoms;
+        const svg = await open();
+        expect(workers).toHaveLength(1);
+        const worker = workers[0];
+
+        // The pull: its first move is rejected once, its next reseeds mid-drag and is blocked.
+        await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag"]));
+        await act(async () => pointer(svg, "pointermove", grab.sx + 3, grab.sy - 4));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag"]));
+        await act(async () => pointer(svg, "pointermove", grab.sx + 30, grab.sy - 40));
+        await eventually(() => {
+          expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag", "createSession", "beginDrag"]);
+          expect(status()).toBe("Interactive 3D kept the last valid geometry because the stereocenter at C2 would invert.");
+        });
+        // Blocked: a further move sends nothing.
+        await act(async () => pointer(svg, "pointermove", grab.sx + 60, grab.sy - 80));
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+        expect(worker.requestTypes()).toHaveLength(5);
+
+        // The release ends the drag on the live session: it restarts from the last valid frame, and
+        // the beginDrag and endDrag after it settle there, even when the guard rejects that beginDrag's
+        // frame. The guard's message stays until the next press.
+        await act(async () => pointer(svg, "pointerup", grab.sx + 60, grab.sy - 80));
+        await eventually(() => expect(worker.requestTypes()).toEqual(["createSession", "beginDrag", "updateDrag",
+          "createSession", "beginDrag", "createSession", "beginDrag", "endDrag"]));
+        // The session holds no drag: nothing it began is left without its endDrag.
+        expect(holdsADrag(worker.requestTypes())).toBe(false);
+        expect(worker.terminated).toBe(0);
+        expect(workers).toHaveLength(1);
+        const lines = worker.posted.flatMap(message => message.kind === "lines" ? message.lines.map(line => JSON.parse(line) as ModuleMessage) : []);
+        const creates = lines.filter(request => request.type === "createSession");
+        // The release's restart is seeded with the last frame the guard accepted: the reseed's own.
+        expect(creates[2].input?.coords3dByAtomId).toEqual(creates[1].input?.coords3dByAtomId);
+        expect(script.settled).toBeDefined();
+
+        // A rotation then turns the view.
+        const box = { x: molecule.x, y: molecule.y, width: molecule.width, height: molecule.height };
+        const hitRadius = 0.5 * placement.scale * Math.min(...pairs.map(([a, b]) => Math.hypot(
+          seed[3 * a] - seed[3 * b], seed[3 * a + 1] - seed[3 * b + 1], seed[3 * a + 2] - seed[3 * b + 2])));
+        let press = { x: box.x, y: box.y, clearance: -Infinity };
+        for (let gx = box.x - 10; gx <= box.x + box.width + 10; gx += 2) {
+          for (let gy = box.y - 10; gy <= box.y + box.height + 10; gy += 2) {
+            const clearance = Math.min(...projected.map(atom => Math.hypot(atom.sx - gx, atom.sy - gy)));
+            if (clearance > press.clearance) press = { x: gx, y: gy, clearance };
+          }
+        }
+        expect(press.clearance).toBeGreaterThan(Math.max(6, hitRadius) + 4);
+        const viewBefore = svg.innerHTML;
+        await act(async () => pointer(svg, "pointerdown", press.x, press.y));
+        for (let step = 1; step <= 4; step += 1) {
+          await act(async () => pointer(svg, "pointermove", press.x + 8 * step, press.y + 3 * step));
+          await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        }
+        await act(async () => pointer(svg, "pointerup", press.x + 32, press.y + 12));
+        await eventually(() => expect(svg.innerHTML).not.toBe(viewBefore));
+        // The press cleared the guard's message: the session is ready again, not held in a pull or a settle.
+        expect(status()).toContain(interactive3dPhaseLabel("ready"));
+        // Rotating is the view's alone: the session was sent nothing for it.
+        expect(worker.requestTypes()).toHaveLength(8);
+
+        // The flatten, from that view, commits with the drawing's stereo and the settled geometry.
+        await act(async () => {
+          pointer(svg, "pointerdown", 20, 20);
+          pointer(svg, "pointerup", 20, 20);
+        });
+        await eventually(() => expect(overlay()).toBeNull());
+        expect(status()).toContain("Flattened");
+        const flattened = getSelectedMolecule(snapshot())!;
+        expect(stereoDescriptors(flattened)).toEqual(originalStereo);
+        const coords = spin3dModelCoordsForMolecule(validSpin3dModelFor(flattened)!, flattened)!;
+        flattened.atoms.forEach((atom, i) => {
+          expect({ x: coords[3 * i], y: coords[3 * i + 1], z: coords[3 * i + 2] }).toEqual(script.settled![atom.id]);
+        });
+      }
+
+      it("the release ends the drag on the live session; the view then rotates and flattens with stereo kept", async () => {
+        await releaseBlockedPullThenRotateAndFlatten();
+      }, 60_000);
+
+      // Review of round 3: the release's restart sends a beginDrag, and when the guard rejected that
+      // beginDrag's frame the release returned before its endDrag. The engine kept holding the drag
+      // (the Windows hands-on trace stopped at exactly that block).
+      it("the release ends the drag even when the guard rejects its restart's beginDrag; the view then rotates and flattens with stereo kept", async () => {
+        await releaseBlockedPullThenRotateAndFlatten([2, 3]);
+      }, 60_000);
+    });
+  });
 });

@@ -87,6 +87,17 @@ there on the next launch, as on macOS.
 The shared NSIS installer hook quotes both the executable path and `.chemdraft` document argument
 for both installation scopes, so paths containing spaces remain openable.
 
+A stable installer also registers the executable under App Paths, so Win+R and other programs find
+it by name: `Software\Microsoft\Windows\CurrentVersion\App Paths\chemdraft.exe` in HKCU (per-user)
+or HKLM (all-users), with the full path to `chemdraft.exe` as its default value and the install
+folder as `Path`. Its uninstaller deletes that key only while its default still names this install's
+`chemdraft.exe`. Branch (dev) builds also install `chemdraft.exe` but never write or delete the key,
+so other programs only ever find stable. `scripts/desktop-tauri.mjs` sets
+`CHEMDRAFT_REGISTER_APP_PATHS=1` only for a stable package build (`build` from `main` or with
+`CHEMDRAFT_STABLE_BUILD=1`) and otherwise removes it, in any letter case, for a branch build or any
+other Tauri command (`bundle` included); makensis reads it at compile time, so a branch installer
+contains no App Paths code.
+
 - **Crate:** `tauri-plugin-updater` 2.12.0, `cfg(windows)` only (Apache-2.0 OR MIT).
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
 - **Per-user feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest.json`.
@@ -287,8 +298,8 @@ covered only the per-user updater):
 
 - Program Files holds the app, and the all-users Start Menu shortcut exists.
 - As a standard user, ChemDraft starts. The quoted HKLM `.chemdraft` command opens a document whose
-  path has spaces. OPSIN, the naming engine, installed plugins and the 3D sidecar work, with no
-  writes to Program Files.
+  path has spaces. Win+R `chemdraft` starts it too (the HKLM App Paths entry). OPSIN, the naming
+  engine, installed plugins and the 3D sidecar work, with no writes to Program Files.
 - Accepting an update asks for administrator credentials. With them, the machine copy is replaced,
   the drawing is restored in the original account, and no `%LOCALAPPDATA%\ChemDraft` copy appears.
 - Silent deployment works from an elevated prompt (`ChemDraft_<ver>_x64-allusers-setup.exe /S`), and

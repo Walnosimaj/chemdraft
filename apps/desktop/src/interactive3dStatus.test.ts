@@ -166,4 +166,15 @@ describe("CHEMDRAFT_ENGINE3D_LOG diagnostic from the webview", () => {
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith(
       "engine3d_sidecar_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
   });
+
+  it("sends the log when the shell reports it enabled, whatever the helper's availability", async () => {
+    // The module runs Interactive 3D, so a missing helper no longer turns the webview's log off.
+    vi.mocked(invoke).mockResolvedValue({
+      available: false, source: "missing", targetTriple: "x86_64-pc-windows-msvc", logEnabled: true
+    });
+    await readEngine3dSidecarStatus();
+    logEngine3dDiagnostic("press 1 at 10.0, 10.0: rotate");
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "engine3d_sidecar_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
+  });
 });
