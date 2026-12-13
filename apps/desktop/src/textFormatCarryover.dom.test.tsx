@@ -166,4 +166,42 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     // ...and Bold, at the same caret after bold letters, is lit too (ledger (a), fixed).
     expect(boldLit()).toBe(true);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  // Bold at a collapsed caret toggles from what the button shows there (the run typing takes), so
+  // pressing a lit Bold turns bold off. It still formats the whole box, and so still sets the
+  // new-box default (owner decision, 1.2.5).
+  it("a lit Bold at a caret after a bold letter in a regular box turns bold off", async () => {
+    await boldLastLetter();
+    await caretAt(2, "End");
+    expect(boldLit()).toBe(true);
+    await command("text.bold");
+    expect(h.object().text).toBe("HO");
+    expect(h.object().style.fontWeight ?? 400).toBeLessThan(600);
+    for (const span of h.object().spans ?? []) expect(span.style?.fontWeight ?? 400).toBeLessThan(600);
+    expect(boldLit()).toBe(false);
+    const created = await placeNewBox();
+    expect(created.style.fontWeight ?? 400).toBeLessThan(600);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("an unlit Bold at a caret after a regular letter in a bold box turns bold on", async () => {
+    await h.mount("HO", { width: 200, mode: "auto" });
+    await caretAt(2, "End");
+    await command("text.bold");
+    expect(h.object().style.fontWeight).toBe(700);
+    // Un-bold only the O: the box stays bold, the O's run is regular.
+    await select(1, 2);
+    await command("text.bold");
+    expect(h.object().style.fontWeight).toBe(700);
+    expect((h.object().spans ?? []).find(span => span.text.includes("O"))?.style?.fontWeight ?? 700)
+      .toBeLessThan(600);
+    await caretAt(2, "End");
+    expect(boldLit()).toBe(false);
+    await command("text.bold");
+    expect(h.object().text).toBe("HO");
+    expect(h.object().style.fontWeight).toBe(700);
+    for (const span of h.object().spans ?? []) expect(span.style?.fontWeight ?? 700).toBeGreaterThanOrEqual(600);
+    expect(boldLit()).toBe(true);
+    const created = await placeNewBox();
+    expect(created.style.fontWeight).toBe(700);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
 });

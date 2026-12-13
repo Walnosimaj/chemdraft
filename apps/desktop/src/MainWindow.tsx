@@ -9313,11 +9313,20 @@ export function MainWindow({
     }
 
     // Selected letters toggle from their own style, so Bold on an already-bold range in a regular box
-    // un-bolds it; whole-box formatting toggles from the box's style.
+    // un-bolds it; whole-box formatting toggles from the box's style. A collapsed caret in the open
+    // editor toggles from the style the buttons show there (the run typing takes), so a lit Bold turns
+    // bold off; the change itself still applies to the whole box.
+    const collapsedCaret = selected && selectedTextObjects.length <= 1 && selectedTextRange &&
+      selectedTextRange.start === selectedTextRange.end &&
+      activeTextEditObjectIdRef.current === selected.id
+      ? selectedTextRange.start
+      : undefined;
     const currentStyle = selected
       ? nativeTextStyleFromObjectStyle(hasSelectedTextRange && selectedTextRange
         ? { ...selected.style, ...textStyleForTextRange(selected, selectedTextRange) }
-        : selected.style)
+        : collapsedCaret !== undefined
+          ? { ...selected.style, ...textStyleForTypingAt(selected, collapsedCaret) }
+          : selected.style)
       : textStyleDefaults;
     let resolvedPatch = textStylePatchForCommand(commandId, currentStyle);
     if (resolvedPatch && selectedTextObjects.length > 1) {
