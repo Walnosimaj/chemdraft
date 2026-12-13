@@ -1,8 +1,12 @@
 use super::{
     protocol::{self, McpBridgeRequest, McpBridgeResponse},
-    session::{BridgeSink, SessionManager},
+    session::{
+        BridgeSink, ClaimError, Revision, SessionManager, SharedToolResolver, ToolCallClaim,
+        ToolCallLife,
+    },
 };
 use serde_json::{json, Value};
+use std::any::Any;
 use std::{
     io::{Read, Write},
     net::TcpStream,
@@ -1021,6 +1025,15 @@ async fn idle_body_is_bounded_and_responses_close_connections() {
 /// Serves one JSON-RPC request through the real handler, without a socket, and returns the client
 /// end with the request written.
 async fn serve_memory(manager: &Arc<SessionManager>, body: Value) -> tokio::io::DuplexStream {
+    serve_memory_to(manager, "session", body).await
+}
+
+/// `serve_memory` for the memory session `session_id`.
+async fn serve_memory_to(
+    manager: &Arc<SessionManager>,
+    session_id: &str,
+    body: Value,
+) -> tokio::io::DuplexStream {
     use tokio::io::AsyncWriteExt;
     let (mut client, stream) = tokio::io::duplex(8192);
     let manager = Arc::downgrade(manager);
@@ -1038,7 +1051,7 @@ async fn serve_memory(manager: &Arc<SessionManager>, body: Value) -> tokio::io::
             .await;
     });
     let body = body.to_string();
-    let raw = format!("POST /mcp/session HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAuthorization: Bearer rust-only\r\nMcp-Session-Id: session\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let raw = format!("POST /mcp/{session_id} HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAuthorization: Bearer rust-only\r\nMcp-Session-Id: {session_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     client.write_all(raw.as_bytes()).await.unwrap();
     client
 }
@@ -1058,34 +1071,102 @@ async fn next_request(
     .unwrap()
 }
 
-async fn assert_ends(life: super::session::ToolCallLife) {
+async fn assert_ends(life: ToolCallLife) {
     tokio::time::timeout(Duration::from_secs(3), life.ended())
         .await
         .expect("the recorded tool call's lifetime did not end");
 }
 
-/// Claims each `tools/call` as the host is told about it, so a claim can only succeed if the
-/// session recorded the call first.
+/// An assistant session's catalog: a host tool, and `build_framework`, shared by `plugin.b`.
+fn shared_catalog() -> protocol::SessionCatalog {
+    serde_json::from_value(json!({"legacy":true,"tools":[
+        {"name":"render","deadline":"render"},
+        {"name":"build_framework","deadline":"requestWrite","sharedBy":"plugin.b"}
+    ]}))
+    .unwrap()
+}
+
+/// Confirms `plugin.b` as the sole sharer of `build_framework`, installed as revision 1.
+fn resolver() -> Arc<SharedToolResolver> {
+    Arc::new(|requester, owner, tool| {
+        (requester != owner && owner == "plugin.b" && tool == "build_framework")
+            .then(|| Box::new(1_u32) as Revision)
+    })
+}
+
+fn claim<'a>(
+    session_id: &'a str,
+    mcp_request_id: &'a str,
+    assistant_request_id: &'a str,
+    owner: &'a str,
+) -> ToolCallClaim<'a> {
+    ToolCallClaim {
+        session_id,
+        mcp_request_id,
+        assistant_request_id,
+        owner,
+        tool: "build_framework",
+    }
+}
+
+fn revision(expected: u32) -> impl FnOnce(&(dyn Any + Send + Sync)) -> bool {
+    move |recorded| recorded.downcast_ref::<u32>() == Some(&expected)
+}
+
+/// Claims each shared tool call for `plugin.b` as the host is told about it, so a claim can only
+/// succeed if the session recorded the call first, and records whether a claimed call was still
+/// live when the host was told to cancel it.
 struct ClaimOnDelivery {
     manager: std::sync::OnceLock<std::sync::Weak<SessionManager>>,
-    claims: std::sync::Mutex<Vec<Result<super::session::ToolCallLife, super::session::ClaimError>>>,
+    claims: std::sync::Mutex<Vec<Result<ToolCallLife, ClaimError>>>,
+    live_at_cancel: std::sync::Mutex<Vec<bool>>,
     sender: std::sync::Mutex<mpsc::Sender<McpBridgeRequest>>,
+}
+
+impl ClaimOnDelivery {
+    fn new(sender: mpsc::Sender<McpBridgeRequest>) -> Arc<Self> {
+        Arc::new(Self {
+            manager: Default::default(),
+            claims: Default::default(),
+            live_at_cancel: Default::default(),
+            sender: std::sync::Mutex::new(sender),
+        })
+    }
+
+    fn last_claim(&self) -> ToolCallLife {
+        self.claims
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone()
+    }
 }
 
 impl BridgeSink for ClaimOnDelivery {
     fn send(&self, request: McpBridgeRequest) -> Result<(), String> {
-        if request.method == "tools/call" {
+        if request.method == "tools/call" && request.params["name"] == "build_framework" {
             let manager = self
                 .manager
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .unwrap();
             self.claims.lock().unwrap().push(manager.claim_tool_call(
-                &request.session_id,
-                &request.request_id,
-                "plugin.b",
-                request.params["name"].as_str().unwrap(),
+                &claim(
+                    &request.session_id,
+                    &request.request_id,
+                    "request-one",
+                    "plugin.b",
+                ),
+                revision(1),
             ));
+        }
+        if request.method == "cancel" {
+            if let Some(Ok(life)) = self.claims.lock().unwrap().last() {
+                self.live_at_cancel.lock().unwrap().push(life.is_live());
+            }
         }
         self.sender
             .lock()
@@ -1095,54 +1176,67 @@ impl BridgeSink for ClaimOnDelivery {
     }
 }
 
+fn claiming_session() -> (
+    Arc<SessionManager>,
+    Arc<super::session::Session>,
+    Arc<ClaimOnDelivery>,
+    mpsc::Receiver<McpBridgeRequest>,
+) {
+    let (sender, receiver) = mpsc::channel();
+    let sink = ClaimOnDelivery::new(sender);
+    let (manager, session) = super::session::memory_session(sink.clone(), shared_catalog());
+    manager.set_shared_tool_resolver(resolver());
+    sink.manager.set(Arc::downgrade(&manager)).unwrap();
+    (manager, session, sink, receiver)
+}
+
 #[tokio::test]
 async fn a_tool_call_is_recorded_before_delivery_and_backs_one_handoff_until_answered() {
-    use super::session::ClaimError;
-    let (sender, receiver) = mpsc::channel();
-    let sink = Arc::new(ClaimOnDelivery {
-        manager: Default::default(),
-        claims: Default::default(),
-        sender: std::sync::Mutex::new(sender),
-    });
-    let (manager, session) = super::session::memory_session(sink.clone(), session_catalog());
-    sink.manager.set(Arc::downgrade(&manager)).unwrap();
-
-    let _client = serve_memory(&manager, tool_call(7, "render")).await;
+    let (manager, session, sink, receiver) = claiming_session();
+    let _client = serve_memory(&manager, tool_call(7, "build_framework")).await;
     let (_receiver, request) = next_request(receiver).await;
     assert_eq!(request.method, "tools/call");
-    let life = sink.claims.lock().unwrap().pop().unwrap().unwrap();
+    let life = sink.last_claim();
     assert!(life.is_live());
     let id = request.request_id.as_str();
 
-    // Only the recorded call, by its own id and tool, in a session of another plugin, once.
+    // Only the recorded call: by its own id, tool, session and assistant request, for the owner
+    // and revision it was dispatched to, in a session of another plugin, once.
+    let refused = |claim: ToolCallClaim, expected: u32| {
+        manager.claim_tool_call(&claim, revision(expected)).err()
+    };
     assert_eq!(
-        manager
-            .claim_tool_call("session", id, "plugin.b", "render")
-            .err(),
+        refused(claim("session", id, "request-one", "plugin.b"), 1),
         Some(ClaimError::AlreadyClaimed)
     );
     assert_eq!(
-        manager
-            .claim_tool_call("session", id, "plugin.b", "get_document")
-            .err(),
+        refused(
+            ToolCallClaim {
+                tool: "render",
+                ..claim("session", id, "request-one", "plugin.b")
+            },
+            1
+        ),
         Some(ClaimError::NoRecordedCall)
     );
     assert_eq!(
-        manager
-            .claim_tool_call("session", "999", "plugin.b", "render")
-            .err(),
+        refused(claim("session", "999", "request-one", "plugin.b"), 1),
         Some(ClaimError::NoRecordedCall)
     );
     assert_eq!(
-        manager
-            .claim_tool_call("session", id, "plugin.a", "render")
-            .err(),
+        refused(claim("session", id, "request-one", "plugin.a"), 1),
         Some(ClaimError::SamePlugin)
     );
     assert_eq!(
-        manager
-            .claim_tool_call("missing", id, "plugin.b", "render")
-            .err(),
+        refused(claim("session", id, "request-one", "plugin.c"), 1),
+        Some(ClaimError::OtherOwner)
+    );
+    assert_eq!(
+        refused(claim("session", id, "request-two", "plugin.b"), 1),
+        Some(ClaimError::OtherRequest)
+    );
+    assert_eq!(
+        refused(claim("missing", id, "request-one", "plugin.b"), 1),
         Some(ClaimError::UnknownSession)
     );
 
@@ -1159,21 +1253,36 @@ async fn a_tool_call_is_recorded_before_delivery_and_backs_one_handoff_until_ans
     assert_ends(life).await;
     assert!(session.pending.lock().unwrap().is_empty());
     assert_eq!(
-        manager
-            .claim_tool_call("session", id, "plugin.b", "render")
-            .err(),
+        refused(claim("session", id, "request-one", "plugin.b"), 1),
         Some(ClaimError::NoRecordedCall)
     );
 }
 
 #[tokio::test]
-async fn a_recorded_call_ends_with_a_cancellation_a_disconnect_or_the_session() {
-    use super::session::ClaimError;
+async fn a_call_dispatched_under_another_revision_backs_no_handoff() {
     let (sender, receiver) = mpsc::channel();
-    let (manager, _session) = super::session::memory_session(Arc::new(sender), session_catalog());
-    let claim = |request: &McpBridgeRequest| {
-        manager.claim_tool_call("session", &request.request_id, "plugin.b", "render")
+    let (manager, _session) = super::session::memory_session(Arc::new(sender), shared_catalog());
+    manager.set_shared_tool_resolver(resolver());
+    let _client = serve_memory(&manager, tool_call(7, "build_framework")).await;
+    let (_receiver, request) = next_request(receiver).await;
+    let attempt = |expected| {
+        manager
+            .claim_tool_call(
+                &claim("session", &request.request_id, "request-one", "plugin.b"),
+                revision(expected),
+            )
+            .err()
     };
+    // The owner was installed as revision 1 when the call was dispatched.
+    assert_eq!(attempt(2), Some(ClaimError::OtherRevision));
+    // The refusal did not spend the call.
+    assert_eq!(attempt(1), None);
+}
+
+#[tokio::test]
+async fn a_recorded_call_ends_with_a_cancellation_a_disconnect_or_the_session() {
+    let (manager, _session, sink, receiver) = claiming_session();
+    let live_at_cancel = || sink.live_at_cancel.lock().unwrap().pop();
 
     // A tools/list request is never a tool call.
     let _list = serve_memory(
@@ -1183,12 +1292,20 @@ async fn a_recorded_call_ends_with_a_cancellation_a_disconnect_or_the_session() 
     .await;
     let (receiver, listed) = next_request(receiver).await;
     assert_eq!(listed.method, "tools/list");
-    assert_eq!(claim(&listed).err(), Some(ClaimError::NoRecordedCall));
+    assert_eq!(
+        manager
+            .claim_tool_call(
+                &claim("session", &listed.request_id, "request-one", "plugin.b"),
+                revision(1)
+            )
+            .err(),
+        Some(ClaimError::NoRecordedCall)
+    );
 
-    // The caller's cancellation notification.
-    let _cancelled = serve_memory(&manager, tool_call(2, "render")).await;
-    let (receiver, request) = next_request(receiver).await;
-    let life = claim(&request).unwrap();
+    // The caller's cancellation notification: the call's lifetime ends before the host is told.
+    let _cancelled = serve_memory(&manager, tool_call(2, "build_framework")).await;
+    let (receiver, _) = next_request(receiver).await;
+    let life = sink.last_claim();
     let _notice = serve_memory(
         &manager,
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
@@ -1196,22 +1313,213 @@ async fn a_recorded_call_ends_with_a_cancellation_a_disconnect_or_the_session() 
     .await;
     let (receiver, cancel) = next_request(receiver).await;
     assert_eq!(cancel.method, "cancel");
+    assert_eq!(live_at_cancel(), Some(false));
     assert_ends(life).await;
 
     // The caller disconnecting.
-    let client = serve_memory(&manager, tool_call(3, "render")).await;
-    let (receiver, request) = next_request(receiver).await;
-    let life = claim(&request).unwrap();
+    let client = serve_memory(&manager, tool_call(3, "build_framework")).await;
+    let (receiver, _) = next_request(receiver).await;
+    let life = sink.last_claim();
     drop(client);
-    assert_ends(life).await;
     let (receiver, cancel) = next_request(receiver).await;
     assert_eq!(cancel.method, "cancel");
+    assert_eq!(live_at_cancel(), Some(false));
+    assert_ends(life).await;
 
     // The session closing.
-    let _closed = serve_memory(&manager, tool_call(4, "render")).await;
-    let (_receiver, request) = next_request(receiver).await;
-    let life = claim(&request).unwrap();
+    let _closed = serve_memory(&manager, tool_call(4, "build_framework")).await;
+    let (receiver, request) = next_request(receiver).await;
+    let life = sink.last_claim();
     manager.close("session");
+    let (_receiver, cancel) = next_request(receiver).await;
+    assert_eq!(cancel.method, "cancel");
+    assert_eq!(live_at_cancel(), Some(false));
     assert!(!life.is_live());
-    assert_eq!(claim(&request).err(), Some(ClaimError::UnknownSession));
+    assert_eq!(
+        manager
+            .claim_tool_call(
+                &claim("session", &request.request_id, "request-one", "plugin.b"),
+                revision(1)
+            )
+            .err(),
+        Some(ClaimError::UnknownSession)
+    );
+}
+
+#[tokio::test]
+async fn an_answer_is_delivered_only_after_a_start_holding_the_call() {
+    let (sender, receiver) = mpsc::channel();
+    let (manager, _session) = super::session::memory_session(Arc::new(sender), shared_catalog());
+    manager.set_shared_tool_resolver(resolver());
+    let mut client = serve_memory(&manager, tool_call(5, "build_framework")).await;
+    let (_receiver, request) = next_request(receiver).await;
+    let life = manager
+        .claim_tool_call(
+            &claim("session", &request.request_id, "request-one", "plugin.b"),
+            revision(1),
+        )
+        .unwrap();
+    // A process start bound to the call is in progress.
+    let start = life.hold().unwrap();
+    let (waiting, waited) = std::sync::mpsc::channel();
+    let answering = {
+        let manager = manager.clone();
+        let id = request.request_id.clone();
+        std::thread::spawn(move || {
+            super::session::end_wait::on_wait(move || waiting.send(()).unwrap());
+            manager.respond(
+                "session",
+                &id,
+                McpBridgeResponse::Result {
+                    result: json!({"content":[]}),
+                },
+            )
+        })
+    };
+    tokio::task::spawn_blocking(move || waited.recv().unwrap())
+        .await
+        .unwrap();
+    // The call is ending: no new start may begin, and no answer has reached the caller.
+    assert!(life.hold().is_none());
+    let mut reply = Vec::new();
+    use tokio::io::AsyncReadExt;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), client.read_to_end(&mut reply))
+            .await
+            .is_err()
+    );
+    drop(start);
+    tokio::task::spawn_blocking(move || answering.join().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).contains("\"result\":{\"content\":[]}"));
+    assert_ends(life).await;
+}
+
+#[tokio::test]
+async fn two_live_sessions_each_back_only_their_own_request_and_owner() {
+    let manager = Arc::new(SessionManager::default());
+    manager.set_shared_tool_resolver(resolver());
+    let (to_first, from_first) = mpsc::channel();
+    let (to_second, from_second) = mpsc::channel();
+    // Two live sessions of the same assistant plugin, for two assistant requests. The second
+    // offers a tool of its own under the shared tool's name.
+    let own_tool: protocol::SessionCatalog = serde_json::from_value(json!({"legacy":true,"tools":[
+        {"name":"build_framework","deadline":"readCompute"}
+    ]}))
+    .unwrap();
+    super::session::memory_session_in(
+        &manager,
+        "first",
+        "plugin.a",
+        Some("request-one"),
+        Arc::new(to_first),
+        shared_catalog(),
+    );
+    super::session::memory_session_in(
+        &manager,
+        "second",
+        "plugin.a",
+        Some("request-two"),
+        Arc::new(to_second),
+        own_tool,
+    );
+    let _first = serve_memory_to(&manager, "first", tool_call(1, "build_framework")).await;
+    let (_from_first, first) = next_request(from_first).await;
+    let _second = serve_memory_to(&manager, "second", tool_call(1, "build_framework")).await;
+    let (_from_second, second) = next_request(from_second).await;
+    // Each session numbers its own calls: both live calls carry the same request id.
+    assert_eq!(first.request_id, second.request_id);
+    let id = first.request_id.as_str();
+    let attempt = |session, request, owner| {
+        manager
+            .claim_tool_call(&claim(session, id, request, owner), revision(1))
+            .err()
+    };
+
+    // A session other than the one carrying the call of the arm's assistant request.
+    assert_eq!(
+        attempt("second", "request-one", "plugin.b"),
+        Some(ClaimError::OtherRequest)
+    );
+    assert_eq!(
+        attempt("first", "request-two", "plugin.b"),
+        Some(ClaimError::OtherRequest)
+    );
+    // The requester's own tool under the shared tool's name is no call of the owner's tool.
+    assert_eq!(
+        attempt("second", "request-two", "plugin.b"),
+        Some(ClaimError::NoRecordedCall)
+    );
+    // A same-named shared tool of another owner.
+    assert_eq!(
+        attempt("first", "request-one", "plugin.c"),
+        Some(ClaimError::OtherOwner)
+    );
+    // The dispatch's own session, request and owner.
+    assert!(attempt("first", "request-one", "plugin.b").is_none());
+}
+
+#[tokio::test]
+async fn a_call_forwarded_without_a_confirmed_owner_is_never_claimable() {
+    // No resolver: the session cannot confirm the owner, so it records no dispatch.
+    let (sender, receiver) = mpsc::channel();
+    let (manager, _session) = super::session::memory_session(Arc::new(sender), shared_catalog());
+    let _client = serve_memory(&manager, tool_call(1, "build_framework")).await;
+    let (_receiver, request) = next_request(receiver).await;
+    assert_eq!(
+        manager
+            .claim_tool_call(
+                &claim("session", &request.request_id, "request-one", "plugin.b"),
+                revision(1)
+            )
+            .err(),
+        Some(ClaimError::NoRecordedCall)
+    );
+}
+
+#[test]
+fn a_catalog_names_shared_owners_only_for_assistant_sessions_and_never_the_requester() {
+    let parse = |legacy: bool, owner: &str| {
+        serde_json::from_value::<protocol::SessionCatalog>(json!({"legacy":legacy,"tools":[
+            {"name":"build_framework","deadline":"requestWrite","sharedBy":owner}
+        ]}))
+        .unwrap()
+    };
+    assert!(parse(true, "plugin.b").validate().is_ok());
+    assert_eq!(
+        parse(true, "plugin.b").shared_owner("build_framework"),
+        Some("plugin.b")
+    );
+    assert!(parse(false, "plugin.b").validate().is_err());
+    assert!(parse(true, "../plugin").validate().is_err());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let manager = Arc::new(SessionManager::default());
+        let (sender, _receiver) = mpsc::channel();
+        assert!(manager
+            .open_session(
+                "plugin.b".into(),
+                "Plugin".into(),
+                parse(true, "plugin.b"),
+                Arc::new(sender.clone()),
+                Some("request-one".into()),
+            )
+            .is_err());
+        assert!(manager
+            .open_session(
+                "plugin.a".into(),
+                "Plugin".into(),
+                parse(true, "plugin.b"),
+                Arc::new(sender),
+                Some("\u{7}".into()),
+            )
+            .is_err());
+        manager.shutdown();
+    });
 }

@@ -78,6 +78,20 @@ fn installed_revision() -> Result<catalog::InstallRevision, String> {
     Ok(Default::default())
 }
 
+/// The production save boundary, with the plugin still installed as the revision the test clicks
+/// were armed for (`installed_revision`).
+struct SameInstall;
+
+impl super::endpoint::ConsentSave for SameInstall {
+    fn save<T>(&self, proof: &Submission, write: impl FnOnce() -> T) -> Result<T, String> {
+        proof.save(
+            &Default::default(),
+            || Ok((Default::default(), ())),
+            |()| write(),
+        )
+    }
+}
+
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {

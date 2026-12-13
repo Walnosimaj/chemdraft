@@ -452,15 +452,18 @@ export class AssistantToolsController implements PluginHostAssistant {
     const sharedTools = this.collectSharedTools(plugin.id, names);
     request.opening++;
     try {
+      // Rust records each shared tool call with the plugin this catalog dispatches it to, and binds the session to
+      // this request: an app handoff must name both.
       const session = await this.options.engine.open(plugin, message => { void this.bridge(plugin, requestId, message); }, {
         legacy: true, tools: [...listAssistantTools().map(tool => ({ name: tool.name, deadline: compatibilityDeadline(tool) })),
           ...extraTools.map(tool => ({ name: tool.name, deadline: "readCompute" as const })),
-          ...[...sharedTools.values()].map(({ tool }) => ({
+          ...[...sharedTools.values()].map(({ owner, tool }) => ({
             name: tool.name,
             deadline: tool.timeoutSeconds && tool.timeoutSeconds > readComputeSeconds ? "requestWrite" as const : "readCompute" as const,
-            ...(tool.timeoutSeconds !== undefined ? { timeoutSeconds: tool.timeoutSeconds } : {})
+            ...(tool.timeoutSeconds !== undefined ? { timeoutSeconds: tool.timeoutSeconds } : {}),
+            sharedBy: owner.manifest.id
           }))]
-      });
+      }, { requestId });
       if (request.ended || !request.context.getDocument()) {
         await this.options.engine.close(session.sessionId);
         throw new Error("The assistant request ended while opening its MCP session.");
@@ -526,7 +529,7 @@ export class AssistantToolsController implements PluginHostAssistant {
     request.releaseOwner?.();
     request.ended = true;
     request.cancellations.forEach(stop => stop.abort(reason));
-    // Native can revoke the whole request even if the arm token reply has not reached TS.
+    // Native ends the whole request, including its sessions' unanswered calls, even if no arm token reached TS.
     void this.options.handoffArming?.disarmAssistantRequestHandoffs?.(id).catch(() => {
       console.warn("Assistant request handoffs could not be disarmed.");
     });

@@ -2226,6 +2226,9 @@ fn setup_primary_app(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
     ocsr.remove_stale_staging(app);
     external_tools::setup(app);
     app_handoff::cleanup(app);
+    // Before the document window can open an MCP session, so every shared tool call is recorded
+    // with the companion it reaches.
+    app_handoff::register_shared_tool_dispatch(app);
     let naming = app.state::<naming_engine::NamingEngineState>();
     naming.start_idle_reaper();
     naming.remove_stale_staging(app);

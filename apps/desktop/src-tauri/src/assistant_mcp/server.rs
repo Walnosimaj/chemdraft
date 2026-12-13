@@ -342,19 +342,23 @@ pub(super) async fn handle(
     if value.get("id").is_none() {
         if method == "notifications/cancelled" {
             if let Some(cancelled) = params.get("requestId") {
-                let pending_id = session
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(_, p)| &p.rpc_id == cancelled)
-                    .map(|(id, _)| id.clone());
-                if let Some(request_id) = pending_id {
+                let cancelled = {
+                    let mut pending = session.pending.lock().unwrap();
+                    let request_id = pending
+                        .iter()
+                        .find(|(_, p)| &p.rpc_id == cancelled)
+                        .map(|(id, _)| id.clone());
+                    request_id.and_then(|id| pending.remove(&id).map(|call| (id, call)))
+                };
+                if let Some((request_id, pending)) = cancelled {
+                    // The call's lifetime ends before the host or the caller hears of the
+                    // cancellation.
+                    pending.life.end();
                     if session
                         .sink
                         .send(McpBridgeRequest {
                             session_id: session.id.clone(),
-                            request_id: request_id.clone(),
+                            request_id,
                             method: "cancel".into(),
                             params,
                         })
@@ -362,11 +366,9 @@ pub(super) async fn handle(
                     {
                         manager.close(&session.id);
                     }
-                    if let Some(pending) = session.pending.lock().unwrap().remove(&request_id) {
-                        let _ = pending
-                            .answer
-                            .send(Err("ChemDraft request canceled".into()));
-                    }
+                    let _ = pending
+                        .answer
+                        .send(Err("ChemDraft request canceled".into()));
                 }
             }
         }
@@ -399,8 +401,10 @@ impl Drop for PendingGuard {
             .lock()
             .unwrap()
             .remove(&self.request_id);
-        if pending.is_some() {
-            // A timed-out/disconnected caller must not leave a document edit running in the host.
+        if let Some(pending) = pending {
+            // The call's lifetime ends first. A timed-out/disconnected caller must not leave a
+            // document edit running in the host.
+            pending.life.end();
             let _ = self.session.sink.send(McpBridgeRequest {
                 session_id: self.session.id.clone(),
                 request_id: self.request_id.clone(),
@@ -425,6 +429,8 @@ async fn forward(
         return rpc(session.catalog.unknown_tool(id, &params));
     };
     let deadline = manager.timeout_override.unwrap_or(deadline);
+    // Where a shared tool's call is dispatched, recorded before the host is told about the call.
+    let dispatch = session.dispatch(manager.shared_tool_resolver(), method, &params);
     let request_id = session.next_id();
     let (answer, receiver) = oneshot::channel();
     {
@@ -432,13 +438,12 @@ async fn forward(
         if session.closed.load(Ordering::SeqCst) {
             return rpc(protocol::error(id, -32000, "ChemDraft session closed"));
         }
-        // Recorded, tool name included, before the host is told about the call.
         pending.insert(
             request_id.clone(),
-            Pending::new(id.clone(), answer, method, &params),
+            Pending::new(id.clone(), answer, dispatch),
         );
     }
-    let _guard = PendingGuard {
+    let guard = PendingGuard {
         session: session.clone(),
         request_id: request_id.clone(),
     };
@@ -454,7 +459,10 @@ async fn forward(
     {
         manager.close(&session.id);
     }
-    let value = match timeout(deadline, receiver).await {
+    let answered = timeout(deadline, receiver).await;
+    // An unanswered call (the deadline passed) ends here, before its reply is written.
+    drop(guard);
+    let value = match answered {
         Ok(Ok(Ok(McpBridgeResponse::Result { result }))) => protocol::result(id, result),
         Ok(Ok(Ok(McpBridgeResponse::Error { error }))) => {
             json!({"jsonrpc":"2.0","id":id,"error":error})

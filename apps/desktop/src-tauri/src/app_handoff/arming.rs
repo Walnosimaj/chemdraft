@@ -12,8 +12,17 @@
 //! dropped once no `Submission` holds it, so dropping one never races a launch.
 //!
 //! An assistant click is armed only for a tool call the native MCP session recorded
-//! (`State::arm_assistant_call`), and like its deadline, that call being unanswered is part of the
-//! click's liveness (`ToolCallLife`, a leaf check). When the call ends the click is also retired.
+//! (`State::arm_assistant_call`): dispatched to this plugin's shared tool, under the install
+//! revision the click is armed for, in a session of the named assistant request. Like its
+//! deadline, that call being unanswered is part of the click's liveness (`ToolCallLife`). The
+//! session ends a call's lifetime before the call's answer or cancellation is delivered, and that
+//! end waits for every hold on the call. A final process start or open holds the call
+//! (`Submission::start_if_live`), and so does a consent store write (`Arm::save`), so neither
+//! happens after the call was answered or cancelled. When the call ends the click is also retired.
+//!
+//! Consent store writes of a click are also ordered against catalog commits: both take the save
+//! gate (`Arm::save`, `commit_after_saves`), and the write checks the exact install revision the
+//! click's decision was taken under, with the gate held.
 //!
 //! A launch holds the gate for its liveness and install checks and process or open start (`Command::spawn`, and
 //! on Windows attaching the job and resuming the suspended child). No receipt, output or exit is
@@ -26,23 +35,27 @@
 //! 1. `State::arms`, held by retirement, arming and a picker save. A picker checks its arm
 //!    and holds this lock through persistence. Launches never take it. Closing sets `closed`
 //!    and retires all arms under this lock, ordering it against arming;
-//! 2. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
+//! 2. the save gate (`SAVES`), held by a click's consent store write from its revision and
+//!    liveness checks through the write, and by a catalog commit around the commit's own gate;
+//! 3. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
 //!    launch. Revoke and clear release it before retiring any arms;
-//! 3. an arm's `stage`, held by a first launch or picker save around the gate, by `disarm_consent`
+//! 4. an arm's `stage`, held by a first launch or picker save around the gate, by `disarm_consent`
 //!    and a duplicate `submit` around their invalidation, and briefly elsewhere;
-//! 4. an arm's `gate`, held across a live picker save or the live check and process or open start;
-//! 5. the catalog's install gate, held through the final revision check and launch. A catalog
-//!    commit takes this gate alone. Waiting for it, or rereading the catalog, can outlast an
-//!    assistant click's deadline, so liveness is checked again inside it, right before the
-//!    process or open starts (`Submission::start_if_live`). A macOS open then rereads and hashes
-//!    the app's executable, so it checks once more after that, right before `/usr/bin/open`
-//!    starts (`Submission::still_live`).
+//! 5. an arm's `gate`, held across a live picker save or the live check and process or open start;
+//! 6. the catalog's install gate, held through the final revision check and launch. A catalog
+//!    commit takes this gate with only the save gate held. Waiting for it, or rereading the
+//!    catalog, can outlast an assistant click's deadline, so liveness is checked again inside it,
+//!    right before the process or open starts (`Submission::start_if_live`). A macOS open then
+//!    rereads and hashes the app's executable, so it checks once more after that, right before
+//!    `/usr/bin/open` starts (`Submission::still_live`).
 //!
-//! Only leaf locks such as the invalidation channel and the live process registry are
-//! acquired within the final install check and launch. No code inside the gates waits on the main thread.
+//! Only leaf locks such as the invalidation channel, the live process registry and a tool call's
+//! lifetime are acquired within the final install check and launch. A hold on a tool call is not a
+//! lock: taking one never waits, and only the call's end, which holds no other lock, waits for it.
+//! No code inside the gates waits on the main thread.
 
 use super::{
-    super::assistant_mcp::session::ToolCallLife,
+    super::assistant_mcp::session::{CallHold, ToolCallLife},
     catalog::{InstallRevision, Plugin},
     consent::{Row, Store},
     endpoint::CandidateOutputs,
@@ -230,15 +243,17 @@ impl State {
     }
 
     /// Arms an assistant handoff, which must be bound to a tool call the native MCP session
-    /// recorded: `claim` receives the tool named by `invocation_id` and returns that call's
-    /// lifetime, or refuses. It runs last, under the arms lock, so an arming refused for any other
-    /// reason never spends the recorded call. The arm ends when the call does.
+    /// recorded: `claim` receives the tool named by `invocation_id` and the install revision
+    /// `admit` read, and returns that call's lifetime, or refuses. It runs last, under the arms
+    /// lock, so an arming refused for any other reason never spends the recorded call, and so
+    /// ending the assistant request (`end_assistant_request_with`) orders against it. The arm ends when
+    /// the call does.
     pub(super) fn arm_assistant_call(
         &self,
         request: &AssistantArm,
         now: Instant,
         admit: impl FnOnce() -> Result<InstallRevision, String>,
-        claim: impl FnOnce(&str) -> Result<ToolCallLife, String>,
+        claim: impl FnOnce(&str, &InstallRevision) -> Result<ToolCallLife, String>,
     ) -> Result<(MenuInvocation, ToolCallLife), String> {
         let &AssistantArm {
             plugin_id: plugin,
@@ -276,7 +291,7 @@ impl State {
         if arms.contains_key(&key) {
             return Err("The assistant handoff invocation is already armed.".into());
         }
-        let call = claim(tool)?;
+        let call = claim(tool, &revision)?;
         let arm = Arc::new(Arm::new(
             &command,
             nonce,
@@ -314,7 +329,7 @@ impl State {
             },
             now,
             admit,
-            |_| Ok(ToolCallLife::unending()),
+            |_, _| Ok(ToolCallLife::unending()),
         )
         .map(|(invocation, _)| invocation)
     }
@@ -365,12 +380,28 @@ impl State {
         Ok(Confirmation(&proof.0))
     }
 
-    pub(super) fn end_assistant_request(&self, request_id: &str) {
-        self.end_arms(|(_, _), arm| {
-            arm.assistant_request
+    /// Ends an assistant request's clicks. `end_calls` runs first, under the arms lock arming
+    /// holds while it claims a tool call, so once this returns no click of the request is armed
+    /// and none can be armed for a call `end_calls` ended.
+    pub(super) fn end_assistant_request_with(&self, request_id: &str, end_calls: impl FnOnce()) {
+        let mut registry = wait_lock(&self.arms).unwrap();
+        end_calls();
+        registry.active.retain(|_, arm| {
+            let ends = arm
+                .assistant_request
                 .as_ref()
-                .is_some_and(|request| request.id == request_id)
+                .is_some_and(|request| request.id == request_id);
+            if ends {
+                arm.invalidate();
+            }
+            !ends
         });
+    }
+
+    /// Ends an assistant request's clicks, for tests with no recorded calls to end.
+    #[cfg(test)]
+    pub(super) fn end_assistant_request(&self, request_id: &str) {
+        self.end_assistant_request_with(request_id, || {});
     }
 
     #[cfg(test)]
@@ -719,6 +750,52 @@ impl Arm {
             .is_none_or(|request| request.call.is_live())
     }
 
+    /// For an assistant arm, keeps its tool call from ending until the returned hold drops
+    /// (`None`: the call has ended). A menu click has no call to hold (`Some(None)`).
+    fn hold_call(&self) -> Option<Option<CallHold>> {
+        match &self.assistant_request {
+            None => Some(None),
+            Some(request) => request.call.hold().map(Some),
+        }
+    }
+
+    /// The save boundary for a consent store write of this click (the picker's chosen app, or a
+    /// remembered decision). With the save gate held, so no catalog commit lands meanwhile, and
+    /// with an assistant click's tool call held, so the call cannot end meanwhile: the click must
+    /// be live and `current` must read the plugin installed as `expected`, the exact revision the
+    /// decision was taken under (for an assistant click, also the revision it was armed for).
+    /// Only then does `write` run, with what `current` returned, before either is released.
+    pub(super) fn save<C, T>(
+        &self,
+        expected: &InstallRevision,
+        current: impl FnOnce() -> Result<(InstallRevision, C), String>,
+        write: impl FnOnce(C) -> T,
+    ) -> Result<T, String> {
+        let _commits = wait_lock(&SAVES).unwrap_or_else(PoisonError::into_inner);
+        let _call = self
+            .hold_call()
+            .ok_or_else(|| refused_arm("tool call ended before the save"))?;
+        if !self.live() {
+            return Err(refused_arm("ended before the save"));
+        }
+        let (installed, context) = current()?;
+        if installed != *expected
+            || self
+                .assistant_request
+                .as_ref()
+                .is_some_and(|request| request.revision != installed)
+        {
+            if self.is_assistant() {
+                self.invalidate();
+            }
+            return Err(
+                "The app handoff plugin installation changed before the decision could be saved."
+                    .into(),
+            );
+        }
+        Ok(write(context))
+    }
+
     pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
         Submission::assert_used_locked(self, &self.stage.lock().unwrap())?;
         let mut outputs = self.candidate_outputs.lock().unwrap();
@@ -796,9 +873,23 @@ impl Submission {
 
     /// Call only inside this click's launch, after the install gate is taken and the catalog
     /// reread. An assistant click can expire while a launch waits for that gate or that read, so
-    /// liveness is checked again here, with both gates held, right before `start` runs.
+    /// liveness is checked again here, with both gates held, right before `start` runs. An
+    /// assistant click's tool call is held through `start`, so the call's end, and with it the
+    /// call's answer or cancellation, waits for the process or open, and on Windows its resume,
+    /// to have started; a call that ended first starts nothing.
     pub(super) fn start_if_live<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
+        let _call = self.0.hold_call()?;
         self.0.live().then(start)
+    }
+
+    /// The save boundary (`Arm::save`) for a consent store write of this submission's decision.
+    pub(super) fn save<C, T>(
+        &self,
+        expected: &InstallRevision,
+        current: impl FnOnce() -> Result<(InstallRevision, C), String>,
+        write: impl FnOnce(C) -> T,
+    ) -> Result<T, String> {
+        self.0.save(expected, current, write)
     }
 
     /// For a start inside `start_if_live` that first does slow work of its own (a macOS open
@@ -1171,6 +1262,17 @@ pub(super) mod test_clock {
             FROZEN.set(None);
         }
     }
+}
+
+/// The save gate (see the module comment): a click's consent store write and a catalog commit
+/// never overlap.
+static SAVES: Mutex<()> = Mutex::new(());
+
+/// Runs a catalog commit with the save gate held, so it lands before or after a click's consent
+/// store write, never between that write's revision check and the write.
+pub(super) fn commit_after_saves<T>(commit: impl FnOnce() -> T) -> T {
+    let _saves = wait_lock(&SAVES).unwrap_or_else(PoisonError::into_inner);
+    commit()
 }
 
 /// Takes `lock`; a test learns (`lock_wait::on_wait`) when the calling thread has to wait for it.

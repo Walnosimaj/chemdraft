@@ -1245,7 +1245,7 @@ describe("session-scoped plugin assistant tools", () => {
       const { requestId } = await s.controller.beginRequest(s.plugin, { prompt: "List tools" });
       const extraTools = Array.from({ length: 8 }, (_, index) => ({ ...EXTRA_TOOL, name: "extra_" + index }));
       const session = await s.controller.createToolSession(s.plugin, { requestId, extraTools });
-      expect(s.engine.open).toHaveBeenCalledWith(s.plugin, expect.any(Function), legacyCatalog);
+      expect(s.engine.open).toHaveBeenCalledWith(s.plugin, expect.any(Function), legacyCatalog, { requestId });
       expect(session.tools).toEqual(legacyCatalog.tools.map(tool => tool.name));
     } finally { await s.finish(); }
   });

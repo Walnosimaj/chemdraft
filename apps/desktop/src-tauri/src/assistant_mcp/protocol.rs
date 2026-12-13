@@ -79,6 +79,8 @@ pub struct CatalogEntry {
     name: String,
     deadline: DeadlineClass,
     timeout_seconds: Option<u64>,
+    /// For an assistant session, the plugin whose shared assistant tool this entry dispatches to.
+    shared_by: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -108,6 +110,9 @@ impl SessionCatalog {
                                 DeadlineClass::ReadCompute | DeadlineClass::RequestWrite
                             )
                     })
+                    || entry.shared_by.as_deref().is_some_and(|owner| {
+                        !self.legacy || !crate::external_tools::valid_plugin_id(owner)
+                    })
             })
         {
             return Err("Invalid MCP tool catalog".into());
@@ -129,6 +134,22 @@ impl SessionCatalog {
                     |seconds| Duration::from_secs(seconds.saturating_add(15).min(615)),
                 )
             })
+    }
+
+    /// The plugin whose shared tool `name` dispatches to, if the entry names one.
+    pub fn shared_owner(&self, name: &str) -> Option<&str> {
+        self.tools
+            .iter()
+            .find(|entry| entry.name == name)?
+            .shared_by
+            .as_deref()
+    }
+
+    /// Whether any entry dispatches to a shared tool of `plugin_id`.
+    pub fn shared_by(&self, plugin_id: &str) -> bool {
+        self.tools
+            .iter()
+            .any(|entry| entry.shared_by.as_deref() == Some(plugin_id))
     }
 
     pub fn unknown_tool(&self, id: Value, params: &Value) -> Value {

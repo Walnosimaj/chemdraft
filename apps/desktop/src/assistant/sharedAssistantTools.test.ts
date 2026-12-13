@@ -52,7 +52,8 @@ function setup(handoffArming?: HandoffArming, desktop = false, sendBinding?: { t
   const transactions = new AssistantTransactions(port);
   const listeners = new Map<string, (message: McpBridgeRequest) => void>();
   const engine = {
-    open: vi.fn(async (_plugin, listener: (message: McpBridgeRequest) => void, _catalog: NativeToolCatalog) => {
+    open: vi.fn(async (_plugin, listener: (message: McpBridgeRequest) => void, _catalog: NativeToolCatalog,
+      _assistant?: { requestId: string }) => {
       const sessionId = `session-${listeners.size}`;
       listeners.set(sessionId, listener);
       return { sessionId, serverName: "chemdraft" as const };
@@ -604,7 +605,10 @@ describe("shared assistant tools", () => {
       s.runtime!.registerPlugin(manifest, createWorkerRoutedOptions(manifest, ownerWorker));
       const { sessionId, requestId, tools } = await s.open();
       expect(tools).toContain("build_framework");
-      expect(s.engine.open.mock.calls[0]![2].tools).toContainEqual({ name: "build_framework", deadline: "requestWrite", timeoutSeconds: 600 });
+      // The catalog names the plugin each shared tool dispatches to, and the session is bound to its request.
+      expect(s.engine.open.mock.calls[0]![2].tools).toContainEqual({ name: "build_framework", deadline: "requestWrite", timeoutSeconds: 600,
+        sharedBy: crystalBuilder.id });
+      expect(s.engine.open.mock.calls[0]![3]).toEqual({ requestId });
       expect(await s.bridge(sessionId, "tools/list").response()).toMatchObject({ result: { tools: expect.arrayContaining([
         expect.objectContaining({ name: "build_framework", description: "[Crystal Builder] Run build_framework." })
       ]) } });

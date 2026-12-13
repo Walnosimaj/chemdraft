@@ -114,6 +114,7 @@ async fn separate_choose_and_send_menu_clicks_reach_first_consent() {
                 Ok(NativeAnswer::default())
             }
         },
+        &SameInstall,
     )
     .await
     .unwrap();
@@ -150,6 +151,7 @@ async fn unchecked_answers_ask_again_and_allow_only_the_current_invocation() {
                         })
                     }
                 },
+                &SameInstall,
             )
             .await
             .unwrap();
@@ -204,6 +206,7 @@ async fn one_time_build_approval_cannot_launch_after_its_consent_changes() {
                     })
                 }
             },
+            &SameInstall,
         )
         .await
         .unwrap()
@@ -303,6 +306,7 @@ async fn remembered_menu_build_still_reviews_the_combination_and_checks_the_dial
                     panic!("a remembered build without warnings needs only the combination chooser")
                 })
             },
+            &SameInstall,
         )
         .await;
         if !warnings.is_empty() {
@@ -365,6 +369,7 @@ async fn remembered_send_with_warnings_can_continue_or_cancel_without_changing_c
                 };
                 dialogs::review(remembered, plugin_name, &warnings, prepare, show)
             },
+            &SameInstall,
         )
         .await
         .unwrap();
@@ -414,6 +419,7 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
                     })
                 }
             },
+            &SameInstall,
         )
         .await
         .unwrap();
@@ -449,6 +455,7 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
                         remember: false,
                     })
                 },
+                &SameInstall,
             )
             .await;
             if allowed {
@@ -490,6 +497,7 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
                     Ok(NativeAnswer::default())
                 }
             },
+            &SameInstall,
         )
         .await
         .unwrap();
@@ -560,6 +568,7 @@ async fn changed_identity_pipeline_and_legacy_automatic_approval_all_ask_again()
                     Ok(NativeAnswer::default())
                 }
             },
+            &SameInstall,
         )
         .await
         .unwrap();
