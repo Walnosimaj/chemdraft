@@ -121,6 +121,8 @@ const repeatedLocals = new Set(["preview", "gesture", "current", "selectedIds"])
 
 const objectHandlers = new Set(["handleObjectPointerMove", "handleObjectPointerUp", "handleObjectPointerCancel",
   "handleObjectPointerLeave"]);
+// Command bindings split out under commands/bindings/ destructure these from their context.
+const commandContextNames = new Set(["isSnapshotSessionActive"]);
 const bindingsByTree = new WeakMap<ts.SourceFile, Map<string, ts.Node[]>>();
 
 function bindingIndex(tree: ts.SourceFile): Map<string, ts.Node[]> {
@@ -161,12 +163,14 @@ function variable(scope: ts.Node, name: string, label: string): ts.VariableDecla
   const tree = scope.getSourceFile();
   const bindings = bindingIndex(tree).get(name) ?? [];
   let matches = bindings.filter(ts.isVariableDeclaration);
-  // The canvas object view declares its own move, up, and cancel handlers.
-  if (objectHandlers.has(name)) {
+  // The canvas object view declares its own move, up, and cancel handlers, and split-out command
+  // bindings their own context names: only the declaration in MainWindow() counts for these.
+  const mainWindowOwned = objectHandlers.has(name) || commandContextNames.has(name);
+  if (mainWindowOwned) {
     const owner = unique(nodes(tree, ts.isFunctionDeclaration).filter(fn => named(fn.name, "MainWindow")), label);
     scope = owner.body ?? missing(label);
   }
-  if (repeatedLocals.has(name) || objectHandlers.has(name)) matches = matches.filter(node => within(node, scope));
+  if (repeatedLocals.has(name) || mainWindowOwned) matches = matches.filter(node => within(node, scope));
   const declaration = unique(matches, label);
   const owner = ts.findAncestor(declaration.parent, ts.isFunctionLike) ?? tree;
   if (bindings.some(binding => binding !== declaration && within(binding, owner))) missing(label);
@@ -1290,6 +1294,17 @@ describe("interaction session list extractors on mutated source", () => {
       "      pageFitPendingRef.current > 0 ||\n      interactionSessions.blocksForeignWrites(),\n",
       "      interactionSessions.blocksForeignWrites() ||\n      pageFitPendingRef.current > 0,\n");
     expect(rejection(() => extract.writeBlockingOtherTerms(mutated))).toBe("EXPECTED_WRITE_BLOCKING_OTHER_TERMS: page-fit position");
+  });
+
+  it("rejects a second write predicate declared inside MainWindow()", () => {
+    const mutated = replaceOnce(corpus, WRITE, WRITE, `const isSnapshotSessionActive = (): boolean => false;\n  ${WRITE}`);
+    expect(rejection(() => extract.writeBlockingSlots(mutated))).toBe("EXPECTED_WRITE_BLOCKING_SLOTS: missing closing");
+  });
+
+  it("ignores a same-named binding destructured in a split-out command binding", () => {
+    const binding = "\nexport function registerProbeCommands(context: { isSnapshotSessionActive: () => boolean }): void {\n" +
+      "  const { isSnapshotSessionActive } = context;\n  void isSnapshotSessionActive;\n}\n";
+    expect(extract.writeBlockingSlots(corpus + binding)).toEqual(EXPECTED_WRITE_BLOCKING_SLOTS);
   });
 
   it("notices a different canRehit condition", () => {
