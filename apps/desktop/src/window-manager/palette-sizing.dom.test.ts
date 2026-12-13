@@ -164,10 +164,14 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const resize = nativeSource.split("fn resize_toolset_window(")[1]!.split("/// Pre-build")[0]!;
     expect(resize).toMatch(
-      /let area = monitor_logical_work_area\(&monitor\);[\s\S]*let position = window\.outer_position\(\)[^\n]*\n\s*let origin = \(position\.x, position\.y\);[\s\S]*?\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(source, \(width, height\), scale, area, physical_size\);/,
+      /let area = monitor_logical_work_area\(&monitor\);[\s\S]*let position = window\.outer_position\(\)[^\n]*\n\s*let origin = \(position\.x, position\.y\);[\s\S]*?plan_toolset_content_fit\(\s*origin,[\s\S]*?\(width, height\),\s*scale,\s*area,\s*physical_size,/,
     );
+    // The placement itself is computed by plan_toolset_content_fit, from the live origin unless the
+    // fit memory gives another source.
+    const plan = resize.split("fn plan_toolset_content_fit(")[1] ?? "";
+    expect(plan).toMatch(/\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(source, content, scale, area, physical_size\);/);
     // A palette ChemDraft fitted to a smaller work area starts from its saved position (B9).
-    expect(resize).toMatch(/let source = fitted\s*\.then\(\|\| saved_toolset_state\(app, label\)\)/);
+    expect(resize).toMatch(/memory\s*\.fitted\s*\.then\(\|\| saved_toolset_state\(app, label\)\)/);
     expect(resize.match(/let area = /g)).toHaveLength(1);
     const reopen = nativeSource.split("fn clamp_toolset_frame<")[1]!.split("fn toolset_frame_in_work_area")[0]!;
     expect(reopen).toMatch(/toolset_work_area_for_origin\([\s\S]*toolset_frame_in_work_area\(/);
@@ -184,7 +188,10 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const recover = nativeSource.split("#[cfg(windows)]\nfn recover_offscreen_toolset_window<")[1]
       ?.split("fn persisted_toolset_position<")[0] ?? "";
-    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*ToolsetFrameOrigin::Physical\([\s\S]*panel_full_size::apply\(&window, placement,/);
+    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*plan_windows_toolset_recovery\([\s\S]*position: physical,[\s\S]*panel_full_size::apply\(&window, placement,/);
+    const plan = nativeSource.split("fn plan_windows_toolset_recovery(")[1]
+      ?.split("fn recover_offscreen_toolset_window<")[0] ?? "";
+    expect(plan).toMatch(/ToolsetFrameOrigin::Physical\(physical, scale\)/);
   });
 
   it("samples the visible native palette instead of persisting queued move coordinates", () => {
@@ -199,7 +206,7 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const open = nativeSource.split("fn ensure_toolset_window<")[1]!.split("fn install_toolset_input_focus<")[0]!;
     expect(open).toMatch(
-      /let moved_to = recover_offscreen_toolset_window\(app, &window, resizable, "reopen"\);(?:\s*\/\/[^\n]*)*\s*if !palette_first_paint::reopened\(&label\) \{(?:\s*\/\/[^\n]*)*\s*if hidden \{\s*pin_palette_for_map\(app, &window, resizable, moved_to, [^)]*\);\s*\}\s*window\.show\(/,
+      /let moved_to =\s*recover_offscreen_toolset_window\(app, &window, resizable, TOOLSET_REOPEN_PATH\);(?:\s*\/\/[^\n]*)*\s*if !palette_first_paint::reopened\(&label\) \{(?:\s*\/\/[^\n]*)*\s*if hidden \{\s*pin_palette_for_map\(app, &window, resizable, moved_to, [^)]*\);\s*\}\s*window\.show\(/,
     );
     expect(open).toMatch(/let \(position, width, height, adjusted\) =\s*clamp_toolset_frame\([\s\S]*?\.inner_size\(width, height\)/);
     // Windows: clamp, build hidden through palette_first_paint, place, then the reveal is armed.
@@ -1027,7 +1034,12 @@ describe("palette work-area sizing", () => {
         oldQuery.dispatchEvent(new Event("change"));
         await settle();
         expect(live()).toEqual(TEXT_SCALE_FIT);
-        expect(native.resize.mock.calls.slice(1)).toEqual([[{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]]);
+        // The first fit sends no rescale flag; the refit after the ratio change does, so native
+        // placement can bring a toolbar that grew past the work area back inside it.
+        expect(native.resize.mock.calls).toEqual([
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
+        ]);
         expect(matchMedia.mock.calls).toEqual([["(resolution: 1.25dppx)"], ["(resolution: 1.5625dppx)"]]);
         expect(removeOld).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
         oldQuery.dispatchEvent(new Event("change"));
@@ -1039,6 +1051,45 @@ describe("palette work-area sizing", () => {
         await unmount();
       }
       expect(removeNew).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
+    });
+
+    it("flags only the Windows fit that follows a page-ratio change", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({
+        platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+      });
+      const flags = () => native.resize.mock.calls.map(([payload]) => (payload as { rescaled?: boolean }).rescaled);
+      try {
+        await settle();
+        // A native resize that overwrites the verified frame at the same ratio: no flag.
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined]);
+        // A live Text size change: the next fit carries the flag, once.
+        vi.stubGlobal("devicePixelRatio", 1.5625);
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true]);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true, undefined]);
+        expect(native.resize.mock.calls.map(([payload]) => "rescaled" in (payload as object)))
+          .toEqual([false, false, true, false]);
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("never flags a macOS fit, whose page ratio follows the display", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({ initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT, pageRatio: 2 });
+      try {
+        await settle();
+        vi.stubGlobal("devicePixelRatio", 1);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(native.resize.mock.calls).toEqual([[WINDOWS_MAIN_FIT], [WINDOWS_MAIN_FIT]]);
+      } finally {
+        await unmount();
+      }
     });
 
     it("starts a fresh Windows fit when the page ratio changes during readback", async () => {
@@ -1053,7 +1104,7 @@ describe("palette work-area sizing", () => {
         await settle();
         expect(native.resize.mock.calls).toEqual([
           [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
-          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
         ]);
         expect(error).not.toHaveBeenCalled();
       } finally {

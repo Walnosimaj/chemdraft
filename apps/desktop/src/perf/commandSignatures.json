@@ -700,7 +700,7 @@
     "name": "resize_toolset_window",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>,",
+    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>, rescaled: Option<bool>,",
     "returnType": "Result<Option<tauri::PhysicalSize<u32>>, String>"
   },
   {
