@@ -1,6 +1,6 @@
 // @vitest-environment node
-// Today's timing and lifecycle of an Interactive 3D session, pinned below the session functions:
-// every transport (the Tauri one now, the worker one later) must give these same outcomes.
+// The timing and lifecycle of an Interactive 3D session, pinned below the session functions: every
+// transport (the WebAssembly module's, the app's default, and a test's) must give these same outcomes.
 import { invoke } from "@tauri-apps/api/core";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { Engine3DProtocolVersion, type Engine3DCoordinate, type Engine3DRequest } from "@chemdraft/engine3d-api";
@@ -14,14 +14,15 @@ import {
   openEngine3dWorkspaceSession,
   pollEngine3dWorkspaceSessionState,
   reduceEngine3dSidecarOutput,
+  readEngine3dSidecarStatus,
   setEngine3dTransportForTesting,
-  tauriEngine3dTransport,
   updateEngine3dWorkspaceDrag,
   type Engine3dSidecarSessionOutput,
   type Engine3dWorkspaceSessionState
 } from "./engine3dSidecar";
 import { createEngine3dTestTransport, type Engine3dTestHandler, type Engine3dTestReply, type Engine3dTestTransportOptions } from "./engine3dTestTransport";
 import { createEngine3dReplayTransport, readEngine3dGolden, type Engine3dGolden } from "./engine3dReplayTransport";
+import { createEngine3dNodeWorkerFactory } from "./engine3dWasm/engine3dNodeWorker";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -451,110 +452,160 @@ describe("Interactive 3D transport seam", () => {
   });
 });
 
-describe("the Tauri transport", () => {
-  type Invoked = { lines?: string[]; processSessionId?: string } | undefined;
-  /** What the shell answers a session command with: `answering`'s lines; a stop exits the process. */
-  function shellReply(name: string, args: Invoked): Engine3dSidecarSessionOutput {
-    const lines = args?.lines ?? [];
-    const request = lines[0] ? JSON.parse(lines[0]) as Engine3DRequest : undefined;
-    const stdoutLines = name === "engine3d_sidecar_stop_session" ? [] : answering(request, undefined as never) as string[];
-    return { processSessionId: "process_1", stdoutLines, stderr: "", exited: name === "engine3d_sidecar_stop_session" };
+describe("the default transport", () => {
+  const NativeSessionCommands = [
+    "engine3d_sidecar_start_session", "engine3d_sidecar_send_session", "engine3d_sidecar_poll_session", "engine3d_sidecar_stop_session"
+  ];
+
+  /**
+   * `Worker` as the app's module host constructs it, each one the real module in-process
+   * (engine3dNodeWorker.ts). Records how each was constructed and how many messages each was posted.
+   */
+  function stubModuleWorker() {
+    const created: { url: string; options: unknown; posted: number }[] = [];
+    const nodeWorker = createEngine3dNodeWorkerFactory();
+    vi.stubGlobal("Worker", function ModuleWorker(url: URL, options: unknown) {
+      const record = { url: String(url), options, posted: 0 };
+      created.push(record);
+      const worker = nodeWorker();
+      const postMessage = worker.postMessage.bind(worker);
+      worker.postMessage = (message: unknown) => {
+        record.posted += 1;
+        postMessage(message);
+      };
+      return worker;
+    });
+    return created;
   }
+
+  /** Every invoke name; the status command answers as a desktop shell would. */
+  function recordInvokes(source = "bundled") {
+    const names: string[] = [];
+    vi.mocked(invoke).mockImplementation(async name => {
+      names.push(name);
+      if (name === "engine3d_sidecar_status") return { available: true, source, targetTriple: "x86_64-apple-darwin", logEnabled: false };
+      throw new Error(`${name} reached the native bridge`);
+    });
+    return names;
+  }
+
+  const openWithStereo = () => openEngine3dWorkspaceSession({ input: createEngine3dSessionInputFromMolecule(ethanol), checkStereo: () => undefined });
 
   beforeEach(() => {
     // The default transport, the one a user's session runs: nothing installed.
     setEngine3dTransportForTesting();
+    vi.mocked(invoke).mockReset();
   });
   afterEach(() => {
+    setEngine3dTransportForTesting();
+    vi.unstubAllGlobals();
     vi.mocked(invoke).mockReset();
   });
 
-  it("makes exactly today's invoke calls, numbers replies 1, 2, 3 per handle and is never busy or timed out", async () => {
-    vi.mocked(invoke).mockImplementation(async (name, args) => shellReply(name, args as Invoked));
+  it("is the module host: each session runs in an engine3d worker and no session command reaches invoke", async () => {
+    const created = stubModuleWorker();
+    const names = recordInvokes();
+    await readEngine3dSidecarStatus();
 
-    const seqs: (number | undefined)[] = [];
-    let session = await open();
-    seqs.push(session.lastSeq);
+    let session = await openWithStereo();
+    expect(session.errors).toEqual([]);
+    expect(Object.keys(session.coords3dByAtomId ?? {}).sort()).toEqual(["c1", "c2", "o3"]);
     session = await pollEngine3dWorkspaceSessionState(session);
-    seqs.push(session.lastSeq);
     session = await beginEngine3dWorkspaceDrag(session, "o3");
-    seqs.push(session.lastSeq);
     session = await updateEngine3dWorkspaceDrag(session, "o3", { x: 1.6, y: 0.3, z: 0.4 });
-    seqs.push(session.lastSeq);
-    expect(tauriEngine3dTransport.busy(session.handle!)).toBe(false);
+    session = await endEngine3dWorkspaceDrag(session, "o3");
+    expect(session.lastCoordinateReason).toBe("settle");
     session = await closeEngine3dWorkspaceSession(session);
-    seqs.push(session.lastSeq);
-    expect(seqs).toEqual([1, 2, 3, 4, 6]);
-    expect(session.exited).toBe(true);
+    expect(session.closed).toBe(true);
     expect(session.errors).toEqual([]);
 
-    const calls = vi.mocked(invoke).mock.calls;
-    expect(calls.map(([name]) => name)).toEqual([
-      "engine3d_sidecar_start_session",
-      "engine3d_sidecar_poll_session",
-      "engine3d_sidecar_send_session",
-      "engine3d_sidecar_send_session",
-      "engine3d_sidecar_send_session",
-      "engine3d_sidecar_stop_session"
-    ]);
-    expect(calls[0][1]).toEqual({ lines: [expect.stringContaining("\"createSession\"")] });
-    expect(Object.keys(calls[0][1] as object)).toEqual(["lines"]);
-    expect(calls[1][1]).toEqual({ processSessionId: "process_1" });
-    for (const index of [2, 3, 4]) {
-      expect(calls[index][1]).toEqual({ processSessionId: "process_1", lines: [expect.any(String)] });
-      expect(Object.keys(calls[index][1] as object)).toEqual(["processSessionId", "lines"]);
-    }
-    // Every request in full, as the shell received it: type, ids, session, atom and target.
-    const sent = calls.filter(([, args]) => (args as Invoked)?.lines)
-      .map(([, args]) => (args as { lines: string[] }).lines.map(line => JSON.parse(line) as Engine3DRequest));
-    const base = { protocolVersion: Engine3DProtocolVersion };
-    /** A value as JSON carries it: undefined fields dropped. */
-    const onTheWire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-    expect(sent).toStrictEqual([
-      [{ ...base, type: "createSession", requestId: "engine3d-1", input: onTheWire(createEngine3dSessionInputFromMolecule(ethanol)) }],
-      [{ ...base, type: "beginDrag", requestId: "engine3d-2", sessionId: "session", atomId: "o3" }],
-      [{ ...base, type: "updateDrag", requestId: "engine3d-3", sessionId: "session", atomId: "o3", target: { x: 1.6, y: 0.3, z: 0.4 } }],
-      [{ ...base, type: "dispose", requestId: "engine3d-4", sessionId: "session" }]
-    ]);
-    expect(calls[5][1]).toEqual({ processSessionId: "process_1" });
+    // One worker, constructed as the one form Vite bundles a worker from.
+    expect(created).toHaveLength(1);
+    expect(created[0].url).toMatch(/\/engine3dWasm\/engine3dWorker\.ts$/);
+    expect(created[0].options).toEqual({ type: "module" });
+    // init, createSession, beginDrag, updateDrag, endDrag, dispose.
+    expect(created[0].posted).toBe(6);
+    expect(names).toEqual(["engine3d_sidecar_status"]);
+    for (const command of NativeSessionCommands) expect(names).not.toContain(command);
+  }, 30_000);
 
-    // Called directly: a second session numbers from 1 again on its own handle, adds no timeout and is never busy.
-    const second = await tauriEngine3dTransport.start([], {});
-    const outputs = [second.output, await tauriEngine3dTransport.poll(second.handle),
-      await tauriEngine3dTransport.send(second.handle, []), await tauriEngine3dTransport.stop(second.handle)];
-    expect(outputs.map(output => output.seq)).toEqual([1, 2, 3, 4]);
-    expect(outputs.every(output => !("timedOut" in output))).toBe(true);
-    expect(tauriEngine3dTransport.busy(second.handle)).toBe(false);
-    expect(second.handle.processSessionId).toBe("process_1");
-    expect(vi.mocked(invoke).mock.calls.slice(-4)).toEqual([
-      ["engine3d_sidecar_start_session", { lines: [] }],
-      ["engine3d_sidecar_poll_session", { processSessionId: "process_1" }],
-      ["engine3d_sidecar_send_session", { processSessionId: "process_1", lines: [] }],
-      ["engine3d_sidecar_stop_session", { processSessionId: "process_1" }]
-    ]);
-  });
+  it("keeps a session on the transport it started on, whatever a later status read or installed transport says", async () => {
+    const created = stubModuleWorker();
+    const names = recordInvokes();
+    await readEngine3dSidecarStatus();
+    let session = await openWithStereo();
+    expect(created).toHaveLength(1);
+    const startedOn = session.transport;
+    expect(startedOn).toBeDefined();
+
+    // Mid-session the status changes (a source the old choice would have switched on) and a test transport is installed.
+    recordInvokes("module");
+    expect((await readEngine3dSidecarStatus())?.source).toBe("bundled");
+    const other = install(answering);
+
+    session = await pollEngine3dWorkspaceSessionState(session);
+    session = await beginEngine3dWorkspaceDrag(session, "o3");
+    session = await updateEngine3dWorkspaceDrag(session, "o3", { x: 1.6, y: 0.3, z: 0.4 });
+    session = await endEngine3dWorkspaceDrag(session, "o3");
+    expect(session.lastCoordinateReason).toBe("settle");
+    session = await closeEngine3dWorkspaceSession(session);
+    expect(session.closed).toBe(true);
+    expect(session.errors).toEqual([]);
+    expect(session.transport).toBe(startedOn);
+    // Every call stayed on the module: its worker got them all, the installed transport none.
+    expect(other.calls).toEqual([]);
+    expect(created).toHaveLength(1);
+    expect(created[0].posted).toBe(6);
+
+    // A new session starts on the installed transport.
+    const onOther = await open();
+    expect(onOther.transport).toBe(other);
+    expect(other.calls.map(call => call.kind)).toEqual(["start"]);
+    expect(created).toHaveLength(1);
+  }, 30_000);
+
+  it("keeps a session on a test transport after teardown, and teardown leaves no test transport for the next session", async () => {
+    const created = stubModuleWorker();
+    recordInvokes();
+    const first = install(answering);
+    let session = await open();
+    expect(session.transport).toBe(first);
+
+    // Teardown mid-session: the open session keeps its transport...
+    setEngine3dTransportForTesting();
+    session = await pollEngine3dWorkspaceSessionState(session);
+    session = await beginEngine3dWorkspaceDrag(session, "o3");
+    session = await closeEngine3dWorkspaceSession(session);
+    expect(first.sessionLog("process-1")).toEqual(["start", "send beginDrag", "send dispose", "stop"]);
+    expect(created).toHaveLength(0);
+
+    // ...and the next session starts on the module, not on the torn-down transport.
+    let next = await openWithStereo();
+    expect(created).toHaveLength(1);
+    expect(next.transport).not.toBe(first);
+    next = await closeEngine3dWorkspaceSession(next);
+    expect(next.closed).toBe(true);
+    expect(first.calls).toHaveLength(5);
+  }, 30_000);
 
   it("numbers replies in dispatch order, so a reply that arrives late is stale", async () => {
-    const shell: { name: string; reply: ReturnType<typeof deferred<Engine3dSidecarSessionOutput>> }[] = [];
-    vi.mocked(invoke).mockImplementation(async (name, args) => {
-      if (name === "engine3d_sidecar_start_session") return shellReply(name, args as Invoked);
-      const reply = deferred<Engine3dSidecarSessionOutput>();
-      shell.push({ name, reply });
+    const held: { kind: string; reply: ReturnType<typeof deferred<Engine3dTestReply>> }[] = [];
+    const transport = install((request, call) => {
+      if (call.kind === "start") return answering(request, call);
+      const reply = deferred<Engine3dTestReply>();
+      held.push({ kind: call.kind, reply });
       return reply.promise;
     });
     const session = await open();
     expect(session.lastSeq).toBe(1);
     const handle = session.handle!;
-    const first = tauriEngine3dTransport.poll(handle);
-    const second = tauriEngine3dTransport.poll(handle);
-    expect(shell.map(entry => entry.name)).toEqual(["engine3d_sidecar_poll_session", "engine3d_sidecar_poll_session"]);
-    const output = (revision: number): Engine3dSidecarSessionOutput => ({
-      processSessionId: "process_1", stderr: "", exited: false, stdoutLines: [frame(undefined, "drag", revision)]
-    });
+    const first = transport.poll(handle);
+    const second = transport.poll(handle);
+    expect(held.map(entry => entry.kind)).toEqual(["poll", "poll"]);
     // The second poll's reply arrives first.
-    shell[1].reply.resolve(output(3));
+    held[1].reply.resolve([frame(undefined, "drag", 3)]);
     const late = await second;
-    shell[0].reply.resolve(output(2));
+    held[0].reply.resolve([frame(undefined, "drag", 2)]);
     const early = await first;
     expect([early.seq, late.seq]).toEqual([2, 3]);
     const applied = reduceEngine3dSidecarOutput(session, late);

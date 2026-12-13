@@ -113,6 +113,8 @@ interface ModuleSession {
   waiters: Set<Waiter>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   ended?: { reason: string; timedOut: boolean };
+  /** Stops listening to the start's abort signal; run when the session ends. */
+  unlisten?: () => void;
 }
 
 const sessionKey = Symbol("engine3dModuleSession");
@@ -210,6 +212,8 @@ export function createEngine3dModuleTransport({
   const end = (session: ModuleSession, reason: string, { timedOut = false, quiet = false } = {}) => {
     if (session.ended) return;
     session.ended = { reason, timedOut };
+    session.unlisten?.();
+    session.unlisten = undefined;
     clearTimeout(session.deadlineTimer);
     session.deadlineTimer = undefined;
     session.inFlight = undefined;
@@ -387,12 +391,30 @@ export function createEngine3dModuleTransport({
       });
       session.write?.("started module worker");
 
+      // The start's signal ends the session at once, loading or not, as stop does, at any time until
+      // it ends: a start still out then answers with the ended session, and the caller's next call
+      // finds it ended. An already aborted signal ends it before the module is loaded.
+      const signal = options?.signal;
+      const abandon = () => {
+        if (session.ended) return;
+        session.write?.("start abandoned");
+        end(session, "stopped", { quiet: true });
+      };
+      if (signal?.aborted) {
+        abandon();
+      } else if (signal) {
+        signal.addEventListener("abort", abandon, { once: true });
+        session.unlisten = () => signal.removeEventListener("abort", abandon);
+      }
+
       // No switches until A-09 passes them.
       const init: Engine3dWorkerRequest = { kind: "init", env: {} };
-      try {
-        worker.postMessage(init);
-      } catch (error) {
-        end(session, `Interactive 3D engine stopped: ${refusal(error)}`);
+      if (!session.ended) {
+        try {
+          worker.postMessage(init);
+        } catch (error) {
+          end(session, `Interactive 3D engine stopped: ${refusal(error)}`);
+        }
       }
       const ticket: Ticket = Symbol("engine3dBatch");
       if (!session.ended) {

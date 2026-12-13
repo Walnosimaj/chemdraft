@@ -662,6 +662,55 @@ describe("the Interactive 3D module host", () => {
     expect(worker.terminated).toBe(1);
   });
 
+  it("ends a session as soon as its start's signal aborts, before or after the start answers, and only that session", async () => {
+    const h = harness();
+    const controller = new AbortController();
+    const pending = h.transport.start([createSession], { signal: controller.signal });
+    const worker = h.workers[0];
+    expect(worker.posted).toEqual([{ kind: "init", env: {} }, { kind: "lines", lines: [createSession] }]);
+    const other = await started(h);
+    controller.abort();
+    // No timer ran: the abort ended the worker in the same task, and the start answers with the ended session.
+    expect(worker.terminated).toBe(1);
+    const { handle, output } = await settledNow(pending);
+    expect(output).toMatchObject({ exited: true, stdoutLines: [], stderr: "" });
+    expect(output.timedOut).toBeUndefined();
+    expect(h.transport.busy(handle)).toBe(false);
+    worker.answer(["too late"]);
+    expect(await h.transport.poll(handle)).toMatchObject({ exited: true, stdoutLines: [] });
+    expect(other.worker.terminated).toBe(0);
+    expect(h.log).toContain("engine3d-module-1 start abandoned");
+
+    // A signal already aborted never loads the module.
+    const early = new AbortController();
+    early.abort();
+    const abandoned = await settledNow(h.transport.start([createSession], { signal: early.signal }));
+    expect(abandoned.output).toMatchObject({ exited: true });
+    expect(h.workers[2].posted).toEqual([]);
+    expect(h.workers[2].terminated).toBe(1);
+
+    // After the answer (a start still polling for coordinates), an abort ends the session too.
+    const late = new AbortController();
+    const answered = h.transport.start([createSession], { signal: late.signal });
+    h.workers[3].answer(["response"]);
+    const { handle: lateHandle } = await answered;
+    expect(h.workers[3].terminated).toBe(0);
+    late.abort();
+    expect(h.workers[3].terminated).toBe(1);
+    expect(await h.transport.poll(lateHandle)).toMatchObject({ exited: true });
+    // Once the session has ended (here by stop), a later abort changes nothing.
+    const stopped = new AbortController();
+    const { handle: stoppedHandle } = await (async () => {
+      const pending = h.transport.start([createSession], { signal: stopped.signal });
+      h.workers[4].answer(["ready"]);
+      return pending;
+    })();
+    await h.transport.stop(stoppedHandle);
+    stopped.abort();
+    expect(h.workers[4].terminated).toBe(1);
+    expect(h.log.filter(line => line.includes("start abandoned"))).toHaveLength(3);
+  });
+
   it("ends the session on a fatal message with its text in stderr", async () => {
     const h = harness();
     const pending = h.transport.start([createSession], {});
