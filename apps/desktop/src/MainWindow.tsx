@@ -12064,7 +12064,7 @@ export function MainWindow({
             setKeptDrawingsPrompt("notice");
             return;
           }
-          // One-time macOS 14 heads-up: deferred, never awaited, skipped when a prompt is already up.
+          // One-time macOS 14 heads-up: deferred and never awaited. Not reached when the kept-drawings prompt above returned early.
           scheduleMacos14Notice();
           for (const resume of pendingDocumentOpensRef.current.splice(0)) resume();
         }

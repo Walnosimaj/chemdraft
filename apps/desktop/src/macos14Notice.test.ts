@@ -82,7 +82,7 @@ describe("maybeShowMacos14Notice", () => {
     expect(prompts[0]).toMatchObject({ kind: "info", owner: "document", choices: [{ label: "OK", cancel: true }] });
     expect(prompts[0]!.message).toContain("macOS 14");
     expect(prompts[0]!.message).toContain("Interactive 3D");
-    expect(prompts[0]!.message).toContain("1.2.5 keeps working");
+    expect(prompts[0]!.message).toContain("This version of ChemDraft keeps working");
   });
 
   it("stores the version before the box closes, so a quit with it open does not repeat it", async () => {
