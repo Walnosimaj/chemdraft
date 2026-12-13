@@ -3854,6 +3854,8 @@ export function MainWindow({
     );
     preservedOpenDocumentsRef.current.set(tabId, installedDocument);
     installDocumentHistory(createDocumentHistory(installedDocument));
+    // An opened (or restored-clean) file is the drawing on disk: it is the baseline Undo compares with.
+    if (nextFileState.path && !nextFileState.dirty) savedDocumentsRef.current.set(tabId, documentRef.current);
     fileStateRef.current = nextFileState;
     setFileState(nextFileState);
     tabWarningsRef.current = undefined;
@@ -10763,10 +10765,11 @@ export function MainWindow({
     else if (repeatUnitSelection) setSelectedNativeMoleculeParts(repeatUnitSelection);
 
     historyNavigationCountRef.current += 1;
-    // Redoing the supplied practice structure returns to the clean starting drawing.
-    const tourBaseline = tourSampleRef.current?.tabId === activeDocumentTabIdRef.current
-      ? savedDocumentsRef.current.get(activeDocumentTabIdRef.current) : undefined;
-    const dirty = !tourBaseline || !assistantDocumentContentUnchanged(tourBaseline, nextHistory.present);
+    // Stepping back (or forward) to the drawing last saved or opened clears the unsaved marker; the
+    // supplied practice structure is recorded in the same map, so redoing it returns to clean too.
+    // A tab with no such drawing (a new, never-saved document) stays unsaved.
+    const savedBaseline = savedDocumentsRef.current.get(activeDocumentTabIdRef.current);
+    const dirty = !savedBaseline || !assistantDocumentContentUnchanged(savedBaseline, nextHistory.present);
     setFileState((current) => {
       const nextFileState = { ...current, dirty };
       fileStateRef.current = nextFileState;
