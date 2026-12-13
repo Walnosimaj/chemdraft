@@ -1,8 +1,9 @@
 // Shared helpers for the Engine 3D headless smokes: the helper and module runners, fixtures and
 // geometry measures. New smokes import from here instead of copying its helpers.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
+import { BOUNDS_PATH } from "./engine3d-conformance-lib.mjs";
 
 export const protocolVersion = 2;
 export const commitRequestId = "req_commit";
@@ -248,6 +249,22 @@ export async function runModule(messages, envOverrides = {}) {
   }
 
   return { stdout, stderr, code, signal: null };
+}
+
+// How far the module may sit from a release native: the `module` entry of the conformance bounds.json,
+// with b in angstroms per atom and be in kJ/mol. A missing, zero or infinite bound is refused, so the
+// module comparisons can never pass by having no bound.
+export function readModuleBounds(path = BOUNDS_PATH) {
+  const entry = JSON.parse(readFileSync(path, "utf8")).module;
+  for (const key of ["b", "be"]) {
+    if (!Number.isFinite(entry?.[key]) || !(entry[key] > 0)) {
+      throw new Error(`${path}: module.${key} must be a finite number above 0.`);
+    }
+  }
+  if (typeof entry.source !== "string" || !entry.source.trim()) {
+    throw new Error(`${path}: module.source must say where the module bounds came from.`);
+  }
+  return { b: entry.b, be: entry.be };
 }
 
 export function runEngine(engine, sidecarPath, messages, envOverrides) {

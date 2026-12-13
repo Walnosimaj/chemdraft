@@ -10,8 +10,11 @@
 //   node --import tsx scripts/engine3d-conformance.mjs --engine module
 //
 // --engine module replays every transcript through the vendored WebAssembly module and compares it
-// with each release native's golden: every exact field, with coordinates and energies not bounded
-// here, and the commit results' engine values expected to be the module's.
+// with each release native's golden: every exact field, coordinates and energies within the `module`
+// bounds of bounds.json, and the commit results' engine values expected to be the module's.
+//
+// --bounds measures the top-level b and be again from the goldens and keeps the `module` entry, which
+// is set by hand.
 //
 // --stereo-scan runs the stereo transcript at pull reaches 1 to 4 and writes <out>/stereo-scan.json:
 // for each reach, each drag frame's handedness at the stereocenter against frame 0, read from the
@@ -20,7 +23,7 @@
 // --replay, --record, --bounds and --stereo-scan read requests only from the committed input files and import
 // only node: modules (through the library), so they run on a runner with no `pnpm install`. --engine module
 // loads the smoke library and the adapter lazily and needs the workspace install and `--import tsx`.
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -125,16 +128,17 @@ async function replay() {
 }
 
 // The module's transcript against one release native's golden. Every key and value is exact except
-// coordinates and energies, which are not bounded here, and the engine values of a commit result.
-function compareWithNative(triple, name, result, moduleEngine) {
+// coordinates and energies, which may differ up to the module bounds, and the engine values of a
+// commit result.
+function compareWithNative(triple, name, result, moduleEngine, { b, be }) {
   const golden = readGolden(triple, name);
   if (!golden) return `no golden for ${triple}/${name}`;
   if (result.code !== 0) return `the module failed: ${result.stderr.trim()}`;
   const nativeEngine = stdoutLines(golden.stdout).map((line) => JSON.parse(line))
     .find((message) => message.type === "response" && message.result?.engine)?.result.engine;
   const problems = compareTranscripts(golden.stdout, result.stdout, {
-    b: Infinity,
-    be: Infinity,
+    b,
+    be,
     ...(nativeEngine ? { engine: { reference: nativeEngine, candidate: moduleEngine } } : {})
   });
   if (problems.length === 0) return undefined;
@@ -142,7 +146,8 @@ function compareWithNative(triple, name, result, moduleEngine) {
 }
 
 async function replayModule() {
-  const { runModule } = await import("./engine3d-smoke-lib.mjs");
+  const { readModuleBounds, runModule } = await import("./engine3d-smoke-lib.mjs");
+  const moduleBounds = readModuleBounds();
   const { PINNED_AVOGADROLIBS_COMMIT } = await import("../packages/avogadro3d-adapter/src/pins.ts");
   const moduleEngine = { name: "avogadro3d-wasm", version: "engine3d-module-1", sourceCommit: PINNED_AVOGADROLIBS_COMMIT };
   let failed = 0;
@@ -151,12 +156,12 @@ async function replayModule() {
     const env = { ...Object.fromEntries(SWITCHES.map((name) => [name, undefined])), ...entry.env };
     const result = await runModule(readInputLines(entry.input).map((line) => JSON.parse(line)), env);
     for (const triple of RELEASE_NATIVES) {
-      const problem = compareWithNative(triple, entry.name, result, moduleEngine);
+      const problem = compareWithNative(triple, entry.name, result, moduleEngine, moduleBounds);
       if (problem) {
         console.log(`::error::module vs ${triple}/${entry.name}: ${problem}.`);
         failed += 1;
       } else {
-        console.log(`module vs ${triple}/${entry.name}: every exact field matches the golden.`);
+        console.log(`module vs ${triple}/${entry.name}: every exact field matches the golden, coordinates and energies within the module bounds.`);
       }
     }
   }
@@ -201,7 +206,8 @@ async function stereoScan() {
 function bounds() {
   const goldens = readGoldensByPlatform();
   const measured = measureBounds(goldens);
-  writeFileSync(BOUNDS_PATH, `${JSON.stringify(measured, null, 2)}\n`);
+  const { module } = JSON.parse(readFileSync(BOUNDS_PATH, "utf8"));
+  writeFileSync(BOUNDS_PATH, `${JSON.stringify({ ...measured, module }, null, 2)}\n`);
   console.log(`B = ${measured.b}, Be = ${measured.be} (release natives ${RELEASE_NATIVES.join(", ")}); wrote ${BOUNDS_PATH}.`);
   const linux = "x86_64-unknown-linux-gnu";
   for (const native of RELEASE_NATIVES) {
