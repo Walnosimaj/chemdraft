@@ -156,6 +156,19 @@ describe("Windows App Paths registration", () => {
     expect(appPathsNames(env)).toEqual([]);
   });
 
+  it("is left out of a bare `tauri build --bundles nsis` on main (no --package-build)", async () => {
+    identity.branch = "main";
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await launch(["build", "--bundles", "nsis"], "win32", false);
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
+  it("is left out of a bare `tauri build --bundles nsis` on a branch with CHEMDRAFT_STABLE_BUILD=1", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await launch(["build", "--bundles", "nsis"], "win32", true);
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
   it.each(["main", "release/test"])("is left out of `tauri bundle` on %s, with or without CHEMDRAFT_STABLE_BUILD=1", async (branch) => {
     identity.branch = branch;
     for (const stable of [false, true]) {
