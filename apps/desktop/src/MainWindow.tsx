@@ -13393,7 +13393,7 @@ export function MainWindow({
             // Applied to the present document, which the check above found equal to the validated one;
             // the check runs again where the commit installs, so nothing else can be overwritten.
             commitDocumentChange(present => validationResultStillCurrent(present)
-              ? applyAnalysisToSelectedMolecule(present, analysis) : present);
+              ? applyAnalysisToSelectedMolecule(present, analysis) : present, "Validate Selected Structure");
             const placeholderNote = nativePlaceholderAtomStatus(unspellableLabels);
             setStatus(placeholderNote ? `Validated with ${placeholderNote}` : formatAnalysisStatus(analysis));
             return;

@@ -188,4 +188,23 @@ describe.each(["macos", "windows"] as const)("Validate Selection against a stale
       expect(host.canUndo()).toBe(false);
     });
   });
+
+  it("labels the Undo and Redo of a written result with the menu title (validate-selection-undo-label)", async () => {
+    const { document, validatedId } = fixture();
+    await withSessionHost({ document, platform }, async host => {
+      const finish = await startValidation(host);
+      await finish();
+      expect(chemistryOf(readState(host).document, validatedId)?.formula).toBe("C6H12-sentinel");
+      const redoChords: Array<[string, KeyboardEventInit]> = platform === "macos"
+        ? [["z", { shiftKey: true }]] : [["y", {}], ["z", { shiftKey: true }]];
+      for (const [key, init] of redoChords) {
+        await host.commandKey("z");
+        expect(readState(host).status).toBe("Undid Validate Selected Structure");
+        expect(chemistryOf(readState(host).document, validatedId)?.formula).not.toBe("C6H12-sentinel");
+        await host.commandKey(key, init);
+        expect(readState(host).status).toBe("Redid Validate Selected Structure");
+        expect(chemistryOf(readState(host).document, validatedId)?.formula).toBe("C6H12-sentinel");
+      }
+    });
+  });
 });
