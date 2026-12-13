@@ -7949,8 +7949,9 @@ fn resize_toolset_window(
     let origin = (position.x, position.y);
     let label = window.label();
     let live_size = window.inner_size().map_err(|error| error.to_string())?;
-    // The Main toolbar's visible frame (Windows: the outer origin includes the invisible resize
-    // border), which its sideways step judges by.
+    // The palette's visible frame (Windows: the outer origin includes the invisible resize border,
+    // and the visible frame is a little larger than the client area), which the work-area clamp,
+    // the keep-inside rule and Main's sideways step judge by.
     let palette = refit_palette_of(palette_window);
     let memory = toolset_fit::with_memory(|memory| ContentFitMemory::take(memory, label));
     let rescaled = rescaled.unwrap_or(false);
@@ -7992,6 +7993,9 @@ fn resize_toolset_window(
         },
     );
     let source = fit.source;
+    let edges = palette.visible_edges();
+    // Where the palette's grip rail is visible, at the fit's source.
+    let rail = edges.visible_position(source);
     // The monitor under most of the palette can differ from the one under its grip rail.
     if fit.kept_inside.is_none()
         && fit.placement.position != source
@@ -8002,20 +8006,14 @@ fn resize_toolset_window(
                 // AppKit reports the outer position in the window's backing scale.
                 #[cfg(target_os = "macos")]
                 {
-                    monitor_logical_work_area(monitor).contains_grip_rail(
-                        f64::from(source.0) / scale,
-                        f64::from(source.1) / scale,
-                    )
+                    monitor_logical_work_area(monitor)
+                        .contains_grip_rail(f64::from(rail.0) / scale, f64::from(rail.1) / scale)
                 }
                 // Windows uses one virtual desktop in physical pixels. Size the rail with
                 // the window's DPI before comparing it to another monitor's physical work area.
                 #[cfg(not(target_os = "macos"))]
                 {
-                    toolset_grip_rail_in_physical_work_area(
-                        source,
-                        window_scale,
-                        monitor.work_area(),
-                    )
+                    toolset_grip_rail_in_physical_work_area(rail, window_scale, monitor.work_area())
                 }
             })
     {
@@ -8024,21 +8022,24 @@ fn resize_toolset_window(
     let placement = fit.placement;
     // The keep-inside decision of a rescaled fit, and of every Main toolbar fit, also when the
     // palette keeps its place (the move line below is written only when it moves): what it
-    // started from, the size before and after, the visible frame it was judged by, and the result.
+    // started from, the size before and after, which frame it was judged by (`judged=visible` on
+    // Windows, `outer` where the window has no frame outside its client area) and that frame
+    // before and after as (left, top, right, bottom) in physical pixels, and the result.
     if palette_frame_log_enabled() && (rescaled || palette.is_main()) {
-        let edges = palette.visible_edges();
         palette_frame_log(format_args!(
             "content-fit-rule label={label} rescaled={rescaled} opening={} remembered={:?} \
              fitted={} origin={origin:?} source={source:?} before={:?} size->{:?} \
-             visible_edges={edges:?} visible={:?} -> {:?} work_area=({:.1},{:.1} {:.1}x{:.1}) \
-             scale={scale} kept_inside={:?} position={:?} moved={}",
+             judged={} visible_edges={edges:?} visible={:?} -> {:?} \
+             work_area=({:.1},{:.1} {:.1}x{:.1}) scale={scale} kept_inside={:?} position={:?} \
+             moved={}",
             memory.opening,
             memory.rescaled,
             fit.fitted,
             (live_size.width, live_size.height),
             placement.size,
-            edges.span(origin.0, live_size.width),
-            edges.span(placement.position.0, placement.size.0),
+            edges.judged(),
+            edges.rect(origin, (live_size.width, live_size.height)),
+            edges.rect(placement.position, placement.size),
             area.x,
             area.y,
             area.width,
@@ -8169,7 +8170,8 @@ struct ToolsetContentFit {
 /// inside it, unless it already ran past before it grew). `toolbar` gives the Main toolbar in the
 /// work area's logical space, and is asked only when a rule applies. `palette` says whether the
 /// palette is the Main toolbar, which a rule also keeps inside horizontally
-/// ([`panel_window_frame::fixed_position_after_refit`]).
+/// ([`panel_window_frame::fixed_position_after_refit`]), and carries the palette window's
+/// visible-frame edges, which the work-area clamp and the rule judge it by.
 #[allow(clippy::too_many_arguments)]
 fn plan_toolset_content_fit(
     origin: (i32, i32),
@@ -8193,7 +8195,14 @@ fn plan_toolset_content_fit(
                 .map(|rescale| rescale.position)
         })
         .unwrap_or(origin);
-    let mut placement = toolset_content_placement(source, content, scale, area, physical_size);
+    let mut placement = toolset_content_placement(
+        source,
+        content,
+        scale,
+        area,
+        physical_size,
+        palette.visible_edges(),
+    );
     let rule = memory
         .rescaled
         .filter(|_| memory.fitted)
@@ -13298,7 +13307,14 @@ fn clamp_toolset_frame<R: Runtime>(
         let primary = monitor_query::primary_monitor(app).ok().flatten();
         monitor_logical_work_area(primary.as_ref().unwrap_or(&monitors[0]))
     });
-    let (clamped, width, height) = toolset_frame_in_work_area(position, size, resizable, area);
+    // macOS and Linux draw palettes with no frame outside their client area.
+    let (clamped, width, height) = toolset_frame_in_work_area(
+        position,
+        size,
+        resizable,
+        area,
+        panel_window_frame::LogicalFrameEdges::NONE,
+    );
     if !toolset_frame_differs(position, size, clamped, (width, height)) {
         return (clamped, width, height, false);
     }
@@ -13342,7 +13358,7 @@ fn toolset_frame_differs(
 
 /// Whether the palette with this window label is the Main toolbar, for the keep-inside rule
 /// ([`panel_window_frame::fixed_position_after_refit`]), with `edges`, its window's visible-frame
-/// edges ([`refit_palette_of`]); other palettes ignore them.
+/// edges ([`refit_palette_of`]), which the rule and the work-area clamp judge every palette by.
 fn refit_palette(
     label: &str,
     edges: panel_window_frame::VisibleFrameEdges,
@@ -13350,27 +13366,24 @@ fn refit_palette(
     if label == toolset_window_label(MAIN_TOOLSET_ID) {
         panel_window_frame::RefitPalette::Main(edges)
     } else {
-        panel_window_frame::RefitPalette::Other
+        panel_window_frame::RefitPalette::Other(edges)
     }
 }
 
-/// [`refit_palette`] for a live palette window, reading the Main toolbar's visible-frame edges
-/// natively ([`palette_visible_frame_edges`]); other palettes read nothing.
+/// [`refit_palette`] for a live palette window, reading its visible-frame edges natively
+/// ([`palette_visible_frame_edges`]).
 fn refit_palette_of<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
 ) -> panel_window_frame::RefitPalette {
-    let label = window.label();
-    if label != toolset_window_label(MAIN_TOOLSET_ID) {
-        return panel_window_frame::RefitPalette::Other;
-    }
-    refit_palette(label, palette_visible_frame_edges(window))
+    refit_palette(window.label(), palette_visible_frame_edges(window))
 }
 
-/// A palette window's visible frame against its outer origin and client width, horizontally, in
-/// physical pixels ([`panel_window_frame::VisibleFrameEdges`]).
+/// A palette window's visible frame against its outer origin and client size, in physical pixels
+/// ([`panel_window_frame::VisibleFrameEdges`]).
 ///
 /// Windows: `outer_position` is `GetWindowRect`'s, which includes the invisible resize border
-/// (11 px at 200% on the 12-13 hands-on: Main at outer x 39 showed its frame from 50); DWM's
+/// (11 px at 200% on the 12-13 hands-on: Main at outer x 39 showed its frame from 50, and its
+/// visible frame was 4 px wider and 4 px taller than its client area); DWM's
 /// extended frame bounds are what is visible ([`monitor_query::window_visible_frame`], also used for
 /// the popovers and the document window). Its insets come back in the window's logical units, so
 /// they are scaled back by the same window scale. A window whose frame cannot be read keeps its
@@ -13388,14 +13401,16 @@ fn palette_visible_frame_edges<R: Runtime>(
     };
     monitor_query::window_visible_frame(window)
         .map(monitor_query::VisibleFrameInsets::sides)
-        .and_then(|(left, _, right, _)| {
+        .and_then(|(left, top, right, bottom)| {
             let physical = |inset: f64| {
                 let inset = (inset * scale).round();
                 (inset.is_finite() && inset.abs() <= f64::from(u16::MAX)).then_some(inset as i32)
             };
             Some(panel_window_frame::VisibleFrameEdges {
                 left: physical(left)?,
+                top: physical(top)?,
                 right: physical(right)?,
+                bottom: physical(bottom)?,
             })
         })
         .unwrap_or(panel_window_frame::VisibleFrameEdges::NONE)
@@ -13534,18 +13549,21 @@ fn toolset_work_area_for_origin(
         .map(|(_, area)| *area)
 }
 
+/// `edges`: a fixed palette's visible-frame edges in `area`'s logical points, which its work-area
+/// clamp judges by ([`toolset_position_in_work_area`]); resizable inspectors ignore them.
 fn toolset_frame_in_work_area(
     position: ToolsetWindowPosition,
     size: (f64, f64),
     resizable: bool,
     area: ScreenRect,
+    edges: panel_window_frame::LogicalFrameEdges,
 ) -> (ToolsetWindowPosition, f64, f64) {
     if resizable {
         return inspector_frame_in_work_area(position, size, area);
     }
     let (width, height) = size;
     (
-        toolset_position_in_work_area(position, width, height, area),
+        toolset_position_in_work_area(position, width, height, area, edges),
         width,
         height,
     )
@@ -13594,7 +13612,7 @@ fn clamp_toolset_frame_in_physical_space(
         primary,
         None,
         None,
-        panel_window_frame::RefitPalette::Other,
+        panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
     )
     .0
 }
@@ -13604,6 +13622,9 @@ fn clamp_toolset_frame_in_physical_space(
 /// moves keeps its title strip out from under `toolbar` (the Main toolbar's frame in virtual-desktop
 /// pixels). Also returns whether the frame differs from the one given, and, when `rule` moved it,
 /// the position (virtual-desktop pixels) it was moved from, for [`toolset_fit::RescaledFrom`].
+///
+/// `palette` carries the palette window's visible-frame edges (physical), which the grip-rail test,
+/// the work-area clamp and the rule judge it by, as the content fit does.
 ///
 /// `rule` keeps a fixed palette fully inside the work area
 /// ([`panel_window_frame::fixed_position_after_refit`], which also keeps the Main toolbar, `palette`,
@@ -13651,6 +13672,12 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         physical.0 + size.0 * source_scale / 2.0,
         physical.1 + size.1 * source_scale / 2.0,
     );
+    // The palette's visible frame (Windows), which the grip-rail test and the work-area clamp judge.
+    let edges = palette.visible_edges();
+    let rail = (
+        physical.0 + f64::from(edges.left),
+        physical.1 + f64::from(edges.top),
+    );
     let monitor = monitor_containing_physical_point(monitors, physical)
         .or_else(|| monitor_containing_physical_point(monitors, center))
         .or_else(|| {
@@ -13668,7 +13695,7 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
                     area.width * scale,
                     area.height * scale,
                 )
-                .contains_grip_rail_at_scale(physical.0, physical.1, source_scale)
+                .contains_grip_rail_at_scale(rail.0, rail.1, source_scale)
             })
         })
         .unwrap_or(primary);
@@ -13687,8 +13714,13 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
             toolbar.height / scale,
         )
     });
-    let (clamped, width, height) =
-        toolset_frame_in_work_area(position, size, resizable, monitor.work_area);
+    let (clamped, width, height) = toolset_frame_in_work_area(
+        position,
+        size,
+        resizable,
+        monitor.work_area,
+        edges.logical(scale),
+    );
     // The keep-inside rule, in monitor-local pixels; it keeps the title strip clear of the toolbar
     // too. A rescale is judged from the origin; an opening from where the clamp puts the palette.
     let rescaled = rule.filter(|_| !resizable).and_then(|rule| {
@@ -13893,8 +13925,9 @@ fn remember_windows_creation_fit(
 /// `opening`: the toolbar is being reopened, so it opens fully on screen
 /// ([`panel_window_frame::InsideRule::Opening`]): one the user left partly off-screen moves up/left
 /// just enough, as a fit that is never saved (B9). `edges`: the palette window's visible-frame
-/// edges ([`palette_visible_frame_edges`]), which the Main toolbar's sideways step judges by, as the
-/// content fit does, so a recovery keeps the content fit's move rather than undoing it.
+/// edges ([`palette_visible_frame_edges`]), which the work-area clamp, the keep-inside rule and the
+/// Main toolbar's sideways step judge by, as the content fit does, so a recovery keeps the content
+/// fit's move rather than undoing it.
 #[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
 fn plan_windows_toolset_recovery(
@@ -14146,7 +14179,7 @@ fn recover_offscreen_toolset_window<R: Runtime>(
         let saved = fitted.then(|| saved_toolset_state(&app, label)).flatten();
         let (monitors, primary) = windows_toolset_monitors(&app)?;
         let toolbar = main_toolbar_frame(&app, label).map(|(toolbar, _)| toolbar);
-        // The Main toolbar's visible frame, which its sideways step judges by, as the content fit.
+        // The palette's visible frame, which the clamp and the rules judge by, as the content fit.
         let edges = refit_palette_of(&target).visible_edges();
         let (placement, plan) = toolset_fit::with_memory(|memory| {
             plan_windows_toolset_recovery(
@@ -14170,13 +14203,14 @@ fn recover_offscreen_toolset_window<R: Runtime>(
             palette_frame_log(format_args!(
                 "recover label={label} path={path} read={physical:?} size={live_size:?} \
                  fitted={fitted} title_reachable={} -> {:?} size->{:?} apply={} \
-                 visible_edges={edges:?} visible={:?} -> {:?}",
+                 judged={} visible_edges={edges:?} visible={:?} -> {:?}",
                 toolset_grip_rail_reachable(&app, &target, Some(physical)),
                 placement.position,
                 placement.size,
                 plan.apply,
-                edges.span(physical.0, live_size.0),
-                edges.span(placement.position.0, placement.size.0),
+                edges.judged(),
+                edges.rect(physical, live_size),
+                edges.rect(placement.position, placement.size),
             ));
         }
         if !plan.apply {
@@ -14653,7 +14687,10 @@ fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
 /// lies on a monitor's work area for the user to grab it. Uses the same per-platform test as the
 /// content fit: points on macOS, virtual-desktop pixels elsewhere (Windows mixes monitor scales;
 /// Linux X11 reports pixels). `position` is the physical outer position to test, such as the one
-/// recorded before a hide; `None` reads the window's own.
+/// recorded before a hide; `None` reads the window's own. The rail is judged where it is visible
+/// ([`palette_visible_frame_edges`]): on Windows the outer origin includes the invisible resize
+/// border, so a toolbar whose visible frame starts at the work area's left edge (outer x -11 at
+/// 200%) has its rail on screen.
 fn toolset_grip_rail_reachable<R: Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
@@ -14666,6 +14703,7 @@ fn toolset_grip_rail_reachable<R: Runtime>(
             Err(_) => return false,
         },
     };
+    let position = palette_visible_frame_edges(window).visible_position(position);
     let Ok(scale) = window.scale_factor() else {
         return false;
     };
@@ -16243,7 +16281,14 @@ mod tests {
             (2.0, 2.0, 2612, 120),
         ] {
             let measured = tauri::PhysicalSize::new(width, height);
-            let fit = toolset_content_placement(origin, css, scale, area, Some(measured));
+            let fit = toolset_content_placement(
+                origin,
+                css,
+                scale,
+                area,
+                Some(measured),
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, (width, height), "page ratio {page_ratio}");
             assert_eq!(fit.position, origin);
             assert_eq!(fit.scale, scale);
@@ -16257,12 +16302,20 @@ mod tests {
             scale,
             work_area,
             Some(tauri::PhysicalSize::new(2041, 1440)),
+            panel_window_frame::VisibleFrameEdges::NONE,
         );
         assert_eq!(fit.size, (2041, 1000));
         assert_eq!(fit.position, origin);
         assert_eq!(fit.scale, scale);
 
-        let legacy = toolset_content_placement(origin, css, 2.0, area, None);
+        let legacy = toolset_content_placement(
+            origin,
+            css,
+            2.0,
+            area,
+            None,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
         assert_eq!(legacy.size, (2612, 120));
         assert_eq!(legacy.position, origin);
         assert_eq!(legacy.scale, 2.0);
@@ -16282,8 +16335,14 @@ mod tests {
                 (940.0, 110.0),
                 (310.0, 640.0),
             ] {
-                let fit =
-                    toolset_content_placement(physical(origin), (940.0, 200.0), scale, area, None);
+                let fit = toolset_content_placement(
+                    physical(origin),
+                    (940.0, 200.0),
+                    scale,
+                    area,
+                    None,
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                );
                 assert_ne!(fit.position, physical(origin));
                 assert!(area.contains_grip_rail(
                     f64::from(fit.position.0) / scale,
@@ -16299,7 +16358,14 @@ mod tests {
                 (936.0, 110.0),
             ] {
                 let dragged = physical(origin);
-                let fit = toolset_content_placement(dragged, (940.0, 660.0), scale, area, None);
+                let fit = toolset_content_placement(
+                    dragged,
+                    (940.0, 660.0),
+                    scale,
+                    area,
+                    None,
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                );
                 assert_eq!(fit.position, dragged);
                 assert_eq!(fit.size, ((940.0 * scale) as u32, (636.0 * scale) as u32));
             }
@@ -16439,7 +16505,9 @@ mod tests {
                 &monitors[0],
                 toolbar,
                 None,
-                panel_window_frame::RefitPalette::Other,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
             );
             (placement, adjusted)
         };
@@ -16529,8 +16597,13 @@ mod tests {
         assert!(!area.contains_grip_rail(saved.x, saved.y));
         // No work area can explain the origin, so the caller falls back to the primary.
         assert_eq!(toolset_work_area_for_origin(saved, &[(bounds, area)]), None);
-        let (position, width, height) =
-            toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+        let (position, width, height) = toolset_frame_in_work_area(
+            saved,
+            (300.0, 60.0),
+            false,
+            area,
+            panel_window_frame::LogicalFrameEdges::NONE,
+        );
         assert_eq!(
             (position.x, position.y, width, height),
             (0.0, 200.0, 300.0, 60.0)
@@ -16539,7 +16612,14 @@ mod tests {
         // The content fit moves it too, at every scale.
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((saved.x * scale) as i32, (saved.y * scale) as i32);
-            let fit = toolset_content_placement(origin, (300.0, 60.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (300.0, 60.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.position, (0, (200.0 * scale) as i32));
         }
         // And so does the Windows clamp in virtual-desktop pixels.
@@ -16560,7 +16640,7 @@ mod tests {
             &monitor,
             None,
             None,
-            panel_window_frame::RefitPalette::Other,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
         );
         assert!(adjusted);
         assert_eq!(placement.position, (0, 200));
@@ -16854,6 +16934,185 @@ mod tests {
         monitors
     }
 
+    /// The Windows palette frame of the hands-on at 8e5746cb (3304 x 2414 at 200%): an 11 px
+    /// invisible resize border left of the visible frame, which is 4 px wider and 4 px taller than
+    /// the client area (content-fit-rule ... visible_edges=VisibleFrameEdges { left: 11, right: 4 }).
+    const WINDOWS_PALETTE_EDGES: panel_window_frame::VisibleFrameEdges =
+        panel_window_frame::VisibleFrameEdges {
+            left: 11,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+
+    #[test]
+    fn windows_toolbar_refits_end_inside_the_work_area_by_their_visible_frame() {
+        // windows-toolbar-clamp-outer-vs-visible-frame: work area (0, 0)-(3304, 2318).
+        let monitors = main_refit_monitors(false);
+        let area = monitors[0].work_area;
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let edges = WINDOWS_PALETTE_EDGES;
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        // Main at visible (50, 2187)-(2666, 2311), Text 100% -> 125%: round 3 gave outer
+        // (24, 2168), visible bottom 2322; it now ends at outer (24, 2164), visible bottom 2318.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((39, 2187), (2612, 120)),
+            None,
+            (3265, 150),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (24, 2164));
+        assert_eq!(edges.rect(fit.position, fit.size), (35, 2164, 3304, 2318));
+        // ChemDraft's move, never saved as the user's position (B9), and kept by a recovery.
+        assert!(memory.is_fitted(&main));
+        assert_eq!(
+            memory.moved(&main, (24, 2164)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((24, 2164), (3265, 150)),
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            edges,
+        );
+        assert_eq!(placement.position, (24, 2164));
+        assert!(!plan.apply);
+        // Text back to 100%: it returns to where it was.
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((24, 2164), (3265, 150)),
+            None,
+            (2612, 120),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (39, 2187));
+        assert!(!memory.is_fitted(&main));
+
+        // The Text toolbar at outer (2100, 2060): judged by its outer origin it ended at outer
+        // (2022, 2050), visible to (3319, 2322); by its visible frame at (2007, 2046), visible to
+        // (3304, 2318), a move that is never saved.
+        let text = "toolset-core-text";
+        for (edges, expected) in [
+            (panel_window_frame::VisibleFrameEdges::NONE, (2022, 2050)),
+            (edges, (2007, 2046)),
+        ] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let fit = content_fit_with_edges(
+                &mut memory,
+                text,
+                edges,
+                at((2100, 2060), (1069, 224)),
+                None,
+                (1282, 268),
+                true,
+                area,
+                None,
+            );
+            assert_eq!(fit.position, expected, "{edges:?}");
+            assert!(memory.is_fitted(text));
+            assert_eq!(
+                memory.moved(text, expected),
+                toolset_fit::FitEventDecision::Skip
+            );
+        }
+        assert_eq!(
+            edges.rect((2007, 2046), (1282, 268)),
+            (2018, 2046, 3304, 2318)
+        );
+        // Ruling kept: parked with its visible frame already past the right edge (outer 2230,
+        // visible to 3314) before it grew, it stays where the user put it.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            text,
+            edges,
+            at((2230, 1828), (1069, 224)),
+            None,
+            (1282, 268),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (2230, 1828));
+        assert!(!memory.is_fitted(text));
+    }
+
+    #[test]
+    fn a_windows_recovery_keeps_a_work_area_wide_main_toolbar_pinned_at_its_visible_left_edge() {
+        // Main with a visible frame exactly the work area's width (client 3300 + 4) at outer -11,
+        // visible 0..3304. The outer-space grip-rail test read it as off screen and moved it to
+        // outer 0, visible 11..3315, 11 px past the right edge.
+        let monitors = main_refit_monitors(false);
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let live = panel_window_frame::Placement {
+            position: (-11, 1828),
+            size: (3300, 150),
+            scale: 2.0,
+        };
+        let recover = |edges| {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            plan_windows_toolset_recovery(
+                &mut memory,
+                &main,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+                false,
+                edges,
+            )
+        };
+        let (placement, plan) = recover(panel_window_frame::VisibleFrameEdges::NONE);
+        assert_eq!(placement.position, (0, 1828));
+        assert!(plan.apply);
+        let (placement, plan) = recover(WINDOWS_PALETTE_EDGES);
+        assert_eq!(placement.position, (-11, 1828));
+        assert!(!plan.apply);
+        // A palette the user parked with its grip rail on screen and its far end past the edge
+        // still keeps its place.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            "toolset-core-text",
+            panel_window_frame::Placement {
+                position: (3000, 1828),
+                size: (1282, 268),
+                scale: 2.0,
+            },
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (3000, 1828));
+        assert!(!plan.apply);
+    }
+
     #[test]
     fn a_windows_main_refit_is_judged_by_its_visible_frame_and_recovery_keeps_the_move() {
         // Windows hands-on of 12-13 (PR #696 at c622dc29, the same screen): Main at visible x 50 is
@@ -16863,7 +17122,12 @@ mod tests {
         let monitors = main_refit_monitors(false);
         let area = monitors[0].work_area;
         let main = toolset_window_label(MAIN_TOOLSET_ID);
-        let edges = panel_window_frame::VisibleFrameEdges { left: 11, right: 4 };
+        let edges = panel_window_frame::VisibleFrameEdges {
+            left: 11,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
         let none = panel_window_frame::VisibleFrameEdges::NONE;
         let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
             position,
@@ -17368,7 +17632,9 @@ mod tests {
                 &monitor,
                 toolbar,
                 Some(panel_window_frame::InsideRule::Opening),
-                panel_window_frame::RefitPalette::Other,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
             );
         remember_windows_creation_fit(memory, label, placement, adjusted, saved, kept_inside_from);
         placement
@@ -17401,7 +17667,9 @@ mod tests {
                 &monitor,
                 Some(main),
                 rule,
-                panel_window_frame::RefitPalette::Other,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
             )
         };
         let (placement, adjusted, kept_inside_from) =
@@ -17687,7 +17955,7 @@ mod tests {
             &monitor,
             None,
             Some(panel_window_frame::InsideRule::Opening),
-            panel_window_frame::RefitPalette::Other,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
         );
         assert_eq!(kept_inside_from, None);
     }
@@ -17704,7 +17972,13 @@ mod tests {
                 toolset_work_area_for_origin(saved, &[(bounds, area)]),
                 Some(area)
             );
-            let (position, _, _) = toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+            let (position, _, _) = toolset_frame_in_work_area(
+                saved,
+                (300.0, 60.0),
+                false,
+                area,
+                panel_window_frame::LogicalFrameEdges::NONE,
+            );
             assert_eq!((position.x, position.y), (x, 200.0));
         }
         // One point further and the rail's right edge leaves the screen.
@@ -17717,6 +17991,7 @@ mod tests {
             (300.0, 60.0),
             false,
             area,
+            panel_window_frame::LogicalFrameEdges::NONE,
         );
         assert_eq!((position.x, position.y), (1140.0, 200.0));
         let monitor = ToolsetMonitor {
@@ -17736,7 +18011,7 @@ mod tests {
             &monitor,
             None,
             None,
-            panel_window_frame::RefitPalette::Other,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
         );
         assert!(!adjusted);
         assert_eq!(placement.position, (1400, 200));
@@ -17775,7 +18050,9 @@ mod tests {
                 &monitors[0],
                 None,
                 None,
-                panel_window_frame::RefitPalette::Other,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
             );
             (placement, adjusted)
         };
@@ -19849,7 +20126,14 @@ mod tests {
         let area = ScreenRect::new(0.0, 24.0, 950.0, 636.0);
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((160.0 * scale) as i32, (104.0 * scale) as i32);
-            let fit = toolset_content_placement(origin, (60.0, 54.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (60.0, 54.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.position, origin);
             assert_eq!(fit.size, ((60.0 * scale) as u32, (54.0 * scale) as u32));
         }
@@ -19864,16 +20148,37 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let physical = |(x, y): (f64, f64)| ((x * scale) as i32, (y * scale) as i32);
             let origin = physical((88.0, 154.0));
-            let fit = toolset_content_placement(origin, (1311.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1311.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             let size = ((1311.0 * scale).ceil() as u32, (85.0 * scale).ceil() as u32);
             assert_eq!(fit.size, size);
             assert_eq!(fit.position, origin);
             // About 1400 px, the Main toolbar with the zoom widget: still its natural width.
-            let fit = toolset_content_placement(origin, (1400.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1400.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, ((1400.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
             // A palette that fits keeps its frame on every platform.
-            let fit = toolset_content_placement(origin, (1180.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1180.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, ((1180.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
         }

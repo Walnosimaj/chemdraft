@@ -323,13 +323,16 @@ pub(super) fn toolset_logical_size(size: (f64, f64), area: ScreenRect) -> (f64, 
 }
 
 /// Where and how large a fixed palette's content fit puts it on a monitor, from its physical outer
-/// origin and its measured content size.
+/// origin and its measured content size. `edges` are the palette window's visible-frame edges
+/// (physical, [`VisibleFrameEdges`]; [`VisibleFrameEdges::NONE`] on macOS and Linux), which the
+/// work-area clamp judges by ([`toolset_position_in_work_area`]).
 pub(super) fn toolset_content_placement(
     position: (i32, i32),
     size: (f64, f64),
     scale: f64,
     area: ScreenRect,
     physical_size: Option<tauri::PhysicalSize<u32>>,
+    edges: VisibleFrameEdges,
 ) -> Placement {
     let position =
         logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
@@ -357,7 +360,8 @@ pub(super) fn toolset_content_placement(
         };
         (width, height, physical)
     };
-    let position = toolset_position_in_work_area(position, width, height, area);
+    let position =
+        toolset_position_in_work_area(position, width, height, area, edges.logical(scale));
     let position = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
     Placement {
         position: (position.x, position.y),
@@ -366,25 +370,47 @@ pub(super) fn toolset_content_placement(
     }
 }
 
+/// The work-area clamp of a fixed palette at outer `position` with a `width` x `height` client area
+/// (logical, like `area`), judged by its VISIBLE frame (`edges`, [`LogicalFrameEdges`]): a palette
+/// whose grip rail can be grabbed keeps its place; any other is moved just far enough that its
+/// visible frame lies inside `area`. The result is an outer position.
+///
+/// windows-toolbar-clamp-outer-vs-visible-frame (1.2.5, Windows 3304 x 2414 at 200%): the outer
+/// origin includes the invisible resize border (11 px left of the visible frame), and the visible
+/// frame is 4 px wider and taller than the client area. Judged by the outer origin with the client
+/// size, a Main toolbar whose visible frame was exactly the work area's width, pinned at outer -11
+/// (visible 0), read as having its grip rail off screen and was moved to outer 0, its visible frame
+/// then 11 px past the right edge; and a toolbar the clamp moved ended at outer 3304 - client,
+/// its visible frame 15 px past the right edge. On macOS and Linux the edges are
+/// [`LogicalFrameEdges::NONE`] and the visible frame is the outer origin with the client size.
+///
+/// A palette whose visible frame is wider than the work area keeps today's placement horizontally
+/// (its outer origin at the work area's left edge; ledger windows-main-toolbar-wider-than-screen,
+/// 1.3); its grip rail is still judged where it is visible.
 pub(super) fn toolset_position_in_work_area(
     position: ToolsetWindowPosition,
     width: f64,
     height: f64,
     area: ScreenRect,
+    edges: LogicalFrameEdges,
 ) -> ToolsetWindowPosition {
     // A palette the user left partly off-screen keeps its place while its grip rail (and the
-    // close control at its top) can still be grabbed.
-    if area.contains_grip_rail(position.x, position.y) {
+    // close control at its top) can still be grabbed, where it is visible.
+    let visible = edges.visible_position(position);
+    if area.contains_grip_rail(visible.x, visible.y) {
         return position;
     }
+    let edges = edges.within_width(width, area.width);
     // Pin oversized palettes to the top-left of the work area. A fixed palette keeps its natural
     // size (owner decision, 1.2.3), so its own size is the minimum.
-    let frame = ScreenRect::new(position.x, position.y, width, height);
+    let visible = edges.visible_position(position);
+    let (width, height) = edges.visible_size((width, height));
+    let frame = ScreenRect::new(visible.x, visible.y, width, height);
     match fit_frame_in_work_area(frame, area, (width, height)) {
-        Some(fitted) => ToolsetWindowPosition {
+        Some(fitted) => edges.outer_position(ToolsetWindowPosition {
             x: fitted.x,
             y: fitted.y,
-        },
+        }),
         None => position,
     }
 }
@@ -474,26 +500,37 @@ pub(super) fn toolset_position_after_rescale(
     ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
 }
 
-/// Where a window's visible frame lies horizontally against its outer origin and client width, in
-/// physical pixels: at outer `x` with client width `w` it is visible from `x + left` to
-/// `x + left + w + right` (the horizontal half of `monitor_query::VisibleFrameInsets`).
+/// Where a window's visible frame lies against its outer origin and client size, in physical
+/// pixels: at outer (`x`, `y`) with client size `w` x `h` it is visible from `x + left` to
+/// `x + left + w + right` and from `y + top` to `y + top + h + bottom` (the physical form of
+/// `monitor_query::VisibleFrameInsets`).
 ///
 /// On Windows the outer position (Tauri's `outer_position`, `GetWindowRect`) includes the invisible
 /// resize border, and the visible border adds a little around the client area: the Main toolbar
 /// at 200% sat at outer x 39 with its visible frame from 50, 3269 px wide around a 3265 px client
-/// area (left 11, right 4). macOS and Linux draw these borderless windows with no separate frame:
-/// [`VisibleFrameEdges::NONE`].
+/// area (left 11, right 4), and at outer y 2168 with its visible frame from 2168, 154 px tall around
+/// a 150 px client area (top 0, bottom 4). macOS and Linux draw these borderless windows with no
+/// separate frame: [`VisibleFrameEdges::NONE`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct VisibleFrameEdges {
     /// From the outer origin to the visible frame's left edge.
     pub left: i32,
+    /// From the outer origin to the visible frame's top edge.
+    pub top: i32,
     /// How much wider the visible frame is than the client area.
     pub right: i32,
+    /// How much taller the visible frame is than the client area.
+    pub bottom: i32,
 }
 
 impl VisibleFrameEdges {
     /// The visible frame is the client area at the outer origin.
-    pub const NONE: Self = Self { left: 0, right: 0 };
+    pub const NONE: Self = Self {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
 
     /// The visible frame's left and right edges (physical, right exclusive) of a window at outer
     /// `x` with client width `width`.
@@ -502,35 +539,162 @@ impl VisibleFrameEdges {
         (left, left + i64::from(self.visible_width(width)))
     }
 
-    /// The visible frame's top-left for a window at outer `position` (only `x` shifts).
-    fn visible_position(self, position: (i32, i32)) -> (i32, i32) {
-        (position.0.saturating_add(self.left), position.1)
+    /// The visible frame (left, top, right, bottom; physical, right and bottom exclusive) of a
+    /// window at outer `position` with client size `size`, for the decision logs.
+    pub fn rect(self, position: (i32, i32), size: (u32, u32)) -> (i64, i64, i64, i64) {
+        let (left, right) = self.span(position.0, size.0);
+        let top = i64::from(position.1) + i64::from(self.top);
+        (
+            left,
+            top,
+            right,
+            top + i64::from(self.visible_height(size.1)),
+        )
+    }
+
+    /// Which frame a decision with these edges judges, for the decision logs: `visible` when the
+    /// window has a frame outside its client area (Windows), `outer` when it has none.
+    pub fn judged(self) -> &'static str {
+        if self == Self::NONE {
+            "outer"
+        } else {
+            "visible"
+        }
+    }
+
+    /// The visible frame's top-left for a window at outer `position`.
+    pub fn visible_position(self, position: (i32, i32)) -> (i32, i32) {
+        (
+            position.0.saturating_add(self.left),
+            position.1.saturating_add(self.top),
+        )
     }
 
     /// The outer position for a visible frame at `visible` ([`Self::visible_position`] undone).
     fn outer_position(self, visible: (i32, i32)) -> (i32, i32) {
-        (visible.0.saturating_sub(self.left), visible.1)
+        (
+            visible.0.saturating_sub(self.left),
+            visible.1.saturating_sub(self.top),
+        )
     }
 
     /// The visible frame's width for a client area `width` wide. An unusable width (0) stays
     /// unusable, and the visible frame is never narrower than one pixel.
     fn visible_width(self, width: u32) -> u32 {
-        if width == 0 {
-            return 0;
+        grown_length(width, self.right)
+    }
+
+    /// The visible frame's height for a client area `height` tall, as [`Self::visible_width`].
+    fn visible_height(self, height: u32) -> u32 {
+        grown_length(height, self.bottom)
+    }
+
+    /// The visible frame's size for a client area of `size`.
+    fn visible_size(self, size: (u32, u32)) -> (u32, u32) {
+        (self.visible_width(size.0), self.visible_height(size.1))
+    }
+
+    /// These edges in logical points at `scale` (the window's), for the logical work-area clamp.
+    /// An unusable scale gives [`LogicalFrameEdges::NONE`].
+    pub fn logical(self, scale: f64) -> LogicalFrameEdges {
+        if !scale.is_finite() || scale <= 0.0 {
+            return LogicalFrameEdges::NONE;
         }
-        let visible = i64::from(width) + i64::from(self.right);
-        u32::try_from(visible.max(1)).unwrap_or(u32::MAX)
+        LogicalFrameEdges {
+            left: f64::from(self.left) / scale,
+            top: f64::from(self.top) / scale,
+            right: f64::from(self.right) / scale,
+            bottom: f64::from(self.bottom) / scale,
+        }
+    }
+
+    /// These edges for a window `width` physical pixels wide (client) on `area` at `scale`: with no
+    /// horizontal edges when its visible frame is wider than the work area, so such a palette
+    /// keeps today's placement horizontally (ledger windows-main-toolbar-wider-than-screen, 1.3).
+    fn within_width(self, width: u32, area: ScreenRect, scale: f64) -> Self {
+        match physical_area_edges(area, scale) {
+            Some((left, right)) if i64::from(self.visible_width(width)) > right - left => Self {
+                left: 0,
+                right: 0,
+                ..self
+            },
+            _ => self,
+        }
     }
 }
 
-/// Which fixed palette a keep-inside move is for ([`fixed_position_after_refit`]).
+/// A client length grown by a frame's `extra` length: an unusable length (0) stays unusable, and the
+/// result is never shorter than one pixel.
+fn grown_length(length: u32, extra: i32) -> u32 {
+    if length == 0 {
+        return 0;
+    }
+    let grown = i64::from(length) + i64::from(extra);
+    u32::try_from(grown.max(1)).unwrap_or(u32::MAX)
+}
+
+/// [`VisibleFrameEdges`] in one monitor's logical points ([`VisibleFrameEdges::logical`]), for the
+/// work-area clamp ([`toolset_position_in_work_area`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct LogicalFrameEdges {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl LogicalFrameEdges {
+    /// The visible frame is the client area at the outer origin (macOS, Linux, and a palette whose
+    /// window is not built yet).
+    pub const NONE: Self = Self {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+
+    fn visible_position(self, position: ToolsetWindowPosition) -> ToolsetWindowPosition {
+        ToolsetWindowPosition {
+            x: position.x + self.left,
+            y: position.y + self.top,
+        }
+    }
+
+    fn outer_position(self, visible: ToolsetWindowPosition) -> ToolsetWindowPosition {
+        ToolsetWindowPosition {
+            x: visible.x - self.left,
+            y: visible.y - self.top,
+        }
+    }
+
+    fn visible_size(self, size: (f64, f64)) -> (f64, f64) {
+        (size.0 + self.right, size.1 + self.bottom)
+    }
+
+    /// As [`VisibleFrameEdges::within_width`], in logical points: no horizontal edges when the
+    /// visible frame of a client area `width` wide is wider than a work area `area_width` wide.
+    fn within_width(self, width: f64, area_width: f64) -> Self {
+        if width + self.right > area_width {
+            Self {
+                left: 0.0,
+                right: 0.0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Which fixed palette a keep-inside move is for ([`fixed_position_after_refit`]), with its
+/// window's visible-frame edges: the keep-inside rule judges every palette's visible frame, not
+/// the outer origin with the client size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RefitPalette {
-    /// The Main toolbar, with its window's visible-frame edges: the keep-inside rule and its
-    /// sideways step judge its visible frame, not the outer origin with the client width.
+    /// The Main toolbar: the keep-inside rule and its sideways step.
     Main(VisibleFrameEdges),
     /// Any other fixed palette: the keep-inside rule alone.
-    Other,
+    Other(VisibleFrameEdges),
 }
 
 impl RefitPalette {
@@ -538,11 +702,10 @@ impl RefitPalette {
         matches!(self, Self::Main(_))
     }
 
-    /// The Main toolbar's visible-frame edges; [`VisibleFrameEdges::NONE`] for any other palette.
+    /// The palette window's visible-frame edges.
     pub fn visible_edges(self) -> VisibleFrameEdges {
         match self {
-            Self::Main(edges) => edges,
-            Self::Other => VisibleFrameEdges::NONE,
+            Self::Main(edges) | Self::Other(edges) => edges,
         }
     }
 }
@@ -568,14 +731,22 @@ impl RefitPalette {
 /// windows-main-toolbar-wider-than-screen, 1.3), and when it is opening (the opening rule already
 /// brings it inside). Other palettes keep the rule alone.
 ///
-/// Main is judged by its VISIBLE frame ([`VisibleFrameEdges`], carried by [`RefitPalette::Main`]):
-/// the rule and the sideways step run with its position and widths shifted from the outer origin
-/// and client width to the visible frame, and the result is shifted back to an outer position.
-/// Round 2 compared the outer origin with the client width: on the Windows hands-on (12-13, same
-/// screen) Main at outer x 39 (visible 50) grew to a 3265 px client area, 39 + 3265 = 3304 read as
-/// fitting, and its visible frame stayed at 50..3319, 15 px past the edge, with nothing moved and
-/// so nothing logged. From its default spot the step stopped at outer 3304 - 3265 = 39, the same
-/// 15 px still hidden. Only the horizontal edges shift: the vertical rule is unchanged.
+/// Every palette is judged by its VISIBLE frame ([`VisibleFrameEdges`], carried by
+/// [`RefitPalette`]): the rule and Main's sideways step run with its position and sizes shifted
+/// from the outer origin and client size to the visible frame, and the result is shifted back to an
+/// outer position. Round 2 compared the outer origin with the client width: on the Windows hands-on
+/// (12-13, same screen) Main at outer x 39 (visible 50) grew to a 3265 px client area, 39 + 3265 =
+/// 3304 read as fitting, and its visible frame stayed at 50..3319, 15 px past the edge, with nothing
+/// moved and so nothing logged. Round 3 (8e5746cb) shifted Main's horizontal edges only: Main at
+/// visible (50, 2187)-(2666, 2311), grown by Text 100% -> 125% to a 3265 x 150 client area, moved to
+/// outer y 2318 - 150 = 2168, its visible frame (35, 2168)-(3304, 2322) 4 px past the work area's
+/// bottom (2318); it now moves to outer y 2164, visible bottom 2318. Other palettes still judged the
+/// outer origin and client size, so a toolbar the rule moved left ended at outer 3304 - client, its
+/// visible frame 15 px past the right edge (windows-toolbar-clamp-outer-vs-visible-frame).
+///
+/// A palette other than Main whose visible frame is wider than the work area keeps today's
+/// placement horizontally (its outer origin judged, [`VisibleFrameEdges::within_width`]); Main
+/// already judged its visible frame there, and still does.
 ///
 /// Arguments and result as for [`toolset_position_after_rescale`]; `placement.position` is the
 /// position the palette gets when this returns `None`.
@@ -587,31 +758,31 @@ pub(super) fn fixed_position_after_refit(
     toolbar: Option<ScreenRect>,
     palette: RefitPalette,
 ) -> Option<(i32, i32)> {
-    let RefitPalette::Main(edges) = palette else {
-        return toolset_position_after_rescale(position, rule, placement, area, toolbar);
+    let edges = match palette {
+        RefitPalette::Main(edges) => edges,
+        RefitPalette::Other(edges) => edges.within_width(placement.size.0, area, placement.scale),
     };
-    // Everything below is in the visible frame's space, horizontally.
+    // Everything below is in the visible frame's space.
     let position = edges.visible_position(position);
     let rule = match rule {
-        InsideRule::Rescaled((width, height)) => {
-            InsideRule::Rescaled((edges.visible_width(width), height))
-        }
+        InsideRule::Rescaled(size) => InsideRule::Rescaled(edges.visible_size(size)),
         InsideRule::Opening => InsideRule::Opening,
     };
     let placement = Placement {
         position: edges.visible_position(placement.position),
-        size: (edges.visible_width(placement.size.0), placement.size.1),
+        size: edges.visible_size(placement.size),
         scale: placement.scale,
     };
     let moved = toolset_position_after_rescale(position, rule, &placement, area, toolbar);
     let moved = match rule {
         InsideRule::Rescaled(previous)
-            if inside_horizontally_before_rescale(
-                position.0,
-                previous.0,
-                placement.scale,
-                area,
-            ) =>
+            if palette.is_main()
+                && inside_horizontally_before_rescale(
+                    position.0,
+                    previous.0,
+                    placement.scale,
+                    area,
+                ) =>
         {
             let start = moved.unwrap_or(placement.position);
             main_toolbar_x_inside(start.0, placement.size.0, placement.scale, area)
@@ -1791,6 +1962,7 @@ mod tests {
             2.0,
             rescale_area(),
             Some(tauri::PhysicalSize::new(1282, 268)),
+            VisibleFrameEdges::NONE,
         );
         assert_eq!(fit, rescaled_text_toolbar((400, 1800)));
     }
@@ -1817,6 +1989,7 @@ mod tests {
             2.0,
             area,
             Some(tauri::PhysicalSize::new(size.0, size.1)),
+            palette.visible_edges(),
         );
         assert_eq!(placement.size, size);
         fixed_position_after_refit(position, rule, &placement, area, None, palette)
@@ -1831,6 +2004,7 @@ mod tests {
             2.0,
             main_refit_area(),
             Some(tauri::PhysicalSize::new(size.0, size.1)),
+            VisibleFrameEdges::NONE,
         )
         .position
     }
@@ -1879,11 +2053,21 @@ mod tests {
         );
         // Every other toolbar keeps the rule and the clamp as they were.
         assert_eq!(
-            refit_main((50, -40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Other),
+            refit_main(
+                (50, -40),
+                MAIN_BEFORE,
+                MAIN_GROWN,
+                RefitPalette::Other(VisibleFrameEdges::NONE)
+            ),
             clamped
         );
         assert_eq!(
-            refit_main((50, 2300), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Other),
+            refit_main(
+                (50, 2300),
+                MAIN_BEFORE,
+                MAIN_GROWN,
+                RefitPalette::Other(VisibleFrameEdges::NONE)
+            ),
             (35, 2164)
         );
     }
@@ -1892,7 +2076,12 @@ mod tests {
     /// origin sits 11 px left of its visible frame (the invisible resize border), and the visible
     /// frame is 4 px wider than its client area. Text 100% -> 125%: client 2612 x 120 -> 3265 x 150
     /// (visible 2616 x 124 -> 3269 x 154).
-    const WINDOWS_MAIN_EDGES: VisibleFrameEdges = VisibleFrameEdges { left: 11, right: 4 };
+    const WINDOWS_MAIN_EDGES: VisibleFrameEdges = VisibleFrameEdges {
+        left: 11,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
     const WINDOWS_MAIN: RefitPalette = RefitPalette::Main(WINDOWS_MAIN_EDGES);
     const WINDOWS_MAIN_BEFORE: InsideRule = InsideRule::Rescaled((2612, 120));
     const WINDOWS_MAIN_GROWN: (u32, u32) = (3265, 150);
@@ -2031,6 +2220,7 @@ mod tests {
                 2.0,
                 main_refit_area(),
                 Some(tauri::PhysicalSize::new(wide.0, wide.1)),
+                VisibleFrameEdges::NONE,
             );
             let today = toolset_position_after_rescale(
                 position,
@@ -2088,6 +2278,7 @@ mod tests {
             2.0,
             main_refit_area(),
             Some(tauri::PhysicalSize::new(MAIN_GROWN.0, MAIN_GROWN.1)),
+            VisibleFrameEdges::NONE,
         );
         assert_eq!(
             fixed_position_after_refit(
@@ -2106,5 +2297,273 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// Round 3's edges (8e5746cb): Main's horizontal edges only, its vertical rule judging the
+    /// outer origin with the client height.
+    const ROUND3_MAIN_EDGES: VisibleFrameEdges = VisibleFrameEdges {
+        left: 11,
+        right: 4,
+        ..VisibleFrameEdges::NONE
+    };
+
+    #[test]
+    fn a_refit_windows_main_toolbar_ends_inside_the_work_area_bottom_by_its_visible_frame() {
+        // windows-toolbar-clamp-outer-vs-visible-frame, Windows hands-on at 8e5746cb (3304 x 2414
+        // at 200%, work area (0, 0)-(3304, 2318)): Main at visible (50, 2187)-(2666, 2311) at Text
+        // 100%, outer (39, 2187) with a 2612 x 120 client area.
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect((39, 2187), (2612, 120)),
+            (50, 2187, 2666, 2311)
+        );
+        // Text 125%: round 3 moved it to outer (24, 2168), 2168 + 150 = 2318 by its client height,
+        // and its visible frame ran to 2322, 4 px past the bottom (the content-fit-rule line's
+        // position=(24, 2168)).
+        let round3 = refit_main(
+            (39, 2187),
+            WINDOWS_MAIN_BEFORE,
+            WINDOWS_MAIN_GROWN,
+            RefitPalette::Main(ROUND3_MAIN_EDGES),
+        );
+        assert_eq!(round3, (24, 2168));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(round3, WINDOWS_MAIN_GROWN),
+            (35, 2168, 3304, 2322)
+        );
+        // Judged by its visible frame on both axes, it ends exactly inside: visible bottom 2318.
+        let moved = refit_main(
+            (39, 2187),
+            WINDOWS_MAIN_BEFORE,
+            WINDOWS_MAIN_GROWN,
+            WINDOWS_MAIN,
+        );
+        assert_eq!(moved, (24, 2164));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(moved, WINDOWS_MAIN_GROWN),
+            (35, 2164, 3304, 2318)
+        );
+        // Already inside by its visible frame: it stays.
+        assert_eq!(
+            refit_main(
+                (24, 2164),
+                WINDOWS_MAIN_BEFORE,
+                WINDOWS_MAIN_GROWN,
+                WINDOWS_MAIN
+            ),
+            (24, 2164)
+        );
+        // Its visible bottom already 10 px past the work area before it grew (2204 + 124 = 2328):
+        // the user left it there, so it keeps its height (owner ruling), as round 3 did; only
+        // Main's sideways step brings its right edge inside (visible 35..3304).
+        assert_eq!(
+            refit_main(
+                (39, 2204),
+                WINDOWS_MAIN_BEFORE,
+                WINDOWS_MAIN_GROWN,
+                WINDOWS_MAIN
+            ),
+            (24, 2204)
+        );
+    }
+
+    /// Another toolbar on the same Windows screen (the Text toolbar, Text 100% -> 125%: client
+    /// 1069 x 224 -> 1282 x 268), whose window has the same frame as Main's.
+    const WINDOWS_TEXT: RefitPalette = RefitPalette::Other(WINDOWS_MAIN_EDGES);
+    const TEXT_BEFORE: InsideRule = InsideRule::Rescaled((1069, 224));
+    const TEXT_GROWN: (u32, u32) = (1282, 268);
+
+    #[test]
+    fn a_refit_windows_toolbar_other_than_main_is_judged_by_its_visible_frame() {
+        // Outer (2100, 2060), visible (2111, 2060)-(3184, 2288): inside before it grew. Judged by
+        // the outer origin with the client size, the rule moved it to outer (2022, 2050): outer
+        // plus client ends at 3304 x 2318, but its visible frame ran 15 px past the right edge and
+        // 4 px past the bottom.
+        let outer = refit_main(
+            (2100, 2060),
+            TEXT_BEFORE,
+            TEXT_GROWN,
+            RefitPalette::Other(VisibleFrameEdges::NONE),
+        );
+        assert_eq!(outer, (2022, 2050));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(outer, TEXT_GROWN),
+            (2033, 2050, 3319, 2322)
+        );
+        // By its visible frame it ends exactly inside the work area.
+        let moved = refit_main((2100, 2060), TEXT_BEFORE, TEXT_GROWN, WINDOWS_TEXT);
+        assert_eq!(moved, (2007, 2046));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(moved, TEXT_GROWN),
+            (2018, 2046, 3304, 2318)
+        );
+        // Ruling kept: parked at outer 2230, its visible frame already ran to 3314, 10 px past the
+        // edge, before it grew (outer plus client, 3299, read as inside and moved it). It stays.
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect((2230, 1828), (1069, 224)),
+            (2241, 1828, 3314, 2056)
+        );
+        assert_eq!(
+            refit_main((2230, 1828), TEXT_BEFORE, TEXT_GROWN, WINDOWS_TEXT),
+            (2230, 1828)
+        );
+        assert_eq!(
+            refit_main(
+                (2230, 1828),
+                TEXT_BEFORE,
+                TEXT_GROWN,
+                RefitPalette::Other(VisibleFrameEdges::NONE)
+            ),
+            (2022, 1828)
+        );
+        // Opening: moved inside by its visible frame too.
+        let placement = toolset_content_placement(
+            (2100, 2060),
+            (641.0, 134.0),
+            2.0,
+            main_refit_area(),
+            Some(tauri::PhysicalSize::new(TEXT_GROWN.0, TEXT_GROWN.1)),
+            WINDOWS_MAIN_EDGES,
+        );
+        assert_eq!(
+            fixed_position_after_refit(
+                placement.position,
+                InsideRule::Opening,
+                &placement,
+                main_refit_area(),
+                None,
+                WINDOWS_TEXT
+            ),
+            Some((2007, 2046))
+        );
+    }
+
+    #[test]
+    fn a_refit_windows_toolbar_wider_than_the_work_area_keeps_todays_placement() {
+        // A toolbar other than Main 3400 px wide on the 3304 px work area: the rule pins its outer
+        // origin to the left edge, as it did, whatever its visible frame.
+        let wide = (3400, 150);
+        let before = InsideRule::Rescaled((2720, 120));
+        for position in [(50, 40), (50, -40), (-30, 40), (39, 2204)] {
+            assert_eq!(
+                refit_main(
+                    position,
+                    before,
+                    wide,
+                    RefitPalette::Other(WINDOWS_MAIN_EDGES)
+                ),
+                refit_main(
+                    position,
+                    before,
+                    wide,
+                    RefitPalette::Other(VisibleFrameEdges::NONE)
+                ),
+                "{position:?}"
+            );
+        }
+        assert_eq!(
+            refit_main(
+                (50, 40),
+                before,
+                wide,
+                RefitPalette::Other(WINDOWS_MAIN_EDGES)
+            ),
+            (0, 40)
+        );
+        // And the work-area clamp, its grip rail off the top: outer origin at the left edge.
+        let clamp = |edges| {
+            toolset_content_placement(
+                (50, -40),
+                (1700.0, 75.0),
+                2.0,
+                main_refit_area(),
+                Some(tauri::PhysicalSize::new(wide.0, wide.1)),
+                edges,
+            )
+            .position
+        };
+        assert_eq!(clamp(WINDOWS_MAIN_EDGES), (0, 0));
+        assert_eq!(clamp(VisibleFrameEdges::NONE), (0, 0));
+    }
+
+    #[test]
+    fn the_windows_work_area_clamp_judges_the_visible_frame() {
+        let clamp = |position, size: (u32, u32), edges| {
+            toolset_content_placement(
+                position,
+                (f64::from(size.0) / 2.0, f64::from(size.1) / 2.0),
+                2.0,
+                main_refit_area(),
+                Some(tauri::PhysicalSize::new(size.0, size.1)),
+                edges,
+            )
+            .position
+        };
+        // A Main toolbar whose visible frame is exactly the work area's width (client 3300 + 4),
+        // pinned at outer -11, visible 0..3304. Judged by its outer origin its grip rail read as off
+        // screen and it moved to outer 0, visible 11..3315, 11 px past the right edge.
+        assert_eq!(
+            clamp((-11, 1828), (3300, 150), VisibleFrameEdges::NONE),
+            (0, 1828)
+        );
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect((0, 1828), (3300, 150)),
+            (11, 1828, 3315, 1982)
+        );
+        // Its grip rail is visible from x 0: it stays.
+        assert_eq!(
+            clamp((-11, 1828), (3300, 150), WINDOWS_MAIN_EDGES),
+            (-11, 1828)
+        );
+        // And a later rescale fit at that size leaves it there.
+        assert_eq!(
+            refit_main(
+                (-11, 1828),
+                InsideRule::Rescaled((3300, 150)),
+                (3300, 150),
+                WINDOWS_MAIN
+            ),
+            (-11, 1828)
+        );
+        // A toolbar the clamp moves (its grip rail above the work area): by the outer origin it
+        // ended at outer 3304 - 1282 = 2022, visible to 3319; by the visible frame at 2007, visible
+        // to 3304.
+        assert_eq!(
+            clamp((2100, -40), TEXT_GROWN, VisibleFrameEdges::NONE),
+            (2022, 0)
+        );
+        assert_eq!(
+            clamp((2100, -40), TEXT_GROWN, WINDOWS_MAIN_EDGES),
+            (2007, 0)
+        );
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect((2007, 0), TEXT_GROWN),
+            (2018, 0, 3304, 272)
+        );
+        // Below the work area: by the visible frame it ends at the bottom, 2318.
+        assert_eq!(
+            clamp((400, 2400), TEXT_GROWN, WINDOWS_MAIN_EDGES),
+            (400, 2046)
+        );
+        assert_eq!(
+            clamp((400, 2400), TEXT_GROWN, VisibleFrameEdges::NONE),
+            (400, 2050)
+        );
+        // A palette the user parked with its grip rail on screen keeps its place, past the edge.
+        assert_eq!(
+            clamp((3000, 1828), TEXT_GROWN, WINDOWS_MAIN_EDGES),
+            (3000, 1828)
+        );
+    }
+
+    #[test]
+    fn visible_frame_edges_without_a_frame_are_the_outer_origin_and_client_size() {
+        // macOS and Linux: nothing shifts, and the logs say the outer frame was judged.
+        let none = VisibleFrameEdges::NONE;
+        assert_eq!(none.rect((39, 2187), (2612, 120)), (39, 2187, 2651, 2307));
+        assert_eq!(none.judged(), "outer");
+        assert_eq!(WINDOWS_MAIN_EDGES.judged(), "visible");
+        assert_eq!(none.logical(2.0), LogicalFrameEdges::NONE);
+        assert_eq!(WINDOWS_MAIN_EDGES.logical(0.0), LogicalFrameEdges::NONE);
+        assert_eq!(WINDOWS_MAIN_EDGES.visible_position((-11, 1828)), (0, 1828));
     }
 }
