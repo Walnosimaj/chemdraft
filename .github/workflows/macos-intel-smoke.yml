@@ -82,6 +82,14 @@ jobs:
           pnpm smoke:engine3d-real-structure
           pnpm smoke:engine3d-hold-steady
           pnpm smoke:engine3d-anneal-energy
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
       - name: Build unsigned Intel app only (no DMG)
         env:
           # Stable resource/product layout for inspection; no stable app is installed or launched.

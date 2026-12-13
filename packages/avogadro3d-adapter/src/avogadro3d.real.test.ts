@@ -13,6 +13,9 @@ const {
   readInputLines,
   stdoutLines
 } = conformance;
+const smoke = await import(new URL("../../../scripts/engine3d-smoke-lib.mjs", import.meta.url).href);
+// How far the module may sit from a native, from the conformance bounds.json.
+const { b, be } = smoke.readModuleBounds();
 
 type Message = Record<string, any>;
 type Run = { stdout: string; diagnostics: string; buildInfo: string };
@@ -36,8 +39,8 @@ function expectExactFields(name: string, stdout: string): void {
     const golden = readGolden(triple, name)!.stdout;
     const reference = commitEngine(golden);
     const problems = compareTranscripts(golden, stdout, {
-      b: Infinity,
-      be: Infinity,
+      b,
+      be,
       ...(reference ? { engine: { reference, candidate: wasmEngine } } : {})
     });
     expect(problems, `${name} vs ${triple}:\n${problems.map((problem: Message) => problem.message).join("\n")}`).toEqual([]);

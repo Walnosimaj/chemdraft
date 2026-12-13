@@ -42,6 +42,15 @@ jobs:
 
       - run: pnpm vitest run
 
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
+
       - name: Release and build tooling tests
         env:
           NODE_OPTIONS: --no-experimental-strip-types
@@ -182,6 +191,15 @@ jobs:
       - run: pnpm audit:engine3d-module
 
       - run: pnpm vitest run
+
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
 
       - name: Release and build tooling tests
         env:
