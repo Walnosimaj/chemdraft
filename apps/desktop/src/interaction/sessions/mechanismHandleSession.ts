@@ -1,10 +1,10 @@
 /**
  * The arrow edit: dragging one round handle of an electron push arrow moves that control point.
- * Moved as identical text from the main window (stage 2 pilot). The window keeps the slot, the three
+ * Moved as identical text from the main window (stage 2 pilot). The window keeps the slot, the four
  * useCallback shells and their dependency arrays, and passes in what each body reads, under the same
  * names. Nothing here is module-level state: every value belongs to the window that passes it.
  * `binding` holds the showing tab's id and the press target, both fixed at the press, passed for
- * the next release; no body reads it.
+ * the next release; no body reads it. Cancellation stays in the window's shared pointer-gesture path.
  */
 import type { ChemDraftDocument } from "@chemdraft/chem-core";
 import type { PointerEvent } from "react";

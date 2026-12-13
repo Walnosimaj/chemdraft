@@ -4,8 +4,9 @@ import { ensureRdkit, resetRdkitForTesting } from "../../../../packages/rdkit-ad
 import { installDomRdkitLoader } from "./rdkitIdentity";
 import { stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { inspectStructureInWorker } from "../depiction2d/identityInspect";
-import { ALL_SESSION_DRIVERS, HANDLE_AND_DRAW_SESSION_DRIVERS, MORE_SESSION_DRIVERS, PRECEDENT_SESSION_DRIVERS,
-  SESSION_PLATFORMS, moleculeIdentity, mountSessionHost, runSessionDriverContract, sessionDriver } from "./sessionDrivers";
+import { ALL_SESSION_DRIVERS, HANDLE_AND_DRAW_SESSION_DRIVERS, HELD_GESTURE_UNDO_STATUS, MORE_SESSION_DRIVERS,
+  PRECEDENT_SESSION_DRIVERS, SESSION_PLATFORMS, moleculeIdentity, mountSessionHost, runSessionDriverContract,
+  sessionDriver } from "./sessionDrivers";
 
 beforeAll(async () => { installDomRdkitLoader(); await ensureRdkit(); });
 afterAll(() => resetRdkitForTesting());
@@ -22,8 +23,10 @@ it("registers all thirty unique drivers in order", () => {
 describe.each(SESSION_PLATFORMS)("more session drivers (%s)", platform => {
   describe("contract", () => {
   for (const driver of MORE_SESSION_DRIVERS) {
-    it(driver.pinnedDefect ? `${driver.id} (${driver.pinnedDefect}, defect, pinned)` : driver.id, async () => {
-      const result = await runSessionDriverContract(driver, platform);
+    // Regression for undo-drag-guard-coverage-gaps: the table contract now expects held Undo refusal.
+    const contractDriver = driver.id === "table-column-drag" ? { ...driver, holdsUndo: true, pinnedDefect: undefined } : driver;
+    it(contractDriver.pinnedDefect ? `${driver.id} (${contractDriver.pinnedDefect}, defect, pinned)` : driver.id, async () => {
+      const result = await runSessionDriverContract(contractDriver, platform);
       expect(result.platform).toBe(platform);
       if (driver.id === "mechanism-arrow-draw" || driver.id === "bond-edit") {
         const before = result.doc0.pages[0].objects.find(object => object.type === "molecule");
@@ -148,8 +151,7 @@ describe.each(SESSION_PLATFORMS)("more session drivers (%s)", platform => {
       await host.command("edit.redo"); expect(host.status()).toBe("Redid Resize column");
     } finally { await host.dispose(); }
   });
-  // History replaces the table, dropping the resizers' drag state while pointer capture survives until pointerup.
-  it("table-column-drag held Undo (undo-drag-guard-coverage-gaps, defect, pinned)", async () => {
+  it("table-column-drag held Undo is refused and works after release (undo-drag-guard-coverage-gaps, fixed)", async () => {
     const driver = sessionDriver("table-column-drag");
     const host = await mountSessionHost({ document: driver.document(), platform, tool: driver.tool });
     try {
@@ -168,31 +170,65 @@ describe.each(SESSION_PLATFORMS)("more session drivers (%s)", platform => {
       expect(await host.historyStacks({ past: 1, future: 0 })).toEqual({ past: [original], future: [] });
       const gesture = await driver.begin(host);
       const owner = gesture.captureOwner();
-      const releasesBefore = host.captures.releases.length;
       expect((owner as HTMLElement).style.left).toBe("137px");
+
+      // Regression for undo-drag-guard-coverage-gaps: history stays on the edited table throughout the hold.
       await host.command("edit.undo");
       expect(gesture.captureOwner()).toBe(owner);
-      expect(host.captures.releases).toHaveLength(releasesBefore);
-      expect(host.document()).toEqual(original); expect(table().headerRowCount).toBe(0);
+      expect(host.document()).toBe(edited); expect(table().headerRowCount).toBe(1);
       expect(table().columns[0].width).toEqual({ mode: "fixed", px: 100 });
-      expect((owner as HTMLElement).style.left).toBe("97px");
-      expect(host.status()).toBe("Undid Set header rows"); expect(host.dirty()).toBe(true);
-      expect(host.canUndo()).toBe(false); expect(host.canRedo()).toBe(true);
-      const events: Array<{ target: EventTarget | null; pointerId: number; x: number; y: number }> = [];
-      const listener = (event: Event) => { const pointer = event as PointerEvent;
-        events.push({ target: event.target, pointerId: pointer.pointerId, x: pointer.clientX, y: pointer.clientY }); };
-      window.addEventListener("pointerup", listener, true);
-      try { await gesture.release(); } finally { window.removeEventListener("pointerup", listener, true); }
-      expect(events).toEqual([{ target: owner, pointerId: gesture.pointerId, x: 240, y: 100 }]);
-      expect(host.captures.implicitDrops).toContainEqual({ element: owner, pointerId: gesture.pointerId, cause: "pointerup" });
-      expect(host.captures.releases.slice(releasesBefore)).toEqual([]);
-      expect(gesture.captureOwner()).toBeUndefined(); expect(host.document()).toEqual(original);
-      expect(host.status()).toBe("Undid Set header rows"); expect(host.dirty()).toBe(true);
-      expect(await host.historyStacks({ past: 0, future: 1 })).toEqual({ past: [], future: [edited] });
-      await host.command("edit.redo");
+      expect((owner as HTMLElement).style.left).toBe("137px");
+      expect(host.status()).toBe(HELD_GESTURE_UNDO_STATUS); expect(host.dirty()).toBe(true);
+      expect(host.canUndo()).toBe(true); expect(host.canRedo()).toBe(false);
+
+      await gesture.release();
+      expect(gesture.captureOwner()).toBeUndefined();
+      expect(table().columns[0].width).toEqual({ mode: "fixed", px: 140 });
+      expect(host.status()).toBe("Resize column");
+      expect(await host.historyStacks({ past: 2, future: 0 })).toEqual({ past: [edited, original], future: [] });
+      await host.command("edit.undo");
       expect(host.document()).toEqual(edited); expect(table().columns[0].width).toEqual({ mode: "fixed", px: 100 });
-      expect(host.status()).toBe("Redid Set header rows"); expect(host.dirty()).toBe(true);
-      expect(await host.historyStacks({ past: 1, future: 0 })).toEqual({ past: [original], future: [] });
+      expect(host.status()).toBe("Undid Resize column"); expect(host.canRedo()).toBe(true);
+      await host.command("edit.redo");
+      expect(table().columns[0].width).toEqual({ mode: "fixed", px: 140 });
+      expect(host.status()).toBe("Redid Resize column");
+    } finally { await host.dispose(); }
+  });
+
+  it("table-column-drag idle press refuses Undo and releases it afterward (undo-drag-guard-coverage-gaps, fixed)", async () => {
+    const driver = sessionDriver("table-column-drag");
+    const host = await mountSessionHost({ document: driver.document(), platform, tool: driver.tool });
+    try {
+      const original = host.document();
+      await host.command("table.headerRows.1");
+      const edited = host.document();
+      const table = edited.pages[0].objects.find(item => item.type === "table");
+      if (!table || table.type !== "table") throw new Error("Expected table.");
+      const handle = host.container.querySelector<HTMLElement>(`[data-table-column-resizer="${table.columns[0].id}"]`);
+      if (!handle) throw new Error("Expected column resizer.");
+      await host.pointer(handle, "pointerdown", { x: 200, y: 100 }, 1);
+      expect(host.captures.owner(1)).toBe(handle);
+      expect(handle.style.left).toBe("97px");
+
+      // Regression for undo-drag-guard-coverage-gaps: onHold covers the press before any preview renders.
+      await host.command("edit.undo");
+      expect(host.status()).toBe(HELD_GESTURE_UNDO_STATUS);
+      expect(host.document()).toBe(edited);
+      expect(host.canUndo()).toBe(true); expect(host.canRedo()).toBe(false);
+      expect(host.captures.owner(1)).toBe(handle);
+      await host.command("table.headerRows.0");
+      expect(host.status()).toBe(HELD_GESTURE_UNDO_STATUS);
+      expect(host.document()).toBe(edited);
+      expect(host.captures.owner(1)).toBe(handle);
+
+      await host.pointerToOwner("pointerup", { x: 200, y: 100 }, 1);
+      await host.flushFrames();
+      expect(host.captures.owner(1)).toBeUndefined();
+      expect(host.document()).toBe(edited);
+      await host.command("edit.undo");
+      expect(host.status()).toBe("Undid Set header rows");
+      expect(host.document()).toEqual(original);
+      expect(host.canUndo()).toBe(false); expect(host.canRedo()).toBe(true);
     } finally { await host.dispose(); }
   });
 });
