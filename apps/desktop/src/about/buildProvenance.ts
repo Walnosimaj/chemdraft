@@ -253,6 +253,11 @@ export function buildAboutProvenance(): AboutProvenance & {
       noticeCoverage.set(heading, "Unused by the shipped model");
       continue;
     }
+    if (heading.startsWith("Avogadro 3D module: ")) {
+      // A-08b replaces this with one alias per heading when it builds the module into the app.
+      noticeCoverage.set(heading, "Not bundled yet");
+      continue;
+    }
     const trainingSet = body.match(/^(https:\/\/\S+) -- (.+)$/);
     if (trainingSet) {
       const license = trainingSet[2]!.split(",")[0]!;

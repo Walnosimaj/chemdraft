@@ -51,11 +51,14 @@ target_compile_options(avogadro3d PRIVATE
 target_link_libraries(avogadro3d PRIVATE Avogadro::Calc Avogadro::Core)
 
 # Single-threaded (no -pthread, so no SharedArrayBuffer or cross-origin isolation), no file system,
-# memory that grows to 2 GB like IsoSpec's, and a loader shaped like initRDKitModule/initIsoSpecModule.
+# no runtime-generated Embind JavaScript, memory that grows to 2 GB like IsoSpec's, and a loader
+# shaped like initRDKitModule/initIsoSpecModule.
 target_link_options(avogadro3d PRIVATE
   -O3
   -fwasm-exceptions
   --bind
+  -sDYNAMIC_EXECUTION=0
+  -sEMBIND_AOT=1
   -sMODULARIZE=1
   -sEXPORT_NAME=initAvogadro3dModule
   -sALLOW_MEMORY_GROWTH=1
