@@ -9304,10 +9304,15 @@ export function MainWindow({
       return false;
     }
 
-    setTextStyleDefaults((current) => nativeTextStyleFromObjectStyle({
-      ...current,
-      ...stylePatch
-    }));
+    // Formatting selected letters is for those letters only; it must not carry into the next new text
+    // box (bold-carries-to-next-text-box). Whole-box formatting, and formatting with no text selected,
+    // still sets the insertion default (owner decision, 1.2.5).
+    if (!(selected && hasSelectedTextRange)) {
+      setTextStyleDefaults((current) => nativeTextStyleFromObjectStyle({
+        ...current,
+        ...stylePatch
+      }));
+    }
 
     try {
       const tableFontResult = applyTableFontCommand(currentDocument, commandId);

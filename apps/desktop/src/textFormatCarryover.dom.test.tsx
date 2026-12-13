@@ -3,9 +3,10 @@
 //
 // (b) Formatting carries over: bolding a selection in one text box makes the NEXT new text box
 //     bold at the object level (style.fontWeight 700), although no letter in it was bolded.
-//     Cause: the text-style command handler in MainWindow.tsx writes every resolved patch into
-//     `textStyleDefaults` (setTextStyleDefaults, before it knows what the patch targets), and a
+//     Cause: the text-style command handler in MainWindow.tsx wrote every resolved patch into
+//     `textStyleDefaults` (setTextStyleDefaults, before it knew what the patch targets), and a
 //     Text-tool click inserts the next box with `insertNativeTextObject(..., textStyleDefaults)`.
+//     Fixed: a change to selected letters no longer sets the defaults; whole-box Bold still does.
 // (a) The Bold button does not follow the caret: `currentToolbarTextStyle` reads the object's
 //     style for a collapsed caret (only a range reads the runs), while x2 and x² read
 //     `textScriptForTypingAt` at the caret.
@@ -78,24 +79,24 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     return created;
   };
 
-  // Ledger (b): object-level fontWeight 700 carried into the next new box. Reproduces: the
-  // handler's setTextStyleDefaults runs for a range bold too, so the defaults turn bold.
-  it.fails("(b) a range bolded in one box does not make the next new box bold", async () => {
+  // Ledger (b): object-level fontWeight 700 used to carry into the next new box, because the
+  // handler's setTextStyleDefaults ran for a range bold too.
+  it("(b) a range bolded in one box does not make the next new box bold", async () => {
     await boldFirstLetter();
     const created = await placeNewBox();
     expect(created.style.fontWeight ?? 400).toBeLessThan(600);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   // Ledger (b), as the tester sees it: the new box opens for editing with Bold already lit.
-  it.fails("(b) after a range bold, the next new box opens with Bold unlit", async () => {
+  it("(b) after a range bold, the next new box opens with Bold unlit", async () => {
     await boldFirstLetter();
     await placeNewBox();
     expect(boldLit()).toBe(false);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   // Control: Bold with a collapsed caret bolds the WHOLE box, and that also sets the insertion
-  // default today. Recorded, not judged: a fix for (b) should decide whether this stays.
-  it("(b) control: a whole-object bold also sets the insertion default today", async () => {
+  // default (owner decision, 1.2.5: whole-box Bold keeps setting it).
+  it("(b) control: a whole-object bold also sets the insertion default", async () => {
     await h.mount("HO", { width: 200, mode: "auto" });
     await caretAt(2, "End");
     await command("text.bold");
