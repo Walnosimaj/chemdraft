@@ -8078,13 +8078,15 @@ fn resize_toolset_window(
         windows_activation_log::frame_set(window.label(), "toolbar content fit", "pixels", || {
             (placement.position, placement.size)
         });
-        window.set_size(target).map_err(|error| error.to_string())?;
-        refresh_toolset_webview_bounds(webview);
-        return Ok(Some(target));
+        let frame = window.set_size(target).map_err(|error| error.to_string());
+        return toolset_fit::content_fit_result(
+            frame,
+            || refresh_toolset_webview_bounds(webview),
+            target,
+        );
     }
-    panel_full_size::apply(&window, placement, "toolbar content fit")?;
-    refresh_toolset_webview_bounds(webview);
-    Ok(Some(target))
+    let frame = panel_full_size::apply(&window, placement, "toolbar content fit");
+    toolset_fit::content_fit_result(frame, || refresh_toolset_webview_bounds(webview), target)
 }
 
 /// What a content fit (resize_toolset_window) reads from the fit memory for a palette.
@@ -8240,13 +8242,20 @@ fn remember_toolset_content_fit(
 /// Wry resizes the controller from the parent's WM_SIZE with an asynchronous host move; this sets
 /// the host window and the controller bounds to the parent's client rect synchronously, then tells
 /// WebView2 its parent changed.
+///
+/// A refresh that fails fails the content fit (toolset_fit::content_fit_result), so the renderer
+/// retries the fit rather than verifying a toolbar whose painted content is still clipped.
 #[cfg(windows)]
-fn refresh_toolset_webview_bounds(webview: &tauri::Webview) {
+fn refresh_toolset_webview_bounds(webview: &tauri::Webview) -> Result<(), String> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetParent, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     };
     let label = webview.label().to_string();
+    // with_webview runs the closure before returning when called on the UI thread, as this
+    // synchronous command is; the closure reports its result here.
+    let reported = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let report = std::sync::Arc::clone(&reported);
     if let Err(error) = webview.with_webview(move |platform| {
         let controller = platform.controller();
         let mut host = HWND::default();
@@ -8285,20 +8294,34 @@ fn refresh_toolset_webview_bounds(webview: &tauri::Webview) {
                     controller.NotifyParentWindowPositionChanged()
                 })
         };
-        if let Err(error) = result {
-            eprintln!("Could not refresh the WebView2 bounds for {label}: {error}");
-        }
+        let result = result.map_err(|error| {
+            let message = format!("Could not refresh the WebView2 bounds for {label}: {error}");
+            eprintln!("{message}");
+            message
+        });
+        *report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
     }) {
-        eprintln!(
+        let message = format!(
             "Could not reach the WebView2 controller for {}: {error}",
             webview.label()
         );
+        eprintln!("{message}");
+        return Err(message);
     }
+    let reported = reported
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    toolset_fit::webview_refresh_outcome(reported)
 }
 
 /// WebView2 only: other webviews follow their window's size natively.
 #[cfg(not(windows))]
-fn refresh_toolset_webview_bounds(_webview: &tauri::Webview) {}
+fn refresh_toolset_webview_bounds(_webview: &tauri::Webview) -> Result<(), String> {
+    Ok(())
+}
 
 /// Whether a palette's grip rail lies on a physical work area. The rail is sized with the palette
 /// window's own scale, which can differ from the monitor's (Windows mixes monitor scales in one
@@ -13312,16 +13335,36 @@ fn main_toolbar_frame<R: Runtime>(
     ))
 }
 
-/// A palette's saved layout entry, read through its window label.
+/// A palette's saved layout entry, read through its window label. A position still queued on the
+/// layout writer (a drag it has not saved yet) replaces the file's, so a fit returns a fitted
+/// palette to where the user last put it rather than to the position before
+/// (toolset_fit::QueuedPositions).
 fn saved_toolset_state<R: Runtime>(
     app: &tauri::AppHandle<R>,
     label: &str,
 ) -> Option<PersistedToolsetState> {
     let toolset_id = toolset_id_for_window_label(app, label)?;
-    load_toolset_layout_state(app)
+    let queued = toolset_fit::with_queued_positions(|queued| queued.get(&toolset_id));
+    let saved = load_toolset_layout_state(app)
         .toolsets
         .get(&toolset_id)
-        .cloned()
+        .cloned();
+    saved_state_with_queued_position(saved, queued)
+}
+
+/// [`saved_toolset_state`]'s overlay: the queued position and its scale replace the file's.
+fn saved_state_with_queued_position(
+    saved: Option<PersistedToolsetState>,
+    queued: Option<toolset_fit::QueuedPosition>,
+) -> Option<PersistedToolsetState> {
+    let Some(queued) = queued else {
+        return saved;
+    };
+    let mut state = saved.unwrap_or_default();
+    state.x = Some(queued.x);
+    state.y = Some(queued.y);
+    state.position_scale = queued.scale;
+    Some(state)
 }
 
 #[cfg(any(not(windows), test))]
@@ -14511,12 +14554,41 @@ fn persist_toolset_position<R: Runtime>(
             physical.x, physical.y, position.x, position.y
         ));
     }
-    update_toolset_layout_state(app, move |layout_state| {
+    let position_scale = (cfg!(windows) && scale.is_finite() && scale > 0.0).then_some(scale);
+    if toolset_layout_writes_suspended() {
+        return Ok(());
+    }
+    // Until the writer has saved it, a content fit reads this position from memory
+    // (saved_toolset_state). The writer is serial, so the mark clears after the save.
+    let queued = toolset_fit::QueuedPosition {
+        x: position.x,
+        y: position.y,
+        scale: position_scale,
+    };
+    let token = toolset_fit::with_queued_positions(|queued_positions| {
+        queued_positions.queue(&toolset_id, queued)
+    });
+    let written_id = toolset_id.clone();
+    let result = queue_toolset_layout_update(app, move |layout_state| {
         let state = layout_state.toolsets.entry(toolset_id).or_default();
         state.x = Some(position.x);
         state.y = Some(position.y);
-        state.position_scale = (cfg!(windows) && scale.is_finite() && scale > 0.0).then_some(scale);
-    })
+        state.position_scale = position_scale;
+    });
+    let mark_written = move || {
+        toolset_fit::with_queued_positions(|queued_positions| {
+            queued_positions.written(&written_id, token)
+        })
+    };
+    // A write that could not be queued, or a mark that could not follow it, clears at once.
+    let tracked = result.is_ok()
+        && LAYOUT_POSITION_WRITER
+            .dispatch(mark_written.clone())
+            .is_ok();
+    if !tracked {
+        mark_written();
+    }
+    result
 }
 
 fn persist_toolset_size<R: Runtime>(
@@ -14954,14 +15026,18 @@ fn update_toolset_layout_state<R: Runtime>(
     app: &tauri::AppHandle<R>,
     update: impl FnOnce(&mut ToolsetLayoutState) + Send + 'static,
 ) -> Result<(), String> {
-    let suspended = UTILITY_SUSPENSION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .active();
-    if suspended {
+    if toolset_layout_writes_suspended() {
         return Ok(());
     }
     queue_toolset_layout_update(app, update)
+}
+
+/// A prompt suspends the utility windows: their frame events are not saved meanwhile.
+fn toolset_layout_writes_suspended() -> bool {
+    UTILITY_SUSPENSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .active()
 }
 
 fn queue_toolset_layout_update<R: Runtime>(
@@ -16247,6 +16323,53 @@ mod tests {
         );
         assert!(adjusted);
         assert_eq!(placement.position, (0, 200));
+    }
+
+    #[test]
+    fn a_queued_drag_replaces_the_saved_position_a_fit_returns_to() {
+        let saved = PersistedToolsetState {
+            x: Some(100.0),
+            y: Some(200.0),
+            position_scale: Some(1.5),
+            width: Some(400.0),
+            height: Some(300.0),
+        };
+        let queued = toolset_fit::QueuedPosition {
+            x: 640.0,
+            y: 480.0,
+            scale: Some(2.0),
+        };
+        // A drag the writer has not saved yet wins over the file; the saved size stays.
+        let state = saved_state_with_queued_position(Some(saved.clone()), Some(queued)).unwrap();
+        assert_eq!(
+            (
+                state.x,
+                state.y,
+                state.position_scale,
+                state.width,
+                state.height
+            ),
+            (
+                Some(640.0),
+                Some(480.0),
+                Some(2.0),
+                Some(400.0),
+                Some(300.0)
+            )
+        );
+        // Nothing queued: the file as it is.
+        let state = saved_state_with_queued_position(Some(saved), None).unwrap();
+        assert_eq!(
+            (state.x, state.y, state.position_scale),
+            (Some(100.0), Some(200.0), Some(1.5))
+        );
+        // A first drag with no entry in the file yet.
+        let state = saved_state_with_queued_position(None, Some(queued)).unwrap();
+        assert_eq!(
+            (state.x, state.y, state.position_scale, state.width),
+            (Some(640.0), Some(480.0), Some(2.0), None)
+        );
+        assert!(saved_state_with_queued_position(None, None).is_none());
     }
 
     /// A content fit as resize_toolset_window runs it on a monitor at the origin, through its own

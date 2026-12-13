@@ -420,7 +420,9 @@ pub(crate) enum InsideRule {
 /// keeps its place. With [`InsideRule::Opening`] it moves whenever it runs past. Like every other
 /// move ChemDraft makes, the move keeps the palette's title strip (its grip rail and close control)
 /// out from under `toolbar`, the Main toolbar ([`super::toolset_fit::frame_clear_of_toolbar`], as
-/// the Windows recovery does).
+/// the Windows recovery does). Where the spot below Main would run the palette past the work area,
+/// a spot inside it with the title strip above Main comes first
+/// ([`position_with_title_above_toolbar`]).
 ///
 /// `position` and the rescale size are physical, in `placement.scale`, like `placement`; `area` is
 /// that monitor's logical work area and `toolbar` is in the same logical space. The result is a
@@ -471,7 +473,7 @@ pub(super) fn toolset_position_after_rescale(
     };
     let fitted = match toolbar {
         Some(toolbar) => {
-            super::toolset_fit::frame_clear_of_toolbar(
+            let (cleared, _, _, _) = super::toolset_fit::frame_clear_of_toolbar(
                 fitted,
                 (width, height),
                 false,
@@ -479,13 +481,51 @@ pub(super) fn toolset_position_after_rescale(
                 toolbar,
                 super::TOOLSET_TITLE_HEIGHT,
                 0.0,
-            )
-            .0
+            );
+            // Only the title strip has to stay clear of Main. A spot below Main that clips the
+            // toolbar comes after one in the work area with the strip above Main.
+            if inside(&ScreenRect::new(cleared.x, cleared.y, width, height)) {
+                cleared
+            } else {
+                position_with_title_above_toolbar(
+                    fitted,
+                    (width, height),
+                    area,
+                    toolbar,
+                    super::TOOLSET_TITLE_HEIGHT,
+                )
+                .unwrap_or(cleared)
+            }
         }
         None => fitted,
     };
     let moved = tauri::LogicalPosition::new(fitted.x, fitted.y).to_physical::<i32>(scale);
     ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
+}
+
+/// A fixed palette's position inside `area` with its title strip (`title_height` high) above
+/// `toolbar`, nearest to `position`; `None` when no such position fits the whole frame. Its body
+/// may lie under the toolbar; its grip rail and close control stay clear of it.
+///
+/// win-toolbar-fit-edge-cases (CodeRabbit on #684): a 641 x 900 toolbar opening at (200, 140) on a
+/// 1920 x 1032 work area, with Main at y 125-200, went below Main to y 200 and ran 68 points past the
+/// work area, while y 103 holds it whole with its grip rail above Main.
+fn position_with_title_above_toolbar(
+    position: ToolsetWindowPosition,
+    size: (f64, f64),
+    area: ScreenRect,
+    toolbar: ScreenRect,
+    title_height: f64,
+) -> Option<ToolsetWindowPosition> {
+    let (width, height) = size;
+    if position.x < area.x || position.x + width > area.x + area.width {
+        return None;
+    }
+    let lowest = (toolbar.y - title_height).min(area.y + area.height - height);
+    (lowest >= area.y).then(|| ToolsetWindowPosition {
+        x: position.x,
+        y: position.y.clamp(area.y, lowest),
+    })
 }
 
 /// Keep a window frame inside its monitor's work area (the screen without the taskbar, Dock and
@@ -1417,6 +1457,95 @@ mod tests {
                 Some(rect(300.0, 880.0, 1000.0, 40.0))
             ),
             Some((400, (880 - 134) * 2))
+        );
+    }
+
+    #[test]
+    fn an_opening_toolbar_under_main_prefers_a_whole_frame_with_its_grip_above_main() {
+        // 641 x 900 at (200, 140) on a 1920 x 1032 work area, Main at y 125-200 (scale 1). Below
+        // Main (y 200) it would run 68 points past the work area; y 103 holds it whole, with its
+        // 22-point grip rail ending at Main's top.
+        let placement = Placement {
+            position: (200, 140),
+            size: (641, 900),
+            scale: 1.0,
+        };
+        let main = rect(0.0, 125.0, 1920.0, 75.0);
+        assert_eq!(
+            toolset_position_after_rescale(
+                (200, 140),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                Some(main)
+            ),
+            Some((200, 103))
+        );
+        // The rescale rule takes the same spot.
+        assert_eq!(
+            toolset_position_after_rescale(
+                (200, 140),
+                InsideRule::Rescaled((641, 800)),
+                &placement,
+                rescale_area(),
+                Some(main)
+            ),
+            Some((200, 103))
+        );
+        // No room above a higher Main for the grip rail with the whole frame inside: the
+        // reachable-grip fallback below Main stays.
+        let tall = Placement {
+            size: (641, 1000),
+            ..placement
+        };
+        assert_eq!(
+            toolset_position_after_rescale(
+                (200, 140),
+                InsideRule::Opening,
+                &tall,
+                rescale_area(),
+                Some(rect(0.0, 20.0, 1920.0, 75.0))
+            ),
+            Some((200, 95))
+        );
+        // A Main toolbar clear of the moved title strip changes nothing.
+        assert_eq!(
+            toolset_position_after_rescale(
+                (200, 140),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                Some(rect(0.0, 0.0, 1920.0, 40.0))
+            ),
+            Some((200, 132))
+        );
+    }
+
+    #[test]
+    fn the_title_above_toolbar_position_is_the_nearest_whole_fit() {
+        let area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let main = rect(0.0, 125.0, 1920.0, 75.0);
+        let place = |x: f64, y: f64, height: f64, toolbar: ScreenRect| {
+            position_with_title_above_toolbar(
+                ToolsetWindowPosition { x, y },
+                (641.0, height),
+                area,
+                toolbar,
+                22.0,
+            )
+            .map(|position| (position.x, position.y))
+        };
+        // Already above: kept.
+        assert_eq!(place(200.0, 50.0, 900.0, main), Some((200.0, 50.0)));
+        // Lowest whole fit capped by the work area's bottom.
+        assert_eq!(place(200.0, 140.0, 950.0, main), Some((200.0, 82.0)));
+        // No whole fit, or a frame past the work area's side: none.
+        assert_eq!(place(200.0, 140.0, 1033.0, main), None);
+        assert_eq!(place(1500.0, 140.0, 900.0, main), None);
+        // Main at the work area's top: no room above it for the grip rail.
+        assert_eq!(
+            place(200.0, 140.0, 900.0, rect(0.0, 10.0, 1920.0, 75.0)),
+            None
         );
     }
 

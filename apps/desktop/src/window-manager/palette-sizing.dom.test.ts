@@ -28,6 +28,12 @@ vi.mock("./tauriEvents", async original => ({
     // Only the handler still registered under this name: a re-run effect's late cleanup must not
     // drop the listener its successor installed.
     return () => { if (native.workAreaEvents.get(name) === handler) native.workAreaEvents.delete(name); };
+  },
+  // Another window's events, recorded as "<label>:<event>" (the document's restore: main:tauri://resize).
+  listenWindowEvent: async (label: string, name: string, handler: () => void) => {
+    const key = `${label}:${name}`;
+    native.workAreaEvents.set(key, handler);
+    return () => { if (native.workAreaEvents.get(key) === handler) native.workAreaEvents.delete(key); };
   }
 }));
 
@@ -1077,6 +1083,90 @@ describe("palette work-area sizing", () => {
       } finally {
         await unmount();
       }
+    });
+
+    describe("a Text size change made while ChemDraft is minimized", () => {
+      const RESCALED_FIT = [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }];
+      const restoreDocument = () => native.workAreaEvents.get("main:tauri://resize")?.();
+      const showPage = () => document.dispatchEvent(new Event("visibilitychange"));
+
+      beforeEach(() => {
+        vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      });
+
+      /** Mount Windows Main at page ratio 1.25 and fit it; then minimize (native skips every fit)
+       * and change the ratio to 1.5625. Returns how many fits were requested by then. */
+      async function changeRatioWhileMinimized() {
+        const mounted = await mountMain({
+          platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+        });
+        await mounted.settle();
+        expect(native.resize).toHaveBeenCalledTimes(1);
+        const applyFit = native.resize.getMockImplementation()!;
+        // toolset_frame_is_transient: a minimized document's palettes report no fit.
+        native.resize.mockImplementation(() => null);
+        vi.stubGlobal("devicePixelRatio", 1.5625);
+        window.dispatchEvent(new Event("resize"));
+        await mounted.settle();
+        expect(mounted.live()).toEqual({ width: 1633, height: 75 });
+        native.resize.mockImplementation(applyFit);
+        return { ...mounted, skipped: native.resize.mock.calls.length };
+      }
+
+      it.each([
+        ["the document's restore", restoreDocument],
+        ["the page becoming visible", showPage]
+      ])("refits a Windows toolbar once, rescaled, on %s", async (_trigger, restore) => {
+        const { live, settle, skipped, unmount } = await changeRatioWhileMinimized();
+        try {
+          // Restoring sends the hidden toolbar no move, resize or ratio change of its own.
+          await settle(1000);
+          expect(native.resize).toHaveBeenCalledTimes(skipped);
+          restore();
+          await settle();
+          expect(native.resize.mock.calls.slice(skipped)).toEqual([RESCALED_FIT]);
+          expect(live()).toEqual(TEXT_SCALE_FIT);
+          // Both signals again, at the fitted ratio: nothing more.
+          restoreDocument();
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(skipped + 1);
+        } finally {
+          await unmount();
+        }
+        expect(native.workAreaEvents.has("main:tauri://resize")).toBe(false);
+      });
+
+      it("sends no fit on restore when the page ratio did not change", async () => {
+        const { settle, unmount } = await mountMain({
+          platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+        });
+        try {
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+          restoreDocument();
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+        } finally {
+          await unmount();
+        }
+      });
+
+      it("adds no restore refit on macOS", async () => {
+        const { settle, unmount } = await mountMain({ initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT, pageRatio: 2 });
+        try {
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+          expect(native.workAreaEvents.has("main:tauri://resize")).toBe(false);
+          vi.stubGlobal("devicePixelRatio", 1);
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+        } finally {
+          await unmount();
+        }
+      });
     });
 
     it("never flags a macOS fit, whose page ratio follows the display", async () => {

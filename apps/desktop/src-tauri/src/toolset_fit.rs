@@ -156,6 +156,84 @@ pub(crate) fn with_memory<T>(f: impl FnOnce(&mut ToolsetFitMemory) -> T) -> T {
         .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
+/// A palette position queued on the layout writer and not yet on disk: logical, with the scale the
+/// file records beside it (Windows only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QueuedPosition {
+    pub x: f64,
+    pub y: f64,
+    pub scale: Option<f64>,
+}
+
+/// Palette positions queued on the layout writer, by toolset id, until the writer has run them.
+///
+/// win-toolbar-fit-edge-cases (CodeRabbit on #684): a content fit reads the user's saved position
+/// as its return target, but a drag the serial writer had not saved yet was not in the file, so the
+/// fit used the older position and the palette jumped there briefly. Reading the queued position
+/// gives the file as it will be once the writer drains, without making the UI thread wait on disk.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QueuedPositions {
+    next: u64,
+    entries: HashMap<String, (u64, QueuedPosition)>,
+}
+
+impl QueuedPositions {
+    /// Record a position about to be queued; the token marks this write ([`Self::written`]).
+    pub fn queue(&mut self, toolset_id: &str, position: QueuedPosition) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.entries
+            .insert(toolset_id.to_string(), (self.next, position));
+        self.next
+    }
+
+    /// The writer has run the write `token` marks. A later queued position stays.
+    pub fn written(&mut self, toolset_id: &str, token: u64) {
+        if self
+            .entries
+            .get(toolset_id)
+            .is_some_and(|(queued, _)| *queued == token)
+        {
+            self.entries.remove(toolset_id);
+        }
+    }
+
+    pub fn get(&self, toolset_id: &str) -> Option<QueuedPosition> {
+        self.entries.get(toolset_id).map(|(_, position)| *position)
+    }
+}
+
+static QUEUED_POSITIONS: LazyLock<Mutex<QueuedPositions>> =
+    LazyLock::new(|| Mutex::new(QueuedPositions::default()));
+
+pub(crate) fn with_queued_positions<T>(f: impl FnOnce(&mut QueuedPositions) -> T) -> T {
+    f(&mut QUEUED_POSITIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// A content fit's result (resize_toolset_window): the size it set, once both the native frame
+/// change and the WebView2 bounds refresh after it succeeded. A failed refresh fails the fit, so the
+/// renderer's retry runs instead of verifying a frame whose painted content is still clipped
+/// (win-toolbar-fit-edge-cases).
+pub(crate) fn content_fit_result<T>(
+    frame: Result<(), String>,
+    refresh: impl FnOnce() -> Result<(), String>,
+    target: T,
+) -> Result<Option<T>, String> {
+    frame?;
+    refresh()?;
+    Ok(Some(target))
+}
+
+/// The WebView2 bounds refresh's result from what its UI-thread closure reported. The command runs
+/// on the UI thread, where `with_webview` runs the closure before returning; a closure that did not
+/// report (`None`) was queued behind the UI thread instead, applies the parent's client rect when it
+/// runs, and is not a failure.
+#[cfg(any(windows, test))]
+pub(crate) fn webview_refresh_outcome(reported: Option<Result<(), String>>) -> Result<(), String> {
+    reported.unwrap_or(Ok(()))
+}
+
 /// Two physical pixels, or one logical pixel rounded up at the window's scale, whichever is larger
 /// (the dialog host's placement tolerance).
 pub(crate) fn tolerance(scale: f64) -> i32 {
@@ -559,6 +637,62 @@ mod tests {
     fn unpack(result: (ToolsetWindowPosition, f64, f64, bool)) -> (f64, f64, f64, f64, bool) {
         let (position, width, height, changed) = result;
         (position.x, position.y, width, height, changed)
+    }
+
+    #[test]
+    fn a_queued_position_is_read_until_the_writer_has_run_it() {
+        let mut queued = QueuedPositions::default();
+        let first = QueuedPosition {
+            x: 120.0,
+            y: 300.0,
+            scale: Some(2.0),
+        };
+        let second = QueuedPosition {
+            x: 140.0,
+            y: 320.0,
+            scale: Some(2.0),
+        };
+        assert_eq!(queued.get("core.main"), None);
+        let first_token = queued.queue("core.main", first);
+        assert_eq!(queued.get("core.main"), Some(first));
+        // A second drag queued before the first write ran: the newest position wins, and the first
+        // write finishing does not drop it.
+        let second_token = queued.queue("core.main", second);
+        queued.written("core.main", first_token);
+        assert_eq!(queued.get("core.main"), Some(second));
+        assert_eq!(queued.get("core.text"), None);
+        queued.written("core.main", second_token);
+        assert_eq!(queued.get("core.main"), None);
+    }
+
+    #[test]
+    fn a_content_fit_succeeds_only_when_its_frame_and_webview_refresh_both_do() {
+        assert_eq!(content_fit_result(Ok(()), || Ok(()), 7), Ok(Some(7)));
+        // A failed refresh goes to the renderer's retry instead of a verified fit.
+        assert_eq!(
+            content_fit_result(Ok(()), || Err("SetBounds failed".into()), 7),
+            Err("SetBounds failed".to_string())
+        );
+        // A failed frame change never tries the refresh.
+        let mut refreshed = false;
+        assert_eq!(
+            content_fit_result(
+                Err("set_size failed".into()),
+                || {
+                    refreshed = true;
+                    Ok(())
+                },
+                7
+            ),
+            Err("set_size failed".to_string())
+        );
+        assert!(!refreshed);
+        assert_eq!(webview_refresh_outcome(Some(Ok(()))), Ok(()));
+        assert_eq!(
+            webview_refresh_outcome(Some(Err("NotifyParentWindowPositionChanged failed".into()))),
+            Err("NotifyParentWindowPositionChanged failed".to_string())
+        );
+        assert_eq!(webview_refresh_outcome(None), Ok(()));
     }
 
     #[test]
