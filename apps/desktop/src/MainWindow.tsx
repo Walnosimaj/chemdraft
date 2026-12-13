@@ -2634,6 +2634,8 @@ export function MainWindow({
   const moleculeStyleOverridePromptRef = useRef(moleculeStyleOverridePrompt);
   moleculeStyleOverridePromptRef.current = moleculeStyleOverridePrompt;
   const [interactive3dWorkspace, setInteractive3dWorkspace] = useState<Interactive3dWorkspaceState | undefined>();
+  // A save's status outranks the open Interactive 3D workspace's own hint until the next overlay press.
+  const [saveStatusOverWorkspaceId, setSaveStatusOverWorkspaceId] = useState<number | undefined>();
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
   const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
@@ -2976,6 +2978,7 @@ export function MainWindow({
   rotationInputRef.current = rotationInput;
   objectResizeInputRef.current = objectResizeInput;
   interactive3dWorkspaceRef.current = interactive3dWorkspace;
+  const workspaceStatus = interactive3dWorkspace?.openId === saveStatusOverWorkspaceId ? undefined : interactive3dWorkspace;
   activeToolCommandIdRef.current = activeToolState.activeCommandId;
   nativePaletteRef.current = nativePalette;
   hoveredNativeDeleteTargetRef.current = hoveredNativeDeleteTarget;
@@ -6917,6 +6920,7 @@ export function MainWindow({
   }, [applySpin, settleSpin3dTug]);
 
   const handleSpinOverlayPointerDown = useCallback((event: PointerEvent<SVGSVGElement>) => {
+    setSaveStatusOverWorkspaceId(undefined);
     event.preventDefault();
     event.stopPropagation();
     const gestures = deferredSpinGesturesRef.current;
@@ -12444,6 +12448,7 @@ export function MainWindow({
         const saveStatus = formatSaveStatus(displayName, payload.warnings);
         if (objectDragRef.current) objectDragSaveStatusRef.current = { drag: objectDragRef.current, status: saveStatus };
         setStatus(saveStatus);
+        setSaveStatusOverWorkspaceId(interactive3dWorkspaceRef.current?.openId);
       } else {
         const snapshot = documentTabSnapshotsRef.current.get(savingTabId);
         if (snapshot) documentTabSnapshotsRef.current.set(savingTabId, {
@@ -25709,14 +25714,14 @@ export function MainWindow({
           style={rulersVisible ? { paddingLeft: RULER_THICKNESS } : undefined}>
           <div className="status-row-main">
             <span data-status-message role="status" aria-live="polite" className="status-message"
-              title={spin3dErrorMessage ?? (interactive3dWorkspace ? interactive3dWorkspaceStatusText({
-                status: interactive3dWorkspace.status, energyLabel: interactive3dWorkspace.energyLabel,
-                warnings: interactive3dWorkspace.session?.warnings ?? []
+              title={spin3dErrorMessage ?? (workspaceStatus ? interactive3dWorkspaceStatusText({
+                status: workspaceStatus.status, energyLabel: workspaceStatus.energyLabel,
+                warnings: workspaceStatus.session?.warnings ?? []
               }) : !hoveredNativeWarning && handoffStatusLines
                 ? status : statusMessageTitle(hoveredNativeWarning ?? status, fileWarningsTooltip(warningReports)))}>
-              {spin3dErrorMessage ?? (interactive3dWorkspace
-                ? <Interactive3dWorkspaceStatus status={interactive3dWorkspace.status}
-                    energyLabel={interactive3dWorkspace.energyLabel} warnings={interactive3dWorkspace.session?.warnings ?? []} />
+              {spin3dErrorMessage ?? (workspaceStatus
+                ? <Interactive3dWorkspaceStatus status={workspaceStatus.status}
+                    energyLabel={workspaceStatus.energyLabel} warnings={workspaceStatus.session?.warnings ?? []} />
                 : hoveredNativeWarning ?? (handoffStatusLines ? handoffStatusLines.map((line, index) =>
                   <span key={index} className="status-message-line">{line}</span>) : status))}
             </span>
