@@ -23,7 +23,7 @@ function runtimeMainWindowImports(source: string): string[] {
     } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
       specifier = node.moduleReference.expression;
     }
-    if (specifier && ts.isStringLiteralLike(specifier) && /(?:^|\/)MainWindow(?:\.tsx?)?$/.test(specifier.text)) {
+    if (specifier && ts.isStringLiteralLike(specifier) && /(?:^|\/)MainWindow(?:\.tsx?|\.js)?$/.test(specifier.text)) {
       violations.push(specifier.text);
     }
     ts.forEachChild(node, check);
@@ -43,6 +43,7 @@ describe("command binding module boundary", () => {
     }
     expect(runtimeMainWindowImports('import type { MainWindow } from "../../MainWindow";')).toEqual([]);
     expect(runtimeMainWindowImports('import { MainWindow } from "../../MainWindow";')).toEqual(["../../MainWindow"]);
+    expect(runtimeMainWindowImports('import { MainWindow } from "../../MainWindow.js";')).toEqual(["../../MainWindow.js"]);
     expect(runtimeMainWindowImports('export { MainWindow } from "../../MainWindow";')).toEqual(["../../MainWindow"]);
     expect(runtimeMainWindowImports('import("../../MainWindow");')).toEqual(["../../MainWindow"]);
     expect(runtimeMainWindowImports('require("../../MainWindow");')).toEqual(["../../MainWindow"]);

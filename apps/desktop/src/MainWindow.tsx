@@ -16,12 +16,11 @@ import { createRequestHistory } from "./plugins/requestWrites/requestHistory";
 import "./electronMarkInteraction";
 import { installPopoverEscapeRouting } from "./window-manager/popoverEscape";
 import { BracketLabelEditor, type BracketLabelEditorHandle } from "./BracketLabelEditor";
-import { createBracketCommands, selectedBracketPair, toggleBracketRepeatUnit, setBracketRepeatLabel, bracketRepeatUnitStatus, prepareCleanupRepeatUnits } from "./bracketCommands";
+import { createBracketCommands, setBracketRepeatLabel, prepareCleanupRepeatUnits } from "./bracketCommands";
 import { bracketLabelPlan, bracketLabelContainsPoint, carriedElectronMarkSvgTransform, inverseTransformPointForObject, lonePairDragDirection, nativeElementWithChargeLabel, nativeRelabelElementAndCharge, transformPointForObject } from "@chemdraft/layout-engine";
 import { useCanvasHandwritingFont } from "./canvasHandwritingFont";
 import { nativeTemplateForToolCommand } from "./ringTemplates";
 import { ATOM_MAPS_REMOVED_STATUS, documentDrawingDefaults, stripSmilesAtomMaps } from "@chemdraft/document-workflow-core";
-import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 import "./AtomProblemMarker";
 import { atomProblemCommandId, atomProblemSnapshot, type AtomProblemTarget } from "./atomProblemCommands";
 import { atomProblem, type AtomProblemAction } from "@chemdraft/document-workflow-core";
@@ -392,9 +391,7 @@ import {
   artBooleanOperationCommandIds,
   createLayerActions,
   createQuickActions,
-  createDoubleBondPositionActions,
   createBondStereoActions,
-  createFlippedBondStereoAction,
   moleculeBondStereoForCommand,
   moleculeDoubleBondPositionForCommand,
   convertTextToAtomLabelCommandId,
@@ -441,8 +438,6 @@ import {
   toggleRingInspectorCommandId,
   drawnStructureSettingsTemplateExportCommandId,
   drawnStructureSettingsTemplateImportCommandId,
-  nativeStylePresetActions,
-  nativeStylePresetIdForCommand,
   moleculeRingEffectColorForCommand,
   moleculeRingEffectDisableForCommand,
   moleculeRingEffectForCommand,
@@ -1334,7 +1329,10 @@ import type {
   NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart, ObjectContextMenuState,
   SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
 } from "./documentWindow/types/selectionTypes";
-import { registerAtomProblemCommands, registerTableCommands, registerTemplateInsertCommands } from "./commands/bindings";
+import {
+  registerAtomProblemCommands, registerBracketCommands, registerInspectorBondCommands, registerStylePresetCommands,
+  registerTableCommands, registerTemplateInsertCommands
+} from "./commands/bindings";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
 export {
@@ -13276,56 +13274,31 @@ export function MainWindow({
       commitDocumentChange
     });
 
-    nativeStylePresetActions.forEach(action => register(action, () => {
-      const presetId = nativeStylePresetIdForCommand(action.id)!;
-      const warnings: CompatibilityWarning[] = [];
-      let appliedStructures = 0;
-      const changed = commitDocumentChange(current => {
-        const patch = nativeStylePresetPatchForSelection(current, presetId,
-          selectedNativeMoleculePartsRef.current.map(part => part.objectId), warnings);
-        const moleculeIds = new Set(current.pages.flatMap(page => page.objects.filter(object => object.type === "molecule").map(object => object.id)));
-        appliedStructures = patch.patches.filter(leaf => leaf.op === "updateObject" && moleculeIds.has(leaf.objectId)).length;
-        // Apply the flat leaves together: the external batch envelope has a 256-operation limit,
-        // while a native document-wide edit may contain more objects. Both paths are atomic.
-        return applyPatches(current, patch.patches);
-      }, action.title);
-      if (changed) setSelectedNativeMoleculeParts([]);
-      setActiveEditorObjectId(undefined);
-      const kinds = [...new Set(warnings.map(warning => warning.message.includes("radical") ? "radical" : "charge"))];
-      const reason = kinds.join(" or ");
-      setStatus(warnings.length ? `${changed ? `Applied ${action.title}${appliedStructures ? ` to ${appliedStructures} structure${appliedStructures === 1 ? "" : "s"}` : ""}; skipped` : "Skipped"} ${warnings.length} structure${warnings.length === 1 ? "" : "s"} because ${warnings.length === 1 ? "it" : "they"} would change a ${reason}.`
-        : changed ? `Applied ${action.title}` : `${action.title} already matches`);
-    }));
+    registerStylePresetCommands(register, {
+      commitDocumentChange,
+      selectedNativeMoleculePartsRef,
+      setSelectedNativeMoleculeParts,
+      setActiveEditorObjectId,
+      setStatus
+    });
 
-    bracketActions.forEach(action => register(action, () => {
-      if (action.id === "bracket.repeatUnit.toggle") {
-        const parts = selectedNativeMoleculePartsRef.current;
-        const nextDocument = toggleBracketRepeatUnit(documentRef.current, parts);
-        const finish = (committed: ChemDraftDocument) => {
-          if (parts.length) {
-            const { past, present } = documentHistoryRef.current;
-            const before = past.at(-1);
-            if (before) repeatUnitHistorySelectionsRef.current.set(before, parts);
-            repeatUnitHistorySelectionsRef.current.set(present, []);
-          }
-          setSelectedNativeMoleculeParts([]);
-          setStatus(bracketRepeatUnitStatus(committed));
-        };
-        if (parts.length) commitDocumentChangeWithPageFit(nextDocument, action.title, finish);
-        else if (commitDocumentChange(nextDocument, action.title)) finish(nextDocument);
-      } else {
-        const closing = selectedBracketPair(documentRef.current).find(object => object.side === "close");
-        if (closing) {
-          clearScheduledTextEditorFocus();
-          setActiveTextEditObjectId(undefined);
-          setActiveAtomLabelEdit(undefined);
-          const tabId = activeDocumentTabIdRef.current;
-          const edit = { objectId: closing.id, tabId };
-          bracketLabelEditRef.current = edit;
-          setBracketLabelEdit(edit);
-        }
-      }
-    }));
+    registerBracketCommands(register, {
+      bracketActions,
+      selectedNativeMoleculePartsRef,
+      documentRef,
+      documentHistoryRef,
+      repeatUnitHistorySelectionsRef,
+      setSelectedNativeMoleculeParts,
+      setStatus,
+      commitDocumentChangeWithPageFit,
+      commitDocumentChange,
+      clearScheduledTextEditorFocus,
+      setActiveTextEditObjectId,
+      setActiveAtomLabelEdit,
+      activeDocumentTabIdRef,
+      bracketLabelEditRef,
+      setBracketLabelEdit
+    });
 
     registerTemplateInsertCommands(register, {
       templateCommandTargetRef,
@@ -13333,14 +13306,11 @@ export function MainWindow({
       insertTemplateToTab
     });
 
-    createDoubleBondPositionActions(currentMoleculeInspector.structure.doubleBondTargetCount).forEach((action) => {
-      register(action, () => { applyMoleculeInspectorCommand(action.id); });
-    });
-    [ ...createBondStereoActions(currentMoleculeInspector.structure.bondStereo!),
-      createFlippedBondStereoAction(currentMoleculeInspector.structure.bondStereo!,
-        nativeBondStereoFlipDisabledReason(document, currentMoleculeInspector.targets.bondTargets, bondStereoReader))
-    ].forEach((action) => {
-      register(action, () => { applyMoleculeInspectorCommand(action.id); });
+    registerInspectorBondCommands(register, {
+      currentMoleculeInspector,
+      applyMoleculeInspectorCommand,
+      document,
+      bondStereoReader
     });
 
     registerVibeCodeStarter(register, {

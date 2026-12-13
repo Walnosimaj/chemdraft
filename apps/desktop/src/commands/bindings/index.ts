@@ -1,5 +1,9 @@
 export { registerAtomProblemCommands } from "./atomProblems";
 export type { AtomProblemCommandContext } from "./atomProblems";
+export { registerBracketCommands } from "./brackets";
+export type { BracketCommandContext } from "./brackets";
+export { registerInspectorBondCommands, registerStylePresetCommands } from "./structureStyle";
+export type { InspectorBondCommandContext, StylePresetCommandContext } from "./structureStyle";
 export { registerTableCommands } from "./tables";
 export type { TableCommandContext } from "./tables";
 export { registerTemplateInsertCommands } from "./templates";
