@@ -129,8 +129,8 @@ describe.each(["windows", "macos"] as const)("benzene fusion status line (%s)", 
     expect(molecule()).toEqual(before);
   });
 
-  // Job pk-b-02, master ruling (a): only a drawn carbon must keep its double bond, so fusing through
-  // pyridine's N commits 4H-quinolizine (the N with three single bonds), never a neutral N with four
+  // Job pk-b-02, master ruling (a) as narrowed in round 9: a heteroatom IN the new ring may lose its
+  // double bond, so fusing through pyridine's N commits 2H-quinolizine (the N with three single bonds), never a neutral N with four
   // bonds, and the status line shows string 3.
   it.each([
     ["tool", "b2"], ["tool", "b3"], ["hotkey", "b2"], ["hotkey", "b3"]

@@ -1,7 +1,7 @@
 // Job pk-b-02 (ChemDraft 1.2.5): the pinned rows of lane B, on both routes. Benzene fusion
 // enumerates every single/double assignment of the new ring's changeable bonds on each side of
-// the clicked bond, discards any that leaves a drawn carbon without its double bond or gives a
-// carbon a second multiple bond, ranks the rest (fewest invalid atoms, a benzene, least excess
+// the clicked bond, discards any that leaves a drawn carbon (or a heteroatom outside the new ring,
+// job pk-b-02 round 9) without its double bond or gives a carbon a second multiple bond, ranks the rest (fewest invalid atoms, a benzene, least excess
 // valence, fewest drawn bonds changed, fewest ring atoms with a condition, closest to the
 // template, side order), commits the best and shows the first true approved string.
 //
@@ -250,15 +250,63 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     }
   });
 
-  it("fuses through pyridine's N (b2, b3) to 4H-quinolizine with no invalid atom", async () => {
-    // Job pk-b-02, master ruling (a): only a drawn carbon must keep its double bond. Round 7 kept
-    // the N=C and committed a neutral N with four bonds (C1=CC2=N(C=C1)C=CC=C2); the N may now go
-    // to N-C, and rank 1 (fewest invalid atoms) picks the all-valid 4H-quinolizine. String 3.
+  it("fuses through pyridine's N (b2, b3) to 2H-quinolizine with no invalid atom", async () => {
+    // Job pk-b-02, master ruling (a) as narrowed in round 9: a heteroatom IN the new ring may lose
+    // its double bond (string 3 always shows there). Round 7 kept the N=C and committed a neutral
+    // N with four bonds (C1=CC2=N(C=C1)C=CC=C2); the N may go to N-C, and rank 1 (fewest invalid
+    // atoms) picks the all-valid 2H-quinolizine. String 3.
     for (const bondId of ["b2", "b3"]) {
       const result = fuseRow(route, fromSmiles("c1ccncc1"), bondId);
       expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles("C1=CC2=CCC=CN2C=C1")).smiles);
       expect(nativeMoleculeInvalidAtomStates(result.fused), bondId).toEqual([]);
       expect(result.fusionWarning, bondId).toBe(statusTexts.heteroatom);
+    }
+  });
+
+  it.each([
+    ["quinoline", "c1ccc2ncccc2c1", "b7", "C1=Cc2ccnc3cccc(c23)C1"],
+    ["quinoline", "c1ccc2ncccc2c1", "b9", "C1=Cc2cccc3nccc(c23)C1"],
+    ["isoquinoline", "c1ccc2cnccc2c1", "b2", "C1=Cc2cccc3ccnc(c23)C1"],
+    ["isoquinoline", "c1ccc2cnccc2c1", "b3", "C1=Cc2nccc3cccc(c23)C1"]
+  ] as const)("a peri closure on %s %s keeps every old-ring N's double bond and shows a status string", async (_name, smiles, bondId, product) => {
+    // Job pk-b-02, master ruling (a) as narrowed in round 9: a heteroatom in an OLD ring is
+    // protected exactly like carbon. Round 8 let the old-ring N= become N-H silently
+    // (C1=Cc2cccc3cccc(c23)N1, no status line); the candidate keeping N=C has no invalid atom.
+    const fixture = fromSmiles(smiles);
+    const result = fuseRow(route, fixture, bondId);
+    const oldRingNitrogens = fixture.molecule.atoms.filter((atom) => atom.element === "N" && !result.ringAtomIds.includes(atom.id));
+    expect(oldRingNitrogens.length, bondId).toBeGreaterThan(0);
+    oldRingNitrogens.forEach((atom) => {
+      expect(hasDouble(fixture.molecule, atom.id), `${bondId} ${atom.id}`).toBe(true);
+      expect(hasDouble(result.fused, atom.id), `${bondId} ${atom.id} lost its double bond`).toBe(true);
+    });
+    expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles(product)).smiles);
+    expect(nativeMoleculeInvalidAtomStates(result.fused), bondId).toEqual([]);
+    expect(result.fusionWarning, bondId).toBeDefined();
+    expect(result.fusionWarning, bondId).toBe(statusTexts.exocyclic);
+  });
+
+  it("ranks by ring atoms with a condition as in round 7: acenaphthylene and anthracene keep their round-7 products", async () => {
+    // Job pk-b-02, master ruling (b) as narrowed in round 9: dropping the benzenoid/thiophene
+    // exemption changes the status string only; rank 5 still counts a carbon whose double bond lies
+    // in an older benzenoid ring as having no condition, so no committed product changes. Anthracene's
+    // products are round 7's table (1967c978); acenaphthylene (not in that table) is pinned to the
+    // product the round-7 rank gives, which round 8's rank 5 had changed on b2, b9 and b11.
+    const rows: [string, string, string, string][] = [
+      ["C1=Cc2cccc3cccc1c23", "b2", "C1=CC23=C4C1=CC=CC4=CC=C2C=CC=C3", statusTexts.overfilled],
+      ["C1=Cc2cccc3cccc1c23", "b9", "C1=CC=2C3=C11C(=CC=C3C=CC2)C=CC=C1", statusTexts.overfilled],
+      ["C1=Cc2cccc3cccc1c23", "b11", "C1=CC=2C34=C1C(=CC=C3C=CC2)CC=C4", statusTexts.overfilled],
+      ...(["b2", "b5", "b9", "b14"] as const).map((bondId): [string, string, string, string] =>
+        ["c1ccc2cc3ccccc3cc2c1", bondId, "C1=Cc2cccc3cc4ccccc4c(c23)C1", statusTexts.exocyclic]),
+      ...(["b3", "b4", "b11", "b12"] as const).map((bondId): [string, string, string, string] =>
+        ["c1ccc2cc3ccccc3cc2c1", bondId, "C1=Cc2c3ccccc3cc3cccc(c23)C1", statusTexts.exocyclic])
+    ];
+    // Compared as the product table records them (the canonical SMILES of the committed molecule):
+    // re-reading a SMILES with an overfilled carbon would not give the same string back.
+    for (const [smiles, bondId, product, status] of rows) {
+      const result = fuseRow(route, fromSmiles(smiles), bondId);
+      expect(await canonical(result.fused), `${smiles} ${bondId}`).toBe(product);
+      expect(result.fusionWarning, `${smiles} ${bondId}`).toBe(status);
     }
   });
 

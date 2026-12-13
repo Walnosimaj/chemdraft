@@ -117,6 +117,10 @@ describe("benzeneFusionConditions", () => {
     ]);
     expect(benzeneFusionRingAlternates(naphthalene, ring)).toBe(false);
     expect(benzeneFusionStatusText(naphthalene, ring)).toBe(benzeneFusionStatusTexts["exocyclic-double-bond"]);
+    // Job pk-b-02, ruling (b) as narrowed in round 9: the fusion ranking (rank 5) keeps the round-7
+    // exemption, so no committed product changes.
+    expect(benzeneFusionConditions(naphthalene, ring, { exemptBenzenoidDoubles: true })).toEqual([]);
+    expect(benzeneFusionConditions(diene, ring, { exemptBenzenoidDoubles: true })).toHaveLength(2);
   });
 
   it("names a carbon whose double bond lies in a thiophene ring as exocyclic", () => {
@@ -133,6 +137,8 @@ describe("benzeneFusionConditions", () => {
       { kind: "exocyclic-double-bond", atomId: "r1" }
     ]);
     expect(benzeneFusionStatusText(molecule, ring)).toBe(benzeneFusionStatusTexts["exocyclic-double-bond"]);
+    // Job pk-b-02, ruling (b) as narrowed in round 9: the ranking still exempts the thiophene ring.
+    expect(benzeneFusionConditions(molecule, ring, { exemptBenzenoidDoubles: true })).toEqual([]);
   });
 
   it("never calls a ring with a triple, unknown or cumulated bond a benzene", () => {
