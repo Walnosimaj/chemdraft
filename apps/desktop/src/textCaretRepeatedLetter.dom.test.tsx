@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
-// Does the "repeated letter" limitation pinned in documentWorkflow.typedScript.test.ts happen in the
-// app, through the real text editor? These tests drive the editor with real events and record the
-// runs the app actually produces.
+// A letter typed before an equal letter, through the real text editor: these tests drive the editor
+// with real events and record the runs the app actually produces.
 //
-// Finding (ChemDraft 1.2.5): yes. The editor reports the caret with every change
-// (DocumentObjectView handleTextChange and the paste handler both pass `caret`), but
-// MainWindow.updateTextObjectContent uses that caret only to check a script toggled at the caret
-// (typedScriptInsertion). With nothing toggled, it calls updateNativeTextObjectText without a caret,
-// and the prefix/suffix diff places a letter equal to its right neighbour after that neighbour.
+// The editor reports the caret with every change (DocumentObjectView handleTextChange and the paste
+// handler both pass `caret`). MainWindow.updateTextObjectContent places every pure insertion at that
+// caret, so the new letter takes the letter to its left (Word's rule). Before ChemDraft 1.2.5 it used
+// the caret only after a script toggle, and a prefix/suffix diff placed a letter equal to its right
+// neighbor after that neighbor (H, x2, 2, Left, 2 gave H then both 2s subscript).
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TEXTBOX_TYPING_TEST_TIMEOUT, textboxHarness } from "./textbox123.testHelpers";
@@ -47,13 +46,13 @@ describe.each(["macos", "windows"] as const)("a letter typed before an equal let
     expect(runs()).toEqual([["H", "normal"], [digit, "subscript"]]);
   };
 
-  it("REPRODUCES: H, x2, 2, Left, 2 gives H then both 2s subscript (the limitation)", async () => {
+  it("H, x2, 2, Left, 2 gives H2 then a subscript 2 (Word's rule)", async () => {
     await hWithSubscript("2");
     await caretTo(1);
     await h.type("2");
     expect(h.object().text).toBe("H22");
-    // Word's rule would give H, 2, then a subscript 2. The diff places the new 2 after the old one.
-    expect(runs()).toEqual([["H", "normal"], ["22", "subscript"]]);
+    // The new 2 lands at the caret and takes the plain H to its left.
+    expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("does not happen when the typed letter differs: H, x2, 3, Left, 2 gives H2 then a subscript 3", async () => {
@@ -65,20 +64,20 @@ describe.each(["macos", "windows"] as const)("a letter typed before an equal let
     expect(runs()).toEqual([["H2", "normal"], ["3", "subscript"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("reproduces through a plain-text paste into the editor", async () => {
+  it("follows Word's rule through a plain-text paste into the editor", async () => {
     await hWithSubscript("2");
     await caretTo(1);
     await h.paste({ "text/plain": "2" }, platform === "macos" ? { metaKey: true } : { ctrlKey: true });
     expect(h.object().text).toBe("H22");
-    expect(runs()).toEqual([["H", "normal"], ["22", "subscript"]]);
+    expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("reproduces through IME composition", async () => {
+  it("follows Word's rule through IME composition", async () => {
     await hWithSubscript("2");
     await caretTo(1);
     await h.compose(["2"]);
     expect(h.object().text).toBe("H22");
-    expect(runs()).toEqual([["H", "normal"], ["22", "subscript"]]);
+    expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("a bold A, caret before it, type A: both bold, which is also what Word's rule gives at offset 0", async () => {
@@ -93,7 +92,7 @@ describe.each(["macos", "windows"] as const)("a letter typed before an equal let
     expect(boldRuns()).toEqual([["AA", "bold"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("REPRODUCES for bold too: H, bold A, caret between, type A gives H then both As bold", async () => {
+  it("bold too: H, bold A, caret between, type A gives HA plain then a bold A (Word's rule)", async () => {
     await h.mount("", { width: 200, mode: "auto" });
     await h.type("HA");
     await select(1, 2);
@@ -102,8 +101,8 @@ describe.each(["macos", "windows"] as const)("a letter typed before an equal let
     await caretTo(1);
     await h.type("A");
     expect(h.object().text).toBe("HAA");
-    // Word's rule would give H and A plain, then a bold A.
-    expect(boldRuns()).toEqual([["H", "plain"], ["AA", "bold"]]);
+    // The new A takes the plain H to its left.
+    expect(boldRuns()).toEqual([["HA", "plain"], ["A", "bold"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("does not happen while a script toggled at that caret is pending (the caret is used then)", async () => {

@@ -8845,11 +8845,17 @@ export function MainWindow({
     // Any other change (a deletion, typing elsewhere) leaves the toggled caret behind.
     setPendingTypedScript(insertion?.next);
     const typedScript = insertion ? { range: insertion.range, script: insertion.next.script } : undefined;
+    // Every pure insertion is placed at the editor's caret, not only one after a script toggle: a text
+    // diff cannot tell which of two equal letters was typed ("H2" + "2" before the 2), and the new
+    // characters must take the letter to their left (Word).
+    const inserted = previousText !== undefined ? nextText.length - previousText.length : 0;
+    const insertionRange = !typedScript && change?.caret !== undefined && inserted > 0 && change.caret - inserted >= 0
+      ? { start: change.caret - inserted, end: change.caret } : undefined;
     const result: { edited?: DocumentObject } = {};
     // Each keystroke is the user's edit as it lands (`userEdit`), not only once the typing is checkpointed as
     // its Undo entry: a write based before it that acts on this text object is refused, the typing kept.
     if (replacePresentDocument((current) => {
-      const next = updateNativeTextObjectText(current, objectId, text, originalFrame, typedScript);
+      const next = updateNativeTextObjectText(current, objectId, text, originalFrame, typedScript, undefined, insertionRange);
       result.edited = findDocumentObject(next, objectId);
       return next;
     }, false, undefined, true)) {

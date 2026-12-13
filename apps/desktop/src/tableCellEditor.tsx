@@ -111,10 +111,14 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     const editor = editorRef.current;
     if (editor) selection.current = { start: editor.selectionStart, end: editor.selectionEnd };
   };
-  const changeText = (text: string) => {
+  /** `caret` is the editor's caret after the change; a pure insertion is placed there (see MainWindow). */
+  const changeText = (text: string, caret?: number) => {
     const wasEmpty = draftRef.current.text.length === 0;
+    const inserted = text.length - draftRef.current.text.length;
+    const insertionRange = caret !== undefined && inserted > 0 && caret - inserted >= 0
+      ? { start: caret - inserted, end: caret } : undefined;
     update((scratch, id) => {
-      let next = updateNativeTextObjectText(scratch, id, text);
+      let next = updateNativeTextObjectText(scratch, id, text, undefined, undefined, undefined, insertionRange);
       if (wasEmpty && text.length) {
         const range = { start: 0, end: text.length };
         if (emptyFormat.current.script !== "normal") {
@@ -137,8 +141,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     if (next.length > TABLE_LIMITS.maxCellCharacters) {
       onError(`Table cells are limited to ${TABLE_LIMITS.maxCellCharacters} characters.`); return;
     }
-    changeText(next);
     const offset = start + text.length;
+    changeText(next, offset);
     selection.current = { start: offset, end: offset };
     // React has to install the controlled value before restoring the caret.
     queueMicrotask(() => { editor.focus({ preventScroll: true }); editor.setSelectionRange(offset, offset); });
@@ -272,7 +276,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
       onChange={event => {
         if (readOnly) return;
         recordSelection();
-        changeText(event.currentTarget.value);
+        const { start, end } = selection.current;
+        changeText(event.currentTarget.value, start === end ? end : undefined);
       }}
       onSelect={recordSelection} onKeyUp={recordSelection} onPointerUp={recordSelection}
       onScroll={event => {

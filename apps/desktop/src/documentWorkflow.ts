@@ -6636,7 +6636,14 @@ export function updateNativeTextObjectText(
    * The exact runs to give the edited text, as a native undo or redo inside the editor returns to
    * an earlier state. Ignored unless they spell `editedText` exactly.
    */
-  restoredSpans?: readonly TextSpan[]
+  restoredSpans?: readonly TextSpan[],
+  /**
+   * Where the editor says the characters of a plain insertion went (its caret after the change,
+   * less the inserted length). A text diff alone places a letter equal to its right neighbor after
+   * that neighbor; with the range the new characters land at the caret and take the letter to their
+   * left (Word). Ignored unless the edit is exactly an insertion there.
+   */
+  insertionRange?: NativeTextSelectionRange
 ): ChemDraftDocument {
   const location = findTextObjectLocation(document, objectId);
   if (!location) {
@@ -6652,8 +6659,9 @@ export function updateNativeTextObjectText(
   const normalizedObject = textObjectWithNormalizedLineBreaks(object);
   // A caret-toggled script knows exactly where the characters went in, so splice the runs there:
   // a prefix/suffix diff would place a repeated letter ("HH" to "HHH") after the run it matched.
-  const insertedSpans = typedScript && !restored
-    ? textObjectSpansForInsertionAt(normalizedObject, text, typedScript.range)
+  const insertedAt = typedScript?.range ?? insertionRange;
+  const insertedSpans = insertedAt && !restored
+    ? textObjectSpansForInsertionAt(normalizedObject, text, insertedAt)
     : undefined;
   const changedSpans = restored ?? insertedSpans ?? textObjectSpansForTextChange(normalizedObject, text);
   // Applied before sizing, so the box is measured with the smaller script glyphs.
