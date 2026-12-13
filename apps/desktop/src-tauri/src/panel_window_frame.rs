@@ -484,7 +484,11 @@ pub(super) fn toolset_position_after_rescale(
     }
     let (width, height) = (logical(placement.size.0), logical(placement.size.1));
     let after = ScreenRect::new(start.x, start.y, width, height);
-    if inside(&after) {
+    // Exact in physical pixels, as the Main toolbar's sideways step: a grown frame a pixel past the
+    // work area is not inside (the tolerance is for where it lay before it grew). With a logical
+    // point of tolerance here, Main with a 154 px visible frame at y 2166 on a work area ending at
+    // 2318 (200%) read as inside and kept its visible bottom at 2320.
+    if frame_inside_physical_area(position, placement.size, area, scale) {
         return None;
     }
     let fitted = fit_frame_in_work_area(after, area, (width, height))?;
@@ -493,11 +497,75 @@ pub(super) fn toolset_position_after_rescale(
         y: fitted.y,
     };
     let fitted = match toolbar {
-        Some(toolbar) => fixed_position_clear_of_toolbar(fitted, (width, height), area, toolbar),
+        Some(toolbar) => {
+            fixed_position_clear_of_toolbar(fitted, (width, height), area, toolbar, scale)
+        }
         None => fitted,
     };
     let moved = tauri::LogicalPosition::new(fitted.x, fitted.y).to_physical::<i32>(scale);
-    ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
+    let moved = position_exactly_inside((moved.x, moved.y), placement.size, area, scale);
+    (moved != position).then_some(moved)
+}
+
+/// The work area's left, top, right and bottom edges in physical pixels at `scale` (right and
+/// bottom exclusive), or `None` when an input is unusable.
+fn physical_area_rect(area: ScreenRect, scale: f64) -> Option<(i64, i64, i64, i64)> {
+    let (left, right) = physical_area_edges(area, scale)?;
+    if !area.y.is_finite() || !area.height.is_finite() {
+        return None;
+    }
+    let top = (area.y * scale).round();
+    let bottom = ((area.y + area.height) * scale).round();
+    (bottom >= top).then_some((left, top as i64, right, bottom as i64))
+}
+
+/// Whether a frame at physical `position` with physical `size` lies inside `area` (logical, at
+/// `scale`) to the pixel, with no tolerance.
+fn frame_inside_physical_area(
+    position: (i32, i32),
+    size: (u32, u32),
+    area: ScreenRect,
+    scale: f64,
+) -> bool {
+    let Some((left, top, right, bottom)) = physical_area_rect(area, scale) else {
+        return false;
+    };
+    let (x, y) = (i64::from(position.0), i64::from(position.1));
+    x >= left && y >= top && x + i64::from(size.0) <= right && y + i64::from(size.1) <= bottom
+}
+
+/// A frame at physical `position` with physical `size`, moved onto `area`'s physical edges (`area`
+/// logical, at `scale`) on each axis where it fits but runs past by no more than
+/// [`RESCALE_INSIDE_TOLERANCE`]: physical rounding of a logical placement, which must not leave a
+/// palette a pixel past the work area. A frame larger than the work area, or one running past
+/// further on purpose (a palette whose lower edge the toolbar clearance leaves below the work area
+/// so its title strip stays clear of Main), keeps its position on that axis.
+fn position_exactly_inside(
+    position: (i32, i32),
+    size: (u32, u32),
+    area: ScreenRect,
+    scale: f64,
+) -> (i32, i32) {
+    let Some((left, top, right, bottom)) = physical_area_rect(area, scale) else {
+        return position;
+    };
+    let allowance = (RESCALE_INSIDE_TOLERANCE * scale).ceil() as i64;
+    let axis = |start: i32, length: u32, low: i64, high: i64| {
+        let (begin, length) = (i64::from(start), i64::from(length));
+        if length == 0 || length > high - low {
+            return start;
+        }
+        let inside = begin.clamp(low, high - length);
+        if (inside - begin).abs() <= allowance {
+            i32::try_from(inside).unwrap_or(start)
+        } else {
+            start
+        }
+    };
+    (
+        axis(position.0, size.0, left, right),
+        axis(position.1, size.1, top, bottom),
+    )
 }
 
 /// Where a window's visible frame lies against its outer origin and client size, in physical
@@ -653,27 +721,27 @@ impl LogicalFrameEdges {
         bottom: 0.0,
     };
 
-    fn visible_position(self, position: ToolsetWindowPosition) -> ToolsetWindowPosition {
+    pub(super) fn visible_position(self, position: ToolsetWindowPosition) -> ToolsetWindowPosition {
         ToolsetWindowPosition {
             x: position.x + self.left,
             y: position.y + self.top,
         }
     }
 
-    fn outer_position(self, visible: ToolsetWindowPosition) -> ToolsetWindowPosition {
+    pub(super) fn outer_position(self, visible: ToolsetWindowPosition) -> ToolsetWindowPosition {
         ToolsetWindowPosition {
             x: visible.x - self.left,
             y: visible.y - self.top,
         }
     }
 
-    fn visible_size(self, size: (f64, f64)) -> (f64, f64) {
+    pub(super) fn visible_size(self, size: (f64, f64)) -> (f64, f64) {
         (size.0 + self.right, size.1 + self.bottom)
     }
 
     /// As [`VisibleFrameEdges::within_width`], in logical points: no horizontal edges when the
     /// visible frame of a client area `width` wide is wider than a work area `area_width` wide.
-    fn within_width(self, width: f64, area_width: f64) -> Self {
+    pub(super) fn within_width(self, width: f64, area_width: f64) -> Self {
         if width + self.right > area_width {
             Self {
                 left: 0.0,
@@ -837,10 +905,25 @@ fn main_toolbar_x_inside(x: i32, width: u32, scale: f64, area: ScreenRect) -> Op
 
 /// Whether `frame` lies inside `area`, give or take [`RESCALE_INSIDE_TOLERANCE`].
 fn frame_inside_area(frame: &ScreenRect, area: ScreenRect) -> bool {
-    frame.x >= area.x - RESCALE_INSIDE_TOLERANCE
-        && frame.y >= area.y - RESCALE_INSIDE_TOLERANCE
-        && frame.x + frame.width <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
-        && frame.y + frame.height <= area.y + area.height + RESCALE_INSIDE_TOLERANCE
+    frame_inside_area_within(frame, area, RESCALE_INSIDE_TOLERANCE)
+}
+
+/// Whether `frame` lies inside `area` (both logical, at `scale`) to the physical pixel: half a
+/// physical pixel absorbs floating-point error in the logical values, never a whole pixel past an
+/// edge. An unusable scale falls back to [`frame_inside_area`].
+fn frame_inside_area_exactly(frame: &ScreenRect, area: ScreenRect, scale: f64) -> bool {
+    if !scale.is_finite() || scale <= 0.0 {
+        return frame_inside_area(frame, area);
+    }
+    frame_inside_area_within(frame, area, 0.5 / scale)
+}
+
+/// Whether `frame` lies inside `area`, give or take `tolerance` (logical points).
+fn frame_inside_area_within(frame: &ScreenRect, area: ScreenRect, tolerance: f64) -> bool {
+    frame.x >= area.x - tolerance
+        && frame.y >= area.y - tolerance
+        && frame.x + frame.width <= area.x + area.width + tolerance
+        && frame.y + frame.height <= area.y + area.height + tolerance
 }
 
 /// A fixed palette ChemDraft moved to `position` (logical, like `area` and `toolbar`), with its
@@ -848,12 +931,15 @@ fn frame_inside_area(frame: &ScreenRect, area: ScreenRect) -> bool {
 /// the title strip has to stay clear of Main: a spot below Main that clips the palette comes after
 /// one in the work area with the strip above Main ([`position_with_title_above_toolbar`]). The keep-
 /// inside rule uses it, and so does the Windows opening clamp after a work-area clamp that already
-/// brought the palette inside (win-toolbar-fit-edge-cases).
+/// brought the palette inside (win-toolbar-fit-edge-cases). Whether the spot below Main holds the
+/// whole frame is judged to the physical pixel at `scale` (the monitor's), so a frame a pixel past
+/// the work area there goes above Main when it fits.
 pub(super) fn fixed_position_clear_of_toolbar(
     position: ToolsetWindowPosition,
     size: (f64, f64),
     area: ScreenRect,
     toolbar: ScreenRect,
+    scale: f64,
 ) -> ToolsetWindowPosition {
     let (width, height) = size;
     let (cleared, _, _, _) = super::toolset_fit::frame_clear_of_toolbar(
@@ -865,7 +951,11 @@ pub(super) fn fixed_position_clear_of_toolbar(
         super::TOOLSET_TITLE_HEIGHT,
         0.0,
     );
-    if frame_inside_area(&ScreenRect::new(cleared.x, cleared.y, width, height), area) {
+    if frame_inside_area_exactly(
+        &ScreenRect::new(cleared.x, cleared.y, width, height),
+        area,
+        scale,
+    ) {
         cleared
     } else {
         position_with_title_above_toolbar(
@@ -2435,6 +2525,118 @@ mod tests {
             ),
             Some((2007, 2046))
         );
+    }
+
+    #[test]
+    fn a_refit_toolbar_a_pixel_past_the_work_area_moves_exactly_inside() {
+        // Main at outer (24, 2166), visible (35, 2166)-(2651, 2290) at Text 100%; at Text 125% its
+        // 154 px visible frame ends at 2320, 2 px (one point at 200%) past the work area's bottom
+        // (2318). The rule's logical-point tolerance read that as inside and kept it; it now ends
+        // at visible bottom 2318.
+        let moved = refit_main(
+            (24, 2166),
+            WINDOWS_MAIN_BEFORE,
+            WINDOWS_MAIN_GROWN,
+            WINDOWS_MAIN,
+        );
+        assert_eq!(moved, (24, 2164));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(moved, WINDOWS_MAIN_GROWN),
+            (35, 2164, 3304, 2318)
+        );
+        // The same toolbar when it opens.
+        let placement = toolset_content_placement(
+            (24, 2166),
+            (1632.5, 75.0),
+            2.0,
+            main_refit_area(),
+            Some(tauri::PhysicalSize::new(
+                WINDOWS_MAIN_GROWN.0,
+                WINDOWS_MAIN_GROWN.1,
+            )),
+            WINDOWS_MAIN_EDGES,
+        );
+        assert_eq!(placement.position, (24, 2166));
+        assert_eq!(
+            fixed_position_after_refit(
+                placement.position,
+                InsideRule::Opening,
+                &placement,
+                main_refit_area(),
+                None,
+                WINDOWS_MAIN
+            ),
+            Some((24, 2164))
+        );
+        // Another toolbar 2 px past both the right edge and the bottom (visible to 3306 x 2320).
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect((2009, 2048), TEXT_GROWN),
+            (2020, 2048, 3306, 2320)
+        );
+        let moved = refit_main((2009, 2048), TEXT_BEFORE, TEXT_GROWN, WINDOWS_TEXT);
+        assert_eq!(moved, (2007, 2046));
+        assert_eq!(
+            WINDOWS_MAIN_EDGES.rect(moved, TEXT_GROWN),
+            (2018, 2046, 3304, 2318)
+        );
+        // Exactly inside already: it stays.
+        assert_eq!(
+            refit_main((2007, 2046), TEXT_BEFORE, TEXT_GROWN, WINDOWS_TEXT),
+            (2007, 2046)
+        );
+    }
+
+    #[test]
+    fn a_placement_is_made_exact_in_physical_pixels() {
+        let area = main_refit_area();
+        assert!(frame_inside_physical_area((0, 2164), (100, 154), area, 2.0));
+        assert!(!frame_inside_physical_area(
+            (0, 2165),
+            (100, 154),
+            area,
+            2.0
+        ));
+        assert!(!frame_inside_physical_area((-1, 0), (100, 154), area, 2.0));
+        // Rounding remainders up to a logical point are moved onto the edges, on either side.
+        assert_eq!(
+            position_exactly_inside((3206, 2166), (100, 154), area, 2.0),
+            (3204, 2164)
+        );
+        assert_eq!(
+            position_exactly_inside((-2, -1), (100, 154), area, 2.0),
+            (0, 0)
+        );
+        // Further past on purpose, or larger than the work area: kept.
+        assert_eq!(
+            position_exactly_inside((10, 2200), (100, 154), area, 2.0),
+            (10, 2200)
+        );
+        assert_eq!(
+            position_exactly_inside((0, 10), (3305, 154), area, 2.0),
+            (0, 10)
+        );
+    }
+
+    #[test]
+    fn the_toolbar_clearance_judges_the_spot_below_main_to_the_pixel() {
+        // Main at y 300-375 (points, 200%) on a work area to 1159: a 785-point palette below Main
+        // ends at 1160, one point (2 px) past the bottom, which the tolerance accepted. Its grip
+        // rail fits above Main with the whole frame inside, so it goes there.
+        let area = main_refit_area();
+        let main = rect(0.0, 300.0, 1652.0, 75.0);
+        let place = |height: f64| {
+            let position = fixed_position_clear_of_toolbar(
+                ToolsetWindowPosition { x: 100.0, y: 360.0 },
+                (300.0, height),
+                area,
+                main,
+                2.0,
+            );
+            (position.x, position.y)
+        };
+        assert_eq!(place(785.0), (100.0, 278.0));
+        // A frame that ends exactly at the bottom below Main stays below it.
+        assert_eq!(place(784.0), (100.0, 375.0));
     }
 
     #[test]

@@ -13623,8 +13623,9 @@ fn clamp_toolset_frame_in_physical_space(
 /// pixels). Also returns whether the frame differs from the one given, and, when `rule` moved it,
 /// the position (virtual-desktop pixels) it was moved from, for [`toolset_fit::RescaledFrom`].
 ///
-/// `palette` carries the palette window's visible-frame edges (physical), which the grip-rail test,
-/// the work-area clamp and the rule judge it by, as the content fit does.
+/// `palette` carries the palette window's visible-frame edges (physical), which the monitor pick,
+/// the grip-rail test, the work-area clamp, the rule and the clearance of Main judge it by, as the
+/// content fit does.
 ///
 /// `rule` keeps a fixed palette fully inside the work area
 /// ([`panel_window_frame::fixed_position_after_refit`], which also keeps the Main toolbar, `palette`,
@@ -13678,7 +13679,12 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         physical.0 + f64::from(edges.left),
         physical.1 + f64::from(edges.top),
     );
-    let monitor = monitor_containing_physical_point(monitors, physical)
+    // The monitor under the visible frame's top-left (its grip rail) comes first: on Windows the
+    // outer origin lies in the invisible resize border, so a Main toolbar pinned at outer x -11
+    // (visible 0) on a display with another to its left has its outer origin on that other display
+    // while all of it shows on its own. The outer origin and the centre stay as fallbacks.
+    let monitor = monitor_containing_physical_point(monitors, rail)
+        .or_else(|| monitor_containing_physical_point(monitors, physical))
         .or_else(|| monitor_containing_physical_point(monitors, center))
         .or_else(|| {
             if resizable {
@@ -13761,31 +13767,58 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
     let clamped = rescaled.unwrap_or(clamped);
     let adjusted = toolset_frame_differs(position, size, clamped, (width, height));
     let opening = !resizable && rule == Some(panel_window_frame::InsideRule::Opening);
+    // Main's clearance below is judged on the palette's visible frame, as the work-area clamp and
+    // the rule above are (a resizable inspector on its outer frame, as its clamp): judged on the
+    // outer origin with the client size, a toolbar with a 268 px client area went below Main to
+    // outer y 2050, client bottom 2318 but visible bottom 2322 (200%, work area to 2318), when a
+    // spot above Main held it whole. A palette whose visible frame is wider than the work area keeps
+    // its outer placement horizontally, as in the clamp.
+    let visible_edges = if resizable {
+        panel_window_frame::LogicalFrameEdges::NONE
+    } else {
+        edges
+            .logical(scale)
+            .within_width(width, monitor.work_area.width)
+    };
+    let visible = visible_edges.visible_position(clamped);
+    let visible_size = visible_edges.visible_size((width, height));
     let (position, width, height) = match toolbar.filter(|_| adjusted && rescaled.is_none()) {
         // The work-area clamp alone brought an opening palette inside, so the rule kept it there:
         // its title strip still clears Main the rule's way, preferring a whole frame with the strip
         // above Main to a clipped one below it.
-        Some(toolbar) if opening => (
-            panel_window_frame::fixed_position_clear_of_toolbar(
-                clamped,
-                (width, height),
+        Some(toolbar) if opening => {
+            let cleared = panel_window_frame::fixed_position_clear_of_toolbar(
+                visible,
+                visible_size,
                 monitor.work_area,
                 toolbar,
-            ),
-            width,
-            height,
-        ),
-        Some(toolbar) => {
-            let (position, width, height, _) = toolset_fit::frame_clear_of_toolbar(
-                clamped,
-                (width, height),
-                resizable,
-                monitor.work_area,
-                toolbar,
-                TOOLSET_TITLE_HEIGHT,
-                TOOLSET_INSPECTOR_MIN_SIZE.1,
+                scale,
             );
+            let position = if cleared.x == visible.x && cleared.y == visible.y {
+                clamped
+            } else {
+                visible_edges.outer_position(cleared)
+            };
             (position, width, height)
+        }
+        Some(toolbar) => {
+            let (cleared, cleared_width, cleared_height, moved) =
+                toolset_fit::frame_clear_of_toolbar(
+                    visible,
+                    visible_size,
+                    resizable,
+                    monitor.work_area,
+                    toolbar,
+                    TOOLSET_TITLE_HEIGHT,
+                    TOOLSET_INSPECTOR_MIN_SIZE.1,
+                );
+            match (moved, resizable) {
+                (false, _) => (clamped, width, height),
+                // An inspector, judged on its outer frame, may also be shortened.
+                (true, true) => (cleared, cleared_width, cleared_height),
+                // A fixed palette keeps its size.
+                (true, false) => (visible_edges.outer_position(cleared), width, height),
+            }
         }
         None => (clamped, width, height),
     };
@@ -13827,8 +13860,10 @@ fn clamp_windows_toolset_frame<R: Runtime>(
         &primary,
         main_toolbar_frame(app, label).map(|(toolbar, _)| toolbar),
         rule,
-        // Only toolbar creation clamps here, under the opening rule, which has no sideways step
-        // for Main, so the window (not built yet) is never read for its visible frame.
+        // Only toolbar creation clamps here, before the window is built, so it has no visible frame
+        // to read yet and is judged on its outer frame. Creation marks it opening, so its first
+        // content fit applies the opening rule again on its visible frame, at its real size
+        // ([`remember_windows_creation_fit`]).
         refit_palette(label, panel_window_frame::VisibleFrameEdges::NONE),
     ))
 }
@@ -17111,6 +17146,136 @@ mod tests {
         );
         assert_eq!(placement.position, (3000, 1828));
         assert!(!plan.apply);
+    }
+
+    #[test]
+    fn a_windows_recovery_picks_the_monitor_under_the_visible_frame() {
+        // Two 3304 x 2414 displays at 200%, the second immediately LEFT of the first. Main with a
+        // visible frame the work area's width at outer -11, visible 0..3304: all of it shows on the
+        // right display, but its outer origin lies on the left one. Picked by the outer origin,
+        // the left display took it and moved it onto itself.
+        let monitor = |x: i32| ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (x, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1652.0, 1159.0),
+        };
+        let monitors = vec![monitor(-3304), monitor(0)];
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let live = panel_window_frame::Placement {
+            position: (-11, 1828),
+            size: (3300, 150),
+            scale: 2.0,
+        };
+        for opening in [false, true] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let (placement, plan) = plan_windows_toolset_recovery(
+                &mut memory,
+                &main,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[1],
+                None,
+                opening,
+                WINDOWS_PALETTE_EDGES,
+            );
+            assert_eq!(placement.position, (-11, 1828), "opening {opening}");
+            assert!(!plan.apply, "opening {opening}");
+            assert!(!memory.is_fitted(&main), "opening {opening}");
+        }
+        // A toolbar showing on the left display near its right edge stays there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            "toolset-core-text",
+            panel_window_frame::Placement {
+                position: (-1300, 1828),
+                size: (1282, 268),
+                scale: 2.0,
+            },
+            None,
+            false,
+            &monitors,
+            &monitors[1],
+            None,
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (-1300, 1828));
+        assert!(!plan.apply);
+    }
+
+    #[test]
+    fn a_windows_recovery_clears_main_by_the_palettes_visible_frame() {
+        // Work area (0, 0)-(3304, 2318) at 200%, Main's frame at y 1900-2050. A toolbar with a
+        // 600 x 268 client area (visible 604 x 272) recovered from off the right edge lands with
+        // its grip rail under Main. Judged by the outer origin with the client size it went below
+        // Main to outer y 2050 (client bottom 2318, visible bottom 2322); by its visible frame the
+        // spot below runs past the work area, and the spot above Main holds it whole.
+        let monitors = main_refit_monitors(false);
+        let toolbar = ScreenRect::new(24.0, 1900.0, 3280.0, 150.0);
+        let text = "toolset-core-text";
+        let live = panel_window_frame::Placement {
+            position: (3400, 1960),
+            size: (600, 268),
+            scale: 2.0,
+        };
+        let recover = |edges, opening| {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            plan_windows_toolset_recovery(
+                &mut memory,
+                text,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[0],
+                Some(toolbar),
+                opening,
+                edges,
+            )
+        };
+        for opening in [false, true] {
+            let (placement, plan) = recover(panel_window_frame::VisibleFrameEdges::NONE, opening);
+            assert_eq!(placement.position, (2704, 2050), "opening {opening}");
+            assert!(plan.apply);
+            let (placement, plan) = recover(WINDOWS_PALETTE_EDGES, opening);
+            assert_eq!(placement.position, (2689, 1628), "opening {opening}");
+            assert!(plan.apply);
+            // Its visible frame ends at Main's top and at the work area's right edge.
+            assert_eq!(
+                WINDOWS_PALETTE_EDGES.rect(placement.position, placement.size),
+                (2700, 1628, 3304, 1900)
+            );
+        }
+        // A palette whose visible frame fits below Main still goes there.
+        let short = panel_window_frame::Placement {
+            size: (600, 264),
+            ..live
+        };
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, _) = plan_windows_toolset_recovery(
+            &mut memory,
+            text,
+            short,
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            Some(toolbar),
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (2689, 2050));
+        assert_eq!(
+            WINDOWS_PALETTE_EDGES.rect(placement.position, placement.size),
+            (2700, 2050, 3304, 2318)
+        );
     }
 
     #[test]
