@@ -13551,6 +13551,9 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         rescaled.map(|_| (physical.0.round() as i32, physical.1.round() as i32)),
     )
 }
+#[cfg(windows)]
+type WindowsClampResult = (panel_window_frame::Placement, bool, Option<(i32, i32)>);
+
 
 /// Also returns whether the frame differs from the one given and where `rule` moved it from (see
 /// [`clamp_toolset_frame_in_physical_space_clear_of`]); `label` is the palette being placed.
@@ -13562,7 +13565,7 @@ fn clamp_windows_toolset_frame<R: Runtime>(
     size: (f64, f64),
     resizable: bool,
     rule: Option<panel_window_frame::InsideRule>,
-) -> Option<(panel_window_frame::Placement, bool, Option<(i32, i32)>)> {
+) -> Option<WindowsClampResult> {
     let (monitors, primary) = windows_toolset_monitors(app)?;
     Some(clamp_toolset_frame_in_physical_space_clear_of(
         origin,
