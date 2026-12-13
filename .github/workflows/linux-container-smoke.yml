@@ -8,6 +8,7 @@ on:
       - .github/workflows/linux-package-smoke/**
       - apps/desktop/src-tauri/src/**
       - apps/desktop/src/**
+      - packages/avogadro3d-adapter/**
       - apps/desktop/src-tauri/Cargo.toml
       - apps/desktop/src-tauri/Cargo.lock
       - .github/workflows/linux-build.yml

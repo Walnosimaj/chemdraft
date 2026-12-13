@@ -13,11 +13,13 @@
 // Pass --min-improvement 0 when exploring other fixtures with --smiles.
 import {
   argValue,
+  resolveEngine,
+  engineLine,
   resolveSidecarPath,
   createFixtureFromSmiles,
   foldDragTarget,
   createTranscript,
-  runSidecar,
+  runEngine,
   parseProtocolLines,
   commitResponse,
   coordinateEvents,
@@ -30,7 +32,9 @@ import {
   fail
 } from "./engine3d-smoke-lib.mjs";
 
-const sidecarPath = resolveSidecarPath();
+const engine = resolveEngine();
+const sidecarPath = engine === "sidecar" ? resolveSidecarPath() : undefined;
+console.log(engineLine(engine, sidecarPath));
 const smiles = argValue("--smiles", "CCCCCCCC");
 const selectedAtomNumber = Number(argValue("--selected-atom", "1"));
 const foldTowardAtomNumber = Number(argValue("--fold-toward-atom", "6"));
@@ -51,7 +55,7 @@ const runs = [
 ];
 const results = {};
 for (const run of runs) {
-  const { stdout, stderr, code, signal } = await runSidecar(sidecarPath, transcript, {
+  const { stdout, stderr, code, signal } = await runEngine(engine, sidecarPath, transcript, {
     ...run.env,
     CHEMDRAFT_ENGINE3D_CONTINUOUS_DRAG: "0",
     CHEMDRAFT_ENGINE3D_TIMING: "1"

@@ -1,6 +1,5 @@
-// Shared helpers for the Engine 3D headless smokes that need explicit sidecar env control
-// (hold-steady drift regression, anneal energy A/B). The original real-structure smoke stays
-// self-contained; new sibling smokes import from here instead of copying its helpers.
+// Shared helpers for the Engine 3D headless smokes: the helper and module runners, fixtures and
+// geometry measures. New smokes import from here instead of copying its helpers.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -30,6 +29,22 @@ export function resolveSidecarPath() {
     fail(`Sidecar binary does not exist: ${sidecarPath}`);
   }
   return sidecarPath;
+}
+
+// `--engine sidecar` (the default) runs the native helper; `--engine module` runs the vendored
+// WebAssembly module in this process.
+export function resolveEngine() {
+  const engine = argValue("--engine", "sidecar");
+  if (engine !== "sidecar" && engine !== "module") {
+    fail(`Unknown --engine value: ${engine}. Use sidecar or module.`);
+  }
+  return engine;
+}
+
+export function engineLine(engine, sidecarPath) {
+  return engine === "module"
+    ? "Engine: module (packages/avogadro3d-adapter/vendor/avogadro3d.wasm)"
+    : `Engine: sidecar ${sidecarPath}`;
 }
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
@@ -189,6 +204,56 @@ export async function runSidecar(binaryPath, messages, envOverrides = {}) {
   });
 
   return { stdout, stderr, ...result };
+}
+
+// The module's counterpart of runSidecar: the same messages through `handle`, the same result shape.
+// The switches come from this process's environment with `envOverrides` applied as runSidecar applies
+// them. The adapter is TypeScript, so it is imported here only: helper runs work under bare `node`.
+export async function runModule(messages, envOverrides = {}) {
+  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+  const { AVOGADRO3D_SWITCH_NAMES } = await import("../packages/avogadro3d-adapter/src/index.ts");
+  const switches = {};
+  for (const name of AVOGADRO3D_SWITCH_NAMES) {
+    if (process.env[name] !== undefined) switches[name] = process.env[name];
+  }
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === undefined) {
+      delete switches[key];
+    } else {
+      switches[key] = value;
+    }
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let code = 0;
+  let session;
+  try {
+    session = await createNodeAvogadro3dSession(switches);
+    for (const message of messages) {
+      for (const line of session.handle(JSON.stringify(message))) {
+        stdout += `${line}\n`;
+      }
+      stderr += session.takeDiagnostics();
+    }
+    session.dispose();
+  } catch (error) {
+    code = 1;
+    stderr += `${error?.message ?? error}\n`;
+    try {
+      session?.dispose();
+    } catch {
+      // A module that threw may not dispose; the first error is the one to report.
+    }
+  }
+
+  return { stdout, stderr, code, signal: null };
+}
+
+export function runEngine(engine, sidecarPath, messages, envOverrides) {
+  return engine === "module"
+    ? runModule(messages, envOverrides)
+    : runSidecar(sidecarPath, messages, envOverrides);
 }
 
 export function parseProtocolLines(stdout) {

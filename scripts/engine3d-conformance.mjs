@@ -7,13 +7,19 @@
 //   node scripts/engine3d-conformance.mjs --replay [--platform <triple>] [--helper <path>] [--out <dir>]
 //   node scripts/engine3d-conformance.mjs --bounds
 //   node scripts/engine3d-conformance.mjs --stereo-scan [--platform <triple>] [--helper <path>] [--out <dir>]
+//   node --import tsx scripts/engine3d-conformance.mjs --engine module
+//
+// --engine module replays every transcript through the vendored WebAssembly module and compares it
+// with each release native's golden: every exact field, with coordinates and energies not bounded
+// here, and the commit results' engine values expected to be the module's.
 //
 // --stereo-scan runs the stereo transcript at pull reaches 1 to 4 and writes <out>/stereo-scan.json:
 // for each reach, each drag frame's handedness at the stereocenter against frame 0, read from the
 // helper's JSON output, and the first inverted frame. It exits 0 whatever it finds.
 //
 // --replay, --record, --bounds and --stereo-scan read requests only from the committed input files and import
-// only node: modules (through the library), so they run on a runner with no `pnpm install`.
+// only node: modules (through the library), so they run on a runner with no `pnpm install`. --engine module
+// loads the smoke library and the adapter lazily and needs the workspace install and `--import tsx`.
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,7 +28,9 @@ import {
   FIXTURES_DIR,
   PLATFORMS,
   RELEASE_NATIVES,
+  SWITCHES,
   TRANSCRIPTS,
+  compareTranscripts,
   defaultHelperPath,
   firstDifferingLine,
   helperFor,
@@ -33,6 +41,7 @@ import {
   readInputLines,
   runTranscript,
   sha256File,
+  stdoutLines,
   stereoLinesWithReach,
   stereoScanFrames,
   writeInputs,
@@ -115,6 +124,50 @@ async function replay() {
   console.log(`All ${TRANSCRIPTS.length} ${triple} transcripts match their goldens.`);
 }
 
+// The module's transcript against one release native's golden. Every key and value is exact except
+// coordinates and energies, which are not bounded here, and the engine values of a commit result.
+function compareWithNative(triple, name, result, moduleEngine) {
+  const golden = readGolden(triple, name);
+  if (!golden) return `no golden for ${triple}/${name}`;
+  if (result.code !== 0) return `the module failed: ${result.stderr.trim()}`;
+  const nativeEngine = stdoutLines(golden.stdout).map((line) => JSON.parse(line))
+    .find((message) => message.type === "response" && message.result?.engine)?.result.engine;
+  const problems = compareTranscripts(golden.stdout, result.stdout, {
+    b: Infinity,
+    be: Infinity,
+    ...(nativeEngine ? { engine: { reference: nativeEngine, candidate: moduleEngine } } : {})
+  });
+  if (problems.length === 0) return undefined;
+  return `${problems[0].message}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`;
+}
+
+async function replayModule() {
+  const { runModule } = await import("./engine3d-smoke-lib.mjs");
+  const { PINNED_AVOGADROLIBS_COMMIT } = await import("../packages/avogadro3d-adapter/src/pins.ts");
+  const moduleEngine = { name: "avogadro3d-wasm", version: "engine3d-module-1", sourceCommit: PINNED_AVOGADROLIBS_COMMIT };
+  let failed = 0;
+  for (const entry of TRANSCRIPTS) {
+    // All four switches removed, then the transcript's set, as for a helper.
+    const env = { ...Object.fromEntries(SWITCHES.map((name) => [name, undefined])), ...entry.env };
+    const result = await runModule(readInputLines(entry.input).map((line) => JSON.parse(line)), env);
+    for (const triple of RELEASE_NATIVES) {
+      const problem = compareWithNative(triple, entry.name, result, moduleEngine);
+      if (problem) {
+        console.log(`::error::module vs ${triple}/${entry.name}: ${problem}.`);
+        failed += 1;
+      } else {
+        console.log(`module vs ${triple}/${entry.name}: every exact field matches the golden.`);
+      }
+    }
+  }
+  const total = TRANSCRIPTS.length * RELEASE_NATIVES.length;
+  if (failed > 0) {
+    console.log(`${failed} of ${total} module comparisons differ.`);
+    process.exit(1);
+  }
+  console.log(`All ${total} module comparisons match.`);
+}
+
 const STEREO_SCAN_REACHES = [1, 2, 3, 4];
 
 async function stereoScan() {
@@ -162,7 +215,16 @@ function bounds() {
   }
 }
 
-if (args.includes("--write-inputs")) {
+const engine = option("--engine") ?? "sidecar";
+if (engine !== "sidecar" && engine !== "module") fail(`Unknown --engine value: ${engine}. Use sidecar or module.`);
+
+if (engine === "module") {
+  if (args.includes("--record")) fail("--record writes native goldens only.");
+  if (["--write-inputs", "--bounds", "--stereo-scan"].some((mode) => args.includes(mode))) {
+    fail("--engine module only compares with the committed goldens.");
+  }
+  await replayModule();
+} else if (args.includes("--write-inputs")) {
   await writeInputs();
   console.log(`Wrote the seven input files under ${join(FIXTURES_DIR, "inputs")}.`);
 } else if (args.includes("--record")) {
@@ -175,5 +237,5 @@ if (args.includes("--write-inputs")) {
 } else if (args.includes("--stereo-scan")) {
   await stereoScan();
 } else {
-  fail("Usage: engine3d-conformance.mjs --write-inputs | --record --platform <triple> [--helper <path>] | --replay [--platform <triple>] [--helper <path>] [--out <dir>] | --bounds | --stereo-scan [--platform <triple>] [--helper <path>] [--out <dir>]");
+  fail("Usage: engine3d-conformance.mjs --write-inputs | --record --platform <triple> [--helper <path>] | --replay [--platform <triple>] [--helper <path>] [--out <dir>] | --bounds | --stereo-scan [--platform <triple>] [--helper <path>] [--out <dir>] | --engine module");
 }
