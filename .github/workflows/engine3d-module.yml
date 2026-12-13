@@ -82,6 +82,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          echo '::error::Deliberate failure to prove wasm-pin fails closed (PR #689 proof; reverted next).'; exit 1
           set -euo pipefail
           workflow=.github/workflows/engine3d-module.yml
           # Keep this list and on.push.paths above identical, in the same order: they must change
