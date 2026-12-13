@@ -67,20 +67,23 @@ export function textStyleForTextRange(stored: TextObject, range: NativeTextSelec
   }
 
   let offset = 0;
-  const values = new Map<string, Set<unknown>>();
+  const covered: TextSpan[] = [];
   textObjectSpansForRendering(object).forEach((span) => {
     const spanStart = offset;
     const spanEnd = offset + span.text.length;
     offset = spanEnd;
-    if (spanEnd <= start || spanStart >= end) {
-      return;
+    if (spanEnd > start && spanStart < end) {
+      covered.push(span);
     }
+  });
 
-    Object.entries(span.style).forEach(([key, value]) => {
-      const set = values.get(key) ?? new Set<unknown>();
-      set.add(value);
-      values.set(key, set);
-    });
+  // A run without a key shows the box's own value for it, so a bold letter next to one that only
+  // inherits a regular box is a mixed range, not a bold one.
+  const boxStyle = object.style as Record<string, unknown>;
+  const values = new Map<string, Set<unknown>>();
+  const keys = new Set(covered.flatMap((span) => Object.keys(span.style)));
+  keys.forEach((key) => {
+    values.set(key, new Set(covered.map((span) => key in span.style ? span.style[key] : boxStyle[key])));
   });
 
   return Object.fromEntries(

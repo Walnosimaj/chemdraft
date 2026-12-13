@@ -9293,8 +9293,12 @@ export function MainWindow({
       return true;
     }
 
+    // Selected letters toggle from their own style, so Bold on an already-bold range in a regular box
+    // un-bolds it; whole-box formatting toggles from the box's style.
     const currentStyle = selected
-      ? nativeTextStyleFromObjectStyle(selected.style)
+      ? nativeTextStyleFromObjectStyle(hasSelectedTextRange && selectedTextRange
+        ? { ...selected.style, ...textStyleForTextRange(selected, selectedTextRange) }
+        : selected.style)
       : textStyleDefaults;
     let resolvedPatch = textStylePatchForCommand(commandId, currentStyle);
     if (resolvedPatch && selectedTextObjects.length > 1) {

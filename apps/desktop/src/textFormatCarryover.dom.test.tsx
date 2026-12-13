@@ -106,6 +106,27 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     expect(created.style.fontWeight).toBe(700);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
+  // Bold toggles from the selected letters' own weight, not the box's: on an already-bold range
+  // in a regular box it un-bolds (Word), and on a mixed range it bolds every letter.
+  it("Bold on an already-bold range in a regular box un-bolds it", async () => {
+    await boldFirstLetter();
+    await select(0, 1);
+    expect(boldLit()).toBe(true);
+    await command("text.bold");
+    expect(h.object().text).toBe("HO");
+    for (const span of h.object().spans ?? []) expect(span.style?.fontWeight ?? 400).toBeLessThan(600);
+    expect(boldLit()).toBe(false);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("Bold on a range of bold and regular letters bolds them all, and Bold is unlit before", async () => {
+    await boldFirstLetter();
+    await select(0, 2);
+    expect(boldLit()).toBe(false);
+    await command("text.bold");
+    expect((h.object().spans ?? []).map(span => [span.text, span.style?.fontWeight])).toEqual([["HO", 700]]);
+    expect(boldLit()).toBe(true);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
   /** Bold the LAST letter of "HO": a caret at the end types into the O's run (the run before it). */
   const boldLastLetter = async () => {
     await h.mount("HO", { width: 200, mode: "auto" });
