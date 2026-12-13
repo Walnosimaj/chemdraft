@@ -23,7 +23,7 @@ import { nativeTemplateForToolCommand } from "./ringTemplates";
 import { ATOM_MAPS_REMOVED_STATUS, documentDrawingDefaults, stripSmilesAtomMaps } from "@chemdraft/document-workflow-core";
 import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 import "./AtomProblemMarker";
-import { atomProblemCommandId, atomProblemCommands, atomProblemSnapshot, type AtomProblemTarget } from "./atomProblemCommands";
+import { atomProblemCommandId, atomProblemSnapshot, type AtomProblemTarget } from "./atomProblemCommands";
 import { atomProblem, type AtomProblemAction } from "@chemdraft/document-workflow-core";
 import { applyNativeAtomProblemFix } from "./documentWorkflow";
 import { dropElectronMark, dropElectronMarksInSelection, electronMarkDropTarget, electronMarkName,
@@ -36,7 +36,7 @@ import {
   type CommitChemistryPolicy, type IndependentMarkMoves
 } from "./commitChemistryGuard";
 import { nativeBenzeneHotkeyAtAtomTarget, nativeFragmentSproutTarget, nativeDieneFuseTarget, nativeOxoHotkeyTarget, nativeBranchedHotkeyTarget, type FragmentSproutKind } from "./sproutHotkeys";
-import { applyTableCommand, applyTableFontCommand, applyTableObjectEdit, createTableCommands, createTableInsertAction, parseTableInsertCommandId, resolveActiveTableCell, selectedTable, tableInsertCommandId, tableInspectorSnapshot, type ActiveTableCell, type TableInsertDimensions } from "./tableCommands";
+import { applyTableFontCommand, applyTableObjectEdit, createTableCommands, createTableInsertAction, parseTableInsertCommandId, resolveActiveTableCell, selectedTable, tableInsertCommandId, tableInspectorSnapshot, type ActiveTableCell, type TableInsertDimensions } from "./tableCommands";
 import { TableCellEditor, TableColumnResizers, type TableCellEditorHandle, type TableColumnHold } from "./tableCellEditor";
 import { tableCellAtPoint, tableEditingContent, tableTextAtPoint, type TableEditingAction } from "./tableInteraction";
 import type { ActiveTableText } from "./tableCommands";
@@ -59,7 +59,7 @@ import { insertStructureTemplate } from "./structureTemplateInsertion";
 import { pageOcclusionRects, readCanvasOcclusion } from "./window-manager/canvasOcclusion";
 import { commitWithPageFit, PageEnlargementConsent, planDocumentPageFit, planRequestPageFit } from "./pageEnlargement";
 import { abbreviationBondedSpellings, abbreviationSpellings, structureTemplates } from "@chemdraft/template-library";
-import { templateInsertActions, templateInsertCommandId } from "./templateCommands";
+import { templateInsertCommandId } from "./templateCommands";
 import { isEditableTarget } from "./editableTarget";
 import { ORPHANED_COMPOSITION_IDLE_MS } from "./imeComposition";
 import { useExportPreviewEnabled } from "./dialogs/useExportPreviewEnabled";
@@ -1334,6 +1334,7 @@ import type {
   NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart, ObjectContextMenuState,
   SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
 } from "./documentWindow/types/selectionTypes";
+import { registerAtomProblemCommands, registerTableCommands, registerTemplateInsertCommands } from "./commands/bindings";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
 export {
@@ -13249,52 +13250,31 @@ export function MainWindow({
       else setStatus(`Moved selection ${dx ? (dx < 0 ? "left" : "right") : (dy < 0 ? "up" : "down")} by ${distance(dx || dy)} px`);
     }));
 
-    atomProblemCommands(document).forEach(({ spec, target, action }) => register(spec, async () => {
-      const tabId = activeDocumentTabIdRef.current;
-      if (action === "open") {
-        const coordinator = dialogCoordinatorRef.current;
-        if (!coordinator) { setStatus("Atom problem could not open: the native dialog host is unavailable."); return; }
-        atomProblemTargetRef.current = { tabId, target, source: documentHistoryRef.current.present, version: ++atomProblemVersionRef.current };
-        const data = atomProblemSnapshot(atomProblemTargetRef.current.source, target, atomProblemTargetRef.current.version);
-        await coordinator.openAtomProblem(tabId, data);
-      } else {
-        const result = applyNativeAtomProblemFix(documentHistoryRef.current.present, target.objectId, target.atomId, action);
-        if (!result) return;
-        if (isSnapshotSessionActive()) throw new Error("Finish the current drawing gesture before fixing the atom.");
-        commitDocumentChange(result.document, result.label, false, undefined, chemistryEditOf([target.objectId]));
-        setSelectedNativeMoleculePart({ kind: "atom", ...target });
-        setStatus(result.status);
-      }
-    }));
+    registerAtomProblemCommands(register, {
+      document,
+      activeDocumentTabIdRef,
+      dialogCoordinatorRef,
+      setStatus,
+      atomProblemTargetRef,
+      documentHistoryRef,
+      atomProblemVersionRef,
+      isSnapshotSessionActive,
+      commitDocumentChange,
+      setSelectedNativeMoleculePart
+    });
 
-    tableActions.forEach(action => register(action, async () => {
-      if (action.id === "table.insertDialog") {
-        const coordinator = dialogCoordinatorRef.current;
-        if (!coordinator) {
-          setStatus("Insert Table could not open: the dialog host is unavailable."); return;
-        }
-        const tabId = activeDocumentTabIdRef.current;
-        const title = documentTabsRef.current.find(tab => tab.id === tabId)?.title ?? "Untitled";
-        await coordinator.openInsertTable(tabId, { title: title.slice(0, 256), rows: 6, columns: 4, headerRows: 1, preset: "three-line" });
-      } else {
-        const editing = tableCellEditRef.current;
-        if (editing) {
-          const commit = tableCellEditorRef.current?.commit();
-          if (commit === "composing") {
-            setStatus("Finish typing in the table first.");
-            return;
-          }
-          if (commit === false) return;
-        }
-        try {
-          const result = applyTableCommand(documentRef.current, action.id, activeTableCellRef.current,
-            prefix => `${prefix}-${crypto.randomUUID()}`, editing);
-          if (result) { commitDocumentChange(result.document, result.label); setStatus(result.label); }
-        } catch (error) {
-          setStatus(tableValidationMessage(error));
-        }
-      }
-    }));
+    registerTableCommands(register, {
+      tableActions,
+      dialogCoordinatorRef,
+      setStatus,
+      activeDocumentTabIdRef,
+      documentTabsRef,
+      tableCellEditRef,
+      tableCellEditorRef,
+      documentRef,
+      activeTableCellRef,
+      commitDocumentChange
+    });
 
     nativeStylePresetActions.forEach(action => register(action, () => {
       const presetId = nativeStylePresetIdForCommand(action.id)!;
@@ -13347,11 +13327,11 @@ export function MainWindow({
       }
     }));
 
-    templateInsertActions.forEach(action => register(action, () => {
-      const tabId = templateCommandTargetRef.current ?? activeDocumentTabIdRef.current;
-      templateCommandTargetRef.current = undefined;
-      return insertTemplateToTab(tabId, action.id.slice("template.insert.".length));
-    }));
+    registerTemplateInsertCommands(register, {
+      templateCommandTargetRef,
+      activeDocumentTabIdRef,
+      insertTemplateToTab
+    });
 
     createDoubleBondPositionActions(currentMoleculeInspector.structure.doubleBondTargetCount).forEach((action) => {
       register(action, () => { applyMoleculeInspectorCommand(action.id); });
