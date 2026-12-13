@@ -373,6 +373,28 @@ describe.each(["macos", "windows"] as const)("table real DOM editing (%s)", plat
     expect(container.textContent).toContain("Nothing to undo");
   });
 
+  it("refuses Enter while a column edge is held and still commits the resize on release", async () => {
+    await mount();
+    const original = currentTable();
+    const resizer = container.querySelector<HTMLElement>(`[data-table-column-resizer='${original.columns[0].id}']`)!;
+    await pointer(resizer, "pointerdown", 200, 100);
+    await pointer(resizer, "pointermove", 240, 100);
+    await act(async () => vi.advanceTimersByTimeAsync(20));
+    expect(resizer.style.left).toBe("137px");
+
+    const enter = await key("Enter", {}, canvas());
+    expect(enter.defaultPrevented).toBe(true);
+    expect(editor()).toBeNull();
+    expect(currentTable()).toEqual(original);
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Finish or cancel the current drag first");
+
+    await pointer(resizer, "pointerup", 240, 100);
+    await act(async () => vi.advanceTimersByTimeAsync(20));
+    expect(editor()).toBeNull();
+    expect(currentTable().columns[0].width).toEqual({ mode: "fixed", px: 140 });
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Resize column");
+  });
+
   it("Escape cancels and an unchanged commit creates no history", async () => {
     await mount(); const before = currentTable(); await open(); await type("cancelled"); await key("Escape");
     expect(editor()).toBeNull(); expect(currentTable()).toEqual(before);

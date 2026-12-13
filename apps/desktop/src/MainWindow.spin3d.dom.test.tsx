@@ -384,33 +384,19 @@ describe("Spin 3D on the canvas", () => {
     expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual([]);
     await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
 
-    // Pointer 1 now loses its capture outside the app. A tug on pointer 3 that loses its capture settles
-    // on that loss, so pointer 3's release, which still reaches the overlay, has no tug to end: only
-    // the pointer that pressed the rotation ends it.
+    // Pointer 1's own lost capture ends its rotation, so late moves and releases cannot restart or end it again.
     captured.delete(1);
     await act(async () => pointerAs(1, svg, "lostpointercapture", spot.x, spot.y, 0));
-    await act(async () => {
-      pointerAs(3, svg, "pointerdown", grab.sx, grab.sy);
-      pointerAs(3, svg, "pointermove", grab.sx, grab.sy - 5);
-    });
-    await vi.waitFor(() => expect(types().slice(4)).toEqual(["beginDrag", "updateDrag"]));
-    captured.delete(3);
-    await act(async () => pointerAs(3, svg, "lostpointercapture", grab.sx, grab.sy - 5, 0));
-    await vi.waitFor(() => expect(diagnostics()).toContain(`lost capture 3: pull of atom ${ids[0]} settled`));
-    await vi.waitFor(() => expect(types().slice(4)).toEqual(["beginDrag", "updateDrag", "endDrag"]));
-    await act(async () => pointerAs(3, svg, "pointerup", grab.sx, grab.sy - 5));
-    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
-    expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual([]);
-
-    // The rotation is still pointer 1's: it follows pointer 1 and ends on pointer 1's release.
+    await vi.waitFor(() => expect(diagnostics()).toContain("lost capture 1: rotate ended after 0 moves"));
     const held = svg.innerHTML;
-    await act(async () => pointerAs(1, svg, "pointermove", spot.x + 40, spot.y + 25));
+    await act(async () => {
+      pointerAs(1, svg, "pointermove", spot.x + 40, spot.y + 25);
+      pointerAs(1, svg, "pointerup", spot.x + 40, spot.y + 25);
+    });
     await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
-    expect(svg.innerHTML).not.toBe(held);
-    await act(async () => pointerAs(1, svg, "pointerup", spot.x + 40, spot.y + 25));
-    await vi.waitFor(() => expect(diagnostics()).toContain("release 1: rotate ended after 1 moves"));
-    expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["release 1: rotate ended after 1 moves"]);
-    expect(requests).toHaveLength(7);
+    expect(svg.innerHTML).toBe(held);
+    expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["lost capture 1: rotate ended after 0 moves"]);
+    expect(requests).toHaveLength(4);
     expect(overlay()).toBe(svg);
     await command("edit.undo");
     expect(overlay()).toBeNull();
@@ -418,13 +404,13 @@ describe("Spin 3D on the canvas", () => {
   });
 
   it("a tug beside a rotation whose pointer lost its capture settles on its own lost capture and frees Undo", async () => {
-    // Review of the capture-loss fix: the rotation's pointer lost its capture and was released outside
-    // the app, so the rotation stayed marked as dragging. A tug's later lost capture then counted that
-    // rotation as held, left the tug armed, and Undo kept answering "Finish or cancel the current drag first".
+    // The rotation's lost capture ends its own drag. A tug's later lost capture must still settle the tug
+    // and leave Undo available once neither pointer is held.
     const { ids, captured, requests, diagnostics, spot, grab, svg } = await openTugAndRotate();
     await act(async () => pointerAs(1, svg, "pointerdown", spot.x, spot.y));
     captured.delete(1);
     await act(async () => pointerAs(1, svg, "lostpointercapture", spot.x, spot.y, 0));
+    expect(diagnostics()).toContain("lost capture 1: rotate ended after 0 moves");
     await act(async () => {
       pointerAs(2, svg, "pointerdown", grab.sx, grab.sy);
       pointerAs(2, svg, "pointermove", grab.sx, grab.sy - 5);
@@ -460,12 +446,16 @@ describe("Spin 3D on the canvas", () => {
       return [main.getAttribute("data-can-undo"), main.getAttribute("data-can-redo")];
     };
 
-    it("refuses Undo and Redo during the drag and restores normal history afterward", async () => {
+    it.each(["captured", "capture unavailable"] as const)("refuses Undo and Redo during the drag and restores normal history afterward (%s)", async capture => {
       const initial = modeledDrawing();
       const captured = new Set<number>();
-      Element.prototype.setPointerCapture = (pointerId: number) => { captured.add(pointerId); };
-      Element.prototype.releasePointerCapture = (pointerId: number) => { captured.delete(pointerId); };
-      Element.prototype.hasPointerCapture = (pointerId: number) => captured.has(pointerId);
+      if (capture === "captured") {
+        Element.prototype.setPointerCapture = (pointerId: number) => { captured.add(pointerId); };
+        Element.prototype.releasePointerCapture = (pointerId: number) => { captured.delete(pointerId); };
+        Element.prototype.hasPointerCapture = (pointerId: number) => captured.has(pointerId);
+      } else {
+        Element.prototype.setPointerCapture = () => { throw new Error("Pointer capture unavailable"); };
+      }
       await mount(initial, platform);
       await command("page.setOrientation.landscape");
       await command("page.setOrientation.portrait");

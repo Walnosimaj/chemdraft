@@ -4,7 +4,7 @@
  * useCallback shells and their dependency arrays, and passes in what each body reads, under the same
  * names. Nothing here is module-level state: every value belongs to the window that passes it.
  * `binding` holds the showing tab's id and the press target, both fixed at the press, passed for
- * the next release; no body reads it.
+ * the next release; no body reads it. Cancellation stays in the window's shared pointer-gesture path.
  */
 import type { ChemDraftDocument } from "@chemdraft/chem-core";
 import type { PointerEvent } from "react";
@@ -23,7 +23,7 @@ export interface MechanismHandleDrag {
   previewing?: boolean;
 }
 
-/** What the four bodies read from the window that owns the drag. */
+/** What the three bodies read from the window that owns the drag. */
 export interface MechanismHandleSessionHost {
   mechanismHandleDragRef: { current: MechanismHandleDrag | null };
   documentRef: { readonly current: ChemDraftDocument };
@@ -74,22 +74,6 @@ export function mechanismHandleDragMove(
   }
   drag.previewing = true;
   replacePresentDocument((current) => applyMechanismArrowControlPoint(current, drag.objectId, drag.controlIndex, point));
-}
-
-export function mechanismHandleDragCancel(
-  host: Pick<MechanismHandleSessionHost, "mechanismHandleDragRef" | "replacePresentDocument" | "setStatus">,
-  binding: InteractionSessionBinding | undefined,
-  event: PointerEvent<HTMLButtonElement>
-): void {
-  const { mechanismHandleDragRef, replacePresentDocument, setStatus } = host;
-  const drag = mechanismHandleDragRef.current;
-  if (!drag || drag.pointerId !== event.pointerId) {
-    return;
-  }
-  event.stopPropagation();
-  mechanismHandleDragRef.current = null;
-  replacePresentDocument(() => drag.startDocument);
-  setStatus("Electron push arrow edit canceled");
 }
 
 export function mechanismHandleDragEnd(

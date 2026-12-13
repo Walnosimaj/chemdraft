@@ -286,9 +286,9 @@ describe.each(SESSION_PLATFORMS)("on %s", platform => {
         await tableEnding(mounted, armed, resizer, 2);
       }));
 
-    it("polyline-draw: the Undo key keeps Redo available for the live path finish (polyline-finish-restores-undone-object, fixed)", () =>
+    it("polyline-draw: the live path finish clears Redo and Undo removes the path in one step (polyline-finish-restores-undone-object, fixed)", () =>
       mount("polyline-draw", platform, async ({ host, driver }) => {
-        const seeded = await seed(host);
+        await seed(host);
         const armed = await arm(host, driver);
         // Regression for polyline-finish-restores-undone-object on macOS and Windows key paths.
         await undoKey(host);
@@ -296,11 +296,20 @@ describe.each(SESSION_PLATFORMS)("on %s", platform => {
         expect(host.document().pages[0].layout.orientation).toBe("portrait");
         expect(host.canRedo()).toBe(true);
         await armed.gesture.release();
-        expect(host.document().pages[0].layout.orientation).toBe("portrait");
-        expect(host.canRedo()).toBe(true);
+        const finished = host.document();
+        expect(finished.pages[0].layout.orientation).toBe("portrait");
+        expect(finished.pages[0].objects).toHaveLength(1);
+        expect(host.canRedo()).toBe(false);
         await redoKey(host);
-        expect(host.status()).toBe(SEED_REDO_STATUS);
-        expect(host.document()).toEqual(seeded.landscape);
+        expect(host.status()).toBe("Selection: click object or canvas; drag moves or selects; choose another tool");
+        expect(host.document()).toBe(finished);
+        expect(host.document().pages[0].objects).toHaveLength(1);
+        await undoKey(host);
+        expect(host.status()).toBe(SEED_UNDO_STATUS);
+        expect(host.document().pages[0].objects).toEqual([]);
+        expect(host.document().pages[0].layout.orientation).toBe("portrait");
+        expect(host.canUndo()).toBe(false);
+        expect(host.canRedo()).toBe(true);
       }));
 
     it("bond-draw on an empty history: the Undo and Redo keys are unclaimed and show nothing (undo-drag-guard-coverage-gaps, defect, pinned)", () =>

@@ -288,11 +288,11 @@ describe("held Undo by command, per family", () => {
     }
 
     if (listed.id === "polyline-draw") {
-      it("polyline-draw: Undo runs during the path and the finish keeps the live page layout and Redo (polyline-finish-restores-undone-object, fixed)", () =>
+      it("polyline-draw: Undo runs during the path and the finish keeps the live page layout but clears Redo (polyline-finish-restores-undone-object, fixed)", () =>
         mount(listed.id, platform, async (host, driver, clone) => {
           const seeded = await seed(host);
           const armed = await arm(host, driver);
-          // Regression for polyline-finish-restores-undone-object: finish on the live document and keep Redo.
+          // Regression for polyline-finish-restores-undone-object: finish on the live document as an ordinary commit.
           await host.command("edit.undo");
           const undone = readState(host);
           expect(undone.status).toBe(UNDID);
@@ -311,12 +311,15 @@ describe("held Undo by command, per family", () => {
           expect(finished.document.pages[0].layout).toEqual(seeded.portrait.pages[0].layout);
           expect(finished.document.pages[0].layout.orientation).toBe("portrait");
           expect(finished.canUndo).toBe(true);
-          expect(finished.canRedo).toBe(true);
+          expect(finished.canRedo).toBe(false);
           expect(finished.dirty).toBe(true);
           expect(finished.status).toBe(POLYLINE_STATUS);
           expectHeld(host, 1, "none");
           expectSameChemistry(host.document(), clone);
-          await expectHistory(host, { past: 1, future: 2, undo: [UNDID], redo: [REDID] });
+          await expectHistory(host, { past: 1, future: 0, undo: [UNDID], redo: [REDID] });
+          await host.command("edit.redo");
+          expect(host.status()).toBe("Nothing to redo");
+          expect(host.document()).toEqual(finished.document);
 
           await host.command("edit.undo");
           const last = readState(host);
@@ -379,7 +382,7 @@ describe("held Undo by command, per family", () => {
       }));
   });
 
-  it("polyline-draw: an object removed by Undo stays removed and Redo survives the path finish (polyline-finish-restores-undone-object, fixed)", () =>
+  it("polyline-draw: an object removed by Undo stays removed and the path finish clears Redo (polyline-finish-restores-undone-object, fixed)", () =>
     mount("polyline-draw", "windows", async (host, driver, clone) => {
       const first = await arm(host, driver);
       await first.gesture.release();
@@ -409,13 +412,14 @@ describe("held Undo by command, per family", () => {
       expect(drawnAfterFinish[0]).not.toBe(p);
       expectFormQ(drawnAfterFinish[0], []);
       expect(finished.canUndo).toBe(true);
-      expect(finished.canRedo).toBe(true);
+      expect(finished.canRedo).toBe(false);
       expect(finished.dirty).toBe(true);
       expectHeld(host, 1, "none");
       expectSameChemistry(host.document(), clone);
-      const history = await expectHistory(host, { past: 1, future: 1, undo: [UNDID], redo: [REDID] });
-      expect(history.stacks.future).toHaveLength(1);
-      expect(graphics(history.stacks.future[0])).toEqual([p]);
+      await expectHistory(host, { past: 1, future: 0, undo: [UNDID], redo: [REDID] });
+      await host.command("edit.redo");
+      expect(host.status()).toBe("Nothing to redo");
+      expect(graphics(host.document())).toEqual(drawnAfterFinish);
 
       await host.command("edit.undo");
       expect(objectIds(host.document())).toEqual([]);
