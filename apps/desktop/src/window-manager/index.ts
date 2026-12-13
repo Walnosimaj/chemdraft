@@ -14,7 +14,7 @@ import { isDrawingSettings, DRAWING_SETTINGS_STORAGE_KEY, loadDrawingSettings, t
 import { ELECTRON_MARK_EDITING_STORAGE_KEY, loadDirectElectronMarkEditing } from "../electronMarkEditingSettings";
 import { isKeybindingSettings, KEYBINDING_SCHEME, type KeybindingSettings } from "../keybindingSettings";
 import { migrateLegacyToolsetIds } from "../toolbars/legacyToolsetIds";
-import { listenCurrentWindowEvent, listenTauriEvent, safeTauriWindowListen } from "./tauriEvents";
+import { listenCurrentWindowEvent, listenTauriEvent, listenWindowEvent, safeTauriWindowListen } from "./tauriEvents";
 import type { ToolbarToolChoiceClaim } from "./toolbarToolChoice";
 import {
   contentPhysicalSize, type PopoverFrameInsets, type PopoverPlacementAnchor, type PopoverWorkArea
@@ -1285,6 +1285,14 @@ export async function listenForCurrentWindowWorkAreaChanges(
       if (listener.status === "fulfilled") listener.value();
     }
   };
+}
+
+/** The document window's native resizes, which include its restore from the taskbar (Windows sends
+ * Resized then; lib.rs relies on the same event to restore suspended utilities). A palette hidden
+ * with its minimized owner gets no move or resize of its own when it reappears. */
+export async function listenForDocumentWindowResize(handler: () => void): Promise<Unlisten> {
+  // The document window's label (DOCUMENT_WINDOW_LABEL in windowCommands.ts).
+  return listenWindowEvent("main", "tauri://resize", handler);
 }
 
 /** Ask native placement to constrain the inspector's current frame on its destination monitor. */
