@@ -10,7 +10,6 @@ import { isDesktopRuntime } from "../../window-manager";
 import type { DocumentContents } from "../../documentText";
 import { exportDefaultPath } from "../../exportFilename";
 import { ensureExportFileExtension } from "./nativePaths";
-import { withNativeFilePanelPending } from "./nativeFilePanelState";
 
 export type ResolvedOpenDocument = {
   document: ChemDraftDocument;
@@ -91,13 +90,11 @@ export async function writeNativeExportResult(path: string, result: WritableExpo
 }
 
 export async function pickNativeOpenPaths(): Promise<string[]> {
-  const selected = await withNativeFilePanelPending(async () => {
-    const { open } = await loadTauriDialogModule();
-    return open({
-      title: "Open ChemDraft, CDXML or CDX Document",
-      multiple: true,
-      fileAccessMode: "scoped"
-    });
+  const { open } = await loadTauriDialogModule();
+  const selected = await open({
+    title: "Open ChemDraft, CDXML or CDX Document",
+    multiple: true,
+    fileAccessMode: "scoped"
   });
   return typeof selected === "string" ? [selected] : selected ?? [];
 }
@@ -108,17 +105,15 @@ export async function pickNativeSavePath(
   ownPath?: string,
   platform?: ShortcutPlatform
 ): Promise<string | undefined> {
-  const selected = await withNativeFilePanelPending(async () => {
-    const { save } = await loadTauriDialogModule();
-    return save({
-      title: options?.title ?? "Save ChemDraft Document",
-      defaultPath,
-      filters: options ? [{ name: "Saved document", extensions: [options.extension] }] : [
-        { name: "ChemDraft", extensions: ["chemdraft"] },
-        { name: "CDXML", extensions: ["cdxml"] },
-        { name: "CDX (*.cdx)", extensions: ["cdx"] }
-      ]
-    });
+  const { save } = await loadTauriDialogModule();
+  const selected = await save({
+    title: options?.title ?? "Save ChemDraft Document",
+    defaultPath,
+    filters: options ? [{ name: "Saved document", extensions: [options.extension] }] : [
+      { name: "ChemDraft", extensions: ["chemdraft"] },
+      { name: "CDXML", extensions: ["cdxml"] },
+      { name: "CDX (*.cdx)", extensions: ["cdx"] }
+    ]
   });
   return selected ? resolveNativeSavePanelPath(selected, options ? [options.extension] : DOCUMENT_SAVE_EXTENSIONS, { ownPath, platform }) : undefined;
 }
@@ -130,14 +125,12 @@ export async function pickNativeExportTarget(
   focusExportSessionId?: string,
   platform?: ShortcutPlatform
 ): Promise<RepeatedExtensionSaveTarget | undefined> {
-  const selected = await withNativeFilePanelPending(async () => {
-    const { save } = await loadTauriDialogModule();
-    return save({
-      title: `Export ${formatLabel}`,
-      defaultPath: exportDefaultPath(defaultPath, extensions),
-      filters: [{ name: formatLabel, extensions: [...extensions] }]
-    }, focusExportSessionId);
-  });
+  const { save } = await loadTauriDialogModule();
+  const selected = await save({
+    title: `Export ${formatLabel}`,
+    defaultPath: exportDefaultPath(defaultPath, extensions),
+    filters: [{ name: formatLabel, extensions: [...extensions] }]
+  }, focusExportSessionId);
   return selected ? resolveNativeSavePanelTarget(selected, extensions, { platform }) : undefined;
 }
 
@@ -152,30 +145,26 @@ export async function pickNativeExportPath(
 }
 
 export async function pickNativeMoleculeTemplateOpenPath(): Promise<string | undefined> {
-  const selected = await withNativeFilePanelPending(async () => {
-    const { open } = await loadTauriDialogModule();
-    return open({
-      title: "Import Drawn Structure Settings Template",
-      multiple: false,
-      fileAccessMode: "scoped",
-      filters: [
-        { name: "Drawn Structure Settings Templates", extensions: ["template", "cds"] },
-        { name: "Style Sheets (.cds)", extensions: ["cds"] },
-        { name: "ChemDraft Templates", extensions: ["template"] }
-      ]
-    });
+  const { open } = await loadTauriDialogModule();
+  const selected = await open({
+    title: "Import Drawn Structure Settings Template",
+    multiple: false,
+    fileAccessMode: "scoped",
+    filters: [
+      { name: "Drawn Structure Settings Templates", extensions: ["template", "cds"] },
+      { name: "Style Sheets (.cds)", extensions: ["cds"] },
+      { name: "ChemDraft Templates", extensions: ["template"] }
+    ]
   });
   return typeof selected === "string" ? selected : undefined;
 }
 
 export async function pickNativeMoleculeTemplateSavePath(defaultPath: string): Promise<string | undefined> {
-  const selected = await withNativeFilePanelPending(async () => {
-    const { save } = await loadTauriDialogModule();
-    return save({
-      title: "Export Drawn Structure Settings Template",
-      defaultPath,
-      filters: [{ name: "Drawn Structure Settings Template", extensions: ["template"] }]
-    });
+  const { save } = await loadTauriDialogModule();
+  const selected = await save({
+    title: "Export Drawn Structure Settings Template",
+    defaultPath,
+    filters: [{ name: "Drawn Structure Settings Template", extensions: ["template"] }]
   });
   const resolved = selected ? await resolveNativeSavePanelPath(selected, ["template"]) : undefined;
   return resolved ? resolveNativeAppendedExtensionPath(resolved, ensureExportFileExtension(resolved, ["template"])) : undefined;

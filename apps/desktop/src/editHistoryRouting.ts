@@ -1,5 +1,5 @@
 import { detectShortcutPlatform, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
-import { nativeFilePanelOwnsEditCommands } from "./documentWindow/files/nativeFilePanelState";
+import { nativeFilePanelOwnsEditCommands } from "./fileDialogGuard";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
 /**

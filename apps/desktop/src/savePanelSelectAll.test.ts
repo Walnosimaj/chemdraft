@@ -3,19 +3,31 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { performFocusedFieldSelectAll, performTextFieldHistory, resolveEditHistoryRoute } from "./editHistoryRouting";
-import { isNativeFilePanelPending } from "./documentWindow/files/nativeFilePanelState";
+import { isNativeFilePanelPending } from "./fileDialogGuard";
+import { saveInExportDirectory } from "./exportDirectory";
 import { pickNativeExportTarget, pickNativeOpenPaths, pickNativeSavePath } from "./documentWindow/files/nativeFiles";
 
 type Panel = { resolve(path: string | null): void; reject(error: Error): void };
 const panels = vi.hoisted(() => ({ pending: [] as Panel[] }));
 
-// The native panel is a promise the test settles: it stays pending while the "panel" is open.
-vi.mock("./nativeFileDialog", () => {
+// The native panel is a promise the test settles: it stays pending while the "panel" is open. Like the
+// real module, every panel runs inside the window's one-dialog guard, which is what marks it pending.
+vi.mock("./nativeFileDialog", async () => {
+  const { withOneFileDialog } = await import("./fileDialogGuard");
   const panel = <T>() => new Promise<T>((resolve, reject) => {
     panels.pending.push({ resolve: resolve as (path: string | null) => void, reject });
   });
-  return { save: () => panel<string | null>(), open: () => panel<string | null>() };
+  return {
+    save: () => withOneFileDialog(() => panel<string | null>(), null),
+    open: () => withOneFileDialog(() => panel<string | null>(), null)
+  };
 });
+vi.mock("@tauri-apps/api/path", () => ({
+  documentDir: async () => "/docs",
+  join: async (...paths: string[]) => paths.join("/"),
+  dirname: async (path: string) => path.slice(0, path.lastIndexOf("/"))
+}));
+vi.mock("@tauri-apps/plugin-fs", () => ({ stat: async () => ({ isDirectory: true }) }));
 
 /** What MainWindow's command dispatcher does with Edit ▸ Select All (`invokeUnmeasured`): a handled
  * edit stops there, anything else selects every object on the canvas. */
@@ -25,7 +37,7 @@ function dispatchSelectAll(platform: ShortcutPlatform, selectAllOnCanvas: () => 
 }
 
 async function settle(): Promise<void> {
-  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  for (let turn = 0; turn < 10; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
 }
 
 afterEach(async () => {
@@ -66,6 +78,22 @@ describe("Edit menu commands while a native file panel is open", () => {
       dispatchSelectAll("macos", selectAllOnCanvas);
       expect(selectAllOnCanvas).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("macOS: a panel opened outside nativeFiles (the export-directory picker) holds Select All back too", async () => {
+    const selectAllOnCanvas = vi.fn();
+    const exporting = saveInExportDirectory("drawing.png", { title: "Export PNG" }, async () => undefined);
+    await settle();
+    expect(isNativeFilePanelPending()).toBe(true);
+
+    dispatchSelectAll("macos", selectAllOnCanvas);
+    expect(selectAllOnCanvas).not.toHaveBeenCalled();
+
+    panels.pending.shift()!.resolve(null);
+    await expect(exporting).resolves.toBe("cancelled");
+    expect(isNativeFilePanelPending()).toBe(false);
+    dispatchSelectAll("macos", selectAllOnCanvas);
+    expect(selectAllOnCanvas).toHaveBeenCalledTimes(1);
   });
 
   it("macOS: the panel is released when it fails, so a failed save cannot leave Select All dead", async () => {
