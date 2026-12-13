@@ -906,16 +906,21 @@ describe("Spin 3D on the canvas", () => {
     });
     if (blockFirstTug) {
       expect(status()).toContain("would change its Z geometry");
-      expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag"]);
+      // The release ends the blocked drag on the session: it restarts from the last valid frame, then
+      // ends the drag there, and the window takes the settle.
+      expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag",
+        "createSession", "beginDrag", "endDrag"]);
+      expect(requests[3]).toMatchObject({ type: "createSession", input: { coords3dByAtomId: positionMap(ids, seed) } });
+      // A quick grab after it is a gesture of its own, on the atom where the settle put it.
       await act(async () => {
-        pointer(svg, "pointerdown", firstGrab.sx, firstGrab.sy);
-        pointer(svg, "pointermove", firstGrab.sx, firstGrab.sy - 4);
-        pointer(svg, "pointerup", firstGrab.sx, firstGrab.sy - 4);
+        pointer(svg, "pointerdown", secondGrab.sx, secondGrab.sy);
+        pointer(svg, "pointermove", secondGrab.sx, secondGrab.sy - 4);
+        pointer(svg, "pointerup", secondGrab.sx, secondGrab.sy - 4);
       });
-      expect(requests.slice(3).map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);
-      const update = requests[5];
+      expect(requests.slice(6).map(request => request.type)).toEqual(["beginDrag", "updateDrag", "endDrag"]);
+      const update = requests[7];
       expect(update).toMatchObject({ type: "updateDrag", atomId: ids[0] });
-      if (update.type === "updateDrag") expect(update.target.y).toBeCloseTo(seed[1] + 4 / placement.scale);
+      if (update.type === "updateDrag") expect(update.target.y).toBeCloseTo(settled[1] + 4 / placement.scale);
       return;
     }
     expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]);

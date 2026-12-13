@@ -487,9 +487,13 @@ export async function endEngine3dWorkspaceDrag(
   atomId: string,
   cancelled = false
 ): Promise<Engine3dWorkspaceSessionState> {
-  if (!state.sessionId || state.closed || state.exited || engine3dDragStereoBlocked(state)) {
+  if (!state.sessionId || state.closed || state.exited) {
     return state;
   }
+  // A tug the guard blocked sent nothing more, but the engine still holds its drag and the reducer
+  // ignores its frames until the next beginDrag. The release ends the gesture, so its rejection
+  // budget ends too: the session restarts from the last valid frame, then ends the drag and settles.
+  if (engine3dDragStereoBlocked(state)) state = { ...state, stereo: { ...state.stereo!, rejected: 0, needsReseed: true } };
   state = await reseedEngine3dWorkspaceIfNeeded(state, atomId);
   if (!state.sessionId || state.closed || state.exited || state.stereo?.needsReseed || engine3dDragStereoBlocked(state)) return state;
   const request: Engine3DEndDragRequest = {
