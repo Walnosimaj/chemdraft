@@ -111,10 +111,18 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     const editor = editorRef.current;
     if (editor) selection.current = { start: editor.selectionStart, end: editor.selectionEnd };
   };
-  const changeText = (text: string) => {
+  /**
+   * `caret` is the editor's caret after the change; a pure insertion is placed there (see MainWindow).
+   * Leave it out after replacing a selection: pasting "bbb" over "bb" looks like one "b" typed further
+   * on, so the text diff styles replacements.
+   */
+  const changeText = (text: string, caret?: number) => {
     const wasEmpty = draftRef.current.text.length === 0;
+    const inserted = text.length - draftRef.current.text.length;
+    const insertionRange = caret !== undefined && inserted > 0 && caret - inserted >= 0
+      ? { start: caret - inserted, end: caret } : undefined;
     update((scratch, id) => {
-      let next = updateNativeTextObjectText(scratch, id, text);
+      let next = updateNativeTextObjectText(scratch, id, text, undefined, undefined, undefined, insertionRange);
       if (wasEmpty && text.length) {
         const range = { start: 0, end: text.length };
         if (emptyFormat.current.script !== "normal") {
@@ -137,8 +145,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     if (next.length > TABLE_LIMITS.maxCellCharacters) {
       onError(`Table cells are limited to ${TABLE_LIMITS.maxCellCharacters} characters.`); return;
     }
-    changeText(next);
     const offset = start + text.length;
+    changeText(next, start === end ? offset : undefined);
     selection.current = { start: offset, end: offset };
     // React has to install the controlled value before restoring the caret.
     queueMicrotask(() => { editor.focus({ preventScroll: true }); editor.setSelectionRange(offset, offset); });
@@ -271,8 +279,14 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
         background: "transparent", color: "transparent", caretColor: textStyle.color, overflow: "auto" }}
       onChange={event => {
         if (readOnly) return;
+        // Not yet updated for this change, so this is the selection the change acted on.
+        const before = selection.current;
         recordSelection();
-        changeText(event.currentTarget.value);
+        const { start, end } = selection.current;
+        const value = event.currentTarget.value;
+        // Replacing a selection leaves the caret as far past its end as the text grew.
+        const replaced = before.start !== before.end && value.length - draftRef.current.text.length === end - before.end;
+        changeText(value, !replaced && start === end ? end : undefined);
       }}
       onSelect={recordSelection} onKeyUp={recordSelection} onPointerUp={recordSelection}
       onScroll={event => {

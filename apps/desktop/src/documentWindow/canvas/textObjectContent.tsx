@@ -67,20 +67,23 @@ export function textStyleForTextRange(stored: TextObject, range: NativeTextSelec
   }
 
   let offset = 0;
-  const values = new Map<string, Set<unknown>>();
+  const covered: TextSpan[] = [];
   textObjectSpansForRendering(object).forEach((span) => {
     const spanStart = offset;
     const spanEnd = offset + span.text.length;
     offset = spanEnd;
-    if (spanEnd <= start || spanStart >= end) {
-      return;
+    if (spanEnd > start && spanStart < end) {
+      covered.push(span);
     }
+  });
 
-    Object.entries(span.style).forEach(([key, value]) => {
-      const set = values.get(key) ?? new Set<unknown>();
-      set.add(value);
-      values.set(key, set);
-    });
+  // A run without a key shows the box's own value for it, so a bold letter next to one that only
+  // inherits a regular box is a mixed range, not a bold one.
+  const boxStyle = object.style as Record<string, unknown>;
+  const values = new Map<string, Set<unknown>>();
+  const keys = new Set(covered.flatMap((span) => Object.keys(span.style)));
+  keys.forEach((key) => {
+    values.set(key, new Set(covered.map((span) => key in span.style ? span.style[key] : boxStyle[key])));
   });
 
   return Object.fromEntries(
@@ -88,6 +91,32 @@ export function textStyleForTextRange(stored: TextObject, range: NativeTextSelec
       .filter(([, valueSet]) => valueSet.size === 1)
       .map(([key, valueSet]) => [key, [...valueSet][0]])
   );
+}
+
+/**
+ * The run style a character typed at a collapsed caret at `offset` takes, chosen as
+ * documentWorkflow's textSpanForTypingAt chooses it (Word): the letter to the left of the caret; at
+ * offset 0 or right after a line break, the letter to the right; at the very end after a line break,
+ * the letter before. Empty for empty text. Merge it over the object's style, as for a range.
+ */
+export function textStyleForTypingAt(stored: TextObject, offset: number): Record<string, unknown> {
+  const object = textObjectWithNormalizedLineBreaks(stored);
+  const spans = textObjectSpansForRendering(object);
+  const text = spans.map((span) => span.text).join("");
+  const caret = Math.max(0, Math.min(offset, text.length));
+  const spanAt = (at: number) => {
+    let cursor = 0;
+    return spans.find((span) => {
+      const start = cursor;
+      cursor += span.text.length;
+      return at >= start && at < cursor;
+    });
+  };
+  const atLineStart = caret <= 0 || text[caret - 1] === "\n";
+  const span = atLineStart
+    ? spanAt(caret) ?? spanAt(Math.max(0, caret - 1))
+    : spanAt(caret - 1) ?? spanAt(caret);
+  return span ? { ...span.style } : {};
 }
 
 function textSpanCss(span: TextSpan): CSSProperties | undefined {
