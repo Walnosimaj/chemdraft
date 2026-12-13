@@ -335,4 +335,3 @@ describe("the switch variants", () => {
     })).rejects.toThrow("needs every release native's diagnostics");
   });
 });
-
