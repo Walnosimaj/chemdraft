@@ -497,8 +497,8 @@ describe.each(SESSION_PLATFORMS)("Cmd/Ctrl+S with Spin 3D open (%s)", platform =
     });
   });
 
-  // Spin 3D open counts as held for the edit guard (spinhandle round 3), and Save is one of the commands that
-  // still run: after a drag-rotation, File > Save writes the 2D drawing from before Spin opened, never the
+  // Save leaves the drawing as it is, so it never closes Spin 3D (design C closes it only for a write that
+  // replaces the spun molecule): after a drag-rotation, File > Save writes the 2D drawing from before Spin opened, never the
   // rotated view, and the overlay stays open; the click outside then flattens the rotation, unsaved.
   it("File > Save after a drag-rotation in Spin 3D writes the pre-Spin drawing and keeps the overlay open", async () => {
     resetNative();

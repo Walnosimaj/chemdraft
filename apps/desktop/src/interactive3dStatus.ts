@@ -44,6 +44,7 @@ export function spin3dViewCanceledStatus(interactive3d: boolean): string {
  * What the status line says when an edit that replaces the spun molecule closes the 3D view without
  * flattening (design C, spinhandle round 4): the edit lands, and the view names itself as on Esc.
  */
-export function spin3dViewClosedByEditStatus(interactive3d: boolean): string {
-  return `${interactive3d ? "Interactive 3D" : "Spin 3D"} closed without flattening: the drawing changed`;
+export function spin3dViewClosedByEditStatus(interactive3d: boolean, drawingChanged = true): string {
+  const view = interactive3d ? "Interactive 3D" : "Spin 3D";
+  return drawingChanged ? `${view} closed without flattening: the drawing changed` : `${view} closed without flattening.`;
 }

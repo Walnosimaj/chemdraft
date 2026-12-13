@@ -142,6 +142,8 @@ describe("Interactive 3D status line", () => {
   it("names the view an edit closes without flattening", () => {
     expect(spin3dViewClosedByEditStatus(true)).toBe("Interactive 3D closed without flattening: the drawing changed");
     expect(spin3dViewClosedByEditStatus(false)).toBe("Spin 3D closed without flattening: the drawing changed");
+    expect(spin3dViewClosedByEditStatus(true, false)).toBe("Interactive 3D closed without flattening.");
+    expect(spin3dViewClosedByEditStatus(false, false)).toBe("Spin 3D closed without flattening.");
   });
 });
 

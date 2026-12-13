@@ -8,7 +8,7 @@
 // the command modifier is Meta on macOS, Ctrl on Windows).
 // Rounds 2 and 3 refused edits under Spin instead ("Close Spin 3D first"); every route they did not list
 // edited the hidden drawing, and the flatten then refused ("the drawing changed while Spin 3D was open").
-import { applyPatch, type ChemDraftDocument, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
+import { applyPatch, DocumentObjectSchema, type ChemDraftDocument, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
 import type { ClipboardReadPayload } from "@chemdraft/clipboard-adapter";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
@@ -29,12 +29,24 @@ import { MemoryStorage } from "./testSupport/memoryStorage";
 import { DOM_COMMAND_EVENT, PALETTE_COMMAND_COMMIT_EVENT, PALETTE_COMMAND_PREVIEW_EVENT } from "./window-manager";
 
 const hoisted = vi.hoisted(() => ({
-  runtime: undefined as import("./plugins/createPluginRuntime").DesktopPluginRuntime | undefined
+  runtime: undefined as import("./plugins/createPluginRuntime").DesktopPluginRuntime | undefined,
+  selectionWarning: undefined as string | undefined
 }));
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({
   ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn(), readClipboardPayload: vi.fn()
 }));
+// A selection read adds `hoisted.selectionWarning` (round 5, N1): a plugin command that ends with warnings.
+vi.mock("./plugins/selectionSnapshot", async original => {
+  const actual = await original<typeof import("./plugins/selectionSnapshot")>();
+  return {
+    ...actual,
+    buildPluginSelectionSnapshot: (...args: Parameters<typeof actual.buildPluginSelectionSnapshot>) => {
+      if (hoisted.selectionWarning && args[1]) args[1].push(hoisted.selectionWarning);
+      return actual.buildPluginSelectionSnapshot(...args);
+    }
+  };
+});
 vi.mock("./plugins/createPluginRuntime", async original => {
   const actual = await original<typeof import("./plugins/createPluginRuntime")>();
   return {
@@ -106,6 +118,11 @@ function onlyMolecule(document: ChemDraftDocument): MoleculeObject | undefined {
   return document.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule");
 }
 
+function recolorOf(document: ChemDraftDocument): ChemDraftDocument {
+  const molecule = onlyMolecule(document)!;
+  return applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: { style: { ...molecule.style, bondColor: BLUE } } });
+}
+
 function caption(y: number): TextObject {
   return { id: `spin_caption_${y}`, type: "text", x: 80, y, width: 100, height: 20, rotation: 0, style: {}, text: "caption", spans: [] };
 }
@@ -148,6 +165,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     window.history.replaceState(null, "", "/");
     delete window.__CHEMDRAFT_AGENT__;
     hoisted.runtime = undefined;
+    hoisted.selectionWarning = undefined;
     if (execCommand) Object.defineProperty(document, "execCommand", execCommand);
     else delete (document as { execCommand?: unknown }).execCommand;
     Element.prototype.setPointerCapture = captureMethods.set;
@@ -740,5 +758,206 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     expect(snapshot().pages).not.toEqual(before.pages);
     await command("edit.undo");
     expect(snapshot().pages).toEqual(before.pages);
+  });
+
+  // Round 5.
+  describe("round 5", () => {
+    const MOVE_FAR = "plugin.spinMover.moveFar";
+    const READ_RECOLOR = "plugin.spinMover.readRecolor";
+    const WRITE_THEN_FAIL = "plugin.spinMover.writeThenFail";
+    const WARNING = "Selection note: one structure was read from storage.";
+    function registerMover() {
+      act(() => {
+        hoisted.runtime!.registerPlugin({
+          id: "org.chemdraft.test.spinMover", name: "Spin Mover", version: "0.0.1", apiVersion: "^0.1.6", entry: "test:spin-mover",
+          permissions: ["document.write", "selection.read"], contributes: { commands: [
+            { id: MOVE_FAR, title: "Move Far", requiredPermissions: ["document.write"] },
+            { id: READ_RECOLOR, title: "Read Recolor", requiredPermissions: ["document.write", "selection.read"] },
+            { id: WRITE_THEN_FAIL, title: "Write Then Fail", requiredPermissions: ["document.write"] }
+          ] }
+        } as Parameters<Runtime["registerPlugin"]>[0], { commandHandlers: {
+          [MOVE_FAR]: context => {
+            const molecule = onlyMolecule(snapshot())!;
+            // Recolors the spun molecule and adds an object wider than the page: one write, one page question.
+            return context.documents.applyPatch!({ reason: "Move Far", patch: { op: "batch", patches: [
+              { op: "updateObject", objectId: molecule.id, changes: { style: { ...molecule.style, bondColor: BLUE } } },
+              { op: "addObject", pageId: snapshot().pages[0].id,
+                object: DocumentObjectSchema.parse({ id: "spin_oversized", type: "plus", x: 20, y: 20, width: 1500, height: 60 }) }
+            ] } });
+          },
+          [READ_RECOLOR]: async context => {
+            await context.selection!.getSelection();
+            const molecule = onlyMolecule(snapshot())!;
+            return context.documents.applyPatch!({ reason: "Recolor", patch: { op: "updateObject", objectId: molecule.id,
+              changes: { style: { ...molecule.style, bondColor: BLUE } } } });
+          },
+          [WRITE_THEN_FAIL]: async context => {
+            const molecule = onlyMolecule(snapshot())!;
+            await context.documents.applyPatch!({ reason: "Recolor", patch: { op: "updateObject", objectId: molecule.id,
+              changes: { style: { ...molecule.style, bondColor: BLUE } } } });
+            throw new Error("the second step broke");
+          }
+        } });
+      });
+    }
+
+    // N1: the close reason survives a status the action sets later than the write.
+    it("a plugin write that asks the page-size question keeps its own status and the close message", async () => {
+      await mount();
+      registerMover();
+      const pending: Array<(choice: string) => void> = [];
+      const restore = setNativePromptProvider(() => new Promise(resolve => { pending.push(resolve as (choice: string) => void); }));
+      try {
+        await openSpin();
+        const before = snapshot();
+        let write: Promise<unknown> = Promise.resolve();
+        await act(async () => { write = hoisted.runtime!.invokeCommand(MOVE_FAR).then(() => undefined, error => error); });
+        await vi.waitFor(async () => {
+          await act(async () => { await Promise.resolve(); });
+          expect(pending).toHaveLength(1);
+        });
+        await act(async () => { pending[0]!("enlarge"); });
+        let outcome: unknown;
+        await act(async () => { outcome = await write; });
+        await settle(20);
+        expect(outcome).toBeUndefined();
+        expect(snapshot().pages[0].width).toBeGreaterThan(before.pages[0].width);
+        expect(overlay()).toBeNull();
+        expect(status()).toContain("Spin Mover");
+        expect(status()).toContain(CLOSED);
+      } finally { restore(); }
+    });
+
+    it("a plugin command that ends with warnings keeps the warning and the close message", async () => {
+      await mount();
+      registerMover();
+      hoisted.selectionWarning = WARNING;
+      await openSpin();
+      const before = snapshot();
+      await command(READ_RECOLOR);
+      await changedFrom(before);
+      await settle(20);
+      await vi.waitFor(async () => {
+        await act(async () => { await Promise.resolve(); });
+        expect(status()).toContain(WARNING);
+      });
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(CLOSED);
+    });
+
+    it("a plugin command that writes and then fails keeps the failure and the close message", async () => {
+      await mount();
+      registerMover();
+      await openSpin();
+      const before = snapshot();
+      await command(WRITE_THEN_FAIL);
+      await changedFrom(before);
+      await vi.waitFor(async () => {
+        await act(async () => { await Promise.resolve(); });
+        expect(status()).toContain("the second step broke");
+      });
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(CLOSED);
+    });
+
+    it("a status set before the write is kept with the close message", async () => {
+      await mount();
+      await openSpin();
+      await act(async () => {
+        expect(commitUserEditForTests(recolorOf(snapshot()), "Recolor")).toBe(true);
+      });
+      await settle();
+      expect(overlay()).toBeNull();
+      expect(status()).toContain(CLOSED);
+      // The next unrelated status after user input stands alone.
+      await keyDown("Shift");
+      await command("page.setOrientation.landscape");
+      await settle();
+      expect(status()).not.toContain(CLOSED);
+    });
+
+    // N2: a tab switch with a typed rotation previewing on the spun molecule cancels Spin as a tab switch.
+    it("a tab switch during a typed rotation preview cancels Spin with no close message on either tab", async () => {
+      await mount();
+      await command("layout.rotateMolecule");
+      const input = container.querySelector<HTMLInputElement>('[aria-label="Z rotation degrees"]')!;
+      expect(input).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "30");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const firstTab = activeTabId();
+      await command("document.new");
+      await settle(20);
+      expect(activeTabId()).not.toBe(firstTab);
+      expect(overlay()).toBeNull();
+      expect(status()).not.toContain("closed without flattening");
+      await act(async () => container.querySelectorAll<HTMLElement>('[role="tab"]')[0]!.click());
+      await settle(20);
+      expect(activeTabId()).toBe(firstTab);
+      expect(status()).not.toContain("closed without flattening");
+      expect(statusLog.some(text => text.includes("closed without flattening"))).toBe(false);
+    });
+
+    // N3: the flatten exemption is one-shot.
+    it("after a flatten, a transcript Undo that re-installs the flattened drawing closes a reopened Spin 3D", async () => {
+      await mount();
+      const port = getAssistantHistoryPort();
+      const tabId = activeTabId();
+      await expectFlattens(await openSpin());
+      const flattened = snapshot();
+      await act(async () => {
+        port.push(tabId, flattened, recolorOf(flattened), "Assistant edit", guardWithWriteBase(port.writeBase?.(tabId)));
+      });
+      const written = snapshot();
+      await command("edit.undo");
+      expect(snapshot()).toBe(flattened);
+      await command("edit.redo");
+      expect(snapshot().pages).toEqual(written.pages);
+      await openSpin();
+      let undone = false;
+      await act(async () => { undone = port.undo(tabId, snapshot()); });
+      expect(undone).toBe(true);
+      expect(overlay()).toBeNull();
+      await settle();
+      expect(status()).toContain(CLOSED);
+    });
+
+    // H1: a Spin session cancelled while flatten's page-size question is open never commits.
+    it.each(["enlarge", "keep"])("Escape during the flatten's page-size question, then %s: nothing commits", async answer => {
+      const initial = await mount(bentButane(EDGE_DX, NARROW_PAGE));
+      const pending: Array<(choice: string) => void> = [];
+      const restore = setNativePromptProvider(() => new Promise(resolve => { pending.push(resolve as (choice: string) => void); }));
+      try {
+        const svg = await openSpin();
+        const first = getSelectedMolecule(initial)!.atoms[0]!;
+        const start = { x: first.x + 2, y: first.y };
+        await act(async () => {
+          pointer(svg, "pointerdown", start.x, start.y);
+          pointer(svg, "pointermove", start.x - 20, start.y + 60);
+        });
+        await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+        await act(async () => pointer(svg, "pointerup", start.x - 20, start.y + 60));
+        const before = snapshot();
+        const history = canUndoRedo();
+        await act(async () => pointer(svg, "pointerdown", 20, 20));
+        await vi.waitFor(async () => {
+          await act(async () => { await Promise.resolve(); });
+          expect(pending).toHaveLength(1);
+        });
+        await act(async () => {
+          canvas().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+        });
+        expect(overlay()).toBeNull();
+        await act(async () => { pending[0]!(answer); });
+        await settle(20);
+        expect(snapshot()).toBe(before);
+        expect(canUndoRedo()).toEqual(history);
+        expect(status()).not.toMatch(/^Flattened /);
+        expect(statusLog.some(text => /^Flattened /.test(text))).toBe(false);
+      } finally { restore(); }
+    });
   });
 });

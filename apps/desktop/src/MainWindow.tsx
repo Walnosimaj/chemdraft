@@ -2006,7 +2006,11 @@ export function MainWindow({
   // Spin 3D (or Interactive 3D) open while a write replaces the spun molecule (`installDocumentHistory`):
   // the view closes without flattening (`closeSpin3dForEditRef`, assigned beside `cancelSpin3dSession`).
   // Flatten's own commit is exempt by the exact document it approved (`spinFlattenDocumentsRef`).
-  const closeSpin3dForEditRef = useRef<() => void>(() => undefined);
+  const closeSpin3dForEditRef = useRef<(drawingChanged: boolean) => void>(() => undefined);
+  // The close message an edit left (design C): appended by the next status write (the acting command's own
+  // status, set after its write lands, maybe after a page-size question), then cleared; the next user input
+  // clears it unused. `count`/`message` let a plugin command's completion status keep it too.
+  const spinEditCloseRef = useRef<{ pending?: string; message?: string; count: number }>({ count: 0 });
   const spinFlattenDocumentsRef = useRef(new WeakSet<ChemDraftDocument>());
   const palettePreviewSettlingRef = useRef(false);
   const palettePreviewHandlersRef = useRef<{
@@ -2590,7 +2594,23 @@ export function MainWindow({
     width: 0,
     height: 0
   }));
-  const [status, setStatus] = useState("Blank native document");
+  const [status, setStatusRaw] = useState("Blank native document");
+  // Every status write: one pending Spin-closed-by-edit message is joined to the next one (design C).
+  const setStatus = useCallback<React.Dispatch<React.SetStateAction<string>>>((next) => {
+    const pending = spinEditCloseRef.current.pending;
+    if (pending === undefined) { setStatusRaw(next); return; }
+    spinEditCloseRef.current.pending = undefined;
+    setStatusRaw(current => joinSpinClosedStatus(typeof next === "function" ? next(current) : next, pending));
+  }, []);
+  useEffect(() => {
+    const clear = () => { spinEditCloseRef.current.pending = undefined; };
+    window.addEventListener("pointerdown", clear, true);
+    window.addEventListener("keydown", clear, true);
+    return () => {
+      window.removeEventListener("pointerdown", clear, true);
+      window.removeEventListener("keydown", clear, true);
+    };
+  }, []);
   const lastAppHandoffStatus = useRef<{ message: string; feedback?: object }>(undefined);
   const handoffStatusLines = lastAppHandoffStatus.current?.message === status && status.includes("\n")
     ? status.split("\n") : undefined;
@@ -3702,9 +3722,13 @@ export function MainWindow({
     // 2D drawing, and flatten is async and may ask the page-size question. Flatten's own commit is exempt by
     // the document it approved. A tab switch cancels Spin on its own.
     const spin = spin3dStateRef.current;
-    if (spin && !switchingTabs && !spinFlattenDocumentsRef.current.has(history.present) &&
-        findDocumentObject(history.present, spin.objectId) !== spin.sourceMolecule) {
-      closeSpin3dForEditRef.current();
+    if (spin && !switchingTabs) {
+      // The exemption is one-shot: a later re-install of the same document (a transcript Undo) is an edit.
+      if (spinFlattenDocumentsRef.current.has(history.present)) {
+        spinFlattenDocumentsRef.current.delete(history.present);
+      } else if (findDocumentObject(history.present, spin.objectId) !== spin.sourceMolecule) {
+        closeSpin3dForEditRef.current(true);
+      }
     }
     if (selectionClipboardPasteStateRef.current?.document && history.present !== previous.present) {
       selectionClipboardPasteStateRef.current = undefined;
@@ -4438,12 +4462,12 @@ export function MainWindow({
   // A typed rotate or scale entry that opens under Spin 3D would open hidden (the selection frame is hidden
   // while Spin is open): Spin closes first, as for an edit (design C, hook point 5).
   const updateRotationInput = useCallback((nextInput: RotationInputState | undefined) => {
-    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current();
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     rotationInputRef.current = nextInput;
     setRotationInput(nextInput);
   }, []);
   const updateObjectResizeInput = useCallback((nextInput: ObjectResizeInputState | undefined) => {
-    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current();
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     objectResizeInputRef.current = nextInput;
     setObjectResizeInput(nextInput);
   }, []);
@@ -5918,12 +5942,17 @@ export function MainWindow({
   // Design C's closer (`installDocumentHistory`, typed entries): cancels the open view and never commits it.
   // The status names the view; the action's own status, set after its write lands, is kept and joined to it
   // (as DRAG_STOPPED_BY_EDIT_STATUS survives the write that stopped the drag), so no message or warning is lost.
-  closeSpin3dForEditRef.current = () => {
+  closeSpin3dForEditRef.current = (drawingChanged: boolean) => {
     const objectId = spin3dStateRef.current?.objectId;
     const message = spin3dViewClosedByEditStatus(objectId !== undefined && (
-      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId));
-    if (!cancelSpin3dSession(message)) return;
-    queueMicrotask(() => setStatus(current => joinSpinClosedStatus(current, message)));
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId), drawingChanged);
+    if (!cancelSpin3dSession()) return;
+    // Joined to a status set before the write now, and to the action's next status (set after its write).
+    setStatusRaw(current => joinSpinClosedStatus(current, message));
+    const tracker = spinEditCloseRef.current;
+    tracker.pending = message;
+    tracker.message = message;
+    tracker.count += 1;
   };
 
   useEffect(() => {
@@ -6092,7 +6121,9 @@ export function MainWindow({
           reportSpin3dError(message);
           throw new Error(message);
         }
-      });
+        // A Spin session cancelled while the page-size question was open (Esc, Undo, a tab switch, an edit)
+        // never commits: checked before the deferred write, not after it.
+      }, undefined, () => spin3dSessionGenerationRef.current === sessionGeneration);
     } catch (error) {
       reportSpin3dError(error instanceof Error ? error.message : String(error));
     }
@@ -10742,6 +10773,8 @@ export function MainWindow({
     settlePalettePreviewRef.current("tab cleanup");
     smilesListPasteAbortRef.current?.abort();
     clearObjectTransformPreview();
+    // Spin closes first, with its tab-switch behaviour: the rollback below is not an edit that closes it.
+    cancelSpin3dSession(undefined, { clearModelCache: true });
     // Roll back every preview while its source document is still installed: to the flush base (the
     // document before the earliest active preview), else the first active slot in the registry's rollback
     // order (a drag whose preview is not in the document).
@@ -15243,6 +15276,13 @@ export function MainWindow({
       // A label-edit or held-press refusal already names the plugin and says what to do: shown as it is.
       const failedStatus = (message: string, labelRefusal: boolean) => [...writeWarningStatuses,
         labelRefusal ? message : `Plugin command failed: ${message}`].join(" ");
+      // A write of this run that closed Spin 3D (design C) keeps its close message beside the completion
+      // status (warnings or failure), which replaces the write's own status.
+      let spinClosesBefore = spinEditCloseRef.current.count;
+      const setCompletionStatus = (message: string) => {
+        const closed = spinEditCloseRef.current;
+        setStatus(closed.count !== spinClosesBefore && closed.message ? joinSpinClosedStatus(message, closed.message) : message);
+      };
       const run = previous
         .catch(() => undefined)
         .then(async () => {
@@ -15255,6 +15295,7 @@ export function MainWindow({
           try {
             const deadline = stop && setTimeout(() => stop.abort(new Error("The request timed out.")), OVERLAY_REQUEST_TIMEOUT_MS);
             try {
+              spinClosesBefore = spinEditCloseRef.current.count;
               result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input, signal });
             } finally {
               clearTimeout(deadline);
@@ -15267,7 +15308,7 @@ export function MainWindow({
           if (superseded() || signal?.aborted) return;
           const failure = pluginCommandFailure(result);
           if (failure) {
-            setStatus(failedStatus(failure, isLabelEditWriteRefusal((result as { error?: unknown }).error) ||
+            setCompletionStatus(failedStatus(failure, isLabelEditWriteRefusal((result as { error?: unknown }).error) ||
               isHeldPressWriteRefusal((result as { error?: unknown }).error)));
             if (analyzerOwned && owner) showAnalyzerNotice(owner.id, owner.name, failure);
           } else {
@@ -15276,14 +15317,14 @@ export function MainWindow({
             if (selectionWarnings.length || writeWarningStatuses.length) {
               // Keep every write's warning (AGENTS.md section 7), even when a later warning-free write
               // set the status, beside the selection's.
-              setStatus([...writeWarningStatuses, ...new Set(selectionWarnings)].join(" "));
+              setCompletionStatus([...writeWarningStatuses, ...new Set(selectionWarnings)].join(" "));
             }
           }
         })
         .catch((error: unknown) => {
           if (superseded() || signal?.aborted) return;
           const message = error instanceof Error ? error.message : String(error);
-          setStatus(failedStatus(message, isLabelEditWriteRefusal(error) || isHeldPressWriteRefusal(error)));
+          setCompletionStatus(failedStatus(message, isLabelEditWriteRefusal(error) || isHeldPressWriteRefusal(error)));
           if (analyzerOwned && owner) showAnalyzerNotice(owner.id, owner.name, message);
         });
       let tracked: Promise<void>;

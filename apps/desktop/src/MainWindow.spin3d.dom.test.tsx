@@ -553,7 +553,9 @@ describe("Spin 3D on the canvas", () => {
       await command("layout.rotateMolecule");
       expect(overlay()).toBeNull();
       await act(async () => { await Promise.resolve(); });
-      expect(status()).toContain(CLOSED);
+      // A typed entry changes nothing yet: no reason clause (round 5).
+      expect(status()).toContain("Spin 3D closed without flattening.");
+      expect(status()).not.toContain(CLOSED);
       const popover = container.querySelector("[data-rotation-input-popover]");
       expect(popover).not.toBeNull();
       const input = container.querySelector<HTMLInputElement>('[aria-label="Z rotation degrees"]')!;
