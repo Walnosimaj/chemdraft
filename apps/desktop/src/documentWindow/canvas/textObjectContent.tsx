@@ -86,12 +86,29 @@ export function textStyleForTextRange(stored: TextObject, range: NativeTextSelec
     values.set(key, new Set(covered.map((span) => key in span.style ? span.style[key] : boxStyle[key])));
   });
 
-  return Object.fromEntries(
+  const resolved: Record<string, unknown> = Object.fromEntries(
     [...values.entries()]
       .filter(([, valueSet]) => valueSet.size === 1)
       .map(([key, valueSet]) => [key, [...valueSet][0]])
   );
+  // An on/off button (bold, italic, underline) over letters that disagree is not lit, and pressing it
+  // turns it on for all (Word). Dropping the key would let the box's own value show through, so a bold
+  // box with one regular letter would read as bold; state the "off" value explicitly instead.
+  textToggleStyles.forEach(({ key, isOn, off }) => {
+    const states = new Set(covered.map((span) => isOn(key in span.style ? span.style[key] : boxStyle[key])));
+    if (states.size > 1) {
+      resolved[key] = off;
+    }
+  });
+  return resolved;
 }
+
+/** The on/off text buttons, with the value each takes when off; `isOn` is the test textStylePatchForCommand toggles by. */
+const textToggleStyles: ReadonlyArray<{ key: string; isOn: (value: unknown) => boolean; off: unknown }> = [
+  { key: "fontWeight", isOn: (value) => typeof value === "number" && value >= 600, off: 400 },
+  { key: "fontStyle", isOn: (value) => value === "italic", off: "normal" },
+  { key: "textDecoration", isOn: (value) => value === "underline", off: "none" }
+];
 
 /**
  * The run style a character typed at a collapsed caret at `offset` takes, chosen as

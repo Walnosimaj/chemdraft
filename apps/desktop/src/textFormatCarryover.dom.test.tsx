@@ -204,4 +204,53 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     const created = await placeNewBox();
     expect(created.style.fontWeight).toBe(700);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  /** Bold the whole "HO" box, then un-bold only the O: a bold box with one regular letter. */
+  const boldBoxUnboldO = async () => {
+    await h.mount("HO", { width: 200, mode: "auto" });
+    await caretAt(2, "End");
+    await command("text.bold");
+    expect(h.object().style.fontWeight).toBe(700);
+    await select(1, 2);
+    await command("text.bold");
+    expect(h.object().style.fontWeight).toBe(700);
+    expect((h.object().spans ?? []).find(span => span.text.includes("O"))?.style?.fontWeight ?? 700)
+      .toBeLessThan(600);
+  };
+  /** Every letter's effective weight: its own run's, else the box's. */
+  const effectiveWeights = () => {
+    const boxWeight = h.object().style.fontWeight ?? 400;
+    return (h.object().spans ?? []).flatMap(span =>
+      [...span.text].map(letter => [letter, span.style?.fontWeight ?? boxWeight]));
+  };
+
+  // Ledger bold-mixed-selection-in-bold-box: a mixed range used to drop its mixed key, so the bold
+  // box's own 700 showed through: Bold looked lit and pressing it made both letters regular.
+  it("(a) a mixed range in a bold box shows Bold unlit, and Bold makes every letter bold", async () => {
+    await boldBoxUnboldO();
+    await select(0, 2);
+    expect(boldLit()).toBe(false);
+    await command("text.bold");
+    expect(h.object().text).toBe("HO");
+    expect(effectiveWeights()).toEqual([["H", 700], ["O", 700]]);
+    expect(boldLit()).toBe(true);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("(b) a mixed range in a regular box shows Bold unlit, and Bold makes every letter bold", async () => {
+    await boldFirstLetter();
+    await select(0, 2);
+    expect(boldLit()).toBe(false);
+    await command("text.bold");
+    expect(effectiveWeights()).toEqual([["H", 700], ["O", 700]]);
+    expect(boldLit()).toBe(true);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("(c) a homogeneous bold range in a bold box lights Bold, and Bold un-bolds it", async () => {
+    await boldBoxUnboldO();
+    await select(0, 1);
+    expect(boldLit()).toBe(true);
+    await command("text.bold");
+    expect(effectiveWeights()).toEqual([["H", 400], ["O", 400]]);
+    expect(boldLit()).toBe(false);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
 });
