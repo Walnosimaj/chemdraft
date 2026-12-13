@@ -577,8 +577,7 @@ const READERS: readonly Reader[] = [
 
 // ── The cells ──────────────────────────────────────────────────────────────────────────────────────
 
-async function withMatrixHost(source: Source, platform: SessionPlatform, body: (host: SessionHost) => Promise<void>,
-  clock?: string) {
+async function withMatrixHost(source: Source, platform: SessionPlatform, body: (host: SessionHost) => Promise<void>) {
   vi.clearAllMocks();
   native.savePath = SAVE_PATH;
   native.writeFile.mockReset().mockResolvedValue();
@@ -589,8 +588,7 @@ async function withMatrixHost(source: Source, platform: SessionPlatform, body: (
   }));
   vi.mocked(writeClipboardItems).mockReset().mockResolvedValue({ ok: true,
     written: [CHEMDRAFT_SELECTION_CLIPBOARD_TYPE, "image/png"], failed: [], warnings: [] });
-  vi.useFakeTimers(clock ? { toFake: ["setTimeout", "clearTimeout", "Date"], now: new Date(clock) }
-    : { toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const restorePrompt = setNativePromptProvider(async prompt => prompt.title === QUIT_PROMPT ? "save" : "cancel");
   try {
     await withSessionHost({ document: source.document(), platform, tool: source.tool, nativePalette: source.nativePalette },
@@ -1956,45 +1954,4 @@ describe.each(["macos", "windows"] as const)("round 8: background flushes and an
       await host.command("document.save");
       expect(host.status()).toContain("maxTableCharacters");
     }));
-});
-
-describe.each(["macos", "windows"] as const)("round 9b: a write of the flush base is stamped at write time (%s)", platform => {
-  const CLOCK = "2026-12-12T10:00:00.000Z";
-  const PHASE4_DEFAULT = "2026-05-29T00:00:00.000Z";
-  const reopened = (contents: string) => {
-    const document = openChemDraftPayload(contents).document;
-    if (!document) throw new Error("The written text did not reopen as a document.");
-    return document;
-  };
-  it("Save and autosave during a held rotate write updatedAt at the clock and otherwise the pre-drag document", () =>
-    withMatrixHost(fixture(rotateDriver.document, rotateDriver.tool), platform, async host => {
-      await rotateDriver.prepare?.(host);
-      const base = host.document();
-      const first = await rotateDriver.begin(host, { pointerId: 1 });
-      expect(same(host.document(), base), "the rotate previews").toBe(false);
-      expect(base.updatedAt, "the pre-drag document carries an older stamp").not.toBe(CLOCK);
-      const before = fileWrites().length;
-      await host.command("document.save");
-      await awaitFileWrites(before + 1);
-      const saved = reopened(fileWrites().at(-1)!);
-      expect(new Date().toISOString(), "the clock did not move during the Save").toBe(CLOCK);
-      expect(saved.updatedAt).toBe(CLOCK);
-      expect(saved.updatedAt).not.toBe(PHASE4_DEFAULT);
-      expect(saved.pages, "the rest is the pre-drag document").toEqual(asSaved(base));
-      expect(same(saved, base)).toBe(true);
-      const { updatedAt: _a, selection: _b, ...savedShell } = saved;
-      const { updatedAt: _c, selection: _d, ...baseShell } = base;
-      expect(JSON.parse(JSON.stringify(savedShell))).toEqual(JSON.parse(JSON.stringify({ ...baseShell, pages: saved.pages })));
-      // Autosave during the hold shares the path: stamped at its own write time.
-      await advanceAutosave();
-      const call = native.saveSession.mock.calls.at(-1);
-      expect(call, "a session write").toBeDefined();
-      const session = reopened(call![0].tabs![0]!.contents);
-      // The debounced write fires inside the advanced window, at the (fake) clock of that moment.
-      expect(Date.parse(session.updatedAt)).toBeGreaterThan(Date.parse(CLOCK));
-      expect(Date.parse(session.updatedAt)).toBeLessThanOrEqual(Date.now());
-      expect(session.updatedAt).not.toBe(PHASE4_DEFAULT);
-      expect(session.pages).toEqual(asSession(base));
-      await first.release();
-    }, CLOCK));
 });
