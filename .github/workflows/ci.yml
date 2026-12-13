@@ -51,6 +51,13 @@ jobs:
           pnpm smoke:engine3d-anneal-energy --engine module
           pnpm check:engine3d-module
 
+      # The vendored WebAssembly module against all three release natives' goldens, every transcript:
+      # exact fields, each engine's own engine values, coordinates and energies within bounds.json's
+      # module entry, and the energy label where the natives agree (docs/benchmarks/engine3d-module.md).
+      # Any difference fails the job; it blocks the switch to the module, never the other way round.
+      - name: Interactive 3D module parity gate
+        run: pnpm contract:engine3d --engine module
+
       - name: Release and build tooling tests
         env:
           NODE_OPTIONS: --no-experimental-strip-types

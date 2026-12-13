@@ -12,6 +12,10 @@ import type { Engine3dSidecarSessionOutput } from "../engine3dSidecar";
 
 const conformance = await import(new URL("../../../../scripts/engine3d-conformance-lib.mjs", import.meta.url).href);
 const { RELEASE_NATIVES, TRANSCRIPTS, compareTranscripts, inputPath, readGolden, readInputLines, stdoutLines } = conformance;
+const smoke = await import(new URL("../../../../scripts/engine3d-smoke-lib.mjs", import.meta.url).href);
+// The module's bounds come from the conformance bounds.json, the single source the parity gate reads;
+// readModuleBounds refuses a missing, zero or infinite bound.
+const moduleBounds: { b: number; be: number } = smoke.readModuleBounds();
 
 type Message = Record<string, any>;
 
@@ -29,16 +33,21 @@ function commitEngine(stdout: string): Message | undefined {
     .find((message: Message) => message.type === "response" && message.result?.engine)?.result.engine;
 }
 
-/** A-01's exact-field comparison against every release native's golden. */
-function expectExactFields(name: string, stdout: string): void {
+/** A-01's comparison against one release native's golden: every field exact, coordinates within the module's b, energies within its be. */
+function compareWithNative(triple: string, name: string, stdout: string): Message[] {
+  const golden = readGolden(triple, name)!.stdout;
+  const reference = commitEngine(golden);
+  return compareTranscripts(golden, stdout, {
+    b: moduleBounds.b,
+    be: moduleBounds.be,
+    ...(reference ? { engine: { reference, candidate: wasmEngine } } : {})
+  });
+}
+
+/** The comparison against every release native's golden, within the module's bounds. */
+function expectWithinModuleBounds(name: string, stdout: string): void {
   for (const triple of RELEASE_NATIVES) {
-    const golden = readGolden(triple, name)!.stdout;
-    const reference = commitEngine(golden);
-    const problems = compareTranscripts(golden, stdout, {
-      b: Infinity,
-      be: Infinity,
-      ...(reference ? { engine: { reference, candidate: wasmEngine } } : {})
-    });
+    const problems = compareWithNative(triple, name, stdout);
     expect(problems, `${name} vs ${triple}:\n${problems.map((problem: Message) => problem.message).join("\n")}`).toEqual([]);
   }
 }
@@ -96,10 +105,21 @@ async function runThroughHost(name: string) {
   return { stdout: stdout.map(line => `${line}\n`).join(""), loadMs, requestsMs, log };
 }
 
+let octaneFoldRun: ReturnType<typeof runThroughHost> | undefined;
+/** The host's octane-fold run, shared by the drag case and the over-bound cases. */
+const octaneFold = () => (octaneFoldRun ??= runThroughHost("octane-fold"));
+
+/** The transcript with line `index` (0-based) replaced by `message`, every other line as the module printed it. */
+function withLine(stdout: string, index: number, message: Message): string {
+  const lines = stdoutLines(stdout);
+  lines[index] = JSON.stringify(message);
+  return lines.map((line: string) => `${line}\n`).join("");
+}
+
 describe("the module host on the real Avogadro 3D module in Node", () => {
   it("matches every release native on the ethanol handshake, with the module's engine values", { timeout: 120_000 }, async () => {
     const result = await runThroughHost("handshake");
-    expectExactFields("handshake", result.stdout);
+    expectWithinModuleBounds("handshake", result.stdout);
     expect(commitEngine(result.stdout)).toEqual(wasmEngine);
     expect(result.log.some(line => line.startsWith("engine3d-module-1 <- response ok (check-commit)"))).toBe(true);
     console.info(`[engine3d-module] Node: module load ${result.loadMs.toFixed(1)} ms; handshake (4 requests) ${result.requestsMs.toFixed(1)} ms`);
@@ -109,10 +129,54 @@ describe("the module host on the real Avogadro 3D module in Node", () => {
     const lines = transcriptLines("octane-fold");
     const types = lines.map(line => JSON.parse(line).type);
     expect(types).toEqual(expect.arrayContaining(["createSession", "beginDrag", "updateDrag", "endDrag"]));
-    const result = await runThroughHost("octane-fold");
-    expectExactFields("octane-fold", result.stdout);
+    const result = await octaneFold();
+    expectWithinModuleBounds("octane-fold", result.stdout);
     expect(commitEngine(result.stdout)).toEqual(wasmEngine);
     console.info(`[engine3d-module] Node: module load ${result.loadMs.toFixed(1)} ms; octane-fold (${lines.length} requests) ${result.requestsMs.toFixed(1)} ms`);
+  });
+
+  it("fails the module's octane-fold with one atom moved by the module's b + 0.0001, against every release native", { timeout: 120_000 }, async () => {
+    const { stdout } = await octaneFold();
+    const messages = stdoutLines(stdout).map((line: string) => JSON.parse(line));
+    const index = messages.findIndex((message: Message) => message.eventType === "coordinatesChanged" && message.reason === "drag");
+    expect(index).toBeGreaterThanOrEqual(0);
+    const frame = messages[index];
+    const atomId = Object.keys(frame.coords3dByAtomId)[0];
+    const point = frame.coords3dByAtomId[atomId];
+    for (const triple of RELEASE_NATIVES) {
+      const native = stdoutLines(readGolden(triple, "octane-fold")!.stdout).map((line: string) => JSON.parse(line))[index];
+      // Away from this native's x, so the atom ends at least b + 0.0001 from it.
+      const step = (point.x >= native.coords3dByAtomId[atomId].x ? 1 : -1) * (moduleBounds.b + 0.0001);
+      const moved = withLine(stdout, index, {
+        ...frame, coords3dByAtomId: { ...frame.coords3dByAtomId, [atomId]: { ...point, x: point.x + step } }
+      });
+      const problems = compareWithNative(triple, "octane-fold", moved);
+      expect(problems, triple).toEqual([{
+        line: index + 1,
+        path: `coords3dByAtomId.${atomId}`,
+        message: expect.stringContaining(`atom ${atomId} moved`)
+      }]);
+      expect(problems[0].message, triple).toContain(`(more than b ${moduleBounds.b})`);
+    }
+  });
+
+  it("fails the module's octane-fold with one energy moved by the module's be + 0.0001, against every release native", { timeout: 120_000 }, async () => {
+    const { stdout } = await octaneFold();
+    const messages = stdoutLines(stdout).map((line: string) => JSON.parse(line));
+    const index = messages.findIndex((message: Message) => message.eventType === "energyChanged" && typeof message.energy === "number");
+    expect(index).toBeGreaterThanOrEqual(0);
+    const event = messages[index];
+    for (const triple of RELEASE_NATIVES) {
+      const native = stdoutLines(readGolden(triple, "octane-fold")!.stdout).map((line: string) => JSON.parse(line))[index];
+      // Away from this native's energy, so the module's ends at least be + 0.0001 from it.
+      const step = (event.energy >= native.energy ? 1 : -1) * (moduleBounds.be + 0.0001);
+      const problems = compareWithNative(triple, "octane-fold", withLine(stdout, index, { ...event, energy: event.energy + step }));
+      expect(problems, triple).toEqual([{
+        line: index + 1,
+        path: "energy",
+        message: expect.stringContaining(`(more than be ${moduleBounds.be})`)
+      }]);
+    }
   });
 });
 
@@ -257,7 +321,7 @@ describe("eval-free loading", () => {
       expect(ok.fetched[0]).toMatch(/^\/assets\/avogadro3d-[^/]+\.wasm$/);
       expect(ok.posted.map((message: Message) => [message.kind, message.seq])).toEqual([["output", 1], ["output", 2], ["output", 3], ["output", 4]]);
       const stdout = ok.posted.flatMap((message: Message) => message.lines).map((line: string) => `${line}\n`).join("");
-      expectExactFields("handshake", stdout);
+      expectWithinModuleBounds("handshake", stdout);
       expect(commitEngine(stdout)).toEqual(wasmEngine);
       console.info(`[engine3d-module] built worker, string code generation disallowed: load and handshake ${ok.ms.toFixed(1)} ms`);
 

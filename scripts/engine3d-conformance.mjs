@@ -7,11 +7,19 @@
 //   node scripts/engine3d-conformance.mjs --replay [--platform <triple>] [--helper <path>] [--out <dir>]
 //   node scripts/engine3d-conformance.mjs --bounds
 //   node scripts/engine3d-conformance.mjs --stereo-scan [--platform <triple>] [--helper <path>] [--out <dir>]
-//   node --import tsx scripts/engine3d-conformance.mjs --engine module
+//   node --import tsx scripts/engine3d-conformance.mjs --engine module [--candidate <dir>] [--bounds-file <path>]
 //
-// --engine module replays every transcript through the vendored WebAssembly module and compares it
-// with each release native's golden: every exact field, coordinates and energies within the `module`
-// bounds of bounds.json, and the commit results' engine values expected to be the module's.
+// --engine module is the module parity gate: it replays every transcript through the vendored
+// WebAssembly module and gates it against all three release natives' goldens at once with
+// gateModuleTranscript: message order and every exact field; each engine's own engine values;
+// every atom of every coordinate frame and commit within the `module` entry's b of bounds.json, and
+// every energy within its be; the app's energy label equal wherever the three natives' labels are,
+// unless the module's energy is within be of theirs and its displayed number one step of the last
+// displayed digit from theirs; and the timing markers in its diagnostics equal to each native's (so
+// the timing switch is honoured). It exits 1 on any problem. For tests only: --candidate <dir> gates
+// <dir>/<transcript>.jsonl (recorded module stdout) and <dir>/<transcript>.stderr.txt (its
+// diagnostics, required) instead of running the module, and --bounds-file <path> reads another
+// bounds.json (default the committed one).
 //
 // --bounds measures the top-level b and be again from the goldens and keeps the `module` entry, which
 // is set by hand.
@@ -33,18 +41,20 @@ import {
   RELEASE_NATIVES,
   SWITCHES,
   TRANSCRIPTS,
-  compareTranscripts,
+  appEnergyLabel,
   defaultHelperPath,
   firstDifferingLine,
+  gateModuleTranscript,
   helperFor,
   largestDifferences,
   measureBounds,
+  moduleEngineValues,
   readGolden,
+  readGoldenStderr,
   readGoldensByPlatform,
   readInputLines,
   runTranscript,
   sha256File,
-  stdoutLines,
   stereoLinesWithReach,
   stereoScanFrames,
   writeInputs,
@@ -127,50 +137,76 @@ async function replay() {
   console.log(`All ${TRANSCRIPTS.length} ${triple} transcripts match their goldens.`);
 }
 
-// The module's transcript against one release native's golden. Every key and value is exact except
-// coordinates and energies, which may differ up to the module bounds, and the engine values of a
-// commit result.
-function compareWithNative(triple, name, result, moduleEngine, { b, be }) {
-  const golden = readGolden(triple, name);
-  if (!golden) return `no golden for ${triple}/${name}`;
-  if (result.code !== 0) return `the module failed: ${result.stderr.trim()}`;
-  const nativeEngine = stdoutLines(golden.stdout).map((line) => JSON.parse(line))
-    .find((message) => message.type === "response" && message.result?.engine)?.result.engine;
-  const problems = compareTranscripts(golden.stdout, result.stdout, {
-    b,
-    be,
-    ...(nativeEngine ? { engine: { reference: nativeEngine, candidate: moduleEngine } } : {})
-  });
-  if (problems.length === 0) return undefined;
-  return `${problems[0].message}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`;
-}
-
+// The module parity gate: every transcript run on the module (or read from --candidate) and gated
+// against all three release natives at once by gateModuleTranscript, with the module bounds of
+// bounds.json's `module` entry. Any problem exits 1.
 async function replayModule() {
   const { readModuleBounds, runModule } = await import("./engine3d-smoke-lib.mjs");
-  const moduleBounds = readModuleBounds();
-  const { PINNED_AVOGADROLIBS_COMMIT } = await import("../packages/avogadro3d-adapter/src/pins.ts");
-  const moduleEngine = { name: "avogadro3d-wasm", version: "engine3d-module-1", sourceCommit: PINNED_AVOGADROLIBS_COMMIT };
+  const boundsFile = resolve(option("--bounds-file") ?? BOUNDS_PATH);
+  const candidateDir = option("--candidate");
+  const { b, be } = readModuleBounds(boundsFile);
+  // The natives' spread must have been measured over every transcript the gate runs.
+  const measured = JSON.parse(readFileSync(boundsFile, "utf8")).transcripts ?? [];
+  const uncovered = TRANSCRIPTS.map(({ name }) => name).filter((name) => !measured.includes(name));
+  if (uncovered.length > 0) fail(`${boundsFile}: the natives' bounds were not measured over ${uncovered.join(", ")}.`);
+  const moduleEngine = await moduleEngineValues();
+  const energyLabel = await appEnergyLabel();
   let failed = 0;
+  let problemCount = 0;
   for (const entry of TRANSCRIPTS) {
-    // All four switches removed, then the transcript's set, as for a helper.
-    const env = { ...Object.fromEntries(SWITCHES.map((name) => [name, undefined])), ...entry.env };
-    const result = await runModule(readInputLines(entry.input).map((line) => JSON.parse(line)), env);
+    const references = {};
+    const referenceDiagnostics = {};
     for (const triple of RELEASE_NATIVES) {
-      const problem = compareWithNative(triple, entry.name, result, moduleEngine, moduleBounds);
-      if (problem) {
-        console.log(`::error::module vs ${triple}/${entry.name}: ${problem}.`);
+      const golden = readGolden(triple, entry.name);
+      if (!golden) fail(`No golden for ${triple}/${entry.name}.`);
+      references[triple] = golden.stdout;
+      const stderr = readGoldenStderr(triple, entry.name);
+      if (stderr === undefined) fail(`No recorded diagnostics for ${triple}/${entry.name}.`);
+      referenceDiagnostics[triple] = stderr;
+    }
+    let stdout;
+    let diagnostics;
+    if (candidateDir) {
+      const path = join(resolve(candidateDir), `${entry.name}.jsonl`);
+      const stderrPath = join(resolve(candidateDir), `${entry.name}.stderr.txt`);
+      const absent = [path, stderrPath].filter((each) => !existsSync(each));
+      if (absent.length > 0) {
+        console.log(`::error::module ${entry.name}: no candidate at ${absent.join(", ")}.`);
         failed += 1;
-      } else {
-        console.log(`module vs ${triple}/${entry.name}: every exact field matches the golden, coordinates and energies within the module bounds.`);
+        continue;
       }
+      stdout = readFileSync(path, "utf8");
+      diagnostics = readFileSync(stderrPath, "utf8");
+    } else {
+      // All four switches removed, then the transcript's set, as for a helper.
+      const env = { ...Object.fromEntries(SWITCHES.map((name) => [name, undefined])), ...entry.env };
+      const result = await runModule(readInputLines(entry.input).map((line) => JSON.parse(line)), env);
+      if (result.code !== 0) {
+        console.log(`::error::module ${entry.name}: the module failed: ${result.stderr.trim()}`);
+        failed += 1;
+        continue;
+      }
+      stdout = result.stdout;
+      diagnostics = result.stderr;
+    }
+    const problems = await gateModuleTranscript(entry.name, stdout, {
+      references, referenceDiagnostics, moduleDiagnostics: diagnostics, b, be, moduleEngine, energyLabel
+    });
+    if (problems.length > 0) {
+      for (const problem of problems) console.log(`::error::module ${problem.message}`);
+      failed += 1;
+      problemCount += problems.length;
+    } else {
+      console.log(`module ${entry.name}: every exact field matches all three release natives, coordinates within ${b} A, ` +
+        `energies within ${be} kJ/mol, energy labels equal where the natives agree (or one displayed step apart within be), ` +
+        "timing markers as the natives'.");
     }
   }
-  const total = TRANSCRIPTS.length * RELEASE_NATIVES.length;
   if (failed > 0) {
-    console.log(`${failed} of ${total} module comparisons differ.`);
+    console.log(`${failed} of ${TRANSCRIPTS.length} module transcripts fail the parity gate (${problemCount} problems).`);
     process.exit(1);
   }
-  console.log(`All ${total} module comparisons match.`);
+  console.log(`All ${TRANSCRIPTS.length} module transcripts pass the parity gate against ${RELEASE_NATIVES.join(", ")}.`);
 }
 
 const STEREO_SCAN_REACHES = [1, 2, 3, 4];
