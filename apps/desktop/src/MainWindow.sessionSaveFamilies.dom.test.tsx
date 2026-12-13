@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 // Which document File > Save writes while each preview family the session drivers can hold is held (the start
 // document or the live preview), and what release, Escape and pointercancel then leave: the drawing, the unsaved
-// flag, the status, the capture and the history. Rows pin today's behavior, defects included: the stage 2 refactor
-// must keep every row green, F-save-during-preview flips the LIVE rows to START and F-arrow-edit-cancel flips the
-// mechanism-handle pointercancel row to a restore with no history. Real gestures and the command event, on macOS:
+// flag, the status, the capture and the history. F-save-during-preview: every family writes the start document,
+// and the dirty rule (unsaved exactly when the flush base differs from the file) leaves the tab clean after it. Rows pin today's behavior, defects
+// included: F-arrow-edit-cancel flips the mechanism-handle pointercancel row to a restore with no history. Real gestures and the command event, on macOS:
 // the Save command has no key and no platform branch, and Escape is the same key everywhere. The molecule rotate
 // and resize on three platforms, and Save by key, are MainWindow.sessionSave.dom.test.tsx's.
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -154,6 +154,7 @@ interface FamilyRow {
   /** The ledger id of a LIVE row, where one exists. */
   ledger?: string;
   seedStatus?: string;
+  /** The status a Save of the live preview would report (its warnings); a START row's held Save reports the seed's. */
   heldStatus?: string;
   /** The one compatibility warning a Save that reports one names. */
   warning?: string;
@@ -169,26 +170,26 @@ const ROWS: readonly FamilyRow[] = [
   { id: "resize-graphic", written: "start", escapeStatus: "Resize canceled" },
   { id: "rotate-graphic", written: "start", escapeStatus: "Rotate canceled" },
   { id: "object-drag-molecule", written: "start", escapeStatus: "Move canceled" },
-  { id: "rotate-molecule", written: "live", ledger: "save-during-held-rotate-writes-preview" },
-  { id: "mechanism-handle", written: "live", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
+  { id: "rotate-molecule", written: "start" },
+  { id: "mechanism-handle", written: "start", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
     warning: "cdxml.mechanism_payload_only", escapeStatus: "Electron push arrow edit canceled",
     cancelStatus: "Adjusted electron push arrow" },
-  { id: "tilt-graphic", written: "live", heldStatus: SAVED_WARNED, warning: "cdxml.graphic_tilt_payload_only",
+  { id: "tilt-graphic", written: "start", heldStatus: SAVED_WARNED, warning: "cdxml.graphic_tilt_payload_only",
     escapeStatus: "3D rotate canceled", cancelStatus: "3D rotate canceled" },
-  { id: "corner-radius", written: "live", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
+  { id: "corner-radius", written: "start", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
     warning: "cdxml.graphic_single_color", escapeStatus: "Corner radius canceled" },
-  { id: "path-edit", written: "live", escapeStatus: "Path edit canceled" },
-  { id: "bond-edit", written: "live", escapeStatus: "Bond edit canceled" },
-  { id: "marker", written: "live", escapeStatus: "Arrowhead edit canceled" },
-  { id: "gradient", written: "live", heldStatus: SAVED_WARNED, warning: "cdxml.graphic_single_color",
+  { id: "path-edit", written: "start", escapeStatus: "Path edit canceled" },
+  { id: "bond-edit", written: "start", escapeStatus: "Bond edit canceled" },
+  { id: "marker", written: "start", escapeStatus: "Arrowhead edit canceled" },
+  { id: "gradient", written: "start", heldStatus: SAVED_WARNED, warning: "cdxml.graphic_single_color",
     escapeStatus: "Gradient edit canceled" },
-  { id: "text-resize", written: "live", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
+  { id: "text-resize", written: "start", seedStatus: SAVED_WARNED, heldStatus: SAVED_WARNED,
     warning: "cdxml.text_format_native_only", escapeStatus: "Resize canceled" },
-  { id: "group-resize", written: "live", escapeStatus: "Transform canceled" },
-  { id: "group-rotate", written: "live", escapeStatus: "Transform canceled" },
-  { id: "group-tilt", written: "live", escapeStatus: "Transform canceled", cancelStatus: "3D rotate canceled" },
-  { id: "placement-chain-on-atom", written: "live", escapeStatus: "Carbon chain canceled", placement: "chain" },
-  { id: "placement-bond-on-page", written: "live", escapeStatus: "Single bond molecule canceled", placement: "bond" }
+  { id: "group-resize", written: "start", escapeStatus: "Transform canceled" },
+  { id: "group-rotate", written: "start", escapeStatus: "Transform canceled" },
+  { id: "group-tilt", written: "start", escapeStatus: "Transform canceled", cancelStatus: "3D rotate canceled" },
+  { id: "placement-chain-on-atom", written: "start", escapeStatus: "Carbon chain canceled", placement: "chain" },
+  { id: "placement-bond-on-page", written: "start", escapeStatus: "Single bond molecule canceled", placement: "bond" }
 ];
 
 /** The rows T-07a-save-during-preview holds on three platforms; they have only the release row here. */
@@ -263,6 +264,8 @@ async function familyRow(row: FamilyRow, ending: Ending) {
   const baseline = structuredClone(fixture);
   const delta = deltaFor(row, baseline);
   const heldStatus = row.heldStatus ?? SAVED;
+  // The held Save reports the warnings of the document it writes.
+  const savedStatus = row.written === "start" ? row.seedStatus ?? SAVED : heldStatus;
   await withSessionHost({ document: fixture, platform: PLATFORM, tool: driver.tool }, async host => {
     await seedSave(host, row.seedStatus ?? SAVED);
     await driver.prepare?.(host);
@@ -283,7 +286,8 @@ async function familyRow(row: FamilyRow, ending: Ending) {
     // Save during the hold.
     const live = host.document();
     await host.command("document.save");
-    const written = await awaitWrite(host, 1, heldStatus);
+    const written = await awaitWrite(host, 1, savedStatus);
+    // The dirty rule: the file holds the flush base, so the tab is clean while the preview is held.
     expect(host.dirty()).toBe(false);
     expect(expectHeld(host, gesture.pointerId, driver.captureOwnerKind)).toBe(gesture.ownerAtStart);
     if (driver.previewsInDocument) expect(host.document().pages).not.toEqual(doc0.pages);
@@ -299,8 +303,10 @@ async function familyRow(row: FamilyRow, ending: Ending) {
     if (driver.previewsInDocument) expect(savedStart.pages).not.toEqual(savedLive.pages);
     else expect(savedStart.pages).toEqual(savedLive.pages);
     expect(written.pages).toEqual(row.written === "start" ? savedStart.pages : savedLive.pages);
-    expectSameChemistry(written, baseline, delta);
-    const placedId = expectWrittenPlacement(row, written, baseline);
+    // A START row's file holds no unreleased placement: the drawing from before the press.
+    const writtenDelta: Delta = row.written === "start" ? {} : delta;
+    expectSameChemistry(written, baseline, writtenDelta);
+    const placedId = row.written === "live" ? expectWrittenPlacement(row, written, baseline) : undefined;
 
     if (ending === "release") {
       await gesture.release();
@@ -325,6 +331,8 @@ async function familyRow(row: FamilyRow, ending: Ending) {
         expect(await canonicalSmiles(moleculeIn(written, placedId)))
           .toBe(await canonicalSmiles(moleculeIn(host.document(), placedId)));
       }
+      // The release commits the placement the Save left out.
+      if (row.written === "start") expectWrittenPlacement(row, host.document(), baseline);
       expect(typeof driver.undoStatus).toBe("string");
       expect(typeof driver.redoStatus).toBe("string");
       await expectHistory(host, { past: driver.undoEntriesOnRelease ?? 1, future: 0,
@@ -345,14 +353,15 @@ async function familyRow(row: FamilyRow, ending: Ending) {
       await gesture.cancel();
       expect(host.status()).toBe("Adjusted electron push arrow");
       expectReleased(host, gesture.pointerId, "pointercancel");
-      expect(written.pages).toEqual(asSaved(host.document()).pages);
+      // The file holds the start document; the committed handle edit is unsaved.
+      expect(written.pages).not.toEqual(asSaved(host.document()).pages);
       expect(host.dirty()).toBe(true);
       await expectNoWrite(host, 1);
       expectQuiet(host, { absent: driver.previewSelector ? [driver.previewSelector] : [], readouts: "ignore" });
     } else {
       await gesture.cancel();
       expectReleased(host, gesture.pointerId, driver.cancelCapture === "implicit" ? "pointercancel" : "release");
-      expect(host.status()).toBe(row.cancelStatus ?? heldStatus);
+      expect(host.status()).toBe(row.cancelStatus ?? savedStatus);
       expect(host.document().pages).toEqual(doc0.pages);
       expect(host.dirty()).toBe(false);
       await expectNoWrite(host, 1);
@@ -373,8 +382,8 @@ async function familyRow(row: FamilyRow, ending: Ending) {
     await expectNoWrite(host, 1);
 
     expectSameChemistry(host.document(), baseline);
-    expectSameChemistry(written, baseline, delta);
-    expectWrittenPlacement(row, written, baseline);
+    expectSameChemistry(written, baseline, writtenDelta);
+    if (row.written === "live") expectWrittenPlacement(row, written, baseline);
     await expectHistory(host, commits
       ? { past: 1, future: 0, undo: ["Undid last document change"], redo: ["Redid document change"] }
       : { past: 0, future: 0 });

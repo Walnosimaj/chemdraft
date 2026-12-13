@@ -143,7 +143,9 @@ describe("mechanismHandleSession", () => {
       pointerId: 7,
       objectId: fixture.arrowId,
       controlIndex: 1,
-      startDocument: fixture.document
+      startDocument: fixture.document,
+      // A bare press shows nothing: the preview registry registers the arrow edit at its first move.
+      previewing: false
     });
     expect(host.mechanismHandleDragRef.current?.startDocument).toBe(host.documentRef.current);
     expect(host.captureGesturePointer).toHaveBeenCalledOnce();

@@ -37,7 +37,9 @@ const NOT_A_SESSION_SLOT: Readonly<Record<string, string>> = {
   pendingObjectTransformPreviewRef: "the next CSS transform frame of a transform drag; clearObjectTransformPreview clears it",
   retainedObjectMoveRef: "the retained DOM preview of an object move; clearObjectTransformPreview clears it",
   liveInputMarkMovesRef: "marks a typed rotation or stretch preview moved; the two typed entries are the sessions",
-  badgePressRef: "a press on a bond stereo badge; it holds no preview and no start document"
+  badgePressRef: "a press on a bond stereo badge; it holds no preview and no start document",
+  tableColumnHoldRef: "a table column edge press, for the one-gesture gate only; its preview is tableResizePreview, " +
+    "which never enters the document, and TableColumnResizers owns its drag and cancel (R-HD-03a round 5)"
 };
 
 const FAMILY_REFS: readonly string[] = Object.values(SESSION_FAMILY_REFS);
