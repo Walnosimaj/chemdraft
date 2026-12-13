@@ -927,6 +927,7 @@ jobs:
             [ "$(printf '%s\n' "$value" | wc -l)" -eq 1 ] || { echo "::error::$pins sets $name more than once."; exit 1; }
             echo "$name=$value"
             echo "$name=$value" >> "$GITHUB_ENV"
+            printf -v "$name" '%s' "$value"
           done
           [ "$PINNED_EIGEN_VERSION" = 5.0.1 ] || { echo "::error::The report builds against Eigen 5.0.1; pins.ts says $PINNED_EIGEN_VERSION."; exit 1; }
           [ "$PINNED_EIGEN_TARBALL_SHA256" = e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec ] || {
