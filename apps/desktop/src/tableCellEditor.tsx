@@ -35,8 +35,19 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
   onDraftChange(): void;
   onHistoryCommand(direction: "undo" | "redo"): void;
   onError(message: string): void;
+  /**
+   * A press outside the editor is about to commit the draft: the window rolls back an open hover preview first,
+   * so the commit never records it (R-HD-03a finding 4: the New tab button, Open, close, a tab by click).
+   */
+  onOutsidePress?(): void;
+  /**
+   * Whether the window refuses this press outside the editor (its one-gesture gate: another pointer holds a canvas
+   * gesture). A refused press neither commits the draft nor rolls anything back: it does nothing (R-HD-03a round 6).
+   */
+  refusesPress?(event: globalThis.PointerEvent): boolean;
 }>(function TableCellEditor({ document: nativeDocument, table, cell, scale, platform = detectDesktopShortcutPlatform(),
-  readOnly = false, renderText, resolveShortcut, onFinish, onDraftChange, onHistoryCommand, onError }, ref) {
+  readOnly = false, renderText, resolveShortcut, onFinish, onDraftChange, onHistoryCommand, onError, onOutsidePress,
+  refusesPress }, ref) {
   const isNote = "kind" in cell;
   const row = isNote ? -1 : table.rows.findIndex(item => item.id === cell.rowId);
   const column = isNote ? -1 : table.columns.findIndex(item => item.id === cell.columnId);
@@ -59,6 +70,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
   const selection = useRef({ start: draft.text.length, end: draft.text.length });
   const emptyFormat = useRef<TextSpan>({ text: "", script: "normal", style: {} });
   const finishRef = useRef(onFinish); finishRef.current = onFinish;
+  const outsidePressRef = useRef(onOutsidePress); outsidePressRef.current = onOutsidePress;
+  const refusesPressRef = useRef(refusesPress); refusesPressRef.current = refusesPress;
 
   const scratchFor = (object: TextObject): ChemDraftDocument => ({ ...nativeDocument,
     pages: [{ ...nativeDocument.pages[0], objects: [object] }],
@@ -192,6 +205,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     const outside = (event: globalThis.PointerEvent) => {
       const editor = editorRef.current;
       if (!editor || editor.readOnly || editor.parentElement?.contains(event.target as Node)) return;
+      if (refusesPressRef.current?.(event)) return;
+      outsidePressRef.current?.();
       if (composing.current) {
         deferredOutside.current = true; event.preventDefault(); event.stopImmediatePropagation(); return;
       }
@@ -317,20 +332,43 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
   </div>;
 });
 
+/**
+ * A column edge press held from its pointerdown to its release or cancel, as the main window's one-gesture gate
+ * sees it: `captured` is false once the handle no longer has the pointer's capture (a stranded hold), and `cancel`
+ * ends the hold with nothing committed.
+ */
+export interface TableColumnHold {
+  readonly pointerId: number;
+  captured(): boolean;
+  cancel(): void;
+}
+
 /** Six screen pixels wide regardless of zoom; the handle follows the same stored pivot as SVG. */
-export function TableColumnResizers({ table, scale, onPreview, onCommit }: {
+export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold }: {
   table: TableObject; scale: number;
   onPreview(table: TableObject | undefined): void;
   onCommit(table: TableObject, label: string): void;
+  /** The press is held (a hold), or no longer is (undefined). */
+  onHold?(hold: TableColumnHold | undefined): void;
 }) {
-  const drag = useRef<{ pointerId: number; x: number; y: number; width: number; columnId: string;
-    table: TableObject; px?: number; latest?: TableObject } | undefined>(undefined);
+  type ColumnDrag = { pointerId: number; x: number; y: number; width: number; columnId: string;
+    table: TableObject; px?: number; latest?: TableObject };
+  const drag = useRef<ColumnDrag | undefined>(undefined);
   const previewFrame = useRef<number | undefined>(undefined);
   const cancelPreviewFrame = () => {
     if (previewFrame.current !== undefined) window.cancelAnimationFrame(previewFrame.current);
     previewFrame.current = undefined;
   };
-  const latest = useRef({ onPreview, onCommit }); latest.current = { onPreview, onCommit };
+  const latest = useRef({ onPreview, onCommit, onHold }); latest.current = { onPreview, onCommit, onHold };
+  /** Ends the held drag `start` (the current one when omitted) with nothing committed. False when it is not held. */
+  const endDrag = useRef((start?: ColumnDrag): boolean => {
+    if (!drag.current || (start && drag.current !== start)) return false;
+    cancelPreviewFrame();
+    drag.current = undefined;
+    latest.current.onPreview(undefined);
+    latest.current.onHold?.(undefined);
+    return true;
+  }).current;
   useEffect(() => {
     const move = (event: globalThis.PointerEvent) => {
       const start = drag.current;
@@ -355,9 +393,7 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit }: {
       const start = drag.current;
       if (!start || event.pointerId !== start.pointerId) return;
       if (event.type === "pointerup") move(event);
-      cancelPreviewFrame();
-      drag.current = undefined;
-      latest.current.onPreview(undefined);
+      endDrag(start);
       const originalWidth = start.table.columns.find(column => column.id === start.columnId)!.width;
       if (event.type === "pointerup" && start.px !== undefined &&
         (originalWidth.mode !== "fixed" || originalWidth.px !== start.px)) {
@@ -368,27 +404,30 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit }: {
     };
     const cancel = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || !drag.current) return;
-      cancelPreviewFrame();
-      drag.current = undefined; latest.current.onPreview(undefined); event.preventDefault(); event.stopPropagation();
+      endDrag();
+      event.preventDefault(); event.stopPropagation();
     };
+    // Something outside the app (an app switch while the button is held) can take the pointer away with no
+    // pointerup or pointercancel: the drag ends with nothing committed, so a stranded column drag never holds
+    // the canvas. A release first ends the drag, so its own lostpointercapture finds nothing.
+    const lost = (event: globalThis.PointerEvent) => {
+      if (drag.current && event.pointerId === drag.current.pointerId) endDrag();
+    };
+    const blur = () => { endDrag(); };
     window.addEventListener("pointermove", move, true); window.addEventListener("pointerup", end, true);
     window.addEventListener("pointercancel", end, true); window.addEventListener("keydown", cancel, true);
+    window.addEventListener("lostpointercapture", lost, true); window.addEventListener("blur", blur);
     return () => {
-      cancelPreviewFrame();
-      if (drag.current) {
-        drag.current = undefined; latest.current.onPreview(undefined);
-      }
+      endDrag();
       window.removeEventListener("pointermove", move, true); window.removeEventListener("pointerup", end, true);
       window.removeEventListener("pointercancel", end, true); window.removeEventListener("keydown", cancel, true);
+      window.removeEventListener("lostpointercapture", lost, true); window.removeEventListener("blur", blur);
     };
-  }, [scale]);
+  }, [scale, endDrag]);
   useEffect(() => {
     // A history/command change during a drag must never be overwritten by its old table snapshot.
-    if (drag.current && table !== drag.current.table && table !== drag.current.latest) {
-      cancelPreviewFrame();
-      drag.current = undefined; onPreview(undefined);
-    }
-  }, [table, onPreview]);
+    if (drag.current && table !== drag.current.table && table !== drag.current.latest) endDrag();
+  }, [table, endDrag]);
   const layout = planTableLayout(table);
   return <div style={{ position: "absolute", left: table.x * scale, top: table.y * scale,
     width: table.width * scale, height: table.height * scale, transform: `rotate(${table.rotation}deg)`,
@@ -401,9 +440,15 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit }: {
       onPointerDown={event => {
         if (event.button !== 0 || event.isPrimary === false) return;
         event.preventDefault(); event.stopPropagation();
-        event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+        const handle = event.currentTarget;
+        const pointerId = event.pointerId;
+        handle.setPointerCapture(pointerId);
+        const start: ColumnDrag = { pointerId, x: event.clientX, y: event.clientY,
           width: column.width, columnId: table.columns[index].id, table };
+        drag.current = start;
+        // Held from the press, not only once it previews: the one-gesture gate refuses other pointers' presses.
+        latest.current.onHold?.({ pointerId, captured: () => handle.isConnected && handle.hasPointerCapture(pointerId),
+          cancel: () => { endDrag(start); } });
       }}
       onDoubleClick={event => {
         event.preventDefault(); event.stopPropagation();

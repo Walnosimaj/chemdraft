@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 /**
- * A tab switch runs the left tab's cleanup: palette previews are settled first (committed as one
- * labeled history entry, file unsaved), then the rollback chain puts back the start document of its
- * first non-null slot. These rows pin the slots no gesture driver reaches: the typed stretch entry
- * (rolled back) and the art style and molecule inspector previews (settled, not rolled back). The
- * typed rotation entry and New, open and close during a palette preview are covered elsewhere.
+ * A tab switch runs the left tab's cleanup: the rollback chain puts back the start document of the
+ * earliest active preview, palette hover previews included (rolled back, never committed: no history
+ * entry, the tab stays clean). These rows pin the slots no gesture driver reaches: the typed stretch
+ * entry and the art style and molecule inspector previews, all rolled back. The typed rotation entry
+ * and New, open and close during a palette preview are covered elsewhere.
  */
 import { act } from "react";
 import { describe, expect, it } from "vitest";
@@ -122,7 +122,7 @@ describe.each(SESSION_PLATFORMS)("tab switch during a non-gesture entry (%s)", p
     });
   });
 
-  it(`art style preview on ${platform}: a tab switch settles the preview as one undo entry`, async () => {
+  it(`art style preview on ${platform}: a tab switch rolls back the preview, and the tab stays clean`, async () => {
     const style: GraphicObject["style"] = { fillMode: "solid", fillColor: "#ef8a24", strokeColor: "#ef8a24", strokeWidth: 2 };
     await mount(platform, rect(style), "tool.select", false, async host => {
       const { otherId, other, before } = await addOtherTab(host);
@@ -136,26 +136,27 @@ describe.each(SESSION_PLATFORMS)("tab switch during a non-gesture entry (%s)", p
       expect(previewed.canRedo).toBe(false);
 
       await awayAndBack(host, otherId, other);
-      // Settlement, not rollback: the previewed fill stays, and the file is unsaved.
-      const settled = readState(host);
-      expect(settled.tabId).toBe("initial");
-      expect(rectA(settled.document).style.fillColor).toBe("#b3261e");
-      expect(settled.dirty).toBe(true);
-      // Both palette slots were cleared by the settlement, so a late cancel finds nothing.
+      // Rollback, not settlement: the pre-hover fill is back, nothing was recorded, and the file stays clean.
+      const rolledBack = readState(host);
+      expect(rolledBack.tabId).toBe("initial");
+      expect(rolledBack.document).toEqual(before.document);
+      expect(rectA(rolledBack.document).style).toMatchObject({ fillColor: "#ef8a24", strokeColor: "#ef8a24" });
+      expect(rolledBack.dirty).toBe(false);
+      expect(rolledBack.canUndo).toBe(false);
+      expect(rolledBack.canRedo).toBe(false);
+      // Both palette slots were cleared by the rollback, so a late cancel finds nothing.
       await palette(PALETTE_COMMAND_CANCEL_EVENT, "palette.preview.cancel");
       const late = readState(host);
-      expect(late.document).toEqual(settled.document);
-      expect(late.dirty).toBe(settled.dirty);
-      expect(late.canUndo).toBe(settled.canUndo);
-      expect(late.canRedo).toBe(settled.canRedo);
-      const { stacks } = await expectHistory(host, { past: 1, future: 0,
-        undo: ["Undid Updated selected fill"], redo: ["Redid Updated selected fill"] });
-      expect(stacks.past[0]).toEqual(before.document);
+      expect(late.document).toEqual(rolledBack.document);
+      expect(late.dirty).toBe(false);
+      expect(late.canUndo).toBe(false);
+      expect(late.canRedo).toBe(false);
+      await expectHistory(host, { past: 0, future: 0 });
       expectQuiet(host);
     });
   });
 
-  it(`molecule inspector preview on ${platform}: a tab switch settles the bond color as one labeled undo entry`, async () => {
+  it(`molecule inspector preview on ${platform}: a tab switch rolls back the bond color, and the tab stays clean`, async () => {
     const { document, moleculeId } = bondMolecule();
     await mount(platform, document, "tool.bond", false, async (host, pristine) => {
       const { otherId, other, before } = await addOtherTab(host);
@@ -169,22 +170,22 @@ describe.each(SESSION_PLATFORMS)("tab switch during a non-gesture entry (%s)", p
       expect(previewed.canRedo).toBe(false);
 
       await awayAndBack(host, otherId, other);
-      // Settlement, not rollback: the previewed color stays, and the file is unsaved.
-      const settled = readState(host);
-      expect(settled.tabId).toBe("initial");
-      expect(moleculeIn(settled.document, moleculeId).style.bondColor).toBe("#0000ff");
-      expect(settled.dirty).toBe(true);
+      // Rollback, not settlement: the pre-hover color is back, nothing was recorded, and the file stays clean.
+      const rolledBack = readState(host);
+      expect(rolledBack.tabId).toBe("initial");
+      expect(rolledBack.document).toEqual(before.document);
+      expect(moleculeIn(rolledBack.document, moleculeId).style.bondColor).toBe("#000000");
+      expect(rolledBack.dirty).toBe(false);
+      expect(rolledBack.canUndo).toBe(false);
+      expect(rolledBack.canRedo).toBe(false);
       expectSameChemistry(host.document(), pristine);
       await palette(PALETTE_COMMAND_CANCEL_EVENT, "palette.preview.cancel");
       const late = readState(host);
-      expect(late.document).toEqual(settled.document);
-      expect(late.dirty).toBe(settled.dirty);
-      expect(late.canUndo).toBe(settled.canUndo);
-      expect(late.canRedo).toBe(settled.canRedo);
-      const { stacks } = await expectHistory(host, { past: 1, future: 0,
-        undo: ["Undid Updated bond color for 1 molecule"], redo: ["Redid Updated bond color for 1 molecule"] });
-      expect(stacks.past[0]).toEqual(before.document);
-      expect(moleculeIn(stacks.past[0]!, moleculeId).style.bondColor).toBe("#000000");
+      expect(late.document).toEqual(rolledBack.document);
+      expect(late.dirty).toBe(false);
+      expect(late.canUndo).toBe(false);
+      expect(late.canRedo).toBe(false);
+      await expectHistory(host, { past: 0, future: 0 });
     });
   });
 });

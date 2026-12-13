@@ -653,41 +653,35 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
   });
 
   // Review of the capture-loss fix: a Bond placement held on one pointer and a Pencil stroke started on
-  // another (its start document holds the placement's preview bond). Had each loss canceled its own
-  // gesture, the placement's cancel would drop the bond and the stroke's cancel would restore it with
-  // no Undo step: a molecule Undo could not remove. While another pointer still holds its capture, a
-  // loss does nothing. Once that pointer has lost its capture too, it holds nothing: the second loss
-  // ends its own stroke, back to a start document that still holds the placement's live preview.
-  it("lost capture (m): with two pointers held, a loss leaves both gestures armed and Undo removes everything", async () => {
+  // another used to be held at once (the stroke's start document holding the placement's preview bond), and
+  // this row pinned that a loss then did nothing. Under the one-pointer-gesture rule (owner ruling 2026-12-12,
+  // R-HD-03a round 4) the Pencil press is refused while the placement previews, so two gestures are never held:
+  // the refused pointer holds nothing, and the placement's own loss abandons it with no Undo step.
+  it("lost capture (m): a second pointer's press is refused while a placement previews; each loss ends only its own", async () => {
     await holdPlacement();
+    // The placement's pointer still holds its capture.
+    heldCaptures.add(7);
     const placed = objects();
     await command("tool.art.pencil");
     await pointer("pointerdown", { x: 150, y: 500 }, page(), 8);
+    expect(status()).toBe(BLOCKED);
     await pointer("pointermove", { x: 200, y: 520 }, page(), 8);
     await pointer("pointermove", { x: 260, y: 540 }, page(), 8);
-    // The stroke previews outside the drawing; its start document holds the preview bond.
-    const drawing = objects();
-    expect(drawing).toEqual(placed);
+    expect(objects()).toEqual(placed);
     expect(molecules()).toHaveLength(1);
 
-    heldCaptures.add(8);
-    await pointer("lostpointercapture", { x: 340, y: 300 }, page(), 7);
-    expect(objects()).toEqual(drawing);
-    await command("edit.undo");
-    expect(status()).toBe(BLOCKED);
-    heldCaptures.delete(8);
     await pointer("lostpointercapture", { x: 260, y: 540 }, page(), 8);
-    expect(objects()).toEqual(drawing);
+    expect(objects(), "the refused pointer holds nothing to end").toEqual(placed);
     await command("edit.undo");
     expect(status()).toBe(BLOCKED);
-    expect(objects()).toEqual(drawing);
+    heldCaptures.delete(7);
+    await pointer("lostpointercapture", { x: 340, y: 300 }, page(), 7);
+    expect(objects(), "the placement's loss abandons it").toEqual([]);
 
     await pointer("pointerup", { x: 340, y: 300 }, page(), 7);
     await pointer("pointerup", { x: 260, y: 540 }, page(), 8);
-    expect(molecules()).toHaveLength(1);
-    for (let step = 0; step < 4 && status() !== "Nothing to undo"; step += 1) await command("edit.undo");
-    expect(status()).toBe("Nothing to undo");
     expect(objects()).toEqual([]);
+    await expectEmptyHistory();
   });
 
   // Review of the C-00 fix: a ring placed on a chain atom was labelled "Add Spiro Ring" although it

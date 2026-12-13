@@ -433,11 +433,12 @@ describe.each(["macos", "windows"] as const)("cancel-normalizes-legacy-charge-ma
     });
   });
 
-  // Pre-existing: pointer A holds a Bond placement (its preview bond is in the present document), the tool
-  // switches to Pencil, and pointer B starts a stroke whose start document is that preview. Canceling A drops
-  // the preview, then canceling B restores its own start document, which holds the preview and the normalized
-  // (charged) legacy marks, with no Undo entry and no dirty flag. Pinned so a fix to it shows up here.
-  it("two-pointer Bond then Pencil pointercancel charges oxygen | known limit (1.3)", async () => {
+  // Was pinned as a known limit (1.3): pointer A holds a Bond placement (its preview bond is in the present
+  // document), the tool switches to Pencil, and pointer B started a stroke whose start document was that
+  // preview, so canceling both left the preview's normalized (charged) legacy marks with no Undo entry. Under
+  // the one-pointer-gesture rule (owner ruling 2026-12-12, R-HD-03a round 4) pointer B's press is refused while
+  // A's placement previews, so the stroke never starts and canceling A restores the opened chemistry.
+  it("two-pointer Bond then Pencil: the Pencil press is refused, and pointercancel keeps oxygen neutral", async () => {
     await withOpenedFile(platform, {}, async (host, file) => {
       const before = await baseline(host, file);
       host.separatePresses();
@@ -446,11 +447,14 @@ describe.each(["macos", "windows"] as const)("cancel-normalizes-legacy-charge-ma
       await host.pointerToOwner("pointermove", { x: 640, y: 480 }, 81);
       await host.flushFrames();
       expect(host.document().pages[0]!.objects).toHaveLength(before.document.pages[0]!.objects.length + 1);
+      const placing = host.document();
       await host.command("tool.art.pencil");
       await host.pointer(host.page(), "pointerdown", { x: 150, y: 500 }, 82);
+      expect(host.status()).toBe("Finish or cancel the current drag first");
       await host.pointerToOwner("pointermove", { x: 200, y: 520 }, 82);
       await host.pointerToOwner("pointermove", { x: 260, y: 540 }, 82);
       await host.flushFrames();
+      expect(host.document()).toBe(placing);
 
       await host.pointerToOwner("pointercancel", { x: 640, y: 480 }, 81);
       await host.flushFrames();
@@ -458,8 +462,9 @@ describe.each(["macos", "windows"] as const)("cancel-normalizes-legacy-charge-ma
       await host.flushFrames();
 
       const after = chemistry(host.document(), file);
-      expect(after.formalCharges).toEqual({ ...before.chemistry.formalCharges, [file.oxygenId]: 1 });
-      expect(after.canonicalSmiles).not.toBe(before.chemistry.canonicalSmiles);
+      expect(after.formalCharges).toEqual(before.chemistry.formalCharges);
+      expect(after.formalCharges[file.oxygenId] ?? 0).toBe(0);
+      expect(after.canonicalSmiles).toBe(before.chemistry.canonicalSmiles);
       expect({ canUndo: host.canUndo(), canRedo: host.canRedo(), dirty: host.dirty() }).toEqual({
         canUndo: before.canUndo, canRedo: before.canRedo, dirty: before.dirty
       });

@@ -933,8 +933,12 @@ describe("graphic path direct editing interactions", () => {
     await oneCommit(before);
   });
 
+  // One pointer gesture at a time (owner ruling 2026-12-12, R-HD-03a round 4): two regions are never held at
+  // once. While the lasso drags, the marquee's press on another pointer is refused with the #674 message and
+  // draws nothing. This row used to pin two held regions; it now pins the refusal, and that a loss on either
+  // pointer ends only what that pointer holds (the refused pointer holds nothing).
   it.each(["lasso", "marquee"] as const)(
-    "lost capture (k6) of two held regions ends only the region whose pointer it names (%s lost first)", async (first) => {
+    "lost capture (k6): a second region's press is refused while the lasso drags; a loss ends only its own pointer's region (%s lost first)", async (first) => {
       const seeded = applyNativeTemplateToolAtPoint(createPhase4Document("Lost capture two regions"),
         { x: 300, y: 300 }, "benzene");
       await renderMainWindow(seeded, { initialActiveToolCommandId: "tool.select" });
@@ -957,29 +961,38 @@ describe("graphic path direct editing interactions", () => {
       await act(async () => { dispatchPointer(pageElement(), "pointermove", { x: 600, y: 400 }, 98); });
       await command("tool.select");
       await act(async () => { dispatchPointer(pageElement(), "pointerdown", { x: 700, y: 80 }, 99); });
+      expect(statusText()).toBe(BLOCKED);
       await act(async () => { dispatchPointer(pageElement(), "pointermove", { x: 780, y: 200 }, 99); });
       expect(container.querySelector(".selection-lasso-surface")).not.toBeNull();
-      expect(container.querySelector(".selection-marquee")).not.toBeNull();
+      expect(container.querySelector(".selection-marquee")).toBeNull();
+      expect(captures.get(99)).toBeUndefined();
 
-      const regions = { lasso: { pointerId: 98, selector: ".selection-lasso-surface", restored: saved },
-        marquee: { pointerId: 99, selector: ".selection-marquee", restored: undefined } };
-      const order = first === "lasso" ? [regions.lasso, regions.marquee] : [regions.marquee, regions.lasso];
-      for (const [index, region] of order.entries()) {
-        const owner = captures.get(region.pointerId);
+      const loseLasso = async () => {
+        const owner = captures.get(98);
         expect(owner).toBe(pageElement());
-        captures.delete(region.pointerId);
-        await act(async () => { dispatchLostCapture(owner!, region.pointerId); });
-        expect(container.querySelector(region.selector)).toBeNull();
+        captures.delete(98);
+        await act(async () => { dispatchLostCapture(owner!, 98); });
+        expect(container.querySelector(".selection-lasso-surface")).toBeNull();
         expect(statusText()).toBe("Selection canceled");
-        // The lasso's press had already cleared the native selection the marquee then saved.
-        expect(nativePart()).toEqual(region.restored);
-        if (index === 0) {
-          const other = order[1]!;
-          expect(container.querySelector(other.selector)).not.toBeNull();
-          await command("edit.undo");
-          expect(statusText()).toBe(BLOCKED);
-          expect(container.querySelector(other.selector)).not.toBeNull();
-        }
+        // The lasso's press had cleared the native selection; its cancel restores it.
+        expect(nativePart()).toEqual(saved);
+      };
+      const loseRefused = async () => {
+        const status = statusText();
+        const lasso = container.querySelector(".selection-lasso-surface") !== null;
+        await act(async () => { dispatchLostCapture(pageElement(), 99); });
+        expect(statusText(), "the refused pointer holds nothing to end").toBe(status);
+        expect(container.querySelector(".selection-lasso-surface") !== null).toBe(lasso);
+      };
+      if (first === "lasso") {
+        await loseLasso();
+        await loseRefused();
+      } else {
+        await loseRefused();
+        await command("edit.undo");
+        expect(statusText()).toBe(BLOCKED);
+        expect(container.querySelector(".selection-lasso-surface")).not.toBeNull();
+        await loseLasso();
       }
       expect(snapshotDocument()).toEqual(before);
       expect(await historyStacks()).toEqual(historyBefore);

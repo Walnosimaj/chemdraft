@@ -37,7 +37,7 @@ import {
 } from "./commitChemistryGuard";
 import { nativeBenzeneHotkeyAtAtomTarget, nativeFragmentSproutTarget, nativeDieneFuseTarget, nativeOxoHotkeyTarget, nativeBranchedHotkeyTarget, type FragmentSproutKind } from "./sproutHotkeys";
 import { applyTableCommand, applyTableFontCommand, applyTableObjectEdit, createTableCommands, createTableInsertAction, parseTableInsertCommandId, resolveActiveTableCell, selectedTable, tableInsertCommandId, tableInspectorSnapshot, type ActiveTableCell, type TableInsertDimensions } from "./tableCommands";
-import { TableCellEditor, TableColumnResizers, type TableCellEditorHandle } from "./tableCellEditor";
+import { TableCellEditor, TableColumnResizers, type TableCellEditorHandle, type TableColumnHold } from "./tableCellEditor";
 import { tableCellAtPoint, tableEditingContent, tableTextAtPoint, type TableEditingAction } from "./tableInteraction";
 import type { ActiveTableText } from "./tableCommands";
 import { tableValidationMessage } from "./tableCommands";
@@ -1384,6 +1384,23 @@ type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
 const HELD_GESTURE_EDIT_STATUS = "Finish or cancel the current drag first";
+/**
+ * A copy of a pointerdown, to send again in its place (the one-gesture gate, when ending a stranded gesture removed
+ * the element pressed). A PointerEvent where the WebView has one; otherwise a MouseEvent carrying the pointer fields.
+ */
+function clonedPointerDown(source: globalThis.PointerEvent): globalThis.PointerEvent {
+  const init: MouseEventInit = { bubbles: true, cancelable: true, composed: true, button: source.button,
+    buttons: source.buttons, clientX: source.clientX, clientY: source.clientY, screenX: source.screenX,
+    screenY: source.screenY, detail: source.detail, ctrlKey: source.ctrlKey, shiftKey: source.shiftKey,
+    altKey: source.altKey, metaKey: source.metaKey };
+  const pointer = { pointerId: source.pointerId, pointerType: source.pointerType, isPrimary: source.isPrimary,
+    pressure: source.pressure, width: source.width, height: source.height, tiltX: source.tiltX, tiltY: source.tiltY };
+  if (typeof globalThis.PointerEvent === "function") return new globalThis.PointerEvent("pointerdown", { ...init, ...pointer });
+  const event = new MouseEvent("pointerdown", init);
+  Object.defineProperties(event, Object.fromEntries(Object.entries(pointer).map(([key, value]) => [key, { value }])));
+  return event as globalThis.PointerEvent;
+}
+
 /** Owner decision 3 (2026-12-04): a write that still lands during a held drag keeps the drag as its own Undo step. */
 const DRAG_STOPPED_BY_EDIT_STATUS = "Drag stopped by another edit. Undo steps back through it";
 
@@ -1535,6 +1552,7 @@ function commitChemistryRefusal(
   return messages.length > 0 ? chemistryRefusalStatus(messages) : undefined;
 }
 const TABLE_DRAFT_RECOVERY_WARNING = "session.tableDraftDropped";
+const AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS = "Autosave skipped the open table entry: it is over the size limit.";
 
 function clearTableDraftRecoveryWarnings(report: OpenWarningsReport | undefined): OpenWarningsReport | undefined {
   if (!report?.warnings.some(warning => warning.code === TABLE_DRAFT_RECOVERY_WARNING)) return report;
@@ -1895,6 +1913,15 @@ export function MainWindow({
   const [handleLayer, setHandleLayer] = useState<HTMLDivElement | null>(null);
   // Capture can belong to an object or a handle (even one later unmounted), not just the page.
   const pointerCaptureOwnersRef = useRef(new Map<number, Element>());
+  // Pointers whose press the one-gesture gate refused, or whose stranded gesture it ended
+  // (`admitCanvasPointerPress`): their later moves and their release do nothing on the canvas.
+  const ignoredCanvasPointerIdsRef = useRef(new Set<number>());
+  // For each pointer, whether each of its last two canvas presses was refused by the one-gesture gate: a
+  // double-click is made of two presses of one pointer, and one whose presses were refused does nothing
+  // (R-HD-03a rounds 5 and 6). Another pointer's refusal, or its admitted press in between, never counts.
+  const canvasPressRefusalsRef = useRef(new Map<number, boolean[]>());
+  // The pointer released last: a double-click follows the release of its second press.
+  const lastReleasedPointerIdRef = useRef<number | undefined>(undefined);
   const captureGesturePointer = useCallback((owner: Element | null | undefined, pointerId: number) => {
     if (!owner) return;
     // Drop owners whose browser capture already ended on pointerup/cancel.
@@ -2308,6 +2335,9 @@ export function MainWindow({
   const [activeTableCellState, setActiveTableCell] = useState<ActiveTableCell>();
   const [tableCellEdit, setTableCellEdit] = useState<ActiveTableText>();
   const tableCellEditRef = useRef(tableCellEdit); tableCellEditRef.current = tableCellEdit;
+  // The draft the autosave last reported leaving out (R-HD-03a round 8): the message shows once per draft.
+  const autosaveDroppedDraftRef = useRef<{ edit: unknown; text: string } | undefined>(undefined);
+  const autosaveTableDraftDroppedRef = useRef(false);
   const tableCellEditorRef = useRef<TableCellEditorHandle>(null);
   const [tableResizePreview, setTableResizePreview] = useState<TableObject>();
   // A column edge being dragged shows its preview table here; read by the held-gesture edit guard.
@@ -2654,6 +2684,12 @@ export function MainWindow({
   const savedOnceTabsRef = useRef(new Set<string>());
   // Keep the actual saved contents: open drafts can be saved without ending their history session.
   const savedDocumentsRef = useRef(new Map<string, ChemDraftDocument>());
+  // The inputs the dirty rule last saw: the showing tab, its written document, the preview registry's flush
+  // base and the live document. The rule runs again whenever a preview begins or ends, and on every change
+  // while one is held (`reconcileSavedDocumentDirtyState`, the layout effect after `saveDocumentTabById`).
+  const dirtyRuleInputsRef = useRef<{
+    tabId: string; saved: ChemDraftDocument | undefined; base: ChemDraftDocument | undefined; live: ChemDraftDocument
+  } | undefined>(undefined);
   // Capture once: Preferences changes affect the next launch, never this run.
   const [startWithFreshDocument] = useState(loadStartWithFreshDocument);
   const skippedSessionRestoreRef = useRef(false);
@@ -2755,6 +2791,10 @@ export function MainWindow({
   // never overwrite an edit made after it started.
   const snapshotDragRefs: ReadonlyArray<{ current: { pointerId: number; startDocument: ChemDraftDocument } | null }> =
     interactionSessions.snapshotDrags();
+  const pointerStillCaptured = useCallback((pointerId: number): boolean => Boolean(
+    pointerCaptureOwnersRef.current.get(pointerId)?.hasPointerCapture?.(pointerId) ||
+    pageRef.current?.hasPointerCapture?.(pointerId) || canvasRegionRef.current?.hasPointerCapture?.(pointerId)), []);
+  const spin3dRotationHeld = useCallback((): boolean => spin3dStateRef.current?.dragging === true, []);
   // Owner decision 2 (2026-12-04): while a gesture is held (#553's Undo guard: a held drag, or a marquee or
   // lasso that drags) or a table column edge is being dragged, a key or menu command that changes the
   // drawing or the selection is refused with HELD_GESTURE_EDIT_STATUS and changes nothing: the command
@@ -2766,14 +2806,52 @@ export function MainWindow({
   // moved the threshold's distance from the press (a move that reached a handler which did not start the
   // drag still crosses it). A placement press stays held: it previews on press.
   const heldGestureRefusesEdits = useCallback((): boolean => {
-    if (tableResizePreviewRef.current !== undefined) return true;
+    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined || spin3dRotationHeld()) return true;
     const objectPressBelowThreshold = (slot: unknown): boolean => {
       const press = slot === objectDragRef ? objectDragRef.current : slot === nativePartDragRef ? nativePartDragRef.current : null;
       return !!press && !press.dragging && press.startDocument === documentHistoryRef.current.present &&
         clientPointDistance(press.startPoint, press.latestPoint) < OBJECT_DRAG_THRESHOLD;
     };
     return interactionSessions.undoRedoIsBlockedBySession(objectPressBelowThreshold);
-  }, [interactionSessions]);
+  }, [interactionSessions, spin3dRotationHeld]);
+  // One pointer gesture at a time (R-HD-03a, owner ruling 2026-12-12; the palm rule of round 4 is dropped in
+  // round 5). Every snapshot gesture assumes it is the only uncommitted thing in the document between its press
+  // and its release, so while ANY pointer holds a canvas gesture, a press from another pointer starts nothing:
+  // it is refused with the #674 message, whether the held gesture previews yet or not. Held means the gesture's
+  // pointer still has its capture (`pointerStillCaptured`, as the lost-capture guard reads it): a stranded slot
+  // whose capture is gone holds nothing, never locks the canvas, and is ended by the next press
+  // (`admitCanvasPointerPress`). A table column drag counts from its press (`tableColumnHoldRef`). A Spin 3D
+  // tug is not counted (Spin keeps its own rules).
+  // A table column edge press, from its pointerdown to its release or cancel; `cancel` ends it with nothing
+  // committed. Set by `TableColumnResizers` (`onHold`).
+  const tableColumnHoldRef = useRef<TableColumnHold | undefined>(undefined);
+  const pointerGestures = useCallback(() => {
+    const gestures: Array<{ pointerId: number; captured: boolean }> = [];
+    for (const family of interactionSessions.families()) {
+      if (!family.traits.pointer || family.id === "spin-tug") continue;
+      const value = family.slot.current;
+      if (!value || value.pointerId === undefined) continue;
+      gestures.push({ pointerId: value.pointerId, captured: pointerStillCaptured(value.pointerId) });
+    }
+    return gestures;
+  }, [interactionSessions, pointerStillCaptured]);
+  /** Whether a pointer other than `pointerId` holds a canvas gesture now: another pointer's press and a hover preview are refused. */
+  const pointerGestureHeld = useCallback((pointerId?: number): boolean => {
+    const column = tableColumnHoldRef.current;
+    if (column && column.pointerId !== pointerId && column.captured()) return true;
+    return pointerGestures().some(gesture => gesture.pointerId !== pointerId && gesture.captured);
+  }, [pointerGestures]);
+  /**
+   * Whether the one-gesture press gate (`admitCanvasPointerPress`) refuses this press: another pointer holds a
+   * canvas gesture. Read without side effects, so a listener that runs before the gate (the table cell editor's
+   * outside-press commit, in document capture) can leave a refused press alone. Ending stranded gestures, the
+   * gate's first step, never changes the answer: a stranded gesture is one this rule does not count.
+   */
+  const canvasPressRefusedByHold = useCallback((event: globalThis.PointerEvent): boolean => {
+    if (typeof event.pointerId !== "number") return false;
+    if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return false;
+    return pointerGestureHeld(event.pointerId);
+  }, [pointerGestureHeld]);
   // Forward reference to the drag-command dispatcher (defined below the spin pointer handlers),
   // so those handlers stay stable and free of a temporal-dead-zone dependency.
   const sendInteractive3dDragCommandRef = useRef<
@@ -3586,6 +3664,10 @@ export function MainWindow({
       assistantHistoryWritingRef.current = false;
       try { settlePalettePreviewRef.current("history edit"); } finally { assistantHistoryWritingRef.current = assistantWriting; }
     }
+    // The preview registry reads its sources around every install: a preview that began (a drag that
+    // crossed its threshold, a hover or typed preview that opened) registers before its first frame lands,
+    // after every preview already showing, so the earliest preview stays first.
+    interactionSessions.previews().sync();
     const previous = documentHistoryRef.current;
     let history = typeof update === "function" ? update(previous) : update;
     if (history === previous) return;
@@ -3692,12 +3774,14 @@ export function MainWindow({
     }
     documentHistoryRef.current = history;
     documentRef.current = history.present;
+    interactionSessions.previews().sync();
     // A switch restores its own selection below; the previous tab's inline text range and fragment
     // must not be captured as style targets for a document whose object ids may happen to match.
     if (!switchingTabs) updateToolbarStyleTargetSnapshot(history.present);
     setDocumentHistory(history);
     if (perfProbe) perfHook(() => perfProbe?.signal("document-commit"));
-  }, [clearObjectTransformPreview, endHeldDragBeforeForeignWrite, releaseGesturePointer, snapshotDragRefs, updateToolbarStyleTargetSnapshot]);
+  }, [clearObjectTransformPreview, endHeldDragBeforeForeignWrite, interactionSessions, releaseGesturePointer, snapshotDragRefs,
+    updateToolbarStyleTargetSnapshot]);
   // `nextDocument` is handed over, not lent: both callers pass a schema-parse result nothing else
   // holds (an opened file's parse, or a newly created document), so the engine admits it without the
   // copy-and-reparse `toEngineDocument` would make — 150–200 ms per open of a 5,000-molecule file.
@@ -4337,14 +4421,77 @@ export function MainWindow({
       return nextFileState;
     });
   }, []);
+  // Table text is private until edit completion. Copy As and flushes include its rich-text draft
+  // without touching the working document or history. This table-only snapshot leaves chemistry
+  // untouched, so it needs no additional commit normalization or atom-label draft finalization.
+  const documentWithTableDraft = useCallback((current: ChemDraftDocument = documentRef.current): ChemDraftDocument => {
+    const cell = tableCellEditRef.current;
+    const value = tableCellEditorRef.current?.draft();
+    const table = selectedTable(current);
+    if (cell && value && table?.id === cell.tableId) {
+      const original = tableEditingContent(table, cell)?.value;
+      if (original && JSON.stringify({ text: original.text, spans: original.spans }) !== JSON.stringify(value)) {
+        const edited = "kind" in cell
+          ? cell.kind === "caption" ? setTableCaption(table, value)
+            : setTableFootnotes(table, table.footnotes.map((note, index) => index === cell.index ? value : note))
+          : setTableCell(table, cell.rowId, cell.columnId, value);
+        return applyTableObjectEdit(current, edited.table);
+      }
+    }
+    return current;
+  }, []);
+
+  // The table and repeat-label drafts live outside the document, so they apply the same way onto the live
+  // document and onto a flush base: a preview showing never drops one from a flush (R-HD-03a round 4). Read
+  // ONLY by `documentForFlush` and Copy As (round 5). A draft that fails validation (a table over its
+  // character limit...) throws when no `onDroppedDraft` is passed (round 7); with one, it is left out and
+  // stays open in its editor, and `onDroppedDraft` hears about it. Render and effect paths pass one. No document (no preview showing, when the caller passes the
+  // flush base): nothing.
+  const documentWithPrivateDrafts = useCallback(<T extends ChemDraftDocument | undefined,>(start: T,
+    onDroppedDraft?: (kind: string, error: unknown) => void): T => {
+    if (!start) return start;
+    let current: ChemDraftDocument = start;
+    const includeDraft = (kind: string, apply: () => ChemDraftDocument) => {
+      // No listener (Save, Save As, Copy As, export): the validation error propagates, so Save refuses
+      // with the table-limit message and the tab stays unsaved, as at 195e71e6 (R-HD-03a round 7).
+      if (!onDroppedDraft) return apply();
+      try {
+        return apply();
+      } catch (error) {
+        onDroppedDraft(kind, error);
+        return current;
+      }
+    };
+    current = includeDraft("table", () => documentWithTableDraft(current));
+    const bracket = bracketLabelEditRef.current;
+    if (bracket?.tabId === activeDocumentTabIdRef.current) {
+      current = includeDraft("repeat label", () => {
+        const label = bracketLabelEditorRef.current?.draft();
+        return label === undefined ? current : setBracketRepeatLabel(current, bracket.objectId, label);
+      });
+    }
+    return current as T;
+  }, [documentWithTableDraft]);
+
+  // The one dirty rule: a tab with a written (or known-clean) document is unsaved exactly when its flush
+  // base — the document before the earliest active preview, else the live document — differs in content
+  // from it. A preview never makes a tab unsaved, and a preview that ends where it began leaves it clean.
+  // Without a written document the flag stays as the edits set it. Private table and repeat-label drafts are
+  // not read here (R-HD-03a round 5 returns the rule to its round-3 form; how a hover over an open draft sets
+  // the flag is ledgered for 1.3).
   const reconcileSavedDocumentDirtyState = useCallback(() => {
-    const saved = savedDocumentsRef.current.get(activeDocumentTabIdRef.current);
+    const tabId = activeDocumentTabIdRef.current;
+    const saved = savedDocumentsRef.current.get(tabId);
+    const flushBase = interactionSessions.flushBaseDocument();
+    dirtyRuleInputsRef.current = { tabId, saved, base: flushBase, live: documentRef.current };
     if (!saved) return;
-    const file = { ...fileStateRef.current, dirty: !assistantDocumentContentUnchanged(saved, documentRef.current) };
+    const base = flushBase ?? documentRef.current;
+    const dirty = saved !== base && !assistantDocumentContentUnchanged(saved, base);
+    const file = { ...fileStateRef.current, dirty };
     // Close/quit can read this in the same event, before React processes state updates.
     fileStateRef.current = file;
     setFileState(file);
-  }, []);
+  }, [interactionSessions]);
   // Typed rotation and stretch entries record their live preview. A transform must not change
   // chemistry, so a refused preview is withdrawn (the start document comes back) and not recorded.
   const commitLiveInputPreview = useCallback((startDocument: ChemDraftDocument, undoLabel?: string): boolean => {
@@ -8401,7 +8548,9 @@ export function MainWindow({
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange]);
 
   const copySelectionToClipboard = useCallback(async (mode: "copy" | "cut") => {
-    const source = documentRef.current;
+    // The flush base, as Copy As and Save read it: a typed or hover preview is never copied (a held
+    // gesture's copy is refused before it gets here).
+    const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
     const wholeObjectIds = [...source.selection.objectIds];
     const payload = createSelectionClipboardPayload(
       source,
@@ -8444,44 +8593,17 @@ export function MainWindow({
     }
 
     setStatus(["Copied ChemDraft selection", ...notices].join("; "));
-  }, [deleteSelectionAfterClipboardCut, shortcutPlatform]);
+  }, [deleteSelectionAfterClipboardCut, interactionSessions, shortcutPlatform]);
 
-  // Table text is private until edit completion. Copy As and flushes include its rich-text draft
-  // without touching the working document or history. This table-only snapshot leaves chemistry
-  // untouched, so it needs no additional commit normalization or atom-label draft finalization.
-  const documentWithTableDraft = useCallback((): ChemDraftDocument => {
-    const current = documentRef.current;
-    const cell = tableCellEditRef.current;
-    const value = tableCellEditorRef.current?.draft();
-    const table = selectedTable(current);
-    if (cell && value && table?.id === cell.tableId) {
-      const original = tableEditingContent(table, cell)?.value;
-      if (original && JSON.stringify({ text: original.text, spans: original.spans }) !== JSON.stringify(value)) {
-        const edited = "kind" in cell
-          ? cell.kind === "caption" ? setTableCaption(table, value)
-            : setTableFootnotes(table, table.footnotes.map((note, index) => index === cell.index ? value : note))
-          : setTableCell(table, cell.rowId, cell.columnId, value);
-        return applyTableObjectEdit(current, edited.table);
-      }
-    }
-    return current;
-  }, []);
-
-  // What every flush writes — the session autosave, the quit and window-close flush (macOS and
-  // Windows), Save and export: the working document as it would be if an open label edit closed
-  // now. The keystroke that brings a session back to its starting text already writes the label as
+  // The working document as it would be if an open label edit closed now, ignoring any held gesture's
+  // preview substitution: what the tab shows, which Save compares against to set the unsaved flag.
+  // The keystroke that brings a session back to its starting text already writes the label as
   // it started (applyNativeAtomLabelDraft); the flush still applies the close's own rule
   // (finishNativeAtomLabelEdit), so what reaches disk never depends on which path wrote the present
   // document, and a relaunch never reopens changed chemistry. The edit itself stays open. Reads
   // refs only, including private table and repeat-label drafts.
-  const documentForFlush = useCallback((onDroppedDraft?: (kind: string, error: unknown) => void): ChemDraftDocument => {
-    // Resizing and part drags replace the live page during the preview.
-    // A Save/autosave/export during the held gesture must match what Escape restores.
-    // Only while a preview is installed: below the drag threshold the live document is the
-    // truth, and an edit made during a held press (Delete, a relabel hotkey) must be saved.
-    const gesture = objectResizeDragRef.current ?? nativePartDragRef.current;
-    if (gesture?.dragging) return gesture.startDocument;
-    let current = documentRef.current;
+  const liveDocumentForFlush = useCallback((onDroppedDraft?: (kind: string, error: unknown) => void): ChemDraftDocument => {
+    let current = documentWithPrivateDrafts(documentRef.current, onDroppedDraft);
     const includeDraft = (kind: string, apply: () => ChemDraftDocument, rollback?: () => ChemDraftDocument) => {
       if (!onDroppedDraft) return apply();
       try {
@@ -8491,14 +8613,6 @@ export function MainWindow({
         return rollback?.() ?? current;
       }
     };
-    current = includeDraft("table", documentWithTableDraft);
-    const bracket = bracketLabelEditRef.current;
-    if (bracket?.tabId === activeDocumentTabIdRef.current) {
-      current = includeDraft("repeat label", () => {
-        const label = bracketLabelEditorRef.current?.draft();
-        return label === undefined ? current : setBracketRepeatLabel(current, bracket.objectId, label);
-      });
-    }
     const edit = activeAtomLabelEditRef.current;
     if (
       !edit ||
@@ -8510,10 +8624,22 @@ export function MainWindow({
     if (!atomLabelEditKeepsStartingText(edit) && !documentHasAtomLabelDraft(current, edit)) return current;
     return includeDraft("atom label", () => normalizeCommittedDocument(finishedAtomLabelDraft(current, edit).document),
       () => restoreAtomLabelDraft(current, edit));
-  }, [documentWithTableDraft]);
+  }, [documentWithPrivateDrafts]);
+
+  // What every flush writes — the session autosave, the quit and window-close flush (macOS and
+  // Windows), Save, export and Copy As: the flush base. While any preview is in the document (a held
+  // drag past its threshold, a placement press, a typed rotation or stretch, a hover style preview...),
+  // the document from before the EARLIEST of them, never an unreleased preview (F-save-during-preview);
+  // a press that previews nothing registers nothing. Otherwise the live document above. An open table or
+  // repeat-label draft is written onto the flush base as it is onto the live document.
+  const documentForFlush = useCallback((onDroppedDraft?: (kind: string, error: unknown) => void): ChemDraftDocument =>
+    documentWithPrivateDrafts(interactionSessions.flushBaseDocument(), onDroppedDraft) ?? liveDocumentForFlush(onDroppedDraft),
+  [documentWithPrivateDrafts, interactionSessions, liveDocumentForFlush]);
 
   const performCopyAs = useCallback(async (commandId: string) => {
-    const current = documentWithTableDraft();
+    // The flush base, as Save writes it: a held, typed or hover preview is never copied. Open table and
+    // repeat-label drafts are copied as Save writes them; one that fails validation is left out.
+    const current = documentWithPrivateDrafts(interactionSessions.flushBaseDocument() ?? documentRef.current);
     const writeText = async (text: string | undefined, label: string, warnings: readonly string[] = []) => {
       if (!text) {
         setStatus(warnings.length ? warnings.join("; ") : `Nothing to copy as ${label}`);
@@ -8631,7 +8757,7 @@ export function MainWindow({
       default:
         setStatus(`Unknown copy format: ${commandId}`);
     }
-  }, [documentWithTableDraft]);
+  }, [documentWithPrivateDrafts, interactionSessions]);
 
   const pasteClipboard = useCallback(async (domPayload?: ClipboardReadPayload | Promise<ClipboardReadPayload>, anchor = captureClipboardPasteAnchor()) => {
     smilesListPasteAbortRef.current?.abort();
@@ -8897,6 +9023,10 @@ export function MainWindow({
   }, [activeTextEditObjectId, finishActiveNativeTextEdit]);
 
   const startTextObjectEdit = useCallback((objectId: string) => {
+    if (heldGestureRefusesEdits()) {
+      setStatus(HELD_GESTURE_EDIT_STATUS);
+      return;
+    }
     // Settle any chooser or numeric preview first, so the snapshot below is the settled document
     // and no checkpoint can fire against a half-armed session.
     settlePalettePreviewRef.current("start text edit");
@@ -8939,7 +9069,8 @@ export function MainWindow({
     setNativeDoubleBondSidePreview(undefined);
     focusTextObjectEditor(objectId);
     setStatus("Editing text");
-  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, finishActiveNativeTextEdit, focusTextObjectEditor, replacePresentDocument]);
+  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, finishActiveNativeTextEdit, focusTextObjectEditor,
+    heldGestureRefusesEdits, replacePresentDocument]);
 
   const handleTextDoubleClick = useCallback((objectId: string, event: ObjectMouseEvent) => {
     if (activeToolState.activeCommandId !== "tool.select" && activeToolState.activeCommandId !== "tool.text") {
@@ -8958,6 +9089,10 @@ export function MainWindow({
   }, [activeToolState.activeCommandId, startTextObjectEdit]);
 
   const startTableCellEdit = useCallback((table: TableObject, cell: ActiveTableText) => {
+    if (heldGestureRefusesEdits()) {
+      setStatus(HELD_GESTURE_EDIT_STATUS);
+      return;
+    }
     clearScheduledTextEditorFocus();
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -8974,7 +9109,7 @@ export function MainWindow({
     setTableCellEdit(cell);
     scheduleInlineEditorFocus(() => pageRef.current?.querySelector<HTMLTextAreaElement>("[data-table-cell-editor] textarea")?.focus({ preventScroll: true }));
     setStatus("kind" in cell ? `Editing table ${cell.kind}` : "Editing table cell");
-  }, [clearScheduledTextEditorFocus, replacePresentDocument, scheduleInlineEditorFocus]);
+  }, [clearScheduledTextEditorFocus, heldGestureRefusesEdits, replacePresentDocument, scheduleInlineEditorFocus]);
 
   const commitTableObject = useCallback((table: TableObject, label: string) => {
     commitDocumentChange(current => applyTableObjectEdit(current, table), label);
@@ -9672,7 +9807,8 @@ export function MainWindow({
     if (commandId !== SET_DEFAULT_ARROW_STYLE_COMMAND_ID) {
       return false;
     }
-    const currentDocument = documentRef.current;
+    // The flush base, as Save writes it: a hover, typed or held preview is never captured as the default (R-HD-03a).
+    const currentDocument = interactionSessions.flushBaseDocument() ?? documentRef.current;
     const targetObjectId = sourceObjectId ?? (
       currentDocument.selection.objectIds.length === 1 ? currentDocument.selection.objectIds[0] : undefined
     );
@@ -9693,9 +9829,12 @@ export function MainWindow({
     }
     setStatus(`New ${captured.title.toLowerCase()}s will use this style`);
     return true;
-  }, []);
+  }, [interactionSessions]);
 
   const previewObjectStyleCommand = useCallback((commandId: string) => {
+    // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12),
+    // and says why with the #674 message, as a refused press does.
+    if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; }
     settleOtherPalettePreview(commandId);
     // Keep an open rotate/stretch entry before this preview takes its start document; kept later,
     // inside this preview's own write, it would settle the preview it just opened.
@@ -9711,7 +9850,8 @@ export function MainWindow({
     // Keep previews in the model: an edit computed from documentRef must include
     // the visible colour before it interrupts this transaction.
     replacePresentDocument(result.document, true);
-  }, [applyObjectStyleCommandToDocument, effectiveArtPaintTarget, replacePresentDocument, settleOtherPalettePreview]);
+  }, [applyObjectStyleCommandToDocument, effectiveArtPaintTarget, pointerGestureHeld, replacePresentDocument,
+    settleOtherPalettePreview]);
 
   const commitObjectStylePreview = useCallback((commandId: string) => {
     settleOtherPalettePreview(commandId);
@@ -10219,6 +10359,7 @@ export function MainWindow({
   }, [applyMoleculeInspectorCommandToDocument, commitDocumentChange]);
 
   const previewMoleculeInspectorCommand = useCallback((commandId: string) => {
+    if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; } // As in `previewObjectStyleCommand`.
     settleOtherPalettePreview(commandId);
     keepNumericInputPreviewsRef.current(); // As in `previewObjectStyleCommand`.
     const session = moleculeInspectorPreviewRef.current;
@@ -10234,7 +10375,7 @@ export function MainWindow({
     // edit did not move stays free even when an atom moves next to it, so a settled preview records
     // exactly what a click records.
     replacePresentDocument(carryElectronMarksWithMovedAtoms(startDocument, result.document, result.chemistry), true);
-  }, [applyMoleculeInspectorCommandToDocument, replacePresentDocument, settleOtherPalettePreview]);
+  }, [applyMoleculeInspectorCommandToDocument, pointerGestureHeld, replacePresentDocument, settleOtherPalettePreview]);
 
   const commitMoleculeInspectorPreview = useCallback((commandId: string) => {
     settleOtherPalettePreview(commandId);
@@ -10342,7 +10483,8 @@ export function MainWindow({
     }
 
     cancelMoleculeInspectorPreview();
-    const currentDocument = documentRef.current;
+    // The flush base, as Save writes it: a held, typed or hover preview is never exported (F-save-during-preview).
+    const currentDocument = interactionSessions.flushBaseDocument() ?? documentRef.current;
     const firstTarget = moleculeObjectIds
       .map((objectId) => findDocumentObject(currentDocument, objectId))
       .find((object): object is MoleculeObject => object?.type === "molecule");
@@ -10384,7 +10526,8 @@ export function MainWindow({
     }
   }, [
     cancelMoleculeInspectorPreview,
-    currentMoleculeInspector.targets.moleculeObjectIds
+    currentMoleculeInspector.targets.moleculeObjectIds,
+    interactionSessions
   ]);
 
   useEffect(() => {
@@ -10436,7 +10579,8 @@ export function MainWindow({
     // both stacks, the preview and the gesture exactly as they are (C-00 review, round 2). A marquee
     // or lasso counts once it drags; a bare press on the page previews nothing and commits nothing.
     const heldGestures = interactionSessions.historyNavigationSlots();
-    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging) {
+    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging ||
+        tableColumnHoldRef.current !== undefined || spin3dRotationHeld()) {
       setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
@@ -10537,27 +10681,28 @@ export function MainWindow({
           : "Redid document change"
     );
   }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, finishActiveNativeTextEdit, installDocumentHistory,
-    openSpin3dViewCanceledStatus, snapshotDragRefs]);
+    openSpin3dViewCanceledStatus, snapshotDragRefs, spin3dRotationHeld]);
 
   const cancelDocumentTabSessions = useCallback(() => {
-    // Settle chooser edits before choosing a rollback snapshot. Otherwise the
-    // history boundary commits the colour, then restores its captured old document.
+    // Whether any preview is in the document now: the dirty rule then settles the flag after the rollback.
+    const previewing = interactionSessions.flushBaseDocument() !== undefined;
+    // Roll a chooser's hover preview back first, never commit it: a tab switch, a parked tab and a
+    // prompted quit's snapshot keep only what the user committed. Rolled back before any other write, so
+    // the history boundary (`settlePalettePreviewRef`) finds nothing left to commit.
+    cancelObjectStylePreview();
+    cancelMoleculeInspectorPreview();
     settlePalettePreviewRef.current("tab cleanup");
     smilesListPasteAbortRef.current?.abort();
     clearObjectTransformPreview();
-    // Roll back snapshot-based previews while their source document is still installed: the first
-    // active slot in the registry's rollback order (typed entries and palette previews first).
-    const rollbackDocument = interactionSessions.firstRollbackDocument();
+    // Roll back every preview while its source document is still installed: to the flush base (the
+    // document before the earliest active preview), else the first active slot in the registry's rollback
+    // order (a drag whose preview is not in the document).
+    const rollbackDocument = interactionSessions.flushBaseDocument() ?? interactionSessions.firstRollbackDocument();
     if (rollbackDocument) {
       withNumericInputWrite(() => replacePresentDocument(rollbackDocument));
-      // Still the outgoing tab here (both callers run before the switch), so this settles the flag
-      // its snapshot records: a Save at a live preview recorded the preview, not this start document.
-      reconcileSavedDocumentDirtyState();
     }
     updateRotationInput(undefined);
     updateObjectResizeInput(undefined);
-    cancelObjectStylePreview();
-    cancelMoleculeInspectorPreview();
     cancelSpin3dSession(undefined, { clearModelCache: true });
     // Releasing captures before clearing refs makes late pointer-up/cancel events harmless.
     const pointerSessions = interactionSessions.pointerSlots();
@@ -10576,6 +10721,9 @@ export function MainWindow({
     for (const ref of interactionSessions.machines("tab-cleanup")) {
       ref.current = initialInteractionState();
     }
+    // Still the outgoing tab here (both callers run before the switch): the dirty rule settles the flag
+    // its snapshot records, now that no preview is left.
+    if (previewing || rollbackDocument) reconcileSavedDocumentDirtyState();
     for (const ref of [freehandArtPreviewFrameRef, objectTransformPreviewRafRef]) {
       if (ref.current !== undefined) cancelAnimationFrame(ref.current);
       ref.current = undefined;
@@ -10633,8 +10781,14 @@ export function MainWindow({
   tabEditFinishersRef.current = { finalizeAtomLabelDraft, finishActiveNativeTextEdit };
   const tabSessionCancellerRef = useRef(cancelDocumentTabSessions);
   tabSessionCancellerRef.current = cancelDocumentTabSessions;
+  const tabHoverRollbackRef = useRef(() => { cancelObjectStylePreview(); cancelMoleculeInspectorPreview(); });
+  tabHoverRollbackRef.current = () => { cancelObjectStylePreview(); cancelMoleculeInspectorPreview(); };
   const snapshotDocumentTab = useCallback((finishDrafts = true, onRefused?: (message: string) => void) => {
-    // A switch is an edit-ending gesture. Finish drafts while their document is still active.
+    // A switch is an edit-ending gesture. Finish drafts while their document is still active. A chooser's
+    // hover preview is rolled back first, never committed: finishing a draft writes, and any write commits
+    // the hover open at that moment (finding 4 of R-HD-03a round 3). New, Open, a tab switch, close and the
+    // prompted quit all snapshot here.
+    if (finishDrafts) tabHoverRollbackRef.current();
     if (finishDrafts) {
       const reportError = (message: string) => {
         setStatus(message);
@@ -10861,6 +11015,9 @@ export function MainWindow({
   }, [installDocumentTab, invalidateRequestDocument, newDocumentTab, snapshotDocumentTab]);
 
   const requestCloseDocumentTab = useCallback((id = activeDocumentTabIdRef.current) => {
+    // A chooser's hover preview is rolled back, not committed, before a close can prompt or save.
+    cancelObjectStylePreview();
+    cancelMoleculeInspectorPreview();
     settlePalettePreviewRef.current("close");
     if (closeTabPrompt) return;
     if (!documentTabsRef.current.some((tab) => tab.id === id)) return;
@@ -10873,7 +11030,7 @@ export function MainWindow({
     setCloseTabSaveMessage(undefined);
     if (fileStateRef.current.dirty) setCloseTabPrompt(id);
     else removeDocumentTab(id);
-  }, [activateDocumentTab, closeTabPrompt, removeDocumentTab, snapshotDocumentTab]);
+  }, [activateDocumentTab, cancelMoleculeInspectorPreview, cancelObjectStylePreview, closeTabPrompt, removeDocumentTab, snapshotDocumentTab]);
 
   const cycleDocumentTab = useCallback((direction: 1 | -1) => {
     const tabs = documentTabsRef.current;
@@ -11644,6 +11801,20 @@ export function MainWindow({
   // so the startup blank can't clobber the previous session before the restore above has read it.
   // Quit and the updater use strict mode so neither treats a failed write as a saved session.
   // This includes the hydration gate when skipping the write would lose work.
+  // Background flush (autosave): never abort the session write over one invalid draft (R-HD-03a round 8).
+  // Leave it out and say so once per draft: again only after it changes or is closed and reopened.
+  const reportAutosaveDroppedDraft = useCallback((kind: string, error: unknown) => {
+    console.warn(`Autosave left out the ${kind} draft`, error);
+    if (kind !== "table") return;
+    autosaveTableDraftDroppedRef.current = true;
+    const edit = tableCellEditRef.current;
+    const text = JSON.stringify(tableCellEditorRef.current?.draft() ?? null);
+    const last = autosaveDroppedDraftRef.current;
+    if (last && last.edit === edit && last.text === text) return;
+    autosaveDroppedDraftRef.current = { edit, text };
+    setStatus(AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS);
+  }, []);
+
   const writeDocumentSessionNow = useCallback(async (options?: { strict?: boolean }) => {
     const committedDraft = committedQuitDraftRef.current;
     if (!documentSessionHydratedRef.current || !documentSessionSaveEnabledRef.current) {
@@ -11667,8 +11838,12 @@ export function MainWindow({
     }
     try {
       snapshotDocumentTab(false);
+      autosaveTableDraftDroppedRef.current = false;
       const flushed = committedDraft?.tabId === activeDocumentTabIdRef.current
-        ? committedDraft.document : documentForFlush();
+        ? committedDraft.document : documentForFlush(reportAutosaveDroppedDraft);
+      // An autosave that kept the table draft (or had none to drop) resets the once-per-draft
+      // notice, so a later over-limit value reports again (R-HD-03a round 9).
+      if (!autosaveTableDraftDroppedRef.current) autosaveDroppedDraftRef.current = undefined;
       // View changes and quitting an untouched startup blank are not new document work.
       // The sticky pristine marker also recognizes edit-then-undo and explicit Save of a blank.
       if (skippedSessionRestoreRef.current
@@ -11681,7 +11856,13 @@ export function MainWindow({
         const snapshot = documentTabSnapshotsRef.current.get(tab.id)!;
         const draft = tab.id === committedDraft?.tabId ? committedDraft : undefined;
         const tabDocument = draft?.document ?? (tab.id === activeDocumentTabIdRef.current ? flushed : snapshot.history.present);
-        const file = draft ? { ...snapshot.file, dirty: draft.dirty } : snapshot.file;
+        const showing = tab.id === activeDocumentTabIdRef.current;
+        // The dirty rule, against the document this envelope stores while a preview is held: the flush base.
+        const written = showing && !draft && interactionSessions.flushBaseDocument() !== undefined
+          ? savedDocumentsRef.current.get(tab.id) : undefined;
+        const file = draft ? { ...snapshot.file, dirty: draft.dirty }
+          : written ? { ...snapshot.file, dirty: written !== flushed && !assistantDocumentContentUnchanged(written, flushed) }
+          : snapshot.file;
         const displayName = tab.title;
         const warning = draft?.warning;
         const openWarnings = warning ? {
@@ -11713,7 +11894,7 @@ export function MainWindow({
       }
       // Background autosave leaves the previous session in place if a write fails.
     }
-  }, [documentForFlush, snapshotDocumentTab]);
+  }, [documentForFlush, interactionSessions, reportAutosaveDroppedDraft, snapshotDocumentTab]);
 
   // Autosave (debounced) so a relaunch — or a crash — resumes the last edited state with no
   // explicit save.
@@ -11732,7 +11913,7 @@ export function MainWindow({
     if (quitCommittedRef.current) return;
     // Capture private drafts before the UI lock or dialog disposal can change editor focus.
     const tabId = activeDocumentTabIdRef.current;
-    const current = objectResizeDragRef.current?.startDocument ?? documentRef.current;
+    const current = interactionSessions.quitUnsavedBaselineDocument() ?? documentRef.current;
     let warning: OpenWarning | undefined;
     const document = documentForFlush((kind, error) => {
       console.warn(`Could not include the ${kind} draft in the quit session`, error);
@@ -11756,7 +11937,7 @@ export function MainWindow({
     clearScheduledTextEditorFocus();
     // Install readOnly before disposal or session I/O yields to the next input event.
     flushSync(() => setQuitCommitted(true));
-  }, [clearScheduledTextEditorFocus, documentForFlush]);
+  }, [clearScheduledTextEditorFocus, documentForFlush, interactionSessions]);
 
   const writeQuitSession = useCallback(async (confirm: () => Promise<void>) => {
     try {
@@ -12116,6 +12297,8 @@ export function MainWindow({
     const savingDocument = active ? documentRef.current : snapshot?.history.present;
     const savingFileState = active ? fileStateRef.current : snapshot?.file;
     if (!savingDocument || !savingFileState) return false;
+    // User-initiated Save validates here, BEFORE the write: an over-limit draft refuses (R-HD-03a round 7).
+    // Nothing after the write revalidates or throws (round 8).
     const savedDocument = active ? documentForFlush() : savingDocument;
     // The baseline and payload describe the same single draft snapshot.
     let payload = createDocumentFileSave(savedDocument);
@@ -12124,10 +12307,16 @@ export function MainWindow({
       documentSaveRevisionsRef.current.set(savingTabId, (documentSaveRevisionsRef.current.get(savingTabId) ?? 0) + 1);
       savedOnceTabsRef.current.add(savingTabId);
       nonPristineTabsRef.current.add(savingTabId);
-      const currentDocument = savingTabId === activeDocumentTabIdRef.current ? documentForFlush() :
+      const savingShowing = savingTabId === activeDocumentTabIdRef.current;
+      // The dirty rule: compared with the flush base now, not with what the tab shows. A Save during a held
+      // preview writes the start document and leaves the tab clean; the preview's end decides again. The
+      // editor may have committed/cancelled (or its tab switched) while the write awaited I/O.
+      // Post-write: never throws (round 8). A draft that went invalid while the write was pending is left
+      // out of the comparison and keeps the tab dirty, since its edit is not in the file.
+      let draftDropped = false;
+      const currentDocument = savingShowing ? documentForFlush(() => { draftDropped = true; }) :
         documentTabSnapshotsRef.current.get(savingTabId)?.history.present;
-      // The editor may have committed/cancelled (or its tab switched) while the write awaited I/O.
-      const dirty = !currentDocument || !assistantDocumentContentUnchanged(savedDocument, currentDocument);
+      const dirty = draftDropped || !currentDocument || !assistantDocumentContentUnchanged(savedDocument, currentDocument);
       const nextFileState = { path: destination?.path ?? savingFileState.path, dirty };
       const displayName = destination?.displayName ?? payload.filename;
       const warningsReport: OpenWarningsReport | undefined = payload.warnings.length > 0 ? {
@@ -12196,6 +12385,24 @@ export function MainWindow({
       return false;
     }
   }, [documentForFlush, shortcutPlatform]);
+
+  // The dirty rule around previews, checked after every render: when a preview begins or ends (a gesture's
+  // release, Escape or cancel, a typed entry's Keep or Cancel, a hover's commit or cancel), and on every
+  // change while one is held (a preview frame, a Save), compare the flush base with the written document by
+  // content. A preview frame never marks the tab unsaved; a preview that ends where it began leaves it
+  // clean. Outside previews the edits set the flag as before (drafts, opened and restored files). A tab
+  // switch is the tab cleanup's: it reconciles before the switch.
+  useLayoutEffect(() => {
+    const tabId = activeDocumentTabIdRef.current;
+    const saved = savedDocumentsRef.current.get(tabId);
+    const base = interactionSessions.flushBaseDocument();
+    const live = documentRef.current;
+    const last = dirtyRuleInputsRef.current;
+    dirtyRuleInputsRef.current = { tabId, saved, base, live };
+    if (!last || last.tabId !== tabId) return;
+    if (last.base === base && (base === undefined || (last.saved === saved && last.live === live))) return;
+    reconcileSavedDocumentDirtyState();
+  });
 
   const saveCurrentDocument = useCallback((forceSaveAs: boolean) =>
     saveDocumentTabById(activeDocumentTabIdRef.current, forceSaveAs), [saveDocumentTabById]);
@@ -12363,14 +12570,14 @@ export function MainWindow({
     if (!exportPreviewEnabled) { coordinator.cancelExportPreviews(); return; }
     for (const tab of documentTabs) {
       if (!coordinator.exportSessionId(tab.id)) continue;
-      const source = tab.id === activeDocumentTabIdRef.current ? documentForFlush() : documentTabSnapshotsRef.current.get(tab.id)?.history.present;
+      const source = tab.id === activeDocumentTabIdRef.current ? documentForFlush(() => undefined) : documentTabSnapshotsRef.current.get(tab.id)?.history.present;
       if (source) void coordinator.updateExportFrame(tab.id, exportDialogFrame(source)).catch(error => setStatus(`Export preview update failed: ${String(error)}`));
     }
   }, [document, documentTabs, exportPreviewEnabled, activeAtomLabelEdit]);
 
   previewExportRef.current = async (tabId, options, live) => {
     if (!exportPreviewEnabledRef.current || !live()) throw new Error("Preview is unavailable.");
-    const source = tabId === activeDocumentTabIdRef.current ? documentForFlush() : documentTabSnapshotsRef.current.get(tabId)?.history.present;
+    const source = tabId === activeDocumentTabIdRef.current ? documentForFlush(() => undefined) /* preview: render without an invalid draft (round 9) */ : documentTabSnapshotsRef.current.get(tabId)?.history.present;
     if (!source) throw new Error("The originating drawing was closed.");
     const result = await createDialogExportPreview(source, options, () => exportPreviewEnabledRef.current && live());
     if (!exportPreviewEnabledRef.current || !live()) throw new Error("Preview was superseded.");
@@ -12455,7 +12662,7 @@ export function MainWindow({
 
   const browserExportSource = exportPreviewEnabled && exportDialog
     ? browserExportTabRef.current === activeDocumentTabIdRef.current
-      ? documentForFlush()
+      ? documentForFlush(() => undefined) // render path: never throw (round 7)
       : documentTabSnapshotsRef.current.get(browserExportTabRef.current ?? "")?.history.present
     : undefined;
 
@@ -15561,9 +15768,11 @@ export function MainWindow({
         return false;
       }
 
-      const wholeObjectIds = [...documentRef.current.selection.objectIds];
+      // The flush base, as copySelectionToClipboard reads it: a typed or hover preview is never copied.
+      const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
+      const wholeObjectIds = [...source.selection.objectIds];
       const payload = createSelectionClipboardPayload(
-        documentRef.current,
+        source,
         nativeMoleculeFragmentSelections(selectedNativeMoleculePartsRef.current)
       );
       if (!payload) {
@@ -15691,7 +15900,7 @@ export function MainWindow({
       window.removeEventListener("paste", handlePaste);
     };
   }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardPasteAnchor, copySelectionToClipboard,
-    deleteSelectionAfterClipboardCut, heldGestureRefusesEdits, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
+    deleteSelectionAfterClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
 
   const clearFreehandArtPreview = useCallback(() => {
     if (freehandArtPreviewFrameRef.current !== undefined) {
@@ -15782,16 +15991,17 @@ export function MainWindow({
 
     const closed = options.closed ?? draw.closed;
     const nextDocument = draw.pathKind === "bezier"
-      ? nativeBezierPathDocument(draw.startDocument, nodes, draw.commandId, { closed })
-      : nativePolylinePathDocument(draw.startDocument, nodes.map((node) => node.point), draw.commandId, { closed });
+      ? nativeBezierPathDocument(documentRef.current, nodes, draw.commandId, { closed })
+      : nativePolylinePathDocument(documentRef.current, nodes.map((node) => node.point), draw.commandId, { closed });
     clearNativePathArtDraw();
-    if (nextDocument === draw.startDocument) {
+    if (nextDocument === documentRef.current) {
       setStatus(draw.pathKind === "bezier"
         ? "Pen: add another point; drag handles; Enter ends, Esc cancels"
         : "Polyline: add another point; Backspace removes point; Enter/double-click ends, Esc cancels");
       return false;
     }
 
+    // History may move while a click-to-place path is open. Finish on that live document as one ordinary commit.
     const changed = commitDocumentChange(nextDocument);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
@@ -16029,7 +16239,7 @@ export function MainWindow({
   // and discard the deferred CSS preview used by graphics. With a `pointerId` (a lost capture), only
   // the gesture whose ref holds that pointer ends, with its own machine and readout; another gesture
   // held on another pointer stays armed. No gesture on that pointer: nothing changes.
-  const cancelSelectionPointerGesture = useCallback((pointerId?: number): string | undefined => {
+  const cancelSelectionPointerGesture = useCallback((pointerId?: number, releaseCapture = true): string | undefined => {
     const sessions = [
       [objectDragRef, "Move"],
       [nativePartDragRef, "Move"],
@@ -16071,7 +16281,7 @@ export function MainWindow({
         if (ref === objectResizeDragRef) setObjectResizeReadout(undefined);
         if (ref === nativeBondEditDragRef) setNativeDoubleBondSidePreview(undefined);
       }
-      releaseGesturePointer(drag.pointerId);
+      if (releaseCapture) releaseGesturePointer(drag.pointerId);
       if (mechanismHandleDragRef.current?.pointerId !== drag.pointerId) mechanismHandleBindingsRef.current.delete(drag.pointerId);
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
@@ -16099,7 +16309,7 @@ export function MainWindow({
           setSelectionMarquee(undefined);
           setEraserSweepPreview(undefined);
         }
-        releaseGesturePointer(heldRegion.pointerId);
+        if (releaseCapture) releaseGesturePointer(heldRegion.pointerId);
         assignHoveredNativeDeleteTarget(undefined);
         setHoveredNativeAtom(undefined);
         return "Selection canceled";
@@ -16115,7 +16325,7 @@ export function MainWindow({
       setSelectionLasso(undefined);
       setSelectionMarquee(undefined);
       setEraserSweepPreview(undefined);
-      releaseGesturePointer(region.pointerId);
+      if (releaseCapture) releaseGesturePointer(region.pointerId);
       assignHoveredNativeDeleteTarget(undefined);
       setHoveredNativeAtom(undefined);
       return "Selection canceled";
@@ -16123,7 +16333,7 @@ export function MainWindow({
     const bondDrag = nativeBondDragRef.current;
     if (bondDrag && (pointerId === undefined || bondDrag.pointerId === pointerId)) {
       nativeBondDragRef.current = null;
-      releaseGesturePointer(bondDrag.pointerId);
+      if (releaseCapture) releaseGesturePointer(bondDrag.pointerId);
       setNativeDoubleBondSidePreview(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
@@ -16184,13 +16394,142 @@ export function MainWindow({
     return true;
   }, [clearProjectedPlaneTiltDrag, replacePresentDocument, setSelectedNativeMoleculePart]);
 
+  // Ends the held gesture whose ref holds `pointerId` as its own cancel route ends it, restoring its start
+  // document with no Undo step. The lost-capture guard below and the one-gesture press gate (the next press
+  // ends a stranded gesture) both end a gesture this way. Spin 3D is not here.
+  // False when no gesture holds that pointer.
+  const cancelPointerGesture = useCallback((pointerId: number): boolean => {
+    if (nativePlacementDragRef.current?.pointerId === pointerId) {
+      cancelNativePlacementDrag();
+      return true;
+    }
+    if (tapeMeasureDragRef.current?.pointerId === pointerId) {
+      setTapeMeasure(undefined);
+      clearTapeMeasureDrag();
+      setStatus("Measurement canceled");
+      return true;
+    }
+    if (mechanismArrowDragRef.current?.pointerId === pointerId) {
+      cancelMechanismArrowDrag();
+      setStatus("Electron push arrow canceled");
+      return true;
+    }
+    if (graphicCornerRadiusDragRef.current?.pointerId === pointerId) {
+      cancelGraphicCornerRadiusDrag();
+      return true;
+    }
+    if (freehandArtDragRef.current?.pointerId === pointerId) {
+      cancelFreehandArtDrag();
+      return true;
+    }
+    if (projectedPlaneTiltDragRef.current?.pointerId === pointerId) {
+      cancelProjectedPlaneTiltDrag();
+      return true;
+    }
+    if (bezierArtNodeDragRef.current?.pointerId === pointerId) {
+      // As the page's pointercancel: the whole Pen path being drawn is abandoned.
+      const draw = pathArtDrawRef.current;
+      clearNativePathArtDraw();
+      if (draw) setStatus(pathArtDrawStatusLabel(draw.pathKind));
+      return true;
+    }
+    const canceled = cancelSelectionPointerGesture(pointerId);
+    if (canceled) setStatus(canceled);
+    return canceled !== undefined;
+  }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
+    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag]);
+
+  // The one-gesture press gate (owner ruling 2026-12-12; see `pointerGestureHeld`), run first by the canvas
+  // region's pointerdown capture so no start handler ever sees a refused press. First every stranded gesture
+  // ends, as its own cancel ends it, with nothing written and no Undo step. Stranded means: another pointer's
+  // gesture whose capture is gone (and no usable lostpointercapture ended it), or ANY gesture of this same
+  // pointer, whatever its capture says now. A pointer cannot press twice without releasing, so a gesture still
+  // registered to the pointer that presses is left over from before; the capture it seems to have may be this
+  // press's own fresh implicit capture (R-HD-03a round 6). Ending one also forgets the double-press samples, so
+  // a retry on the same handle starts a drag and opens no entry. The ending renders at once (`flushSync`), so the
+  // start handlers this press reaches next read the restored document, never the stranded preview their render
+  // closed over; and when the ending removed the element pressed (a stranded placement's own atom), the press is
+  // sent again to what is under the pointer now, so it still starts the tool's press there. Then the plain rule
+  // (`canvasPressRefusedByHold`): while another pointer still holds a canvas gesture (or a table column edge),
+  // this press is refused with the #674 message: nothing starts, the document and history are untouched, and the
+  // held gesture goes on to its own release or cancel. A refused or ended pointer's later moves and its release
+  // are ignored on the canvas (`ignoredCanvasPointerIdsRef`) until it presses again, and a double-click one of
+  // whose two presses (by that pointer) was refused does nothing (`canvasPressRefusalsRef`). Presses on the
+  // Spin 3D overlay keep Spin's own rules. False: the press was refused, or sent again in its place.
+  const admitCanvasPointerPress = useCallback((event: PointerEvent<HTMLElement>): boolean => {
+    const pointerId = event.pointerId;
+    if (typeof pointerId !== "number") return true;
+    ignoredCanvasPointerIdsRef.current.delete(pointerId);
+    if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return true;
+    const column = tableColumnHoldRef.current;
+    const strandedColumn = column && (column.pointerId === pointerId || !column.captured()) ? column : undefined;
+    const stranded = pointerGestures().filter(gesture => gesture.pointerId === pointerId || !gesture.captured);
+    const ended = Boolean(strandedColumn) || stranded.length > 0;
+    if (ended) {
+      flushSync(() => {
+        if (strandedColumn) {
+          strandedColumn.cancel();
+          if (strandedColumn.pointerId !== pointerId) ignoredCanvasPointerIdsRef.current.add(strandedColumn.pointerId);
+        }
+        for (const gesture of stranded) {
+          if (!cancelPointerGesture(gesture.pointerId)) continue;
+          releaseGesturePointer(gesture.pointerId);
+          if (gesture.pointerId !== pointerId) ignoredCanvasPointerIdsRef.current.add(gesture.pointerId);
+        }
+      });
+      lastTransformHandlePressRef.current = undefined;
+      lastSelectionPressRef.current = undefined;
+    }
+    const refused = canvasPressRefusedByHold(event.nativeEvent);
+    const target = event.target;
+    if (ended && !refused && target instanceof Node && !target.isConnected) {
+      // The ending removed the element pressed: React would deliver this press to no handler. Send it again, in
+      // its place, to what is under the pointer now (the page when nothing else is); that replay passes this gate
+      // as the press, so this pass records nothing.
+      event.stopPropagation();
+      const region = canvasRegionRef.current;
+      const under = typeof globalThis.document.elementFromPoint === "function"
+        ? globalThis.document.elementFromPoint(event.clientX, event.clientY) : null;
+      const destination = under && region?.contains(under) ? under : pageRef.current;
+      const replay = clonedPointerDown(event.nativeEvent);
+      if (destination?.isConnected) destination.dispatchEvent(replay);
+      // A handler that cancels the replay's default (page tools keep focus) cancels the press's own.
+      if (replay.defaultPrevented) event.preventDefault();
+      return false;
+    }
+    const refusals = canvasPressRefusalsRef.current;
+    const lastTwo = [...(refusals.get(pointerId) ?? []).slice(-1), refused];
+    // Only a record with a refusal matters to a double-click; the rest are dropped, and so are the oldest when
+    // many pointers (each new touch or pen contact has its own id) left refusals behind.
+    refusals.delete(pointerId);
+    if (lastTwo.some(Boolean)) refusals.set(pointerId, lastTwo);
+    if (refusals.size > 16) refusals.delete(refusals.keys().next().value!);
+    if (refused) {
+      event.preventDefault();
+      event.stopPropagation();
+      ignoredCanvasPointerIdsRef.current.add(pointerId);
+      setStatus(HELD_GESTURE_EDIT_STATUS);
+      return false;
+    }
+    return true;
+  }, [canvasPressRefusedByHold, cancelPointerGesture, pointerGestures, releaseGesturePointer]);
+
+  useEffect(() => {
+    // In window capture, so a release a handle stops (a column edge's) is still seen.
+    const released = (event: globalThis.PointerEvent) => {
+      if (typeof event.pointerId === "number") lastReleasedPointerIdRef.current = event.pointerId;
+    };
+    window.addEventListener("pointerup", released, true);
+    return () => window.removeEventListener("pointerup", released, true);
+  }, []);
+
   // Something outside the app (an app switch while the button is held) can take a held pointer away,
   // so that no pointerup or pointercancel ever reaches the drag: its ref would stay set and Undo and
   // Redo would stay refused. The gesture whose ref holds the lost pointer ends as its own cancel route
   // ends it, with no Undo step (Q:undo-guard-stale-ref-after-capture-loss). Not a loss: an owner that
   // left the document (the event goes to the document), and a capture the app moved to the page, the
-  // canvas region or another owner, which still holds or is about to hold the pointer. A Spin 3D tug
-  // settles as a release does, and the last queued Spin press is recorded as released. A normal release
+  // canvas region or another owner, which still holds or is about to hold the pointer. A Spin 3D rotation
+  // ends, a tug settles as a release does, and the last queued Spin press is recorded as released. A normal release
   // nulls each ref in its pointerup before the browser's own lostpointercapture, which then finds
   // nothing to end.
   useEffect(() => {
@@ -16206,12 +16545,22 @@ export function MainWindow({
       // While another pointer holds a gesture, the loss does nothing: that gesture's preview may sit
       // in this one's start document (or the reverse), so a cancel here could restore the other
       // gesture's preview with no Undo step. This gesture stays armed and ends on its own pointerup,
-      // pointercancel or Escape, as before. A lasso or marquee region previews nothing in the document
+      // pointercancel or Escape, as before. The one-gesture press gate (`admitCanvasPointerPress`) keeps
+      // two document gestures from being held at once, so this is a backstop. A lasso or marquee region previews nothing in the document
       // and does not count. Held means that pointer still has its capture: a gesture whose pointer
       // already lost it (its release then went elsewhere) holds nothing and does not count.
       const heldElsewhere = interactionSessions.historyNavigationSlots().some(ref => ref.current &&
         ref.current.pointerId !== pointerId && stillCaptured(ref.current.pointerId));
       const rotatePointerId = spinRotatePointerIdRef.current;
+      // The rotation's own pointer lost its capture: end the rotation (keeping the orientation reached)
+      // even while another pointer is held, so the Undo guard does not stay engaged; that pointer's tug
+      // or queued press is left alone. A rotation changes no document, so there is no preview to clash.
+      const ownSpin = spin3dStateRef.current;
+      if (ownSpin?.dragging && rotatePointerId === pointerId) {
+        logEngine3dDiagnostic(`lost capture ${pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
+        applySpin({ ...ownSpin, dragging: false, lastClient: undefined });
+        return;
+      }
       const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
       if (heldElsewhere || (spin3dStateRef.current?.dragging && rotatePointerId !== undefined &&
         rotatePointerId !== pointerId && stillCaptured(rotatePointerId)) ||
@@ -16227,48 +16576,11 @@ export function MainWindow({
         logEngine3dDiagnostic(`lost capture ${pointerId}: queued press released`);
         return;
       }
-      if (nativePlacementDragRef.current?.pointerId === pointerId) {
-        cancelNativePlacementDrag();
-        return;
-      }
-      if (tapeMeasureDragRef.current?.pointerId === pointerId) {
-        setTapeMeasure(undefined);
-        clearTapeMeasureDrag();
-        setStatus("Measurement canceled");
-        return;
-      }
-      if (mechanismArrowDragRef.current?.pointerId === pointerId) {
-        cancelMechanismArrowDrag();
-        setStatus("Electron push arrow canceled");
-        return;
-      }
-      if (graphicCornerRadiusDragRef.current?.pointerId === pointerId) {
-        cancelGraphicCornerRadiusDrag();
-        return;
-      }
-      if (freehandArtDragRef.current?.pointerId === pointerId) {
-        cancelFreehandArtDrag();
-        return;
-      }
-      if (projectedPlaneTiltDragRef.current?.pointerId === pointerId) {
-        cancelProjectedPlaneTiltDrag();
-        return;
-      }
-      if (bezierArtNodeDragRef.current?.pointerId === pointerId) {
-        // As the page's pointercancel: the whole Pen path being drawn is abandoned.
-        const draw = pathArtDrawRef.current;
-        clearNativePathArtDraw();
-        if (draw) setStatus(pathArtDrawStatusLabel(draw.pathKind));
-        return;
-      }
-      const canceled = cancelSelectionPointerGesture(pointerId);
-      if (canceled) setStatus(canceled);
+      cancelPointerGesture(pointerId);
     };
     window.addEventListener("lostpointercapture", endGestureOnLostCapture, true);
     return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
-  }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
-    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag,
-    settleSpin3dTug, snapshotDragRefs]);
+  }, [applySpin, cancelPointerGesture, settleSpin3dTug, snapshotDragRefs]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
@@ -16278,10 +16590,14 @@ export function MainWindow({
     // Inline editors own typing, clipboard and undo keys, and stop their propagation. Save and
     // text formatting must reach their registered commands first. Resolve without the editable-target
     // filter, using the same platform-aware registry as the canvas, and keep the #273 flush path.
+    // The typed Rotate and stretch boxes take Save and Save As only, exactly as File > Save (Ctrl+S on
+    // Windows and Linux, where no native accelerator reaches a focused input); every other key stays in
+    // the box.
     const commandFromInlineEditor = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229 ||
           isBlockedByModalDialog(event.target) || !(event.target instanceof Element) ||
-          !event.target.matches(".text-object-editor, [data-table-cell-editor] textarea, [data-atom-label-editor], [data-bracket-label-editor]")) return;
+          !event.target.matches(".text-object-editor, [data-table-cell-editor] textarea, [data-atom-label-editor], [data-bracket-label-editor], " +
+            "[data-rotation-input-popover] input, [data-scale-input-popover] input")) return;
       const commandId = shortcutRegistry.resolve({
         key: event.key, code: event.code, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
         altKey: event.altKey, shiftKey: event.shiftKey
@@ -17455,10 +17771,16 @@ export function MainWindow({
       return false;
     }
 
+    // Arrows and atom-anchored lone pairs paint nothing on the initial press: a preview appears
+    // once the pointer moves, or the press is released for automatic placement.
+    // Bonds, templates, and chains keep their press-time preview,
+    // where seeing the placement under the cursor is the point.
+    const paintsOnPress = placement.kind !== "art-line" && placement.kind !== "arrow" && placement.kind !== "lone-pair";
     nativePlacementDragRef.current = {
       pointerId: event.pointerId,
       kind: placement.kind,
       startDocument,
+      previewing: paintsOnPress,
       placementDocument,
       objectId,
       startPoint: point,
@@ -17480,11 +17802,6 @@ export function MainWindow({
       dragging: false
     };
     placementMachineRef.current = interactionReducer(initialInteractionState(), { type: "pointerDown", pointerId: event.pointerId, world: point, target: { kind: "empty" }, dragKind: "placement" });
-    // Arrows and atom-anchored lone pairs paint nothing on the initial press: a preview appears
-    // once the pointer moves, or the press is released for automatic placement.
-    // Bonds, templates, and chains keep their press-time preview,
-    // where seeing the placement under the cursor is the point.
-    const paintsOnPress = placement.kind !== "art-line" && placement.kind !== "arrow" && placement.kind !== "lone-pair";
     replacePresentDocument(paintsOnPress ? placementDocument : startDocument);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
@@ -19264,6 +19581,7 @@ export function MainWindow({
 
   const previewTextResize = useCallback((drag: TextResizeState, point: ClientPoint) => {
     drag.latestPoint = point;
+    drag.previewing = true;
     replacePresentDocument(resizeTextDocumentFromDrag(drag, point));
   }, [replacePresentDocument, resizeTextDocumentFromDrag]);
 
@@ -19425,6 +19743,7 @@ export function MainWindow({
       objectId,
       edge,
       startDocument: documentRef.current,
+      previewing: false,
       startPoint: point,
       latestPoint: point,
       startObjectX: startFrame.x,
@@ -19622,6 +19941,15 @@ export function MainWindow({
       mechanismHandleBindingsRef.current.get(event.pointerId), event);
     if (mechanismHandleDragRef.current?.pointerId !== event.pointerId) mechanismHandleBindingsRef.current.delete(event.pointerId);
   }, [commitDocumentHistoryFrom]);
+
+  const cancelMechanismHandleDrag = useCallback((event: PointerEvent<HTMLButtonElement>) => {
+    if (mechanismHandleDragRef.current?.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    // The browser ends capture after pointercancel; Escape and lost capture use this same rollback with an explicit release.
+    const canceled = cancelSelectionPointerGesture(event.pointerId, false);
+    if (canceled) setStatus(canceled);
+    mechanismHandleBindingsRef.current.delete(event.pointerId);
+  }, [cancelSelectionPointerGesture]);
 
   const startSelectionLasso = useCallback((event: ObjectPointerEvent, point: ClientPoint) => {
     event.preventDefault();
@@ -20934,9 +21262,9 @@ export function MainWindow({
     // A path draw is click-to-place: there is no preview document to restore, but the state is live
     // geometry all the same. `pathArtDrawRef.current` gates two pointer-move paths with no pointerId
     // check and an early `return`, so a stranded draw swallows every later move on the page and on
-    // every object, leaves the preview overlay on screen with no gesture behind it, and keeps a
-    // `startDocument` snapshot that goes stale as the commit base. Escape already abandons a draw
-    // exactly this way; a pointer cancel is the same abandonment arriving from the other direction.
+    // every object, leaves the preview overlay on screen with no gesture behind it, and leaves a path
+    // whose finish must use the live document rather than its start snapshot. Escape already abandons
+    // a draw exactly this way; a pointer cancel is the same abandonment arriving from the other direction.
     const pathArtDraw = pathArtDrawRef.current;
     if (pathArtDraw) {
       clearNativePathArtDraw();
@@ -24092,7 +24420,7 @@ export function MainWindow({
     onMechanismHandlePointerDown: startMechanismHandleDrag,
     onMechanismHandlePointerMove: moveMechanismHandleDrag,
     onMechanismHandlePointerUp: endMechanismHandleDrag,
-    onMechanismHandlePointerCancel: endMechanismHandleDrag,
+    onMechanismHandlePointerCancel: cancelMechanismHandleDrag,
     onPointerDown: handleObjectPointerDown,
     onPointerMove: handleObjectPointerMove,
     onPointerUp: handleObjectPointerUp,
@@ -24572,6 +24900,7 @@ export function MainWindow({
             openCanvasKeyboardContextMenu();
           }}
           onPointerDownCapture={(event) => {
+            if (!admitCanvasPointerPress(event)) return;
             const canvas = event.currentTarget;
             const macContextPress = event.button === 0 && event.ctrlKey &&
               (shortcutPlatform ?? detectDesktopShortcutPlatform()) === "macos" &&
@@ -24640,14 +24969,24 @@ export function MainWindow({
             }
           }}
           onPointerMoveCapture={event => {
+            if (ignoredCanvasPointerIdsRef.current.has(event.pointerId)) {
+              // A release outside the canvas may never arrive here: a move with no button down ends the ignore.
+              if ((event.buttons & 1) === 0) ignoredCanvasPointerIdsRef.current.delete(event.pointerId);
+              else { event.stopPropagation(); return; }
+            }
             if (badgePressRef.current && badgePressRef.current.pointerId === event.pointerId) event.stopPropagation();
           }}
           onPointerUpCapture={event => {
+            if (ignoredCanvasPointerIdsRef.current.delete(event.pointerId)) {
+              event.preventDefault(); event.stopPropagation();
+              return;
+            }
             if (badgePressRef.current && badgePressRef.current.pointerId === event.pointerId) {
               event.preventDefault(); event.stopPropagation();
             }
           }}
           onPointerCancelCapture={event => {
+            if (ignoredCanvasPointerIdsRef.current.delete(event.pointerId)) { event.stopPropagation(); return; }
             if (badgePressRef.current && badgePressRef.current.pointerId === event.pointerId) {
               badgePressRef.current = undefined;
               event.stopPropagation();
@@ -24677,6 +25016,14 @@ export function MainWindow({
               rect: press.badge.getBoundingClientRect(), keyboard: false });
           }}
           onDoubleClickCapture={event => {
+            // A double-click whose presses the one-gesture gate refused does nothing (Auto-fit on a column edge,
+            // the page's and objects' double-click edits).
+            const releasedPointerId = lastReleasedPointerIdRef.current;
+            if (releasedPointerId !== undefined && canvasPressRefusalsRef.current.get(releasedPointerId)?.some(Boolean)) {
+              canvasPressRefusalsRef.current.delete(releasedPointerId);
+              event.preventDefault(); event.stopPropagation();
+              return;
+            }
             if (event.button === 0 && bondStereoBadgeAtPointer(event.currentTarget, event)) {
               event.preventDefault(); event.stopPropagation();
             }
@@ -24746,14 +25093,18 @@ export function MainWindow({
                     ? tableCellEdit : undefined;
                   return <>
                     <TableColumnResizers key={`${activeDocumentTabId}:${table.id}`} table={tableResizePreview ?? table} scale={viewport.scale}
-                      onPreview={setTableResizePreview} onCommit={commitTableObject} />
+                      onPreview={setTableResizePreview} onCommit={commitTableObject}
+                      onHold={hold => { tableColumnHoldRef.current = hold; }} />
                     {editingCell ? <TableCellEditor key={`${activeDocumentTabId}:${JSON.stringify(editingCell)}`}
                       ref={tableCellEditorRef} document={document} table={table} cell={editingCell} scale={viewport.scale}
                       platform={shortcutPlatform} readOnly={quitCommitted} renderText={object => <TextObjectContent object={object} noWrap />}
                       resolveShortcut={event => shortcutRegistry.resolve({ key: event.key, shiftKey: event.shiftKey,
                         metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey })}
                       onFinish={finishTableCellEdit} onDraftChange={markDocumentDirty}
-                      onHistoryCommand={restoreDocumentHistory} onError={setStatus} /> : null}
+                      onHistoryCommand={restoreDocumentHistory} onError={setStatus}
+                      onOutsidePress={() => tabHoverRollbackRef.current()}
+                      refusesPress={event => event.target instanceof Node &&
+                        Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
                   </>;
                 })()}
                 {bracketLabelEdit?.tabId === activeDocumentTabId ? (() => {

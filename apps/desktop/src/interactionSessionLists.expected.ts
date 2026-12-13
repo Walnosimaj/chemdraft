@@ -239,25 +239,61 @@ export const EXPECTED_MODIFIER_HINT_CHAIN = [
 ] as const;
 
 // ── Save, session flush, and quit (`documentForFlush`, `lockCommittedQuit`) ────────────────────────
-// KNOWN DEFECT, pinned. Only a dragging resize or part writes its start document; outside that
-// selection a write can include a live drag preview. F-save-during-preview later replaces these with
-// Save, session-flush, and quit behavior pins. Do not predict the post-fix lists here.
+// F-save-during-preview (deliberate behavior change): while any gesture that previews into the
+// document is held, Save, the session flush, autosave, export and quit write its start document, what
+// Escape restores, and quit compares unsaved changes against it. Both lists come from the session
+// registry (`flushBaseSlots()`, `quitUnsavedBaselineSlots()`), not from slots named in the main window;
+// before the fix only a dragging resize or part (and, for quit, the resize alone) did this.
+// Round 3 (one preview registry): these are the preview SOURCES, in the order a sync reads them. There is
+// no precedence between them: the flush base is the start document of the EARLIEST preview still active,
+// and a press that previews nothing (below its threshold) registers nothing.
 
-/** `documentForFlush`: the slots whose `startDocument` a dragging gesture writes instead of the live page. */
+/** `documentForFlush`: the slots that register a preview with the window's preview registry, in source order. */
 export const EXPECTED_FLUSH_BASE_SLOTS = [
+  "rotationInputRef",
+  "objectResizeInputRef",
+  "artStylePreviewRef",
+  "moleculeInspectorPreviewRef",
   "objectResizeDragRef",
-  "nativePartDragRef"
+  "nativePartDragRef",
+  "nativePlacementDragRef",
+  "nativeBondEditDragRef",
+  "graphicCornerRadiusDragRef",
+  "graphicPathEditDragRef",
+  "graphicMarkerDragRef",
+  "graphicGradientDragRef",
+  "mechanismHandleDragRef",
+  "objectRotateDragRef",
+  "projectedPlaneTiltDragRef",
+  "groupTransformDragRef",
+  "textResizeRef"
 ] as const;
 
-/** `lockCommittedQuit`: the only slot that overrides the unsaved-comparison baseline. */
+/** `lockCommittedQuit`: the slots whose start document is the unsaved-comparison baseline, in order. */
 export const EXPECTED_QUIT_UNSAVED_BASELINE_SLOTS = [
-  "objectResizeDragRef"
+  "rotationInputRef",
+  "objectResizeInputRef",
+  "artStylePreviewRef",
+  "moleculeInspectorPreviewRef",
+  "objectResizeDragRef",
+  "nativePartDragRef",
+  "nativePlacementDragRef",
+  "nativeBondEditDragRef",
+  "graphicCornerRadiusDragRef",
+  "graphicPathEditDragRef",
+  "graphicMarkerDragRef",
+  "graphicGradientDragRef",
+  "mechanismHandleDragRef",
+  "objectRotateDragRef",
+  "projectedPlaneTiltDragRef",
+  "groupTransformDragRef",
+  "textResizeRef"
 ] as const;
 
 // ── Path draw (`finishNativePathArtDraw`) ──────────────────────────────────────────────────────────
-// KNOWN DEFECT, pinned: a polyline finish builds its path from `draw.startDocument`, so it restores an
-// object that was undone while the draw was open. F-path-draw-after-undo flips these, without adding
-// pathArtDrawRef to snapshotDragRefs: a path draw has no pointerId, so a disarm could not release it.
+// R-HD-03b fix: both path constructors build from `documentRef.current`, so finishing after Undo does
+// not restore the undone object. pathArtDrawRef stays outside snapshotDragRefs: a path draw has no
+// pointerId, so a disarm could not release it.
 
 /** Snapshot-bearing refs that `snapshotDragRefs` does not list (the pointerCancelCoverage scan, minus the drags). */
 export const EXPECTED_SNAPSHOT_SLOTS_NOT_DISARMED = [
@@ -266,20 +302,20 @@ export const EXPECTED_SNAPSHOT_SLOTS_NOT_DISARMED = [
 
 /** The first argument of the bezier and the polyline constructor in `finishNativePathArtDraw`, in that order. */
 export const EXPECTED_PATH_DRAW_COMMIT_BASES = [
-  "draw.startDocument",
-  "draw.startDocument"
+  "documentRef.current",
+  "documentRef.current"
 ] as const;
 
 // ── Mechanism handle wiring (`objectViewHandlers`) ─────────────────────────────────────────────────
-// KNOWN DEFECT, pinned: pointer cancel ends the mechanism-handle drag through the release path, which
-// commits the preview. F-arrow-edit-cancel flips Cancel.
+// R-HD-03b fix: pointer cancel restores the start curve through cancelMechanismHandleDrag instead of
+// committing the preview through the release path.
 
 /** The four `onMechanismHandlePointer*` fields and the handler each is wired to. */
 export const EXPECTED_MECHANISM_HANDLE_WIRING = {
   Down: "startMechanismHandleDrag",
   Move: "moveMechanismHandleDrag",
   Up: "endMechanismHandleDrag",
-  Cancel: "endMechanismHandleDrag"
+  Cancel: "cancelMechanismHandleDrag"
 } as const;
 
 // ── Direct names in the page and object handlers ───────────────────────────────────────────────────
@@ -343,10 +379,16 @@ export const EXPECTED_HISTORY_HELD_GESTURES = [
   "spin3dTugDragRef"
 ] as const;
 
-/** The dragging terms that follow `heldGestures` in the Undo / Redo guard: a bare press holds nothing. */
+/** The family-owned region terms; sessionRegistry.test.ts maps these back to their two families. */
 export const EXPECTED_HISTORY_REGION_TERMS = [
   "selectionMarqueeRef.current?.dragging",
   "selectionLassoRef.current?.dragging"
+] as const;
+
+/** R-HD-03b fix: the non-registry holds that complete the four-term Undo / Redo region guard. */
+export const EXPECTED_HISTORY_NON_REGISTRY_TERMS = [
+  "tableColumnHoldRef.current !== undefined",
+  "spin3dRotationHeld()"
 ] as const;
 
 /**

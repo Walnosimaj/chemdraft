@@ -7125,14 +7125,14 @@ export function textObjectFormattingRuns(stored: TextObject): TextSpan[] {
 }
 
 /**
- * The script a character typed at `offset` would take: the run it lands in, else the run before
- * it, else the object's own script (the same choice a text change makes for inserted text).
+ * The script a character typed at `offset` would take: the style of the letter to the left of the
+ * caret, as in Word (see `textSpanForTypingAt`), else the object's own script (the same choice a
+ * text change makes for inserted text).
  */
 export function textScriptForTypingAt(stored: TextObject, offset: number): TextSpan["script"] {
   const object = textObjectWithNormalizedLineBreaks(stored);
   const spans = textObjectSpansForWorkflow(object);
-  return (textSpanAtOffset(spans, offset) ?? textSpanAtOffset(spans, Math.max(0, offset - 1)))?.script
-    ?? textObjectUniformScript(object);
+  return textSpanForTypingAt(spans, offset)?.script ?? textObjectUniformScript(object);
 }
 
 export function updateNativeTextObjectScriptRange(
@@ -12094,8 +12094,12 @@ function textObjectSpansForTextChange(object: TextObject, nextText: string): Tex
   }
 
   const insertedText = nextText.slice(prefixLength, nextText.length - suffixLength);
-  const insertionSpan = textSpanAtOffset(currentSpans, prefixLength)
-    ?? textSpanAtOffset(currentSpans, Math.max(0, prefixLength - 1))
+  // A replacement (characters deleted) takes the style of the first replaced character, the run at
+  // the start of the change; a pure insertion takes the style of the letter to its left.
+  const replacesText = object.text.length - prefixLength - suffixLength > 0;
+  const insertionSpan = (replacesText
+      ? textSpanAtOffset(currentSpans, prefixLength) ?? textSpanForTypingAt(currentSpans, prefixLength)
+      : textSpanForTypingAt(currentSpans, prefixLength))
     ?? { text: "", script: textObjectUniformScript(object), style: {} };
 
   return normalizeTextSpans([
@@ -12127,8 +12131,7 @@ function textObjectSpansForInsertionAt(
   }
 
   const currentSpans = textObjectSpansForWorkflow(object);
-  const insertionSpan = textSpanAtOffset(currentSpans, start)
-    ?? textSpanAtOffset(currentSpans, Math.max(0, start - 1))
+  const insertionSpan = textSpanForTypingAt(currentSpans, start)
     ?? { text: "", script: textObjectUniformScript(object), style: {} };
 
   return normalizeTextSpans([
@@ -12216,6 +12219,21 @@ function textSpansForRange(spans: readonly TextSpan[], start: number, end: numbe
       style: { ...span.style }
     }];
   });
+}
+
+/**
+ * The run whose style a character typed at `offset` takes, as in Word: the letter to the left of
+ * the caret. At offset 0 or right after a line break there is no letter to the left on that line,
+ * so it is the letter to the right; at the very end of the text after a line break, the letter
+ * before (the break's own run). Applies to every run property (font, size, color, bold, script).
+ */
+function textSpanForTypingAt(spans: readonly TextSpan[], offset: number): TextSpan | undefined {
+  const text = spans.map((span) => span.text).join("");
+  const atLineStart = offset <= 0 || text[offset - 1] === "\n";
+  if (atLineStart) {
+    return textSpanAtOffset(spans, offset) ?? textSpanAtOffset(spans, Math.max(0, offset - 1));
+  }
+  return textSpanAtOffset(spans, offset - 1) ?? textSpanAtOffset(spans, offset);
 }
 
 function textSpanAtOffset(spans: readonly TextSpan[], offset: number): TextSpan | undefined {

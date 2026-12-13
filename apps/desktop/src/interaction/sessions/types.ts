@@ -46,6 +46,11 @@ export interface SessionSlotValue {
   pointerId?: number;
   startDocument?: ChemDraftDocument;
   dragging?: boolean;
+  /**
+   * Whether the gesture's preview is in the document now. Left out, a slot with a `dragging` field previews
+   * once it drags (a press below its threshold shows nothing), and one without previews while active.
+   */
+  previewing?: boolean;
 }
 
 /** A gesture slot: the original ref object, read at call time and never wrapped or copied. */

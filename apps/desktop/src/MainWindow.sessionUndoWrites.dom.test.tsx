@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 // Redo and the Undo and Redo keys while a gesture is held, on macOS, Windows and Linux (passed in as
 // the shortcutPlatform prop): refused for the guarded families, with both history entries proved by
-// a cancel and a Redo of the seeded future; carried out for the table column drag; and unclaimed on
-// an empty history. Defects are pinned as they are; each named fix flips only the rows that carry
-// its ledger id.
+// a cancel and a Redo of the seeded future. The table column hold is guarded from its press through
+// its release; an empty-history defect remains pinned under its own ledger id.
 import { describe, expect, it } from "vitest";
 import { moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { Molecule } from "openchemlib";
@@ -218,7 +217,7 @@ function heldResizer(host: Host, armed: Armed): HTMLElement {
  * on the host container never sees it; the implicit drop on the resizer shows where it landed.
  */
 async function tableEnding({ host, clone }: Mounted, armed: Armed, resizer: HTMLElement, past: number) {
-  expect(resizer.style.left).toBe("97px");
+  expect(resizer.style.left).toBe("137px");
   expect(expectHeld(host, 1, "handle")).toBe(resizer);
   expect(armed.gesture.end).toEqual({ x: 240, y: 100 });
   await armed.gesture.release();
@@ -228,28 +227,23 @@ async function tableEnding({ host, clone }: Mounted, armed: Armed, resizer: HTML
   const columns = tableColumns(state.document);
   expect(columns[0].width).toEqual({ mode: "fixed", px: 140 });
   expect(columns[1].width).toEqual({ mode: "fixed", px: 110 });
-  expect(state.document.pages[0].layout.orientation).toBe("portrait");
+  expect(state.document.pages[0].layout).toEqual(armed.before.pages[0].layout);
   expect(state.canRedo).toBe(false);
   expect(state.dirty).toBe(true);
   expectSameChemistry(state.document, clone);
   await expectHistory(host, { past, future: 0, undo: ["Undid Resize column"], redo: ["Redid Resize column"] });
 }
 
-/** The table column drag under a Redo trigger: the Redo runs, then the release commits. */
-function tableRedoRuns(platform: Platform, trigger: Trigger) {
+/** The table column drag under a Redo trigger: Redo is refused, then the release commits. */
+function tableRedoRefused(platform: Platform, trigger: Trigger) {
   return mount("table-column-drag", platform, async mounted => {
     const { host, driver } = mounted;
-    const seeded = await seed(host);
+    await seed(host);
     const armed = await arm(host, driver);
     const resizer = heldResizer(host, armed);
-    await trigger(host);
-    // Pinned defect undo-drag-guard-coverage-gaps: F-keys-held-gesture flips this on purpose.
-    const state = readState(host);
-    expect(state.status).toBe(SEED_REDO_STATUS);
-    expect(state.document).toEqual(seeded.portrait);
-    expect(state.canUndo).toBe(true);
-    expect(state.canRedo).toBe(false);
-    await tableEnding(mounted, armed, resizer, 3);
+    // Regression for undo-drag-guard-coverage-gaps: Redo leaves the live table hold and both stacks intact.
+    await triggerRefused(host, driver, armed, trigger);
+    await tableEnding(mounted, armed, resizer, 2);
   });
 }
 
@@ -272,7 +266,7 @@ describe("held Redo by command", () => {
     await seededFuture(host, seeded);
   }));
 
-  it("table-column-drag: Redo runs during the drag (undo-drag-guard-coverage-gaps, defect, pinned)", () => tableRedoRuns("linux", redoCommand));
+  it("table-column-drag: Redo is refused during the drag (undo-drag-guard-coverage-gaps, fixed)", () => tableRedoRefused("linux", redoCommand));
 });
 
 describe.each(SESSION_PLATFORMS)("on %s", platform => {
@@ -281,21 +275,41 @@ describe.each(SESSION_PLATFORMS)("on %s", platform => {
 
     it("held Undo key is refused and both entries survive a cancel: resize-molecule", () => refusedThenCanceled(platform, undoKey));
 
-    it("table-column-drag: the Undo key runs during the drag (undo-drag-guard-coverage-gaps, defect, pinned)", () =>
+    it("table-column-drag: the Undo key is refused during the drag (undo-drag-guard-coverage-gaps, fixed)", () =>
       mount("table-column-drag", platform, async mounted => {
         const { host, driver } = mounted;
         await seed(host);
         const armed = await arm(host, driver);
         const resizer = heldResizer(host, armed);
+        // Regression for undo-drag-guard-coverage-gaps on the platform's Undo key path.
+        await triggerRefused(host, driver, armed, undoKey);
+        await tableEnding(mounted, armed, resizer, 2);
+      }));
+
+    it("polyline-draw: the live path finish clears Redo and Undo removes the path in one step (polyline-finish-restores-undone-object, fixed)", () =>
+      mount("polyline-draw", platform, async ({ host, driver }) => {
+        await seed(host);
+        const armed = await arm(host, driver);
+        // Regression for polyline-finish-restores-undone-object on macOS and Windows key paths.
         await undoKey(host);
-        // Pinned defect undo-drag-guard-coverage-gaps: F-keys-held-gesture flips this on purpose.
-        const state = readState(host);
-        expect(state.status).toBe(SEED_UNDO_STATUS);
-        expect(state.document).toEqual(mounted.clone);
-        expect(state.document.pages[0].layout.orientation).toBe("portrait");
-        expect(state.canUndo).toBe(false);
-        expect(state.canRedo).toBe(true);
-        await tableEnding(mounted, armed, resizer, 1);
+        expect(host.status()).toBe(SEED_UNDO_STATUS);
+        expect(host.document().pages[0].layout.orientation).toBe("portrait");
+        expect(host.canRedo()).toBe(true);
+        await armed.gesture.release();
+        const finished = host.document();
+        expect(finished.pages[0].layout.orientation).toBe("portrait");
+        expect(finished.pages[0].objects).toHaveLength(1);
+        expect(host.canRedo()).toBe(false);
+        await redoKey(host);
+        expect(host.status()).toBe("Selection: click object or canvas; drag moves or selects; choose another tool");
+        expect(host.document()).toBe(finished);
+        expect(host.document().pages[0].objects).toHaveLength(1);
+        await undoKey(host);
+        expect(host.status()).toBe(SEED_UNDO_STATUS);
+        expect(host.document().pages[0].objects).toEqual([]);
+        expect(host.document().pages[0].layout.orientation).toBe("portrait");
+        expect(host.canUndo()).toBe(false);
+        expect(host.canRedo()).toBe(true);
       }));
 
     it("bond-draw on an empty history: the Undo and Redo keys are unclaimed and show nothing (undo-drag-guard-coverage-gaps, defect, pinned)", () =>
@@ -343,7 +357,7 @@ describe.each(SESSION_PLATFORMS)("on %s", platform => {
       it("held Ctrl+Y is refused and both entries survive a cancel: resize-molecule", () => refusedThenCanceled(platform, ctrlY));
     }
 
-    it("table-column-drag: the Redo key runs during the drag (undo-drag-guard-coverage-gaps, defect, pinned)", () => tableRedoRuns(platform, redoKey));
+    it("table-column-drag: the Redo key is refused during the drag (undo-drag-guard-coverage-gaps, fixed)", () => tableRedoRefused(platform, redoKey));
   });
 });
 
@@ -352,7 +366,7 @@ describe.each(SESSION_PLATFORMS)("on %s", platform => {
 // current drag first": the drawing, both stacks and the hold stay as they were, and the release then
 // commits exactly the gesture as one Undo step. (A write that still lands by another route, a plugin or
 // the assistant, is decision 3's, in heldGestureKeys.dom.test.tsx and MainWindow.heldPressWrite.dom.test.tsx.)
-// The polyline path is not a held gesture and keeps its own pinned row.
+// The polyline path is not a held gesture and has its own live-document finish row.
 
 type State = ReturnType<typeof readState>;
 
@@ -532,10 +546,10 @@ describe("menu command during a hold", () => {
       expectSameChemistry(undone.document, clone);
     }));
 
-  it("polyline-draw: the finish drops a menu command made during the path (polyline-finish-restores-undone-object, defect, pinned)", () =>
+  it("polyline-draw: the finish keeps a menu command made during the path (polyline-finish-restores-undone-object, fixed)", () =>
     mount("polyline-draw", "windows", async ({ host, driver, clone }) => {
       const armed = await arm(host, driver);
-      // Pinned defect polyline-finish-restores-undone-object: F-path-draw-after-undo flips this on purpose.
+      // Regression for polyline-finish-restores-undone-object: the path is added to the menu command's document.
       const w = await landscapeDuringHold(host);
       expectHeld(host, 1, "none");
       expect(host.container.querySelector('[data-polyline-art-preview-layer="true"]')).not.toBeNull();
@@ -548,7 +562,7 @@ describe("menu command during a hold", () => {
       const polyline = objects[0];
       if (polyline.type !== "graphic") throw new Error("Expected the polyline.");
       expect(polyline.data.artPathKind).toBe("polyline");
-      expect(released.document.pages[0].layout.orientation).toBe("portrait");
+      expect(released.document.pages[0].layout.orientation).toBe("landscape");
       expect(released.canUndo).toBe(true);
       expect(released.canRedo).toBe(false);
       expectSameChemistry(released.document, clone);
