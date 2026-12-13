@@ -7973,6 +7973,7 @@ fn resize_toolset_window(
         scale,
         area,
         physical_size,
+        refit_palette(label),
         || {
             // The Main toolbar in the work area's logical space (physical over the monitor's scale).
             main_toolbar_frame(app, label).map(|(toolbar, _)| {
@@ -8135,7 +8136,9 @@ struct ToolsetContentFit {
 /// first fit after creation (Windows: a toolbar opens fully on screen); the rescale rule when the
 /// fit follows a UI scale change (`rescaled`; a toolbar that grew past its work area moves back
 /// inside it, unless it already ran past before it grew). `toolbar` gives the Main toolbar in the
-/// work area's logical space, and is asked only when a rule applies.
+/// work area's logical space, and is asked only when a rule applies. `palette` says whether the
+/// palette is the Main toolbar, which a rule also keeps inside horizontally
+/// ([`panel_window_frame::fixed_position_after_refit`]).
 #[allow(clippy::too_many_arguments)]
 fn plan_toolset_content_fit(
     origin: (i32, i32),
@@ -8147,6 +8150,7 @@ fn plan_toolset_content_fit(
     scale: f64,
     area: ScreenRect,
     physical_size: Option<tauri::PhysicalSize<u32>>,
+    palette: panel_window_frame::RefitPalette,
     toolbar: impl FnOnce() -> Option<ScreenRect>,
 ) -> ToolsetContentFit {
     let source = saved
@@ -8176,12 +8180,13 @@ fn plan_toolset_content_fit(
             panel_window_frame::InsideRule::Rescaled(_) => source,
             panel_window_frame::InsideRule::Opening => placement.position,
         };
-        let moved = panel_window_frame::toolset_position_after_rescale(
+        let moved = panel_window_frame::fixed_position_after_refit(
             start,
             rule,
             &placement,
             area,
             toolbar(),
+            palette,
         )?;
         placement.position = moved;
         Some(rule)
@@ -13304,6 +13309,16 @@ fn toolset_frame_differs(
     .any(|difference| difference.abs() >= 0.5)
 }
 
+/// Whether the palette with this window label is the Main toolbar, for the keep-inside rule
+/// ([`panel_window_frame::fixed_position_after_refit`]).
+fn refit_palette(label: &str) -> panel_window_frame::RefitPalette {
+    if label == toolset_window_label(MAIN_TOOLSET_ID) {
+        panel_window_frame::RefitPalette::Main
+    } else {
+        panel_window_frame::RefitPalette::Other
+    }
+}
+
 /// The Main toolbar's live outer frame in physical pixels, and its scale, unless it is the palette
 /// being placed or is hidden or minimized.
 fn main_toolbar_frame<R: Runtime>(
@@ -13462,7 +13477,14 @@ fn clamp_toolset_frame_in_physical_space(
     primary: &ToolsetMonitor,
 ) -> panel_window_frame::Placement {
     clamp_toolset_frame_in_physical_space_clear_of(
-        origin, size, resizable, monitors, primary, None, None,
+        origin,
+        size,
+        resizable,
+        monitors,
+        primary,
+        None,
+        None,
+        panel_window_frame::RefitPalette::Other,
     )
     .0
 }
@@ -13474,13 +13496,15 @@ fn clamp_toolset_frame_in_physical_space(
 /// the position (virtual-desktop pixels) it was moved from, for [`toolset_fit::RescaledFrom`].
 ///
 /// `rule` keeps a fixed palette fully inside the work area
-/// ([`panel_window_frame::toolset_position_after_rescale`]), as in the content fit:
+/// ([`panel_window_frame::fixed_position_after_refit`], which also keeps the Main toolbar, `palette`,
+/// inside horizontally), as in the content fit:
 /// - [`panel_window_frame::InsideRule::Rescaled`]: ChemDraft moved it for a UI scale change; the
 ///   size is its client size (physical) from before it grew. A recovery keeps that move while the
 ///   grown frame cannot fit at `origin`.
 /// - [`panel_window_frame::InsideRule::Opening`]: it is being created or reopened, so it opens
 ///   fully on screen, moved up/left just enough from where the work-area clamp puts it.
 #[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
 fn clamp_toolset_frame_in_physical_space_clear_of(
     origin: ToolsetFrameOrigin,
     size: (f64, f64),
@@ -13489,6 +13513,7 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
     primary: &ToolsetMonitor,
     toolbar: Option<ScreenRect>,
     rule: Option<panel_window_frame::InsideRule>,
+    palette: panel_window_frame::RefitPalette,
 ) -> (panel_window_frame::Placement, bool, Option<(i32, i32)>) {
     let (physical, source_scale) = match origin {
         ToolsetFrameOrigin::Physical((x, y), scale) => ((f64::from(x), f64::from(y)), scale),
@@ -13573,12 +13598,13 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
             size: (grown.width, grown.height),
             scale,
         };
-        panel_window_frame::toolset_position_after_rescale(
+        panel_window_frame::fixed_position_after_refit(
             local,
             rule,
             &placement,
             monitor.work_area,
             toolbar,
+            palette,
         )
         .map(|(moved_x, moved_y)| ToolsetWindowPosition {
             x: f64::from(moved_x) / scale,
@@ -13654,6 +13680,7 @@ fn clamp_windows_toolset_frame<R: Runtime>(
         &primary,
         main_toolbar_frame(app, label).map(|(toolbar, _)| toolbar),
         rule,
+        refit_palette(label),
     ))
 }
 
@@ -13796,6 +13823,7 @@ fn plan_windows_toolset_recovery(
         primary,
         toolbar,
         rule,
+        refit_palette(label),
     );
     let plan = toolset_fit::plan_fit(
         placement.position == physical && placement.size == live.size,
@@ -16281,6 +16309,7 @@ mod tests {
                 &monitors[0],
                 toolbar,
                 None,
+                panel_window_frame::RefitPalette::Other,
             );
             (placement, adjusted)
         };
@@ -16401,6 +16430,7 @@ mod tests {
             &monitor,
             None,
             None,
+            panel_window_frame::RefitPalette::Other,
         );
         assert!(adjusted);
         assert_eq!(placement.position, (0, 200));
@@ -16508,10 +16538,114 @@ mod tests {
             live.scale,
             area,
             Some(tauri::PhysicalSize::new(grown.0, grown.1)),
+            refit_palette(label),
             || toolbar,
         );
         remember_toolset_content_fit(memory, label, &fit, live.position, live.size);
         fit.placement
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_moves_left_inside_the_screen_without_saving_the_move() {
+        // windows-main-refit-not-clamped-horizontally: a 3304 x 2414 screen at 200%, work area to
+        // y 2318. Text 100% -> 125% grew Main from 2616 x 124 to 3269 x 154 at x 50, 15 px past
+        // the right edge. Its bottom already ran 5 points past the work area before it grew, so the
+        // keep-inside rule alone (judging the whole frame from before it grew) left it there.
+        let area = ScreenRect::new(0.0, 0.0, 1652.0, 1159.0);
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: area,
+        };
+        let monitors = std::slice::from_ref(&monitor);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+        assert_eq!(fit.size, (3269, 154));
+        // ChemDraft's move (B9): its Moved event is not saved as the user's position.
+        assert!(memory.is_fitted(&main));
+        assert_eq!(
+            memory.moved(&main, (35, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // A later Windows recovery (dialog close, restore) keeps it there.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((35, 2204), (3269, 154)),
+            None,
+            false,
+            monitors,
+            &monitor,
+            None,
+            false,
+        );
+        assert_eq!(placement.position, (35, 2204));
+        assert!(!plan.apply);
+        assert!(memory.is_fitted(&main));
+        // Text back to 100%: it returns to where it was.
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((35, 2204), (3269, 154)),
+            None,
+            (2616, 124),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted(&main));
+
+        // Any other toolbar keeps the keep-inside rule as it was.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            "toolset-core-text",
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted("toolset-core-text"));
+
+        // A fit that reads the grown size as the size before (the rule alone keeps it in place)
+        // moves Main as well.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 40), (3269, 154)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 40));
+        assert!(memory.is_fitted(&main));
     }
 
     #[test]
@@ -16695,6 +16829,7 @@ mod tests {
                 &monitor,
                 toolbar,
                 Some(panel_window_frame::InsideRule::Opening),
+                panel_window_frame::RefitPalette::Other,
             );
         remember_windows_creation_fit(memory, label, placement, adjusted, saved, kept_inside_from);
         placement
@@ -16727,6 +16862,7 @@ mod tests {
                 &monitor,
                 Some(main),
                 rule,
+                panel_window_frame::RefitPalette::Other,
             )
         };
         let (placement, adjusted, kept_inside_from) =
@@ -17009,6 +17145,7 @@ mod tests {
             &monitor,
             None,
             Some(panel_window_frame::InsideRule::Opening),
+            panel_window_frame::RefitPalette::Other,
         );
         assert_eq!(kept_inside_from, None);
     }
@@ -17057,6 +17194,7 @@ mod tests {
             &monitor,
             None,
             None,
+            panel_window_frame::RefitPalette::Other,
         );
         assert!(!adjusted);
         assert_eq!(placement.position, (1400, 200));
@@ -17095,6 +17233,7 @@ mod tests {
                 &monitors[0],
                 None,
                 None,
+                panel_window_frame::RefitPalette::Other,
             );
             (placement, adjusted)
         };
