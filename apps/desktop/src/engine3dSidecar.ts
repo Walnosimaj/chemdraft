@@ -120,6 +120,12 @@ export interface Engine3dWorkspaceSessionState {
   warnings: string[];
   errors: string[];
   stereo?: Engine3dSessionStereoGuard;
+  /**
+   * The atom of the drag this session has begun and not yet ended: set when a beginDrag is sent,
+   * whatever its reply, and cleared only when an endDrag is sent. A reseed's createSession does not
+   * clear it. While it is set, ending the gesture always sends endDrag (unless the session closed).
+   */
+  heldDragAtomId?: string;
 }
 
 export interface Engine3dWorkspaceStartOptions {
@@ -495,12 +501,38 @@ export async function endEngine3dWorkspaceDrag(
   // budget ends too: the session restarts from the last valid frame, then ends the drag and settles.
   if (engine3dDragStereoBlocked(state)) state = { ...state, stereo: { ...state.stereo!, rejected: 0, needsReseed: true } };
   state = await reseedEngine3dWorkspaceIfNeeded(state, atomId);
-  if (!state.sessionId || state.closed || state.exited || state.stereo?.needsReseed || engine3dDragStereoBlocked(state)) return state;
+  if (!state.sessionId || state.closed || state.exited) return state;
+  // The one rule for every path that reaches here: a drag the engine began always gets its endDrag,
+  // whatever the reseed did and whether its retried beginDrag came back rejected. The settle's frame
+  // still goes through the stereo guard, which keeps the last valid frame if it would flip the stereo.
+  // With no drag begun, a session that still needs a reseed has nothing valid to settle.
+  if (!state.heldDragAtomId && (state.stereo?.needsReseed || engine3dDragStereoBlocked(state))) return state;
+  return sendEngine3dEndDragAndSettle(state, atomId, cancelled);
+}
+
+/**
+ * Ends, as cancelled, a drag the session began and never ended: a pull replaced before its release
+ * ran. It sends endDrag as it stands, with no reseed (the next pull's beginDrag reseeds if it needs
+ * to); the settle's frame still goes through the stereo guard. A session holding no drag, or closed,
+ * is returned as it is.
+ */
+export async function endEngine3dWorkspaceHeldDrag(
+  state: Engine3dWorkspaceSessionState
+): Promise<Engine3dWorkspaceSessionState> {
+  if (!state.heldDragAtomId || !state.sessionId || state.closed || state.exited) return state;
+  return sendEngine3dEndDragAndSettle(state, state.heldDragAtomId, true);
+}
+
+async function sendEngine3dEndDragAndSettle(
+  state: Engine3dWorkspaceSessionState,
+  atomId: string,
+  cancelled: boolean
+): Promise<Engine3dWorkspaceSessionState> {
   const request: Engine3DEndDragRequest = {
     protocolVersion: Engine3DProtocolVersion,
     type: "endDrag",
     requestId: nextEngine3dRequestId(state),
-    sessionId: state.sessionId,
+    sessionId: state.sessionId!,
     atomId,
     cancelled
   };
@@ -901,6 +933,8 @@ async function sendEngine3dWorkspaceRequest(
   const handle = engine3dSessionHandle(state);
   const transport = engine3dSessionTransport(state);
   const nextState = { ...state, handle, transport, requestSerial: state.requestSerial + 1 };
+  if (request.type === "beginDrag") nextState.heldDragAtomId = request.atomId;
+  if (request.type === "endDrag") delete nextState.heldDragAtomId;
   const output = await transport.send(handle, [engine3dProtocolLine(request)]);
   return reduceEngine3dSidecarOutput(nextState, output);
 }

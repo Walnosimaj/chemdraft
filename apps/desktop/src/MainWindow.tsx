@@ -511,6 +511,7 @@ import {
   createEngine3dSessionInputFromMolecule,
   describeEngine3dWorkspaceSession,
   endEngine3dWorkspaceDrag,
+  endEngine3dWorkspaceHeldDrag,
   engine3dCoordsInAtomOrder,
   engine3dDragStereoBlocked,
   engine3dSidecarDisabledReason,
@@ -7140,10 +7141,11 @@ export function MainWindow({
           return;
         }
         const session = await updateEngine3dWorkspaceDrag(scheduler.session, scheduler.atomId, target);
+        // Kept even when a newer pull replaced this one: the newer pull starts from it (held drag included).
+        scheduler.session = session;
         if (interactive3dDragSchedulerRef.current !== scheduler) {
           return;
         }
-        scheduler.session = session;
         updateInteractive3dWorkspaceSession(scheduler.openId, session, { phase: scheduler.ending ? "settling" : "pulling" });
       })
       .catch((error) => {
@@ -7513,14 +7515,21 @@ export function MainWindow({
         .catch(() => undefined)
         .then(async () => {
           await previous?.updatePromise?.catch(() => undefined);
+          // Every command of the previous pull has run by now: start from its session, so a drag it
+          // began and never ended (its release never ran) is still known here, and ends first.
+          if (previous?.openId === scheduler.openId) scheduler.session = previous.session;
+          if (interactive3dDragSchedulerRef.current !== scheduler) {
+            return;
+          }
+          scheduler.session = await endEngine3dWorkspaceHeldDrag(scheduler.session);
           if (interactive3dDragSchedulerRef.current !== scheduler) {
             return;
           }
           const session = await beginEngine3dWorkspaceDrag(scheduler.session, atomId, previous !== undefined);
+          scheduler.session = session;
           if (interactive3dDragSchedulerRef.current !== scheduler) {
             return;
           }
-          scheduler.session = session;
           scheduler.beginPending = false;
           updateInteractive3dWorkspaceSession(scheduler.openId, session, { phase: scheduler.ending ? "settling" : "pulling" });
         })
@@ -7604,12 +7613,15 @@ export function MainWindow({
         let session = scheduler.session;
         if (scheduler.latestTarget) {
           session = await updateEngine3dWorkspaceDrag(session, atomId, scheduler.latestTarget);
+          scheduler.session = session;
           if (interactive3dDragSchedulerRef.current !== scheduler) {
             return;
           }
-          scheduler.session = session;
         }
-        publishRelease(await endEngine3dWorkspaceDrag(session, atomId));
+        // endEngine3dWorkspaceDrag sends endDrag for any drag the session began. The scheduler keeps
+        // the ended session, so a pull that replaced this one before it published starts from it.
+        scheduler.session = await endEngine3dWorkspaceDrag(session, atomId);
+        publishRelease(scheduler.session);
       })
       .catch(error => publishRelease(scheduler.session, `Sidecar drag failed: ${String(error)}`))
       .finally(() => {
