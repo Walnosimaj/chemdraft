@@ -1279,7 +1279,7 @@ describe("Spin 3D on the canvas", () => {
       expect(overlay()).toBe(svg);
     });
 
-    it("Esc while the start is unanswered closes the view, and the session is disposed and stopped once it answers", async () => {
+    it("Esc while the start is unanswered closes the view, and the session is stopped (no dispose) once it answers", async () => {
       const transport = helper({ holdStart: true });
       const initial = modeledDrawing();
       await mount(initial);
@@ -1293,7 +1293,7 @@ describe("Spin 3D on the canvas", () => {
       expect(status()).toContain("Interactive 3D canceled");
       expect(transport.sessionLog(session)).toEqual(["start"]);
       await act(async () => transport.releaseStart());
-      await sessionEnds(transport, session, ["start", "send dispose", "stop"]);
+      await sessionEnds(transport, session, ["start", "stop"]);
       expect(status()).toContain("Interactive 3D canceled");
       expect(overlay()).toBeNull();
       expect(snapshot()).toEqual(before);
