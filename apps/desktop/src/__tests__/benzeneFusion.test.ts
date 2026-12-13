@@ -115,6 +115,8 @@ type Fusion = {
   refused: boolean;
   refusal?: ReturnType<typeof nativeRingHotkeyFuseAtBondTarget>["refusal"];
   document: ChemDraftDocument;
+  /** The status line a fusion shows when its ring is not a benzene (job pk-b-02). */
+  fusionWarning?: string;
 };
 
 function fuse(route: Route, document: ChemDraftDocument, molecule: MoleculeObject, bond: MoleculeBond): Fusion {
@@ -123,7 +125,7 @@ function fuse(route: Route, document: ChemDraftDocument, molecule: MoleculeObjec
     const result = nativeRingHotkeyFuseAtBondTarget(document, target, "benzene");
     return result.refusal
       ? { refused: true, refusal: result.refusal, document: result.document }
-      : { refused: false, document: result.document, fused: moleculeById(result.document, molecule.id) };
+      : { refused: false, document: result.document, fused: moleculeById(result.document, molecule.id), fusionWarning: result.fusionWarning };
   }
   const point = outsidePoint(molecule, bond);
   const { plan, refusal } = nativeTemplatePlacementResult(document, { point, target }, "benzene");
@@ -131,8 +133,19 @@ function fuse(route: Route, document: ChemDraftDocument, molecule: MoleculeObjec
   if (plan?.kind !== "fuse-bond" && plan?.kind !== "fused-closure") {
     return { refused: true, refusal, document: next };
   }
-  return { refused: false, document: next, fused: moleculeById(next, molecule.id) };
+  return { refused: false, document: next, fused: moleculeById(next, molecule.id), fusionWarning: plan.fusionWarning };
 }
+
+// The approved status strings of job pk-b-02, in the order the first true one is shown.
+const fusionStatus = {
+  overfilled: "Fused ring is not benzene: a ring carbon has too many bonds. Check the structure.",
+  dashed: "Fused ring is not benzene: it closes through a dashed (coordination) bond. Check the structure.",
+  heteroatom: "Fused ring is not benzene: it passes through an atom that is not carbon. Check the structure.",
+  exocyclic: "Fused ring is not benzene: a ring carbon's double bond points out of the ring. Check the structure.",
+  charged: "Fused ring is not benzene: a charged or radical ring carbon has no double bond. Check the structure.",
+  sp3: "Fused ring is not benzene: a ring carbon has no double bond (sp3). Check the structure.",
+  generic: "Fused ring is not benzene. Check the structure."
+} as const;
 
 function expectExistingBondOrdersKept(
   before: MoleculeObject,
@@ -244,6 +257,7 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
     expect(fused.chemistry?.formula).toBe(expected.formula);
     if (row.formula) expect(fused.chemistry?.formula).toBe(row.formula);
     expectOnlyNewRingAdded(molecule, fused, target);
+    expect(result.fusionWarning).toBeUndefined();
     // The original molecule's canonical SMILES did not change shape either (sanity: the input is
     // what the row says).
     expect(beforeSmiles).toBe((await canonicalOfSmiles(row.smiles)).smiles);
@@ -270,6 +284,7 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
     expectOnlyNewRingAdded(molecule, fused, target, new Set(), { mayBecomeDouble });
     expect(fused.bonds.find((bond) => bond.id === reusedBond.id)?.order).toBe("double");
     expect(fused.bonds.find((bond) => bond.id === target.id)?.order).toBe("single");
+    expect(result.fusionWarning).toBeUndefined();
   });
 
   it("fuses benzene onto each 1,3-cyclohexadiene ring bond without rewriting the diene", async () => {
@@ -298,13 +313,19 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
         expectOnlyNewRingAdded(molecule, result.fused!, bond);
       } else {
         // A fusion atom already carries a ring C=C outside the new ring that is not part of an
-        // aromatic ring: the new ring cannot be aromatic without moving the diene's double
-        // bonds. The diene keeps its bonds; the new ring stays aromatic and the overfilled
-        // fusion atom is flagged, as for any overfilled ring placement.
+        // aromatic ring: the new ring cannot be a benzene without moving the diene's double
+        // bonds. Changed by job pk-b-02: the diene keeps its bonds and no carbon gains a second
+        // double bond (it used to overfill a fusion carbon silently); every valence stays valid
+        // and the status line names the exocyclic double bond. Between the two C=C bonds (b1) the
+        // drawn carbons keep their doubles; next to one (b3, b5) the drawn CH2 takes the ring
+        // double bond and an added carbon stays sp3 (a tie the template order breaks).
         expect(result.refused, `bond ${bond.id}`).toBe(false);
-        expectOnlyNewRingAdded(molecule, result.fused!, bond, new Set(), { overfilled: true });
-        expect(nativeMoleculeInvalidAtomStates(result.fused!).length, `bond ${bond.id}`).toBeGreaterThan(0);
-        expect(await canonical(result.fused!)).not.toBe(naphthalene.smiles);
+        const fused = result.fused!;
+        expectExistingBondOrdersKept(molecule, fused);
+        expect(nativeMoleculeInvalidAtomStates(fused), `bond ${bond.id}`).toEqual([]);
+        expect(result.fusionWarning, `bond ${bond.id}`).toBe(fusionStatus.exocyclic);
+        const product = sp2Ends === 2 ? "C1=c2ccccc2=CCC1" : "C1=CCC2=CC=CCC2=C1";
+        expect(await canonical(fused), `bond ${bond.id}`).toBe((await canonicalOfSmiles(product)).smiles);
       }
     }
   });
@@ -339,6 +360,9 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
         : betweenDoubleBonds ? row.betweenDoubleBondsProduct : undefined;
       if (product === undefined) {
         expectExistingBondOrdersKept(molecule, fused);
+        // Job pk-b-02: every other ring C–C bond touches a C=O carbon, and the hexagon there closes
+        // through the oxygen, which the status line names.
+        expect(result.fusionWarning, `bond ${bond.id}`).toBe(fusionStatus.heteroatom);
         continue;
       }
       const smiles = await canonical(fused);
@@ -349,6 +373,9 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
       expect(fused.chemistry?.formula, context).toBe("C10H6O2");
       expect(invalidAtoms, context).toEqual([]);
       expectOnlyNewRingAdded(molecule, fused, bond);
+      // Job pk-b-02: on a C=C the ring is a benzene (no warning); between o-benzoquinone's C=C
+      // bonds both fusion carbons keep their double bond in the quinone ring, which now warns.
+      expect(result.fusionWarning, context).toBe(bond.order === "double" ? undefined : fusionStatus.exocyclic);
     }
   });
 
@@ -380,6 +407,9 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
     expect(smiles, context).toBe((await canonicalOfSmiles("C1=C2C=CC=C3CCCC(CC1)C23")).smiles);
     expect(fused.chemistry?.formula, context).toBe("C13H16");
     expectExistingBondOrdersKept(molecule, fused);
+    // Job pk-b-02: the product is unchanged, and the status line now says the alkene carbon's
+    // double bond points out of the fused ring (it used to be silent).
+    expect(result.fusionWarning, context).toBe(fusionStatus.exocyclic);
   });
 
   it("still fuses benzene onto benzene as naphthalene", async () => {
@@ -388,6 +418,7 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
       const bond = molecule.bonds[bondIndex]!;
       const result = fuse(route, document, molecule, bond);
       expect(result.refused).toBe(false);
+      expect(result.fusionWarning).toBeUndefined();
       expect(await canonical(result.fused!)).toBe((await canonicalOfSmiles("c1ccc2ccccc2c1")).smiles);
       expect(result.fused!.chemistry?.formula).toBe("C10H8");
       // Kekulé positions inside the original benzene may be re-chosen; every carbon of the
@@ -530,9 +561,12 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
     expect(await existingRingsSmiles(molecule, fused)).toBe(ringsBefore);
     expect(fused.bonds.find((bond) => bond.id === target.id)?.order).toBe("double");
     expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
+    expect(result.fusionWarning).toBeUndefined();
   });
 
-  it("keeps a dashed methylcyclopentane bridge dative when fusing onto it", () => {
+  it("keeps a dashed methylcyclopentane bridge dative when fusing onto it", async () => {
+    // Changed by job pk-b-02: the closure is performed, never refused. The dashed (coordination)
+    // bond keeps its order and style, so the ring closes through it and the status line says so.
     const { document, molecule } = fromSmiles("CC1CCCC1");
     const dashed = markBondDative(document, molecule, ringMethylBond(molecule));
     const result = fuse(route, dashed.document, dashed.molecule, dashed.dative);
@@ -540,8 +574,10 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
 
     expect(after.bonds.find((bond) => bond.id === dashed.dative.id)).toEqual(dashed.dative);
     expect(copyAsMolfile(result.document, "v3000")).toMatch(/^M  V30 \d+ 9 \d+ \d+$/m);
-    expect(result.refusal).toBe("bond-cannot-accept");
-    expect(result.document).toBe(dashed.document);
+    expect(result.refused).toBe(false);
+    expect(after.atoms.length - molecule.atoms.length).toBe(3);
+    expect(await canonical(after)).toBe((await canonicalOfSmiles("C1=CCC2CCCC2=C1")).smiles);
+    expect(result.fusionWarning).toBe(fusionStatus.dashed);
   });
 
   it("keeps dative bonds out of Kekulé re-pairing when fusing onto a covalent bond", () => {
@@ -556,11 +592,12 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
     expectExistingRingBondsKept(dashed.molecule, result.fused!);
   });
 
-  it("refuses benzene closure when it would require doubling cycloheptane ring bonds", () => {
-    // On a cycloheptane ring bond next to the methyl carbon, the hexagon lands inside the
-    // heptagon and reuses three of its bonds; its other carbons are new. A benzene there needs
-    // two of those cycloheptane bonds doubled (the old code made a [3]paracyclophane, C10H12).
-    // The cycloheptane's bond orders are protected, so the closure cannot supply a benzene.
+  it("closes benzene through the methyl when fused onto a methylcycloheptane ring bond at it", async () => {
+    // Changed by job pk-b-02 (it used to be refused): on a cycloheptane ring bond next to the
+    // methyl carbon, one side's hexagon lands inside the heptagon and would need two of its bonds
+    // doubled; the other side closes through the methyl. Both sides are ranked by the same rule,
+    // so the closure through the methyl commits: the benzo-fused heptagon, C11H14, heptagon ring
+    // bonds kept, the methyl's plain single bond raised to the new ring's double bond.
     const { document, molecule } = fromSmiles("CC1CCCCCC1");
     const methylBond = ringMethylBond(molecule);
     const methylCarbon = degree(molecule, methylBond.fromAtomId) === 1 ? methylBond.toAtomId : methylBond.fromAtomId;
@@ -568,13 +605,20 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
       isRingBond(molecule, bond) && (bond.fromAtomId === methylCarbon || bond.toAtomId === methylCarbon)
     );
     expect(targets).toHaveLength(2);
+    const product = await canonicalOfSmiles("c1ccc2c(c1)CCCCC2");
     for (const target of targets) {
       const result = fuse(route, document, molecule, target);
-      expect(result.refusal, `bond ${target.id}`).toBe("bond-cannot-accept");
-      expect(result.document).toBe(document);
+      expect(result.refused, `bond ${target.id}`).toBe(false);
+      const fused = result.fused!;
+      expect(fused.atoms.length - molecule.atoms.length).toBe(3);
+      expect(await canonical(fused), `bond ${target.id}`).toBe(product.smiles);
+      expect(fused.chemistry?.formula).toBe("C11H14");
+      expectExistingRingBondsKept(molecule, fused);
+      expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
+      expect(result.fusionWarning).toBeUndefined();
       if (route === "tool") {
         expect(applyNativeTemplateToolAtTarget(document, bondTarget(molecule, target), outsidePoint(molecule, target), "benzene"))
-          .toBe(document);
+          .not.toBe(document);
       }
     }
   });
@@ -597,6 +641,8 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
     expect(await canonical(fused)).toBe((await canonicalOfSmiles("CC1CCCC2C=CC=CN12")).smiles);
     expect(fused.chemistry?.formula).toBe("C10H15N");
     expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
+    // Job pk-b-02: the same product, and the status line now names the nitrogen.
+    expect(result.fusionWarning).toBe(fusionStatus.heteroatom);
   });
 
   it("still completes pyrene by closing a benzene onto 1H-phenalene", async () => {
@@ -612,6 +658,7 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
       expect(await canonical(result.fused!), `bond ${bond.id}`).toBe(pyrene.smiles);
       expect(result.fused!.chemistry?.formula).toBe("C16H10");
       expect(nativeMoleculeInvalidAtomStates(result.fused!)).toEqual([]);
+      expect(result.fusionWarning, `bond ${bond.id}`).toBeUndefined();
     }
     expect(closures).toBeGreaterThanOrEqual(4);
   });
@@ -634,6 +681,11 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
       expect(result.fused!.atoms.length - molecule.atoms.length).toBe(3);
       expect(result.fused!.bonds.filter(incident), `bond ${target.id}`).toEqual(before);
       expect(nativeMoleculeInvalidAtomStates(result.fused!)).toEqual([]);
+      // Job pk-b-02: an added carbon of the new ring is left without a double bond; the status
+      // line says so (it used to be silent). job-pk-b-02, master ruling (b): the shared carbons'
+      // double bonds point into the older benzenoid ring, no longer exempt, so string 4 shows (was
+      // string 6, sp3).
+      expect(result.fusionWarning, `bond ${target.id}`).toBe(fusionStatus.exocyclic);
     }
   });
 

@@ -5563,7 +5563,7 @@ export function MainWindow({
 
     const currentDocument = documentRef.current;
     const result = edit(currentDocument, target);
-    const { document: nextDocument, refusal } = "document" in result ? result : { document: result, refusal: undefined };
+    const { document: nextDocument, refusal, fusionWarning } = "document" in result ? result : { document: result, refusal: undefined, fusionWarning: undefined };
     if (nextDocument === currentDocument) {
       setStatus(refusal
         ? `Cannot add ${statusNoun} here: ${nativeTemplateFallbackReasonText(refusal)}`
@@ -5580,7 +5580,8 @@ export function MainWindow({
     setSelectedNativeMoleculePart(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(`Added ${statusNoun}`);
+    // A benzene fusion whose ring is not a benzene says so once, instead of "Added …" (job pk-b-02).
+    setStatus(fusionWarning ?? `Added ${statusNoun}`);
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const sproutAtHoveredNativeAtom = useCallback((kind: NativeAtomSproutKind, statusNoun: string) => {
@@ -18037,7 +18038,8 @@ export function MainWindow({
     templatePreviewPlanRef.current = undefined;
     setStatus(refusal
       ? `Cannot add ${nativeTemplateStatusLabel(templateId)} here: ${nativeTemplateFallbackReasonText(refusal)}`
-      : nativeTemplateStatusForApplication(templateId, target, changed, plan?.fallbackReason));
+      // A benzene fusion whose ring is not a benzene says so once (job pk-b-02).
+      : (changed ? plan?.fusionWarning : undefined) ?? nativeTemplateStatusForApplication(templateId, target, changed, plan?.fallbackReason));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit]);
 
   const startNativePlacementDrag = useCallback((
