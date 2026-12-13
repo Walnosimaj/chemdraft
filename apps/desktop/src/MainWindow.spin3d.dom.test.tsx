@@ -14,13 +14,18 @@ import { analysisFacingStructure, assertSpin3dDocumentIdentity, attachSpin3dMode
   insertNativeMolfileMolecule, normalizeCommittedDocument, spin3dModelCoordsForMolecule, validSpin3dModelFor } from "./documentWorkflow";
 import { setEngine3dTransportForTesting } from "./engine3dSidecar";
 import { createEngine3dTestTransport, type Engine3dTestReply, type Engine3dTestTransportOptions } from "./engine3dTestTransport";
-import { interactive3dPhaseLabel } from "./interactive3dStatus";
+import { interactive3dPhaseLabel, spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 import { serializeSpin3dMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
 import { medianBondLength3d, orientedOverlayScale, projectSpin } from "./interaction/spinOverlay";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
+// Records every close message the edit-close hook sets (it is batched with the action's own status).
+vi.mock("./interactive3dStatus", async original => {
+  const actual = await original<typeof import("./interactive3dStatus")>();
+  return { ...actual, spin3dViewClosedByEditStatus: vi.fn(actual.spin3dViewClosedByEditStatus) };
+});
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({ ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn() }));
@@ -100,6 +105,7 @@ describe("Spin 3D on the canvas", () => {
   };
   let actEnvironment: { had: boolean; value?: boolean };
   beforeEach(() => {
+    vi.mocked(spin3dViewClosedByEditStatus).mockClear();
     actEnvironment = { had: "IS_REACT_ACT_ENVIRONMENT" in globalThis, value: (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT };
     (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = true;
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
@@ -130,6 +136,7 @@ describe("Spin 3D on the canvas", () => {
 
   const page = () => container.querySelector<HTMLElement>(".page")!;
   const status = () => container.querySelector("[data-status-message]")?.textContent;
+  const closeStatuses = () => vi.mocked(spin3dViewClosedByEditStatus).mock.results.map(result => result.value as string);
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
   const command = (commandId: string) => act(async () =>
@@ -535,7 +542,7 @@ describe("Spin 3D on the canvas", () => {
       await command(commandId);
       expect(overlay()).toBeNull();
       await act(async () => { await Promise.resolve(); });
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
       expect(snapshot().pages).not.toEqual(before.pages);
       expect(handles()).toEqual(shown);
       await command("edit.undo");
@@ -554,7 +561,7 @@ describe("Spin 3D on the canvas", () => {
       expect(overlay()).toBeNull();
       await act(async () => { await Promise.resolve(); });
       // A typed entry changes nothing yet: no reason clause (round 5).
-      expect(status()).toContain("Spin 3D closed without flattening.");
+      expect(closeStatuses()).toEqual(["Spin 3D closed without flattening."]);
       expect(status()).not.toContain(CLOSED);
       const popover = container.querySelector("[data-rotation-input-popover]");
       expect(popover).not.toBeNull();
@@ -781,7 +788,7 @@ describe("Spin 3D on the canvas", () => {
       await command("layout.flipHorizontal");
       expect(overlay()).toBeNull();
       await act(async () => { await Promise.resolve(); });
-      expect(status()).toContain("Interactive 3D closed without flattening: the drawing changed");
+      expect(closeStatuses()).toContain("Interactive 3D closed without flattening: the drawing changed");
       expect(status()).not.toContain("Spin 3D closed");
       expect(snapshot().pages).not.toEqual(before.pages);
       await command("edit.undo");

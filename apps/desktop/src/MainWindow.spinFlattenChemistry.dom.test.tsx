@@ -14,8 +14,14 @@ import {
   attachSpin3dModelFromConformer, createNativeTextObject, createPhase4Document, getSelectedMolecule, insertNativeMolfileMolecule
 } from "./documentWorkflow";
 import { quatFromAxisAngle, type Vec3 } from "./interaction/rotation3d";
+import { spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
+// Records every close message the edit-close hook sets (it is batched with the action's own status).
+vi.mock("./interactive3dStatus", async original => {
+  const actual = await original<typeof import("./interactive3dStatus")>();
+  return { ...actual, spin3dViewClosedByEditStatus: vi.fn(actual.spin3dViewClosedByEditStatus) };
+});
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({
   ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn()
@@ -75,6 +81,7 @@ describe("Spin 3D flatten chemistry refusals", () => {
   });
   afterAll(resetRdkitForTesting);
   beforeEach(() => {
+    vi.mocked(spin3dViewClosedByEditStatus).mockClear();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     vi.stubGlobal("CSS", { escape: (value: string) => value });
@@ -92,6 +99,7 @@ describe("Spin 3D flatten chemistry refusals", () => {
   });
 
   const status = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+  const closeStatuses = () => vi.mocked(spin3dViewClosedByEditStatus).mock.results.map(result => result.value as string);
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
 
@@ -284,7 +292,7 @@ describe("Spin 3D flatten chemistry refusals", () => {
 
       await command("structure.cleanup2d");
       await waitRendered(() => expect(status()).toMatch(/^Cleaned up/));
-      expect(status()).toContain("Spin 3D closed without flattening: the drawing changed");
+      expect(closeStatuses()).toContain("Spin 3D closed without flattening: the drawing changed");
       expect(status()).not.toContain("Couldn't flatten");
       expect(overlay()).toBeNull();
       const cleaned = snapshot();

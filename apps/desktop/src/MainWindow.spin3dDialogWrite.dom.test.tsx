@@ -17,12 +17,18 @@ import { dialogEnvelope, type DialogMessage, type DialogSnapshot } from "./dialo
 import { arrangeSelectedDocumentObjects, attachSpin3dModelFromConformer, createNativeSingleBondMolecule, createPhase4Document,
   selectDocumentObjects } from "./documentWorkflow";
 import { quatFromAxisAngle } from "./interaction/rotation3d";
+import { spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
 const native = vi.hoisted(() => ({ receive: undefined as ((delivery: DialogDelivery) => void) | undefined,
   snapshot: undefined as DialogSnapshot | undefined, publish: vi.fn(), close: vi.fn() }));
+// Records every close message the edit-close hook sets (it is batched with the action's own status).
+vi.mock("./interactive3dStatus", async original => {
+  const actual = await original<typeof import("./interactive3dStatus")>();
+  return { ...actual, spin3dViewClosedByEditStatus: vi.fn(actual.spin3dViewClosedByEditStatus) };
+});
 vi.mock("./dialogs/dialogTransport", () => ({ nativeDialogTransport: {
   subscribe: async (receive: typeof native.receive) => { native.receive = receive; return () => { native.receive = undefined; }; },
   open: async (snapshot: DialogSnapshot) => {
@@ -78,6 +84,7 @@ describe.each(["macos", "windows"] as const)("a dialog write while Spin 3D is op
     has: Element.prototype.hasPointerCapture
   };
   beforeEach(() => {
+    vi.mocked(spin3dViewClosedByEditStatus).mockClear();
     Element.prototype.setPointerCapture = () => {};
     Element.prototype.releasePointerCapture = () => {};
     Element.prototype.hasPointerCapture = () => false;
@@ -115,6 +122,7 @@ describe.each(["macos", "windows"] as const)("a dialog write while Spin 3D is op
   });
 
   const status = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+  const closeStatuses = () => vi.mocked(spin3dViewClosedByEditStatus).mock.results.map(result => result.value as string);
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
   const command = (commandId: string) => act(async () =>
@@ -161,7 +169,7 @@ describe.each(["macos", "windows"] as const)("a dialog write while Spin 3D is op
     await spacingDialogSave();
     expect(svg.isConnected).toBe(false);
     expect(overlay()).toBeNull();
-    expect(status()).toContain(CLOSED);
+    expect(closeStatuses()).toContain(CLOSED);
     const withSpin = snapshot();
     expect(withSpin.pages).not.toEqual(before.pages);
     expect(withSpin.pages[0].objects.find(object => object.id === spunId)).not.toEqual(

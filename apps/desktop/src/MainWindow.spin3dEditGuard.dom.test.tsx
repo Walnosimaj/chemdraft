@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // Design C (spinhandle round 4): while the Spin 3D overlay is open every edit lands, as it does without Spin, and
 // Spin gives way to it. A write that replaces the spun molecule closes the overlay first, without flattening
-// (`installDocumentHistory`), and says "Spin 3D closed without flattening: the drawing changed", joined to the
-// action's own status. An edit elsewhere leaves Spin open. Flatten's own commit is exempt, also after the
+// (`installDocumentHistory`), and says "Spin 3D closed without flattening: the drawing changed" at once (the
+// action's own later status may replace it, and it never reaches a later unrelated status). An edit elsewhere leaves Spin open. Flatten's own commit is exempt, also after the
 // page-size question. Spin's own controls (Undo, Redo and Escape cancel; a click outside flattens; a drag
 // rotates) and the commands that change nothing keep working. On macOS and Windows (the shortcutPlatform prop:
 // the command modifier is Meta on macOS, Ctrl on Windows).
@@ -21,6 +21,7 @@ import { readClipboardPayload, writeClipboardText } from "./clipboard";
 import { moleculeStructureBondColorCommandId, objectCustomColorCommandId } from "./commands";
 import { attachSpin3dModelFromConformer, createPhase4Document, getSelectedMolecule, insertNativeMolfileMolecule } from "./documentWorkflow";
 import { quatFromAxisAngle } from "./interaction/rotation3d";
+import { spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 import { setNativePromptProvider } from "./nativePrompt";
 import { ANALYSIS_WINDOW_ACTION_EVENT } from "./plugins/panelBridge";
 import { commitUserEditForTests } from "./testing/userEditCommit";
@@ -32,6 +33,12 @@ const hoisted = vi.hoisted(() => ({
   runtime: undefined as import("./plugins/createPluginRuntime").DesktopPluginRuntime | undefined,
   selectionWarning: undefined as string | undefined
 }));
+// Records every close message the edit-close hook sets: it is set in the same batch as the action's own
+// status, so the status line itself may never show it.
+vi.mock("./interactive3dStatus", async original => {
+  const actual = await original<typeof import("./interactive3dStatus")>();
+  return { ...actual, spin3dViewClosedByEditStatus: vi.fn(actual.spin3dViewClosedByEditStatus) };
+});
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({
   ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn(), readClipboardPayload: vi.fn()
@@ -156,6 +163,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     document.body.append(container);
     root = createRoot(container);
     statusLog = [];
+    vi.mocked(spin3dViewClosedByEditStatus).mockClear();
   });
   afterEach(async () => {
     observer?.disconnect();
@@ -178,6 +186,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
   });
 
   const status = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+  const closeStatuses = () => vi.mocked(spin3dViewClosedByEditStatus).mock.results.map(result => result.value as string);
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
   const canvas = () => container.querySelector<HTMLElement>(".canvas-region")!;
@@ -326,7 +335,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     await settle();
     const withSpin = snapshot();
     expect(svg.isConnected).toBe(false);
-    expect(status()).toContain(CLOSED);
+    expect(closeStatuses()).toContain(CLOSED);
     expect(status()).not.toBe(ROUND3_REFUSAL);
     // The selection frame comes back with the overlay gone (item 10), unless the edit removed the molecule.
     if (onlyMolecule(withSpin) && withSpin.selection.objectIds.length) expect(handlesShown()).toBe(true);
@@ -384,7 +393,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       await act(async () => { port.push(tabId, before, recolor(before, "#ff0000"), "Assistant edit", guardWithWriteBase(port.writeBase?.(tabId))); });
       expect(overlay()).toBeNull();
       await settle();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
       await act(async () => { port.amend(tabId, recolor(snapshot(), "#00ff00"), "Assistant edit", guardWithWriteBase(port.writeBase?.(tabId))); });
       await act(async () => { port.amend(tabId, recolor(snapshot(), BLUE), "Assistant edit", guardWithWriteBase(port.writeBase?.(tabId))); });
       expect(onlyMolecule(snapshot())!.style.bondColor).toBe(BLUE);
@@ -416,7 +425,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       expect(overlay()).toBeNull();
       expect(onlyMolecule(snapshot())!.style.bondColor).toBe(BLUE);
       await settle();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
       await act(async () => pointer(svg, "pointerup", start.x + 40, start.y + 25));
       await command("edit.undo");
       expect(snapshot().pages).toEqual(before.pages);
@@ -437,7 +446,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       expect(overlay()).toBeNull();
       expect(snapshot().pages).toEqual(before.pages);
       await settle();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
     });
   });
 
@@ -503,7 +512,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     });
     await settle(20);
     expect(overlay()).toBeNull();
-    expect(status()).toContain(CLOSED);
+    expect(closeStatuses()).toContain(CLOSED);
     expect(status()).not.toMatch(/^Flattened /);
     expect(onlyMolecule(snapshot())!.atoms).toEqual(onlyMolecule(before)!.atoms);
     expect(onlyMolecule(snapshot())!.style.bondColor).toBe(BLUE);
@@ -689,7 +698,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
 
   // Validate Selection is not a non-edit: a valid structure gets its analysis written onto the molecule as an
   // Undo step (`applyAnalysisToSelectedMolecule`), which flatten would refuse as stale. So it runs, lands, and
-  // closes Spin 3D, and its own result stays on the status line beside the closed message.
+  // closes Spin 3D, and its own result replaces the closed message on the status line.
   it("Validate Selection runs, writes its analysis and closes Spin 3D, keeping its own status", async () => {
     await mount();
     const svg = await openSpin();
@@ -698,8 +707,8 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     await changedFrom(before);
     await settle();
     expect(svg.isConnected).toBe(false);
-    expect(status()).toContain(CLOSED);
-    expect(status().replace(CLOSED, "").trim().length).toBeGreaterThan(0);
+    expect(closeStatuses()).toContain(CLOSED);
+    expect(status().trim().length).toBeGreaterThan(0);
     expect(statusLog.some(text => text.includes(STALE))).toBe(false);
     await command("edit.undo");
     expect(snapshot().pages).toEqual(before.pages);
@@ -754,7 +763,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     await palette(PALETTE_COMMAND_COMMIT_EVENT, commandId);
     await settle();
     expect(overlay()).toBeNull();
-    expect(status()).toContain(CLOSED);
+    expect(closeStatuses()).toContain(CLOSED);
     expect(snapshot().pages).not.toEqual(before.pages);
     await command("edit.undo");
     expect(snapshot().pages).toEqual(before.pages);
@@ -801,8 +810,8 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       });
     }
 
-    // N1: the close reason survives a status the action sets later than the write.
-    it("a plugin write that asks the page-size question keeps its own status and the close message", async () => {
+    // The close message is set at the write; the action's own later status may replace it (accepted for 1.2.5).
+    it("a plugin write that asks the page-size question lands and closes Spin 3D with the close message", async () => {
       await mount();
       registerMover();
       const pending: Array<(choice: string) => void> = [];
@@ -824,11 +833,11 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
         expect(snapshot().pages[0].width).toBeGreaterThan(before.pages[0].width);
         expect(overlay()).toBeNull();
         expect(status()).toContain("Spin Mover");
-        expect(status()).toContain(CLOSED);
+        expect(closeStatuses()).toContain(CLOSED);
       } finally { restore(); }
     });
 
-    it("a plugin command that ends with warnings keeps the warning and the close message", async () => {
+    it("a plugin command that ends with warnings lands, closes Spin 3D with the close message and shows the warning", async () => {
       await mount();
       registerMover();
       hoisted.selectionWarning = WARNING;
@@ -842,10 +851,10 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
         expect(status()).toContain(WARNING);
       });
       expect(overlay()).toBeNull();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
     });
 
-    it("a plugin command that writes and then fails keeps the failure and the close message", async () => {
+    it("a plugin command that writes and then fails closes Spin 3D with the close message and shows the failure", async () => {
       await mount();
       registerMover();
       await openSpin();
@@ -857,10 +866,10 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
         expect(status()).toContain("the second step broke");
       });
       expect(overlay()).toBeNull();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
     });
 
-    it("a status set before the write is kept with the close message", async () => {
+    it("the close message shows at once and never reaches a later unrelated status or another tab", async () => {
       await mount();
       await openSpin();
       await act(async () => {
@@ -868,12 +877,16 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       });
       await settle();
       expect(overlay()).toBeNull();
-      expect(status()).toContain(CLOSED);
-      // The next unrelated status after user input stands alone.
-      await keyDown("Shift");
+      expect(status()).toBe(CLOSED);
+      // No user input in between: the next unrelated status stands alone.
       await command("page.setOrientation.landscape");
       await settle();
       expect(status()).not.toContain(CLOSED);
+      const logged = statusLog.length;
+      await command("document.new");
+      await settle(20);
+      expect(status()).not.toContain(CLOSED);
+      expect(statusLog.slice(logged).some(text => text.includes(CLOSED))).toBe(false);
     });
 
     // N2: a tab switch with a typed rotation previewing on the spun molecule cancels Spin as a tab switch.
@@ -922,7 +935,7 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
       expect(undone).toBe(true);
       expect(overlay()).toBeNull();
       await settle();
-      expect(status()).toContain(CLOSED);
+      expect(closeStatuses()).toContain(CLOSED);
     });
 
     // H1: a Spin session cancelled while flatten's page-size question is open never commits.
