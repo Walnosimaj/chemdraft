@@ -95,15 +95,65 @@ describe.each(["macos", "windows"] as const)("script buttons follow the caret (%
     await h.type("O");
     expect(runs()).toEqual([["H", "normal"], ["2", "subscript"], ["O", "normal"]]);
     expect(lit()).toBe("normal");
-    // Back to just after the 2 (a typed character there takes the run it lands in, else the one
-    // before it): the O follows, so normal. Just before the 2, the 2's run: subscript.
+    // Word's rule: a typed character takes the style of the letter to the LEFT of the caret (the
+    // right letter only at offset 0 or after a line break). Just after the 2, that is the
+    // subscript 2; just after the H, the H, so normal. (The old rule followed the letter to the
+    // right: just before the 2 it showed subscript, just after the 2 it showed the O's normal.)
     await nativeMove(2, "ArrowLeft");
-    expect(lit()).toBe("normal");
-    await nativeMove(1, "ArrowLeft");
     expect(lit()).toBe("subscript");
-    // And one click there turns it off for typing, with the button off.
+    await nativeMove(1, "ArrowLeft");
+    expect(lit()).toBe("normal");
+    // At offset 0 there is no letter to the left: the right letter, the H, so normal.
+    await nativeMove(0, "ArrowLeft");
+    expect(lit()).toBe("normal");
+    // And one click just after the 2 turns it off for typing, with the button off.
+    await nativeMove(2, "ArrowRight");
+    expect(lit()).toBe("subscript");
     await command("text.script.subscript");
     expect(lit()).toBe("normal");
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("lights the button of the letter to the left of the caret (H, x2, 2, Left)", async () => {
+    // The ChemDraft 1.2.5 repro: after H2 with the caret moved Left of the 2, the x2 button used to
+    // stay lit and the next letter came out subscript. Word styles typing by the letter to the left.
+    await h.mount("H", { width: 200, mode: "auto" });
+    await nativeMove(1, "End");
+    await command("text.script.subscript");
+    await h.type("2");
+    expect(lit()).toBe("subscript");
+    await nativeMove(1, "ArrowLeft");
+    expect(lit()).toBe("normal");
+    await h.type("O");
+    expect(h.object().text).toBe("HO2");
+    expect(runs()).toEqual([["HO", "normal"], ["2", "subscript"]]);
+    expect(lit()).toBe("normal");
+    // Right of the 2 again: the left letter is the subscript 2.
+    await nativeMove(3, "ArrowRight");
+    expect(lit()).toBe("subscript");
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("at offset 0 the button shows the first letter's script", async () => {
+    await h.mount("H", { width: 200, mode: "auto" });
+    await nativeMove(1, "End");
+    await command("text.script.subscript");
+    await h.type("2");
+    await nativeMove(0, "Home");
+    expect(lit()).toBe("normal");
+    // Offset 0 of a box that starts subscript: the right letter, so subscript.
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(1, 2);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    await command("text.script.subscript"); // 2 back to normal
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(0, 1);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    await command("text.script.subscript"); // H to subscript
+    await nativeMove(0, "Home");
+    expect(lit()).toBe("subscript");
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("shows the selection's script for a range, and the box's own script once editing ends", async () => {
