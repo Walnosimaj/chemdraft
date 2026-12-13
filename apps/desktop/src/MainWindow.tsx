@@ -25100,7 +25100,17 @@ export function MainWindow({
                         metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey })}
                       onFinish={finishTableCellEdit} onDraftChange={markDocumentDirty}
                       onHistoryCommand={restoreDocumentHistory} onError={setStatus}
-                      onOutsidePress={() => tabHoverRollbackRef.current()}
+                      onOutsidePress={() => {
+                        tabHoverRollbackRef.current();
+                        // The press that ends the draft commits it and renders that at once (`flushSync`), so the
+                        // handlers this press reaches next read the committed table, never the one their last
+                        // render closed over: a column edge pressed here starts its drag from the committed table,
+                        // where it used to start from the old one and be ended by the table change as soon as the
+                        // commit rendered (no preview, nothing committed on release;
+                        // table-column-drag-no-hold-windows). The editor's own commit that follows finds it closed.
+                        // While composing, `commit` leaves the draft open and the editor defers the commit as before.
+                        flushSync(() => { tableCellEditorRef.current?.commit(); });
+                      }}
                       refusesPress={event => event.target instanceof Node &&
                         Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
                   </>;
