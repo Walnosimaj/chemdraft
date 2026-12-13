@@ -11,6 +11,10 @@
 //! gate has started its process or open before the invalidation returns. An arm can only be
 //! dropped once no `Submission` holds it, so dropping one never races a launch.
 //!
+//! An assistant click is armed only for a tool call the native MCP session recorded
+//! (`State::arm_assistant_call`), and like its deadline, that call being unanswered is part of the
+//! click's liveness (`ToolCallLife`, a leaf check). When the call ends the click is also retired.
+//!
 //! A launch holds the gate for its liveness and install checks and process or open start (`Command::spawn`, and
 //! on Windows attaching the job and resuming the suspended child). No receipt, output or exit is
 //! waited for inside it: a child whose job or resume fails is killed there without a wait and
@@ -38,6 +42,7 @@
 //! acquired within the final install check and launch. No code inside the gates waits on the main thread.
 
 use super::{
+    super::assistant_mcp::session::ToolCallLife,
     catalog::{InstallRevision, Plugin},
     consent::{Row, Store},
     endpoint::CandidateOutputs,
@@ -148,6 +153,9 @@ impl MenuInvocation {
 struct AssistantRequest {
     id: String,
     revision: InstallRevision,
+    /// The assistant tool call the native MCP session recorded for this handoff. The arm is live
+    /// only while that call is.
+    call: ToolCallLife,
 }
 
 pub(super) struct Arm {
@@ -181,6 +189,15 @@ enum Stage {
 
 pub(super) struct Submission(pub(super) Arc<Arm>);
 
+/// What the host asks for when it arms an assistant handoff: the plugin whose shared tool hands
+/// off, the assistant request, the relay id naming the tool, and the tool's time budget.
+pub(super) struct AssistantArm<'a> {
+    pub plugin_id: &'a str,
+    pub request_id: &'a str,
+    pub invocation_id: &'a str,
+    pub timeout: Duration,
+}
+
 impl State {
     /// Arms a menu click, unless arming is closed or `closing` (a committed quit, or the app
     /// shutting down) says it should be. Both are checked under the arms lock together with the
@@ -212,15 +229,23 @@ impl State {
         Ok(Some(arm))
     }
 
-    pub(super) fn arm_assistant(
+    /// Arms an assistant handoff, which must be bound to a tool call the native MCP session
+    /// recorded: `claim` receives the tool named by `invocation_id` and returns that call's
+    /// lifetime, or refuses. It runs last, under the arms lock, so an arming refused for any other
+    /// reason never spends the recorded call. The arm ends when the call does.
+    pub(super) fn arm_assistant_call(
         &self,
-        plugin: &str,
-        request_id: &str,
-        invocation_id: &str,
+        request: &AssistantArm,
         now: Instant,
-        timeout: Duration,
         admit: impl FnOnce() -> Result<InstallRevision, String>,
-    ) -> Result<MenuInvocation, String> {
+        claim: impl FnOnce(&str) -> Result<ToolCallLife, String>,
+    ) -> Result<(MenuInvocation, ToolCallLife), String> {
+        let &AssistantArm {
+            plugin_id: plugin,
+            request_id,
+            invocation_id,
+            timeout,
+        } = request;
         let tool =
             assistant_tool_name(invocation_id).ok_or("Invalid assistant handoff invocation.")?;
         if request_id.is_empty()
@@ -243,26 +268,55 @@ impl State {
             return Err("The assistant handoff plugin is unavailable in the native menu.".into());
         }
         let arms = &mut registry.active;
+        if Self::confirmation_pending(arms, plugin, request_id, tool, now) {
+            return Err(ASSISTANT_BUSY.into());
+        }
+        let command = format!("{ASSISTANT_PREFIX}{invocation_id}");
+        let key = (plugin.to_owned(), Some(invocation_id.to_owned()));
+        if arms.contains_key(&key) {
+            return Err("The assistant handoff invocation is already armed.".into());
+        }
+        let call = claim(tool)?;
         let arm = Arc::new(Arm::new(
-            &format!("{ASSISTANT_PREFIX}{invocation_id}"),
+            &command,
             nonce,
             now + timeout,
             Some(AssistantRequest {
                 id: request_id.into(),
                 revision,
+                call: call.clone(),
             }),
         ));
         let invocation = arm.invocation(plugin);
-        if Self::confirmation_pending(arms, plugin, request_id, tool, now) {
-            return Err(ASSISTANT_BUSY.into());
-        }
-        let key = invocation.key();
-        if arms.contains_key(&key) {
-            return Err("The assistant handoff invocation is already armed.".into());
-        }
+        debug_assert!(invocation.key() == key);
         arm.claimed.set(()).unwrap();
         arms.insert(key, arm);
-        Ok(invocation)
+        Ok((invocation, call))
+    }
+
+    /// An assistant arm whose tool call never ends, for tests of what follows the binding.
+    #[cfg(test)]
+    pub(super) fn arm_assistant(
+        &self,
+        plugin: &str,
+        request_id: &str,
+        invocation_id: &str,
+        now: Instant,
+        timeout: Duration,
+        admit: impl FnOnce() -> Result<InstallRevision, String>,
+    ) -> Result<MenuInvocation, String> {
+        self.arm_assistant_call(
+            &AssistantArm {
+                plugin_id: plugin,
+                request_id,
+                invocation_id,
+                timeout,
+            },
+            now,
+            admit,
+            |_| Ok(ToolCallLife::unending()),
+        )
+        .map(|(invocation, _)| invocation)
     }
 
     fn confirmation_pending(
@@ -280,6 +334,7 @@ impl State {
                     .is_some_and(|request| request.id == request_id)
                 && assistant_command_tool(&arm.command) == Some(tool)
                 && now < arm.expires
+                && arm.call_live()
                 && matches!(
                     *arm.stage.lock().unwrap(),
                     Stage::Pending {
@@ -443,7 +498,7 @@ impl State {
             .filter(|arm| {
                 Self::matches(arm, invocation)
                     && arm.claimed.get().is_some()
-                    && (!arm.is_assistant() || now < arm.expires)
+                    && (!arm.is_assistant() || (now < arm.expires && arm.call_live()))
             })
             .ok_or_else(|| refused_arm("capability call has no matching active dispatch"))?;
         if !writing {
@@ -583,8 +638,9 @@ impl Arm {
             let gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
             (matches!(*stage, Stage::Ready | Stage::Pending { .. })
                 && !*self.invalidated.borrow()
-                && Instant::now() < self.expires)
-                .then_some((stage, gate))
+                && Instant::now() < self.expires
+                && self.call_live())
+            .then_some((stage, gate))
         })
     }
 
@@ -651,7 +707,16 @@ impl Arm {
     }
 
     fn live(&self) -> bool {
-        !*self.invalidated.borrow() && (!self.is_assistant() || now() < self.expires)
+        !*self.invalidated.borrow()
+            && (!self.is_assistant() || (now() < self.expires && self.call_live()))
+    }
+
+    /// For an assistant arm, whether the tool call it is bound to is still unanswered. Always true
+    /// for a menu click.
+    fn call_live(&self) -> bool {
+        self.assistant_request
+            .as_ref()
+            .is_none_or(|request| request.call.is_live())
     }
 
     pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
@@ -689,7 +754,9 @@ impl Arm {
     pub(super) fn submit(self: &Arc<Self>, now: Instant) -> Result<Submission, String> {
         let mut state = self.stage.lock().unwrap();
         match *state {
-            Stage::Ready if now < self.expires && !*self.invalidated.borrow() => {
+            Stage::Ready
+                if now < self.expires && !*self.invalidated.borrow() && self.call_live() =>
+            {
                 *state = Stage::Pending {
                     shown: false,
                     confirming: false,

@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const pluginId = "org.chemdraft.handoff.crystalBuilder";
 const requestId = "request-one";
 const invocationId = "invocation-one";
-const input = { pluginId, requestId, invocationId, timeoutMs: 600_000 };
+const input = { pluginId, requestId, invocationId, timeoutMs: 600_000, mcpSessionId: "session-one", mcpRequestId: "7" };
 const token = { pluginId, commandId: "assistant:invocation-one", nonce: "0123456789abcdef0123456789abcdef" };
 
 describe("assistant handoff native relay", () => {
@@ -26,7 +26,10 @@ describe("assistant handoff native relay", () => {
     vi.mocked(invoke).mockResolvedValueOnce(token);
     expect(getAssistantToolHandoffInvocation(input)).toBeUndefined();
     await armAssistantToolHandoff(input);
-    expect(invoke).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: { phase: "arm", ...input } });
+    // The native session's ids for the tool call travel with the arm request, for Rust to check against its record.
+    expect(invoke).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: {
+      phase: "arm", pluginId, requestId, invocationId, timeoutMs: 600_000, mcpSessionId: "session-one", mcpRequestId: "7"
+    } });
     expect(getAssistantToolHandoffInvocation(input)).toEqual(token);
     expect(getAssistantToolHandoffInvocation({ ...input, invocationId: "another" })).toBeUndefined();
     expect(getAssistantToolHandoffInvocation({ ...input, pluginId: "another" })).toBeUndefined();

@@ -432,12 +432,10 @@ async fn forward(
         if session.closed.load(Ordering::SeqCst) {
             return rpc(protocol::error(id, -32000, "ChemDraft session closed"));
         }
+        // Recorded, tool name included, before the host is told about the call.
         pending.insert(
             request_id.clone(),
-            Pending {
-                rpc_id: id.clone(),
-                answer,
-            },
+            Pending::new(id.clone(), answer, method, &params),
         );
     }
     let _guard = PendingGuard {

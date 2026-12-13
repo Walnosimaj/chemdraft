@@ -19,6 +19,83 @@ pub trait BridgeSink: Send + Sync {
 pub(super) struct Pending {
     pub rpc_id: Value,
     pub answer: oneshot::Sender<Result<McpBridgeResponse, String>>,
+    /// The tool a `tools/call` named, recorded before the host is told about the call.
+    tool: Option<String>,
+    /// Whether an app handoff has been bound to this call (`claim_tool_call`); at most one is.
+    handoff_claimed: bool,
+    /// Dropped with this entry, however the call ends (an answer, a cancellation, a timeout, a
+    /// disconnected caller, or the session closing), which ends every `ToolCallLife` from it.
+    life: watch::Sender<()>,
+}
+
+impl Pending {
+    pub fn new(
+        rpc_id: Value,
+        answer: oneshot::Sender<Result<McpBridgeResponse, String>>,
+        method: &str,
+        params: &Value,
+    ) -> Self {
+        Self {
+            rpc_id,
+            answer,
+            tool: (method == "tools/call")
+                .then(|| {
+                    params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .flatten(),
+            handoff_claimed: false,
+            life: watch::channel(()).0,
+        }
+    }
+}
+
+/// The lifetime of one recorded `tools/call`: live until the session stops waiting for that call's
+/// answer, whichever way it ends.
+#[derive(Clone)]
+pub(crate) struct ToolCallLife(watch::Receiver<()>);
+
+impl ToolCallLife {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.has_changed().is_ok()
+    }
+
+    /// Resolves once the call has ended.
+    pub(crate) async fn ended(self) {
+        let mut life = self.0;
+        // Nothing is ever sent; the channel only closes when the recorded call ends.
+        while life.changed().await.is_ok() {}
+    }
+
+    /// A lifetime that never ends, for tests that exercise a handoff past its binding.
+    #[cfg(test)]
+    pub(crate) fn unending() -> Self {
+        static HELD: OnceLock<watch::Sender<()>> = OnceLock::new();
+        Self(HELD.get_or_init(|| watch::channel(()).0).subscribe())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClaimError {
+    UnknownSession,
+    /// The session belongs to the plugin that would hand off; its own shared tools are never in
+    /// its catalog.
+    SamePlugin,
+    /// No unanswered `tools/call` with this id and tool name is recorded in the session.
+    NoRecordedCall,
+    /// The recorded call already backs an app handoff.
+    AlreadyClaimed,
+}
+
+impl ClaimError {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::AlreadyClaimed => "This assistant tool call already started an app handoff.",
+            _ => "Assistant app handoff requires the assistant's own tool call.",
+        }
+    }
 }
 
 pub(super) struct Session {
@@ -370,6 +447,49 @@ pub(crate) fn bind_session(
     manager().bind(session_id, plugin_id, run_id)
 }
 
+impl SessionManager {
+    /// Binds one app handoff to a `tools/call` this session recorded and has not answered yet: the
+    /// same request id and tool name, in a session that belongs to a plugin other than `owner`,
+    /// the plugin whose shared tool hands off. Each recorded call backs at most one handoff, and
+    /// the returned lifetime ends with the call.
+    pub(crate) fn claim_tool_call(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        owner: &str,
+        tool: &str,
+    ) -> Result<ToolCallLife, ClaimError> {
+        let session = self.lookup(session_id).ok_or(ClaimError::UnknownSession)?;
+        if session.plugin_id == owner {
+            return Err(ClaimError::SamePlugin);
+        }
+        let mut pending = session.pending.lock().unwrap();
+        // Close drains every pending call under this lock after marking the session closed.
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(ClaimError::UnknownSession);
+        }
+        let call = pending
+            .get_mut(request_id)
+            .filter(|call| call.tool.as_deref() == Some(tool))
+            .ok_or(ClaimError::NoRecordedCall)?;
+        if std::mem::replace(&mut call.handoff_claimed, true) {
+            return Err(ClaimError::AlreadyClaimed);
+        }
+        Ok(ToolCallLife(call.life.subscribe()))
+    }
+}
+
+/// See `SessionManager::claim_tool_call`. Only native code reaches this; the webview supplies the
+/// ids, and the session's own records decide whether they name a live call.
+pub(crate) fn claim_tool_call(
+    session_id: &str,
+    request_id: &str,
+    owner: &str,
+    tool: &str,
+) -> Result<ToolCallLife, ClaimError> {
+    manager().claim_tool_call(session_id, request_id, owner, tool)
+}
+
 /// Native HTTP and lifecycle tests can exercise a real catalog without a listening socket.
 #[cfg(test)]
 pub(super) fn memory_session(
@@ -397,6 +517,79 @@ pub(super) fn memory_session(
         .sessions
         .insert(session.id.clone(), session.clone());
     (manager, session)
+}
+
+/// A session holding tool calls recorded as `forward` records them, for app handoff tests.
+#[cfg(test)]
+pub(crate) struct RecordedCalls {
+    pub manager: Arc<SessionManager>,
+    session: Arc<Session>,
+}
+
+#[cfg(test)]
+impl RecordedCalls {
+    /// A live session that belongs to `requester`, the plugin whose assistant makes the calls.
+    pub(crate) fn new(requester: &str) -> Self {
+        struct Quiet;
+        impl BridgeSink for Quiet {
+            fn send(&self, _: McpBridgeRequest) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let manager = Arc::new(SessionManager::default());
+        let session = Arc::new(Session {
+            id: "recorded-session".into(),
+            plugin_id: requester.into(),
+            token: "rust-only".into(),
+            sink: Arc::new(Quiet),
+            catalog: SessionCatalog::default(),
+            initialized: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            pending: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(4)),
+            sequence: AtomicU64::new(1),
+            bound_run: Mutex::new(None),
+        });
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(session.id.clone(), session.clone());
+        Self { manager, session }
+    }
+
+    /// Records an unanswered `tools/call` of `tool`, as the session does before telling the host.
+    pub(crate) fn record(&self, request_id: &str, tool: &str) {
+        let (answer, _) = oneshot::channel();
+        self.session.pending.lock().unwrap().insert(
+            request_id.into(),
+            Pending::new(
+                serde_json::json!(request_id),
+                answer,
+                "tools/call",
+                &serde_json::json!({"name": tool}),
+            ),
+        );
+    }
+
+    /// Ends a recorded call, as an answer, a cancellation or a timeout does.
+    pub(crate) fn end(&self, request_id: &str) {
+        let ended = self.session.pending.lock().unwrap().remove(request_id);
+        assert!(ended.is_some(), "no recorded call {request_id}");
+    }
+
+    /// `claim_tool_call` on this session, with the refusal the endpoint reports.
+    pub(crate) fn claim(
+        &self,
+        request_id: &str,
+        owner: &str,
+        tool: &str,
+    ) -> Result<ToolCallLife, String> {
+        self.manager
+            .claim_tool_call(&self.session.id, request_id, owner, tool)
+            .map_err(|error| error.message().to_owned())
+    }
 }
 
 #[cfg(test)]

@@ -446,11 +446,14 @@ describe("shared assistant tools", () => {
         }
       }), ["apps.handoff", "native.execute"]);
       const { sessionId, requestId } = await s.open();
-      const response = await s.call(sessionId, "build_framework", { invocationId: "untrusted" }).response();
+      const pending = s.call(sessionId, "build_framework", { invocationId: "untrusted" });
+      const response = await pending.response();
       expect(response).toMatchObject({ result: success ? result : { isError: true, content: [{ text: "Build failed" }] } });
       expect(order).toEqual(["arm", "handler", "disarm"]);
       const { invocationId } = arming.armAssistantToolHandoff.mock.calls[0]![0];
-      expect(arming.armAssistantToolHandoff).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 120_000 });
+      // The arm names the native MCP session's record of this very call.
+      expect(arming.armAssistantToolHandoff).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 120_000,
+        mcpSessionId: sessionId, mcpRequestId: pending.requestId });
       expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledExactlyOnceWith({ pluginId: crystalBuilder.id, invocationId });
       if (success) expect(s.transport).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, invocationId },
         "sendFile", expect.anything());
@@ -605,13 +608,15 @@ describe("shared assistant tools", () => {
       expect(await s.bridge(sessionId, "tools/list").response()).toMatchObject({ result: { tools: expect.arrayContaining([
         expect.objectContaining({ name: "build_framework", description: "[Crystal Builder] Run build_framework." })
       ]) } });
-      expect(await s.call(sessionId, "build_framework").response()).toEqual({ result });
+      const built = s.call(sessionId, "build_framework");
+      expect(await built.response()).toEqual({ result });
       expect(handler).toHaveBeenCalledOnce();
       expect(confirm).toHaveBeenCalledOnce();
       expect(launchOutput).toHaveBeenCalledOnce();
       expect(invocationId).toMatch(/^build_framework-/);
       expect(native).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: {
-        phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 600_000
+        phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 600_000,
+        mcpSessionId: sessionId, mcpRequestId: built.requestId
       } }, undefined);
       expect(live).toBeUndefined();
       const callsAfterDisarm = native.mock.calls.length;

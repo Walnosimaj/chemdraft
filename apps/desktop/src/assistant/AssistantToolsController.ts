@@ -82,7 +82,10 @@ interface Request {
 const DOCUMENT_READ_TOOLS: ReadonlySet<string> = new Set(ASSISTANT_TOOLS.filter(tool => tool.readOnly &&
   tool.permissions.some(permission => permission === "document.read" || permission === "selection.read")).map(tool => tool.name));
 export interface HandoffArming {
-  armAssistantToolHandoff(input: { pluginId: string; requestId: string; invocationId: string; timeoutMs: number }): Promise<void>;
+  /** `mcpSessionId` and `mcpRequestId` name the native MCP session's record of the tool call; Rust arms only for it. */
+  armAssistantToolHandoff(input: {
+    pluginId: string; requestId: string; invocationId: string; timeoutMs: number; mcpSessionId: string; mcpRequestId: string;
+  }): Promise<void>;
   disarmAssistantToolHandoff(input: { pluginId: string; invocationId: string }): Promise<void>;
   disarmAssistantRequestHandoffs?(requestId: string): Promise<void>;
 }
@@ -528,7 +531,7 @@ export class AssistantToolsController implements PluginHostAssistant {
       console.warn("Assistant request handoffs could not be disarmed.");
     });
   }
-  private async callExtra(plugin: Plugin, requestId: string, sessionId: string,
+  private async callExtra(plugin: Plugin, requestId: string, sessionId: string, mcpRequestId: string,
     input: { name: string; input: unknown }, callId: string, shared?: SharedTool): Promise<PluginAssistantToolResult> {
     const request = this.running(plugin, requestId);
     const abort = new AbortController();
@@ -547,7 +550,7 @@ export class AssistantToolsController implements PluginHostAssistant {
       const timeoutMs = seconds * 1_000;
       deadline = setTimeout(() => abort.abort(new Error(`Assistant tool deadline exceeded (${seconds} s).`)), timeoutMs);
       work = shared
-        ? this.invokeSharedTool(shared, plugin, requestId, request, { sessionId, ...input }, abort.signal, timeoutMs)
+        ? this.invokeSharedTool(shared, plugin, requestId, request, { sessionId, ...input }, mcpRequestId, abort.signal, timeoutMs)
         : this.options.host().invokeAssistantTool(plugin.id, { sessionId, ...input }, abort.signal,
           [...request.selection, ...request.inserted], (receipt, insertions) => {
             if (request.ended || abort.signal.aborted) return;
@@ -585,7 +588,8 @@ export class AssistantToolsController implements PluginHostAssistant {
   }
 
   private async invokeSharedTool({ owner }: SharedTool, requester: Plugin, requestId: string, request: Request,
-    call: Parameters<PluginHost["invokeSharedAssistantTool"]>[1], signal: AbortSignal, timeoutMs: number): Promise<PluginAssistantToolResult> {
+    call: Parameters<PluginHost["invokeSharedAssistantTool"]>[1], mcpRequestId: string, signal: AbortSignal,
+    timeoutMs: number): Promise<PluginAssistantToolResult> {
     const host = this.options.host();
     const pluginId = owner.manifest.id;
     const read = request.context.getDocument;
@@ -661,7 +665,10 @@ export class AssistantToolsController implements PluginHostAssistant {
     let completed = false;
     try {
       // The native backup uses the tool's own budget, which includes time waiting for the user.
-      await untilAborted(signal, () => handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId, timeoutMs }));
+      // Rust checks the MCP request against its own record of this tool call before arming.
+      await untilAborted(signal, () => handoff.armAssistantToolHandoff({
+        pluginId, requestId, invocationId, timeoutMs, mcpSessionId: call.sessionId, mcpRequestId
+      }));
       check();
       const result = await host.invokeSharedAssistantTool(owner, call, signal, binding, invocationId);
       completed = true;
@@ -694,7 +701,7 @@ export class AssistantToolsController implements PluginHostAssistant {
         const callId = `${message.sessionId}:${message.requestId}`;
         const shared = session.sharedTools.get(input.name);
         response = { result: shared || session.extraTools.some(tool => tool.name === input.name)
-          ? await this.callExtra(plugin, requestId, message.sessionId, input, callId, shared)
+          ? await this.callExtra(plugin, requestId, message.sessionId, message.requestId, input, callId, shared)
           : await this.call(plugin, requestId, input, callId) };
       }
       else throw new Error(`Unsupported MCP method ${message.method}.`);

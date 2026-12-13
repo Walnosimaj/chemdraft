@@ -11,9 +11,10 @@ const active = new Map<string, AssistantHandoff>();
 const command = "app_handoff_assistant_invocation";
 const keyFor = (pluginId: string, invocationId: string) => JSON.stringify([pluginId, invocationId]);
 
-/** Called by the trusted host immediately before dispatching a shared tool to its owning worker. */
+/** Called by the trusted host immediately before dispatching a shared tool to its owning worker. Rust arms only
+ * when `mcpSessionId` and `mcpRequestId` name the tool call its MCP session recorded for this tool. */
 export async function armAssistantToolHandoff(input: {
-  pluginId: string; requestId: string; invocationId: string; timeoutMs: number;
+  pluginId: string; requestId: string; invocationId: string; timeoutMs: number; mcpSessionId: string; mcpRequestId: string;
 }): Promise<void> {
   const key = keyFor(input.pluginId, input.invocationId);
   if (active.has(key)) throw new Error("The assistant handoff invocation is already armed.");
