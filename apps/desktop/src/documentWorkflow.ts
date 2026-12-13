@@ -6660,6 +6660,42 @@ export function isNewNativeTextBox(object: TextObject): boolean {
 type NativeTextObjectFrame = Pick<TextObject, "x" | "y" | "width" | "height">;
 
 /**
+ * Steps per pixel for an auto box's anchor shift: 2^30, about 1e-9 px per step, well inside the
+ * anchor's own precision. A multiple of 2^-30 added to a coordinate below 2^23 px is exact unless
+ * the sum crosses a power of two upward.
+ */
+const nativeTextAnchorShiftSteps = 2 ** 30;
+
+/** The power-of-two band of `value`'s magnitude: e for 2^e <= |value| < 2^(e+1). */
+function binaryExponent(value: number): number {
+  const magnitude = Math.abs(value);
+  if (magnitude === 0) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  let exponent = Math.floor(Math.log2(magnitude));
+  if (2 ** exponent > magnitude) {
+    exponent -= 1;
+  } else if (2 ** (exponent + 1) <= magnitude) {
+    exponent += 1;
+  }
+  return exponent;
+}
+
+/**
+ * `value`, moved from `previous` by an anchor shift. When the move came down past a power of two
+ * and `value` is within two units in the last place of a value with at most six decimals, that
+ * value instead: the bit an earlier move up past that power of two lost.
+ */
+function nativeTextCoordinateWithoutRoundoff(previous: number, value: number): number {
+  const exponent = binaryExponent(value);
+  if (exponent >= binaryExponent(previous)) {
+    return value;
+  }
+  const decimal = Math.round(value * 1e6) / 1e6;
+  return Math.abs(value - decimal) <= 2 * 2 ** (exponent - 52) ? decimal : value;
+}
+
+/**
  * The frame a text box takes for `text` and `spans`, measured from its stored frame and sizing mode.
  * A fixed-width box keeps its x, y and width (never capped by the page) and re-measures its height;
  * a fixed-size box also keeps its height. An auto box re-measures both, capped at the page edge, and
@@ -6712,12 +6748,32 @@ function nativeTextObjectMeasuredFrame(
     }
   }
 
+  // The same size keeps the frame exactly: `x + a - a` need not give back `x` in floating point.
+  if (!wrapsAtMargin && size.width === object.width && size.height === object.height) {
+    return { x: object.x, y: object.y, ...size, wrapsAtMargin };
+  }
+
   // The SVG baseline rotates around the frame center, which moves when either dimension changes.
   const resizedFrame = { ...frame, ...size, style: resizedStyle };
   const anchor = transformPointForObject(frame, planTextObjectPlacement(frame));
   const resizedAnchor = transformPointForObject(resizedFrame, planTextObjectPlacement(resizedFrame));
-  let x = object.x + anchor.x - resizedAnchor.x;
-  let y = object.y + anchor.y - resizedAnchor.y;
+  // The shift is rounded to a dyadic step, symmetrically about zero. Resizing back (a format
+  // toggled off) then shifts by exactly the negated amount, and adding a multiple of that step to
+  // a coordinate is exact (see nativeTextAnchorShiftSteps), so the box returns to its old x and y
+  // bit for bit. The step is far below anything drawn.
+  const reversibleShift = (shift: number) =>
+    Math.sign(shift) * Math.round(Math.abs(shift) * nativeTextAnchorShiftSteps) / nativeTextAnchorShiftSteps;
+  let x = object.x + reversibleShift(anchor.x - resizedAnchor.x);
+  let y = object.y + reversibleShift(anchor.y - resizedAnchor.y);
+  // A shift below a millionth of a pixel is roundoff: keep the stored value exactly.
+  if (Math.abs(x - object.x) < 1e-6) x = object.x;
+  if (Math.abs(y - object.y) < 1e-6) y = object.y;
+  // The sum is inexact only when it moves a coordinate up past a power of two, where its last
+  // bit can be lost (127.29 shifted past 128), so the way back comes down one bit off. On a way
+  // down past a power of two, a coordinate that far from a value with at most six decimals (a
+  // typed or rounded one, such as 127.29) is snapped to it.
+  x = nativeTextCoordinateWithoutRoundoff(object.x, x);
+  y = nativeTextCoordinateWithoutRoundoff(object.y, y);
   // Returning to the original frame should not create an undo entry for floating-point roundoff.
   const originalFrame = options.originalFrame;
   if (originalFrame && size.width === originalFrame.width && size.height === originalFrame.height &&

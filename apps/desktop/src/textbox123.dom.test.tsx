@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 // Spec: docs/plans/textbox-behavior.md (lines H1-H3, C1-C2, S1-S2, W1, and line breaks). Real
 // events only; the agent bridge is read for the committed document and never used to drive the editor.
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TextObject } from "@chemdraft/chem-core";
-import { nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight, planNativeTextEditorLayout } from "@chemdraft/layout-engine";
+import {
+  nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight, planNativeTextEditorLayout, planTextObjectPlacement
+} from "@chemdraft/layout-engine";
 import {
   OWNER_TEXT, TEXTBOX_TEST_TIMEOUT, TEXTBOX_TYPING_TEST_TIMEOUT, textareaText, textboxHarness
 } from "./textbox123.testHelpers";
@@ -236,7 +239,8 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     }
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("H3: a box placed with the Text tool wraps at the page's right margin once typed past it", async () => {
+  /** Place a new box with a real Text-tool click on empty page, beside an opened box (H3). */
+  const placeNewBox = async () => {
     // An opened box far below, so the page renders; the new box is placed on empty page with a click.
     await h.mount("x", { width: 36, mode: "auto", x: 100, y: 500 });
     const openedId = h.object().id;
@@ -252,6 +256,11 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     const placed = placedBox();
     expect(placed, "the Text tool placed a new box").toBeDefined();
     expect(placed!.style.textBoxSizingMode).toBe("auto");
+    return { placed: placed!, placedBox };
+  };
+
+  it("H3: a box placed with the Text tool wraps at the page's right margin once typed past it", async () => {
+    const { placedBox } = await placeNewBox();
     await h.type(`${OWNER_TEXT} ${OWNER_TEXT}`);
     await h.settle(100);
     const typed = placedBox()!;
@@ -262,6 +271,39 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     expect(typed.x + typed.width).toBeLessThanOrEqual(margin + 1e-6);
     expect(typed.x + typed.width).toBeCloseTo(margin, 1);
     expect(planNativeTextEditorLayout(typed).lines.length).toBeGreaterThan(1);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: Undo of the edit that made a new box wrap returns it to auto sizing with its old width", async () => {
+    // Placing the box and its first typing are one edit; finish a short one first.
+    const { placedBox } = await placeNewBox();
+    await h.type("Short");
+    const scale = h.scale();
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+    const before = placedBox()!;
+    expect(before.style.textBoxSizingMode).toBe("auto");
+
+    // Reopen the box with a Text-tool click on its glyphs and type past the margin: a second edit.
+    const glyph = h.container.querySelector(`.page-svg-visual-layer [data-page-svg-object-visual="${before.id}"] text > tspan`)!;
+    const anchor = planTextObjectPlacement(before);
+    await h.click(glyph, { x: (anchor.x + 2) * scale, y: (anchor.y - 2) * scale }, { timeGap: 1000 });
+    await h.settle(100);
+    expect(h.editor(), "the placed box reopened").not.toBeNull();
+    // Where the click put the caret does not matter: the line passes the margin either way.
+    await h.type(` ${OWNER_TEXT} ${OWNER_TEXT}`);
+    await h.settle(100);
+    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+
+    const command = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", bubbles: true, cancelable: true, ...command })));
+    await h.settle(100);
+    const undone = placedBox()!;
+    expect(undone.text).toBe(before.text);
+    expect(undone.style.textBoxSizingMode).toBe("auto");
+    expect(undone.width).toBe(before.width);
+    expect([undone.x, undone.y]).toEqual([before.x, before.y]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("H1/H2: a fixed-width box changes height only when its wrapped line count changes, never below content", async () => {
