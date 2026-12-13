@@ -25201,7 +25201,8 @@ export function MainWindow({
                   const editingCell = tableCellEdit && tableEditingContent(table, tableCellEdit)
                     ? tableCellEdit : undefined;
                   return <>
-                    <TableColumnResizers key={`${activeDocumentTabId}:${table.id}`} table={tableResizePreview ?? table} scale={viewport.scale}
+                    <TableColumnResizers key={`${activeDocumentTabId}:${table.id}`} table={tableResizePreview ?? table} documentTable={table}
+                      readDocumentTable={() => selectedTable(documentRef.current)} scale={viewport.scale}
                       onPreview={setTableResizePreview} onCommit={commitTableObject}
                       onHold={hold => { tableColumnHoldRef.current = hold; }} />
                     {editingCell ? <TableCellEditor key={`${activeDocumentTabId}:${JSON.stringify(editingCell)}`}
