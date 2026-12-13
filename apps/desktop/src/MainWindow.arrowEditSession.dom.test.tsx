@@ -330,6 +330,39 @@ describe.each(SESSION_PLATFORMS)("arrow-edit session (%s)", platform => {
     });
   });
 
+  // Round 3: the handle's pointercancel ends the edit through the same cleanup as Escape and lost capture,
+  // which clears the hover state and arrowEditTargetId. The atom hovered before the press is no longer
+  // Delete's target after any of the three endings: Delete takes the arrow under the pointer's last
+  // position instead, identically for each. The control row shows that hover would otherwise be live.
+  it.each(["control: no drag", "Escape", "lost capture", "pointercancel"] as const)(
+    "a hovered atom does not outlive a handle edit ended by %s", async ending => {
+    await mountA(platform, "tool.select", async session => {
+      const { host, clone, arrowId, D0 } = session;
+      const molecule = D0.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+      const atom = molecule.atoms[2]!;
+      await host.pointer(host.objectElement(molecule.id), "pointermove", atom, 7, { buttons: 0 });
+      if (ending !== "control: no drag") {
+        const gesture = await session.begin(41);
+        if (ending === "Escape") {
+          focusCanvas(host);
+          await host.key("Escape");
+        } else if (ending === "lost capture") await host.loseCapture(41);
+        else await gesture.cancel();
+        expect(host.status()).toBe(CANCELED);
+        expect(host.document()).toEqual(D0);
+      }
+      focusCanvas(host);
+      await host.key("Delete");
+      if (ending === "control: no drag") {
+        const after = host.document().pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule");
+        expect(after?.atoms.some(candidate => candidate.id === atom.id) ?? false).toBe(false);
+        return;
+      }
+      expect(objectIds(host.document())).toEqual(objectIds(D0).filter(id => id !== arrowId));
+      expectSameChemistry(host.document(), clone);
+    });
+  });
+
   it("another pointer leaves the arrow and its capture alone during a drag", async () => {
     await mountA(platform, "tool.select", async session => {
       const { host, clone, arrowId } = session;

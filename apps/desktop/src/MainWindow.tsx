@@ -16551,6 +16551,15 @@ export function MainWindow({
       const heldElsewhere = interactionSessions.historyNavigationSlots().some(ref => ref.current &&
         ref.current.pointerId !== pointerId && stillCaptured(ref.current.pointerId));
       const rotatePointerId = spinRotatePointerIdRef.current;
+      // The rotation's own pointer lost its capture: end the rotation (keeping the orientation reached)
+      // even while another pointer is held, so the Undo guard does not stay engaged; that pointer's tug
+      // or queued press is left alone. A rotation changes no document, so there is no preview to clash.
+      const ownSpin = spin3dStateRef.current;
+      if (ownSpin?.dragging && rotatePointerId === pointerId) {
+        logEngine3dDiagnostic(`lost capture ${pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
+        applySpin({ ...ownSpin, dragging: false, lastClient: undefined });
+        return;
+      }
       const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
       if (heldElsewhere || (spin3dStateRef.current?.dragging && rotatePointerId !== undefined &&
         rotatePointerId !== pointerId && stillCaptured(rotatePointerId)) ||
@@ -16564,12 +16573,6 @@ export function MainWindow({
       if (queuedPress && queuedPress.down.pointerId === pointerId && !queuedPress.up) {
         queuedPress.up = queuedPress.move ?? queuedPress.down;
         logEngine3dDiagnostic(`lost capture ${pointerId}: queued press released`);
-        return;
-      }
-      const spin = spin3dStateRef.current;
-      if (spin?.dragging && rotatePointerId === pointerId) {
-        logEngine3dDiagnostic(`lost capture ${pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
-        applySpin({ ...spin, dragging: false, lastClient: undefined });
         return;
       }
       cancelPointerGesture(pointerId);

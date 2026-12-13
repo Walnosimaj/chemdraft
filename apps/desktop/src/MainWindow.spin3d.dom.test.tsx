@@ -310,7 +310,7 @@ describe("Spin 3D on the canvas", () => {
 
   // Interactive 3D with a sidecar that answers every drag, a capture model in which a pointer keeps its
   // capture until the app releases it or the test takes it away, and a rotate spot and a tug atom.
-  async function openTugAndRotate() {
+  async function openTugAndRotate(platform?: "macos" | "windows", holdSettle?: Promise<void>) {
     const initial = modeledDrawing();
     const molecule = getSelectedMolecule(initial)!;
     const ids = molecule.atoms.map(atom => atom.id);
@@ -330,6 +330,7 @@ describe("Spin 3D on the canvas", () => {
       if (request) requests.push(request);
       const output = { stdoutLines: [] as string[] };
       if (!request) return output;
+      if (request.type === "endDrag" && holdSettle) await holdSettle;
       const envelope = { protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId };
       output.stdoutLines.push(JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } }));
       const reason = request.type === "createSession" ? "embed" : request.type === "updateDrag" ? "drag"
@@ -342,7 +343,7 @@ describe("Spin 3D on the canvas", () => {
       .filter(([name]) => name === "engine3d_sidecar_status")
       .map(([, args]) => (args as { diagnostic?: string } | undefined)?.diagnostic)
       .filter((line): line is string => typeof line === "string");
-    await mount(initial);
+    await mount(initial, platform);
     await command("structure.openInteractive3d");
     await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
 
@@ -445,6 +446,65 @@ describe("Spin 3D on the canvas", () => {
       const main = container.querySelector("main")!;
       return [main.getAttribute("data-can-undo"), main.getAttribute("data-can-redo")];
     };
+
+    it.each(["tug on pointer 2", "queued press on pointer 3"] as const)(
+      "a rotation whose own pointer loses its capture ends even while another pointer is held (%s)", async variant => {
+      // Round 3: the held-elsewhere early return left the rotation dragging, so Undo and Redo stayed refused.
+      let finishSettle!: () => void;
+      const holdSettle = variant === "queued press on pointer 3" ? new Promise<void>(resolve => { finishSettle = resolve; }) : undefined;
+      const { ids, captured, requests, diagnostics, spot, grab, svg } = await openTugAndRotate(platform, holdSettle);
+      const types = () => requests.map(request => request.type);
+      await act(async () => {
+        pointerAs(1, svg, "pointerdown", spot.x, spot.y);
+        pointerAs(1, svg, "pointermove", spot.x + 10, spot.y + 6);
+      });
+      await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+      await act(async () => {
+        pointerAs(2, svg, "pointerdown", grab.sx, grab.sy);
+        pointerAs(2, svg, "pointermove", grab.sx, grab.sy - 5);
+      });
+      await vi.waitFor(() => expect(types()).toEqual(["createSession", "beginDrag", "updateDrag"]));
+      if (variant === "queued press on pointer 3") {
+        await act(async () => pointerAs(2, svg, "pointerup", grab.sx, grab.sy - 5));
+        await vi.waitFor(() => expect(types()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
+        await act(async () => pointerAs(3, svg, "pointerdown", grab.sx, grab.sy));
+        expect(diagnostics()).toContain("press 3 queued until the last pull settles");
+        expect(captured.has(3)).toBe(true);
+      }
+      await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+      const held = svg.innerHTML;
+
+      captured.delete(1);
+      await act(async () => pointerAs(1, svg, "lostpointercapture", spot.x + 10, spot.y + 6, 0));
+      expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["lost capture 1: rotate ended after 1 moves"]);
+      await act(async () => {
+        pointerAs(1, svg, "pointermove", spot.x + 50, spot.y + 30);
+        pointerAs(1, svg, "pointerup", spot.x + 50, spot.y + 30);
+      });
+      await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+      expect(svg.innerHTML).toBe(held);
+      expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["lost capture 1: rotate ended after 1 moves"]);
+
+      if (variant === "tug on pointer 2") {
+        // The other pointer's tug is untouched and still ends on its own release.
+        expect(types()).toEqual(["createSession", "beginDrag", "updateDrag"]);
+        await act(async () => pointerAs(2, svg, "pointerup", grab.sx, grab.sy - 5));
+        await vi.waitFor(() => expect(diagnostics()).toContain(`release 2: pull of atom ${ids[0]} ended`));
+      } else {
+        // The queued press is untouched: still queued, then replayed as an ordinary press after the settle.
+        expect(diagnostics().filter(line => line.startsWith("lost capture 3"))).toEqual([]);
+        await act(async () => pointerAs(3, svg, "pointerup", grab.sx, grab.sy));
+        await act(async () => finishSettle());
+        await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+      }
+      await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+      // Interactive 3D opened with an empty history, so the Undo key has nothing to reach; the command is
+      // what closes the view (as in the tug tests above). Before the fix it was refused here.
+      await command("edit.undo");
+      expect(overlay()).toBeNull();
+      expect(status()).not.toBe("Finish or cancel the current drag first");
+      expect(status()).toContain("Interactive 3D canceled");
+    });
 
     it.each(["captured", "capture unavailable"] as const)("refuses Undo and Redo during the drag and restores normal history afterward (%s)", async capture => {
       const initial = modeledDrawing();
