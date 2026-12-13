@@ -2,15 +2,16 @@
 // table-column-drag-no-hold-windows, round 2: a column edge dragged with a real mouse, whose moves arrive in
 // bursts (several per frame), while React renders on its own scheduler between frames as it does in a browser.
 //
-// The cause this pins down: each animation frame of the drag writes a new preview table (`start.latest`) and
-// hands it to the main window, which renders it back to `TableColumnResizers` as its `table` prop. React commits
-// that render in one scheduler task and yields to the browser right after the commit (it asks for a paint), so the
-// component's passive `[table]` effect runs in a LATER task. When the next frame's callback runs in between (the
-// main thread was busy long enough for a frame to come due, and the mouse kept moving, so a frame was pending),
-// that callback has already moved `start.latest` on to the next preview. The effect then sees the table the
-// commit rendered, which is the drag's own previous preview, neither the press's table nor the latest one, and
+// The cause this pins down: each animation frame of the drag writes a new preview table and hands it to the
+// main window, which renders it back to `TableColumnResizers` as its `table` prop. React commits that render in
+// one scheduler task and yields to the browser right after the commit (it asks for a paint), so the component's
+// passive `[table]` effect runs in a LATER task. When the next frame's callback runs in between (the main thread
+// was busy long enough for a frame to come due, and the mouse kept moving, so a frame was pending), that callback
+// has already written the next preview. The effect then sees the table the commit rendered, which is the drag's
+// own earlier preview, neither the press's table nor the latest one. The guard used to accept only those two and
 // ended the drag as if the document had changed under it: the moves after it went unhandled, the preview snapped
-// back and the release committed nothing. Scripted (DevTools) moves come far apart, so no frame is pending when
+// back and the release committed nothing. The drag now records every preview it hands out in a set (`previews`),
+// and the guard ignores any table in it. Scripted (DevTools) moves come far apart, so no frame is pending when
 // the passive effect runs and the drag survives, which is what the Windows measurement showed.
 //
 // The test runs frames by hand and React outside `act`, on its real scheduler (setImmediate under Node), so that

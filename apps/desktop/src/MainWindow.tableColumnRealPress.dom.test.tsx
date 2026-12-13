@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-// table-column-drag-no-hold-windows: a column edge pressed and dragged with a real mouse, every event a browser
-// sends in its order (pointerover, pointerenter up the tree, hover moves, pointerdown, compat mouse events only
-// when the pointerdown was not canceled, gotpointercapture, captured moves, pointerup, lostpointercapture,
-// click), all dispatched on the element a browser targets. The press that ends an open table cell draft is the
-// case that failed: the editor's outside-press commit replaced the table before the edge's own pointerdown
-// handler ran, that handler started the drag from the table its last render saw, and the table-change guard
-// ended the drag as soon as the commit rendered. No preview, and the release committed nothing.
+// table-column-drag-no-hold-windows: a column edge pressed and dragged with every event a browser sends for a
+// real mouse, in its order (pointerover, pointerenter up the tree, hover moves, pointerdown, compat mouse events
+// only when the pointerdown was not canceled, gotpointercapture, captured moves, pointerup, lostpointercapture,
+// click), all dispatched on the element a browser targets. The events are dispatched synchronously, as scripted
+// input is. The press that ends an open table cell draft failed that way: the edge's pointerdown handler started
+// the drag from the table its last render saw, and the table-change guard ended it when the commit rendered. A
+// browser's trusted events get a microtask flush between listeners, so this is likely not what a real mouse hit;
+// the real-mouse cause was the `[table]` guard in tableCellEditor.tsx (see the burst-moves test).
 import { act } from "react";
 import { describe, expect, it } from "vitest";
 import type { TableObject } from "@chemdraft/chem-core";
