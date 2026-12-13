@@ -25,6 +25,9 @@ import {
   type Engine3DUpdateDragRequest
 } from "@chemdraft/engine3d-api";
 import { refineWorkspaceSeed } from "./conformerClient";
+// The module host only: it imports no adapter, loader, glue or wasm. Those are reached only from
+// the worker it starts (engine3dWasm/engine3dWorker.ts), so nothing heavy loads at startup.
+import { createEngine3dModuleTransport, createEngine3dModuleWorker } from "./engine3dWasm/engine3dModuleHost";
 
 export interface Engine3dSidecarStatus {
   available: boolean;
@@ -64,8 +67,10 @@ export interface Engine3dSessionHandle {
 }
 
 /**
- * How the session functions reach the 3D engine. The Tauri transport, the only one, sends each
- * request to the native helper through the shell's four session commands.
+ * How the session functions reach the 3D engine. The Tauri transport sends each request to the
+ * native helper through the shell's four session commands and runs every session; the module's
+ * transport (`createDefaultEngine3dTransport`) is built in but chosen only by a status `source`
+ * of exactly "module", which the shell never reports.
  */
 export interface Engine3dTransport {
   start(lines: string[], options: { tabId?: string }): Promise<{ handle: Engine3dSessionHandle; output: Engine3dSidecarSessionOutput }>;
@@ -143,11 +148,22 @@ const WorkspaceSeedRefinementWarning = "Could not refine the 3D starting shape. 
 const Engine3dSettleTimedOutReason = "the sidecar timed out settling the tug";
 
 let engine3dDiagnosticsEnabled = false;
+// Whether the last status read selected the WebAssembly module. The shell's `source` is only ever
+// "missing", "environment" or "bundled", so this stays false and the native helper runs every
+// session. It is a value read at run time, not a constant, so the bundler keeps the worker branch
+// and every build emits the engine3d worker.
+let engine3dStatusSelectsModule = false;
+
+/** Which engine a status reply's `source` selects: the module only for exactly `"module"`. */
+export function engine3dEngineForStatusSource(source: unknown): "native" | "module" {
+  return source === "module" ? "module" : "native";
+}
 
 export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus | undefined> {
   try {
     const status = await invoke<Engine3dSidecarStatus>("engine3d_sidecar_status");
     engine3dDiagnosticsEnabled = status?.logEnabled === true;
+    engine3dStatusSelectsModule = engine3dEngineForStatusSource(status?.source) === "module";
     return status;
   } catch {
     return undefined;
@@ -249,12 +265,35 @@ export const tauriEngine3dTransport: Engine3dTransport = {
   }
 };
 
-// The one module-level value: which transport. Sessions and their handles live in the caller's state.
-let engine3dTransport: Engine3dTransport = tauriEngine3dTransport;
+/**
+ * The WebAssembly module's transport: each session in a worker of its own running the vendored
+ * module, logging through `logEngine3dDiagnostic` and stopping a session that does not answer
+ * within the same 12 s the helper's start gets. The worker factory's default is the literal
+ * `new Worker(new URL("./engine3dWorker.ts", import.meta.url), { type: "module" })`
+ * (`createEngine3dModuleWorker`), the one form Vite bundles a worker from.
+ */
+export function createDefaultEngine3dTransport(workerFactory: () => Worker = createEngine3dModuleWorker): Engine3dTransport {
+  return createEngine3dModuleTransport({ workerFactory, log: logEngine3dDiagnostic, deadlineMs: Engine3dWorkspaceReadyTimeoutMs });
+}
 
-/** Install a transport for tests; without an argument, restore the Tauri transport. */
+// Which transport. Each value holds a transport object, never a session: sessions and their
+// handles live in the caller's state.
+let engine3dTestTransport: Engine3dTransport | undefined;
+let engine3dModuleTransport: Engine3dTransport | undefined;
+
+/** Install a transport for tests; without an argument, restore the default choice (the Tauri transport). */
 export function setEngine3dTransportForTesting(transport?: Engine3dTransport): void {
-  engine3dTransport = transport ?? tauriEngine3dTransport;
+  engine3dTestTransport = transport;
+}
+
+/** A test's transport; else the module's when the last status read selected it; else the Tauri transport. */
+function currentEngine3dTransport(): Engine3dTransport {
+  if (engine3dTestTransport) return engine3dTestTransport;
+  if (engine3dStatusSelectsModule) {
+    engine3dModuleTransport ??= createDefaultEngine3dTransport();
+    return engine3dModuleTransport;
+  }
+  return tauriEngine3dTransport;
 }
 
 /** The state's handle, or one for a state built by hand around its process session id. */
@@ -310,7 +349,7 @@ export async function openEngine3dWorkspaceSession(
     requestId: "engine3d-1",
     input
   };
-  const transport = engine3dTransport;
+  const transport = currentEngine3dTransport();
   // A start cannot be stopped before it answers: until then there is no handle to stop.
   const { handle, output: started } = await transport.start(
     [engine3dProtocolLine(createRequest)], tabId === undefined ? {} : { tabId });
@@ -412,7 +451,7 @@ export async function pollEngine3dWorkspaceSessionState(
     return state;
   }
   const handle = engine3dSessionHandle(state);
-  return reduceEngine3dSidecarOutput({ ...state, handle }, await engine3dTransport.poll(handle));
+  return reduceEngine3dSidecarOutput({ ...state, handle }, await currentEngine3dTransport().poll(handle));
 }
 
 export async function beginEngine3dWorkspaceDrag(
@@ -608,7 +647,7 @@ export function engine3dCoordsInAtomOrder(
 export async function closeEngine3dWorkspaceSession(
   state: Engine3dWorkspaceSessionState
 ): Promise<Engine3dWorkspaceSessionState> {
-  const transport = engine3dTransport;
+  const transport = currentEngine3dTransport();
   const handle = engine3dSessionHandle(state);
   let nextState = state.handle ? state : { ...state, handle };
   // A busy transport is still working on (or holding) a request; stop alone ends the session.
@@ -879,7 +918,7 @@ async function sendEngine3dWorkspaceRequest(
 ): Promise<Engine3dWorkspaceSessionState> {
   const handle = engine3dSessionHandle(state);
   const nextState = { ...state, handle, requestSerial: state.requestSerial + 1 };
-  const output = await engine3dTransport.send(handle, [engine3dProtocolLine(request)]);
+  const output = await currentEngine3dTransport().send(handle, [engine3dProtocolLine(request)]);
   return reduceEngine3dSidecarOutput(nextState, output);
 }
 

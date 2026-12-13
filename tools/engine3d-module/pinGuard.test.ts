@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { avogadro3dPinGuard, avogadro3dPinProblems } from "./pinGuard";
+import type { OutputAsset, OutputBundle, OutputChunk } from "rollup";
+import { wrapAvogadro3dGlue } from "../../apps/desktop/src/engine3dWasm/avogadro3dGlueModule";
+import {
+  avogadro3dNodeHandshake,
+  avogadro3dPinGuard,
+  avogadro3dPinProblems,
+  checkEngine3dWorkerBundle,
+  createEngine3dWorkerGuard
+} from "./pinGuard";
 import {
   PINNED_AVOGADRO3D_GLUE_SHA256,
   PINNED_AVOGADRO3D_WASM_SHA256
@@ -65,5 +73,135 @@ describe("Avogadro 3D module pin guard", () => {
       mismatch("avogadro3d.wasm", hash(candidate), PINNED_AVOGADRO3D_WASM_SHA256)
     );
     expect(error).not.toHaveBeenCalled();
+  });
+});
+
+const glueText = glue.toString("utf8");
+const wasmFile = "assets/avogadro3d-Ab12Cd34.wasm";
+const entryFile = "assets/engine3dWorker-Ef56Gh78.js";
+const runtimeFile = "assets/worker-runtime-Ij90Kl12.js";
+const glueModuleId = "/repo/packages/avogadro3d-adapter/vendor/avogadro3d.js?avogadro3d-module";
+
+function chunk(fields: Partial<OutputChunk> & Pick<OutputChunk, "fileName" | "code">): OutputChunk {
+  return {
+    type: "chunk", isEntry: false, isDynamicEntry: false, isImplicitEntry: false, facadeModuleId: null,
+    name: fields.fileName, imports: [], dynamicImports: [], implicitlyLoadedBefore: [], importedBindings: {},
+    exports: [], modules: {}, moduleIds: [], referencedFiles: [], map: null, sourcemapFileName: null, preliminaryFileName: fields.fileName,
+    ...fields
+  } as OutputChunk;
+}
+
+function asset(fileName: string, source: Uint8Array): OutputAsset {
+  return { type: "asset", fileName, name: undefined, names: [], originalFileName: null, originalFileNames: [], needsCodeReference: false, source } as OutputAsset;
+}
+
+/** A worker bundle shaped like Vite's: an entry that statically imports one runtime chunk. */
+function workerBundle({
+  runtimeCode = `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = "/${wasmFile}";`,
+  wasmBytes = new Uint8Array(wasm) as Uint8Array,
+  facadeModuleId = "C:\\repo\\apps\\desktop\\src\\engine3dWasm\\engine3dWorker.ts",
+  runtimeModuleIds = [] as string[],
+  extra = [] as (OutputChunk | OutputAsset)[]
+} = {}): OutputBundle {
+  const items: (OutputChunk | OutputAsset)[] = [
+    chunk({ fileName: entryFile, isEntry: true, facadeModuleId, imports: [runtimeFile], code: `import { wasmUrl } from "./worker-runtime-Ij90Kl12.js";\nglobalThis.wasmUrl = wasmUrl;` }),
+    chunk({ fileName: runtimeFile, code: runtimeCode, moduleIds: runtimeModuleIds }),
+    asset(wasmFile, wasmBytes),
+    ...extra
+  ];
+  return Object.fromEntries(items.map(item => [item.fileName, item]));
+}
+
+const passingHandshake = async () => undefined;
+
+describe("Engine 3D worker pin guard", () => {
+  it("passes the vendored wasm and glue, and the real Node handshake on them answers", { timeout: 120_000 }, async () => {
+    await expect(checkEngine3dWorkerBundle(workerBundle(), undefined)).resolves.toBe(true);
+  });
+
+  it("passes the glue as the build feeds it, a module wrapped by avogadro3dGlueModule, with the real handshake", { timeout: 120_000 }, async () => {
+    const bundle = workerBundle({ runtimeCode: `var a = 1;\nexport const wasmUrl = "/${wasmFile}";`, runtimeModuleIds: [glueModuleId] });
+    const getModuleInfo = (id: string) => (id === glueModuleId ? { code: wrapAvogadro3dGlue(glueText) } : { code: "export {}" });
+    await expect(checkEngine3dWorkerBundle(bundle, getModuleInfo)).resolves.toBe(true);
+  });
+
+  it("decodes an expression-free template literal", async () => {
+    const template = "`" + glueText.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${") + "`";
+    const bundle = workerBundle({ runtimeCode: `const glue = ${template};\nexport const wasmUrl = "/${wasmFile}";` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake })).resolves.toBe(true);
+  });
+
+  it("follows a dynamic import to the loader's chunk", async () => {
+    const loaderFile = "assets/loader-Mn34Op56.js";
+    const bundle = workerBundle({
+      runtimeCode: `export const load = () => import("./loader-Mn34Op56.js");\nexport const wasmUrl = "x";`,
+      extra: [chunk({ fileName: loaderFile, code: `const glue = ${JSON.stringify(glueText)};\nexport const url = "/${wasmFile}";` })]
+    });
+    (bundle[runtimeFile] as OutputChunk).dynamicImports = [loaderFile];
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake })).resolves.toBe(true);
+  });
+
+  it("refuses a wasm with one changed byte", async () => {
+    await expect(checkEngine3dWorkerBundle(workerBundle({ wasmBytes: changed(wasm) }), undefined, { handshake: passingHandshake }))
+      .rejects.toThrow(/^Engine 3D worker: no emitted \.wasm has the pinned SHA-256/);
+  });
+
+  it("refuses a pinned wasm that no chunk of the worker references", async () => {
+    const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = "/assets/other.wasm";` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake }))
+      .rejects.toThrow(`Engine 3D worker: the pinned wasm ${wasmFile} is not referenced by any chunk the worker loads`);
+  });
+
+  it("refuses glue one character off", async () => {
+    const off = glueText.slice(0, -2) + (glueText.at(-2) === "x" ? "y" : "x") + glueText.at(-1);
+    const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(off)};\nexport const wasmUrl = "/${wasmFile}";` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake }))
+      .rejects.toThrow(/^Engine 3D worker: no string literal or module in the worker's chunks has the pinned glue SHA-256/);
+  });
+
+  it("refuses two matching glue literals", async () => {
+    const literal = JSON.stringify(glueText);
+    const bundle = workerBundle({ runtimeCode: `const a = ${literal};\nconst b = ${literal};\nexport const wasmUrl = "/${wasmFile}";` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake }))
+      .rejects.toThrow(/^Engine 3D worker: 2 copies of the pinned glue/);
+  });
+
+  it("refuses a bundle whose handshake fails, naming the problem", async () => {
+    await expect(checkEngine3dWorkerBundle(workerBundle(), undefined, { handshake: async () => "no ready event" }))
+      .rejects.toThrow(/^Engine 3D worker: the Node handshake on the built glue and assets\/avogadro3d-Ab12Cd34\.wasm failed: no ready event/);
+  });
+
+  it("answers on the vendored bytes and refuses a wasm that does not instantiate", { timeout: 120_000 }, async () => {
+    await expect(avogadro3dNodeHandshake(glueText, new Uint8Array(wasm))).resolves.toBeUndefined();
+    await expect(avogadro3dNodeHandshake(glueText, changed(wasm))).resolves.toMatch(/^the module did not load: /);
+  });
+
+  it("reports a glue that does not load as a handshake problem", async () => {
+    await expect(avogadro3dNodeHandshake("var initAvogadro3dModule = undefined;", new Uint8Array(wasm)))
+      .resolves.toMatch(/^the module did not load: /);
+  });
+
+  it("ignores a bundle with no engine3d entry, and the app build then fails", async () => {
+    const guard = createEngine3dWorkerGuard({ handshake: passingHandshake });
+    const other = workerBundle({ facadeModuleId: "/repo/apps/desktop/src/conformerWorker.ts" });
+    await expect(checkEngine3dWorkerBundle(other, undefined)).resolves.toBe(false);
+    await guard.workerPlugin().generateBundle.call({}, {}, other);
+    expect(guard.workersChecked).toBe(0);
+    expect(() => guard.mainPlugin().generateBundle()).toThrow("Engine 3D worker: the worker was not built");
+  });
+
+  it("lets the app build through once the shared guard checked an engine3d worker", async () => {
+    const guard = createEngine3dWorkerGuard({ handshake: passingHandshake });
+    await guard.workerPlugin().generateBundle.call({}, {}, workerBundle());
+    expect(guard.workersChecked).toBe(1);
+    expect(() => guard.mainPlugin().generateBundle()).not.toThrow();
+    expect(guard.mainPlugin().apply).toBe("build");
+  });
+
+  it("is registered after the worker-chunk guard in worker builds and in the app build", () => {
+    const config = readFileSync(new URL("../../apps/desktop/vite.config.ts", import.meta.url), "utf8");
+    expect(config).toMatch(/const engine3dWorkerGuard = createEngine3dWorkerGuard\(\);/);
+    expect(config).toMatch(/plugins:\s*\(\)\s*=>\s*\[workerChunksGuard\(\),\s*engine3dWorkerGuard\.workerPlugin\(\)/);
+    expect(config).toMatch(/plugins:\s*\[[^\]]*engine3dWorkerGuard\.mainPlugin\(\)[^\]]*\]/);
   });
 });
