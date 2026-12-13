@@ -76,7 +76,7 @@ describe("production worker chunk boundary", () => {
 
   it("runs in every Vite production worker build, including the existing CI build step", () => {
     expect(readFileSync("apps/desktop/vite.config.ts", "utf8"))
-      .toMatch(/plugins:\s*\(\)\s*=>\s*\[workerChunksGuard\(\)\]/);
+      .toMatch(/plugins:\s*\(\)\s*=>\s*\[workerChunksGuard\(\)[,\]]/);
     expect(readFileSync("apps/desktop/vite.config.ts", "utf8"))
       .toMatch(/manualChunks:\s*workerRuntimeChunks\(\)/);
   });
@@ -121,6 +121,7 @@ it("audits every desktop/package module-worker URL/?worker import and forbids ru
   }
   expect([...entries].map(file => relative(resolve("apps/desktop/src"), file).replaceAll("\\", "/")).sort()).toEqual([
     "analysisWorker.ts", "conformerWorker.ts", "depiction2d/identityWorker.ts", "depiction2d/worker.ts",
+    "engine3dWasm/engine3dWorker.ts",
     "plugins/workers/massFragmentPluginWorker.ts", "plugins/workers/windowsMassFragmentPluginWorker.ts"
   ]);
   for (const entry of entries) {
