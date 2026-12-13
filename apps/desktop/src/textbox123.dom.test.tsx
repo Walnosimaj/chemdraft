@@ -2,7 +2,8 @@
 // Spec: docs/plans/textbox-behavior.md (lines H1-H3, C1-C2, S1-S2, W1, and line breaks). Real
 // events only; the agent bridge is read for the committed document and never used to drive the editor.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight } from "@chemdraft/layout-engine";
+import type { TextObject } from "@chemdraft/chem-core";
+import { nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight, planNativeTextEditorLayout } from "@chemdraft/layout-engine";
 import {
   OWNER_TEXT, TEXTBOX_TEST_TIMEOUT, TEXTBOX_TYPING_TEST_TIMEOUT, textareaText, textboxHarness
 } from "./textbox123.testHelpers";
@@ -220,7 +221,8 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     }
   }, TEXTBOX_TEST_TIMEOUT);
 
-  it("H1/H3: an auto-width box keeps one line's height while typing one line, even capped at the page edge", async () => {
+  it("H1/H3: an opened auto-width box keeps one line's height while typing one line, even capped at the page edge", async () => {
+    // The harness mounts a copy of the document, as a file opens: the box is not new, so it never wraps.
     await h.mount("", { width: 36, mode: "auto", x: 360 });
     const oneLine = nativeTextObjectBoxHeight({ ...h.object(), text: "x", spans: [] });
     let frameHeight: number | undefined;
@@ -232,6 +234,34 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
       if (frameHeight !== undefined) expect(frame).toBe(frameHeight);
       frameHeight = frame;
     }
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: a box placed with the Text tool wraps at the page's right margin once typed past it", async () => {
+    // An opened box far below, so the page renders; the new box is placed on empty page with a click.
+    await h.mount("x", { width: 36, mode: "auto", x: 100, y: 500 });
+    const openedId = h.object().id;
+    const pageElement = h.container.querySelector<HTMLElement>(".page")!;
+    const textBoxes = () => window.__CHEMDRAFT_AGENT__!.snapshot().document.pages[0]!.objects
+      .filter((candidate): candidate is TextObject => candidate.type === "text");
+    const placedBox = () => textBoxes().find(candidate => candidate.id !== openedId);
+    // The first click away may only close the open editor; the next one places the new box.
+    for (let attempt = 0; attempt < 2 && !placedBox(); attempt += 1) {
+      await h.click(pageElement, { x: 300 * h.scale(), y: 150 * h.scale() }, { timeGap: 1000 });
+      await h.settle(100);
+    }
+    const placed = placedBox();
+    expect(placed, "the Text tool placed a new box").toBeDefined();
+    expect(placed!.style.textBoxSizingMode).toBe("auto");
+    await h.type(`${OWNER_TEXT} ${OWNER_TEXT}`);
+    await h.settle(100);
+    const typed = placedBox()!;
+    const page = window.__CHEMDRAFT_AGENT__!.snapshot().document.pages[0]!;
+    const margin = page.width - page.layout.marginRightPx;
+    expect(typed.text).toBe(`${OWNER_TEXT} ${OWNER_TEXT}`);
+    expect(typed.style.textBoxSizingMode).toBe("fixed-width");
+    expect(typed.x + typed.width).toBeLessThanOrEqual(margin + 1e-6);
+    expect(typed.x + typed.width).toBeCloseTo(margin, 1);
+    expect(planNativeTextEditorLayout(typed).lines.length).toBeGreaterThan(1);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("H1/H2: a fixed-width box changes height only when its wrapped line count changes, never below content", async () => {

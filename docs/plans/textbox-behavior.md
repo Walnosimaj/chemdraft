@@ -30,7 +30,7 @@ hit-testing never goes through it.
 |---|---|
 | H1 | The stored height changes only when the content's extent changes: the number of wrapped lines, or the bottom of the lowest drawn line (H2). Ordinary typing, which keeps the line count and the fonts, scripts and sizes in use, never changes the height, in either wrap mode. A larger run or a subscript that reaches below the lines' nominal height can grow the box without adding a line, and removing it shrinks the box back. |
 | H2 | The height never shrinks below its content, in either wrap mode: it is at least the height of the rendered lines, and at least the bottom of the lowest drawn line (a small line height, a large run or a subscript can reach below the nominal line height). This holds at the page edges too: the page never caps the height, and the box is neither moved nor given a smaller font. Near the bottom, the box reaches past the bottom of the page. |
-| H3 | Auto width never wraps: its lines are only the typed paragraphs, even when the width is capped at the page edge. Its height counts only those lines and never claims a wrap that the SVG does not draw. |
+| H3 | Only a new box wraps at the page's right margin. A new box is one the user placed with the Text tool in this session; a box loaded from a file, pasted, duplicated, or imported from CDX or CDXML is not new. When a new auto-width box is typed past the page's right margin, it becomes a fixed-width box whose right edge is at the margin, and it wraps there (W1). The box stays fixed-width if the text is later shortened. A box placed inside the right margin wraps at the page edge instead. Every other auto-width box never wraps: its lines are only the typed paragraphs, even when the width is capped at the page edge. Its height counts only those lines and never claims a wrap that the SVG does not draw. A fixed-width box keeps its own width; the page never caps it, so a rotated box flush to the right edge does not shrink when it is edited. |
 | C1 | The drawn caret is where the next character will go: on the rendered line that will receive it, at the boundary between the rendered glyphs. This holds at the end of wrapped text, mid-line, and after a soft wrap. |
 | C2 | Clicking over a rendered glyph puts the caret at the nearest glyph boundary on that rendered line. This holds for right-to-left runs, whose glyph boundaries run from right to left. |
 | S1 | A drag over the rendered text selects exactly the text that is highlighted, which is the model range between the press and the release. Typing then replaces only that range. Every selected range on a line is highlighted with a nonzero width, in either direction. |
@@ -47,8 +47,16 @@ hit-testing never goes through it.
 
 ## Kept on purpose
 
-- Auto width does not wrap at the page edge. The line runs on past the edge, as in 1.2.2. Only the
-  height bug (H1, H3) is fixed.
+- An auto-width box that is not new (H3) does not wrap at the page edge. The line runs on past the
+  edge, as in 1.2.2, so existing documents and imported captions keep their layout. Only the height
+  bug (H1, H3) is fixed for them.
+- Whether a box is new is known only in memory, from its object identity (chem-core
+  `objectIdentity`); nothing about it is saved. Edits, moves, undo and redo keep a new box new.
+- Formatting a range (font size, weight, script, color) or setting the whole box's script
+  re-measures the box, as typing does (H1); a fixed-width box keeps its width and an auto box keeps
+  its baseline anchor. Such a format that does not change the measured size (a color, say) leaves
+  the stored frame alone, so an imported box keeps its stored size. Only typing makes a new box wrap
+  at the margin (H3); formatting does not.
 - Inside an open edit, undo is the platform's native textarea undo. The document gets one "Edit Text"
   entry when the edit finishes (`textEditUndo.dom.test.ts`).
 - A newly placed box still selects its "Text" placeholder, so the first key replaces it.
