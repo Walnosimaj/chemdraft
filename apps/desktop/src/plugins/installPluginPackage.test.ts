@@ -1004,6 +1004,61 @@ describe("installed app handoff lifecycle", () => {
     expect(updated.record.handoffInstallId).toBeUndefined();
   });
 
+  const both = ["ui.menu", "ui.panel", "assistant.run", "apps.handoff", "native.execute"] as PluginManifest["permissions"];
+  const handoffOnly = ["ui.menu", "ui.panel", "apps.handoff", "native.execute"] as PluginManifest["permissions"];
+  const zipFor = (permissions: PluginManifest["permissions"]) =>
+    createPackage({ manifest: manifestDocument({ id, version: "1.0.0", permissions }) });
+
+  it("takes a new install ID when an update drops assistant.run, so restoring it cannot recover an old grant", async () => {
+    const f = await fixture();
+    const { runtime, fs } = f;
+    const { result: first } = await installFixture({ ...f, zip: await zipFor(both), provenance });
+    const firstId = first.record.handoffInstallId;
+    expect(firstId).toEqual(expect.any(String));
+    // Clearing the dropped permission's rows fails: the leftovers must still never count again.
+    vi.spyOn(runtime.externalTools, "consentClearPlugin").mockRejectedValue(new Error("tool store is unavailable"));
+    const report = vi.spyOn(runtime.panels, "reportDiagnostic");
+
+    const dropped = await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(first), disabled: false, origin: ORIGIN,
+      inspection: await updateInspection("2.0.0", { id, permissions: handoffOnly }),
+      provenance, createWorker: () => createFakeWorker().handle
+    });
+    expect(report).toHaveBeenCalledWith("installed-plugin-update-external-tool-consent-clear-failed", expect.any(String));
+    expect(dropped.record.handoffInstallId).toEqual(expect.any(String));
+    expect(dropped.record.handoffInstallId).not.toBe(firstId);
+
+    // An update that keeps what remains keeps its identity.
+    const kept = await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(dropped), disabled: false, origin: ORIGIN,
+      inspection: await updateInspection("2.1.0", { id, permissions: handoffOnly }),
+      provenance, createWorker: () => createFakeWorker().handle
+    });
+    expect(kept.record.handoffInstallId).toBe(dropped.record.handoffInstallId);
+
+    // Restoring the permission does not return to the identity the old grant was given to.
+    const restored = await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(kept), disabled: false, origin: ORIGIN,
+      inspection: await updateInspection("2.2.0", { id, permissions: both }),
+      provenance, createWorker: () => createFakeWorker().handle
+    });
+    expect(restored.record.handoffInstallId).toBe(dropped.record.handoffInstallId);
+    expect(restored.record.handoffInstallId).not.toBe(firstId);
+  });
+
+  it("clears the external-tool rows when an update drops assistant.run and keeps apps.handoff", async () => {
+    const f = await fixture();
+    const { runtime, fs } = f;
+    const { result } = await installFixture({ ...f, zip: await zipFor(both), provenance });
+    const clearTools = vi.spyOn(runtime.externalTools, "consentClearPlugin").mockResolvedValue();
+    await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(result), disabled: false, origin: ORIGIN,
+      inspection: await updateInspection("2.0.0", { id, permissions: handoffOnly }),
+      provenance, createWorker: () => createFakeWorker().handle
+    });
+    expect(clearTools).toHaveBeenCalledExactlyOnceWith(id);
+  });
+
   it("deletes all of the plugin's rows on uninstall after removing its registration and record", async () => {
     const f = await fixture();
     const { result } = await installFixture({ ...f, provenance });
@@ -1492,6 +1547,22 @@ describe("plugin storage lifecycle", () => {
     expect(storageInvoke.mock.calls.some(([command]) => command === "plugin_storage_delete")).toBe(false);
   });
 
+  it("reports the external-tool consent code when settings deletion fails after a failed consent clear", async () => {
+    const { fs, runtime, result } = await installWithStorage();
+    vi.spyOn(runtime.externalTools, "consentClearPlugin").mockRejectedValueOnce(new Error("tool store is unavailable"));
+    const originalInvoke = storageInvoke.getMockImplementation()!;
+    storageInvoke.mockImplementation((command, args) => {
+      if (command !== "plugin_storage_delete") return originalInvoke(command, args);
+      throw new Error("storage.json: permission denied");
+    });
+    const failure = await uninstallPlugin({ runtime, fs, pluginId: PLUGIN_ID, descriptor: result.descriptor })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toMatchObject({ code: PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed });
+    expect((failure as Error).message).toContain("tool store is unavailable");
+    expect((failure as Error).message).toContain("stored settings could not be deleted: storage.json: permission denied");
+    expect(isCommittedUninstallError(failure)).toBe(true);
+  });
+
   it("reports a storage deletion failure after completing runtime, package, catalog, and consent cleanup", async () => {
     const { fs, runtime, result, worker } = await installWithStorage();
     const clearConsent = vi.spyOn(runtime.externalTools, "consentClearPlugin");
@@ -1870,10 +1941,19 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
       createWorker: () => createFakeWorker({ apiVersion: "^0.2.0" }).handle
     });
 
-    // Grants stored the way the native store keeps them: by (tool, plugin id) and nothing else.
-    const toolGrants = new Set<string>([`claude\0${PLUGIN_ID}`, "claude\0org.chemdraft.other"]);
+    // Grants stored the way the native store keeps them: by (tool, plugin id, install identity). The
+    // identity is read from the installed-plugin catalog as the native side reads it: the record's
+    // install ID, or the bundled copy's own identity when no record names the id.
+    const identityOf = async (pluginId: string): Promise<string> => {
+      const record = (await loadInstalledPluginRecords(fs)).find(candidate => candidate.id === pluginId);
+      return record
+        ? `installed:${record.handoffInstallId ?? `legacy:${record.installedAt}:${record.sourceChecksum}`}`
+        : "bundled";
+    };
+    const toolGrants = new Set<string>([`claude\0${PLUGIN_ID}\0bundled`, "claude\0org.chemdraft.other\0bundled"]);
     const handoffRows = new Set<string>([PLUGIN_ID, "org.chemdraft.other"]);
-    const status = (tool: "claude" | "codex", pluginId = ""): ExternalToolStatus => ({
+    let failToolClear = false;
+    const status = async (tool: "claude" | "codex", pluginId = ""): Promise<ExternalToolStatus> => ({
       tool,
       publisher: "Anthropic",
       state: "installed",
@@ -1881,16 +1961,17 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
       pinnedDownloadBytes: 0,
       freeDiskBytes: null,
       canInstall: false,
-      consented: toolGrants.has(`${tool}\0${pluginId}`),
+      consented: toolGrants.has(`${tool}\0${pluginId}\0${await identityOf(pluginId)}`),
       probedAt: new Date(0).toISOString()
     });
     const engine = {
       status: vi.fn(async (tool: "claude" | "codex", _refresh?: boolean, pluginId?: string) => status(tool, pluginId)),
       consentSet: vi.fn(async (tool: string, pluginId: string, granted: boolean) => {
-        if (granted) toolGrants.add(`${tool}\0${pluginId}`);
+        if (granted) toolGrants.add(`${tool}\0${pluginId}\0${await identityOf(pluginId)}`);
       }),
       consentClearPlugin: vi.fn(async (pluginId: string) => {
-        for (const tool of ["claude", "codex"]) toolGrants.delete(`${tool}\0${pluginId}`);
+        if (failToolClear) throw new Error("tool store is unavailable");
+        for (const grant of [...toolGrants]) if (grant.split("\0")[1] === pluginId) toolGrants.delete(grant);
       })
     } as unknown as ExternalToolsEngine;
     const runtime = createPluginRuntime({
@@ -1925,9 +2006,7 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
     });
     expect(failures).toHaveLength(1);
 
-    // Before: the id is already allowed, so the bundled copy goes straight through.
-    await expect(useTool()).resolves.toMatchObject({ consented: true });
-    expect(presenter.consent).not.toHaveBeenCalled();
+    expect(toolGrants.has(`claude\0${PLUGIN_ID}\0bundled`)).toBe(true);
 
     await uninstallPlugin({
       runtime,
@@ -1938,25 +2017,46 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
       neverRegistered: true
     });
 
+    expect(toolGrants.has(`claude\0${PLUGIN_ID}\0bundled`)).toBe(false);
     // The bundled copy stays registered, and now asks for Allow again.
     expect(runtime.host.getPlugin(PLUGIN_ID)).toBe(live);
     expect((await engine.status("claude", true, PLUGIN_ID)).consented).toBe(false);
     expect(handoffRows.has(PLUGIN_ID)).toBe(false);
     // Another plugin's grants are untouched.
-    expect(toolGrants.has("claude\0org.chemdraft.other")).toBe(true);
+    expect(toolGrants.has("claude\0org.chemdraft.other\0bundled")).toBe(true);
     expect(handoffRows.has("org.chemdraft.other")).toBe(true);
     await expect(useTool()).rejects.toMatchObject({ code: "declined" });
     expect(presenter.consent).toHaveBeenCalledTimes(1);
     expect(vi.mocked(presenter.consent).mock.calls[0][0]).toMatchObject({ id: PLUGIN_ID });
 
     // A later compatible package with the same id does not inherit a grant either.
-    const { result } = await installFixture({ fs, runtime, replaces: bundled });
+    const toolZip = await createPackage({
+      manifest: manifestDocument({ permissions: ["ui.menu", "ui.panel", "assistant.run", "native.execute"] })
+    });
+    const { result } = await installFixture({ fs, runtime, replaces: bundled, zip: toolZip });
     expect(result.record.id).toBe(PLUGIN_ID);
     expect((await engine.status("claude", true, PLUGIN_ID)).consented).toBe(false);
     await expect(useTool()).rejects.toMatchObject({ code: "declined" });
     expect(presenter.consent).toHaveBeenCalledTimes(2);
-    // Only the call made before the uninstall got past the Allow step.
-    expect(presenter.install).toHaveBeenCalledTimes(1);
+    // Neither call got past the Allow step.
+    expect(presenter.install).not.toHaveBeenCalled();
+
+    // A grant given to this package is its own, apart from the bundled copy's.
+    await engine.consentSet("claude", PLUGIN_ID, true);
+    expect((await engine.status("claude", true, PLUGIN_ID)).consented).toBe(true);
+    const packageGrant = `claude\0${PLUGIN_ID}\0${await identityOf(PLUGIN_ID)}`;
+    expect(packageGrant).toBe(`claude\0${PLUGIN_ID}\0installed:${result.record.handoffInstallId}`);
+    expect(toolGrants.has(packageGrant)).toBe(true);
+
+    // Even when clearing it fails on uninstall, the next package with this id does not inherit it.
+    failToolClear = true;
+    await expect(uninstallPlugin({
+      runtime, fs, pluginId: PLUGIN_ID, record: result.record, descriptor: result.descriptor, bundledPlugins: [bundled as never]
+    })).rejects.toMatchObject({ code: PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed });
+    expect(toolGrants.has(packageGrant)).toBe(true);
+    const { result: next } = await installFixture({ fs, runtime, replaces: bundled, zip: toolZip });
+    expect(next.record.handoffInstallId).not.toBe(result.record.handoffInstallId);
+    expect((await engine.status("claude", true, PLUGIN_ID)).consented).toBe(false);
   });
 
   it("treats a corrupt or absent records file as 'nothing installed' rather than failing to start", async () => {

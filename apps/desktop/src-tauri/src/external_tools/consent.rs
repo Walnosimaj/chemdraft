@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Consent {
     pub tool: ToolId,
     pub plugin_id: String,
@@ -109,12 +109,10 @@ impl ConsentStore {
         });
         self.write(&entries)
     }
-    pub fn revoke(&self, tool: ToolId, plugin_id: &str, install_id: &str) -> io::Result<()> {
-        self.set(tool, plugin_id, install_id, false)
-    }
     pub fn clear_for_plugin(&self, plugin_id: &str) -> io::Result<()> {
+        // An id the store never accepts cannot hold rows, so there is nothing to clear.
         if !super::valid_plugin_id(plugin_id) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Ok(());
         }
         let _guard = STORE_LOCK.lock().unwrap();
         let mut entries = self.read()?;

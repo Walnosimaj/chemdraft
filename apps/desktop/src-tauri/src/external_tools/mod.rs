@@ -215,11 +215,20 @@ pub struct ExternalToolsState {
     /// Serializes filesystem mutations, consent replacement and run starts/clears.
     mutation: Mutex<()>,
     consent_lock: Mutex<()>,
-    /// App data directory holding the installed-plugin catalog; set by the commands. Unset (tests
-    /// only), every plugin is the bundled copy.
+    /// App data directory holding the installed-plugin catalog; set by the commands. While it is
+    /// unset no plugin's install can be identified, so every consent decision is refused.
     catalog_dir: std::sync::OnceLock<PathBuf>,
 }
 impl ExternalToolsState {
+    /// A state whose catalog directory holds no installed plugins: every plugin is bundled.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        let state = Self::default();
+        let dir = std::env::temp_dir().join("chemdraft-external-tools-no-catalog");
+        fs::create_dir_all(&dir).unwrap();
+        state.catalog_dir.set(dir).unwrap();
+        state
+    }
     /// The install identity a consent for `plugin_id` must carry right now.
     fn install_identity(&self, plugin_id: &str) -> Result<String, String> {
         identity::current(self.catalog_dir.get().map(PathBuf::as_path), plugin_id)
@@ -804,29 +813,59 @@ pub async fn external_tool_consent_set<R: Runtime>(
         let state = prepared_state(&app)?;
         let _mutation = state.mutation.lock().unwrap();
         let _consent = state.consent_lock.lock().unwrap();
+        // The install this decision is for is the one current when the request began.
         let install_id = state.install_identity(&plugin_id)?;
-        consent::ConsentStore::new(&base_dir(&app)?)
-            .set(tool, &plugin_id, &install_id, granted)
-            .map_err(|e| e.to_string())?;
-        if !granted {
-            let runs: Vec<_> = state
-                .inner
-                .lock()
-                .unwrap()
-                .runs
-                .values()
-                .filter(|e| e.tool == tool && e.plugin_id == plugin_id)
-                .map(|e| e.run.clone())
-                .collect();
-            for run in runs {
-                run.cancel(KillReason::Cancelled);
-            }
-        }
-        Ok(())
+        consent_set_impl(
+            &base_dir(&app)?,
+            &state,
+            tool,
+            &plugin_id,
+            &install_id,
+            granted,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Saves a decision for `install_id`, which the caller resolved when the request began. The save
+/// happens under the catalog commit gate and only while that install is still the plugin's: a
+/// decision for one install is never stored for another that took the id meanwhile. The caller
+/// holds the mutation and consent locks.
+fn consent_set_impl(
+    base: &Path,
+    state: &ExternalToolsState,
+    tool: ToolId,
+    plugin_id: &str,
+    install_id: &str,
+    granted: bool,
+) -> Result<(), String> {
+    crate::app_handoff::while_installs_hold(|| {
+        if state.install_identity(plugin_id)? != install_id {
+            return Err(INSTALL_CHANGED.to_string());
+        }
+        consent::ConsentStore::new(base)
+            .set(tool, plugin_id, install_id, granted)
+            .map_err(|e| e.to_string())
+    })?;
+    if !granted {
+        let runs: Vec<_> = state
+            .inner
+            .lock()
+            .unwrap()
+            .runs
+            .values()
+            .filter(|e| e.tool == tool && e.plugin_id == plugin_id)
+            .map(|e| e.run.clone())
+            .collect();
+        for run in runs {
+            run.cancel(KillReason::Cancelled);
+        }
+    }
+    Ok(())
+}
+
+const INSTALL_CHANGED: &str = "The plugin installation changed during the request.";
 
 #[tauri::command]
 pub async fn external_tool_consent_revoke<R: Runtime>(
@@ -884,8 +923,10 @@ pub async fn external_tool_consent_list<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let state = prepared_state(&app)?;
         let _consent = state.consent_lock.lock().unwrap();
+        // One catalog snapshot for the whole listing, so every row is judged against the same view.
+        let snapshot = identity::Snapshot::read(state.catalog_dir.get().map(PathBuf::as_path));
         consent::ConsentStore::new(&base_dir(&app)?)
-            .list(&|plugin_id| state.install_identity(plugin_id).ok())
+            .list(&|plugin_id| snapshot.as_ref().ok()?.identity(plugin_id).ok())
             .map_err(|e| e.to_string())
     })
     .await
@@ -937,19 +978,43 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
-/// Whether the plugin's current install holds a grant for the requested tool.
+/// Whether the install a run request began with holds a grant for the requested tool.
 fn consent_granted(
+    base: &Path,
+    request: &ExternalToolRunRequest,
+    install_id: &str,
+) -> Result<bool, ExternalToolRunError> {
+    consent::ConsentStore::new(base)
+        .get(request.tool, &request.plugin_id, install_id)
+        .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e.to_string()))
+}
+
+/// Spawns the run if `install_id`, the install the request began with, is still the plugin's and
+/// still holds the grant. The check and the spawn share the gate catalog commits take, so the
+/// install cannot change between them.
+#[allow(clippy::too_many_arguments)]
+fn start_for_install(
     base: &Path,
     state: &ExternalToolsState,
     request: &ExternalToolRunRequest,
-) -> Result<bool, ExternalToolRunError> {
-    let spawn_failed = |e: String| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e);
-    let install_id = state
-        .install_identity(&request.plugin_id)
-        .map_err(spawn_failed)?;
-    consent::ConsentStore::new(base)
-        .get(request.tool, &request.plugin_id, &install_id)
-        .map_err(|e| spawn_failed(e.to_string()))
+    install_id: &str,
+    rendered: RenderedRun,
+    parent: &env::ParentEnv,
+    managed: bool,
+    binding: Option<RunBinding>,
+) -> Result<ExternalToolRunStarted, ExternalToolRunError> {
+    crate::app_handoff::while_installs_hold(|| {
+        let current = state
+            .install_identity(&request.plugin_id)
+            .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e))?;
+        if current != install_id || !consent_granted(base, request, install_id)? {
+            return Err(ExternalToolRunError::new(
+                RunErrorCode::NotConsented,
+                INSTALL_CHANGED,
+            ));
+        }
+        state.start_bound(base, request, rendered, parent, managed, binding)
+    })
 }
 
 fn run_start_impl(
@@ -960,9 +1025,13 @@ fn run_start_impl(
 ) -> Result<ExternalToolRunStarted, ExternalToolRunError> {
     request.validate()?;
     let binding = bind_mcp_session(&request)?;
+    // The install the request began with; the run starts only if it is still the plugin's.
+    let install_id = state
+        .install_identity(&request.plugin_id)
+        .map_err(|e| ExternalToolRunError::new(RunErrorCode::SpawnFailed, e))?;
     {
         let _consent = state.consent_lock.lock().unwrap();
-        if !consent_granted(base, state, &request)? {
+        if !consent_granted(base, &request, &install_id)? {
             return Err(ExternalToolRunError::new(
                 RunErrorCode::NotConsented,
                 "Plugin has no consent for this tool.",
@@ -976,7 +1045,7 @@ fn run_start_impl(
     // Probing may execute vendor code for seconds. Serialize only the commit, and
     // re-check consent and executable availability after taking the mutation lock.
     let _mutation = state.mutation.lock().unwrap();
-    if !consent_granted(base, state, &request)? {
+    if !consent_granted(base, &request, &install_id)? {
         return Err(ExternalToolRunError::new(
             RunErrorCode::NotConsented,
             "Plugin has no consent for this tool.",
@@ -1084,7 +1153,16 @@ fn run_start_impl(
     rendered
         .env
         .extend(env::with_mcp_token(env::ParentEnv::new(), token));
-    let started = state.start_bound(base, &request, rendered, parent, managed, binding)?;
+    let started = start_for_install(
+        base,
+        state,
+        &request,
+        &install_id,
+        rendered,
+        parent,
+        managed,
+        binding,
+    )?;
     config_cleanup.0 = None;
     Ok(started)
 }

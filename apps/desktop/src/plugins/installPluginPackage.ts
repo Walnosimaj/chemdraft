@@ -111,7 +111,9 @@ export function isCommittedUninstallError(error: unknown): error is PluginInstal
 
 /**
  * Whether a package's saved permissions (app handoff, external tools) are bound to one install. The
- * install ID that carries that binding is shared by both: it is recorded as `handoffInstallId`.
+ * install ID that carries that binding is shared by both: it is recorded as `handoffInstallId`. An
+ * update that drops either permission takes a new ID, so a saved decision for the dropped one can
+ * never apply again, whether or not deleting its rows succeeded.
  */
 function bindsPermissionsToInstall(manifest: PluginManifest): boolean {
   return manifest.permissions.includes("apps.handoff") || manifest.permissions.includes("assistant.run");
@@ -426,12 +428,17 @@ export async function updateInstalledPluginPackage(
   let committed = false;
   try {
     await stagePluginEntries(fs, candidatePath, inspection.entries);
+    const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
+      !inspection.manifest.permissions.includes("apps.handoff");
+    const dropsExternalTools = current.manifest.permissions.includes("assistant.run") &&
+      !inspection.manifest.permissions.includes("assistant.run");
     let handoffInstallId: string | undefined;
     if (bindsPermissionsToInstall(inspection.manifest)) {
       // Match the native fallback for records written before the install ID was introduced.
-      handoffInstallId = bindsPermissionsToInstall(current.manifest)
-        ? persisted.handoffInstallId ?? `legacy:${persisted.installedAt}:${persisted.sourceChecksum}`
-        : crypto.randomUUID();
+      handoffInstallId =
+        bindsPermissionsToInstall(current.manifest) && !dropsHandoff && !dropsExternalTools
+          ? persisted.handoffInstallId ?? `legacy:${persisted.installedAt}:${persisted.sourceChecksum}`
+          : crypto.randomUUID();
     }
     const record = createInstalledPluginRecord({
       id: pluginId,
@@ -454,8 +461,6 @@ export async function updateInstalledPluginPackage(
 
     // Consent rows are cleared only after the catalog names the replacement (below): a failed
     // commit keeps the installed version, so it must keep that version's remembered choices too.
-    const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
-      !candidate.manifest.permissions.includes("apps.handoff");
     if (!disabled) {
       closePluginPanels(runtime, pluginId);
       runtime.replacePlugin(pluginId, candidate.manifest, candidate.options, record);
@@ -482,16 +487,27 @@ export async function updateInstalledPluginPackage(
         );
       }
 
-      if (dropsHandoff) {
+      // The new install ID already stops any leftover row from applying, so a failed clear is only
+      // reported: the update stands, and the rows are deleted to keep the saved list tidy.
+      if (dropsHandoff || dropsExternalTools) {
         try {
           await runtime.appHandoffConsents?.clearPlugin(pluginId);
         } catch (clearFailure: unknown) {
-          // The update stands. A leftover row cannot apply again: it belongs to the old handoff
-          // install ID, and re-adding the permission later assigns a new one.
           runtime.panels.reportDiagnostic(
             "installed-plugin-update-handoff-consent-clear-failed",
-            `Plugin "${pluginId}" updated to ${record.version} without app handoff, but its saved app handoff ` +
+            `Plugin "${pluginId}" updated to ${record.version}${dropsHandoff ? " without app handoff" : ""}, but its saved app handoff ` +
               `choices could not be deleted: ${clearFailure instanceof Error ? clearFailure.message : String(clearFailure)}`
+          );
+        }
+      }
+      if (dropsExternalTools) {
+        try {
+          await runtime.externalTools.consentClearPlugin(pluginId);
+        } catch (clearFailure: unknown) {
+          runtime.panels.reportDiagnostic(
+            "installed-plugin-update-external-tool-consent-clear-failed",
+            `Plugin "${pluginId}" updated to ${record.version} without external tools, but its saved ` +
+              `external-tool choices could not be deleted: ${clearFailure instanceof Error ? clearFailure.message : String(clearFailure)}`
           );
         }
       }
@@ -1025,11 +1041,15 @@ export async function uninstallPlugin(options: {
     try {
       await deletePersistentPluginStorage(pluginId);
     } catch (error) {
-      throw new PluginInstallError(
-        PluginInstallErrorCodes.UninstallStorageDeleteFailed,
-        `Plugin "${pluginId}" was uninstalled, but its stored settings could not be deleted: ${error instanceof Error ? error.message : String(error)}` +
-          (consentCleanupError ? ` ${consentCleanupError.message}` : "")
-      );
+      const storageMessage = `Plugin "${pluginId}" was uninstalled, but its stored settings could not be deleted: ${error instanceof Error ? error.message : String(error)}`;
+      // Whenever the external-tool permissions could not be cleared, that is the reported code; the
+      // other cleanup failures ride along in the message.
+      throw externalToolCleanupError && consentCleanupError
+        ? new PluginInstallError(externalToolCleanupError.code, `${consentCleanupError.message} ${storageMessage}`)
+        : new PluginInstallError(
+            PluginInstallErrorCodes.UninstallStorageDeleteFailed,
+            storageMessage + (consentCleanupError ? ` ${consentCleanupError.message}` : "")
+          );
     }
   }
   if (consentCleanupError) throw consentCleanupError;

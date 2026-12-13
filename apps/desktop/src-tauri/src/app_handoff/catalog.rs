@@ -19,6 +19,13 @@ pub(super) fn commit<T>(rename: impl FnOnce() -> T) -> T {
     rename()
 }
 
+/// Runs `action` while no installed-plugin catalog commit and no app handoff launch can interleave.
+/// Callers that bind a decision to an install check that install again inside it.
+pub(crate) fn while_installs_hold<T>(action: impl FnOnce() -> T) -> T {
+    let _held = install_gate();
+    action()
+}
+
 pub(crate) fn ordered_filesystem<R: tauri::Runtime>() -> impl tauri::plugin::Plugin<R> {
     CatalogFs(tauri_plugin_fs::init())
 }
@@ -272,18 +279,7 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
     if !(verified || sideload) {
         return Err("The app handoff plugin needs a checksum-verified install from its official catalog repository.".into());
     }
-    // Use the installer catalog only to select between these two host-owned locations.
-    let relative = if record.staged_path == format!("installed-plugins/{id}") {
-        PathBuf::from("installed-plugins").join(id)
-    } else if checksum_valid
-        && record.staged_path == format!("installed-plugins/packages/{}", record.source_checksum)
-    {
-        PathBuf::from("installed-plugins")
-            .join("packages")
-            .join(&record.source_checksum)
-    } else {
-        return Err("The app handoff plugin has an invalid installation path.".into());
-    };
+    let relative = package_relative(id, &record.staged_path, &record.source_checksum)?;
     let root = base
         .canonicalize()
         .map_err(|_| "ChemDraft's installed plugin catalog is unavailable.")?;
@@ -326,4 +322,47 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
         ),
         developer_sideload: sideload,
     })
+}
+
+/// Use the installer catalog only to select between the two host-owned package locations.
+fn package_relative(id: &str, staged_path: &str, source_checksum: &str) -> Result<PathBuf, String> {
+    let checksum_valid = source_checksum.len() == 64
+        && source_checksum
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch));
+    if staged_path == format!("installed-plugins/{id}") {
+        Ok(PathBuf::from("installed-plugins").join(id))
+    } else if checksum_valid
+        && staged_path == format!("installed-plugins/packages/{source_checksum}")
+    {
+        Ok(PathBuf::from("installed-plugins")
+            .join("packages")
+            .join(source_checksum))
+    } else {
+        Err("The app handoff plugin has an invalid installation path.".into())
+    }
+}
+
+/// Whether the package a catalog record names is present on disk and is the one the record
+/// describes: its manifest carries the record's id and version. A record that fails this is not
+/// something the app can have loaded.
+pub(crate) fn installed_package_matches(
+    base: &Path,
+    id: &str,
+    staged_path: &str,
+    source_checksum: &str,
+    version: &str,
+) -> Result<(), String> {
+    let mismatch = || "The installed package does not match its catalog record.".to_string();
+    let relative = package_relative(id, staged_path, source_checksum).map_err(|_| mismatch())?;
+    let root = base.canonicalize().map_err(|_| mismatch())?;
+    let path = temp_files::plain_path(&root, &relative.join("manifest.json"), false)
+        .map_err(|_| mismatch())?;
+    let bytes = temp_files::read_bounded(&path, 1024 * 1024).map_err(|_| mismatch())?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+    if manifest.id == id && manifest.version == version {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
 }

@@ -34,7 +34,7 @@ mod windows_process;
 mod wire_tests;
 
 pub(crate) use arming::MenuInvocation;
-pub(crate) use catalog::ordered_filesystem;
+pub(crate) use catalog::{installed_package_matches, ordered_filesystem, while_installs_hold};
 pub(crate) use dialogs::{Action as DialogAction, KIND as DIALOG_KIND};
 pub(crate) use endpoint::{arm_native_menu, cleanup, State};
 
