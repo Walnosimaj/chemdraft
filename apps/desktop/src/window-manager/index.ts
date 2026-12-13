@@ -14,7 +14,7 @@ import { isDrawingSettings, DRAWING_SETTINGS_STORAGE_KEY, loadDrawingSettings, t
 import { ELECTRON_MARK_EDITING_STORAGE_KEY, loadDirectElectronMarkEditing } from "../electronMarkEditingSettings";
 import { isKeybindingSettings, KEYBINDING_SCHEME, type KeybindingSettings } from "../keybindingSettings";
 import { migrateLegacyToolsetIds } from "../toolbars/legacyToolsetIds";
-import { listenCurrentWindowEvent, listenTauriEvent, safeTauriWindowListen } from "./tauriEvents";
+import { listenCurrentWindowEvent, listenTauriEvent, listenWindowEvent, safeTauriWindowListen } from "./tauriEvents";
 import type { ToolbarToolChoiceClaim } from "./toolbarToolChoice";
 import {
   contentPhysicalSize, type PopoverFrameInsets, type PopoverPlacementAnchor, type PopoverWorkArea
@@ -1287,6 +1287,14 @@ export async function listenForCurrentWindowWorkAreaChanges(
   };
 }
 
+/** The document window's native resizes, which include its restore from the taskbar (Windows sends
+ * Resized then; lib.rs relies on the same event to restore suspended utilities). A palette hidden
+ * with its minimized owner gets no move or resize of its own when it reappears. */
+export async function listenForDocumentWindowResize(handler: () => void): Promise<Unlisten> {
+  // The document window's label (DOCUMENT_WINDOW_LABEL in windowCommands.ts).
+  return listenWindowEvent("main", "tauri://resize", handler);
+}
+
 /** Ask native placement to constrain the inspector's current frame on its destination monitor. */
 export async function clampCurrentInspectorFrame(): Promise<void> {
   if (!isDesktopRuntime()) return;
@@ -1294,14 +1302,19 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
   await invoke("clamp_current_inspector_frame");
 }
 
-/** Request a fit and get the physical client size to verify, or null if the window is minimized. */
+/** Request a fit and get the physical client size to verify, or null if the window is minimized.
+ * Windows: `rescaled` marks a fit that follows a page-ratio change (a live Text size change).
+ * Native placement then moves a toolbar that grew past its work area back inside, unless it already
+ * ran past before it grew (resize_toolset_window). A display-scale change is not covered: Windows
+ * has already resized the window for its new DPI, so native judges the grown size as the old one. */
 export async function fitCurrentPaletteWindow(
-  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number }
+  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean }
 ): Promise<ToolsetWindowSize | null> {
   if (!isDesktopRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ToolsetWindowSize | null>("resize_toolset_window", windowsSizing ? {
-    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio)
+    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio),
+    ...(windowsSizing.rescaled ? { rescaled: true } : {})
   } : {
     width: size.width, height: Math.min(size.height, area.bottom - area.top)
   });

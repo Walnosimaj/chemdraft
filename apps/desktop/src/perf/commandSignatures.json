@@ -700,7 +700,7 @@
     "name": "resize_toolset_window",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>,",
+    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>, rescaled: Option<bool>,",
     "returnType": "Result<Option<tauri::PhysicalSize<u32>>, String>"
   },
   {
@@ -894,6 +894,14 @@
     "generics": "",
     "parameters": "window: tauri::WebviewWindow, scheme: Option<String>, accelerators: Option<MenuAccelerators>, recording: Option<bool>,",
     "returnType": "Result<(), String>"
+  },
+  {
+    "file": "macos_version.rs",
+    "name": "macos_product_version",
+    "async": false,
+    "generics": "",
+    "parameters": "",
+    "returnType": "Option<MacosProductVersion>"
   },
   {
     "file": "monitor_query.rs",

@@ -23,11 +23,13 @@
 // should expect to re-derive caps before trusting failures.
 import {
   argValue,
+  resolveEngine,
+  engineLine,
   resolveSidecarPath,
   createFixtureFromSmiles,
   outwardDragTarget,
   createTranscript,
-  runSidecar,
+  runEngine,
   parseProtocolLines,
   commitResponse,
   coordinateEvents,
@@ -40,7 +42,9 @@ import {
 
 const defaultSmiles = String.raw`CCN1/C(=C\C=C\C=C\C=C\C2=[N+](C3=C(C2)C=C(C=C3)S(=O)(=O)[O-])CCCCCC(=O)O)/CC4=C1C=CC(=C4)S(=O)(=O)O`;
 
-const sidecarPath = resolveSidecarPath();
+const engine = resolveEngine();
+const sidecarPath = engine === "sidecar" ? resolveSidecarPath() : undefined;
+console.log(engineLine(engine, sidecarPath));
 const smiles = argValue("--smiles", defaultSmiles);
 const selectedAtomNumber = Number(argValue("--selected-atom", "2"));
 const targetScale = Number(argValue("--target-scale", "1.7"));
@@ -91,7 +95,7 @@ const modes = [
 ];
 
 for (const mode of modes) {
-  const { stdout, stderr, code, signal } = await runSidecar(sidecarPath, transcript, mode.env);
+  const { stdout, stderr, code, signal } = await runEngine(engine, sidecarPath, transcript, mode.env);
   if (code !== 0) {
     fail(`[${mode.label}] Sidecar exited with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
   }

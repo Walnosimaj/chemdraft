@@ -78,6 +78,7 @@ import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { onFileDialogRefused } from "./fileDialogGuard";
 import { loadAskToSaveBeforeQuit } from "./quitSettings";
 import { loadStartWithFreshDocument } from "./startupSettings";
+import { scheduleMacos14Notice } from "./macos14Notice";
 import { nativePrompt, useNativePrompt } from "./nativePrompt";
 import { collapseRepeatedFileExtension, DOCUMENT_SAVE_EXTENSIONS, type RepeatedExtensionSaveTarget } from "./repeatedSaveExtension";
 import { resolveNativeAppendedExtensionPath, resolveNativeSavePanelPath, resolveNativeSavePanelTarget, writeNativeSavePanelGrant } from "./nativeSavePanelPath";
@@ -525,6 +526,7 @@ import {
   interactive3dPhaseLabel,
   interactive3dSessionStatus,
   spin3dViewCanceledStatus,
+  spin3dViewClosedByEditStatus,
   type Interactive3dPhase
 } from "./interactive3dStatus";
 import type { Engine3DCoordinate } from "@chemdraft/engine3d-api";
@@ -592,7 +594,6 @@ import {
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
   nativeMoleculePartDeletePatch,
-  deleteClipboardSelection,
   applyEditorSaveResultWithLabelWarnings,
   editorSaveLabelWarningsStatus,
   applyAnalysisToSelectedMolecule,
@@ -1198,6 +1199,7 @@ import {
   markFrame, radiansToDegrees
 } from "./documentWindow/canvasPrimitives";
 import { guardedClipboardPasteDecision } from "./documentWindow/clipboard/clipboardPasteDecision";
+import { cutDeleteFromCopiedDrawing } from "./documentWindow/clipboard/cutDeleteScope";
 import {
   type SelectionClipboardPasteState, initialSelectionClipboardPasteState, nextSelectionClipboardPastePlacement,
   selectionClipboardPastePoint, selectionClipboardPayloadKey, selectionClipboardTextItems, shouldLetSystemClipboardHandleCommand
@@ -1392,6 +1394,15 @@ type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
 const HELD_GESTURE_EDIT_STATUS = "Finish or cancel the current drag first";
+// A Cut whose clipboard write finished after its drawing stopped showing (a tab switch, an Open), or after the
+// cut objects changed: the clipboard holds the copy, and nothing is deleted anywhere.
+const CUT_DOCUMENT_CHANGED_STATUS = "Cut copied the selection but deleted nothing: its drawing is no longer showing";
+const CUT_OBJECTS_CHANGED_STATUS = "Cut copied the selection but deleted nothing: the selection changed while it was being copied";
+// A Cut whose delete commit was refused or changed nothing: the clipboard holds the copy, and nothing is deleted.
+const CUT_DELETED_NOTHING_STATUS = "Cut copied the selection but deleted nothing";
+interface ClipboardCutOrigin { tabId: string; documentIdentity: number; source: ChemDraftDocument }
+/** What the delete half of a Cut did. `reported`: the commit already put its refusal on the status line (and again in a microtask). */
+type ClipboardCutDeleteOutcome = { deleted: true } | { deleted: false; status: string; reported?: boolean };
 /**
  * A copy of a pointerdown, to send again in its place (the one-gesture gate, when ending a stranded gesture removed
  * the element pressed). A PointerEvent where the WebView has one; otherwise a MouseEvent carrying the pointer fields.
@@ -1474,6 +1485,8 @@ function cleanUpStereoReader() {
 }
 let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
+const VALIDATION_RESULT_DISCARDED_STATUS =
+  "Validation result discarded: the drawing changed while it was running. Run it again.";
 const spin3dDrawingChangedMessage =
   "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
 
@@ -2038,6 +2051,11 @@ export function MainWindow({
   const moleculeInspectorPreviewRef = useRef<{ startDocument: ChemDraftDocument; undoLabel: string; commandKey: string; commandId: string;
     chemistry?: CommitChemistryPolicy } | null>(null);
   const settlePalettePreviewRef = useRef<(reason: string) => void>(() => undefined);
+  // Spin 3D (or Interactive 3D) open while a write replaces the spun molecule (`installDocumentHistory`):
+  // the view closes without flattening (`closeSpin3dForEditRef`, assigned beside `cancelSpin3dSession`).
+  // Flatten's own commit is exempt by the exact document it approved (`spinFlattenDocumentsRef`).
+  const closeSpin3dForEditRef = useRef<(drawingChanged: boolean) => void>(() => undefined);
+  const spinFlattenDocumentsRef = useRef(new WeakSet<ChemDraftDocument>());
   const palettePreviewSettlingRef = useRef(false);
   const palettePreviewHandlersRef = useRef<{
     preview: (commandId: string) => void;
@@ -2303,6 +2321,9 @@ export function MainWindow({
   const textEditHistoryWritingRef = useRef(false);
   // Keeps an open numeric rotate/stretch preview as its own entry; assigned where those handlers live.
   const keepNumericInputPreviewsRef = useRef<() => void>(() => undefined);
+  // Rolls back every typed (rotate, stretch) and hover (graphic style, molecule inspector) preview, committing
+  // none: a Cut's delete starts from the flush base its copy read. Assigned where those handlers live.
+  const rollBackPreviewsBeforeCutRef = useRef<() => void>(() => undefined);
   // Set while a numeric entry writes its own preview, cancel, keep or tab rollback, so the
   // history funnel does not settle that same session first (`installDocumentHistory`).
   const numericInputOwnWriteRef = useRef(false);
@@ -2666,6 +2687,8 @@ export function MainWindow({
   const moleculeStyleOverridePromptRef = useRef(moleculeStyleOverridePrompt);
   moleculeStyleOverridePromptRef.current = moleculeStyleOverridePrompt;
   const [interactive3dWorkspace, setInteractive3dWorkspace] = useState<Interactive3dWorkspaceState | undefined>();
+  // A save's status outranks the open Interactive 3D workspace's own hint until the next overlay press.
+  const [saveStatusOverWorkspaceId, setSaveStatusOverWorkspaceId] = useState<number | undefined>();
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
   const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
@@ -2848,15 +2871,19 @@ export function MainWindow({
   // work then, as in 1.2.2. Once it crosses the threshold it is held: its drag has begun, or its pointer has
   // moved the threshold's distance from the press (a move that reached a handler which did not start the
   // drag still crosses it). A placement press stays held: it previews on press.
-  const heldGestureRefusesEdits = useCallback((): boolean => {
-    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined || spin3dRotationHeld()) return true;
-    const objectPressBelowThreshold = (slot: unknown): boolean => {
+  // `countSpin` false leaves out Spin 3D's own holds (a held rotation or tug), for the assistant's amend.
+  const heldGestureHolds = useCallback((countSpin: boolean): boolean => {
+    if (tableColumnHoldRef.current !== undefined || tableResizePreviewRef.current !== undefined ||
+        (countSpin && spin3dRotationHeld())) return true;
+    const notHeld = (slot: unknown): boolean => {
+      if (!countSpin && slot === spin3dTugDragRef) return true;
       const press = slot === objectDragRef ? objectDragRef.current : slot === nativePartDragRef ? nativePartDragRef.current : null;
       return !!press && !press.dragging && press.startDocument === documentHistoryRef.current.present &&
         clientPointDistance(press.startPoint, press.latestPoint) < OBJECT_DRAG_THRESHOLD;
     };
-    return interactionSessions.undoRedoIsBlockedBySession(objectPressBelowThreshold);
+    return interactionSessions.undoRedoIsBlockedBySession(notHeld);
   }, [interactionSessions, spin3dRotationHeld]);
+  const heldGestureRefusesEdits = useCallback((): boolean => heldGestureHolds(true), [heldGestureHolds]);
   // One pointer gesture at a time (R-HD-03a, owner ruling 2026-12-12; the palm rule of round 4 is dropped in
   // round 5). Every snapshot gesture assumes it is the only uncommitted thing in the document between its press
   // and its release, so while ANY pointer holds a canvas gesture, a press from another pointer starts nothing:
@@ -2895,6 +2922,31 @@ export function MainWindow({
     if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return false;
     return pointerGestureHeld(event.pointerId);
   }, [pointerGestureHeld]);
+  /**
+   * Whether a right-click is refused: a canvas gesture is held now (its pointer still has its capture, so its button
+   * is down), whoever sends the right-click (owner decision, contextmenu-commits-table-draft-during-hold round 2).
+   * Another pointer's, the holding pointer's own chord, a macOS Ctrl-click, and a WebView2 contextmenu that names a
+   * pointer are all refused alike; the menu opens as usual once the hold ends.
+   */
+  const contextMenuRefusedByHold = useCallback((): boolean => pointerGestureHeld(), [pointerGestureHeld]);
+  /**
+   * The one way a pointer gesture ends an open table cell draft: the press outside the editor, and the release of a
+   * press that began before the editor opened (a bare marquee or lasso held while Enter opened a cell, or an eraser
+   * sweep), and a switch to a tool that hides the editor. Input that the
+   * one-gesture rule refuses never gets here (`refusesPress`, `contextMenuRefusedByHold`): the draft stays open.
+   * The draft is committed (one labelled Undo entry when its text changed) and rendered at once (`flushSync`), so
+   * what this gesture does next reads the committed document, never the one its last render closed over
+   * (table-draft-lost-pressing-graphic), and a gesture that then deselects the table never drops the draft with
+   * the editor (marquee-release-loses-table-draft). True when there was no draft or it is committed; "composing"
+   * while IME composition keeps it open; false when the commit failed (its message is shown).
+   */
+  const endTableCellDraftForGesture = useCallback((): boolean | "composing" => {
+    const editor = tableCellEditorRef.current;
+    if (!editor) return true;
+    let ended: boolean | "composing" = true;
+    flushSync(() => { ended = editor.commit(); });
+    return ended;
+  }, []);
   // Forward reference to the drag-command dispatcher (defined below the spin pointer handlers),
   // so those handlers stay stable and free of a temporal-dead-zone dependency.
   const sendInteractive3dDragCommandRef = useRef<
@@ -3004,6 +3056,7 @@ export function MainWindow({
   rotationInputRef.current = rotationInput;
   objectResizeInputRef.current = objectResizeInput;
   interactive3dWorkspaceRef.current = interactive3dWorkspace;
+  const workspaceStatus = interactive3dWorkspace?.openId === saveStatusOverWorkspaceId ? undefined : interactive3dWorkspace;
   activeToolCommandIdRef.current = activeToolState.activeCommandId;
   nativePaletteRef.current = nativePalette;
   hoveredNativeDeleteTargetRef.current = hoveredNativeDeleteTarget;
@@ -3730,6 +3783,20 @@ export function MainWindow({
     // refuses before its own side effects, so this is only the last line.
     if (!switchingTabs) history = endHeldDragBeforeForeignWrite(previous, history, write);
     if (history === previous) return;
+    // Design C (spinhandle round 4): every edit lands, and Spin 3D or Interactive 3D gives way to it. A write
+    // that replaces the spun molecule object (the same test flatten refuses on, so it never fires where a
+    // flatten would still work) closes the view first, without flattening: the write was computed against the
+    // 2D drawing, and flatten is async and may ask the page-size question. Flatten's own commit is exempt by
+    // the document it approved. A tab switch cancels Spin on its own.
+    const spin = spin3dStateRef.current;
+    if (spin && !switchingTabs) {
+      // The exemption is one-shot: a later re-install of the same document (a transcript Undo) is an edit.
+      if (spinFlattenDocumentsRef.current.has(history.present)) {
+        spinFlattenDocumentsRef.current.delete(history.present);
+      } else if (findDocumentObject(history.present, spin.objectId) !== spin.sourceMolecule) {
+        closeSpin3dForEditRef.current(true);
+      }
+    }
     if (selectionClipboardPasteStateRef.current?.document && history.present !== previous.present) {
       selectionClipboardPasteStateRef.current = undefined;
     }
@@ -3921,10 +3988,13 @@ export function MainWindow({
     if (label) documentUndoLabelsRef.current.set(clean, label);
     return clean;
   }, []);
+  // The last refusal the commit funnel reported, for a caller that must say what its refused commit did (Cut).
+  const lastReportedCommitRefusalRef = useRef<string | undefined>(undefined);
   // A refused commit's reason goes on the status line. Many callers report their own outcome right
   // after committing ("Grouped selection", "Select a group"), so it is set again once the current
   // task has finished, where it is the last word.
   const reportChemistryRefusal = useCallback((message: string) => {
+    lastReportedCommitRefusalRef.current = message;
     setStatus(message);
     queueMicrotask(() => setStatus(message));
   }, []);
@@ -4195,11 +4265,13 @@ export function MainWindow({
         // included, `select`, the transcript's Undo) that reaches a held placement press is refused whole
         // before the typing checkpoint or anything else changes. One that changes nothing installs nothing.
         // The hold wins (2026-12-11): an amend (`amend`, an amending `commitRequest`) is refused the same way
-        // during ANY held gesture (`heldGestureRefusesEdits`, decision 2's predicate), a part move or rotate
+        // during ANY held gesture (`heldGestureHolds`, decision 2's predicate), a part move or rotate
         // included. It records no Undo entry of its own, so decision 3 cannot keep the drag as its own step
         // under it: it would replace the drag's preview, which the next pointer move rebuilds from the drag's
         // start document, and the release would record only the drag, losing the amend.
-        if (placementPressHeld() || (amending && heldGestureRefusesEdits())) {
+        // A held Spin 3D rotation or tug does not count: the amend reaches the funnel, which closes Spin when
+        // it replaces the spun molecule (design C), so a request is never cut in half on Spin's account.
+        if (placementPressHeld() || (amending && heldGestureHolds(false))) {
           const current = documentHistoryRef.current;
           const next = update(current);
           if (next === current || sameDocumentContent(next.present, current.present)) return;
@@ -4354,7 +4426,7 @@ export function MainWindow({
         return undone;
       }
     };
-  }, [heldGestureRefusesEdits, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
+  }, [heldGestureHolds, installDocumentHistory, placementPressHeld, prepareDocumentCommit, refuseWriteDuringHeldPress,
     setSelectedNativeMoleculePart]);
   const assistantTransactions = useMemo(() => getAssistantTransactions(assistantHistoryPort), [assistantHistoryPort]);
   useEffect(() => {
@@ -4461,11 +4533,15 @@ export function MainWindow({
       setStatus("Art style QA stress could not create graphics");
     }
   }, [artStyleQaRunCount, commitDocumentChange]);
+  // A typed rotate or scale entry that opens under Spin 3D would open hidden (the selection frame is hidden
+  // while Spin is open): Spin closes first, as for an edit (design C, hook point 5).
   const updateRotationInput = useCallback((nextInput: RotationInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     rotationInputRef.current = nextInput;
     setRotationInput(nextInput);
   }, []);
   const updateObjectResizeInput = useCallback((nextInput: ObjectResizeInputState | undefined) => {
+    if (nextInput && spin3dStateRef.current) closeSpin3dForEditRef.current(false);
     objectResizeInputRef.current = nextInput;
     setObjectResizeInput(nextInput);
   }, []);
@@ -5492,7 +5568,7 @@ export function MainWindow({
 
     const currentDocument = documentRef.current;
     const result = edit(currentDocument, target);
-    const { document: nextDocument, refusal } = "document" in result ? result : { document: result, refusal: undefined };
+    const { document: nextDocument, refusal, fusionWarning } = "document" in result ? result : { document: result, refusal: undefined, fusionWarning: undefined };
     if (nextDocument === currentDocument) {
       setStatus(refusal
         ? `Cannot add ${statusNoun} here: ${nativeTemplateFallbackReasonText(refusal)}`
@@ -5509,7 +5585,8 @@ export function MainWindow({
     setSelectedNativeMoleculePart(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(`Added ${statusNoun}`);
+    // A benzene fusion whose ring is not a benzene says so once, instead of "Added …" (job pk-b-02).
+    setStatus(fusionWarning ?? `Added ${statusNoun}`);
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const sproutAtHoveredNativeAtom = useCallback((kind: NativeAtomSproutKind, statusNoun: string) => {
@@ -5953,6 +6030,16 @@ export function MainWindow({
       interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId));
   }, []);
 
+  // Design C's closer (`installDocumentHistory`, typed entries): cancels the open view and never commits it.
+  // The status names the view, set once now; a later status from the action itself may replace it.
+  closeSpin3dForEditRef.current = (drawingChanged: boolean) => {
+    const objectId = spin3dStateRef.current?.objectId;
+    const message = spin3dViewClosedByEditStatus(objectId !== undefined && (
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId), drawingChanged);
+    if (!cancelSpin3dSession()) return;
+    setStatus(message);
+  };
+
   useEffect(() => {
     if (!spin3dState) return;
     const spinObject = findDocumentObject(document, spin3dState.objectId);
@@ -6112,12 +6199,16 @@ export function MainWindow({
       }, present => {
         try {
           assertSpin3dDocumentIdentity(sourceDocument, present, stereoReference);
+          // The exact document this commit installs: the design C hook lets it through while Spin is open.
+          spinFlattenDocumentsRef.current.add(present);
         } catch (error) {
           const message = `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`;
           reportSpin3dError(message);
           throw new Error(message);
         }
-      });
+        // A Spin session cancelled while the page-size question was open (Esc, Undo, a tab switch, an edit)
+        // never commits: checked before the deferred write, not after it.
+      }, undefined, () => spin3dSessionGenerationRef.current === sessionGeneration);
     } catch (error) {
       reportSpin3dError(error instanceof Error ? error.message : String(error));
     }
@@ -6915,6 +7006,7 @@ export function MainWindow({
   }, [applySpin, settleSpin3dTug]);
 
   const handleSpinOverlayPointerDown = useCallback((event: PointerEvent<SVGSVGElement>) => {
+    setSaveStatusOverWorkspaceId(undefined);
     event.preventDefault();
     event.stopPropagation();
     const gestures = deferredSpinGesturesRef.current;
@@ -8590,31 +8682,91 @@ export function MainWindow({
     setStatus(["Pasted ChemDraft selection", ...warnings].join("; "));
   }, [assignHoveredNativeDeleteTarget, commitClipboardPaste, refusePasteDuringHeldGesture]);
 
+  // Where a Cut started: the tab, the document installed there (a tab switch or an Open replaces it), and
+  // the flush base it copied from. Read once, before the clipboard write.
+  const captureClipboardCutOrigin = useCallback((source: ChemDraftDocument): ClipboardCutOrigin => ({
+    tabId: activeDocumentTabIdRef.current, documentIdentity: documentIdentityRef.current, source
+  }), []);
+
+  // The delete half of a Cut, once its clipboard write succeeded. It deletes only on the tab and document the
+  // Cut copied from, and only while the cut objects are as they were copied: a slow clipboard write may outlast
+  // a tab switch, and an object with the same id on another tab is never touched. A typed or hover preview is
+  // rolled back first, never committed, so the delete starts from the flush base the copy read: one Undo
+  // entry, which restores the drawing as it was before the preview. What it deletes is exactly what the same
+  // delete would have deleted from the drawing the copy read (`cutDeleteFromCopiedDrawing`): a dependent
+  // attached or detached during the write refuses it. A refused or empty commit deletes nothing and says so.
   const deleteSelectionAfterClipboardCut = useCallback((
     payload: NonNullable<ReturnType<typeof createSelectionClipboardPayload>>,
-    wholeObjectIds: readonly string[]
-  ) => {
-    if (quitInteractionRef.current) { setStatus("Cut canceled while quitting"); return; }
+    wholeObjectIds: readonly string[],
+    origin: ClipboardCutOrigin
+  ): ClipboardCutDeleteOutcome => {
+    const refused = (status: string): ClipboardCutDeleteOutcome => ({ deleted: false, status });
+    if (quitInteractionRef.current) return refused("Cut canceled while quitting");
+    if (activeDocumentTabIdRef.current !== origin.tabId || documentIdentityRef.current !== origin.documentIdentity) {
+      return refused(CUT_DOCUMENT_CHANGED_STATUS);
+    }
+    const cutObjectIds = new Set([...wholeObjectIds, ...payload.objects.map(object => object.id)]);
+    const unchangedIn = (document: ChemDraftDocument) => [...cutObjectIds].every(id => {
+      const copied = findDocumentObject(origin.source, id);
+      if (!copied) return true;
+      const now = findDocumentObject(document, id);
+      return now === copied || (now !== undefined && JSON.stringify(now) === JSON.stringify(copied));
+    });
+    if (!unchangedIn(interactionSessions.flushBaseDocument() ?? documentRef.current)) return refused(CUT_OBJECTS_CHANGED_STATUS);
+    rollBackPreviewsBeforeCutRef.current();
+    // A preview that could not be rolled back is never committed under the delete.
+    if (interactionSessions.flushBaseDocument() !== undefined || !unchangedIn(documentRef.current)) return refused(CUT_OBJECTS_CHANGED_STATUS);
     const currentDocument = documentRef.current;
     // Use the selection that produced the successful clipboard write. It may include both
     // whole objects and fragments, and the user may have changed selection while it was writing.
-    const nextDocument = deleteClipboardSelection(currentDocument, payload, wholeObjectIds);
-    if (nextDocument !== documentRef.current) {
-      commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
-      setActiveEditorObjectId(undefined);
-      setActiveTextEditObjectId(undefined);
-      setActiveAtomLabelEdit(undefined);
-      setHoveredNativeAtom(undefined);
-      setSelectedNativeMoleculePart(undefined);
-      assignHoveredNativeDeleteTarget(undefined);
-      setFreeformNativeBond(undefined);
+    const nextDocument = cutDeleteFromCopiedDrawing(origin.source, currentDocument, payload, wholeObjectIds);
+    if (nextDocument === undefined) return refused(CUT_OBJECTS_CHANGED_STATUS);
+    if (nextDocument === currentDocument) return refused(CUT_DELETED_NOTHING_STATUS);
+    lastReportedCommitRefusalRef.current = undefined;
+    let committed: boolean;
+    try {
+      committed = commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
+    } catch (error) {
+      // A held press refuses the write whole and puts its own refusal on the status line.
+      if (!isHeldPressWriteRefusal(error)) throw error;
+      return { deleted: false, status: `${CUT_DELETED_NOTHING_STATUS}: ${(error as Error).message}`, reported: true };
     }
-  }, [assignHoveredNativeDeleteTarget, commitDocumentChange]);
+    if (!committed) {
+      const commitRefusal = lastReportedCommitRefusalRef.current;
+      return commitRefusal === undefined ? refused(CUT_DELETED_NOTHING_STATUS)
+        : { deleted: false, status: `${CUT_DELETED_NOTHING_STATUS}: ${commitRefusal}`, reported: true };
+    }
+    setActiveEditorObjectId(undefined);
+    setActiveTextEditObjectId(undefined);
+    setActiveAtomLabelEdit(undefined);
+    setHoveredNativeAtom(undefined);
+    setSelectedNativeMoleculePart(undefined);
+    assignHoveredNativeDeleteTarget(undefined);
+    setFreeformNativeBond(undefined);
+    return { deleted: true };
+  }, [assignHoveredNativeDeleteTarget, commitDocumentChange, interactionSessions]);
+
+  // A Cut's clipboard write succeeded: delete, then record the paste run and the status. A Cut that deleted
+  // nothing records its paste run as a copy's, so the next paste is offset from the surviving original.
+  const finishClipboardCut = useCallback((
+    payload: NonNullable<ReturnType<typeof createSelectionClipboardPayload>>,
+    wholeObjectIds: readonly string[],
+    origin: ClipboardCutOrigin,
+    notices: readonly string[]
+  ) => {
+    const outcome = deleteSelectionAfterClipboardCut(payload, wholeObjectIds, origin);
+    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, outcome.deleted ? "cut" : "copy");
+    const status = [outcome.deleted ? "Cut ChemDraft selection" : outcome.status, ...notices].join("; ");
+    setStatus(status);
+    // After the refusal's own microtask, which would otherwise put back the refusal alone.
+    if (!outcome.deleted && outcome.reported) queueMicrotask(() => setStatus(status));
+  }, [deleteSelectionAfterClipboardCut]);
 
   const copySelectionToClipboard = useCallback(async (mode: "copy" | "cut") => {
     // The flush base, as Copy As and Save read it: a typed or hover preview is never copied (a held
     // gesture's copy is refused before it gets here).
     const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
+    const cutOrigin = captureClipboardCutOrigin(source);
     const wholeObjectIds = [...source.selection.objectIds];
     const payload = createSelectionClipboardPayload(
       source,
@@ -8647,17 +8799,16 @@ export function MainWindow({
     }
 
     selectionClipboardPayloadRef.current = payload;
-    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
     const notices = [...(payload.warnings ?? []), ...(copy?.warnings ?? []), ...clipboardWriteNotices(result)];
 
     if (mode === "cut") {
-      deleteSelectionAfterClipboardCut(payload, wholeObjectIds);
-      setStatus(["Cut ChemDraft selection", ...notices].join("; "));
+      finishClipboardCut(payload, wholeObjectIds, cutOrigin, notices);
       return;
     }
 
+    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
     setStatus(["Copied ChemDraft selection", ...notices].join("; "));
-  }, [deleteSelectionAfterClipboardCut, interactionSessions, shortcutPlatform]);
+  }, [captureClipboardCutOrigin, finishClipboardCut, interactionSessions, shortcutPlatform]);
 
   // The working document as it would be if an open label edit closed now, ignoring any held gesture's
   // preview substitution: what the tab shows, which Save compares against to set the unsaved flag.
@@ -9942,6 +10093,8 @@ export function MainWindow({
     // One gesture at a time: while a pointer holds a canvas gesture, a hover shows nothing (owner ruling 2026-12-12),
     // and says why with the #674 message, as a refused press does.
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; }
+    // Under Spin 3D a hover previews nothing (it would close Spin); the click still applies and closes it.
+    if (spin3dStateRef.current) return;
     settleOtherPalettePreview(commandId);
     // Keep an open rotate/stretch entry before this preview takes its start document; kept later,
     // inside this preview's own write, it would settle the preview it just opened.
@@ -10467,6 +10620,7 @@ export function MainWindow({
 
   const previewMoleculeInspectorCommand = useCallback((commandId: string) => {
     if (pointerGestureHeld()) { setStatus(HELD_GESTURE_EDIT_STATUS); return; } // As in `previewObjectStyleCommand`.
+    if (spin3dStateRef.current) return; // As in `previewObjectStyleCommand`.
     settleOtherPalettePreview(commandId);
     keepNumericInputPreviewsRef.current(); // As in `previewObjectStyleCommand`.
     const session = moleculeInspectorPreviewRef.current;
@@ -10802,6 +10956,8 @@ export function MainWindow({
     settlePalettePreviewRef.current("tab cleanup");
     smilesListPasteAbortRef.current?.abort();
     clearObjectTransformPreview();
+    // Spin closes first, with its tab-switch behaviour: the rollback below is not an edit that closes it.
+    cancelSpin3dSession(undefined, { clearModelCache: true });
     // Roll back every preview while its source document is still installed: to the flush base (the
     // document before the earliest active preview), else the first active slot in the registry's rollback
     // order (a drag whose preview is not in the document).
@@ -11902,6 +12058,8 @@ export function MainWindow({
             setKeptDrawingsPrompt("notice");
             return;
           }
+          // One-time macOS 14 heads-up: deferred and never awaited. Not reached when the kept-drawings prompt above returned early.
+          scheduleMacos14Notice();
           for (const resume of pendingDocumentOpensRef.current.splice(0)) resume();
         }
       });
@@ -12449,6 +12607,7 @@ export function MainWindow({
         const saveStatus = formatSaveStatus(displayName, payload.warnings);
         if (objectDragRef.current) objectDragSaveStatusRef.current = { drag: objectDragRef.current, status: saveStatus };
         setStatus(saveStatus);
+        setSaveStatusOverWorkspaceId(interactive3dWorkspaceRef.current?.openId);
       } else {
         const snapshot = documentTabSnapshotsRef.current.get(savingTabId);
         if (snapshot) documentTabSnapshotsRef.current.set(savingTabId, {
@@ -13388,7 +13547,13 @@ export function MainWindow({
           return;
         }
         if (action.id === "chemistry.validateSelection") {
-          const molecule = getSelectedMolecule(document);
+          // The tab and document the validation reads. Its result lands only on that same document: an
+          // edit, a write, a replace or a tab switch during the analysis discards the result instead of
+          // being overwritten by it (`validationResultStillCurrent`).
+          const validatedTabId = activeDocumentTabIdRef.current;
+          const validatedIdentity = documentIdentityRef.current;
+          const validatedDocument = documentRef.current;
+          const molecule = getSelectedMolecule(validatedDocument);
           if (!molecule) {
             setStatus("No selected structure");
             return;
@@ -13412,9 +13577,19 @@ export function MainWindow({
           // The live graph, expanded the way the Molecular Inspector reads it — never the stored
           // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
           // placeholder graph's formula over the drawing's (validationFacingStructure).
-          const bracketRefusal = analysisFacingStructure(molecule, document).refusalReason;
+          const bracketRefusal = analysisFacingStructure(molecule, validatedDocument).refusalReason;
           if (bracketRefusal) { setStatus(bracketRefusal); return; }
           const analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
+          // Same tab, same document, the same content (selection aside) and the same molecule selected.
+          const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
+            !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
+            documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
+            assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
+          if (!mountedRef.current) return;
+          if (!validationResultStillCurrent(documentRef.current)) {
+            setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
+            return;
+          }
           setLastAnalysis(analysis);
           publishAnalysisWindow(
             VALIDATION_RESULT_WINDOW_ID,
@@ -13425,8 +13600,10 @@ export function MainWindow({
 
           if (analysis.validation.valid) {
             const unspellableLabels = nativeMoleculeUnspellableLabels(molecule);
-            const analyzed = applyAnalysisToSelectedMolecule(document, analysis);
-            commitDocumentChange(analyzed);
+            // Applied to the present document, which the check above found equal to the validated one;
+            // the check runs again where the commit installs, so nothing else can be overwritten.
+            commitDocumentChange(present => validationResultStillCurrent(present)
+              ? applyAnalysisToSelectedMolecule(present, analysis) : present, "Validate Selected Structure");
             const placeholderNote = nativePlaceholderAtomStatus(unspellableLabels);
             setStatus(placeholderNote ? `Validated with ${placeholderNote}` : formatAnalysisStatus(analysis));
             return;
@@ -13810,6 +13987,17 @@ export function MainWindow({
           return;
         }
 
+        // Only the selection tool shows the table cell editor: a switch to any other tool would unmount it with its
+        // draft. The switch ends the draft first, as a press outside it does; while composing, or when the commit
+        // fails, the tool stays (eraser-sweep-loses-table-draft: the draft was lost switching to the eraser).
+        if (tool.id !== "tool.select") {
+          const draftEnded = endTableCellDraftForGesture();
+          if (draftEnded !== true) {
+            if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+            return;
+          }
+        }
+
         if (tool.id === "tool.art.eyedropper" && activeToolState.activeCommandId === "tool.art.eyedropper") {
           restoreToolAfterEyedropper();
           return;
@@ -14039,6 +14227,7 @@ export function MainWindow({
     requestCloseDocumentTab,
     openWarnings,
     activeToolState,
+    endTableCellDraftForGesture,
     analysisBusy,
     analysisInterpretation,
     analysisReport,
@@ -15882,6 +16071,7 @@ export function MainWindow({
 
       // The flush base, as copySelectionToClipboard reads it: a typed or hover preview is never copied.
       const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
+      const cutOrigin = captureClipboardCutOrigin(source);
       const wholeObjectIds = [...source.selection.objectIds];
       const payload = createSelectionClipboardPayload(
         source,
@@ -15921,12 +16111,11 @@ export function MainWindow({
 
       event.preventDefault();
       selectionClipboardPayloadRef.current = payload;
-      selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
       if (mode === "cut") {
-        deleteSelectionAfterClipboardCut(payload, wholeObjectIds);
-        setStatus(["Cut ChemDraft selection", ...(tableCopy?.warnings ?? [])].join("; "));
+        finishClipboardCut(payload, wholeObjectIds, cutOrigin, tableCopy?.warnings ?? []);
         return true;
       }
+      selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
 
       setStatus(["Copied ChemDraft selection", ...(tableCopy?.warnings ?? [])].join("; "));
       return true;
@@ -16011,8 +16200,8 @@ export function MainWindow({
       window.removeEventListener("cut", handleCut);
       window.removeEventListener("paste", handlePaste);
     };
-  }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardPasteAnchor, copySelectionToClipboard,
-    deleteSelectionAfterClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
+  }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardCutOrigin, captureClipboardPasteAnchor, copySelectionToClipboard,
+    finishClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
 
   const clearFreehandArtPreview = useCallback(() => {
     if (freehandArtPreviewFrameRef.current !== undefined) {
@@ -17843,7 +18032,8 @@ export function MainWindow({
     templatePreviewPlanRef.current = undefined;
     setStatus(refusal
       ? `Cannot add ${nativeTemplateStatusLabel(templateId)} here: ${nativeTemplateFallbackReasonText(refusal)}`
-      : nativeTemplateStatusForApplication(templateId, target, changed, plan?.fallbackReason));
+      // A benzene fusion whose ring is not a benzene says so once (job pk-b-02).
+      : (changed ? plan?.fusionWarning : undefined) ?? nativeTemplateStatusForApplication(templateId, target, changed, plan?.fallbackReason));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit]);
 
   const startNativePlacementDrag = useCallback((
@@ -19555,6 +19745,13 @@ export function MainWindow({
     handleRotationInputKeep();
     handleObjectResizeInputKeep();
   };
+  rollBackPreviewsBeforeCutRef.current = () => {
+    // As the tab cleanup: the hover previews first, then the typed entries, each to its own start document.
+    cancelObjectStylePreview();
+    cancelMoleculeInspectorPreview();
+    if (rotationInputRef.current) handleRotationInputCancel();
+    if (objectResizeInputRef.current) handleObjectResizeInputCancel();
+  };
 
   // Clears the transient interaction "chrome" — open editors, hover highlights, and in-flight
   // previews — without touching the selection. Numeric transform sessions are first kept as
@@ -21085,9 +21282,23 @@ export function MainWindow({
       event.stopPropagation();
       const point = pagePointFromPointerEvent(event) ?? lasso.latestPoint;
       const wasDragging = lassoMachineRef.current.phase === "dragging";
+      // As the marquee release below: a draft opened during this lasso is ended first, so the selection change
+      // never closes the editor with the draft in it (lasso-release-loses-table-draft).
+      const draftEnded = endTableCellDraftForGesture();
+      if (draftEnded !== true) {
+        // Still composing, or the commit failed: the lasso ends, and the selection and the editor stay as they are.
+        if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+        setSelectionLasso(undefined);
+        selectionLassoRef.current = null;
+        lassoMachineRef.current = initialInteractionState();
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
       const lassoPoints = lassoPointsForSelection(lasso, point);
       const region = wasDragging
-        ? selectionInSelectionLasso(document.pages[0].objects, lassoPoints)
+        ? selectionInSelectionLasso(documentRef.current.pages[0].objects, lassoPoints)
         : { objectIds: [], nativeSelection: undefined };
       // Alt held at any point during the drag subtracts; otherwise the shared policy decides
       // add (Shift) vs replace. Regions stay object/atom/bond-only (no ring interiors, D3).
@@ -21133,6 +21344,23 @@ export function MainWindow({
     marquee.latestPoint = point;
     const wasDragging = marqueeMachineRef.current.phase === "dragging";
     if (activeToolState.activeCommandId === "tool.eraser") {
+      // An open table cell draft is committed, as its own Undo entry, before anything is erased; if it cannot be
+      // (composing, or the commit failed) the sweep ends with nothing erased (eraser-sweep-loses-table-draft).
+      const draftEnded = endTableCellDraftForGesture();
+      if (draftEnded !== true) {
+        if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+        setSelectedNativeMoleculeParts(marquee.startNativeSelections);
+        setSelectionMarquee(undefined);
+        setEraserSweepPreview(undefined);
+        selectionMarqueeRef.current = null;
+        marqueeMachineRef.current = initialInteractionState();
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
+      // Read after the commit: the render this handler closed over may predate it.
+      const document = documentRef.current;
       const sweep: EraserSweep = wasDragging
         ? eraserSweepInSelectionRect(document.pages[0].objects, marquee.startPoint, point)
         : { objectIds: [], moleculeParts: [] };
@@ -21164,8 +21392,24 @@ export function MainWindow({
       return;
     }
 
+    // A table cell draft open now was opened during this marquee (Enter, while the marquee had not moved): a draft
+    // open at its press was ended by that press. The release ends it first, as a press on blank paper does, so the
+    // selection change below never closes the editor with the draft in it (marquee-release-loses-table-draft).
+    const draftEnded = endTableCellDraftForGesture();
+    if (draftEnded !== true) {
+      // Still composing, or the commit failed: the marquee ends, and the selection and the editor stay as they are.
+      if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+      setSelectionMarquee(undefined);
+      setEraserSweepPreview(undefined);
+      selectionMarqueeRef.current = null;
+      marqueeMachineRef.current = initialInteractionState();
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      return;
+    }
     const region = wasDragging
-      ? selectionInSelectionRect(document.pages[0].objects, marquee.startPoint, point)
+      ? selectionInSelectionRect(documentRef.current.pages[0].objects, marquee.startPoint, point)
       : { objectIds: [], nativeSelection: undefined };
     // Shift adds to the existing selection, Alt subtracts, otherwise replace — the same policy
     // as clicks. Regions stay object/atom/bond-only (no ring interiors, D3).
@@ -21227,6 +21471,7 @@ export function MainWindow({
     commitObjectResize,
     commitProjectedPlaneTilt,
     cycleNativeBondOrder,
+    endTableCellDraftForGesture,
     updateBezierArtNodeDrag,
     document.pages,
     groupProjectedPlaneTiltFromDrag,
@@ -23429,6 +23674,11 @@ export function MainWindow({
     if (isEditableTarget(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (contextMenuRefusedByHold()) {
+      // Refused while a gesture is held: no menu, and an open table cell draft is neither committed nor closed.
+      setStatus(HELD_GESTURE_EDIT_STATUS);
+      return;
+    }
 
     const currentDocument = documentRef.current;
     const { objects } = currentDocument.pages[0];
@@ -23537,7 +23787,7 @@ export function MainWindow({
           selectionForHit(hitObject, result.hit), async () => result.label);
       } else openFallback();
     });
-  }, [cancelPendingCanvasContextMenu, pagePointFromPointerEvent, selectedNativeMoleculeParts, showObjectContextMenu]);
+  }, [cancelPendingCanvasContextMenu, contextMenuRefusedByHold, pagePointFromPointerEvent, selectedNativeMoleculeParts, showObjectContextMenu]);
 
   const handleObjectPointerMove = useCallback((objectId: string, event: ObjectPointerEvent) => {
     event.stopPropagation();
@@ -25205,7 +25455,8 @@ export function MainWindow({
                   const editingCell = tableCellEdit && tableEditingContent(table, tableCellEdit)
                     ? tableCellEdit : undefined;
                   return <>
-                    <TableColumnResizers key={`${activeDocumentTabId}:${table.id}`} table={tableResizePreview ?? table} scale={viewport.scale}
+                    <TableColumnResizers key={`${activeDocumentTabId}:${table.id}`} table={tableResizePreview ?? table} documentTable={table}
+                      readDocumentTable={() => selectedTable(documentRef.current)} scale={viewport.scale}
                       onPreview={setTableResizePreview} onCommit={commitTableObject}
                       onHold={hold => { tableColumnHoldRef.current = hold; }} />
                     {editingCell ? <TableCellEditor key={`${activeDocumentTabId}:${JSON.stringify(editingCell)}`}
@@ -25217,15 +25468,17 @@ export function MainWindow({
                       onHistoryCommand={restoreDocumentHistory} onError={setStatus}
                       onOutsidePress={() => {
                         tabHoverRollbackRef.current();
-                        // The press that ends the draft commits it and renders that at once (`flushSync`), so the
-                        // handlers this press reaches next read the committed table, never the one their last
-                        // render closed over. That matters when events are dispatched synchronously, as in tests and
+                        // The press that ends the draft commits it and renders that at once
+                        // (`endTableCellDraftForGesture`), so the handlers this press reaches next read the committed
+                        // table, never the one their last render closed over (a press on another object reinstalled
+                        // its render-time document over the commit: table-draft-lost-pressing-graphic). That matters
+                        // when events are dispatched synchronously, as in tests and
                         // scripted input; a browser's trusted events get a microtask flush between listeners, so with a
                         // real mouse this is a safety measure, not the fix. The real-mouse drag failure
                         // (table-column-drag-no-hold-windows) was the `[table]` guard in tableCellEditor.tsx seeing the
                         // drag's own earlier preview. The editor's own commit that follows finds the draft closed.
                         // While composing, `commit` leaves the draft open and the editor defers the commit as before.
-                        flushSync(() => { tableCellEditorRef.current?.commit(); });
+                        endTableCellDraftForGesture();
                       }}
                       refusesPress={event => event.target instanceof Node &&
                         Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
@@ -25401,8 +25654,8 @@ export function MainWindow({
                   const inGroupSelection = groupSelectionBounds !== undefined &&
                     resolvedSelectionIdSet.has(object.id);
                   // While this molecule is being spun in 3D, its real 2D drawing is faded
-                  // to a faint ghost (the live overlay paints on top). The selection box
-                  // and rotate handle are separate chrome and stay fully visible.
+                  // to a faint ghost (the live overlay paints on top). Selection handles are
+                  // hidden while Spin 3D is open (see transformHandlesEnabled).
                   const spinning = activeSpin3dState?.objectId === object.id;
                   const objectRenderKey = object.type === "molecule"
                     ? `${object.id}:${selected ? "selected" : "idle"}:${inGroupSelection ? "grouped" : "solo"}:${nativeSelectionRenderKey(selectedPart)}:${spinning ? "spinning" : "static"}`
@@ -25459,7 +25712,9 @@ export function MainWindow({
                           : undefined
                       }
                       selectedPart={selectedPart}
-                      transformHandlesEnabled={selectionChromeActive}
+                      // While Spin 3D is open no selection handle may start a 2D gesture: they are hidden, so a
+                      // press there reaches the full-page Spin overlay beneath and rotates the model.
+                      transformHandlesEnabled={selectionChromeActive && !activeSpin3dState}
                       editingText={activeTextEditObjectId === object.id}
                       inlineEditorReadOnly={quitCommitted &&
                         (activeTextEditObjectId === object.id || activeAtomLabelEdit?.objectId === object.id)}
@@ -25496,7 +25751,7 @@ export function MainWindow({
                     />
                   );
                 })}
-                {groupSelectionBounds ? (
+                {groupSelectionBounds && !activeSpin3dState ? (
                   <PageInteractionPortal target={handleLayer ?? interactionLayer}>
                   <GroupSelectionOverlay
                     bounds={groupSelectionBounds}
@@ -25691,14 +25946,14 @@ export function MainWindow({
           style={rulersVisible ? { paddingLeft: RULER_THICKNESS } : undefined}>
           <div className="status-row-main">
             <span data-status-message role="status" aria-live="polite" className="status-message"
-              title={spin3dErrorMessage ?? (interactive3dWorkspace ? interactive3dWorkspaceStatusText({
-                status: interactive3dWorkspace.status, energyLabel: interactive3dWorkspace.energyLabel,
-                warnings: interactive3dWorkspace.session?.warnings ?? []
+              title={spin3dErrorMessage ?? (workspaceStatus ? interactive3dWorkspaceStatusText({
+                status: workspaceStatus.status, energyLabel: workspaceStatus.energyLabel,
+                warnings: workspaceStatus.session?.warnings ?? []
               }) : !hoveredNativeWarning && handoffStatusLines
                 ? status : statusMessageTitle(hoveredNativeWarning ?? status, fileWarningsTooltip(warningReports)))}>
-              {spin3dErrorMessage ?? (interactive3dWorkspace
-                ? <Interactive3dWorkspaceStatus status={interactive3dWorkspace.status}
-                    energyLabel={interactive3dWorkspace.energyLabel} warnings={interactive3dWorkspace.session?.warnings ?? []} />
+              {spin3dErrorMessage ?? (workspaceStatus
+                ? <Interactive3dWorkspaceStatus status={workspaceStatus.status}
+                    energyLabel={workspaceStatus.energyLabel} warnings={workspaceStatus.session?.warnings ?? []} />
                 : hoveredNativeWarning ?? (handoffStatusLines ? handoffStatusLines.map((line, index) =>
                   <span key={index} className="status-message-line">{line}</span>) : status))}
             </span>

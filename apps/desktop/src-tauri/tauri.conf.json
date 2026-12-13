@@ -53,7 +53,17 @@
       "../../../packages/export-engine/src/fonts/LICENSE_PATRICK_HAND.txt": "licenses/LICENSE_PATRICK_HAND.txt",
       "../../../native/avogadro3d-sidecar/licenses/avogadrolibs-LICENSE.txt": "licenses/avogadrolibs-LICENSE.txt",
       "../../../native/avogadro3d-sidecar/licenses/Eigen-COPYING.MPL2.txt": "licenses/Eigen-COPYING.MPL2.txt",
-      "../../../native/avogadro3d-sidecar/licenses/cppoptlib-LICENSE.txt": "licenses/cppoptlib-LICENSE.txt"
+      "../../../native/avogadro3d-sidecar/licenses/cppoptlib-LICENSE.txt": "licenses/cppoptlib-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/Eigen-COPYING.MPL2.txt": "licenses/avogadro3d-module-Eigen-COPYING.MPL2.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/avogadrolibs-LICENSE.txt": "licenses/avogadro3d-module-avogadrolibs-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/compiler-rt-LICENSE.txt": "licenses/avogadro3d-module-compiler-rt-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/cppoptlib-LICENSE.txt": "licenses/avogadro3d-module-cppoptlib-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/dlmalloc-NOTICE.txt": "licenses/avogadro3d-module-dlmalloc-NOTICE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/emscripten-LICENSE.txt": "licenses/avogadro3d-module-emscripten-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/libcxx-LICENSE.txt": "licenses/avogadro3d-module-libcxx-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/libcxxabi-LICENSE.txt": "licenses/avogadro3d-module-libcxxabi-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/libunwind-LICENSE.txt": "licenses/avogadro3d-module-libunwind-LICENSE.txt",
+      "../../../packages/avogadro3d-adapter/vendor/licenses/musl-COPYRIGHT.txt": "licenses/avogadro3d-module-musl-COPYRIGHT.txt"
     },
     "fileAssociations": [
       {

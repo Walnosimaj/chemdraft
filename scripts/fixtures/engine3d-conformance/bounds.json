@@ -25,5 +25,11 @@
     "reseed",
     "refusals",
     "stereo"
-  ]
+  ],
+  "module": {
+    "b": 0.01,
+    "be": 0.005,
+    "source": "Module-vs-native bounds, set 2026-12-13. Natives' own spread (top-level b, be): 0.00507 A, 0.00227 kJ/mol. Largest module-vs-native difference measured that day: 0.00362 A, 0.00221 kJ/mol (octane-fold.anneal-settle-1 vs x86_64-pc-windows-msvc). Margin: about 2x the natives' spread, rounded to 0.01 A and 0.005 kJ/mol.",
+    "rationale": "The natives' spread (top-level b, be: the largest difference between any two release natives) is the reference. The module bound is 2x that spread, rounded. Why: the module and the natives are separate compilers of the same session code, and the measured module drift (0.0036 A, 0.00221 kJ/mol) sits close to the natives' own energy spread (0.00227 kJ/mol), so a 1x bound would fail on compiler noise, while 2x still catches a real change in geometry or energy. Never widen it to make the module pass: a module outside it is a finding. The energy label may differ from the label all three natives agree on only by a rounding straddle: the module's energy within be of every native's, its displayed number one step of the last displayed digit from theirs, and the rest of the label identical. Two steps or more fail, even inside be. Why: two energies ~1e-5 kJ/mol apart can still round to different displayed digits. hold200.continuous line 541: the module's 7842.454495 kJ/mol shows 'UFF running · 7842.454 kJ/mol', where the natives' 7842.454503 to 7842.454508 show '7842.455', about 1e-5 kJ/mol apart and well inside be. Any other label difference fails."
+  }
 }

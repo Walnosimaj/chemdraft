@@ -78,6 +78,7 @@ import {
   prewarmToolsetTooltipWindow,
   listenForPalettePointer,
   listenForCurrentWindowWorkAreaChanges,
+  listenForDocumentWindowResize,
   listenForPalettePointerLeave,
   listenForKeybindingSettings,
   listenForToolsetActiveTool,
@@ -205,6 +206,10 @@ export function PaletteWindow({
   const settlingBeforeForwardRef = useRef(false);
   const lastLoggedSizeRef = useRef<string>("");
   const sizeAnimationFrameRef = useRef<number | undefined>(undefined);
+  // Windows: the page ratio of the last fit native accepted. Kept outside the sizing effect, so an
+  // effect restart (a fallback size or the color picker) cannot lose a ratio change it had not
+  // fitted yet.
+  const fittedRatioRef = useRef<number | undefined>(undefined);
   const compoundLayoutSettings = useCompoundLayoutSettings();
   const compoundLayoutsEnabled = compoundLayoutSettings.enabled;
   const [unfilteredToolsetRegistry, setToolsetRegistry] = useState(() => initialRegistry ?? desktopToolsetRegistry);
@@ -632,6 +637,11 @@ export function PaletteWindow({
     let verifiedFit: { key: string; target: ToolsetWindowSize } | undefined;
     let failedKey: string | undefined;
     let handledPlacementKey: string | undefined;
+    // Windows: a fit at another page ratio than the last accepted one (fittedRatioRef) follows a
+    // live Text size change, and says so (`rescaled`), so native placement can bring a toolbar that
+    // grew past its work area back inside it. A display-scale change moves the ratio too, but
+    // Windows has already resized the window for its new DPI by then, so native sees the grown size
+    // as the size before and does not move the toolbar.
     const readClientSize = () => currentPaletteWindowSize().catch(() => undefined);
     const applySize = async () => {
       if (disposed) return;
@@ -713,14 +723,25 @@ export function PaletteWindow({
         let live: ToolsetWindowSize | undefined;
         let nativeFits = false;
         let resizeError: string | undefined;
-        const windowsSizing = pageRatio === undefined ? undefined : { pixelRatio: pageRatio };
+        const fittedRatio = fittedRatioRef.current;
+        const rescaled = pageRatio !== undefined && fittedRatio !== undefined && pageRatio !== fittedRatio;
+        const windowsSizing = pageRatio === undefined ? undefined
+          : rescaled ? { pixelRatio: pageRatio, rescaled } : { pixelRatio: pageRatio };
         for (let attempt = 0; attempt < PALETTE_FIT_ATTEMPTS; attempt += 1) {
           try {
             const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
-            if (!requested) return; // Minimized. A restore or work-area event can try again.
+            // Minimized (Windows: or its document is). A work-area event can try again, and on
+            // Windows the document's restore refits a ratio that changed meanwhile (refitIfRatioChanged).
+            if (!requested) return;
             target = requested;
+            if (pageRatio !== undefined) fittedRatioRef.current = pageRatio;
             resizeError = undefined;
           } catch (error) {
+            // On Windows a failed attempt (also a failed WebView2 bounds refresh) drops an earlier
+            // attempt's target, so a frame that settles to it later is not verified as fitted
+            // (win-toolbar-fit-edge-cases). macOS and Linux keep it: an earlier resize that
+            // settles after a later failed request is still verified there.
+            if (platform === "windows") target = undefined;
             resizeError = String(error).replace(/\s+/g, " ");
           }
           if (disposed) return;
@@ -784,6 +805,28 @@ export function PaletteWindow({
       if (disposed) cleanup();
       else unlisten = cleanup;
     });
+    // Windows: a Text size change made while ChemDraft is minimized reaches this page while native
+    // reports its frame transient (toolset_frame_is_transient), so the fit is skipped and
+    // fittedRatioRef keeps the older ratio. The ratio watcher has already moved on to the new ratio,
+    // and restoring the document from the taskbar shows its hidden owned palettes with no move or
+    // resize of their own, so nothing tried again: every toolbar kept its old size while its content
+    // rendered at the new ratio, clipped (windows-toolbars-clipped-after-minimized-text-change). On
+    // the document's restore, or this page becoming visible, refit once if the page ratio differs
+    // from the last accepted fit, through applySize: a rescaled fit, like a live change.
+    const refitIfRatioChanged = () => {
+      if (!disposed && readPalettePageRatio() !== fittedRatioRef.current) scheduleSize();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") refitIfRatioChanged();
+    };
+    let unlistenDocumentResize: (() => void) | undefined;
+    if (platform === "windows") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      void listenForDocumentWindowResize(refitIfRatioChanged).then((cleanup) => {
+        if (disposed) cleanup();
+        else unlistenDocumentResize = cleanup;
+      }).catch(() => undefined);
+    }
     // Linux work-area changes can arrive without window events or animation frames. Stop retrying
     // an exhausted fit for that placement, but let the poll refit when the work area changes again.
     const stopAreaPoll = platform === "linux"
@@ -794,6 +837,8 @@ export function PaletteWindow({
       disposed = true;
       observer?.disconnect();
       resolution?.removeEventListener("change", onResolutionChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unlistenDocumentResize?.();
       stopAreaPoll?.();
       unlisten?.();
       if (sizeAnimationFrameRef.current !== undefined) {
