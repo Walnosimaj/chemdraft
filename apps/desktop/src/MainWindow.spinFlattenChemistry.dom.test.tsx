@@ -244,12 +244,13 @@ describe("Spin 3D flatten chemistry refusals", () => {
     expect(after.pages[0].objects.slice(1)).toEqual(before.pages[0].objects.slice(1));
   });
 
-  describe("when the drawing changes while Spin 3D is open", () => {
-    const changedRefusal = "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
-
-    // A bent butane that Clean Up redraws, as in a Linux beta tester's video (#304): Spin 3D was open,
-    // Clean Up ran, and every later click outside refused while the stale overlay stayed on screen.
-    async function mountSpinThenCleanUp() {
+  // Clean Up while Spin 3D is open used to redraw the hidden 2D molecule under the overlay, so every later click
+  // outside refused ("the drawing changed while Spin 3D was open") until the stale overlay closed (#304, a Linux
+  // beta tester's video). An open Spin 3D overlay now counts as held for the edit guard: Clean Up is refused with
+  // "Close Spin 3D first", changes nothing, and the click outside flattens as usual.
+  describe("Clean Up while Spin 3D is open", () => {
+    // A bent butane that Clean Up redraws.
+    async function mountBentButane() {
       const source = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 },
         depictSmiles2D("CCCC").molfile, "molfile-v2000");
       const molecule = getSelectedMolecule(source)!;
@@ -259,14 +260,6 @@ describe("Spin 3D flatten chemistry refusals", () => {
         changes: { atoms: molecule.atoms.map((atom, index) => ({ ...atom, x: x[index], y: y[index] })) } });
       const coords3d = Float64Array.from(x.flatMap((value, index) => [(value - 300) / 20, (300 - y[index]) / 20, 0]));
       await mount(bent, coords3d, [0, 0, 1], 0);
-      await command("structure.spin3d");
-      expect(overlay(), status()).not.toBeNull();
-      const beforeCleanUp = getSelectedMolecule(snapshot())!;
-      await command("structure.cleanup2d");
-      await waitRendered(() => expect(status()).toMatch(/^Cleaned up/));
-      const cleaned = snapshot();
-      expect(getSelectedMolecule(cleaned)!.atoms).not.toEqual(beforeCleanUp.atoms);
-      return cleaned;
     }
 
     async function clickOutsideSpin() {
@@ -279,26 +272,45 @@ describe("Spin 3D flatten chemistry refusals", () => {
           bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 20, clientY: 20
         }));
       });
-      await waitRendered(() => expect(status()).not.toBe(before));
+      await waitRendered(() => expect(status()).not.toBe(before), 5000);
     }
 
-    it("closes the stale overlay when a click outside refuses, keeping the changed drawing", async () => {
-      const cleaned = await mountSpinThenCleanUp();
+    it("is refused with the Spin message and changes nothing; the click outside then flattens", async () => {
+      await mountBentButane();
+      await command("structure.spin3d");
+      const spin = overlay();
+      expect(spin, status()).not.toBeNull();
+      const before = snapshot();
+
+      await command("structure.cleanup2d");
+      for (let round = 0; round < 5; round += 1) await act(async () => { await Promise.resolve(); });
+
+      expect(status()).toBe("Close Spin 3D first");
+      expect(snapshot()).toEqual(before);
+      expect(overlay()).toBe(spin);
 
       await clickOutsideSpin();
-
-      expect(status()).toBe(changedRefusal);
+      expect(status()).toMatch(/^Flattened /);
       expect(overlay()).toBeNull();
-      expect(snapshot()).toEqual(cleaned);
     });
 
-    it("reopens Spin 3D on the changed molecule instead of keeping the stale session", async () => {
-      const cleaned = await mountSpinThenCleanUp();
+    it("runs once Spin 3D is closed, and Spin 3D reopened on the cleaned molecule flattens", async () => {
+      await mountBentButane();
+      await command("structure.spin3d");
+      expect(overlay(), status()).not.toBeNull();
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(overlay()).toBeNull();
+      const beforeCleanUp = getSelectedMolecule(snapshot())!;
+
+      await command("structure.cleanup2d");
+      await waitRendered(() => expect(status()).toMatch(/^Cleaned up/));
+      const cleaned = snapshot();
+      expect(getSelectedMolecule(cleaned)!.atoms).not.toEqual(beforeCleanUp.atoms);
 
       await command("structure.spin3d");
       await waitRendered(() => expect(overlay(), status()).not.toBeNull());
-      expect(status()).not.toMatch(/already active/);
-
       await clickOutsideSpin();
 
       expect(status()).toMatch(/^Flattened /);
