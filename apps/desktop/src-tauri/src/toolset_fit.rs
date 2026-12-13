@@ -17,9 +17,10 @@
 //! menu could be clicked. A palette's first-ever position stays clear of the document's title and
 //! menu bars ([`position_clear_of_document_chrome`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
+use super::panel_window_frame::InsideRule;
 use super::{ScreenRect, ToolsetWindowPosition};
 
 /// A fit ChemDraft applied, in physical pixels: the live frame it replaced and the one it set.
@@ -46,12 +47,13 @@ pub(crate) enum FitEventDecision {
 
 /// Fitted palettes by window label, until the user moves or resizes them or ChemDraft restores
 /// their saved frame.
-/// A palette ChemDraft moved because a UI scale change grew it past its work area, in physical
-/// pixels ([`ToolsetFitMemory::set_rescaled_from`]).
+/// A palette ChemDraft moved because a UI scale change grew it past its work area, or because it
+/// opened partly past it, in physical pixels ([`ToolsetFitMemory::set_rescaled_from`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RescaledFrom {
-    /// Its client size before the rescale grew it.
-    pub size: (u32, u32),
+    /// The rule that moved it: a rescale, with its client size before the rescale grew it, or its
+    /// opening.
+    pub rule: InsideRule,
     /// The outer position the move started from: the user's saved position, or for a palette with
     /// none saved (never dragged), where it was before ChemDraft moved it.
     pub position: (i32, i32),
@@ -60,8 +62,11 @@ pub(crate) struct RescaledFrom {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ToolsetFitMemory {
     frames: HashMap<String, FittedFrame>,
-    /// Fitted palettes ChemDraft moved for a UI scale change ([`Self::set_rescaled_from`]).
+    /// Fitted palettes ChemDraft moved for a UI scale change or as they opened
+    /// ([`Self::set_rescaled_from`]).
     rescaled_from: HashMap<String, RescaledFrom>,
+    /// Palettes just created, whose first content fit has not run yet ([`Self::mark_opening`]).
+    opening: HashSet<String>,
 }
 
 impl ToolsetFitMemory {
@@ -73,6 +78,20 @@ impl ToolsetFitMemory {
     pub fn forget(&mut self, label: &str) {
         self.frames.remove(label);
         self.rescaled_from.remove(label);
+        self.opening.remove(label);
+    }
+
+    /// Mark a palette just created (Windows, also after a restart). Its creation frame uses the
+    /// size its registry suggests; the first content fit gives it its real size, so that fit applies
+    /// the opening rule ([`InsideRule::Opening`]) too ([`Self::take_opening`]).
+    #[cfg(any(windows, test))]
+    pub fn mark_opening(&mut self, label: &str) {
+        self.opening.insert(label.to_string());
+    }
+
+    /// Whether this is the first content fit since the palette was created, clearing the mark.
+    pub fn take_opening(&mut self, label: &str) -> bool {
+        self.opening.remove(label)
     }
 
     pub fn is_fitted(&self, label: &str) -> bool {
@@ -401,7 +420,7 @@ mod tests {
     }
 
     const RESCALED: RescaledFrom = RescaledFrom {
-        size: (1069, 224),
+        rule: InsideRule::Rescaled((1069, 224)),
         position: (400, 1800),
     };
 
@@ -454,6 +473,31 @@ mod tests {
             frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
         );
         assert_eq!(memory.rescaled_from("toolset-a"), None);
+    }
+
+    #[test]
+    fn the_opening_mark_lasts_until_the_first_content_fit_or_until_the_palette_is_forgotten() {
+        let mut memory = ToolsetFitMemory::default();
+        assert!(!memory.take_opening("toolset-a"));
+        memory.mark_opening("toolset-a");
+        assert!(!memory.take_opening("toolset-b"));
+        assert!(memory.take_opening("toolset-a"));
+        assert!(!memory.take_opening("toolset-a"));
+        // A creation that fails forgets the palette, mark included.
+        memory.mark_opening("toolset-a");
+        memory.forget("toolset-a");
+        assert!(!memory.take_opening("toolset-a"));
+        // An opening move is remembered like a rescale move, while the palette is fitted.
+        let opened = RescaledFrom {
+            rule: InsideRule::Opening,
+            position: (400, 1900),
+        };
+        memory.record(
+            "toolset-a",
+            frame((400, 1900), (400, 1796), (1282, 268), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", opened);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(opened));
     }
 
     #[test]

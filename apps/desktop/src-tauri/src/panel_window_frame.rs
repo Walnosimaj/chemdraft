@@ -393,52 +393,71 @@ pub(super) fn toolset_position_in_work_area(
 /// physical rounding at fractional scales.
 const RESCALE_INSIDE_TOLERANCE: f64 = 1.0;
 
+/// Which rule keeps a fixed palette inside its work area ([`toolset_position_after_rescale`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsideRule {
+    /// A UI scale change grew the palette from this client size (physical pixels): it moves only
+    /// if it lay inside the work area at that size.
+    Rescaled((u32, u32)),
+    /// The palette is opening: created (also after a restart) or reopened. Owner rule (1.2.5): a
+    /// toolbar may be wide but never opens partly hidden, so it moves whenever it runs past the
+    /// work area, wherever the user left it.
+    Opening,
+}
+
 /// Where a fixed palette goes when a content fit follows a UI scale change (Windows: the page
-/// ratio moved, for example with the Text size setting), or `None` to keep the placement
-/// [`toolset_content_placement`] gave it.
+/// ratio moved, for example with the Text size setting) or when it opens, or `None` to keep the
+/// placement [`toolset_content_placement`] gave it.
 ///
 /// [`toolset_position_in_work_area`] keeps a palette in place while its grip rail is on screen, so
 /// a toolbar that grows past the bottom or right edge of the work area after a rescale was never
 /// brought back (ChemDraft 1.2.5, display 200%, Text 125% -> 150%: the Text toolbar ended 30 px and
-/// the Art toolbar 102 px below the work area). Rule: if the palette at `position` with
-/// `previous_size` lay inside `area`, and at the size `placement` gives it no longer does, move it
-/// up/left just far enough to fit ([`fit_frame_in_work_area`]; one larger than the work area starts
-/// at its top-left). A palette that already ran past the work area before it grew (the user left it
-/// partly off-screen) keeps its place. Like every other move ChemDraft makes, the move keeps the
-/// palette's title strip (its grip rail and close control) out from under `toolbar`, the Main
-/// toolbar ([`super::toolset_fit::frame_clear_of_toolbar`], as the Windows recovery does).
+/// the Art toolbar 102 px below the work area). Rule: if the palette at `position` no longer lies
+/// inside `area` at the size `placement` gives it, move it up/left just far enough to fit
+/// ([`fit_frame_in_work_area`]; one larger than the work area starts at its top-left). With
+/// [`InsideRule::Rescaled`] it moves only if it lay inside `area` at its size from before: a
+/// palette that already ran past the work area before it grew (the user left it partly off-screen)
+/// keeps its place. With [`InsideRule::Opening`] it moves whenever it runs past. Like every other
+/// move ChemDraft makes, the move keeps the palette's title strip (its grip rail and close control)
+/// out from under `toolbar`, the Main toolbar ([`super::toolset_fit::frame_clear_of_toolbar`], as
+/// the Windows recovery does).
 ///
-/// `position` and `previous_size` are physical, in `placement.scale`, like `placement`; `area` is
+/// `position` and the rescale size are physical, in `placement.scale`, like `placement`; `area` is
 /// that monitor's logical work area and `toolbar` is in the same logical space. The result is a
 /// physical outer position.
 pub(super) fn toolset_position_after_rescale(
     position: (i32, i32),
-    previous_size: (u32, u32),
+    rule: InsideRule,
     placement: &Placement,
     area: ScreenRect,
     toolbar: Option<ScreenRect>,
 ) -> Option<(i32, i32)> {
     let scale = placement.scale;
-    if !scale.is_finite() || scale <= 0.0 || previous_size.0 == 0 || previous_size.1 == 0 {
+    if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
     let start =
         logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
     let logical = |size: u32| f64::from(size) / scale;
-    let before = ScreenRect::new(
-        start.x,
-        start.y,
-        logical(previous_size.0),
-        logical(previous_size.1),
-    );
     let inside = |frame: &ScreenRect| {
         frame.x >= area.x - RESCALE_INSIDE_TOLERANCE
             && frame.y >= area.y - RESCALE_INSIDE_TOLERANCE
             && frame.x + frame.width <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
             && frame.y + frame.height <= area.y + area.height + RESCALE_INSIDE_TOLERANCE
     };
-    if !inside(&before) {
-        return None;
+    if let InsideRule::Rescaled(previous_size) = rule {
+        if previous_size.0 == 0 || previous_size.1 == 0 {
+            return None;
+        }
+        let before = ScreenRect::new(
+            start.x,
+            start.y,
+            logical(previous_size.0),
+            logical(previous_size.1),
+        );
+        if !inside(&before) {
+            return None;
+        }
     }
     let (width, height) = (logical(placement.size.0), logical(placement.size.1));
     let after = ScreenRect::new(start.x, start.y, width, height);
@@ -1216,7 +1235,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 1800),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 None
@@ -1228,7 +1247,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (3840 - 1100, 1800),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 None
@@ -1243,7 +1262,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 100),
-                (1069, 1800),
+                InsideRule::Rescaled((1069, 1800)),
                 &placement,
                 rescale_area(),
                 None
@@ -1261,7 +1280,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 1800),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 Some(main)
@@ -1273,7 +1292,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 1800),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 Some(main)
@@ -1289,7 +1308,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 1900),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 None
@@ -1301,7 +1320,7 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (-200, 1800),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 None
@@ -1313,12 +1332,91 @@ mod tests {
         assert_eq!(
             toolset_position_after_rescale(
                 (400, 400),
-                (1069, 224),
+                InsideRule::Rescaled((1069, 224)),
                 &placement,
                 rescale_area(),
                 None
             ),
             None
+        );
+    }
+
+    #[test]
+    fn an_opening_toolbar_moves_fully_inside_even_where_the_user_left_it_partly_off_screen() {
+        // Owner rule (1.2.5): a toolbar opens fully on screen. The user's spot ran past the bottom
+        // (and the rescale rule would keep it there); opening moves it up just enough.
+        let placement = rescaled_text_toolbar((400, 1900));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 1900),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                None
+            ),
+            Some((400, 2064 - 268))
+        );
+        // Past the right edge: left just enough; past the left edge: right just enough.
+        let placement = rescaled_text_toolbar((3840 - 1100, 400));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (3840 - 1100, 400),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                None
+            ),
+            Some((3840 - 1282, 400))
+        );
+        let placement = rescaled_text_toolbar((-200, 400));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (-200, 400),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                None
+            ),
+            Some((0, 400))
+        );
+        // One that fits stays where it is.
+        let placement = rescaled_text_toolbar((400, 400));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 400),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                None
+            ),
+            None
+        );
+        // Wider than the work area: it starts at the left edge, so its grip rail is on screen.
+        let placement = Placement {
+            size: (4200, 268),
+            ..rescaled_text_toolbar((400, 400))
+        };
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 400),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                None
+            ),
+            Some((0, 400))
+        );
+        // And it keeps its title strip out from under the Main toolbar.
+        let placement = rescaled_text_toolbar((400, 1900));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (400, 1900),
+                InsideRule::Opening,
+                &placement,
+                rescale_area(),
+                Some(rect(300.0, 880.0, 1000.0, 40.0))
+            ),
+            Some((400, (880 - 134) * 2))
         );
     }
 
