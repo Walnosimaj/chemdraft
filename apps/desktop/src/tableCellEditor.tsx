@@ -356,8 +356,9 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
   /** The press is held (a hold), or no longer is (undefined). */
   onHold?(hold: TableColumnHold | undefined): void;
 }) {
+  /** `previews` holds every preview table this drag has handed out, so its own renders are never mistaken for an outside change. */
   type ColumnDrag = { pointerId: number; x: number; y: number; width: number; columnId: string;
-    table: TableObject; px?: number; latest?: TableObject };
+    table: TableObject; px?: number; previews: WeakSet<TableObject> };
   const drag = useRef<ColumnDrag | undefined>(undefined);
   const previewFrame = useRef<number | undefined>(undefined);
   const cancelPreviewFrame = () => {
@@ -387,11 +388,12 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
       previewFrame.current = window.requestAnimationFrame(() => {
         previewFrame.current = undefined;
         if (drag.current !== start) return;
-        start.latest = { ...start.table, columns: start.table.columns.map(column =>
+        const preview: TableObject = { ...start.table, columns: start.table.columns.map(column =>
           column.id === start.columnId ? { ...column, width: { mode: "fixed", px: start.px! } } : column) };
+        start.previews.add(preview);
         // Warm the shared cache once; resizers, SVG and hit testing reuse this exact snapshot.
-        planTableLayout(start.latest);
-        latest.current.onPreview(start.latest);
+        planTableLayout(preview);
+        latest.current.onPreview(preview);
       });
     };
     const end = (event: globalThis.PointerEvent) => {
@@ -430,8 +432,13 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
     };
   }, [scale, endDrag]);
   useEffect(() => {
-    // A history/command change during a drag must never be overwritten by its old table snapshot.
-    if (drag.current && table !== drag.current.table && table !== drag.current.latest) endDrag();
+    // A history/command change during a drag must never be overwritten by its old table snapshot. The drag's own
+    // tables are not such a change: the press's table, and every preview the drag has handed out. A preview's
+    // render commits in one scheduler task and this effect runs in a later one, so a frame of a fast-moving
+    // mouse can hand out the next preview in between; this effect then sees the drag's previous preview, and
+    // treating that as an outside change ended the drag mid-hold (table-column-drag-no-hold-windows).
+    const start = drag.current;
+    if (start && table !== start.table && !start.previews.has(table)) endDrag();
   }, [table, endDrag]);
   const layout = planTableLayout(table);
   return <div style={{ position: "absolute", left: table.x * scale, top: table.y * scale,
@@ -449,7 +456,7 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
         const pointerId = event.pointerId;
         handle.setPointerCapture(pointerId);
         const start: ColumnDrag = { pointerId, x: event.clientX, y: event.clientY,
-          width: column.width, columnId: table.columns[index].id, table };
+          width: column.width, columnId: table.columns[index].id, table, previews: new WeakSet() };
         drag.current = start;
         // Held from the press, not only once it previews: the one-gesture gate refuses other pointers' presses.
         latest.current.onHold?.({ pointerId, captured: () => handle.isConnected && handle.hasPointerCapture(pointerId),

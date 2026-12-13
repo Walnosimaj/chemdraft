@@ -25153,7 +25153,18 @@ export function MainWindow({
                         metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey })}
                       onFinish={finishTableCellEdit} onDraftChange={markDocumentDirty}
                       onHistoryCommand={restoreDocumentHistory} onError={setStatus}
-                      onOutsidePress={() => tabHoverRollbackRef.current()}
+                      onOutsidePress={() => {
+                        tabHoverRollbackRef.current();
+                        // The press that ends the draft commits it and renders that at once (`flushSync`), so the
+                        // handlers this press reaches next read the committed table, never the one their last
+                        // render closed over. That matters when events are dispatched synchronously, as in tests and
+                        // scripted input; a browser's trusted events get a microtask flush between listeners, so with a
+                        // real mouse this is a safety measure, not the fix. The real-mouse drag failure
+                        // (table-column-drag-no-hold-windows) was the `[table]` guard in tableCellEditor.tsx seeing the
+                        // drag's own earlier preview. The editor's own commit that follows finds the draft closed.
+                        // While composing, `commit` leaves the draft open and the editor defers the commit as before.
+                        flushSync(() => { tableCellEditorRef.current?.commit(); });
+                      }}
                       refusesPress={event => event.target instanceof Node &&
                         Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
                   </>;
