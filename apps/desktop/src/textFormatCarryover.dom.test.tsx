@@ -1,0 +1,143 @@
+// @vitest-environment jsdom
+// Windows hands-on, ChemDraft 1.2.5: two text-formatting reports, probed on release/1.2.5.
+//
+// (b) Formatting carries over: bolding a selection in one text box makes the NEXT new text box
+//     bold at the object level (style.fontWeight 700), although no letter in it was bolded.
+//     Cause: the text-style command handler in MainWindow.tsx writes every resolved patch into
+//     `textStyleDefaults` (setTextStyleDefaults, before it knows what the patch targets), and a
+//     Text-tool click inserts the next box with `insertNativeTextObject(..., textStyleDefaults)`.
+// (a) The Bold button does not follow the caret: `currentToolbarTextStyle` reads the object's
+//     style for a collapsed caret (only a range reads the runs), while x2 and x² read
+//     `textScriptForTypingAt` at the caret.
+//
+// Both are read from what the toolbars render from (the toolset text-style payload) and from the
+// committed document through the agent bridge.
+import { act } from "react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { TextObject } from "@chemdraft/chem-core";
+import { TOOLSET_TEXT_STYLE_EVENT, type ToolsetTextStylePayload } from "./window-manager";
+import { TEXTBOX_TYPING_TEST_TIMEOUT, textboxHarness } from "./textbox123.testHelpers";
+
+describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", platform => {
+  const h = textboxHarness(platform);
+  let lastPayload: ToolsetTextStylePayload | undefined;
+  const listener = (event: Event) => { lastPayload = (event as CustomEvent<ToolsetTextStylePayload>).detail; };
+  beforeEach(async () => {
+    lastPayload = undefined;
+    window.addEventListener(TOOLSET_TEXT_STYLE_EVENT, listener);
+    await h.setup();
+  });
+  afterEach(async () => {
+    window.removeEventListener(TOOLSET_TEXT_STYLE_EVENT, listener);
+    await h.teardown();
+  });
+
+  const command = async (id: string) => {
+    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command(id); });
+  };
+  const textObjects = () => window.__CHEMDRAFT_AGENT__!.snapshot().document.pages[0]!.objects
+    .filter((object): object is TextObject => object.type === "text");
+  const weights = () => (h.object().spans ?? []).map(span => [span.text, span.style?.fontWeight ?? null]);
+  /** Bold as the toolbar draws it (ToolPalette.tsx and TextVariant.tsx: fontWeight >= 600). */
+  const boldLit = () => (lastPayload?.currentTextStyle.fontWeight ?? 400) >= 600;
+  const select = async (start: number, end: number) => {
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(start, end);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+  };
+  const caretAt = async (offset: number, key = "ArrowLeft") => {
+    await act(async () => {
+      const editor = h.editor();
+      editor.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      editor.setSelectionRange(offset, offset);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
+    });
+  };
+  /** Bold the first letter of "HO" through the toolbar command, as a range selection. */
+  const boldFirstLetter = async () => {
+    await h.mount("HO", { width: 200, mode: "auto" });
+    await select(0, 1);
+    await command("text.bold");
+    expect(weights()).toEqual([["H", 700], ["O", null]]);
+    // The box itself stays regular: only the H was bolded.
+    expect(h.object().style.fontWeight ?? 400).toBeLessThan(600);
+  };
+  /** Text-tool presses on empty page: the first ends the edit, the next places a new box. */
+  const placeNewBox = async () => {
+    const page = h.container.querySelector(".page")!;
+    const before = new Set(textObjects().map(object => object.id));
+    for (let attempt = 0; attempt < 3 && textObjects().every(object => before.has(object.id)); attempt += 1) {
+      await h.pointer(page, "pointerdown", { x: 400, y: 600 }, { timeGap: 1000 });
+      await h.pointer(page, "pointerup", { x: 400, y: 600 });
+      await h.settle(100);
+    }
+    const created = textObjects().find(object => !before.has(object.id));
+    if (!created) throw new Error("no new text box was placed");
+    return created;
+  };
+
+  // Ledger (b): object-level fontWeight 700 carried into the next new box. Reproduces: the
+  // handler's setTextStyleDefaults runs for a range bold too, so the defaults turn bold.
+  it.fails("(b) a range bolded in one box does not make the next new box bold", async () => {
+    await boldFirstLetter();
+    const created = await placeNewBox();
+    expect(created.style.fontWeight ?? 400).toBeLessThan(600);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  // Ledger (b), as the tester sees it: the new box opens for editing with Bold already lit.
+  it.fails("(b) after a range bold, the next new box opens with Bold unlit", async () => {
+    await boldFirstLetter();
+    await placeNewBox();
+    expect(boldLit()).toBe(false);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  // Control: Bold with a collapsed caret bolds the WHOLE box, and that also sets the insertion
+  // default today. Recorded, not judged: a fix for (b) should decide whether this stays.
+  it("(b) control: a whole-object bold also sets the insertion default today", async () => {
+    await h.mount("HO", { width: 200, mode: "auto" });
+    await caretAt(2, "End");
+    await command("text.bold");
+    expect(h.object().style.fontWeight).toBe(700);
+    const created = await placeNewBox();
+    expect(created.style.fontWeight).toBe(700);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  /** Bold the LAST letter of "HO": a caret at the end types into the O's run (the run before it). */
+  const boldLastLetter = async () => {
+    await h.mount("HO", { width: 200, mode: "auto" });
+    await select(1, 2);
+    await command("text.bold");
+    expect(weights()).toEqual([["H", null], ["O", 700]]);
+    expect(h.object().style.fontWeight ?? 400).toBeLessThan(600);
+  };
+
+  // Ledger (a): the Bold button does not follow the caret. With the caret after the bold O at the
+  // end of the box, typing is bold (control below), yet Bold is off: currentToolbarTextStyle reads
+  // the object's style for a collapsed caret.
+  it.fails("(a) Bold is lit with the caret after a bold letter", async () => {
+    await boldLastLetter();
+    await caretAt(2, "End");
+    expect(boldLit()).toBe(true);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("(a) control: typing after the bold letter IS bold, and x2 follows the caret where Bold does not", async () => {
+    await boldLastLetter();
+    await caretAt(2, "End");
+    await h.type("x");
+    expect(weights()).toEqual([["H", null], ["Ox", 700]]);
+    // A range over the bold letters does light Bold (the range path reads the runs).
+    await select(1, 3);
+    expect(boldLit()).toBe(true);
+    // The script buttons follow a collapsed caret through textScriptForTypingAt.
+    await caretAt(3, "End");
+    await command("text.script.subscript");
+    await h.type("2");
+    await caretAt(4, "End");
+    expect(lastPayload?.currentTextScript).toBe("subscript");
+    // ...while Bold, at the same caret after bold letters, stays off: ledger (a) itself. Flip this
+    // line with the fix.
+    expect(boldLit()).toBe(false);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+});
