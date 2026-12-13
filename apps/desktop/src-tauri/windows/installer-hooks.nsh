@@ -19,6 +19,17 @@
 ; backup) to it. Every ProgID comparison is case-insensitive, as registry key names are (LogicLib's
 ; == and != use StrCmp), and a ProgID is only ever made the default when its class still has a
 ; non-empty open command in the scope being written (see ChemDraftHasOpenCommand).
+;
+; The hooks also register the executable under App Paths, so Win+R, ShellExecute and other programs
+; can find it by file name: SHCTX\Software\Microsoft\Windows\CurrentVersion\App Paths\<exe>, its
+; default value the full path to the executable and `Path` the install directory. The executable is
+; ${MAINBINARYNAME}.exe, the Cargo binary name, which Tauri CLI 2.11.2 no longer renames after the
+; product name. The branch build changes only the product name (scripts/desktop-tauri.mjs), so stable
+; and dev both install chemdraft.exe and share one App Paths key per scope. An install writes that key
+; only when it is free, already points at this install's executable, or was written by this build's
+; last install in this scope (the copy in its uninstall key, ChemDraftAppPath); it never takes the key
+; from the other build. An uninstall deletes the key only when this install wrote it and its default
+; still names this install's executable.
 
 !define CHEMDRAFT_ASSOCIATION_PROGID "$%CHEMDRAFT_ASSOCIATION_PROGID%"
 ; An unset variable is left as written, so the name would still contain itself.
@@ -44,6 +55,10 @@ Var ChemDraftAssociationValue
 Var ChemDraftAssociationFlag
 Var ChemDraftAssociationSteps
 Var ChemDraftAssociationScratch
+Var ChemDraftAppPathsKey
+Var ChemDraftAppPathsExe
+Var ChemDraftAppPathsCurrent
+Var ChemDraftAppPathsRecorded
 
 ; Sets OUT to 1 when PROGID is this build's ProgID, recorded or built in; otherwise 0.
 !macro ChemDraftIsOwnProgId OUT PROGID
@@ -149,6 +164,39 @@ Var ChemDraftAssociationScratch
   ${Loop}
 !macroend
 
+; Sets the App Paths key named after this build's executable and the path this install registers.
+!macro ChemDraftAppPathsInit
+  StrCpy $ChemDraftAppPathsKey "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe"
+  StrCpy $ChemDraftAppPathsExe "$INSTDIR\${MAINBINARYNAME}.exe"
+!macroend
+
+; Register this install under App Paths unless the key belongs to someone else: another program with
+; the same executable name, or the other ChemDraft build, which installs the same chemdraft.exe. The
+; key is this build's to write when it is missing or empty, already names this install's executable (a
+; reinstall or /UPDATE), or still holds what this build's last install in this scope recorded (a
+; reinstall into another folder). The copy in the uninstall key is what lets the uninstaller tell an
+; entry this install wrote from one it found; it is cleared when this install leaves the key alone.
+!macro ChemDraftRegisterAppPaths
+  !insertmacro ChemDraftAppPathsInit
+  ReadRegStr $ChemDraftAppPathsRecorded SHCTX "${UNINSTKEY}" "ChemDraftAppPath"
+  ReadRegStr $ChemDraftAppPathsCurrent SHCTX "$ChemDraftAppPathsKey" ""
+  StrCpy $ChemDraftAssociationFlag 0
+  ${If} $ChemDraftAppPathsCurrent == ""
+  ${OrIf} $ChemDraftAppPathsCurrent == $ChemDraftAppPathsExe
+    StrCpy $ChemDraftAssociationFlag 1
+  ${ElseIf} $ChemDraftAppPathsRecorded != ""
+  ${AndIf} $ChemDraftAppPathsCurrent == $ChemDraftAppPathsRecorded
+    StrCpy $ChemDraftAssociationFlag 1
+  ${EndIf}
+  ${If} $ChemDraftAssociationFlag = 1
+    WriteRegStr SHCTX "$ChemDraftAppPathsKey" "" "$ChemDraftAppPathsExe"
+    WriteRegStr SHCTX "$ChemDraftAppPathsKey" "Path" "$INSTDIR"
+    WriteRegStr SHCTX "${UNINSTKEY}" "ChemDraftAppPath" "$ChemDraftAppPathsExe"
+  ${Else}
+    DeleteRegValue SHCTX "${UNINSTKEY}" "ChemDraftAppPath"
+  ${EndIf}
+!macroend
+
 ; Runs before APP_ASSOCIATE replaces .chemdraft's default and this build's backup. Works out the owner
 ; this build replaces; nothing is written until the install has succeeded.
 !macro NSIS_HOOK_PREINSTALL
@@ -196,6 +244,8 @@ Var ChemDraftAssociationScratch
       !insertmacro ChemDraftRepointSuccessor $ChemDraftAssociationProgId $ChemDraftAssociationOldPrevious
     ${EndIf}
   ${EndIf}
+
+  !insertmacro ChemDraftRegisterAppPaths
 !macroend
 
 ; Deletes KEY only when it has no default value, no other values and no subkeys.
@@ -217,8 +267,8 @@ Var ChemDraftAssociationScratch
 !macroend
 
 ; Record this build's ProgID (written by its installer, else the built-in one), the current owner
-; (including a missing default), and the owner this build replaced, before Tauri's APP_UNASSOCIATE
-; restores its backup and Tauri deletes the uninstall key.
+; (including a missing default), the owner this build replaced, and the App Paths entry this install
+; wrote, before Tauri's APP_UNASSOCIATE restores its backup and Tauri deletes the uninstall key.
 !macro NSIS_HOOK_PREUNINSTALL
   StrCpy $ChemDraftAssociationBackupSuffix "_backup"
   ReadRegStr $ChemDraftAssociationOwnProgId SHCTX "${UNINSTKEY}" "ChemDraftAssociationProgId"
@@ -233,11 +283,14 @@ Var ChemDraftAssociationScratch
   ${EndIf}
   !insertmacro ChemDraftIsOwnProgId $ChemDraftAssociationWasOwner $ChemDraftAssociationProgId
   !insertmacro ChemDraftReadPrevious $ChemDraftAssociationPrevious
+
+  ; The App Paths entry this install wrote, if any.
+  ReadRegStr $ChemDraftAppPathsRecorded SHCTX "${UNINSTKEY}" "ChemDraftAppPath"
 !macroend
 
 ; Remove only what this installer registered. Another program's or the other ChemDraft build's
-; ProgID and OpenWithProgids entries are never touched; the only other value changed is a backup that
-; names this build, which is pointed at the owner this build replaced.
+; ProgID, OpenWithProgids and App Paths entries are never touched; the only other value changed is a
+; backup that names this build, which is pointed at the owner this build replaced.
 !macro NSIS_HOOK_POSTUNINSTALL
   ; Tauri's optional app-data removal switches the shell context to current.
   ; Restore the install scope before using SHCTX (especially for all-users).
@@ -283,6 +336,17 @@ Var ChemDraftAssociationScratch
 
   !insertmacro ChemDraftDeleteRegKeyIfEmpty "Software\Classes\.chemdraft\OpenWithProgids"
   !insertmacro ChemDraftDeleteRegKeyIfEmpty "Software\Classes\.chemdraft"
+
+  ; Delete the App Paths entry only when this install wrote it and it still names this install's
+  ; executable: the other ChemDraft build, or this build in another folder, may hold it now.
+  !insertmacro ChemDraftAppPathsInit
+  ${If} $ChemDraftAppPathsRecorded != ""
+  ${AndIf} $ChemDraftAppPathsRecorded == $ChemDraftAppPathsExe
+    ReadRegStr $ChemDraftAppPathsCurrent SHCTX "$ChemDraftAppPathsKey" ""
+    ${If} $ChemDraftAppPathsCurrent == $ChemDraftAppPathsExe
+      DeleteRegKey SHCTX "$ChemDraftAppPathsKey"
+    ${EndIf}
+  ${EndIf}
 
   !insertmacro UPDATEFILEASSOC
 !macroend
