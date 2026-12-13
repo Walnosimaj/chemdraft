@@ -312,8 +312,9 @@ Avogadro 3D module: avogadrolibs Core + Calc
   avogadrolibs commit 5153158525a7752c309925001d7bf6ac63154c58, unpatched.
   BSD-3-Clause. Copyright (c) 2011-2020, Kitware, Inc.
   Source: https://github.com/OpenChemistry/avogadrolibs/tree/5153158525a7752c309925001d7bf6ac63154c58
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/avogadrolibs-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-avogadrolibs-LICENSE.txt
   Thanks to the Avogadro project and its maintainer, Geoff Hutchison, who built
   the headless WebAssembly target this module uses.
 
@@ -323,15 +324,17 @@ Avogadro 3D module: CppNumericalSolvers (cppoptlib)
   MIT. Copyright (c) 2014-2015 Patrick Wieschollek;
   Copyright (c) 2015- Patrick Wieschollek+Contributors.
   Source: https://github.com/PatWie/CppNumericalSolvers
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/cppoptlib-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-cppoptlib-LICENSE.txt
 
 Avogadro 3D module: Eigen 5.0.1
   Eigen 5.0.1, header-only and restricted to its MPL-2.0 parts by EIGEN_MPL2_ONLY.
   MPL-2.0. Source: https://gitlab.com/libeigen/eigen/-/tree/5.0.1
   Source archive SHA-256: e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec.
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/Eigen-COPYING.MPL2.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-Eigen-COPYING.MPL2.txt
 
 Avogadro 3D module: Emscripten runtime and JavaScript glue
   Emscripten 4.0.7, commit 8dc91db45bf96c174531006839472a3924d105aa:
@@ -339,56 +342,63 @@ Avogadro 3D module: Emscripten runtime and JavaScript glue
   MIT OR University of Illinois/NCSA Open Source License.
   Copyright (c) 2010-2014 Emscripten authors.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/emscripten-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-emscripten-LICENSE.txt
 
 Avogadro 3D module: musl libc
   musl libc as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   MIT. Copyright © 2005-2020 Rich Felker, et al.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa/system/lib/libc/musl
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/musl-COPYRIGHT.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-musl-COPYRIGHT.txt
 
 Avogadro 3D module: libc++
   libc++ as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   Apache-2.0 WITH LLVM-exception.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa/system/lib/libcxx
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/libcxx-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-libcxx-LICENSE.txt
 
 Avogadro 3D module: libc++abi
   libc++abi as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   Apache-2.0 WITH LLVM-exception.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa/system/lib/libcxxabi
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/libcxxabi-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-libcxxabi-LICENSE.txt
 
 Avogadro 3D module: compiler-rt
   compiler-rt as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   Apache-2.0 WITH LLVM-exception.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa/system/lib/compiler-rt
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/compiler-rt-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-compiler-rt-LICENSE.txt
 
 Avogadro 3D module: libunwind
   libunwind as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   Apache-2.0 WITH LLVM-exception.
   Source: https://github.com/emscripten-core/emscripten/tree/8dc91db45bf96c174531006839472a3924d105aa/system/lib/libunwind
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/libunwind-LICENSE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-libunwind-LICENSE.txt
 
 Avogadro 3D module: dlmalloc
   dlmalloc 2.8.6 as shipped by Emscripten 4.0.7 at commit
   8dc91db45bf96c174531006839472a3924d105aa.
   Released to the public domain by Doug Lea under CC0-1.0.
   Source: https://github.com/emscripten-core/emscripten/blob/8dc91db45bf96c174531006839472a3924d105aa/system/lib/dlmalloc.c
-  Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
+  Compiled into the Avogadro 3D WebAssembly module shipped inside the app on macOS, Windows and Linux.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/dlmalloc-NOTICE.txt
+  Installed licence (macOS, Windows and Linux): licenses/avogadro3d-module-dlmalloc-NOTICE.txt
 
 Avogadro 3D module: Docker seccomp profile (build-time only)
   .github/engine3d-module/seccomp-personality.json is derived from moby/profiles
