@@ -38,3 +38,5 @@ packages/rdkit-adapter/vendor/pka-model/site-pka-gnn.json -diff
 packages/rdkit-adapter/vendor/pka-model/gnn-oof.json -diff
 packages/rdkit-adapter/vendor/pka-model/calibration-pairs.json -diff
 packages/rdkit-adapter/vendor/pka-model/*.npy -diff
+
+packages/avogadro3d-adapter/vendor/licenses/** -whitespace
