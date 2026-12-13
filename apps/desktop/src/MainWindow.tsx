@@ -62,7 +62,7 @@ import { templateInsertCommandId } from "./templateCommands";
 import { isEditableTarget } from "./editableTarget";
 import { ORPHANED_COMPOSITION_IDLE_MS } from "./imeComposition";
 import { useExportPreviewEnabled } from "./dialogs/useExportPreviewEnabled";
-import { onPerfStarted, perfCanvasReady, perfHook, perfProbe, startPerfProbe, nativeWindowOpening, nativeWindowShown, perfToggleResolved } from "./perf/runtime";
+import { onPerfStarted, perfCanvasReady, perfHook, perfProbe, startPerfProbe, nativeWindowOpening, nativeWindowShown } from "./perf/runtime";
 import { assistantDocumentContentUnchanged, guardWithWriteBase, registerAssistantHistoryPort, writeBaseOfGuard,
   type AssistantHistoryPort, type FinalDocumentGuard } from "./assistant/historyPort";
 import { getAssistantTransactions } from "./assistant/assistantTransaction";
@@ -109,7 +109,6 @@ import {
   describeOpenWarningTarget,
   fileWarningReports,
   fileWarningsTooltip,
-  NO_OPEN_WARNINGS_REASON,
   OPEN_WARNINGS_LIST_ID,
   openWarningsHeading,
   restoreSessionWarningReports,
@@ -477,8 +476,6 @@ import {
   moleculeAtomLabelPlacementForCommand,
   moleculeAtomLabelShowTerminalCarbonsForCommand,
   moleculeAtomLabelHideImplicitHydrogensForCommand,
-  pageOrientationActions,
-  pageSizeActions,
   structureCleanup3dCommandId,
   structureCleanupCommandId,
   structureInteractive3dCommandId,
@@ -487,13 +484,7 @@ import {
   textStylePatchForCommand,
   copyAsActions,
   textToolbarActions,
-  toolbarCustomizationActions,
-  viewActions,
-  createOpenWarningsAction,
-  pageCustomSizeAction,
   PAGE_CUSTOM_SIZE_COMMAND_ID,
-  PREFERENCES_COMMAND_ID,
-  KEYBOARD_PREFERENCES_COMMAND_ID,
   toggleDrawnStructureSettingsCommandId,
   moleculeStructureNumberRanges,
   allShellCommands,
@@ -796,8 +787,6 @@ import {
   selectableDocumentObjectIdForSelection,
   selectDocumentObjects,
   toggleDocumentObjectSelection,
-  setDocumentPageOrientation,
-  setDocumentPageSize,
   setDocumentCustomPageSize,
   updateNativeTextObjectScript,
   updateNativeTextObjectScriptRange,
@@ -926,7 +915,6 @@ import {
   setMenuChecked,
   setToolbarsMenu,
   toolsetCommandSpecsSignature,
-  PREFERENCES_WINDOW_KIND,
   listenForSpin3dSettings,
   pushKeybindingSchemeToNativeMenu,
   closeToolsetWindow,
@@ -1092,7 +1080,6 @@ import {
 } from "./spin3dSettings";
 import {
   SPIN3D_DEBUGGER_COMMAND_ID,
-  SPIN3D_DEBUGGER_WINDOW_KIND,
   broadcastSpin3dTraceEvent,
   createSpin3dTraceEvent,
   createSpin3dTraceEventFromOcl,
@@ -1330,8 +1317,9 @@ import type {
   SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
 } from "./documentWindow/types/selectionTypes";
 import {
-  registerAtomProblemCommands, registerBracketCommands, registerInspectorBondCommands, registerStylePresetCommands,
-  registerTableCommands, registerTemplateInsertCommands
+  registerAtomProblemCommands, registerBracketCommands, registerInspectorBondCommands, registerOpenWarningsCommands,
+  registerPageCommands, registerStylePresetCommands, registerTableCommands, registerTemplateInsertCommands,
+  registerToolbarCustomizationCommands, registerViewCommands
 } from "./commands/bindings";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
@@ -14059,113 +14047,28 @@ export function MainWindow({
       });
     });
 
-    const keyboardPreferences: CommandSpec = {
-      id: KEYBOARD_PREFERENCES_COMMAND_ID, title: "Keyboard Preferences", icon: "inspector", source: "core"
-    };
-    [...viewActions, keyboardPreferences].forEach((action) => {
-      register(action, () => {
-        if (action.id === PREFERENCES_COMMAND_ID || action.id === KEYBOARD_PREFERENCES_COMMAND_ID) {
-          const keyboard = action.id === KEYBOARD_PREFERENCES_COMMAND_ID;
-          if (!isDesktopRuntime()) {
-            const perfWindow = perfHook(() => perfProbe?.expectSignal("command-finished", action.id));
-            setStatus(openBrowserUtilityWindow(PREFERENCES_WINDOW_KIND, keyboard ? "keyboard" : "")
-              ? "Preferences opened in browser"
-              : "Preferences pop-up blocked");
-            if (perfWindow) perfHook(() => perfProbe?.complete(perfWindow, "command-finished"));
-            return;
-          }
-          const input = perfHook(() => perfProbe?.expectSignal("window-painted", action.id));
-          void (async () => {
-            // Diagnostics have their own transport; the app command keeps its original contract.
-            const open = perfHook(() => nativeWindowOpening("preferences", action.id));
-            const { invoke } = await import("@tauri-apps/api/core");
-            if (keyboard) {
-              await invoke("toggle_preferences_window", { keyboard: true });
-            } else {
-              await invoke("toggle_preferences_window");
-            }
-            perfHook(() => perfToggleResolved("preferences", open, input));
-          })().catch((error: unknown) => {
-            if (input) perfHook(() => perfProbe?.complete(input, "failed"));
-            setStatus(`Preferences unavailable: ${error instanceof Error ? error.message : String(error)}`);
-          });
-          return;
-        }
-
-        if (action.id === SPIN3D_DEBUGGER_COMMAND_ID) {
-          if (!isDesktopRuntime()) {
-            setStatus(openBrowserUtilityWindow(SPIN3D_DEBUGGER_WINDOW_KIND)
-              ? "3D debugger opened in browser"
-              : "3D debugger pop-up blocked");
-            return;
-          }
-          const input = perfHook(() => perfProbe?.expectSignal("window-painted", action.id));
-          void (async () => {
-            // Diagnostics have their own transport; the app command keeps its original contract.
-            const open = perfHook(() => nativeWindowOpening("spin3d-debugger", action.id));
-            const { invoke } = await import("@tauri-apps/api/core");
-            await invoke("toggle_spin3d_debugger_window");
-            perfHook(() => perfToggleResolved("spin3d-debugger", open, input));
-          })().catch(() => {
-            if (input) perfHook(() => perfProbe?.complete(input, "failed"));
-            setStatus("3D debugger unavailable");
-          });
-          return;
-        }
-
-        if (action.id === toggleRingInspectorCommandId) {
-          void toggleToolset(ringInspectorToolsetId);
-          return;
-        }
-
-        if (action.id === toggleDrawnStructureSettingsCommandId) {
-          void toggleToolset(drawnStructureSettingsToolsetId);
-          return;
-        }
-
-        if (action.id === "view.toggleRulers") {
-          setRulersVisible((visible) => !visible);
-          return;
-        }
-
-        if (action.id === "view.toggleCrosshairs") {
-          setCrosshairsVisible((visible) => !visible);
-        }
-      });
+    registerViewCommands(register, {
+      setStatus,
+      toggleToolset,
+      setRulersVisible,
+      setCrosshairsVisible
     });
 
-    pageSizeActions.forEach((action) => {
-      register(action, () => {
-        const presetId = action.id.replace("page.setSize.", "");
-        commitDocumentChange((current) => setDocumentPageSize(current, presetId as Parameters<typeof setDocumentPageSize>[1]));
-        setStatus(action.title.replace("Set Page Size: ", "Page size: "));
-      });
+    registerPageCommands(register, {
+      commitDocumentChange,
+      setStatus,
+      openCustomPageSizeDialog
     });
 
-    pageOrientationActions.forEach((action) => {
-      register(action, () => {
-        const orientation = action.id.endsWith(".landscape") ? "landscape" : "portrait";
-        commitDocumentChange((current) => setDocumentPageOrientation(current, orientation));
-        setStatus(action.title.replace("Set Page Orientation: ", "Page orientation: "));
-      });
+    registerToolbarCustomizationCommands(register, {
+      setStatus
     });
 
-    register(pageCustomSizeAction, () => {
-      openCustomPageSizeDialog();
-    });
-
-    toolbarCustomizationActions.forEach((action) => {
-      register(action, () => {
-        setStatus(action.disabledReason ?? "Toolbar customization UI is not implemented yet");
-      });
-    });
-
-    register(createOpenWarningsAction({ hasOpenWarnings: openWarnings !== undefined }), () => {
-      if (!openWarningsRef.current) {
-        setStatus(NO_OPEN_WARNINGS_REASON);
-        return;
-      }
-      setOpenWarningsListOpen((open) => !open);
+    registerOpenWarningsCommands(register, {
+      openWarnings,
+      openWarningsRef,
+      setStatus,
+      setOpenWarningsListOpen
     });
 
     return bindings;
