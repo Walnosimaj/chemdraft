@@ -128,13 +128,18 @@ function main() {
   // name Tauri gets: the dev names above for a branch build, else the Windows config's.
   // The same hook registers the executable under App Paths only in a stable installer: stable and branch
   // builds both install chemdraft.exe, and other programs must only ever find stable. makensis reads the
-  // flag at compile time; it is removed for a branch build so an inherited value cannot leak in.
+  // flag at compile time. Every inherited copy is removed first, whatever its case (Windows looks up
+  // environment names case-insensitively, this copy of the environment does not), and it is set again
+  // only for a positively identified stable package build; any other command (`bundle` after a
+  // `build --no-bundle`, for one) leaves it unset, so its installer registers nothing.
   if (process.platform === "win32") {
     const progId = chemdraftAssociationName(devAssociations ?? windowsFileAssociations());
     if (progId) env.CHEMDRAFT_ASSOCIATION_PROGID = progId;
     else delete env.CHEMDRAFT_ASSOCIATION_PROGID;
-    if (isBranchBuild) delete env.CHEMDRAFT_REGISTER_APP_PATHS;
-    else env.CHEMDRAFT_REGISTER_APP_PATHS = "1";
+    for (const name of Object.keys(env)) {
+      if (name.toUpperCase() === "CHEMDRAFT_REGISTER_APP_PATHS") delete env[name];
+    }
+    if (isStableBuild({ command: args[0], branch: identity.branch, env })) env.CHEMDRAFT_REGISTER_APP_PATHS = "1";
   }
 
   // A stable Windows build also signs its installer for the in-app updater (`<installer>.sig`, the

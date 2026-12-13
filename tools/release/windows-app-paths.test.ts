@@ -13,6 +13,30 @@ const hook = read("../../apps/desktop/src-tauri/windows/installer-hooks.nsh");
 const macroBody = (name: string) =>
   hook.match(new RegExp(`^!macro ${name}(?:[ \\t]+[^\\n]*)?\\n([\\s\\S]*?)^!macroend`, "m"))?.[1] ?? "";
 
+// The statements makensis compiles from TEXT, trimmed: block and line comments dropped, `\`
+// continuations joined. A commented-out line is not a statement.
+const statements = (text: string) =>
+  text
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, " ")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith(";") && !line.startsWith("#"));
+
+// The statements of MACRO's body that run unconditionally: outside every ${If}-style block and !if.
+function topLevel(macro: string) {
+  let depth = 0;
+  const out: string[] = [];
+  for (const line of statements(macroBody(macro))) {
+    if (/^(\$\{(End|Loop|Next)\w*\}|!endif\b)/.test(line)) depth--;
+    else if (/^(\$\{(If|Unless|Do|For|Select|Switch)\w*\}|!if)/.test(line)) depth++;
+    else if (depth === 0) out.push(line);
+    if (depth < 0) throw new Error(`Unbalanced block in ${macro}: ${line}`);
+  }
+  if (depth !== 0) throw new Error(`Unclosed block in ${macro}`);
+  return out;
+}
+
 // Both builds install the Cargo binary, chemdraft.exe, so they would share this key in each scope.
 const APP_PATHS = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chemdraft.exe";
 const REGISTER = "ChemDraftRegisterAppPaths";
@@ -142,19 +166,31 @@ describe("Windows App Paths registration", () => {
     // App Paths is named in these two macros only.
     const named = hook.split(/^!macroend$/m).filter((part) => /^[^;\n]*App Paths/m.test(part));
     expect(named.map((part) => part.match(/^!macro (\S+)/m)?.[1])).toEqual([REGISTER, UNREGISTER]);
-    const post = macroBody("NSIS_HOOK_POSTINSTALL");
-    const postUn = macroBody("NSIS_HOOK_POSTUNINSTALL");
-    expect(post).toMatch(new RegExp(`!insertmacro ${REGISTER}\\s*$`));
-    // After Tauri's app-data removal, the uninstall restores the install scope before SHCTX is used.
-    expect(postUn.indexOf("!insertmacro SetContext")).toBeGreaterThanOrEqual(0);
-    expect(postUn.indexOf("!insertmacro SetContext")).toBeLessThan(postUn.indexOf(`!insertmacro ${UNREGISTER}`));
-    for (const macro of ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"]) {
-      expect(macroBody(macro)).not.toContain("AppPaths");
+  });
+
+  it("is registered by the real install hook and unregistered by the real uninstall hook", () => {
+    // Each hook is defined once, and never leaves early, so its top-level statements all run.
+    for (const macro of ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_POSTINSTALL", "NSIS_HOOK_PREUNINSTALL", "NSIS_HOOK_POSTUNINSTALL"]) {
+      expect(statements(hook).filter((line) => new RegExp(`^!macro ${macro}\\b`).test(line))).toHaveLength(1);
+      expect(statements(macroBody(macro)).filter((line) => /^(Return|Abort|Quit|Goto)\b/i.test(line))).toEqual([]);
     }
-    expect(hook.match(new RegExp(`!insertmacro (${REGISTER}|${UNREGISTER})\\b`, "g"))).toEqual([
+    // The register macro is the install hook's last unconditional statement, after the associations.
+    const post = topLevel("NSIS_HOOK_POSTINSTALL");
+    expect(post.at(-1)).toBe(`!insertmacro ${REGISTER}`);
+    expect(post.filter((line) => line.includes(REGISTER))).toEqual([`!insertmacro ${REGISTER}`]);
+    // The unregister macro runs unconditionally in the uninstall hook, after its first statement
+    // restores the install scope that Tauri's app-data removal switched away from.
+    const postUn = topLevel("NSIS_HOOK_POSTUNINSTALL");
+    expect(postUn[0]).toBe("!insertmacro SetContext");
+    expect(postUn.filter((line) => line.includes(UNREGISTER))).toEqual([`!insertmacro ${UNREGISTER}`]);
+    // No other live statement anywhere in the hook inserts either macro.
+    expect(statements(hook).filter((line) => new RegExp(`\\b(${REGISTER}|${UNREGISTER})\\b`).test(line) && !line.startsWith("!macro "))).toEqual([
       `!insertmacro ${REGISTER}`,
       `!insertmacro ${UNREGISTER}`,
     ]);
+    for (const macro of ["NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"]) {
+      expect(statements(macroBody(macro)).filter((line) => line.includes("AppPaths"))).toEqual([]);
+    }
   });
 
   it("compiles to no App Paths code at all in a dev installer and uninstaller", () => {

@@ -93,8 +93,10 @@ or HKLM (all-users), with the full path to `chemdraft.exe` as its default value 
 folder as `Path`. Its uninstaller deletes that key only while its default still names this install's
 `chemdraft.exe`. Branch (dev) builds also install `chemdraft.exe` but never write or delete the key,
 so other programs only ever find stable. `scripts/desktop-tauri.mjs` sets
-`CHEMDRAFT_REGISTER_APP_PATHS=1` for a stable Windows build and removes it for a branch build;
-makensis reads it at compile time, so a branch installer contains no App Paths code.
+`CHEMDRAFT_REGISTER_APP_PATHS=1` only for a stable package build (`build` from `main` or with
+`CHEMDRAFT_STABLE_BUILD=1`) and otherwise removes it, in any letter case, for a branch build or any
+other Tauri command (`bundle` included); makensis reads it at compile time, so a branch installer
+contains no App Paths code.
 
 - **Crate:** `tauri-plugin-updater` 2.12.0, `cfg(windows)` only (Apache-2.0 OR MIT).
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
