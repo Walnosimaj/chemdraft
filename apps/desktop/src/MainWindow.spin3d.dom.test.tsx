@@ -480,6 +480,102 @@ describe("Spin 3D on the canvas", () => {
       expect(overlay()).toBeNull();
     });
 
+    it("while Spin 3D is open no selection handle is shown, and the frame and handles return after flatten and cancel", async () => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      const handles = () => ({
+        frame: !!container.querySelector("[data-molecule-transform-frame]"),
+        resize: !!container.querySelector("[data-object-resize-corner]"),
+        rotate: !!container.querySelector("[data-selection-rotate-handle]"),
+        tilt: !!container.querySelector("[data-selection-tilt3d-handle]"),
+        group: !!container.querySelector("[data-group-selection]")
+      });
+      const shown = handles();
+      expect(shown.frame && shown.resize).toBe(true);
+      const none = { frame: false, resize: false, rotate: false, tilt: false, group: false };
+
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      expect(handles()).toEqual(none);
+      overlay()!.getBoundingClientRect = () => rectFor(initial);
+      await act(async () => pointer(overlay()!, "pointerdown", 20, 20));
+      expect(status()).toContain("Flattened");
+      expect(overlay()).toBeNull();
+      expect(handles()).toEqual(shown);
+
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      expect(handles()).toEqual(none);
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(overlay()).toBeNull();
+      expect(handles()).toEqual(shown);
+    });
+
+    // Review of round 1: menu and keyboard transforms still edited the hidden 2D drawing under the overlay, so
+    // the flatten then refused, and Rotate Molecule opened a hidden typed entry that surfaced after Escape.
+    it.each([
+      "layout.flipHorizontal", "layout.flipVertical", "layout.rotateMolecule", "layout.rotate90", "edit.selectAll"
+    ])("%s while Spin 3D is open changes nothing and flatten still works", async commandId => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const svg = overlay()!;
+      svg.getBoundingClientRect = () => rectFor(initial);
+      const before = snapshot();
+      const history = canUndoRedo();
+      await command(commandId);
+      expect(snapshot()).toEqual(before);
+      expect(canUndoRedo()).toEqual(history);
+      expect(overlay()).toBe(svg);
+      expect(status()).toBe("Close Spin 3D first");
+      expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
+
+      await act(async () => pointer(svg, "pointerdown", 20, 20));
+      expect(status()).toContain("Flattened");
+      expect(overlay()).toBeNull();
+      expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
+    });
+
+    it("Rotate Molecule during Spin 3D leaves no typed entry to appear after Escape", async () => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const before = snapshot();
+      await command("layout.rotateMolecule");
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(overlay()).toBeNull();
+      expect(container.querySelector("[data-rotation-input-popover]")).toBeNull();
+      expect(snapshot()).toEqual(before);
+    });
+
+    it("an arrow-key nudge while Spin 3D is open changes nothing and flatten still works", async () => {
+      const initial = modeledDrawing();
+      await mount(initial, platform);
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const svg = overlay()!;
+      svg.getBoundingClientRect = () => rectFor(initial);
+      const before = snapshot();
+      const history = canUndoRedo();
+      const canvas = container.querySelector<HTMLElement>(".canvas-region")!;
+      canvas.focus();
+      for (const shiftKey of [false, true]) {
+        await act(async () => canvas.dispatchEvent(new KeyboardEvent("keydown",
+          { key: "ArrowRight", shiftKey, bubbles: true, cancelable: true })));
+      }
+      expect(snapshot()).toEqual(before);
+      expect(canUndoRedo()).toEqual(history);
+      expect(overlay()).toBe(svg);
+      await act(async () => pointer(svg, "pointerdown", 20, 20));
+      expect(status()).toContain("Flattened");
+    });
+
     it.each(["tug on pointer 2", "queued press on pointer 3"] as const)(
       "a rotation whose own pointer loses its capture ends even while another pointer is held (%s)", async variant => {
       // Round 3: the held-elsewhere early return left the rotation dragging, so Undo and Redo stayed refused.

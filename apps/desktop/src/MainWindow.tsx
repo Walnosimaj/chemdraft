@@ -1438,6 +1438,18 @@ function commandRunsDuringHeldGesture(commandId: string): boolean {
   return documentZoomScaleForCommand(id) !== undefined || id.startsWith(TOOLSET_TOGGLE_COMMAND_PREFIX);
 }
 
+// While the Spin 3D overlay is open the 2D molecule beneath it is hidden, and any edit to the drawing makes
+// the flatten refuse ("the drawing changed while Spin 3D was open"). So every command that may change the
+// drawing or the selection is refused then, as during a held gesture; only these run. Spin's own commands
+// (Spin 3D itself, Interactive 3D), Copy and Copy As, which change nothing, run too, and so does Clean Up,
+// whose tested behaviour with Spin is to change the drawing and let the stale overlay close on flatten.
+const SPIN3D_OPEN_EDIT_STATUS = "Close Spin 3D first";
+function commandRunsDuringSpin3d(commandId: string): boolean {
+  const id = isForcedDocumentHistoryCommandId(commandId) ? stripForcedDocumentHistorySuffix(commandId) : commandId;
+  return commandRunsDuringHeldGesture(id) || id === structureSpin3dCommandId || id === structureInteractive3dCommandId ||
+    id === structureCleanupCommandId || id === "clipboard.copy" || id.startsWith("clipboard.copyAs.");
+}
+
 function snapshotSpinOverlayPointer({ pointerId, clientX, clientY, currentTarget }: SpinOverlayPointer): SpinOverlayPointer {
   return { pointerId, clientX, clientY, currentTarget };
 }
@@ -15014,6 +15026,14 @@ export function MainWindow({
       if (isSelectionNudgeCommand(commandId)) arrowNudgeBurstRef.current = undefined;
       arrowCommandTargetRef.current = undefined;
       setStatus(HELD_GESTURE_EDIT_STATUS);
+      return;
+    }
+    // Spin 3D open: refuse every command that would edit the hidden 2D drawing or its selection (a layout
+    // transform, a nudge, Rotate Molecule's typed entry, ...). It changes nothing and the overlay stays open.
+    if (spin3dStateRef.current && !commandRunsDuringSpin3d(commandId)) {
+      if (isSelectionNudgeCommand(commandId)) arrowNudgeBurstRef.current = undefined;
+      arrowCommandTargetRef.current = undefined;
+      setStatus(SPIN3D_OPEN_EDIT_STATUS);
       return;
     }
     const tableDimensions = parseTableInsertCommandId(commandId);
