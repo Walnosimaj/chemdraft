@@ -78,6 +78,7 @@ import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { onFileDialogRefused } from "./fileDialogGuard";
 import { loadAskToSaveBeforeQuit } from "./quitSettings";
 import { loadStartWithFreshDocument } from "./startupSettings";
+import { scheduleMacos14Notice } from "./macos14Notice";
 import { nativePrompt, useNativePrompt } from "./nativePrompt";
 import { collapseRepeatedFileExtension, DOCUMENT_SAVE_EXTENSIONS, type RepeatedExtensionSaveTarget } from "./repeatedSaveExtension";
 import { resolveNativeAppendedExtensionPath, resolveNativeSavePanelPath, resolveNativeSavePanelTarget, writeNativeSavePanelGrant } from "./nativeSavePanelPath";
@@ -12063,6 +12064,8 @@ export function MainWindow({
             setKeptDrawingsPrompt("notice");
             return;
           }
+          // One-time macOS 14 heads-up: deferred and never awaited. Not reached when the kept-drawings prompt above returned early.
+          scheduleMacos14Notice();
           for (const resume of pendingDocumentOpensRef.current.splice(0)) resume();
         }
       });
