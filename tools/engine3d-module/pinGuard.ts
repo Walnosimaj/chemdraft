@@ -91,6 +91,22 @@ function unwrapAvogadro3dGlue(code: string): string | undefined {
   return code.slice(before.length, code.length - after.length);
 }
 
+type AstNode = Record<string, unknown> & { type: string; start: number; end: number };
+
+/** Every node of a parsed chunk, depth first. */
+function walk(value: unknown, onNode: (node: AstNode) => void): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) walk(item, onNode);
+    return;
+  }
+  const node = value as AstNode;
+  if (typeof node.type === "string") onNode(node);
+  for (const [key, child] of Object.entries(node)) {
+    if (key !== "type" && key !== "start" && key !== "end") walk(child, onNode);
+  }
+}
+
 /** Every string a chunk spells out as a literal, decoded: string Literals and expression-free TemplateLiterals. */
 function decodedStringLiterals(code: string): string[] {
   const found: string[] = [];
@@ -116,6 +132,61 @@ function decodedStringLiterals(code: string): string[] {
   return found;
 }
 
+/**
+ * Whether `literal`, a string in the emitted chunk `chunkFileName`, is a URL of exactly the emitted
+ * asset `assetFileName`: resolved against the chunk's own location (an absolute path, or a path
+ * relative to the chunk, as `new URL(..., import.meta.url)` resolves it), or spelled as the build's
+ * `base` followed by the asset's file name. A query or fragment is ignored; the path must match whole.
+ */
+function isUrlOfEmittedAsset(literal: string, chunkFileName: string, assetFileName: string, base: string): boolean {
+  if (literal.length === 0) return false;
+  const pathOnly = (url: string) => url.replace(/[?#].*$/s, "");
+  if (pathOnly(literal) === `${base}${assetFileName}`) return true;
+  try {
+    const origin = "https://chemdraft-build.invalid";
+    const resolved = new URL(literal, `${origin}/${chunkFileName}`);
+    return resolved.origin === origin && decodeURIComponent(resolved.pathname) === `/${assetFileName}`;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The glue's module factory as the worker's emitted code has it: in each chunk, the top-level
+ * variable that the chunk calls with an object literal carrying `wasmBinary` (the Avogadro 3D
+ * loader's `initAvogadro3dModule({ ...options, wasmBinary, locateFile })`, under whatever name the
+ * minifier gave it), with the source of its initializer.
+ */
+function emittedModuleFactories(chunk: OutputChunk): { name: string; source: string }[] {
+  const ast = parseAst(chunk.code);
+  const called = new Set<string>();
+  walk(ast, node => {
+    if (node.type !== "CallExpression") return;
+    const callee = node.callee as AstNode;
+    const [options] = node.arguments as AstNode[];
+    if (callee.type !== "Identifier" || options?.type !== "ObjectExpression") return;
+    const carriesWasmBinary = (options.properties as AstNode[]).some(property => {
+      if (property.type !== "Property" || property.computed) return false;
+      const key = property.key as AstNode;
+      return (key.type === "Identifier" && key.name === "wasmBinary") || (key.type === "Literal" && key.value === "wasmBinary");
+    });
+    if (carriesWasmBinary) called.add(callee.name as string);
+  });
+  const factories: { name: string; source: string }[] = [];
+  for (const statement of ast.body as unknown as AstNode[]) {
+    const exported = statement.declaration as AstNode | null | undefined;
+    const declaration = statement.type === "VariableDeclaration" ? statement : exported?.type === "VariableDeclaration" ? exported : undefined;
+    for (const declarator of (declaration?.declarations ?? []) as AstNode[]) {
+      const id = declarator.id as AstNode;
+      const init = declarator.init as AstNode | null;
+      if (id.type === "Identifier" && init && called.has(id.name as string)) {
+        factories.push({ name: id.name as string, source: chunk.code.slice(init.start, init.end) });
+      }
+    }
+  }
+  return factories;
+}
+
 const handshakeSession = "engine3d-worker-pin-guard";
 const ethanolMolfile = [
   "ethanol", "  ChemDraft", "", "  3  2  0  0  0  0  0  0  0  0999 V2000",
@@ -135,6 +206,10 @@ const ethanolMolfile = [
  * before returning it), which would escape as an unhandled rejection. So the wasm is compiled here
  * first, and instantiated here through the glue's `instantiateWasm` hook, with every failure (and
  * any abort, through `onAbort`) routed into `refused`, which the handshake awaits.
+ *
+ * The glue's `abort` calls `onAbort` first and only then rejects that ready promise, so `onAbort`
+ * records the refusal and throws: the abort unwinds from there (out of a start function, through
+ * `WebAssembly.instantiate`'s rejection into `refuse`) and the ready promise is never rejected.
  */
 export async function avogadro3dNodeHandshake(glue: string, wasm: Uint8Array): Promise<string | undefined> {
   let session: Awaited<ReturnType<typeof createAvogadro3dSession>> | undefined;
@@ -154,7 +229,11 @@ export async function avogadro3dNodeHandshake(glue: string, wasm: Uint8Array): P
     const factory: Avogadro3dModuleFactory = (options = {}) => init({
       ...options,
       locateFile: (file: string) => file,
-      onAbort: (what: unknown) => refuse(new Error(`the module aborted: ${String(what)}`)),
+      onAbort: (what: unknown) => {
+        const aborted = new Error(`the module aborted: ${String(what)}`);
+        refuse(aborted);
+        throw aborted;
+      },
       instantiateWasm: (
         imports: WebAssembly.Imports,
         receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => unknown
@@ -205,6 +284,8 @@ type ModuleCodeLookup = (id: string) => { code?: string | null } | null | undefi
 export interface Engine3dWorkerPinGuardOptions {
   /** The handshake on the built glue and wasm; `avogadro3dNodeHandshake` unless a test passes its own. */
   handshake?: (glue: string, wasm: Uint8Array) => Promise<string | undefined>;
+  /** The build's public base path (Vite's `base`), by which a chunk may name the wasm; "/" by default. */
+  base?: string;
 }
 
 /**
@@ -214,7 +295,7 @@ export interface Engine3dWorkerPinGuardOptions {
 export async function checkEngine3dWorkerBundle(
   bundle: OutputBundle,
   getModuleInfo: ModuleCodeLookup | undefined,
-  { handshake = avogadro3dNodeHandshake }: Engine3dWorkerPinGuardOptions = {}
+  { handshake = avogadro3dNodeHandshake, base = "/" }: Engine3dWorkerPinGuardOptions = {}
 ): Promise<boolean> {
   const chunks = Object.values(bundle).filter((item): item is OutputChunk => item.type === "chunk");
   const entry = chunks.find(chunk => chunk.isEntry
@@ -239,7 +320,7 @@ export async function checkEngine3dWorkerBundle(
   };
   visit(entry);
 
-  // (i) Exactly one emitted .wasm with the pinned hash, named by a chunk of the graph.
+  // (i) Exactly one emitted .wasm with the pinned hash, named by its emitted URL in a chunk of the graph.
   const wasmAssets = Object.values(bundle)
     .filter((item): item is OutputAsset => item.type === "asset" && item.fileName.toLowerCase().endsWith(".wasm"));
   const pinnedWasm = wasmAssets.filter(asset => {
@@ -255,8 +336,8 @@ export async function checkEngine3dWorkerBundle(
     fail(`${pinnedWasm.length} emitted .wasm assets have the pinned SHA-256 (${pinnedWasm.map(asset => asset.fileName).join(", ")}); expected exactly one`);
   }
   const wasm = pinnedWasm[0]!;
-  const wasmName = wasm.fileName.split("/").at(-1)!;
-  if (!graph.some(chunk => chunk.code.includes(wasmName))) {
+  const literalsByChunk = new Map(graph.map(chunk => [chunk.fileName, decodedStringLiterals(chunk.code)]));
+  if (!graph.some(chunk => literalsByChunk.get(chunk.fileName)!.some(literal => isUrlOfEmittedAsset(literal, chunk.fileName, wasm.fileName, base)))) {
     fail(`the pinned wasm ${wasm.fileName} is not referenced by any chunk the worker loads`);
   }
   const wasmBytes = typeof wasm.source === "string" ? new TextEncoder().encode(wasm.source) : wasm.source;
@@ -264,16 +345,16 @@ export async function checkEngine3dWorkerBundle(
   // (ii) Exactly one copy of the pinned glue, compared decoded: a string literal in a chunk (a
   // `?raw` import, which the bundler escapes), or a module of the graph whose source, as the build
   // fed it to the bundler (after `avogadro3dGlueModule`'s wrapping, before minification), is the glue.
-  const glueCopies: { where: string; source: string }[] = [];
+  const glueCopies: { where: string; moduleId?: string; source: string }[] = [];
   for (const chunk of graph) {
-    for (const literal of decodedStringLiterals(chunk.code)) {
+    for (const literal of literalsByChunk.get(chunk.fileName)!) {
       if (sha256(literal) === PINNED_AVOGADRO3D_GLUE_SHA256) glueCopies.push({ where: `a string literal in ${chunk.fileName}`, source: literal });
     }
     for (const id of chunk.moduleIds ?? Object.keys(chunk.modules ?? {})) {
       const code = getModuleInfo?.(id)?.code;
       if (typeof code !== "string") continue;
       const source = [code, unwrapAvogadro3dGlue(code)].find(candidate => candidate !== undefined && sha256(candidate) === PINNED_AVOGADRO3D_GLUE_SHA256);
-      if (source !== undefined) glueCopies.push({ where: `module ${id} in ${chunk.fileName}`, source });
+      if (source !== undefined) glueCopies.push({ where: `module ${id} in ${chunk.fileName}`, moduleId: id, source });
     }
   }
   if (glueCopies.length === 0) {
@@ -283,8 +364,24 @@ export async function checkEngine3dWorkerBundle(
     fail(`${glueCopies.length} copies of the pinned glue (${glueCopies.map(copy => copy.where).join("; ")}); expected exactly one`);
   }
 
-  // (iii) The module those bytes make answers.
-  const problem = await handshake(glueCopies[0]!.source, wasmBytes);
+  // (iii) The module the worker would make answers. A string literal is itself emitted code. A glue
+  // module's input source is not what the worker runs: Rollup tree-shakes it, and the minifier and
+  // any other render step rewrite it, so its pinned bytes never reach the emitted chunk. The
+  // handshake therefore runs on the factory as emitted, the one the loader calls with `wasmBinary`,
+  // with the pinned wasm: a render step that replaced or broke the glue fails it.
+  const glueCopy = glueCopies[0]!;
+  let handshakeGlue = glueCopy.source;
+  if (glueCopy.moduleId !== undefined) {
+    const factories = graph.flatMap(chunk => emittedModuleFactories(chunk).map(factory => ({ ...factory, chunk: chunk.fileName })));
+    if (factories.length === 0) {
+      fail(`the pinned glue module ${glueCopy.moduleId} is in the worker's input, but no chunk the worker loads declares a module factory that it calls with wasmBinary`);
+    }
+    if (factories.length > 1) {
+      fail(`${factories.length} module factories are called with wasmBinary in the worker's chunks (${factories.map(factory => `${factory.name} in ${factory.chunk}`).join(", ")}); expected exactly one`);
+    }
+    handshakeGlue = `var initAvogadro3dModule = ${factories[0]!.source};`;
+  }
+  const problem = await handshake(handshakeGlue, wasmBytes);
   if (problem) fail(`the Node handshake on the built glue and ${wasm.fileName} failed: ${problem}`);
   return true;
 }
@@ -295,7 +392,7 @@ export async function checkEngine3dWorkerBundle(
  * which none did.
  */
 export function createEngine3dWorkerGuard(options: Engine3dWorkerPinGuardOptions = {}) {
-  const state = { workersChecked: 0 };
+  const state = { workersChecked: 0, base: options.base };
   return {
     get workersChecked() {
       return state.workersChecked;
@@ -304,9 +401,12 @@ export function createEngine3dWorkerGuard(options: Engine3dWorkerPinGuardOptions
     workerPlugin() {
       return {
         name: "chemdraft-engine3d-worker-pin-guard",
+        configResolved(config: { base?: string }) {
+          if (options.base === undefined && typeof config?.base === "string") state.base = config.base;
+        },
         async generateBundle(this: { getModuleInfo?: ModuleCodeLookup }, _options: unknown, bundle: OutputBundle) {
           const getModuleInfo = typeof this?.getModuleInfo === "function" ? this.getModuleInfo.bind(this) : undefined;
-          if (await checkEngine3dWorkerBundle(bundle, getModuleInfo, options)) state.workersChecked += 1;
+          if (await checkEngine3dWorkerBundle(bundle, getModuleInfo, { ...options, base: state.base })) state.workersChecked += 1;
         }
       };
     },

@@ -28,6 +28,14 @@ const unlinkableWasm = new Uint8Array([
   0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
   0x02, 0x0d, 0x01, 0x07, ...new TextEncoder().encode("missing"), 0x01, 0x66, 0x00, 0x00
 ]);
+// A minimal valid wasm module whose start function is its one import, the glue's abort ("a"."l",
+// `__abort_js`): it aborts during instantiation, after the glue's imports linked.
+const startAbortWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x02, 0x07, 0x01, 0x01, 0x61, 0x01, 0x6c, 0x00, 0x00,
+  0x08, 0x01, 0x00
+]);
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const mismatch = (file: string, actual: string, expected: string) =>
   `Avogadro 3D module pin mismatch: packages/avogadro3d-adapter/vendor/${file} has SHA-256 ${actual}; packages/avogadro3d-adapter/src/pins.ts expects ${expected}.`;
@@ -118,17 +126,54 @@ function workerBundle({
   return Object.fromEntries(items.map(item => [item.fileName, item]));
 }
 
-const passingHandshake = async () => undefined;
+const passingHandshake = async (_glue: string, _wasm: Uint8Array): Promise<string | undefined> => undefined;
+
+/** A runtime chunk as the build emits it: the glue's factory declared, and the loader calling it with wasmBinary. */
+function emittedLoader(factoryDeclaration: string): string {
+  return `${factoryDeclaration}\nexport const wasmUrl = "/${wasmFile}";\nexport const load = wasmBinary => initAvogadro3dModule({ wasmBinary, locateFile: file => wasmUrl });`;
+}
+
+const pinnedGlueModuleInfo = (id: string) => (id === glueModuleId ? { code: wrapAvogadro3dGlue(glueText) } : { code: "export {}" });
 
 describe("Engine 3D worker pin guard", () => {
   it("passes the vendored wasm and glue, and the real Node handshake on them answers", { timeout: 120_000 }, async () => {
     await expect(checkEngine3dWorkerBundle(workerBundle(), undefined)).resolves.toBe(true);
   });
 
-  it("passes the glue as the build feeds it, a module wrapped by avogadro3dGlueModule, with the real handshake", { timeout: 120_000 }, async () => {
+  it("passes the glue as the build feeds it, a module wrapped by avogadro3dGlueModule, with the real handshake on the emitted factory", { timeout: 120_000 }, async () => {
+    const bundle = workerBundle({ runtimeCode: emittedLoader(glueText), runtimeModuleIds: [glueModuleId] });
+    await expect(checkEngine3dWorkerBundle(bundle, pinnedGlueModuleInfo)).resolves.toBe(true);
+  });
+
+  it("hands the handshake the factory the emitted loader calls, not the module's input source", async () => {
+    const emittedFactory = "(() => async (options) => options)()";
+    const handshake = vi.fn(passingHandshake);
+    const bundle = workerBundle({ runtimeCode: emittedLoader(`var initAvogadro3dModule = ${emittedFactory};`), runtimeModuleIds: [glueModuleId] });
+    await expect(checkEngine3dWorkerBundle(bundle, pinnedGlueModuleInfo, { handshake })).resolves.toBe(true);
+    expect(handshake).toHaveBeenCalledExactlyOnceWith(`var initAvogadro3dModule = ${emittedFactory};`, new Uint8Array(wasm));
+  });
+
+  it("refuses a pinned glue module that a render step replaced in the emitted chunk", { timeout: 120_000 }, async () => {
+    const replaced = "var initAvogadro3dModule = (() => async () => { throw new Error(\"replaced at render\"); })();";
+    const bundle = workerBundle({ runtimeCode: emittedLoader(replaced), runtimeModuleIds: [glueModuleId] });
+    await expect(checkEngine3dWorkerBundle(bundle, pinnedGlueModuleInfo))
+      .rejects.toThrow(/^Engine 3D worker: the Node handshake on the built glue and assets\/avogadro3d-Ab12Cd34\.wasm failed: the module did not load: replaced at render/);
+  });
+
+  it("refuses a pinned glue module whose factory a render step removed from the emitted chunks", async () => {
     const bundle = workerBundle({ runtimeCode: `var a = 1;\nexport const wasmUrl = "/${wasmFile}";`, runtimeModuleIds: [glueModuleId] });
-    const getModuleInfo = (id: string) => (id === glueModuleId ? { code: wrapAvogadro3dGlue(glueText) } : { code: "export {}" });
-    await expect(checkEngine3dWorkerBundle(bundle, getModuleInfo)).resolves.toBe(true);
+    await expect(checkEngine3dWorkerBundle(bundle, pinnedGlueModuleInfo, { handshake: passingHandshake }))
+      .rejects.toThrow(`Engine 3D worker: the pinned glue module ${glueModuleId} is in the worker's input, but no chunk the worker loads declares a module factory that it calls with wasmBinary`);
+  });
+
+  it("refuses two emitted module factories called with wasmBinary", async () => {
+    const loader = emittedLoader(glueText);
+    const bundle = workerBundle({
+      runtimeCode: `${loader}\nvar other = (() => async () => ({}))();\nexport const loadOther = b => other({ wasmBinary: b });`,
+      runtimeModuleIds: [glueModuleId]
+    });
+    await expect(checkEngine3dWorkerBundle(bundle, pinnedGlueModuleInfo, { handshake: passingHandshake }))
+      .rejects.toThrow(/^Engine 3D worker: 2 module factories are called with wasmBinary in the worker's chunks \(initAvogadro3dModule in assets\/worker-runtime-Ij90Kl12\.js, other in assets\/worker-runtime-Ij90Kl12\.js\); expected exactly one/);
   });
 
   it("decodes an expression-free template literal", async () => {
@@ -156,6 +201,37 @@ describe("Engine 3D worker pin guard", () => {
     const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = "/assets/other.wasm";` });
     await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake }))
       .rejects.toThrow(`Engine 3D worker: the pinned wasm ${wasmFile} is not referenced by any chunk the worker loads`);
+  });
+
+  it.each([
+    ["in another directory", "/other/avogadro3d-Ab12Cd34.wasm"],
+    ["with a suffix after the name", "/assets/avogadro3d-Ab12Cd34.wasm.bak"],
+    ["with a prefix before the name", "/assets/old-avogadro3d-Ab12Cd34.wasm"],
+    ["only in its fragment", "/assets/other.wasm#avogadro3d-Ab12Cd34.wasm"],
+    ["only in its query", "/assets/other.wasm?avogadro3d-Ab12Cd34.wasm"],
+    ["relative to the wrong directory", "../avogadro3d-Ab12Cd34.wasm"]
+  ])("refuses a worker whose wasm URL contains the pinned file name but is %s", async (_what, url) => {
+    const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = ${JSON.stringify(url)};` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake }))
+      .rejects.toThrow(`Engine 3D worker: the pinned wasm ${wasmFile} is not referenced by any chunk the worker loads`);
+  });
+
+  it.each([
+    ["relative to the chunk", "avogadro3d-Ab12Cd34.wasm"],
+    ["dot-relative to the chunk", "./avogadro3d-Ab12Cd34.wasm"],
+    ["with a cache-busting query", "/assets/avogadro3d-Ab12Cd34.wasm?v=1"]
+  ])("accepts the emitted wasm referenced %s", async (_what, url) => {
+    const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = new URL(${JSON.stringify(url)}, import.meta.url).href;` });
+    await expect(checkEngine3dWorkerBundle(bundle, undefined, { handshake: passingHandshake })).resolves.toBe(true);
+  });
+
+  it("accepts the emitted wasm under a non-root base the worker build reports", async () => {
+    const guard = createEngine3dWorkerGuard({ handshake: passingHandshake });
+    const plugin = guard.workerPlugin();
+    plugin.configResolved({ base: "/app/" });
+    const bundle = workerBundle({ runtimeCode: `const glue = ${JSON.stringify(glueText)};\nexport const wasmUrl = "/app/${wasmFile}";` });
+    await plugin.generateBundle.call({}, {}, bundle);
+    expect(guard.workersChecked).toBe(1);
   });
 
   it("refuses glue one character off", async () => {
@@ -187,6 +263,19 @@ describe("Engine 3D worker pin guard", () => {
       // to instantiate. Both are refused, and neither leaks the glue's abort.
       await expect(avogadro3dNodeHandshake(glueText, changed(wasm))).resolves.toMatch(/^the module did not load: .*expected magic word/);
       await expect(avogadro3dNodeHandshake(glueText, unlinkableWasm)).resolves.toMatch(/^the module did not load: .*"missing"/);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  it("refuses a valid wasm whose start function calls the glue's abort, without leaking a rejection", { timeout: 120_000 }, async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await expect(avogadro3dNodeHandshake(glueText, startAbortWasm)).resolves.toMatch(/^the module did not load: the module aborted/);
       await new Promise(resolve => setTimeout(resolve, 50));
     } finally {
       process.off("unhandledRejection", onUnhandled);
