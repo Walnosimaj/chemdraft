@@ -6657,25 +6657,42 @@ export function isNewNativeTextBox(object: TextObject): boolean {
   return newNativeTextBoxIdentities.has(objectIdentity(object));
 }
 
-/** A text box's frame and sizing mode (absent when the style does not state one), as one state of an open editor left it (H3). */
+/**
+ * A text box's frame and sizing mode (absent when the style does not state one), as one state of an
+ * open editor left it (H3), with the layout it was measured for: the box style that places and
+ * measures the lines (alignment, font, size, spacing) and the rotation. A change to that layout alone
+ * (an alignment change) moves no edge, but a frame recorded for the old layout no longer fits the box.
+ */
 export interface NativeTextEditFrame {
   x: number;
   y: number;
   width: number;
   height: number;
   sizingMode?: TextObject["style"]["textBoxSizingMode"];
+  layout: string;
 }
+
+const NATIVE_TEXT_EDIT_LAYOUT_STYLE_KEYS = [
+  "textAlign", "fontFamily", "fontSizePx", "fontWeight", "fontStyle", "letterSpacingPx", "lineHeight", "paragraphSpacingPx"
+] as const;
 
 export function nativeTextEditFrame(object: TextObject): NativeTextEditFrame {
   const { x, y, width, height } = object;
+  const style = object.style as Record<string, unknown>;
+  const layout = JSON.stringify([object.rotation ?? 0, ...NATIVE_TEXT_EDIT_LAYOUT_STYLE_KEYS.map(key => style[key] ?? null)]);
   return Object.hasOwn(object.style, "textBoxSizingMode")
-    ? { x, y, width, height, sizingMode: object.style.textBoxSizingMode }
-    : { x, y, width, height };
+    ? { x, y, width, height, sizingMode: object.style.textBoxSizingMode, layout }
+    : { x, y, width, height, layout };
 }
 
-export function sameNativeTextEditFrame(a: NativeTextEditFrame, b: NativeTextEditFrame): boolean {
+function sameNativeTextEditGeometry(a: NativeTextEditFrame, b: NativeTextEditFrame): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height &&
     Object.hasOwn(a, "sizingMode") === Object.hasOwn(b, "sizingMode") && a.sizingMode === b.sizingMode;
+}
+
+/** The same frame and sizing mode, measured for the same layout: false after a handle resize or an alignment change. */
+export function sameNativeTextEditFrame(a: NativeTextEditFrame, b: NativeTextEditFrame): boolean {
+  return sameNativeTextEditGeometry(a, b) && a.layout === b.layout;
 }
 
 /**
@@ -6688,7 +6705,7 @@ export function restoreNativeTextEditFrame(
   frame: NativeTextEditFrame
 ): ChemDraftDocument {
   const location = findTextObjectLocation(document, objectId);
-  if (!location || sameNativeTextEditFrame(nativeTextEditFrame(location.object), frame)) {
+  if (!location || sameNativeTextEditGeometry(nativeTextEditFrame(location.object), frame)) {
     return document;
   }
   const { textBoxSizingMode: _sizingMode, ...style } = location.object.style;

@@ -11,6 +11,7 @@ import {
   OWNER_TEXT, TEXTBOX_TEST_TIMEOUT, TEXTBOX_TYPING_TEST_TIMEOUT, textareaText, textboxHarness
 } from "./textbox123.testHelpers";
 import { textObjectFormattingRuns, updateNativeTextObjectText } from "./documentWorkflow";
+import { DOM_COMMAND_EVENT } from "./window-manager";
 
 describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => {
   const h = textboxHarness(platform);
@@ -369,41 +370,99 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     await expectNoEditTextEntry(placedBox);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("H3: in-editor undo through a Backspace past the wrap point still returns to the start", async () => {
+  it("H3: in-editor undo through a Backspace to a pre-wrap text returns every step to its own frame", async () => {
     const { before, placedBox } = await reopenNewBox();
     const start = pages();
-    await h.type(" ab");
-    const short = placedBox()!;
-    expect(short.style.textBoxSizingMode).toBe("auto");
-    await h.type(` ${OWNER_TEXT}`);
-    const long = placedBox()!.text;
-    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
-    for (let count = 0; count < 6; count += 1) await h.deleteKey("Backspace");
-    const deleted = placedBox()!.text;
-    expect(deleted).toBe(long.slice(0, -6));
-    await h.type("xyz");
-    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
-
-    // The browser merges typing into steps; undo back through each of them.
-    for (const text of [deleted, long]) {
-      await nativeHistory("historyUndo", text);
-      expect(placedBox()!.text).toBe(text);
-      expect(placedBox()!.style.textBoxSizingMode, JSON.stringify(text)).toBe("fixed-width");
+    // Every input is its own native undo step here; record the text and frame each one left.
+    const steps = [{ text: before.text, frame: frame(before) }];
+    const record = () => {
+      const box = placedBox()!;
+      steps.push({ text: box.text, frame: frame(box) });
+    };
+    // Type until the box wraps at the margin, then three characters more.
+    let wrappedAt = -1;
+    for (const character of ` ${OWNER_TEXT}`) {
+      await h.type(character);
+      record();
+      if (wrappedAt < 0 && steps.at(-1)!.frame.mode === "fixed-width") wrappedAt = steps.length - 1;
+      if (wrappedAt >= 0 && steps.length - 1 === wrappedAt + 3) break;
     }
-    await nativeHistory("historyUndo", short.text);
-    expect(frame(placedBox()!)).toEqual(frame(short));
-    await nativeHistory("historyUndo", before.text);
-    expect(frame(placedBox()!)).toEqual(frame(before));
+    expect(wrappedAt, "the box wrapped").toBeGreaterThan(1);
+    const longest = steps.at(-1)!.text;
+    const shortestWrapped = steps[wrappedAt]!.text.length;
+    // Backspace to a text from before the wrap: shorter than any text that wrapped. The box stays fixed-width.
+    while (placedBox()!.text.length > shortestWrapped - 3) {
+      await h.deleteKey("Backspace");
+      record();
+    }
+    const preWrap = steps.at(-1)!;
+    expect(preWrap.text.length).toBeLessThan(shortestWrapped);
+    expect(preWrap.frame.mode).toBe("fixed-width");
+    const firstReached = steps.findIndex(step => step.text === preWrap.text);
+    expect(firstReached).toBeLessThan(wrappedAt);
+    expect(steps[firstReached]!.frame.mode, "the same text, first reached before the wrap, was auto").toBe("auto");
+    // Type past the margin again.
+    for (const character of longest.slice(preWrap.text.length)) {
+      await h.type(character);
+      record();
+    }
+    expect(placedBox()!.text).toBe(longest);
+    const modeAt = (index: number) => index < wrappedAt ? "auto" : "fixed-width";
+    steps.forEach((step, index) => expect(step.frame.mode, `step ${index}`).toBe(modeAt(index)));
+
+    // Undo one step at a time to the start: each step gets back its own frame, whatever its text.
+    for (let index = steps.length - 2; index >= 0; index -= 1) {
+      await nativeHistory("historyUndo", steps[index]!.text);
+      const box = placedBox()!;
+      expect(box.text, `undo to step ${index}`).toBe(steps[index]!.text);
+      expect(box.style.textBoxSizingMode, `undo to step ${index}`).toBe(modeAt(index));
+      expect(frame(box), `undo to step ${index}`).toEqual(steps[index]!.frame);
+    }
     expect(pages()).toEqual(start);
-    // And redo goes forward through the same states again.
-    await nativeHistory("historyRedo", short.text);
-    expect(frame(placedBox()!)).toEqual(frame(short));
-    await nativeHistory("historyRedo", long);
-    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
-    await nativeHistory("historyUndo", short.text);
+    // And redo goes forward through the same steps again.
+    for (let index = 1; index < steps.length; index += 1) {
+      await nativeHistory("historyRedo", steps[index]!.text);
+      const box = placedBox()!;
+      expect(box.text, `redo to step ${index}`).toBe(steps[index]!.text);
+      expect(box.style.textBoxSizingMode, `redo to step ${index}`).toBe(modeAt(index));
+      expect(frame(box), `redo to step ${index}`).toEqual(steps[index]!.frame);
+    }
     await nativeHistory("historyUndo", before.text);
     expect(pages()).toEqual(start);
     await expectNoEditTextEntry(placedBox);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: an alignment change made while editing is kept by in-editor undo, as a resize is", async () => {
+    const { before, placedBox } = await reopenNewBox();
+    expect(before.style.textAlign ?? "left").toBe("left");
+    await h.type(" ab");
+    const typed = placedBox()!;
+    await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "text.align.right" } })));
+    await h.settle(50);
+    expect(h.editor(), "the editor stayed open").not.toBeNull();
+    const aligned = placedBox()!;
+    expect(aligned.style.textAlign).toBe("right");
+    expect(frame(aligned), "the alignment change alone leaves the frame as it was").toEqual(frame(typed));
+    const right = aligned.x + aligned.width;
+    await act(async () => h.editor().setSelectionRange(typed.text.length, typed.text.length));
+    await h.type(" cd");
+    const more = placedBox()!;
+    expect(more.x + more.width, "a right-aligned box grows to the left").toBeCloseTo(right, 6);
+
+    await nativeHistory("historyUndo", typed.text);
+    expect(frame(placedBox()!)).toEqual(frame(aligned));
+    // Undone past the alignment change, the box is laid out for the alignment it has now: its right edge stays.
+    await nativeHistory("historyUndo", before.text);
+    const undone = placedBox()!;
+    expect(undone.text).toBe(before.text);
+    expect(undone.style.textAlign).toBe("right");
+    expect(undone.style.textBoxSizingMode).toBe("auto");
+    expect(undone.width).toBeCloseTo(before.width, 6);
+    expect(undone.x + undone.width).toBeCloseTo(right, 6);
+    await nativeHistory("historyRedo", typed.text);
+    expect(frame(placedBox()!)).toEqual(frame(aligned));
+    await nativeHistory("historyRedo", more.text);
+    expect(frame(placedBox()!)).toEqual(frame(more));
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
   it("H3: a handle resize made while editing survives in-editor undo and redo", async () => {

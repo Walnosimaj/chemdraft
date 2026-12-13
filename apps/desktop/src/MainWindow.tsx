@@ -1710,7 +1710,8 @@ function textEditStateFrame(object: TextObject): NativeTextEditFrame | undefined
 
 /**
  * The timeline with `current` (the box as the document holds it now) at its present step. A frame
- * change since the last text step (a handle resize, a new font size) is no text edit, so no text undo
+ * change since the last text step (a handle resize, a new font size), or a change to the layout the
+ * frame was measured for that moves no edge (a new alignment), is no text edit, so no text undo
  * or redo may take it back: the present step takes the new frame, and every other step forgets its
  * frame and is re-measured from the box as it then is.
  */
