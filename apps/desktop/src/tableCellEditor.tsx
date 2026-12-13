@@ -111,10 +111,18 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     const editor = editorRef.current;
     if (editor) selection.current = { start: editor.selectionStart, end: editor.selectionEnd };
   };
-  const changeText = (text: string) => {
+  /**
+   * `caret` is the editor's caret after the change; a pure insertion is placed there (see MainWindow).
+   * Leave it out after replacing a selection: pasting "bbb" over "bb" looks like one "b" typed further
+   * on, so the text diff styles replacements.
+   */
+  const changeText = (text: string, caret?: number) => {
     const wasEmpty = draftRef.current.text.length === 0;
+    const inserted = text.length - draftRef.current.text.length;
+    const insertionRange = caret !== undefined && inserted > 0 && caret - inserted >= 0
+      ? { start: caret - inserted, end: caret } : undefined;
     update((scratch, id) => {
-      let next = updateNativeTextObjectText(scratch, id, text);
+      let next = updateNativeTextObjectText(scratch, id, text, undefined, undefined, undefined, insertionRange);
       if (wasEmpty && text.length) {
         const range = { start: 0, end: text.length };
         if (emptyFormat.current.script !== "normal") {
@@ -137,8 +145,8 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
     if (next.length > TABLE_LIMITS.maxCellCharacters) {
       onError(`Table cells are limited to ${TABLE_LIMITS.maxCellCharacters} characters.`); return;
     }
-    changeText(next);
     const offset = start + text.length;
+    changeText(next, start === end ? offset : undefined);
     selection.current = { start: offset, end: offset };
     // React has to install the controlled value before restoring the caret.
     queueMicrotask(() => { editor.focus({ preventScroll: true }); editor.setSelectionRange(offset, offset); });
@@ -271,8 +279,14 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
         background: "transparent", color: "transparent", caretColor: textStyle.color, overflow: "auto" }}
       onChange={event => {
         if (readOnly) return;
+        // Not yet updated for this change, so this is the selection the change acted on.
+        const before = selection.current;
         recordSelection();
-        changeText(event.currentTarget.value);
+        const { start, end } = selection.current;
+        const value = event.currentTarget.value;
+        // Replacing a selection leaves the caret as far past its end as the text grew.
+        const replaced = before.start !== before.end && value.length - draftRef.current.text.length === end - before.end;
+        changeText(value, !replaced && start === end ? end : undefined);
       }}
       onSelect={recordSelection} onKeyUp={recordSelection} onPointerUp={recordSelection}
       onScroll={event => {
@@ -351,8 +365,9 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
   /** The press is held (a hold), or no longer is (undefined). */
   onHold?(hold: TableColumnHold | undefined): void;
 }) {
+  /** `previews` holds every preview table this drag has handed out, so its own renders are never mistaken for an outside change. */
   type ColumnDrag = { pointerId: number; x: number; y: number; width: number; columnId: string;
-    table: TableObject; px?: number; latest?: TableObject };
+    table: TableObject; px?: number; previews: WeakSet<TableObject> };
   const drag = useRef<ColumnDrag | undefined>(undefined);
   const previewFrame = useRef<number | undefined>(undefined);
   const cancelPreviewFrame = () => {
@@ -382,11 +397,12 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
       previewFrame.current = window.requestAnimationFrame(() => {
         previewFrame.current = undefined;
         if (drag.current !== start) return;
-        start.latest = { ...start.table, columns: start.table.columns.map(column =>
+        const preview: TableObject = { ...start.table, columns: start.table.columns.map(column =>
           column.id === start.columnId ? { ...column, width: { mode: "fixed", px: start.px! } } : column) };
+        start.previews.add(preview);
         // Warm the shared cache once; resizers, SVG and hit testing reuse this exact snapshot.
-        planTableLayout(start.latest);
-        latest.current.onPreview(start.latest);
+        planTableLayout(preview);
+        latest.current.onPreview(preview);
       });
     };
     const end = (event: globalThis.PointerEvent) => {
@@ -425,8 +441,13 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
     };
   }, [scale, endDrag]);
   useEffect(() => {
-    // A history/command change during a drag must never be overwritten by its old table snapshot.
-    if (drag.current && table !== drag.current.table && table !== drag.current.latest) endDrag();
+    // A history/command change during a drag must never be overwritten by its old table snapshot. The drag's own
+    // tables are not such a change: the press's table, and every preview the drag has handed out. A preview's
+    // render commits in one scheduler task and this effect runs in a later one, so a frame of a fast-moving
+    // mouse can hand out the next preview in between; this effect then sees the drag's previous preview, and
+    // treating that as an outside change ended the drag mid-hold (table-column-drag-no-hold-windows).
+    const start = drag.current;
+    if (start && table !== start.table && !start.previews.has(table)) endDrag();
   }, [table, endDrag]);
   const layout = planTableLayout(table);
   return <div style={{ position: "absolute", left: table.x * scale, top: table.y * scale,
@@ -444,7 +465,7 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
         const pointerId = event.pointerId;
         handle.setPointerCapture(pointerId);
         const start: ColumnDrag = { pointerId, x: event.clientX, y: event.clientY,
-          width: column.width, columnId: table.columns[index].id, table };
+          width: column.width, columnId: table.columns[index].id, table, previews: new WeakSet() };
         drag.current = start;
         // Held from the press, not only once it previews: the one-gesture gate refuses other pointers' presses.
         latest.current.onHold?.({ pointerId, captured: () => handle.isConnected && handle.hasPointerCapture(pointerId),

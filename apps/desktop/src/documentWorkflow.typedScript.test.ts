@@ -147,17 +147,29 @@ describe("the style typed text takes follows the letter to the left of the caret
     expect(replaced.spans).toEqual([plain("A", { fontWeight: 700 }), plain("xC")]);
   });
 
-  // KNOWN 1.2.5 LIMITATION (not fixed here): plain typing is placed by a prefix/suffix text diff,
-  // which cannot tell where a character equal to its right neighbour went. H2 (subscript 2), caret
-  // before the 2, type "2": the diff says the 2 was typed at offset 2, after the existing 2, so
-  // it takes the left letter there (the subscript 2): H, then both 2s subscript. That is pinned
-  // as today's result; the correct H, 2, then a subscript 2 needs the editor caret passed to updateNativeTextObjectText, which
-  // is a MainWindow.tsx change.
-  it("known 1.2.5 limitation: a typed letter equal to the one on its right is placed by the diff", () => {
+  // A text diff alone cannot tell where a character equal to its right neighbor went: H2 (subscript
+  // 2), caret before the 2, type "2" looks like a 2 typed after the existing 2. The editor's caret
+  // (passed as the insertion range, as MainWindow and the table cell editor do for every pure
+  // insertion) places it at offset 1, so it takes the plain H to its left: H2, then a subscript 2.
+  it("a typed letter equal to the one on its right lands at the editor caret (Word's rule)", () => {
     const { document, id, find } = withRuns([plain("H"), sub("2")]);
-    const edited = find(updateNativeTextObjectText(document, id, "H22"));
+    const edited = find(updateNativeTextObjectText(document, id, "H22", undefined, undefined, undefined,
+      { start: 1, end: 2 }));
     expect(edited.text).toBe("H22");
-    expect(edited.spans).toEqual([plain("H"), sub("22")]);
+    expect(edited.spans).toEqual([plain("H2"), sub("2")]);
+    // Bold the same way: H, bold A, caret between, type A.
+    const bold = withRuns([plain("H"), plain("A", { fontWeight: 700 })]);
+    const typed = bold.find(updateNativeTextObjectText(bold.document, bold.id, "HAA", undefined, undefined, undefined,
+      { start: 1, end: 2 }));
+    expect(typed.spans).toEqual([plain("HA"), plain("A", { fontWeight: 700 })]);
+  });
+
+  it("ignores an insertion range that does not describe the edit and falls back to the diff", () => {
+    const { document, id, find } = withRuns([plain("H"), sub("2")]);
+    // The text lost a character, so the range cannot be an insertion.
+    const edited = find(updateNativeTextObjectText(document, id, "H", undefined, undefined, undefined,
+      { start: 1, end: 2 }));
+    expect(edited.spans).toEqual([plain("H")]);
   });
 
   it("does not change what converts to an atom label (the conversion reads the text)", () => {

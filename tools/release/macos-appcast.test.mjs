@@ -245,4 +245,6 @@ test("Intel workflow covers bundle inputs and requires the real sidecar plus all
   assert.match(workflow, /assertMachOArchitecture\(readFileSync\(process.env.CHEMDRAFT_ENGINE3D_SIDECAR\), "x86_64"\)/);
   assert.doesNotMatch(workflow, /allow-sidecar-placeholder|outputs\.real|continue-on-error/);
   for (const smoke of ["real-structure", "hold-steady", "anneal-energy"]) assert.ok(workflow.includes(`pnpm smoke:engine3d-${smoke}`));
+  for (const smoke of ["real-structure", "hold-steady", "anneal-energy"]) assert.ok(workflow.includes(`pnpm smoke:engine3d-${smoke} --engine module`));
+  assert.ok(workflow.includes("pnpm check:engine3d-module"));
 });

@@ -94,9 +94,12 @@ describe("page translate after zooms, resizes and session restore", () => {
    * drops them); a horizontal scrollbar takes 15px from the client height when the stage
    * overflows; the stage moves by its reach shift; and scrollLeft/scrollTop clamp to the scroll
    * range, snap to device pixels at `dpr`, and turn NaN into 0, as a browser does. `size` is the
-   * canvas's size, read on every access so a test can resize the window.
+   * canvas's size, read on every access so a test can resize the window. `snapping` "floor" snaps
+   * down, a biased snap like WebView2's whole-pixel scroll (zoom-wheel-residual-creep); "round" has
+   * no bias.
    */
-  function browserGeometry(dpr = 1, size: { width: number; height: number } = { width: CANVAS.width, height: CANVAS.height }) {
+  function browserGeometry(dpr = 1, size: { width: number; height: number } = { width: CANVAS.width, height: CANVAS.height },
+    snapping: "round" | "floor" = "round") {
     const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
     const page = container.querySelector<HTMLElement>(".page")!;
     const stage = container.querySelector<HTMLElement>(".page-stage")!;
@@ -113,8 +116,9 @@ describe("page translate after zooms, resizes and session restore", () => {
     const clientHeight = () => size.height - (scrollWidth() > clientWidthOf() ? 15 : 0);
     const stageHeight = () => Math.max(clientHeight(), 1180, pageHeight() + 120);
     const scrollHeight = () => Math.max(clientHeight(), stageTop() + stageHeight(), stageTop() + 44 + css("--page-translate-y") + pageHeight());
+    const snapDevice = snapping === "floor" ? Math.floor : Math.round;
     const snap = (value: number, max: number) =>
-      Number.isFinite(value) ? Math.round(Math.min(Math.max(value, 0), Math.max(0, max)) * dpr) / dpr : 0;
+      Number.isFinite(value) ? snapDevice(Math.min(Math.max(value, 0), Math.max(0, max)) * dpr) / dpr : 0;
     let left = 0, top = 0;
     Object.defineProperties(canvas, {
       clientLeft: { value: 0 }, clientTop: { value: 0 }, clientWidth: { get: clientWidthOf }, clientHeight: { get: clientHeight },
@@ -240,6 +244,53 @@ describe("page translate after zooms, resizes and session restore", () => {
       expectSamePoint(pagePointAt(pointer), start, "after ten out");
     }, 30_000);
   }
+
+  // zoom-wheel-residual-creep: WebView2 snaps the scroll to whole device pixels, always the same
+  // way. Each notch used to re-measure its anchor from the snapped layout, so the error of every
+  // notch became the next notch's start and added up (about 0.9 px a notch, never undone on the
+  // way back out). Consecutive notches at the same pointer now keep the anchor's page point.
+  for (const dpr of [1, 1.25, 1.5, 3]) {
+    it(`ten wheel notches in and ten out drift at most 1 px with biased (floor) snapping at dpr ${dpr}`, async () => {
+      await mount("Start");
+      const { canvas, pagePointAt } = browserGeometry(dpr, undefined, "floor");
+      await command("view.zoomPercent.200");
+      const pointer = { x: 700, y: 400 };
+      const start = pagePointAt(pointer);
+      const drift = () => {
+        const now = pagePointAt(pointer), scale = viewport().scale;
+        return { x: Math.abs(now.x - start.x) * scale, y: Math.abs(now.y - start.y) * scale };
+      };
+      for (let notch = 0; notch < 10; notch += 1) {
+        await wheelOut(canvas, pointer, -50);
+        const now = drift();
+        expect(now.x, `notch ${notch + 1} in, x drift`).toBeLessThanOrEqual(1);
+        expect(now.y, `notch ${notch + 1} in, y drift`).toBeLessThanOrEqual(1);
+      }
+      for (let notch = 0; notch < 10; notch += 1) {
+        await wheelOut(canvas, pointer, 50);
+        const now = drift();
+        expect(now.x, `notch ${notch + 1} out, x drift`).toBeLessThanOrEqual(1);
+        expect(now.y, `notch ${notch + 1} out, y drift`).toBeLessThanOrEqual(1);
+      }
+      expect(viewport().scale).toBeCloseTo(2, 6);
+    }, 30_000);
+  }
+
+  it("a scroll between notches at the same pointer re-anchors on what is under the pointer now", async () => {
+    await mount("Start");
+    const { canvas, pagePointAt } = browserGeometry(1.25, undefined, "floor");
+    await command("view.zoomPercent.200");
+    const pointer = { x: 700, y: 400 };
+    await wheelOut(canvas, pointer, -50);
+    // The user scrolls the page 120 px: the next notch must keep the point now under the pointer,
+    // not pull the old one back.
+    await act(async () => { canvas.scrollTop += 120; canvas.scrollLeft += 80; });
+    const moved = pagePointAt(pointer);
+    await wheelOut(canvas, pointer, -50);
+    const now = pagePointAt(pointer), scale = viewport().scale;
+    expect(Math.abs(now.x - moved.x) * scale).toBeLessThanOrEqual(1);
+    expect(Math.abs(now.y - moved.y) * scale).toBeLessThanOrEqual(1);
+  }, 30_000);
 
   it("a window resize sets the translate back to 0 where the page fits", async () => {
     await mount("Start");

@@ -1,9 +1,9 @@
-// Shared helpers for the Engine 3D headless smokes that need explicit sidecar env control
-// (hold-steady drift regression, anneal energy A/B). The original real-structure smoke stays
-// self-contained; new sibling smokes import from here instead of copying its helpers.
-import { existsSync } from "node:fs";
+// Shared helpers for the Engine 3D headless smokes: the helper and module runners, fixtures and
+// geometry measures. New smokes import from here instead of copying its helpers.
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
+import { BOUNDS_PATH } from "./engine3d-conformance-lib.mjs";
 
 export const protocolVersion = 2;
 export const commitRequestId = "req_commit";
@@ -30,6 +30,22 @@ export function resolveSidecarPath() {
     fail(`Sidecar binary does not exist: ${sidecarPath}`);
   }
   return sidecarPath;
+}
+
+// `--engine sidecar` (the default) runs the native helper; `--engine module` runs the vendored
+// WebAssembly module in this process.
+export function resolveEngine() {
+  const engine = argValue("--engine", "sidecar");
+  if (engine !== "sidecar" && engine !== "module") {
+    fail(`Unknown --engine value: ${engine}. Use sidecar or module.`);
+  }
+  return engine;
+}
+
+export function engineLine(engine, sidecarPath) {
+  return engine === "module"
+    ? "Engine: module (packages/avogadro3d-adapter/vendor/avogadro3d.wasm)"
+    : `Engine: sidecar ${sidecarPath}`;
 }
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
@@ -189,6 +205,72 @@ export async function runSidecar(binaryPath, messages, envOverrides = {}) {
   });
 
   return { stdout, stderr, ...result };
+}
+
+// The module's counterpart of runSidecar: the same messages through `handle`, the same result shape.
+// The switches come from this process's environment with `envOverrides` applied as runSidecar applies
+// them. The adapter is TypeScript, so it is imported here only: helper runs work under bare `node`.
+export async function runModule(messages, envOverrides = {}) {
+  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+  const { AVOGADRO3D_SWITCH_NAMES } = await import("../packages/avogadro3d-adapter/src/index.ts");
+  const switches = {};
+  for (const name of AVOGADRO3D_SWITCH_NAMES) {
+    if (process.env[name] !== undefined) switches[name] = process.env[name];
+  }
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === undefined) {
+      delete switches[key];
+    } else {
+      switches[key] = value;
+    }
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let code = 0;
+  let session;
+  try {
+    session = await createNodeAvogadro3dSession(switches);
+    for (const message of messages) {
+      for (const line of session.handle(JSON.stringify(message))) {
+        stdout += `${line}\n`;
+      }
+      stderr += session.takeDiagnostics();
+    }
+    session.dispose();
+  } catch (error) {
+    code = 1;
+    stderr += `${error?.message ?? error}\n`;
+    try {
+      session?.dispose();
+    } catch {
+      // A module that threw may not dispose; the first error is the one to report.
+    }
+  }
+
+  return { stdout, stderr, code, signal: null };
+}
+
+// How far the module may sit from a release native: the `module` entry of the conformance bounds.json,
+// with b in angstroms per atom and be in kJ/mol. A missing, zero or infinite bound is refused, so the
+// module comparisons can never pass by having no bound.
+export function readModuleBounds(path = BOUNDS_PATH) {
+  const entry = JSON.parse(readFileSync(path, "utf8")).module;
+  for (const key of ["b", "be"]) {
+    if (!Number.isFinite(entry?.[key]) || !(entry[key] > 0)) {
+      throw new Error(`${path}: module.${key} must be a finite number above 0.`);
+    }
+  }
+  if (typeof entry.source !== "string" || !entry.source.trim()) {
+    throw new Error(`${path}: module.source must say where the module bounds came from.`);
+  }
+  return { b: entry.b, be: entry.be };
+}
+
+export function runEngine(engine, sidecarPath, messages, envOverrides) {
+  return engine === "module"
+    ? runModule(messages, envOverrides)
+    : runSidecar(sidecarPath, messages, envOverrides);
 }
 
 export function parseProtocolLines(stdout) {

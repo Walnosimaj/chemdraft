@@ -69,7 +69,10 @@ import { assistantDocumentContentUnchanged, guardWithWriteBase, registerAssistan
 import { getAssistantTransactions } from "./assistant/assistantTransaction";
 import { offerUserEditCommitForTests } from "./testing/userEditCommit";
 import { documentZoomCenterAnchor, documentZoomScaleForCommand, documentZoomStepScale, documentZoomVisibleRect, normalizeDocumentZoomRange } from "./documentZoom";
-import { applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomStageLayout, useDocumentZoomFitReset } from "./zoomAnchor";
+import {
+  applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomPointerFocalPoint, documentZoomStageLayout,
+  useDocumentZoomFitReset, type DocumentZoomPointerAnchor
+} from "./zoomAnchor";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { onFileDialogRefused } from "./fileDialogGuard";
@@ -1182,7 +1185,7 @@ import {
   EraserSweepPreviewOverlay, GroupSelectionOverlay, SelectionLassoOverlay, SelectionMarqueeOverlay
 } from "./documentWindow/canvas/selectionOverlays";
 import {
-  TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange
+  TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange, textStyleForTypingAt
 } from "./documentWindow/canvas/textObjectContent";
 import { useStableCallbacks } from "./documentWindow/canvas/useStableCallbacks";
 import {
@@ -3071,12 +3074,19 @@ export function MainWindow({
   }, [activeToolState.activeCommandId, activeToolState.activeKind, document, selectedGraphicPathNode]);
   const currentToolbarTextStyle = useMemo(() => {
     if (selectedTextObject) {
+      // A collapsed caret in the open editor shows the style typing there takes (the run to its left),
+      // as the script buttons do (bold-button-ignores-caret).
       return selectedTextRange
         ? nativeTextStyleFromObjectStyle({
             ...selectedTextObject.style,
             ...textStyleForTextRange(selectedTextObject, selectedTextRange)
           })
-        : nativeTextStyleFromObjectStyle(selectedTextObject.style);
+        : selectedTextCaret !== undefined
+          ? nativeTextStyleFromObjectStyle({
+              ...selectedTextObject.style,
+              ...textStyleForTypingAt(selectedTextObject, selectedTextCaret)
+            })
+          : nativeTextStyleFromObjectStyle(selectedTextObject.style);
     }
 
     if (selectedMoleculeForStyle) {
@@ -3100,6 +3110,7 @@ export function MainWindow({
   }, [
     selectedMoleculeForStyle,
     selectedNativeMoleculePart,
+    selectedTextCaret,
     selectedTextObject,
     selectedTextRange,
     selectedToolbarObject,
@@ -4791,13 +4802,29 @@ export function MainWindow({
     documentIdentity: number;
   } | undefined>(undefined);
 
+  // The last pointer zoom's anchor: consecutive notches at the same pointer keep its page point, so
+  // the scroll's whole-pixel snapping does not add up across notches (documentZoomPointerFocalPoint).
+  const lastPointerZoomAnchorRef = useRef<DocumentZoomPointerAnchor | undefined>(undefined);
+
   const zoomCanvasAtClientPoint = useCallback((nextScale: number, clientPoint: ClientPoint, centerRulerInset?: number) => {
     const page = pageRef.current;
-    pendingZoomAnchorRef.current = canvasRegionRef.current && page ? {
-      focalPagePoint: clientToPage(clientPoint, { pageRect: page.getBoundingClientRect(), scale: renderedViewportScaleRef.current }),
+    const documentIdentity = documentIdentityRef.current;
+    const measured = canvasRegionRef.current && page
+      ? clientToPage(clientPoint, { pageRect: page.getBoundingClientRect(), scale: renderedViewportScaleRef.current })
+      : undefined;
+    const pointerZoom = centerRulerInset === undefined;
+    const focalPagePoint = measured && pointerZoom
+      ? documentZoomPointerFocalPoint(measured, clientPoint, documentIdentity, renderedViewportScaleRef.current,
+        lastPointerZoomAnchorRef.current)
+      : measured;
+    lastPointerZoomAnchorRef.current = focalPagePoint && pointerZoom
+      ? { focalPagePoint, clientPoint: { x: clientPoint.x, y: clientPoint.y }, documentIdentity }
+      : undefined;
+    pendingZoomAnchorRef.current = focalPagePoint ? {
+      focalPagePoint,
       clientPoint,
       centerRulerInset,
-      documentIdentity: documentIdentityRef.current
+      documentIdentity
     } : undefined;
     setViewport((current) => {
       const next = setViewportScale(current, nextScale);
@@ -8813,6 +8840,14 @@ export function MainWindow({
     refusePasteDuringHeldGesture]);
 
   const updateTextObjectContent = useCallback((objectId: string, text: string, change?: NativeTextEditorChange) => {
+    // The editor reports a change before it reports the new selection, so this is still the one the
+    // change acted on. Then note the caret the change left: a paste may report no selection after it.
+    const selectionBefore = activeTextSelectionRef.current;
+    const replacedSelection = selectionBefore?.objectId === objectId &&
+      selectionBefore.range.start !== selectionBefore.range.end;
+    if (change?.caret !== undefined) {
+      activeTextSelectionRef.current = { objectId, range: { start: change.caret, end: change.caret } };
+    }
     const edit = textEditHistorySnapshotRef.current;
     const original = edit?.objectId === objectId && edit.documentIdentity === documentIdentityRef.current
       ? findDocumentObject(edit.document, objectId) : undefined;
@@ -8845,11 +8880,18 @@ export function MainWindow({
     // Any other change (a deletion, typing elsewhere) leaves the toggled caret behind.
     setPendingTypedScript(insertion?.next);
     const typedScript = insertion ? { range: insertion.range, script: insertion.next.script } : undefined;
+    // Every pure insertion is placed at the editor's caret, not only one after a script toggle: a text
+    // diff cannot tell which of two equal letters was typed ("H2" + "2" before the 2), and the new
+    // characters must take the letter to their left (Word). Not after replacing a selection: pasting
+    // "bbb" over "bb" looks like one "b" typed further on, so the diff styles replacements.
+    const inserted = previousText !== undefined ? nextText.length - previousText.length : 0;
+    const insertionRange = !typedScript && !replacedSelection && change?.caret !== undefined && inserted > 0 &&
+      change.caret - inserted >= 0 ? { start: change.caret - inserted, end: change.caret } : undefined;
     const result: { edited?: DocumentObject } = {};
     // Each keystroke is the user's edit as it lands (`userEdit`), not only once the typing is checkpointed as
     // its Undo entry: a write based before it that acts on this text object is refused, the typing kept.
     if (replacePresentDocument((current) => {
-      const next = updateNativeTextObjectText(current, objectId, text, originalFrame, typedScript);
+      const next = updateNativeTextObjectText(current, objectId, text, originalFrame, typedScript, undefined, insertionRange);
       result.edited = findDocumentObject(next, objectId);
       return next;
     }, false, undefined, true)) {
@@ -9279,8 +9321,21 @@ export function MainWindow({
       return true;
     }
 
+    // Selected letters toggle from their own style, so Bold on an already-bold range in a regular box
+    // un-bolds it; whole-box formatting toggles from the box's style. A collapsed caret in the open
+    // editor toggles from the style the buttons show there (the run typing takes), so a lit Bold turns
+    // bold off; the change itself still applies to the whole box.
+    const collapsedCaret = selected && selectedTextObjects.length <= 1 && selectedTextRange &&
+      selectedTextRange.start === selectedTextRange.end &&
+      activeTextEditObjectIdRef.current === selected.id
+      ? selectedTextRange.start
+      : undefined;
     const currentStyle = selected
-      ? nativeTextStyleFromObjectStyle(selected.style)
+      ? nativeTextStyleFromObjectStyle(hasSelectedTextRange && selectedTextRange
+        ? { ...selected.style, ...textStyleForTextRange(selected, selectedTextRange) }
+        : collapsedCaret !== undefined
+          ? { ...selected.style, ...textStyleForTypingAt(selected, collapsedCaret) }
+          : selected.style)
       : textStyleDefaults;
     let resolvedPatch = textStylePatchForCommand(commandId, currentStyle);
     if (resolvedPatch && selectedTextObjects.length > 1) {
@@ -9298,10 +9353,15 @@ export function MainWindow({
       return false;
     }
 
-    setTextStyleDefaults((current) => nativeTextStyleFromObjectStyle({
-      ...current,
-      ...stylePatch
-    }));
+    // Formatting selected letters is for those letters only; it must not carry into the next new text
+    // box (bold-carries-to-next-text-box). Whole-box formatting, and formatting with no text selected,
+    // still sets the insertion default (owner decision, 1.2.5).
+    if (!(selected && hasSelectedTextRange)) {
+      setTextStyleDefaults((current) => nativeTextStyleFromObjectStyle({
+        ...current,
+        ...stylePatch
+      }));
+    }
 
     try {
       const tableFontResult = applyTableFontCommand(currentDocument, commandId);
@@ -16552,13 +16612,15 @@ export function MainWindow({
         ref.current.pointerId !== pointerId && stillCaptured(ref.current.pointerId));
       const rotatePointerId = spinRotatePointerIdRef.current;
       // The rotation's own pointer lost its capture: end the rotation (keeping the orientation reached)
-      // even while another pointer is held, so the Undo guard does not stay engaged; that pointer's tug
-      // or queued press is left alone. A rotation changes no document, so there is no preview to clash.
+      // before the held-elsewhere check, so it ends even while another pointer is held and the Undo guard
+      // does not stay engaged; the checks below still leave that other pointer's tug or queued press alone.
+      // A rotation changes no document, so there is no preview to clash. No return: a rotation left armed
+      // by an earlier capture failure can share its pointer id with a live tug or queued press of that same
+      // pointer, which must still settle below.
       const ownSpin = spin3dStateRef.current;
       if (ownSpin?.dragging && rotatePointerId === pointerId) {
         logEngine3dDiagnostic(`lost capture ${pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
         applySpin({ ...ownSpin, dragging: false, lastClient: undefined });
-        return;
       }
       const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
       if (heldElsewhere || (spin3dStateRef.current?.dragging && rotatePointerId !== undefined &&
@@ -25100,7 +25162,18 @@ export function MainWindow({
                         metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey })}
                       onFinish={finishTableCellEdit} onDraftChange={markDocumentDirty}
                       onHistoryCommand={restoreDocumentHistory} onError={setStatus}
-                      onOutsidePress={() => tabHoverRollbackRef.current()}
+                      onOutsidePress={() => {
+                        tabHoverRollbackRef.current();
+                        // The press that ends the draft commits it and renders that at once (`flushSync`), so the
+                        // handlers this press reaches next read the committed table, never the one their last
+                        // render closed over. That matters when events are dispatched synchronously, as in tests and
+                        // scripted input; a browser's trusted events get a microtask flush between listeners, so with a
+                        // real mouse this is a safety measure, not the fix. The real-mouse drag failure
+                        // (table-column-drag-no-hold-windows) was the `[table]` guard in tableCellEditor.tsx seeing the
+                        // drag's own earlier preview. The editor's own commit that follows finds the draft closed.
+                        // While composing, `commit` leaves the draft open and the editor defers the commit as before.
+                        flushSync(() => { tableCellEditorRef.current?.commit(); });
+                      }}
                       refusesPress={event => event.target instanceof Node &&
                         Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}
                   </>;
