@@ -593,7 +593,6 @@ import {
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
   nativeMoleculePartDeletePatch,
-  deleteClipboardSelection,
   applyEditorSaveResultWithLabelWarnings,
   editorSaveLabelWarningsStatus,
   applyAnalysisToSelectedMolecule,
@@ -1199,6 +1198,7 @@ import {
   markFrame, radiansToDegrees
 } from "./documentWindow/canvasPrimitives";
 import { guardedClipboardPasteDecision } from "./documentWindow/clipboard/clipboardPasteDecision";
+import { cutDeleteFromCopiedDrawing } from "./documentWindow/clipboard/cutDeleteScope";
 import {
   type SelectionClipboardPasteState, initialSelectionClipboardPasteState, nextSelectionClipboardPastePlacement,
   selectionClipboardPastePoint, selectionClipboardPayloadKey, selectionClipboardTextItems, shouldLetSystemClipboardHandleCommand
@@ -1393,6 +1393,15 @@ type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
 const HELD_GESTURE_EDIT_STATUS = "Finish or cancel the current drag first";
+// A Cut whose clipboard write finished after its drawing stopped showing (a tab switch, an Open), or after the
+// cut objects changed: the clipboard holds the copy, and nothing is deleted anywhere.
+const CUT_DOCUMENT_CHANGED_STATUS = "Cut copied the selection but deleted nothing: its drawing is no longer showing";
+const CUT_OBJECTS_CHANGED_STATUS = "Cut copied the selection but deleted nothing: the selection changed while it was being copied";
+// A Cut whose delete commit was refused or changed nothing: the clipboard holds the copy, and nothing is deleted.
+const CUT_DELETED_NOTHING_STATUS = "Cut copied the selection but deleted nothing";
+interface ClipboardCutOrigin { tabId: string; documentIdentity: number; source: ChemDraftDocument }
+/** What the delete half of a Cut did. `reported`: the commit already put its refusal on the status line (and again in a microtask). */
+type ClipboardCutDeleteOutcome = { deleted: true } | { deleted: false; status: string; reported?: boolean };
 /**
  * A copy of a pointerdown, to send again in its place (the one-gesture gate, when ending a stranded gesture removed
  * the element pressed). A PointerEvent where the WebView has one; otherwise a MouseEvent carrying the pointer fields.
@@ -2311,6 +2320,9 @@ export function MainWindow({
   const textEditHistoryWritingRef = useRef(false);
   // Keeps an open numeric rotate/stretch preview as its own entry; assigned where those handlers live.
   const keepNumericInputPreviewsRef = useRef<() => void>(() => undefined);
+  // Rolls back every typed (rotate, stretch) and hover (graphic style, molecule inspector) preview, committing
+  // none: a Cut's delete starts from the flush base its copy read. Assigned where those handlers live.
+  const rollBackPreviewsBeforeCutRef = useRef<() => void>(() => undefined);
   // Set while a numeric entry writes its own preview, cancel, keep or tab rollback, so the
   // history funnel does not settle that same session first (`installDocumentHistory`).
   const numericInputOwnWriteRef = useRef(false);
@@ -3943,10 +3955,13 @@ export function MainWindow({
     if (label) documentUndoLabelsRef.current.set(clean, label);
     return clean;
   }, []);
+  // The last refusal the commit funnel reported, for a caller that must say what its refused commit did (Cut).
+  const lastReportedCommitRefusalRef = useRef<string | undefined>(undefined);
   // A refused commit's reason goes on the status line. Many callers report their own outcome right
   // after committing ("Grouped selection", "Select a group"), so it is set again once the current
   // task has finished, where it is the last word.
   const reportChemistryRefusal = useCallback((message: string) => {
+    lastReportedCommitRefusalRef.current = message;
     setStatus(message);
     queueMicrotask(() => setStatus(message));
   }, []);
@@ -8638,31 +8653,91 @@ export function MainWindow({
     setStatus(["Pasted ChemDraft selection", ...warnings].join("; "));
   }, [assignHoveredNativeDeleteTarget, commitClipboardPaste, refusePasteDuringHeldGesture]);
 
+  // Where a Cut started: the tab, the document installed there (a tab switch or an Open replaces it), and
+  // the flush base it copied from. Read once, before the clipboard write.
+  const captureClipboardCutOrigin = useCallback((source: ChemDraftDocument): ClipboardCutOrigin => ({
+    tabId: activeDocumentTabIdRef.current, documentIdentity: documentIdentityRef.current, source
+  }), []);
+
+  // The delete half of a Cut, once its clipboard write succeeded. It deletes only on the tab and document the
+  // Cut copied from, and only while the cut objects are as they were copied: a slow clipboard write may outlast
+  // a tab switch, and an object with the same id on another tab is never touched. A typed or hover preview is
+  // rolled back first, never committed, so the delete starts from the flush base the copy read: one Undo
+  // entry, which restores the drawing as it was before the preview. What it deletes is exactly what the same
+  // delete would have deleted from the drawing the copy read (`cutDeleteFromCopiedDrawing`): a dependent
+  // attached or detached during the write refuses it. A refused or empty commit deletes nothing and says so.
   const deleteSelectionAfterClipboardCut = useCallback((
     payload: NonNullable<ReturnType<typeof createSelectionClipboardPayload>>,
-    wholeObjectIds: readonly string[]
-  ) => {
-    if (quitInteractionRef.current) { setStatus("Cut canceled while quitting"); return; }
+    wholeObjectIds: readonly string[],
+    origin: ClipboardCutOrigin
+  ): ClipboardCutDeleteOutcome => {
+    const refused = (status: string): ClipboardCutDeleteOutcome => ({ deleted: false, status });
+    if (quitInteractionRef.current) return refused("Cut canceled while quitting");
+    if (activeDocumentTabIdRef.current !== origin.tabId || documentIdentityRef.current !== origin.documentIdentity) {
+      return refused(CUT_DOCUMENT_CHANGED_STATUS);
+    }
+    const cutObjectIds = new Set([...wholeObjectIds, ...payload.objects.map(object => object.id)]);
+    const unchangedIn = (document: ChemDraftDocument) => [...cutObjectIds].every(id => {
+      const copied = findDocumentObject(origin.source, id);
+      if (!copied) return true;
+      const now = findDocumentObject(document, id);
+      return now === copied || (now !== undefined && JSON.stringify(now) === JSON.stringify(copied));
+    });
+    if (!unchangedIn(interactionSessions.flushBaseDocument() ?? documentRef.current)) return refused(CUT_OBJECTS_CHANGED_STATUS);
+    rollBackPreviewsBeforeCutRef.current();
+    // A preview that could not be rolled back is never committed under the delete.
+    if (interactionSessions.flushBaseDocument() !== undefined || !unchangedIn(documentRef.current)) return refused(CUT_OBJECTS_CHANGED_STATUS);
     const currentDocument = documentRef.current;
     // Use the selection that produced the successful clipboard write. It may include both
     // whole objects and fragments, and the user may have changed selection while it was writing.
-    const nextDocument = deleteClipboardSelection(currentDocument, payload, wholeObjectIds);
-    if (nextDocument !== documentRef.current) {
-      commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
-      setActiveEditorObjectId(undefined);
-      setActiveTextEditObjectId(undefined);
-      setActiveAtomLabelEdit(undefined);
-      setHoveredNativeAtom(undefined);
-      setSelectedNativeMoleculePart(undefined);
-      assignHoveredNativeDeleteTarget(undefined);
-      setFreeformNativeBond(undefined);
+    const nextDocument = cutDeleteFromCopiedDrawing(origin.source, currentDocument, payload, wholeObjectIds);
+    if (nextDocument === undefined) return refused(CUT_OBJECTS_CHANGED_STATUS);
+    if (nextDocument === currentDocument) return refused(CUT_DELETED_NOTHING_STATUS);
+    lastReportedCommitRefusalRef.current = undefined;
+    let committed: boolean;
+    try {
+      committed = commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
+    } catch (error) {
+      // A held press refuses the write whole and puts its own refusal on the status line.
+      if (!isHeldPressWriteRefusal(error)) throw error;
+      return { deleted: false, status: `${CUT_DELETED_NOTHING_STATUS}: ${(error as Error).message}`, reported: true };
     }
-  }, [assignHoveredNativeDeleteTarget, commitDocumentChange]);
+    if (!committed) {
+      const commitRefusal = lastReportedCommitRefusalRef.current;
+      return commitRefusal === undefined ? refused(CUT_DELETED_NOTHING_STATUS)
+        : { deleted: false, status: `${CUT_DELETED_NOTHING_STATUS}: ${commitRefusal}`, reported: true };
+    }
+    setActiveEditorObjectId(undefined);
+    setActiveTextEditObjectId(undefined);
+    setActiveAtomLabelEdit(undefined);
+    setHoveredNativeAtom(undefined);
+    setSelectedNativeMoleculePart(undefined);
+    assignHoveredNativeDeleteTarget(undefined);
+    setFreeformNativeBond(undefined);
+    return { deleted: true };
+  }, [assignHoveredNativeDeleteTarget, commitDocumentChange, interactionSessions]);
+
+  // A Cut's clipboard write succeeded: delete, then record the paste run and the status. A Cut that deleted
+  // nothing records its paste run as a copy's, so the next paste is offset from the surviving original.
+  const finishClipboardCut = useCallback((
+    payload: NonNullable<ReturnType<typeof createSelectionClipboardPayload>>,
+    wholeObjectIds: readonly string[],
+    origin: ClipboardCutOrigin,
+    notices: readonly string[]
+  ) => {
+    const outcome = deleteSelectionAfterClipboardCut(payload, wholeObjectIds, origin);
+    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, outcome.deleted ? "cut" : "copy");
+    const status = [outcome.deleted ? "Cut ChemDraft selection" : outcome.status, ...notices].join("; ");
+    setStatus(status);
+    // After the refusal's own microtask, which would otherwise put back the refusal alone.
+    if (!outcome.deleted && outcome.reported) queueMicrotask(() => setStatus(status));
+  }, [deleteSelectionAfterClipboardCut]);
 
   const copySelectionToClipboard = useCallback(async (mode: "copy" | "cut") => {
     // The flush base, as Copy As and Save read it: a typed or hover preview is never copied (a held
     // gesture's copy is refused before it gets here).
     const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
+    const cutOrigin = captureClipboardCutOrigin(source);
     const wholeObjectIds = [...source.selection.objectIds];
     const payload = createSelectionClipboardPayload(
       source,
@@ -8695,17 +8770,16 @@ export function MainWindow({
     }
 
     selectionClipboardPayloadRef.current = payload;
-    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
     const notices = [...(payload.warnings ?? []), ...(copy?.warnings ?? []), ...clipboardWriteNotices(result)];
 
     if (mode === "cut") {
-      deleteSelectionAfterClipboardCut(payload, wholeObjectIds);
-      setStatus(["Cut ChemDraft selection", ...notices].join("; "));
+      finishClipboardCut(payload, wholeObjectIds, cutOrigin, notices);
       return;
     }
 
+    selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
     setStatus(["Copied ChemDraft selection", ...notices].join("; "));
-  }, [deleteSelectionAfterClipboardCut, interactionSessions, shortcutPlatform]);
+  }, [captureClipboardCutOrigin, finishClipboardCut, interactionSessions, shortcutPlatform]);
 
   // The working document as it would be if an open label edit closed now, ignoring any held gesture's
   // preview substitution: what the tab shows, which Save compares against to set the unsaved flag.
@@ -15960,6 +16034,7 @@ export function MainWindow({
 
       // The flush base, as copySelectionToClipboard reads it: a typed or hover preview is never copied.
       const source = interactionSessions.flushBaseDocument() ?? documentRef.current;
+      const cutOrigin = captureClipboardCutOrigin(source);
       const wholeObjectIds = [...source.selection.objectIds];
       const payload = createSelectionClipboardPayload(
         source,
@@ -15999,12 +16074,11 @@ export function MainWindow({
 
       event.preventDefault();
       selectionClipboardPayloadRef.current = payload;
-      selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
       if (mode === "cut") {
-        deleteSelectionAfterClipboardCut(payload, wholeObjectIds);
-        setStatus(["Cut ChemDraft selection", ...(tableCopy?.warnings ?? [])].join("; "));
+        finishClipboardCut(payload, wholeObjectIds, cutOrigin, tableCopy?.warnings ?? []);
         return true;
       }
+      selectionClipboardPasteStateRef.current = initialSelectionClipboardPasteState(payload, mode);
 
       setStatus(["Copied ChemDraft selection", ...(tableCopy?.warnings ?? [])].join("; "));
       return true;
@@ -16089,8 +16163,8 @@ export function MainWindow({
       window.removeEventListener("cut", handleCut);
       window.removeEventListener("paste", handlePaste);
     };
-  }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardPasteAnchor, copySelectionToClipboard,
-    deleteSelectionAfterClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
+  }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardCutOrigin, captureClipboardPasteAnchor, copySelectionToClipboard,
+    finishClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
 
   const clearFreehandArtPreview = useCallback(() => {
     if (freehandArtPreviewFrameRef.current !== undefined) {
@@ -19632,6 +19706,13 @@ export function MainWindow({
   keepNumericInputPreviewsRef.current = () => {
     handleRotationInputKeep();
     handleObjectResizeInputKeep();
+  };
+  rollBackPreviewsBeforeCutRef.current = () => {
+    // As the tab cleanup: the hover previews first, then the typed entries, each to its own start document.
+    cancelObjectStylePreview();
+    cancelMoleculeInspectorPreview();
+    if (rotationInputRef.current) handleRotationInputCancel();
+    if (objectResizeInputRef.current) handleObjectResizeInputCancel();
   };
 
   // Clears the transient interaction "chrome" — open editors, hover highlights, and in-flight
