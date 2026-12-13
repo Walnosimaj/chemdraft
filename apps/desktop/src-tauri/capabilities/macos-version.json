@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "macos-version",
+  "description": "Allow only the document window to read the Mac's own OS version for the one-time macOS 14 notice.",
+  "windows": ["main"],
+  "permissions": ["allow-macos-product-version"]
+}
