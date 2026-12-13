@@ -1,3 +1,5 @@
+import { detectShortcutPlatform, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
+import { nativeFilePanelOwnsEditCommands } from "./documentWindow/files/nativeFilePanelState";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
 /**
@@ -78,8 +80,13 @@ export function resolveEditHistoryRoute(
      * drawing. See `installSecondaryWindowEditHistory`.
      */
     forceDocument?: boolean;
+    platform?: ShortcutPlatform;
   }
 ): EditHistoryRoute {
+  // A native Save/Open panel is up on macOS: its ⌘Z belongs to the panel's field, never to the drawing.
+  if (nativeFilePanelOwnsEditCommands(options?.platform ?? detectShortcutPlatform())) {
+    return "text";
+  }
   if (!options?.forceDocument && isTextEditingElement(state.activeElement) && !isCleanPaletteNumberInput(state.activeElement)) {
     return "text";
   }
@@ -111,15 +118,27 @@ export function stripForcedDocumentHistorySuffix(commandId: string): string {
  * Native text undo/redo in the focused field. `execCommand` is deprecated in the DOM typings but is
  * still how a script reaches WebKit's editing undo stack; there is no replacement API.
  */
-export function performTextFieldHistory(direction: EditHistoryDirection, doc: Document): boolean {
+export function performTextFieldHistory(
+  direction: EditHistoryDirection,
+  doc: Document,
+  platform: ShortcutPlatform = detectShortcutPlatform()
+): boolean {
+  // The panel's own field handles it; the page behind the panel has nothing to undo.
+  if (nativeFilePanelOwnsEditCommands(platform)) return false;
   if (typeof doc.execCommand !== "function") {
     return false;
   }
   return doc.execCommand(direction);
 }
 
-/** Select the focused editor's contents without changing document object selection. */
-export function performFocusedFieldSelectAll(doc: Document): boolean {
+/**
+ * Select the focused editor's contents without changing document object selection. Returns true
+ * when the command is handled and must not reach the drawing: also while a native file panel is
+ * pending on macOS, where the menu's ⌘A fires behind the panel and would select the whole drawing
+ * instead of the file name.
+ */
+export function performFocusedFieldSelectAll(doc: Document, platform: ShortcutPlatform = detectShortcutPlatform()): boolean {
+  if (nativeFilePanelOwnsEditCommands(platform)) return true;
   const field = doc.activeElement;
   if (!isTextEditingElement(field)) return false;
   if (field?.tagName.toLowerCase() === "input" || field?.tagName.toLowerCase() === "textarea") {
