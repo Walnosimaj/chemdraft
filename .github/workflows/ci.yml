@@ -38,7 +38,25 @@ jobs:
       # vitest does not — and it has already caught an invalid option in a test that ran green.
       - run: pnpm lint
 
+      - run: pnpm audit:engine3d-module
+
       - run: pnpm vitest run
+
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
+
+      # The vendored WebAssembly module against all three release natives' goldens, every transcript:
+      # exact fields, each engine's own engine values, coordinates and energies within bounds.json's
+      # module entry, and the energy label where the natives agree (docs/benchmarks/engine3d-module.md).
+      # Any difference fails the job; it blocks the switch to the module, never the other way round.
+      - name: Interactive 3D module parity gate
+        run: pnpm contract:engine3d --engine module
 
       - name: Release and build tooling tests
         env:
@@ -71,6 +89,8 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - run: pnpm audit:engine3d-module
 
       # Interactive 3D conformance: the committed helper must print each committed transcript's golden byte
       # for byte. A missing or differing golden is recorded under engine3d-recorded and uploaded below.
@@ -175,7 +195,18 @@ jobs:
 
       - run: pnpm lint
 
+      - run: pnpm audit:engine3d-module
+
       - run: pnpm vitest run
+
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
 
       - name: Release and build tooling tests
         env:

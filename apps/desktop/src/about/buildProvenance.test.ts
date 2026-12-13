@@ -39,13 +39,24 @@ describe("About provenance", () => {
     }
     for (const disposition of provenance.noticeCoverage.values()) {
       expect(displayed.has(disposition) ||
-        ["Group heading", "Downloaded separately", "Unused by the shipped model"].includes(disposition)).toBe(true);
+        ["Group heading", "Downloaded separately", "Unused by the shipped model", "Not bundled yet"].includes(disposition)).toBe(true);
     }
 
     expect(provenance.noticeCoverage.get("Apache Commons CLI (1.11.0)")).toBe("Apache Commons CLI (1.11.0)");
     expect(provenance.npmCoverage.has("@tanstack/react-hotkeys")).toBe(true);
     expect(provenance.npmCoverage.has("svg2pdf.js")).toBe(true);
     expect(displayed.has("nmrshiftdb2-derived reference database")).toBe(false);
+  });
+
+  it("records the vendored Avogadro 3D module without displaying it as shipped", () => {
+    const headings = [...provenance.noticeCoverage.keys()].filter(heading => heading.startsWith("Avogadro 3D module: "));
+    expect(headings.length).toBeGreaterThanOrEqual(4);
+    for (const heading of headings) expect(provenance.noticeCoverage.get(heading)).toBe("Not bundled yet");
+
+    const rows = [...provenance.inventoryCoverage.keys()].filter(name => name.endsWith("(Avogadro 3D module)"));
+    expect(rows.length).toBeGreaterThanOrEqual(4);
+    for (const row of rows) expect(provenance.inventoryCoverage.get(row)).toBe("Distributed separately");
+    expect([...displayed].filter(name => name.includes("Avogadro 3D module"))).toEqual([]);
   });
 
   it("resolves build metadata, legal caveats, and local license texts", () => {

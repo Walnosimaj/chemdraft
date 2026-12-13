@@ -11,38 +11,50 @@ name: Interactive 3D engine module
 # wasm-build compiles the same session code (native/avogadro3d-sidecar/src/main.cpp) into a
 # single-threaded WebAssembly module in the pinned Emscripten image, from the pins in
 # packages/avogadro3d-adapter/src/pins.ts and the recipe in packages/avogadro3d-adapter/vendor/BUILD.md.
-# It links the module twice and requires equal bytes, runs the contract handshake on it under node,
+# It builds the module twice, each time in a fresh container and fresh build folders with ASLR off
+# for the compilers, and requires equal bytes; it runs the contract handshake on it under node,
 # requires the same exception instructions as the vendored RDKit and IsoSpec modules, and uploads
 # the module with its provenance as the avogadro3d-wasm artifact. Nothing vendors it yet; the push
 # trigger gives the release branch a run whose artifact a later package can take.
+#
+# wasm-gate runs the module parity gate (scripts/engine3d-conformance.mjs --engine module) on that
+# freshly built module, copied over the vendored files in its own checkout only, never committed:
+# the same gate ci.yml runs on the vendored module. engine3d-report gates nothing: it builds the
+# x86_64 Linux helper at the adapter's pinned avogadrolibs commit and uploads, per transcript and
+# checkpoint, how far the committed Linux helper is from that new build and the new build from the
+# fresh module (engine3d-attribution), so a gate failure can be traced to upstream or to the wasm
+# toolchain.
 
 on:
+  # No paths filter on pull_request: wasm-pin is a required check, and a filtered-out workflow
+  # never reports it. The changes job below decides whether the module jobs run.
   pull_request:
-    paths:
-      - native/avogadro3d-sidecar/**
-      - .github/workflows/engine3d-module.yml
-      - scripts/check-engine3d-streaming.mjs
-      - scripts/check-engine3d-relax-energy.mjs
-      - scripts/check-engine3d-sidecar.mjs
-      - scripts/engine3d-conformance.mjs
-      - scripts/engine3d-conformance-lib.mjs
-      - scripts/fixtures/engine3d-conformance/**
-      - packages/avogadro3d-adapter/vendor/cmake/**
-      - packages/avogadro3d-adapter/src/pins.ts
-      - packages/rdkit-adapter/vendor/RDKit_minimal.wasm
-      - packages/isospec-adapter/vendor/IsoSpec.wasm
+    # edited is here so that retargeting the pull request to another base branch re-runs the gate
+    # (title and body edits re-run it too, cheaply). Do not trim it: the default types miss a retarget.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [release/1.2.5]
+    # Keep this list and the patterns list in the changes job's "Decide" step identical, in the
+    # same order: they must change together, and the changes job fails when they differ. Write one
+    # "- path" per line at this indent, unquoted, with no blank lines or comments inside the list:
+    # the changes job reads it strictly and fails on any other line.
     paths:
       - native/avogadro3d-sidecar/**
       - .github/workflows/engine3d-module.yml
+      - .github/engine3d-module/**
       - scripts/check-engine3d-streaming.mjs
       - scripts/check-engine3d-relax-energy.mjs
       - scripts/check-engine3d-sidecar.mjs
+      - scripts/audit-avogadro3d-module.mjs
       - scripts/engine3d-conformance.mjs
       - scripts/engine3d-conformance-lib.mjs
+      - scripts/engine3d-smoke-lib.mjs
       - scripts/fixtures/engine3d-conformance/**
       - packages/avogadro3d-adapter/vendor/cmake/**
+      - packages/avogadro3d-adapter/vendor/avogadro3d.js
+      - packages/avogadro3d-adapter/vendor/avogadro3d.wasm
+      - packages/avogadro3d-adapter/vendor/link-map.txt
+      - packages/avogadro3d-adapter/vendor/licenses/**
       - packages/avogadro3d-adapter/src/pins.ts
       - packages/rdkit-adapter/vendor/RDKit_minimal.wasm
       - packages/isospec-adapter/vendor/IsoSpec.wasm
@@ -55,7 +67,162 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the module jobs run. On a pull request it lists the files the pull request
+  # changes (merge base to head, so commits that reached the base branch since it branched never
+  # count) and matches them against the push trigger's paths. A push already passed that filter.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # Full history, so the merge base of the pull request's base and head is present. Commits
+          # and trees only: blobs are fetched on demand, and git diff --name-only needs none.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Decide whether any Avogadro 3D module input changed
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/engine3d-module.yml
+          # Keep this list and on.push.paths above identical, in the same order: they must change
+          # together. Only exact paths and a trailing /** are supported.
+          patterns=(
+            'native/avogadro3d-sidecar/**'
+            '.github/workflows/engine3d-module.yml'
+            '.github/engine3d-module/**'
+            'scripts/check-engine3d-streaming.mjs'
+            'scripts/check-engine3d-relax-energy.mjs'
+            'scripts/check-engine3d-sidecar.mjs'
+            'scripts/audit-avogadro3d-module.mjs'
+            'scripts/engine3d-conformance.mjs'
+            'scripts/engine3d-conformance-lib.mjs'
+            'scripts/engine3d-smoke-lib.mjs'
+            'scripts/fixtures/engine3d-conformance/**'
+            'packages/avogadro3d-adapter/vendor/cmake/**'
+            'packages/avogadro3d-adapter/vendor/avogadro3d.js'
+            'packages/avogadro3d-adapter/vendor/avogadro3d.wasm'
+            'packages/avogadro3d-adapter/vendor/link-map.txt'
+            'packages/avogadro3d-adapter/vendor/licenses/**'
+            'packages/avogadro3d-adapter/src/pins.ts'
+            'packages/rdkit-adapter/vendor/RDKit_minimal.wasm'
+            'packages/isospec-adapter/vendor/IsoSpec.wasm'
+          )
+
+          # Drift check: the push trigger's paths, read from this workflow file, must equal the list.
+          # The reader is strict: it takes every line of the on.push.paths block (up to the first
+          # line indented no deeper than "paths:" that is not a list item) and accepts only
+          # "      - <path>"; a blank line or comment inside the list, an inline comment, a quoted
+          # entry, another indent or a flow list fails the job rather than being skipped. Blank
+          # lines and shallow comments are allowed only after the last item.
+          if ! awk '
+            function fail(line, why) {
+              printf "%s:%d: %s\n", FILENAME, line, why > "/dev/stderr"
+              bad = 1
+              exit 1
+            }
+            !in_paths && /^on:[[:space:]]*$/ { in_on = 1; next }
+            !in_paths && in_on && /^[^ #]/ { exit }
+            !in_paths && in_on && /^  push:[[:space:]]*$/ { in_push = 1; next }
+            !in_paths && in_push && /^  [^ #]/ { exit }
+            !in_paths && in_push && /^    paths:[[:space:]]*$/ { in_paths = 1; found = 1; next }
+            !in_paths { next }
+            /^[[:space:]]*$/ { if (!gap) gap = NR; next }
+            {
+              match($0, /^[ \t]*/)
+              lead = substr($0, 1, RLENGTH)
+              indent = RLENGTH
+              first = substr($0, indent + 1, 1)
+              if (lead ~ /\t/) fail(NR, "tab in the indentation")
+              if (first == "#") {
+                if (indent > 4) fail(NR, "comment inside the list")
+                if (!gap) gap = NR
+                next
+              }
+              if (indent <= 4 && first != "-") exit
+              if (gap) fail(gap, "blank line or comment inside the list")
+              if ($0 !~ /^      - [A-Za-z0-9._][A-Za-z0-9._\/*-]*$/) fail(NR, "not of the form \"      - <path>\"")
+              print substr($0, 9)
+              count++
+            }
+            END {
+              if (bad) exit 1
+              if (!found) { printf "%s: no on.push.paths block\n", FILENAME > "/dev/stderr"; exit 1 }
+              if (!count) { printf "%s: the on.push.paths block is empty\n", FILENAME > "/dev/stderr"; exit 1 }
+            }
+          ' "$workflow" > "$RUNNER_TEMP/push-paths"; then
+            echo "::error::on.push.paths in $workflow could not be read (reason above). Every line of the list must be \"      - <path>\": no blank lines, comments, quotes or other indents inside it."
+            exit 1
+          fi
+          printf '%s\n' "${patterns[@]}" > "$RUNNER_TEMP/patterns"
+          if [ ! -s "$RUNNER_TEMP/push-paths" ] || ! diff -u "$RUNNER_TEMP/push-paths" "$RUNNER_TEMP/patterns"; then
+            echo "::error::on.push.paths in $workflow and the patterns in the changes job differ (diff above: - push filter, + changes job). Change them together."
+            exit 1
+          fi
+          for pattern in "${patterns[@]}"; do
+            literal=${pattern%/\*\*}
+            case "$literal" in
+              ''|*[\*\?\[\]\{\}\!\+]*)
+                echo "::error::Unsupported path pattern in the changes job: $pattern (only exact paths and a trailing /** are matched)."
+                exit 1
+                ;;
+            esac
+          done
+
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "$EVENT_NAME event: the push trigger's paths filter already decided; the module jobs run."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::The pull_request event carries no base or head commit."
+            exit 1
+          fi
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "::error::Commit $sha is not in the checkout."
+              exit 1
+            fi
+          done
+          merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          echo "Base $BASE_SHA, head $HEAD_SHA, merge base $merge_base."
+          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed"
+
+          matched=()
+          changed_count=0
+          while IFS= read -r -d '' file; do
+            changed_count=$((changed_count + 1))
+            for pattern in "${patterns[@]}"; do
+              case "$pattern" in
+                */\*\*) [[ "$file" == "${pattern%\*\*}"* ]] || continue ;;
+                *) [[ "$file" == "$pattern" ]] || continue ;;
+              esac
+              matched+=("$file")
+              break
+            done
+          done < "$RUNNER_TEMP/changed"
+
+          echo "The pull request changes $changed_count files; ${#matched[@]} are Avogadro 3D module inputs."
+          if [ "${#matched[@]}" -gt 0 ]; then
+            printf '  %q\n' "${matched[@]}"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Avogadro 3D module inputs changed: native-parity and wasm-build are skipped."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   native-parity:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain that built the committed x86_64
     # Linux helper and its goldens.
     runs-on: ubuntu-22.04
@@ -144,6 +311,8 @@ jobs:
           if-no-files-found: ignore
 
   wasm-build:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # The recipe is packages/avogadro3d-adapter/vendor/BUILD.md; keep the two in step.
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -229,10 +398,54 @@ jobs:
           # files under _wasm/ as CommonJS scripts.
           printf '{"type":"commonjs"}\n' > _wasm/package.json
 
+      # clang's output for four avogadrolibs objects depends on where ASLR puts the compiler's memory,
+      # so the build runs under `setarch -R`. Docker's default seccomp profile refuses the
+      # personality(ADDR_NO_RANDOMIZE) call that needs, so the build containers use
+      # .github/engine3d-module/seccomp-personality.json: Docker's default profile (moby/profiles
+      # seccomp/v0.3.0, the one docker-v29 builds in) plus one rule allowing personality(0x0040000).
+      # This copies the committed profile to $RUNNER_TEMP, outside the workspace the build containers
+      # mount (and can rewrite), checks that the copy is exactly that, and both builds use the copy.
+      - name: Check the build's seccomp profile against Docker's default
+        env:
+          DOCKER_SECCOMP_URL: https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
+          DOCKER_SECCOMP_SHA256: 6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o _wasm/docker-default-seccomp.json "$DOCKER_SECCOMP_URL"
+          echo "$DOCKER_SECCOMP_SHA256  _wasm/docker-default-seccomp.json" | sha256sum -c -
+          staged="$RUNNER_TEMP/engine3d-seccomp-personality.json"
+          install -m 0444 .github/engine3d-module/seccomp-personality.json "$staged"
+          python3 - _wasm/docker-default-seccomp.json "$staged" .github/engine3d-module/seccomp-personality.json <<'EOPY'
+          import json, sys
+          with open(sys.argv[1]) as handle:
+              default = json.load(handle)
+          with open(sys.argv[2]) as handle:
+              profile = json.load(handle)
+          name = sys.argv[3]
+          added = {"names": ["personality"], "action": "SCMP_ACT_ALLOW",
+                   "args": [{"index": 0, "value": 0x0040000, "op": "SCMP_CMP_EQ"}]}
+          rules = list(profile.get("syscalls", []))
+          if rules.count(added) != 1:
+              sys.exit(f"::error::{name} must allow personality(0x0040000) exactly once.")
+          rules.remove(added)
+          if {**profile, "syscalls": rules} != default:
+              sys.exit(f"::error::{name} is not Docker's default seccomp profile plus personality(0x0040000).")
+          print(f"{name}: Docker's default seccomp profile plus personality(0x0040000) only (checked copy: {sys.argv[2]}).")
+          EOPY
+
       # Eigen into its own prefix (Emscripten searches only its sysroot and the find-root paths), the
       # headless avogadrolibs (upstream's build_wasm.yml headless job, plus -fwasm-exceptions and
-      # EIGEN_MPL2_ONLY), upstream's tests/wasm smoke under node, then the module from two clean folders.
-      - name: Build avogadrolibs, the smoke test and the module (emsdk image)
+      # EIGEN_MPL2_ONLY), upstream's tests/wasm smoke under node, then the module. All of it twice, each
+      # time in its own `docker run` with every build folder new: the first build is moved to
+      # _wasm/first/ for the comparison, the second stays in place and is the one checked and
+      # uploaded. Both builds use the same paths, since the link map records them. Every process in the
+      # container runs under `setarch -R` (see the step above), compilers and links included. The script
+      # and the checked seccomp profile live in $RUNNER_TEMP, outside the mounted workspace: the script
+      # is mounted read-only rather than passed in the environment, so no compiler inherits it, and the
+      # first container cannot change what the second one runs or the profile it runs under.
+      # ASLR-off output still depends on the address layout, so each build records the inputs that set
+      # it (kernel release, stack limit, environment size) in _wasm/info/ for build-manifest.json.
+      - name: Build avogadrolibs, the smoke test and the module twice (emsdk image)
         id: build
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
@@ -240,6 +453,11 @@ jobs:
           set -euo pipefail
           script=$(cat <<'EOS'
           trap 'chown -R "$HOST_UID:$HOST_GID" /src/_wasm' EXIT
+          # setarch -R must have taken effect: ADDR_NO_RANDOMIZE (0x0040000) is in the personality
+          # that every process started from here inherits.
+          personality=$(cat /proc/self/personality) || { echo '::error::Cannot read the build container personality.'; exit 1; }
+          (( (16#$personality & 0x0040000) != 0 )) || { echo "::error::ASLR is on in the build container (personality $personality)."; exit 1; }
+          echo "personality $personality: ASLR off"
           # The checkouts under /src belong to the runner user; let git read them (avogadrolibs'
           # version comes from its HEAD commit) instead of refusing them as unsafe.
           git config --global --add safe.directory '*'
@@ -249,6 +467,11 @@ jobs:
             DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends ninja-build >/dev/null
           fi
           mkdir -p _wasm/info
+          # The address-layout inputs: the kernel, the stack limit and the size of the environment
+          # every build command starts with.
+          uname -r | tee _wasm/info/kernel.txt
+          ulimit -s | tee _wasm/info/stack-limit.txt
+          env -0 | wc -c | tee _wasm/info/environment-bytes.txt
           cmake --version | sed -n 1p | tee _wasm/info/cmake.txt
           ninja --version | tee _wasm/info/ninja.txt
           emcc --version | sed -n 1p | tee _wasm/info/emcc.txt
@@ -272,39 +495,89 @@ jobs:
           cmake --build _wasm/build-smoke
           node --version
           node _wasm/build-smoke/smoke.js
-          for dir in build-module build-module-2; do
-            rm -rf "_wasm/$dir"
-            emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B "_wasm/$dir" -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
-              "-DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=$PINNED_AVOGADROLIBS_COMMIT" \
-              -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
-            cmake --build "_wasm/$dir" 2>&1 | tee "_wasm/$dir.log"
-          done
-          # The compile and link commands of the first link, for build-manifest.json.
+          emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B _wasm/build-module -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
+            "-DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=$PINNED_AVOGADROLIBS_COMMIT" \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
+          cmake --build _wasm/build-module 2>&1 | tee _wasm/build-module.log
+          # The compile and link commands of the link, for build-manifest.json.
           ninja -C _wasm/build-module -t commands avogadro3d.js > _wasm/info/commands.txt
           EOS
           )
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
-            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            -e PINNED_EIGEN_VERSION -e PINNED_AVOGADROLIBS_COMMIT -e LIBRARY_FLAGS \
-            "$IMAGE" bash -euo pipefail -c "$script"
-          ls -l _wasm/build-module/avogadro3d.js _wasm/build-module/avogadro3d.wasm \
-            _wasm/build-module-2/avogadro3d.js _wasm/build-module-2/avogadro3d.wasm
+          # Staged and checked by the seccomp step; never the workspace copy.
+          seccomp="$RUNNER_TEMP/engine3d-seccomp-personality.json"
+          [ -f "$seccomp" ] || { echo "::error::The checked seccomp profile $seccomp is missing."; exit 1; }
+          build_script="$RUNNER_TEMP/engine3d-build-in-image.sh"
+          rm -f "$build_script"
+          printf '%s\n' "$script" > "$build_script"
+          chmod 0444 "$build_script"
+          outputs=(eigen-build eigen build-avo stage build-smoke build-module build-module.log info)
+          build_once() {
+            for path in "${outputs[@]}"; do rm -rf "_wasm/$path"; done
+            docker run --rm --security-opt "seccomp=$seccomp" -v "$GITHUB_WORKSPACE:/src" -w /src \
+              -v "$build_script:/engine3d-build-in-image.sh:ro" \
+              -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+              -e PINNED_EIGEN_VERSION -e PINNED_AVOGADROLIBS_COMMIT -e LIBRARY_FLAGS \
+              "$IMAGE" bash -euo pipefail -c 'exec setarch "$(uname -m)" -R bash -euo pipefail /engine3d-build-in-image.sh'
+            # wasm-ld --trace prints every object and archive member it loads, one per line: the module's
+            # object, avogadrolibs' and Emscripten's system libraries. Ninja's status lines start with "[".
+            {
+              grep -E '(\.o|\.obj|\.a|\.a\([^)]*\))$' _wasm/build-module.log | grep -v '^\[' || true
+              echo 'glue: avogadro3d.js (Emscripten JavaScript loader for avogadro3d.wasm, initAvogadro3dModule)'
+            } > _wasm/info/link-map.txt
+            ls -l _wasm/build-module/avogadro3d.js _wasm/build-module/avogadro3d.wasm _wasm/info/link-map.txt
+          }
+          echo '::group::First build'
+          build_once
+          rm -rf _wasm/first
+          mkdir -p _wasm/first
+          for path in "${outputs[@]}"; do mv "_wasm/$path" "_wasm/first/$path"; done
+          echo '::endgroup::'
+          echo '::group::Second build'
+          build_once
+          echo '::endgroup::'
 
-      - name: Require equal bytes from the two links
-        id: links
+      - name: Require equal bytes from the two builds
+        id: twice
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           same=true
-          for file in avogadro3d.js avogadro3d.wasm; do
-            first=$(sha256sum "_wasm/build-module/$file" | cut -d' ' -f1)
-            second=$(sha256sum "_wasm/build-module-2/$file" | cut -d' ' -f1)
-            echo "$file: $first (first link), $second (second link)"
-            [ "$first" = "$second" ] || same=false
+          for file in build-module/avogadro3d.wasm build-module/avogadro3d.js info/link-map.txt; do
+            if [ ! -f "_wasm/first/$file" ] || [ ! -f "_wasm/$file" ]; then
+              echo "::error::The two builds of the module differ: ${file##*/} is missing from one of them."
+              same=false
+              for side in first second; do
+                built="_wasm/$file"
+                [ "$side" = first ] && built="_wasm/first/$file"
+                [ -f "$built" ] || continue
+                mkdir -p "_wasm/mismatch/$side"
+                cp "$built" "_wasm/mismatch/$side/${file##*/}"
+              done
+              continue
+            fi
+            first=$(sha256sum "_wasm/first/$file" | cut -d' ' -f1)
+            second=$(sha256sum "_wasm/$file" | cut -d' ' -f1)
+            echo "${file##*/}: $first (first build), $second (second build)"
+            if [ "$first" != "$second" ]; then
+              echo "::error::The two builds of the module differ: ${file##*/} (_wasm/first/$file and _wasm/$file)."
+              same=false
+              # Both builds' copies, for the avogadro3d-wasm-mismatch artifact.
+              mkdir -p _wasm/mismatch/first _wasm/mismatch/second
+              cp "_wasm/first/$file" "_wasm/mismatch/first/${file##*/}"
+              cp "_wasm/$file" "_wasm/mismatch/second/${file##*/}"
+            fi
           done
           echo "reproducible=$same" >> "$GITHUB_OUTPUT"
-          [ "$same" = true ] || { echo '::error::The two links of the module differ.'; exit 1; }
+          [ "$same" = true ]
+
+      - name: Upload both builds' differing files
+        if: ${{ !cancelled() && steps.twice.outputs.reproducible == 'false' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: avogadro3d-wasm-mismatch
+          path: _wasm/mismatch
+          if-no-files-found: ignore
 
       # The ethanol handshake the native helper's check replays (createSession, ping, commit,
       # dispose), fed line by line to Engine3dSession.handle in the image's node.
@@ -425,11 +698,11 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           EXCEPTIONS: ${{ steps.exceptions.outputs.kind }}
-          REPRODUCIBLE: ${{ steps.links.outputs.reproducible }}
+          REPRODUCIBLE: ${{ steps.twice.outputs.reproducible }}
         run: |
           set -euo pipefail
           if [ ! -f _wasm/build-module/avogadro3d.js ] || [ ! -f _wasm/build-module/avogadro3d.wasm ]; then
-            echo 'The first link produced no module; nothing to upload.'
+            echo 'The second build produced no module; nothing to upload.'
             exit 0
           fi
           out=_wasm/artifact
@@ -437,12 +710,14 @@ jobs:
           mkdir -p "$out"
           cp _wasm/build-module/avogadro3d.js _wasm/build-module/avogadro3d.wasm "$out/"
           (cd "$out" && sha256sum avogadro3d.js > avogadro3d.js.sha256 && sha256sum avogadro3d.wasm > avogadro3d.wasm.sha256)
-          # wasm-ld --trace prints every object and archive member it loads, one per line: the module's
-          # object, avogadrolibs' and Emscripten's system libraries. Ninja's status lines start with "[".
-          {
-            grep -E '(\.o|\.obj|\.a|\.a\([^)]*\))$' _wasm/build-module.log | grep -v '^\[' || true
-            echo 'glue: avogadro3d.js (Emscripten JavaScript loader for avogadro3d.wasm, initAvogadro3dModule)'
-          } > "$out/link-map.txt"
+          # Written by the build step from wasm-ld's --trace lines.
+          if [ -f _wasm/info/link-map.txt ]; then
+            cp _wasm/info/link-map.txt "$out/link-map.txt"
+          else
+            echo '::warning::The build wrote no link-map.txt.'
+            : > "$out/link-map.txt"
+          fi
+          (cd "$out" && sha256sum link-map.txt > link-map.txt.sha256)
           [ "$(wc -l < "$out/link-map.txt")" -gt 1 ] || echo '::warning::link-map.txt has no --trace lines.'
           python3 - "$out" <<'EOPY'
           import json, os, sys
@@ -459,6 +734,7 @@ jobs:
           compile_line = next((line for line in commands if " -c " in line and "main.cpp" in line), None)
           link_line = next((line for line in commands if " -o avogadro3d.js" in line), None)
           env = os.environ
+          environment_bytes = text("_wasm/info/environment-bytes.txt")
           manifest = {
               "sources": {
                   "chemdraft": env["GITHUB_SHA"],
@@ -476,7 +752,13 @@ jobs:
                   "link": link_line,
               },
               "exceptions": env.get("EXCEPTIONS") or None,
-              "sha256": {"avogadro3d.js": digest("avogadro3d.js"), "avogadro3d.wasm": digest("avogadro3d.wasm")},
+              # ASLR is off for the build, so its output can depend on the address layout; these set it.
+              "layout": {
+                  "kernel": text("_wasm/info/kernel.txt"),
+                  "stackLimit": text("_wasm/info/stack-limit.txt"),
+                  "environmentBytes": int(environment_bytes) if environment_bytes and environment_bytes.isdigit() else None,
+              },
+              "sha256": {"avogadro3d.js": digest("avogadro3d.js"), "avogadro3d.wasm": digest("avogadro3d.wasm"), "link-map.txt": digest("link-map.txt")},
               "reproducible": {"true": True, "false": False}.get(env.get("REPRODUCIBLE", "")),
               "runId": env["GITHUB_RUN_ID"],
           }
@@ -502,3 +784,243 @@ jobs:
         run: |
           echo "::error::Pin the emsdk image: set PINNED_EMSDK_IMAGE_DIGEST in packages/avogadro3d-adapter/src/pins.ts to $IMAGE_DIGEST."
           exit 1
+
+  # A required check, so it is never skipped (a skipped job passes a required check): it always
+  # runs and fails unless changes succeeded and either no module input changed or both wasm-build
+  # and the parity gate on its fresh build (wasm-gate) succeeded. A cancelled job counts as failed.
+  # engine3d-report is not in its needs: the report never gates.
+  wasm-pin:
+    needs: [changes, wasm-build, wasm-gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide whether to compare the vendored module
+        id: gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUN: ${{ needs.changes.outputs.run }}
+          BUILD_RESULT: ${{ needs.wasm-build.result }}
+          GATE_RESULT: ${{ needs.wasm-gate.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::The changes job did not succeed (result: ${CHANGES_RESULT:-none}), so it is unknown whether the module must be checked."
+            exit 1
+          fi
+          case "$CHANGES_RUN" in
+            false)
+              echo "No Avogadro 3D module inputs changed: nothing to compare."
+              echo "check=false" >> "$GITHUB_OUTPUT"
+              ;;
+            true)
+              if [ "$BUILD_RESULT" != success ]; then
+                echo "::error::wasm-build did not succeed (result: ${BUILD_RESULT:-none}), so the vendored module cannot be compared with a rebuild."
+                exit 1
+              fi
+              if [ "$GATE_RESULT" != success ]; then
+                echo "::error::The module parity gate on the fresh build (wasm-gate) did not succeed (result: ${GATE_RESULT:-none})."
+                exit 1
+              fi
+              echo "check=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::The changes job gave no run decision (run: '${CHANGES_RUN}')."
+              exit 1
+              ;;
+          esac
+
+      - if: steps.gate.outputs.check == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - if: steps.gate.outputs.check == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: avogadro3d-wasm
+          path: _wasm/artifact
+
+      - name: Require the vendored bytes from this rebuild
+        if: steps.gate.outputs.check == 'true'
+        run: |
+          set -euo pipefail
+          for file in avogadro3d.js avogadro3d.wasm link-map.txt; do
+            rebuilt="_wasm/artifact/$file"
+            vendored="packages/avogadro3d-adapter/vendor/$file"
+            if [ ! -f "$rebuilt" ]; then
+              echo "::error::The vendored Avogadro 3D module differs from this rebuild: $file"
+              exit 1
+            fi
+            rebuilt_hash=$(sha256sum "$rebuilt" | cut -d' ' -f1)
+            vendored_hash=$(sha256sum "$vendored" | cut -d' ' -f1)
+            echo "$file: rebuild $rebuilt_hash; vendored $vendored_hash"
+            if [ "$rebuilt_hash" != "$vendored_hash" ]; then
+              echo "::error::The vendored Avogadro 3D module differs from this rebuild: $file"
+              exit 1
+            fi
+          done
+
+  # The module parity gate on the fresh build: the vendored files are replaced in this job's own
+  # checkout by the artifact's, so the gate reads exactly what wasm-build linked. Nothing is committed.
+  wasm-gate:
+    needs: wasm-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: avogadro3d-wasm
+          path: _wasm/artifact
+
+      - name: Use the freshly linked module in this checkout (never committed)
+        run: |
+          set -euo pipefail
+          for file in avogadro3d.js avogadro3d.wasm; do
+            test -f "_wasm/artifact/$file" || { echo "::error::The avogadro3d-wasm artifact has no $file."; exit 1; }
+            cp "_wasm/artifact/$file" "packages/avogadro3d-adapter/vendor/$file"
+            sha256sum "packages/avogadro3d-adapter/vendor/$file"
+          done
+
+      - name: Interactive 3D module parity gate on the fresh build
+        run: pnpm contract:engine3d --engine module
+
+  # Not gating: it runs with continue-on-error and is not in wasm-pin's needs, so even a failed
+  # build or setup step here fails nothing. It explains a gate failure by putting
+  # the three engines side by side on every transcript: the committed x86_64 Linux helper (old), a
+  # helper built here at the adapter's pinned avogadrolibs commit against Eigen 5.0.1 (new, the
+  # module's sources and Eigen), and the fresh module.
+  engine3d-report:
+    needs: wasm-build
+    # Never gating: a failure here shows on the run but does not fail it, and wasm-pin ignores it.
+    continue-on-error: true
+    # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain of the committed x86_64 Linux helper.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      NEEDRESTART_MODE: a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read the pins
+        run: |
+          set -euo pipefail
+          pins=packages/avogadro3d-adapter/src/pins.ts
+          for name in PINNED_AVOGADROLIBS_COMMIT PINNED_EIGEN_VERSION PINNED_EIGEN_TARBALL_SHA256; do
+            value=$(sed -n "s/^export const $name = \"\(.*\)\";\$/\1/p" "$pins")
+            [ -n "$value" ] || { echo "::error::$pins has no value for $name."; exit 1; }
+            [ "$(printf '%s\n' "$value" | wc -l)" -eq 1 ] || { echo "::error::$pins sets $name more than once."; exit 1; }
+            echo "$name=$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+            printf -v "$name" '%s' "$value"
+          done
+          [ "$PINNED_EIGEN_VERSION" = 5.0.1 ] || { echo "::error::The report builds against Eigen 5.0.1; pins.ts says $PINNED_EIGEN_VERSION."; exit 1; }
+          [ "$PINNED_EIGEN_TARBALL_SHA256" = e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec ] || {
+            echo "::error::pins.ts gives another SHA-256 for the Eigen 5.0.1 tarball."; exit 1; }
+
+      - name: Install the sidecar build tools
+        run: |
+          sudo apt-get update
+          sudo -E apt-get install -y --no-install-recommends build-essential file
+          cmake --version
+
+      # As linux-sidecar-build.yml fetches it: by commit alone, no tags, checked.
+      - name: Fetch avogadrolibs at the adapter's pinned commit
+        working-directory: native/avogadro3d-sidecar
+        run: |
+          set -euo pipefail
+          commit="$PINNED_AVOGADROLIBS_COMMIT"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::PINNED_AVOGADROLIBS_COMMIT is not a 40-character commit.'; exit 1; }
+          rm -rf _deps
+          git init -q _deps/avogadrolibs
+          git -C _deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
+          git -C _deps/avogadrolibs fetch --no-tags --depth 1 origin "$commit"
+          git -C _deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
+          [ "$(git -C _deps/avogadrolibs rev-parse HEAD)" = "$commit" ] || { echo "::error::avogadrolibs is not at $commit."; exit 1; }
+          [ -z "$(git -C _deps/avogadrolibs tag)" ] || { echo '::error::The avogadrolibs checkout has tags; git describe must not see any.'; exit 1; }
+          # _deps/eigen stays absent: CMake must find the Eigen 5.0.1 installed below, not a local checkout.
+          test ! -e _deps/eigen
+          echo "avogadrolibs $commit"
+
+      - name: Install Eigen 5.0.1 from its checked tarball
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eigen-src"
+          eigen="eigen-$PINNED_EIGEN_VERSION"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$eigen.tar.gz" \
+            "https://gitlab.com/libeigen/eigen/-/archive/$PINNED_EIGEN_VERSION/$eigen.tar.gz"
+          (cd "$RUNNER_TEMP" && echo "e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec  $eigen.tar.gz" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$eigen.tar.gz" -C "$RUNNER_TEMP/eigen-src"
+          test -f "$RUNNER_TEMP/eigen-src/$eigen/Eigen/Core" || { echo "::error::The Eigen tarball has no Eigen/Core."; exit 1; }
+          cmake -S "$RUNNER_TEMP/eigen-src/$eigen" -B "$RUNNER_TEMP/eigen-build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/eigen" \
+            -DEIGEN_BUILD_TESTING=OFF -DEIGEN_BUILD_BLAS=OFF -DEIGEN_BUILD_LAPACK=OFF \
+            -DEIGEN_BUILD_DEMOS=OFF -DEIGEN_BUILD_DOC=OFF -DEIGEN_BUILD_PKGCONFIG=OFF
+          cmake --install "$RUNNER_TEMP/eigen-build"
+          echo "EIGEN_PREFIX=$RUNNER_TEMP/eigen" >> "$GITHUB_ENV"
+
+      - name: Build the x86_64 Linux 3D helper at the pinned commit
+        working-directory: native/avogadro3d-sidecar
+        run: |
+          set -euo pipefail
+          test ! -e _deps/eigen
+          cmake --preset linux-x86_64 -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT="$PINNED_AVOGADROLIBS_COMMIT" \
+            -DCMAKE_PREFIX_PATH="$EIGEN_PREFIX"
+          cmake --build --preset linux-x86_64 --parallel "$(nproc)"
+          file build/linux-x86_64/avogadro3d-sidecar
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: avogadro3d-wasm
+          path: _wasm/artifact
+
+      - name: Write the attribution report
+        env:
+          OLD_HELPER: apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-unknown-linux-gnu
+          NEW_HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
+          MODULE_DIR: _wasm/artifact
+        run: |
+          set -euo pipefail
+          mkdir -p engine3d-attribution
+          node --import tsx --input-type=module -e '
+            import { writeFileSync } from "node:fs";
+            import { resolve } from "node:path";
+            import { pathToFileURL } from "node:url";
+            const { attributionReport } = await import(pathToFileURL(resolve("scripts/engine3d-conformance-lib.mjs")).href);
+            const text = await attributionReport({
+              oldHelper: resolve(process.env.OLD_HELPER),
+              newHelper: resolve(process.env.NEW_HELPER),
+              moduleDir: resolve(process.env.MODULE_DIR)
+            });
+            writeFileSync("engine3d-attribution/engine3d-attribution.txt", text);
+          '
+          grep '^## \|^largest:' engine3d-attribution/engine3d-attribution.txt
+
+      - name: Upload the attribution report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engine3d-attribution
+          path: engine3d-attribution
