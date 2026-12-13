@@ -8840,6 +8840,14 @@ export function MainWindow({
     refusePasteDuringHeldGesture]);
 
   const updateTextObjectContent = useCallback((objectId: string, text: string, change?: NativeTextEditorChange) => {
+    // The editor reports a change before it reports the new selection, so this is still the one the
+    // change acted on. Then note the caret the change left: a paste may report no selection after it.
+    const selectionBefore = activeTextSelectionRef.current;
+    const replacedSelection = selectionBefore?.objectId === objectId &&
+      selectionBefore.range.start !== selectionBefore.range.end;
+    if (change?.caret !== undefined) {
+      activeTextSelectionRef.current = { objectId, range: { start: change.caret, end: change.caret } };
+    }
     const edit = textEditHistorySnapshotRef.current;
     const original = edit?.objectId === objectId && edit.documentIdentity === documentIdentityRef.current
       ? findDocumentObject(edit.document, objectId) : undefined;
@@ -8874,10 +8882,11 @@ export function MainWindow({
     const typedScript = insertion ? { range: insertion.range, script: insertion.next.script } : undefined;
     // Every pure insertion is placed at the editor's caret, not only one after a script toggle: a text
     // diff cannot tell which of two equal letters was typed ("H2" + "2" before the 2), and the new
-    // characters must take the letter to their left (Word).
+    // characters must take the letter to their left (Word). Not after replacing a selection: pasting
+    // "bbb" over "bb" looks like one "b" typed further on, so the diff styles replacements.
     const inserted = previousText !== undefined ? nextText.length - previousText.length : 0;
-    const insertionRange = !typedScript && change?.caret !== undefined && inserted > 0 && change.caret - inserted >= 0
-      ? { start: change.caret - inserted, end: change.caret } : undefined;
+    const insertionRange = !typedScript && !replacedSelection && change?.caret !== undefined && inserted > 0 &&
+      change.caret - inserted >= 0 ? { start: change.caret - inserted, end: change.caret } : undefined;
     const result: { edited?: DocumentObject } = {};
     // Each keystroke is the user's edit as it lands (`userEdit`), not only once the typing is checkpointed as
     // its Undo entry: a write based before it that acts on this text object is refused, the typing kept.

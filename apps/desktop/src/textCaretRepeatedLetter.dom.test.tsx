@@ -105,6 +105,33 @@ describe.each(["macos", "windows"] as const)("a letter typed before an equal let
     expect(boldRuns()).toEqual([["HA", "plain"], ["A", "bold"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
+  // A paste that REPLACES a selection is not an insertion at the caret, even when the text before and
+  // after looks like one: "bbb" over the first two b's of "abbbx" reads as one "b" typed at offset 3.
+  it("a paste over a selection that looks like a one-letter insertion keeps the replaced styles", async () => {
+    await h.mount("abbbx", { width: 200, mode: "auto" });
+    await select(1, 2);
+    await command("text.bold");
+    await select(3, 4);
+    await command("text.bold");
+    const letterWeights = () => (h.object().spans ?? []).flatMap(span =>
+      [...span.text].map(letter => [letter, span.style?.fontWeight === 700 ? 700 : 400]));
+    expect(letterWeights()).toEqual([["a", 400], ["b", 700], ["b", 400], ["b", 700], ["x", 400]]);
+    await select(1, 3);
+    await h.paste({ "text/plain": "bbb" }, platform === "macos" ? { metaKey: true } : { ctrlKey: true });
+    expect(h.object().text).toBe("abbbbx");
+    // As ChemDraft styled it before the caret placement (release/1.2.5): the fourth b is bold.
+    expect(letterWeights()).toEqual([["a", 400], ["b", 700], ["b", 400], ["b", 700], ["b", 700], ["x", 400]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("typing at the caret a replacing paste leaves still takes the letter to its left", async () => {
+    await hWithSubscript("2");
+    await select(0, 1);
+    await h.paste({ "text/plain": "H" }, platform === "macos" ? { metaKey: true } : { ctrlKey: true });
+    await h.type("2");
+    expect(h.object().text).toBe("H22");
+    expect(runs()).toEqual([["H2", "normal"], ["2", "subscript"]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
   it("does not happen while a script toggled at that caret is pending (the caret is used then)", async () => {
     await hWithSubscript("2");
     await caretTo(1);
