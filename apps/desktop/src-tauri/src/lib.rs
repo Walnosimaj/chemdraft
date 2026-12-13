@@ -13551,9 +13551,9 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         rescaled.map(|_| (physical.0.round() as i32, physical.1.round() as i32)),
     )
 }
+
 #[cfg(windows)]
 type WindowsClampResult = (panel_window_frame::Placement, bool, Option<(i32, i32)>);
-
 
 /// Also returns whether the frame differs from the one given and where `rule` moved it from (see
 /// [`clamp_toolset_frame_in_physical_space_clear_of`]); `label` is the palette being placed.
