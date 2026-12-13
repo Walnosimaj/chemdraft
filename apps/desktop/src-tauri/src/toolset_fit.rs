@@ -17,9 +17,10 @@
 //! menu could be clicked. A palette's first-ever position stays clear of the document's title and
 //! menu bars ([`position_clear_of_document_chrome`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
+use super::panel_window_frame::InsideRule;
 use super::{ScreenRect, ToolsetWindowPosition};
 
 /// A fit ChemDraft applied, in physical pixels: the live frame it replaced and the one it set.
@@ -46,9 +47,26 @@ pub(crate) enum FitEventDecision {
 
 /// Fitted palettes by window label, until the user moves or resizes them or ChemDraft restores
 /// their saved frame.
-#[derive(Debug, Default)]
+/// A palette ChemDraft moved because a UI scale change grew it past its work area, or because it
+/// opened partly past it, in physical pixels ([`ToolsetFitMemory::set_rescaled_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RescaledFrom {
+    /// The rule that moved it: a rescale, with its client size before the rescale grew it, or its
+    /// opening.
+    pub rule: InsideRule,
+    /// The outer position the move started from: the user's saved position, or for a palette with
+    /// none saved (never dragged), where it was before ChemDraft moved it.
+    pub position: (i32, i32),
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ToolsetFitMemory {
     frames: HashMap<String, FittedFrame>,
+    /// Fitted palettes ChemDraft moved for a UI scale change or as they opened
+    /// ([`Self::set_rescaled_from`]).
+    rescaled_from: HashMap<String, RescaledFrom>,
+    /// Palettes just created, whose first content fit has not run yet ([`Self::mark_opening`]).
+    opening: HashSet<String>,
 }
 
 impl ToolsetFitMemory {
@@ -59,10 +77,43 @@ impl ToolsetFitMemory {
 
     pub fn forget(&mut self, label: &str) {
         self.frames.remove(label);
+        self.rescaled_from.remove(label);
+        self.opening.remove(label);
+    }
+
+    /// Mark a palette just created (Windows, also after a restart). Its creation frame uses the
+    /// size its registry suggests; the first content fit gives it its real size, so that fit applies
+    /// the opening rule ([`InsideRule::Opening`]) too ([`Self::take_opening`]).
+    #[cfg(any(windows, test))]
+    pub fn mark_opening(&mut self, label: &str) {
+        self.opening.insert(label.to_string());
+    }
+
+    /// Whether this is the first content fit since the palette was created, clearing the mark.
+    pub fn take_opening(&mut self, label: &str) -> bool {
+        self.opening.remove(label)
     }
 
     pub fn is_fitted(&self, label: &str) -> bool {
         self.frames.contains_key(label)
+    }
+
+    /// Remember the size a fitted palette had at the user's position before a UI scale change
+    /// grew it, and that position, so later fits and recoveries (content fit, dialog restore,
+    /// reopen) start from there and judge it at that size: it stays moved while the grown frame
+    /// does not fit there, and goes back once it does. Ignored for a palette that is not fitted,
+    /// and kept until the palette is forgotten or the user moves or resizes it.
+    pub fn set_rescaled_from(&mut self, label: &str, rescaled: RescaledFrom) {
+        if self.is_fitted(label) {
+            self.rescaled_from.insert(label.to_string(), rescaled);
+        }
+    }
+
+    pub fn rescaled_from(&self, label: &str) -> Option<RescaledFrom> {
+        self.frames
+            .contains_key(label)
+            .then(|| self.rescaled_from.get(label).copied())
+            .flatten()
     }
 
     pub fn moved(&mut self, label: &str, position: (i32, i32)) -> FitEventDecision {
@@ -76,7 +127,7 @@ impl ToolsetFitMemory {
         if near(frame.to) || near(frame.from) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 
@@ -91,7 +142,7 @@ impl ToolsetFitMemory {
         if near(frame.to_size) || near(frame.from_size) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 }
@@ -366,6 +417,87 @@ mod tests {
         memory.record("toolset-a", frame((1, 1), (2, 2), (3, 3), (4, 4)));
         memory.forget("toolset-a");
         assert!(!memory.is_fitted("toolset-a"));
+    }
+
+    const RESCALED: RescaledFrom = RescaledFrom {
+        rule: InsideRule::Rescaled((1069, 224)),
+        position: (400, 1800),
+    };
+
+    #[test]
+    fn the_size_before_a_rescale_is_kept_only_while_the_palette_is_fitted() {
+        let mut memory = ToolsetFitMemory::default();
+        // Not fitted: nothing to remember.
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        // Text 125% -> 150% moved the toolbar up from 400,1800 to 400,1796.
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
+        // A later fit recording a new frame keeps it.
+        memory.record(
+            "toolset-a",
+            frame((400, 1796), (400, 1700), (1282, 268), (1282, 364)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
+        // The user's own drag makes the frame theirs: forget it.
+        assert_eq!(
+            memory.moved("toolset-a", (100, 100)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(
+            memory.resized("toolset-a", (900, 268)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        memory.forget("toolset-a");
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+    }
+
+    #[test]
+    fn the_opening_mark_lasts_until_the_first_content_fit_or_until_the_palette_is_forgotten() {
+        let mut memory = ToolsetFitMemory::default();
+        assert!(!memory.take_opening("toolset-a"));
+        memory.mark_opening("toolset-a");
+        assert!(!memory.take_opening("toolset-b"));
+        assert!(memory.take_opening("toolset-a"));
+        assert!(!memory.take_opening("toolset-a"));
+        // A creation that fails forgets the palette, mark included.
+        memory.mark_opening("toolset-a");
+        memory.forget("toolset-a");
+        assert!(!memory.take_opening("toolset-a"));
+        // An opening move is remembered like a rescale move, while the palette is fitted.
+        let opened = RescaledFrom {
+            rule: InsideRule::Opening,
+            position: (400, 1900),
+        };
+        memory.record(
+            "toolset-a",
+            frame((400, 1900), (400, 1796), (1282, 268), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", opened);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(opened));
     }
 
     #[test]
