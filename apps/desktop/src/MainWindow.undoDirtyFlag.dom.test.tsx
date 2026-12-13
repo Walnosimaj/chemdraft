@@ -6,10 +6,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MainWindow } from "./MainWindow";
 import { DOM_COMMAND_EVENT } from "./window-manager";
+import { serializeDocument } from "@chemdraft/chem-core";
 import { createNativeSavePayload, createPhase4Document, insertNativeSingleBondMolecule } from "./documentWorkflow";
+import { buildDocumentSessionEnvelope, buildDocumentTabsSession } from "./documentSession";
+import { saveStartWithFreshDocument } from "./startupSettings";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 
 const native = vi.hoisted(() => ({
+  desktop: true,
+  session: undefined as unknown,
   writeFile: vi.fn<(path: string, contents: string) => Promise<void>>(),
   readFile: vi.fn<(path: string) => Promise<Uint8Array>>(),
   picker: vi.fn<() => Promise<string | string[] | null>>()
@@ -18,8 +23,8 @@ vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("@scena/react-ruler", () => ({ default: () => <canvas /> }));
 vi.mock("./window-manager", async original => ({
   ...await original<typeof import("./window-manager")>(),
-  isDesktopRuntime: () => true,
-  loadDocumentSession: async () => undefined,
+  isDesktopRuntime: () => native.desktop,
+  loadDocumentSession: async () => native.session,
   saveDocumentSession: async () => {},
   loadToolsetLayoutState: async () => undefined,
   listToolsetWindowStates: async () => [],
@@ -77,6 +82,7 @@ describe.each(["macos", "windows"] as const)("unsaved marker on Undo and Redo (%
     window.history.replaceState(null, "", "/?agentBridge=1");
     container = document.createElement("div"); document.body.append(container); root = createRoot(container);
     native.writeFile.mockReset(); native.readFile.mockReset(); native.picker.mockReset();
+    native.desktop = true; native.session = undefined;
   });
   afterEach(async () => {
     await act(async () => root.unmount()); container.remove();
@@ -123,6 +129,49 @@ describe.each(["macos", "windows"] as const)("unsaved marker on Undo and Redo (%
     expect(dirty()).toBe(false);
     await command("edit.redo");
     expect(dirty()).toBe(true);
+  });
+
+  it("a browser Open (no file path), edited, is clean again after Undo", async () => {
+    native.desktop = false;
+    await mount(createPhase4Document("Untitled"));
+    const bytes = new TextEncoder().encode(serializeDocument(drawing()));
+    const file = { name: "browser-opened.chemdraft", size: bytes.length, arrayBuffer: async () => bytes.slice().buffer as ArrayBuffer };
+    const event = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", { value: { files: [file], types: ["Files"] } });
+    await act(async () => { container.querySelector(".canvas-region")!.dispatchEvent(event); });
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(snapshot().document.title).toBe("Undo dirty");
+    });
+    expect(snapshot().file.path).toBeUndefined();
+    expect(dirty()).toBe(false);
+    await edit();
+    expect(dirty()).toBe(true);
+    await command("edit.undo");
+    expect(dirty()).toBe(false);
+    await command("edit.redo");
+    expect(dirty()).toBe(true);
+  });
+
+  it("a clean file restored from the last session, edited, is clean again after Undo; a dirty one is not", async () => {
+    saveStartWithFreshDocument(false);
+    const envelope = (name: string, dirty: boolean) => ({
+      ...buildDocumentSessionEnvelope(createNativeSavePayload(drawing()), { path: `/tmp/${name}.chemdraft`, dirty }, name, false),
+      view: undefined
+    });
+    for (const restoredDirty of [false, true]) {
+      native.session = buildDocumentTabsSession([envelope(restoredDirty ? "dirty-session" : "clean-session", restoredDirty)], 0);
+      await mount(createPhase4Document("Untitled"));
+      await vi.waitFor(() => expect(snapshot().file.path).toBeDefined());
+      expect(dirty()).toBe(restoredDirty);
+      await edit();
+      expect(dirty()).toBe(true);
+      await command("edit.undo");
+      expect(dirty(), restoredDirty ? "no saved drawing is known" : "back to the restored drawing").toBe(restoredDirty);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      delete window.__CHEMDRAFT_AGENT__;
+    }
   });
 
   it("a new, never-saved document stays unsaved after Undo", async () => {
