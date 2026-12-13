@@ -38,6 +38,8 @@ jobs:
       # vitest does not — and it has already caught an invalid option in a test that ran green.
       - run: pnpm lint
 
+      - run: pnpm audit:engine3d-module
+
       - run: pnpm vitest run
 
       - name: Release and build tooling tests
@@ -71,6 +73,8 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - run: pnpm audit:engine3d-module
 
       # Interactive 3D conformance: the committed helper must print each committed transcript's golden byte
       # for byte. A missing or differing golden is recorded under engine3d-recorded and uploaded below.
@@ -174,6 +178,8 @@ jobs:
           if-no-files-found: ignore
 
       - run: pnpm lint
+
+      - run: pnpm audit:engine3d-module
 
       - run: pnpm vitest run
 

@@ -18,6 +18,7 @@
     "plugin:package": "tsx tools/plugin-package/package.ts",
     "running-build": "node scripts/running-build.mjs",
     "audit:engine3d-sidecar": "node scripts/audit-avogadro3d-sidecar.mjs",
+    "audit:engine3d-module": "node scripts/audit-avogadro3d-module.mjs",
     "smoke:engine3d-real-structure": "node scripts/smoke-engine3d-real-structure.mjs",
     "smoke:engine3d-hold-steady": "node scripts/smoke-engine3d-hold-steady.mjs",
     "smoke:engine3d-anneal-energy": "node scripts/smoke-engine3d-anneal-energy.mjs",

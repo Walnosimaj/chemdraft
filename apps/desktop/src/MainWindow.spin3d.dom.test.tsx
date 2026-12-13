@@ -477,6 +477,8 @@ describe("Spin 3D on the canvas", () => {
       captured.delete(1);
       await act(async () => pointerAs(1, svg, "lostpointercapture", spot.x + 10, spot.y + 6, 0));
       expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["lost capture 1: rotate ended after 1 moves"]);
+      // The other pointer still holds its capture.
+      expect(captured.has(variant === "tug on pointer 2" ? 2 : 3)).toBe(true);
       await act(async () => {
         pointerAs(1, svg, "pointermove", spot.x + 50, spot.y + 30);
         pointerAs(1, svg, "pointerup", spot.x + 50, spot.y + 30);
@@ -504,6 +506,33 @@ describe("Spin 3D on the canvas", () => {
       expect(overlay()).toBeNull();
       expect(status()).not.toBe("Finish or cancel the current drag first");
       expect(status()).toContain("Interactive 3D canceled");
+    });
+
+    it("a stale rotation and a tug on the same pointer: the tug's lost capture ends the rotation and settles the tug", async () => {
+      // Review of #681: the rotation's capture failed and its release went elsewhere, so it stayed armed on
+      // pointer 1; pointer 1 then tugged an atom. Its lost capture ended the stale rotation and returned,
+      // leaving the tug armed, so Undo stayed refused until Escape.
+      const { ids, captured, requests, diagnostics, spot, grab, svg } = await openTugAndRotate(platform);
+      const types = () => requests.map(request => request.type);
+      await act(async () => pointerAs(1, svg, "pointerdown", spot.x, spot.y));
+      // The capture is gone and no lostpointercapture or release reached the app.
+      captured.delete(1);
+      await act(async () => {
+        pointerAs(1, svg, "pointerdown", grab.sx, grab.sy);
+        pointerAs(1, svg, "pointermove", grab.sx, grab.sy - 5);
+      });
+      await vi.waitFor(() => expect(types()).toEqual(["createSession", "beginDrag", "updateDrag"]));
+
+      captured.delete(1);
+      await act(async () => pointerAs(1, svg, "lostpointercapture", grab.sx, grab.sy - 5, 0));
+      await vi.waitFor(() => expect(types()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
+      expect(diagnostics()).toContain(`lost capture 1: pull of atom ${ids[0]} settled`);
+      expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual(["lost capture 1: rotate ended after 0 moves"]);
+      await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+      await command("edit.undo");
+      expect(status()).not.toBe("Finish or cancel the current drag first");
+      expect(status()).toContain("Interactive 3D canceled");
+      expect(overlay()).toBeNull();
     });
 
     it.each(["captured", "capture unavailable"] as const)("refuses Undo and Redo during the drag and restores normal history afterward (%s)", async capture => {
