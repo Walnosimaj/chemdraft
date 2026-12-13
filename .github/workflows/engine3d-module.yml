@@ -247,7 +247,8 @@ jobs:
       # personality(ADDR_NO_RANDOMIZE) call that needs, so the build containers use
       # .github/engine3d-module/seccomp-personality.json: Docker's default profile (moby/profiles
       # seccomp/v0.3.0, the one docker-v29 builds in) plus one rule allowing personality(0x0040000).
-      # This checks that the committed profile is exactly that.
+      # This copies the committed profile to $RUNNER_TEMP, outside the workspace the build containers
+      # mount (and can rewrite), checks that the copy is exactly that, and both builds use the copy.
       - name: Check the build's seccomp profile against Docker's default
         env:
           DOCKER_SECCOMP_URL: https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json
@@ -256,21 +257,24 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 -o _wasm/docker-default-seccomp.json "$DOCKER_SECCOMP_URL"
           echo "$DOCKER_SECCOMP_SHA256  _wasm/docker-default-seccomp.json" | sha256sum -c -
-          python3 - _wasm/docker-default-seccomp.json .github/engine3d-module/seccomp-personality.json <<'EOPY'
+          staged="$RUNNER_TEMP/engine3d-seccomp-personality.json"
+          install -m 0444 .github/engine3d-module/seccomp-personality.json "$staged"
+          python3 - _wasm/docker-default-seccomp.json "$staged" .github/engine3d-module/seccomp-personality.json <<'EOPY'
           import json, sys
           with open(sys.argv[1]) as handle:
               default = json.load(handle)
           with open(sys.argv[2]) as handle:
               profile = json.load(handle)
+          name = sys.argv[3]
           added = {"names": ["personality"], "action": "SCMP_ACT_ALLOW",
                    "args": [{"index": 0, "value": 0x0040000, "op": "SCMP_CMP_EQ"}]}
           rules = list(profile.get("syscalls", []))
           if rules.count(added) != 1:
-              sys.exit(f"::error::{sys.argv[2]} must allow personality(0x0040000) exactly once.")
+              sys.exit(f"::error::{name} must allow personality(0x0040000) exactly once.")
           rules.remove(added)
           if {**profile, "syscalls": rules} != default:
-              sys.exit(f"::error::{sys.argv[2]} is not Docker's default seccomp profile plus personality(0x0040000).")
-          print(f"{sys.argv[2]}: Docker's default seccomp profile plus personality(0x0040000) only.")
+              sys.exit(f"::error::{name} is not Docker's default seccomp profile plus personality(0x0040000).")
+          print(f"{name}: Docker's default seccomp profile plus personality(0x0040000) only (checked copy: {sys.argv[2]}).")
           EOPY
 
       # Eigen into its own prefix (Emscripten searches only its sysroot and the find-root paths), the
@@ -279,7 +283,12 @@ jobs:
       # time in its own `docker run` with every build folder new: the first build is moved to
       # _wasm/first/ for the comparison, the second stays in place and is the one checked and
       # uploaded. Both builds use the same paths, since the link map records them. Every process in the
-      # container runs under `setarch -R` (see the step above), compilers and links included.
+      # container runs under `setarch -R` (see the step above), compilers and links included. The script
+      # and the checked seccomp profile live in $RUNNER_TEMP, outside the mounted workspace: the script
+      # is mounted read-only rather than passed in the environment, so no compiler inherits it, and the
+      # first container cannot change what the second one runs or the profile it runs under.
+      # ASLR-off output still depends on the address layout, so each build records the inputs that set
+      # it (kernel release, stack limit, environment size) in _wasm/info/ for build-manifest.json.
       - name: Build avogadrolibs, the smoke test and the module twice (emsdk image)
         id: build
         env:
@@ -302,6 +311,11 @@ jobs:
             DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends ninja-build >/dev/null
           fi
           mkdir -p _wasm/info
+          # The address-layout inputs: the kernel, the stack limit and the size of the environment
+          # every build command starts with.
+          uname -r | tee _wasm/info/kernel.txt
+          ulimit -s | tee _wasm/info/stack-limit.txt
+          env -0 | wc -c | tee _wasm/info/environment-bytes.txt
           cmake --version | sed -n 1p | tee _wasm/info/cmake.txt
           ninja --version | tee _wasm/info/ninja.txt
           emcc --version | sed -n 1p | tee _wasm/info/emcc.txt
@@ -334,14 +348,21 @@ jobs:
           ninja -C _wasm/build-module -t commands avogadro3d.js > _wasm/info/commands.txt
           EOS
           )
-          seccomp="$GITHUB_WORKSPACE/.github/engine3d-module/seccomp-personality.json"
+          # Staged and checked by the seccomp step; never the workspace copy.
+          seccomp="$RUNNER_TEMP/engine3d-seccomp-personality.json"
+          [ -f "$seccomp" ] || { echo "::error::The checked seccomp profile $seccomp is missing."; exit 1; }
+          build_script="$RUNNER_TEMP/engine3d-build-in-image.sh"
+          rm -f "$build_script"
+          printf '%s\n' "$script" > "$build_script"
+          chmod 0444 "$build_script"
           outputs=(eigen-build eigen build-avo stage build-smoke build-module build-module.log info)
           build_once() {
             for path in "${outputs[@]}"; do rm -rf "_wasm/$path"; done
             docker run --rm --security-opt "seccomp=$seccomp" -v "$GITHUB_WORKSPACE:/src" -w /src \
+              -v "$build_script:/engine3d-build-in-image.sh:ro" \
               -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-              -e PINNED_EIGEN_VERSION -e PINNED_AVOGADROLIBS_COMMIT -e LIBRARY_FLAGS -e BUILD_SCRIPT="$script" \
-              "$IMAGE" bash -euo pipefail -c 'exec setarch "$(uname -m)" -R bash -euo pipefail -c "$BUILD_SCRIPT"'
+              -e PINNED_EIGEN_VERSION -e PINNED_AVOGADROLIBS_COMMIT -e LIBRARY_FLAGS \
+              "$IMAGE" bash -euo pipefail -c 'exec setarch "$(uname -m)" -R bash -euo pipefail /engine3d-build-in-image.sh'
             # wasm-ld --trace prints every object and archive member it loads, one per line: the module's
             # object, avogadrolibs' and Emscripten's system libraries. Ninja's status lines start with "[".
             {
@@ -370,6 +391,13 @@ jobs:
             if [ ! -f "_wasm/first/$file" ] || [ ! -f "_wasm/$file" ]; then
               echo "::error::The two builds of the module differ: ${file##*/} is missing from one of them."
               same=false
+              for side in first second; do
+                built="_wasm/$file"
+                [ "$side" = first ] && built="_wasm/first/$file"
+                [ -f "$built" ] || continue
+                mkdir -p "_wasm/mismatch/$side"
+                cp "$built" "_wasm/mismatch/$side/${file##*/}"
+              done
               continue
             fi
             first=$(sha256sum "_wasm/first/$file" | cut -d' ' -f1)
@@ -378,10 +406,22 @@ jobs:
             if [ "$first" != "$second" ]; then
               echo "::error::The two builds of the module differ: ${file##*/} (_wasm/first/$file and _wasm/$file)."
               same=false
+              # Both builds' copies, for the avogadro3d-wasm-mismatch artifact.
+              mkdir -p _wasm/mismatch/first _wasm/mismatch/second
+              cp "_wasm/first/$file" "_wasm/mismatch/first/${file##*/}"
+              cp "_wasm/$file" "_wasm/mismatch/second/${file##*/}"
             fi
           done
           echo "reproducible=$same" >> "$GITHUB_OUTPUT"
           [ "$same" = true ]
+
+      - name: Upload both builds' differing files
+        if: ${{ !cancelled() && steps.twice.outputs.reproducible == 'false' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: avogadro3d-wasm-mismatch
+          path: _wasm/mismatch
+          if-no-files-found: ignore
 
       # The ethanol handshake the native helper's check replays (createSession, ping, commit,
       # dispose), fed line by line to Engine3dSession.handle in the image's node.
@@ -538,6 +578,7 @@ jobs:
           compile_line = next((line for line in commands if " -c " in line and "main.cpp" in line), None)
           link_line = next((line for line in commands if " -o avogadro3d.js" in line), None)
           env = os.environ
+          environment_bytes = text("_wasm/info/environment-bytes.txt")
           manifest = {
               "sources": {
                   "chemdraft": env["GITHUB_SHA"],
@@ -555,6 +596,12 @@ jobs:
                   "link": link_line,
               },
               "exceptions": env.get("EXCEPTIONS") or None,
+              # ASLR is off for the build, so its output can depend on the address layout; these set it.
+              "layout": {
+                  "kernel": text("_wasm/info/kernel.txt"),
+                  "stackLimit": text("_wasm/info/stack-limit.txt"),
+                  "environmentBytes": int(environment_bytes) if environment_bytes and environment_bytes.isdigit() else None,
+              },
               "sha256": {"avogadro3d.js": digest("avogadro3d.js"), "avogadro3d.wasm": digest("avogadro3d.wasm"), "link-map.txt": digest("link-map.txt")},
               "reproducible": {"true": True, "false": False}.get(env.get("REPRODUCIBLE", "")),
               "runId": env["GITHUB_RUN_ID"],
