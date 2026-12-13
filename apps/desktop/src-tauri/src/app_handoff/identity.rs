@@ -1,11 +1,14 @@
-//! macOS LaunchServices takes a bundle path. We resolve its main executable again and hash it
-//! immediately before spawning `/usr/bin/open`. The bundle or Info.plist can change after its
-//! final lookup, and executable bytes can change during or after the final hash, until
-//! LaunchServices resolves the request and loads the executable.
+//! The identity of a chosen app and its companion: their paths, SHA-256 digests and signing
+//! identities, recorded at consent and checked again before every launch.
 //!
-//! A companion step starts its executable by path as well, but on macOS the process starts
-//! suspended and runs only once it is confirmed to run the bytes `tool_for_spawn` read and
-//! hashed for it (`runner::spawn_verify`).
+//! On macOS an app opens through LaunchServices (`/usr/bin/open` with the bundle path). Right
+//! before the open starts, the bundle's path is resolved again, its main executable is looked up
+//! again from its Info.plist, and that executable is hashed again; the open starts only if the
+//! path, the executable and its digest all match the consented identity.
+//!
+//! A companion step's executable is read and hashed again the same way, through one handle, and
+//! its process starts suspended: it runs only once verified to run those bytes
+//! (`runner::spawn_verify`).
 use super::{
     command_line::{self, OpenRoute, Pipeline, Platform},
     runner, temp_files,
@@ -463,12 +466,11 @@ impl App {
         if platform == Platform::Mac {
             // open exits after submitting the LaunchServices request. The GUI app has
             // its own lifetime, so checking this receipt does not wait on or own it.
-            return command
-                .spawn()
+            return start_process(&mut command)
                 .map(|open| Some(Opening::LaunchServicesRequest(open)));
         }
         // On Windows the process is the GUI app itself. Drop the detached process handle.
-        command.spawn()?;
+        start_process(&mut command)?;
         Ok(Some(Opening::started()))
     }
 
@@ -486,6 +488,29 @@ impl App {
         }
         self.identity.main.recheck_bytes().map_err(|_| changed())
     }
+}
+
+/// Starts `command`. On macOS it starts while no companion start is creating its pipes
+/// (`runner::spawn_verify::outside_pipe_creation`), so the new process holds none of their ends.
+#[cfg(target_os = "macos")]
+fn start_process(command: &mut Command) -> io::Result<Child> {
+    runner::spawn_verify::outside_pipe_creation(|| command.spawn())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_process(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// `Command::output` through `start_process`: the output and errors are captured, and only the
+/// start itself waits for pipe creation.
+#[cfg(target_os = "macos")]
+fn output(command: &mut Command) -> io::Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    start_process(command)?.wait_with_output()
 }
 
 /// Lets a test act on the thread that rereads and hashes an executable, right after the hash.
@@ -571,13 +596,13 @@ impl Identity {
 #[cfg(target_os = "macos")]
 fn plist_key(path: &Path, key: &str) -> Option<String> {
     // PlistBuddy reads XML and binary plists on the app's macOS 11 minimum.
-    let output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", &format!("Print :{key}")])
-        .arg(path)
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let output = output(
+        Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", &format!("Print :{key}")])
+            .arg(path)
+            .env_clear(),
+    )
+    .ok()?;
     output.status.success().then(|| {
         String::from_utf8_lossy(&output.stdout)
             .trim_end_matches(['\r', '\n'])
@@ -593,13 +618,13 @@ fn plist_key(_path: &Path, _key: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn signature(path: &Path) -> Result<Option<String>, Error> {
     let codesign = |args: &[&str]| {
-        Command::new("/usr/bin/codesign")
-            .args(args)
-            .arg(path)
-            .env_clear()
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| Error::Signature("Could not run codesign to verify the macOS signature."))
+        output(
+            Command::new("/usr/bin/codesign")
+                .args(args)
+                .arg(path)
+                .env_clear(),
+        )
+        .map_err(|_| Error::Signature("Could not run codesign to verify the macOS signature."))
     };
     let verified = if path.is_dir() {
         codesign(&["--verify", "--strict", "--deep"])?

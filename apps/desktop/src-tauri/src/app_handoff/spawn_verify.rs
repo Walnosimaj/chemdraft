@@ -1,17 +1,19 @@
-//! macOS companion starts. A start resolves the executable's path again, and macOS cannot keep a
-//! file in place the way Windows does (`identity::App::with_verified_launch` holds handles that deny
-//! writes and replacement until the process has started). So every companion process starts
-//! suspended, and a companion step's process is let go only once it is confirmed to run the very
-//! executable that was just read and hashed for it:
+//! Companion starts on macOS. A companion process is started suspended and is let run only after
+//! these steps, in order:
 //!
-//! - the kernel ran the program directly, with exactly the arguments given (no interpreter line);
-//! - the executable file it maps is the file that was hashed, by device and inode;
-//! - its code directory hash, as the kernel reports it, is one the hashed bytes carry;
-//! - the hashed file has not changed since before it was read.
+//! 1. Before the start, the executable is read whole through one handle. Its bytes must hash to
+//!    the recorded SHA-256 digest and must be a Mach-O program with a well-formed embedded code
+//!    signature; the code directory hashes that signature carries are kept with the handle.
+//! 2. The process is started with `POSIX_SPAWN_START_SUSPENDED`, in a process group of its own.
+//! 3. While it is suspended, the start confirms that:
+//!    - the kernel ran the program directly, with exactly the arguments given;
+//!    - the process maps the hashed file, by device and inode;
+//!    - its code directory hash, as the kernel reports it, is one the hashed bytes carry;
+//!    - the hashed file has not changed since before it was read.
+//! 4. The step's deadline and stop flag are checked again (`runner`), and the process is resumed.
 //!
-//! A process that fails any of these is killed while still suspended, before any of its own code
-//! runs. An executable that no started process could be confirmed to run (not a Mach-O program,
-//! or without a code signature) is refused before anything starts.
+//! An executable that fails step 1 is refused before anything starts. A process that fails a later
+//! step is killed while still suspended, and reaped (`runner`).
 
 use sha2::{Digest, Sha256, Sha384};
 use std::{
@@ -28,16 +30,17 @@ use std::{
     path::Path,
     process::ExitStatus,
     ptr,
+    sync::{PoisonError, RwLock},
 };
 
 pub(in crate::app_handoff) const NOT_NATIVE: &str =
     "The companion executable is not a native macOS program, so ChemDraft did not start it.";
 pub(in crate::app_handoff) const UNSIGNED: &str =
     "The companion executable has no macOS code signature that ChemDraft can check, so ChemDraft did not start it.";
+pub(in crate::app_handoff) const MALFORMED: &str =
+    "The companion executable's Mach-O load commands or code signature are malformed, so ChemDraft did not start it.";
 pub(in crate::app_handoff) const TOO_LARGE: &str =
     "The companion executable is too large for ChemDraft to check before starting it.";
-pub(in crate::app_handoff) const UNCONFIRMED: &str =
-    "ChemDraft could not confirm which program the companion process runs, so it stopped the process before it ran.";
 pub(in crate::app_handoff) const NOT_DIRECT: &str =
     "The companion process did not start directly from the checked executable, so ChemDraft stopped it before it ran.";
 pub(in crate::app_handoff) const OTHER_FILE: &str =
@@ -58,6 +61,8 @@ extern "C" {
     ) -> c_int;
     // <sys/codesign.h>
     fn csops(pid: libc::pid_t, ops: u32, useraddr: *mut c_void, usersize: usize) -> c_int;
+    // <CommonCrypto/CommonDigest.h>, in libSystem.
+    fn CC_SHA1(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
 }
 
 const CS_OPS_CDHASH: u32 = 5;
@@ -101,8 +106,9 @@ impl Command {
     }
 
     /// Starts the process suspended, in a process group of its own, with standard input on
-    /// `/dev/null`, standard output and error on new pipes, no other descriptor, an empty signal
-    /// mask and SIGPIPE at its default. It runs only once `Child::resume` lets it go.
+    /// `/dev/null`, standard output and error on new pipes, no other descriptor, the launching
+    /// thread's signal mask and SIGPIPE at its default (as `std::process::Command` starts one). It
+    /// runs only once `Child::resume` lets it go.
     pub(in crate::app_handoff) fn spawn(&mut self) -> io::Result<Child> {
         let argv = self
             .argv
@@ -183,9 +189,26 @@ fn check(status: c_int) -> io::Result<()> {
     }
 }
 
+/// Held exclusively while `pipe` creates a pipe, and shared by every other process start in the
+/// app handoff (`outside_pipe_creation`). `pipe(2)` returns both ends without close-on-exec, and
+/// macOS has no `pipe2`, so no such start runs until both ends of a new pipe are close-on-exec.
+/// Companion starts need no share: with `POSIX_SPAWN_CLOEXEC_DEFAULT` their processes get only
+/// the descriptors their file actions name.
+static PIPE_CREATION: RwLock<()> = RwLock::new(());
+
+/// Runs `start`, a process start through `std::process`, while no companion pipe is being created.
+pub(in crate::app_handoff) fn outside_pipe_creation<T>(start: impl FnOnce() -> T) -> T {
+    let _shared = PIPE_CREATION.read().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
+
 /// A pipe as (read end, write end). Both ends close on exec and sit above the standard
 /// descriptors, which the start replaces in the child.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    // Declared first, so it is released last: after the ends without close-on-exec are closed.
+    let _exclusive = PIPE_CREATION
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut ends = [0; 2];
     // SAFETY: `ends` has room for the two descriptors pipe() writes.
     if unsafe { libc::pipe(ends.as_mut_ptr()) } == -1 {
@@ -196,6 +219,7 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((private(read)?, private(write)?))
 }
 
+/// A close-on-exec copy of `end` above the standard descriptors. `end` itself is closed.
 fn private(end: OwnedFd) -> io::Result<OwnedFd> {
     // SAFETY: F_DUPFD_CLOEXEC duplicates a descriptor this function owns.
     let raw = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
@@ -260,23 +284,29 @@ impl Attributes {
             | libc::POSIX_SPAWN_SETSIGMASK
             | libc::POSIX_SPAWN_SETSIGDEF
             | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
-        let mut signals: libc::sigset_t = 0;
-        // SAFETY: the attributes object is initialized, and `signals` is a valid signal set.
+        let mut mask: libc::sigset_t = 0;
+        let mut defaults: libc::sigset_t = 0;
+        // SAFETY: the attributes object is initialized, and both signal sets are valid. With no
+        // new set, pthread_sigmask only reads this thread's mask.
         unsafe {
             check(libc::posix_spawnattr_setflags(
                 &mut attributes.0,
                 flags as libc::c_short,
             ))?;
             check(libc::posix_spawnattr_setpgroup(&mut attributes.0, 0))?;
-            libc::sigemptyset(&mut signals);
-            check(libc::posix_spawnattr_setsigmask(
-                &mut attributes.0,
-                &signals,
+            // As `std::process::Command` does: the launching thread's blocked signals stay
+            // blocked in the process, and SIGPIPE starts at its default action.
+            check(libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                ptr::null(),
+                &mut mask,
             ))?;
-            libc::sigaddset(&mut signals, libc::SIGPIPE);
+            check(libc::posix_spawnattr_setsigmask(&mut attributes.0, &mask))?;
+            libc::sigemptyset(&mut defaults);
+            libc::sigaddset(&mut defaults, libc::SIGPIPE);
             check(libc::posix_spawnattr_setsigdefault(
                 &mut attributes.0,
-                &signals,
+                &defaults,
             ))?;
         }
         Ok(attributes)
@@ -365,29 +395,37 @@ impl Child {
     }
 }
 
-/// A start refused before its process ran, and why.
+/// Why a started process was stopped before it ran.
 #[derive(Debug)]
-struct Refusal(&'static str);
+pub(in crate::app_handoff) enum Unconfirmed {
+    /// It does not run the checked executable; the text says how.
+    Mismatch(&'static str),
+    /// The system did not let it be inspected, for the reason given.
+    Unavailable(io::Error),
+}
 
-impl fmt::Display for Refusal {
+impl fmt::Display for Unconfirmed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+        match self {
+            Self::Mismatch(reason) => formatter.write_str(reason),
+            Self::Unavailable(error) => write!(
+                formatter,
+                "Companion verification is unavailable: ChemDraft could not inspect the started process ({error}), so it stopped the process before it ran."
+            ),
+        }
     }
 }
 
-impl std::error::Error for Refusal {}
+impl std::error::Error for Unconfirmed {}
 
-/// The start error for a process refused before it ran.
-pub(in crate::app_handoff) fn refused(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, Refusal(reason))
+/// The start error for a process stopped before it ran.
+pub(in crate::app_handoff) fn refused(unconfirmed: Unconfirmed) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, unconfirmed)
 }
 
-/// Why a start was refused before its process ran, if that is what `error` reports.
-pub(in crate::app_handoff) fn refusal(error: &io::Error) -> Option<&'static str> {
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Refusal>())
-        .map(|refusal| refusal.0)
+/// Why a start's process was stopped before it ran, if that is what `error` reports.
+pub(in crate::app_handoff) fn refusal(error: &io::Error) -> Option<&Unconfirmed> {
+    error.get_ref()?.downcast_ref()
 }
 
 /// Why an executable could not be read for a start.
@@ -468,9 +506,14 @@ impl Expected {
         &self,
         child: &Child,
         argv: &[OsString],
-    ) -> Result<(), &'static str> {
-        let hashes = self.code.as_ref().map_err(|reason| *reason)?;
-        let (path, arguments) = process_arguments(child.pid).map_err(|_| UNCONFIRMED)?;
+    ) -> Result<(), Unconfirmed> {
+        #[cfg(test)]
+        verifying::verifying(child.id());
+        let hashes = self
+            .code
+            .as_ref()
+            .map_err(|&reason| Unconfirmed::Mismatch(reason))?;
+        let (path, arguments) = process_arguments(child.pid).map_err(Unconfirmed::Unavailable)?;
         if argv.first().map(|program| program.as_bytes()) != Some(path.as_slice())
             || arguments.len() != argv.len()
             || arguments
@@ -478,16 +521,20 @@ impl Expected {
                 .zip(argv)
                 .any(|(argument, expected)| argument.as_slice() != expected.as_bytes())
         {
-            return Err(NOT_DIRECT);
+            return Err(Unconfirmed::Mismatch(NOT_DIRECT));
         }
         maps_file(child.pid, &self.stamp)?;
         match running_code_directory_hash(child.pid) {
             Ok(running) if hashes.contains(&running) => {}
-            Err(error) if error.raw_os_error() != Some(libc::EBADEXEC) => return Err(UNCONFIRMED),
-            _ => return Err(OTHER_CODE),
+            Ok(_) => return Err(Unconfirmed::Mismatch(OTHER_CODE)),
+            // The kernel holds no valid code signature for the process.
+            Err(error) if error.raw_os_error() == Some(libc::EBADEXEC) => {
+                return Err(Unconfirmed::Mismatch(OTHER_CODE))
+            }
+            Err(error) => return Err(Unconfirmed::Unavailable(error)),
         }
         if Stamp::of(&self.file).ok().as_ref() != Some(&self.stamp) {
-            return Err(CHANGED);
+            return Err(Unconfirmed::Mismatch(CHANGED));
         }
         Ok(())
     }
@@ -529,8 +576,9 @@ fn process_arguments(pid: libc::pid_t) -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
     {
         return Err(io::Error::last_os_error());
     }
-    parse_process_arguments(&buffer[..size.min(buffer.len())])
-        .ok_or_else(|| io::Error::other("unreadable process arguments"))
+    parse_process_arguments(&buffer[..size.min(buffer.len())]).ok_or_else(|| {
+        io::Error::other("the kernel's record of the process arguments is unreadable")
+    })
 }
 
 /// `KERN_PROCARGS2` holds the argument count, the start path, padding NULs, then the arguments.
@@ -574,7 +622,7 @@ struct RegionWithPath {
 
 /// Confirms that `pid` maps the file `stamp` names. Started suspended and run directly, a process
 /// maps only its executable and the system's dynamic loader, so this is its executable.
-fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), &'static str> {
+fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), Unconfirmed> {
     let mut address = 0u64;
     for index in 0..REGION_LIMIT {
         // SAFETY: all-zero bytes are a valid value of this plain C struct.
@@ -591,9 +639,16 @@ fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), &'static str> {
             )
         };
         if written != size {
-            // A started process maps at least its executable: an empty first answer is a failed
-            // query, a later one the end of its mapped files.
-            return Err(if index == 0 { UNCONFIRMED } else { OTHER_FILE });
+            // A started process maps at least its executable: a failed first query means the
+            // process could not be inspected, a later one the end of its mapped files.
+            if index > 0 {
+                return Err(Unconfirmed::Mismatch(OTHER_FILE));
+            }
+            return Err(Unconfirmed::Unavailable(if written <= 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other("the kernel's record of a mapped region is incomplete")
+            }));
         }
         let file = &region.file.vip_vi.vi_stat;
         // `st_dev` is a 32-bit `dev_t`, widened by MetadataExt::dev.
@@ -602,10 +657,10 @@ fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), &'static str> {
         }
         match region.region.address.checked_add(region.region.size) {
             Some(next) if next > address => address = next,
-            _ => return Err(OTHER_FILE),
+            _ => return Err(Unconfirmed::Mismatch(OTHER_FILE)),
         }
     }
-    Err(OTHER_FILE)
+    Err(Unconfirmed::Mismatch(OTHER_FILE))
 }
 
 /// The code directory hash of the executable `pid` runs, as the kernel validated it.
@@ -623,11 +678,27 @@ const FAT_MAGIC_64: u32 = 0xcafe_babf;
 const MH_MAGIC: u32 = 0xfeed_face;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const LC_CODE_SIGNATURE: u32 = 0x1d;
+/// `struct load_command`: the command and its size.
+const LOAD_COMMAND_SIZE: usize = 8;
+/// `struct linkedit_data_command`, which `LC_CODE_SIGNATURE` is: the command, its size, and the
+/// signature's file offset and size.
+const LINKEDIT_DATA_COMMAND_SIZE: usize = 16;
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+/// A SuperBlob's magic, length and index count.
+const SUPER_BLOB_HEADER: usize = 12;
+/// One SuperBlob index entry: the slot and the blob's offset.
+const BLOB_INDEX_SIZE: usize = 8;
+/// A blob's magic and length.
+const BLOB_HEADER: usize = 8;
+/// A CodeDirectory's fields through `spare2`, which every version has.
+const CODE_DIRECTORY_HEADER: usize = 44;
+/// Where a CodeDirectory records its hash type.
+const CODE_DIRECTORY_HASH_TYPE: usize = 37;
 const CSSLOT_CODEDIRECTORY: u32 = 0;
 const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x1000;
 const CSSLOT_ALTERNATE_CODEDIRECTORY_MAX: u32 = 5;
+const CS_HASHTYPE_SHA1: u8 = 1;
 const CS_HASHTYPE_SHA256: u8 = 2;
 const CS_HASHTYPE_SHA256_TRUNCATED: u8 = 3;
 const CS_HASHTYPE_SHA384: u8 = 4;
@@ -652,22 +723,29 @@ fn be64(bytes: &[u8], at: usize) -> Option<u64> {
     ))
 }
 
+/// `bytes[at..at + length]`, if it lies wholly inside `bytes`.
+fn within(bytes: &[u8], at: usize, length: usize) -> Option<&[u8]> {
+    bytes.get(at..at.checked_add(length)?)
+}
+
 /// The code directory hashes the Mach-O program in `bytes` carries, one per signed slice and code
-/// directory, as `csops(CS_OPS_CDHASH)` reports them for a process running it. SHA-1 code
-/// directories are left out: the kernel prefers a SHA-2 one, which every supported macOS signs.
+/// directory, as `csops(CS_OPS_CDHASH)` reports them for a process running it. Every load
+/// command table, signature and code directory must be well formed, or the program is refused.
 fn code_directory_hashes(bytes: &[u8]) -> Result<Vec<CdHash>, &'static str> {
     let slices = match be32(bytes, 0) {
-        Some(magic @ (FAT_MAGIC | FAT_MAGIC_64)) => {
-            fat_slices(bytes, magic == FAT_MAGIC_64).ok_or(NOT_NATIVE)?
-        }
+        Some(magic @ (FAT_MAGIC | FAT_MAGIC_64)) => fat_slices(bytes, magic == FAT_MAGIC_64)?,
         _ => vec![bytes],
     };
     let mut native = false;
     let mut hashes = Vec::new();
     for slice in slices {
-        if let Some(signature) = thin_signature(slice) {
-            native = true;
-            hashes.extend(signature.map(signature_hashes).unwrap_or_default());
+        match thin(slice)? {
+            Thin::Foreign => {}
+            Thin::Unsigned => native = true,
+            Thin::Signed(signature) => {
+                native = true;
+                hashes.extend(signature_hashes(signature)?);
+            }
         }
     }
     match (native, hashes.is_empty()) {
@@ -677,10 +755,12 @@ fn code_directory_hashes(bytes: &[u8]) -> Result<Vec<CdHash>, &'static str> {
     }
 }
 
-fn fat_slices(bytes: &[u8], wide: bool) -> Option<Vec<&[u8]>> {
-    let count = be32(bytes, 4)? as usize;
+/// The slices a universal binary's architecture table names, each inside the file.
+fn fat_slices(bytes: &[u8], wide: bool) -> Result<Vec<&[u8]>, &'static str> {
+    let count = be32(bytes, 4).ok_or(NOT_NATIVE)? as usize;
+    // A Java class file starts with the same magic, followed by its version.
     if count == 0 || count > FAT_ARCH_LIMIT {
-        return None;
+        return Err(NOT_NATIVE);
     }
     let entry = if wide { 32 } else { 20 };
     (0..count)
@@ -694,71 +774,204 @@ fn fat_slices(bytes: &[u8], wide: bool) -> Option<Vec<&[u8]>> {
                     u64::from(be32(bytes, at + 12)?),
                 )
             };
-            let start = usize::try_from(offset).ok()?;
-            bytes.get(start..start.checked_add(usize::try_from(size).ok()?)?)
+            within(
+                bytes,
+                usize::try_from(offset).ok()?,
+                usize::try_from(size).ok()?,
+            )
         })
-        .collect()
+        .collect::<Option<_>>()
+        .ok_or(MALFORMED)
 }
 
-/// For a thin Mach-O `slice`, its embedded signature, if it has one in bounds; `None` for any
-/// other file.
-fn thin_signature(slice: &[u8]) -> Option<Option<&[u8]>> {
-    let header: usize = match le32(slice, 0)? {
-        MH_MAGIC => 28,
-        MH_MAGIC_64 => 32,
-        _ => return None,
+/// What a thin slice holds.
+enum Thin<'a> {
+    /// Not a Mach-O program this host runs.
+    Foreign,
+    /// A Mach-O program without a code signature.
+    Unsigned,
+    /// A Mach-O program and the bytes its `LC_CODE_SIGNATURE` names.
+    Signed(&'a [u8]),
+}
+
+/// Reads a thin Mach-O slice's load command table. Each command must lie inside the table, the
+/// table must hold every command the header counts, and a program has at most one
+/// `LC_CODE_SIGNATURE`, of at least its own size, naming bytes inside the slice.
+fn thin(slice: &[u8]) -> Result<Thin<'_>, &'static str> {
+    let header = match le32(slice, 0) {
+        Some(MH_MAGIC) => 28,
+        Some(MH_MAGIC_64) => 32,
+        _ => return Ok(Thin::Foreign),
     };
-    let count = le32(slice, 16)?;
-    let commands = slice.get(header..header.checked_add(le32(slice, 20)? as usize)?)?;
-    let mut at = 0usize;
+    let count = le32(slice, 16).ok_or(MALFORMED)?;
+    let table_size = le32(slice, 20).ok_or(MALFORMED)? as usize;
+    let mut table = within(slice, header, table_size).ok_or(MALFORMED)?;
     let mut signature = None;
     for _ in 0..count {
-        let size = le32(commands, at + 4)? as usize;
-        if size < 8 {
-            return None;
+        let size = le32(table, 4).ok_or(MALFORMED)? as usize;
+        if size < LOAD_COMMAND_SIZE {
+            return Err(MALFORMED);
         }
-        if le32(commands, at)? == LC_CODE_SIGNATURE {
-            let offset = le32(commands, at + 8)? as usize;
-            let length = le32(commands, at + 12)? as usize;
-            signature = offset
-                .checked_add(length)
-                .and_then(|end| slice.get(offset..end));
+        let command = table.get(..size).ok_or(MALFORMED)?;
+        table = &table[size..];
+        if le32(command, 0) != Some(LC_CODE_SIGNATURE) {
+            continue;
         }
-        at = at.checked_add(size)?;
+        if signature.is_some() || command.len() < LINKEDIT_DATA_COMMAND_SIZE {
+            return Err(MALFORMED);
+        }
+        let offset = le32(command, 8).ok_or(MALFORMED)? as usize;
+        let length = le32(command, 12).ok_or(MALFORMED)? as usize;
+        signature = Some(within(slice, offset, length).ok_or(MALFORMED)?);
     }
-    Some(signature)
+    Ok(signature.map_or(Thin::Unsigned, Thin::Signed))
 }
 
-fn signature_hashes(blob: &[u8]) -> Vec<CdHash> {
-    if be32(blob, 0) != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
-        return Vec::new();
+/// The code directory hashes of an embedded signature. The SuperBlob must fit the bytes its load
+/// command names, its index must fit the SuperBlob's declared length, and every blob it indexes,
+/// code directories included, must lie after the index and inside that length.
+fn signature_hashes(signature: &[u8]) -> Result<Vec<CdHash>, &'static str> {
+    if be32(signature, 0) != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
+        return Err(MALFORMED);
     }
-    let count = be32(blob, 8).unwrap_or(0) as usize;
-    (0..count.min(64))
-        .filter_map(|index| {
-            let slot = be32(blob, 12 + index * 8)?;
-            let offset = be32(blob, 16 + index * 8)? as usize;
-            let alternate = CSSLOT_ALTERNATE_CODEDIRECTORIES
-                ..CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX;
-            if slot != CSSLOT_CODEDIRECTORY && !alternate.contains(&slot) {
-                return None;
-            }
-            code_directory_hash(blob.get(offset..)?)
-        })
-        .collect()
+    let length = be32(signature, 4).ok_or(MALFORMED)? as usize;
+    let super_blob = within(signature, 0, length).ok_or(MALFORMED)?;
+    let count = be32(super_blob, 8).ok_or(MALFORMED)? as usize;
+    let index_end = count
+        .checked_mul(BLOB_INDEX_SIZE)
+        .and_then(|size| size.checked_add(SUPER_BLOB_HEADER))
+        .filter(|end| *end <= super_blob.len())
+        .ok_or(MALFORMED)?;
+    let alternates = CSSLOT_ALTERNATE_CODEDIRECTORIES
+        ..CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX;
+    let mut hashes = Vec::new();
+    for entry in super_blob[SUPER_BLOB_HEADER..index_end].chunks_exact(BLOB_INDEX_SIZE) {
+        let slot = be32(entry, 0).ok_or(MALFORMED)?;
+        let offset = be32(entry, 4).ok_or(MALFORMED)? as usize;
+        if offset < index_end {
+            return Err(MALFORMED);
+        }
+        let blob = inner_blob(super_blob, offset).ok_or(MALFORMED)?;
+        if slot == CSSLOT_CODEDIRECTORY || alternates.contains(&slot) {
+            hashes.extend(code_directory_hash(blob)?);
+        }
+    }
+    Ok(hashes)
 }
 
-fn code_directory_hash(directory: &[u8]) -> Option<CdHash> {
-    if be32(directory, 0)? != CSMAGIC_CODEDIRECTORY {
+/// The blob at `offset` in `super_blob`, by its own declared length, if it lies wholly inside.
+fn inner_blob(super_blob: &[u8], offset: usize) -> Option<&[u8]> {
+    let length = be32(super_blob, offset.checked_add(4)?)? as usize;
+    if length < BLOB_HEADER {
         return None;
     }
-    let directory = directory.get(..be32(directory, 4)? as usize)?;
-    let digest = match *directory.get(37)? {
+    within(super_blob, offset, length)
+}
+
+/// The hash of one code directory, bounded already by its declared length, as the kernel reports
+/// it: SHA-1, SHA-256 or SHA-384, cut to `CDHASH_LEN`. A hash type the kernel does not use for a
+/// code directory hash gives none.
+fn code_directory_hash(directory: &[u8]) -> Result<Option<CdHash>, &'static str> {
+    if be32(directory, 0) != Some(CSMAGIC_CODEDIRECTORY) || directory.len() < CODE_DIRECTORY_HEADER
+    {
+        return Err(MALFORMED);
+    }
+    let digest = match directory[CODE_DIRECTORY_HASH_TYPE] {
+        CS_HASHTYPE_SHA1 => sha1(directory).ok_or(MALFORMED)?.to_vec(),
         CS_HASHTYPE_SHA256 | CS_HASHTYPE_SHA256_TRUNCATED => Sha256::digest(directory).to_vec(),
         CS_HASHTYPE_SHA384 => Sha384::digest(directory).to_vec(),
-        _ => return None,
+        _ => return Ok(None),
     };
-    digest.get(..CDHASH_LEN)?.try_into().ok()
+    Ok(digest[..CDHASH_LEN].try_into().ok())
+}
+
+/// The SHA-1 digest of `bytes`, from the system's CommonCrypto.
+fn sha1(bytes: &[u8]) -> Option<[u8; 20]> {
+    let length = u32::try_from(bytes.len()).ok()?;
+    let mut digest = [0u8; 20];
+    // SAFETY: CC_SHA1 reads `length` bytes from `bytes` and writes 20 bytes into `digest`.
+    unsafe { CC_SHA1(bytes.as_ptr().cast(), length, digest.as_mut_ptr()) };
+    Some(digest)
+}
+
+/// Lets a test look at each process the launching thread is about to verify, before any check.
+#[cfg(test)]
+pub(in crate::app_handoff) mod verifying {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn Fn(u32)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `hook` with the process id each time this thread begins to verify a started process.
+    pub(in crate::app_handoff) fn on_verify(hook: impl Fn(u32) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn verifying(pid: u32) {
+        HOOK.with(|slot| {
+            if let Some(hook) = &*slot.borrow() {
+                hook(pid);
+            }
+        });
+    }
+}
+
+/// Whether process `pid` is stopped, as a process started suspended is until it is resumed.
+#[cfg(test)]
+pub(in crate::app_handoff) fn stopped(pid: u32) -> bool {
+    // SAFETY: all-zero bytes are a valid value of this plain C struct.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    written == size && info.pbi_status == libc::SSTOP
+}
+
+/// Retypes the index entries of every alternate code directory of the thin signed program in
+/// `bytes` to a slot nothing reads, so only its primary code directory counts. Returns how many.
+#[cfg(test)]
+pub(in crate::app_handoff) fn hide_alternate_code_directories(bytes: &mut [u8]) -> usize {
+    let entries: Vec<usize> = {
+        let view: &[u8] = bytes;
+        let Ok(Thin::Signed(signature)) = thin(view) else {
+            panic!("not a thin signed Mach-O program");
+        };
+        let start = signature.as_ptr() as usize - view.as_ptr() as usize;
+        let count = be32(signature, 8).expect("a SuperBlob") as usize;
+        (0..count)
+            .map(|index| start + SUPER_BLOB_HEADER + index * BLOB_INDEX_SIZE)
+            .filter(|at| {
+                be32(view, *at).is_some_and(|slot| {
+                    (CSSLOT_ALTERNATE_CODEDIRECTORIES
+                        ..CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX)
+                        .contains(&slot)
+                })
+            })
+            .collect()
+    };
+    for at in &entries {
+        bytes[*at..*at + 4].copy_from_slice(&0x7fffu32.to_be_bytes());
+    }
+    entries.len()
+}
+
+/// The code directory hashes `bytes` carry, for a test.
+#[cfg(test)]
+pub(in crate::app_handoff) fn hashes_of(
+    bytes: &[u8],
+) -> Result<Vec<[u8; CDHASH_LEN]>, &'static str> {
+    code_directory_hashes(bytes)
 }
 
 #[cfg(test)]
@@ -784,15 +997,332 @@ mod tests {
             Err(NOT_NATIVE)
         );
         assert_eq!(code_directory_hashes(b""), Err(NOT_NATIVE));
-        // A truncated universal header names no slice.
+        // The universal binary magic followed by a class file version names no architecture table.
         assert_eq!(
-            code_directory_hashes(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1]),
+            code_directory_hashes(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x41]),
             Err(NOT_NATIVE)
         );
+        // A truncated universal header names a slice it does not hold.
+        assert_eq!(
+            code_directory_hashes(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1]),
+            Err(MALFORMED)
+        );
         // A 64-bit Mach-O header with no load commands carries no signature.
-        let mut thin = MH_MAGIC_64.to_le_bytes().to_vec();
-        thin.resize(32, 0);
-        assert_eq!(code_directory_hashes(&thin), Err(UNSIGNED));
+        assert_eq!(code_directory_hashes(&program(&[], &[])), Err(UNSIGNED));
+    }
+
+    /// The SHA-1 digest comes from the system: the FIPS 180 test vector.
+    #[test]
+    fn sha1_matches_the_standard_test_vector() {
+        let digest = sha1(b"abc").unwrap();
+        assert_eq!(
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    /// A code directory of `length` bytes with hash type `hash_type`.
+    fn code_directory(hash_type: u8, length: usize) -> Vec<u8> {
+        let mut directory = vec![0u8; length];
+        directory[..4].copy_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
+        directory[4..8].copy_from_slice(&(length as u32).to_be_bytes());
+        directory[8..12].copy_from_slice(&0x20400u32.to_be_bytes());
+        directory[CODE_DIRECTORY_HASH_TYPE] = hash_type;
+        directory
+    }
+
+    /// An embedded signature holding `blobs` as (slot, blob), in order after the index.
+    fn super_blob(blobs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let index_end = SUPER_BLOB_HEADER + blobs.len() * BLOB_INDEX_SIZE;
+        let length = index_end + blobs.iter().map(|(_, blob)| blob.len()).sum::<usize>();
+        let mut bytes = CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&(length as u32).to_be_bytes());
+        bytes.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+        let mut offset = index_end;
+        for (slot, blob) in blobs {
+            bytes.extend_from_slice(&slot.to_be_bytes());
+            bytes.extend_from_slice(&(offset as u32).to_be_bytes());
+            offset += blob.len();
+        }
+        for (_, blob) in blobs {
+            bytes.extend_from_slice(blob);
+        }
+        bytes
+    }
+
+    /// A load command `command` of `size` bytes, `fields` after its command and size.
+    fn load_command(command: u32, size: u32, fields: &[u32]) -> Vec<u8> {
+        let mut bytes = command.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&size.to_le_bytes());
+        for field in fields {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.resize(bytes.len().max(size as usize), 0);
+        bytes
+    }
+
+    /// A 64-bit Mach-O program with `commands`, then `tail`, with the header counting every
+    /// command and the table sized to hold them all.
+    fn program(commands: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
+        program_with(commands, commands.len() as u32, tail)
+    }
+
+    fn program_with(commands: &[Vec<u8>], count: u32, tail: &[u8]) -> Vec<u8> {
+        let table: Vec<u8> = commands.concat();
+        let mut bytes = Vec::new();
+        for field in [
+            MH_MAGIC_64,
+            0x0100_0007,
+            3,
+            2,
+            count,
+            table.len() as u32,
+            0,
+            0,
+        ] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&table);
+        bytes.extend_from_slice(tail);
+        bytes
+    }
+
+    /// The offset where `program` places its tail, for `commands` of `table` bytes in all.
+    fn tail_offset(table: usize) -> u32 {
+        (32 + table) as u32
+    }
+
+    /// A program signed with `signature`, placed right after its one `LC_CODE_SIGNATURE`.
+    fn signed(signature: &[u8]) -> Vec<u8> {
+        let command = load_command(
+            LC_CODE_SIGNATURE,
+            16,
+            &[tail_offset(16), signature.len() as u32],
+        );
+        program(&[command], signature)
+    }
+
+    fn truncated(hash: &[u8]) -> CdHash {
+        hash[..CDHASH_LEN].try_into().unwrap()
+    }
+
+    #[test]
+    fn every_supported_code_directory_hash_type_counts() {
+        let sha1_directory = code_directory(CS_HASHTYPE_SHA1, 60);
+        let sha256_directory = code_directory(CS_HASHTYPE_SHA256, 70);
+        let sha384_directory = code_directory(CS_HASHTYPE_SHA384, 80);
+        let unknown = code_directory(9, 50);
+        let bytes = signed(&super_blob(&[
+            (CSSLOT_CODEDIRECTORY, sha1_directory.clone()),
+            (2, vec![0xfa, 0xde, 0x0c, 0x01, 0, 0, 0, 12, 0, 0, 0, 0]),
+            (0x1000, sha256_directory.clone()),
+            (0x1001, sha384_directory.clone()),
+            (0x1002, unknown),
+        ]));
+        assert_eq!(
+            code_directory_hashes(&bytes),
+            Ok(vec![
+                sha1(&sha1_directory).unwrap(),
+                truncated(&Sha256::digest(&sha256_directory)),
+                truncated(&Sha384::digest(&sha384_directory)),
+            ])
+        );
+        // Only a code directory of a hash type the kernel does not use: nothing to check against.
+        assert_eq!(
+            code_directory_hashes(&signed(&super_blob(&[(
+                CSSLOT_CODEDIRECTORY,
+                code_directory(9, 50)
+            )]))),
+            Err(UNSIGNED)
+        );
+    }
+
+    /// Padding after the SuperBlob, inside the bytes its load command names, is allowed.
+    #[test]
+    fn a_signature_shorter_than_its_load_command_reaches_is_read_by_its_own_length() {
+        let directory = code_directory(CS_HASHTYPE_SHA256, 64);
+        let mut signature = super_blob(&[(CSSLOT_CODEDIRECTORY, directory.clone())]);
+        signature.extend_from_slice(&[0; 32]);
+        assert_eq!(
+            code_directory_hashes(&signed(&signature)),
+            Ok(vec![truncated(&Sha256::digest(&directory))])
+        );
+    }
+
+    #[test]
+    fn malformed_load_command_tables_are_refused() {
+        let signature =
+            super_blob(&[(CSSLOT_CODEDIRECTORY, code_directory(CS_HASHTYPE_SHA256, 64))]);
+        let code_signature = |size: u32, offset: u32, length: u32| {
+            load_command(LC_CODE_SIGNATURE, size, &[offset, length])
+        };
+        let cases: [(&str, Vec<u8>); 8] = [
+            (
+                "a command smaller than a load command",
+                program(&[load_command(0x19, 4, &[])], &[]),
+            ),
+            (
+                "a command running past the table",
+                table_size(program_with(&[load_command(0x19, 16, &[])], 1, &[]), 8),
+            ),
+            (
+                "fewer commands in the table than the header counts",
+                program_with(&[load_command(0x19, 16, &[])], 2, &[]),
+            ),
+            (
+                "a table past the end of the file",
+                table_size(program(&[], &[]), 64),
+            ),
+            (
+                "an LC_CODE_SIGNATURE smaller than its own fields",
+                program(
+                    &[code_signature(8, 0, 0), load_command(0x19, 8, &[])],
+                    &signature,
+                ),
+            ),
+            (
+                "two LC_CODE_SIGNATURE commands",
+                program(
+                    &[
+                        code_signature(16, tail_offset(32), signature.len() as u32),
+                        code_signature(16, tail_offset(32), signature.len() as u32),
+                    ],
+                    &signature,
+                ),
+            ),
+            (
+                "a signature past the end of the file",
+                program(
+                    &[code_signature(
+                        16,
+                        tail_offset(16),
+                        signature.len() as u32 + 1,
+                    )],
+                    &signature,
+                ),
+            ),
+            (
+                "a signature offset past the end of the file",
+                program(&[code_signature(16, u32::MAX, 16)], &signature),
+            ),
+        ];
+        for (case, bytes) in cases {
+            assert_eq!(code_directory_hashes(&bytes), Err(MALFORMED), "{case}");
+        }
+    }
+
+    #[test]
+    fn malformed_signatures_are_refused() {
+        let directory = code_directory(CS_HASHTYPE_SHA256, 64);
+        let valid = super_blob(&[(CSSLOT_CODEDIRECTORY, directory.clone())]);
+        let with = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut signature = valid.clone();
+            change(&mut signature);
+            signed(&signature)
+        };
+        let set = |bytes: &mut Vec<u8>, at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let length = valid.len() as u32;
+        let cases: [(&str, Vec<u8>); 9] = [
+            (
+                "not an embedded signature",
+                with(&|bytes| set(bytes, 0, 0xfade_0c01)),
+            ),
+            (
+                "a SuperBlob longer than its bytes",
+                with(&|bytes| set(bytes, 4, length + 1)),
+            ),
+            (
+                "a SuperBlob too short for its header",
+                with(&|bytes| set(bytes, 4, 8)),
+            ),
+            (
+                "an index past the SuperBlob's length",
+                with(&|bytes| set(bytes, 8, 10)),
+            ),
+            (
+                "a blob offset inside the index",
+                with(&|bytes| set(bytes, 16, 12)),
+            ),
+            (
+                "a blob offset past the SuperBlob's length",
+                with(&|bytes| set(bytes, 16, length)),
+            ),
+            (
+                "a code directory past the SuperBlob's length",
+                with(&|bytes| set(bytes, 24, 65)),
+            ),
+            (
+                "a code directory past the SuperBlob's declared length, inside the signature",
+                with(&|bytes| {
+                    bytes.extend_from_slice(&[0; 8]);
+                    set(bytes, 24, 72);
+                }),
+            ),
+            (
+                "a code directory slot holding another blob",
+                with(&|bytes| set(bytes, 20, 0xfade_0c01)),
+            ),
+        ];
+        for (case, bytes) in cases {
+            assert_eq!(code_directory_hashes(&bytes), Err(MALFORMED), "{case}");
+        }
+        let short = signed(&super_blob(&[(
+            CSSLOT_CODEDIRECTORY,
+            code_directory(CS_HASHTYPE_SHA256, CODE_DIRECTORY_HEADER - 1),
+        )]));
+        assert_eq!(
+            code_directory_hashes(&short),
+            Err(MALFORMED),
+            "a code directory shorter than its header"
+        );
+        assert_eq!(
+            code_directory_hashes(&signed(&valid)),
+            Ok(vec![truncated(&Sha256::digest(&directory))])
+        );
+    }
+
+    /// One malformed slice refuses the whole universal binary, whatever its other slices hold.
+    #[test]
+    fn a_universal_binary_with_one_malformed_slice_is_refused() {
+        let good = signed(&super_blob(&[(
+            CSSLOT_CODEDIRECTORY,
+            code_directory(CS_HASHTYPE_SHA256, 64),
+        )]));
+        let bad = program_with(&[], 1, &[]);
+        let universal = |slices: &[&[u8]]| {
+            let mut bytes = FAT_MAGIC.to_be_bytes().to_vec();
+            bytes.extend_from_slice(&(slices.len() as u32).to_be_bytes());
+            let mut offset = 8 + 20 * slices.len();
+            for slice in slices {
+                for field in [7, 3, offset as u32, slice.len() as u32, 0] {
+                    bytes.extend_from_slice(&field.to_be_bytes());
+                }
+                offset += slice.len();
+            }
+            for slice in slices {
+                bytes.extend_from_slice(slice);
+            }
+            bytes
+        };
+        assert!(code_directory_hashes(&universal(&[&good])).is_ok());
+        assert_eq!(
+            code_directory_hashes(&universal(&[&good, &bad])),
+            Err(MALFORMED)
+        );
+        let mut past_end = universal(&[&good]);
+        past_end.truncate(past_end.len() - 1);
+        assert_eq!(code_directory_hashes(&past_end), Err(MALFORMED));
+    }
+
+    /// `program` with its header's command table size set to `size`.
+    fn table_size(mut program: Vec<u8>, size: u32) -> Vec<u8> {
+        program[20..24].copy_from_slice(&size.to_le_bytes());
+        program
     }
 
     #[test]
@@ -817,6 +1347,16 @@ mod tests {
         assert_eq!(code_directory_hashes(&bytes), Err(UNSIGNED));
     }
 
+    /// Kills and reaps a test's child however the test ends.
+    struct Reaped(Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// The kernel reports, for a process running `/usr/bin/true` (a signed universal binary on
     /// current macOS), one of the code directory hashes its bytes carry.
     #[test]
@@ -825,10 +1365,61 @@ mod tests {
         let hashes = code_directory_hashes(&bytes).unwrap();
         assert!(!hashes.is_empty());
         let mut command = Command::new(Path::new("/usr/bin/true"), &[], Path::new("/"), vec![]);
-        let mut child = command.spawn().unwrap();
-        let running = running_code_directory_hash(child.pid).unwrap();
-        child.kill().unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert!(hashes.contains(&running));
+        let mut child = Reaped(command.spawn().unwrap());
+        let running = running_code_directory_hash(child.0.pid);
+        child.0.kill().unwrap();
+        let status = child.0.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(hashes.contains(&running.unwrap()));
+    }
+
+    /// The kernel will not show this user another user's process (here launchd, process 1): its
+    /// verification is unavailable, with the system's reason, rather than a mismatch.
+    #[test]
+    fn a_process_the_kernel_will_not_show_cannot_be_verified() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // The superuser may inspect every process.
+            return;
+        }
+        let bytes = std::fs::read("/usr/bin/true").unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let Ok(expected) = Expected::read(File::open("/usr/bin/true").unwrap(), &digest) else {
+            panic!("/usr/bin/true could not be read");
+        };
+        // Only inspected: never signalled or waited for.
+        let launchd = Child {
+            pid: 1,
+            status: None,
+            stdout: None,
+            stderr: None,
+        };
+        let unconfirmed = expected
+            .confirm(&launchd, &[OsString::from("/sbin/launchd")])
+            .unwrap_err();
+        let Unconfirmed::Unavailable(error) = &unconfirmed else {
+            panic!("{unconfirmed}");
+        };
+        assert!(error.raw_os_error().is_some(), "{error}");
+        assert!(unconfirmed.to_string().contains(&error.to_string()));
+    }
+
+    /// Both ends of a companion pipe are close-on-exec and above the standard descriptors, and a
+    /// process start outside this module holds off pipe creation while it runs.
+    #[test]
+    fn pipe_ends_are_private_and_process_starts_hold_off_pipe_creation() {
+        let (read, write) = pipe().unwrap();
+        for end in [&read, &write] {
+            assert!(end.as_raw_fd() > 2);
+            // SAFETY: reads the descriptor flags of a descriptor this test owns.
+            let flags = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        }
+        outside_pipe_creation(|| {
+            assert!(matches!(
+                PIPE_CREATION.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        });
     }
 }

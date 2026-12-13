@@ -15,12 +15,14 @@
 
 use super::super::{
     arming::{lock_wait, test_clock, Arm},
-    runner::{Child, ExitPoll},
+    runner::{reaped, Child, ExitPoll},
 };
 use super::*;
 use std::{
     io::{self, BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
+    panic::AssertUnwindSafe,
+    process::ExitStatus,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
     thread,
 };
@@ -814,6 +816,85 @@ fn a_child_whose_start_failed_is_reaped_outside_the_launch_gate_and_every_lock()
     }
 }
 
+/// Waits, up to `GUARD`, for the reaper to report that it reaped `pid`, and returns its status.
+fn wait_reaped(reaped: &mpsc::Receiver<(u32, ExitStatus)>, pid: u32) -> ExitStatus {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        match reaped.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((reaped, status)) if reaped == pid => return status,
+            Ok(_) => {}
+            Err(_) => panic!("process {pid} was not reaped"),
+        }
+    }
+}
+
+fn assert_killed(status: ExitStatus) {
+    assert!(!status.success(), "{status:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    }
+}
+
+/// A child whose start failed stays with the reaper until it is reaped: a poll that fails, or one
+/// that panics, does not end the reaper's hold on it, and the child ends killed.
+#[test]
+fn a_child_whose_start_failed_is_reaped_even_when_polling_it_fails() {
+    let _guard = companion_test_guard();
+    let dir = TestDir::new();
+    let reaped = reaped::watch();
+    for failure in ["error", "panic"] {
+        let mut polls = 0;
+        let poll: ExitPoll = Box::new(move |child: &mut Child| {
+            polls += 1;
+            match failure {
+                "error" if polls <= 3 => Err(io::Error::other("the poll failed")),
+                "panic" if polls == 1 => panic!("the poll panicked"),
+                _ => child.try_wait(),
+            }
+        });
+        let (started_tx, started) = mpsc::channel();
+        let error = ChildProcess::start_isolated(
+            rust_stub(),
+            &["linger".into()],
+            &dir.0,
+            |child| {
+                started_tx.send(child.id()).unwrap();
+                Err::<(), _>(io::Error::other("setup failed"))
+            },
+            poll,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{failure}: the start succeeded"));
+        assert_eq!(error.to_string(), "setup failed", "{failure}");
+        assert_killed(wait_reaped(&reaped, started.recv().unwrap()));
+    }
+}
+
+/// A setup that panics leaves no child behind either: the child is killed and reaped.
+#[test]
+fn a_child_whose_setup_panicked_is_killed_and_reaped() {
+    let _guard = companion_test_guard();
+    let dir = TestDir::new();
+    let reaped = reaped::watch();
+    let (started_tx, started) = mpsc::channel();
+    let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        ChildProcess::start_isolated(
+            rust_stub(),
+            &["linger".into()],
+            &dir.0,
+            |child| -> io::Result<()> {
+                started_tx.send(child.id()).unwrap();
+                panic!("setup panicked")
+            },
+            Box::new(Child::try_wait),
+        )
+    }));
+    assert!(panicked.is_err(), "the setup did not panic");
+    assert_killed(wait_reaped(&reaped, started.recv().unwrap()));
+}
+
 struct Held {
     ended: Ended,
     spawned: Vec<String>,
@@ -1400,17 +1481,26 @@ fn an_assistant_output_open_that_expires_waiting_for_the_install_gate_opens_noth
 }
 
 /// On macOS a companion step starts suspended and runs only once its process is confirmed to run
-/// the bytes the launch has just hashed (`runner::spawn_verify`). Each test reads the chosen app
-/// as a consent does, starts its companion the way a build step does, and changes the companion
-/// right after the start's own hash, on the launching thread (`identity::hashing`).
+/// the bytes the launch has just hashed (`runner::spawn_verify`), and only while its step is still
+/// live. Each test reads the chosen app as a consent does, starts its companion the way a build
+/// step does, and can change the companion right after the start's own hash, on the launching
+/// thread (`identity::hashing`), or act right before the start verifies its process
+/// (`spawn_verify::verifying`). A refused process is shown never to have run by what the start
+/// and the reaper report: it was still stopped when its verification began, it was never resumed,
+/// and it was reaped killed.
 #[cfg(target_os = "macos")]
 mod confirmed_start {
     use super::*;
-    use crate::app_handoff::{identity::hashing, runner::spawn_verify};
+    use crate::app_handoff::{
+        identity::hashing,
+        runner::spawn_verify::{self, verifying},
+    };
     use std::{
         io::{Seek, SeekFrom},
         os::unix::fs::PermissionsExt,
         process::Command,
+        ptr,
+        rc::Rc,
     };
 
     const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1419,21 +1509,32 @@ mod confirmed_start {
     /// An app bundle whose declared companion is a copy of the stub, signed ad hoc. Returns the
     /// bundle and the companion's canonical path.
     fn app_with_signed_companion(dir: &Path) -> (PathBuf, PathBuf) {
+        app_with_companion(dir, |tool| signed_stub(tool, "org.test.companion"))
+    }
+
+    /// An app bundle whose declared companion `make` writes. Returns the bundle and the
+    /// companion's canonical path.
+    fn app_with_companion(dir: &Path, make: impl FnOnce(&Path)) -> (PathBuf, PathBuf) {
         let app = dir.join("Chosen app.app");
         let contents = app.join("Contents");
         fs::create_dir_all(contents.join("MacOS")).unwrap();
         fs::write(contents.join("Info.plist"), PLIST).unwrap();
         fs::write(contents.join("MacOS").join("App"), b"#!/bin/sh\nexit 0\n").unwrap();
         let tool = app.join(pipeline().tool_path(Platform::Mac).unwrap());
-        signed_stub(&tool, "org.test.companion");
+        make(&tool);
         (app, tool.canonicalize().unwrap())
     }
 
     /// Copies the stub to `path` and signs the copy ad hoc as `identifier`.
     fn signed_stub(path: &Path, identifier: &str) {
+        signed_stub_with(path, identifier, &[]);
+    }
+
+    fn signed_stub_with(path: &Path, identifier: &str, options: &[&str]) {
         fs::copy(rust_stub(), path).unwrap();
         let signed = Command::new("/usr/bin/codesign")
             .args(["-s", "-", "-f", "--identifier", identifier])
+            .args(options)
             .arg(path)
             .output()
             .unwrap();
@@ -1444,36 +1545,75 @@ mod confirmed_start {
         );
     }
 
+    /// What a test start did: its result, and each process it began to verify, with whether that
+    /// process was still stopped then.
+    struct Started {
+        result: Result<ChildProcess, runner::Failure>,
+        verified: Vec<(u32, bool)>,
+    }
+
     /// Reads `app` as a consent does, then starts its companion with `args` in `cwd` the way a
     /// build step does, calling `change` right after the start has hashed the companion again.
-    fn start(
+    fn start(app: &Path, args: &[&str], cwd: &Path, change: impl Fn() + 'static) -> Started {
+        start_limited(
+            app,
+            args,
+            cwd,
+            change,
+            GUARD,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
+    }
+
+    /// `start`, for a step with `time` left from the start on and the stop flag `stopped`.
+    /// `before_verifying` runs right before the start verifies each process, given its id and the
+    /// step's deadline.
+    fn start_limited(
         app: &Path,
         args: &[&str],
         cwd: &Path,
         change: impl Fn() + 'static,
-    ) -> Result<ChildProcess, runner::Failure> {
+        time: Duration,
+        stopped: Arc<AtomicBool>,
+        before_verifying: impl Fn(u32, Instant) + 'static,
+    ) -> Started {
         let pipeline = pipeline();
         let target = App::read(Platform::Mac, app, Some(&pipeline)).unwrap();
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let verified = Rc::new(RefCell::new(Vec::new()));
+        let deadline = Rc::new(Cell::new(Instant::now() + time));
         hashing::on_hash(change);
-        let started = target.with_verified_launch(Platform::Mac, Some(&pipeline), |current| {
+        verifying::on_verify({
+            let (verified, deadline) = (verified.clone(), deadline.clone());
+            move |pid| {
+                verified
+                    .borrow_mut()
+                    .push((pid, spawn_verify::stopped(pid)));
+                before_verifying(pid, deadline.get());
+            }
+        });
+        let result = target.with_verified_launch(Platform::Mac, Some(&pipeline), |current| {
             let program = current
                 .tool_for_spawn()
                 .map_err(|error| runner::Failure::new(RunCode::AppChanged, error.message()))?;
-            ChildProcess::spawn_before(
-                program,
-                &args,
-                cwd,
-                Instant::now() + GUARD,
-                &AtomicBool::new(false),
-            )
+            deadline.set(Instant::now() + time);
+            ChildProcess::spawn_before(program, &args, cwd, deadline.get(), &*stopped)
         });
         hashing::on_hash(|| {});
-        started.unwrap()
+        verifying::on_verify(|_| {});
+        Started {
+            result: result.unwrap(),
+            verified: verified.take(),
+        }
     }
 
-    fn refused(started: Result<ChildProcess, runner::Failure>) -> runner::Failure {
-        started.err().expect("the companion process was let run")
+    fn refused(started: Started) -> (runner::Failure, Vec<(u32, bool)>) {
+        let failure = started
+            .result
+            .err()
+            .expect("the companion process was let run");
+        (failure, started.verified)
     }
 
     fn work_folder(dir: &Path) -> PathBuf {
@@ -1482,10 +1622,21 @@ mod confirmed_start {
         work
     }
 
-    /// A stub that ran with `mark` leaves `marked` within milliseconds. A refused process was
-    /// killed while suspended, so none appears.
-    fn assert_never_marked(work: &Path) {
-        thread::sleep(Duration::from_millis(500));
+    /// The refused start began to verify exactly one process, which was still stopped then, and
+    /// the reaper reaped that process killed. It was never resumed, so it left no mark.
+    fn assert_never_ran(
+        verified: &[(u32, bool)],
+        reaped: &mpsc::Receiver<(u32, ExitStatus)>,
+        work: &Path,
+    ) {
+        let [(pid, stopped)] = verified else {
+            panic!("the start verified these processes: {verified:?}");
+        };
+        assert!(
+            stopped,
+            "the companion process was not stopped when its verification began"
+        );
+        assert_killed(wait_reaped(reaped, *pid));
         assert!(
             !work.join("marked").exists(),
             "a refused companion process ran"
@@ -1505,7 +1656,10 @@ mod confirmed_start {
         let _guard = companion_test_guard();
         let dir = TestDir::new();
         let (app, _) = app_with_signed_companion(&dir.0);
-        let mut child = start(&app, &["capabilities"], &dir.0, || {})
+        let started = start(&app, &["capabilities"], &dir.0, || {});
+        assert!(matches!(started.verified[..], [(_, true)]));
+        let mut child = started
+            .result
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         let output = child.capture(GUARD, &AtomicBool::new(false)).unwrap();
         assert!(
@@ -1518,7 +1672,51 @@ mod confirmed_start {
             r#"{"version":"1.1.1"}"#
         );
         let work = work_folder(&dir.0);
-        let mut child = start(&app, &["mark"], &work, || {}).unwrap();
+        let mut child = start(&app, &["mark"], &work, || {}).result.unwrap();
+        assert!(child
+            .capture(GUARD, &AtomicBool::new(false))
+            .unwrap()
+            .status
+            .success());
+        assert!(work.join("marked").exists());
+    }
+
+    /// A companion whose only code directory is SHA-1 runs: the code directory hash the kernel
+    /// reports for it is that SHA-1 one. (Current `codesign` signs SHA-1 only alongside SHA-256,
+    /// so the SHA-256 code directory is taken out of the signature's index.)
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_companion_signed_with_sha1_alone_runs_once_its_process_is_confirmed() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_companion(&dir.0, |tool| {
+            signed_stub_with(
+                tool,
+                "org.test.companion",
+                &["--digest-algorithm=sha1,sha256"],
+            );
+            let mut bytes = fs::read(tool).unwrap();
+            assert_eq!(spawn_verify::hide_alternate_code_directories(&mut bytes), 1);
+            fs::write(tool, bytes).unwrap();
+        });
+        let details = Command::new("/usr/bin/codesign")
+            .args(["-d", "-vvv"])
+            .arg(&tool)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&details.stderr).contains("\nHash choices=sha1\n"),
+            "{}",
+            String::from_utf8_lossy(&details.stderr)
+        );
+        assert_eq!(
+            spawn_verify::hashes_of(&fs::read(&tool).unwrap()).map(|hashes| hashes.len()),
+            Ok(1)
+        );
+        let work = work_folder(&dir.0);
+        let mut child = start(&app, &["mark"], &work, || {})
+            .result
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
         assert!(child
             .capture(GUARD, &AtomicBool::new(false))
             .unwrap()
@@ -1537,26 +1735,29 @@ mod confirmed_start {
         let replacement = dir.0.join("replacement");
         signed_stub(&replacement, "org.test.replacement");
         let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
         let (from, to) = (replacement, tool.clone());
-        let failure = refused(start(&app, &["mark"], &work, move || {
+        let (failure, verified) = refused(start(&app, &["mark"], &work, move || {
             fs::rename(&from, &to).unwrap()
         }));
         assert_eq!(failure.code, RunCode::AppChanged);
         assert_eq!(failure.message, spawn_verify::OTHER_FILE);
-        assert_never_marked(&work);
+        assert_never_ran(&verified, &reaped, &work);
         assert_runs_unchecked(&tool, &work);
     }
 
     /// The companion file itself is written after the hash: the same file runs, with other bytes,
-    /// so its process is stopped before it runs.
+    /// so its process is stopped before it runs. An intact signed copy of the stub, started on its
+    /// own, does run.
     #[test]
     fn a_companion_written_in_place_after_its_hash_never_runs() {
         let _guard = companion_test_guard();
         let dir = TestDir::new();
         let (app, tool) = app_with_signed_companion(&dir.0);
         let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
         let path = tool.clone();
-        let failure = refused(start(&app, &["mark"], &work, move || {
+        let (failure, verified) = refused(start(&app, &["mark"], &work, move || {
             // One byte of the stub's text, rewritten through a handle on the same file.
             let text = b"unexpected arguments";
             let at = fs::read(&path)
@@ -1570,8 +1771,90 @@ mod confirmed_start {
         }));
         assert_eq!(failure.code, RunCode::AppChanged);
         assert_eq!(failure.message, spawn_verify::CHANGED);
-        assert_never_marked(&work);
-        assert_runs_unchecked(&tool, &work);
+        assert_never_ran(&verified, &reaped, &work);
+        let control = dir.0.join("control");
+        signed_stub(&control, "org.test.companion");
+        assert_runs_unchecked(&control, &work);
+    }
+
+    /// The companion file is rewritten in place after the hash with a copy of the stub signed
+    /// under another identifier of the same length: the process runs the same file, but the code
+    /// directory hash the kernel reports for it is not one the hashed bytes carry.
+    #[test]
+    fn a_companion_rewritten_in_place_with_another_signature_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, tool) = app_with_signed_companion(&dir.0);
+        let other = dir.0.join("other");
+        signed_stub(&other, "org.test.companiom");
+        let other = fs::read(&other).unwrap();
+        let original = fs::read(&tool).unwrap();
+        assert_eq!(other.len(), original.len());
+        assert_ne!(
+            spawn_verify::hashes_of(&other),
+            spawn_verify::hashes_of(&original)
+        );
+        let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
+        let path = tool.clone();
+        let (failure, verified) = refused(start(&app, &["mark"], &work, move || {
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&other).unwrap();
+        }));
+        assert_eq!(failure.code, RunCode::AppChanged);
+        assert_eq!(failure.message, spawn_verify::OTHER_CODE);
+        assert_never_ran(&verified, &reaped, &work);
+    }
+
+    /// The pipeline is stopped while its process is being verified. The process passes every
+    /// check, but its step is no longer live, so it is never resumed: it is killed and reaped.
+    #[test]
+    fn a_companion_stopped_during_its_verification_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, _) = app_with_signed_companion(&dir.0);
+        let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let (failure, verified) = refused(start_limited(
+            &app,
+            &["mark"],
+            &work,
+            || {},
+            GUARD,
+            stopped,
+            move |_, _| stop.store(true, Ordering::Release),
+        ));
+        assert_eq!(failure.code, RunCode::Timeout);
+        assert_eq!(failure.message, runner::PIPELINE_ENDED);
+        assert_never_ran(&verified, &reaped, &work);
+    }
+
+    /// The step's time runs out while its process is being verified: likewise never resumed.
+    #[test]
+    fn a_companion_whose_step_times_out_during_its_verification_never_runs() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let (app, _) = app_with_signed_companion(&dir.0);
+        let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
+        let (failure, verified) = refused(start_limited(
+            &app,
+            &["mark"],
+            &work,
+            || {},
+            Duration::from_millis(500),
+            Arc::new(AtomicBool::new(false)),
+            |_, deadline| {
+                while Instant::now() < deadline {
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+            },
+        ));
+        assert_eq!(failure.code, RunCode::Timeout);
+        assert_eq!(failure.message, runner::PIPELINE_ENDED);
+        assert_never_ran(&verified, &reaped, &work);
     }
 
     /// The companion's path becomes a script whose interpreter line names the hashed file by a
@@ -1589,13 +1872,14 @@ mod confirmed_start {
         fs::write(&script, format!("#!{} mark\n", alias.display())).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let work = work_folder(&dir.0);
+        let reaped = reaped::watch();
         let (from, to) = (script, tool.clone());
-        let failure = refused(start(&app, &["mark"], &work, move || {
+        let (failure, verified) = refused(start(&app, &["mark"], &work, move || {
             fs::rename(&from, &to).unwrap()
         }));
         assert_eq!(failure.code, RunCode::AppChanged);
         assert_eq!(failure.message, spawn_verify::NOT_DIRECT);
-        assert_never_marked(&work);
+        assert_never_ran(&verified, &reaped, &work);
         assert_runs_unchecked(&tool, &work);
     }
 
@@ -1612,9 +1896,55 @@ mod confirmed_start {
         fs::write(&script, b"#!/bin/sh\n/usr/bin/touch marked\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         fs::rename(&script, &tool).unwrap();
-        let failure = refused(start(&app, &["mark"], &work, || {}));
+        let (failure, verified) = refused(start(&app, &["mark"], &work, || {}));
         assert_eq!(failure.code, RunCode::ToolMissing);
         assert_eq!(failure.message, spawn_verify::NOT_NATIVE);
-        assert_never_marked(&work);
+        assert!(verified.is_empty(), "a process was started: {verified:?}");
+        assert!(!work.join("marked").exists());
+    }
+
+    /// A companion process starts with the launching thread's blocked signals, as a process
+    /// `std::process::Command` starts does.
+    #[test]
+    fn a_companion_process_keeps_the_launching_threads_signal_mask() {
+        let _guard = companion_test_guard();
+        let dir = TestDir::new();
+        let cwd = dir.0.clone();
+        // A thread of its own, so the blocked signal stays with it.
+        thread::spawn(move || {
+            let mut blocked: libc::sigset_t = 0;
+            // Room for the mask as the stub prints it.
+            let mut mask = [0u8; 128];
+            // SAFETY: valid signal sets; this changes only this thread's own mask, then reads it.
+            unsafe {
+                libc::sigemptyset(&mut blocked);
+                libc::sigaddset(&mut blocked, libc::SIGUSR2);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, ptr::null_mut()),
+                    0
+                );
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_SETMASK, ptr::null(), mask.as_mut_ptr().cast()),
+                    0
+                );
+            }
+            let launching: String = mask.iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut companion =
+                ChildProcess::spawn(rust_stub(), &["signal-mask".into()], &cwd).unwrap();
+            let companion = companion.capture(GUARD, &AtomicBool::new(false)).unwrap();
+            let standard = Command::new(rust_stub())
+                .arg("signal-mask")
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            assert!(companion.status.success() && standard.status.success());
+            assert_eq!(String::from_utf8_lossy(&companion.stdout).trim(), launching);
+            assert_eq!(companion.stdout, standard.stdout);
+            // macOS's sigset_t holds signal n at bit n - 1.
+            let bits = u32::from_ne_bytes(mask[..4].try_into().unwrap());
+            assert_ne!(bits & (1 << (libc::SIGUSR2 - 1)), 0);
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -18,11 +18,12 @@ use std::{
     fs::File,
     io::{self, Read},
     ops::Range,
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        mpsc, Arc, Mutex, PoisonError, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -468,12 +469,11 @@ fn execute_steps(
     })
 }
 
+pub(super) const PIPELINE_ENDED: &str = "The companion pipeline ended before its next step.";
+
 pub(super) fn check_launch_time(deadline: Instant, stopped: &dyn Stop) -> Result<(), Failure> {
     if Instant::now() >= deadline || stopped.stopped() {
-        return Err(Failure::new(
-            RunCode::Timeout,
-            "The companion pipeline ended before its next step.",
-        ));
+        return Err(Failure::new(RunCode::Timeout, PIPELINE_ENDED));
     }
     Ok(())
 }
@@ -566,18 +566,52 @@ impl std::fmt::Debug for Program<'_> {
 
 const START_FAILED: &str = "ChemDraft could not start the declared companion executable.";
 
-/// The failure for a start that did not run its process.
-#[cfg(target_os = "macos")]
-fn start_failure(error: &io::Error) -> Failure {
-    match spawn_verify::refusal(error) {
-        Some(reason) => Failure::new(RunCode::AppChanged, reason),
-        None => Failure::new(RunCode::ToolMissing, START_FAILED),
+/// The error of a start whose step ended (its time ran out, or it was stopped) while its process
+/// was still suspended, so the process was stopped instead of resumed.
+#[derive(Debug)]
+struct StepEnded;
+
+impl std::fmt::Display for StepEnded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(PIPELINE_ENDED)
     }
 }
 
+impl std::error::Error for StepEnded {}
+
+/// The last check before a suspended process is resumed: its step must still be live.
+fn still_live(live: &dyn Fn() -> bool) -> io::Result<()> {
+    if live() {
+        Ok(())
+    } else {
+        Err(io::Error::other(StepEnded))
+    }
+}
+
+/// The failure for a start that did not run its process.
+fn start_failure(error: io::Error) -> Failure {
+    if error.get_ref().is_some_and(|inner| inner.is::<StepEnded>()) {
+        return Failure::new(RunCode::Timeout, PIPELINE_ENDED);
+    }
+    verification_failure(&error).unwrap_or_else(|| Failure::new(RunCode::ToolMissing, START_FAILED))
+}
+
+/// The failure for a process stopped because it was not confirmed to run the checked executable.
+/// A process the system did not let be inspected was never compared with the executable, so its
+/// failure says verification was unavailable, with the system's reason, not that the app changed.
+#[cfg(target_os = "macos")]
+fn verification_failure(error: &io::Error) -> Option<Failure> {
+    Some(match spawn_verify::refusal(error)? {
+        spawn_verify::Unconfirmed::Mismatch(reason) => Failure::new(RunCode::AppChanged, *reason),
+        unavailable @ spawn_verify::Unconfirmed::Unavailable(_) => {
+            Failure::new(RunCode::ToolMissing, unavailable.to_string())
+        }
+    })
+}
+
 #[cfg(not(target_os = "macos"))]
-fn start_failure(_: &io::Error) -> Failure {
-    Failure::new(RunCode::ToolMissing, START_FAILED)
+fn verification_failure(_: &io::Error) -> Option<Failure> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -801,27 +835,42 @@ impl ChildProcess {
         program.startable()?;
         let command = isolated_command(program.path, args, cwd);
         check_launch_time(deadline, stopped)?;
-        Self::spawn_program(command, program).map_err(|error| start_failure(&error))
+        Self::spawn_program(command, program, &|| {
+            check_launch_time(deadline, stopped).is_ok()
+        })
+        .map_err(start_failure)
     }
 
     #[cfg(test)]
     pub(super) fn spawn(program: &Path, args: &[OsString], cwd: &Path) -> io::Result<Self> {
-        Self::spawn_program(isolated_command(program, args, cwd), program.into())
+        Self::spawn_program(
+            isolated_command(program, args, cwd),
+            program.into(),
+            &|| true,
+        )
     }
 
     /// Starts `command`, built for `program`. On macOS its process runs only once confirmed to
-    /// run the program's checked bytes.
+    /// run the program's checked bytes. `live` tells whether the step may still start: it is
+    /// checked last before a suspended process is resumed.
     #[cfg(target_os = "macos")]
-    fn spawn_program(command: Spawn, program: Program<'_>) -> io::Result<Self> {
+    fn spawn_program(
+        command: Spawn,
+        program: Program<'_>,
+        live: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
         let argv = command.argv().to_vec();
         let (child, ()) = Self::start(
             command,
-            |child| match &program.check {
-                Check::Confirm(expected) => expected
-                    .confirm(child, &argv)
-                    .map_err(spawn_verify::refused),
-                #[cfg(test)]
-                Check::Unchecked => Ok(()),
+            |child| {
+                match &program.check {
+                    Check::Confirm(expected) => expected
+                        .confirm(child, &argv)
+                        .map_err(spawn_verify::refused)?,
+                    #[cfg(test)]
+                    Check::Unchecked => {}
+                }
+                still_live(live)
             },
             Box::new(Child::try_wait),
         )?;
@@ -834,7 +883,7 @@ impl ChildProcess {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn spawn_program(command: Spawn, _: Program<'_>) -> io::Result<Self> {
+    fn spawn_program(command: Spawn, _: Program<'_>, live: &dyn Fn() -> bool) -> io::Result<Self> {
         #[cfg(windows)]
         let (child, job) = Self::start(
             command,
@@ -842,13 +891,15 @@ impl ChildProcess {
                 // A job that attached to a child that then did not resume is dropped here, and
                 // closing it ends the child.
                 let job = super::windows_process::WindowsJob::attach(child)?;
+                still_live(live)?;
                 super::windows_process::resume_windows_child(child)?;
                 Ok(job)
             },
             Box::new(Child::try_wait),
         )?;
+        // Elsewhere the process already runs; a step that ended meanwhile still stops it here.
         #[cfg(not(windows))]
-        let (child, ()) = Self::start(command, |_| Ok(()), Box::new(Child::try_wait))?;
+        let (child, ()) = Self::start(command, |_| still_live(live), Box::new(Child::try_wait))?;
         Ok(Self {
             tree: Arc::new(Mutex::new(ProcessTree {
                 child,
@@ -873,27 +924,29 @@ impl ChildProcess {
     /// Starts `command`, then runs `setup`, which must succeed before the child may run: on Windows
     /// the child is created suspended, and `setup` attaches its job and resumes it; on macOS the
     /// child is created suspended too, `setup` confirms what it runs, and the child is resumed
-    /// once `setup` has passed. This runs in the click's launch gate, under the consent store
-    /// lock (and the stage lock on a first launch). So when `setup` fails, the child is only
-    /// asked to end here, never waited for; it is reaped outside every lock (`discard`). It is
-    /// never resumed, and `setup`'s error is returned as it is.
+    /// once `setup` has passed. Either way `setup` checks last, right before the resume, that the
+    /// step is still live.
+    ///
+    /// This runs in the click's launch gate, under the consent store lock (and the stage lock on a
+    /// first launch). The reaper that will own the child if its start fails is established before
+    /// the child exists; without one, nothing starts. When `setup` or the resume fails, or panics,
+    /// the child is asked to end here and handed to the reaper, which waits for it outside every
+    /// lock until it is reaped (`poll` tells it whether the child has ended). The child is never
+    /// resumed, and the error is returned as it is.
     fn start<S>(
         mut command: Spawn,
         setup: impl FnOnce(&Child) -> io::Result<S>,
         poll: ExitPoll,
     ) -> io::Result<(Child, S)> {
-        let mut child = command.spawn()?;
+        let reaper = Reaper::establish()?;
+        let started = Unstarted {
+            orphan: Some(Orphan::new(command.spawn()?, poll)),
+            reaper,
+        };
+        let ready = setup(started.child())?;
         #[cfg(target_os = "macos")]
-        let setup = |child: &Child| setup(child).and_then(|ready| child.resume().map(|()| ready));
-        match setup(&child) {
-            Ok(ready) => Ok((child, ready)),
-            Err(error) => {
-                // Asking for the end does not wait for it.
-                let _ = child.kill();
-                discard(child, poll);
-                Err(error)
-            }
-        }
+        started.child().resume()?;
+        Ok((started.release(), ready))
     }
 
     #[cfg(test)]
@@ -1003,26 +1056,185 @@ impl ChildProcess {
 /// stand-in in tests.
 pub(super) type ExitPoll = Box<dyn FnMut(&mut Child) -> io::Result<Option<ExitStatus>> + Send>;
 
-/// How long a child whose setup failed is given to end after its kill before its handles are
-/// closed without waiting further.
-const REAP_LIMIT: Duration = Duration::from_secs(30);
-
-/// Reaps a child whose setup failed, after its kill was requested, on a thread of its own, so the
-/// launch that started it returns at once. If no thread can be started, the child is dropped here:
-/// its handles close without a wait, and a child the kill did not end stays suspended.
-fn discard(child: Child, poll: ExitPoll) {
-    let _ = thread::Builder::new()
-        .name("companion-reaper".into())
-        .spawn(move || reap(child, poll));
+/// A started child that may not run yet. Dropped before `release` (its setup or resume failed, or
+/// panicked), it asks the child to end and hands it to the reaper.
+struct Unstarted {
+    orphan: Option<Orphan>,
+    reaper: Reaper,
 }
 
-/// Waits a bounded time for `child` to end, asking again for its end while it has not. Dropping
-/// the child closes its handles; a child that never ends stays suspended, never resumed.
-fn reap(mut child: Child, mut poll: ExitPoll) {
-    let limit = Instant::now() + REAP_LIMIT;
-    while matches!(poll(&mut child), Ok(None)) && Instant::now() < limit {
-        let _ = child.kill();
-        thread::sleep(Duration::from_millis(10));
+impl Unstarted {
+    fn child(&self) -> &Child {
+        &self
+            .orphan
+            .as_ref()
+            .expect("a child not yet released")
+            .child
+    }
+
+    /// The child, now allowed to run and owned by the caller.
+    fn release(mut self) -> Child {
+        self.orphan.take().expect("a child not yet released").child
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(mut orphan) = self.orphan.take() {
+            // Asking for the end does not wait for it; the reaper does.
+            let _ = orphan.child.kill();
+            self.reaper.adopt(orphan);
+        }
+    }
+}
+
+/// A child whose start failed, kept until it is reaped.
+struct Orphan {
+    child: Child,
+    poll: ExitPoll,
+    since: Instant,
+}
+
+impl Orphan {
+    fn new(child: Child, poll: ExitPoll) -> Self {
+        Self {
+            child,
+            poll,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the child has been reaped. While it has not, its end is asked for again. A poll
+    /// that fails keeps the child for the next look, unless it says the child no longer exists to
+    /// be waited for; one that panics is replaced by `Child::try_wait`.
+    fn reaped(&mut self) -> bool {
+        let Self { child, poll, .. } = self;
+        match catch_unwind(AssertUnwindSafe(|| poll(child))) {
+            Ok(Ok(Some(_status))) => {
+                #[cfg(test)]
+                reaped::report(child.id(), _status);
+                true
+            }
+            Ok(Ok(None)) => {
+                let _ = child.kill();
+                false
+            }
+            Ok(Err(error)) => no_child(&error),
+            Err(_) => {
+                *poll = Box::new(Child::try_wait);
+                false
+            }
+        }
+    }
+}
+
+/// Whether a wait failed because the child no longer exists to be waited for.
+#[cfg(unix)]
+fn no_child(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ECHILD)
+}
+
+#[cfg(not(unix))]
+fn no_child(_: &io::Error) -> bool {
+    false
+}
+
+/// How long the reaper pauses between looks at children that have not ended: briefly while one
+/// was killed within `REAP_PATIENCE`, then once a second.
+const REAP_PAUSE: Duration = Duration::from_millis(10);
+const REAP_PATIENCE: Duration = Duration::from_secs(30);
+const REAP_SLOW_PAUSE: Duration = Duration::from_secs(1);
+
+/// Owns every child whose start failed, from before the child exists until it is reaped: one
+/// thread, started by the first start that needs it, waits for each child handed to it, asking
+/// again for its end while it has not ended. It lets go of a child only once it is reaped.
+#[derive(Clone)]
+struct Reaper(mpsc::Sender<Orphan>);
+
+static REAPER: Mutex<Option<Reaper>> = Mutex::new(None);
+
+impl Reaper {
+    /// The reaper, started if it is not running yet.
+    fn establish() -> io::Result<Self> {
+        let mut current = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reaper) = &*current {
+            return Ok(reaper.clone());
+        }
+        let (sender, orphans) = mpsc::channel();
+        thread::Builder::new()
+            .name("companion-reaper".into())
+            .spawn(move || reap_orphans(orphans))?;
+        Ok(current.insert(Self(sender)).clone())
+    }
+
+    /// Hands `orphan`, already asked to end, to the reaper thread. That thread never ends while
+    /// a reaper can still send to it; should it have ended all the same, the child is reaped here,
+    /// and the next start establishes a new reaper.
+    fn adopt(&self, orphan: Orphan) {
+        if let Err(mpsc::SendError(mut orphan)) = self.0.send(orphan) {
+            *REAPER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            while !orphan.reaped() {
+                thread::sleep(REAP_PAUSE);
+            }
+        }
+    }
+}
+
+/// The reaper thread: waits for every orphan until it is reaped. It returns only when no orphan
+/// is left and none can arrive.
+fn reap_orphans(orphans: mpsc::Receiver<Orphan>) {
+    let mut waiting: Vec<Orphan> = Vec::new();
+    loop {
+        if waiting.is_empty() {
+            match orphans.recv() {
+                Ok(orphan) => waiting.push(orphan),
+                Err(_) => return,
+            }
+        }
+        waiting.extend(orphans.try_iter());
+        waiting.retain_mut(|orphan| !orphan.reaped());
+        let Some(newest) = waiting.iter().map(|orphan| orphan.since).max() else {
+            continue;
+        };
+        let pause = if newest.elapsed() < REAP_PATIENCE {
+            REAP_PAUSE
+        } else {
+            REAP_SLOW_PAUSE
+        };
+        // Pauses, or looks again at once when another orphan arrives.
+        match orphans.recv_timeout(pause) {
+            Ok(orphan) => waiting.push(orphan),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(pause),
+        }
+    }
+}
+
+/// Lets a test see each child the reaper reaps: its process id and its exit status.
+#[cfg(test)]
+pub(super) mod reaped {
+    use std::{
+        process::ExitStatus,
+        sync::{mpsc, Mutex, PoisonError},
+    };
+
+    static WATCHERS: Mutex<Vec<mpsc::Sender<(u32, ExitStatus)>>> = Mutex::new(Vec::new());
+
+    /// Reports every child the reaper reaps from now on.
+    pub(in crate::app_handoff) fn watch() -> mpsc::Receiver<(u32, ExitStatus)> {
+        let (sender, receiver) = mpsc::channel();
+        WATCHERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sender);
+        receiver
+    }
+
+    pub(super) fn report(pid: u32, status: ExitStatus) {
+        WATCHERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|watcher| watcher.send((pid, status)).is_ok());
     }
 }
 
@@ -2111,6 +2323,45 @@ mod tests {
         wire::{Extension, Input, Retry, RetryCondition},
     };
     use serde_json::json;
+
+    /// A start's error decides its failure: a step that ended before the resume is a timeout, a
+    /// process that could not be inspected is reported as verification unavailable with the
+    /// system's reason, and only a process found to run something else reports a changed app.
+    #[test]
+    fn start_errors_are_classified_by_what_stopped_the_process() {
+        let ended = start_failure(still_live(&|| false).unwrap_err());
+        assert_eq!(
+            (ended.code, ended.message.as_str()),
+            (RunCode::Timeout, PIPELINE_ENDED)
+        );
+        let other = start_failure(io::Error::other("no such file"));
+        assert_eq!(
+            (other.code, other.message.as_str()),
+            (RunCode::ToolMissing, START_FAILED)
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use spawn_verify::{refused, Unconfirmed, OTHER_CODE};
+            let cause = io::Error::from_raw_os_error(libc::EPERM);
+            let unavailable = start_failure(refused(Unconfirmed::Unavailable(
+                io::Error::from_raw_os_error(libc::EPERM),
+            )));
+            assert_eq!(unavailable.code, RunCode::ToolMissing);
+            assert!(
+                unavailable
+                    .message
+                    .starts_with("Companion verification is unavailable")
+                    && unavailable.message.contains(&cause.to_string()),
+                "{}",
+                unavailable.message
+            );
+            let changed = start_failure(refused(Unconfirmed::Mismatch(OTHER_CODE)));
+            assert_eq!(
+                (changed.code, changed.message.as_str()),
+                (RunCode::AppChanged, OTHER_CODE)
+            );
+        }
+    }
 
     fn fixture(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
