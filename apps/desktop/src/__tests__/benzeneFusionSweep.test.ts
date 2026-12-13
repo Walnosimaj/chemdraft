@@ -359,9 +359,12 @@ it("benzene fusion sweep: every bond, both routes, properties P1-P7 and the comm
             continue;
           }
           if (next.order === old.order) continue;
+          // A drawn heteroatom may lose its double bond in a Kekulé move (job pk-b-02, master ruling
+          // (a): pyridine's N goes from N=C to N-C when that avoids an invalid atom); a carbon may not.
+          const isCarbon = (atomId: string) => molecule.atoms.find((atom) => atom.id === atomId)?.element === "C";
           const kekuleMove = ["single", "double"].includes(old.order) && ["single", "double"].includes(next.order) &&
             isRingBond(molecule, old) &&
-            [old.fromAtomId, old.toAtomId].every((atomId) => hasPi(molecule, atomId) && hasPi(fused, atomId));
+            [old.fromAtomId, old.toAtomId].every((atomId) => hasPi(molecule, atomId) && (hasPi(fused, atomId) || !isCarbon(atomId)));
           const closureSingle = old.order === "single" && next.order === "double" && !isRingBond(molecule, old) &&
             ringAtomIds.includes(old.fromAtomId) && ringAtomIds.includes(old.toAtomId);
           const phenalene = phenaleneCompletionRows.has(row.name) &&

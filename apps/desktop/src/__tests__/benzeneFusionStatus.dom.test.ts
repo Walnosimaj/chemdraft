@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 // Job pk-b-02: the rendered status line after a benzene fusion, by the ring tool and by the A key.
-// A peri fusion on naphthalene leaves an added carbon without a double bond, so the status line
-// reads the sp3 string; one undo restores the input; a clean fusion keeps today's text.
+// A peri fusion on naphthalene gives ring carbons whose double bonds point into the old ring, so
+// the status line reads string 4 (it read the sp3 string before job-pk-b-02, master ruling (b): the
+// benzenoid-ring exemption was not intended); one undo restores the input; a clean fusion keeps
+// today's text.
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +11,7 @@ import type { MoleculeObject } from "@chemdraft/chem-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { insertSmilesMolecule } from "@chemdraft/document-workflow-core";
 import { MainWindow } from "../MainWindow";
-import { createPhase4Document, selectDocumentObjects } from "../documentWorkflow";
+import { createPhase4Document, nativeMoleculeInvalidAtomStates, selectDocumentObjects } from "../documentWorkflow";
 import { saveKeybindingSettings } from "../keybindingSettings";
 import { MemoryStorage } from "../testSupport/memoryStorage";
 
@@ -21,7 +23,8 @@ class TestResizeObserver {
   disconnect() {}
 }
 
-const sp3Status = "Fused ring is not benzene: a ring carbon has no double bond (sp3). Check the structure.";
+const exocyclicStatus = "Fused ring is not benzene: a ring carbon's double bond points out of the ring. Check the structure.";
+const heteroatomStatus = "Fused ring is not benzene: it passes through an atom that is not carbon. Check the structure.";
 
 describe.each(["windows", "macos"] as const)("benzene fusion status line (%s)", platform => {
   let container: HTMLDivElement;
@@ -115,14 +118,32 @@ describe.each(["windows", "macos"] as const)("benzene fusion status line (%s)", 
     }
   }
 
-  it.each(["tool", "hotkey"] as const)("a peri fusion on naphthalene shows the sp3 string once (%s), and one undo restores it", async route => {
+  it.each(["tool", "hotkey"] as const)("a peri fusion on naphthalene shows string 4 once (%s), and one undo restores it", async route => {
     await render("c1ccc2ccccc2c1", route === "tool" ? "tool.benzene" : "tool.select");
     const before = molecule();
     await fuseBy(route, "b2");
     expect(molecule().atoms).toHaveLength(13);
-    expect(status()).toBe(sp3Status);
+    // job-pk-b-02, master ruling (b): string 4 (was the sp3 string).
+    expect(status()).toBe(exocyclicStatus);
     await press("z", { metaKey: platform === "macos", ctrlKey: platform === "windows" });
     expect(molecule()).toEqual(before);
+  });
+
+  // Job pk-b-02, master ruling (a): only a drawn carbon must keep its double bond, so fusing through
+  // pyridine's N commits 4H-quinolizine (the N with three single bonds), never a neutral N with four
+  // bonds, and the status line shows string 3.
+  it.each([
+    ["tool", "b2"], ["tool", "b3"], ["hotkey", "b2"], ["hotkey", "b3"]
+  ] as const)("a fusion on pyridine through its N (%s, %s) commits a valid product and shows string 3", async (route, bondId) => {
+    await render("c1ccncc1", route === "tool" ? "tool.benzene" : "tool.select");
+    await fuseBy(route, bondId);
+    const fused = molecule();
+    expect(fused.atoms).toHaveLength(10);
+    expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
+    const nitrogen = fused.atoms.find(atom => atom.element === "N")!;
+    expect(fused.bonds.filter(bond => bond.fromAtomId === nitrogen.id || bond.toAtomId === nitrogen.id).map(bond => bond.order))
+      .toEqual(["single", "single", "single"]);
+    expect(status()).toBe(heteroatomStatus);
   });
 
   it.each(["tool", "hotkey"] as const)("a clean fusion keeps today's status text (%s)", async route => {

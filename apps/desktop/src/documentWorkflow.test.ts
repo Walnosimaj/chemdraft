@@ -921,7 +921,9 @@ function expectKekuleDoubleBondsInsideRings(molecule: MoleculeObject): void {
   });
 }
 
-const periFusionWarning = "Fused ring is not benzene: a ring carbon has no double bond (sp3). Check the structure.";
+// job-pk-b-02, master ruling (b): a peri closure's shared carbons keep their double bonds in the older
+// benzenoid ring, which is no longer exempt, so string 4 is the first true string (was string 6, sp3).
+const periFusionWarning = "Fused ring is not benzene: a ring carbon's double bond points out of the ring. Check the structure.";
 
 /** Ring carbons of an all-carbon polycycle that carry no double bond. */
 function carbonsWithoutDoubleBond(molecule: MoleculeObject): string[] {

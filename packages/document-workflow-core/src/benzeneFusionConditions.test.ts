@@ -91,7 +91,7 @@ describe("benzeneFusionConditions", () => {
     expect(benzeneFusionStatusText(molecule, ring)).toBe(benzeneFusionStatusTexts["charged-or-radical-carbon"]);
   });
 
-  it("names a double bond pointing out of the ring, unless it lies in a benzenoid ring", () => {
+  it("names a double bond pointing out of the ring, also when it lies in a benzenoid ring", () => {
     // r0 and r1 keep their double bonds in a cyclohexadiene (o1..o4): exocyclic.
     const diene = graph(
       [...ringAtoms(), ["o1"], ["o2"], ["o3"], ["o4"]],
@@ -103,27 +103,36 @@ describe("benzeneFusionConditions", () => {
       { kind: "exocyclic-double-bond", atomId: "r1" }
     ]);
     // The same with the other ring a benzene (o1=o2, o3=o4 too): naphthalene drawn with the new
-    // ring holding two double bonds. No condition holds, but the ring does not alternate.
+    // ring holding two double bonds. Changed in job pk-b-02, master ruling (b): the benzenoid-ring
+    // exemption was not intended, so r0 and r1 are exocyclic here too and string 4 shows (was the
+    // generic string 7).
     const naphthalene = graph(
       [...ringAtoms(), ["o1"], ["o2"], ["o3"], ["o4"]],
       [...ringBonds(["single", "single", "double", "single", "double", "single"]),
         ["r1", "o1", "double"], ["o1", "o2"], ["o2", "o3", "double"], ["o3", "o4"], ["o4", "r0", "double"]]
     );
-    expect(benzeneFusionConditions(naphthalene, ring)).toEqual([]);
+    expect(benzeneFusionConditions(naphthalene, ring)).toEqual([
+      { kind: "exocyclic-double-bond", atomId: "r0" },
+      { kind: "exocyclic-double-bond", atomId: "r1" }
+    ]);
     expect(benzeneFusionRingAlternates(naphthalene, ring)).toBe(false);
-    expect(benzeneFusionStatusText(naphthalene, ring)).toBe(benzeneFusionStatusTexts["not-benzene"]);
+    expect(benzeneFusionStatusText(naphthalene, ring)).toBe(benzeneFusionStatusTexts["exocyclic-double-bond"]);
   });
 
-  it("counts a thiophene ring as one that holds its carbons' double bonds", () => {
-    // Benzo[c]thiophene drawn o-quinoid: r0=t1 and r1=t2 lie in the thiophene ring (S has no
-    // double bond), so no exocyclic condition; the new ring does not alternate.
+  it("names a carbon whose double bond lies in a thiophene ring as exocyclic", () => {
+    // Benzo[c]thiophene drawn o-quinoid: r0=t1 and r1=t2 lie in the thiophene ring. Changed in job
+    // pk-b-02, master ruling (b): the thiophene exemption was not intended, so both carbons name
+    // string 4 (was the generic string 7).
     const molecule = graph(
       [...ringAtoms(), ["t1"], ["s", "S"], ["t2"]],
       [...ringBonds(["single", "single", "double", "single", "double", "single"]),
         ["r0", "t1", "double"], ["t1", "s"], ["s", "t2"], ["t2", "r1", "double"]]
     );
-    expect(benzeneFusionConditions(molecule, ring)).toEqual([]);
-    expect(benzeneFusionStatusText(molecule, ring)).toBe(benzeneFusionStatusTexts["not-benzene"]);
+    expect(benzeneFusionConditions(molecule, ring)).toEqual([
+      { kind: "exocyclic-double-bond", atomId: "r0" },
+      { kind: "exocyclic-double-bond", atomId: "r1" }
+    ]);
+    expect(benzeneFusionStatusText(molecule, ring)).toBe(benzeneFusionStatusTexts["exocyclic-double-bond"]);
   });
 
   it("never calls a ring with a triple, unknown or cumulated bond a benzene", () => {

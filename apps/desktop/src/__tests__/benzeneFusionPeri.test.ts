@@ -58,7 +58,7 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     ["anthracene", "c1ccc2cc3ccccc3cc2c1", ["b2", "b3", "b4", "b5", "b9", "b11", "b12", "b14"], undefined],
     ["phenanthrene", "c1ccc2c(c1)ccc1ccccc12", ["b4", "b6", "b8", "b9"], undefined],
     ["pyrene", "c1cc2ccc3cccc4ccc(c1)c2c34", ["b1", "b2", "b4", "b5", "b8", "b9", "b11", "b12"], undefined]
-  ] as const)("peri fusion on %s leaves the gap on an added carbon and says sp3", async (_name, smiles, bondIds, product) => {
+  ] as const)("peri fusion on %s leaves the gap on an added carbon and says the exocyclic string", async (_name, smiles, bondIds, product) => {
     const fixture = fromSmiles(smiles);
     for (const bondId of bondIds) {
       const result = fuseRow(route, fixture, bondId);
@@ -71,7 +71,9 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
       // The gap carbon is bonded to an input atom.
       expect(bondsAt(result.fused, gaps[0]!).some((b) =>
         fixture.molecule.atoms.some((atom) => atom.id === (b.fromAtomId === gaps[0] ? b.toAtomId : b.fromAtomId))), bondId).toBe(true);
-      expect(result.fusionWarning, bondId).toBe(statusTexts.sp3);
+      // job-pk-b-02, master ruling (b): the shared ring carbons' double bonds point into the older benzenoid ring,
+      // which is no longer exempt, so string 4 is the first true string (was string 6, sp3).
+      expect(result.fusionWarning, bondId).toBe(statusTexts.exocyclic);
       expect(nativeMoleculeInvalidAtomStates(result.fused), bondId).toEqual([]);
       if (product) {
         expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles(product)).smiles);
@@ -85,7 +87,8 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     for (const bondId of ["b9", "b10"]) {
       const result = fuseRow(route, fixture, bondId);
       expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles("C1=Cc2cccc3cccc(c23)C1")).smiles);
-      expect(result.fusionWarning, bondId).toBe(statusTexts.sp3);
+      // job-pk-b-02, master ruling (b): string 4 (a double bond into the old naphthalene ring) now precedes the sp3 string.
+      expect(result.fusionWarning, bondId).toBe(statusTexts.exocyclic);
       // b9 leaves the gap on the former methyl a0, as round 6 pinned. On b10 the two pairings (gap
       // on a0, or on an added carbon) tie through rank 5; tie-break 6 (closest to the template)
       // gives a0 the double bond and the gap to an added carbon. Same molecule either way.
@@ -105,7 +108,8 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     const b9 = fuseRow(route, fixture, "b9");
     expect(await canonical(b9.fused)).toBe((await canonicalOfSmiles(b9Product)).smiles);
     expect(b9.fused.atoms.find((atom) => atom.id === "a0")?.formalCharge).toBe(charge);
-    expect(b9.fusionWarning).toBe(statusTexts.charged);
+    // job-pk-b-02, master ruling (b): string 4 is true too and comes first (was string 5, charged).
+    expect(b9.fusionWarning).toBe(statusTexts.exocyclic);
     // b10: round 6 pinned the same product. Under the ruled ranking both pairings are valid and
     // non-benzene with one ring atom with a condition each, so tie-break 6 (closest to the
     // template) decides: the charged carbon takes the template's double bond and its H, and an
@@ -113,7 +117,8 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     const b10 = fuseRow(route, fixture, "b10");
     expect(await canonical(b10.fused)).toBe((await canonicalOfSmiles(b10Product)).smiles);
     expect(b10.fused.atoms.find((atom) => atom.id === "a0")?.formalCharge).toBe(charge);
-    expect(b10.fusionWarning).toBe(statusTexts.sp3);
+    // job-pk-b-02, master ruling (b): string 4 is true too and comes first (was string 6, sp3).
+    expect(b10.fusionWarning).toBe(statusTexts.exocyclic);
     expect(nativeMoleculeInvalidAtomStates(b10.fused)).toEqual([]);
   });
 
@@ -126,12 +131,14 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     const first = fuseRow(route, fixture, "bond_010");
     expect(first.fused.atoms.find((atom) => atom.id === radical.id)?.markRadicals).toBe(radical.markRadicals);
     expect(hasDouble(first.fused, radical.id)).toBe(false);
-    expect(first.fusionWarning).toBe(statusTexts.charged);
+    // job-pk-b-02, master ruling (b): string 4 is true too and comes first (was string 5, charged).
+    expect(first.fusionWarning).toBe(statusTexts.exocyclic);
     // bond_011: the template tie-break gives the radical carbon the double bond (as for b10 of
     // the ions above); its radical mark is kept and an added carbon stays sp3.
     const second = fuseRow(route, fixture, "bond_011");
     expect(second.fused.atoms.find((atom) => atom.id === radical.id)?.markRadicals).toBe(radical.markRadicals);
-    expect(second.fusionWarning).toBe(statusTexts.sp3);
+    // job-pk-b-02, master ruling (b): string 4 is true too and comes first (was string 6, sp3).
+    expect(second.fusionWarning).toBe(statusTexts.exocyclic);
   });
 
   it("keeps the clean rows clean and unchanged", async () => {
@@ -163,12 +170,13 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     // Round 6 pinned these b0 fusions without a warning (an RDKit aromaticity check). Under the
     // ruled meaning of benzene (six alternating ring bonds) their new ring cannot alternate: the
     // five-membered ring's bonds are not in a six-membered aromatic system the fusion may
-    // re-pair, so the new ring is drawn o-quinoid, as these compounds are. No specific string is
-    // true (each ring carbon's double bond lies in an aromatic ring), so the generic one shows.
+    // re-pair, so the new ring is drawn o-quinoid, as these compounds are. Two ring carbons' double
+    // bonds point into the five-membered ring; job-pk-b-02, master ruling (b) removed the exemption for a
+    // double bond in an older thiophene-type ring, so string 4 shows (was string 7, generic).
     for (const [smiles, product] of [["c1ccsc1", "c1ccc2cscc2c1"], ["c1cc[nH]c1", "c1ccc2c[nH]cc2c1"], ["c1ccoc1", "c1ccc2cocc2c1"]] as const) {
       const result = fuseRow(route, fromSmiles(smiles), "b0");
       expect(await canonical(result.fused), smiles).toBe((await canonicalOfSmiles(product)).smiles);
-      expect(result.fusionWarning, smiles).toBe(statusTexts.generic);
+      expect(result.fusionWarning, smiles).toBe(statusTexts.exocyclic);
       expect(nativeMoleculeInvalidAtomStates(result.fused), smiles).toEqual([]);
     }
   });
@@ -242,13 +250,26 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
     }
   });
 
+  it("fuses through pyridine's N (b2, b3) to 4H-quinolizine with no invalid atom", async () => {
+    // Job pk-b-02, master ruling (a): only a drawn carbon must keep its double bond. Round 7 kept
+    // the N=C and committed a neutral N with four bonds (C1=CC2=N(C=C1)C=CC=C2); the N may now go
+    // to N-C, and rank 1 (fewest invalid atoms) picks the all-valid 4H-quinolizine. String 3.
+    for (const bondId of ["b2", "b3"]) {
+      const result = fuseRow(route, fromSmiles("c1ccncc1"), bondId);
+      expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles("C1=CC2=CCC=CN2C=C1")).smiles);
+      expect(nativeMoleculeInvalidAtomStates(result.fused), bondId).toEqual([]);
+      expect(result.fusionWarning, bondId).toBe(statusTexts.heteroatom);
+    }
+  });
+
   it("closes 2,3-dihydro-1H-phenalene b6 b7 with the gap on an added carbon", async () => {
     const fixture = fromSmiles("C1CCc2cccc3cccc1c23");
     for (const bondId of ["b6", "b7"]) {
       const result = fuseRow(route, fixture, bondId);
       expect(await canonical(result.fused), bondId).toBe((await canonicalOfSmiles("C1=Cc2ccc3c4c(ccc(c24)C1)CCC3")).smiles);
       expect(result.fused.chemistry?.formula).toBe("C16H14");
-      expect(result.fusionWarning, bondId).toBe(statusTexts.sp3);
+      // job-pk-b-02, master ruling (b): string 4 (a double bond into the old naphthalene part) now precedes sp3.
+      expect(result.fusionWarning, bondId).toBe(statusTexts.exocyclic);
     }
   });
 
@@ -279,8 +300,10 @@ describe.each(routes)("benzene fusion pinned rows (%s route)", (route) => {
       expect(result.fused.bonds.find((b) => b.id === bondId), smiles).toEqual(unknown);
       // Round 6 pinned the sp3 string for Kekulé benzene b1; the enumeration gives both ends of
       // the unknown bond a ring double bond (no ring atom with a condition, tie-break 5), so no
-      // specific string is true and the generic one shows.
-      expect(result.fusionWarning, smiles).toBe(statusTexts.generic);
+      // specific string is true and the generic one shows. For Kekulé benzene b1, job-pk-b-02, master ruling (b):
+      // the shared carbons' double bonds point into the old (benzenoid) ring, so string 4 shows
+      // (was string 7, generic); CC and cyclohexane keep the generic string.
+      expect(result.fusionWarning, smiles).toBe(smiles === "C1=CC=CC=C1" ? statusTexts.exocyclic : statusTexts.generic);
     }
   });
 });

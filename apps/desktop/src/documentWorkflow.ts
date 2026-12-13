@@ -4423,9 +4423,9 @@ function benzeneFusionCompletionIsBetter(candidate: BenzeneFusionCompletion, cur
  * were benzenoid before and share atoms with the new ring), the odd fused system (1H-phenalene)
  * this closure makes even, and a plain single bond of the new ring that lay in no ring becoming
  * one of its double bonds. For each assignment the drawn part of that system is re-paired so every
- * drawn atom keeps its double bond where a pairing allows it.
+ * drawn carbon keeps its double bond where a pairing allows it.
  *
- * Discarded: a candidate that leaves a drawn atom that had a double bond without one, or gives a
+ * Discarded: a candidate that leaves a drawn carbon that had a double bond without one, or gives a
  * carbon a second multiple bond. The rest are ranked by {@link BenzeneFusionRank}; the best
  * commits. Never refuses: keeping every drawn bond with the added bonds single always passes.
  * Returns undefined only when a bond of the new ring is missing.
@@ -4568,11 +4568,14 @@ function normalizeFusedBenzeneRingBonds(
     })
   ])];
   const hadPi = (atomId: string) => multipleBefore(atomId) > 0;
+  // Only a drawn CARBON must keep its double bond (job pk-b-02, master ruling (a)): a pyridine-type
+  // N may go from N=C to N-C when that avoids an invalid atom, and rank (1) then picks that candidate.
+  const carbonHadPi = (atomId: string) => hadPi(atomId) && atomById.get(atomId)?.element === "C";
 
   // Re-pairing the drawn part of the system for one assignment of the new ring: a matching over
-  // the system's bonds outside the new ring that gives every drawn atom that had a double bond one
-  // again (or none exists), then pairs as many others (the odd system's CH2) as it can, then uses
-  // the fewest shared bonds, then changes the fewest drawn bonds.
+  // the system's bonds outside the new ring that gives every drawn carbon that had a double bond one
+  // again (or none exists), then pairs as many others (a drawn heteroatom, the odd system's CH2) as
+  // it can, then uses the fewest shared bonds, then changes the fewest drawn bonds.
   const outsideByAtom = new Map<string, MoleculeBond[]>();
   outsideBonds.forEach((bond) => {
     outsideByAtom.set(bond.fromAtomId, [...(outsideByAtom.get(bond.fromAtomId) ?? []), bond]);
@@ -4585,7 +4588,7 @@ function normalizeFusedBenzeneRingBonds(
     const cached = completionMemo.get(key);
     if (cached !== undefined) return cached;
     const [first, ...rest] = atomIds as [string, ...string[]];
-    let best: BenzeneFusionCompletion | null = hadPi(first) ? null : complete(rest);
+    let best: BenzeneFusionCompletion | null = carbonHadPi(first) ? null : complete(rest);
     for (const bond of outsideByAtom.get(first) ?? []) {
       const other = bond.fromAtomId === first ? bond.toAtomId : bond.fromAtomId;
       if (!rest.includes(other)) continue;
@@ -4593,7 +4596,7 @@ function normalizeFusedBenzeneRingBonds(
       if (!sub) continue;
       const candidate: BenzeneFusionCompletion = {
         bondIds: [bond.id, ...sub.bondIds],
-        optional: sub.optional + (hadPi(first) ? 0 : 1) + (hadPi(other) ? 0 : 1),
+        optional: sub.optional + (carbonHadPi(first) ? 0 : 1) + (carbonHadPi(other) ? 0 : 1),
         penalized: sub.penalized + (penalizedBondIds.has(bond.id) ? 1 : 0),
         churn: sub.churn + (bond.order === "double" ? -1 : 1)
       };
@@ -4614,7 +4617,7 @@ function normalizeFusedBenzeneRingBonds(
       return [bond.fromAtomId, bond.toAtomId];
     }));
     const completion = complete(systemAtomIdList.filter((atomId) =>
-      !ringDoubleAtomIds.has(atomId) && keptMultiple(atomId) === 0 && (outsideByAtom.has(atomId) || hadPi(atomId))
+      !ringDoubleAtomIds.has(atomId) && keptMultiple(atomId) === 0 && (outsideByAtom.has(atomId) || carbonHadPi(atomId))
     ));
     if (!completion) {
       candidates.push({ mask, discarded: "no-kekule-completion" });
@@ -4641,7 +4644,7 @@ function normalizeFusedBenzeneRingBonds(
     });
     const molecule: MoleculeObject = { ...fused, bonds: nextBonds };
     const multipleAfter = piSummary(nextBonds, () => true);
-    if (checkedAtomIds.some((atomId) => hadPi(atomId) && multipleAfter(atomId) === 0)) {
+    if (checkedAtomIds.some((atomId) => carbonHadPi(atomId) && multipleAfter(atomId) === 0)) {
       candidates.push({ mask, discarded: "drawn-atom-lost-double", molecule });
       continue;
     }

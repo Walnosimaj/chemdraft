@@ -39,8 +39,6 @@ export const benzeneFusionStatusTexts: Readonly<Record<BenzeneFusionConditionKin
   "not-benzene": "Fused ring is not benzene. Check the structure."
 };
 
-type RingCycle = { atomIds: string[]; bondIds: string[] };
-
 function bondsByAtomOf(bonds: readonly MoleculeBond[]): Map<string, MoleculeBond[]> {
   const byAtom = new Map<string, MoleculeBond[]>();
   for (const bond of bonds) {
@@ -82,69 +80,12 @@ export function benzeneFusionRingAlternates(molecule: MoleculeObject, ringAtomId
   return bonds.every((bond, index) => bond.order === (index % 2 === 0 ? first : first === "single" ? "double" : "single"));
 }
 
-/** Simple cycles of five and six atoms, each once. */
-function smallRings(molecule: MoleculeObject): RingCycle[] {
-  const index = new Map(molecule.atoms.map((atom, position) => [atom.id, position]));
-  const adjacency = new Map<string, { atomId: string; bondId: string }[]>();
-  for (const bond of molecule.bonds) {
-    if (bond.fromAtomId === bond.toAtomId) continue;
-    adjacency.set(bond.fromAtomId, [...(adjacency.get(bond.fromAtomId) ?? []), { atomId: bond.toAtomId, bondId: bond.id }]);
-    adjacency.set(bond.toAtomId, [...(adjacency.get(bond.toAtomId) ?? []), { atomId: bond.fromAtomId, bondId: bond.id }]);
-  }
-  const rings = new Map<string, RingCycle>();
-  const visit = (start: string, atomId: string, atomIds: string[], bondIds: string[]) => {
-    for (const edge of adjacency.get(atomId) ?? []) {
-      if (edge.atomId === start) {
-        if (atomIds.length >= 5 && !bondIds.includes(edge.bondId)) {
-          const cycleBondIds = [...bondIds, edge.bondId];
-          const key = [...cycleBondIds].sort().join("|");
-          if (!rings.has(key)) rings.set(key, { atomIds: [...atomIds], bondIds: cycleBondIds });
-        }
-        continue;
-      }
-      if (atomIds.length >= 6 || atomIds.includes(edge.atomId)) continue;
-      if ((index.get(edge.atomId) ?? -1) < (index.get(start) ?? -1)) continue;
-      visit(start, edge.atomId, [...atomIds, edge.atomId], [...bondIds, edge.bondId]);
-    }
-  };
-  for (const atom of molecule.atoms) visit(atom.id, atom.id, [atom.id], []);
-  return [...rings.values()];
-}
-
-/**
- * The rings whose every atom already carries its π bond inside the ring set (set B): six-membered
- * rings of any element, and five-membered rings with exactly one non-carbon atom that has no double
- * bond (thiophene, pyrrole, furan), each repeatedly dropped while one of its atoms (that lone-pair
- * atom aside) does not have exactly one double bond, or has it in no ring still in the set.
- */
-function benzenoidRingBondIds(molecule: MoleculeObject, bondsByAtom: ReadonlyMap<string, MoleculeBond[]>): Set<string> {
-  const atomById = new Map(molecule.atoms.map((atom) => [atom.id, atom]));
-  const doublesAt = (atomId: string) => (bondsByAtom.get(atomId) ?? []).filter((bond) => bond.order === "double");
-  let rings = smallRings(molecule).flatMap((ring) => {
-    if (ring.atomIds.length === 6) return [{ ring, exempt: undefined as string | undefined }];
-    const heteroAtoms = ring.atomIds.filter((atomId) => atomById.get(atomId)?.element !== "C");
-    if (heteroAtoms.length === 1 && doublesAt(heteroAtoms[0]!).length === 0) return [{ ring, exempt: heteroAtoms[0] }];
-    return [];
-  });
-  for (let changed = true; changed;) {
-    const ringBondIds = new Set(rings.flatMap(({ ring }) => ring.bondIds));
-    const kept = rings.filter(({ ring, exempt }) => ring.atomIds.every((atomId) => {
-      if (atomId === exempt) return true;
-      const doubles = doublesAt(atomId);
-      return doubles.length === 1 && ringBondIds.has(doubles[0]!.id);
-    }));
-    changed = kept.length !== rings.length;
-    rings = kept;
-  }
-  return new Set(rings.flatMap(({ ring }) => ring.bondIds));
-}
-
 /**
  * The conditions that keep a fused six-membered ring from being a benzene, in ring order: for each
  * ring atom, `dashed-ring-bond` when a ring bond at it is a dashed (dative) bond and
  * `ring-heteroatom` when it is not carbon; for each ring carbon, the first that holds of
  * `overfilled-carbon` (its bond orders plus radical marks exceed the valence its charge allows),
- * nothing (a double bond in the fused ring or in a benzenoid ring, or two aromatic bonds),
+ * nothing (a double bond in the fused ring, or two aromatic bonds),
  * `exocyclic-double-bond` (its double bond points elsewhere), `charged-or-radical-carbon`,
  * `sp3-carbon` (every bond single). Reads charge and radicals as atom values only.
  */
@@ -155,7 +96,6 @@ export function benzeneFusionConditions(molecule: MoleculeObject, ringAtomIds: r
   const bondsByAtom = bondsByAtomOf(molecule.bonds);
   const atomById = new Map<string, MoleculeAtom>(molecule.atoms.map((atom) => [atom.id, atom]));
   const resolution = nativeBondOrderResolution(molecule.atoms, molecule.bonds);
-  let benzenoidBondIds: Set<string> | undefined;
   const conditions: BenzeneFusionCondition[] = [];
   for (const atomId of ringIds) {
     const atom = atomById.get(atomId);
@@ -176,9 +116,9 @@ export function benzeneFusionConditions(molecule: MoleculeObject, ringAtomIds: r
     const doubles = bonds.filter((bond) => bond.order === "double");
     if (doubles.some((bond) => ringBondIds.has(bond.id))) continue;
     if (bonds.filter((bond) => bond.order === "aromatic").length >= 2) continue;
+    // No exemption for a double bond in an older benzenoid or thiophene ring (job pk-b-02, master
+    // ruling (b)): any ring carbon whose double bond points out of the fused ring names string 4.
     if (doubles.length > 0) {
-      benzenoidBondIds ??= benzenoidRingBondIds(molecule, bondsByAtom);
-      if (doubles.some((bond) => benzenoidBondIds!.has(bond.id))) continue;
       conditions.push({ kind: "exocyclic-double-bond", atomId });
       continue;
     }

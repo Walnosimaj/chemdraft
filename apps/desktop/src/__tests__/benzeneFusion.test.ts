@@ -682,8 +682,10 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
       expect(result.fused!.bonds.filter(incident), `bond ${target.id}`).toEqual(before);
       expect(nativeMoleculeInvalidAtomStates(result.fused!)).toEqual([]);
       // Job pk-b-02: an added carbon of the new ring is left without a double bond; the status
-      // line says so (it used to be silent).
-      expect(result.fusionWarning, `bond ${target.id}`).toBe(fusionStatus.sp3);
+      // line says so (it used to be silent). job-pk-b-02, master ruling (b): the shared carbons'
+      // double bonds point into the older benzenoid ring, no longer exempt, so string 4 shows (was
+      // string 6, sp3).
+      expect(result.fusionWarning, `bond ${target.id}`).toBe(fusionStatus.exocyclic);
     }
   });
 
