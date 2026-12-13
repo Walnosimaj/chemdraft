@@ -22,6 +22,12 @@ const changed = (bytes: Uint8Array) => {
   result[0]! ^= 1;
   return result;
 };
+// A minimal valid wasm module importing a function from a module ("missing") the glue never provides.
+const unlinkableWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+  0x02, 0x0d, 0x01, 0x07, ...new TextEncoder().encode("missing"), 0x01, 0x66, 0x00, 0x00
+]);
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const mismatch = (file: string, actual: string, expected: string) =>
   `Avogadro 3D module pin mismatch: packages/avogadro3d-adapter/vendor/${file} has SHA-256 ${actual}; packages/avogadro3d-adapter/src/pins.ts expects ${expected}.`;
@@ -172,8 +178,20 @@ describe("Engine 3D worker pin guard", () => {
   });
 
   it("answers on the vendored bytes and refuses a wasm that does not instantiate", { timeout: 120_000 }, async () => {
-    await expect(avogadro3dNodeHandshake(glueText, new Uint8Array(wasm))).resolves.toBeUndefined();
-    await expect(avogadro3dNodeHandshake(glueText, changed(wasm))).resolves.toMatch(/^the module did not load: /);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await expect(avogadro3dNodeHandshake(glueText, new Uint8Array(wasm))).resolves.toBeUndefined();
+      // A tampered wasm fails to compile; a valid wasm whose imports the glue cannot satisfy fails
+      // to instantiate. Both are refused, and neither leaks the glue's abort.
+      await expect(avogadro3dNodeHandshake(glueText, changed(wasm))).resolves.toMatch(/^the module did not load: .*expected magic word/);
+      await expect(avogadro3dNodeHandshake(glueText, unlinkableWasm)).resolves.toMatch(/^the module did not load: .*"missing"/);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
   });
 
   it("reports a glue that does not load as a handshake problem", async () => {

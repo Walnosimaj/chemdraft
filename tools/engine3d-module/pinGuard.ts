@@ -129,20 +129,41 @@ const ethanolMolfile = [
  * Loads `glue` and `wasm` as the adapter's Node loader does (`packages/avogadro3d-adapter/src/node.ts`)
  * and sends one ethanol createSession. Returns the problem, or `undefined` when the module answered
  * `ok: true` and a `ready` event.
+ *
+ * The glue is never handed bytes it would fail to instantiate itself. When its own instantiation
+ * fails it aborts and rejects an internal ready promise that nothing can await (the factory rejects
+ * before returning it), which would escape as an unhandled rejection. So the wasm is compiled here
+ * first, and instantiated here through the glue's `instantiateWasm` hook, with every failure (and
+ * any abort, through `onAbort`) routed into `refused`, which the handshake awaits.
  */
 export async function avogadro3dNodeHandshake(glue: string, wasm: Uint8Array): Promise<string | undefined> {
   let session: Awaited<ReturnType<typeof createAvogadro3dSession>> | undefined;
   try {
+    const compiled = await WebAssembly.compile(new Uint8Array(wasm));
+    let refuse: (reason: unknown) => void = () => undefined;
+    const refused = new Promise<never>((_resolve, reject) => {
+      refuse = reject;
+    });
+    // `new Function` evaluates the vendored Emscripten glue as CommonJS-style script in Node, the
+    // way the adapter's Node loader does. It runs only in the build tool (the guard calls it on
+    // glue whose SHA-256 already matched the pin); the app itself never evaluates code this way.
     const init = new Function("require", "__dirname", `${glue}\n;return initAvogadro3dModule;`)(
       createRequire(import.meta.url),
       tmpdir()
-    ) as (options?: Avogadro3dModuleFactoryOptions) => ReturnType<Avogadro3dModuleFactory>;
+    ) as (options?: Avogadro3dModuleFactoryOptions & Record<string, unknown>) => ReturnType<Avogadro3dModuleFactory>;
     const factory: Avogadro3dModuleFactory = (options = {}) => init({
       ...options,
       locateFile: (file: string) => file,
-      wasmBinary: wasm
+      onAbort: (what: unknown) => refuse(new Error(`the module aborted: ${String(what)}`)),
+      instantiateWasm: (
+        imports: WebAssembly.Imports,
+        receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => unknown
+      ) => {
+        WebAssembly.instantiate(compiled, imports).then(instance => receive(instance, compiled)).catch(refuse);
+        return {};
+      }
     });
-    session = await createAvogadro3dSession(factory);
+    session = await Promise.race([createAvogadro3dSession(factory), refused]);
     const requestId = "pin-guard-create";
     const lines = session.handle(JSON.stringify({
       protocolVersion: 2,
