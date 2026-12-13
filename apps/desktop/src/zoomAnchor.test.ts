@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { restingView, wheelDeltaToZoomFactor } from "@chemdraft/viewport-engine";
 import { documentZoomCenterAnchor } from "./documentZoom";
-import { applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomFitLayout, documentZoomFitTranslate, documentZoomStageLayout } from "./zoomAnchor";
+import {
+  applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomFitLayout, documentZoomFitTranslate, documentZoomPointerFocalPoint,
+  documentZoomStageLayout
+} from "./zoomAnchor";
 
 // `.page-stage` in App.css: the page centred horizontally and at the top, inside 44px/68px/76px
 // padding (76px top and 100px left with rulers), with a 900x1180 minimum. The board's translate
@@ -469,5 +472,21 @@ describe("documentZoomAnchorLayout with a DOMRect-shaped page", () => {
       { translateX: 0, translateY: 0 });
     expect(plain).toEqual({ scrollLeft: 66.5, scrollTop: 433.5, translateX: 0, translateY: 0 });
     expect(fromGetters).toEqual(plain);
+  });
+});
+
+describe("documentZoomPointerFocalPoint (zoom-wheel-residual-creep)", () => {
+  const previous = { focalPagePoint: { x: 300, y: 200 }, clientPoint: { x: 700, y: 400 }, documentIdentity: 1 };
+  it("keeps the previous notch's page point while the measured one is off only by scroll snapping", () => {
+    // 0.9 client px at scale 2 is 0.45 page units.
+    expect(documentZoomPointerFocalPoint({ x: 300.45, y: 199.6 }, { x: 700, y: 400 }, 1, 2, previous)).toBe(previous.focalPagePoint);
+  });
+  it("re-measures when the pointer moved, the document changed, or the page moved more than snapping can", () => {
+    const measured = { x: 300.45, y: 199.6 };
+    expect(documentZoomPointerFocalPoint(measured, { x: 701, y: 400 }, 1, 2, previous)).toBe(measured);
+    expect(documentZoomPointerFocalPoint(measured, { x: 700, y: 400 }, 2, 2, previous)).toBe(measured);
+    expect(documentZoomPointerFocalPoint(measured, { x: 700, y: 400 }, 1, 2, undefined)).toBe(measured);
+    const scrolled = { x: 300, y: 210 }; // 20 client px at scale 2
+    expect(documentZoomPointerFocalPoint(scrolled, { x: 700, y: 400 }, 1, 2, previous)).toBe(scrolled);
   });
 });
