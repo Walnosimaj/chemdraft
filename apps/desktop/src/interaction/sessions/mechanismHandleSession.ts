@@ -19,6 +19,8 @@ export interface MechanismHandleDrag {
   objectId: string;
   controlIndex: number;
   startDocument: ChemDraftDocument;
+  /** The first move installed its preview; a bare press shows nothing (the preview registry). */
+  previewing?: boolean;
 }
 
 /** What the three bodies read from the window that owns the drag. */
@@ -49,7 +51,8 @@ export function mechanismHandleDragStart(
     pointerId: event.pointerId,
     objectId,
     controlIndex,
-    startDocument: documentRef.current
+    startDocument: documentRef.current,
+    previewing: false
   };
   captureGesturePointer(event.currentTarget, event.pointerId);
 }
@@ -69,6 +72,7 @@ export function mechanismHandleDragMove(
   if (!point) {
     return;
   }
+  drag.previewing = true;
   replacePresentDocument((current) => applyMechanismArrowControlPoint(current, drag.objectId, drag.controlIndex, point));
 }
 

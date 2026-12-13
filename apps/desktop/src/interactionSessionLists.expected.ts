@@ -239,19 +239,55 @@ export const EXPECTED_MODIFIER_HINT_CHAIN = [
 ] as const;
 
 // ── Save, session flush, and quit (`documentForFlush`, `lockCommittedQuit`) ────────────────────────
-// KNOWN DEFECT, pinned. Only a dragging resize or part writes its start document; outside that
-// selection a write can include a live drag preview. F-save-during-preview later replaces these with
-// Save, session-flush, and quit behavior pins. Do not predict the post-fix lists here.
+// F-save-during-preview (deliberate behavior change): while any gesture that previews into the
+// document is held, Save, the session flush, autosave, export and quit write its start document, what
+// Escape restores, and quit compares unsaved changes against it. Both lists come from the session
+// registry (`flushBaseSlots()`, `quitUnsavedBaselineSlots()`), not from slots named in the main window;
+// before the fix only a dragging resize or part (and, for quit, the resize alone) did this.
+// Round 3 (one preview registry): these are the preview SOURCES, in the order a sync reads them. There is
+// no precedence between them: the flush base is the start document of the EARLIEST preview still active,
+// and a press that previews nothing (below its threshold) registers nothing.
 
-/** `documentForFlush`: the slots whose `startDocument` a dragging gesture writes instead of the live page. */
+/** `documentForFlush`: the slots that register a preview with the window's preview registry, in source order. */
 export const EXPECTED_FLUSH_BASE_SLOTS = [
+  "rotationInputRef",
+  "objectResizeInputRef",
+  "artStylePreviewRef",
+  "moleculeInspectorPreviewRef",
   "objectResizeDragRef",
-  "nativePartDragRef"
+  "nativePartDragRef",
+  "nativePlacementDragRef",
+  "nativeBondEditDragRef",
+  "graphicCornerRadiusDragRef",
+  "graphicPathEditDragRef",
+  "graphicMarkerDragRef",
+  "graphicGradientDragRef",
+  "mechanismHandleDragRef",
+  "objectRotateDragRef",
+  "projectedPlaneTiltDragRef",
+  "groupTransformDragRef",
+  "textResizeRef"
 ] as const;
 
-/** `lockCommittedQuit`: the only slot that overrides the unsaved-comparison baseline. */
+/** `lockCommittedQuit`: the slots whose start document is the unsaved-comparison baseline, in order. */
 export const EXPECTED_QUIT_UNSAVED_BASELINE_SLOTS = [
-  "objectResizeDragRef"
+  "rotationInputRef",
+  "objectResizeInputRef",
+  "artStylePreviewRef",
+  "moleculeInspectorPreviewRef",
+  "objectResizeDragRef",
+  "nativePartDragRef",
+  "nativePlacementDragRef",
+  "nativeBondEditDragRef",
+  "graphicCornerRadiusDragRef",
+  "graphicPathEditDragRef",
+  "graphicMarkerDragRef",
+  "graphicGradientDragRef",
+  "mechanismHandleDragRef",
+  "objectRotateDragRef",
+  "projectedPlaneTiltDragRef",
+  "groupTransformDragRef",
+  "textResizeRef"
 ] as const;
 
 // ── Path draw (`finishNativePathArtDraw`) ──────────────────────────────────────────────────────────

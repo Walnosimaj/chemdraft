@@ -2625,7 +2625,7 @@ describe("ChemDraft desktop shell", () => {
       mainWindowSource.indexOf("const lockCommittedQuit =")
     );
     expect(sessionFlushSource).toMatch(
-      /const flushed = committedDraft\?\.tabId === activeDocumentTabIdRef\.current\s*\? committedDraft\.document : documentForFlush\(\);/
+      /const flushed = committedDraft\?\.tabId === activeDocumentTabIdRef\.current\s*\? committedDraft\.document : documentForFlush\(reportAutosaveDroppedDraft\);/
     );
     expect(sessionFlushSource).toContain("const tabDocument = draft?.document ?? (tab.id === activeDocumentTabIdRef.current ? flushed : snapshot.history.present);");
     expect(sessionFlushSource).toContain("createDocumentSessionSource(tabDocument)");
