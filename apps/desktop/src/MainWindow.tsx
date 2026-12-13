@@ -2865,23 +2865,17 @@ export function MainWindow({
     if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return false;
     return pointerGestureHeld(event.pointerId);
   }, [pointerGestureHeld]);
-  /** The pointer of the last canvas press, when the one-gesture gate refused it; set by `admitCanvasPointerPress`. */
-  const refusedCanvasPressPointerRef = useRef<number | undefined>(undefined);
   /**
-   * Whether a right-click is refused like its press was: another pointer holds a canvas gesture
-   * (contextmenu-commits-table-draft-during-hold). A contextmenu that is a pointer event names its pointer; one
-   * that is a plain mouse event (WebKit) belongs to the press just before it, so it is refused when that press was.
-   * A Ctrl-click by the holding pointer itself (macOS) follows an admitted press and still opens its menu.
+   * Whether a right-click is refused: a canvas gesture is held now (its pointer still has its capture, so its button
+   * is down), whoever sends the right-click (owner decision, contextmenu-commits-table-draft-during-hold round 2).
+   * Another pointer's, the holding pointer's own chord, a macOS Ctrl-click, and a WebView2 contextmenu that names a
+   * pointer are all refused alike; the menu opens as usual once the hold ends.
    */
-  const contextMenuRefusedByHold = useCallback((event: globalThis.MouseEvent): boolean => {
-    const pointerId = (event as Partial<globalThis.PointerEvent>).pointerId;
-    if (typeof pointerId === "number") return pointerGestureHeld(pointerId);
-    const refused = refusedCanvasPressPointerRef.current;
-    return refused !== undefined && pointerGestureHeld(refused);
-  }, [pointerGestureHeld]);
+  const contextMenuRefusedByHold = useCallback((): boolean => pointerGestureHeld(), [pointerGestureHeld]);
   /**
    * The one way a pointer gesture ends an open table cell draft: the press outside the editor, and the release of a
-   * press that began before the editor opened (a bare marquee held while Enter opened a cell). Input that the
+   * press that began before the editor opened (a bare marquee or lasso held while Enter opened a cell, or an eraser
+   * sweep), and a switch to a tool that hides the editor. Input that the
    * one-gesture rule refuses never gets here (`refusesPress`, `contextMenuRefusedByHold`): the draft stays open.
    * The draft is committed (one labelled Undo entry when its text changed) and rendered at once (`flushSync`), so
    * what this gesture does next reads the committed document, never the one its last render closed over
@@ -13837,6 +13831,17 @@ export function MainWindow({
           return;
         }
 
+        // Only the selection tool shows the table cell editor: a switch to any other tool would unmount it with its
+        // draft. The switch ends the draft first, as a press outside it does; while composing, or when the commit
+        // fails, the tool stays (eraser-sweep-loses-table-draft: the draft was lost switching to the eraser).
+        if (tool.id !== "tool.select") {
+          const draftEnded = endTableCellDraftForGesture();
+          if (draftEnded !== true) {
+            if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+            return;
+          }
+        }
+
         if (tool.id === "tool.art.eyedropper" && activeToolState.activeCommandId === "tool.art.eyedropper") {
           restoreToolAfterEyedropper();
           return;
@@ -14066,6 +14071,7 @@ export function MainWindow({
     requestCloseDocumentTab,
     openWarnings,
     activeToolState,
+    endTableCellDraftForGesture,
     analysisBusy,
     analysisInterpretation,
     analysisReport,
@@ -16643,7 +16649,6 @@ export function MainWindow({
     refusals.delete(pointerId);
     if (lastTwo.some(Boolean)) refusals.set(pointerId, lastTwo);
     if (refusals.size > 16) refusals.delete(refusals.keys().next().value!);
-    refusedCanvasPressPointerRef.current = refused ? pointerId : undefined;
     if (refused) {
       event.preventDefault();
       event.stopPropagation();
@@ -21113,9 +21118,23 @@ export function MainWindow({
       event.stopPropagation();
       const point = pagePointFromPointerEvent(event) ?? lasso.latestPoint;
       const wasDragging = lassoMachineRef.current.phase === "dragging";
+      // As the marquee release below: a draft opened during this lasso is ended first, so the selection change
+      // never closes the editor with the draft in it (lasso-release-loses-table-draft).
+      const draftEnded = endTableCellDraftForGesture();
+      if (draftEnded !== true) {
+        // Still composing, or the commit failed: the lasso ends, and the selection and the editor stay as they are.
+        if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+        setSelectionLasso(undefined);
+        selectionLassoRef.current = null;
+        lassoMachineRef.current = initialInteractionState();
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
       const lassoPoints = lassoPointsForSelection(lasso, point);
       const region = wasDragging
-        ? selectionInSelectionLasso(document.pages[0].objects, lassoPoints)
+        ? selectionInSelectionLasso(documentRef.current.pages[0].objects, lassoPoints)
         : { objectIds: [], nativeSelection: undefined };
       // Alt held at any point during the drag subtracts; otherwise the shared policy decides
       // add (Shift) vs replace. Regions stay object/atom/bond-only (no ring interiors, D3).
@@ -21161,6 +21180,23 @@ export function MainWindow({
     marquee.latestPoint = point;
     const wasDragging = marqueeMachineRef.current.phase === "dragging";
     if (activeToolState.activeCommandId === "tool.eraser") {
+      // An open table cell draft is committed, as its own Undo entry, before anything is erased; if it cannot be
+      // (composing, or the commit failed) the sweep ends with nothing erased (eraser-sweep-loses-table-draft).
+      const draftEnded = endTableCellDraftForGesture();
+      if (draftEnded !== true) {
+        if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+        setSelectedNativeMoleculeParts(marquee.startNativeSelections);
+        setSelectionMarquee(undefined);
+        setEraserSweepPreview(undefined);
+        selectionMarqueeRef.current = null;
+        marqueeMachineRef.current = initialInteractionState();
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
+      // Read after the commit: the render this handler closed over may predate it.
+      const document = documentRef.current;
       const sweep: EraserSweep = wasDragging
         ? eraserSweepInSelectionRect(document.pages[0].objects, marquee.startPoint, point)
         : { objectIds: [], moleculeParts: [] };
@@ -21202,6 +21238,7 @@ export function MainWindow({
       setSelectionMarquee(undefined);
       setEraserSweepPreview(undefined);
       selectionMarqueeRef.current = null;
+      marqueeMachineRef.current = initialInteractionState();
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
@@ -23473,8 +23510,8 @@ export function MainWindow({
     if (isEditableTarget(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (contextMenuRefusedByHold(event.nativeEvent)) {
-      // Refused like its press: no menu, and an open table cell draft is neither committed nor closed.
+    if (contextMenuRefusedByHold()) {
+      // Refused while a gesture is held: no menu, and an open table cell draft is neither committed nor closed.
       setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
