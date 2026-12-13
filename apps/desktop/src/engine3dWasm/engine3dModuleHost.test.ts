@@ -77,7 +77,7 @@ interface Harness {
   log: string[];
 }
 
-function harness(options: { deadlineMs?: number } = {}): Harness {
+function harness(options: { deadlineMs?: number; now?: () => number; log?: (line: string) => void } = {}): Harness {
   const workers: ScriptedWorker[] = [];
   const log: string[] = [];
   const transport = createEngine3dModuleTransport({
@@ -160,7 +160,8 @@ describe("the Interactive 3D module host", () => {
     const missed = h.transport.send(handle, [ping(2)]);
     await vi.advanceTimersByTimeAsync(250);
     const empty = await missed;
-    expect(empty).toEqual({ processSessionId: "engine3d-module-1", stdoutLines: [], stderr: "", exited: false });
+    // No reply: the newest number already handed out, which the reducer drops as not newer.
+    expect(empty).toEqual({ processSessionId: "engine3d-module-1", stdoutLines: [], stderr: "", exited: false, seq: 2 });
     worker.answer(["late reply"]);
 
     const next = h.transport.send(handle, [ping(3)]);
@@ -175,7 +176,7 @@ describe("the Interactive 3D module host", () => {
     worker.answer(["for the poll"]);
     expect(await settledNow(h.transport.poll(handle))).toMatchObject({ stdoutLines: ["for the poll"], seq: 5 });
     expect(await settledNow(h.transport.poll(handle))).toEqual({
-      processSessionId: "engine3d-module-1", stdoutLines: [], stderr: "", exited: false
+      processSessionId: "engine3d-module-1", stdoutLines: [], stderr: "", exited: false, seq: 5
     });
   });
 
@@ -209,6 +210,82 @@ describe("the Interactive 3D module host", () => {
     expect(reduceEngine3dSidecarOutput(afterNewer, older)).toBe(afterNewer);
     // In order, the older reply would have been applied (its line is not JSON: an error).
     expect(reduceEngine3dSidecarOutput(state, older).errors).toHaveLength(1);
+  });
+
+  describe("terminal outputs", () => {
+    const openState = (handle: Engine3dSessionHandle): Engine3dWorkspaceSessionState => ({
+      processSessionId: handle.processSessionId,
+      handle,
+      requestSerial: 0,
+      coordinateRevision: 0,
+      closed: false,
+      exited: false,
+      selectedAtomIds: [],
+      warnings: [],
+      errors: []
+    });
+
+    it("cannot be undone by an older reply applied after a stop", async () => {
+      const h = harness();
+      const { handle, output: startOutput, worker } = await started(h);
+      const missed = h.transport.send(handle, [ping(1)]);
+      await vi.advanceTimersByTimeAsync(250);
+      const empty = await missed;
+      worker.answer(["the older reply"]);
+      const older = await h.transport.poll(handle);
+      expect(older).toMatchObject({ stdoutLines: ["the older reply"], exited: false, seq: 2 });
+      void h.transport.send(handle, [ping(2)]); // in flight when stopped
+      const stopped = await h.transport.stop(handle);
+      expect(stopped).toMatchObject({ exited: true, stdoutLines: [] });
+      expect(stopped.seq).toBeGreaterThan(older.seq!);
+      // Polled again after the end: still ended, and still above every earlier output.
+      const after = await h.transport.poll(handle);
+      expect(after).toMatchObject({ exited: true, seq: stopped.seq });
+
+      const state = reduceEngine3dSidecarOutput(openState(handle), startOutput);
+      const ended = reduceEngine3dSidecarOutput(state, stopped);
+      expect(ended.exited).toBe(true);
+      for (const late of [older, empty, startOutput]) {
+        expect(reduceEngine3dSidecarOutput(ended, late)).toBe(ended);
+      }
+      // In order, every one of them applies and the session ends exited.
+      let inOrder = openState(handle);
+      for (const output of [startOutput, empty, older, stopped, after]) inOrder = reduceEngine3dSidecarOutput(inOrder, output);
+      expect(inOrder.exited).toBe(true);
+    });
+
+    it("cannot be undone by an older empty poll applied after a fatal, even before any reply", async () => {
+      const h = harness();
+      const pending = h.transport.start([createSession], {});
+      await vi.advanceTimersByTimeAsync(250);
+      const { handle, output: startOutput } = await pending;
+      expect(startOutput).toMatchObject({ stdoutLines: [], exited: false, seq: 0 });
+      const emptyPoll = await h.transport.poll(handle);
+      expect(emptyPoll).toMatchObject({ stdoutLines: [], exited: false, seq: 0 });
+      h.workers[0].fatal("Interactive 3D engine failed to load: no wasm");
+      const fatal = await h.transport.poll(handle);
+      expect(fatal).toMatchObject({ exited: true, stderr: "Interactive 3D engine failed to load: no wasm\n" });
+
+      const ended = reduceEngine3dSidecarOutput(openState(handle), fatal);
+      expect(ended.exited).toBe(true);
+      expect(reduceEngine3dSidecarOutput(ended, emptyPoll)).toBe(ended);
+      expect(reduceEngine3dSidecarOutput(ended, startOutput)).toBe(ended);
+    });
+
+    it("numbers a fatal that drains queued replies above them", async () => {
+      const h = harness();
+      const { handle, worker } = await started(h);
+      const empty = await h.transport.poll(handle);
+      const missed = h.transport.send(handle, [ping(1)]);
+      await vi.advanceTimersByTimeAsync(250);
+      await missed;
+      worker.answer(["queued"]); // unread when the fatal comes
+      worker.fatal("Interactive 3D engine crashed: boom");
+      const fatal = await h.transport.poll(handle);
+      expect(fatal).toMatchObject({ exited: true, stdoutLines: ["queued"], seq: 3 });
+      const ended = reduceEngine3dSidecarOutput(openState(handle), fatal);
+      expect(reduceEngine3dSidecarOutput(ended, empty)).toBe(ended);
+    });
   });
 
   it("accepts replies of 256 and 640 lines and ends the session past 640 unread lines", async () => {
@@ -426,6 +503,143 @@ describe("the Interactive 3D module host", () => {
         exited: true, timedOut: true, stderr: "Interactive 3D engine stopped: no answer within 3 seconds.\n"
       });
     });
+  });
+
+  it("checks the deadline on a monotonic clock before accepting a reply, even if its timer has not run", async () => {
+    let clock = 0;
+    const h = harness({ now: () => clock });
+    const { handle, worker } = await started(h);
+    const inFlight = h.transport.send(handle, [ping(1)]);
+    const held = h.transport.send(handle, [ping(2)]);
+    expect(worker.batches).toHaveLength(2);
+    clock = 12_000; // The overdue timer has not run: the fake timers have not moved.
+    worker.answer(["overdue"]);
+    expect(worker.terminated).toBe(1);
+    expect(worker.batches).toHaveLength(2); // the held batch was never posted
+    const outputs = await Promise.all([inFlight, held].map(settledNow));
+    for (const output of outputs) {
+      expect(output).toMatchObject({ exited: true, timedOut: true });
+      expect(output.stdoutLines).not.toContain("overdue");
+    }
+    expect(outputs.map(output => output.stderr).join("")).toBe("Interactive 3D engine stopped: no answer within 12 seconds.\n");
+    expect(h.log).not.toContain("engine3d-module-1 <- unparsed line (7 bytes)");
+
+    // Just inside the deadline a reply is accepted; a send or a poll past it ends the session.
+    clock = 0;
+    const second = await started(h);
+    const inTime = h.transport.send(second.handle, [ping(3)]);
+    clock = 11_999;
+    second.worker.answer(["in time"]);
+    expect(await settledNow(inTime)).toMatchObject({ exited: false, stdoutLines: ["in time"] });
+    expect(second.worker.terminated).toBe(0);
+    const overdue = h.transport.send(second.handle, [ping(4)]);
+    clock = 11_999 + 12_000;
+    expect(await settledNow(h.transport.poll(second.handle))).toMatchObject({ exited: true, timedOut: true });
+    expect(second.worker.terminated).toBe(1);
+    expect(await settledNow(overdue)).toMatchObject({ exited: true, timedOut: true });
+
+    clock = 0;
+    const third = await started(h);
+    void h.transport.send(third.handle, [ping(5)]);
+    clock = 12_000;
+    expect(await settledNow(h.transport.send(third.handle, [ping(6)]))).toMatchObject({ exited: true, timedOut: true });
+    expect(third.worker.batches).toHaveLength(2);
+  });
+
+  it("times drag replacement on the monotonic clock, not the wall clock", async () => {
+    let clock = 0;
+    const h = harness({ now: () => clock });
+    const { handle } = await started(h);
+    void h.transport.send(handle, [request("beginDrag", "engine3d-b")]);
+    void h.transport.send(handle, [updateDrag(1)]);
+    vi.setSystemTime(Date.now() + 60_000); // A wall-clock jump alone does not count as waiting.
+    void h.transport.send(handle, [updateDrag(2)]);
+    expect(h.log.filter(line => line.includes("replaced held updateDrag"))).toEqual([]);
+    clock = 251;
+    void h.transport.send(handle, [updateDrag(3)]);
+    expect(h.log.filter(line => line.includes("replaced held updateDrag"))).toHaveLength(1);
+  });
+
+  it("uses performance.now by default, so a wall-clock jump neither times out nor replaces", async () => {
+    const h = harness();
+    const { handle, worker } = await started(h);
+    void h.transport.send(handle, [request("beginDrag", "engine3d-b")]);
+    void h.transport.send(handle, [updateDrag(1)]);
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(performance.now()).toBeLessThan(60_000);
+    void h.transport.send(handle, [updateDrag(2)]);
+    worker.answer(["began"]);
+    expect(worker.terminated).toBe(0);
+    expect(h.log.filter(line => line.includes("replaced held updateDrag"))).toEqual([]);
+  });
+
+  it("keeps a throwing logger from interrupting start, the deadline, stop or exit", async () => {
+    const calls: string[] = [];
+    const h = harness({ log: line => { calls.push(line); throw new Error("log is broken"); } });
+    // Start: the handle comes back and the deadline is armed.
+    const pending = h.transport.start([createSession], {});
+    await vi.advanceTimersByTimeAsync(250);
+    const { handle } = await pending;
+    expect(calls[0]).toBe("engine3d-module-1 started module worker");
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(h.workers[0].terminated).toBe(1);
+    expect(await h.transport.poll(handle)).toMatchObject({ exited: true, timedOut: true });
+
+    // Stop: the worker is terminated and the pending send settles.
+    const second = await started(h);
+    const sent = h.transport.send(second.handle, [ping(1)]);
+    expect(await settledNow(h.transport.stop(second.handle))).toMatchObject({ exited: true });
+    expect(second.worker.terminated).toBe(1);
+    expect(await settledNow(sent)).toMatchObject({ exited: true });
+
+    // Exit on a fatal: every waiting call settles at once.
+    const third = await started(h);
+    const waiting = [h.transport.send(third.handle, [ping(2)]), h.transport.send(third.handle, [ping(3)])];
+    third.worker.fatal("Interactive 3D engine crashed: boom");
+    for (const output of await Promise.all(waiting.map(settledNow))) expect(output.exited).toBe(true);
+    expect(third.worker.terminated).toBe(1);
+    expect(calls).toContain("engine3d-module-3 exited: Interactive 3D engine crashed: boom");
+  });
+
+  it("logs every line of a multiline fatal or worker error with the session prefix, and keeps the text in stderr", async () => {
+    const h = harness();
+    const pending = h.transport.start([createSession], { tabId: "tab-3" });
+    h.workers[0].fatal("Interactive 3D engine crashed: first\nsecond\r\nthird\rfourth");
+    const { output } = await settledNow(pending);
+    expect(output.stderr).toBe("Interactive 3D engine crashed: first\nsecond\r\nthird\rfourth\n");
+
+    const other = await started(h, [createSession], "tab-4");
+    const sent = h.transport.send(other.handle, [ping(1)]);
+    other.worker.emit("error", { message: "Uncaught Error: one\n    at two" });
+    expect((await settledNow(sent)).stderr).toBe("Interactive 3D engine crashed: Uncaught Error: one\n    at two\n");
+
+    for (const line of h.log) expect(line).toMatch(/^engine3d-module-[12] \(tab tab-[34]\) [^\r\n]+$/);
+    expect(h.log).toEqual(expect.arrayContaining([
+      "engine3d-module-1 (tab tab-3) exited: Interactive 3D engine crashed: first",
+      "engine3d-module-1 (tab tab-3) second",
+      "engine3d-module-1 (tab tab-3) third",
+      "engine3d-module-1 (tab tab-3) fourth",
+      "engine3d-module-2 (tab tab-4) exited: Interactive 3D engine crashed: Uncaught Error: one",
+      "engine3d-module-2 (tab tab-4)     at two"
+    ]));
+  });
+
+  it("hands a burst of drag replacements one shared wait, answering the calls still waiting", async () => {
+    const h = harness();
+    const { handle, worker } = await started(h);
+    void h.transport.send(handle, [request("beginDrag", "engine3d-b")]);
+    await vi.advanceTimersByTimeAsync(251);
+    const early = h.transport.send(handle, [updateDrag(0)]);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await early).toMatchObject({ stdoutLines: [], exited: false }); // settled on its own 250 ms
+    const late: Promise<Engine3dSidecarSessionOutput>[] = [];
+    for (let index = 1; index <= 500; index += 1) late.push(h.transport.send(handle, [updateDrag(index)]));
+    expect(h.log.filter(line => line.includes("replaced held updateDrag"))).toHaveLength(500);
+    worker.answer(["began"]);
+    expect(worker.batches.at(-1)).toEqual([updateDrag(500)]);
+    worker.answer(["moved"]);
+    const outputs = await Promise.all(late.map(settledNow));
+    expect(outputs.flatMap(output => output.stdoutLines)).toEqual(["began", "moved"]);
   });
 
   it("stops a busy session at once, without dispose, and settles its pending send", async () => {

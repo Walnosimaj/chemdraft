@@ -13,6 +13,17 @@
  * batch is replaced by a newer one only while a reply has been outstanding for over 250 ms, and
  * each replacement is counted and logged.
  *
+ * Every output carries a `seq`, so the reducer can tell an older one from a newer one whatever order
+ * the caller applies them in: a reply's is its batch's number; an output with no reply repeats the
+ * newest number already handed out (the reducer drops it as not newer, which loses nothing); and an
+ * output of the ended session is numbered above every batch the session ever posted, so no older
+ * output, empty or not, can reopen it.
+ *
+ * Times come from a monotonic clock. The deadline is checked whenever the session is touched (a
+ * reply, a send, a poll), not only when its timer runs, so a reply that arrives overdue is never
+ * accepted even if it is handled before the timer. Logging is best-effort: a log that throws changes
+ * nothing about the session.
+ *
  * Every session's state lives on its handle, which the caller keeps in its own state. Nothing here
  * holds a session, worker or queue at module level.
  */
@@ -57,26 +68,28 @@ export interface Engine3dModuleTransportOptions {
   /** One diagnostic line (A-08b passes `logEngine3dDiagnostic`). */
   log?: (line: string) => void;
   deadlineMs?: number;
+  /** Milliseconds on a monotonic clock; `performance.now` unless a test passes its own. */
+  now?: () => number;
 }
 
-/** A send (or the start) waiting for the answer to its batch. */
-interface Ticket {
-  readonly id: number;
-}
+/**
+ * What the calls a batch answers wait on. A replacing batch takes over the replaced one's ticket, so
+ * every call either made waits for the one answer, and nothing is copied per replacement.
+ */
+type Ticket = symbol;
 
 interface Batch {
   lines: string[];
   /** When the host took the batch: the deadline runs from the oldest batch still unanswered. */
   acceptedAt: number;
-  /** The calls this batch answers; a replaced batch hands its calls to the one replacing it. */
-  tickets: Ticket[];
+  ticket: Ticket;
   allUpdateDrag: boolean;
   seq?: number;
   postedAt?: number;
 }
 
 interface Waiter {
-  ticket?: Ticket;
+  ticket: Ticket;
   resolve(output: Engine3dSidecarSessionOutput): void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -87,6 +100,8 @@ interface ModuleSession {
   readonly write?: (text: string) => void;
   /** Replies not yet handed to a caller, in `seq` order. */
   replies: { seq: number; lines: string[] }[];
+  /** The newest reply `seq` handed to a caller; 0 before the first. */
+  delivered: number;
   unreadLines: number;
   unreadBytes: number;
   stderr: string;
@@ -128,23 +143,37 @@ function appendText(existing: string, text: string): string {
   return `${existing}\n${text}`;
 }
 
+/** A logger that never throws, and puts the prefix on every physical line of what it is given. */
+function sessionLogger(log: (line: string) => void, prefix: string): (text: string) => void {
+  return text => {
+    for (const line of text.split(/\r\n|\r|\n/)) {
+      if (!line) continue;
+      try {
+        log(`${prefix} ${line}`);
+      } catch {
+        // Diagnostics are best-effort.
+      }
+    }
+  };
+}
+
 export function createEngine3dModuleTransport({
   workerFactory = createEngine3dModuleWorker,
   log,
-  deadlineMs = ENGINE3D_MODULE_DEFAULT_DEADLINE_MS
+  deadlineMs = ENGINE3D_MODULE_DEFAULT_DEADLINE_MS,
+  now = () => performance.now()
 }: Engine3dModuleTransportOptions = {}): Engine3dTransport {
   let sessionCount = 0;
-  let ticketCount = 0;
   const deadlineText = `Interactive 3D engine stopped: no answer within ${deadlineMs / 1000} seconds.`;
-  const now = () => Date.now();
 
   const drain = (session: ModuleSession): Engine3dSidecarSessionOutput => {
     const stdoutLines: string[] = [];
-    let seq: number | undefined;
     for (const reply of session.replies) {
       stdoutLines.push(...reply.lines);
-      seq = reply.seq;
+      session.delivered = reply.seq;
     }
+    // Ended: above every batch posted, so no output of the open session can follow it.
+    const seq = session.ended ? session.posted + 1 : session.delivered;
     const stderr = session.stderr;
     session.replies = [];
     session.unreadLines = 0;
@@ -155,7 +184,7 @@ export function createEngine3dModuleTransport({
       stdoutLines,
       stderr,
       exited: session.ended !== undefined,
-      ...(seq === undefined ? {} : { seq }),
+      seq,
       ...(session.ended?.timedOut ? { timedOut: true } : {})
     };
   };
@@ -166,7 +195,7 @@ export function createEngine3dModuleTransport({
     waiter.resolve(drain(session));
   };
 
-  const wait = (session: ModuleSession, ticket?: Ticket): Promise<Engine3dSidecarSessionOutput> => {
+  const wait = (session: ModuleSession, ticket: Ticket): Promise<Engine3dSidecarSessionOutput> => {
     if (session.ended) return Promise.resolve(drain(session));
     return new Promise(resolve => {
       const waiter: Waiter = {
@@ -207,6 +236,15 @@ export function createEngine3dModuleTransport({
     );
   };
 
+  /** Ends the session if its oldest outstanding batch is past the deadline, whether or not the timer has run. */
+  const overdue = (session: ModuleSession): boolean => {
+    if (session.ended) return true;
+    const oldest = session.inFlight ?? session.held[0];
+    if (!oldest || now() - oldest.acceptedAt < deadlineMs) return false;
+    end(session, deadlineText, { timedOut: true });
+    return true;
+  };
+
   const post = (session: ModuleSession, batch: Batch) => {
     session.posted += 1;
     batch.seq = session.posted;
@@ -224,7 +262,7 @@ export function createEngine3dModuleTransport({
   };
 
   const receive = (session: ModuleSession, data: Engine3dWorkerResponse | undefined) => {
-    if (session.ended) return;
+    if (overdue(session)) return;
     if (data?.kind === "fatal") {
       end(session, String(data.message));
       return;
@@ -236,7 +274,7 @@ export function createEngine3dModuleTransport({
     }
     const lines = Array.isArray(data.lines) ? data.lines.map(String) : [];
     const diagnostics = typeof data.diagnostics === "string" ? data.diagnostics.slice(0, ENGINE3D_MAX_DIAGNOSTIC_CHARS) : "";
-    session.write?.(`reply ${batch.seq} after ${now() - (batch.postedAt ?? now())} ms`);
+    session.write?.(`reply ${batch.seq} after ${Math.round(now() - (batch.postedAt ?? now()))} ms`);
     if (session.unreadLines + lines.length > ENGINE3D_MAX_UNREAD_LINES) {
       end(session, ENGINE3D_TOO_MANY_UNREAD_LINES);
       return;
@@ -265,38 +303,34 @@ export function createEngine3dModuleTransport({
     }
     armDeadline(session);
     for (const waiter of [...session.waiters]) {
-      if (waiter.ticket && batch.tickets.includes(waiter.ticket)) settle(session, waiter);
+      if (waiter.ticket === batch.ticket) settle(session, waiter);
     }
   };
 
   const accept = (session: ModuleSession, lines: string[]): Ticket => {
-    const ticket: Ticket = { id: ++ticketCount };
-    const batch: Batch = { lines, acceptedAt: now(), tickets: [ticket], allUpdateDrag: false };
+    const batch: Batch = { lines, acceptedAt: now(), ticket: Symbol("engine3dBatch"), allUpdateDrag: false };
     const inFlight = session.inFlight;
     if (!inFlight) {
       post(session, batch);
       armDeadline(session);
-      return ticket;
+      return batch.ticket;
     }
     batch.allUpdateDrag = lines.every(isUpdateDragLine);
     const last = session.held.at(-1);
     const waited = now() - (inFlight.postedAt ?? now());
     if (batch.allUpdateDrag && last?.allUpdateDrag && waited > ENGINE3D_MODULE_REPLY_WAIT_MS) {
       // The newest target wins; the replaced batch's calls are answered with this one.
-      session.held[session.held.length - 1] = {
-        ...batch,
-        acceptedAt: last.acceptedAt,
-        tickets: [...last.tickets, ticket]
-      };
+      session.held[session.held.length - 1] = { ...batch, acceptedAt: last.acceptedAt, ticket: last.ticket };
       session.heldLines += lines.length - last.lines.length;
       session.replacements += 1;
       session.write?.(`replaced held updateDrag (${session.replacements} this session)`);
-    } else {
-      session.held.push(batch);
-      session.heldLines += lines.length;
+      if (session.heldLines > ENGINE3D_MAX_BATCH_LINES) end(session, ENGINE3D_TOO_MANY_HELD_LINES);
+      return last.ticket;
     }
+    session.held.push(batch);
+    session.heldLines += lines.length;
     if (session.heldLines > ENGINE3D_MAX_BATCH_LINES) end(session, ENGINE3D_TOO_MANY_HELD_LINES);
-    return ticket;
+    return batch.ticket;
   };
 
   const unknownSession = (handle: Engine3dSessionHandle): Engine3dSidecarSessionOutput => ({
@@ -328,8 +362,9 @@ export function createEngine3dModuleTransport({
       const session: ModuleSession = {
         id,
         worker,
-        ...(log ? { write: (text: string) => log(`${prefix} ${text}`) } : {}),
+        ...(log ? { write: sessionLogger(log, prefix) } : {}),
         replies: [],
+        delivered: 0,
         unreadLines: 0,
         unreadBytes: 0,
         stderr: "",
@@ -359,10 +394,10 @@ export function createEngine3dModuleTransport({
       } catch (error) {
         end(session, `Interactive 3D engine stopped: ${refusal(error)}`);
       }
-      const ticket: Ticket = { id: ++ticketCount };
+      const ticket: Ticket = Symbol("engine3dBatch");
       if (!session.ended) {
         // The start's batch is accepted at the worker's creation: the deadline covers the load.
-        post(session, { lines: checked, acceptedAt: createdAt, tickets: [ticket], allUpdateDrag: false });
+        post(session, { lines: checked, acceptedAt: createdAt, ticket, allUpdateDrag: false });
         armDeadline(session);
       }
       const output = await wait(session, ticket);
@@ -378,14 +413,16 @@ export function createEngine3dModuleTransport({
       }
       const session = sessionOf(handle);
       if (!session) return unknownSession(handle);
-      if (session.ended) return drain(session);
+      if (overdue(session)) return drain(session);
       const ticket = accept(session, checked);
       return wait(session, ticket);
     },
 
     async poll(handle) {
       const session = sessionOf(handle);
-      return session ? drain(session) : unknownSession(handle);
+      if (!session) return unknownSession(handle);
+      overdue(session);
+      return drain(session);
     },
 
     async stop(handle) {

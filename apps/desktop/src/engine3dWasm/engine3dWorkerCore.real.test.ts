@@ -65,10 +65,11 @@ async function runThroughHost(name: string) {
   let lastSeq = 0;
   const take = (output: Engine3dSidecarSessionOutput) => {
     expect(output.exited, output.stderr).toBe(false);
-    if (output.seq !== undefined) {
-      expect(output.seq).toBeGreaterThan(lastSeq);
-      lastSeq = output.seq;
-    }
+    // Every output is numbered: one with a reply above the last, one without repeating it.
+    expect(output.seq).toBeDefined();
+    if (output.stdoutLines.length > 0) expect(output.seq).toBeGreaterThan(lastSeq);
+    else expect(output.seq).toBeGreaterThanOrEqual(lastSeq);
+    lastSeq = output.seq!;
     stdout.push(...output.stdoutLines);
   };
   const until = async (handle: Parameters<typeof transport.poll>[0], seq: number) => {
@@ -152,6 +153,7 @@ describe("eval-free loading", () => {
 
   it("runs the built worker on the real module with string code generation disallowed", { timeout: 120_000 }, () => {
     const outDir = mkdtempSync(join(tmpdir(), "engine3d-module-no-eval-"));
+    const cacheDir = mkdtempSync(join(tmpdir(), "engine3d-module-vite-cache-"));
     try {
       // The app's own Vite config builds the host, so its worker goes through `worker.plugins`
       // and the worker-chunk guard exactly as in the packaged app.
@@ -162,9 +164,14 @@ describe("eval-free loading", () => {
         const desktop = process.env.ENGINE3D_DESKTOP_DIR;
         const outDir = process.env.ENGINE3D_OUT_DIR;
         const configFile = join(desktop, "vite.config.ts");
-        const dev = await resolveConfig({ configFile, root: desktop, logLevel: "silent" }, "serve");
+        // The runner loader and a temporary cache keep the build from writing into the source tree.
+        const configLoader = "runner";
+        const cacheDir = process.env.ENGINE3D_CACHE_DIR;
+        const dev = await resolveConfig({ configFile, configLoader, cacheDir, root: desktop, logLevel: "silent" }, "serve");
         await build({
           configFile,
+          configLoader,
+          cacheDir,
           root: desktop,
           logLevel: "silent",
           build: {
@@ -182,7 +189,7 @@ describe("eval-free loading", () => {
       `], {
         cwd: desktopDir,
         encoding: "utf8",
-        env: { ...process.env, NODE_ENV: "production", ENGINE3D_DESKTOP_DIR: desktopDir, ENGINE3D_OUT_DIR: outDir },
+        env: { ...process.env, NODE_ENV: "production", ENGINE3D_DESKTOP_DIR: desktopDir, ENGINE3D_OUT_DIR: outDir, ENGINE3D_CACHE_DIR: cacheDir },
         timeout: 120_000
       });
       expect(built.error).toBeUndefined();
@@ -262,6 +269,7 @@ describe("eval-free loading", () => {
       }]);
     } finally {
       rmSync(outDir, { recursive: true, force: true });
+      rmSync(cacheDir, { recursive: true, force: true });
     }
   });
 });
