@@ -18,12 +18,15 @@ import * as conformerClient from "./conformerClient";
 import type { ConformerWorkRequest, ConformerWorkResponse } from "./conformerWorkerShared";
 import { Spin3dStereoReference } from "./interaction/spin3dStereo";
 import {
+  createDefaultEngine3dTransport,
   createEngine3dSessionInputFromMolecule,
   describeEngine3dWorkspaceSession,
   engine3dCoordsInAtomOrder,
+  engine3dEngineForStatusSource,
   engine3dSidecarDisabledReason,
   initialEngine3dCoordsFromMolecule2d,
   openEngine3dWorkspaceSession,
+  readEngine3dSidecarStatus,
   reduceEngine3dSidecarOutput,
   setEngine3dTransportForTesting,
   type Engine3dSidecarSessionOutput,
@@ -341,6 +344,89 @@ describe("engine3d sidecar disabled reason", () => {
   it("has no reason when the sidecar runs or there is no desktop shell", () => {
     expect(engine3dSidecarDisabledReason(status("x86_64-unknown-linux-gnu", { available: true, source: "bundled" }))).toBeUndefined();
     expect(engine3dSidecarDisabledReason(undefined)).toBeUndefined();
+  });
+});
+
+describe("The WebAssembly module stays switched off", () => {
+  it("chooses the module only for the exact status source \"module\"", () => {
+    for (const source of ["bundled", "environment", "missing", "Module", "", undefined]) {
+      expect(engine3dEngineForStatusSource(source)).toBe("native");
+    }
+    expect(engine3dEngineForStatusSource("module")).toBe("module");
+  });
+
+  it("returns the shell's bundled status unchanged and still opens the session through the helper", async () => {
+    const reply: Engine3dSidecarStatus = {
+      available: true,
+      protocolVersion: 2,
+      source: "bundled",
+      envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
+      bundledBinaryName: "avogadro3d-sidecar-x86_64-apple-darwin",
+      targetTriple: "x86_64-apple-darwin",
+      logEnabled: false
+    };
+    const frame = (requestId: string, body: object) => JSON.stringify({
+      protocolVersion: Engine3DProtocolVersion, sessionId: "session_1", requestId, ...body
+    });
+    vi.mocked(invoke).mockImplementation(async (name, args) => {
+      if (name === "engine3d_sidecar_status") return { ...reply };
+      const lines = (args as { lines?: string[] } | undefined)?.lines ?? [];
+      const request = lines[0] ? JSON.parse(lines[0]) as Engine3DCreateSessionRequest : undefined;
+      const stdoutLines = name === "engine3d_sidecar_start_session" && request
+        ? [
+          frame(request.requestId, { type: "response", ok: true, result: { sessionId: "session_1" } }),
+          frame(request.requestId, {
+            type: "event", eventType: "coordinatesChanged", reason: "embed", coordinateRevision: 1,
+            coords3dByAtomId: { a1: { x: 0, y: 0, z: 0 }, a2: { x: 1.4, y: 0, z: 0 } }
+          })
+        ]
+        : [];
+      return { processSessionId: "process_1", stdoutLines, stderr: "", exited: false } satisfies Engine3dSidecarSessionOutput;
+    });
+    const refineSeed = vi.spyOn(conformerClient, "refineWorkspaceSeed").mockResolvedValue({ status: "skipped" } as never);
+    setEngine3dTransportForTesting();
+    try {
+      expect(await readEngine3dSidecarStatus()).toEqual(reply);
+      const session = await openEngine3dWorkspaceSession({ input: createEngine3dSessionInputFromMolecule(molecule) });
+      expect(session.errors).toEqual([]);
+      expect(session.sessionId).toBe("session_1");
+      const names = vi.mocked(invoke).mock.calls.map(([name]) => name);
+      expect(names).toContain("engine3d_sidecar_start_session");
+      expect(names.indexOf("engine3d_sidecar_start_session")).toBeGreaterThan(names.indexOf("engine3d_sidecar_status"));
+    } finally {
+      refineSeed.mockRestore();
+      vi.mocked(invoke).mockReset();
+    }
+  });
+});
+
+describe("The module transport built in but switched off", () => {
+  it("runs each session in a worker from the factory with the 12 s deadline", async () => {
+    vi.useFakeTimers();
+    const posted: unknown[] = [];
+    const worker = Object.assign(new EventTarget(), {
+      postMessage: (message: unknown) => posted.push(message),
+      terminate: vi.fn()
+    });
+    const workerFactory = vi.fn(() => worker as unknown as Worker);
+    try {
+      const transport = createDefaultEngine3dTransport(workerFactory);
+      expect(workerFactory).not.toHaveBeenCalled();
+      const starting = transport.start([JSON.stringify({ protocolVersion: Engine3DProtocolVersion, type: "createSession", requestId: "r1" })], {});
+      await vi.advanceTimersByTimeAsync(250);
+      const { handle, output } = await starting;
+      expect(workerFactory).toHaveBeenCalledOnce();
+      expect(posted[0]).toEqual({ kind: "init", env: {} });
+      expect(output.timedOut).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect((await transport.poll(handle)).timedOut).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const late = await transport.poll(handle);
+      expect(late.timedOut).toBe(true);
+      expect(late.stderr).toContain("no answer within 12 seconds");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
