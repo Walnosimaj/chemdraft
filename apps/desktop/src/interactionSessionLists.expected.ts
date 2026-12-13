@@ -85,6 +85,40 @@ export const EXPECTED_TAB_DIRECT_CLEARS = [
   "pathArtDrawRef"
 ] as const;
 
+/**
+ * The slots without a pointer: the tab cleanup sends each back to its idle value in one loop over the
+ * registry's families (S2-06). Before that, `pathArtDrawRef` and `moleculeStyleOverridePromptRef` were
+ * reset by a statement of their own; the other five were already left idle by the typed-entry, preview
+ * and Spin cancels that run earlier in the cleanup. In registry order.
+ */
+export const EXPECTED_TAB_NON_POINTER_RESETS = [
+  "pathArtDrawRef",
+  "rotationInputRef",
+  "objectResizeInputRef",
+  "artStylePreviewRef",
+  "moleculeInspectorPreviewRef",
+  "moleculeStyleOverridePromptRef",
+  "spin3dTugDragRef"
+] as const;
+
+/**
+ * The slots `handleObjectPointerLeave` tested by hand (`<ref>.current?.objectId === objectId`), before the
+ * registry's `keepsObjectHover` trait (S2-06): a pointer leaving an object keeps that object's hover while
+ * one of these gestures is active on it. In registry order.
+ */
+export const EXPECTED_OBJECT_HOVER_KEEPERS = [
+  "nativeBondDragRef",
+  "nativeBondEditDragRef",
+  "nativePartDragRef",
+  "objectDragRef",
+  "graphicCornerRadiusDragRef",
+  "graphicPathEditDragRef",
+  "graphicMarkerDragRef",
+  "graphicGradientDragRef",
+  "objectRotateDragRef",
+  "objectResizeDragRef"
+] as const;
+
 /** Interaction machines the tab cleanup resets. Compared as a set. */
 export const EXPECTED_TAB_CLEANUP_MACHINES = [
   "marqueeMachineRef",

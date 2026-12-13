@@ -3869,7 +3869,7 @@ export function MainWindow({
         }
       }
       if (disarmed) {
-        for (const ref of [objectRotateMachineRef, projectedPlaneTiltMachineRef, objectDragMachineRef, groupTransformMachineRef]) {
+        for (const ref of interactionSessions.machines("disarm")) {
           ref.current = initialInteractionState();
         }
         setObjectResizeReadout(undefined);
@@ -10839,8 +10839,7 @@ export function MainWindow({
     // while any drag is held, Undo and Redo (menu, shortcut and panel alike) leave the document,
     // both stacks, the preview and the gesture exactly as they are (C-00 review, round 2). A marquee
     // or lasso counts once it drags; a bare press on the page previews nothing and commits nothing.
-    const heldGestures = interactionSessions.historyNavigationSlots();
-    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging ||
+    if (interactionSessions.undoRedoIsBlockedBySession() ||
         tableColumnHoldRef.current !== undefined || spin3dRotationHeld()) {
       setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
@@ -10981,7 +10980,11 @@ export function MainWindow({
       ref.current = null;
     }
     mechanismHandleBindingsRef.current.clear();
-    pathArtDrawRef.current = null;
+    // The slots without a pointer (the path draw, the typed entries, the previews, the style prompt, the
+    // Spin tug) go back to the value each family holds while idle.
+    for (const family of interactionSessions.families()) {
+      if (!family.traits.pointer) family.slot.current = family.traits.idle === "undefined" ? undefined : null;
+    }
     for (const ref of interactionSessions.machines("tab-cleanup")) {
       ref.current = initialInteractionState();
     }
@@ -11005,7 +11008,6 @@ export function MainWindow({
     setProjectedPlaneTiltReadout(undefined);
     setObjectResizeReadout(undefined);
     setCustomPageSizeDialog(undefined);
-    moleculeStyleOverridePromptRef.current = undefined;
     setMoleculeStyleOverridePrompt(undefined);
     templatePreviewKeyRef.current = undefined;
     templatePreviewTargetKeyRef.current = undefined;
@@ -24441,20 +24443,7 @@ export function MainWindow({
     // Paint, generous catchers and HTML edit controls are separate DOM surfaces. Leaving
     // one for another surface owned by this object is still an object hover.
     if (objectHoverOwner(event.relatedTarget) === objectId) return;
-    if (
-      nativeBondDragRef.current?.objectId === objectId ||
-      nativeBondEditDragRef.current?.objectId === objectId ||
-      nativePartDragRef.current?.objectId === objectId ||
-      objectDragRef.current?.objectId === objectId ||
-      graphicCornerRadiusDragRef.current?.objectId === objectId ||
-      graphicPathEditDragRef.current?.objectId === objectId ||
-      graphicMarkerDragRef.current?.objectId === objectId ||
-      graphicGradientDragRef.current?.objectId === objectId ||
-      objectRotateDragRef.current?.objectId === objectId ||
-      objectResizeDragRef.current?.objectId === objectId
-    ) {
-      return;
-    }
+    if (interactionSessions.keepsObjectHover(objectId)) return;
 
     if (hoveredArrowIdRef.current === objectId) {
       hoveredArrowIdRef.current = undefined;
