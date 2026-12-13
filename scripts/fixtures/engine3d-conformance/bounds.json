@@ -29,6 +29,7 @@
   "module": {
     "b": 0.01,
     "be": 0.005,
-    "source": "Module-vs-native bounds, set 2026-12-13. Natives' own spread (top-level b, be): 0.00507 A, 0.00227 kJ/mol. Largest module-vs-native difference measured that day: 0.00362 A, 0.00221 kJ/mol (octane-fold.anneal-settle-1 vs x86_64-pc-windows-msvc). Margin: about 2x the natives' spread, rounded to 0.01 A and 0.005 kJ/mol."
+    "source": "Module-vs-native bounds, set 2026-12-13. Natives' own spread (top-level b, be): 0.00507 A, 0.00227 kJ/mol. Largest module-vs-native difference measured that day: 0.00362 A, 0.00221 kJ/mol (octane-fold.anneal-settle-1 vs x86_64-pc-windows-msvc). Margin: about 2x the natives' spread, rounded to 0.01 A and 0.005 kJ/mol.",
+    "rationale": "The natives' spread (top-level b, be: the largest difference between any two release natives) is the reference. The module bound is 2x that spread, rounded. Why: the module and the natives are separate compilers of the same session code, and the measured module drift (0.0036 A, 0.00221 kJ/mol) sits close to the natives' own energy spread (0.00227 kJ/mol), so a 1x bound would fail on compiler noise, while 2x still catches a real change in geometry or energy. Never widen it to make the module pass: a module outside it is a finding."
   }
 }

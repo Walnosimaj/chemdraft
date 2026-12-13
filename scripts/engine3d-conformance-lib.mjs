@@ -694,3 +694,228 @@ export function writeRecording(dir, triple, name, header, run) {
   writeFileSync(join(dir, triple, `${name}.jsonl`), formatGolden(header, run.stdout));
   writeFileSync(join(dir, triple, `${name}.stderr.txt`), run.stderr);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The module parity gate (A-08): the WebAssembly module against all three release natives at once
+//
+// Nothing above changes for it. The gate is built on compareTranscripts and adds what a module run
+// needs on top: the module's own engine values, the energy label rule (which needs all three natives
+// at once) and a problem list naming transcript, reference, line and field. Its TypeScript pieces
+// (the adapter's pinned commit, the app's energy label) are imported lazily, so the replay, record
+// and bounds modes above still need only `node:` modules; the gate itself runs under `--import tsx`.
+
+export const MODULE_ENGINE_NAME = "avogadro3d-wasm";
+export const MODULE_ENGINE_VERSION = "engine3d-module-1";
+
+/** The module's engine values: its name, its version and the adapter's pinned avogadrolibs commit. */
+export async function moduleEngineValues() {
+  const { PINNED_AVOGADROLIBS_COMMIT } = await import("../packages/avogadro3d-adapter/src/pins.ts");
+  return { name: MODULE_ENGINE_NAME, version: MODULE_ENGINE_VERSION, sourceCommit: PINNED_AVOGADROLIBS_COMMIT };
+}
+
+/** The app's own energy label (interactive3dEnergyLabel), loaded lazily. */
+export async function appEnergyLabel() {
+  const { interactive3dEnergyLabel } = await import("../apps/desktop/src/documentWindow/interactive3dWorkspaceModel.ts");
+  return interactive3dEnergyLabel;
+}
+
+/** A transcript's engine values as it recorded them: those of its first response that carries any. */
+function recordedEngine(lines) {
+  for (const { message } of lines) {
+    if (isRecord(message) && message.type === "response" && isRecord(message.result?.engine)) return message.result.engine;
+  }
+  return undefined;
+}
+
+/**
+ * The energy label the window shows after each line, keyed by 0-based line index, for every
+ * energyChanged event. The window's reducer keeps the last energy and force field when an event
+ * omits one (reduceEngine3dMessage in engine3dSidecar.ts), and a reseed's createSession clears the
+ * force field before it is sent (restartEngine3dWorkspace), so both are carried the same way here.
+ */
+function energyLabels(lines, label) {
+  const labels = new Map();
+  let state = {};
+  lines.forEach(({ message }, index) => {
+    if (!isRecord(message)) return;
+    if (message.type === "event" && message.eventType === "ready") state = { energy: state.energy };
+    if (message.type !== "event" || message.eventType !== "energyChanged") return;
+    state = { energy: message.energy ?? state.energy, forceField: message.forceField ?? state.forceField };
+    labels.set(index, label({ ...state }));
+  });
+  return labels;
+}
+
+/**
+ * Gate one transcript of the module against all three release natives' goldens.
+ *
+ * - Message order and every key at every level of nesting, with its exact value (protocolVersion,
+ *   forceField.energyUnits, the commit's coordinateRevision, stereo and bond signatures included),
+ *   except coordinates, energies and `engine`: A-01's compareTranscripts, unchanged.
+ * - `engine`: each native's equal to the values its own golden recorded; the module's equal to the
+ *   module's (`avogadro3d-wasm`, `engine3d-module-1`, the adapter's pinned commit).
+ * - Every atom of every coordinate frame (embed, initial-relax, drag, settle, ready) and of the
+ *   commit within `b` of each native; every energy within `be`.
+ * - The app's energy label equal to the natives' wherever all three natives' labels are equal.
+ *
+ * `references` is `{ [triple]: stdout }` with every release native; `moduleLines` is the module's
+ * stdout, as text or as an array of lines. `b` and `be` come from bounds.json's module entry; the
+ * gate refuses to run without them. Returns every problem found, each
+ * `{ transcript, reference, line, field, message }`; an empty list is a pass.
+ */
+export async function gateModuleTranscript(transcript, moduleLines, { references, b, be, moduleEngine, energyLabel } = {}) {
+  for (const [name, value] of [["b", b], ["be", be]]) {
+    if (!Number.isFinite(value) || !(value > 0)) throw new Error(`gateModuleTranscript needs a finite ${name} above 0, from bounds.json's module entry.`);
+  }
+  const missing = RELEASE_NATIVES.filter((triple) => typeof references?.[triple] !== "string");
+  if (missing.length > 0) throw new Error(`gateModuleTranscript needs every release native's golden for ${transcript}; missing ${missing.join(", ")}.`);
+  const engine = moduleEngine ?? await moduleEngineValues();
+  const label = energyLabel ?? await appEnergyLabel();
+  const candidateText = Array.isArray(moduleLines) ? moduleLines.map((line) => `${line}\n`).join("") : moduleLines;
+  const candidate = parsedLines(candidateText);
+  const problems = [];
+  const add = (reference, line, field, message) => problems.push({
+    transcript, reference, line, field,
+    message: `${transcript} line ${line}${field ? ` ${field}` : ""}: ${message}${reference ? ` (vs ${reference})` : ""}`
+  });
+
+  const nativeLines = {};
+  for (const triple of RELEASE_NATIVES) {
+    const lines = parsedLines(references[triple]);
+    nativeLines[triple] = lines;
+    const nativeEngine = recordedEngine(lines);
+    const found = compareTranscripts(references[triple], candidateText, {
+      b, be, ...(nativeEngine ? { engine: { reference: nativeEngine, candidate: engine } } : {})
+    });
+    for (const problem of found) {
+      // compareTranscripts prefixes its own "line N: path: "; the gate names line and field itself.
+      const text = problem.message.replace(/^line \d+: /, "").replace(problem.path ? `${problem.path}: ` : "", "");
+      add(triple, problem.line, problem.path, text);
+    }
+    // A transcript whose golden recorded no engine values still may not let the module report a
+    // native's: every engine the module reports is its own.
+    if (!nativeEngine) {
+      candidate.forEach(({ message }, index) => {
+        if (isRecord(message?.result?.engine) && !deepEqual(message.result.engine, engine)) {
+          add(triple, index + 1, "result.engine", `module engine ${show(message.result.engine)} is not ${show(engine)}`);
+        }
+      });
+    }
+  }
+
+  // The energy label, wherever all three natives show the same text.
+  const nativeLabels = RELEASE_NATIVES.map((triple) => energyLabels(nativeLines[triple], label));
+  const moduleLabels = energyLabels(candidate, label);
+  for (const [index, text] of nativeLabels[0]) {
+    if (!nativeLabels.every((labels) => labels.get(index) === text)) continue;
+    const shown = moduleLabels.get(index);
+    if (shown !== text) {
+      add(undefined, index + 1, "energyLabel",
+        `energy label ${shown === undefined ? "missing" : show(shown)}, where all three release natives show ${show(text)}`);
+    }
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attribution: where a gate failure came from (old native, new native, module)
+
+/**
+ * Run request lines on a module built into `moduleDir` (its avogadro3d.js and avogadro3d.wasm), with
+ * the transcript's switches set as for a helper: all four removed, then the listed ones. Loads the
+ * adapter lazily (TypeScript, `--import tsx`). Returns `{ stdout, stderr, exitCode }`.
+ */
+export async function runModuleFromDir(moduleDir, inputLines, env = {}) {
+  const { createAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/index.ts");
+  const glue = join(moduleDir, "avogadro3d.js");
+  const wasm = join(moduleDir, "avogadro3d.wasm");
+  const wasmBinary = new Uint8Array(readFileSync(wasm));
+  const init = new Function("require", "__dirname", `${readFileSync(glue, "utf8")}\n;return initAvogadro3dModule;`)(
+    createRequire(glue), moduleDir);
+  const factory = (options = {}) => init({ ...options, locateFile: () => wasm, wasmBinary });
+  const switches = Object.fromEntries(Object.entries(env).filter(([name, value]) => SWITCHES.includes(name) && value !== undefined));
+  let stdout = "";
+  let stderr = "";
+  let session;
+  try {
+    session = await createAvogadro3dSession(factory, switches);
+    for (const line of inputLines) {
+      for (const reply of session.handle(line)) stdout += `${reply}\n`;
+      stderr += session.takeDiagnostics();
+    }
+    session.dispose();
+    return { stdout, stderr, exitCode: 0 };
+  } catch (error) {
+    try {
+      session?.dispose();
+    } catch {
+      // The first error is the one to report.
+    }
+    return { stdout, stderr: `${stderr}${error?.message ?? error}\n`, exitCode: 1 };
+  }
+}
+
+/** A line's checkpoint name: its request id, then its event and reason, or "response". */
+function checkpointName(message) {
+  if (!isRecord(message)) return "(not JSON)";
+  const what = message.type === "event" ? [message.eventType, message.reason].filter(Boolean).join(" ") : message.type;
+  return `${message.requestId ?? "-"} ${what ?? ""}`.trim();
+}
+
+const formatNumber = (value) => (value === undefined ? "-" : value.toFixed(6));
+
+/**
+ * Run every transcript on the old native helper, the new native helper and the module in
+ * `moduleDir`, and report, per transcript and checkpoint (each line with coordinates or an energy),
+ * the largest per-atom distance old to new and new to module, and the energy differences. Lines
+ * whose kinds differ between engines, and exit codes other than 0, are reported as such. Returns the
+ * report as text; it gates nothing.
+ */
+export async function attributionReport({ oldHelper, newHelper, moduleDir }) {
+  const out = [
+    "Interactive 3D attribution report",
+    `old native: ${oldHelper} (sha256 ${sha256File(oldHelper)})`,
+    `new native: ${newHelper} (sha256 ${sha256File(newHelper)})`,
+    `module:     ${moduleDir} (avogadro3d.wasm sha256 ${sha256File(join(moduleDir, "avogadro3d.wasm"))})`,
+    "Distances in angstroms (largest per atom), energies in kJ/mol (absolute difference).",
+    ""
+  ];
+  for (const { name, input, env } of TRANSCRIPTS) {
+    const lines = readInputLines(input);
+    const [oldRun, newRun, moduleRun] = [
+      await runTranscript(oldHelper, lines, env),
+      await runTranscript(newHelper, lines, env),
+      await runModuleFromDir(moduleDir, lines, env)
+    ];
+    out.push(`## ${name} (switches ${JSON.stringify(env)})`);
+    for (const [engineName, run] of [["old native", oldRun], ["new native", newRun], ["module", moduleRun]]) {
+      if (run.exitCode !== 0) out.push(`${engineName} exited with ${run.exitCode}: ${run.stderr.trim().split("\n").at(-1) ?? ""}`);
+    }
+    const [a, b, c] = [oldRun, newRun, moduleRun].map((run) => parsedLines(run.stdout));
+    out.push(["line", "checkpoint", "old->new A", "new->module A", "old->new kJ/mol", "new->module kJ/mol"].join("\t"));
+    let largest = { oldNew: 0, newModule: 0, oldNewEnergy: 0, newModuleEnergy: 0 };
+    for (let index = 0; index < Math.max(a.length, b.length, c.length); index += 1) {
+      const [x, y, z] = [a[index]?.message, b[index]?.message, c[index]?.message];
+      const kinds = [x, y, z].map(checkpointName);
+      if (new Set(kinds).size > 1) {
+        out.push(`${index + 1}\tdiffers: old ${kinds[0]} | new ${kinds[1]} | module ${kinds[2]}`);
+        continue;
+      }
+      const hasCoordinates = [x, y, z].some((message) => isRecord(message?.coords3dByAtomId) || isRecord(message?.result?.coords3dByAtomId));
+      const hasEnergy = [x, y, z].some((message) => typeof message?.energy === "number" || typeof message?.result?.forceField?.energy === "number");
+      if (!hasCoordinates && !hasEnergy) continue;
+      const oldNew = largestDifferences([x], [y]);
+      const newModule = largestDifferences([y], [z]);
+      largest = {
+        oldNew: Math.max(largest.oldNew, oldNew.distance), newModule: Math.max(largest.newModule, newModule.distance),
+        oldNewEnergy: Math.max(largest.oldNewEnergy, oldNew.energy), newModuleEnergy: Math.max(largest.newModuleEnergy, newModule.energy)
+      };
+      out.push([index + 1, kinds[0],
+        hasCoordinates ? formatNumber(oldNew.distance) : "-", hasCoordinates ? formatNumber(newModule.distance) : "-",
+        hasEnergy ? formatNumber(oldNew.energy) : "-", hasEnergy ? formatNumber(newModule.energy) : "-"].join("\t"));
+    }
+    out.push(`largest: old->new ${formatNumber(largest.oldNew)} A, new->module ${formatNumber(largest.newModule)} A, ` +
+      `old->new ${formatNumber(largest.oldNewEnergy)} kJ/mol, new->module ${formatNumber(largest.newModuleEnergy)} kJ/mol`, "");
+  }
+  return `${out.join("\n")}\n`;
+}
