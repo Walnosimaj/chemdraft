@@ -632,6 +632,10 @@ export function PaletteWindow({
     let verifiedFit: { key: string; target: ToolsetWindowSize } | undefined;
     let failedKey: string | undefined;
     let handledPlacementKey: string | undefined;
+    // Windows: the page ratio of the last fit native accepted. A fit at another ratio follows a UI
+    // scale change (Text size or display scale), and says so, so native placement can bring a
+    // toolbar that grew past its work area back inside it.
+    let fittedRatio: number | undefined;
     const readClientSize = () => currentPaletteWindowSize().catch(() => undefined);
     const applySize = async () => {
       if (disposed) return;
@@ -713,12 +717,15 @@ export function PaletteWindow({
         let live: ToolsetWindowSize | undefined;
         let nativeFits = false;
         let resizeError: string | undefined;
-        const windowsSizing = pageRatio === undefined ? undefined : { pixelRatio: pageRatio };
+        const rescaled = pageRatio !== undefined && fittedRatio !== undefined && pageRatio !== fittedRatio;
+        const windowsSizing = pageRatio === undefined ? undefined
+          : rescaled ? { pixelRatio: pageRatio, rescaled } : { pixelRatio: pageRatio };
         for (let attempt = 0; attempt < PALETTE_FIT_ATTEMPTS; attempt += 1) {
           try {
             const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
             if (!requested) return; // Minimized. A restore or work-area event can try again.
             target = requested;
+            if (pageRatio !== undefined) fittedRatio = pageRatio;
             resizeError = undefined;
           } catch (error) {
             resizeError = String(error).replace(/\s+/g, " ");

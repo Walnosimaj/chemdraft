@@ -389,6 +389,63 @@ pub(super) fn toolset_position_in_work_area(
     }
 }
 
+/// How far (logical points) a frame may stick out of its work area and still count as inside it:
+/// physical rounding at fractional scales.
+const RESCALE_INSIDE_TOLERANCE: f64 = 1.0;
+
+/// Where a fixed palette goes when a content fit follows a UI scale change (Windows: the page
+/// ratio moved, for example with the Text size setting), or `None` to keep the placement
+/// [`toolset_content_placement`] gave it.
+///
+/// [`toolset_position_in_work_area`] keeps a palette in place while its grip rail is on screen, so
+/// a toolbar that grows past the bottom or right edge of the work area after a rescale was never
+/// brought back (ChemDraft 1.2.5, display 200%, Text 125% -> 150%: the Text toolbar ended 30 px and
+/// the Art toolbar 102 px below the work area). Rule: if the palette at `position` with
+/// `previous_size` lay inside `area`, and at the size `placement` gives it no longer does, move it
+/// up/left just far enough to fit ([`fit_frame_in_work_area`]; one larger than the work area starts
+/// at its top-left). A palette that already ran past the work area before it grew (the user left it
+/// partly off-screen) keeps its place.
+///
+/// `position` and `previous_size` are physical, in `placement.scale`, like `placement`; `area` is
+/// that monitor's logical work area. The result is a physical outer position.
+pub(super) fn toolset_position_after_rescale(
+    position: (i32, i32),
+    previous_size: (u32, u32),
+    placement: &Placement,
+    area: ScreenRect,
+) -> Option<(i32, i32)> {
+    let scale = placement.scale;
+    if !scale.is_finite() || scale <= 0.0 || previous_size.0 == 0 || previous_size.1 == 0 {
+        return None;
+    }
+    let start =
+        logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
+    let logical = |size: u32| f64::from(size) / scale;
+    let before = ScreenRect::new(
+        start.x,
+        start.y,
+        logical(previous_size.0),
+        logical(previous_size.1),
+    );
+    let inside = |frame: &ScreenRect| {
+        frame.x >= area.x - RESCALE_INSIDE_TOLERANCE
+            && frame.y >= area.y - RESCALE_INSIDE_TOLERANCE
+            && frame.x + frame.width <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
+            && frame.y + frame.height <= area.y + area.height + RESCALE_INSIDE_TOLERANCE
+    };
+    if !inside(&before) {
+        return None;
+    }
+    let (width, height) = (logical(placement.size.0), logical(placement.size.1));
+    let after = ScreenRect::new(start.x, start.y, width, height);
+    if inside(&after) {
+        return None;
+    }
+    let fitted = fit_frame_in_work_area(after, area, (width, height))?;
+    let moved = tauri::LogicalPosition::new(fitted.x, fitted.y).to_physical::<i32>(scale);
+    ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
+}
+
 /// Keep a window frame inside its monitor's work area (the screen without the taskbar, Dock and
 /// menu bar), the one rule panels, toolbars, inspectors, dialogs and the document window share.
 ///
@@ -1112,5 +1169,86 @@ mod tests {
             ),
             Some(rect(100.0, 48.0, 1280.0, 820.0))
         );
+    }
+
+    /// A 4K display at 200% with a 48 px taskbar: logical work area 1920 x 1032.
+    fn rescale_area() -> ScreenRect {
+        rect(0.0, 0.0, 1920.0, 1032.0)
+    }
+
+    /// The Text toolbar after Text 125% -> 150% at display 200% (physical client sizes).
+    fn rescaled_text_toolbar(position: (i32, i32)) -> Placement {
+        Placement {
+            position,
+            size: (1282, 268),
+            scale: 2.0,
+        }
+    }
+
+    #[test]
+    fn a_toolbar_that_grows_past_the_bottom_after_a_rescale_moves_up_into_the_work_area() {
+        // Before: 1069 x 224 at y 1800 ends at physical 2024, inside the 2064 work area. After:
+        // 268 high ends at 2068, past it. It moves up just enough, and keeps its x.
+        let placement = rescaled_text_toolbar((400, 1800));
+        assert_eq!(
+            toolset_position_after_rescale((400, 1800), (1069, 224), &placement, rescale_area()),
+            Some((400, 2064 - 268))
+        );
+        // Past the right edge too: it moves left just enough as well.
+        let placement = rescaled_text_toolbar((3840 - 1100, 1800));
+        assert_eq!(
+            toolset_position_after_rescale(
+                (3840 - 1100, 1800),
+                (1069, 224),
+                &placement,
+                rescale_area()
+            ),
+            Some((3840 - 1282, 2064 - 268))
+        );
+        // Taller than the work area: it starts at the top so its grip rail stays on screen.
+        let placement = Placement {
+            size: (1282, 2400),
+            ..rescaled_text_toolbar((400, 100))
+        };
+        assert_eq!(
+            toolset_position_after_rescale((400, 100), (1069, 1800), &placement, rescale_area()),
+            Some((400, 0))
+        );
+    }
+
+    #[test]
+    fn a_toolbar_the_user_left_partly_off_screen_keeps_its_place_after_a_rescale() {
+        // Before: 224 high at y 1900 already ended at 2124, past the 2064 work area.
+        let placement = rescaled_text_toolbar((400, 1900));
+        assert_eq!(
+            toolset_position_after_rescale((400, 1900), (1069, 224), &placement, rescale_area()),
+            None
+        );
+        // Partly off the left edge.
+        let placement = rescaled_text_toolbar((-200, 1800));
+        assert_eq!(
+            toolset_position_after_rescale((-200, 1800), (1069, 224), &placement, rescale_area()),
+            None
+        );
+        // A grown toolbar that still fits stays where it is.
+        let placement = rescaled_text_toolbar((400, 400));
+        assert_eq!(
+            toolset_position_after_rescale((400, 400), (1069, 224), &placement, rescale_area()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fit_without_a_rescale_keeps_a_grown_toolbar_whose_grip_rail_is_on_screen() {
+        // Today's rule, unchanged for every other fit (and on macOS, which never reports a rescale):
+        // the same grown toolbar stays at its origin while its grip rail can be grabbed.
+        let fit = toolset_content_placement(
+            (400, 1800),
+            (427.0, 89.0),
+            2.0,
+            rescale_area(),
+            Some(tauri::PhysicalSize::new(1282, 268)),
+        );
+        assert_eq!(fit, rescaled_text_toolbar((400, 1800)));
     }
 }

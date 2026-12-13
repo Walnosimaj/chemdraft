@@ -49,6 +49,9 @@ pub(crate) enum FitEventDecision {
 #[derive(Debug, Default)]
 pub(crate) struct ToolsetFitMemory {
     frames: HashMap<String, FittedFrame>,
+    /// The client size (physical) a fitted palette had before a UI scale change grew it past its
+    /// work area, for palettes ChemDraft moved because of that ([`Self::set_rescaled_from`]).
+    rescaled_from: HashMap<String, (u32, u32)>,
 }
 
 impl ToolsetFitMemory {
@@ -59,10 +62,28 @@ impl ToolsetFitMemory {
 
     pub fn forget(&mut self, label: &str) {
         self.frames.remove(label);
+        self.rescaled_from.remove(label);
     }
 
     pub fn is_fitted(&self, label: &str) -> bool {
         self.frames.contains_key(label)
+    }
+
+    /// Remember the size a fitted palette had at the user's position before a UI scale change
+    /// grew it, so later fits from that saved position judge it at that size: it stays moved while
+    /// the grown frame does not fit there, and goes back once it does. Ignored for a palette that
+    /// is not fitted, and kept until the palette is forgotten or the user moves or resizes it.
+    pub fn set_rescaled_from(&mut self, label: &str, size: (u32, u32)) {
+        if self.is_fitted(label) {
+            self.rescaled_from.insert(label.to_string(), size);
+        }
+    }
+
+    pub fn rescaled_from(&self, label: &str) -> Option<(u32, u32)> {
+        self.frames
+            .contains_key(label)
+            .then(|| self.rescaled_from.get(label).copied())
+            .flatten()
     }
 
     pub fn moved(&mut self, label: &str, position: (i32, i32)) -> FitEventDecision {
@@ -76,7 +97,7 @@ impl ToolsetFitMemory {
         if near(frame.to) || near(frame.from) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 
@@ -91,7 +112,7 @@ impl ToolsetFitMemory {
         if near(frame.to_size) || near(frame.from_size) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 }
@@ -366,6 +387,57 @@ mod tests {
         memory.record("toolset-a", frame((1, 1), (2, 2), (3, 3), (4, 4)));
         memory.forget("toolset-a");
         assert!(!memory.is_fitted("toolset-a"));
+    }
+
+    #[test]
+    fn the_size_before_a_rescale_is_kept_only_while_the_palette_is_fitted() {
+        let mut memory = ToolsetFitMemory::default();
+        // Not fitted: nothing to remember.
+        memory.set_rescaled_from("toolset-a", (1069, 224));
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        // Text 125% -> 150% moved the toolbar up from 400,1800 to 400,1796.
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", (1069, 224));
+        assert_eq!(memory.rescaled_from("toolset-a"), Some((1069, 224)));
+        // A later fit recording a new frame keeps it.
+        memory.record(
+            "toolset-a",
+            frame((400, 1796), (400, 1700), (1282, 268), (1282, 364)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), Some((1069, 224)));
+        // The user's own drag makes the frame theirs: forget it.
+        assert_eq!(
+            memory.moved("toolset-a", (100, 100)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", (1069, 224));
+        assert_eq!(
+            memory.resized("toolset-a", (900, 268)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", (1069, 224));
+        memory.forget("toolset-a");
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
     }
 
     #[test]

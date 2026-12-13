@@ -1027,7 +1027,12 @@ describe("palette work-area sizing", () => {
         oldQuery.dispatchEvent(new Event("change"));
         await settle();
         expect(live()).toEqual(TEXT_SCALE_FIT);
-        expect(native.resize.mock.calls.slice(1)).toEqual([[{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]]);
+        // The first fit sends no rescale flag; the refit after the ratio change does, so native
+        // placement can bring a toolbar that grew past the work area back inside it.
+        expect(native.resize.mock.calls).toEqual([
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
+        ]);
         expect(matchMedia.mock.calls).toEqual([["(resolution: 1.25dppx)"], ["(resolution: 1.5625dppx)"]]);
         expect(removeOld).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
         oldQuery.dispatchEvent(new Event("change"));
@@ -1039,6 +1044,45 @@ describe("palette work-area sizing", () => {
         await unmount();
       }
       expect(removeNew).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
+    });
+
+    it("flags only the Windows fit that follows a page-ratio change", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({
+        platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+      });
+      const flags = () => native.resize.mock.calls.map(([payload]) => (payload as { rescaled?: boolean }).rescaled);
+      try {
+        await settle();
+        // A native resize that overwrites the verified frame at the same ratio: no flag.
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined]);
+        // A live Text size change: the next fit carries the flag, once.
+        vi.stubGlobal("devicePixelRatio", 1.5625);
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true]);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true, undefined]);
+        expect(native.resize.mock.calls.map(([payload]) => "rescaled" in (payload as object)))
+          .toEqual([false, false, true, false]);
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("never flags a macOS fit, whose page ratio follows the display", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({ initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT, pageRatio: 2 });
+      try {
+        await settle();
+        vi.stubGlobal("devicePixelRatio", 1);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(native.resize.mock.calls).toEqual([[WINDOWS_MAIN_FIT], [WINDOWS_MAIN_FIT]]);
+      } finally {
+        await unmount();
+      }
     });
 
     it("starts a fresh Windows fit when the page ratio changes during readback", async () => {
@@ -1053,7 +1097,7 @@ describe("palette work-area sizing", () => {
         await settle();
         expect(native.resize.mock.calls).toEqual([
           [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
-          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
         ]);
         expect(error).not.toHaveBeenCalled();
       } finally {

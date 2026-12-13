@@ -7894,12 +7894,15 @@ fn clamp_current_inspector_frame(window: tauri::WebviewWindow) {
 }
 
 /// Request a content resize and return its physical client-size target for settled readback.
+/// `rescaled`: the fit follows a UI scale change (Windows sends it when the page ratio moved, for
+/// example after a live Text size change); see [`panel_window_frame::toolset_position_after_rescale`].
 #[tauri::command]
 fn resize_toolset_window(
     window: tauri::WebviewWindow,
     width: f64,
     height: f64,
     physical_size: Option<tauri::PhysicalSize<u32>>,
+    rescaled: Option<bool>,
 ) -> Result<Option<tauri::PhysicalSize<u32>>, String> {
     let app = window.app_handle();
     let toolset_id = toolset_id_for_window_label(app, window.label());
@@ -7963,8 +7966,27 @@ fn resize_toolset_window(
         .unwrap_or(origin);
     let mut placement =
         toolset_content_placement(source, (width, height), scale, area, physical_size);
+    let live_size = window.inner_size().map_err(|error| error.to_string())?;
+    // After a UI scale change, a toolbar that grew past its work area moves back inside it, unless
+    // it already ran past before it grew. One ChemDraft moved for a rescale is judged from the
+    // user's saved position at its size from before that rescale, so it stays moved while the
+    // grown frame cannot fit there and goes back once it can.
+    let rescaled_from = toolset_fit::with_memory(|memory| memory.rescaled_from(label))
+        .filter(|_| fitted)
+        .or_else(|| {
+            rescaled
+                .unwrap_or(false)
+                .then_some((live_size.width, live_size.height))
+        });
+    let rescale_position = rescaled_from.and_then(|size| {
+        panel_window_frame::toolset_position_after_rescale(source, size, &placement, area)
+    });
+    if let Some(position) = rescale_position {
+        placement.position = position;
+    }
     // The monitor under most of the palette can differ from the one under its grip rail.
-    if placement.position != source
+    if rescale_position.is_none()
+        && placement.position != source
         && monitor_query::available_monitors(app)
             .unwrap_or_default()
             .iter()
@@ -8010,20 +8032,25 @@ fn resize_toolset_window(
         placement.position != source,
         fitted,
     );
-    let live_size = window.inner_size().map_err(|error| error.to_string())?;
-    toolset_fit::with_memory(|memory| match plan.memory {
-        toolset_fit::FitMemoryChange::Keep => {}
-        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
-        toolset_fit::FitMemoryChange::Record => memory.record(
-            label,
-            toolset_fit::FittedFrame {
-                from: origin,
-                to: placement.position,
-                from_size: (live_size.width, live_size.height),
-                to_size: placement.size,
-                tolerance: toolset_fit::tolerance(scale),
-            },
-        ),
+    toolset_fit::with_memory(|memory| {
+        match plan.memory {
+            toolset_fit::FitMemoryChange::Keep => {}
+            toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+            toolset_fit::FitMemoryChange::Record => memory.record(
+                label,
+                toolset_fit::FittedFrame {
+                    from: origin,
+                    to: placement.position,
+                    from_size: (live_size.width, live_size.height),
+                    to_size: placement.size,
+                    tolerance: toolset_fit::tolerance(scale),
+                },
+            ),
+        }
+        // Later fits start from the user's saved position (B9) and judge it at this size.
+        if let (Some(_), Some(size)) = (rescale_position, rescaled_from) {
+            memory.set_rescaled_from(label, size);
+        }
     });
     let target = tauri::PhysicalSize::new(placement.size.0, placement.size.1);
     // A palette pinned through a map (palette_map_pin) is held where this fit puts it, with the
@@ -8065,11 +8092,81 @@ fn resize_toolset_window(
             (placement.position, placement.size)
         });
         window.set_size(target).map_err(|error| error.to_string())?;
+        refresh_toolset_webview_bounds(webview);
         return Ok(Some(target));
     }
     panel_full_size::apply(&window, placement, "toolbar content fit")?;
+    refresh_toolset_webview_bounds(webview);
     Ok(Some(target))
 }
+
+/// Re-apply a palette window's client rectangle to its WebView2 controller after a content fit.
+///
+/// windows-toolbar-webview-stale-after-text-change (1.2.5, display 200%, Text 125% -> 150% live):
+/// the Text toolbar window grew to 1282x268 but its WebView2 content stayed about 1069x224 (the old
+/// size), clipping buttons and leaving a blank strip, while the page reported the full innerWidth.
+/// Wry resizes the controller from the parent's WM_SIZE with an asynchronous host move; this sets
+/// the host window and the controller bounds to the parent's client rect synchronously, then tells
+/// WebView2 its parent changed.
+#[cfg(windows)]
+fn refresh_toolset_webview_bounds(webview: &tauri::Webview) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetParent, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+    let label = webview.label().to_string();
+    if let Err(error) = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let mut host = HWND::default();
+        // SAFETY: with_webview runs on the webview's owning UI thread. The controller and the
+        // window handles read from it stay in this closure and belong to this live webview; each
+        // RECT outlives the call that writes it. These inherent controller methods use wry's
+        // existing webview2-com dependency, so no direct crate dependency is needed.
+        let result = unsafe {
+            controller
+                .ParentWindow(&mut host)
+                .and_then(|()| GetParent(host))
+                .and_then(|parent| {
+                    let mut client = RECT::default();
+                    GetClientRect(parent, &mut client).map(|()| client)
+                })
+                .and_then(|client| {
+                    let (width, height) = (client.right - client.left, client.bottom - client.top);
+                    if width <= 0 || height <= 0 {
+                        return Ok(());
+                    }
+                    SetWindowPos(
+                        host,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                    )?;
+                    controller.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    })?;
+                    controller.NotifyParentWindowPositionChanged()
+                })
+        };
+        if let Err(error) = result {
+            eprintln!("Could not refresh the WebView2 bounds for {label}: {error}");
+        }
+    }) {
+        eprintln!(
+            "Could not reach the WebView2 controller for {}: {error}",
+            webview.label()
+        );
+    }
+}
+
+/// WebView2 only: other webviews follow their window's size natively.
+#[cfg(not(windows))]
+fn refresh_toolset_webview_bounds(_webview: &tauri::Webview) {}
 
 /// Whether a palette's grip rail lies on a physical work area. The rail is sized with the palette
 /// window's own scale, which can differ from the monitor's (Windows mixes monitor scales in one

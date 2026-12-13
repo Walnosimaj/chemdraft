@@ -1294,14 +1294,18 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
   await invoke("clamp_current_inspector_frame");
 }
 
-/** Request a fit and get the physical client size to verify, or null if the window is minimized. */
+/** Request a fit and get the physical client size to verify, or null if the window is minimized.
+ * Windows: `rescaled` marks a fit that follows a page-ratio change (a live Text size or display
+ * scale change). Native placement then moves a toolbar that grew past its work area back inside,
+ * unless it already ran past before it grew (resize_toolset_window). */
 export async function fitCurrentPaletteWindow(
-  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number }
+  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean }
 ): Promise<ToolsetWindowSize | null> {
   if (!isDesktopRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<ToolsetWindowSize | null>("resize_toolset_window", windowsSizing ? {
-    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio)
+    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio),
+    ...(windowsSizing.rescaled ? { rescaled: true } : {})
   } : {
     width: size.width, height: Math.min(size.height, area.bottom - area.top)
   });
