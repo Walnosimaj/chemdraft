@@ -17,10 +17,15 @@ import { MainWindow } from "./MainWindow";
 import { writeClipboardText } from "./clipboard";
 import { attachSpin3dModelFromConformer, createPhase4Document, getSelectedMolecule, insertNativeMolfileMolecule,
   spin3dModelCoordsForMolecule, validSpin3dModelFor } from "./documentWorkflow";
-import { engine3dCoordsInAtomOrder, setEngine3dTransportForTesting } from "./engine3dSidecar";
+import { createNodeAvogadro3dSession } from "@chemdraft/avogadro3d-adapter/node";
+import { perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
+import { createEngine3dModuleTransport } from "./engine3dWasm/engine3dModuleHost";
+import { createEngine3dNodeWorkerFactory } from "./engine3dWasm/engine3dNodeWorker";
+import { engine3dCoordsInAtomOrder, setEngine3dTransportForTesting, type Engine3dSessionHandle,
+  type Engine3dSidecarSessionOutput, type Engine3dTransport } from "./engine3dSidecar";
 import { createEngine3dReplayTransport, readEngine3dGolden, type Engine3dReplayFrame } from "./engine3dReplayTransport";
 import { interactive3dPhaseLabel } from "./interactive3dStatus";
-import { Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { serializeSpin3dMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
 import { orientedOverlayScale, projectSpin } from "./interaction/spinOverlay";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
@@ -29,6 +34,35 @@ import { DOM_COMMAND_EVENT } from "./window-manager";
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({ ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn() }));
+// jsdom rewrites import.meta.url to HTTP, so the adapter's Node loader cannot find its vendored
+// files here. The same glue and the same wasm bytes, read by filesystem path (as rdkitIdentity.ts
+// reads RDKit's); everything else is the real adapter. Both the module worker and the Node replay
+// below load the module through this one loader.
+vi.mock("@chemdraft/avogadro3d-adapter/node", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const { resolve } = await import("node:path");
+  const adapter = await import("@chemdraft/avogadro3d-adapter");
+  type Factory = Parameters<typeof adapter.createAvogadro3dSession>[0];
+  let cached: Factory | undefined;
+  const nodeAvogadro3dModuleFactory = (): Factory => {
+    if (cached) return cached;
+    const vendor = resolve("packages/avogadro3d-adapter/vendor");
+    const glue = resolve(vendor, "avogadro3d.js");
+    const wasm = resolve(vendor, "avogadro3d.wasm");
+    const wasmBinary = new Uint8Array(readFileSync(wasm));
+    const factory = new Function("require", "__dirname", `${readFileSync(glue, "utf8")}\n;return initAvogadro3dModule;`)(
+      createRequire(glue), vendor
+    ) as (options?: Record<string, unknown>) => ReturnType<Factory>;
+    cached = ((options = {}) => factory({ ...options, locateFile: () => wasm, wasmBinary })) as Factory;
+    return cached;
+  };
+  return {
+    nodeAvogadro3dModuleFactory,
+    createNodeAvogadro3dSession: (switches: Parameters<typeof adapter.createAvogadro3dSession>[1] = {}) =>
+      adapter.createAvogadro3dSession(nodeAvogadro3dModuleFactory(), switches)
+  };
+});
 // The mocked invoke stands in for the desktop shell's status, so keep Interactive 3D as the desktop
 // build does; jsdom alone looks like the browser build (sessionUnavailableCommands.ts).
 vi.mock("./sessionUnavailableCommands", async original => ({
@@ -398,4 +432,509 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
         `rejected ${rejected().map(frame => `${frame.goldenRequestId} ${frame.reason}`).join(", ") || "none"}`);
     }, 60_000);
   });
+});
+
+/** One module session as the window drove it: every request line it sent and every line returned, in order. */
+interface ModuleSessionRecord {
+  requests: string[];
+  replies: string[];
+}
+
+/** A message the window sent or received, parsed once so that each frame is one object throughout. */
+interface ModuleMessage {
+  type?: string; eventType?: string; requestId?: string; reason?: string; coordinateRevision?: number;
+  coords3dByAtomId?: Record<string, Engine3DCoordinate>;
+  input?: { coords3dByAtomId?: Record<string, Engine3DCoordinate> };
+}
+
+/**
+ * What happened, in order: each request the window sent, each line the module returned, and each
+ * press the test made on the overlay (a press starts a gesture: beginEngine3dWorkspaceDrag).
+ */
+type ModuleLogEntry = { kind: "request" | "reply"; message: ModuleMessage } | { kind: "press" };
+
+const isFrame = (message: ModuleMessage) => message.type === "event" &&
+  (message.eventType === "ready" || message.eventType === "coordinatesChanged") && message.coords3dByAtomId !== undefined;
+
+/** One reseed attempt (a createSession after the first): its seed, its frames and whether it cleared needsReseed. */
+interface ReseedAttempt { requestId: string; seed?: Record<string, Engine3DCoordinate>; frames: ModuleMessage[]; succeeded?: boolean }
+
+/**
+ * The geometry the window keeps, replayed from the log with the window's own check, as
+ * engine3dSidecar.ts reduces it (reduceEngine3dCoordinates, beginEngine3dWorkspaceDrag,
+ * reseedEngine3dWorkspaceIfNeeded):
+ * - a frame the check accepts becomes the shown geometry and clears needsReseed; a rejected one
+ *   counts (a reseed's repeated embed of the same revision excepted) and sets it; from two
+ *   rejections on the tug is blocked and frames are ignored; a press resets the count;
+ * - a createSession after the first is a reseed attempt: it starts with the count at 0 and
+ *   succeeded when its frames, all of them, leave needsReseed clear. The window then restores the
+ *   count from before the reseed. When every attempt of a reseed failed (the window's next request
+ *   is not another attempt), it shows the last valid geometry from before the reseed, blocked.
+ */
+function windowGeometry(log: readonly ModuleLogEntry[], accepts: (frame: ModuleMessage) => boolean) {
+  let shown: ModuleMessage | undefined;
+  let rejected = 0;
+  let needsReseed = false;
+  let revision = 0;
+  let creates = 0;
+  let reseed: { lastValid: ModuleMessage | undefined; rejectedBefore: number } | undefined;
+  let attempt: ReseedAttempt | undefined;
+  const attempts: ReseedAttempt[] = [];
+  const endAttempt = () => {
+    if (!attempt) return;
+    attempt.succeeded = !needsReseed;
+    if (attempt.succeeded) {
+      rejected = reseed!.rejectedBefore;
+      reseed = undefined;
+    }
+    attempt = undefined;
+  };
+  const giveUp = () => {
+    if (!reseed) return;
+    shown = reseed.lastValid;
+    rejected = 2;
+    needsReseed = true;
+    reseed = undefined;
+  };
+  for (const entry of log) {
+    if (entry.kind === "press") {
+      rejected = 0;
+      continue;
+    }
+    const { message } = entry;
+    if (entry.kind === "request") {
+      endAttempt();
+      if (message.type !== "createSession") {
+        giveUp();
+        continue;
+      }
+      creates += 1;
+      if (creates === 1) continue;
+      reseed ??= { lastValid: shown, rejectedBefore: rejected };
+      attempt = { requestId: message.requestId!, seed: message.input?.coords3dByAtomId, frames: [] };
+      attempts.push(attempt);
+      rejected = 0;
+      needsReseed = true;
+      continue;
+    }
+    if (!isFrame(message)) continue;
+    if (attempt && message.requestId === `${attempt.requestId}.event`) attempt.frames.push(message);
+    const nextRevision = message.coordinateRevision ?? revision;
+    if (rejected < 2) {
+      if (accepts(message)) {
+        shown = message;
+        needsReseed = false;
+      } else {
+        const repeatedEmbed = needsReseed && message.reason === "embed" && nextRevision === revision;
+        rejected += repeatedEmbed ? 0 : 1;
+        needsReseed = true;
+      }
+    }
+    revision = nextRevision;
+  }
+  endAttempt();
+  giveUp();
+  return { shown, blocked: rejected >= 2, attempts };
+}
+
+/**
+ * The module transport, wrapped to record what the window sends (its own targets, refined seed and
+ * reseeds) and every line the module returns, per session and in one ordered log. It forwards every
+ * call unchanged.
+ */
+function createRecordingModuleTransport() {
+  const inner = createEngine3dModuleTransport({ workerFactory: createEngine3dNodeWorkerFactory(), log: () => {} });
+  const sessions: ModuleSessionRecord[] = [];
+  const byProcess = new Map<string, ModuleSessionRecord>();
+  /** Every message the window sent or received, and every press, in order. */
+  const log: ModuleLogEntry[] = [];
+  const typeById = new Map<string, string>();
+  const answeredIds = new Set<string>();
+  const recordRequests = (record: ModuleSessionRecord, lines: readonly string[]) => {
+    for (const line of lines) {
+      record.requests.push(line);
+      const request = JSON.parse(line) as ModuleMessage;
+      log.push({ kind: "request", message: request });
+      if (typeof request.requestId === "string" && typeof request.type === "string") typeById.set(request.requestId, request.type);
+    }
+  };
+  const recordReplies = (handle: Engine3dSessionHandle, output: Engine3dSidecarSessionOutput) => {
+    const record = byProcess.get(handle.processSessionId);
+    for (const line of output.stdoutLines) {
+      record?.replies.push(line);
+      const message = JSON.parse(line) as ModuleMessage;
+      log.push({ kind: "reply", message });
+      if (message.type === "response" && typeof message.requestId === "string") answeredIds.add(message.requestId);
+    }
+    return output;
+  };
+  const transport: Engine3dTransport = {
+    async start(lines, options) {
+      const record: ModuleSessionRecord = { requests: [], replies: [] };
+      sessions.push(record);
+      recordRequests(record, lines);
+      const started = await inner.start(lines, options);
+      byProcess.set(started.handle.processSessionId, record);
+      recordReplies(started.handle, started.output);
+      return started;
+    },
+    async send(handle, lines) {
+      const record = byProcess.get(handle.processSessionId);
+      if (record) recordRequests(record, lines);
+      return recordReplies(handle, await inner.send(handle, lines));
+    },
+    async poll(handle) {
+      return recordReplies(handle, await inner.poll(handle));
+    },
+    async stop(handle) {
+      return recordReplies(handle, await inner.stop(handle));
+    },
+    busy: handle => inner.busy(handle)
+  };
+  return {
+    transport,
+    sessions,
+    log,
+    /** Notes a press on the overlay, made right after this call. */
+    press: () => log.push({ kind: "press" }),
+    /** How many requests of this type the window sent that the module has answered. */
+    answered: (type: string) => [...answeredIds].filter(id => typeById.get(id) === type).length,
+    /** Whether every request the window sent has its response. */
+    allAnswered: () => [...typeById.keys()].every(id => answeredIds.has(id)),
+    /** Every request the window sent, in order. */
+    requests: () => log.flatMap(entry => entry.kind === "request" ? [entry.message] : []),
+    /** Every ready and coordinatesChanged message with coordinates, in the order returned; one object per line. */
+    frames: () => log.flatMap(entry => entry.kind === "reply" && isFrame(entry.message) ? [entry.message] : [])
+  };
+}
+
+/** graphOf with each bond's ends as an unordered pair. */
+function structureOf(molecule: MoleculeObject) {
+  const { atoms, bonds } = graphOf(molecule);
+  return { atoms, bonds: bonds.map(({ id, fromAtomId, toAtomId, order }) => ({ id, ends: [fromAtomId, toAtomId].sort(), order })) };
+}
+
+/** Each stereocentre's and each stereo double bond's descriptor, read from the molecule's own molfile. */
+function stereoDescriptors(molecule: MoleculeObject) {
+  const molfile = serializeSpin3dMolfile(molecule);
+  return { centers: perceiveStereoCentersFromMolfile(molfile), doubleBonds: perceiveDoubleBondStereoFromMolfile(molfile) };
+}
+
+// The same window, open, pulls, release and flatten as above, answered by the WebAssembly module
+// through the module transport instead of a golden. No golden frame is looked up here: the window
+// numbers its own requests and may refine its seed and reseed, so no golden answers its requests.
+// The module meets the natives on identical inputs in the contract suite and the parity gate.
+describe("Interactive 3D flatten on the WebAssembly module", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const captureMethods = {
+    set: Element.prototype.setPointerCapture, release: Element.prototype.releasePointerCapture,
+    has: Element.prototype.hasPointerCapture
+  };
+  let actEnvironment: { had: boolean; value?: boolean };
+  beforeEach(() => {
+    actEnvironment = { had: "IS_REACT_ACT_ENVIRONMENT" in globalThis, value: (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT };
+    (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal("ResizeObserver", TestResizeObserver);
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+    Element.prototype.setPointerCapture = () => {};
+    Element.prototype.releasePointerCapture = () => {};
+    Element.prototype.hasPointerCapture = () => false;
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async name =>
+      name === "engine3d_sidecar_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
+    vi.mocked(writeClipboardText).mockReset().mockResolvedValue(true);
+    window.history.replaceState(null, "", "/?agentBridge=1");
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    window.history.replaceState(null, "", "/");
+    delete window.__CHEMDRAFT_AGENT__;
+    Element.prototype.setPointerCapture = captureMethods.set;
+    Element.prototype.releasePointerCapture = captureMethods.release;
+    Element.prototype.hasPointerCapture = captureMethods.has;
+    vi.unstubAllGlobals();
+    setEngine3dTransportForTesting();
+    if (actEnvironment.had) (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = actEnvironment.value;
+    else delete (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT;
+  });
+
+  const page = () => container.querySelector<HTMLElement>(".page")!;
+  const status = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+  const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
+  const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
+  const command = (commandId: string) => act(async () =>
+    window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })));
+
+  async function copySmiles(): Promise<string> {
+    vi.mocked(writeClipboardText).mockClear();
+    await command("clipboard.copyAs.smiles");
+    await eventually(() => expect(writeClipboardText).toHaveBeenCalledOnce());
+    return vi.mocked(writeClipboardText).mock.calls[0][0];
+  }
+
+  it.each(TRANSCRIPTS)("%s: the pull, settle and flatten keep the structure, consume the last accepted module frame, and replay byte for byte", async transcript => {
+    // The drawing and gestures of the replay case; the golden supplies only the molfile, seed and gesture counts.
+    const golden = readEngine3dGolden(RELEASE_NATIVES[0], transcript);
+    const create = golden.requests[0].request as Engine3DCreateSessionRequest;
+    expect(create.type).toBe("createSession");
+    const { atomIdByMolfileIndex: goldenIds, coords3dByAtomId: goldenSeed } = create.input;
+    const molfile = annotated(create.input.molfile, ANNOTATIONS[transcript]);
+    const drawn = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 }, molfile, "molfile-v2000");
+    const drawnMolecule = getSelectedMolecule(drawn)!;
+    expect(drawnMolecule.atoms.map(atom => atom.element)).toEqual(parseMolfileGraph(molfile).atoms.map(atom => atom.element));
+    expect(drawnMolecule.atoms).toHaveLength(goldenIds.length);
+    const ids = drawnMolecule.atoms.map(atom => atom.id);
+    const seed = Float64Array.from(goldenIds.flatMap(id => {
+      const point = goldenSeed![id];
+      return [point.x, point.y, point.z];
+    }));
+    const initial = attachSpin3dModelFromConformer(drawn, drawnMolecule.id, { coords3d: seed, orientation });
+    const molecule = getSelectedMolecule(initial)!;
+    // A-02's expectation: the saved structure as drawn (checked against the molfile below), and its stereo descriptors.
+    const originalStereo = stereoDescriptors(molecule);
+
+    // The stereo guard has something to guard: the drawing carries stereo descriptors.
+    expect(originalStereo.centers.length + originalStereo.doubleBonds.length,
+      `module/${transcript}: the drawing has no stereo descriptors for the guard to keep`).toBeGreaterThan(0);
+
+    const reference = new Spin3dStereoReference(await ensureRdkit(), molecule);
+    const checks = new WeakMap<ModuleMessage, boolean>();
+    const accepts = (frame: ModuleMessage) => {
+      let verdict = checks.get(frame);
+      if (verdict === undefined) {
+        const ordered = engine3dCoordsInAtomOrder(ids, frame.coords3dByAtomId!);
+        verdict = ordered ? reference.checkGeometry(ordered, true) === undefined : false;
+        checks.set(frame, verdict);
+      }
+      return verdict;
+    };
+
+    await act(async () => root.render(createElement(MainWindow, {
+      initialDocument: initial, initialActiveToolCommandId: "tool.select", initialPaletteMode: "hidden",
+      initialRulersVisible: false, initialCrosshairsVisible: false, nativePalette: true
+    })));
+    page().getBoundingClientRect = () => rectFor(initial);
+    const smilesBefore = await copySmiles();
+
+    const recorder = createRecordingModuleTransport();
+    const frames = recorder.frames;
+    setEngine3dTransportForTesting(recorder.transport);
+    await command("structure.openInteractive3d");
+    await eventually(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
+    const svg = overlay()!;
+    expect(svg).toBeTruthy();
+    svg.getBoundingClientRect = () => rectFor(initial);
+
+    const pairs: [number, number][] = molecule.bonds.map(bond => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)]);
+    const placement = {
+      centerX: molecule.atoms.reduce((sum, a) => sum + a.x, 0) / ids.length,
+      centerY: molecule.atoms.reduce((sum, a) => sum + a.y, 0) / ids.length,
+      scale: orientedOverlayScale(molecule.atoms, seed, pairs, quatToViewMatrix(orientation))
+    };
+    /** Where the window draws an atom: in the geometry it keeps (windowGeometry), else the seed. */
+    const drawnAt = (atomIndex: number) => {
+      const { shown } = windowGeometry(recorder.log, accepts);
+      const coords = shown ? engine3dCoordsInAtomOrder(ids, shown.coords3dByAtomId!)! : seed;
+      return projectSpin(coords, pairs, orientation, placement).atoms[atomIndex];
+    };
+    const gestures: { atomIndex: number; updates: number }[] = [];
+    for (const { request } of golden.requests) {
+      if (request.type === "beginDrag") gestures.push({ atomIndex: goldenIds.indexOf(request.atomId), updates: 0 });
+      if (request.type === "updateDrag") gestures[gestures.length - 1].updates += 1;
+    }
+    expect(gestures.length).toBeGreaterThan(0);
+    const rejectedSince = (from: number) => frames().slice(from).some(frame => !accepts(frame));
+    const createSessions = () => recorder.requests().filter(request => request.type === "createSession");
+
+    /**
+     * After the check rejected a frame returned since `from`, the window's next pointer action must
+     * reseed from the last valid frame (createSession with that frame's coordinates as its seed),
+     * never drop it. A press first (`press`) starts a new gesture, as after a rejected settle; the
+     * move then goes `step` (3, -4) steps from `origin`. Waits until the window has either sent the
+     * move after a reseed that succeeded (beginDrag, then updateDrag) or given up, and checks that
+     * outcome against the reseed's full reply (windowGeometry). Then releases the pointer.
+     */
+    async function recoverAfterRejection(from: number, origin: { sx: number; sy: number }, step: number, press: boolean) {
+      const all = frames();
+      const firstRejected = all.findIndex((frame, index) => index >= from && !accepts(frame));
+      expect(firstRejected).toBeGreaterThanOrEqual(0);
+      const lastValid = all.slice(0, firstRejected).filter(accepts).at(-1);
+      expect(lastValid, `module/${transcript}: no frame was accepted before the first rejection`).toBeDefined();
+      const createsBefore = createSessions().length;
+      const [beginsBefore, updatesBefore] = [recorder.answered("beginDrag"), recorder.answered("updateDrag")];
+      const reseedFrom = frames().length;
+      const at = (n: number) => [origin.sx + 3 * n, origin.sy - 4 * n] as const;
+      if (press) {
+        recorder.press();
+        await act(async () => pointer(svg, "pointerdown", origin.sx, origin.sy));
+      }
+      await act(async () => pointer(svg, "pointermove", ...at(step)));
+
+      // The recovery request goes out, seeded with the last valid frame.
+      await eventually(() => expect(createSessions().length, `module/${transcript}: the window sent no reseed after the rejection`)
+        .toBeGreaterThan(createsBefore));
+      expect(createSessions()[createsBefore].input?.coords3dByAtomId).toEqual(lastValid!.coords3dByAtomId);
+
+      // The window either carries on with the move after a reseed that succeeded, or gives up.
+      await eventually(() => {
+        expect(recorder.allAnswered()).toBe(true);
+        const attempts = windowGeometry(recorder.log, accepts).attempts.slice(createsBefore - 1);
+        expect(attempts.length).toBeGreaterThan(0);
+        if (attempts.some(attempt => attempt.succeeded)) {
+          expect([recorder.answered("beginDrag"), recorder.answered("updateDrag")]).toEqual([beginsBefore + 1, updatesBefore + 1]);
+        } else {
+          expect(status()).toMatch(/^Interactive 3D kept the last valid geometry because the solver could not restart the tug /);
+        }
+      });
+      const { attempts: allAttempts } = windowGeometry(recorder.log, accepts);
+      const attempts = allAttempts.slice(createsBefore - 1);
+      const succeeded = attempts.some(attempt => attempt.succeeded);
+      // Only the last attempt may succeed (the window stops at the first that does), each attempt
+      // has frames, and a second attempt starts from a different, earlier valid frame.
+      expect(attempts.slice(0, -1).every(attempt => !attempt.succeeded)).toBe(true);
+      expect(attempts.every(attempt => attempt.frames.length > 0)).toBe(true);
+      expect(attempts.length).toBeLessThanOrEqual(2);
+      if (attempts.length === 2) {
+        expect(attempts[1].seed).not.toEqual(attempts[0].seed);
+        expect(all.slice(0, firstRejected).filter(accepts).map(frame => frame.coords3dByAtomId)).toContainEqual(attempts[1].seed);
+      }
+
+      if (succeeded) {
+        // After the reseed the window sent the move itself, in this order.
+        const sentSince = recorder.requests().slice(recorder.requests().indexOf(createSessions().at(-1)!)).map(request => request.type);
+        expect(sentSince).toEqual(["createSession", "beginDrag", "updateDrag"]);
+        await act(async () => pointer(svg, "pointerup", ...at(step)));
+        await eventually(() => {
+          expect(recorder.allAnswered()).toBe(true);
+          expect(status()).toMatch(new RegExp(`${interactive3dPhaseLabel("ready")}|^Interactive 3D kept the last valid geometry because `));
+        });
+      } else {
+        // Blocked: a further move and the release send nothing more.
+        const sent = recorder.requests().length;
+        await act(async () => pointer(svg, "pointermove", ...at(step + 1)));
+        await act(async () => pointer(svg, "pointerup", ...at(step + 1)));
+        await eventually(() => expect(recorder.allAnswered()).toBe(true));
+        expect(recorder.requests().length).toBe(sent);
+      }
+      return { lastValid: lastValid!, reseedFrom, succeeded };
+    }
+
+    let recovery: Awaited<ReturnType<typeof recoverAfterRejection>> | undefined;
+    gestureLoop: for (const [gesture, { atomIndex, updates }] of gestures.entries()) {
+      expect(atomIndex).toBeGreaterThanOrEqual(0);
+      const grab = drawnAt(atomIndex);
+      recorder.press();
+      await act(async () => pointer(svg, "pointerdown", grab.sx, grab.sy));
+      await eventually(() => expect(recorder.answered("beginDrag")).toBe(gesture + 1));
+      const sent = recorder.answered("updateDrag");
+      for (let moves = 1; moves <= updates; moves += 1) {
+        const seen = frames().length;
+        await act(async () => pointer(svg, "pointermove", grab.sx + 3 * moves, grab.sy - 4 * moves));
+        await eventually(() => expect(recorder.answered("updateDrag")).toBe(sent + moves));
+        if (rejectedSince(seen)) {
+          // The next move must reseed from the last valid frame, pointer still down.
+          recovery = await recoverAfterRejection(seen, grab, moves + 1, false);
+          break gestureLoop;
+        }
+      }
+      const beforeRelease = frames().length;
+      await act(async () => pointer(svg, "pointerup", grab.sx + 3 * updates, grab.sy - 4 * updates));
+      await eventually(() => expect(recorder.answered("endDrag")).toBe(gesture + 1));
+      expect(status()).not.toContain(interactive3dPhaseLabel("pulling"));
+      expect(recorder.answered("updateDrag")).toBe(sent + updates);
+      if (rejectedSince(beforeRelease)) {
+        // The window's check rejected the settle: it keeps the last valid geometry and says so. The
+        // next gesture, pressed on the atom where the window now draws it, must reseed.
+        await eventually(() => expect(status()).toMatch(/^Interactive 3D kept the last valid geometry because /));
+        recovery = await recoverAfterRejection(beforeRelease, drawnAt(atomIndex), 1, true);
+        break;
+      }
+      await eventually(() => expect(status()).toContain(interactive3dPhaseLabel("ready")));
+    }
+
+    // The stereo guard engaged: the check rejected at least one frame the module returned, and the
+    // window recovered from it as checked above.
+    expect(frames().some(frame => !accepts(frame)), `module/${transcript}: the stereo guard never rejected a frame`).toBe(true);
+    expect(recovery).toBeDefined();
+
+    // The frame the flatten must consume: the geometry the window keeps (windowGeometry). After a
+    // reseed that succeeded, it is a frame returned from the reseed on; after one that failed, the
+    // last valid frame from before the rejection.
+    const geometry = windowGeometry(recorder.log, accepts);
+    const consumed = geometry.shown;
+    expect(consumed, `module/${transcript}: the module returned no frame the window's check accepts`).toBeDefined();
+    expect(accepts(consumed!)).toBe(true);
+    if (recovery!.succeeded) {
+      expect(frames().indexOf(consumed!)).toBeGreaterThanOrEqual(recovery!.reseedFrom);
+    } else {
+      expect(consumed).toBe(recovery!.lastValid);
+      expect(geometry.blocked).toBe(true);
+    }
+    await act(async () => {
+      pointer(svg, "pointerdown", 20, 20);
+      pointer(svg, "pointerup", 20, 20);
+    });
+    await eventually(() => expect(overlay()).toBeNull());
+    expect(status()).toContain("Flattened");
+
+    // Atom ids, elements, charges, isotopes, radicals, bond orders and stereo descriptors: exactly A-02's expectation.
+    // A bond's drawn direction is not part of the structure: the flatten redraws wedges from the
+    // consumed geometry and may draw a wedged bond from its other end. Its id, ends and order are.
+    const flattened = getSelectedMolecule(snapshot())!;
+    expect(structureOf(flattened)).toEqual(structureOf(molecule));
+    // The atoms as the drawn molfile states them, read from the molfile itself (not from the
+    // molecule the flatten started from): element, charge, isotope and radical, atom by atom.
+    const charges = molfileAtomProperty(molfile, "CHG");
+    const isotopes = molfileAtomProperty(molfile, "ISO");
+    const radicals = molfileAtomProperty(molfile, "RAD");
+    const molfileAtoms = parseMolfileGraph(molfile).atoms;
+    expect(structureOf(flattened).atoms).toEqual(ids.map((id, i) => ({
+      id, element: molfileAtoms[i].element, formalCharge: charges.get(i) ?? 0, isotope: isotopes.get(i),
+      // A V2000 doublet (M  RAD 2) is one unpaired electron.
+      radicals: radicals.has(i) ? 1 : 0
+    })));
+    const { isotope: [isotopeAtom, mass], radical: radicalAtom } = ANNOTATIONS[transcript];
+    expect([...isotopes]).toEqual([[isotopeAtom - 1, mass]]);
+    expect([...radicals]).toEqual([[radicalAtom - 1, 2]]);
+    expect(stereoDescriptors(flattened)).toEqual(originalStereo);
+    expect(await copySmiles()).toBe(smilesBefore);
+
+    // The flatten consumed the frame the window keeps (above), atom by atom id.
+    const coords = spin3dModelCoordsForMolecule(validSpin3dModelFor(flattened)!, flattened)!;
+    const expected: Record<string, Engine3DCoordinate> = {};
+    const actual: Record<string, Engine3DCoordinate> = {};
+    flattened.atoms.forEach((atom, i) => {
+      expected[atom.id] = consumed!.coords3dByAtomId![atom.id];
+      actual[atom.id] = { x: coords[3 * i], y: coords[3 * i + 1], z: coords[3 * i + 2] };
+    });
+    expect(actual).toEqual(expected);
+
+    // The window's own requests, sent unchanged to a fresh module session in Node, give the same
+    // reply lines byte for byte, session by session.
+    await eventually(() => expect(recorder.answered("dispose")).toBe(recorder.sessions.length));
+    expect(recorder.allAnswered()).toBe(true);
+    expect(recorder.sessions.length).toBeGreaterThan(0);
+    for (const [index, record] of recorder.sessions.entries()) {
+      const session = await createNodeAvogadro3dSession();
+      const replies: string[] = [];
+      try {
+        for (const line of record.requests) replies.push(...session.handle(line));
+      } finally {
+        session.dispose();
+      }
+      expect(replies.map(line => `${line}\n`).join(""), `module/${transcript}: session ${index + 1}`)
+        .toBe(record.replies.map(line => `${line}\n`).join(""));
+    }
+    const rejected = frames().filter(frame => !accepts(frame));
+    console.log(`module/${transcript}: ${recorder.sessions.length} session(s), ${frames().length} frames, ` +
+      `flatten consumed ${consumed!.requestId} (${consumed!.reason ?? consumed!.eventType}); ` +
+      `rejected ${rejected.map(frame => `${frame.requestId} ${frame.reason}`).join(", ") || "none"}` +
+      `; reseed ${geometry.attempts.map(attempt => `${attempt.requestId} ${attempt.succeeded ? "succeeded" : "failed"}`).join(", ")}` +
+      `${geometry.blocked ? "; tug blocked" : ""}`);
+  }, 120_000);
 });

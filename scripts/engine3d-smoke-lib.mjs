@@ -253,7 +253,8 @@ export async function runModule(messages, envOverrides = {}) {
 
 // How far the module may sit from a release native: the `module` entry of the conformance bounds.json,
 // with b in angstroms per atom and be in kJ/mol. A missing, zero or infinite bound is refused, so the
-// module comparisons can never pass by having no bound.
+// module comparisons can never pass by having no bound. The entry's `source` says where the numbers
+// came from; its optional `rationale` says why the bound is 2x the natives' spread (top-level b, be).
 export function readModuleBounds(path = BOUNDS_PATH) {
   const entry = JSON.parse(readFileSync(path, "utf8")).module;
   for (const key of ["b", "be"]) {
@@ -263,6 +264,9 @@ export function readModuleBounds(path = BOUNDS_PATH) {
   }
   if (typeof entry.source !== "string" || !entry.source.trim()) {
     throw new Error(`${path}: module.source must say where the module bounds came from.`);
+  }
+  if (entry.rationale !== undefined && (typeof entry.rationale !== "string" || !entry.rationale.trim())) {
+    throw new Error(`${path}: module.rationale, when present, must say why the module bounds are what they are.`);
   }
   return { b: entry.b, be: entry.be };
 }
