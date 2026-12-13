@@ -13,7 +13,8 @@
 // WebAssembly module and gates it against all three release natives' goldens at once with
 // gateModuleTranscript: message order and every exact field; each engine's own engine values;
 // every atom of every coordinate frame and commit within the `module` entry's b of bounds.json, and
-// every energy within its be; the app's energy label equal wherever the three natives' labels are.
+// every energy within its be; the app's energy label equal wherever the three natives' labels are,
+// unless the module's energy is within be of theirs and only rounds across a displayed digit.
 // It exits 1 on any problem. For tests only: --candidate <dir> gates <dir>/<transcript>.jsonl
 // (recorded module stdout) instead of running the module, and --bounds-file <path> reads another
 // bounds.json (default the committed one).
@@ -183,7 +184,7 @@ async function replayModule() {
       problemCount += problems.length;
     } else {
       console.log(`module ${entry.name}: every exact field matches all three release natives, coordinates within ${b} A, ` +
-        `energies within ${be} kJ/mol, energy labels equal where the natives agree.`);
+        `energies within ${be} kJ/mol, energy labels equal where the natives agree (or a rounding straddle within be).`);
     }
   }
   if (failed > 0) {

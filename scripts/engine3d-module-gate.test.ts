@@ -2,6 +2,9 @@
 // candidate made from the Apple-silicon goldens with each commit's engine set to the module's
 // values: unchanged it passes; one atom moved just past the module's b, one energy just past its be,
 // or one energy label changed where all three natives agree, and it exits 1 naming what moved.
+// The one label difference it allows is a rounding straddle: the module's energy within be of every
+// native's, with a rounding boundary of the last displayed digit between them (hold200.continuous
+// line 541 on the vendored module); a label changed any other way still fails.
 // The bounds are read from bounds.json's module entry, never typed here.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -15,6 +18,7 @@ import {
   RELEASE_NATIVES,
   ROOT_DIR,
   TRANSCRIPTS,
+  gateModuleTranscript,
   moduleEngineValues,
   readGolden,
   stdoutLines
@@ -101,7 +105,7 @@ describe("the module parity gate CLI on a recorded candidate", () => {
     expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
   });
 
-  it("fails a changed energy label where all three natives' labels agree, even within a loose be", { timeout: 120_000 }, () => {
+  it("fails a changed energy label where all three natives' labels agree and the module's energy is past be", { timeout: 120_000 }, () => {
     const natives = RELEASE_NATIVES.map((triple: string) => goldenMessages(triple, "structure43"));
     const transcripts = candidate();
     // The first energyChanged line whose label all three natives show alike, in fixed notation.
@@ -110,19 +114,112 @@ describe("the module parity gate CLI on a recorded candidate", () => {
       natives.every(lines => label(lines[i]) === label(message)));
     expect(index).toBeGreaterThanOrEqual(0);
     const event = transcripts.structure43[index];
-    const moved = { ...event, energy: event.energy + 0.002, forceField: { ...event.forceField, energy: event.forceField.energy + 0.002 } };
+    const shift = moduleBounds.be + 0.0001;
+    const moved = { ...event, energy: event.energy + shift, forceField: { ...event.forceField, energy: event.forceField.energy + shift } };
     expect(label(moved)).not.toBe(label(event));
     transcripts.structure43[index] = moved;
 
-    const bounds = JSON.parse(readFileSync(BOUNDS_PATH, "utf8"));
-    const dir = writeCandidate(transcripts);
-    const boundsFile = join(dir, "bounds.loose-be.json");
-    writeFileSync(boundsFile, `${JSON.stringify({ ...bounds, module: { ...bounds.module, be: 1 } }, null, 2)}\n`);
-    const { status, output } = gate(dir, boundsFile);
+    const { status, output } = gate(writeCandidate(transcripts));
     expect(status, output).toBe(1);
     expect(output).toContain(`structure43 line ${index + 1} energyLabel: energy label ${JSON.stringify(label(moved))}, ` +
-      `where all three release natives show ${JSON.stringify(label(event))}`);
-    expect(output).not.toContain("energy differs by");
+      `where all three release natives show ${JSON.stringify(label(event))}; not a rounding straddle:`);
+    expect(output).toContain(`more than be ${moduleBounds.be}`);
     expect(output).toContain(`1 of ${TRANSCRIPTS.length} module transcripts fail the parity gate`);
+  });
+});
+
+describe("the energy label's rounding straddle", () => {
+  // hold200.continuous line 541 (req_drag_178's energyChanged): the vendored module reports
+  // 7842.454495 kJ/mol and shows .454, the three natives 7842.454503 to .454508 and show .455.
+  const MODULE_ENERGY = 7842.454495;
+  const straddleIndex = () => {
+    const natives = RELEASE_NATIVES.map((triple: string) => goldenMessages(triple, "hold200.continuous"));
+    const index = natives[0].findIndex(message => message.requestId === "req_drag_178.event" && message.eventType === "energyChanged");
+    expect(index + 1).toBe(541);
+    const nativeEnergies = natives.map(lines => lines[index].forceField.energy);
+    expect(nativeEnergies).toEqual([7842.454503, 7842.454506, 7842.454508]);
+    expect(new Set(natives.map(lines => label(lines[index])))).toEqual(new Set(["UFF running · 7842.455 kJ/mol"]));
+    return index;
+  };
+  const atEnergy = (event: Message, energy: number) => ({ ...event, energy, forceField: { ...event.forceField, energy } });
+
+  it("passes hold200.continuous line 541: module 7842.454495 shows .454 where every native shows .455", { timeout: 120_000 }, () => {
+    const index = straddleIndex();
+    const transcripts = candidate();
+    const event = atEnergy(transcripts["hold200.continuous"][index], MODULE_ENERGY);
+    expect(label(event)).toBe("UFF running · 7842.454 kJ/mol");
+    transcripts["hold200.continuous"][index] = event;
+    const { status, output } = gate(writeCandidate(transcripts));
+    expect(output).not.toContain("energyLabel");
+    expect(output).toContain(`All ${TRANSCRIPTS.length} module transcripts pass the parity gate`);
+    expect(status, output).toBe(0);
+  });
+
+  it("fails the same straddle when the non-number part of the label differs", { timeout: 120_000 }, () => {
+    const index = straddleIndex();
+    const transcripts = candidate();
+    const event = atEnergy(transcripts["hold200.continuous"][index], MODULE_ENERGY);
+    const changed = { ...event, forceField: { ...event.forceField, status: "settled" } };
+    expect(label(changed)).toBe("UFF settled · 7842.454 kJ/mol");
+    transcripts["hold200.continuous"][index] = changed;
+    const { status, output } = gate(writeCandidate(transcripts));
+    expect(status, output).toBe(1);
+    expect(output).toContain(`hold200.continuous line ${index + 1} energyLabel: energy label "UFF settled · 7842.454 kJ/mol", ` +
+      `where all three release natives show "UFF running · 7842.455 kJ/mol"; not a rounding straddle: ` +
+      "the labels differ in more than the rounding of the energy");
+  });
+
+  it("fails a label off by one digit with no rounding boundary between the module's energy and the natives'", async () => {
+    // structure43's first energyChanged line, which all three natives show alike: the module's energy
+    // moves by 1e-7 kJ/mol (same side of every boundary), and its label is changed by hand.
+    const natives = RELEASE_NATIVES.map((triple: string) => goldenMessages(triple, "structure43"));
+    const index = natives[0].findIndex((message, i) => message.eventType === "energyChanged" &&
+      typeof message.forceField?.energy === "number" && Math.abs(message.forceField.energy) < 10_000 &&
+      natives.every(lines => label(lines[i]) === label(message)));
+    expect(index).toBeGreaterThanOrEqual(0);
+    const messages = candidate().structure43;
+    const event = messages[index];
+    const nudged = atEnergy(event, event.forceField.energy + 1e-7);
+    expect(label(nudged)).toBe(label(event));
+    messages[index] = nudged;
+    const shownByHand = label(event)!.replace(/(\d)( kJ\/mol)$/, (_, digit, units) => `${(Number(digit) + 1) % 10}${units}`);
+    expect(shownByHand).not.toBe(label(event));
+    const handLabel = (state: Engine3dWorkspaceSessionState) =>
+      state.forceField?.energy === nudged.forceField.energy ? shownByHand : interactive3dEnergyLabel(state);
+
+    const references = Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, readGolden(triple, "structure43")!.stdout]));
+    const problems = await gateModuleTranscript("structure43", messages.map(message => JSON.stringify(message)), {
+      references, b: moduleBounds.b, be: moduleBounds.be, moduleEngine, energyLabel: handLabel
+    });
+    expect(problems.map((problem: { message: string }) => problem.message)).toEqual([
+      `structure43 line ${index + 1} energyLabel: energy label ${JSON.stringify(shownByHand)}, ` +
+      `where all three release natives show ${JSON.stringify(label(event))}; not a rounding straddle: ` +
+      `the app's label for the module's own energy is ${JSON.stringify(label(nudged))}`
+    ]);
+
+    // The same candidate with the app's own label passes: the hand-changed label is the only problem.
+    expect(await gateModuleTranscript("structure43", messages.map(message => JSON.stringify(message)), {
+      references, b: moduleBounds.b, be: moduleBounds.be, moduleEngine
+    })).toEqual([]);
+  });
+
+  it("fails the line 541 straddle when the module's energy is past be from the natives'", async () => {
+    // Same rounding boundary between the energies, but every bound the gate is given is tightened
+    // below the module's 8e-6 kJ/mol distance from the nearest native: the energy rule and the
+    // straddle both refuse it.
+    const index = straddleIndex();
+    const messages = candidate()["hold200.continuous"];
+    messages[index] = atEnergy(messages[index], MODULE_ENERGY);
+    const references = Object.fromEntries(RELEASE_NATIVES.map((triple: string) => [triple, readGolden(triple, "hold200.continuous")!.stdout]));
+    const be = 5e-6;
+    const problems = await gateModuleTranscript("hold200.continuous", messages.map(message => JSON.stringify(message)), {
+      references, b: moduleBounds.b, be, moduleEngine
+    });
+    const labelProblems = problems.filter((problem: { field?: string }) => problem.field === "energyLabel");
+    expect(labelProblems.map((problem: { message: string }) => problem.message)).toEqual([
+      `hold200.continuous line ${index + 1} energyLabel: energy label "UFF running · 7842.454 kJ/mol", ` +
+      `where all three release natives show "UFF running · 7842.455 kJ/mol"; not a rounding straddle: ` +
+      `energy ${MODULE_ENERGY} is more than be ${be} from a native's 7842.454503`
+    ]);
   });
 });

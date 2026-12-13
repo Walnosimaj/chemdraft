@@ -24,7 +24,13 @@ transcripts on the vendored module. It then checks each one with `gateModuleTran
   included). Each must be within the module bound **b** of each native.
 - **Energies:** every energy within the module bound **be** of each native.
 - **Energy label:** wherever all three natives show the same `interactive3dEnergyLabel` text, the
-  module must show that text too.
+  module must show that text too, with one exception, a rounding straddle: the module's energy is
+  within **be** of every native's, a rounding boundary of the last displayed digit lies between
+  them, and the rest of the label (force field, status, units) is identical. The gate judges this
+  with the app's own label code, by swapping only the energies between the module's and each
+  native's state. Example: hold200.continuous line 541, where the module's 7842.454495 kJ/mol shows
+  `UFF running · 7842.454 kJ/mol` and the natives' 7842.454503 to 7842.454508 show `7842.455`, about
+  1e-5 kJ/mol apart. Any other label difference fails.
 - **Switches:** each switch variant runs with that switch set in the module's `ENV` and is compared
   with the same variant's golden.
 

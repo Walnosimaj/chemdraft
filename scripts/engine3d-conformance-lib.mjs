@@ -728,22 +728,59 @@ function recordedEngine(lines) {
 }
 
 /**
- * The energy label the window shows after each line, keyed by 0-based line index, for every
- * energyChanged event. The window's reducer keeps the last energy and force field when an event
- * omits one (reduceEngine3dMessage in engine3dSidecar.ts), and a reseed's createSession clears the
- * force field before it is sent (restartEngine3dWorkspace), so both are carried the same way here.
+ * The session state the energy label is drawn from after each line, keyed by 0-based line index,
+ * for every energyChanged event. The window's reducer keeps the last energy and force field when an
+ * event omits one (reduceEngine3dMessage in engine3dSidecar.ts), and a reseed's createSession clears
+ * the force field before it is sent (restartEngine3dWorkspace), so both are carried the same way here.
  */
-function energyLabels(lines, label) {
-  const labels = new Map();
+function energyStates(lines) {
+  const states = new Map();
   let state = {};
   lines.forEach(({ message }, index) => {
     if (!isRecord(message)) return;
     if (message.type === "event" && message.eventType === "ready") state = { energy: state.energy };
     if (message.type !== "event" || message.eventType !== "energyChanged") return;
     state = { energy: message.energy ?? state.energy, forceField: message.forceField ?? state.forceField };
-    labels.set(index, label({ ...state }));
+    states.set(index, { ...state });
   });
-  return labels;
+  return states;
+}
+
+/** `state` with its energies (`energy` and `forceField.energy`) taken from `source`, nothing else changed. */
+function withEnergiesOf(state, source) {
+  const next = { ...state, energy: source.energy };
+  if (state.forceField) next.forceField = { ...state.forceField, energy: source.forceField?.energy };
+  return next;
+}
+
+/**
+ * Why a module label that differs from the label all natives agree on is not a rounding straddle,
+ * or undefined when it is one. A straddle needs both:
+ * - every energy the label state carries (`energy`, `forceField.energy`) within `be` of each
+ *   native's at that checkpoint;
+ * - a rounding boundary of the displayed precision between the module's energy and each native's:
+ *   the app's own label (`appLabel`, never a hand-written format) gives the module's label for the
+ *   module's state and the natives' label for each native's, and swapping only the energies between
+ *   the two states swaps the labels. Monotone rounding then means the texts differ only because the
+ *   values fall either side of a boundary of the last displayed digit, and every other part of the
+ *   label (force field, status, units) matches exactly.
+ */
+function notRoundingStraddle(moduleState, moduleText, nativeStates, nativeText, be, appLabel) {
+  for (const nativeState of nativeStates) {
+    for (const [name, pick] of [["energy", (state) => state.energy], ["forceField.energy", (state) => state.forceField?.energy]]) {
+      const [mine, theirs] = [pick(moduleState), pick(nativeState)];
+      if (mine === undefined && theirs === undefined) continue;
+      if (typeof mine !== "number" || typeof theirs !== "number") return `${name} is ${show(mine)} where a native has ${show(theirs)}`;
+      if (!(Math.abs(mine - theirs) <= be)) return `${name} ${mine} is more than be ${be} from a native's ${theirs}`;
+    }
+    if (appLabel(moduleState) !== moduleText) return `the app's label for the module's own energy is ${show(appLabel(moduleState))}`;
+    if (appLabel(nativeState) !== nativeText) return `the app's label for a native's energy is ${show(appLabel(nativeState))}`;
+    if (appLabel(withEnergiesOf(moduleState, nativeState)) !== nativeText ||
+      appLabel(withEnergiesOf(nativeState, moduleState)) !== moduleText) {
+      return "the labels differ in more than the rounding of the energy";
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -756,7 +793,11 @@ function energyLabels(lines, label) {
  *   module's (`avogadro3d-wasm`, `engine3d-module-1`, the adapter's pinned commit).
  * - Every atom of every coordinate frame (embed, initial-relax, drag, settle, ready) and of the
  *   commit within `b` of each native; every energy within `be`.
- * - The app's energy label equal to the natives' wherever all three natives' labels are equal.
+ * - The app's energy label equal to the natives' wherever all three natives' labels are equal,
+ *   except a rounding straddle: the module's energy within `be` of every native's, with a rounding
+ *   boundary of the last displayed digit between them and every other part of the label equal
+ *   (notRoundingStraddle). `energyLabel` (default: the app's) computes the labels shown; the
+ *   straddle is always judged with the app's own label code.
  *
  * `references` is `{ [triple]: stdout }` with every release native; `moduleLines` is the module's
  * stdout, as text or as an array of lines. `b` and `be` come from bounds.json's module entry; the
@@ -804,15 +845,21 @@ export async function gateModuleTranscript(transcript, moduleLines, { references
   }
 
   // The energy label, wherever all three natives show the same text.
-  const nativeLabels = RELEASE_NATIVES.map((triple) => energyLabels(nativeLines[triple], label));
-  const moduleLabels = energyLabels(candidate, label);
-  for (const [index, text] of nativeLabels[0]) {
-    if (!nativeLabels.every((labels) => labels.get(index) === text)) continue;
-    const shown = moduleLabels.get(index);
-    if (shown !== text) {
-      add(undefined, index + 1, "energyLabel",
-        `energy label ${shown === undefined ? "missing" : show(shown)}, where all three release natives show ${show(text)}`);
-    }
+  const appLabel = await appEnergyLabel();
+  const nativeStates = RELEASE_NATIVES.map((triple) => energyStates(nativeLines[triple]));
+  const moduleStates = energyStates(candidate);
+  for (const [index, firstState] of nativeStates[0]) {
+    const text = label(firstState);
+    const states = nativeStates.map((each) => each.get(index));
+    if (!states.every((state) => state !== undefined && label(state) === text)) continue;
+    const moduleState = moduleStates.get(index);
+    const shown = moduleState === undefined ? undefined : label(moduleState);
+    if (shown === text) continue;
+    const why = shown === undefined ? undefined : notRoundingStraddle(moduleState, shown, states, text, be, appLabel);
+    if (shown !== undefined && why === undefined) continue;
+    add(undefined, index + 1, "energyLabel",
+      `energy label ${shown === undefined ? "missing" : show(shown)}, where all three release natives show ${show(text)}` +
+      (why ? `; not a rounding straddle: ${why}` : ""));
   }
   return problems;
 }
