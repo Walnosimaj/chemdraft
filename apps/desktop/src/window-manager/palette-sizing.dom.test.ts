@@ -175,7 +175,11 @@ describe("palette work-area sizing", () => {
     // The placement itself is computed by plan_toolset_content_fit, from the live origin unless the
     // fit memory gives another source.
     const plan = resize.split("fn plan_toolset_content_fit(")[1] ?? "";
-    expect(plan).toMatch(/\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(source, content, scale, area, physical_size\);/);
+    // Toolbars are judged by their visible frame on Windows, so the placement also gets
+    // palette.visible_edges() (rustfmt may put one argument per line).
+    expect(plan).toMatch(
+      /\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(\s*source,\s*content,\s*scale,\s*area,\s*physical_size,\s*palette\.visible_edges\(\),?\s*\);/,
+    );
     // A palette ChemDraft fitted to a smaller work area starts from its saved position (B9).
     expect(resize).toMatch(/memory\s*\.fitted\s*\.then\(\|\| content_fit_saved_toolset_state\(app, label\)\)/);
     expect(resize.match(/let area = /g)).toHaveLength(1);
