@@ -7954,7 +7954,7 @@ fn resize_toolset_window(
         // The user's saved position, read only for a fitted palette.
         memory
             .fitted
-            .then(|| saved_toolset_state(app, label))
+            .then(|| content_fit_saved_toolset_state(app, label))
             .flatten()
             .and_then(|state| {
                 let saved = state.position()?;
@@ -13335,24 +13335,46 @@ fn main_toolbar_frame<R: Runtime>(
     ))
 }
 
-/// A palette's saved layout entry, read through its window label. A position still queued on the
-/// layout writer (a drag it has not saved yet) replaces the file's, so a fit returns a fitted
-/// palette to where the user last put it rather than to the position before
-/// (toolset_fit::QueuedPositions).
+/// A palette's saved layout entry, read through its window label.
 fn saved_toolset_state<R: Runtime>(
     app: &tauri::AppHandle<R>,
     label: &str,
 ) -> Option<PersistedToolsetState> {
     let toolset_id = toolset_id_for_window_label(app, label)?;
-    let queued = toolset_fit::with_queued_positions(|queued| queued.get(&toolset_id));
-    let saved = load_toolset_layout_state(app)
+    load_toolset_layout_state(app)
         .toolsets
         .get(&toolset_id)
-        .cloned();
-    saved_state_with_queued_position(saved, queued)
+        .cloned()
 }
 
-/// [`saved_toolset_state`]'s overlay: the queued position and its scale replace the file's.
+/// The saved layout entry a content fit returns a fitted palette to. On Windows a position still
+/// queued on the layout writer (a drag it has not saved yet) replaces the file's, so the fit returns
+/// it to where the user last put it rather than to the position before
+/// (toolset_fit::QueuedPositions). Recovery and every other platform read the file as it is.
+fn content_fit_saved_toolset_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+) -> Option<PersistedToolsetState> {
+    let queued = toolset_id_for_window_label(app, label).and_then(|toolset_id| {
+        toolset_fit::with_queued_positions(|queued| queued.get(&toolset_id))
+    });
+    saved_state_with_queued_position(
+        saved_toolset_state(app, label),
+        content_fit_queued_position(queued, cfg!(windows)),
+    )
+}
+
+/// The queued position a content fit overlays: Windows only (`windows`), where queued positions are
+/// recorded at all.
+fn content_fit_queued_position(
+    queued: Option<toolset_fit::QueuedPosition>,
+    windows: bool,
+) -> Option<toolset_fit::QueuedPosition> {
+    queued.filter(|_| windows)
+}
+
+/// [`content_fit_saved_toolset_state`]'s overlay: the queued position and its scale replace the
+/// file's.
 fn saved_state_with_queued_position(
     saved: Option<PersistedToolsetState>,
     queued: Option<toolset_fit::QueuedPosition>,
@@ -13565,7 +13587,21 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
     });
     let clamped = rescaled.unwrap_or(clamped);
     let adjusted = toolset_frame_differs(position, size, clamped, (width, height));
+    let opening = !resizable && rule == Some(panel_window_frame::InsideRule::Opening);
     let (position, width, height) = match toolbar.filter(|_| adjusted && rescaled.is_none()) {
+        // The work-area clamp alone brought an opening palette inside, so the rule kept it there:
+        // its title strip still clears Main the rule's way, preferring a whole frame with the strip
+        // above Main to a clipped one below it.
+        Some(toolbar) if opening => (
+            panel_window_frame::fixed_position_clear_of_toolbar(
+                clamped,
+                (width, height),
+                monitor.work_area,
+                toolbar,
+            ),
+            width,
+            height,
+        ),
         Some(toolbar) => {
             let (position, width, height, _) = toolset_fit::frame_clear_of_toolbar(
                 clamped,
@@ -14558,15 +14594,18 @@ fn persist_toolset_position<R: Runtime>(
     if toolset_layout_writes_suspended() {
         return Ok(());
     }
-    // Until the writer has saved it, a content fit reads this position from memory
-    // (saved_toolset_state). The writer is serial, so the mark clears after the save.
-    let queued = toolset_fit::QueuedPosition {
-        x: position.x,
-        y: position.y,
-        scale: position_scale,
-    };
-    let token = toolset_fit::with_queued_positions(|queued_positions| {
-        queued_positions.queue(&toolset_id, queued)
+    // Until the writer has saved it, a Windows content fit reads this position from memory
+    // (content_fit_saved_toolset_state). The writer is serial, so the mark clears after the save.
+    // Other platforms queue the write alone, as before.
+    let token = cfg!(windows).then(|| {
+        let queued = toolset_fit::QueuedPosition {
+            x: position.x,
+            y: position.y,
+            scale: position_scale,
+        };
+        toolset_fit::with_queued_positions(|queued_positions| {
+            queued_positions.queue(&toolset_id, queued)
+        })
     });
     let written_id = toolset_id.clone();
     let result = queue_toolset_layout_update(app, move |layout_state| {
@@ -14575,18 +14614,20 @@ fn persist_toolset_position<R: Runtime>(
         state.y = Some(position.y);
         state.position_scale = position_scale;
     });
-    let mark_written = move || {
-        toolset_fit::with_queued_positions(|queued_positions| {
-            queued_positions.written(&written_id, token)
-        })
-    };
-    // A write that could not be queued, or a mark that could not follow it, clears at once.
-    let tracked = result.is_ok()
-        && LAYOUT_POSITION_WRITER
-            .dispatch(mark_written.clone())
-            .is_ok();
-    if !tracked {
-        mark_written();
+    if let Some(token) = token {
+        let mark_written = move || {
+            toolset_fit::with_queued_positions(|queued_positions| {
+                queued_positions.written(&written_id, token)
+            })
+        };
+        // A write that could not be queued, or a mark that could not follow it, clears at once.
+        let tracked = result.is_ok()
+            && LAYOUT_POSITION_WRITER
+                .dispatch(mark_written.clone())
+                .is_ok();
+        if !tracked {
+            mark_written();
+        }
     }
     result
 }
@@ -16326,6 +16367,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_windows_content_fit_reads_a_queued_drag() {
+        let queued = toolset_fit::QueuedPosition {
+            x: 640.0,
+            y: 480.0,
+            scale: Some(2.0),
+        };
+        assert_eq!(
+            content_fit_queued_position(Some(queued), true),
+            Some(queued)
+        );
+        // macOS and Linux content fits read the file as before.
+        assert_eq!(content_fit_queued_position(Some(queued), false), None);
+        assert_eq!(content_fit_queued_position(None, true), None);
+        let saved = PersistedToolsetState {
+            x: Some(100.0),
+            y: Some(200.0),
+            position_scale: None,
+            width: None,
+            height: None,
+        };
+        let state = saved_state_with_queued_position(
+            Some(saved),
+            content_fit_queued_position(Some(queued), false),
+        )
+        .unwrap();
+        assert_eq!((state.x, state.y), (Some(100.0), Some(200.0)));
+    }
+
+    #[test]
     fn a_queued_drag_replaces_the_saved_position_a_fit_returns_to() {
         let saved = PersistedToolsetState {
             x: Some(100.0),
@@ -16588,6 +16658,47 @@ mod tests {
             );
         remember_windows_creation_fit(memory, label, placement, adjusted, saved, kept_inside_from);
         placement
+    }
+
+    #[test]
+    fn an_opening_toolbar_the_work_area_clamp_brings_inside_takes_the_whole_fit_with_its_grip_above_main(
+    ) {
+        // win-toolbar-fit-edge-cases (Sol, round 2): a 641 x 900 toolbar opening at (-30, 132) on a
+        // 1920 x 1032 work area (scale 1), Main at y 125-200. The work-area clamp alone moves it to
+        // (0, 132), fully inside, so the opening rule keeps that spot; its title strip is still
+        // under Main. Below Main (y 200) it would run 68 points past the work area; y 103 holds it
+        // whole with its 22-point grip rail ending at Main's top.
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1920, 1080),
+            },
+            scale: 1.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1920.0, 1032.0),
+        };
+        let main = ScreenRect::new(0.0, 125.0, 1920.0, 75.0);
+        let clamp = |rule| {
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical((-30, 132), 1.0),
+                (641.0, 900.0),
+                false,
+                std::slice::from_ref(&monitor),
+                &monitor,
+                Some(main),
+                rule,
+            )
+        };
+        let (placement, adjusted, kept_inside_from) =
+            clamp(Some(panel_window_frame::InsideRule::Opening));
+        assert_eq!(placement.position, (0, 103));
+        assert_eq!(placement.size, (641, 900));
+        assert!(adjusted);
+        assert_eq!(kept_inside_from, None);
+        // Without the opening rule (the recovery), the reachable-grip move below Main is unchanged.
+        let (placement, adjusted, _) = clamp(None);
+        assert_eq!(placement.position, (0, 200));
+        assert!(adjusted);
     }
 
     #[test]

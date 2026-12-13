@@ -441,12 +441,7 @@ pub(super) fn toolset_position_after_rescale(
     let start =
         logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
     let logical = |size: u32| f64::from(size) / scale;
-    let inside = |frame: &ScreenRect| {
-        frame.x >= area.x - RESCALE_INSIDE_TOLERANCE
-            && frame.y >= area.y - RESCALE_INSIDE_TOLERANCE
-            && frame.x + frame.width <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
-            && frame.y + frame.height <= area.y + area.height + RESCALE_INSIDE_TOLERANCE
-    };
+    let inside = |frame: &ScreenRect| frame_inside_area(frame, area);
     if let InsideRule::Rescaled(previous_size) = rule {
         if previous_size.0 == 0 || previous_size.1 == 0 {
             return None;
@@ -472,35 +467,55 @@ pub(super) fn toolset_position_after_rescale(
         y: fitted.y,
     };
     let fitted = match toolbar {
-        Some(toolbar) => {
-            let (cleared, _, _, _) = super::toolset_fit::frame_clear_of_toolbar(
-                fitted,
-                (width, height),
-                false,
-                area,
-                toolbar,
-                super::TOOLSET_TITLE_HEIGHT,
-                0.0,
-            );
-            // Only the title strip has to stay clear of Main. A spot below Main that clips the
-            // toolbar comes after one in the work area with the strip above Main.
-            if inside(&ScreenRect::new(cleared.x, cleared.y, width, height)) {
-                cleared
-            } else {
-                position_with_title_above_toolbar(
-                    fitted,
-                    (width, height),
-                    area,
-                    toolbar,
-                    super::TOOLSET_TITLE_HEIGHT,
-                )
-                .unwrap_or(cleared)
-            }
-        }
+        Some(toolbar) => fixed_position_clear_of_toolbar(fitted, (width, height), area, toolbar),
         None => fitted,
     };
     let moved = tauri::LogicalPosition::new(fitted.x, fitted.y).to_physical::<i32>(scale);
     ((moved.x, moved.y) != position).then_some((moved.x, moved.y))
+}
+
+/// Whether `frame` lies inside `area`, give or take [`RESCALE_INSIDE_TOLERANCE`].
+fn frame_inside_area(frame: &ScreenRect, area: ScreenRect) -> bool {
+    frame.x >= area.x - RESCALE_INSIDE_TOLERANCE
+        && frame.y >= area.y - RESCALE_INSIDE_TOLERANCE
+        && frame.x + frame.width <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
+        && frame.y + frame.height <= area.y + area.height + RESCALE_INSIDE_TOLERANCE
+}
+
+/// A fixed palette ChemDraft moved to `position` (logical, like `area` and `toolbar`), with its
+/// title strip kept out from under `toolbar` ([`super::toolset_fit::frame_clear_of_toolbar`]). Only
+/// the title strip has to stay clear of Main: a spot below Main that clips the palette comes after
+/// one in the work area with the strip above Main ([`position_with_title_above_toolbar`]). The keep-
+/// inside rule uses it, and so does the Windows opening clamp after a work-area clamp that already
+/// brought the palette inside (win-toolbar-fit-edge-cases).
+pub(super) fn fixed_position_clear_of_toolbar(
+    position: ToolsetWindowPosition,
+    size: (f64, f64),
+    area: ScreenRect,
+    toolbar: ScreenRect,
+) -> ToolsetWindowPosition {
+    let (width, height) = size;
+    let (cleared, _, _, _) = super::toolset_fit::frame_clear_of_toolbar(
+        position,
+        size,
+        false,
+        area,
+        toolbar,
+        super::TOOLSET_TITLE_HEIGHT,
+        0.0,
+    );
+    if frame_inside_area(&ScreenRect::new(cleared.x, cleared.y, width, height), area) {
+        cleared
+    } else {
+        position_with_title_above_toolbar(
+            position,
+            size,
+            area,
+            toolbar,
+            super::TOOLSET_TITLE_HEIGHT,
+        )
+        .unwrap_or(cleared)
+    }
 }
 
 /// A fixed palette's position inside `area` with its title strip (`title_height` high) above
@@ -518,13 +533,17 @@ fn position_with_title_above_toolbar(
     title_height: f64,
 ) -> Option<ToolsetWindowPosition> {
     let (width, height) = size;
-    if position.x < area.x || position.x + width > area.x + area.width {
+    // RESCALE_INSIDE_TOLERANCE absorbs physical rounding, as on a toolbar the fit pinned to the
+    // right edge at a fractional scale.
+    if position.x < area.x - RESCALE_INSIDE_TOLERANCE
+        || position.x + width > area.x + area.width + RESCALE_INSIDE_TOLERANCE
+    {
         return None;
     }
     let lowest = (toolbar.y - title_height).min(area.y + area.height - height);
-    (lowest >= area.y).then(|| ToolsetWindowPosition {
+    (lowest >= area.y - RESCALE_INSIDE_TOLERANCE).then(|| ToolsetWindowPosition {
         x: position.x,
-        y: position.y.clamp(area.y, lowest),
+        y: position.y.clamp(lowest.min(area.y), lowest),
     })
 }
 
@@ -1539,14 +1558,37 @@ mod tests {
         assert_eq!(place(200.0, 50.0, 900.0, main), Some((200.0, 50.0)));
         // Lowest whole fit capped by the work area's bottom.
         assert_eq!(place(200.0, 140.0, 950.0, main), Some((200.0, 82.0)));
-        // No whole fit, or a frame past the work area's side: none.
-        assert_eq!(place(200.0, 140.0, 1033.0, main), None);
+        // No whole fit (beyond the rounding tolerance), or a frame past the work area's side: none.
+        assert_eq!(place(200.0, 140.0, 1034.0, main), None);
         assert_eq!(place(1500.0, 140.0, 900.0, main), None);
         // Main at the work area's top: no room above it for the grip rail.
         assert_eq!(
             place(200.0, 140.0, 900.0, rect(0.0, 10.0, 1920.0, 75.0)),
             None
         );
+    }
+
+    #[test]
+    fn the_title_above_toolbar_position_allows_rounding_on_a_frame_the_fit_moved_left() {
+        // A toolbar the fit pinned to the right edge at a fractional scale: its logical frame,
+        // from rounded physical pixels, ends a fraction of a point past the work area.
+        let area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let main = rect(0.0, 125.0, 1920.0, 75.0);
+        let place = |x: f64, width: f64, height: f64| {
+            position_with_title_above_toolbar(
+                ToolsetWindowPosition { x, y: 140.0 },
+                (width, height),
+                area,
+                main,
+                22.0,
+            )
+            .map(|position| (position.x, position.y))
+        };
+        assert_eq!(place(1279.0, 641.5, 900.0), Some((1279.0, 103.0)));
+        // Half a point taller than the work area still counts as whole, at its top.
+        assert_eq!(place(200.0, 641.0, 1032.5), Some((200.0, -0.5)));
+        // A whole point past the edge is still too far.
+        assert_eq!(place(1279.0, 642.5, 900.0), None);
     }
 
     #[test]

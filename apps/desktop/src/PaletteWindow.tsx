@@ -737,6 +737,10 @@ export function PaletteWindow({
             if (pageRatio !== undefined) fittedRatioRef.current = pageRatio;
             resizeError = undefined;
           } catch (error) {
+            // A failed attempt (Windows: also a failed WebView2 bounds refresh) drops an earlier
+            // attempt's target, so a frame that settles to it later is not verified as fitted
+            // (win-toolbar-fit-edge-cases).
+            target = undefined;
             resizeError = String(error).replace(/\s+/g, " ");
           }
           if (disposed) return;

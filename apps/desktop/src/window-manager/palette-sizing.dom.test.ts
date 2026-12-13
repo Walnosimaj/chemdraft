@@ -177,7 +177,7 @@ describe("palette work-area sizing", () => {
     const plan = resize.split("fn plan_toolset_content_fit(")[1] ?? "";
     expect(plan).toMatch(/\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(source, content, scale, area, physical_size\);/);
     // A palette ChemDraft fitted to a smaller work area starts from its saved position (B9).
-    expect(resize).toMatch(/memory\s*\.fitted\s*\.then\(\|\| saved_toolset_state\(app, label\)\)/);
+    expect(resize).toMatch(/memory\s*\.fitted\s*\.then\(\|\| content_fit_saved_toolset_state\(app, label\)\)/);
     expect(resize.match(/let area = /g)).toHaveLength(1);
     const reopen = nativeSource.split("fn clamp_toolset_frame<")[1]!.split("fn toolset_frame_in_work_area")[0]!;
     expect(reopen).toMatch(/toolset_work_area_for_origin\([\s\S]*toolset_frame_in_work_area\(/);
@@ -1017,6 +1017,32 @@ describe("palette work-area sizing", () => {
         expect(error).toHaveBeenCalledExactlyOnceWith(
           "[palette-size] core.main failed to fit after 3 attempts (target 2041x94 physical px, live 1046x48 CSS px (webview))"
         );
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("never verifies an earlier Windows target after a later attempt's WebView2 refresh failed", async () => {
+      // win-toolbar-fit-edge-cases (Sol, round 2): the first attempt's frame has not settled when it
+      // is read back; the second attempt's frame change lands, but its WebView2 bounds refresh fails.
+      // The frame now matches the first attempt's target, which must not verify the fit: the page
+      // may still be clipped, so a third attempt runs.
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { live, settle, unmount } = await mountMain({
+        platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT,
+        measured: WINDOWS_MAIN_FIT, shouldApply: attempt => attempt > 1
+      });
+      const applyFrame = native.resize.getMockImplementation()!;
+      native.resize.mockImplementation((size: ToolsetWindowSize) => {
+        const target = applyFrame(size);
+        if (native.resize.mock.calls.length === 2) throw new Error("WebView2 bounds refresh failed");
+        return target;
+      });
+      try {
+        await settle();
+        expect(live()).toEqual({ width: 1633, height: 75 });
+        expect(native.resize).toHaveBeenCalledTimes(3);
+        expect(error).not.toHaveBeenCalled();
       } finally {
         await unmount();
       }
