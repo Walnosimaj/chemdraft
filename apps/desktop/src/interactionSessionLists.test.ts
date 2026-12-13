@@ -8,6 +8,7 @@ import {
   EXPECTED_FLUSH_BASE_SLOTS,
   EXPECTED_HANDLER_NAMES_SLOT,
   EXPECTED_HISTORY_HELD_GESTURES,
+  EXPECTED_HISTORY_NON_REGISTRY_TERMS,
   EXPECTED_HISTORY_REGION_TERMS,
   EXPECTED_HOVER_REHIT_BLOCKERS,
   EXPECTED_LOST_CAPTURE_CONDITIONS,
@@ -1017,6 +1018,10 @@ const isHoverFamilyTerm = (term: string): boolean =>
   term.endsWith(".current") && familyRefNames.has(term.slice(0, -".current".length));
 const HOVER_FAMILY_TERMS: readonly string[] = EXPECTED_HOVER_REHIT_BLOCKERS.filter(isHoverFamilyTerm);
 const HOVER_CALL_SITE_TERMS: string[] = EXPECTED_HOVER_REHIT_BLOCKERS.filter(term => !isHoverFamilyTerm(term));
+const HISTORY_GUARD_REGION_TERMS: readonly string[] = [
+  ...EXPECTED_HISTORY_REGION_TERMS,
+  ...EXPECTED_HISTORY_NON_REGISTRY_TERMS
+];
 
 // ── Frozen lists ───────────────────────────────────────────────────────────────────────────────────
 
@@ -1093,8 +1098,9 @@ describe("interaction session lists", () => {
     expect(extract.historyHeldGestures(corpus)).toEqual([...EXPECTED_HISTORY_HELD_GESTURES]);
   });
 
-  it("Undo and Redo also refuse while a marquee or lasso is dragging", () => {
-    expect(extract.historyRegionTerms(corpus)).toEqual([...EXPECTED_HISTORY_REGION_TERMS]);
+  it("Undo and Redo also refuse for drag regions, a table-column hold, and Spin 3D rotation", () => {
+    // R-HD-03b fix: the two non-registry holds are part of the history guard.
+    expect(extract.historyRegionTerms(corpus)).toEqual([...HISTORY_GUARD_REGION_TERMS]);
   });
 
   it("a lost capture defers to any of twenty gestures held on another pointer, and to the two Spin holds", () => {
@@ -1103,8 +1109,8 @@ describe("interaction session lists", () => {
     expect(extract.lostCaptureConditions(corpus)).toEqual(EXPECTED_LOST_CAPTURE_CONDITIONS);
   });
 
-  describe("polyline-finish-restores-undone-object defect, pinned", () => {
-    // F-path-draw-after-undo flips these, without adding pathArtDrawRef to snapshotDrags.
+  describe("polyline finish preserves an Undo made during the draw (R-HD-03b)", () => {
+    // R-HD-03b fix: both path kinds commit onto the live document; pathArtDrawRef stays outside snapshotDrags.
     it("snapshot slots not disarmed", () => {
       expect(extract.snapshotSlotsNotDisarmed(corpus)).toEqual([...EXPECTED_SNAPSHOT_SLOTS_NOT_DISARMED]);
     });
@@ -1128,9 +1134,9 @@ describe("interaction session lists", () => {
     });
   });
 
-  describe("mechanism-handle pointer cancel commits the preview, defect, pinned", () => {
-    // F-arrow-edit-cancel flips Cancel.
-    it("wires Cancel to the handler Up uses", () => {
+  describe("mechanism-handle pointer cancel restores the preview (R-HD-03b)", () => {
+    // R-HD-03b fix: Cancel uses the rollback handler rather than the release handler Up uses.
+    it("wires Cancel to cancelMechanismHandleDrag", () => {
       expect(extract.mechanismHandleWiring(corpus)).toEqual(EXPECTED_MECHANISM_HANDLE_WIRING);
     });
   });
@@ -1354,22 +1360,25 @@ describe("interaction session list extractors on mutated source", () => {
     expect(extract.snapshotSlotsNotDisarmed(mutated)).toEqual(["pathArtDrawRef"]);
   });
 
-  it("notices a bezier commit that builds from the live document", () => {
+  it("notices a bezier commit that rebuilds from the gesture's start document", () => {
+    // R-HD-03b regression fixture: reverting the bezier base must change the extracted expectation.
     const mutated = replaceOnce(corpus, "const finishNativePathArtDraw = useCallback(",
-      "nativeBezierPathDocument(draw.startDocument", "nativeBezierPathDocument(documentRef.current");
-    expect(extract.pathDrawCommitBases(mutated)).toEqual(["documentRef.current", "draw.startDocument"]);
-  });
-
-  it("notices a polyline commit that builds from the live document", () => {
-    const mutated = replaceOnce(corpus, "const finishNativePathArtDraw = useCallback(",
-      "nativePolylinePathDocument(draw.startDocument", "nativePolylinePathDocument(documentRef.current");
+      "nativeBezierPathDocument(documentRef.current", "nativeBezierPathDocument(draw.startDocument");
     expect(extract.pathDrawCommitBases(mutated)).toEqual(["draw.startDocument", "documentRef.current"]);
   });
 
-  it("notices Cancel wired to another handler", () => {
+  it("notices a polyline commit that rebuilds from the gesture's start document", () => {
+    // R-HD-03b regression fixture: reverting the polyline base must change the extracted expectation.
+    const mutated = replaceOnce(corpus, "const finishNativePathArtDraw = useCallback(",
+      "nativePolylinePathDocument(documentRef.current", "nativePolylinePathDocument(draw.startDocument");
+    expect(extract.pathDrawCommitBases(mutated)).toEqual(["documentRef.current", "draw.startDocument"]);
+  });
+
+  it("notices Cancel wired back to the release handler", () => {
+    // R-HD-03b regression fixture: reverting Cancel must change the extracted expectation.
     const mutated = replaceOnce(corpus, "const objectViewHandlers = useStableCallbacks(",
-      "onMechanismHandlePointerCancel: endMechanismHandleDrag,", "onMechanismHandlePointerCancel: cancelMechanismHandleDrag,");
-    expect(extract.mechanismHandleWiring(mutated)).toEqual({ ...EXPECTED_MECHANISM_HANDLE_WIRING, Cancel: "cancelMechanismHandleDrag" });
+      "onMechanismHandlePointerCancel: cancelMechanismHandleDrag,", "onMechanismHandlePointerCancel: endMechanismHandleDrag,");
+    expect(extract.mechanismHandleWiring(mutated)).toEqual({ ...EXPECTED_MECHANISM_HANDLE_WIRING, Cancel: "endMechanismHandleDrag" });
   });
 
   it("rejects a duplicated Down field", () => {
@@ -1437,9 +1446,10 @@ describe("interaction session list extractors on mutated source", () => {
   });
 
   it("reorders the Undo and Redo region terms", () => {
+    // R-HD-03b fix: the reordered expectation retains the table-column and Spin 3D terms.
     const mutated = replaceOnce(corpus, HISTORY,
       "selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging",
       "selectionLassoRef.current?.dragging || selectionMarqueeRef.current?.dragging");
-    expect(extract.historyRegionTerms(mutated)).toEqual(swapped(EXPECTED_HISTORY_REGION_TERMS, 0, 1));
+    expect(extract.historyRegionTerms(mutated)).toEqual(swapped(HISTORY_GUARD_REGION_TERMS, 0, 1));
   });
 });
