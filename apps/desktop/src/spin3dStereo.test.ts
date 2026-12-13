@@ -513,6 +513,7 @@ describe("Interactive 3D sidecar stereo rollback", () => {
     const requests = mockSidecar(request => {
       if (request?.type === "createSession") return [["embed", request.input.coords3dByAtomId!]];
       if (request?.type === "updateDrag") return [["drag", flipped], ["drag", flipped], ["drag", initial]];
+      if (request?.type === "endDrag") return [["settle", initial]];
       return [];
     });
     let session = await open(entry, alkene(82));
@@ -522,9 +523,12 @@ describe("Interactive 3D sidecar stereo rollback", () => {
     expect(engine3dDragStereoBlocked(session)).toBe(true);
     const warning = session.stereo?.warning;
     expect(warning?.reason).toContain("would change its Z geometry");
+    // Releasing the blocked pull restarts from the last valid frame and ends the drag there.
     session = await endEngine3dWorkspaceDrag(session, ids[3]);
     expect(session.stereo?.warning).toBe(warning);
-    expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag"]);
+    expect(session.coords3dByAtomId).toEqual(initial);
+    expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag", "createSession", "beginDrag", "endDrag"]);
+    expect(requests[3]).toMatchObject({ input: { coords3dByAtomId: initial } });
   });
 
   it("resumes the same gesture from the last valid frame after a single rejected tug", async () => {
