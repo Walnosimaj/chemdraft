@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import {
@@ -7,6 +6,7 @@ import {
 } from "./macos14Notice";
 import { setNativePromptProvider, type NativePromptOptions } from "./nativePrompt";
 import { MemoryStorage } from "./testSupport/memoryStorage";
+import { readMainWindowSources } from "./testSupport/mainWindowSources";
 
 describe("shouldShowMacos14Notice", () => {
   it.each([
@@ -156,7 +156,7 @@ describe("scheduleMacos14Notice", () => {
   });
 
   it("is started exactly once from the document window's startup", () => {
-    const source = readFileSync(new URL("./MainWindow.tsx", import.meta.url), "utf8");
+    const source = readMainWindowSources();
     expect(source.match(/scheduleMacos14Notice\(\)/g)).toHaveLength(1);
   });
 });
