@@ -390,6 +390,15 @@ Avogadro 3D module: dlmalloc
   Vendored in the repository at packages/avogadro3d-adapter/vendor/; not yet bundled into any build.
   Full license text: packages/avogadro3d-adapter/vendor/licenses/dlmalloc-NOTICE.txt
 
+Avogadro 3D module: Docker seccomp profile (build-time only)
+  .github/engine3d-module/seccomp-personality.json is derived from moby/profiles
+  seccomp/v0.3.0 seccomp/default.json (Docker's default seccomp profile, SHA-256
+  6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6), with one added
+  rule allowing personality(0x0040000).
+  Apache-2.0. Source: https://github.com/moby/profiles/tree/seccomp/v0.3.0
+  Used only by the wasm-build workflow to run the module's build containers; not part of
+  the module and not shipped in any build. License text: LICENSE (Apache License 2.0).
+
 --------------------------------------------------------------------------------
 Optional components downloaded only at the user's request
 --------------------------------------------------------------------------------

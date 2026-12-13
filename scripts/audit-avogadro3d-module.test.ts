@@ -4,6 +4,7 @@ import {
   activeSource,
   auditCmake,
   auditGeneratedOutputMarkers,
+  auditGlueFirstLine,
   matchesForbiddenPattern,
   probeModule
 } from "./audit-avogadro3d-module.mjs";
@@ -103,6 +104,16 @@ describe("Avogadro 3D generated module behavior probe", () => {
     return probeModule({ glue, wasm, handshakeLines: lines });
   }
 
+  // Rewrites what Engine3dSession.handle returns; `body` sees the original text as `output`.
+  function glueWithHandleOutput(body: string) {
+    const changedGlue = vendoredGlue.replace(
+      "var Module=moduleArg;",
+      `var Module=moduleArg;Module.onRuntimeInitialized=()=>{const proto=Module.Engine3dSession.prototype;const handle=proto.handle;proto.handle=function(line){const output=handle.call(this,line);${body}}};`
+    );
+    expect(changedGlue).not.toBe(vendoredGlue);
+    return changedGlue;
+  }
+
   it("passes all probe runs on the vendored files", async () => {
     expect(await probe()).toEqual([]);
   });
@@ -112,6 +123,7 @@ describe("Avogadro 3D generated module behavior probe", () => {
       if (self !== globalThis || location.href !== "https://app.example/worker.js" || typeof URL !== "function") {
         throw new Error("Missing ordinary worker globals");
       }
+      if (!(self instanceof WorkerGlobalScope)) throw new Error("self is not a WorkerGlobalScope");
       for (const name of ["process", "require", "module", "exports"]) {
         if (typeof globalThis[name] !== "undefined") throw new Error("Unexpected host global: " + name);
       }
@@ -175,12 +187,45 @@ describe("Avogadro 3D generated module behavior probe", () => {
     expect(failures).toContain("other.wasm");
   });
 
-  it("rejects credentialed cross-origin fetch options", async () => {
+  it("rejects credentials: include on the same-origin wasm fetch in both loader runs", async () => {
     const changedGlue = vendoredGlue.replaceAll('credentials:"same-origin"', 'credentials:"include"');
     expect(changedGlue).not.toBe(vendoredGlue);
     const failures = (await probe(changedGlue)).join("\n");
     expect(failures).toMatch(/Run B \(default loader\) fetch credentials must be "same-origin" or omitted; got "include"/);
     expect(failures).toMatch(/Run B \(fetch failure fallback\) fetch credentials/);
+  });
+
+  it("rejects a wasm fetch that is not a GET", async () => {
+    const changedGlue = vendoredGlue.replaceAll('{credentials:"same-origin"}', '{credentials:"same-origin",method:"POST"}');
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(default loader\) fetch method must be GET; got "POST"/);
+    expect(failures).toMatch(/Run B \(fetch failure fallback\) fetch method must be GET; got "POST"/);
+  });
+
+  it.each(['xhr.open("GET",url,true)', 'xhr.open("GET",url)'])("rejects an asynchronous XMLHttpRequest fallback: %s", async open => {
+    const changedGlue = vendoredGlue.replace('xhr.open("GET",url,false)', open);
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(
+      /Run B \(fetch failure fallback\) expected the XMLHttpRequest fallback to be synchronous with responseType "arraybuffer"; got async true/
+    );
+  });
+
+  it("rejects an XMLHttpRequest fallback without responseType arraybuffer", async () => {
+    const changedGlue = vendoredGlue.replace('xhr.responseType="arraybuffer";', "");
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(fetch failure fallback\) expected the XMLHttpRequest fallback to be synchronous .*responseType ""/);
+  });
+
+  it("rejects an XMLHttpRequest fallback with no fetch before it", async () => {
+    const changedGlue = vendoredGlue
+      .replace('var response=fetch(binaryFile,{credentials:"same-origin"});', "var response=Promise.reject(new Error(\"no streaming\"));")
+      .replace('var response=await fetch(url,{credentials:"same-origin"});', "var response={ok:false,status:503,url};");
+    expect(changedGlue).not.toBe(vendoredGlue);
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toMatch(/Run B \(fetch failure fallback\) expected a fetch GET of https:\/\/app\.example\/assets\/avogadro3d-a05f1250\.wasm before the XMLHttpRequest fallback/);
   });
 
   it("rejects a fallback that is not an XMLHttpRequest GET", async () => {
@@ -201,6 +246,25 @@ describe("Avogadro 3D generated module behavior probe", () => {
     const failures = (await probe(vendoredGlue, vendoredWasm, changedHandshake)).join("\n");
     expect(failures).toMatch(/Run A \(provided wasmBinary\) unsupported returned an error response/);
     expect(failures).toContain("handshake fixture is missing a ping request");
+  });
+
+  it.each([
+    ["a wrong", "3", 'm.protocolVersion=3;'],
+    ["a missing", "undefined", "delete m.protocolVersion;"]
+  ])("rejects %s protocolVersion in a handshake output line", async (_name, shown, change) => {
+    const changedGlue = glueWithHandleOutput(
+      `return output.split("\\n").map(l=>{if(!l)return l;const m=JSON.parse(l);${change}return JSON.stringify(m)}).join("\\n");`
+    );
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toContain(`Run A (provided wasmBinary) createSession output has protocolVersion ${shown}; expected 2.`);
+  });
+
+  it("rejects a duplicated handshake response", async () => {
+    const changedGlue = glueWithHandleOutput(
+      'return output.split("\\n").filter(l=>l).flatMap(l=>JSON.parse(l).type==="response"?[l,l]:[l]).join("\\n")+"\\n";'
+    );
+    const failures = (await probe(changedGlue)).join("\n");
+    expect(failures).toContain("Run A (provided wasmBinary) ping returned 2 protocol responses; expected exactly one.");
   });
 
   it("rejects a removed allowlisted import function name", async () => {
@@ -239,6 +303,24 @@ describe("Avogadro 3D generated module behavior probe", () => {
 
     const failures = (await probe(vendoredGlue, sharedMemoryExport)).join("\n");
     expect(failures).toContain("Run C expected the exported memory's buffer not to be a SharedArrayBuffer.");
+  });
+});
+
+describe("Avogadro 3D glue first line", () => {
+  const glue = readFileSync(new URL("../packages/avogadro3d-adapter/vendor/avogadro3d.js", import.meta.url), "utf8");
+
+  it("passes the vendored glue, which starts with the initAvogadro3dModule declaration", () => {
+    expect(glue.startsWith("var initAvogadro3dModule = ")).toBe(true);
+    expect(auditGlueFirstLine(glue)).toEqual([]);
+  });
+
+  it.each([
+    ["a banner line before the declaration", `// banner\n${glue}`],
+    ["a renamed factory", glue.replace("var initAvogadro3dModule = ", "var initOtherModule = ")],
+    ["a let declaration", glue.replace("var initAvogadro3dModule = ", "let initAvogadro3dModule = ")]
+  ])("rejects %s", (_name, changedGlue) => {
+    expect(changedGlue).not.toBe(glue);
+    expect(auditGlueFirstLine(changedGlue).join("\n")).toMatch(/avogadro3d\.js must start with "var initAvogadro3dModule = "/);
   });
 });
 

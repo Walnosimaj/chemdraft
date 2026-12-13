@@ -112,6 +112,75 @@ describe.each(["macos", "windows"] as const)("script toggled at a collapsed care
     expect(runs()).toEqual([["H", "normal"], ["H", "subscript"], ["H", "normal"]]);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
+  // Word's rule (ChemDraft 1.2.5): typing takes the style of the letter to the LEFT of the caret.
+  it("types in the script of the letter to the left of the caret (H, x2, 2, Left, O)", async () => {
+    await h.mount("H", { width: 200, mode: "auto" });
+    await caretAtEnd();
+    await command("text.script.subscript");
+    await h.type("2");
+    expect(runs()).toEqual([["H", "normal"], ["2", "subscript"]]);
+    // Left of the 2: the letter to the left is the H, so the O is normal, not subscript.
+    await caretTo(1, "ArrowLeft");
+    await h.type("O");
+    expect(h.object().text).toBe("HO2");
+    expect(runs()).toEqual([["HO", "normal"], ["2", "subscript"]]);
+    // Right of the 2 (the end): the left letter is the subscript 2, so the next letter follows it.
+    await caretAtEnd();
+    await h.type("3");
+    expect(runs()).toEqual([["HO", "normal"], ["23", "subscript"]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("at offset 0 typing takes the style of the first letter", async () => {
+    await h.mount("H", { width: 200, mode: "auto" });
+    await caretAtEnd();
+    await command("text.script.subscript");
+    await h.type("2");
+    // Make the H itself subscript, then type before it.
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(0, 1);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    await command("text.script.subscript");
+    await caretTo(0, "Home");
+    await h.type("x");
+    expect(h.object().text).toBe("xH2");
+    expect(runs()).toEqual([["xH2", "subscript"]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("right after a line break typing takes the letter to the right, not the line above", async () => {
+    await h.mount("H", { width: 200, mode: "auto" });
+    await caretAtEnd();
+    await h.type("\n");
+    await command("text.script.subscript");
+    await h.type("2");
+    expect(h.object().text).toBe("H\n2");
+    // The caret goes back right after the line break, before the 2: the 2 is the right letter.
+    await caretTo(2, "ArrowLeft");
+    await h.type("x");
+    expect(h.object().text).toBe("H\nx2");
+    expect(runs()).toEqual([["H\n", "normal"], ["x2", "subscript"]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("a replacement keeps the style of the first replaced character", async () => {
+    await h.mount("H2O", { width: 200, mode: "auto" });
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(1, 2);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    await command("text.script.subscript");
+    // Select the subscript 2 and type over it.
+    await act(async () => {
+      const editor = h.editor();
+      editor.setSelectionRange(1, 2);
+      editor.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    await h.type("3");
+    expect(h.object().text).toBe("H3O");
+    expect(runs()).toEqual([["H", "normal"], ["3", "subscript"], ["O", "normal"]]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
   /** A native textarea undo or redo restores value and caret, then fires input with its type. */
   const nativeHistory = async (inputType: "historyUndo" | "historyRedo", value: string, caret: number) => {
     await act(async () => {

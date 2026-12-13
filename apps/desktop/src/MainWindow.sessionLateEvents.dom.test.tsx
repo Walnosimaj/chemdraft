@@ -7,7 +7,7 @@ import { activateDocumentTabCommandId } from "./commands";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { ALL_SESSION_DRIVERS, HELD_GESTURE_UNDO_STATUS, SESSION_PLATFORMS, sessionDriver,
   type SessionDriver, type SessionGesture, type SessionHost, type SessionPlatform } from "./testSupport/sessionDrivers";
-import { expectHeld, expectHistory, expectQuiet, expectReleased, expectSameChemistry, keyWitnessed, readState,
+import { expectHeld, expectQuiet, expectReleased, expectSameChemistry, keyWitnessed, readState,
   sendWitnessed, withSessionHost } from "./testSupport/sessionAssertions";
 
 beforeAll(async () => { installDomRdkitLoader(); await ensureRdkit(); });
@@ -174,7 +174,6 @@ function expectNoHistory(host: SessionHost) {
 
 function titleOf(driver: SessionDriver, platform: SessionPlatform) {
   const base = `${driver.id} on ${platform}: late move and up after Escape, a tab switch and pointercancel change nothing`;
-  if (driver.id === "mechanism-handle") return `${base} (arrow-handle-cancel-commits-curve, defect, pinned)`;
   if (READOUTS[driver.id]) return `${base} (readout-stays-after-cancelled-resize, defect, pinned)`;
   return base;
 }
@@ -182,7 +181,7 @@ function titleOf(driver: SessionDriver, platform: SessionPlatform) {
 describe("late pointer events after a held gesture ends", () => {
   ALL_SESSION_DRIVERS.forEach((driver, index) => {
     const platform = SESSION_PLATFORMS[index % 3];
-    // mechanism-handle: arrow-handle-cancel-commits-curve, fixed by F-arrow-edit-cancel.
+    // mechanism-handle: R-HD-03b fixes pointercancel to restore the start curve without a history entry.
     // rotate-molecule, rotate-graphic, resize-molecule, resize-graphic: readout-stays-after-cancelled-resize,
     // fixing package not yet assigned.
     it(titleOf(driver, platform), async () => {
@@ -244,21 +243,11 @@ describe("late pointer events after a held gesture ends", () => {
           expectNoHistory(host);
           return;
         }
-        // Pinned (arrow-handle-cancel-commits-curve; F-arrow-edit-cancel): the cancel commits as a release does.
-        driver.checkRelease(host, c.before.document, c.gesture);
-        const written = readState(host);
-        expect(written.dirty).toBe(true);
-        expect(written.canUndo).toBe(true);
-        ended(row, c, written, cancelCapture);
+        // R-HD-03b fix: pointercancel restores the start curve, keeps dirty state unchanged, and adds no Undo step.
+        ended(row, c, c.before, cancelCapture);
         await chemistry(row, row.pristine, true);
-        await late(row, c, written, cancelCapture, noOwner(row, 53));
-        const undo = driver.undoStatus;
-        const redo = driver.redoStatus;
-        expect(undo).toBeDefined();
-        expect(redo).toBeDefined();
-        if (undo === undefined || redo === undefined) throw new Error("Expected the driver's undo and redo statuses.");
-        const { stacks } = await expectHistory(host, { past: 1, future: 0, undo: [undo], redo: [redo] });
-        expect(stacks.past[0]).toEqual(c.before.document);
+        await late(row, c, c.before, cancelCapture, noOwner(row, 53));
+        expectNoHistory(host);
       });
     });
   });

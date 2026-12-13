@@ -2,7 +2,8 @@
 // Session flush during a held molecule rotate or resize. Pins which document and unsaved flag the
 // session autosave, the committed-quit flush and the prompted quit write while the gesture is held,
 // that the prompted quit runs the tab cleanup before its write and the committed quit does not, and
-// what a late pointer-up or pointercancel does after the quit lock. Defect rows pin today's behavior;
+// what a late pointer-up or pointercancel does after the quit lock. F-save-during-preview: every flush
+// during the hold writes the start document, never the live preview. Defect rows pin today's behavior;
 // a fix flips them on purpose. Nothing here reads source text.
 import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -59,7 +60,6 @@ const QUIT_LOCK_ERROR = "Quit is completing; the pending edit was not applied.";
 const CRASH_PROMPT = "Send a crash report?";
 const ROTATE_READOUT = '[data-rotate-readout="true"]';
 const RESIZE_READOUT = '[data-object-resize-readout="true"]';
-const DEFECT = "save-during-held-rotate-writes-preview, defect, pinned";
 
 type DriverId = "rotate-molecule" | "resize-molecule";
 type Which = "START" | "LIVE";
@@ -71,7 +71,7 @@ const EXPECTED: Readonly<Record<DriverId, {
   heldWrite: Which;
 }>> = {
   "rotate-molecule": { readout: ROTATE_READOUT, pressStatus: "Rotate selected molecule", releaseStatus: "Rotated selected molecule",
-    undo: "Undid last document change", redo: "Redid document change", heldWrite: "LIVE" },
+    undo: "Undid last document change", redo: "Redid document change", heldWrite: "START" },
   "resize-molecule": { readout: RESIZE_READOUT, pressStatus: "Resize selected molecule", releaseStatus: "Resized selected molecule",
     undo: "Undid Resize molecule", redo: "Redid Resize molecule", heldWrite: "START" }
 };
@@ -212,14 +212,13 @@ async function expectSaveRefused(row: Row) {
   expect(row.host.status()).toBe(status);
 }
 
-const title = (id: DriverId, name: string, rotateTitle?: string) =>
-  id === "rotate-molecule" && rotateTitle ? `rotate-molecule: ${rotateTitle}` : `${id}: ${name}`;
+const title = (id: DriverId, name: string) => `${id}: ${name}`;
 
 describe.each(SESSION_PLATFORMS)("session flush during a held rotate or resize (%s)", platform => {
   describe.each(["rotate-molecule", "resize-molecule"] as const)("%s", id => {
     const expected = EXPECTED[id];
 
-    it(title(id, "Autosave, then release", `autosave writes the live preview (${DEFECT})`), async () => {
+    it(title(id, "Autosave, then release"), async () => {
       await runRow(id, platform, true, async row => {
         const { host, gesture } = row;
         await advanceAutosave();
@@ -243,7 +242,7 @@ describe.each(SESSION_PLATFORMS)("session flush during a held rotate or resize (
       });
     });
 
-    it(title(id, "Autosave, then pointercancel", `autosave writes the live preview, then pointercancel (${DEFECT})`), async () => {
+    it(title(id, "Autosave, then pointercancel"), async () => {
       await runRow(id, platform, true, async row => {
         const { host, gesture } = row;
         await advanceAutosave();
@@ -278,9 +277,7 @@ describe.each(SESSION_PLATFORMS)("session flush during a held rotate or resize (
 
     for (const late of ["pointerup", "pointercancel"] as const) {
       const lateName = late === "pointerup" ? "late pointer-up" : "late pointercancel";
-      const committedTitle = id === "rotate-molecule"
-        ? `rotate-molecule: committed quit writes the live preview, then a ${lateName} throws (${DEFECT})`
-        : `resize-molecule: committed quit writes the start document, then a ${lateName} throws, defect, pinned`;
+      const committedTitle = `${id}: committed quit writes the start document, then a ${lateName} throws, defect, pinned`;
 
       it(committedTitle, async () => {
         await runRow(id, platform, true, async row => {
@@ -288,8 +285,7 @@ describe.each(SESSION_PLATFORMS)("session flush during a held rotate or resize (
           await act(async () => { await native.quitFlush!("committed", 42); });
           expect(native.quit).toHaveBeenCalledExactlyOnceWith(42);
           expect(native.saveSession).toHaveBeenCalledTimes(1);
-          expectWrite(row, native.saveSession.mock.calls[0],
-            { which: expected.heldWrite, dirty: expected.heldWrite === "LIVE", strict: true });
+          expectWrite(row, native.saveSession.mock.calls[0], { which: expected.heldWrite, dirty: false, strict: true });
           expect(row.ownerAtWrite).toEqual([host.page()]);
           expectHeld(host, 1, "page");
           expect(host.document().pages).toEqual(row.live.pages);
@@ -350,12 +346,12 @@ describe.each(SESSION_PLATFORMS)("session flush during a held rotate or resize (
 });
 
 describe("committed quit without a saved baseline (macos)", () => {
-  it(`rotate-molecule: committed quit without a saved baseline writes the live preview marked clean (${DEFECT})`, async () => {
+  it("rotate-molecule: committed quit without a saved baseline writes the start document", async () => {
     await runRow("rotate-molecule", "macos", false, async row => {
       await act(async () => { await native.quitFlush!("committed", 42); });
       expect(native.quit).toHaveBeenCalledExactlyOnceWith(42);
       expect(native.saveSession).toHaveBeenCalledTimes(1);
-      expectWrite(row, native.saveSession.mock.calls[0], { which: "LIVE", dirty: false, strict: true });
+      expectWrite(row, native.saveSession.mock.calls[0], { which: "START", dirty: false, strict: true });
       expect(row.ownerAtWrite).toEqual([row.host.page()]);
       await expectSaveRefused(row);
     });

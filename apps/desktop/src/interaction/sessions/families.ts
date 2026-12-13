@@ -176,21 +176,56 @@ export const HISTORY_NAVIGATION_ORDER: readonly SessionFamilyId[] = Object.freez
 ]);
 
 /**
- * The `??` chain whose dragging gesture a session flush writes from its start document.
- * Save, session flush, or quit can persist a live drag preview, defect, pinned (F-save-during-preview):
- * only a dragging resize or part writes its start document.
+ * The `??` chain whose gesture Save, the session flush, autosave, export and quit write from its start
+ * document (the drawing from before the gesture began) instead of the live preview it installed in the
+ * document (F-save-during-preview): every family that previews into the document from a start
+ * document. Typed and hover previews first, as in the tab rollback; then resize before part-drag, so an
+ * active resize that has not crossed its threshold still hides a part (the caller's `notPreviewing`
+ * names those two below their threshold, where the live document is the truth).
  */
 export const FLUSH_BASE_ORDER: readonly SessionFamilyId[] = Object.freeze([
+  "rotation-entry",
+  "resize-entry",
+  "art-style-preview",
+  "inspector-preview",
   "resize",
-  "part-drag"
+  "part-drag",
+  "placement",
+  "bond-edit",
+  "corner-radius",
+  "path-edit",
+  "marker",
+  "gradient",
+  "mechanism-handle",
+  "rotate",
+  "tilt",
+  "group-transform",
+  "text-resize"
 ]);
 
 /**
- * The only slot whose start document quit compares unsaved changes against. This is quit's
+ * The slots whose start document quit compares unsaved changes against, the same families in the same
+ * order as the flush selection: a preview the flush does not write is not unsaved work. This is quit's
  * unsaved-comparison baseline only; the document quit writes comes from the flush selection above.
  */
 export const QUIT_UNSAVED_BASELINE_ORDER: readonly SessionFamilyId[] = Object.freeze([
-  "resize"
+  "rotation-entry",
+  "resize-entry",
+  "art-style-preview",
+  "inspector-preview",
+  "resize",
+  "part-drag",
+  "placement",
+  "bond-edit",
+  "corner-radius",
+  "path-edit",
+  "marker",
+  "gradient",
+  "mechanism-handle",
+  "rotate",
+  "tilt",
+  "group-transform",
+  "text-resize"
 ]);
 
 // ── Traits ─────────────────────────────────────────────────────────────────────────────────────────
@@ -217,10 +252,10 @@ function freezeTraitRecords<T extends Record<SessionFamilyId, SessionTraits>>(ta
  * Known gaps, kept as they are and pinned by interactionSessionLists.expected.ts:
  * - path-art is not a snapshot drag (polyline-finish-restores-undone-object defect, pinned). A path
  *   draw has no pointerId, so a disarm could not release it; the tab cleanup clears it directly.
- * - Save, session flush, or quit can persist a live drag preview, defect, pinned
- *   (F-save-during-preview): only a dragging resize or part writes its start document
- *   (flushStartWhilePreviewing), and quit's unsaved-comparison baseline is resize alone
- *   (quitUnsavedBaseline).
+ * - Save, session flush, autosave and quit write the start document of every family that previews into
+ *   the document from one (flushStartWhilePreviewing, F-save-during-preview), and quit compares unsaved
+ *   changes against the same start documents (quitUnsavedBaseline). Object drags (an overlay preview)
+ *   and freehand (a DOM preview) install no document preview and stay out.
  * - The modifier hint, Escape, pointer cancel, mechanism-handle, and dispatch chains are not
  *   flattened into traits; they stay hand-written at their call sites. There is no modifier-hint trait.
  * - The Undo / Redo guard keeps its region terms (historyNavigationWhenDragging), the lost-capture
@@ -244,7 +279,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "bond-edit": {
@@ -252,16 +287,17 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
-  // part-drag: a dragging part writes its start document on a session flush (F-save-during-preview).
+  // part-drag: a dragging part writes its start document on a session flush (F-save-during-preview);
+  // below the threshold the caller's notPreviewing keeps the live document, where an edit may be made.
   "part-drag": {
     snapshotDrag: true, rollbackOnTabSwitch: true, pointer: true,
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
-    flushStartWhilePreviewing: true, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   // object-drag: attached condition labels use page and retained moves use an overlay; css is not proof of an installed document preview.
@@ -278,7 +314,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "path-edit": {
@@ -286,7 +322,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "marker": {
@@ -294,7 +330,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "gradient": {
@@ -302,7 +338,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "freehand": {
@@ -334,7 +370,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "bezier-node": {
@@ -351,7 +387,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   // tilt: spin3dModel uses page instead of document; this value is not proof of an installed document preview.
@@ -360,10 +396,9 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
-  // resize: the only slot that is both a flush base and quit's unsaved-comparison baseline.
   "resize": {
     snapshotDrag: true, rollbackOnTabSwitch: true, pointer: true,
     blocksForeignWrites: true, holdsHover: true,
@@ -377,7 +412,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "text-resize": {
@@ -385,7 +420,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   // marquee: a bare press holds nothing; only a dragging marquee blocks Undo / Redo.
@@ -421,7 +456,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "undefined", preview: "document"
   },
   "resize-entry": {
@@ -429,7 +464,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "undefined", preview: "document"
   },
   "art-style-preview": {
@@ -437,7 +472,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "inspector-preview": {
@@ -445,7 +480,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksForeignWrites: true, holdsHover: true,
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
-    flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
     idle: "null", preview: "document"
   },
   "style-override-prompt": {

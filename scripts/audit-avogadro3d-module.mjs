@@ -133,6 +133,21 @@ const workerOrigin = "https://app.example";
 const workerUrl = `${workerOrigin}/worker.js`;
 const defaultWasmUrl = `${workerOrigin}/assets/avogadro3d-a05f1250.wasm`;
 const requiredHandshakeTypes = ["createSession", "ping", "commit", "dispose"];
+const expectedProtocolVersion = 2;
+// A-06's Vite wrapper appends an export after the glue and depends on this declaration.
+const requiredGlueFirstLinePrefix = "var initAvogadro3dModule = ";
+
+export function auditGlueFirstLine(glue) {
+  const firstLine = glue.split(/\r?\n/, 1)[0];
+  if (firstLine.startsWith(requiredGlueFirstLinePrefix)) return [];
+  return [
+    `avogadro3d.js must start with ${JSON.stringify(requiredGlueFirstLinePrefix)} (A-06's Vite wrapper depends on it); its first line is ${JSON.stringify(firstLine.slice(0, 80))}.`
+  ];
+}
+
+function upperMethod(method) {
+  return typeof method === "string" ? method.toUpperCase() : method;
+}
 
 function createWorkerContext(wasm, { failFetch = false } = {}) {
   const context = vm.createContext(
@@ -166,13 +181,21 @@ function createWorkerContext(wasm, { failFetch = false } = {}) {
 
       class WorkerGlobalScope {}
       class XMLHttpRequest {
-        open(method, url) {
+        constructor() {
+          this.responseType = "";
+        }
+
+        open(method, url, ...rest) {
           this.method = method;
           this.url = url;
+          // open(method, url) is asynchronous; an explicit third argument is converted to a boolean.
+          this.async = rest.length === 0 ? true : Boolean(rest[0]);
         }
 
         send() {
-          record("XMLHttpRequest", this.url, { method: this.method });
+          // The probe checks the recorded async flag and responseType; the bytes are supplied either way
+          // so a nonconforming loader fails that check instead of an unawaited Emscripten abort.
+          record("XMLHttpRequest", this.url, { method: this.method, async: this.async, responseType: this.responseType });
           this.response = wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
         }
       }
@@ -195,12 +218,19 @@ function createWorkerContext(wasm, { failFetch = false } = {}) {
         }
       }
 
+      // As in a worker, the global object is a WorkerGlobalScope: self instanceof WorkerGlobalScope.
+      Object.setPrototypeOf(WorkerGlobalScope.prototype, Object.getPrototypeOf(globalThis));
+      Object.setPrototypeOf(globalThis, WorkerGlobalScope.prototype);
       globalThis.self = globalThis;
       globalThis.location = new URL(${JSON.stringify(workerUrl)});
       globalThis.WorkerGlobalScope = WorkerGlobalScope;
       globalThis.console = { log() {}, error() {}, warn() {} };
-      globalThis.fetch = (url, options) => {
-        record("fetch", url, { options });
+      globalThis.fetch = (input, options) => {
+        const isRequestLike = input !== null && typeof input === "object" && typeof input.url === "string";
+        const url = isRequestLike ? input.url : input;
+        // The effective method: the init's method, else a Request-like input's, else GET.
+        const method = options?.method ?? (isRequestLike && typeof input.method === "string" ? input.method : "GET");
+        record("fetch", url, { options, method });
         return Promise.resolve(response());
       };
       globalThis.XMLHttpRequest = XMLHttpRequest;
@@ -327,11 +357,16 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
       for (const line of activeHandshakeLines) {
         const request = JSON.parse(line);
         handshakeRequestTypes.add(request.type);
-        let sawResponse = false;
+        let responseCount = 0;
         for (const responseLine of session.handle(line).split(/\r?\n/).filter(responseLine => responseLine.trim() !== "")) {
           const message = JSON.parse(responseLine);
+          if (message.protocolVersion !== expectedProtocolVersion) {
+            failures.push(
+              `Run A (provided wasmBinary) ${request.type} output has protocolVersion ${JSON.stringify(message.protocolVersion)}; expected ${expectedProtocolVersion}.`
+            );
+          }
           if (message.type !== "response") continue;
-          sawResponse = true;
+          responseCount += 1;
           if (message.requestId !== request.requestId) {
             failures.push(
               `Run A (provided wasmBinary) ${request.type} response requestId ${JSON.stringify(message.requestId)} does not match ${JSON.stringify(request.requestId)}.`
@@ -345,7 +380,11 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
             successfulHandshakeTypes.add(request.type);
           }
         }
-        if (!sawResponse) failures.push(`Run A (provided wasmBinary) ${request.type} returned no protocol response.`);
+        if (responseCount === 0) {
+          failures.push(`Run A (provided wasmBinary) ${request.type} returned no protocol response.`);
+        } else if (responseCount !== 1) {
+          failures.push(`Run A (provided wasmBinary) ${request.type} returned ${responseCount} protocol responses; expected exactly one.`);
+        }
       }
       session.takeDiagnostics();
       JSON.parse(Module.buildInfo());
@@ -397,6 +436,9 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
       if (credentials !== undefined && credentials !== "same-origin") {
         failures.push(`${run} fetch credentials must be "same-origin" or omitted; got ${JSON.stringify(credentials)}.`);
       }
+      if (upperMethod(request.method) !== "GET") {
+        failures.push(`${run} fetch method must be GET; got ${JSON.stringify(request.method)}.`);
+      }
     }
 
     if (!failFetch) {
@@ -412,12 +454,26 @@ export async function probeModule({ glue, wasm, handshakeLines }) {
       if (
         fallbackRequests.length !== 1 ||
         fallbackRequests[0].kind !== "XMLHttpRequest" ||
-        fallbackRequests[0].method !== "GET" ||
+        upperMethod(fallbackRequests[0].method) !== "GET" ||
         fallbackRequests[0].url !== defaultWasmUrl
       ) {
         failures.push(
           `${run} expected exactly one XMLHttpRequest GET fallback to ${defaultWasmUrl} and no other non-fetch requests; observed ${requestList(fallbackRequests) || "none"}.`
         );
+      } else {
+        const fallback = fallbackRequests[0];
+        if (fallback.async !== false || fallback.responseType !== "arraybuffer") {
+          failures.push(
+            `${run} expected the XMLHttpRequest fallback to be synchronous with responseType "arraybuffer"; got async ${JSON.stringify(fallback.async)}, responseType ${JSON.stringify(fallback.responseType)}.`
+          );
+        }
+        const fallbackIndex = loader.requests.indexOf(fallback);
+        const fetchedFirst = loader.requests
+          .slice(0, fallbackIndex)
+          .some(request => request.kind === "fetch" && request.url === defaultWasmUrl && upperMethod(request.method) === "GET");
+        if (!fetchedFirst) {
+          failures.push(`${run} expected a fetch GET of ${defaultWasmUrl} before the XMLHttpRequest fallback; observed ${requestList(loader.requests)}.`);
+        }
       }
     }
   }
@@ -461,6 +517,7 @@ async function audit() {
 
   failures.push(...auditCmake(cmake));
   failures.push(...auditGeneratedOutputMarkers(glue));
+  if (glue) failures.push(...auditGlueFirstLine(glue));
 
   let wasm;
   try {
