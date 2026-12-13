@@ -113,10 +113,11 @@ tar -xzf _wasm/cmake-3.31.6-linux-x86_64.tar.gz -C _wasm && mv _wasm/cmake-3.31.
 printf '{"type":"commonjs"}\n' > _wasm/package.json
 ```
 
-In the image (`docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src <image> bash -euo pipefail -c …`,
-which hands `_wasm/` back to the runner user when it exits):
+In the image, under `setarch -R` (see [Reproducibility](#reproducibility) for the exact
+`docker run`; the job's script also hands `_wasm/` back to the runner user when it exits):
 
 ```sh
+# Fails unless /proc/self/personality has ADDR_NO_RANDOMIZE (0x0040000) set.
 git config --global --add safe.directory '*'   # avogadrolibs' version reads its HEAD commit
 export PATH="/src/_wasm/cmake/bin:$PATH"
 command -v ninja || { apt-get -qq update && apt-get -qq install -y --no-install-recommends ninja-build; }
@@ -144,15 +145,19 @@ emcmake cmake -S _wasm/avogadrolibs/tests/wasm -B _wasm/build-smoke -G Ninja -DC
   -DCMAKE_CXX_FLAGS=-fwasm-exceptions -DCMAKE_EXE_LINKER_FLAGS=-fwasm-exceptions
 cmake --build _wasm/build-smoke && node _wasm/build-smoke/smoke.js
 
-# The module, twice, from clean folders.
-for dir in build-module build-module-2; do
-  emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B _wasm/$dir -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
-    -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=5153158525a7752c309925001d7bf6ac63154c58 \
-    -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
-  cmake --build _wasm/$dir 2>&1 | tee _wasm/$dir.log
-done
+# The module.
+emcmake cmake -S packages/avogadro3d-adapter/vendor/cmake -B _wasm/build-module -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_PREFIX_PATH=$STAGE;$EIGEN" "-DCMAKE_FIND_ROOT_PATH=$STAGE;$EIGEN" \
+  -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT=5153158525a7752c309925001d7bf6ac63154c58 \
+  -DCMAKE_EXE_LINKER_FLAGS=-Wl,--trace
+cmake --build _wasm/build-module 2>&1 | tee _wasm/build-module.log
 ```
+
+Back on the runner, `_wasm/info/link-map.txt` is written from that log: wasm-ld's `--trace` lines,
+then a line naming the glue. The job runs the whole image part twice, each time in its own
+`docker run` with every build folder (`eigen-build`, `eigen`, `build-avo`, `stage`, `build-smoke`,
+`build-module`, `info`) new: the first build is moved to `_wasm/first/`, and the second, built at
+the same paths (the link map records them), is the one checked and uploaded.
 
 `CMAKE_C_FLAGS` is the one addition to upstream's configure besides the exception and Eigen
 flags. Some of avogadrolibs' third-party code is C, and CMake appends the C compiler's implicit
@@ -163,8 +168,8 @@ and the link fails with duplicate symbols against the exception-enabled runtime
 
 The job then checks, uploads, and fails on any of these:
 
-1. **Two links.** `avogadro3d.js` and `avogadro3d.wasm` from `_wasm/build-module` and
-   `_wasm/build-module-2` must have equal SHA-256 (`The two links of the module differ.`).
+1. **Two builds.** `avogadro3d.wasm`, `avogadro3d.js` and `link-map.txt` from the first and
+   second builds must have equal SHA-256 (`The two builds of the module differ: <file> …`).
 2. **Handshake.** In the image's node, the glue is loaded with `createRequire`,
    `await initAvogadro3dModule({ wasmBinary })` is called, and each line of
    `scripts/fixtures/engine3d-conformance/inputs/handshake.jsonl` (the ethanol createSession,
@@ -179,7 +184,7 @@ The job then checks, uploads, and fails on any of these:
    A file is `exnref` if an instruction line starts with `try_table`, `legacy` if one starts
    with `try` (names and strings do not count), else `none`. All three must be the same kind.
 4. **Artifact.** `_wasm/artifact/` holds `avogadro3d.js`, `avogadro3d.wasm`, their `.sha256`
-   files, `link-map.txt` (wasm-ld's `--trace` lines from the first link, then a line naming the
+   files, `link-map.txt` (wasm-ld's `--trace` lines from the second build, then a line naming the
    glue) and `build-manifest.json` (sources, image, tool versions, flags, exception kind,
    hashes, run id). It is uploaded as `avogadro3d-wasm` on every run that gets as far as
    linking, whatever the hashes.
@@ -190,6 +195,41 @@ The job then checks, uploads, and fails on any of these:
 characters long (`string(LENGTH …)`), then match `^[0-9a-f]+$`; anything else is a
 `FATAL_ERROR`. CMake's regular expressions have no counted repetition, so a `{40}` pattern
 would refuse every valid pin.
+
+## Reproducibility
+
+Two builds from the same inputs did not always give the same `avogadro3d.wasm`. Experiments found
+`main.cpp.o` and every `wasm-opt` step deterministic, and four avogadrolibs objects (`avogadro/core`
+`molecule.cpp.o`, `slaterset.cpp.o`, `internalcoordinates.cpp.o` and `avogadro/calc`
+`energyoptimizer.cpp.o`) compiling to two to four different outputs in six compiles under every
+flag tried. With ASLR disabled for the compiler they compiled to one output: clang's output for
+these objects depends on where ASLR places its memory.
+
+So every compile and link runs under `setarch "$(uname -m)" -R` in the emsdk container, which sets
+`ADDR_NO_RANDOMIZE` in the personality every process in the container inherits; no compiler, linker
+or optimizer flag changes. That needs the `personality(0x0040000)` system call, which Docker's
+default seccomp profile refuses (it allows `personality` only with 0x0, 0x8, 0x20000, 0x20008 and
+0xffffffff). Rather than `seccomp=unconfined`, the build containers run with
+`.github/engine3d-module/seccomp-personality.json`: Docker's default profile
+(`moby/profiles` `seccomp/v0.3.0`, the one docker-v29 builds in) plus one rule allowing
+`personality(0x0040000)`, and nothing else. The job checks that against the upstream file (SHA-256
+`6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6`) on every run.
+
+To reproduce one build locally (an x86_64 Linux Docker host; after the runner steps above, with
+`build-in-image.sh` holding the image commands of the recipe), from the checkout:
+
+```sh
+docker run --rm --security-opt seccomp=.github/engine3d-module/seccomp-personality.json \
+  -v "$PWD:/src" -w /src -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+  -e PINNED_EIGEN_VERSION=5.0.1 -e PINNED_AVOGADROLIBS_COMMIT=5153158525a7752c309925001d7bf6ac63154c58 \
+  -e LIBRARY_FLAGS="-fwasm-exceptions -DEIGEN_MPL2_ONLY -ffile-prefix-map=/src=." \
+  -e BUILD_SCRIPT="$(cat build-in-image.sh)" \
+  emscripten/emsdk@sha256:8acec700a48dbff5250afc1e3ee545b7c002b689043ee82c277de6481a237fd7 \
+  bash -euo pipefail -c 'exec setarch "$(uname -m)" -R bash -euo pipefail -c "$BUILD_SCRIPT"'
+```
+
+Run it twice, moving `_wasm/`'s build folders aside in between, and compare the outputs with
+`sha256sum`.
 
 ## Flags and why
 
@@ -228,7 +268,7 @@ Link: `-O3 -fwasm-exceptions --bind -sMODULARIZE=1 -sEXPORT_NAME=initAvogadro3dM
   from its environment.
 - The link needed no `--no-entry`: Emscripten links a module without `main` as it is.
 - `-ffile-prefix-map` keeps checkout paths out of the output. Together with the pinned image
-  and sources, that lets two links from different folders give the same bytes.
+  and sources and ASLR off (see Reproducibility), that lets two builds give the same bytes.
 
 ## Licenses
 
