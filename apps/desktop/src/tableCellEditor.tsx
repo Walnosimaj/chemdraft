@@ -357,9 +357,26 @@ export interface TableColumnHold {
   cancel(): void;
 }
 
+/** A table that is neither a column drag's press table nor one of its own previews: something else wrote it. */
+function foreignTo(start: { table: TableObject; previews: WeakSet<TableObject> }, candidate: TableObject): boolean {
+  return candidate !== start.table && !start.previews.has(candidate);
+}
+
 /** Six screen pixels wide regardless of zoom; the handle follows the same stored pivot as SVG. */
-export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold }: {
-  table: TableObject; scale: number;
+export function TableColumnResizers({ table, documentTable = table, readDocumentTable, scale, onPreview, onCommit, onHold }: {
+  /** The table shown: this drag's preview while one shows, else the document's table. */
+  table: TableObject;
+  /**
+   * The document's own table (the live document, never a preview); `table` when omitted. The drag's guard reads
+   * this, since the shown table hides a write to the document's table while a preview is displayed.
+   */
+  documentTable?: TableObject;
+  /**
+   * Reads the document's table from the live document at the moment of the call (undefined when it is gone), so
+   * a release checks a write that has landed but not rendered yet. Without it the release reads `documentTable`.
+   */
+  readDocumentTable?(): TableObject | undefined;
+  scale: number;
   onPreview(table: TableObject | undefined): void;
   onCommit(table: TableObject, label: string): void;
   /** The press is held (a hold), or no longer is (undefined). */
@@ -374,7 +391,8 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
     if (previewFrame.current !== undefined) window.cancelAnimationFrame(previewFrame.current);
     previewFrame.current = undefined;
   };
-  const latest = useRef({ onPreview, onCommit, onHold }); latest.current = { onPreview, onCommit, onHold };
+  const latest = useRef({ onPreview, onCommit, onHold, readDocumentTable, documentTable });
+  latest.current = { onPreview, onCommit, onHold, readDocumentTable, documentTable };
   /** Ends the held drag `start` (the current one when omitted) with nothing committed. False when it is not held. */
   const endDrag = useRef((start?: ColumnDrag): boolean => {
     if (!drag.current || (start && drag.current !== start)) return false;
@@ -410,6 +428,10 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
       if (!start || event.pointerId !== start.pointerId) return;
       if (event.type === "pointerup") move(event);
       endDrag(start);
+      // The document's table changed under the drag and the guard below has not run yet (the write landed in this
+      // same task, or its render has not committed): commit nothing.
+      const live = latest.current.readDocumentTable ? latest.current.readDocumentTable() : latest.current.documentTable;
+      if (!live || foreignTo(start, live)) { event.preventDefault(); event.stopPropagation(); return; }
       const originalWidth = start.table.columns.find(column => column.id === start.columnId)!.width;
       if (event.type === "pointerup" && start.px !== undefined &&
         (originalWidth.mode !== "fixed" || originalWidth.px !== start.px)) {
@@ -446,9 +468,13 @@ export function TableColumnResizers({ table, scale, onPreview, onCommit, onHold 
     // render commits in one scheduler task and this effect runs in a later one, so a frame of a fast-moving
     // mouse can hand out the next preview in between; this effect then sees the drag's previous preview, and
     // treating that as an outside change ended the drag mid-hold (table-column-drag-no-hold-windows).
+    // The DOCUMENT's table is checked, not only the one shown: while a preview shows, the shown table is the
+    // preview, so a write to the document's table that leaves the preview in place (an assistant or plugin write,
+    // a document replace) was invisible here and the release overwrote it from the stale table
+    // (table-column-guard-blind-during-preview). Ending the drag clears the preview and commits nothing.
     const start = drag.current;
-    if (start && table !== start.table && !start.previews.has(table)) endDrag();
-  }, [table, endDrag]);
+    if (start && (foreignTo(start, documentTable) || foreignTo(start, table))) endDrag();
+  }, [table, documentTable, endDrag]);
   const layout = planTableLayout(table);
   return <div style={{ position: "absolute", left: table.x * scale, top: table.y * scale,
     width: table.width * scale, height: table.height * scale, transform: `rotate(${table.rotation}deg)`,

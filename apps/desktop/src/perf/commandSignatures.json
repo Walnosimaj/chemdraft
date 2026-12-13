@@ -896,6 +896,14 @@
     "returnType": "Result<(), String>"
   },
   {
+    "file": "macos_version.rs",
+    "name": "macos_product_version",
+    "async": false,
+    "generics": "",
+    "parameters": "",
+    "returnType": "Option<MacosProductVersion>"
+  },
+  {
     "file": "monitor_query.rs",
     "name": "current_window_logical_work_area",
     "async": false,
