@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import { applyPatches, type ChemDraftDocument } from "@chemdraft/chem-core";
 import { setReactionArrowConditions } from "@chemdraft/document-workflow-core";
 import { cutDeleteFromCopiedDrawing } from "./documentWindow/clipboard/cutDeleteScope";
-import { createNativeArtLineGraphicObject, createPhase4Document, createSelectionClipboardPayload, selectDocumentObjects } from "./documentWorkflow";
+import {
+  createNativeArtLineGraphicObject, createPhase4Document, createSelectionClipboardPayload, insertNativeSingleBondMolecule,
+  selectDocumentObjects
+} from "./documentWorkflow";
 
 const CONDITIONS = { side: "above" as const, spans: [{ text: "80 °C", script: "normal" as const }] };
 
@@ -44,5 +47,34 @@ describe("cutDeleteFromCopiedDrawing", () => {
     expect(cutDeleteFromCopiedDrawing(copied, unlabelled, payload, [arrowId])).toBeUndefined();
     // The label as copied: deleted with its arrow.
     expect(ids(cutDeleteFromCopiedDrawing(copied, copied, payload, [arrowId])!)).toEqual([]);
+  });
+
+  it("refuses when a crossing override on a cut molecule's bond was added since the copy, and keeps it", () => {
+    let drawing = insertNativeSingleBondMolecule(createPhase4Document("Cut scope"), { x: 200, y: 200 });
+    drawing = insertNativeSingleBondMolecule(drawing, { x: 210, y: 210 });
+    const page = drawing.pages[0]!;
+    const [cut, kept] = page.objects.map(object => object as Extract<typeof object, { type: "molecule" }>);
+    const copied = selectDocumentObjects(drawing, page.id, [cut!.id]);
+    const payload = createSelectionClipboardPayload(copied)!;
+    const cutBond = { objectId: cut!.id, bondId: cut!.bonds[0]!.id };
+    const keptBond = { objectId: kept!.id, bondId: kept!.bonds[0]!.id };
+    const live = applyPatches(copied, [{ op: "setCrossingOverride", pageId: page.id, crossing: { bonds: [cutBond, keptBond], front: cutBond } }]);
+    expect(live.pages[0]!.crossings).toHaveLength(1);
+    expect(cutDeleteFromCopiedDrawing(copied, live, payload, [cut!.id])).toBeUndefined();
+    // Without the override, the same Cut goes ahead.
+    expect(ids(cutDeleteFromCopiedDrawing(copied, structuredClone(copied), payload, [cut!.id])!)).toEqual([kept!.id]);
+  });
+
+  it("deletes from the copy's page when the selection moved to another page of the document during the write", () => {
+    const { drawing: bare, arrowId } = arrowDrawing();
+    const labelled = setReactionArrowConditions(bare, arrowId, CONDITIONS);
+    const twoPages: ChemDraftDocument = { ...labelled, pages: [...labelled.pages, { ...labelled.pages[0]!, id: "page-2", objects: [], crossings: [] }] };
+    const copied = selectDocumentObjects(twoPages, twoPages.pages[0]!.id, [arrowId]);
+    const payload = createSelectionClipboardPayload(copied)!;
+    const live = applyPatches(copied, [{ op: "setSelection", pageId: "page-2", objectIds: [] }]);
+    const next = cutDeleteFromCopiedDrawing(copied, live, payload, [arrowId]);
+    expect(next).toBeDefined();
+    expect(ids(next!)).toEqual([]);
+    expect(next!.selection.pageId).toBe("page-2");
   });
 });
