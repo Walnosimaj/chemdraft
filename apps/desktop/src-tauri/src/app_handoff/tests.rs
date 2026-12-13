@@ -34,6 +34,7 @@ use std::{
 mod decisions;
 mod launch_race;
 mod parameters;
+mod real_companion;
 mod workspaces;
 
 // Companion tests share a process budget, including compilation of the stub executable.
