@@ -126,10 +126,15 @@ function main() {
   // ProgID before APP_ASSOCIATE writes it, and on uninstall when no install recorded it. makensis reads it
   // from the environment at compile time, and the hook fails the build without it. It is the association
   // name Tauri gets: the dev names above for a branch build, else the Windows config's.
+  // The same hook registers the executable under App Paths only in a stable installer: stable and branch
+  // builds both install chemdraft.exe, and other programs must only ever find stable. makensis reads the
+  // flag at compile time; it is removed for a branch build so an inherited value cannot leak in.
   if (process.platform === "win32") {
     const progId = chemdraftAssociationName(devAssociations ?? windowsFileAssociations());
     if (progId) env.CHEMDRAFT_ASSOCIATION_PROGID = progId;
     else delete env.CHEMDRAFT_ASSOCIATION_PROGID;
+    if (isBranchBuild) delete env.CHEMDRAFT_REGISTER_APP_PATHS;
+    else env.CHEMDRAFT_REGISTER_APP_PATHS = "1";
   }
 
   // A stable Windows build also signs its installer for the in-app updater (`<installer>.sig`, the

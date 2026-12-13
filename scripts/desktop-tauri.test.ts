@@ -92,3 +92,17 @@ describe("branch build identity", () => {
     expect(env.CHEMDRAFT_WORKTREE_LABEL).toBe("checkout [release/test]");
   });
 });
+
+describe("Windows App Paths registration", () => {
+  it("is compiled into a stable Windows installer", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", undefined);
+    const { env } = await build("win32", true);
+    expect(env.CHEMDRAFT_REGISTER_APP_PATHS).toBe("1");
+  });
+
+  it("is left out of a branch Windows installer, even when the variable is inherited", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await build("win32", false);
+    expect(env).not.toHaveProperty("CHEMDRAFT_REGISTER_APP_PATHS");
+  });
+});
