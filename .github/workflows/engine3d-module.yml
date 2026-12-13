@@ -21,10 +21,15 @@ on:
   # No paths filter on pull_request: wasm-pin is a required check, and a filtered-out workflow
   # never reports it. The changes job below decides whether the module jobs run.
   pull_request:
+    # edited is here so that retargeting the pull request to another base branch re-runs the gate
+    # (title and body edits re-run it too, cheaply). Do not trim it: the default types miss a retarget.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [release/1.2.5]
     # Keep this list and the patterns list in the changes job's "Decide" step identical, in the
-    # same order: they must change together, and the changes job fails when they differ.
+    # same order: they must change together, and the changes job fails when they differ. Write one
+    # "- path" per line at this indent, unquoted, with no blank lines or comments inside the list:
+    # the changes job reads it strictly and fails on any other line.
     paths:
       - native/avogadro3d-sidecar/**
       - .github/workflows/engine3d-module.yml
@@ -65,8 +70,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          # Full history, so the merge base of the pull request's base and head is present.
+          # Full history, so the merge base of the pull request's base and head is present. Commits
+          # and trees only: blobs are fetched on demand, and git diff --name-only needs none.
           fetch-depth: 0
+          filter: blob:none
 
       - name: Decide whether any Avogadro 3D module input changed
         id: decide
@@ -101,15 +108,50 @@ jobs:
           )
 
           # Drift check: the push trigger's paths, read from this workflow file, must equal the list.
-          awk '
-            /^on:[[:space:]]*$/ { in_on = 1; next }
-            in_on && /^[^ #]/ { exit }
-            in_on && /^  push:[[:space:]]*$/ { in_push = 1; next }
-            in_push && !in_paths && /^  [^ #]/ { exit }
-            in_push && /^    paths:[[:space:]]*$/ { in_paths = 1; next }
-            in_paths && /^      - / { sub(/^      - /, ""); sub(/[[:space:]]+$/, ""); print; next }
-            in_paths { exit }
-          ' "$workflow" > "$RUNNER_TEMP/push-paths"
+          # The reader is strict: it takes every line of the on.push.paths block (up to the first
+          # line indented no deeper than "paths:" that is not a list item) and accepts only
+          # "      - <path>"; a blank line or comment inside the list, an inline comment, a quoted
+          # entry, another indent or a flow list fails the job rather than being skipped. Blank
+          # lines and shallow comments are allowed only after the last item.
+          if ! awk '
+            function fail(line, why) {
+              printf "%s:%d: %s\n", FILENAME, line, why > "/dev/stderr"
+              bad = 1
+              exit 1
+            }
+            !in_paths && /^on:[[:space:]]*$/ { in_on = 1; next }
+            !in_paths && in_on && /^[^ #]/ { exit }
+            !in_paths && in_on && /^  push:[[:space:]]*$/ { in_push = 1; next }
+            !in_paths && in_push && /^  [^ #]/ { exit }
+            !in_paths && in_push && /^    paths:[[:space:]]*$/ { in_paths = 1; found = 1; next }
+            !in_paths { next }
+            /^[[:space:]]*$/ { if (!gap) gap = NR; next }
+            {
+              match($0, /^[ \t]*/)
+              lead = substr($0, 1, RLENGTH)
+              indent = RLENGTH
+              first = substr($0, indent + 1, 1)
+              if (lead ~ /\t/) fail(NR, "tab in the indentation")
+              if (first == "#") {
+                if (indent > 4) fail(NR, "comment inside the list")
+                if (!gap) gap = NR
+                next
+              }
+              if (indent <= 4 && first != "-") exit
+              if (gap) fail(gap, "blank line or comment inside the list")
+              if ($0 !~ /^      - [A-Za-z0-9._][A-Za-z0-9._\/*-]*$/) fail(NR, "not of the form \"      - <path>\"")
+              print substr($0, 9)
+              count++
+            }
+            END {
+              if (bad) exit 1
+              if (!found) { printf "%s: no on.push.paths block\n", FILENAME > "/dev/stderr"; exit 1 }
+              if (!count) { printf "%s: the on.push.paths block is empty\n", FILENAME > "/dev/stderr"; exit 1 }
+            }
+          ' "$workflow" > "$RUNNER_TEMP/push-paths"; then
+            echo "::error::on.push.paths in $workflow could not be read (reason above). Every line of the list must be \"      - <path>\": no blank lines, comments, quotes or other indents inside it."
+            exit 1
+          fi
           printf '%s\n' "${patterns[@]}" > "$RUNNER_TEMP/patterns"
           if [ ! -s "$RUNNER_TEMP/push-paths" ] || ! diff -u "$RUNNER_TEMP/push-paths" "$RUNNER_TEMP/patterns"; then
             echo "::error::on.push.paths in $workflow and the patterns in the changes job differ (diff above: - push filter, + changes job). Change them together."
@@ -118,7 +160,7 @@ jobs:
           for pattern in "${patterns[@]}"; do
             literal=${pattern%/\*\*}
             case "$literal" in
-              ''|*[\*\?\[\]\{\}\!]*)
+              ''|*[\*\?\[\]\{\}\!\+]*)
                 echo "::error::Unsupported path pattern in the changes job: $pattern (only exact paths and a trailing /** are matched)."
                 exit 1
                 ;;
@@ -161,7 +203,7 @@ jobs:
 
           echo "The pull request changes $changed_count files; ${#matched[@]} are Avogadro 3D module inputs."
           if [ "${#matched[@]}" -gt 0 ]; then
-            printf '  %s\n' "${matched[@]}"
+            printf '  %q\n' "${matched[@]}"
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "No Avogadro 3D module inputs changed: native-parity and wasm-build are skipped."
