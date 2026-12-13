@@ -491,15 +491,21 @@ pub(super) enum RefitPalette {
 /// 100% -> 125% live, only Main open): Main grew from 2616 x 124 to 3269 x 154 at x 50 and ended at
 /// 3319, 15 px past the screen's right edge, cutting off its last buttons. The keep-inside rule
 /// judges a rescale by the whole frame before it grew ([`InsideRule::Rescaled`]): a frame that was
-/// outside the work area on either axis before (Main's top a few pixels above the work area, or a
-/// live size native already reads as the grown one) keeps its place, so the right edge was never
-/// corrected. Owner rule: a toolbar may be wide but never partly hidden. So a Main toolbar whose
-/// width fits the work area and still runs past its left or right edge moves sideways just far
-/// enough to lie inside it; its height and vertical position stay the rule's. One wider than the
-/// work area keeps the rule's result (ledger windows-main-toolbar-wider-than-screen, 1.3). Other
-/// palettes keep the rule alone.
+/// outside the work area on either axis before (Main's top a few pixels above the work area) keeps
+/// its place, so the right edge was never corrected. Owner rule: a toolbar may be wide but never
+/// partly hidden by ChemDraft's own growth. So a Main toolbar that lay fully inside the work area
+/// horizontally at its size from before the rescale (our growth pushed it out), whose grown width
+/// fits the work area, and that now runs past its left or right edge moves sideways just far
+/// enough to end exactly inside it. The move starts from where the rule left it, or else from the
+/// placement it was given (the work-area clamp's result), so the clamp's vertical correction stays.
 ///
-/// Arguments and result as for [`toolset_position_after_rescale`].
+/// Main stays where it is when the user put it partly past a left or right edge, or across two
+/// monitors, before it grew (their placement wins), when it is wider than the work area (ledger
+/// windows-main-toolbar-wider-than-screen, 1.3), and when it is opening (the opening rule already
+/// brings it inside). Other palettes keep the rule alone.
+///
+/// Arguments and result as for [`toolset_position_after_rescale`]; `placement.position` is the
+/// position the palette gets when this returns `None`.
 pub(super) fn fixed_position_after_refit(
     position: (i32, i32),
     rule: InsideRule,
@@ -509,45 +515,60 @@ pub(super) fn fixed_position_after_refit(
     palette: RefitPalette,
 ) -> Option<(i32, i32)> {
     let moved = toolset_position_after_rescale(position, rule, placement, area, toolbar);
-    if moved.is_some() || palette != RefitPalette::Main {
+    if palette != RefitPalette::Main {
         return moved;
     }
-    main_toolbar_position_inside_horizontally(position, rule, placement, area)
+    let InsideRule::Rescaled(previous) = rule else {
+        return moved;
+    };
+    if !inside_horizontally_before_rescale(position.0, previous.0, placement.scale, area) {
+        return moved;
+    }
+    let start = moved.unwrap_or(placement.position);
+    main_toolbar_x_inside(start.0, placement.size.0, placement.scale, area)
+        .map(|x| (x, start.1))
+        .or(moved)
 }
 
-/// The Main toolbar's half of [`fixed_position_after_refit`]: `position` moved sideways just far
-/// enough that the frame `placement` gives it lies inside `area` horizontally, or `None` when it
-/// already does, it is wider than `area`, or an input is unusable.
-fn main_toolbar_position_inside_horizontally(
-    position: (i32, i32),
-    rule: InsideRule,
-    placement: &Placement,
-    area: ScreenRect,
-) -> Option<(i32, i32)> {
-    let scale = placement.scale;
+/// The work area's left and right edges in physical pixels at `scale`, or `None` when an input is
+/// unusable.
+fn physical_area_edges(area: ScreenRect, scale: f64) -> Option<(i64, i64)> {
     if !scale.is_finite() || scale <= 0.0 || !area.x.is_finite() || !area.width.is_finite() {
         return None;
     }
-    if matches!(
-        rule,
-        InsideRule::Rescaled((0, _)) | InsideRule::Rescaled((_, 0))
-    ) {
+    let left = (area.x * scale).round();
+    let right = ((area.x + area.width) * scale).round();
+    (right >= left).then_some((left as i64, right as i64))
+}
+
+/// Whether a frame at physical `x`, `width` physical pixels wide (its client width from before a
+/// rescale), lay inside `area` horizontally, give or take [`RESCALE_INSIDE_TOLERANCE`] (physical
+/// rounding at fractional scales, as [`frame_inside_area`]).
+fn inside_horizontally_before_rescale(x: i32, width: u32, scale: f64, area: ScreenRect) -> bool {
+    if width == 0 || !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let start = f64::from(x) / scale;
+    let end = start + f64::from(width) / scale;
+    start >= area.x - RESCALE_INSIDE_TOLERANCE
+        && end <= area.x + area.width + RESCALE_INSIDE_TOLERANCE
+}
+
+/// The Main toolbar's half of [`fixed_position_after_refit`]: physical `x` moved sideways just far
+/// enough that a frame `width` physical pixels wide ends exactly inside `area` (no tolerance, so
+/// it never ends a pixel past an edge), or `None` when it already does, it is wider than `area`, or
+/// an input is unusable.
+fn main_toolbar_x_inside(x: i32, width: u32, scale: f64, area: ScreenRect) -> Option<i32> {
+    let (left, right) = physical_area_edges(area, scale)?;
+    let width = i64::from(width);
+    if width == 0 || width > right - left {
         return None;
     }
-    let start = f64::from(position.0) / scale;
-    let width = f64::from(placement.size.0) / scale;
-    if width <= 0.0 || width > area.width + RESCALE_INSIDE_TOLERANCE {
+    let start = i64::from(x);
+    if start >= left && start + width <= right {
         return None;
     }
-    let right = area.x + area.width;
-    if start >= area.x - RESCALE_INSIDE_TOLERANCE
-        && start + width <= right + RESCALE_INSIDE_TOLERANCE
-    {
-        return None;
-    }
-    let x = start.clamp(area.x, (right - width).max(area.x));
-    let moved = ((x * scale).round() as i32, position.1);
-    (moved != position).then_some(moved)
+    i32::try_from(start.clamp(left, right - width)).ok()
 }
 
 /// Whether `frame` lies inside `area`, give or take [`RESCALE_INSIDE_TOLERANCE`].
@@ -1687,140 +1708,220 @@ mod tests {
         rect(0.0, 0.0, 1652.0, 1159.0)
     }
 
-    fn main_toolbar_at(position: (i32, i32), size: (u32, u32)) -> Placement {
-        Placement {
-            position,
-            size,
-            scale: 2.0,
-        }
-    }
-
-    /// Where a refit under `rule` moves a toolbar at `position` grown to `size`, on the screen of
-    /// [`main_refit_area`].
+    /// Where a refit under `rule` puts a toolbar at `position` grown to `size` (physical, at 200%)
+    /// on the screen of [`main_refit_area`], as the content fit does: the work-area clamp
+    /// ([`toolset_content_placement`]), then [`fixed_position_after_refit`] on top of it.
     fn refit_main(
         position: (i32, i32),
         rule: InsideRule,
         size: (u32, u32),
         palette: RefitPalette,
-    ) -> Option<(i32, i32)> {
-        fixed_position_after_refit(
+    ) -> (i32, i32) {
+        let area = main_refit_area();
+        let placement = toolset_content_placement(
             position,
-            rule,
-            &main_toolbar_at(position, size),
+            (f64::from(size.0) / 2.0, f64::from(size.1) / 2.0),
+            2.0,
+            area,
+            Some(tauri::PhysicalSize::new(size.0, size.1)),
+        );
+        assert_eq!(placement.size, size);
+        fixed_position_after_refit(position, rule, &placement, area, None, palette)
+            .unwrap_or(placement.position)
+    }
+
+    /// Where the work-area clamp alone puts a toolbar at `position` with `size` on that screen.
+    fn clamped_main(position: (i32, i32), size: (u32, u32)) -> (i32, i32) {
+        toolset_content_placement(
+            position,
+            (f64::from(size.0) / 2.0, f64::from(size.1) / 2.0),
+            2.0,
             main_refit_area(),
-            None,
-            palette,
+            Some(tauri::PhysicalSize::new(size.0, size.1)),
         )
+        .position
     }
 
+    const MAIN_GROWN: (u32, u32) = (3269, 154);
+    const MAIN_BEFORE: InsideRule = InsideRule::Rescaled((2616, 124));
+
     #[test]
-    fn a_refit_main_toolbar_that_fits_the_screen_moves_left_to_end_inside_it() {
-        let grown = (3269, 154);
-        let before = InsideRule::Rescaled((2616, 124));
-        let ends_inside = |x: i32| x >= 0 && x + 3269 <= 3304;
+    fn a_refit_main_toolbar_our_growth_pushed_out_moves_to_end_exactly_inside() {
         // As seen: 2616 x 124 -> 3269 x 154 at x 50, ending at 3319.
-        let moved = refit_main((50, 40), before, grown, RefitPalette::Main).unwrap();
-        assert!(moved.0 <= 35 && ends_inside(moved.0), "{moved:?}");
-        assert_eq!(moved.1, 40);
-        // The keep-inside rule alone skips a toolbar whose frame before the rescale was outside
-        // the work area on either axis: Main with its top 20 points above it, or a fit that reads
-        // the grown size as the size before. Main still moves sideways only.
-        let main = main_toolbar_at((50, -40), grown);
         assert_eq!(
-            toolset_position_after_rescale((50, -40), before, &main, main_refit_area(), None),
+            refit_main((50, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (35, 40)
+        );
+        // No overshoot: at x 36 it would end at 3305, one pixel past the 3304 px work area.
+        assert_eq!(
+            refit_main((36, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (35, 40)
+        );
+        // Inside before give or take rounding (half a point past the left edge): it ends at 0.
+        assert_eq!(
+            refit_main((-1, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (0, 40)
+        );
+        // The keep-inside rule alone skips a toolbar whose frame before the rescale was outside the
+        // work area vertically (its top 20 points above it). Main still moves sideways, from the
+        // work-area clamp's result, so the clamp's vertical correction stays.
+        let main = Placement {
+            position: (50, -40),
+            size: MAIN_GROWN,
+            scale: 2.0,
+        };
+        assert_eq!(
+            toolset_position_after_rescale((50, -40), MAIN_BEFORE, &main, main_refit_area(), None),
             None
         );
-        let moved = refit_main((50, -40), before, grown, RefitPalette::Main).unwrap();
-        assert!(ends_inside(moved.0), "{moved:?}");
-        assert_eq!(moved, (35, -40));
-        let already_grown = InsideRule::Rescaled(grown);
+        let clamped = clamped_main((50, -40), MAIN_GROWN);
+        let moved = refit_main((50, -40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main);
+        assert_eq!(moved, (35, clamped.1));
+        // Mostly below the work area: the clamp brings it inside, and the sideways step keeps
+        // that (round 1 gave (35, 2300), below the work area).
+        assert_eq!(clamped_main((50, 2300), MAIN_GROWN), (35, 2164));
         assert_eq!(
-            refit_main((50, 40), already_grown, grown, RefitPalette::Main),
-            Some((35, 40))
+            refit_main((50, 2300), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (35, 2164)
         );
-        // Past the left edge it moves right to the edge.
+        // Every other toolbar keeps the rule and the clamp as they were.
         assert_eq!(
-            refit_main((-30, -40), before, grown, RefitPalette::Main),
-            Some((0, -40))
-        );
-        // Every other toolbar keeps the rule as it was.
-        assert_eq!(
-            refit_main((50, -40), before, grown, RefitPalette::Other),
-            None
+            refit_main((50, -40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Other),
+            clamped
         );
         assert_eq!(
-            refit_main((50, 40), already_grown, grown, RefitPalette::Other),
-            None
+            refit_main((50, 2300), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Other),
+            (35, 2164)
         );
     }
 
     #[test]
-    fn a_refit_main_toolbar_wider_than_the_screen_keeps_todays_placement() {
+    fn a_refit_main_toolbar_the_user_left_past_an_edge_stays_where_they_put_it() {
+        // Parked at x 900: at 2616 px its right part already ran past the 3304 px edge before
+        // Text grew it. Their placement wins.
+        assert_eq!(
+            refit_main((900, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (900, 40)
+        );
+        // Parked past the left edge: the work-area clamp's call (its grip rail is off screen), with
+        // no sideways step of its own.
+        assert_eq!(
+            refit_main((-30, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            clamped_main((-30, 40), MAIN_GROWN)
+        );
+        // Straddling two monitors: its monitor's work area ends at 3304, the next monitor starts
+        // there, and Main at x 2000 runs onto it.
+        assert_eq!(
+            refit_main((2000, 40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            (2000, 40)
+        );
+        // A fit that reads the grown size as the size before cannot tell that our growth pushed
+        // it out, so it stays.
+        assert_eq!(
+            refit_main(
+                (50, 40),
+                InsideRule::Rescaled(MAIN_GROWN),
+                MAIN_GROWN,
+                RefitPalette::Main
+            ),
+            (50, 40)
+        );
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_wider_than_the_screen_is_never_moved_sideways() {
         // Ledger windows-main-toolbar-wider-than-screen (1.3): 3400 px on a 3304 px screen.
         let wide = (3400, 154);
         let before = InsideRule::Rescaled((2720, 124));
         for position in [(50, 40), (50, -40), (-30, 40)] {
+            let placement = toolset_content_placement(
+                position,
+                (1700.0, 77.0),
+                2.0,
+                main_refit_area(),
+                Some(tauri::PhysicalSize::new(wide.0, wide.1)),
+            );
             let today = toolset_position_after_rescale(
                 position,
                 before,
-                &main_toolbar_at(position, wide),
+                &placement,
                 main_refit_area(),
                 None,
-            );
+            )
+            .unwrap_or(placement.position);
             assert_eq!(
                 refit_main(position, before, wide, RefitPalette::Main),
                 today,
                 "{position:?}"
             );
         }
-        // The rule alone pins one that was inside before to the left edge; one that was not
-        // stays where it is.
+        // The rule alone pins one that was inside before to the left edge.
         assert_eq!(
             refit_main((50, 40), before, wide, RefitPalette::Main),
-            Some((0, 40))
+            (0, 40)
         );
+        // One pixel wider than the work area, its bottom 5 points past the work area before it grew
+        // (so the rule leaves it) and its grip rail on screen (so the clamp does): no sideways
+        // move, though a one-point tolerance would have let one through.
+        assert_eq!(clamped_main((50, 2204), (3305, 154)), (50, 2204));
         assert_eq!(
-            refit_main((50, -40), before, wide, RefitPalette::Main),
-            None
-        );
-        assert_eq!(
-            refit_main(
-                (50, 40),
-                InsideRule::Rescaled(wide),
-                wide,
-                RefitPalette::Main
-            ),
-            None
+            refit_main((50, 2204), before, (3305, 154), RefitPalette::Main),
+            (50, 2204)
         );
     }
 
     #[test]
     fn a_refit_main_toolbar_already_inside_the_screen_stays_put() {
-        let before = InsideRule::Rescaled((2616, 124));
         for (position, size) in [
             ((50, 40), (3200, 154)),
             ((35, 40), (3269, 154)),
-            // Off the top but inside horizontally: the rule's call, unchanged.
-            ((35, -40), (3269, 154)),
-            // Rounding: a frame one point past the edge counts as inside.
-            ((36, 40), (3269, 154)),
             ((0, 40), (3304, 154)),
         ] {
             assert_eq!(
-                refit_main(position, before, size, RefitPalette::Main),
-                None,
+                refit_main(position, MAIN_BEFORE, size, RefitPalette::Main),
+                position,
                 "{position:?} {size:?}"
             );
         }
+        // Off the top but inside horizontally: the clamp's call, unchanged.
+        assert_eq!(
+            refit_main((35, -40), MAIN_BEFORE, MAIN_GROWN, RefitPalette::Main),
+            clamped_main((35, -40), MAIN_GROWN)
+        );
         // An unusable size from before is not a rescale.
         assert_eq!(
             refit_main(
                 (50, -40),
                 InsideRule::Rescaled((0, 124)),
-                (3269, 154),
+                MAIN_GROWN,
                 RefitPalette::Main
             ),
-            None
+            clamped_main((50, -40), MAIN_GROWN)
+        );
+        // Opening: the opening rule's own move, with no sideways step on top.
+        let placement = toolset_content_placement(
+            (50, 40),
+            (1634.5, 77.0),
+            2.0,
+            main_refit_area(),
+            Some(tauri::PhysicalSize::new(MAIN_GROWN.0, MAIN_GROWN.1)),
+        );
+        assert_eq!(
+            fixed_position_after_refit(
+                (50, 40),
+                InsideRule::Opening,
+                &placement,
+                main_refit_area(),
+                None,
+                RefitPalette::Main
+            ),
+            toolset_position_after_rescale(
+                (50, 40),
+                InsideRule::Opening,
+                &placement,
+                main_refit_area(),
+                None
+            )
         );
     }
 }

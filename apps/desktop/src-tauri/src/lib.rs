@@ -8224,7 +8224,7 @@ fn remember_toolset_content_fit(
                 to: fit.placement.position,
                 from_size: live_size,
                 to_size: fit.placement.size,
-                tolerance: toolset_fit::tolerance(fit.placement.scale),
+                tolerance: refit_tolerance(label, fit.kept_inside, fit.placement.scale),
             },
         ),
     }
@@ -13319,6 +13319,27 @@ fn refit_palette(label: &str) -> panel_window_frame::RefitPalette {
     }
 }
 
+/// The rounding allowance (physical pixels) a fit's own native events get
+/// ([`toolset_fit::FittedFrame::tolerance`]): none for a rescale move of the Main toolbar
+/// (`kept_inside`, the rule that moved it), so a small drag the user makes right after it (Main
+/// moved from 50 to 35, then dragged to 37) is theirs and later recoveries keep it, not skipped as
+/// the fit's own report. Windows sets and reports these frames in whole physical pixels, and only
+/// Windows sends a rescale. Every other fit keeps [`toolset_fit::tolerance`].
+fn refit_tolerance(
+    label: &str,
+    kept_inside: Option<panel_window_frame::InsideRule>,
+    scale: f64,
+) -> i32 {
+    match kept_inside {
+        Some(panel_window_frame::InsideRule::Rescaled(_))
+            if refit_palette(label) == panel_window_frame::RefitPalette::Main =>
+        {
+            0
+        }
+        _ => toolset_fit::tolerance(scale),
+    }
+}
+
 /// The Main toolbar's live outer frame in physical pixels, and its scale, unless it is the palette
 /// being placed or is hidden or minimized.
 fn main_toolbar_frame<R: Runtime>(
@@ -13593,8 +13614,13 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
             ),
         };
         let grown = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+        // Where the work-area clamp puts it: kept when the rule leaves it, and where the Main
+        // toolbar's sideways step starts, so the clamp's vertical correction stays.
         let placement = panel_window_frame::Placement {
-            position: local,
+            position: (
+                (clamped.x * scale).round() as i32,
+                (clamped.y * scale).round() as i32,
+            ),
             size: (grown.width, grown.height),
             scale,
         };
@@ -13840,7 +13866,11 @@ fn plan_windows_toolset_recovery(
                 to: placement.position,
                 from_size: live.size,
                 to_size: placement.size,
-                tolerance: toolset_fit::tolerance(scale),
+                tolerance: refit_tolerance(
+                    label,
+                    rule.filter(|_| kept_inside_from.is_some()),
+                    scale,
+                ),
             },
         ),
     }
@@ -16631,8 +16661,8 @@ mod tests {
         assert_eq!(fit.position, (50, 2204));
         assert!(!memory.is_fitted("toolset-core-text"));
 
-        // A fit that reads the grown size as the size before (the rule alone keeps it in place)
-        // moves Main as well.
+        // A fit that reads the grown size as the size before cannot tell that the growth pushed
+        // Main out, so it stays where it is (owner ruling: only our growth moves it sideways).
         let mut memory = toolset_fit::ToolsetFitMemory::default();
         let fit = content_fit(
             &mut memory,
@@ -16644,8 +16674,247 @@ mod tests {
             area,
             None,
         );
-        assert_eq!(fit.position, (35, 40));
-        assert!(memory.is_fitted(&main));
+        assert_eq!(fit.position, (50, 40));
+        assert!(!memory.is_fitted(&main));
+
+        // No overshoot: at x 36 it would end one pixel past the work area; it ends exactly inside.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((36, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+
+        // One pixel wider than the work area: never moved sideways.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2720, 124)),
+            None,
+            (3305, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted(&main));
+    }
+
+    /// windows-main-refit-not-clamped-horizontally: the 3304 x 2414 screen at 200% of the reported
+    /// case (work area to y 2318), optionally with a second one to its right.
+    fn main_refit_monitors(second: bool) -> Vec<ToolsetMonitor> {
+        let monitor = |x: i32| ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (x, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1652.0, 1159.0),
+        };
+        let mut monitors = vec![monitor(0)];
+        if second {
+            monitors.push(monitor(3304));
+        }
+        monitors
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_keeps_the_work_area_clamps_vertical_correction() {
+        // Round 1 started the sideways step from the frame before the clamp and kept its y: Main at
+        // (50, 2300) ended at (35, 2300), mostly below the work area.
+        let monitors = main_refit_monitors(false);
+        let area = monitors[0].work_area;
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        // The content fit.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2300), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2164));
+        // The Windows clamp and recovery under a remembered rescale.
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((50, 2300), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+            panel_window_frame::RefitPalette::Main,
+        );
+        assert!(adjusted);
+        assert_eq!(placement.position, (35, 2164));
+        // Where the clamp leaves it in place, the sideways step still moves it.
+        let (placement, adjusted, kept_inside_from) =
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical((50, 2204), 2.0),
+                (1634.5, 77.0),
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+                Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+                panel_window_frame::RefitPalette::Main,
+            );
+        assert!(adjusted);
+        assert_eq!(placement.position, (35, 2204));
+        assert_eq!(kept_inside_from, Some((50, 2204)));
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_the_user_parked_past_an_edge_stays_put() {
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let rule = Some(panel_window_frame::InsideRule::Rescaled((2616, 124)));
+        // Parked at x 900: its right part already ran past the edge before Text grew it.
+        let monitors = main_refit_monitors(false);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((900, 40), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (900, 40));
+        assert!(!memory.is_fitted(&main));
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((900, 40), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            rule,
+            panel_window_frame::RefitPalette::Main,
+        );
+        assert!(!adjusted);
+        assert_eq!(placement.position, (900, 40));
+        // Straddling two monitors side by side: it stays across them.
+        let monitors = main_refit_monitors(true);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((2000, 40), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (2000, 40));
+        assert!(!memory.is_fitted(&main));
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((2000, 40), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            rule,
+            panel_window_frame::RefitPalette::Main,
+        );
+        assert!(!adjusted);
+        assert_eq!(placement.position, (2000, 40));
+    }
+
+    #[test]
+    fn a_small_drag_after_a_main_refit_is_the_users_and_recovery_keeps_it() {
+        // Sol (round 1): after the fit moved Main from 50 to 35, a drag to 37 fell inside the fit
+        // event's two-pixel tolerance, so it was skipped, the remembered origin stayed 50, and a
+        // dialog-close recovery put Main back at 35.
+        let monitors = main_refit_monitors(false);
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+        // The fit's own report, and a late one of the frame it replaced, are still not the user's.
+        assert_eq!(
+            memory.moved(&main, (35, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        assert_eq!(
+            memory.moved(&main, (50, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // The user's two-pixel drag is.
+        assert_eq!(
+            memory.moved(&main, (37, 2204)),
+            toolset_fit::FitEventDecision::PersistFrame
+        );
+        assert!(!memory.is_fitted(&main));
+        assert_eq!(memory.rescaled_from(&main), None);
+        // A later recovery (dialog close) leaves Main where the user put it.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((37, 2204), (3269, 154)),
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+        );
+        assert_eq!(placement.position, (37, 2204));
+        assert!(!plan.apply);
+        assert!(!memory.is_fitted(&main));
+        // Other palettes' fits keep their rounding allowance.
+        assert_eq!(
+            refit_tolerance(
+                "toolset-core-text",
+                Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+                2.0
+            ),
+            2
+        );
+        assert_eq!(refit_tolerance(&main, None, 2.0), 2);
+        assert_eq!(
+            refit_tolerance(&main, Some(panel_window_frame::InsideRule::Opening), 2.0),
+            2
+        );
     }
 
     #[test]
