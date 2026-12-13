@@ -7,9 +7,10 @@
 //     `textStyleDefaults` (setTextStyleDefaults, before it knew what the patch targets), and a
 //     Text-tool click inserts the next box with `insertNativeTextObject(..., textStyleDefaults)`.
 //     Fixed: a change to selected letters no longer sets the defaults; whole-box Bold still does.
-// (a) The Bold button does not follow the caret: `currentToolbarTextStyle` reads the object's
-//     style for a collapsed caret (only a range reads the runs), while x2 and x² read
-//     `textScriptForTypingAt` at the caret.
+// (a) The Bold button did not follow the caret: `currentToolbarTextStyle` read the object's
+//     style for a collapsed caret (only a range read the runs), while x2 and x² read
+//     `textScriptForTypingAt` at the caret. Fixed: a collapsed caret reads the run typing there
+//     takes (`textStyleForTypingAt`).
 //
 // Both are read from what the toolbars render from (the toolset text-style payload) and from the
 // committed document through the agent bridge.
@@ -114,16 +115,20 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     expect(h.object().style.fontWeight ?? 400).toBeLessThan(600);
   };
 
-  // Ledger (a): the Bold button does not follow the caret. With the caret after the bold O at the
-  // end of the box, typing is bold (control below), yet Bold is off: currentToolbarTextStyle reads
-  // the object's style for a collapsed caret.
-  it.fails("(a) Bold is lit with the caret after a bold letter", async () => {
+  // Ledger (a): the Bold button follows the caret. With the caret after the bold O at the end of
+  // the box, typing is bold (control below), so Bold is lit; before the H it is not.
+  it("(a) Bold is lit with the caret after a bold letter", async () => {
     await boldLastLetter();
     await caretAt(2, "End");
     expect(boldLit()).toBe(true);
+    // Between H and O typing takes the plain H to the left (Word), so Bold is off there.
+    await caretAt(1);
+    expect(boldLit()).toBe(false);
+    await caretAt(0, "Home");
+    expect(boldLit()).toBe(false);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 
-  it("(a) control: typing after the bold letter IS bold, and x2 follows the caret where Bold does not", async () => {
+  it("(a) control: typing after the bold letter IS bold, and Bold follows the caret as x2 does", async () => {
     await boldLastLetter();
     await caretAt(2, "End");
     await h.type("x");
@@ -137,8 +142,7 @@ describe.each(["macos", "windows"] as const)("text formatting carryover (%s)", p
     await h.type("2");
     await caretAt(4, "End");
     expect(lastPayload?.currentTextScript).toBe("subscript");
-    // ...while Bold, at the same caret after bold letters, stays off: ledger (a) itself. Flip this
-    // line with the fix.
-    expect(boldLit()).toBe(false);
+    // ...and Bold, at the same caret after bold letters, is lit too (ledger (a), fixed).
+    expect(boldLit()).toBe(true);
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 });

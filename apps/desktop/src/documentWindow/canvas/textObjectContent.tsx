@@ -90,6 +90,32 @@ export function textStyleForTextRange(stored: TextObject, range: NativeTextSelec
   );
 }
 
+/**
+ * The run style a character typed at a collapsed caret at `offset` takes, chosen as
+ * documentWorkflow's textSpanForTypingAt chooses it (Word): the letter to the left of the caret; at
+ * offset 0 or right after a line break, the letter to the right; at the very end after a line break,
+ * the letter before. Empty for empty text. Merge it over the object's style, as for a range.
+ */
+export function textStyleForTypingAt(stored: TextObject, offset: number): Record<string, unknown> {
+  const object = textObjectWithNormalizedLineBreaks(stored);
+  const spans = textObjectSpansForRendering(object);
+  const text = spans.map((span) => span.text).join("");
+  const caret = Math.max(0, Math.min(offset, text.length));
+  const spanAt = (at: number) => {
+    let cursor = 0;
+    return spans.find((span) => {
+      const start = cursor;
+      cursor += span.text.length;
+      return at >= start && at < cursor;
+    });
+  };
+  const atLineStart = caret <= 0 || text[caret - 1] === "\n";
+  const span = atLineStart
+    ? spanAt(caret) ?? spanAt(Math.max(0, caret - 1))
+    : spanAt(caret - 1) ?? spanAt(caret);
+  return span ? { ...span.style } : {};
+}
+
 function textSpanCss(span: TextSpan): CSSProperties | undefined {
   const style = span.style;
   const css: CSSProperties = {};

@@ -1182,7 +1182,7 @@ import {
   EraserSweepPreviewOverlay, GroupSelectionOverlay, SelectionLassoOverlay, SelectionMarqueeOverlay
 } from "./documentWindow/canvas/selectionOverlays";
 import {
-  TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange
+  TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange, textStyleForTypingAt
 } from "./documentWindow/canvas/textObjectContent";
 import { useStableCallbacks } from "./documentWindow/canvas/useStableCallbacks";
 import {
@@ -3071,12 +3071,19 @@ export function MainWindow({
   }, [activeToolState.activeCommandId, activeToolState.activeKind, document, selectedGraphicPathNode]);
   const currentToolbarTextStyle = useMemo(() => {
     if (selectedTextObject) {
+      // A collapsed caret in the open editor shows the style typing there takes (the run to its left),
+      // as the script buttons do (bold-button-ignores-caret).
       return selectedTextRange
         ? nativeTextStyleFromObjectStyle({
             ...selectedTextObject.style,
             ...textStyleForTextRange(selectedTextObject, selectedTextRange)
           })
-        : nativeTextStyleFromObjectStyle(selectedTextObject.style);
+        : selectedTextCaret !== undefined
+          ? nativeTextStyleFromObjectStyle({
+              ...selectedTextObject.style,
+              ...textStyleForTypingAt(selectedTextObject, selectedTextCaret)
+            })
+          : nativeTextStyleFromObjectStyle(selectedTextObject.style);
     }
 
     if (selectedMoleculeForStyle) {
@@ -3100,6 +3107,7 @@ export function MainWindow({
   }, [
     selectedMoleculeForStyle,
     selectedNativeMoleculePart,
+    selectedTextCaret,
     selectedTextObject,
     selectedTextRange,
     selectedToolbarObject,
