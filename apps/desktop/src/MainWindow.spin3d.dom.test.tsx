@@ -135,10 +135,10 @@ describe("Spin 3D on the canvas", () => {
   const command = (commandId: string) => act(async () =>
     window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })));
 
-  async function mount(document: ChemDraftDocument) {
+  async function mount(document: ChemDraftDocument, shortcutPlatform?: "macos" | "windows") {
     await act(async () => root.render(createElement(MainWindow, {
       initialDocument: document, initialActiveToolCommandId: "tool.select", initialPaletteMode: "hidden",
-      initialRulersVisible: false, initialCrosshairsVisible: false, nativePalette: true
+      initialRulersVisible: false, initialCrosshairsVisible: false, nativePalette: true, shortcutPlatform
     })));
     page().getBoundingClientRect = () => rectFor(document);
   }
@@ -442,6 +442,78 @@ describe("Spin 3D on the canvas", () => {
     expect(status()).not.toBe("Finish or cancel the current drag first");
     expect(status()).toContain("Interactive 3D canceled");
     expect(overlay()).toBeNull();
+  });
+
+  describe.each(["macos", "windows"] as const)("Spin 3D held rotation history on %s", platform => {
+    const historyKey = async (key: "undo" | "redo") => {
+      const canvas = container.querySelector<HTMLElement>(".canvas-region")!;
+      canvas.focus();
+      await act(async () => canvas.dispatchEvent(new KeyboardEvent("keydown", {
+        key: key === "undo" ? "z" : platform === "macos" ? "z" : "y",
+        shiftKey: key === "redo" && platform === "macos",
+        metaKey: platform === "macos", ctrlKey: platform === "windows",
+        bubbles: true, cancelable: true
+      })));
+    };
+    const canUndoRedo = () => {
+      const main = container.querySelector("main")!;
+      return [main.getAttribute("data-can-undo"), main.getAttribute("data-can-redo")];
+    };
+
+    it("refuses Undo and Redo during the drag and restores normal history afterward", async () => {
+      const initial = modeledDrawing();
+      const captured = new Set<number>();
+      Element.prototype.setPointerCapture = (pointerId: number) => { captured.add(pointerId); };
+      Element.prototype.releasePointerCapture = (pointerId: number) => { captured.delete(pointerId); };
+      Element.prototype.hasPointerCapture = (pointerId: number) => captured.has(pointerId);
+      await mount(initial, platform);
+      await command("page.setOrientation.landscape");
+      await command("page.setOrientation.portrait");
+      await command("edit.undo");
+      const before = snapshot();
+      expect(canUndoRedo()).toEqual(["true", "true"]);
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(overlay()).toBeTruthy());
+      const svg = overlay()!;
+      svg.getBoundingClientRect = () => rectFor(before);
+      const molecule = getSelectedMolecule(initial)!;
+      const start = { x: molecule.x + molecule.width / 2, y: molecule.y + molecule.height / 2 };
+      await act(async () => {
+        pointer(svg, "pointerdown", start.x, start.y);
+        pointer(svg, "pointermove", start.x + 40, start.y + 25);
+      });
+      await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+      const heldPaint = svg.innerHTML;
+
+      // Regression for Spin 3D rotate-drag Undo losing the held orientation and closing the overlay.
+      for (const key of ["undo", "redo"] as const) {
+        await historyKey(key);
+        expect(status()).toBe("Finish or cancel the current drag first");
+        expect(overlay()).toBe(svg);
+        expect(svg.innerHTML).toBe(heldPaint);
+        expect(snapshot()).toEqual(before);
+        expect(canUndoRedo()).toEqual(["true", "true"]);
+      }
+      await command("page.setOrientation.portrait");
+      expect(status()).toBe("Finish or cancel the current drag first");
+      expect(overlay()).toBe(svg);
+      expect(svg.innerHTML).toBe(heldPaint);
+      expect(snapshot()).toEqual(before);
+
+      await act(async () => pointer(svg, "pointerup", start.x + 40, start.y + 25));
+      await historyKey("undo");
+      expect(overlay()).toBeNull();
+      expect(status()).toContain("Spin canceled");
+      expect(snapshot()).toEqual(before);
+      expect(canUndoRedo()).toEqual(["true", "true"]);
+
+      await historyKey("undo");
+      expect(status()).toBe("Undid last document change");
+      expect(snapshot()).toEqual(initial);
+      await historyKey("redo");
+      expect(status()).toBe("Redid document change");
+      expect(snapshot()).toEqual(before);
+    });
   });
 
   it("names the view Esc and Undo close: Interactive 3D canceled, Spin canceled", async () => {

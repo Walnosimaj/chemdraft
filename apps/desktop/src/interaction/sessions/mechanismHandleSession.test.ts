@@ -11,6 +11,7 @@ import {
 } from "../../documentWorkflow";
 import {
   mechanismHandleBindingAtPress,
+  mechanismHandleDragCancel,
   mechanismHandleDragEnd,
   mechanismHandleDragMove,
   mechanismHandleDragStart,
@@ -217,6 +218,27 @@ describe("mechanismHandleSession", () => {
     expect(host.setStatus).toHaveBeenCalledWith("Adjusted electron push arrow");
     expect(host.commitDocumentHistoryFrom.mock.invocationCallOrder[0]!).toBeLessThan(host.setStatus.mock.invocationCallOrder[0]!);
     expect(host.mechanismHandleDragRef.current).toBeNull();
+    expectBindingUnused(binding);
+  });
+
+  it("cancel restores the start document without committing or explicitly releasing capture", () => {
+    const fixture = arrowFixture();
+    const host = stubHost(fixture.document);
+    const binding = stubBinding();
+    arm(host, fixture);
+    host.documentRef.current = applyMechanismArrowControlPoint(fixture.document, fixture.arrowId, 1, { x: 300, y: 90 });
+
+    // Regression for arrow-handle-cancel-commits-curve: pointercancel restores instead of recording a step.
+    mechanismHandleDragCancel(host, binding, stubEvent());
+
+    expect(host.mechanismHandleDragRef.current).toBeNull();
+    expect(host.replacePresentDocument).toHaveBeenCalledOnce();
+    const update = host.replacePresentDocument.mock.calls[0]![0];
+    expect(update(host.documentRef.current)).toBe(fixture.document);
+    expect(host.commitDocumentHistoryFrom).not.toHaveBeenCalled();
+    expect(host.captureGesturePointer).not.toHaveBeenCalled();
+    expect(host.setStatus).toHaveBeenCalledOnce();
+    expect(host.setStatus).toHaveBeenCalledWith("Electron push arrow edit canceled");
     expectBindingUnused(binding);
   });
 

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // Undo by command while a gesture is held, for every session driver: refused with the held-gesture status
 // for the guarded families (both seeded history entries survive the release or the cancel), and carried
-// out for the path draw, the table column drag and a lasso press, with what each leaves behind. The
-// platform is passed in as the shortcutPlatform prop; the Undo command has no platform branch.
+// out for the path draw and a lasso press, with what each leaves behind. The table column hold is guarded
+// from its press through its release. The platform is passed in as shortcutPlatform; Undo has no platform branch.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Molecule } from "openchemlib";
 import {
@@ -288,11 +288,11 @@ describe("held Undo by command, per family", () => {
     }
 
     if (listed.id === "polyline-draw") {
-      it("polyline-draw: Undo runs during the path and the finish restores the stale page layout and clears Redo (polyline-finish-restores-undone-object, defect, pinned)", () =>
+      it("polyline-draw: Undo runs during the path and the finish keeps the live page layout and Redo (polyline-finish-restores-undone-object, fixed)", () =>
         mount(listed.id, platform, async (host, driver, clone) => {
           const seeded = await seed(host);
           const armed = await arm(host, driver);
-          // Pinned defect polyline-finish-restores-undone-object: F-path-draw-after-undo flips this on purpose.
+          // Regression for polyline-finish-restores-undone-object: finish on the live document and keep Redo.
           await host.command("edit.undo");
           const undone = readState(host);
           expect(undone.status).toBe(UNDID);
@@ -308,15 +308,15 @@ describe("held Undo by command, per family", () => {
           const drawn = graphics(finished.document);
           expect(drawn).toHaveLength(1);
           expectFormQ(drawn[0], objectIds(armed.held));
-          expect(finished.document.pages[0].layout).toEqual(seeded.landscape.pages[0].layout);
-          expect(finished.document.pages[0].layout.orientation).toBe("landscape");
+          expect(finished.document.pages[0].layout).toEqual(seeded.portrait.pages[0].layout);
+          expect(finished.document.pages[0].layout.orientation).toBe("portrait");
           expect(finished.canUndo).toBe(true);
-          expect(finished.canRedo).toBe(false);
+          expect(finished.canRedo).toBe(true);
           expect(finished.dirty).toBe(true);
           expect(finished.status).toBe(POLYLINE_STATUS);
           expectHeld(host, 1, "none");
           expectSameChemistry(host.document(), clone);
-          await expectHistory(host, { past: 1, future: 0, undo: [UNDID], redo: [REDID] });
+          await expectHistory(host, { past: 1, future: 2, undo: [UNDID], redo: [REDID] });
 
           await host.command("edit.undo");
           const last = readState(host);
@@ -324,11 +324,12 @@ describe("held Undo by command, per family", () => {
           expect(objectIds(last.document)).toEqual([]);
           expectPortraitStart(last.document, seeded);
           expect(last.canUndo).toBe(false);
+          expect(last.canRedo).toBe(true);
         }));
     }
 
     if (listed.id === "table-column-drag") {
-      it("table-column-drag: Undo runs during the drag and the release still commits the column (undo-drag-guard-coverage-gaps, defect, pinned)", () =>
+      it("table-column-drag: Undo is refused during the drag and works after release (undo-drag-guard-coverage-gaps, fixed)", () =>
         mount(listed.id, platform, async (host, driver, clone) => {
           const seeded = await seed(host);
           const armed = await arm(host, driver);
@@ -339,19 +340,10 @@ describe("held Undo by command, per family", () => {
           expect(resizer.style.left).toBe("137px");
           expect(column.width).toEqual({ mode: "fixed", px: 100 });
 
-          // Pinned defect undo-drag-guard-coverage-gaps: F-keys-held-gesture flips this on purpose.
-          await host.command("edit.undo");
-          const undone = readState(host);
-          expect(undone.status).toBe(UNDID);
-          expectPortraitStart(undone.document, seeded);
-          expect(undone.canUndo).toBe(false);
-          expect(undone.canRedo).toBe(true);
-          expect(resizer.style.left).toBe("97px");
-          expect(expectHeld(host, 1, "handle")).toBe(resizer);
+          // Regression for undo-drag-guard-coverage-gaps: the table hold protects both history stacks.
+          await undoRefused(host, driver, armed);
+          expect(resizer.style.left).toBe("137px");
 
-          // The live resizer stops the pointerup in its window capture listener, before the shared witness on
-          // the host container; the gesture's own release sends it to the resizer at (240,100), and the
-          // commit and the pointerup drop below prove it arrived.
           expect(armed.gesture.end).toEqual({ x: 240, y: 100 });
           await armed.gesture.release();
           const committed = readState(host);
@@ -359,13 +351,18 @@ describe("held Undo by command, per family", () => {
           const table = tables(committed.document)[0];
           expect(table.columns[0].width).toEqual({ mode: "fixed", px: 140 });
           expect(table.columns[1].width).toEqual({ mode: "fixed", px: 110 });
-          expect(committed.document.pages[0].layout).toEqual(seeded.portrait.pages[0].layout);
-          expect(committed.document.pages[0].layout.orientation).toBe("portrait");
+          expect(committed.document.pages[0].layout).toEqual(seeded.landscape.pages[0].layout);
+          expect(committed.document.pages[0].layout.orientation).toBe("landscape");
           expect(committed.canRedo).toBe(false);
           expect(committed.dirty).toBe(true);
           expect(expectReleased(host, 1, "pointerup")).toBe(resizer);
           expectSameChemistry(host.document(), clone);
-          await expectHistory(host, { past: 1, future: 0, undo: ["Undid Resize column"], redo: ["Redid Resize column"] });
+          await expectHistory(host, { past: 2, future: 0,
+            undo: ["Undid Resize column", UNDID], redo: [REDID, "Redid Resize column"] });
+
+          await host.command("edit.undo");
+          expect(host.status()).toBe("Undid Resize column");
+          expect(tables(host.document())[0].columns[0].width).toEqual({ mode: "fixed", px: 100 });
         }));
     }
   });
@@ -382,7 +379,7 @@ describe("held Undo by command, per family", () => {
       }));
   });
 
-  it("polyline-draw: an object removed by Undo during the path comes back when the path finishes (polyline-finish-restores-undone-object, defect, pinned)", () =>
+  it("polyline-draw: an object removed by Undo stays removed and Redo survives the path finish (polyline-finish-restores-undone-object, fixed)", () =>
     mount("polyline-draw", "windows", async (host, driver, clone) => {
       const first = await arm(host, driver);
       await first.gesture.release();
@@ -395,7 +392,7 @@ describe("held Undo by command, per family", () => {
 
       await host.command("tool.art.polyline");
       const second = await arm(host, driver);
-      // Pinned defect polyline-finish-restores-undone-object: F-path-draw-after-undo flips this on purpose.
+      // Regression for polyline-finish-restores-undone-object: the undone object stays out of the live base.
       await host.command("edit.undo");
       const undone = readState(host);
       expect(undone.status).toBe(UNDID);
@@ -407,26 +404,25 @@ describe("held Undo by command, per family", () => {
       await second.gesture.release();
       expectQuiet(host, { absent: [POLYLINE_PREVIEW], readouts: "ignore" });
       const finished = readState(host);
-      const both = graphics(finished.document);
-      expect(both).toHaveLength(2);
-      const restored = both.find(graphic => graphic.id === p.id);
-      expect(restored).toEqual(p);
-      const added = both.filter(graphic => graphic.id !== p.id);
-      expect(added).toHaveLength(1);
-      expectFormQ(added[0], [p.id]);
+      const drawnAfterFinish = graphics(finished.document);
+      expect(drawnAfterFinish).toHaveLength(1);
+      expect(drawnAfterFinish[0]).not.toBe(p);
+      expectFormQ(drawnAfterFinish[0], []);
       expect(finished.canUndo).toBe(true);
-      expect(finished.canRedo).toBe(false);
+      expect(finished.canRedo).toBe(true);
       expect(finished.dirty).toBe(true);
       expectHeld(host, 1, "none");
       expectSameChemistry(host.document(), clone);
-      await expectHistory(host, { past: 1, future: 0, undo: [UNDID], redo: [REDID] });
+      const history = await expectHistory(host, { past: 1, future: 1, undo: [UNDID], redo: [REDID] });
+      expect(history.stacks.future).toHaveLength(1);
+      expect(graphics(history.stacks.future[0])).toEqual([p]);
 
       await host.command("edit.undo");
       expect(objectIds(host.document())).toEqual([]);
       expect(host.canUndo()).toBe(false);
     }));
 
-  it("table-column-drag: Undo removes a duplicated table during the drag and late events change nothing (undo-drag-guard-coverage-gaps, defect, pinned)", () =>
+  it("table-column-drag: Undo keeps a duplicated table during the drag and works after release (undo-drag-guard-coverage-gaps, fixed)", () =>
     mount("table-column-drag", "linux", async (host, driver, clone) => {
       expect(driver.tool).toBe("tool.select");
       const original = host.document();
@@ -448,8 +444,6 @@ describe("held Undo by command, per family", () => {
       if (!r0) throw new Error("Expected a column resizer.");
       host.separatePresses();
       await host.pointer(r0, "pointerdown", { x: 200, y: 100 }, 1);
-      // The live resizer stops the move in its window capture listener, before the shared witness on the
-      // host container; it goes to the capture owner, and the preview at 137px proves it arrived.
       expect(host.captures.owner(1)).toBe(r0);
       await host.pointerToOwner("pointermove", { x: 240, y: 100 }, 1);
       await host.flushFrames();
@@ -458,45 +452,32 @@ describe("held Undo by command, per family", () => {
       expect(tables(host.document()).map(candidate => candidate.columns[0].width))
         .toEqual([{ mode: "fixed", px: 100 }, { mode: "fixed", px: 100 }]);
 
-      // Pinned defect undo-drag-guard-coverage-gaps: F-keys-held-gesture flips this on purpose.
+      // Regression for undo-drag-guard-coverage-gaps: Undo cannot remove the table under its live resizer.
       await host.command("edit.undo");
-      const undone = readState(host);
-      expect(undone.status).toBe(UNDID);
-      expect(undone.document).toEqual(original);
-      expect(tables(undone.document).map(candidate => candidate.id)).toEqual([table.id]);
-      expect(undone.canUndo).toBe(false);
-      expect(undone.canRedo).toBe(true);
-      expect(r0.isConnected).toBe(false);
+      const refused = readState(host);
+      expect(refused.status).toBe(HELD_GESTURE_UNDO_STATUS);
+      expect(refused.document).toBe(duplicated.document);
+      expect(tables(refused.document).map(candidate => candidate.id)).toEqual([table.id, copy.id]);
+      expect(refused.canUndo).toBe(true);
+      expect(refused.canRedo).toBe(false);
+      expect(r0.isConnected).toBe(true);
+      expect(expectHeld(host, 1, "handle")).toBe(r0);
 
-      await host.loseCapture(1);
-      expect(expectReleased(host, 1, "lost")).toBe(r0);
-      const late = async (send: () => Promise<{ target: Element }>) => {
-        const { target } = await send();
-        expect(target).toBe(host.page());
-        const state = readState(host);
-        expect(state.document).toBe(undone.document);
-        expect(state.status).toBe(UNDID);
-        expect(state.dirty).toBe(true);
-        expect(state.canUndo).toBe(false);
-        expect(state.canRedo).toBe(true);
-      };
-      await late(async () => {
-        const result = await sendToOwnerWitnessed(host, "pointermove", { x: 260, y: 100 }, 1);
-        await host.flushFrames();
-        return result;
-      });
-      await late(() => sendToOwnerWitnessed(host, "pointerup", { x: 260, y: 100 }, 1));
+      await host.pointerToOwner("pointerup", { x: 240, y: 100 }, 1);
+      await host.flushFrames();
+      expect(expectReleased(host, 1, "pointerup")).toBe(r0);
+      const committed = readState(host);
+      expect(committed.status).toBe("Resize column");
+      expect(tables(committed.document).find(candidate => candidate.id === copy.id)?.columns[0].width)
+        .toEqual({ mode: "fixed", px: 140 });
       expectSameChemistry(host.document(), clone);
-      await expectHistory(host, { past: 0, future: 1 });
+      await expectHistory(host, { past: 2, future: 0,
+        undo: ["Undid Resize column", UNDID], redo: [REDID, "Redid Resize column"] });
 
-      await host.command("edit.redo");
-      const redone = readState(host);
-      expect(redone.status).toBe(REDID);
-      const restored = tables(redone.document);
-      expect(restored).toHaveLength(2);
-      expect(restored.find(candidate => candidate.id === copy.id)?.columns[0].width).toEqual({ mode: "fixed", px: 100 });
-      expect(redone.canUndo).toBe(true);
-      expect(redone.canRedo).toBe(false);
+      await host.command("edit.undo");
+      expect(host.status()).toBe("Undid Resize column");
+      expect(host.document()).toEqual(duplicated.document);
+      expect(tables(host.document())).toHaveLength(2);
     }));
 
   it("lasso press before the drag threshold: Undo runs and the continued drag still selects (undo-drag-guard-coverage-gaps, defect, pinned)", async () => {

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The arrow-edit session: dragging an electron push arrow's round handle through the mounted main
 // window, on macOS, Windows and Linux (passed in as the shortcutPlatform prop). The rows pin what the
-// drag does today (preview, one unlabeled commit, Undo and Redo, Escape, lost capture and the capture
-// owner at each step), including the pinned defect that a pointercancel commits the changed curve.
+// drag does (preview, one unlabeled commit, Undo and Redo, Escape, lost capture and the capture owner
+// at each step). Pointercancel, like Escape and lost capture, restores the starting curve without history.
 import type { ChemDraftDocument, MechanismArrowObject, MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import { createMechanismArrowBetween, createPhase4Document, insertNativeSingleBondMolecule } from "./documentWorkflow";
@@ -306,20 +306,26 @@ describe.each(SESSION_PLATFORMS)("arrow-edit session (%s)", platform => {
     });
   });
 
-  it("pointercancel on the handle commits the changed curve (arrow-handle-cancel-commits-curve, defect, pinned)", async () => {
+  it("pointercancel on the handle restores the starting curve without an Undo step (arrow-handle-cancel-commits-curve, fixed)", async () => {
     await mountA(platform, "tool.select", async session => {
-      const { host, clone, arrowId } = session;
+      const { host, clone, arrowId, D0, dirty0, C0 } = session;
       const gesture = await session.begin(37);
       await gesture.cancel();
-      // Pinned defect arrow-handle-cancel-commits-curve: the cancel handler is the end handler, so a canceled drag is committed. F-arrow-edit-cancel restores the start document and flips these assertions on purpose.
+      // Regression for arrow-handle-cancel-commits-curve: cancel restores, rather than commits, the preview.
       expect(expectReleased(host, 37, "pointercancel")).toBe(gesture.ownerAtStart);
       expect(host.captures.releases.filter(record => record.pointerId === 37)).toEqual([]);
-      expect(controls(host.document(), arrowId)[0]).toEqual(MOVED);
-      expect(host.status()).toBe(ADJUSTED);
-      expect(host.canUndo()).toBe(true);
-      expect(host.dirty()).toBe(true);
+      expect(host.document()).toEqual(D0);
+      expect(controls(host.document(), arrowId)[0]).toEqual(C0);
+      expect(host.status()).toBe(CANCELED);
+      expect(host.canUndo()).toBe(false);
+      expect(host.canRedo()).toBe(false);
+      expect(host.dirty()).toBe(dirty0);
       expectFixtureChemistry(host, clone);
-      await expectWrite(session, MOVED);
+      await expectNoEntry(host);
+
+      await host.command("edit.undo");
+      expect(host.status()).toBe("Nothing to undo");
+      expect(host.document()).toBe(D0);
       expectFixtureChemistry(host, clone);
     });
   });
