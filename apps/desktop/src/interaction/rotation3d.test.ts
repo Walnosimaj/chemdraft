@@ -3,18 +3,21 @@ import { describe, expect, it } from "vitest";
 import { flattenPerspectiveFrom3D } from "@chemdraft/chem-core";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import {
+  applyGainDrag,
+  applyRollDrag,
   applyTrackballDrag,
   projectPoint,
   projectToTrackball,
+  quatConjugate,
   quatFromAxisAngle,
   quatIdentity,
   quatMultiply,
   quatNormalize,
   quatToViewMatrix,
   rotateVectorByQuat,
-  SPIN_TRACKBALL_RADIUS_CSS_PX,
   trackballRotation,
   type Quaternion,
+  type ScreenPoint,
   type Vec3
 } from "./rotation3d";
 
@@ -130,26 +133,78 @@ describe("rotation3d — trackball", () => {
     expect(near(q.x, 0) && near(q.y, 0) && near(q.z, 0) && near(q.w, 1)).toBe(false);
   });
 
-  const zoomIndependentConfig = { center: { x: 100, y: 100 }, radius: SPIN_TRACKBALL_RADIUS_CSS_PX };
-  const rotationDegrees = (q: Quaternion): number => 2 * Math.acos(Math.min(1, Math.abs(q.w))) * 180 / Math.PI;
+});
 
+const rotationDegrees = (q: Quaternion): number =>
+  2 * Math.atan2(Math.hypot(q.x, q.y, q.z), q.w) * 180 / Math.PI;
+
+function steppedGain(from: ScreenPoint, to: ScreenPoint): Quaternion {
+  let current = quatIdentity();
+  let previous = from;
+  const steps = Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / 10);
+  for (let step = 1; step <= steps; step += 1) {
+    const next = { x: from.x + (to.x - from.x) * step / steps, y: from.y + (to.y - from.y) * step / steps };
+    current = applyGainDrag(current, previous, next);
+    previous = next;
+  }
+  return current;
+}
+
+describe("rotation3d — gain drag", () => {
   it.each([
-    ["horizontal", { x: 400, y: 100 }],
-    ["vertical", { x: 100, y: 400 }]
-  ])("a 300 CSS px %s drag from the centre is roughly 90 degrees", (_direction, to) => {
-    const angle = rotationDegrees(trackballRotation(zoomIndependentConfig.center, to, zoomIndependentConfig));
-    expect(angle).toBeCloseTo(85.43, 2);
-    expect(angle).toBeGreaterThanOrEqual(75);
-    expect(angle).toBeLessThanOrEqual(105);
+    ["horizontal", { x: 100, y: 100 }, { x: 400, y: 100 }, Y],
+    ["vertical", { x: 100, y: 100 }, { x: 100, y: 400 }, X]
+  ])("turns 90 degrees for a stepped 300 CSS px %s drag", (_direction, from, to, axis) => {
+    const q = steppedGain(from, to);
+    expect(rotationDegrees(q)).toBeCloseTo(90, 1);
+    const expected = quatFromAxisAngle(axis, Math.PI / 2);
+    expect(Math.abs(q.x * expected.x + q.y * expected.y + q.z * expected.z + q.w * expected.w)).toBeCloseTo(1, 12);
   });
 
-  it("a 900 CSS px drag keeps rotating beyond the sphere edge", () => {
-    const from = zoomIndependentConfig.center;
-    const shortAngle = rotationDegrees(trackballRotation(from, { x: 400, y: 100 }, zoomIndependentConfig));
-    const longAngle = rotationDegrees(trackballRotation(from, { x: 1000, y: 100 }, zoomIndependentConfig));
-    expect(longAngle).toBeCloseTo(89.49, 2);
-    expect(longAngle).toBeGreaterThan(shortAngle);
-    expect(longAngle).toBeLessThan(90);
+  it("keeps turning through 270 degrees for a stepped 900 CSS px drag", () => {
+    const q = steppedGain({ x: 100, y: 100 }, { x: 1000, y: 100 });
+    expect(rotationDegrees(q)).toBeCloseTo(270, 2);
+    expect(q.x).toBeCloseTo(0, 12);
+    expect(q.y).toBeCloseTo(Math.SQRT1_2, 12);
+    expect(q.z).toBeCloseTo(0, 12);
+    expect(q.w).toBeCloseTo(-Math.SQRT1_2, 12);
+  });
+
+  it("is identical for a drag starting 200 CSS px off-centre", () => {
+    const centred = steppedGain({ x: 100, y: 100 }, { x: 400, y: 100 });
+    const offCentre = steppedGain({ x: 300, y: 100 }, { x: 600, y: 100 });
+    expect(offCentre).toEqual(centred);
+  });
+});
+
+describe("rotation3d — Shift roll", () => {
+  it.each([
+    ["clockwise", 1, -360],
+    ["counterclockwise", -1, 360]
+  ])("turns 360 degrees for one %s circle and reverses its sign with direction", (_label, direction, expectedSweep) => {
+    const center = { x: 100, y: 100 };
+    const point = (degrees: number): ScreenPoint => ({
+      x: center.x + 100 * Math.cos(degrees * Math.PI / 180),
+      y: center.y + direction * 100 * Math.sin(degrees * Math.PI / 180)
+    });
+    let current = quatIdentity();
+    let sweptDegrees = 0;
+    for (let degrees = 0; degrees < 360; degrees += 5) {
+      const next = applyRollDrag(current, point(degrees), point(degrees + 5), center);
+      const increment = quatMultiply(next, quatConjugate(current));
+      sweptDegrees += 2 * Math.atan2(increment.z, increment.w) * 180 / Math.PI;
+      current = next;
+    }
+    expect(sweptDegrees).toBeCloseTo(expectedSweep, 2);
+    expect(rotationDegrees(current)).toBeCloseTo(360, 2);
+    expect(current.x).toBeCloseTo(0, 12);
+    expect(current.y).toBeCloseTo(0, 12);
+  });
+
+  it("skips a step when either pointer point is inside the centre deadzone", () => {
+    const initial = quatFromAxisAngle(Y, 0.3);
+    expect(applyRollDrag(initial, { x: 102, y: 100 }, { x: 100, y: 110 }, { x: 100, y: 100 })).toEqual(initial);
+    expect(applyRollDrag(initial, { x: 110, y: 100 }, { x: 100, y: 102 }, { x: 100, y: 100 })).toEqual(initial);
   });
 });
 
