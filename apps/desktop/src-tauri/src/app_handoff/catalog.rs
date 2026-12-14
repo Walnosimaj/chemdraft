@@ -250,12 +250,14 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
         .find(|(plugin, _)| *plugin == id)
         .map(|(_, repository)| *repository)
         .ok_or("This plugin is outside the official app handoff catalog.")?;
-    let read = |name: &Path| {
-        temp_files::read_bounded(name, 1024 * 1024)
-            .map_err(|_| "ChemDraft could not read the installed app handoff plugin.")
-    };
-    let catalog: Catalog = serde_json::from_slice(&read(&base.join("installed-plugins.json"))?)
-        .map_err(|_| "The installed plugin catalog is invalid.")?;
+    let unreadable = "ChemDraft could not read the installed app handoff plugin.";
+    let catalog = temp_files::read_bounded(
+        &base.join("installed-plugins.json"),
+        crate::external_tools::identity::MAX_CATALOG_BYTES,
+    )
+    .map_err(|_| unreadable)?;
+    let catalog: Catalog =
+        serde_json::from_slice(&catalog).map_err(|_| "The installed plugin catalog is invalid.")?;
     if catalog.version != 1 {
         return Err("The installed plugin catalog version is unsupported.".into());
     }
@@ -285,7 +287,11 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
         .map_err(|_| "ChemDraft's installed plugin catalog is unavailable.")?;
     let manifest_path = temp_files::plain_path(&root, &relative.join("manifest.json"), false)
         .map_err(|_| "The app handoff plugin manifest is missing from its installed package.")?;
-    let manifest: Manifest = serde_json::from_slice(&read(&manifest_path)?)
+    let manifest = read_installed_manifest(&manifest_path).map_err(|error| match error {
+        ManifestRead::TooLarge => MANIFEST_TOO_LARGE.to_string(),
+        ManifestRead::Unreadable => unreadable.to_string(),
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&manifest)
         .map_err(|_| "The installed app handoff manifest is invalid.")?;
     if manifest.id != id
         || manifest.version != record.version
@@ -343,6 +349,58 @@ fn package_relative(id: &str, staged_path: &str, source_checksum: &str) -> Resul
     }
 }
 
+/// The largest installed `manifest.json` read, in bytes. The installer refuses a package whose
+/// manifest is larger (`MAX_PLUGIN_MANIFEST_BYTES` in `apps/desktop/src/plugins/installPluginPackage.ts`);
+/// the two values must stay equal.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Why an installed package is unusable when its manifest exceeds [`MAX_MANIFEST_BYTES`], which a
+/// package installed by an earlier build can.
+const MANIFEST_TOO_LARGE: &str = "The installed plugin's manifest.json is larger than 1 MiB, \
+     which this version of ChemDraft does not read. Reinstall the plugin from a current package.";
+
+enum ManifestRead {
+    TooLarge,
+    Unreadable,
+}
+
+/// An installed manifest's bytes, as the installer decoded them: at most [`MAX_MANIFEST_BYTES`], and
+/// without one leading UTF-8 byte order mark, which the installer's `TextDecoder` drops.
+fn read_installed_manifest(path: &Path) -> Result<Vec<u8>, ManifestRead> {
+    let mut bytes = temp_files::read_bounded(path, MAX_MANIFEST_BYTES).map_err(|error| {
+        // `read_bounded` reports only an over-limit file as invalid data.
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            ManifestRead::TooLarge
+        } else {
+            ManifestRead::Unreadable
+        }
+    })?;
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+    if bytes.starts_with(BOM) {
+        bytes.drain(..BOM.len());
+    }
+    Ok(bytes)
+}
+
+/// Why an installed package is not the one its catalog record describes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PackageMismatch {
+    /// Missing, unreadable, or naming another id or version.
+    Differs,
+    /// Its manifest exceeds [`MAX_MANIFEST_BYTES`].
+    ManifestTooLarge,
+}
+
+impl PackageMismatch {
+    /// The message for this mismatch, with `differs` as the caller's wording for the general case.
+    pub(crate) fn explain(self, differs: &str) -> String {
+        match self {
+            Self::Differs => differs.to_string(),
+            Self::ManifestTooLarge => MANIFEST_TOO_LARGE.to_string(),
+        }
+    }
+}
+
 /// The two manifest fields a catalog record is checked against; every other field is ignored.
 #[derive(Deserialize)]
 struct InstalledIdentity {
@@ -359,19 +417,93 @@ pub(crate) fn installed_package_matches(
     staged_path: &str,
     source_checksum: &str,
     version: &str,
-) -> Result<(), String> {
-    let mismatch = || "The installed package does not match its catalog record.".to_string();
-    let relative = package_relative(id, staged_path, source_checksum).map_err(|_| mismatch())?;
-    let root = base.canonicalize().map_err(|_| mismatch())?;
+) -> Result<(), PackageMismatch> {
+    use PackageMismatch::Differs;
+    let relative = package_relative(id, staged_path, source_checksum).map_err(|_| Differs)?;
+    let root = base.canonicalize().map_err(|_| Differs)?;
     let path = temp_files::plain_path(&root, &relative.join("manifest.json"), false)
-        .map_err(|_| mismatch())?;
-    let bytes = temp_files::read_bounded(&path, 1024 * 1024).map_err(|_| mismatch())?;
+        .map_err(|_| Differs)?;
+    let bytes = read_installed_manifest(&path).map_err(|error| match error {
+        ManifestRead::TooLarge => PackageMismatch::ManifestTooLarge,
+        ManifestRead::Unreadable => Differs,
+    })?;
     // Only the identity is read, so a package whose companion pipelines this build cannot parse
     // still matches its record.
-    let manifest: InstalledIdentity = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+    let manifest: InstalledIdentity = serde_json::from_slice(&bytes).map_err(|_| Differs)?;
     if manifest.id == id && manifest.version == version {
         Ok(())
     } else {
-        Err(mismatch())
+        Err(Differs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const ID: &str = "org.test.plugin";
+
+    struct Package(PathBuf);
+    impl Package {
+        fn with_manifest(bytes: &[u8]) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "chemdraft-catalog-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let package = base.join("installed-plugins").join(ID);
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("manifest.json"), bytes).unwrap();
+            Self(base)
+        }
+        fn matches(&self, version: &str) -> Result<(), PackageMismatch> {
+            installed_package_matches(&self.0, ID, &format!("installed-plugins/{ID}"), "", version)
+        }
+    }
+    impl Drop for Package {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(padding: usize) -> Vec<u8> {
+        let mut bytes = format!(r#"{{"id":"{ID}","version":"1.0.0"}}"#).into_bytes();
+        bytes.resize(bytes.len() + padding, b' ');
+        bytes
+    }
+
+    #[test]
+    fn a_manifest_with_one_leading_byte_order_mark_matches_its_record() {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(manifest(0));
+        let package = Package::with_manifest(&bytes);
+        assert_eq!(package.matches("1.0.0"), Ok(()));
+        // The id and version checks still apply.
+        assert_eq!(package.matches("2.0.0"), Err(PackageMismatch::Differs));
+
+        let mut twice = b"\xEF\xBB\xBF\xEF\xBB\xBF".to_vec();
+        twice.extend(manifest(0));
+        assert_eq!(
+            Package::with_manifest(&twice).matches("1.0.0"),
+            Err(PackageMismatch::Differs)
+        );
+    }
+
+    #[test]
+    fn a_manifest_is_read_up_to_the_shared_limit_and_a_larger_one_is_named() {
+        let at_limit = manifest(0);
+        let at_limit = manifest(MAX_MANIFEST_BYTES - at_limit.len());
+        assert_eq!(at_limit.len(), MAX_MANIFEST_BYTES);
+        assert_eq!(Package::with_manifest(&at_limit).matches("1.0.0"), Ok(()));
+
+        let over = manifest(MAX_MANIFEST_BYTES + 1 - manifest(0).len());
+        let mismatch = Package::with_manifest(&over).matches("1.0.0").unwrap_err();
+        assert_eq!(mismatch, PackageMismatch::ManifestTooLarge);
+        assert_eq!(mismatch.explain("differs"), MANIFEST_TOO_LARGE);
+        assert_eq!(PackageMismatch::Differs.explain("differs"), "differs");
     }
 }

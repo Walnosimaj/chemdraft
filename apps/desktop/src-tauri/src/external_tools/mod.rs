@@ -106,6 +106,11 @@ pub struct ExternalToolStatus {
     pub can_install: bool,
     pub consented: bool,
     pub probed_at: String,
+    /// The plugin install `consented` was read for, present when the status names a plugin. A
+    /// decision made from this status is saved only while this is still the plugin's install. The
+    /// host keeps it to itself; plugins never see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -508,9 +513,14 @@ fn status_prepared_impl(
     {
         let _consent = state.consent_lock.lock().unwrap();
         status.consented = match plugin_id {
-            Some(id) if valid_plugin_id(id) => consent::ConsentStore::new(base)
-                .get(tool, id, &state.install_identity(id)?)
-                .map_err(|e| e.to_string())?,
+            Some(id) if valid_plugin_id(id) => {
+                let install_id = state.install_identity(id)?;
+                let consented = consent::ConsentStore::new(base)
+                    .get(tool, id, &install_id)
+                    .map_err(|e| e.to_string())?;
+                status.install_id = Some(install_id);
+                consented
+            }
             Some(_) => return Err("Invalid plugin id.".into()),
             None => false,
         };
@@ -802,21 +812,38 @@ pub async fn external_tool_sign_in<R: Runtime>(
     .map_err(|e| e.to_string())?
 }
 
+/// Saves a decision for the install the prompt was shown for: `install_id` is the identity the
+/// status behind that prompt carried. When the plugin's install has changed since, nothing is saved
+/// and the caller gets [`INSTALL_CHANGED`], which means ask again.
 #[tauri::command]
 pub async fn external_tool_consent_set<R: Runtime>(
     app: tauri::AppHandle<R>,
     tool: ToolId,
     plugin_id: String,
+    install_id: String,
+    granted: bool,
+) -> Result<(), String> {
+    save_consent(app, tool, plugin_id, Some(install_id), granted).await
+}
+
+/// `install_id` is the install the decision was made for; `None` means whatever install is the
+/// plugin's now, which only a withdrawal may use.
+async fn save_consent<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    tool: ToolId,
+    plugin_id: String,
+    install_id: Option<String>,
     granted: bool,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = prepared_state(&app)?;
         let _mutation = state.mutation.lock().unwrap();
         let _consent = state.consent_lock.lock().unwrap();
-        // The install identity is resolved here, after the locks are taken, and consent_set_impl
-        // checks it again under the install gate before saving. The gap between the prompt and
-        // this call is covered by the webview generation check, not by this code.
-        let install_id = state.install_identity(&plugin_id)?;
+        let install_id = match install_id {
+            Some(install_id) => install_id,
+            None if !granted => state.install_identity(&plugin_id)?,
+            None => return Err("A grant must name the install it was given to.".into()),
+        };
         consent_set_impl(
             &base_dir(&app)?,
             &state,
@@ -830,7 +857,7 @@ pub async fn external_tool_consent_set<R: Runtime>(
     .map_err(|e| e.to_string())?
 }
 
-/// Saves a decision for `install_id`, which the caller resolved when the request began. The save
+/// Saves a decision for `install_id`, the install the decision was made for. The save
 /// happens under the catalog commit gate and only while that install is still the plugin's: a
 /// decision for one install is never stored for another that took the id meanwhile. The caller
 /// holds the mutation and consent locks.
@@ -867,6 +894,9 @@ fn consent_set_impl(
     Ok(())
 }
 
+/// Returned when a decision or run names an install that is no longer the plugin's. The webview
+/// matches this text exactly (`INSTALL_CHANGED_MESSAGE` in `externalTools/externalToolsEngine.ts`)
+/// and asks again.
 const INSTALL_CHANGED: &str = "The plugin installation changed during the request.";
 
 #[tauri::command]
@@ -875,7 +905,7 @@ pub async fn external_tool_consent_revoke<R: Runtime>(
     tool: ToolId,
     plugin_id: String,
 ) -> Result<(), String> {
-    external_tool_consent_set(app, tool, plugin_id, false).await
+    save_consent(app, tool, plugin_id, None, false).await
 }
 
 fn consent_clear_plugin_impl(

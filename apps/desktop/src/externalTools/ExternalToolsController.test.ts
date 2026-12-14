@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ExternalToolsEngine } from "./externalToolsEngine";
+import { INSTALL_CHANGED, type ExternalToolsEngine } from "./externalToolsEngine";
 import { ExternalToolsController, type ExternalToolsPresenter } from "./ExternalToolsController";
 
-const status = (consented = false) => ({ tool: "claude" as const, publisher: "Anthropic", state: "installed" as const, pinnedVersion: "2", pinnedDownloadBytes: 274_675_680, freeDiskBytes: 4_000_000_000, canInstall: true, consented, probedAt: "now" });
+const status = (consented = false, installId = "installed:a") => ({ tool: "claude" as const, publisher: "Anthropic", state: "installed" as const, pinnedVersion: "2", pinnedDownloadBytes: 274_675_680, freeDiskBytes: 4_000_000_000, canInstall: true, consented, probedAt: "now", installId });
 function engine(): ExternalToolsEngine {
   return { status: vi.fn(async () => status()), install: vi.fn(async () => ({})), cancelInstall: vi.fn(async () => undefined), uninstall: vi.fn(async () => undefined), signIn: vi.fn(async () => ({ launched: true, method: "terminal.command" as const })), consentSet: vi.fn(async () => undefined), consentRevoke: vi.fn(async () => undefined), consentClearPlugin: vi.fn(async () => undefined), consentList: vi.fn(async () => []), runStart: vi.fn(async () => ({ runId: "run", pid: 1, cwd: "/tmp", startedAt: "now" })), runPoll: vi.fn(async () => ({ lines: [], nextCursor: 0, droppedLines: 0, status: { state: "running" as const } })), runCancel: vi.fn(async () => undefined), conversationClear: vi.fn(async () => undefined) };
 }
@@ -103,9 +103,71 @@ describe("ExternalToolsController", () => {
   it("grants consent before running and rejects a declined tool", async () => {
     const e = engine(); const controller = new ExternalToolsController(e, { consent: vi.fn(async () => "granted" as const), install: vi.fn() });
     await controller.run(plugin, request);
-    expect(e.consentSet).toHaveBeenCalledWith("claude", "plugin", true);
+    expect(e.consentSet).toHaveBeenCalledWith("claude", "plugin", "installed:a", true);
     expect(e.runStart).toHaveBeenCalled();
     await expect(new ExternalToolsController(e, { consent: async () => "declined", install: vi.fn() }).run(plugin, request)).rejects.toThrow("declined");
+  });
+  it("saves a grant for the install its prompt was shown for, and asks again when that install changed", async () => {
+    const e = engine();
+    vi.mocked(e.status).mockResolvedValueOnce(status(false, "installed:a")).mockResolvedValueOnce(status(false, "installed:b"));
+    vi.mocked(e.consentSet).mockRejectedValueOnce(Object.assign(new Error("changed"), { code: INSTALL_CHANGED }));
+    const consent = vi.fn<ExternalToolsPresenter["consent"]>(async () => "granted");
+    await new ExternalToolsController(e, { consent, install: vi.fn() }).run(plugin, request);
+    expect(vi.mocked(e.consentSet).mock.calls).toEqual([["claude", "plugin", "installed:a", true], ["claude", "plugin", "installed:b", true]]);
+    expect(consent).toHaveBeenCalledTimes(2);
+    // The install identity stays with the host: no prompt is shown it.
+    for (const call of consent.mock.calls) expect(call[1]).not.toHaveProperty("installId");
+    expect(e.runStart).toHaveBeenCalledOnce();
+  });
+  it("does not prompt again when the changed install already holds a grant", async () => {
+    const e = engine();
+    vi.mocked(e.status).mockResolvedValueOnce(status(false, "installed:a")).mockResolvedValueOnce(status(true, "installed:b"));
+    vi.mocked(e.consentSet).mockRejectedValueOnce(Object.assign(new Error("changed"), { code: INSTALL_CHANGED }));
+    const consent = vi.fn<ExternalToolsPresenter["consent"]>(async () => "granted");
+    await new ExternalToolsController(e, { consent, install: vi.fn() }).run(plugin, request);
+    expect(consent).toHaveBeenCalledOnce();
+    expect(e.consentSet).toHaveBeenCalledOnce();
+    expect(e.runStart).toHaveBeenCalledOnce();
+  });
+  it("passes on other consent save failures without asking again", async () => {
+    const e = engine(); const failure = new Error("consents.json could not be written");
+    vi.mocked(e.consentSet).mockRejectedValueOnce(failure);
+    const consent = vi.fn<ExternalToolsPresenter["consent"]>(async () => "granted");
+    await expect(new ExternalToolsController(e, { consent, install: vi.fn() }).run(plugin, request)).rejects.toBe(failure);
+    expect(consent).toHaveBeenCalledOnce();
+    expect(e.runStart).not.toHaveBeenCalled();
+  });
+  it("never returns the install identity to a plugin", async () => {
+    const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true));
+    const install = vi.fn<ExternalToolsPresenter["install"]>(async () => ({ ...status(true), installId: "installed:a" }));
+    const controller = new ExternalToolsController(e, { consent: vi.fn(), install });
+    expect(await controller.status(plugin, { tool: "claude", refresh: true })).not.toHaveProperty("installId");
+    expect(await controller.install(plugin, { tool: "claude" }, new AbortController().signal)).not.toHaveProperty("installId");
+  });
+  it("holds a plugin's tool requests until released", async () => {
+    const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true));
+    const controller = new ExternalToolsController(e);
+    const release = controller.holdPlugin(plugin.id);
+    const run = controller.run(plugin, request);
+    const read = controller.status(plugin, { tool: "claude", refresh: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(e.status).not.toHaveBeenCalled();
+    // Another plugin is not held.
+    await controller.run({ id: "other", name: "Other" }, request);
+    release();
+    await expect(run).resolves.toMatchObject({ runId: "run" });
+    await expect(read).resolves.toMatchObject({ consented: true });
+  });
+  it("ends a held request when its plugin is unloaded before the release", async () => {
+    const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true));
+    const controller = new ExternalToolsController(e);
+    const release = controller.holdPlugin(plugin.id);
+    const run = controller.run(plugin, request);
+    controller.cancelAllForPlugin(plugin.id);
+    release();
+    await expect(run).rejects.toThrow("plugin was unloaded");
+    expect(e.status).not.toHaveBeenCalled();
+    expect(e.runStart).not.toHaveBeenCalled();
   });
   it("enforces run ownership and cancels all owned runs on unregister", async () => {
     const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true)); const controller = new ExternalToolsController(e);
