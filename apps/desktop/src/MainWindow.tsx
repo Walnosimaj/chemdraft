@@ -1051,7 +1051,8 @@ import { listenForDrawingSettings } from "./window-manager";
 import { rasterizeSvgNative } from "./nativeRasterExport";
 import { clientToPage, pageToClient } from "./interaction/camera";
 import {
-  applyTrackballDrag,
+  applyGainDrag,
+  applyRollDrag,
   quatConjugate,
   quatFromAxisAngle,
   quatMultiply,
@@ -1377,7 +1378,7 @@ type MoleculeStyleOverridePromptState = {
   objectIds: string[];
 };
 
-type SpinOverlayPointer = Pick<PointerEvent<SVGSVGElement>, "pointerId" | "clientX" | "clientY" | "currentTarget">;
+type SpinOverlayPointer = Pick<PointerEvent<SVGSVGElement>, "pointerId" | "clientX" | "clientY" | "currentTarget" | "shiftKey">;
 type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?: SpinOverlayPointer; up?: SpinOverlayPointer };
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
@@ -1445,8 +1446,8 @@ function commandRunsDuringHeldGesture(commandId: string): boolean {
   return documentZoomScaleForCommand(id) !== undefined || id.startsWith(TOOLSET_TOGGLE_COMMAND_PREFIX);
 }
 
-function snapshotSpinOverlayPointer({ pointerId, clientX, clientY, currentTarget }: SpinOverlayPointer): SpinOverlayPointer {
-  return { pointerId, clientX, clientY, currentTarget };
+function snapshotSpinOverlayPointer({ pointerId, clientX, clientY, currentTarget, shiftKey }: SpinOverlayPointer): SpinOverlayPointer {
+  return { pointerId, clientX, clientY, currentTarget, shiftKey };
 }
 
 function spinOverlayPagePoint(event: SpinOverlayPointer, page: { width: number; height: number }) {
@@ -6925,24 +6926,21 @@ export function MainWindow({
       return;
     }
     if (!state.dragging || !state.lastClient) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    // The overlay SVG fills the page area with viewBox "0 0 pageWidth pageHeight", so a
-    // document-space point maps to client pixels by the page zoom (rect size / page size).
-    // Pivot the trackball at the molecule's screen centroid (placement.center) — NOT the
-    // page-spanning overlay's geometric center. A molecule drawn away from page center
-    // would otherwise rotate about the wrong point and the grabbed atom slides off-cursor.
-    const page = documentRef.current.pages[0];
-    const scaleX = page && page.width > 0 ? rect.width / page.width : 1;
-    const scaleY = page && page.height > 0 ? rect.height / page.height : 1;
-    const trackball = {
-      center: {
+    const current = { x: event.clientX, y: event.clientY };
+    let quat: Quaternion;
+    if (event.shiftKey) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const page = documentRef.current.pages[0];
+      const scaleX = page && page.width > 0 ? rect.width / page.width : 1;
+      const scaleY = page && page.height > 0 ? rect.height / page.height : 1;
+      const center = {
         x: rect.left + state.placement.centerX * scaleX,
         y: rect.top + state.placement.centerY * scaleY
-      },
-      radius: Math.max(120, Math.min(rect.width, rect.height) * 0.4)
-    };
-    const current = { x: event.clientX, y: event.clientY };
-    const quat = applyTrackballDrag(state.quat, state.lastClient, current, trackball);
+      };
+      quat = applyRollDrag(state.quat, state.lastClient, current, center);
+    } else {
+      quat = applyGainDrag(state.quat, state.lastClient, current);
+    }
     spinRotateMovesRef.current += 1;
     // Update ref synchronously so the next event has fresh state; schedule a single
     // rAF to push to React. If one is already pending it will pick up this latest
