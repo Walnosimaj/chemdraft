@@ -4,7 +4,7 @@ import { moleculeToMolfileV2000, type MoleculeObject } from "@chemdraft/chem-cor
 // module mocker the overlapping import resolved to the real module, not the test's mock. The browser
 // build loads this module too: `invoke` throws only when called, and every caller here handles that.
 import { invoke } from "@tauri-apps/api/core";
-import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
+import { nativeBondOrderResolution, nativeSingleHeavyElementLabelValence } from "@chemdraft/layout-engine";
 import {
   Engine3DProtocolVersion,
   createEngine3DBondSignature,
@@ -298,13 +298,20 @@ export function createEngine3dSessionInputFromMolecule(
   }));
 
   return {
-    // Geometry spelling for the 3D engine: an abbreviated label goes as the dummy "*" it can
-    // place. CIP perception spells its own molfile (stereoPerceptionMolfile, R-groups) and never
-    // reads this one.
+    // Geometry spelling for the 3D engine. A condensed label naming one heavy element and its
+    // hydrogens ("OH", "NH2") is written as that heavy element (valence field set, as every other
+    // molfile reader here spells it), so the engine places it exactly as it places the same element
+    // drawn with the hotkey. The engine models heavy atoms only and adds no hydrogens for any atom.
+    // Spelling never adds an atom (the hydrogens stay implicit), so molfile index i is still
+    // molecule.atoms[i] and atomIdByMolfileIndex holds.
+    // Any other label (an abbreviation, an unknown word) goes as the dummy "*" the engine can
+    // place, with the writer's warning. CIP perception spells its own molfile
+    // (stereoPerceptionMolfile, R-groups) and never reads this one.
     molfile: moleculeToMolfileV2000(molecule, {
       unknownBondOrders: "refuse",
       fromDocFrame: true,
       warnings: options.warnings,
+      spellLabel: nativeSingleHeavyElementLabelValence,
       kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
     }).contents,
     format: "molfile-v2000",
