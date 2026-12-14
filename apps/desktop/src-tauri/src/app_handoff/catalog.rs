@@ -251,11 +251,8 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
         .map(|(_, repository)| *repository)
         .ok_or("This plugin is outside the official app handoff catalog.")?;
     let unreadable = "ChemDraft could not read the installed app handoff plugin.";
-    let catalog = temp_files::read_bounded(
-        &base.join("installed-plugins.json"),
-        crate::external_tools::identity::MAX_CATALOG_BYTES,
-    )
-    .map_err(|_| unreadable)?;
+    let catalog = temp_files::read_bounded(&base.join("installed-plugins.json"), 1024 * 1024)
+        .map_err(|_| unreadable)?;
     let catalog: Catalog =
         serde_json::from_slice(&catalog).map_err(|_| "The installed plugin catalog is invalid.")?;
     if catalog.version != 1 {

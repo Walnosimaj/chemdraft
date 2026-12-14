@@ -15,11 +15,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The largest `installed-plugins.json` read, in bytes. The installer refuses to write a larger
-/// catalog (`MAX_INSTALLED_PLUGIN_CATALOG_BYTES` in `apps/desktop/src/plugins/installedPluginStore.ts`);
-/// the two values must stay equal.
-pub(crate) const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-
 /// Consent identity of a plugin that ships inside the app.
 pub(crate) const BUNDLED: &str = "bundled";
 
@@ -69,10 +64,10 @@ impl Snapshot {
         let entries = match fs::File::open(dir.join("installed-plugins.json")) {
             Ok(file) => {
                 let mut bytes = Vec::new();
-                file.take(MAX_CATALOG_BYTES as u64 + 1)
+                file.take(1024 * 1024 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(|_| unavailable())?;
-                if bytes.len() > MAX_CATALOG_BYTES {
+                if bytes.len() > 1024 * 1024 {
                     return Err(invalid());
                 }
                 let catalog: serde_json::Value =

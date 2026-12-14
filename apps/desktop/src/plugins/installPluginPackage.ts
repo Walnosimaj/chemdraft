@@ -49,7 +49,6 @@ import {
 } from "./installedPluginPaths";
 import {
   createInstalledPluginRecord,
-  InstalledPluginCatalogTooLargeError,
   loadInstalledPluginRecords,
   readInstalledPluginCatalog,
   removeInstalledPluginRecord,
@@ -77,7 +76,6 @@ export const PluginInstallErrorCodes = {
   ManifestMissing: "PLUGIN_INSTALL_MANIFEST_MISSING",
   ManifestInvalid: "PLUGIN_INSTALL_MANIFEST_INVALID",
   ManifestTooLarge: "PLUGIN_INSTALL_MANIFEST_TOO_LARGE",
-  CatalogTooLarge: "PLUGIN_INSTALL_CATALOG_TOO_LARGE",
   EntryMissing: "PLUGIN_INSTALL_ENTRY_MISSING",
   IncompatibleApiVersion: "PLUGIN_INSTALL_INCOMPATIBLE_API_VERSION",
   DuplicateId: "PLUGIN_INSTALL_DUPLICATE_ID",
@@ -284,7 +282,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
   let descriptor: PackagedPluginDescriptor | undefined;
   let record: InstalledPluginRecord;
   let replacementRegistered = false;
-  let releaseToolRequests: (() => void) | undefined;
   try {
     await stagePluginEntries(fs, stagingDir, inspection.entries);
 
@@ -297,9 +294,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
       provenance: options.provenance,
       handoffInstallId: bindsPermissionsToInstall(inspection.manifest) ? crypto.randomUUID() : undefined
     });
-    // Until the catalog names this install, its external-tool requests wait: decided now, they
-    // would be decided under the identity of the copy it replaces.
-    releaseToolRequests = runtime.externalTools.holdPlugin(pluginId);
     descriptor = await loadAndRegisterInstalledPlugin({
       runtime,
       manifest: inspection.manifest,
@@ -312,7 +306,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
     replacementRegistered = true;
 
     await upsertInstalledPluginRecord(fs, record);
-    releaseToolRequests();
   } catch (cause: unknown) {
     // Roll back to "never installed": drop the staged bytes and any registration we managed to make.
     await safelyRemove(fs, stagingDir);
@@ -336,8 +329,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
         }`
       );
     }
-    // Released only after the rollback, so requests the failed install made meanwhile end with it.
-    releaseToolRequests?.();
     throw asInstallError(cause, pluginId);
   }
   return { record, descriptor };
@@ -451,7 +442,6 @@ export async function updateInstalledPluginPackage(
   // Whether the catalog now names `candidatePath`. Once it does the update has succeeded, and the
   // failure path must not delete that directory — the record would be left pointing at nothing.
   let committed = false;
-  let releaseToolRequests: (() => void) | undefined;
   try {
     await stagePluginEntries(fs, candidatePath, inspection.entries);
     const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
@@ -491,16 +481,12 @@ export async function updateInstalledPluginPackage(
     // commit keeps the installed version, so it must keep that version's remembered choices too.
     if (!disabled) {
       closePluginPanels(runtime, pluginId);
-      // Until the catalog names the replacement, its external-tool requests wait: decided now, they
-      // would be decided under the previous install's identity.
-      releaseToolRequests = runtime.externalTools.holdPlugin(pluginId);
       runtime.replacePlugin(pluginId, candidate.manifest, candidate.options, record);
       candidateRegistered = true;
     }
 
     await upsertInstalledPluginRecord(fs, record);
     committed = true;
-    releaseToolRequests?.();
 
     // Everything below is post-commit bookkeeping on an update that has already succeeded. It is
     // fenced off from the failure path because that path deletes `candidatePath` and rolls the
@@ -602,8 +588,6 @@ export async function updateInstalledPluginPackage(
         );
       }
     }
-    // Released only after the rollback, so requests the candidate made meanwhile end with it.
-    releaseToolRequests?.();
     candidate?.deactivate?.();
     if (!committed) {
       // Guarded: after the commit this directory is the live payload the catalog names.
@@ -1187,18 +1171,10 @@ async function safelyRemove(fs: PluginStagingFs, path: string): Promise<void> {
   }
 }
 
-function asCatalogTooLarge(cause: unknown): PluginInstallError | undefined {
-  return cause instanceof InstalledPluginCatalogTooLargeError
-    ? new PluginInstallError(PluginInstallErrorCodes.CatalogTooLarge, cause.message)
-    : undefined;
-}
-
 function asUpdateError(cause: unknown, pluginId: string): Error {
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }
-  const tooLarge = asCatalogTooLarge(cause);
-  if (tooLarge) return tooLarge;
   return new PluginInstallError(
     PluginInstallErrorCodes.UpdateFailed,
     `"${pluginId}" could not be updated, so ChemDraft kept the installed version: ` +
@@ -1210,8 +1186,6 @@ function asInstallError(cause: unknown, pluginId: string): Error {
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }
-  const tooLarge = asCatalogTooLarge(cause);
-  if (tooLarge) return tooLarge;
   return new PluginInstallError(
     PluginInstallErrorCodes.LoadFailed,
     `"${pluginId}" could not be loaded from its package, so it was not installed: ` +

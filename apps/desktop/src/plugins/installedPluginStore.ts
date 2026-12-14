@@ -103,24 +103,6 @@ export async function loadInstalledPluginRecords(fs: PluginStagingFs): Promise<r
   return (await readInstalledPluginCatalog(fs)).records;
 }
 
-/**
- * The largest catalog file written, in bytes. The native side reads `installed-plugins.json` only up to
- * this size (`MAX_CATALOG_BYTES` in `src-tauri/src/external_tools/identity.rs`, also used by
- * `app_handoff/catalog.rs`); the two values must stay equal.
- */
-export const MAX_INSTALLED_PLUGIN_CATALOG_BYTES = 1024 * 1024;
-
-/** A catalog write refused because the file would exceed {@link MAX_INSTALLED_PLUGIN_CATALOG_BYTES}. */
-export class InstalledPluginCatalogTooLargeError extends Error {
-  constructor(readonly bytes: number) {
-    super(
-      `The installed-plugin catalog would be ${bytes} bytes, over the ${MAX_INSTALLED_PLUGIN_CATALOG_BYTES}-byte ` +
-        "limit ChemDraft reads, so the change was not saved."
-    );
-    this.name = "InstalledPluginCatalogTooLargeError";
-  }
-}
-
 /** Persist the records, ordered by id so the file stays stable and diffable. */
 export async function saveInstalledPluginRecords(
   fs: PluginStagingFs,
@@ -130,14 +112,9 @@ export async function saveInstalledPluginRecords(
     version: RECORDS_VERSION,
     plugins: [...records].sort((left, right) => left.id.localeCompare(right.id))
   };
-  const text = `${JSON.stringify(document, null, 2)}\n`;
-  const bytes = new TextEncoder().encode(text).byteLength;
-  if (bytes > MAX_INSTALLED_PLUGIN_CATALOG_BYTES) {
-    throw new InstalledPluginCatalogTooLargeError(bytes);
-  }
   // A crash during a direct overwrite could truncate the only catalog that points at the immutable
   // package directories. Write a complete sibling first, then commit it with one rename.
-  await fs.writeTextFile(INSTALLED_PLUGINS_RECORD_TEMP_FILE, text);
+  await fs.writeTextFile(INSTALLED_PLUGINS_RECORD_TEMP_FILE, `${JSON.stringify(document, null, 2)}\n`);
   await fs.rename(INSTALLED_PLUGINS_RECORD_TEMP_FILE, INSTALLED_PLUGINS_RECORD_FILE);
 }
 

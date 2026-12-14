@@ -33,9 +33,7 @@ import { createPluginRuntime, type DesktopPluginRuntime } from "./createPluginRu
 import { INSTALLED_PLUGINS_RECORD_FILE } from "./installedPluginPaths";
 import {
   createInstalledPluginRecord,
-  InstalledPluginCatalogTooLargeError,
   loadInstalledPluginRecords,
-  MAX_INSTALLED_PLUGIN_CATALOG_BYTES,
   saveInstalledPluginRecords
 } from "./installedPluginStore";
 import {
@@ -892,34 +890,7 @@ describe("updateInstalledPluginPackage", () => {
   });
 });
 
-describe("installed-plugin catalog size", () => {
-  it("refuses to write a catalog larger than the native reader accepts, leaving the saved one as it was", async () => {
-    const fs = new MemoryStagingFs();
-    const small = createInstalledPluginRecord({ id: "org.small", version: "1.0.0", name: "Small", sourceChecksum: "a".repeat(64) });
-    await saveInstalledPluginRecords(fs, [small]);
-    const large = { ...small, id: "org.large", name: "x".repeat(MAX_INSTALLED_PLUGIN_CATALOG_BYTES) };
-    await expect(saveInstalledPluginRecords(fs, [small, large])).rejects.toBeInstanceOf(InstalledPluginCatalogTooLargeError);
-    expect(await loadInstalledPluginRecords(fs)).toEqual([small]);
-    // Not even the temporary sibling is written.
-    expect([...fs.files.keys()]).toEqual([INSTALLED_PLUGINS_RECORD_FILE]);
-  });
-
-  it("refuses an install whose record would take the catalog over the limit, with its own code", async () => {
-    const fs = new MemoryStagingFs();
-    const other = createInstalledPluginRecord({ id: "org.large", version: "1.0.0", name: "", sourceChecksum: "a".repeat(64) });
-    await saveInstalledPluginRecords(fs, [other]);
-    const size = async () => (await fs.readTextFile(INSTALLED_PLUGINS_RECORD_FILE))!.length;
-    // A catalog 100 bytes under the limit, which any further record takes over it.
-    const large = { ...other, name: "x".repeat(MAX_INSTALLED_PLUGIN_CATALOG_BYTES - 100 - await size()) };
-    await saveInstalledPluginRecords(fs, [large]);
-    expect(await size()).toBe(MAX_INSTALLED_PLUGIN_CATALOG_BYTES - 100);
-    await expect(installFixture({ fs })).rejects.toMatchObject({ code: PluginInstallErrorCodes.CatalogTooLarge });
-    expect(await loadInstalledPluginRecords(fs)).toEqual([large]);
-    expect(fs.pathsUnder(`installed-plugins/${PLUGIN_ID}/`)).toEqual([]);
-  });
-});
-
-describe("external-tool consent across updates", () => {
+describe("external-tool consent across installs and updates", () => {
   const toolPermissions = ["ui.menu", "ui.panel", "assistant.run", "native.execute"] as PluginManifest["permissions"];
   const plugin = { id: PLUGIN_ID, name: "Installable Test Plugin" };
 
@@ -935,11 +906,8 @@ describe("external-tool consent across updates", () => {
         : "bundled";
     };
     const grants = new Set<string>();
-    /** The catalog's version of the plugin each time a status was read. */
-    const statusVersions: (string | undefined)[] = [];
     const engine = {
       status: vi.fn(async (tool: "claude" | "codex", _refresh?: boolean, pluginId = ""): Promise<ExternalToolStatus> => {
-        statusVersions.push((await loadInstalledPluginRecords(fs)).find(record => record.id === pluginId)?.version);
         const installId = await identityOf(pluginId);
         return {
           tool, publisher: "Anthropic", state: "installed", pinnedVersion: "1.0.0", pinnedDownloadBytes: 0, freeDiskBytes: null,
@@ -966,7 +934,7 @@ describe("external-tool consent across updates", () => {
     const run = () => runtime.externalTools.run(plugin, {
       tool: "claude", conversationId: "conversation", prompt: "p", systemPrompt: "s", mcpSessionId: ""
     });
-    return { runtime, engine, consent, run, statusVersions };
+    return { runtime, engine, consent, run };
   }
 
   async function update(
@@ -982,6 +950,25 @@ describe("external-tool consent across updates", () => {
       createWorker: () => createFakeWorker().handle
     });
   }
+
+  it("saves a fresh install's grant for the install its prompt was shown for", async () => {
+    const fs = new MemoryStagingFs();
+    const t = toolRuntime(fs);
+    // No earlier install: the catalog has no record of the plugin.
+    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+    const { result } = await installFixture({ fs, runtime: t.runtime, zip: await createPackage({ manifest: manifestDocument({ permissions: toolPermissions }) }) });
+    expect(result.record.handoffInstallId).toEqual(expect.any(String));
+    const installId = `installed:${result.record.handoffInstallId}`;
+
+    await t.run();
+    expect(t.consent).toHaveBeenCalledOnce();
+    expect(t.consent.mock.calls[0]![1]).not.toHaveProperty("installId");
+    expect(vi.mocked(t.engine.consentSet).mock.calls).toEqual([["claude", PLUGIN_ID, installId, true]]);
+    expect(await t.engine.status("claude", true, PLUGIN_ID)).toMatchObject({ consented: true, installId });
+
+    await t.run();
+    expect(t.consent).toHaveBeenCalledOnce();
+  });
 
   it("asks again after an update drops native.execute and a later one restores it, but not after an unrelated change", async () => {
     const fs = new MemoryStagingFs();
@@ -1010,51 +997,6 @@ describe("external-tool consent across updates", () => {
 
     await t.run();
     expect(t.consent).toHaveBeenCalledTimes(2);
-  });
-
-  it("decides the replacement's tool requests only once the catalog names it", async () => {
-    const fs = new MemoryStagingFs();
-    const t = toolRuntime(fs);
-    const { result } = await installFixture({ fs, runtime: t.runtime, zip: await createPackage({ manifest: manifestDocument({ permissions: toolPermissions }) }) });
-    const commit = deferred<void>();
-    const rename = fs.rename.bind(fs);
-    vi.spyOn(fs, "rename").mockImplementationOnce(async (from, to) => { await commit.promise; await rename(from, to); });
-
-    const updating = update(t.runtime, fs, result, "2.1.0", toolPermissions);
-    await vi.waitFor(() => expect(t.runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.1.0"));
-    const running = t.run();
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(t.engine.status).not.toHaveBeenCalled();
-
-    commit.resolve();
-    await updating;
-    await expect(running).resolves.toMatchObject({ runId: "run" });
-    expect(t.statusVersions).toEqual(["2.1.0"]);
-  });
-
-  it("ends the replacement's held requests when the catalog commit fails, and restores the previous install", async () => {
-    const fs = new MemoryStagingFs();
-    const t = toolRuntime(fs);
-    const { result } = await installFixture({ fs, runtime: t.runtime, zip: await createPackage({ manifest: manifestDocument({ permissions: toolPermissions }) }) });
-    const commit = deferred<void>();
-    vi.spyOn(fs, "rename").mockImplementationOnce(async () => {
-      await commit.promise;
-      throw new Error("Simulated atomic catalog commit failure");
-    });
-
-    const updating = update(t.runtime, fs, result, "2.1.0", toolPermissions);
-    await vi.waitFor(() => expect(t.runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.1.0"));
-    const running = t.run();
-    commit.resolve();
-    await expect(updating).rejects.toThrow(/kept the installed version/i);
-    await expect(running).rejects.toThrow("plugin was unloaded");
-    expect(t.engine.status).not.toHaveBeenCalled();
-
-    expect(t.runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.0.1");
-    expect(await loadInstalledPluginRecords(fs)).toEqual([result.record]);
-    // The restored install's own requests go ahead.
-    await expect(t.run()).resolves.toMatchObject({ runId: "run" });
-    expect(t.statusVersions).toEqual(["2.0.1"]);
   });
 });
 

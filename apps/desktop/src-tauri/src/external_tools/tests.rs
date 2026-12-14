@@ -3918,6 +3918,40 @@ fn a_decision_is_saved_only_for_the_install_its_status_named() {
 }
 
 #[test]
+fn the_consent_command_saves_only_for_the_install_its_arguments_name() {
+    let temp = TempDir::new();
+    let (catalog, base) = catalog_and_base(&temp);
+    let state = state_with_catalog(&catalog);
+    let id = "org.test.plugin";
+    write_catalog(
+        &catalog,
+        &[(id, Some("install-b"), "2026-02-02T00:00:00Z", "bb")],
+    );
+    let store = consent::ConsentStore::new(&base);
+
+    // An identity that is not the plugin's install is refused, and nothing is saved for either.
+    let stale = "installed:install-a";
+    let current = state.install_identity(id).unwrap();
+    assert_eq!(current, "installed:install-b");
+    assert_eq!(
+        save_consent_in(&base, &state, ToolId::Claude, id, Some(stale), true).unwrap_err(),
+        INSTALL_CHANGED
+    );
+    assert!(!store.get(ToolId::Claude, id, stale).unwrap());
+    assert!(!store.get(ToolId::Claude, id, &current).unwrap());
+
+    // The plugin's own install is saved.
+    save_consent_in(&base, &state, ToolId::Claude, id, Some(&current), true).unwrap();
+    assert!(store.get(ToolId::Claude, id, &current).unwrap());
+
+    // A grant that names no install is refused; a withdrawal without one applies to the current install.
+    assert!(save_consent_in(&base, &state, ToolId::Claude, id, None, true).is_err());
+    assert!(store.get(ToolId::Claude, id, &current).unwrap());
+    save_consent_in(&base, &state, ToolId::Claude, id, None, false).unwrap();
+    assert!(!store.get(ToolId::Claude, id, &current).unwrap());
+}
+
+#[test]
 fn a_run_started_for_one_install_does_not_spawn_for_another() {
     let temp = TempDir::new();
     let (catalog, base) = catalog_and_base(&temp);

@@ -27,32 +27,13 @@ export class ExternalToolsController implements PluginHostExternalTools {
   private readonly generations = new Map<string, number>();
   private readonly pending = new Map<string, Set<AbortController>>();
   private readonly consents = new Map<string, Promise<ExternalToolStatus>>();
-  private readonly holds = new Map<string, Promise<void>>();
   private presenter: ExternalToolsPresenter | undefined;
   constructor(private readonly engine: ExternalToolsEngine, presenter?: ExternalToolsPresenter) { this.presenter = presenter; }
   attachPresenter(presenter: ExternalToolsPresenter): () => void { this.presenter = presenter; return () => { if (this.presenter === presenter) this.presenter = undefined; }; }
   installNative(tool: "claude" | "codex", onProgress: (progress: import("./externalToolsEngine").ExternalToolInstallProgress) => void): Promise<unknown> { return this.engine.install(tool, onProgress); }
   cancelNativeInstall(tool: "claude" | "codex"): Promise<void> { return this.engine.cancelInstall(tool); }
   statusNative(tool: "claude" | "codex", pluginId: string): Promise<ExternalToolStatus> { return this.engine.status(tool, true, pluginId); }
-  /**
-   * Defers the plugin's tool requests until the returned release is called. A plugin update holds
-   * them while its replacement is registered but the catalog still names the previous install, so
-   * nothing the replacement asks for is decided under the previous install's identity.
-   */
-  holdPlugin(pluginId: string): () => void {
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const gate = Promise.all([this.holds.get(pluginId), held]).then(() => undefined);
-    this.holds.set(pluginId, gate);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true; release();
-      void gate.then(() => { if (this.holds.get(pluginId) === gate) this.holds.delete(pluginId); });
-    };
-  }
   async status(plugin: ExternalToolPlugin, request: PluginExternalToolStatusRequest): Promise<PluginExternalToolStatus> {
-    await this.holds.get(plugin.id);
     const cached = this.statuses.get(this.key(plugin.id, request.tool));
     if (!request.refresh && cached) return cached;
     const { status: value } = readStatus(await this.engine.status(request.tool, request.refresh, plugin.id)); this.statuses.set(this.key(plugin.id, request.tool), value); return value;
@@ -133,11 +114,7 @@ export class ExternalToolsController implements PluginHostExternalTools {
     const pending = this.pending.get(pluginId) ?? new Set<AbortController>();
     this.pending.set(pluginId, pending); pending.add(abort);
     const check = () => { if ((this.generations.get(pluginId) ?? 0) !== generation) throw fail("External-tool plugin was unloaded."); };
-    try {
-      const hold = this.holds.get(pluginId);
-      if (hold) { await hold; check(); }
-      const result = await action(check, abort.signal); check(); return result;
-    }
+    try { const result = await action(check, abort.signal); check(); return result; }
     catch (error) { check(); throw error; }
     finally { pending.delete(abort); if (!pending.size) this.pending.delete(pluginId); }
   }

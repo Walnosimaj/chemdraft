@@ -837,24 +837,36 @@ async fn save_consent<R: Runtime>(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = prepared_state(&app)?;
-        let _mutation = state.mutation.lock().unwrap();
-        let _consent = state.consent_lock.lock().unwrap();
-        let install_id = match install_id {
-            Some(install_id) => install_id,
-            None if !granted => state.install_identity(&plugin_id)?,
-            None => return Err("A grant must name the install it was given to.".into()),
-        };
-        consent_set_impl(
+        save_consent_in(
             &base_dir(&app)?,
             &state,
             tool,
             &plugin_id,
-            &install_id,
+            install_id.as_deref(),
             granted,
         )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The consent commands' arguments as received, applied to the app's tool directory and state.
+fn save_consent_in(
+    base: &Path,
+    state: &ExternalToolsState,
+    tool: ToolId,
+    plugin_id: &str,
+    install_id: Option<&str>,
+    granted: bool,
+) -> Result<(), String> {
+    let _mutation = state.mutation.lock().unwrap();
+    let _consent = state.consent_lock.lock().unwrap();
+    let install_id = match install_id {
+        Some(install_id) => install_id.to_string(),
+        None if !granted => state.install_identity(plugin_id)?,
+        None => return Err("A grant must name the install it was given to.".into()),
+    };
+    consent_set_impl(base, state, tool, plugin_id, &install_id, granted)
 }
 
 /// Saves a decision for `install_id`, the install the decision was made for. The save

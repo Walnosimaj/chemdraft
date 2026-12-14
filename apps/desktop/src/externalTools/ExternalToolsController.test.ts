@@ -144,31 +144,6 @@ describe("ExternalToolsController", () => {
     expect(await controller.status(plugin, { tool: "claude", refresh: true })).not.toHaveProperty("installId");
     expect(await controller.install(plugin, { tool: "claude" }, new AbortController().signal)).not.toHaveProperty("installId");
   });
-  it("holds a plugin's tool requests until released", async () => {
-    const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true));
-    const controller = new ExternalToolsController(e);
-    const release = controller.holdPlugin(plugin.id);
-    const run = controller.run(plugin, request);
-    const read = controller.status(plugin, { tool: "claude", refresh: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(e.status).not.toHaveBeenCalled();
-    // Another plugin is not held.
-    await controller.run({ id: "other", name: "Other" }, request);
-    release();
-    await expect(run).resolves.toMatchObject({ runId: "run" });
-    await expect(read).resolves.toMatchObject({ consented: true });
-  });
-  it("ends a held request when its plugin is unloaded before the release", async () => {
-    const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true));
-    const controller = new ExternalToolsController(e);
-    const release = controller.holdPlugin(plugin.id);
-    const run = controller.run(plugin, request);
-    controller.cancelAllForPlugin(plugin.id);
-    release();
-    await expect(run).rejects.toThrow("plugin was unloaded");
-    expect(e.status).not.toHaveBeenCalled();
-    expect(e.runStart).not.toHaveBeenCalled();
-  });
   it("enforces run ownership and cancels all owned runs on unregister", async () => {
     const e = engine(); vi.mocked(e.status).mockResolvedValue(status(true)); const controller = new ExternalToolsController(e);
     await controller.run(plugin, request);
