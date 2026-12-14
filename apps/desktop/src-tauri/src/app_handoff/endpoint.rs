@@ -139,7 +139,9 @@ impl State {
     }
 
     pub(crate) fn stop_processes(&self) {
-        self.stopped.store(true, Ordering::Release);
+        // Under the quit gate, so no suspended companion process is resumed after this unless its
+        // last liveness check came first; closing the registry then ends that process.
+        runner::set_quit(&self.stopped);
         self.processes.close();
     }
 
@@ -1998,7 +2000,7 @@ fn send_failed(code: SendCode, message: impl Into<String>) -> SendResult {
         message: message.into(),
     }
 }
-fn run_identity_code(error: IdentityError) -> RunCode {
+pub(super) fn run_identity_code(error: IdentityError) -> RunCode {
     match error {
         IdentityError::Missing => RunCode::AppMissing,
         IdentityError::Changed => RunCode::AppChanged,
@@ -2007,6 +2009,9 @@ fn run_identity_code(error: IdentityError) -> RunCode {
         #[cfg(windows)]
         IdentityError::WinTrust(_) => RunCode::AppChanged,
         IdentityError::ToolMissing => RunCode::ToolMissing,
+        // A launch-time check that could not run: nothing was found to have changed.
+        #[cfg(target_os = "macos")]
+        IdentityError::Unverifiable(_) => RunCode::ToolMissing,
     }
 }
 fn run_identity(error: IdentityError) -> RunResult {

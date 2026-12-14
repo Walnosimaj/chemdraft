@@ -73,15 +73,12 @@ impl ExecutableIdentity {
     /// which confirms that its process runs this very file.
     #[cfg(target_os = "macos")]
     fn reread(&self) -> Result<runner::spawn_verify::Expected, Error> {
-        use runner::spawn_verify::{Expected, Unread, TOO_LARGE};
+        use runner::spawn_verify::Expected;
         if self.path.canonicalize().map_err(|_| Error::Changed)? != self.path {
             return Err(Error::Changed);
         }
         let file = temp_files::open_plain_file(&self.path).map_err(|_| Error::Changed)?;
-        let expected = Expected::read(file, &self.sha256).map_err(|unread| match unread {
-            Unread::Changed => Error::Changed,
-            Unread::TooLarge => Error::Signature(TOO_LARGE),
-        })?;
+        let expected = Expected::read(file, &self.sha256).map_err(unread_error)?;
         #[cfg(test)]
         hashing::hashed();
         Ok(expected)
@@ -125,11 +122,26 @@ impl ExecutableIdentity {
     }
 }
 
+/// The error for a companion executable that could not be read for a start. One too large to
+/// check is not a changed one: its bytes were never compared with the recorded digest.
+#[cfg(target_os = "macos")]
+fn unread_error(unread: runner::spawn_verify::Unread) -> Error {
+    use runner::spawn_verify::{Unread, TOO_LARGE};
+    match unread {
+        Unread::Changed => Error::Changed,
+        Unread::TooLarge => Error::Unverifiable(TOO_LARGE),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     Missing,
     Changed,
     ToolMissing,
+    /// The companion executable could not be checked before its start, for the reason given. It
+    /// was not found to differ from the consented one.
+    #[cfg(target_os = "macos")]
+    Unverifiable(&'static str),
     #[cfg(any(windows, target_os = "macos"))]
     Signature(&'static str),
     #[cfg(windows)]
@@ -141,6 +153,8 @@ impl Error {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
             Self::Signature(message) => message,
+            #[cfg(target_os = "macos")]
+            Self::Unverifiable(message) => message,
             #[cfg(windows)]
             Self::WinTrust(status) => {
                 use windows_sys::Win32::Foundation::{CERT_E_UNTRUSTEDROOT, TRUST_E_BAD_DIGEST};
@@ -771,6 +785,19 @@ fn signature(_path: &Path) -> Result<Option<String>, Error> {
 mod tests {
     use super::*;
     use temp_files::TestDirectory;
+
+    /// A companion too large to read for a start was never compared with its recorded digest, so
+    /// it is reported as not checkable, with the size as the reason, not as changed. Only bytes
+    /// that differ (or a read that fails) count as a change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_companion_too_large_to_check_is_not_reported_as_changed() {
+        use runner::spawn_verify::{Unread, TOO_LARGE};
+        let error = unread_error(Unread::TooLarge);
+        assert_eq!(error, Error::Unverifiable(TOO_LARGE));
+        assert_eq!(error.message(), TOO_LARGE);
+        assert_eq!(unread_error(Unread::Changed), Error::Changed);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

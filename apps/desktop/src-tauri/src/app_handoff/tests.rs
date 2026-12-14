@@ -1525,6 +1525,25 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
     (platform, app, tool)
 }
 
+/// A companion that a start could not check (here, one too large to read) fails the step as
+/// not usable, with that reason; only a companion found to differ reports the app changed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_companion_that_could_not_be_checked_fails_as_not_usable() {
+    use super::{endpoint::run_identity_code, runner::spawn_verify::TOO_LARGE};
+    let error = identity::Error::Unverifiable(TOO_LARGE);
+    assert_eq!(run_identity_code(error), RunCode::ToolMissing);
+    assert_eq!(error.message(), TOO_LARGE);
+    assert_eq!(
+        run_identity_code(identity::Error::Changed),
+        RunCode::AppChanged
+    );
+    assert_eq!(
+        run_identity_code(identity::Error::Signature("unsigned")),
+        RunCode::AppChanged
+    );
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn only_the_authorized_companion_is_available_at_spawn() {

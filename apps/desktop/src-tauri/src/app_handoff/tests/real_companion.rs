@@ -14,11 +14,10 @@ const GUARD: Duration = Duration::from_secs(60);
 #[test]
 #[ignore = "needs CHEMDRAFT_REAL_COMPANION to name an installed companion executable"]
 fn a_real_companion_passes_verification_and_runs() {
-    let Some(companion) = std::env::var_os("CHEMDRAFT_REAL_COMPANION") else {
-        eprintln!("skipped: CHEMDRAFT_REAL_COMPANION is not set");
-        return;
-    };
-    let companion = PathBuf::from(companion);
+    let companion = PathBuf::from(std::env::var_os("CHEMDRAFT_REAL_COMPANION").expect(
+        "set CHEMDRAFT_REAL_COMPANION to the companion inside its installed app bundle \
+         (<bundle>.app/Contents/MacOS/xtal), then run this test with --ignored",
+    ));
     // <bundle>.app/Contents/MacOS/<tool>
     let bundle = companion
         .ancestors()
