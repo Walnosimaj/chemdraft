@@ -1459,6 +1459,45 @@ function spinOverlayPagePoint(event: SpinOverlayPointer, page: { width: number; 
   };
 }
 
+// The rotate area around the molecule's selection box. Its margin is measured per axis in
+// screen (client CSS) pixels: the larger of SPIN_ROTATE_MARGIN_MIN_CSS_PX and the old fixed
+// margin of SPIN_ROTATE_MARGIN_MIN_PAGE_UNITS page units at the current zoom. So a small
+// molecule's area never shrinks below the old one at any zoom, and zoomed out it stays at
+// least 48 px wide on screen. A press outside it flattens.
+const SPIN_ROTATE_MARGIN_MIN_CSS_PX = 48;
+const SPIN_ROTATE_MARGIN_MIN_PAGE_UNITS = 14;
+
+function spinOverlayRotateMarginCssPx(
+  event: SpinOverlayPointer,
+  page: { width: number; height: number }
+) {
+  // Same page-to-client mapping as spinOverlayPagePoint: the overlay's viewBox spans the page.
+  // A zero-size overlay or page falls back to a scale of 1.
+  const rect = event.currentTarget.getBoundingClientRect();
+  const scaleX = rect.width > 0 && page.width > 0 ? rect.width / page.width : 1;
+  const scaleY = rect.height > 0 && page.height > 0 ? rect.height / page.height : 1;
+  const marginXPx = Math.max(SPIN_ROTATE_MARGIN_MIN_CSS_PX, SPIN_ROTATE_MARGIN_MIN_PAGE_UNITS * scaleX);
+  const marginYPx = Math.max(SPIN_ROTATE_MARGIN_MIN_CSS_PX, SPIN_ROTATE_MARGIN_MIN_PAGE_UNITS * scaleY);
+  return { marginXPx, marginYPx, scaleX, scaleY };
+}
+
+function spinOverlayInsideRotateArea(
+  event: SpinOverlayPointer,
+  page: { width: number; height: number },
+  box: { x: number; y: number; width: number; height: number },
+  pageX: number,
+  pageY: number
+) {
+  const { marginXPx, marginYPx, scaleX, scaleY } = spinOverlayRotateMarginCssPx(event, page);
+  // Client px back to page units, per axis.
+  const padX = marginXPx / scaleX;
+  const padY = marginYPx / scaleY;
+  return pageX >= box.x - padX &&
+    pageX <= box.x + box.width + padX &&
+    pageY >= box.y - padY &&
+    pageY <= box.y + box.height + padY;
+}
+
 // Filled only by the existing lazy imports; synchronous spin paths never load an engine.
 let cachedOclAdapter: typeof import("@chemdraft/ocl-adapter") | undefined;
 // Clean Up's stereo reader (RDKit, as Copy As SMILES reads stereo), loaded the first time a Clean Up
@@ -6877,13 +6916,7 @@ export function MainWindow({
       sendInteractive3dDragCommandRef.current("beginDrag", hit.atomId);
       return;
     }
-    const box = state.selectionBox;
-    const pad = 14;
-    const insideBox =
-      pageX >= box.x - pad &&
-      pageX <= box.x + box.width + pad &&
-      pageY >= box.y - pad &&
-      pageY <= box.y + box.height + pad;
+    const insideBox = spinOverlayInsideRotateArea(event, documentRef.current.pages[0], state.selectionBox, pageX, pageY);
     if (!insideBox) {
       // Click outside the selection box commits the current orientation. A queued
       // click waits for this asynchronous flatten before replaying another gesture.
