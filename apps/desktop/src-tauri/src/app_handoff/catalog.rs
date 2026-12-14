@@ -343,6 +343,13 @@ fn package_relative(id: &str, staged_path: &str, source_checksum: &str) -> Resul
     }
 }
 
+/// The two manifest fields a catalog record is checked against; every other field is ignored.
+#[derive(Deserialize)]
+struct InstalledIdentity {
+    id: String,
+    version: String,
+}
+
 /// Whether the package a catalog record names is present on disk and is the one the record
 /// describes: its manifest carries the record's id and version. A record that fails this is not
 /// something the app can have loaded.
@@ -359,7 +366,9 @@ pub(crate) fn installed_package_matches(
     let path = temp_files::plain_path(&root, &relative.join("manifest.json"), false)
         .map_err(|_| mismatch())?;
     let bytes = temp_files::read_bounded(&path, 1024 * 1024).map_err(|_| mismatch())?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+    // Only the identity is read, so a package whose companion pipelines this build cannot parse
+    // still matches its record.
+    let manifest: InstalledIdentity = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
     if manifest.id == id && manifest.version == version {
         Ok(())
     } else {

@@ -3599,7 +3599,7 @@ fn a_malformed_record_of_another_plugin_does_not_block_this_one() {
         identity::current(Some(&temp.0), "org.free").unwrap(),
         "bundled"
     );
-    // The malformed record's own id is not guessed at.
+    // The malformed record's own id is read, and the plugin it names is refused.
     assert!(identity::current(Some(&temp.0), "org.broken").is_err());
 }
 
@@ -3628,6 +3628,37 @@ fn a_record_that_is_not_a_loadable_package_gives_no_identity_for_its_id() {
         identity::current(Some(&temp.0), "org.other").unwrap(),
         "bundled"
     );
+}
+
+#[test]
+fn a_package_with_manifest_fields_this_build_cannot_parse_keeps_its_identity() {
+    let temp = TempDir::new();
+    write_catalog(
+        &temp.0,
+        &[("org.test", Some("install-a"), "2026-01-01T00:00:00Z", "aa")],
+    );
+    let package = temp.0.join("installed-plugins/org.test");
+    // Only the id and version are read: the companion pipelines are of a shape this build does
+    // not know, and unknown fields are ignored.
+    fs::write(
+        package.join("manifest.json"),
+        br#"{"id":"org.test","version":"1.0.0","companions":"not a list","permissions":7,"future":{"a":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        identity::current(Some(&temp.0), "org.test").unwrap(),
+        "installed:install-a"
+    );
+    // A manifest that names another id or version is still refused.
+    fs::write(
+        package.join("manifest.json"),
+        br#"{"id":"org.test","version":"2.0.0","companions":"not a list"}"#,
+    )
+    .unwrap();
+    assert!(identity::current(Some(&temp.0), "org.test").is_err());
+    // So is one with no version.
+    fs::write(package.join("manifest.json"), br#"{"id":"org.test"}"#).unwrap();
+    assert!(identity::current(Some(&temp.0), "org.test").is_err());
 }
 
 #[test]

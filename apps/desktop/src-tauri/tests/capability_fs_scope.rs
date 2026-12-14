@@ -30,12 +30,14 @@ const BUNDLE_IDENTIFIERS: [&str; 2] = ["org.chemdraft.desktop", "org.chemdraft.d
 /// Filesystem permissions that carry no path scope (they act on an already open handle).
 const HANDLE_ONLY_PERMISSIONS: [&str; 1] = ["allow-read"];
 
-/// The options Tauri's fs scope matches with (`MatchOptions::default()` ignores ASCII case), with
-/// the leading-dot rule off so a dot-prefixed folder name can never hide an allow.
-fn match_options() -> MatchOptions {
+/// The options Tauri's fs scope matches with (`MatchOptions::default()` ignores ASCII case). A deny
+/// entry is matched as Tauri does: dot-prefixed names need a literal dot on unix and not on
+/// Windows. An allow entry is matched with the leading-dot rule off, so a dot-prefixed folder name
+/// can never hide an allow.
+fn match_options(deny: bool) -> MatchOptions {
     MatchOptions {
         require_literal_separator: true,
-        require_literal_leading_dot: false,
+        require_literal_leading_dot: deny && cfg!(unix),
         ..Default::default()
     }
 }
@@ -105,11 +107,11 @@ fn resolve(platform: &Platform, pattern: &str) -> String {
     format!("{value}{tail}")
 }
 
-fn matches(platform: &Platform, entries: &[String], target: &str) -> bool {
+fn matches(platform: &Platform, entries: &[String], target: &str, deny: bool) -> bool {
     entries.iter().any(|entry| {
         Pattern::new(&resolve(platform, entry))
             .unwrap_or_else(|e| panic!("scope {entry}: {e}"))
-            .matches_with(target, match_options())
+            .matches_with(target, match_options(deny))
     })
 }
 
@@ -240,8 +242,8 @@ fn no_webview_fs_scope_reaches_the_external_tools_folder() {
             for platform in platforms(bundle) {
                 for target in protected_paths(&platform) {
                     assert!(
-                        !matches(&platform, &block.allow, &target)
-                            || matches(&platform, &block.deny, &target),
+                        !matches(&platform, &block.allow, &target, false)
+                            || matches(&platform, &block.deny, &target, true),
                         "{}: {} reaches {target} on {} ({bundle}) without a deny",
                         block.capability,
                         block.identifier,
@@ -282,7 +284,8 @@ fn every_scoped_fs_block_names_the_external_tools_deny_entries() {
 fn glob_matching_follows_the_scope_rules_the_checks_rely_on() {
     let all = platforms("org.chemdraft.desktop");
     let (mac, win) = (&all[0], &all[1]);
-    let options = match_options();
+    let options = match_options(false);
+    let deny_options = match_options(true);
     let home_all = Pattern::new(&resolve(mac, "$HOME/**")).unwrap();
     assert!(home_all.matches_with(
         "/Users/tester/Library/Application Support/org.chemdraft.desktop/external-tools/a",
@@ -293,16 +296,16 @@ fn glob_matching_follows_the_scope_rules_the_checks_rely_on() {
     let deny = Pattern::new(&resolve(win, "$APPLOCALDATA/external-tools/**")).unwrap();
     assert!(!deny.matches_with(
         "C:/Users/tester/AppData/Local/org.chemdraft.desktop/external-tools",
-        options
+        deny_options
     ));
     // ASCII case is ignored on every platform, macOS included.
     assert!(deny.matches_with(
         "C:/Users/Tester/AppData/Local/org.chemdraft.desktop/External-Tools/x/y",
-        options
+        deny_options
     ));
     assert!(!deny.matches_with(
         "C:/Users/tester/AppData/Local/org.chemdraft.desktop/installed-plugins/x",
-        options
+        deny_options
     ));
     assert!(Pattern::new("/a/*.json")
         .unwrap()

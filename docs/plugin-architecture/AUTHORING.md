@@ -332,6 +332,8 @@ also require renewed consent. `sendFile` returns `sent`, `declined`, or
 `failed` with a code and message; `runCompanion` returns `done`, `declined`, or `failed`, with an
 optional bounded diagnostic. Handle cancellation and failure explicitly; failures include missing or
 changed apps, launch or write failures, and companion version, timeout, exit, or output errors.
+The code `tool-missing` is used when the companion is not installed and also when it could not be
+started or verified; read the message to tell these apart.
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
 

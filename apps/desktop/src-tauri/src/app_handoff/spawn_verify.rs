@@ -190,10 +190,12 @@ fn check(status: c_int) -> io::Result<()> {
 }
 
 /// Held exclusively while `pipe` creates a pipe, and shared by every other process start in the
-/// app handoff (`outside_pipe_creation`). `pipe(2)` returns both ends without close-on-exec, and
-/// macOS has no `pipe2`, so no such start runs until both ends of a new pipe are close-on-exec.
-/// Companion starts need no share: with `POSIX_SPAWN_CLOEXEC_DEFAULT` their processes get only
-/// the descriptors their file actions name.
+/// app handoff that goes through `outside_pipe_creation`. `pipe(2)` returns both ends without
+/// close-on-exec, and macOS has no `pipe2`, so none of those starts runs until both ends of a new
+/// pipe are close-on-exec. This covers app-handoff process starts only: other process starts in
+/// the app are not coordinated with it, and a start that inherits a pipe end can at worst keep the
+/// pipe open, so the step ends by its deadline. Companion starts need no share: with
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT` their processes get only the descriptors their file actions name.
 static PIPE_CREATION: RwLock<()> = RwLock::new(());
 
 /// Runs `start`, a process start through `std::process`, while no companion pipe is being created.
@@ -620,6 +622,22 @@ struct RegionWithPath {
     file: libc::vnode_info_path,
 }
 
+/// What a region query that did not fill the record means. A started process maps at least its
+/// executable, so a failed first query means the process could not be inspected. The kernel ends
+/// the list of mapped files with `EINVAL`, so a later query that ends that way is the end of the
+/// list; a later query that fails with any other OS error could not inspect the process.
+fn failed_region_query(index: usize, written: c_int, error: io::Error) -> Unconfirmed {
+    let os_error = written <= 0 && error.raw_os_error().is_some_and(|code| code != 0);
+    if index > 0 && !(os_error && error.raw_os_error() != Some(libc::EINVAL)) {
+        return Unconfirmed::Mismatch(OTHER_FILE);
+    }
+    Unconfirmed::Unavailable(if os_error {
+        error
+    } else {
+        io::Error::other("the kernel's record of a mapped region is incomplete")
+    })
+}
+
 /// Confirms that `pid` maps the file `stamp` names. Started suspended and run directly, a process
 /// maps only its executable and the system's dynamic loader, so this is its executable.
 fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), Unconfirmed> {
@@ -628,6 +646,8 @@ fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), Unconfirmed> {
         // SAFETY: all-zero bytes are a valid value of this plain C struct.
         let mut region: RegionWithPath = unsafe { std::mem::zeroed() };
         let size = size_of::<RegionWithPath>() as c_int;
+        // SAFETY: `__error` returns this thread's errno, which the query below may set.
+        unsafe { *libc::__error() = 0 };
         // SAFETY: the kernel writes at most `size` bytes into `region`.
         let written = unsafe {
             libc::proc_pidinfo(
@@ -639,16 +659,8 @@ fn maps_file(pid: libc::pid_t, stamp: &Stamp) -> Result<(), Unconfirmed> {
             )
         };
         if written != size {
-            // A started process maps at least its executable: a failed first query means the
-            // process could not be inspected, a later one the end of its mapped files.
-            if index > 0 {
-                return Err(Unconfirmed::Mismatch(OTHER_FILE));
-            }
-            return Err(Unconfirmed::Unavailable(if written <= 0 {
-                io::Error::last_os_error()
-            } else {
-                io::Error::other("the kernel's record of a mapped region is incomplete")
-            }));
+            let error = io::Error::last_os_error();
+            return Err(failed_region_query(index, written, error));
         }
         let file = &region.file.vip_vi.vi_stat;
         // `st_dev` is a 32-bit `dev_t`, widened by MetadataExt::dev.
@@ -977,6 +989,47 @@ pub(in crate::app_handoff) fn hashes_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_region_query_ends_the_list_only_with_einval() {
+        let end = || io::Error::from_raw_os_error(libc::EINVAL);
+        let gone = || io::Error::from_raw_os_error(libc::ESRCH);
+        // The first query failing always means the process could not be inspected.
+        assert!(matches!(
+            failed_region_query(0, 0, end()),
+            Unconfirmed::Unavailable(_)
+        ));
+        // A later EINVAL is the end of the mapped files: another file is running.
+        assert!(matches!(
+            failed_region_query(3, 0, end()),
+            Unconfirmed::Mismatch(OTHER_FILE)
+        ));
+        // A later OS error is not.
+        let Unconfirmed::Unavailable(error) = failed_region_query(3, -1, gone()) else {
+            panic!("an OS error after the first region must be unavailable");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        // A short record without an OS error after the first region keeps the old meaning.
+        assert!(matches!(
+            failed_region_query(3, 8, io::Error::from_raw_os_error(0)),
+            Unconfirmed::Mismatch(OTHER_FILE)
+        ));
+    }
+
+    #[test]
+    fn a_file_a_process_does_not_map_ends_the_region_list_as_a_mismatch() {
+        let stamp = Stamp {
+            dev: u64::MAX,
+            ino: u64::MAX,
+            size: 0,
+            nlink: 0,
+            modified: (0, 0),
+            changed: (0, 0),
+        };
+        // This test process maps files, and none is the stamped one.
+        let result = maps_file(std::process::id() as libc::pid_t, &stamp);
+        assert!(matches!(result, Err(Unconfirmed::Mismatch(OTHER_FILE))));
+    }
 
     #[test]
     fn process_arguments_skip_the_start_path_padding_and_keep_empty_arguments() {

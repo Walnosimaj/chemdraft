@@ -813,7 +813,9 @@ pub async fn external_tool_consent_set<R: Runtime>(
         let state = prepared_state(&app)?;
         let _mutation = state.mutation.lock().unwrap();
         let _consent = state.consent_lock.lock().unwrap();
-        // The install this decision is for is the one current when the request began.
+        // The install identity is resolved here, after the locks are taken, and consent_set_impl
+        // checks it again under the install gate before saving. The gap between the prompt and
+        // this call is covered by the webview generation check, not by this code.
         let install_id = state.install_identity(&plugin_id)?;
         consent_set_impl(
             &base_dir(&app)?,
