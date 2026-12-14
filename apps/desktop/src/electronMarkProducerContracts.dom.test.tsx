@@ -336,7 +336,7 @@ type EmbedCoordinates = Readonly<Record<string, Engine3DCoordinate>>;
 function installSessionTransport(requests: Engine3DRequest[], invokes: string[], embed: EmbedCoordinates | undefined): Engine3dTestTransport {
   vi.mocked(invoke).mockImplementation(async name => {
     invokes.push(name);
-    if (name === "engine3d_sidecar_status") return { available: true, source: "bundled", logEnabled: true };
+    if (name === "engine3d_status") return { available: true, source: "bundled", logEnabled: true };
     return undefined;
   });
   const transport = createEngine3dTestTransport(request => {

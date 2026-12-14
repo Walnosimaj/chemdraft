@@ -191,7 +191,7 @@ test("local generation stages notes from the correct repository folder and rejec
 
 function appChecker(architecture, feedTarget = architecture) {
   const plist = { CFBundleExecutable: "chemdraft", LSMinimumSystemVersion: "11.0", SUFeedURL: feedForTarget(feedTarget) };
-  const paths = ["Contents/MacOS/chemdraft", "Contents/MacOS/avogadro3d-sidecar", "Contents/Resources/resources/opsin/jre/bin/java", "Contents/Resources/resources/opsin/jre/lib/server/libjvm.dylib"];
+  const paths = ["Contents/MacOS/chemdraft", "Contents/Resources/resources/opsin/jre/bin/java", "Contents/Resources/resources/opsin/jre/lib/server/libjvm.dylib"];
   return (app, target) => verifyApp(app, target, {
     run: () => ({ status: 0, stdout: JSON.stringify(plist) }),
     inventory: () => [

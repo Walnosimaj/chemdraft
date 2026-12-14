@@ -24,7 +24,6 @@ import {
   engine3dCoordsInAtomOrder,
   engine3dSidecarDisabledReason,
   initialEngine3dCoordsFromMolecule2d,
-  interactive3dAvailableForTarget,
   openEngine3dWorkspaceSession,
   readEngine3dSidecarStatus,
   reduceEngine3dSidecarOutput,
@@ -315,8 +314,7 @@ describe("engine3d sidecar disabled reason", () => {
     available: false,
     protocolVersion: 2,
     source: "missing",
-    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-    bundledBinaryName: "avogadro3d-sidecar",
+    bundledBinaryName: "avogadro3d.wasm",
     targetTriple,
     ...patch
   });
@@ -336,74 +334,58 @@ describe("engine3d sidecar disabled reason", () => {
       .toBe("Interactive 3D isn't available in this build yet");
   });
 
-  it("blames an override that does not run", () => {
-    expect(engine3dSidecarDisabledReason(status("x86_64-unknown-linux-gnu", { envOverridePath: "/tmp/nope" })))
-      .toBe("Interactive 3D isn't available: CHEMDRAFT_ENGINE3D_SIDECAR doesn't point to a runnable 3D engine");
-  });
-
   it("has no reason when the sidecar runs or there is no desktop shell", () => {
     expect(engine3dSidecarDisabledReason(status("x86_64-unknown-linux-gnu", { available: true, source: "bundled" }))).toBeUndefined();
     expect(engine3dSidecarDisabledReason(undefined)).toBeUndefined();
   });
 });
 
-describe("Interactive 3D status from the build target", () => {
-  const helperReply = (targetTriple: string, patch: Record<string, unknown> = {}) => ({
-    available: false,
-    protocolVersion: 2,
-    source: "missing",
-    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-    bundledBinaryName: `avogadro3d-sidecar-${targetTriple}`,
-    targetTriple,
-    logEnabled: false,
-    ...patch
-  });
-  const moduleStatus = (targetTriple: string, patch: Partial<Engine3dSidecarStatus> = {}): Engine3dSidecarStatus => ({
+describe("Interactive 3D status from engine3d_status", () => {
+  const shellReply = (targetTriple: string, patch: Record<string, unknown> = {}) => ({
     available: true,
     protocolVersion: 2,
-    source: "bundled",
-    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-    bundledBinaryName: "avogadro3d.wasm",
     targetTriple,
     logEnabled: false,
+    switches: {},
     ...patch
   });
   const statusFor = async (reply: unknown) => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async name => {
-      if (name === "engine3d_sidecar_status") return reply;
+      if (name === "engine3d_status") return reply;
       throw new Error(`${name} is not a status command`);
     });
     try {
-      return await readEngine3dSidecarStatus();
+      const status = await readEngine3dSidecarStatus();
+      expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(["engine3d_status"]);
+      return status;
     } finally {
       vi.mocked(invoke).mockReset();
     }
   };
 
-  it.each(["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "unknown"])(
-    "%s: the module is available whatever the helper status says", async triple => {
-      expect(await statusFor(helperReply(triple))).toEqual(moduleStatus(triple));
-      // A helper the shell found, or an override, changes nothing, and none of its paths come through.
-      expect(await statusFor(helperReply(triple, {
-        available: true, source: "environment", envOverridePath: "/tmp/sidecar", resolvedPath: "/tmp/sidecar"
-      }))).toEqual(moduleStatus(triple));
-      expect(interactive3dAvailableForTarget(triple, false)).toBe(true);
+  it("takes availability from the shell: not offered in this Linux build", async () => {
+    const status = await statusFor(shellReply("aarch64-unknown-linux-gnu", { available: false }));
+    expect(status).toEqual({
+      available: false,
+      protocolVersion: 2,
+      source: "missing",
+      bundledBinaryName: "avogadro3d.wasm",
+      targetTriple: "aarch64-unknown-linux-gnu",
+      logEnabled: false
     });
+    expect(engine3dSidecarDisabledReason(status)).toBe("Interactive 3D isn't available in this Linux build yet");
+  });
 
-  it("aarch64-unknown-linux-gnu keeps the shell's answer, as the native Structure menu does", async () => {
-    const triple = "aarch64-unknown-linux-gnu";
-    // A helper override that runs shows Interactive 3D in the menu, so the toolbar shows it too.
-    expect(await statusFor(helperReply(triple, {
-      available: true, source: "environment", envOverridePath: "local-build/avogadro3d-sidecar",
-      resolvedPath: "local-build/avogadro3d-sidecar", logEnabled: true
-    }))).toEqual(moduleStatus(triple, { logEnabled: true }));
-    // No helper: the menu leaves it out, and so does the toolbar, with the Linux reason.
-    const missing = await statusFor(helperReply(triple));
-    expect(missing).toEqual(moduleStatus(triple, { available: false, source: "missing" }));
-    expect(engine3dSidecarDisabledReason(missing)).toBe("Interactive 3D isn't available in this Linux build yet");
-    expect(interactive3dAvailableForTarget(triple, true)).toBe(true);
-    expect(interactive3dAvailableForTarget(triple, false)).toBe(false);
+  it("takes availability from the shell: the built-in module", async () => {
+    expect(await statusFor(shellReply("x86_64-pc-windows-msvc", { logEnabled: true }))).toEqual({
+      available: true,
+      protocolVersion: 2,
+      source: "bundled",
+      bundledBinaryName: "avogadro3d.wasm",
+      targetTriple: "x86_64-pc-windows-msvc",
+      logEnabled: true
+    });
   });
 
   it("is undefined without a shell answer", async () => {
@@ -415,6 +397,36 @@ describe("Interactive 3D status from the build target", () => {
       vi.mocked(invoke).mockReset();
     }
     expect(await statusFor(undefined)).toBeUndefined();
+  });
+
+  it.each([
+    [{ CHEMDRAFT_ENGINE3D_TIMING: "1" }],
+    [{}]
+  ])("hands the shell's switches %j to each new worker's init, verbatim", async switches => {
+    await statusFor(shellReply("x86_64-apple-darwin", { switches }));
+    vi.useFakeTimers();
+    const posted: unknown[] = [];
+    const workerFactory = vi.fn(() => Object.assign(new EventTarget(), {
+      postMessage: (message: unknown) => posted.push(message),
+      terminate: vi.fn()
+    }) as unknown as Worker);
+    try {
+      const transport = createDefaultEngine3dTransport(workerFactory);
+      const starting = transport.start(
+        [JSON.stringify({ protocolVersion: Engine3DProtocolVersion, type: "createSession", requestId: "r1" })],
+        {}
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      const { handle } = await starting;
+      expect(workerFactory).toHaveBeenCalledOnce();
+      const init = posted[0] as { kind: string; env: unknown };
+      expect(init.kind).toBe("init");
+      expect(init.env).toStrictEqual(switches);
+      await transport.stop(handle);
+    } finally {
+      vi.useRealTimers();
+      await statusFor(shellReply("x86_64-apple-darwin"));
+    }
   });
 });
 

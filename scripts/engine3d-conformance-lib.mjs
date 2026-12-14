@@ -1,13 +1,11 @@
-// Interactive 3D conformance: committed request transcripts, replayed against the committed
-// avogadro3d-sidecar helpers, with each platform's stdout committed as a golden.
+// Interactive 3D conformance: committed request transcripts, with the stdout each release native
+// printed for them committed as goldens (recorded before 1.2.5, when a native helper was the
+// engine). The WebAssembly module is gated against those goldens (gateModuleTranscript).
 //
-// Only `node:` modules are imported at top level. A later job replays a freshly built helper on a
-// runner with no `pnpm install`, so --replay, --record and --bounds must never need a package.
-// `writeInputs()` is the one function that loads OpenChemLib (and the smoke library that loads it),
-// lazily, and it runs once by hand: OpenChemLib's coordinate inventor is unseeded, so requests are
-// generated once and committed, and a replay never rebuilds them.
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+// Only `node:` modules are imported at top level, so --bounds never needs a package. `writeInputs()`
+// loads OpenChemLib (and the smoke library that loads it) lazily, and it runs once by hand:
+// OpenChemLib's coordinate inventor is unseeded, so requests are generated once and committed, and
+// a gate run never rebuilds them. The gate's TypeScript pieces are imported lazily too.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -18,7 +16,7 @@ export const FIXTURES_DIR = join(ROOT_DIR, "scripts", "fixtures", "engine3d-conf
 export const INPUTS_DIR = join(FIXTURES_DIR, "inputs");
 export const BOUNDS_PATH = join(FIXTURES_DIR, "bounds.json");
 
-/** The four switches the helper reads once at start (engine3dEnvFlagEnabled in main.cpp). */
+/** The four switches the engine reads once at session start (engine3dEnvFlagEnabled in vendor/src/engine3d_session.cpp). */
 export const SWITCHES = Object.freeze([
   "CHEMDRAFT_ENGINE3D_TIMING",
   "CHEMDRAFT_ENGINE3D_ANNEAL_SETTLE",
@@ -28,7 +26,7 @@ export const SWITCHES = Object.freeze([
 
 export const INPUTS = Object.freeze(["structure43", "hold200", "octane-fold", "handshake", "reseed", "refusals", "stereo"]);
 
-/** The four platforms with a real committed helper (the aarch64 Linux file is a placeholder). */
+/** The four platforms with committed goldens. */
 export const PLATFORMS = Object.freeze([
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -36,7 +34,7 @@ export const PLATFORMS = Object.freeze([
   "x86_64-unknown-linux-gnu"
 ]);
 
-/** The three helpers ChemDraft ships; B and Be are measured between these only. */
+/** The three release natives whose goldens set B and Be; they are measured between these only. */
 export const RELEASE_NATIVES = Object.freeze(["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]);
 
 const transcript = (name, input, env = {}) => Object.freeze({ name, input, env: Object.freeze(env) });
@@ -69,25 +67,7 @@ export const TRANSCRIPTS = Object.freeze([
 ]);
 
 // ---------------------------------------------------------------------------------------------
-// Helpers and paths
-
-/** The committed helper's target triple for a platform and architecture (both always passed in). */
-export function helperFor(platform, arch) {
-  const triple = {
-    "darwin/arm64": "aarch64-apple-darwin",
-    "darwin/x64": "x86_64-apple-darwin",
-    "win32/x64": "x86_64-pc-windows-msvc",
-    "linux/x64": "x86_64-unknown-linux-gnu"
-  }[`${platform}/${arch}`];
-  if (!triple) throw new Error(`No committed 3D helper for ${platform}/${arch}.`);
-  return triple;
-}
-
-/** The committed helper for a triple; the file name follows the triple, not the host. */
-export function defaultHelperPath(triple, rootDir = ROOT_DIR) {
-  const suffix = triple.includes("-windows-") ? ".exe" : "";
-  return join(rootDir, "apps", "desktop", "src-tauri", "binaries", `avogadro3d-sidecar-${triple}${suffix}`);
-}
+// Paths
 
 export function inputPath(input, inputsDir = INPUTS_DIR) {
   return join(inputsDir, `${input}.jsonl`);
@@ -104,14 +84,7 @@ export function readInputLines(input, inputsDir = INPUTS_DIR) {
   return text.length === 0 ? [] : text.slice(0, -1).split("\n");
 }
 
-export function sha256File(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Goldens
-
-/** A golden is a header line, then the helper's stdout verbatim. */
+/** A golden is a header line, then the recorded engine's stdout verbatim. */
 export function formatGolden({ transcript: name, platform, helperSha256, env, exitCode }, stdout) {
   return `${JSON.stringify({ transcript: name, platform, helperSha256, env, exitCode })}\n${stdout}`;
 }
@@ -127,13 +100,13 @@ export function readGolden(triple, name, fixturesDir = FIXTURES_DIR) {
   return existsSync(path) ? parseGolden(readFileSync(path, "utf8")) : undefined;
 }
 
-/** A golden's recorded diagnostics (the helper's stderr), or undefined when none was recorded. */
+/** A golden's recorded diagnostics (the recorded engine's stderr), or undefined when none was recorded. */
 export function readGoldenStderr(triple, name, fixturesDir = FIXTURES_DIR) {
   const path = join(fixturesDir, triple, `${name}.stderr.txt`);
   return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
-/** stdout split into its lines; every line the helper prints ends with a newline. */
+/** stdout split into its lines; every line the engine prints ends with a newline. */
 export function stdoutLines(stdout) {
   if (stdout === "") return [];
   const lines = stdout.split("\n");
@@ -150,52 +123,6 @@ export function firstDifferingLine(expected, actual) {
     if (left[index] !== right[index]) return index + 1;
   }
   return Math.max(left.length, right.length);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Running a helper
-
-/** The child's environment: the caller's, all four switches deleted, then the listed ones set. */
-export function transcriptEnv(env, baseEnv = process.env) {
-  const result = { ...baseEnv };
-  for (const name of Object.keys(result)) {
-    if (SWITCHES.includes(name.toUpperCase())) delete result[name];
-  }
-  return { ...result, ...env };
-}
-
-/**
- * Spawn `<helper> --stdio`, write every request line, close stdin, and collect stdout and stderr.
- * Never reads CHEMDRAFT_ENGINE3D_SIDECAR: the helper is always passed in.
- */
-export function runTranscript(helper, inputLines, env, { timeoutMs = 15 * 60_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(helper, ["--stdio"], { stdio: ["pipe", "pipe", "pipe"], env: transcriptEnv(env) });
-    const stdout = [];
-    const stderr = [];
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    child.stdout.on("data", (chunk) => stdout.push(chunk));
-    child.stderr.on("data", (chunk) => stderr.push(chunk));
-    // A helper that exits early closes its stdin; the exit code reports that, not an EPIPE.
-    child.stdin.on("error", () => {});
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-        exitCode: timedOut ? `timeout after ${timeoutMs} ms` : code ?? `signal ${signal}`
-      });
-    });
-    child.stdin.end(inputLines.map((line) => `${line}\n`).join(""));
-  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -416,7 +343,6 @@ const SESSION = "engine3d-session-1";
 /** Write the seven input files under scripts/fixtures/engine3d-conformance/inputs/. */
 export async function writeInputs(inputsDir = INPUTS_DIR) {
   const smoke = await import("./engine3d-smoke-lib.mjs");
-  const { handshakeRequests } = await import("./check-engine3d-sidecar.mjs");
   const OCL = createRequire(new URL("../apps/desktop/package.json", import.meta.url))("openchemlib");
   // The conformer generator needs OpenChemLib's torsion tables, registered once (as the adapter does).
   OCL.Resources.registerFromNodejs();
@@ -432,7 +358,9 @@ export async function writeInputs(inputsDir = INPUTS_DIR) {
   const octaneTarget = smoke.foldDragTarget(octaneFixture, 6, 0.8, 0.6);
   const octaneFold = smoke.createTranscript(octaneFixture, octaneTarget, { approachFrames: 5, holdFrames: 0 });
 
-  const handshake = handshakeRequests().split("\n").filter((line) => line.length > 0);
+  // The handshake is committed as it is and never rewritten: the module build's handshake check
+  // feeds that file.
+  const handshake = readInputLines("handshake", inputsDir);
 
   const lines = {
     structure43: structure43.map((request) => JSON.stringify(request)),
@@ -445,6 +373,7 @@ export async function writeInputs(inputsDir = INPUTS_DIR) {
   };
   mkdirSync(inputsDir, { recursive: true });
   for (const input of INPUTS) {
+    if (input === "handshake") continue;
     writeFileSync(inputPath(input, inputsDir), lines[input].map((line) => `${line}\n`).join(""));
   }
   return lines;
@@ -662,9 +591,9 @@ export function stereoInverted(referenceCoords, frameCoords, centerId, neighborI
 }
 
 /**
- * Judge each frame of the stereo transcript's first pull from the helper's stdout (its JSON lines
+ * Judge each frame of the stereo transcript's first pull from the engine's stdout (its JSON lines
  * only). Frame 0 is the embed coordinatesChanged event that follows the ready event (the seed, as
- * embedded); frame k is the coordinates the helper printed for `req_drag_k`; `settle` is what it
+ * embedded); frame k is the coordinates the engine printed for `req_drag_k`; `settle` is what it
  * printed for `req_end`. Each frame carries the event's `reason`.
  */
 export function stereoScanFrames(stdout, centerId, neighborIds) {
@@ -674,7 +603,7 @@ export function stereoScanFrames(stdout, centerId, neighborIds) {
   const first = firstPull.filter((message) => isRecord(message.coords3dByAtomId));
   const afterReady = firstPull.slice(firstPull.findIndex((message) => message.eventType === "ready") + 1);
   const embed = afterReady.find((message) => message.eventType === "coordinatesChanged" && isRecord(message.coords3dByAtomId));
-  if (!embed) throw new Error("The helper printed no embed coordinatesChanged event for the stereo pull.");
+  if (!embed) throw new Error("The engine printed no embed coordinatesChanged event for the stereo pull.");
   const reference = embed.coords3dByAtomId;
   const judge = (frame, message) => {
     const volume = centerVolume(message.coords3dByAtomId, centerId, neighborIds);
@@ -693,22 +622,13 @@ export function stereoScanFrames(stdout, centerId, neighborIds) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Recording
-
-export function writeRecording(dir, triple, name, header, run) {
-  mkdirSync(join(dir, triple), { recursive: true });
-  writeFileSync(join(dir, triple, `${name}.jsonl`), formatGolden(header, run.stdout));
-  writeFileSync(join(dir, triple, `${name}.stderr.txt`), run.stderr);
-}
-
-// ---------------------------------------------------------------------------------------------
 // The module parity gate (A-08): the WebAssembly module against all three release natives at once
 //
 // Nothing above changes for it. The gate is built on compareTranscripts and adds what a module run
 // needs on top: the module's own engine values, the energy label rule (which needs all three natives
 // at once) and a problem list naming transcript, reference, line and field. Its TypeScript pieces
-// (the adapter's pinned commit, the app's energy label) are imported lazily, so the replay, record
-// and bounds modes above still need only `node:` modules; the gate itself runs under `--import tsx`.
+// (the adapter's pinned commit, the app's energy label) are imported lazily, so the bounds mode
+// still needs only `node:` modules; the gate itself runs under `--import tsx`.
 
 export const MODULE_ENGINE_NAME = "avogadro3d-wasm";
 export const MODULE_ENGINE_VERSION = "engine3d-module-1";
@@ -943,107 +863,4 @@ export async function gateModuleTranscript(transcript, moduleLines, {
       `(${moduleMarkers.length} timing markers, the native has ${nativeMarkers.length}; CHEMDRAFT_ENGINE3D_TIMING not honoured)`);
   }
   return problems;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Attribution: where a gate failure came from (old native, new native, module)
-
-/**
- * Run request lines on a module built into `moduleDir` (its avogadro3d.js and avogadro3d.wasm), with
- * the transcript's switches set as for a helper: all four removed, then the listed ones. Loads the
- * adapter lazily (TypeScript, `--import tsx`). Returns `{ stdout, stderr, exitCode }`.
- */
-export async function runModuleFromDir(moduleDir, inputLines, env = {}) {
-  const { createAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/index.ts");
-  const glue = join(moduleDir, "avogadro3d.js");
-  const wasm = join(moduleDir, "avogadro3d.wasm");
-  const wasmBinary = new Uint8Array(readFileSync(wasm));
-  const init = new Function("require", "__dirname", `${readFileSync(glue, "utf8")}\n;return initAvogadro3dModule;`)(
-    createRequire(glue), moduleDir);
-  const factory = (options = {}) => init({ ...options, locateFile: () => wasm, wasmBinary });
-  const switches = Object.fromEntries(Object.entries(env).filter(([name, value]) => SWITCHES.includes(name) && value !== undefined));
-  let stdout = "";
-  let stderr = "";
-  let session;
-  try {
-    session = await createAvogadro3dSession(factory, switches);
-    for (const line of inputLines) {
-      for (const reply of session.handle(line)) stdout += `${reply}\n`;
-      stderr += session.takeDiagnostics();
-    }
-    session.dispose();
-    return { stdout, stderr, exitCode: 0 };
-  } catch (error) {
-    try {
-      session?.dispose();
-    } catch {
-      // The first error is the one to report.
-    }
-    return { stdout, stderr: `${stderr}${error?.message ?? error}\n`, exitCode: 1 };
-  }
-}
-
-/** A line's checkpoint name: its request id, then its event and reason, or "response". */
-function checkpointName(message) {
-  if (!isRecord(message)) return "(not JSON)";
-  const what = message.type === "event" ? [message.eventType, message.reason].filter(Boolean).join(" ") : message.type;
-  return `${message.requestId ?? "-"} ${what ?? ""}`.trim();
-}
-
-const formatNumber = (value) => (value === undefined ? "-" : value.toFixed(6));
-
-/**
- * Run every transcript on the old native helper, the new native helper and the module in
- * `moduleDir`, and report, per transcript and checkpoint (each line with coordinates or an energy),
- * the largest per-atom distance old to new and new to module, and the energy differences. Lines
- * whose kinds differ between engines, and exit codes other than 0, are reported as such. Returns the
- * report as text; it gates nothing.
- */
-export async function attributionReport({ oldHelper, newHelper, moduleDir }) {
-  const out = [
-    "Interactive 3D attribution report",
-    `old native: ${oldHelper} (sha256 ${sha256File(oldHelper)})`,
-    `new native: ${newHelper} (sha256 ${sha256File(newHelper)})`,
-    `module:     ${moduleDir} (avogadro3d.wasm sha256 ${sha256File(join(moduleDir, "avogadro3d.wasm"))})`,
-    "Distances in angstroms (largest per atom), energies in kJ/mol (absolute difference).",
-    ""
-  ];
-  for (const { name, input, env } of TRANSCRIPTS) {
-    const lines = readInputLines(input);
-    const [oldRun, newRun, moduleRun] = [
-      await runTranscript(oldHelper, lines, env),
-      await runTranscript(newHelper, lines, env),
-      await runModuleFromDir(moduleDir, lines, env)
-    ];
-    out.push(`## ${name} (switches ${JSON.stringify(env)})`);
-    for (const [engineName, run] of [["old native", oldRun], ["new native", newRun], ["module", moduleRun]]) {
-      if (run.exitCode !== 0) out.push(`${engineName} exited with ${run.exitCode}: ${run.stderr.trim().split("\n").at(-1) ?? ""}`);
-    }
-    const [a, b, c] = [oldRun, newRun, moduleRun].map((run) => parsedLines(run.stdout));
-    out.push(["line", "checkpoint", "old->new A", "new->module A", "old->new kJ/mol", "new->module kJ/mol"].join("\t"));
-    let largest = { oldNew: 0, newModule: 0, oldNewEnergy: 0, newModuleEnergy: 0 };
-    for (let index = 0; index < Math.max(a.length, b.length, c.length); index += 1) {
-      const [x, y, z] = [a[index]?.message, b[index]?.message, c[index]?.message];
-      const kinds = [x, y, z].map(checkpointName);
-      if (new Set(kinds).size > 1) {
-        out.push(`${index + 1}\tdiffers: old ${kinds[0]} | new ${kinds[1]} | module ${kinds[2]}`);
-        continue;
-      }
-      const hasCoordinates = [x, y, z].some((message) => isRecord(message?.coords3dByAtomId) || isRecord(message?.result?.coords3dByAtomId));
-      const hasEnergy = [x, y, z].some((message) => typeof message?.energy === "number" || typeof message?.result?.forceField?.energy === "number");
-      if (!hasCoordinates && !hasEnergy) continue;
-      const oldNew = largestDifferences([x], [y]);
-      const newModule = largestDifferences([y], [z]);
-      largest = {
-        oldNew: Math.max(largest.oldNew, oldNew.distance), newModule: Math.max(largest.newModule, newModule.distance),
-        oldNewEnergy: Math.max(largest.oldNewEnergy, oldNew.energy), newModuleEnergy: Math.max(largest.newModuleEnergy, newModule.energy)
-      };
-      out.push([index + 1, kinds[0],
-        hasCoordinates ? formatNumber(oldNew.distance) : "-", hasCoordinates ? formatNumber(newModule.distance) : "-",
-        hasEnergy ? formatNumber(oldNew.energy) : "-", hasEnergy ? formatNumber(newModule.energy) : "-"].join("\t"));
-    }
-    out.push(`largest: old->new ${formatNumber(largest.oldNew)} A, new->module ${formatNumber(largest.newModule)} A, ` +
-      `old->new ${formatNumber(largest.oldNewEnergy)} kJ/mol, new->module ${formatNumber(largest.newModuleEnergy)} kJ/mol`, "");
-  }
-  return `${out.join("\n")}\n`;
 }

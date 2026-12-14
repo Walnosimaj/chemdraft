@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-engine3d-status"
+description = "Enables the engine3d_status command without any pre-configured scope."
+commands.allow = ["engine3d_status"]
+
+[[permission]]
+identifier = "deny-engine3d-status"
+description = "Denies the engine3d_status command without any pre-configured scope."
+commands.deny = ["engine3d_status"]

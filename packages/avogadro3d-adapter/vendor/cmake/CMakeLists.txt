@@ -1,5 +1,5 @@
-# The Interactive 3D WebAssembly module: native/avogadro3d-sidecar/src/main.cpp, the native helper's
-# session code, compiled with Emscripten against an installed headless avogadrolibs (Core, Calc).
+# The Interactive 3D WebAssembly module: vendor/src/engine3d_session.cpp, the session code,
+# compiled with Emscripten against an installed headless avogadrolibs (Core, Calc).
 # Configure with emcmake; vendor/BUILD.md gives the recipe the wasm-build job in
 # .github/workflows/engine3d-module.yml runs.
 cmake_minimum_required(VERSION 3.24)
@@ -30,7 +30,7 @@ endif()
 
 get_filename_component(_chemdraft_checkout "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 
-add_executable(avogadro3d "${_chemdraft_checkout}/native/avogadro3d-sidecar/src/main.cpp")
+add_executable(avogadro3d "${_chemdraft_checkout}/packages/avogadro3d-adapter/vendor/src/engine3d_session.cpp")
 set_target_properties(avogadro3d PROPERTIES SUFFIX ".js")
 
 # Eigen is MPL-2.0 apart from a few LGPL-licensed modules; EIGEN_MPL2_ONLY makes including any of

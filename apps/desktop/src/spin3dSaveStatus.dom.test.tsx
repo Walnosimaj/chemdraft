@@ -145,7 +145,7 @@ describe.each(["macos", "windows"] as const)("Save with the Spin 3D view open (%
     const positions = Object.fromEntries(ids.map((id, i) =>
       [id, { x: seed[3 * i], y: seed[3 * i + 1], z: seed[3 * i + 2] }]));
     vi.mocked(invoke).mockImplementation(async name =>
-      name === "engine3d_sidecar_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
+      name === "engine3d_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
     setEngine3dTransportForTesting(createEngine3dTestTransport(async (request?: Engine3DRequest) => {
       const output = { stdoutLines: [] as string[] };
       if (request?.type !== "createSession") return output;

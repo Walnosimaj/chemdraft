@@ -136,7 +136,8 @@ machines", which the asset check requires to be attached.
    reviewed workflow branch and pass its full SHA as `ref`, leaving `upload_to_release` empty.
 3. Approve the signing request in SignPath when prompted. The runner installs Node 24, the repository
    pnpm version, the Rust version from `rust-toolchain.toml`, and Temurin JDK 21. It builds and
-   smoke-tests OPSIN's host-native `jlink` runtime; the 3D sidecar is already committed.
+   smoke-tests OPSIN's host-native `jlink` runtime; Interactive 3D runs on the committed WebAssembly
+   module, so nothing native is built for it.
 4. Review the logs: stable identifier `org.chemdraft.desktop`, product `ChemDraft`, empty native
    worktree label, frontend commit stamp, `Authenticode: Valid` when Authenticode runs, updater
    verification, and final SHA-256 hashes and byte sizes. Build-time label checks inspect the native

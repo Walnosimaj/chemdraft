@@ -15,11 +15,10 @@ import {
   argValue,
   resolveEngine,
   engineLine,
-  resolveSidecarPath,
   createFixtureFromSmiles,
   foldDragTarget,
   createTranscript,
-  runEngine,
+  runModule,
   parseProtocolLines,
   commitResponse,
   coordinateEvents,
@@ -32,9 +31,8 @@ import {
   fail
 } from "./engine3d-smoke-lib.mjs";
 
-const engine = resolveEngine();
-const sidecarPath = engine === "sidecar" ? resolveSidecarPath() : undefined;
-console.log(engineLine(engine, sidecarPath));
+resolveEngine();
+console.log(engineLine());
 const smiles = argValue("--smiles", "CCCCCCCC");
 const selectedAtomNumber = Number(argValue("--selected-atom", "1"));
 const foldTowardAtomNumber = Number(argValue("--fold-toward-atom", "6"));
@@ -47,7 +45,7 @@ const targetCoord = foldDragTarget(fixture, foldTowardAtomNumber, foldFraction, 
 const transcript = createTranscript(fixture, targetCoord, { approachFrames: 5, holdFrames: 0 });
 
 // Same transcript, anneal off vs on. Continuous drag is pinned OFF ("0", overriding the
-// sidecar's on-by-default) in both runs so the energy delta is attributable to the anneal
+// engine's on-by-default) in both runs so the energy delta is attributable to the anneal
 // alone; timing stays on for the trials count.
 const runs = [
   { label: "anneal-off", env: { CHEMDRAFT_ENGINE3D_ANNEAL_SETTLE: undefined } },
@@ -55,13 +53,13 @@ const runs = [
 ];
 const results = {};
 for (const run of runs) {
-  const { stdout, stderr, code, signal } = await runEngine(engine, sidecarPath, transcript, {
+  const { stdout, stderr, code, signal } = await runModule(transcript, {
     ...run.env,
     CHEMDRAFT_ENGINE3D_CONTINUOUS_DRAG: "0",
     CHEMDRAFT_ENGINE3D_TIMING: "1"
   });
   if (code !== 0) {
-    fail(`[${run.label}] Sidecar exited with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
+    fail(`[${run.label}] The engine failed with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
   }
   const messages = parseProtocolLines(stdout);
   results[run.label] = {

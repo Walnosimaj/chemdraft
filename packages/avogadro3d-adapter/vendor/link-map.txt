@@ -1,4 +1,4 @@
-CMakeFiles/avogadro3d.dir/src/native/avogadro3d-sidecar/src/main.cpp.o
+CMakeFiles/avogadro3d.dir/src/packages/avogadro3d-adapter/vendor/src/engine3d_session.cpp.o
 /emsdk/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten/libembind-rtti.a(bind.o)
 /src/_wasm/stage/lib/libCalc.a(energyoptimizer.cpp.o)
 /src/_wasm/stage/lib/libCalc.a(uff.cpp.o)

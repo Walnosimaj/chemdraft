@@ -199,7 +199,7 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
     Element.prototype.hasPointerCapture = () => false;
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async name =>
-      name === "engine3d_sidecar_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
+      name === "engine3d_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
     vi.mocked(writeClipboardText).mockReset().mockResolvedValue(true);
     window.history.replaceState(null, "", "/?agentBridge=1");
     container = document.createElement("div");
@@ -752,7 +752,7 @@ describe("Interactive 3D flatten on the WebAssembly module", () => {
     Element.prototype.hasPointerCapture = () => false;
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async name =>
-      name === "engine3d_sidecar_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
+      name === "engine3d_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
     vi.mocked(writeClipboardText).mockReset().mockResolvedValue(true);
     window.history.replaceState(null, "", "/?agentBridge=1");
     container = document.createElement("div");

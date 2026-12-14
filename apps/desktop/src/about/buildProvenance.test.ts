@@ -95,8 +95,10 @@ describe("About provenance", () => {
       expect(component.licenseText, component.name).toMatch(new RegExp("^" + licenses));
       expect(provenance.licenseTexts[component.licenseText!], component.name).toBe(readAboutSource(component.licenseText!));
     }
-    // The native helper still ships and runs Interactive 3D: its entries stay as they were.
-    expect(provenance.noticeCoverage.get("Eigen 5.0.1 (header-only, compiled into the avogadro3d-sidecar executable)")).toBe("Eigen 5.0.1");
+    // The native helper left in 1.2.5, and its entries with it: only the module's remain.
+    expect(provenance.components.map(component => component.name)).not.toEqual(expect.arrayContaining(["Eigen 5.0.1"]));
+    expect(provenance.components.map(component => component.name))
+      .not.toEqual(expect.arrayContaining(["avogadrolibs (Avogadro Core + Calc)"]));
   });
 
   it("resolves build metadata, legal caveats, and local license texts", () => {
@@ -110,10 +112,10 @@ describe("About provenance", () => {
       expect.objectContaining({ name: "FreeType 2.13.3 (inside the RDKit MinimalLib WASM)", version: "2.13.3", license: expect.stringContaining("elected: FTL") }),
       expect.objectContaining({ name: "zlib 1.3.2 (inside the RDKit MinimalLib WASM)", version: "1.3.2" }),
       expect.objectContaining({ name: "Telex Regular (font embedded in the RDKit MinimalLib WASM)", license: expect.stringContaining("SIL Open Font License") }),
-      expect.objectContaining({ name: "avogadrolibs (Avogadro Core + Calc)", version: "5153158525a7752c309925001d7bf6ac63154c58" }),
+      expect.objectContaining({ name: "avogadrolibs Core + Calc (Avogadro 3D module)", version: "5153158525a7752c309925001d7bf6ac63154c58" }),
       expect.objectContaining({
-        name: "CppNumericalSolvers (cppoptlib)", license: expect.stringContaining("MIT"),
-        licenseText: "native/avogadro3d-sidecar/licenses/cppoptlib-LICENSE.txt"
+        name: "CppNumericalSolvers cppoptlib (Avogadro 3D module)", license: expect.stringContaining("MIT"),
+        licenseText: "packages/avogadro3d-adapter/vendor/licenses/cppoptlib-LICENSE.txt"
       })
     ]));
     for (const component of provenance.components) {
@@ -143,8 +145,8 @@ describe("About provenance", () => {
     expect(holders("Apache Commons IO (2.21.0)")).toContain("The Apache Software Foundation");
     expect(holders("@tanstack/react-hotkeys")).toBe("Copyright (c) 2026 Tanner Linsley");
     // Never invented: a holder is absent where no record names one.
-    expect(holders("Eigen 5.0.1")).toBe(SEE_LICENSE);
-    expect(holders("CppNumericalSolvers (cppoptlib)")).toContain("Patrick Wieschollek");
+    expect(holders("Eigen 5.0.1 (Avogadro 3D module)")).toBe(SEE_LICENSE);
+    expect(holders("CppNumericalSolvers cppoptlib (Avogadro 3D module)")).toContain("Patrick Wieschollek");
     // From the committed holderData.json, so the same on a host with no install.
     expect(holders("react")).toMatch(/Meta Platforms/);
     expect(holders("zod")).toMatch(/Colin McDonnell/);

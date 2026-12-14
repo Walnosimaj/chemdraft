@@ -72,9 +72,9 @@ test("every Avogadro 3D module licence text is listed under a top-level avogadro
   }
   const targets = requiredLicenseFiles.map(({ target }) => target);
   assert.equal(new Set(targets).size, targets.length, "no two licence files may install at the same target");
-  // The helper still ships beside the module, with its own three texts.
+  // The native 3D helper and its three top-level licence texts are gone; only the module's copies ship.
   for (const file of ["avogadrolibs-LICENSE.txt", "Eigen-COPYING.MPL2.txt", "cppoptlib-LICENSE.txt"]) {
-    assert.ok(requiredLicenseFiles.some(({ source, target }) => source === `native/avogadro3d-sidecar/licenses/${file}` && target === `licenses/${file}`));
+    assert.ok(!requiredLicenseFiles.some(({ target }) => target === `licenses/${file}`), `licenses/${file} left with the helper`);
   }
 });
 
