@@ -145,12 +145,9 @@ impl<D: PartialEq> DropWatch<D> {
     }
 
     /// A timer for this generation settled with no re-entry or drop; report at most once.
-    fn settle(&mut self, token: u64, now: Instant) -> bool {
+    fn settle(&mut self, token: u64) -> bool {
         match self.pending {
-            Some(pending)
-                if pending.token == token
-                    && now.saturating_duration_since(pending.at) >= SETTLE =>
-            {
+            Some(pending) if pending.token == token => {
                 self.pending = None;
                 pending.interior
             }
@@ -167,9 +164,9 @@ impl<D: PartialEq> DropWatch<D> {
     /// Ordinary pointer input is back on the page; true (once) when a file drag left it a moment
     /// ago, which only happens when the drag ended here without a drop.
     fn pointer_returned(&mut self, now: Instant) -> bool {
-        self.pending.take().is_some_and(|pending| {
-            now.saturating_duration_since(pending.at) <= RETURN_WINDOW
-        })
+        self.pending
+            .take()
+            .is_some_and(|pending| now.saturating_duration_since(pending.at) <= RETURN_WINDOW)
     }
 }
 
@@ -193,17 +190,17 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
 
     let trace_enabled = matches!(std::env::var("CHEMDRAFT_DROP_TRACE").as_deref(), Ok("1"));
     let trace_started = Instant::now();
-    let trace = Rc::new(move |message: &str| {
-        if trace_enabled {
-            eprintln!(
-                "chemdraft-drop-trace: {}ms {message}",
-                trace_started.elapsed().as_millis()
-            );
-        }
-    });
     let document = webview.clone();
     if let Err(error) = webview.with_webview(move |platform| {
         let view = platform.inner();
+        let trace = Rc::new(move |message: &str| {
+            if trace_enabled {
+                eprintln!(
+                    "chemdraft-drop-trace: {}ms {message}",
+                    trace_started.elapsed().as_millis()
+                );
+            }
+        });
         let watch = Rc::new(RefCell::new(DropWatch::<gdk::DragContext>::default()));
         let missed = Rc::new(move |why: &str| {
             eprintln!("ChemDraft: a dragged file was not dropped on the document window ({why})");
@@ -236,29 +233,17 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                     }
                     accepted = Some(is_accepted);
                 }
-                trace(&format!(
-                    "signal=drag-motion position=({x},{y}) selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?} return=false",
-                    context.selected_action(),
-                    context.suggested_action(),
-                    context.actions()
-                ));
-                false
-            }
-        });
-        if trace_enabled {
-            view.connect_drag_motion_after({
-                let trace = trace.clone();
-                move |_, context, x, y, _| {
+                if trace_enabled {
                     trace(&format!(
-                        "signal=drag-motion-after position=({x},{y}) selected={:?} suggested={:?} actions={:?} return=false",
+                        "signal=drag-motion position=({x},{y}) selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?} return=false",
                         context.selected_action(),
                         context.suggested_action(),
                         context.actions()
                     ));
-                    false
                 }
-            });
-        }
+                false
+            }
+        });
         view.connect_drag_data_received({
             let watch = watch.clone();
             let trace = trace.clone();
@@ -274,12 +259,14 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                     }
                     accepted = Some(is_accepted);
                 }
-                trace(&format!(
-                    "signal=drag-data-received position=({x},{y}) info={info} selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?}",
-                    context.selected_action(),
-                    context.suggested_action(),
-                    context.actions()
-                ));
+                if trace_enabled {
+                    trace(&format!(
+                        "signal=drag-data-received position=({x},{y}) info={info} selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?}",
+                        context.selected_action(),
+                        context.suggested_action(),
+                        context.actions()
+                    ));
+                }
             }
         });
         view.connect_drag_leave({
@@ -292,23 +279,29 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 let token = watch
                     .borrow_mut()
                     .leave(context, for_drop, Instant::now());
-                let pending = watch
-                    .borrow()
-                    .pending
-                    .map(|pending| (pending.token, pending.interior));
-                trace(&format!(
-                    "signal=drag-leave for_drop={for_drop} selected={:?} suggested={:?} actions={:?} timer={token:?} pending={pending:?}",
-                    context.selected_action(),
-                    context.suggested_action(),
-                    context.actions()
-                ));
+                if trace_enabled {
+                    let pending = watch
+                        .borrow()
+                        .pending
+                        .map(|pending| (pending.token, pending.interior));
+                    trace(&format!(
+                        "signal=drag-leave for_drop={for_drop} selected={:?} suggested={:?} actions={:?} timer={token:?} pending={pending:?}",
+                        context.selected_action(),
+                        context.suggested_action(),
+                        context.actions()
+                    ));
+                }
                 if let Some(token) = token {
                     let watch = watch.clone();
                     let missed = missed.clone();
                     let trace = trace.clone();
                     glib::timeout_add_local_once(SETTLE, move || {
-                        let report = watch.borrow_mut().settle(token, Instant::now());
-                        trace(&format!("signal=drop-watch-settle token={token} report={report}"));
+                        let report = watch.borrow_mut().settle(token);
+                        if trace_enabled {
+                            trace(&format!(
+                                "signal=drop-watch-settle token={token} report={report}"
+                            ));
+                        }
                         if report {
                             missed("the drag ended over the page without a drop");
                         }
@@ -326,12 +319,14 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 if files {
                     watch.borrow_mut().dropped();
                 }
-                trace(&format!(
-                    "signal=drag-drop position=({x},{y}) selected={:?} suggested={:?} actions={:?} files={files} state=idle return=false",
-                    context.selected_action(),
-                    context.suggested_action(),
-                    context.actions()
-                ));
+                if trace_enabled {
+                    trace(&format!(
+                        "signal=drag-drop position=({x},{y}) selected={:?} suggested={:?} actions={:?} files={files} state=idle return=false",
+                        context.selected_action(),
+                        context.suggested_action(),
+                        context.actions()
+                    ));
+                }
                 if files {
                     missed("the drop arrived before its file list");
                 }
@@ -340,7 +335,9 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         });
         let returned = Rc::new(move |signal: &str| {
             let report = watch.borrow_mut().pointer_returned(Instant::now());
-            trace(&format!("signal={signal} report={report} state=idle"));
+            if trace_enabled {
+                trace(&format!("signal={signal} report={report} state=idle"));
+            }
             if report {
                 missed("the drag ended before ChemDraft had accepted it");
             }
@@ -444,9 +441,8 @@ mod tests {
         let mut watch = DropWatch::default();
         position(&mut watch, 1, 200.0, 150.0);
         let token = watch.leave(&1, false, start).expect("interior leave");
-        assert!(!watch.settle(token, start + SETTLE - Duration::from_millis(1)));
-        assert!(watch.settle(token, start + SETTLE));
-        assert!(!watch.settle(token, start + SETTLE), "reported only once");
+        assert!(watch.settle(token));
+        assert!(!watch.settle(token), "reported only once");
     }
 
     #[test]
@@ -456,7 +452,7 @@ mod tests {
         position(&mut watch, 1, 200.0, 150.0);
         let token = watch.leave(&1, false, start).expect("interior leave");
         assert!(watch.pointer_returned(start + Duration::from_millis(30)));
-        assert!(!watch.settle(token, start + SETTLE));
+        assert!(!watch.settle(token));
         assert!(!watch.pointer_returned(start + SETTLE));
     }
 
@@ -467,7 +463,7 @@ mod tests {
         position(&mut watch, 1, 200.0, 150.0);
         let token = watch.leave(&1, false, start).expect("interior leave");
         position(&mut watch, 1, 210.0, 150.0);
-        assert!(!watch.settle(token, start + SETTLE));
+        assert!(!watch.settle(token));
         assert!(!watch.pointer_returned(start + SETTLE));
     }
 
@@ -478,13 +474,13 @@ mod tests {
         position(&mut watch, 1, 200.0, 150.0);
         let token = watch.leave(&1, false, start).expect("interior leave");
         watch.dropped();
-        assert!(!watch.settle(token, start + SETTLE));
+        assert!(!watch.settle(token));
         assert!(!watch.pointer_returned(start + Duration::from_millis(30)));
 
         position(&mut watch, 2, 200.0, 150.0);
         let token = watch.leave(&2, false, start).expect("interior leave");
         assert_eq!(watch.leave(&2, true, start), None);
-        assert!(!watch.settle(token, start + SETTLE));
+        assert!(!watch.settle(token));
     }
 
     #[test]
@@ -493,12 +489,17 @@ mod tests {
         let mut watch = DropWatch::default();
         position(&mut watch, 1, 10.0, 150.0);
         assert_eq!(watch.leave(&1, false, start), None);
+        assert!(!watch.settle(0));
 
         // The sampled point is inside, but a 100 px step makes a fast pass likely.
         position(&mut watch, 2, 200.0, 150.0);
         position(&mut watch, 2, 100.0, 150.0);
         assert_eq!(watch.leave(&2, false, start), None);
-        assert!(!watch.pointer_returned(start + RETURN_WINDOW + Duration::from_millis(1)));
+        assert!(!watch.settle(1));
+
+        position(&mut watch, 3, 200.0, 150.0);
+        let token = watch.leave(&3, false, start).expect("interior leave");
+        assert!(watch.settle(token));
     }
 
     #[test]
@@ -508,14 +509,14 @@ mod tests {
         position(&mut watch, 1, 200.0, 150.0);
         let first = watch.leave(&1, false, start).expect("interior leave");
         position(&mut watch, 2, 200.0, 150.0);
-        assert!(!watch.settle(first, start + SETTLE));
+        assert!(!watch.settle(first));
 
         let second = watch
             .leave(&2, false, start + Duration::from_millis(10))
             .expect("interior leave");
         assert_ne!(first, second);
-        assert!(!watch.settle(first, start + SETTLE + Duration::from_millis(10)));
-        assert!(watch.settle(second, start + SETTLE + Duration::from_millis(10)));
+        assert!(!watch.settle(first));
+        assert!(watch.settle(second));
     }
 
     #[test]
