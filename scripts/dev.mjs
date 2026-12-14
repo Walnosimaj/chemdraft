@@ -116,19 +116,6 @@ env.CHEMDRAFT_DEV_BUNDLE_ID = identity.devBundleId;
 const port = await selectDevPort(Number(env.CHEMDRAFT_DEV_PORT ?? 5173));
 env.CHEMDRAFT_DEV_PORT = String(port);
 
-const localSidecar = join(
-  ROOT_DIR,
-  "native",
-  "avogadro3d-sidecar",
-  "build",
-  process.platform === "win32" ? join("windows-msvc", "Release") : "protocol-scout",
-  `avogadro3d-sidecar${exe}`
-);
-if (!env.CHEMDRAFT_ENGINE3D_SIDECAR && existsSync(localSidecar)) {
-  env.CHEMDRAFT_ENGINE3D_SIDECAR = localSidecar;
-  console.log(`Using local Engine 3D sidecar: ${localSidecar}`);
-}
-
 console.log("");
 console.log("============================================================");
 console.log(`  ChemDraft  ▸  ${env.CHEMDRAFT_WORKTREE_LABEL}`);
