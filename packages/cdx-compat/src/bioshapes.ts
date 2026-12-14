@@ -1,13 +1,13 @@
 import type { Point } from "@chemdraft/chem-core";
 import { PROPS } from "./cdxTags";
 import { cdxmlToCssPx, formatNumber } from "./coordinates";
-import { elementView, type OrderedXmlNode, type OrderedXmlTree } from "./cdxmlXml";
+import { elementView, type OrderedXmlNode } from "./cdxmlXml";
 import { ChemDraftObjectTagPrefix } from "./cdxmlText";
-import { bioshapeOutline, isDrawnBioshapeType, translateBioshapeNodes, type BioshapePathNode, type DrawnBioshapeType } from "./bioshapeGeometry";
+import { bioshapeOutline, dnaDrawingParameters, isDrawnBioshapeType, runsAlongWidth, translateBioshapeNodes, type BioshapePathNode, type DrawnBioshapeType } from "./bioshapeGeometry";
 
 /**
  * CDX/CDXML `<bioshape>` objects (object tag 0x8025): biological drawings such as an antibody, a
- * receptor or a ribosome. ChemDraft draws eight common types with its own outlines
+ * receptor or a ribosome. ChemDraft draws eleven common types with its own outlines
  * (`bioshapeGeometry.ts`, `DRAWN_BIOSHAPE_TYPES`) as native closed paths; every other type is a
  * placeholder box. Either way the source attributes are kept and written back on every CDXML and CDX
  * export, so a figure that passes through ChemDraft keeps them. The reader that opens the written
@@ -283,15 +283,39 @@ export function shiftBioshapeAttributes(attributes: Record<string, string>, offs
   return unmoved;
 }
 
+/** A node a kept XML tree can hold: an object (an element, text, CDATA or a comment), not null, a number or an array. */
+function isXmlNode(node: unknown): node is OrderedXmlNode {
+  return typeof node === "object" && node !== null && !Array.isArray(node);
+}
+
+/**
+ * A copy of a kept element with every malformed node (`isXmlNode`) removed from its children, at every
+ * depth; `skipped` counts them.
+ */
+function withoutMalformedNodes(node: OrderedXmlNode, skipped: { count: number }): OrderedXmlNode {
+  const element = elementView(node);
+  if (!element || !Array.isArray(node[element.name])) return node;
+  const children = (node[element.name] as unknown[]).flatMap(child => {
+    if (isXmlNode(child)) return [withoutMalformedNodes(child, skipped)];
+    skipped.count += 1;
+    return [];
+  });
+  return { ...node, [element.name]: children };
+}
+
 /**
  * The children a written bioshape keeps: its object tags (not ChemDraft's own, which belong to the
  * document envelope). Anything else is reported by name so export can warn about it; whitespace and
- * comments are not content.
+ * comments are not content. A malformed node (null, a number, an array: never what the XML reader
+ * makes, but a hand-edited or damaged ChemDraft document can hold one), at any depth, is skipped and
+ * counted in `malformed`.
  */
-export function bioshapeChildrenForExport(children: OrderedXmlTree): { kept: OrderedXmlNode[]; dropped: string[] } {
+export function bioshapeChildrenForExport(children: readonly unknown[]): { kept: OrderedXmlNode[]; dropped: string[]; malformed: number } {
   const kept: OrderedXmlNode[] = [];
   const dropped: string[] = [];
+  const skipped = { count: 0 };
   for (const node of children) {
+    if (!isXmlNode(node)) { skipped.count += 1; continue; }
     const element = elementView(node);
     if (!element) {
       if (node["#comment"] !== undefined) continue;
@@ -302,10 +326,10 @@ export function bioshapeChildrenForExport(children: OrderedXmlTree): { kept: Ord
       dropped.push("text");
       continue;
     }
-    if (element.name === "objecttag" && element.attributes.Name?.startsWith(ChemDraftObjectTagPrefix) !== true) kept.push(node);
+    if (element.name === "objecttag" && element.attributes.Name?.startsWith(ChemDraftObjectTagPrefix) !== true) kept.push(withoutMalformedNodes(node, skipped));
     else dropped.push(`<${element.name}>`);
   }
-  return { kept, dropped };
+  return { kept, dropped, malformed: skipped.count };
 }
 
 /** The import note for a drawn bioshape: the outline is ChemDraft's own, and export writes the bioshape back. */
@@ -385,9 +409,19 @@ function sizeParameter(value: string | undefined): number | undefined {
   return number !== undefined && number > 0 ? cdxmlToCssPx(number) : undefined;
 }
 
+/** A per-type offset (CDXML points) in page space, when it is a usable number of zero or more. */
+function offsetParameter(value: string | undefined): number | undefined {
+  const number = optionalNumber(value);
+  return number !== undefined && number >= 0 ? cdxmlToCssPx(number) : undefined;
+}
+
 /**
  * The outline of a placed bioshape as page-space path nodes (closed), in its unrotated frame.
- * NeckWidth sets an antibody's or receptor's stem; EnzymeReceptorSize the pocket of a receptor or enzyme.
+ * NeckWidth sets an antibody's or receptor's stem; EnzymeReceptorSize the pocket of a receptor or enzyme;
+ * CylinderDistance the width of an ion channel's pore; MembraneElementSize the spacing of a membrane's
+ * lipids; DNAWaveLength the length of a turn of DNA and DNAWaveOffset how far its second strand is
+ * shifted along it. The other parameters (CylinderWidth, CylinderHeight, DNAWaveWidth, DNAWaveHeight, ...)
+ * are kept and written back, but the frame sets those proportions.
  */
 export function bioshapePathNodes(placement: BioshapePlacement, attributes: Readonly<Record<string, string>>): BioshapePathNode[] {
   const { frame } = placement;
@@ -396,15 +430,53 @@ export function bioshapePathNodes(placement: BioshapePlacement, attributes: Read
     height: frame.height,
     neckWidth: sizeParameter(attributes.NeckWidth),
     pocketWidth: sizeParameter(attributes.EnzymeReceptorSize),
+    poreWidth: sizeParameter(attributes.CylinderDistance),
+    elementSize: sizeParameter(attributes.MembraneElementSize),
+    waveLength: sizeParameter(attributes.DNAWaveLength),
+    waveOffset: offsetParameter(attributes.DNAWaveOffset),
     mirrored: placement.mirrored
   });
   return translateBioshapeNodes(nodes, { x: frame.x, y: frame.y });
 }
 
 /**
+ * How much rounding a move or resize may leave in a carried node, relative to the sizes and positions
+ * it was computed from. Far above the error of the few additions and multiplications a move or resize
+ * makes (about 1e-16 of each), even after thousands of them, and far below any edit a person can make.
+ */
+const CARRIED_NODE_RELATIVE_ERROR = 1e-9;
+
+/**
+ * The import note for a drawn bioshape whose own parameters had to be changed to draw it: DNA with a
+ * DNAWaveLength longer than the helix (drawn as one turn along it), or a DNAWaveOffset at or near half a
+ * turn (which would lay both strands on each other; drawn a little away from it). Undefined when the
+ * parameters are drawn as given. The file's attributes are written back unchanged either way.
+ */
+export function bioshapeParameterWarning(
+  sourceFormat: "CDXML" | "CDX",
+  id: string | undefined,
+  placement: BioshapePlacement,
+  attributes: Readonly<Record<string, string>>
+): string | undefined {
+  if (placement.type !== "DNA") return undefined;
+  const { width, height } = placement.frame;
+  const along = runsAlongWidth(width, height);
+  const drawing = dnaDrawingParameters(along ? width : height, along ? height : width,
+    sizeParameter(attributes.DNAWaveLength), offsetParameter(attributes.DNAWaveOffset));
+  const changes = [
+    ...(drawing.waveLengthShortened ? [`its DNAWaveLength (${attributes.DNAWaveLength!.trim()}) is longer than the helix, so it is drawn with one turn along its length`] : []),
+    ...(drawing.offsetMovedFrom !== undefined ? [`its DNAWaveOffset (${attributes.DNAWaveOffset!.trim()}, ${formatNumber(drawing.offsetMovedFrom)} of a turn) would lay both strands on each other, so the second strand is drawn ${formatNumber(drawing.shift / drawing.turn)} of a turn along instead`] : [])
+  ];
+  if (!changes.length) return undefined;
+  return `${sourceFormat} bioshape ${id ?? "(no id)"} (DNA) is drawn with adjusted parameters: ${changes.join("; ")}. The file's own values are saved back unchanged when you export CDXML or CDX.`;
+}
+
+/**
  * Whether `current` is `imported` carried from the frame `from` to the frame `to` (a move or a resize
- * of the whole shape, each axis scaled on its own), within a thousandth of the frame. False when a
- * node was edited, added or removed, or the shape flipped.
+ * of the whole shape, each axis scaled on its own), up to arithmetic rounding only. Each axis has its
+ * own tolerance, sized to that axis's own frame side and position, so on a long thin shape a flip
+ * across its thin side, or a control point dragged a fraction of a pixel, is still an edit. False when
+ * a node or control point was edited, added or removed, or the shape flipped.
  */
 export function bioshapeNodesFollowFrame(
   current: readonly BioshapePathNode[] | undefined,
@@ -414,11 +486,12 @@ export function bioshapeNodesFollowFrame(
 ): boolean {
   if (!current || current.length !== imported.length || from.width <= 0 || from.height <= 0) return false;
   const sx = to.width / from.width, sy = to.height / from.height;
-  const tolerance = 1e-3 * Math.max(1, to.width, to.height);
+  const toleranceX = CARRIED_NODE_RELATIVE_ERROR * (Math.max(from.width, to.width) + Math.abs(from.x) + Math.abs(to.x));
+  const toleranceY = CARRIED_NODE_RELATIVE_ERROR * (Math.max(from.height, to.height) + Math.abs(from.y) + Math.abs(to.y));
   const same = (actual: Point | undefined, original: Point | undefined) => {
     if (!actual || !original) return !actual && !original;
     const x = to.x + (original.x - from.x) * sx, y = to.y + (original.y - from.y) * sy;
-    return Math.abs(actual.x - x) <= tolerance && Math.abs(actual.y - y) <= tolerance;
+    return Math.abs(actual.x - x) <= toleranceX && Math.abs(actual.y - y) <= toleranceY;
   };
   return current.every((node, index) => same(node.point, imported[index].point)
     && same(node.inControl, imported[index].inControl) && same(node.outControl, imported[index].outControl));

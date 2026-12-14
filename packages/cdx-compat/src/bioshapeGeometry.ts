@@ -5,12 +5,22 @@ import type { Point } from "@chemdraft/chem-core";
  * here from simple parts (straight edges, quarter-ellipse corners, half-ellipse pockets) sized from
  * the frame, never traced or copied from another program's art.
  *
- * Every outline is one closed path of cubic Bezier and straight segments, in the frame's own
+ * Every outline is ONE closed path of cubic Bezier and straight segments, in the frame's own
  * coordinates: (0, 0) is its top-left corner and (width, height) its bottom-right, y down. Every
  * point AND every control point lies inside that rectangle, so the drawn curve (which stays inside
  * its control points' hull) does too. The nodes are the native editable path form
  * (`GraphicObjectData.pathNodes`, closed): a segment is a cubic when its start node has an
  * `outControl` or its end node an `inControl`, else a straight line, exactly as the art engine draws them.
+ *
+ * One outline, never several: `pathNodes` is a single node list with one `pathClosed` flag, so a graphic
+ * holds exactly one subpath. A shape a drawing would make of separate pieces (a channel's subunits, a
+ * membrane's lipids, DNA's two strands) is drawn as one outline that joins them: subunits share a gate,
+ * lipids share the membrane's midplane, and DNA's strands are joined at both ends.
+ *
+ * Long shapes are bounded: a membrane draws at most `MEMBRANE_MAX_ELEMENTS` lipids per leaflet and DNA at
+ * most `DNA_MAX_TURNS` turns (past that the elements widen instead of multiplying), so no outline has more
+ * than `BIOSHAPE_MAX_OUTLINE_NODES` nodes. Each drawn bioshape stores its nodes twice (the path, and the
+ * nodes as imported, from which export tells an edited outline from a moved one), in every saved document.
  */
 
 export interface BioshapePathNode {
@@ -21,8 +31,21 @@ export interface BioshapePathNode {
 
 /** The types drawn as real shapes. Every other type stays a placeholder box. */
 export const DRAWN_BIOSHAPE_TYPES = [
-  "Immunoglobin", "Receptor", "1SubstrateEnzyme", "2SubstrateEnzyme", "GProteinAlpha", "GProteinBeta", "GProteinGamma", "Cloud"
+  "Immunoglobin", "Receptor", "1SubstrateEnzyme", "2SubstrateEnzyme", "GProteinAlpha", "GProteinBeta", "GProteinGamma", "Cloud",
+  "IonChannel", "MembraneLine", "DNA"
 ] as const;
+
+/** Most lipids a membrane draws per leaflet: a longer membrane gets wider lipids, not more of them. */
+export const MEMBRANE_MAX_ELEMENTS = 32;
+
+/** Most helical turns DNA draws: a longer strand gets longer turns, not more of them. */
+export const DNA_MAX_TURNS = 16;
+
+/**
+ * No drawn outline has more nodes than this, however long its frame: a membrane at its cap has
+ * 16 x 32 - 4 = 508, DNA at its cap 2 x 129 strand nodes plus 2 per rung, at most 512.
+ */
+export const BIOSHAPE_MAX_OUTLINE_NODES = 520;
 
 export type DrawnBioshapeType = typeof DRAWN_BIOSHAPE_TYPES[number];
 
@@ -37,6 +60,14 @@ export interface BioshapeOutlineOptions {
   neckWidth?: number;
   /** Width of a receptor's or enzyme's binding pocket, in the frame's units; a sensible proportion when absent. */
   pocketWidth?: number;
+  /** Width of an ion channel's pore, in the frame's units; a sensible proportion when absent. */
+  poreWidth?: number;
+  /** Spacing of a membrane's lipids along its length, in the frame's units; a sensible proportion when absent. */
+  elementSize?: number;
+  /** Length of one full helical turn of DNA, in the frame's units; a sensible proportion when absent. */
+  waveLength?: number;
+  /** How far DNA's second strand is shifted along the axis from the first, in the frame's units (0 allowed). */
+  waveOffset?: number;
   /** Mirror top to bottom (an axis-placed shape whose minor axis turns the other way). */
   mirrored?: boolean;
 }
@@ -281,6 +312,227 @@ function cloud({ width: w, height: h }: BioshapeOutlineOptions): BioshapePathNod
   return outline.close();
 }
 
+/**
+ * An ion channel spanning a membrane from top to bottom: two columns of subunits on either side of a
+ * central pore. The pore opens at the top and the bottom with rounded ends and narrows to a closed gate
+ * across the middle, where the two sides meet; a shallow groove across the top and bottom of each column
+ * splits it into two subunits, four in all.
+ */
+function ionChannel({ width: w, height: h, poreWidth }: BioshapeOutlineOptions): BioshapePathNode[] {
+  const g = clamp(usable(poreWidth) ? poreWidth / 2 : 0.08 * w, 0.02 * w, 0.2 * w);
+  const column = w / 2 - g;
+  const gate = 0.08 * h;
+  const gateTop = h / 2 - gate, gateBottom = h / 2 + gate;
+  const rc = Math.min(0.25 * column, 0.15 * h);
+  const ri = Math.min(0.2 * column, 0.1 * h);
+  const mouth = Math.min(g, 0.5 * (gateTop - ri));
+  // The groove that splits a column in two. It always fits the column's flat edge: the pore is at most
+  // 0.4 of the width, so a column is at least 0.3 of it, and the groove (at most 0.12 of the column each
+  // side of its middle) stays clear of the outer corner (at most 0.25 of it) and the pore's (at most 0.2).
+  // The gate's top is 0.42 of the height and the pore's corner at most 0.1 of it, so the depth is positive.
+  const grooveHalf = Math.min(0.12 * column, 0.25 * h);
+  const grooveDepth = Math.min(0.06 * h, 0.3 * (gateTop - ri));
+  const topGroove = (outline: OutlineBuilder, cx: number) => outline.pocket(cx, 0, grooveHalf, grooveDepth);
+  const bottomGroove = (outline: OutlineBuilder, cx: number) => outline.line({ x: cx + grooveHalf, y: h })
+    .corner({ x: cx + grooveHalf, y: h - grooveDepth }, { x: cx, y: h - grooveDepth })
+    .corner({ x: cx - grooveHalf, y: h - grooveDepth }, { x: cx - grooveHalf, y: h });
+  const left = column / 2, right = w - column / 2, poreLeft = column, poreRight = w - column;
+  const outline = new OutlineBuilder({ x: rc, y: 0 });
+  topGroove(outline, left)
+    .line({ x: poreLeft - ri, y: 0 })
+    .corner({ x: poreLeft, y: 0 }, { x: poreLeft, y: ri })
+    .line({ x: poreLeft, y: gateTop - mouth })
+    .corner({ x: poreLeft, y: gateTop }, { x: w / 2, y: gateTop })
+    .corner({ x: poreRight, y: gateTop }, { x: poreRight, y: gateTop - mouth })
+    .line({ x: poreRight, y: ri })
+    .corner({ x: poreRight, y: 0 }, { x: poreRight + ri, y: 0 });
+  topGroove(outline, right)
+    .line({ x: w - rc, y: 0 })
+    .corner({ x: w, y: 0 }, { x: w, y: rc })
+    .line({ x: w, y: h - rc })
+    .corner({ x: w, y: h }, { x: w - rc, y: h });
+  bottomGroove(outline, right)
+    .line({ x: poreRight + ri, y: h })
+    .corner({ x: poreRight, y: h }, { x: poreRight, y: h - ri })
+    .line({ x: poreRight, y: gateBottom + mouth })
+    .corner({ x: poreRight, y: gateBottom }, { x: w / 2, y: gateBottom })
+    .corner({ x: poreLeft, y: gateBottom }, { x: poreLeft, y: gateBottom + mouth })
+    .line({ x: poreLeft, y: h - ri })
+    .corner({ x: poreLeft, y: h }, { x: poreLeft - ri, y: h });
+  bottomGroove(outline, left)
+    .line({ x: rc, y: h })
+    .corner({ x: 0, y: h }, { x: 0, y: h - rc })
+    .line({ x: 0, y: rc })
+    .corner({ x: 0, y: 0 }, { x: rc, y: 0 });
+  return outline.close();
+}
+
+/**
+ * How far apart (a fraction of the longer side, and at least `NEAR_SQUARE_MIN` frame units) the sides
+ * of a near-square frame may be and still count as square for `runsAlongWidth`. Far above what writing
+ * a coordinate to CDXML (four decimals) or CDX (1/65536 point) or moving it can change.
+ */
+const NEAR_SQUARE_TOLERANCE = 1e-3;
+const NEAR_SQUARE_MIN = 0.01;
+
+/**
+ * Whether a shape drawn along its frame's longer side runs along the width. A near-square frame
+ * (sides within `NEAR_SQUARE_TOLERANCE` of each other) runs along the width, so a move, a CDXML write or
+ * a CDX fixed-point round trip, which can change a side by a rounding error, never turns it by 90 degrees.
+ */
+export function runsAlongWidth(width: number, height: number): boolean {
+  return width >= height - Math.max(NEAR_SQUARE_TOLERANCE * Math.max(width, height), NEAR_SQUARE_MIN);
+}
+
+/**
+ * Build a shape that runs along its frame's longer side (`runsAlongWidth`): `build` draws it in a
+ * `long` x `short` frame, and a frame taller than wide gets it turned onto its height (x and y swapped).
+ * A near-square frame's `long` side may be a rounding error shorter than its `short` one.
+ */
+function alongLongerSide(width: number, height: number, build: (long: number, short: number) => BioshapePathNode[]): BioshapePathNode[] {
+  if (runsAlongWidth(width, height)) return build(width, height);
+  const swap = (point: Point): Point => ({ x: point.y, y: point.x });
+  return build(height, width).map(node => ({
+    point: swap(node.point),
+    ...(node.inControl ? { inControl: swap(node.inControl) } : {}),
+    ...(node.outControl ? { outControl: swap(node.outControl) } : {})
+  }));
+}
+
+/** An open run of nodes traversed backwards and flipped top to bottom in a frame `height` high. */
+function reversedMirror(nodes: readonly BioshapePathNode[], height: number): BioshapePathNode[] {
+  const flip = (point: Point): Point => ({ x: point.x, y: height - point.y });
+  return [...nodes].reverse().map(node => ({
+    point: flip(node.point),
+    ...(node.outControl ? { inControl: flip(node.outControl) } : {}),
+    ...(node.inControl ? { outControl: flip(node.inControl) } : {})
+  }));
+}
+
+/**
+ * A lipid bilayer along the frame's longer side: two leaflets of lipids, heads outward, each lipid a
+ * round head on a tail. Neighbouring heads nearly touch while the tails between them are parted by
+ * slots that stop short of the midplane, so both leaflets hang on one thin central band and the whole
+ * membrane is one outline. The lipids are `elementSize` apart (about a fifth of the membrane's
+ * thickness when absent), at most `MEMBRANE_MAX_ELEMENTS` per leaflet.
+ */
+function membraneLine({ width, height, elementSize }: BioshapeOutlineOptions): BioshapePathNode[] {
+  return alongLongerSide(width, height, (length, thickness) => {
+    const leaflet = thickness / 2;
+    const natural = usable(elementSize) ? elementSize : 0.42 * leaflet;
+    const count = clamp(Math.round(length / natural), 1, MEMBRANE_MAX_ELEMENTS);
+    const pitch = length / count;
+    const rx = 0.46 * pitch, ry = Math.min(rx, 0.25 * leaflet);
+    const tail = 0.5 * rx;
+    // A head is an ellipse centred (cx, ry); its tail leaves it where the ellipse is `tail` from its centre line, 60 degrees below the horizontal.
+    const neckAngle = Math.acos(tail / rx);
+    const neck = ry + ry * Math.sin(neckAngle);
+    const slotBottom = leaflet - 0.12 * leaflet;
+    const slotHalf = pitch / 2 - tail;
+    const slotRound = Math.min(slotHalf, 0.5 * (slotBottom - neck));
+    const onHead = (cx: number, angle: number): Point => ({ x: cx + rx * Math.cos(angle), y: ry + ry * Math.sin(angle) });
+    const tangent = (angle: number): Point => ({ x: -rx * Math.sin(angle), y: ry * Math.cos(angle) });
+    const first = pitch / 2;
+    const top = new OutlineBuilder({ x: first - tail, y: leaflet });
+    for (let index = 0; index < count; index += 1) {
+      const cx = first + index * pitch;
+      top.line(onHead(cx, Math.PI - neckAngle));
+      // Over the head, in arcs of at most a quarter turn, each control point inside the head's own box.
+      const stops = [Math.PI - neckAngle, Math.PI, 1.5 * Math.PI, 2 * Math.PI, 2 * Math.PI + neckAngle];
+      for (let arc = 0; arc + 1 < stops.length; arc += 1) {
+        const from = stops[arc], to = stops[arc + 1];
+        const k = 4 / 3 * Math.tan((to - from) / 4);
+        top.curve(add(onHead(cx, from), tangent(from), k), add(onHead(cx, to), tangent(to), -k), onHead(cx, to));
+      }
+      if (index + 1 < count) {
+        top.line({ x: cx + tail, y: slotBottom - slotRound })
+          .corner({ x: cx + tail, y: slotBottom }, { x: cx + pitch / 2, y: slotBottom })
+          .corner({ x: cx + pitch - tail, y: slotBottom }, { x: cx + pitch - tail, y: slotBottom - slotRound });
+      } else top.line({ x: cx + tail, y: leaflet });
+    }
+    // The lower leaflet is the upper one flipped, traversed back; its two ends are the upper leaflet's.
+    const bottom = reversedMirror(top.nodes, thickness).slice(1, -1);
+    return [...top.nodes, ...bottom];
+  });
+}
+
+/**
+ * A DNA double helix along the frame's longer side: two strands winding about the axis, crossing each
+ * other twice a turn, with base-pair rungs between them where they stand well apart. One outline: the
+ * first strand runs left to right, a bar at the right end joins it to the second, which runs back, and
+ * the closing segment is the bar at the left end. Rungs are drawn out and back along the same line, so
+ * they enclose nothing. The strands cross, so the outline does too; under either fill rule every region
+ * between the strands is filled. A turn is `waveLength` long (twice the helix's width when absent), at
+ * least one turn and at most `DNA_MAX_TURNS` turns; the second strand is shifted `waveOffset` along the
+ * axis (a fifth of a turn when absent), never near half a turn, which parts the grooves into wide and
+ * narrow (`dnaDrawingParameters`).
+ */
+function dna({ width, height, waveLength, waveOffset }: BioshapeOutlineOptions): BioshapePathNode[] {
+  return alongLongerSide(width, height, (length, thickness) => {
+    const middle = thickness / 2;
+    // Each strand is drawn as Hermite cubics an eighth of a turn or less long, whose control points
+    // reach at most 3.4% past the wave's crest, so 0.48 keeps them inside the frame.
+    const amplitude = 0.48 * thickness;
+    const { turn, shift } = dnaDrawingParameters(length, thickness, waveLength, waveOffset);
+    const steps = clamp(Math.ceil(8 * length / turn - 1e-9), 2, 8 * DNA_MAX_TURNS);
+    const step = length / steps;
+    const k = 2 * Math.PI / turn;
+    const strandA = (x: number) => ({ y: middle + amplitude * Math.cos(k * x), slope: -amplitude * k * Math.sin(k * x) });
+    const strandB = (x: number) => ({ y: middle - amplitude * Math.cos(k * (x - shift)), slope: amplitude * k * Math.sin(k * (x - shift)) });
+    const xs = Array.from({ length: steps + 1 }, (_, index) => index === steps ? length : index * step);
+    const strand = (wave: typeof strandA, outline: OutlineBuilder, order: readonly number[], rungs: boolean) => {
+      for (let index = 1; index < order.length; index += 1) {
+        const x0 = order[index - 1], x1 = order[index];
+        const a = wave(x0), b = wave(x1), third = (x1 - x0) / 3;
+        outline.curve({ x: x0 + third, y: a.y + a.slope * third }, { x: x1 - third, y: b.y - b.slope * third }, { x: x1, y: b.y });
+        // A rung where the strands stand at least 0.7 amplitude apart, but not at the ends, which have their bars.
+        if (!rungs || index + 1 === order.length) continue;
+        const other = strandB(x1).y;
+        if (Math.abs(other - b.y) >= 0.7 * amplitude) outline.line({ x: x1, y: other }).line({ x: x1, y: b.y });
+      }
+      return outline;
+    };
+    const outline = new OutlineBuilder({ x: 0, y: strandA(0).y });
+    strand(strandA, outline, xs, true).line({ x: length, y: strandB(length).y });
+    strand(strandB, outline, [...xs].reverse(), false);
+    return outline.close();
+  });
+}
+
+/** How far from half a turn (as a fraction of a turn) DNA's second strand is kept: at half a turn the strands coincide. */
+const DNA_MIN_OFFSET_FROM_HALF_TURN = 0.2;
+
+export interface DnaDrawingParameters {
+  /** The length of a turn as drawn, in the frame's units: at most the helix's length, at least 1/DNA_MAX_TURNS of it. */
+  turn: number;
+  /** How far the second strand is shifted as drawn, in the frame's units, in [0, turn). */
+  shift: number;
+  /** The given wave length was longer than the helix, and is drawn as one turn along it. */
+  waveLengthShortened: boolean;
+  /** The given offset (as a fraction of the given turn) when it was too near half a turn and was moved away from it. */
+  offsetMovedFrom?: number;
+}
+
+/**
+ * The turn and strand shift DNA is drawn with, in a `length` x `thickness` frame (frame units). A turn
+ * is `waveLength` (twice the thickness when absent), kept between 1/DNA_MAX_TURNS of the length and the
+ * whole length, so the helix always shows at least one full turn and never a nearly solid band. The
+ * second strand is shifted by the same fraction of a turn `waveOffset` is of `waveLength` (a fifth of a
+ * turn when absent), kept at least `DNA_MIN_OFFSET_FROM_HALF_TURN` of a turn away from half a turn,
+ * where both strands would lie on each other. Only the drawing uses these: the file's attributes are
+ * written back as they were.
+ */
+export function dnaDrawingParameters(length: number, thickness: number, waveLength?: number, waveOffset?: number): DnaDrawingParameters {
+  const natural = usable(waveLength) ? waveLength : 2 * thickness;
+  const turn = Math.max(Math.min(natural, length), length / DNA_MAX_TURNS);
+  const waveLengthShortened = usable(waveLength) && waveLength > length;
+  const given = waveOffset !== undefined && Number.isFinite(waveOffset) && waveOffset >= 0;
+  const fraction = given ? (waveOffset % natural) / natural : 0.2;
+  const nearHalf = Math.abs(fraction - 0.5) < DNA_MIN_OFFSET_FROM_HALF_TURN;
+  const drawn = nearHalf ? (fraction <= 0.5 ? 0.5 - DNA_MIN_OFFSET_FROM_HALF_TURN : 0.5 + DNA_MIN_OFFSET_FROM_HALF_TURN) : fraction;
+  return { turn, shift: drawn * turn, waveLengthShortened, ...(nearHalf ? { offsetMovedFrom: fraction } : {}) };
+}
+
 const builders: Readonly<Record<DrawnBioshapeType, (options: BioshapeOutlineOptions) => BioshapePathNode[]>> = {
   Immunoglobin: immunoglobulin,
   Receptor: receptor,
@@ -289,7 +541,10 @@ const builders: Readonly<Record<DrawnBioshapeType, (options: BioshapeOutlineOpti
   GProteinAlpha: gProteinAlpha,
   GProteinBeta: gProteinBeta,
   GProteinGamma: gProteinGamma,
-  Cloud: cloud
+  Cloud: cloud,
+  IonChannel: ionChannel,
+  MembraneLine: membraneLine,
+  DNA: dna
 };
 
 /**

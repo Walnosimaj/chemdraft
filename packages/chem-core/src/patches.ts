@@ -1002,10 +1002,11 @@ function updateObject(
  * points), not relative to its frame. A move of the frame alone (`moveObject`, or an `updateObject`
  * that changes x/y and nothing else of its geometry: no new `data`, no new size) carries every one of
  * those points by the same offset, as the app's own drag does, so the drawing and the frame never part.
- * Any other change is applied as given.
+ * `data: undefined` is no new data (the merge keeps the old drawing), so it moves too. Any other change
+ * is applied as given.
  */
 function graphicMoveChanges(object: DocumentObject, changes: Partial<DocumentObject>): Partial<DocumentObject> {
-  if (object.type !== "graphic" || "data" in changes) return changes;
+  if (object.type !== "graphic" || (changes as Partial<GraphicObject>).data !== undefined) return changes;
   if (("width" in changes && changes.width !== object.width) || ("height" in changes && changes.height !== object.height)) return changes;
   const dx = typeof changes.x === "number" ? changes.x - object.x : 0;
   const dy = typeof changes.y === "number" ? changes.y - object.y : 0;

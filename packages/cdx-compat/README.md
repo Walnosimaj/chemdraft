@@ -418,14 +418,29 @@ visible CDX and CDXML layers are byte for byte what they were when these objects
 CDXML export without ChemDraft data has no picture where the embedded object was.
 
 A `<bioshape>` (CDX 0x8025: an antibody, receptor, enzyme, membrane, ribosome and the like) is preserved and
-written back. Eight types are **drawn** as real shapes: Immunoglobin (a Y-shaped antibody), Receptor,
-1SubstrateEnzyme, 2SubstrateEnzyme, GProteinAlpha, GProteinBeta, GProteinGamma and Cloud. Each opens as a
+written back. Eleven types are **drawn** as real shapes: Immunoglobin (a Y-shaped antibody), Receptor,
+1SubstrateEnzyme, 2SubstrateEnzyme, GProteinAlpha, GProteinBeta, GProteinGamma, Cloud, IonChannel (subunits
+around a gated pore), MembraneLine (a lipid bilayer) and DNA (a double helix with base-pair rungs). Each opens as a
 native `graphic`: a closed Bezier path (`artPathKind: "bezier"`, `pathNodes`, `pathClosed`) with ChemDraft's
 own outline for the type (`bioshapeGeometry.ts`; original geometry built from the frame, never traced or copied
 from another program's art), stroked in its `color`, filled with its `bgcolor` (white when it names none; no
 fill when its `FillType` is None) at its `LineWidth`, with a `cdxml.bioshape_drawn_approximation` note that the outline is ChemDraft's own.
 NeckWidth sets an antibody's or receptor's stem and EnzymeReceptorSize the receptor's or enzyme's pocket;
-other proportions follow the frame. Placed by oriented axes (Center3D and MajorAxisEnd3D, with
+CylinderDistance an ion channel's pore, MembraneElementSize the spacing of a membrane's lipids, and
+DNAWaveLength and DNAWaveOffset the length of a turn of DNA and the shift of its second strand; other
+proportions (and the other per-type parameters, which are still written back) follow the frame. DNA is drawn
+with at least one full turn along its length, and its second strand never within a fifth of a turn of half a
+turn, where the two strands would lie on each other: a DNAWaveLength longer than the helix or a DNAWaveOffset
+near half a turn is drawn adjusted, with a `cdxml.bioshape_parameters_adjusted` note, and still written back as
+the file had it. A membrane and DNA run along the frame's longer side; a near-square frame (sides within 0.1%)
+runs along its width, so a move or a CDXML or CDX round trip, which can change a side by a rounding error, never
+turns one by 90 degrees. Each shape is one closed outline, since a native path holds a single
+subpath: a channel's subunits meet at its gate, a membrane's two leaflets hang on its midplane, and DNA's two
+strands are joined at both ends (they cross, and every region between them is filled under either fill rule;
+rungs are drawn out and back, enclosing nothing). A long membrane draws at most 32 lipids per leaflet and DNA at
+most 16 turns, the parts widening beyond that, so no outline has more than 520 nodes
+(`BIOSHAPE_MAX_OUTLINE_NODES`): a drawn bioshape keeps its nodes twice, in its path and as imported, in every
+saved document. Placed by oriented axes (Center3D and MajorAxisEnd3D, with
 MinorAxisEnd3D), its frame is twice the major axis wide and twice the minor axis high, centred on Center3D and
 turned to the major axis (a minor axis counterclockwise of the major one mirrors the outline); placed by a
 BoundingBox alone, the box is its frame, unturned (a RotationAngle given with a box alone is not applied, and
@@ -448,10 +463,13 @@ bioshape, only a paint changed from the one it was drawn in). No Fill is written
 on a shape the file left unfilled as `FillType="Solid"`, and a changed stroke width of a drawn bioshape as
 `LineWidth`.
 Only its object tags are written among its children; any other child is reported
-(`cdxml.bioshape_children_not_written`), as are a resize or rotation it cannot carry
+(`cdxml.bioshape_children_not_written`), a malformed child node kept in a damaged ChemDraft document (null,
+a number or an array, at any depth) is skipped with a warning (`cdxml.bioshape_children_malformed`), as are a resize or rotation it cannot carry
 (`cdxml.bioshape_transform_not_written`: written at its original size and orientation, centred where it now
 stands), an X/Y tilt (`cdxml.bioshape_tilt_not_written`), no outline or a gradient or other non-color paint
-(`cdxml.bioshape_paint_not_written`: written with its original outline or fill), an edit of a drawn outline's own nodes (`cdxml.bioshape_outline_not_written`) and a type binary CDX
+(`cdxml.bioshape_paint_not_written`: written with its original outline or fill), an edit of a drawn outline's own nodes (`cdxml.bioshape_outline_not_written`: any node or control point that
+is not the imported one carried by a move or resize, compared on each axis to arithmetic rounding only, so a
+flip across a long thin shape or a sub-pixel control-point drag counts) and a type binary CDX
 cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
 ChemDraw draws its own art for a written `<bioshape>`.
 

@@ -88,7 +88,7 @@ import {
 import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, cdxmlConnectionPointDeclaresAtom, cdxmlNodeIsIsotopicElement, restoreCdxmlAbbreviations } from "./abbreviations";
 import { cdxmlElementReading, cdxmlElementTextReading, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, cdxmlTextShowsElement, elementFromCdxmlAtom, isCdxmlConnectionPoint, type CdxmlImportedElementAtom } from "./cdxmlNodeReading";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
-import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapePathNodes, bioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
+import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapeParameterWarning, bioshapePathNodes, bioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
 import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
@@ -2091,8 +2091,10 @@ function exportBioshape(
       message: `CDX export: bioshape ${sourceId} has ${bioshapeType(attributes.BioShapeType).description}, which binary CDX cannot store; the bioshape is written without its type${unknownObjects.embedNativePayload ? " (the embedded ChemDraft data keeps it)" : ""}.` });
   }
 
-  const sourceChildren = Array.isArray(raw.children) ? raw.children as OrderedXmlTree : [];
-  const { kept, dropped } = bioshapeChildrenForExport(sourceChildren);
+  const sourceChildren: readonly unknown[] = Array.isArray(raw.children) ? raw.children : [];
+  const { kept, dropped, malformed } = bioshapeChildrenForExport(sourceChildren);
+  if (malformed) warnings.push({ code: "cdxml.bioshape_children_malformed", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} keeps ${malformed === 1 ? "a malformed child node" : `${malformed} malformed child nodes`} (not an XML element, text or comment) from its source; ${malformed === 1 ? "it is" : "they are"} skipped, and the rest of the bioshape is written.` });
   if (dropped.length) {
     const names = [...new Set(dropped)];
     warnings.push({ code: "cdxml.bioshape_children_not_written", sourceObjectId: object.id,
@@ -7118,6 +7120,8 @@ function importDrawnBioshape(
   const message = bioshapeDrawnWarning(context.sourceFormat, element.attributes.id, element.attributes);
   context.warnings.push({ code: "cdxml.bioshape_drawn_approximation", sourceObjectId: id, message });
   const nodes = bioshapePathNodes(placement, element.attributes);
+  const adjusted = bioshapeParameterWarning(context.sourceFormat, element.attributes.id, placement, element.attributes);
+  if (adjusted) context.warnings.push({ code: "cdxml.bioshape_parameters_adjusted", sourceObjectId: id, message: adjusted });
   const lineWidth = parseNumber(element.attributes.LineWidth);
   const style = {
     strokeColor: colors.color ?? defaultCdxmlStrokeColor,
@@ -7139,7 +7143,8 @@ function importDrawnBioshape(
     compatibility: {
       sourceFormat: "cdxml",
       originalId: element.attributes.id,
-      warnings: [{ code: "cdxml.bioshape_drawn_approximation", message, objectId: id }],
+      warnings: [{ code: "cdxml.bioshape_drawn_approximation", message, objectId: id },
+        ...(adjusted ? [{ code: "cdxml.bioshape_parameters_adjusted", message: adjusted, objectId: id }] : [])],
       unknown: {
         cdxmlCoordinateSpace: "xy",
         cdxmlBioshape: { name: element.name, attributes: { ...element.attributes }, children: element.children },
