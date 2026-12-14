@@ -70,16 +70,20 @@ describe("unrecognised CDXML elements keep their source position", () => {
     const result = openChemDraftPayload(source);
     const unsupported = result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported");
     expect(unsupported.map(warning => warning.message)).toEqual([
-      'Imported unsupported CDXML object "bioshape" as an unknown compatibility object.',
-      'Imported unsupported CDXML object "bioshape" as an unknown compatibility object.',
       'Imported unsupported CDXML object "embeddedobject" as an unknown compatibility object.'
+    ]);
+    // Bioshapes have their own warning, naming the type (bioshapes.test.ts covers it).
+    const bioshapes = result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn");
+    expect(bioshapes.map(warning => warning.message)).toEqual([
+      "CDXML bioshape bs1 (immunoglobulin) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX.",
+      "CDXML bioshape bs2 (unknown bioshape type \"Cylinder\") is shown as a placeholder box; ChemDraft does not recognize this bioshape type; it is saved back when you export CDXML or CDX."
     ]);
   });
 
   it("preserves the raw source element through a CDXML round trip", () => {
     const document = requireDocument(openChemDraftPayload(source));
     const before = ["bs1", "bs2", "eo1"].map(id => unknownBySourceId(document, id));
-    // Unknown objects are not drawn in visible CDXML; the embedded native payload carries them.
+    // The embedded native payload carries them (visible CDXML also writes the bioshapes back; bioshapes.test.ts).
     const reopened = requireDocument(openChemDraftPayload(exportDocumentToCdxml(document).contents));
     for (const original of before) {
       const after = unknownBySourceId(reopened, original.compatibility!.originalId!);
@@ -474,8 +478,10 @@ describe("a byte-authored binary CDX group of unknown objects, without a native 
     for (const key of ["x", "y", "width", "height"] as const) expect(actualGroup[key]).toBeCloseTo(expectedGroup[key]);
     const unsupported = result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported");
     expect(unsupported.map(warning => warning.message)).toEqual([
-      'Imported unsupported CDX object "bioshape" as an unknown compatibility object.',
       'Imported unsupported CDX object "embeddedobject" as an unknown compatibility object.'
+    ]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn").map(warning => warning.message)).toEqual([
+      "CDX bioshape 11 (no bioshape type) is shown as a placeholder box; the file names no bioshape type for it; it is saved back when you export CDXML or CDX."
     ]);
   });
 });

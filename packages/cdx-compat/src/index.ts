@@ -88,6 +88,7 @@ import {
 import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, cdxmlConnectionPointDeclaresAtom, cdxmlNodeIsIsotopicElement, restoreCdxmlAbbreviations } from "./abbreviations";
 import { cdxmlElementReading, cdxmlElementTextReading, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, cdxmlTextShowsElement, elementFromCdxmlAtom, isCdxmlConnectionPoint, type CdxmlImportedElementAtom } from "./cdxmlNodeReading";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
+import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapeFrame, bioshapeImportWarning, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, shiftBioshapeAttributes, storedBioshapeFrame } from "./bioshapes";
 import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
@@ -1819,6 +1820,9 @@ function exportVisibleObject(
   fonts: CdxmlExportFonts,
   unknownObjects: UnknownObjectExportDiagnostics
 ): string {
+  if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape" && isRecord(object.raw) && isRecord(object.raw.attributes)) {
+    return exportBioshape(object, context, allocator, warnings, unknownObjects);
+  }
   if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "curve") {
     const sourceAttributes = object.compatibility?.unknown.cdxmlCurveAttributes;
     if (isRecord(sourceAttributes)) {
@@ -1945,6 +1949,96 @@ function exportVisibleObject(
     unknownObjects.hasDroppedNativeObjects = true;
   }
   return "";
+}
+
+/**
+ * Write an imported `<bioshape>` back from its kept source element, on every visible CDXML and CDX
+ * export (ChemDraft data embedded or not), so a figure never loses it. The id is a new one by the
+ * writer's rules. A move shifts BoundingBox and every position point by the frame's offset; a color
+ * set in ChemDraft replaces color (stroke) and bgcolor (fill) through the export color table. Every
+ * other attribute, the per-type shape parameters included, is written as the source had it. Only
+ * object tags are kept among its children; anything else is reported.
+ */
+function exportBioshape(
+  object: UnknownCompatibilityObject,
+  context: VisibleExportContext,
+  allocator: IdAllocator,
+  warnings: CompatibilityConversionWarning[],
+  unknownObjects: UnknownObjectExportDiagnostics
+): string {
+  const raw = object.raw as { attributes: Record<string, unknown>; children?: unknown };
+  const source = preservedCurveAttributes(raw.attributes);
+  const sourceId = source.id ?? object.compatibility?.originalId ?? object.id;
+  const formatName = unknownObjects.format === "cdx" ? "CDX" : "CDXML";
+  const attributes: Record<string, string> = { ...source, id: idFor(context.ids, object.id, allocator) };
+
+  // The frame the import placed it at against the object's: centers, so a resize from any handle keeps
+  // the shape centered where it was. Without a recorded frame (embedded data from an older ChemDraft,
+  // whose import placed it elsewhere) no move or resize can be measured: its points are written as they were.
+  const frame = storedBioshapeFrame(object.compatibility?.unknown.cdxmlBioshapeFrame);
+  const offset = frame ? { x: object.x + object.width / 2 - (frame.x + frame.width / 2), y: object.y + object.height / 2 - (frame.y + frame.height / 2) } : { x: 0, y: 0 };
+  if (Math.abs(offset.x) > 1e-9 || Math.abs(offset.y) > 1e-9) {
+    const unmoved = shiftBioshapeAttributes(attributes, { x: cssPxToCdxml(offset.x), y: cssPxToCdxml(offset.y) });
+    if (unmoved.length) warnings.push({ code: "cdxml.bioshape_position_not_moved", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was moved, but its ${unmoved.join(", ")} ${unmoved.length === 1 ? "is" : "are"} malformed and ${unmoved.length === 1 ? "is" : "are"} written unmoved.` });
+    else if (![...BIOSHAPE_POSITION_PAIRS, ...BIOSHAPE_POSITION_TRIPLES].some(name => attributes[name] !== undefined)) warnings.push({
+      code: "cdxml.bioshape_position_not_moved", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was moved, but it has no position of its own to move; it is written where the file had it.` });
+  }
+  if ((frame && (Math.abs(object.width - frame.width) > 1e-6 || Math.abs(object.height - frame.height) > 1e-6)) || object.rotation % 360 !== 0) {
+    warnings.push({ code: "cdxml.bioshape_transform_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was resized or rotated in ChemDraft; it is written at its original size and orientation, ${frame ? "centered where it now stands" : "where the file had it"}.` });
+  }
+
+  const storedColors = isRecord(object.compatibility?.unknown.cdxmlBioshapeColors) ? object.compatibility!.unknown.cdxmlBioshapeColors as Record<string, unknown> : {};
+  // Any form ChemDraft's color setter accepts ("#abc" as well as "#aabbcc").
+  const strokeColor = normalizeBioshapeColor(object.style.strokeColor) ?? normalizeBioshapeColor(object.style.color);
+  const fillColor = normalizeBioshapeColor(object.style.fillColor);
+  for (const [attribute, chosen] of [["color", strokeColor], ["bgcolor", fillColor]] as const) {
+    const sourceColor = normalizeBioshapeColor(storedColors[attribute]);
+    const color = chosen ?? sourceColor;
+    // Absent, or an index the import could not resolve and nothing replaced: written as it was.
+    if (!color) continue;
+    const index = parseInteger(attributes[attribute]?.trim());
+    const sameIndex = color === sourceColor && index !== undefined && (index === 0 ? color === "#000000"
+      : index === 1 ? color === "#ffffff" : context.colors[index - 2] === color);
+    if (sameIndex) continue;
+    const placed = cdxmlColorIndexForHex(color, context.colors);
+    if (placed === undefined) delete attributes[attribute];
+    else attributes[attribute] = String(placed);
+  }
+
+  if (unknownObjects.format === "cdx" && !bioshapeTypeFitsCdx(attributes.BioShapeType)) {
+    warnings.push({ code: "cdxml.bioshape_type_not_written", sourceObjectId: object.id,
+      message: `CDX export: bioshape ${sourceId} has ${bioshapeType(attributes.BioShapeType).description}, which binary CDX cannot store; the bioshape is written without its type${unknownObjects.embedNativePayload ? " (the embedded ChemDraft data keeps it)" : ""}.` });
+  }
+
+  const sourceChildren = Array.isArray(raw.children) ? raw.children as OrderedXmlTree : [];
+  const { kept, dropped } = bioshapeChildrenForExport(sourceChildren);
+  if (dropped.length) {
+    const names = [...new Set(dropped)];
+    warnings.push({ code: "cdxml.bioshape_children_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} contains ${names.join(", ")} that a bioshape cannot hold; ${dropped.length === 1 ? "it is" : "they are"} not written to the visible file${unknownObjects.embedNativePayload
+        ? " (the embedded ChemDraft data keeps them)."
+        : " and not saved: this file has no embedded ChemDraft data."}` });
+  }
+  // Kept object tags get new ids too (and so do any objects inside them), and move with the shape.
+  const children = structuredClone(kept);
+  const renumber = (tree: OrderedXmlTree) => {
+    for (const node of tree) {
+      const element = elementView(node);
+      if (!element) continue;
+      const nodeAttributes = node[":@"];
+      if (isRecord(nodeAttributes) && nodeAttributes.id !== undefined) nodeAttributes.id = allocator.next();
+      renumber(element.children);
+    }
+  };
+  renumber(children);
+  if (Math.abs(offset.x) > 1e-9 || Math.abs(offset.y) > 1e-9) {
+    visitVisibleCoordinates(children, (x, y) => ({ x: x + cssPxToCdxml(offset.x), y: y + cssPxToCdxml(offset.y) }));
+  }
+  const childXml = serializeVisibleTree(children);
+  return `<bioshape ${xmlAttributes(attributes)}${childXml ? `>${childXml}</bioshape>` : "/>"}`;
 }
 
 function canExportBracketGlyph(object: BracketObject): boolean {
@@ -4328,7 +4422,7 @@ function importPageObjects(
           if (!child) return [node];
           if (child.name === "t") {
             if (container.name !== "fragment") return [node];
-          } else if (!["group", "graphic", "arrow", "curve"].includes(child.name)) {
+          } else if (!["group", "graphic", "arrow", "curve", "bioshape"].includes(child.name)) {
             return [{ ...node, [child.name]: separateDisplayChildren(child).children }];
           }
           displayChildren.push(child);
@@ -4392,6 +4486,9 @@ function importPageObjects(
     }
     if (element.name === "objecttag") {
       return { objects: [], rootIds: [] };
+    }
+    if (element.name === "bioshape") {
+      return single(importBioshape(element, pageIndex, objectIndex, context));
     }
     const embedded = element.name === "embeddedobject" ? readEmbeddedPicture(element.attributes, pictureBudget) : undefined;
     if (embedded && "picture" in embedded) {
@@ -6864,6 +6961,41 @@ export function embeddedObjectSourceElement(object: DocumentObject): XmlElementV
     name: kept.name,
     children: kept.children as OrderedXmlTree,
     attributes: { ...(attributes as Record<string, string>), [source.attribute]: text }
+  };
+}
+
+/**
+ * A `<bioshape>` stays a placeholder box (the drawing is not ChemDraft's yet) at the frame its
+ * BoundingBox or oriented axes give, with a warning naming its type. That frame is also recorded
+ * (`cdxmlBioshapeFrame`), so export measures a move from it. Its element is kept in `raw`,
+ * and visible CDXML and CDX export write it back from there (`exportBioshape`). Its colors are kept as
+ * the colors they name (`cdxmlBioshapeColors`), with the source color table they index
+ * (`cdxmlGraphicColorTable`), so a save keeps both the color and, where it can, the index.
+ * Its coordinates are x-first, as every graphic's are: the codec-v1 transpose leaves it alone.
+ */
+function importBioshape(element: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): UnknownCompatibilityObject {
+  const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
+  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes);
+  const colors: Record<string, string> = {};
+  for (const attribute of ["color", "bgcolor"] as const) {
+    const color = colorForCdxmlIndex(element.attributes[attribute], context.colorTable);
+    if (color !== undefined) colors[attribute] = color;
+  }
+  context.warnings.push({ code: "cdxml.bioshape_not_drawn", sourceObjectId: object.id, message });
+  const frame = bioshapeFrame(element.attributes);
+  return {
+    ...object,
+    ...frame,
+    warning: message,
+    compatibility: {
+      ...object.compatibility!,
+      unknown: {
+        ...object.compatibility!.unknown,
+        // Where this import placed it: export measures a move or resize from here (`storedBioshapeFrame`).
+        cdxmlBioshapeFrame: { ...frame },
+        ...(Object.keys(colors).length ? { cdxmlBioshapeColors: colors, cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable) } : {})
+      }
+    }
   };
 }
 

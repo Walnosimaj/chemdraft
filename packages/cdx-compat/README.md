@@ -417,6 +417,19 @@ visible CDX and CDXML layers are byte for byte what they were when these objects
 `<embeddedobject>` is written; the picture travels in ChemDraft data only, like any picture, so a CDX or
 CDXML export without ChemDraft data has no picture where the embedded object was.
 
+A `<bioshape>` (CDX 0x8025: an antibody, receptor, enzyme, membrane, ribosome and the like) is preserved and
+written back, but not drawn yet: it opens as a placeholder box (`bioshapes.ts`), at its BoundingBox or, when
+it has none, the box its oriented axes (Center3D, MajorAxisEnd3D, MinorAxisEnd3D) span, with a
+`cdxml.bioshape_not_drawn` warning that names its type, or says the type is one the format does not
+define. Its source element stays in `raw`. Every visible CDXML and CDX export writes it back from there,
+with ChemDraft data embedded or not, under a new id: its type, per-type shape parameters (0x0AC1-0x0ACF)
+and other attributes as the file had them. A move shifts BoundingBox and every position point by the
+same offset; a color set in ChemDraft replaces `color` and `bgcolor` through the color table. Only its
+object tags are written among its children; any other child is reported (`cdxml.bioshape_children_not_written`),
+as are a resize or rotation it cannot carry (`cdxml.bioshape_transform_not_written`) and a type binary CDX
+cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
+ChemDraw draws its own art for a written `<bioshape>`.
+
 CDXML text and attributes decode decimal and hexadecimal numeric character references and the five
 XML entities once. Named HTML entities remain literal. Text CR and attribute CR/TAB/LF export as
 numeric references so XML whitespace normalization cannot change them on reopen.

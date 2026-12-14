@@ -101,6 +101,24 @@ export const cdxmlFixtureDescriptors: FixtureDescriptor[] = [
     format: "cdxml",
     description: "Synthetic O–X–N fragment whose middle atom has Element=\"119\", a number that names no element.",
     path: "packages/fixtures/cdxml/invalid-element.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-common",
+    format: "cdxml",
+    description: "Synthetic bioshapes of eight common types with per-type parameters, line widths and colors from the file's color table.",
+    path: "packages/fixtures/cdxml/bioshapes-common.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-undrawn",
+    format: "cdxml",
+    description: "Synthetic Golgi and RibosomeA bioshapes and one whose BioShapeType names no defined type.",
+    path: "packages/fixtures/cdxml/bioshapes-undrawn.cdxml"
+  },
+  {
+    id: "cdxml.bioshape-oriented",
+    format: "cdxml",
+    description: "Synthetic bioshapes placed by oriented axis points alone, by axis points plus a BoundingBox, and by a BoundingBox alone.",
+    path: "packages/fixtures/cdxml/bioshape-oriented.cdxml"
   }
 ];
 
