@@ -55,9 +55,22 @@ function formatInteractive3dEnergy(value: number): string {
   return Math.abs(value) >= 10000 ? value.toExponential(3) : value.toFixed(3);
 }
 
+/**
+ * The status the engine's geometry guard reports when it refuses a relaxation step: it puts the
+ * coordinates back to the shape before the step but keeps the optimizer's energy, which is the energy
+ * of the refused shape. The engine sends it although Engine3DForceFieldStatus does not list it.
+ */
+const Interactive3dGuardedForceFieldStatus = "guarded";
+
 export function interactive3dEnergyLabel(session: Engine3dWorkspaceSessionState): string | undefined {
   const forceField = session.forceField;
   if (forceField) {
+    if ((forceField.status as string) === Interactive3dGuardedForceFieldStatus) {
+      // The report's energy belongs to the refused step, and the shape kept (which includes the pull)
+      // was never evaluated, so no number describes the shape on screen: show none. The engine's reason
+      // (forceField.warning) is left out to keep the readout short.
+      return `${forceField.name} step refused · shape kept, energy not recomputed`;
+    }
     const energy = typeof forceField.energy === "number" && Number.isFinite(forceField.energy)
       ? ` · ${formatInteractive3dEnergy(forceField.energy)} ${forceField.energyUnits ?? "kJ/mol"}`
       : "";
