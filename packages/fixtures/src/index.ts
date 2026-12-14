@@ -119,6 +119,12 @@ export const cdxmlFixtureDescriptors: FixtureDescriptor[] = [
     format: "cdxml",
     description: "Synthetic bioshapes placed by oriented axis points alone, by axis points plus a BoundingBox, and by a BoundingBox alone.",
     path: "packages/fixtures/cdxml/bioshape-oriented.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-drawn",
+    format: "cdxml",
+    description: "Synthetic bioshapes of the eight types ChemDraft draws, placed by BoundingBox (one with a RotationAngle, which a box alone does not apply) and by oriented axes (one turned, one reversed, one with its minor axis on the mirrored side).",
+    path: "packages/fixtures/cdxml/bioshapes-drawn.cdxml"
   }
 ];
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ChemDraftDocument, DocumentObject, UnknownCompatibilityObject } from "@chemdraft/chem-core";
+import { applyPatch, applyPatches, parseDocument, serializeDocument, type ChemDraftDocument, type DocumentObject, type GraphicObject, type GroupObject, type UnknownCompatibilityObject } from "@chemdraft/chem-core";
 import { cdxmlFixtures } from "@chemdraft/fixtures";
+import { planNativeArtVisual, planPageSvgRender, type PageSvgFragment } from "@chemdraft/layout-engine";
+import { bioshapeOutline, translateBioshapeNodes, type BioshapePathNode } from "./bioshapeGeometry";
 import { cdxmlToCssPx } from "./coordinates";
 import { readCdx, type CdxElement } from "./cdxBinary";
 import { elementView, parseCdxml, type OrderedXmlTree, type XmlElementView } from "./cdxmlXml";
@@ -10,21 +12,52 @@ import { exportDocumentToCdx, exportDocumentToCdxml, importCdx, openChemDraftPay
 const common = cdxmlFixtures["bioshapes-common.cdxml"];
 const undrawn = cdxmlFixtures["bioshapes-undrawn.cdxml"];
 const oriented = cdxmlFixtures["bioshape-oriented.cdxml"];
+const drawnFixture = cdxmlFixtures["bioshapes-drawn.cdxml"];
 
 function requireDocument(result: ChemDraftOpenResult): ChemDraftDocument {
   expect(result.document, JSON.stringify(result.warnings)).toBeDefined();
   return result.document!;
 }
 
-function bioshapeObjects(document: ChemDraftDocument): UnknownCompatibilityObject[] {
-  return document.pages[0].objects.filter((object): object is UnknownCompatibilityObject =>
-    object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape");
+/** A bioshape as imported: a placeholder box, or (a drawn type) a native path graphic. */
+type BioshapeObject = UnknownCompatibilityObject | GraphicObject;
+
+function isDrawn(object: BioshapeObject): object is GraphicObject {
+  return object.type === "graphic";
 }
 
-function bySourceId(document: ChemDraftDocument, id: string): UnknownCompatibilityObject {
+function bioshapeObjects(document: ChemDraftDocument): BioshapeObject[] {
+  return document.pages[0].objects.filter((object): object is BioshapeObject =>
+    (object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape")
+    || (object.type === "graphic" && object.compatibility?.unknown.cdxmlBioshape !== undefined));
+}
+
+function bySourceId(document: ChemDraftDocument, id: string): BioshapeObject {
   const found = bioshapeObjects(document).find(object => object.compatibility?.originalId === id);
   expect(found, `bioshape ${id}`).toBeDefined();
   return found!;
+}
+
+function placeholderBySourceId(document: ChemDraftDocument, id: string): UnknownCompatibilityObject {
+  const found = bySourceId(document, id);
+  expect(found.type).toBe("unknown-compatibility-object");
+  return found as UnknownCompatibilityObject;
+}
+
+function drawnBySourceId(document: ChemDraftDocument, id: string): GraphicObject {
+  const found = bySourceId(document, id);
+  expect(found.type).toBe("graphic");
+  return found as GraphicObject;
+}
+
+/** The kept source element: a placeholder's `raw`, a drawn bioshape's `cdxmlBioshape`. */
+function rawElement(object: BioshapeObject): XmlElementView {
+  return (isDrawn(object) ? object.compatibility!.unknown.cdxmlBioshape : object.raw) as XmlElementView;
+}
+
+/** Move through chem-core's own moveObject patch, as plugins and the patch engine do; the moved document. */
+function moveBy(document: ChemDraftDocument, moves: readonly (readonly [BioshapeObject, number, number])[]): ChemDraftDocument {
+  return applyPatches(document, moves.map(([object, dx, dy]) => ({ op: "moveObject" as const, objectId: object.id, x: object.x + dx, y: object.y + dy })));
 }
 
 function frameOf(object: DocumentObject) {
@@ -45,8 +78,8 @@ function withoutId(attributes: Readonly<Record<string, string>>): Record<string,
   return rest;
 }
 
-function rawAttributes(object: UnknownCompatibilityObject): Record<string, string> {
-  return (object.raw as XmlElementView).attributes;
+function rawAttributes(object: BioshapeObject): Record<string, string> {
+  return rawElement(object).attributes;
 }
 
 function xmlElements(tree: OrderedXmlTree, name: string): XmlElementView[] {
@@ -123,14 +156,19 @@ describe("bioshape import", () => {
   it("warns once per bioshape, naming its type, instead of the generic unsupported-object warning", () => {
     const result = openChemDraftPayload(common);
     expect(result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported")).toEqual([]);
+    const typeOf = (warning: { message: string }) => warning.message.match(/bioshape (\d+) \(([^)]*)\)/)!.slice(1);
+    // Drawn types: a native outline, with a note that it is ChemDraft's own.
+    const drawn = result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawn_approximation");
+    expect(drawn.map(typeOf)).toEqual([["11", "immunoglobulin"], ["12", "receptor"], ["13", "two-substrate enzyme"], ["16", "G protein alpha subunit"]]);
+    expect(drawn[0].message).toBe("CDXML bioshape 11 (immunoglobulin) is drawn with ChemDraft's own outline for the type, which other programs may draw differently; it is saved back as the same bioshape when you export CDXML or CDX.");
+    // Every other type stays a placeholder with its type-specific warning.
     const placeholders = result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn");
-    expect(placeholders.map(warning => warning.message.match(/bioshape (\d+) \(([^)]*)\)/)!.slice(1))).toEqual([
-      ["11", "immunoglobulin"], ["12", "receptor"], ["13", "two-substrate enzyme"], ["14", "ion channel"], ["15", "DNA"],
-      ["16", "G protein alpha subunit"], ["17", "membrane line"], ["18", "helix protein"]
-    ]);
+    expect(placeholders.map(typeOf)).toEqual([["14", "ion channel"], ["15", "DNA"], ["17", "membrane line"], ["18", "helix protein"]]);
     const document = requireDocument(result);
-    for (const warning of placeholders) expect(bioshapeObjects(document).map(object => object.id)).toContain(warning.sourceObjectId);
-    expect(placeholders[0].message).toBe("CDXML bioshape 11 (immunoglobulin) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX.");
+    for (const warning of [...drawn, ...placeholders]) expect(bioshapeObjects(document).map(object => object.id)).toContain(warning.sourceObjectId);
+    for (const warning of drawn) expect(document.pages[0].objects.find(object => object.id === warning.sourceObjectId)?.type).toBe("graphic");
+    for (const warning of placeholders) expect(document.pages[0].objects.find(object => object.id === warning.sourceObjectId)?.type).toBe("unknown-compatibility-object");
+    expect(placeholders[0].message).toBe("CDXML bioshape 14 (ion channel) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX.");
   });
 
   it("says when a type is not drawn yet, and when the type is not one the format defines", () => {
@@ -141,7 +179,7 @@ describe("bioshape import", () => {
       "CDXML bioshape 23 (unknown bioshape type \"Cylinder\") is shown as a placeholder box; ChemDraft does not recognize this bioshape type; it is saved back when you export CDXML or CDX."
     ]);
     const document = requireDocument(result);
-    expect(bySourceId(document, "23").warning).toContain("unknown bioshape type \"Cylinder\"");
+    expect(placeholderBySourceId(document, "23").warning).toContain("unknown bioshape type \"Cylinder\"");
   });
 
   it("keeps the colors each bioshape names from the file's color table", () => {
@@ -179,8 +217,8 @@ describe("bioshape orientation", () => {
 
   it("moves the axis points with the shape, keeping z", () => {
     const document = requireDocument(openChemDraftPayload(oriented));
-    for (const object of bioshapeObjects(document)) { object.x += cdxmlToCssPx(10); object.y += cdxmlToCssPx(-4); }
-    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    const moved = moveBy(document, bioshapeObjects(document).map(object => [object, cdxmlToCssPx(10), cdxmlToCssPx(-4)] as const));
+    const output = exportDocumentToCdxml(moved, { embedNativePayload: false });
     expect(output.warnings).toEqual([]);
     const [axes, both] = writtenFile(output).bioshapes;
     expect(axes).toMatchObject({ Center3D: "160 196 0", MajorAxisEnd3D: "200 226 0", MinorAxisEnd3D: "148 212 0", RotationAngle: "37" });
@@ -219,10 +257,10 @@ describe("bioshape export", () => {
 
   it.each(["CDXML", "CDX"] as const)("shifts BoundingBox and every point of a moved bioshape in %s", format => {
     const document = requireDocument(openChemDraftPayload(common));
-    const antibody = bySourceId(document, "11");
-    const membrane = bySourceId(document, "17");
-    for (const object of [antibody, membrane]) { object.x += cdxmlToCssPx(22.5); object.y += cdxmlToCssPx(-9); }
-    const output = exporters[format](document, false);
+    const moved = moveBy(document, [bySourceId(document, "11"), bySourceId(document, "17")].map(object => [object, cdxmlToCssPx(22.5), cdxmlToCssPx(-9)] as const));
+    const antibody = bySourceId(moved, "11");
+    const membrane = bySourceId(moved, "17");
+    const output = exporters[format](moved, false);
     expect(output.warnings).toEqual([]);
     const written = writtenFile(output).bioshapes;
     expect(written[0]).toMatchObject({ BoundingBox: "122.5 91 182.5 171", EnzymeReceptorSize: "12", NeckWidth: "6", LineWidth: "1.5" });
@@ -342,7 +380,7 @@ describe("bioshape children", () => {
     }]);
     const reopened = requireDocument(embedded ? openChemDraftPayload((output as { contents: string }).contents.replace(/<objecttag Name="org\.chemdraft\/[^>]*\/>/g, ""))
       : reopen(output));
-    const children = (bioshapeObjects(reopened)[0].raw as XmlElementView).children.flatMap(node => {
+    const children = rawElement(bioshapeObjects(reopened)[0]).children.flatMap(node => {
       const element = elementView(node);
       return element ? [element] : [];
     });
@@ -355,8 +393,9 @@ describe("bioshape children", () => {
     const document = requireDocument(openChemDraftPayload(`<CDXML><page id="1" BoundingBox="0 0 612 792">
       <bioshape id="41" BioShapeType="Receptor" BoundingBox="100 100 150 180"><objecttag id="42" Name="label" TagType="String" Value="x" p="100 90"/></bioshape>
     </page></CDXML>`));
-    bioshapeObjects(document)[0].x += cdxmlToCssPx(5);
-    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    const moved = moveBy(document, [[bioshapeObjects(document)[0], cdxmlToCssPx(5), 0]]);
+    const output = exportDocumentToCdxml(moved, { embedNativePayload: false });
+    expect(output.warnings).toEqual([]);
     const tags = xmlElements(xmlElements(parseCdxml(output.contents), "bioshape").flatMap(element => element.children), "objecttag");
     expect(tags.map(tag => tag.attributes.p)).toEqual(["105 90"]);
   });
@@ -379,16 +418,19 @@ describe("a byte-authored binary CDX bioshape, without a native envelope", () =>
       object(0x8025, 11, property(0x0AC0, u16(7)), rectangle(40, 100, 100, 180), property(0x0AC1, coord(12)), property(0x0AC2, coord(5.5))),
       object(0x8025, 12, property(0x0AC0, u16(99)), rectangle(150, 220, 170, 400))))]);
 
-  it("imports each as a placeholder with its type named", () => {
+  it("draws the antibody and imports the unknown type as a placeholder, each with its type named", () => {
     const result = importCdx(bytes);
     expect(result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported")).toEqual([]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawn_approximation").map(warning => warning.message)).toEqual([
+      "CDX bioshape 11 (immunoglobulin) is drawn with ChemDraft's own outline for the type, which other programs may draw differently; it is saved back as the same bioshape when you export CDXML or CDX."
+    ]);
     expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn").map(warning => warning.message)).toEqual([
-      "CDX bioshape 11 (immunoglobulin) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX.",
       "CDX bioshape 12 (unknown bioshape type \"99\") is shown as a placeholder box; ChemDraft does not recognize this bioshape type; it is saved back when you export CDXML or CDX."
     ]);
     const document = requireDocument(result);
-    expect(frameOf(bySourceId(document, "11"))).toEqual(frame(100, 40, 180, 100));
+    expect(frameOf(drawnBySourceId(document, "11"))).toEqual(frame(100, 40, 180, 100));
     expect(rawAttributes(bySourceId(document, "11"))).toMatchObject({ BioShapeType: "Immunoglobin", EnzymeReceptorSize: "12", NeckWidth: "5.5" });
+    placeholderBySourceId(document, "12");
   });
 
   it("writes both back to binary CDX without ChemDraft data", () => {
@@ -410,7 +452,8 @@ describe("a bioshape from embedded data an older ChemDraft wrote", () => {
    */
   function legacyDocument(): ChemDraftDocument {
     const document = requireDocument(openChemDraftPayload(oriented));
-    for (const object of bioshapeObjects(document)) {
+    // Only placeholders: an older ChemDraft drew no bioshape, so its data holds no drawn one.
+    for (const object of bioshapeObjects(document).filter(object => !isDrawn(object))) {
       const box = rawAttributes(object).BoundingBox?.split(" ").map(Number);
       Object.assign(object, box ? frame(box[0], box[1], box[2], box[3]) : { x: 0, y: 0, width: 1, height: 1 });
       const { cdxmlBioshapeFrame: _recorded, ...unknown } = object.compatibility!.unknown;
@@ -441,7 +484,7 @@ describe("a bioshape from embedded data an older ChemDraft wrote", () => {
 
   it("does not read a legacy placeholder's frame as a move or resize", () => {
     const document = legacyDocument();
-    for (const object of bioshapeObjects(document)) object.x += 7;
+    for (const object of bioshapeObjects(document).filter(object => !isDrawn(object))) object.x += 7;
     const output = exportDocumentToCdxml(document, { embedNativePayload: false });
     expect(output.warnings).toEqual([]);
     expect(writtenFile(output).bioshapes.map(withoutId)).toEqual(bioshapeObjects(document).map(object => withoutId(rawAttributes(object))));
@@ -467,10 +510,10 @@ describe("a bioshape inside a molecule fragment", () => {
     const document = requireDocument(result);
     expect(molecules(document)).toHaveLength(1);
     expect(molecules(document)[0]).toMatchObject({ atoms: [{}, {}] });
-    const shape = bySourceId(document, "54");
+    const shape = drawnBySourceId(document, "54");
     expect(frameOf(shape)).toEqual(frame(200, 100, 250, 190));
-    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn")).toEqual([{ code: "cdxml.bioshape_not_drawn", sourceObjectId: shape.id,
-      message: "CDXML bioshape 54 (receptor) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX." }]);
+    expect(result.warnings.filter(warning => warning.code.startsWith("cdxml.bioshape"))).toEqual([{ code: "cdxml.bioshape_drawn_approximation", sourceObjectId: shape.id,
+      message: "CDXML bioshape 54 (receptor) is drawn with ChemDraft's own outline for the type, which other programs may draw differently; it is saved back as the same bioshape when you export CDXML or CDX." }]);
     expect(result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported")).toEqual([]);
   });
 
@@ -504,5 +547,466 @@ describe("bioshape recolor with shorthand colors", () => {
     expect(file.colorAt(file.bioshapes[1].bgcolor)).toBe("#33cc99");
     expect(file.colorAt(file.bioshapes[3].color)).toBe("#225588");
     expect(file.colorAt(file.bioshapes[0].color)).toBe("#cc3333");
+  });
+});
+
+/** Resize as the app does (resizeGraphicObjectDataForFrame): every node scaled about the old centre onto the new frame. */
+function resizeTo(object: GraphicObject, next: { x: number; y: number; width: number; height: number }) {
+  const sx = next.width / object.width, sy = next.height / object.height;
+  const oldCentre = { x: object.x + object.width / 2, y: object.y + object.height / 2 };
+  const newCentre = { x: next.x + next.width / 2, y: next.y + next.height / 2 };
+  const map = (point?: { x: number; y: number }) => point && { x: newCentre.x + (point.x - oldCentre.x) * sx, y: newCentre.y + (point.y - oldCentre.y) * sy };
+  object.data = { ...object.data, pathNodes: object.data.pathNodes!.map(node => ({ point: map(node.point)!,
+    ...(node.inControl ? { inControl: map(node.inControl) } : {}), ...(node.outControl ? { outControl: map(node.outControl) } : {}) })) };
+  Object.assign(object, next);
+}
+
+function svgPaths(fragments: readonly PageSvgFragment[]): string[] {
+  return fragments.flatMap(fragment => fragment.kind !== "element" ? []
+    : [...(fragment.tag === "path" && typeof fragment.attrs.d === "string" ? [fragment.attrs.d] : []), ...svgPaths(fragment.children)]);
+}
+
+/**
+ * The SVG path of closed Bezier nodes, segment for segment, as a closed path is drawn: what the drawn
+ * outline is checked against. The art engine's own serializer draws the app; this is the test's
+ * independent statement of the expected path.
+ */
+function bioshapeNodesPathD(nodes: readonly BioshapePathNode[]): string {
+  if (nodes.length === 0) return "";
+  const pair = (point: { x: number; y: number }) => `${point.x} ${point.y}`;
+  const segment = (from: BioshapePathNode, to: BioshapePathNode) => from.outControl || to.inControl
+    ? `C ${pair(from.outControl ?? from.point)} ${pair(to.inControl ?? to.point)} ${pair(to.point)}`
+    : `L ${pair(to.point)}`;
+  const commands = [`M ${pair(nodes[0].point)}`];
+  for (let index = 1; index < nodes.length; index += 1) commands.push(segment(nodes[index - 1], nodes[index]));
+  const last = nodes[nodes.length - 1];
+  if (last.outControl || nodes[0].inControl) commands.push(segment(last, nodes[0]));
+  commands.push("Z");
+  return commands.join(" ");
+}
+
+/** The numbers of an SVG path, in order. */
+function pathNumbers(pathD: string): number[] {
+  return (pathD.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi) ?? []).map(Number);
+}
+
+describe("drawn bioshapes", () => {
+  const drawnTypes = ["Immunoglobin", "Receptor", "1SubstrateEnzyme", "2SubstrateEnzyme", "GProteinAlpha", "GProteinBeta", "GProteinGamma", "Cloud"];
+
+  it("imports each of the eight drawn types as a native closed path, with no placeholder", () => {
+    const result = openChemDraftPayload(drawnFixture);
+    const document = requireDocument(result);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn")).toEqual([]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawn_approximation")).toHaveLength(12);
+    const shapes = bioshapeObjects(document);
+    expect(shapes).toHaveLength(12);
+    expect(new Set(shapes.map(object => rawAttributes(object).BioShapeType))).toEqual(new Set(drawnTypes));
+    for (const object of shapes) {
+      expect(object).toMatchObject({ type: "graphic", graphicKind: "path", style: { source: "cdxml-bioshape" }, data: { artPathKind: "bezier", pathClosed: true } });
+      const graphic = object as GraphicObject;
+      expect(graphic.data.pathNodes!.length).toBeGreaterThanOrEqual(3);
+      // The outline fills its own frame.
+      for (const node of graphic.data.pathNodes!) {
+        expect(node.point.x).toBeGreaterThanOrEqual(graphic.x - 1e-9);
+        expect(node.point.x).toBeLessThanOrEqual(graphic.x + graphic.width + 1e-9);
+        expect(node.point.y).toBeGreaterThanOrEqual(graphic.y - 1e-9);
+        expect(node.point.y).toBeLessThanOrEqual(graphic.y + graphic.height + 1e-9);
+      }
+    }
+  });
+
+  it("takes frame, colors, line width and rotation from the file", () => {
+    const document = requireDocument(openChemDraftPayload(common));
+    const antibody = drawnBySourceId(document, "11");
+    expect(frameOf(antibody)).toEqual(frame(100, 100, 160, 180));
+    expect(antibody.rotation).toBe(0);
+    expect(antibody.style).toEqual({ source: "cdxml-bioshape", strokeColor: "#cc3333", fillColor: "#3366cc", strokeWidth: cdxmlToCssPx(1.5) });
+    expect(antibody.data.pathNodes).toEqual(translateBioshapeNodes(bioshapeOutline("Immunoglobin",
+      { width: antibody.width, height: antibody.height, neckWidth: cdxmlToCssPx(6) }), { x: antibody.x, y: antibody.y }));
+    // No bgcolor: filled white; no color: drawn black; default line width one point.
+    const receptor = drawnBySourceId(document, "12");
+    expect(receptor.style).toMatchObject({ strokeColor: "#3366cc", fillColor: "#ffffff", strokeWidth: cdxmlToCssPx(1) });
+    expect(drawnBySourceId(document, "16").style).toMatchObject({ strokeColor: "#000000", fillColor: "#99cc66", strokeWidth: cdxmlToCssPx(1) });
+    expect(antibody.compatibility?.unknown.cdxmlBioshapeColors).toEqual({ color: "#cc3333", bgcolor: "#3366cc" });
+
+    const drawn = requireDocument(openChemDraftPayload(drawnFixture));
+    // A box with a RotationAngle: the box is the area the shape occupies, so it is not turned, and the note says so.
+    const gamma = drawnBySourceId(drawn, "74");
+    expect(frameOf(gamma)).toEqual(frame(40, 400, 100, 420));
+    expect(gamma.rotation).toBe(0);
+    expect(gamma.compatibility?.warnings[0].message).toBe("CDXML bioshape 74 (G protein gamma subunit) is drawn with ChemDraft's own outline for the type, which other programs may draw differently; its RotationAngle is not applied, since its BoundingBox already gives the area it occupies; it is saved back as the same bioshape when you export CDXML or CDX.");
+    // Oriented axes: an unrotated frame centred on Center3D, turned to the major axis.
+    const turned = drawnBySourceId(drawn, "71");
+    expectFrameClose(frameOf(turned), frame(80, 290, 160, 350));
+    expect(turned.rotation).toBeCloseTo(53.130102, 5);
+    const reversed = drawnBySourceId(drawn, "72");
+    expectFrameClose(frameOf(reversed), frame(250, 300, 350, 340));
+    expect(reversed.rotation).toBe(180);
+    // Minor axis on the other side: the outline is drawn mirrored in its frame.
+    const mirrored = drawnBySourceId(drawn, "73");
+    expectFrameClose(frameOf(mirrored), frame(410, 290, 490, 350));
+    expect(mirrored.rotation).toBe(-90);
+    expect(mirrored.data.pathNodes).toEqual(translateBioshapeNodes(bioshapeOutline("Immunoglobin",
+      { width: mirrored.width, height: mirrored.height, mirrored: true }), { x: mirrored.x, y: mirrored.y }));
+  });
+
+  it("keeps undrawn types, and a drawn type with no area to draw in, as placeholders with their warning", () => {
+    const result = openChemDraftPayload(`<CDXML><page id="1" BoundingBox="0 0 612 792">
+      <bioshape id="81" BioShapeType="Cloud" p="150 160"/>
+      <bioshape id="82" BioShapeType="Receptor" Head3D="100 340 0" Tail3D="400 340 0"/>
+      <bioshape id="83" BioShapeType="Golgi" BoundingBox="80 90 170 150"/>
+    </page></CDXML>`);
+    const document = requireDocument(result);
+    expect(bioshapeObjects(document).map(object => object.type)).toEqual(["unknown-compatibility-object", "unknown-compatibility-object", "unknown-compatibility-object"]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn").map(warning => warning.message)).toEqual([
+      "CDXML bioshape 81 (cloud) is shown as a placeholder box; the file gives it no box or axes to draw it in; it is saved back when you export CDXML or CDX.",
+      "CDXML bioshape 82 (receptor) is shown as a placeholder box; the file gives it no box or axes to draw it in; it is saved back when you export CDXML or CDX.",
+      "CDXML bioshape 83 (Golgi) is shown as a placeholder box; ChemDraft does not draw this bioshape type yet; it is saved back when you export CDXML or CDX."
+    ]);
+    for (const object of bioshapeObjects(requireDocument(openChemDraftPayload(undrawn)))) expect(object.type).toBe("unknown-compatibility-object");
+  });
+
+  it.each([["CDXML", false], ["CDXML", true], ["CDX", false], ["CDX", true]] as const)(
+    "writes every drawn bioshape back to %s (ChemDraft data embedded: %s) as it was, and reopens to the same drawing", (format, embedded) => {
+      const document = requireDocument(openChemDraftPayload(drawnFixture));
+      const before = bioshapeObjects(document) as GraphicObject[];
+      const output = exporters[format](document, embedded);
+      expect(output.warnings).toEqual([]);
+      const file = writtenFile(output);
+      expect(file.bioshapes.map(withoutId)).toEqual(before.map(object => withoutId(rawAttributes(object))));
+      const after = bioshapeObjects(requireDocument(reopen(output))) as GraphicObject[];
+      expect(after).toHaveLength(before.length);
+      for (const [index, original] of before.entries()) {
+        expect(after[index].type).toBe("graphic");
+        expectFrameClose(frameOf(after[index]), frameOf(original));
+        expect(after[index].rotation).toBeCloseTo(original.rotation, 9);
+        expect(after[index].style).toEqual(original.style);
+        expect(after[index].data.pathNodes!.length).toBe(original.data.pathNodes!.length);
+        for (const [nodeIndex, node] of after[index].data.pathNodes!.entries()) {
+          expect(node.point.x).toBeCloseTo(original.data.pathNodes![nodeIndex].point.x, 6);
+          expect(node.point.y).toBeCloseTo(original.data.pathNodes![nodeIndex].point.y, 6);
+        }
+      }
+    });
+
+  it.each(["CDXML", "CDX"] as const)("writes a moved and recolored drawn bioshape back to %s with its new place and colors", format => {
+    const imported = requireDocument(openChemDraftPayload(drawnFixture));
+    const importedCloud = drawnBySourceId(imported, "68"), importedAntibody = drawnBySourceId(imported, "61");
+    importedCloud.style = { ...importedCloud.style, strokeColor: "#aa2222", fillColor: "#33c" };
+    importedAntibody.style = { ...importedAntibody.style, fillColor: "#225588" };
+    const document = moveBy(imported, [[importedAntibody, cdxmlToCssPx(10), cdxmlToCssPx(-5)],
+      [drawnBySourceId(imported, "71"), cdxmlToCssPx(-20), cdxmlToCssPx(4)]]);
+    const antibody = drawnBySourceId(document, "61");
+    const turned = drawnBySourceId(document, "71");
+    const output = exporters[format](document, false);
+    expect(output.warnings).toEqual([]);
+    const file = writtenFile(output);
+    const [writtenAntibody, , , , , , , writtenCloud, writtenTurned] = file.bioshapes;
+    expect(writtenAntibody).toMatchObject({ BioShapeType: "Immunoglobin", BoundingBox: "50 35 110 115", NeckWidth: "8", LineWidth: "2" });
+    expect(file.colorAt(writtenAntibody.color)).toBe("#cc3333");
+    expect(file.colorAt(writtenAntibody.bgcolor)).toBe("#225588");
+    expect(writtenTurned).toMatchObject({ Center3D: "100 324 0", MajorAxisEnd3D: "124 356 0", MinorAxisEnd3D: "76 342 0", RotationAngle: "53" });
+    expect(writtenCloud.BoundingBox).toBe("260 160 360 220");
+    expect(file.colorAt(writtenCloud.color)).toBe("#aa2222");
+    expect(file.colorAt(writtenCloud.bgcolor)).toBe("#3333cc");
+    // Untouched shapes keep their colors as the file had them: an unstated color stays unstated.
+    expect(file.bioshapes[1].color).toBeUndefined();
+    expect(file.bioshapes[1].bgcolor).toBeUndefined();
+    const reopened = requireDocument(reopen(output));
+    expect(frameOf(drawnBySourceId(reopened, file.bioshapes[0].id))).toBeDefined();
+    const after = bioshapeObjects(reopened) as GraphicObject[];
+    expectFrameClose(frameOf(after[0]), frameOf(antibody));
+    expect(after[0].style).toMatchObject({ strokeColor: "#cc3333", fillColor: "#225588" });
+    expect(after[7].style).toMatchObject({ strokeColor: "#aa2222", fillColor: "#3333cc" });
+    expectFrameClose(frameOf(after[8]), frameOf(turned));
+    expect(after[8].rotation).toBeCloseTo(turned.rotation, 9);
+  });
+
+  it("deletes: a removed drawn bioshape is not written", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const removed = drawnBySourceId(document, "62");
+    document.pages[0].objects = document.pages[0].objects.filter(object => object.id !== removed.id);
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([]);
+    const written = writtenFile(output).bioshapes;
+    expect(written).toHaveLength(11);
+    expect(written.map(attributes => attributes.BoundingBox)).not.toContain("130 40 180 130");
+    expect(written.filter(attributes => attributes.BioShapeType === "Receptor")).toHaveLength(1);
+  });
+
+  it.each(["CDXML", "CDX"] as const)("keeps drawn bioshapes grouped through %s", format => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const members = [drawnBySourceId(document, "61"), drawnBySourceId(document, "62")];
+    const group: GroupObject = { id: "group_bioshapes", type: "group", x: members[0].x, y: members[0].y,
+      width: members[1].x + members[1].width - members[0].x, height: members[1].y + members[1].height - members[0].y,
+      rotation: 0, style: {}, childObjectIds: members.map(member => member.id) };
+    document.pages[0].objects.push(group);
+    const checked = parseDocument(JSON.parse(serializeDocument(document)));
+    const output = exporters[format](checked, false);
+    expect(output.warnings).toEqual([]);
+    const grouped = "bytes" in output
+      ? cdxElements(readCdx(output.bytes), "group").map(element => element.kids.filter(kid => kid.name === "bioshape").map(kid => kid.attrs.BioShapeType))
+      : xmlElements(parseCdxml(output.contents), "group").map(element => element.children.flatMap(node => {
+        const child = elementView(node);
+        return child?.name === "bioshape" ? [child.attributes.BioShapeType] : [];
+      }));
+    expect(grouped).toEqual([["Immunoglobin", "Receptor"]]);
+    const reopened = requireDocument(reopen(output));
+    const reopenedGroup = reopened.pages[0].objects.find((object): object is GroupObject => object.type === "group");
+    expect(reopenedGroup?.childObjectIds.map(id => reopened.pages[0].objects.find(object => object.id === id)?.type)).toEqual(["graphic", "graphic"]);
+  });
+
+  it("survives a save as a ChemDraft document and reopen, and exports the same afterwards", () => {
+    const imported = requireDocument(openChemDraftPayload(drawnFixture));
+    drawnBySourceId(imported, "64").style.strokeColor = "#225588";
+    const document = moveBy(imported, [[drawnBySourceId(imported, "63"), 12, -3]]);
+    const reopened = parseDocument(JSON.parse(serializeDocument(document)));
+    expect(bioshapeObjects(reopened)).toEqual(bioshapeObjects(document));
+    const first = exportDocumentToCdxml(document, { embedNativePayload: false });
+    const second = exportDocumentToCdxml(reopened, { embedNativePayload: false });
+    expect(second.warnings).toEqual(first.warnings);
+    expect(writtenFile(second).bioshapes).toEqual(writtenFile(first).bioshapes);
+    expect(writtenFile(second).bioshapes[2].BoundingBox).toBe("219 47.75 299 107.75");
+  });
+
+  it("draws the same path on the canvas and in SVG export", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const plan = planPageSvgRender(document.pages[0]);
+    for (const object of bioshapeObjects(document) as GraphicObject[]) {
+      // The canvas plans the art in local coordinates and places it at (x, y); SVG and PDF plan it in page coordinates.
+      const canvas = planNativeArtVisual(object, { coordinateSpace: "local" });
+      const page = planNativeArtVisual(object, { coordinateSpace: "page" });
+      expect(canvas.capabilities.supportsFill).toBe(true);
+      expect(page.fill.color).toBe(object.style.fillColor);
+      expect(page.stroke.color).toBe(object.style.strokeColor);
+      const local = pathNumbers(canvas.pathD!);
+      const placed = pathNumbers(page.pathD!);
+      expect(local).toHaveLength(placed.length);
+      local.forEach((value, index) => expect(value + (index % 2 === 0 ? object.x : object.y)).toBeCloseTo(placed[index], 3));
+      // The page path is the outline's own path, and the SVG export draws exactly it.
+      const outline = pathNumbers(bioshapeNodesPathD(object.data.pathNodes!));
+      expect(placed).toHaveLength(outline.length);
+      placed.forEach((value, index) => expect(value).toBeCloseTo(outline[index], 2));
+      const layer = plan.fragments.filter(fragment => fragment.kind === "element" && fragment.attrs["data-object-id"] === object.id);
+      expect(layer.length).toBeGreaterThan(0);
+      expect(svgPaths(layer)).toContain(page.pathD);
+      // SVG turns it about its frame centre by its rotation, as the canvas does.
+      const transforms = JSON.stringify(layer).match(/rotate\(([-\d.]+) ([-\d.]+) ([-\d.]+)\)/);
+      if (object.rotation === 0) expect(transforms).toBeNull();
+      else {
+        expect(Number(transforms![1])).toBeCloseTo(object.rotation, 3);
+        expect(Number(transforms![2])).toBeCloseTo(object.x + object.width / 2, 3);
+        expect(Number(transforms![3])).toBeCloseTo(object.y + object.height / 2, 3);
+      }
+    }
+  });
+
+  it("draws a resized bioshape scaled to its new frame, and writes it at its original size with a warning", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const receptor = drawnBySourceId(document, "62");
+    const original = frameOf(receptor);
+    resizeTo(receptor, { x: receptor.x - 10, y: receptor.y, width: receptor.width + 20, height: receptor.height * 1.5 });
+    // Every node followed the frame: the drawing is the outline stretched to the new frame.
+    const page = planNativeArtVisual(receptor, { coordinateSpace: "page" });
+    const outline = bioshapeOutline("Receptor", { width: original.width, height: original.height, neckWidth: cdxmlToCssPx(10), pocketWidth: cdxmlToCssPx(18) });
+    const sx = receptor.width / original.width, sy = receptor.height / original.height;
+    const stretched = outline.map(node => ({ point: { x: receptor.x + node.point.x * sx, y: receptor.y + node.point.y * sy },
+      ...(node.inControl ? { inControl: { x: receptor.x + node.inControl.x * sx, y: receptor.y + node.inControl.y * sy } } : {}),
+      ...(node.outControl ? { outControl: { x: receptor.x + node.outControl.x * sx, y: receptor.y + node.outControl.y * sy } } : {}) }));
+    pathNumbers(page.pathD!).forEach((value, index) => expect(value).toBeCloseTo(pathNumbers(bioshapeNodesPathD(stretched))[index], 2));
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([{ code: "cdxml.bioshape_transform_not_written", sourceObjectId: receptor.id,
+      message: "CDXML export: bioshape 62 was resized or rotated in ChemDraft; it is written at its original size and orientation, centered where it now stands." }]);
+    // The centre stayed put horizontally and moved down by half the added height.
+    expect(writtenFile(output).bioshapes[1].BoundingBox).toBe(`130 ${40 + 45 / 2} 180 ${130 + 45 / 2}`);
+  });
+
+  it("warns when a drawn bioshape is turned, and not when it keeps the file's own rotation", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const turned = drawnBySourceId(document, "71");
+    expect(exportDocumentToCdxml(document, { embedNativePayload: false }).warnings).toEqual([]);
+    turned.rotation += 15;
+    expect(exportDocumentToCdxml(document, { embedNativePayload: false }).warnings).toEqual([{ code: "cdxml.bioshape_transform_not_written", sourceObjectId: turned.id,
+      message: "CDXML export: bioshape 71 was resized or rotated in ChemDraft; it is written at its original size and orientation, centered where it now stands." }]);
+    // A full turn more is the same orientation.
+    turned.rotation += 345;
+    expect(exportDocumentToCdxml(document, { embedNativePayload: false }).warnings).toEqual([]);
+  });
+
+  it("warns when the outline's own nodes were edited", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const enzyme = drawnBySourceId(document, "63");
+    enzyme.data = { ...enzyme.data, pathNodes: enzyme.data.pathNodes!.map((node, index) => index === 2 ? { ...node, point: { x: node.point.x + 6, y: node.point.y } } : node) };
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([{ code: "cdxml.bioshape_outline_not_written", sourceObjectId: enzyme.id,
+      message: "CDXML export: the outline of bioshape 63 was edited in ChemDraft; it is written as the bioshape type it was, which other programs draw with their own outline." }]);
+    expect(writtenFile(output).bioshapes[2]).toMatchObject({ BioShapeType: "1SubstrateEnzyme", BoundingBox: "210 50 290 110" });
+  });
+});
+
+/** Same nodes, point for point and control for control, to six decimals. */
+function expectNodesClose(actual: readonly BioshapePathNode[], expected: readonly BioshapePathNode[]) {
+  expect(actual).toHaveLength(expected.length);
+  const close = (a: { x: number; y: number } | undefined, b: { x: number; y: number } | undefined) => {
+    expect(a === undefined).toBe(b === undefined);
+    if (a && b) { expect(a.x).toBeCloseTo(b.x, 6); expect(a.y).toBeCloseTo(b.y, 6); }
+  };
+  actual.forEach((node, index) => {
+    close(node.point, expected[index].point);
+    close(node.inControl, expected[index].inControl);
+    close(node.outControl, expected[index].outControl);
+  });
+}
+
+describe("a drawn bioshape moved through chem-core's patches", () => {
+  it.each([
+    ["moveObject", "CDXML"], ["moveObject", "CDX"], ["frame-only updateObject", "CDXML"], ["frame-only updateObject", "CDX"]
+  ] as const)("draws and exports at the same new place after %s (%s), with no outline warning", (op, format) => {
+    const imported = requireDocument(openChemDraftPayload(drawnFixture));
+    const before = drawnBySourceId(imported, "61");
+    const dx = cdxmlToCssPx(10), dy = cdxmlToCssPx(-5);
+    const document = applyPatch(imported, op === "moveObject"
+      ? { op: "moveObject", objectId: before.id, x: before.x + dx, y: before.y + dy }
+      : { op: "updateObject", objectId: before.id, changes: { x: before.x + dx, y: before.y + dy } });
+    const antibody = drawnBySourceId(document, "61");
+    // The drawing moved with the frame: the nodes are the imported outline carried by the same offset.
+    expectNodesClose(antibody.data.pathNodes!, translateBioshapeNodes(before.data.pathNodes!, { x: dx, y: dy }));
+    const drawn = pathNumbers(planNativeArtVisual(antibody, { coordinateSpace: "page" }).pathD!);
+    const was = pathNumbers(planNativeArtVisual(before, { coordinateSpace: "page" }).pathD!);
+    drawn.forEach((value, index) => expect(value).toBeCloseTo(was[index] + (index % 2 === 0 ? dx : dy), 2));
+    // Export writes it where it is drawn, with no warning of an outline edit.
+    const output = exporters[format](document, false);
+    expect(output.warnings).toEqual([]);
+    expect(writtenFile(output).bioshapes[0]).toMatchObject({ BioShapeType: "Immunoglobin", BoundingBox: "50 35 110 115" });
+    const reopened = drawnBySourceId(requireDocument(reopen(output)), writtenFile(output).bioshapes[0].id);
+    expectFrameClose(frameOf(reopened), frameOf(antibody));
+    expectNodesClose(reopened.data.pathNodes!, antibody.data.pathNodes!);
+  });
+});
+
+describe("two-component axis points", () => {
+  // The axes give the same 40 x 40 point square as the box; the box's left edge is off the page, so export fits the page.
+  const twoComponent = `<CDXML><page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="95" BioShapeType="Receptor" BoundingBox="-10 80 30 120" Center3D="10 100" MajorAxisEnd3D="30 100" MinorAxisEnd3D="10 120"/>
+  </page></CDXML>`;
+
+  it.each(["CDXML", "CDX"] as const)("move with the page fit and back in %s without ChemDraft data", format => {
+    const document = requireDocument(openChemDraftPayload(twoComponent));
+    const original = drawnBySourceId(document, "95");
+    expectFrameClose(frameOf(original), frame(-10, 80, 30, 120));
+    const output = exporters[format](document, false);
+    const [written] = writtenFile(output).bioshapes;
+    // In the written file the axes moved with the box: the page fit shifted them all alike.
+    const box = written.BoundingBox.split(" ").map(Number);
+    const center = written.Center3D.split(" ").map(Number);
+    expect(box[0]).not.toBe(-10);
+    expect(center[0] - box[0]).toBeCloseTo(20, 6);
+    expect(center[1] - box[1]).toBeCloseTo(20, 6);
+    expect(written.MajorAxisEnd3D.split(" ").map(Number)[0] - box[0]).toBeCloseTo(40, 6);
+    expect(written.MinorAxisEnd3D.split(" ").map(Number)[1] - box[1]).toBeCloseTo(40, 6);
+    // Reopened, the origin is restored: the shape is drawn where it was, its points as the file had them (CDX adds z = 0).
+    const reopened = drawnBySourceId(requireDocument(reopen(output)), written.id);
+    expectFrameClose(frameOf(reopened), frameOf(original));
+    expectNodesClose(reopened.data.pathNodes!, original.data.pathNodes!);
+    const attributes = rawAttributes(reopened);
+    const z = format === "CDX" ? " 0" : "";
+    expect(attributes).toMatchObject({ BoundingBox: "-10 80 30 120", Center3D: `10 100${z}`, MajorAxisEnd3D: `30 100${z}`, MinorAxisEnd3D: `10 120${z}` });
+  });
+});
+
+describe("bioshape fill and outline paints", () => {
+  const colortable = `<colortable><color r="1" g="1" b="1"/><color r="0" g="0" b="0"/><color r="0.8" g="0.2" b="0.2"/><color r="0.2" g="0.4" b="0.8"/></colortable>`;
+  const painted = `<CDXML>${colortable}<page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="1" BioShapeType="Cloud" BoundingBox="100 100 200 160" color="4" bgcolor="5"/>
+    <bioshape id="2" BioShapeType="Receptor" BoundingBox="250 100 300 180" color="4" bgcolor="5" FillType="None"/>
+  </page></CDXML>`;
+
+  it("imports FillType None with no fill, and writes it back unchanged", () => {
+    const document = requireDocument(openChemDraftPayload(painted));
+    expect(drawnBySourceId(document, "1").style).toMatchObject({ strokeColor: "#cc3333", fillColor: "#3366cc" });
+    expect(drawnBySourceId(document, "2").style).toMatchObject({ strokeColor: "#cc3333", fillColor: "none" });
+    expect(planNativeArtVisual(drawnBySourceId(document, "2"), { coordinateSpace: "page" }).fill.paint.kind).toBe("none");
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([]);
+    expect(writtenFile(output).bioshapes.map(withoutId)).toEqual(bioshapeObjects(document).map(object => withoutId(rawAttributes(object))));
+  });
+
+  it.each(["CDXML", "CDX"] as const)("writes No Fill as FillType None, and a fill on an unfilled shape as Solid, in %s", format => {
+    const document = requireDocument(openChemDraftPayload(painted));
+    const cloud = drawnBySourceId(document, "1"), receptor = drawnBySourceId(document, "2");
+    // As the app's No Fill sets it (applyGraphicObjectNoneToSelection).
+    cloud.style = { ...cloud.style, fillColor: "none", fillMode: undefined, fillPaint: { kind: "none" } };
+    receptor.style = { ...receptor.style, fillColor: "#3366cc", fillPaint: { kind: "solid", color: "#3366cc" } };
+    const output = exporters[format](document, false);
+    expect(output.warnings).toEqual([]);
+    const file = writtenFile(output);
+    expect(file.bioshapes[0].FillType).toBe("None");
+    expect(file.colorAt(file.bioshapes[0].bgcolor)).toBe("#3366cc");
+    expect(file.bioshapes[1].FillType).toBe("Solid");
+    expect(file.colorAt(file.bioshapes[1].bgcolor)).toBe("#3366cc");
+    const reopened = bioshapeObjects(requireDocument(reopen(output))) as GraphicObject[];
+    expect(reopened[0].style.fillColor).toBe("none");
+    expect(reopened[1].style.fillColor).toBe("#3366cc");
+  });
+
+  it("writes the fill the renderer draws: an explicit paint over the fill color", () => {
+    const document = requireDocument(openChemDraftPayload(painted));
+    const cloud = drawnBySourceId(document, "1");
+    cloud.style = { ...cloud.style, fillPaint: { kind: "solid", color: "#22aa44" }, strokePaint: { kind: "solid", color: "#aa2222" } };
+    expect(planNativeArtVisual(cloud, { coordinateSpace: "page" }).fill.paint).toMatchObject({ kind: "solid", color: "#22aa44" });
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([]);
+    const file = writtenFile(output);
+    expect(file.colorAt(file.bioshapes[0].bgcolor)).toBe("#22aa44");
+    expect(file.colorAt(file.bioshapes[0].color)).toBe("#aa2222");
+    expect(file.bioshapes[0].FillType).toBeUndefined();
+  });
+
+  it("keeps the original outline, or fill, that a bioshape cannot store, and says so", () => {
+    const document = requireDocument(openChemDraftPayload(painted));
+    const cloud = drawnBySourceId(document, "1"), receptor = drawnBySourceId(document, "2");
+    // As the app's no-stroke sets it.
+    cloud.style = { ...cloud.style, strokeColor: "none", strokePaint: { kind: "none" } };
+    receptor.style = { ...receptor.style, fillPaint: { kind: "linear-gradient", stops: [{ offset: 0, color: "#ffffff" }, { offset: 1, color: "#000000" }], x1: 0, y1: 0, x2: 1, y2: 1, units: "object" } };
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([
+      { code: "cdxml.bioshape_paint_not_written", sourceObjectId: cloud.id,
+        message: "CDXML export: bioshape 1 has no outline in ChemDraft, which a bioshape cannot store; it is written with its original outline." },
+      { code: "cdxml.bioshape_paint_not_written", sourceObjectId: receptor.id,
+        message: "CDXML export: bioshape 2 has a fill other than a plain color in ChemDraft, which a bioshape cannot store; it is written with its original fill." }
+    ]);
+    const file = writtenFile(output);
+    expect(file.colorAt(file.bioshapes[0].color)).toBe("#cc3333");
+    expect(file.bioshapes[1]).toMatchObject({ FillType: "None", bgcolor: "5" });
+  });
+});
+
+describe("bioshape tilt and line width", () => {
+  it.each(["CDXML", "CDX"] as const)("writes a changed line width as LineWidth in %s", format => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const antibody = drawnBySourceId(document, "61");
+    antibody.style = { ...antibody.style, strokeWidth: cdxmlToCssPx(3.5) };
+    const receptor = drawnBySourceId(document, "62");
+    // A shape with no LineWidth was drawn at one point: that width is no change.
+    expect(receptor.style.strokeWidth).toBe(cdxmlToCssPx(1));
+    const output = exporters[format](document, false);
+    expect(output.warnings).toEqual([]);
+    const file = writtenFile(output);
+    expect(file.bioshapes[0].LineWidth).toBe("3.5");
+    expect(file.bioshapes[1].LineWidth).toBeUndefined();
+    const reopened = bioshapeObjects(requireDocument(reopen(output))) as GraphicObject[];
+    expect(reopened[0].style.strokeWidth).toBeCloseTo(cdxmlToCssPx(3.5), 6);
+  });
+
+  it("warns that an X/Y tilt is not written", () => {
+    const document = requireDocument(openChemDraftPayload(drawnFixture));
+    const antibody = drawnBySourceId(document, "61");
+    antibody.style = { ...antibody.style, tiltXDegrees: 20, tiltYDegrees: 0 };
+    const output = exportDocumentToCdxml(document, { embedNativePayload: false });
+    expect(output.warnings).toEqual([{ code: "cdxml.bioshape_tilt_not_written", sourceObjectId: antibody.id,
+      message: "CDXML export: bioshape 61 was tilted in ChemDraft, which a bioshape cannot store; it is written untilted." }]);
+    // An untilted shape (tilt 0 both ways) is no change.
+    antibody.style = { ...antibody.style, tiltXDegrees: 0, tiltYDegrees: 0 };
+    expect(exportDocumentToCdxml(document, { embedNativePayload: false }).warnings).toEqual([]);
   });
 });

@@ -88,7 +88,7 @@ import {
 import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, cdxmlConnectionPointDeclaresAtom, cdxmlNodeIsIsotopicElement, restoreCdxmlAbbreviations } from "./abbreviations";
 import { cdxmlElementReading, cdxmlElementTextReading, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, cdxmlTextShowsElement, elementFromCdxmlAtom, isCdxmlConnectionPoint, type CdxmlImportedElementAtom } from "./cdxmlNodeReading";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
-import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapeFrame, bioshapeImportWarning, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, shiftBioshapeAttributes, storedBioshapeFrame } from "./bioshapes";
+import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapePathNodes, bioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
 import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
@@ -1317,9 +1317,9 @@ function visitVisibleCoordinates(tree: OrderedXmlTree, visit: (x: number, y: num
     const element = elementView(node);
     if (!element) continue;
     for (const [name, text] of Object.entries(element.attributes)) {
-      const stride = visibleCoordinatePairs.has(name) ? 2 : visibleCoordinateTriples.has(name) ? 3 : 0;
-      if (!stride) continue;
       const values = text.trim().split(/\s+/).map(Number);
+      const stride = visibleCoordinateStride(name, values.length);
+      if (!stride) continue;
       if (!values.length || values.length % stride || values.some(value => !Number.isFinite(value))) continue;
       let changed = false;
       for (let index = 0; index < values.length; index += stride) {
@@ -1335,7 +1335,22 @@ function visitVisibleCoordinates(tree: OrderedXmlTree, visit: (x: number, y: num
 }
 
 const visibleCoordinatePairs = new Set(["p", "BoundingBox", "Start", "End", "CurvePoints", "TextFrame", "GroupFrame"]);
-const visibleCoordinateTriples = new Set(["xyz", "Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D", "CurvePoints3D"]);
+const visibleCoordinateTriples = new Set(["xyz", "CurvePoints3D"]);
+/** One 3D point each, "x y z" or "x y". An atom's xyz is not among them: its import requires all three. */
+const visibleSinglePoints3D = new Set(["Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"]);
+
+/**
+ * How many numbers make one point of a coordinate attribute holding `count` numbers; 0 for an
+ * attribute that is not a coordinate. A single 3D point written as "x y" is read as one by every
+ * importer (parseCdxmlXyPoint, the bioshape reader), so it is measured, fitted and restored as one,
+ * in CDXML and CDX alike (binary CDX writes it with z = 0); any other count is a triple.
+ */
+function visibleCoordinateStride(name: string, count: number): number {
+  if (visibleCoordinatePairs.has(name)) return 2;
+  if (visibleCoordinateTriples.has(name)) return 3;
+  if (visibleSinglePoints3D.has(name)) return count === 2 ? 2 : 3;
+  return 0;
+}
 
 // Preserve text-only whitespace and mixed-content ordering when translating a visible page.
 function serializeVisibleTree(tree: OrderedXmlTree): string {
@@ -1821,7 +1836,11 @@ function exportVisibleObject(
   unknownObjects: UnknownObjectExportDiagnostics
 ): string {
   if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape" && isRecord(object.raw) && isRecord(object.raw.attributes)) {
-    return exportBioshape(object, context, allocator, warnings, unknownObjects);
+    return exportBioshape(object, object.raw as BioshapeSource, context, allocator, warnings, unknownObjects);
+  }
+  const drawnBioshape = object.type === "graphic" ? drawnBioshapeSource(object) : undefined;
+  if (object.type === "graphic" && drawnBioshape) {
+    return exportBioshape(object, drawnBioshape, context, allocator, warnings, unknownObjects);
   }
   if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "curve") {
     const sourceAttributes = object.compatibility?.unknown.cdxmlCurveAttributes;
@@ -1951,31 +1970,46 @@ function exportVisibleObject(
   return "";
 }
 
+type BioshapeSource = { attributes: Record<string, unknown>; children?: unknown };
+
+/** The kept `<bioshape>` element of a drawn bioshape (`importDrawnBioshape`); undefined for any other graphic. */
+function drawnBioshapeSource(object: GraphicObject): BioshapeSource | undefined {
+  const kept = object.compatibility?.unknown.cdxmlBioshape;
+  return isRecord(kept) && isRecord(kept.attributes) ? kept as BioshapeSource : undefined;
+}
+
 /**
  * Write an imported `<bioshape>` back from its kept source element, on every visible CDXML and CDX
- * export (ChemDraft data embedded or not), so a figure never loses it. The id is a new one by the
+ * export (ChemDraft data embedded or not), so a figure never loses it: a placeholder's element is in
+ * `raw`, a drawn bioshape's in `compatibility.unknown.cdxmlBioshape`. The id is a new one by the
  * writer's rules. A move shifts BoundingBox and every position point by the frame's offset; a color
- * set in ChemDraft replaces color (stroke) and bgcolor (fill) through the export color table. Every
- * other attribute, the per-type shape parameters included, is written as the source had it. Only
- * object tags are kept among its children; anything else is reported.
+ * set in ChemDraft replaces color (stroke) and bgcolor (fill) through the export color table; No Fill
+ * is written as FillType None (and a fill on a shape the file left unfilled as FillType Solid); a
+ * changed stroke width of a drawn bioshape is written as LineWidth. Every other attribute, the
+ * per-type shape parameters included, is written as the source had it. Only object tags are kept
+ * among its children; anything else is reported. A resize, a rotation, an X/Y tilt, no outline, a
+ * gradient or other non-color paint, or (for a drawn bioshape) an edit of the outline's own nodes is
+ * not written: the reader draws the type from the source's own size, parameters and colors, and each
+ * is reported.
  */
 function exportBioshape(
-  object: UnknownCompatibilityObject,
+  object: UnknownCompatibilityObject | GraphicObject,
+  raw: BioshapeSource,
   context: VisibleExportContext,
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[],
   unknownObjects: UnknownObjectExportDiagnostics
 ): string {
-  const raw = object.raw as { attributes: Record<string, unknown>; children?: unknown };
   const source = preservedCurveAttributes(raw.attributes);
   const sourceId = source.id ?? object.compatibility?.originalId ?? object.id;
   const formatName = unknownObjects.format === "cdx" ? "CDX" : "CDXML";
   const attributes: Record<string, string> = { ...source, id: idFor(context.ids, object.id, allocator) };
+  const unknown = object.compatibility?.unknown ?? {};
 
   // The frame the import placed it at against the object's: centers, so a resize from any handle keeps
   // the shape centered where it was. Without a recorded frame (embedded data from an older ChemDraft,
   // whose import placed it elsewhere) no move or resize can be measured: its points are written as they were.
-  const frame = storedBioshapeFrame(object.compatibility?.unknown.cdxmlBioshapeFrame);
+  const frame = storedBioshapeFrame(unknown.cdxmlBioshapeFrame);
   const offset = frame ? { x: object.x + object.width / 2 - (frame.x + frame.width / 2), y: object.y + object.height / 2 - (frame.y + frame.height / 2) } : { x: 0, y: 0 };
   if (Math.abs(offset.x) > 1e-9 || Math.abs(offset.y) > 1e-9) {
     const unmoved = shiftBioshapeAttributes(attributes, { x: cssPxToCdxml(offset.x), y: cssPxToCdxml(offset.y) });
@@ -1985,15 +2019,59 @@ function exportBioshape(
       code: "cdxml.bioshape_position_not_moved", sourceObjectId: object.id,
       message: `${formatName} export: bioshape ${sourceId} was moved, but it has no position of its own to move; it is written where the file had it.` });
   }
-  if ((frame && (Math.abs(object.width - frame.width) > 1e-6 || Math.abs(object.height - frame.height) > 1e-6)) || object.rotation % 360 !== 0) {
+  // A drawn bioshape was placed turned by the file's own rotation: only a turn away from it is ChemDraft's.
+  const importedRotation = typeof unknown.cdxmlBioshapeRotation === "number" ? unknown.cdxmlBioshapeRotation : 0;
+  const rotated = Math.abs(normalizeBioshapeRotation(object.rotation - importedRotation)) > 1e-6;
+  if ((frame && (Math.abs(object.width - frame.width) > 1e-6 || Math.abs(object.height - frame.height) > 1e-6)) || rotated) {
     warnings.push({ code: "cdxml.bioshape_transform_not_written", sourceObjectId: object.id,
       message: `${formatName} export: bioshape ${sourceId} was resized or rotated in ChemDraft; it is written at its original size and orientation, ${frame ? "centered where it now stands" : "where the file had it"}.` });
   }
+  if (object.type === "graphic") {
+    const importedNodes = storedBioshapeNodes(unknown.cdxmlBioshapeNodes);
+    const reshaped = !frame || !importedNodes || object.data.artPathKind !== "bezier" || object.data.pathClosed !== true
+      || !bioshapeNodesFollowFrame(object.data.pathNodes, importedNodes, frame, object);
+    if (reshaped) warnings.push({ code: "cdxml.bioshape_outline_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: the outline of bioshape ${sourceId} was edited in ChemDraft; it is written as the bioshape type it was, which other programs draw with their own outline.` });
+  }
 
-  const storedColors = isRecord(object.compatibility?.unknown.cdxmlBioshapeColors) ? object.compatibility!.unknown.cdxmlBioshapeColors as Record<string, unknown> : {};
-  // Any form ChemDraft's color setter accepts ("#abc" as well as "#aabbcc").
-  const strokeColor = normalizeBioshapeColor(object.style.strokeColor) ?? normalizeBioshapeColor(object.style.color);
-  const fillColor = normalizeBioshapeColor(object.style.fillColor);
+  const style = object.style as Record<string, unknown>;
+  // An X/Y tilt is drawn in ChemDraft only: a bioshape has no attribute for it.
+  const tilted = [style.tiltXDegrees, style.tiltYDegrees].some(degrees => typeof degrees === "number" && Number.isFinite(degrees) && Math.abs(degrees) > 1e-6);
+  if (tilted) warnings.push({ code: "cdxml.bioshape_tilt_not_written", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} was tilted in ChemDraft, which a bioshape cannot store; it is written untilted.` });
+  // A drawn bioshape's stroke width: a change from the width it was drawn at is written as LineWidth.
+  if (object.type === "graphic" && typeof style.strokeWidth === "number" && Number.isFinite(style.strokeWidth) && style.strokeWidth > 0) {
+    const sourceWidth = parseNumber(source.LineWidth);
+    const importedWidth = cdxmlToCssPx(sourceWidth !== undefined && sourceWidth > 0 ? sourceWidth : defaultBioshapeLineWidthPoints);
+    if (Math.abs(style.strokeWidth - importedWidth) > 1e-6) attributes.LineWidth = formatNumber(cssPxToCdxml(style.strokeWidth));
+  }
+
+  const storedColors = isRecord(unknown.cdxmlBioshapeColors) ? unknown.cdxmlBioshapeColors as Record<string, unknown> : {};
+  // What the shape is painted with, as the renderer reads it (`bioshapePaint`). A drawn bioshape is
+  // drawn in paints of its own from the start (`cdxmlBioshapeStyle`): only a change from them is ChemDraft's.
+  const drawnStyle = object.type === "graphic" && isRecord(unknown.cdxmlBioshapeStyle) ? unknown.cdxmlBioshapeStyle : undefined;
+  const changed = (paint: BioshapePaint | undefined, drawn: unknown): BioshapePaint | undefined => {
+    if (!paint || !drawnStyle) return paint;
+    const was = bioshapePaint(undefined, drawn);
+    const same = was?.kind === paint.kind && (paint.kind !== "color" || (was.kind === "color" && was.color === paint.color));
+    return same ? undefined : paint;
+  };
+  const stroke = changed(bioshapePaint(style.strokePaint, style.strokeColor) ?? bioshapePaint(undefined, style.color), drawnStyle?.strokeColor);
+  const fill = changed(bioshapePaint(style.fillPaint, style.fillColor), drawnStyle?.fillColor);
+  // No fill is FillType None; a fill on a shape the file left unfilled is FillType Solid, in bgcolor.
+  if (fill?.kind === "none" && !bioshapeUnfilled(attributes)) attributes.FillType = "None";
+  if (fill?.kind === "color" && bioshapeUnfilled(attributes)) attributes.FillType = "Solid";
+  // A bioshape always has an outline, in one color, and is filled with one color: anything else is
+  // written as the file had it, and said so.
+  const unwritten: [chosen: string, kept: string][] = [
+    ...(stroke?.kind === "none" ? [["no outline", "outline"]] as [string, string][] : []),
+    ...(stroke?.kind === "other" ? [["an outline paint other than a plain color", "outline color"]] as [string, string][] : []),
+    ...(fill?.kind === "other" ? [["a fill other than a plain color", "fill"]] as [string, string][] : [])
+  ];
+  if (unwritten.length) warnings.push({ code: "cdxml.bioshape_paint_not_written", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} has ${unwritten.map(([chosen]) => chosen).join(" and ")} in ChemDraft, which a bioshape cannot store; it is written with its original ${unwritten.map(([, kept]) => kept).join(" and ")}.` });
+  const strokeColor = stroke?.kind === "color" ? stroke.color : undefined;
+  const fillColor = fill?.kind === "color" ? fill.color : undefined;
   for (const [attribute, chosen] of [["color", strokeColor], ["bgcolor", fillColor]] as const) {
     const sourceColor = normalizeBioshapeColor(storedColors[attribute]);
     const color = chosen ?? sourceColor;
@@ -6965,22 +7043,28 @@ export function embeddedObjectSourceElement(object: DocumentObject): XmlElementV
 }
 
 /**
- * A `<bioshape>` stays a placeholder box (the drawing is not ChemDraft's yet) at the frame its
- * BoundingBox or oriented axes give, with a warning naming its type. That frame is also recorded
- * (`cdxmlBioshapeFrame`), so export measures a move from it. Its element is kept in `raw`,
- * and visible CDXML and CDX export write it back from there (`exportBioshape`). Its colors are kept as
- * the colors they name (`cdxmlBioshapeColors`), with the source color table they index
- * (`cdxmlGraphicColorTable`), so a save keeps both the color and, where it can, the index.
+ * A `<bioshape>` of a type ChemDraft draws (`DRAWN_BIOSHAPE_TYPES`), placed by a box or oriented
+ * axes, becomes a native closed Bezier path (`importDrawnBioshape`). Any other stays a placeholder
+ * box at the frame its BoundingBox or oriented axes give, with a warning naming its type; its
+ * element is kept in `raw`. Either way the frame the import placed it at is recorded
+ * (`cdxmlBioshapeFrame`), so export measures a move from it, and visible CDXML and CDX export write
+ * the bioshape back from the kept element (`exportBioshape`). Its colors are kept as the colors they
+ * name (`cdxmlBioshapeColors`), with the source color table they index (`cdxmlGraphicColorTable`), so
+ * a save keeps both the color and, where it can, the index.
  * Its coordinates are x-first, as every graphic's are: the codec-v1 transpose leaves it alone.
  */
-function importBioshape(element: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): UnknownCompatibilityObject {
-  const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
-  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes);
+function importBioshape(element: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): DocumentObject {
   const colors: Record<string, string> = {};
   for (const attribute of ["color", "bgcolor"] as const) {
     const color = colorForCdxmlIndex(element.attributes[attribute], context.colorTable);
     if (color !== undefined) colors[attribute] = color;
   }
+  const colorRecord = Object.keys(colors).length ? { cdxmlBioshapeColors: colors, cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable) } : {};
+  const drawn = importDrawnBioshape(element, pageIndex, objectIndex, context, colors, colorRecord);
+  if (drawn) return drawn;
+
+  const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
+  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes);
   context.warnings.push({ code: "cdxml.bioshape_not_drawn", sourceObjectId: object.id, message });
   const frame = bioshapeFrame(element.attributes);
   return {
@@ -6993,7 +7077,77 @@ function importBioshape(element: XmlElementView, pageIndex: number, objectIndex:
         ...object.compatibility!.unknown,
         // Where this import placed it: export measures a move or resize from here (`storedBioshapeFrame`).
         cdxmlBioshapeFrame: { ...frame },
-        ...(Object.keys(colors).length ? { cdxmlBioshapeColors: colors, cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable) } : {})
+        ...colorRecord
+      }
+    }
+  };
+}
+
+/** Whether a bioshape's FillType says it has no fill ("None", or its binary code 1). */
+function bioshapeUnfilled(attributes: Readonly<Record<string, string>>): boolean {
+  return ["none", "1"].includes(normalizedCdxmlToken(attributes.FillType));
+}
+
+/** Default bioshape line width: one CDXML point. */
+const defaultBioshapeLineWidthPoints = 1;
+
+/**
+ * A drawn bioshape: a native `graphic` path (closed Bezier nodes in page space, in the unrotated
+ * frame `bioshapePlacement` gives, turned by `rotation`), stroked in `color` and filled with `bgcolor`
+ * (white when the file names none, so the shape reads as solid; no fill at all when its FillType is
+ * None), at its LineWidth. It draws, selects, moves, resizes, recolors and groups as any native path
+ * does, on the canvas and in SVG and PDF alike.
+ *
+ * What export needs to write the `<bioshape>` back is kept in `compatibility.unknown`: the source
+ * element (`cdxmlBioshape`), the frame and rotation it was placed at (`cdxmlBioshapeFrame`,
+ * `cdxmlBioshapeRotation`), the colors it was drawn in (`cdxmlBioshapeStyle`), from which a recolor
+ * is told apart, and the nodes as imported (`cdxmlBioshapeNodes`), from which an edit of the outline
+ * itself is told apart from a move or resize. Undefined when the type is not drawn or the file gives no area.
+ */
+function importDrawnBioshape(
+  element: XmlElementView,
+  pageIndex: number,
+  objectIndex: number,
+  context: ImportPageContext,
+  colors: Readonly<Record<string, string>>,
+  colorRecord: Record<string, unknown>
+): GraphicObject | undefined {
+  const placement = bioshapePlacement(element.attributes);
+  if (!placement) return undefined;
+  const id = `cdxml_bioshape_${pageIndex + 1}_${objectIndex}`;
+  const message = bioshapeDrawnWarning(context.sourceFormat, element.attributes.id, element.attributes);
+  context.warnings.push({ code: "cdxml.bioshape_drawn_approximation", sourceObjectId: id, message });
+  const nodes = bioshapePathNodes(placement, element.attributes);
+  const lineWidth = parseNumber(element.attributes.LineWidth);
+  const style = {
+    strokeColor: colors.color ?? defaultCdxmlStrokeColor,
+    // FillType None: drawn as an outline only; any other fill type is filled with bgcolor.
+    fillColor: bioshapeUnfilled(element.attributes) ? "none" : colors.bgcolor ?? "#ffffff"
+  };
+  return {
+    id,
+    type: "graphic",
+    ...placement.frame,
+    rotation: placement.rotation,
+    graphicKind: "path",
+    style: {
+      source: "cdxml-bioshape",
+      ...style,
+      strokeWidth: cdxmlToCssPx(lineWidth !== undefined && lineWidth > 0 ? lineWidth : defaultBioshapeLineWidthPoints)
+    },
+    data: { artPathKind: "bezier", pathNodes: nodes, pathClosed: true },
+    compatibility: {
+      sourceFormat: "cdxml",
+      originalId: element.attributes.id,
+      warnings: [{ code: "cdxml.bioshape_drawn_approximation", message, objectId: id }],
+      unknown: {
+        cdxmlCoordinateSpace: "xy",
+        cdxmlBioshape: { name: element.name, attributes: { ...element.attributes }, children: element.children },
+        cdxmlBioshapeFrame: { ...placement.frame },
+        cdxmlBioshapeRotation: placement.rotation,
+        cdxmlBioshapeStyle: style,
+        cdxmlBioshapeNodes: nodes,
+        ...colorRecord
       }
     }
   };
@@ -7698,9 +7852,9 @@ function hasMalformedCaptionCoordinates(tree: OrderedXmlTree): boolean {
     return Object.entries(element.attributes).some(([name, text]) => {
       if (element.name === "t" && name === "p") return !parseCaptionPoint(text);
       if (element.name === "t" && name === "BoundingBox") return !parseCaptionBoundingBox(text);
-      const stride = visibleCoordinatePairs.has(name) ? 2 : visibleCoordinateTriples.has(name) ? 3 : 0;
-      if (!stride) return false;
       const values = text.trim().split(/\s+/).map(Number);
+      const stride = visibleCoordinateStride(name, values.length);
+      if (!stride) return false;
       return values.length % stride !== 0 || values.some(value => !Number.isFinite(value));
     }) || hasMalformedCaptionCoordinates(element.children);
   });
