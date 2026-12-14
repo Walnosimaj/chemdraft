@@ -51,6 +51,8 @@ export interface SessionSlotValue {
    * once it drags (a press below its threshold shows nothing), and one without previews while active.
    */
   previewing?: boolean;
+  /** The object the gesture works on, for the families whose gesture names one. */
+  objectId?: string;
 }
 
 /** A gesture slot: the original ref object, read at call time and never wrapped or copied. */
@@ -125,6 +127,8 @@ export interface SessionTraits {
   readonly blocksForeignWrites: boolean;
   /** Stops a hover re-hit while active. */
   readonly holdsHover: boolean;
+  /** While active on an object, that object keeps its hover when the pointer leaves it. */
+  readonly keepsObjectHover: boolean;
   /** Held by the Undo / Redo guard and by the lost-capture guard while active. */
   readonly blocksHistoryNavigation: boolean;
   /** Held by the Undo / Redo guard only while its value is dragging (a region press holds nothing). */
