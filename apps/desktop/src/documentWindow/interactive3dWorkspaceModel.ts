@@ -69,7 +69,7 @@ export function interactive3dEnergyLabel(session: Engine3dWorkspaceSessionState)
       // The report's energy belongs to the refused step, and the shape kept (which includes the pull)
       // was never evaluated, so no number describes the shape on screen: show none. The engine's reason
       // (forceField.warning) is left out to keep the readout short.
-      return `${forceField.name} step refused · shape kept, energy not recomputed`;
+      return `${forceField.name} step refused · energy not shown for this shape`;
     }
     const energy = typeof forceField.energy === "number" && Number.isFinite(forceField.energy)
       ? ` · ${formatInteractive3dEnergy(forceField.energy)} ${forceField.energyUnits ?? "kJ/mol"}`

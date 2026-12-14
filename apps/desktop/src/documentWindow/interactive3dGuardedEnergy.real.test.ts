@@ -55,7 +55,7 @@ describe("a step the real engine's guard refuses", () => {
           // The engine did send an energy (the refused step's), and the readout does not show it.
           expect(Number.isFinite(forceField.energy)).toBe(true);
           expect(forceField.warning).toMatch(/^Rejected UFF step because /);
-          expect(label).toBe("UFF step refused · shape kept, energy not recomputed");
+          expect(label).toBe("UFF step refused · energy not shown for this shape");
           expect(label).not.toMatch(/\d/);
         } else if (Number.isFinite(forceField.energy)) {
           expect(label).toMatch(new RegExp(`^UFF ${forceField.status} · -?[\\d.e+]+ kJ/mol$`));
