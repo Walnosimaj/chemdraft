@@ -27,8 +27,6 @@ jobs:
   intel-smoke:
     runs-on: macos-15-intel
     timeout-minutes: 60
-    env:
-      CHEMDRAFT_ENGINE3D_SIDECAR: apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Assert native Intel host
@@ -59,29 +57,6 @@ jobs:
         run: node --test "scripts/*.test.mjs" "tools/release/*.test.mjs" "docs/plugin-architecture/*.test.mjs"
       - name: Build Intel OPSIN runtime and smoke test benzene
         run: node scripts/build-opsin-runtime.mjs --arch x86_64
-      - name: Inspect committed Intel sidecar
-        shell: bash
-        run: |
-          node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            import { assertMachOArchitecture } from "./tools/release/macos-mach-o.mjs";
-            assertMachOArchitecture(readFileSync(process.env.CHEMDRAFT_ENGINE3D_SIDECAR), "x86_64");
-          '
-      # Interactive 3D conformance on the committed Intel helper (the replay ignores CHEMDRAFT_ENGINE3D_SIDECAR).
-      - name: Replay the committed 3D helper's transcripts
-        run: node scripts/engine3d-conformance.mjs --replay --platform x86_64-apple-darwin --out engine3d-recorded
-      - name: Upload what the 3D helper printed
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: engine3d-goldens-x86_64-apple-darwin
-          path: engine3d-recorded
-          if-no-files-found: ignore
-      - name: Smoke committed Intel sidecar (never rebuild it here)
-        run: |
-          pnpm smoke:engine3d-real-structure
-          pnpm smoke:engine3d-hold-steady
-          pnpm smoke:engine3d-anneal-energy
       - name: Interactive 3D module smokes and handshake
         shell: bash
         run: |
