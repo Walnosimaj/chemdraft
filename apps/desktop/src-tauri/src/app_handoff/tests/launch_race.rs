@@ -878,10 +878,11 @@ fn a_child_whose_setup_panicked_is_killed_and_reaped() {
     let _guard = companion_test_guard();
     let dir = TestDir::new();
     let reaped = reaped::watch();
+    let stub = rust_stub();
     let (started_tx, started) = mpsc::channel();
     let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
         ChildProcess::start_isolated(
-            rust_stub(),
+            stub,
             &["linger".into()],
             &dir.0,
             |child| -> io::Result<()> {
@@ -892,7 +893,10 @@ fn a_child_whose_setup_panicked_is_killed_and_reaped() {
         )
     }));
     assert!(panicked.is_err(), "the setup did not panic");
-    assert_killed(wait_reaped(&reaped, started.recv().unwrap()));
+    let pid = started
+        .try_recv()
+        .expect("the setup ran without a started child");
+    assert_killed(wait_reaped(&reaped, pid));
 }
 
 struct Held {
