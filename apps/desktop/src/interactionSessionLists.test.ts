@@ -10,6 +10,8 @@ import {
   EXPECTED_HISTORY_HELD_GESTURES,
   EXPECTED_HISTORY_NON_REGISTRY_TERMS,
   EXPECTED_HISTORY_REGION_TERMS,
+  EXPECTED_OBJECT_HOVER_KEEPERS,
+  EXPECTED_TAB_NON_POINTER_RESETS,
   EXPECTED_HOVER_REHIT_BLOCKERS,
   EXPECTED_LOST_CAPTURE_CONDITIONS,
   EXPECTED_LOST_CAPTURE_HELD_GESTURES,
@@ -27,7 +29,7 @@ import {
   EXPECTED_WRITE_BLOCKING_OTHER_TERMS,
   EXPECTED_WRITE_BLOCKING_SLOTS
 } from "./interactionSessionLists.expected";
-import { SESSION_FAMILY_MACHINE_REFS, SESSION_FAMILY_ORDER, SESSION_FAMILY_REFS } from "./interaction/sessions/families";
+import { SESSION_FAMILY_MACHINE_REFS, SESSION_FAMILY_ORDER, SESSION_FAMILY_REFS, SESSION_FAMILY_TRAITS } from "./interaction/sessions/families";
 import { createInteractionSessionRegistry } from "./interaction/sessions/sessionRegistry";
 import { readMainWindowSources } from "./testSupport/mainWindowSources";
 
@@ -117,7 +119,10 @@ function named(node: ts.Node | undefined, name: string): boolean {
 // Only these local names already occur in more than one declaration in the joined source.
 const repeatedLocals = new Set(["preview", "gesture", "current", "selectedIds"]);
 
-const objectHandlers = new Set(["handleObjectPointerMove", "handleObjectPointerUp", "handleObjectPointerCancel"]);
+const objectHandlers = new Set(["handleObjectPointerMove", "handleObjectPointerUp", "handleObjectPointerCancel",
+  "handleObjectPointerLeave"]);
+// Command bindings split out under commands/bindings/ destructure these from their context.
+const commandContextNames = new Set(["isSnapshotSessionActive"]);
 const bindingsByTree = new WeakMap<ts.SourceFile, Map<string, ts.Node[]>>();
 
 function bindingIndex(tree: ts.SourceFile): Map<string, ts.Node[]> {
@@ -158,12 +163,14 @@ function variable(scope: ts.Node, name: string, label: string): ts.VariableDecla
   const tree = scope.getSourceFile();
   const bindings = bindingIndex(tree).get(name) ?? [];
   let matches = bindings.filter(ts.isVariableDeclaration);
-  // The canvas object view declares its own move, up, and cancel handlers.
-  if (objectHandlers.has(name)) {
+  // The canvas object view declares its own move, up, and cancel handlers, and split-out command
+  // bindings their own context names: only the declaration in MainWindow() counts for these.
+  const mainWindowOwned = objectHandlers.has(name) || commandContextNames.has(name);
+  if (mainWindowOwned) {
     const owner = unique(nodes(tree, ts.isFunctionDeclaration).filter(fn => named(fn.name, "MainWindow")), label);
     scope = owner.body ?? missing(label);
   }
-  if (repeatedLocals.has(name) || objectHandlers.has(name)) matches = matches.filter(node => within(node, scope));
+  if (repeatedLocals.has(name) || mainWindowOwned) matches = matches.filter(node => within(node, scope));
   const declaration = unique(matches, label);
   const owner = ts.findAncestor(declaration.parent, ts.isFunctionLike) ?? tree;
   if (bindings.some(binding => binding !== declaration && within(binding, owner))) missing(label);
@@ -319,13 +326,6 @@ function machineResetLoopStatement(body: ts.Block, label: string): ts.ForOfState
   return loop;
 }
 
-/** The machines a hand-written reset loop names in its array literal, as a set. A call operand is rejected. */
-function machineResetLoop(body: ts.Block, label: string): string[] {
-  const loop = machineResetLoopStatement(body, label);
-  if (ts.isCallExpression(loop.expression)) trailing(label);
-  return asSet(array(loop.expression, label).elements.map(element => refName(element, label)), label);
-}
-
 /** Mutate just the statement declaring the anchor, including the callback dependencies. */
 function replaceOnce(text: string, anchor: string, oldText: string, newText: string): string {
   const tree = sourceTree(text, "mutation");
@@ -469,24 +469,18 @@ function somePredicate(node: ts.Expression, label: string) {
 }
 
 /**
- * The Undo / Redo guard: `heldGestures` must be `interactionSessions.historyNavigationSlots()`, used once
- * as the receiver of the `.some(ref => ref.current)` that opens the `if` after it; the region terms follow.
+ * The Undo / Redo guard (S2-06): the first `||` term of the `if` that refuses is
+ * `interactionSessions.undoRedoIsBlockedBySession()` (the held gestures and the two dragging regions);
+ * the terms after it are the call-site holds. Returns those call-site terms.
  */
 function historyGuard(body: ts.Block, label: string) {
-  const declaration = variable(body, "heldGestures", label);
-  if (!registryCall(value(declaration, label), "historyNavigationSlots")) missing(label);
-  const use = onlyUse(references(body, declaration), label);
-  const method = use.parent;
-  if (!ts.isPropertyAccessExpression(method) || method.expression !== use || method.questionDotToken ||
-      method.name.text !== "some" || !ts.isCallExpression(method.parent) ||
-      method.parent.expression !== method || method.parent.questionDotToken) trailing(label);
-  const guard = nextStatement(body, declaration, label);
-  if (!ts.isIfStatement(guard) || !ts.isBlock(guard.thenStatement)) missing(label);
-  const [held, ...regions] = chain(guard.expression, ts.SyntaxKind.BarBarToken);
-  if (held !== method.parent) trailing(label);
-  const { condition } = somePredicate(held, label);
-  if (currentName(condition) !== "ref") trailing(label);
-  return { regions };
+  const guards = body.statements.filter(ts.isIfStatement).filter(stmt =>
+    chain(stmt.expression, ts.SyntaxKind.BarBarToken).some(term => registryCall(term, "undoRedoIsBlockedBySession")));
+  const guard = unique(guards, label);
+  if (!ts.isBlock(guard.thenStatement)) missing(label);
+  const [held, ...callSite] = chain(guard.expression, ts.SyntaxKind.BarBarToken);
+  if (!held || !registryCall(held, "undoRedoIsBlockedBySession")) missing(label);
+  return { callSite };
 }
 
 function lostCaptureEffect(text: string, label: string) {
@@ -618,19 +612,40 @@ const extract = {
   },
 
   /**
-   * The slots `cancelDocumentTabSessions` clears with a statement of its own, outside the loop.
-   * Scaffolding, kept: this code stays handwritten in the stage 2 design. A path draw has no
-   * pointerId, so the pointer-session loop cannot release it. MainWindow.tabs.dom.test.tsx covers the
-   * related tab cleanup.
+   * The slots `cancelDocumentTabSessions` sends back to their idle value in one loop over
+   * `interactionSessions.families()` (S2-06), as the names of the refs of the families without a pointer.
+   * The loop's statement must be exactly the one that resets a non-pointer family to its idle value.
+   * MainWindow.tabs.dom.test.tsx covers the related tab cleanup.
    */
-  tabDirectClears(text: string): string[] {
-    const label = "EXPECTED_TAB_DIRECT_CLEARS";
+  tabNonPointerResets(text: string): string[] {
+    const label = "EXPECTED_TAB_NON_POINTER_RESETS";
     const body = callback(text, "cancelDocumentTabSessions", label);
-    return body.statements.flatMap(statement => {
-      const set = assignment(statement);
-      const name = set && set.right.kind === ts.SyntaxKind.NullKeyword ? currentName(set.left) : undefined;
-      return name?.endsWith("Ref") ? [name] : [];
-    });
+    const loop = unique(nodes(body, ts.isForOfStatement).filter(each => registryCall(each.expression, "families")), label);
+    const [only, ...extra] = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
+    if (!only || extra.length || collapse(only.getText()) !== TAB_NON_POINTER_RESET) trailing(label);
+    const { registry, names } = boundRegistry(text);
+    return names(registry.families().filter(family => !family.traits.pointer).map(family => family.slot));
+  },
+
+  /**
+   * The ten families whose active gesture keeps an object's hover in `handleObjectPointerLeave` (S2-06):
+   * its `if` must be `interactionSessions.keepsObjectHover(objectId)` and a bare `return`, and the registry
+   * built from the main window's binding gives the families.
+   */
+  objectHoverKeepers(text: string): string[] {
+    const label = "EXPECTED_OBJECT_HOVER_KEEPERS";
+    const body = callback(text, "handleObjectPointerLeave", label);
+    const guards = body.statements.filter(ts.isIfStatement).filter(stmt =>
+      ts.isCallExpression(stmt.expression) && ts.isPropertyAccessExpression(stmt.expression.expression) &&
+      named(stmt.expression.expression.expression, "interactionSessions") &&
+      stmt.expression.expression.name.text === "keepsObjectHover");
+    const guard = unique(guards, label);
+    const call = guard.expression as ts.CallExpression;
+    const [only] = call.arguments;
+    if (call.questionDotToken || call.arguments.length !== 1 || !only || !named(only, "objectId")) trailing(label);
+    if (!ts.isReturnStatement(guard.thenStatement) || guard.thenStatement.expression) missing(label);
+    const { registry, names } = boundRegistry(text);
+    return names(registry.families().filter(family => family.traits.keepsObjectHover).map(family => family.slot));
   },
 
   /**
@@ -648,14 +663,17 @@ const extract = {
   },
 
   /**
-   * The four machines a disarm resets in `installDocumentHistory`, as a set.
-   * Scaffolding, kept: this code stays handwritten in the stage 2 design, and its source assertions stay
-   * for all four machine resets, also after S2-03 adds its registry comparison.
+   * The four machines a disarm resets in `installDocumentHistory`, as a set (S2-06): its reset loop must
+   * iterate `interactionSessions.machines("disarm")`, and the registry built from the main window's binding
+   * gives the machines.
    * MainWindow.hoverRehit.dom.test.tsx covers the disarm and the hover that follows it.
    */
   disarmMachines(text: string): string[] {
     const label = "EXPECTED_DISARM_MACHINES";
-    return machineResetLoop(callback(text, "installDocumentHistory", label), label);
+    const loop = machineResetLoopStatement(callback(text, "installDocumentHistory", label), label);
+    if (!registryCall(loop.expression, "machines", "disarm")) missing(label);
+    const { registry, names } = boundRegistry(text);
+    return asSet(names(registry.machines("disarm")), label);
   },
 
   /**
@@ -965,15 +983,18 @@ const extract = {
   },
 
   /**
-   * The dragging-region terms that follow `heldGestures.some(...)` in the Undo / Redo guard.
-   * Scaffolding, kept: this code stays handwritten in the stage 2 design. graphicPathEdit.dom.test.ts
+   * The dragging-region terms of the Undo / Redo guard, which the registry derives (S2-06), then the
+   * call-site holds that follow `undoRedoIsBlockedBySession()` in the `if`. graphicPathEdit.dom.test.ts
    * covers a marquee or lasso held through Undo.
    */
   historyRegionTerms(text: string): string[] {
     const label = "EXPECTED_HISTORY_REGION_TERMS";
     const body = callback(text, "restoreDocumentHistory", label);
-    const { regions } = historyGuard(body, label);
-    return regions.map(nodeText);
+    const { callSite } = historyGuard(body, label);
+    // The registry gives the dragging-region terms: the families that hold Undo / Redo only while dragging.
+    const regions = SESSION_FAMILY_ORDER.filter(id => SESSION_FAMILY_TRAITS[id].historyNavigationWhenDragging)
+      .map(id => `${SESSION_FAMILY_REFS[id]}.current?.dragging`);
+    return [...regions, ...callSite.map(nodeText)];
   },
 
   /**
@@ -1018,6 +1039,9 @@ const isHoverFamilyTerm = (term: string): boolean =>
   term.endsWith(".current") && familyRefNames.has(term.slice(0, -".current".length));
 const HOVER_FAMILY_TERMS: readonly string[] = EXPECTED_HOVER_REHIT_BLOCKERS.filter(isHoverFamilyTerm);
 const HOVER_CALL_SITE_TERMS: string[] = EXPECTED_HOVER_REHIT_BLOCKERS.filter(term => !isHoverFamilyTerm(term));
+/** The loop `cancelDocumentTabSessions` resets the non-pointer slots with, collapsed. */
+const TAB_NON_POINTER_RESET =
+  "if (!family.traits.pointer) family.slot.current = family.traits.idle === \"undefined\" ? undefined : null;";
 const HISTORY_GUARD_REGION_TERMS: readonly string[] = [
   ...EXPECTED_HISTORY_REGION_TERMS,
   ...EXPECTED_HISTORY_NON_REGISTRY_TERMS
@@ -1048,8 +1072,13 @@ describe("interaction session lists", () => {
     expect(extract.tabPointerSessions(corpus)).toEqual([...EXPECTED_TAB_POINTER_SESSIONS]);
   });
 
-  it("the tab cleanup clears the path draw directly", () => {
-    expect(extract.tabDirectClears(corpus)).toEqual([...EXPECTED_TAB_DIRECT_CLEARS]);
+  it("the tab cleanup resets every slot without a pointer, the path draw among them", () => {
+    expect(extract.tabNonPointerResets(corpus)).toEqual([...EXPECTED_TAB_NON_POINTER_RESETS]);
+    for (const name of EXPECTED_TAB_DIRECT_CLEARS) expect(EXPECTED_TAB_NON_POINTER_RESETS).toContain(name);
+  });
+
+  it("a pointer leaving an object keeps its hover for ten gesture families", () => {
+    expect(extract.objectHoverKeepers(corpus)).toEqual([...EXPECTED_OBJECT_HOVER_KEEPERS]);
   });
 
   it("the tab cleanup resets the seven interaction machines", () => {
@@ -1204,9 +1233,15 @@ describe("interaction session list extractors on mutated source", () => {
     expect(rejection(() => extract.tabPointerSessions(mutated))).toBe("EXPECTED_TAB_POINTER_SESSIONS: missing closing");
   });
 
-  it("finds no direct clear once the path draw's assignment is removed", () => {
-    const mutated = replaceOnce(corpus, TAB, "    pathArtDrawRef.current = null;\n", "");
-    expect(extract.tabDirectClears(mutated)).toEqual([]);
+  it("rejects a tab cleanup that resets the pointer families instead of the others", () => {
+    const mutated = replaceOnce(corpus, TAB, "if (!family.traits.pointer)", "if (family.traits.pointer)");
+    expect(rejection(() => extract.tabNonPointerResets(mutated))).toBe("EXPECTED_TAB_NON_POINTER_RESETS: trailing content");
+  });
+
+  it("rejects a hover-leave guard that reads another object", () => {
+    const mutated = replaceOnce(corpus, "const handleObjectPointerLeave = useCallback(",
+      "interactionSessions.keepsObjectHover(objectId)", "interactionSessions.keepsObjectHover(event.pointerId)");
+    expect(rejection(() => extract.objectHoverKeepers(mutated))).toBe("EXPECTED_OBJECT_HOVER_KEEPERS: trailing content");
   });
 
   it("notices a different tab cleanup machine", () => {
@@ -1222,10 +1257,15 @@ describe("interaction session list extractors on mutated source", () => {
   });
 
   it("notices a different disarm machine", () => {
-    const mutated = replaceOnce(corpus, INSTALL,
-      "[objectRotateMachineRef, projectedPlaneTiltMachineRef,", "[otherMachineRef, projectedPlaneTiltMachineRef,");
+    const mutated = replaceOnce(corpus, REGISTRY, "\"rotate\": objectRotateMachineRef,", "\"rotate\": otherMachineRef,");
     expect(extract.disarmMachines(mutated)).toEqual(
       [...EXPECTED_DISARM_MACHINES.filter(machine => machine !== "objectRotateMachineRef"), "otherMachineRef"].sort());
+  });
+
+  it("rejects a disarm that resets the tab cleanup machines", () => {
+    const mutated = replaceOnce(corpus, INSTALL,
+      "interactionSessions.machines(\"disarm\")", "interactionSessions.machines(\"tab-cleanup\")");
+    expect(rejection(() => extract.disarmMachines(mutated))).toBe("EXPECTED_DISARM_MACHINES: missing closing");
   });
 
   it("notices a different disarm identity case", () => {
@@ -1254,6 +1294,17 @@ describe("interaction session list extractors on mutated source", () => {
       "      pageFitPendingRef.current > 0 ||\n      interactionSessions.blocksForeignWrites(),\n",
       "      interactionSessions.blocksForeignWrites() ||\n      pageFitPendingRef.current > 0,\n");
     expect(rejection(() => extract.writeBlockingOtherTerms(mutated))).toBe("EXPECTED_WRITE_BLOCKING_OTHER_TERMS: page-fit position");
+  });
+
+  it("rejects a second write predicate declared inside MainWindow()", () => {
+    const mutated = replaceOnce(corpus, WRITE, WRITE, `const isSnapshotSessionActive = (): boolean => false;\n  ${WRITE}`);
+    expect(rejection(() => extract.writeBlockingSlots(mutated))).toBe("EXPECTED_WRITE_BLOCKING_SLOTS: missing closing");
+  });
+
+  it("ignores a same-named binding destructured in a split-out command binding", () => {
+    const binding = "\nexport function registerProbeCommands(context: { isSnapshotSessionActive: () => boolean }): void {\n" +
+      "  const { isSnapshotSessionActive } = context;\n  void isSnapshotSessionActive;\n}\n";
+    expect(extract.writeBlockingSlots(corpus + binding)).toEqual(EXPECTED_WRITE_BLOCKING_SLOTS);
   });
 
   it("notices a different canRehit condition", () => {
@@ -1423,7 +1474,7 @@ describe("interaction session list extractors on mutated source", () => {
   });
 
   it("rejects an Undo and Redo guard that reads another registry list", () => {
-    const mutated = replaceOnce(corpus, HISTORY, "historyNavigationSlots()", "pointerSlots()");
+    const mutated = replaceOnce(corpus, HISTORY, "undoRedoIsBlockedBySession()", "holdsHover()");
     expect(rejection(() => extract.historyHeldGestures(mutated))).toBe("EXPECTED_HISTORY_HELD_GESTURES: missing closing");
   });
 
@@ -1433,9 +1484,10 @@ describe("interaction session list extractors on mutated source", () => {
   });
 
   it("rejects a hand-written ref beside the Undo and Redo registry list", () => {
-    const mutated = replaceOnce(corpus, HISTORY, "interactionSessions.historyNavigationSlots()",
-      "[...interactionSessions.historyNavigationSlots(), nativeBondDragRef]");
-    expect(rejection(() => extract.historyHeldGestures(mutated))).toBe("EXPECTED_HISTORY_HELD_GESTURES: missing closing");
+    const mutated = replaceOnce(corpus, HISTORY, "interactionSessions.undoRedoIsBlockedBySession()",
+      "interactionSessions.undoRedoIsBlockedBySession() || nativeBondDragRef.current");
+    expect(extract.historyRegionTerms(mutated)).toEqual([...HISTORY_GUARD_REGION_TERMS.slice(0, 2), "nativeBondDragRef.current",
+      ...HISTORY_GUARD_REGION_TERMS.slice(2)]);
   });
 
   it("notices the resize bound to another ref in the flush and quit comparisons", () => {
@@ -1448,8 +1500,8 @@ describe("interaction session list extractors on mutated source", () => {
   it("reorders the Undo and Redo region terms", () => {
     // R-HD-03b fix: the reordered expectation retains the table-column and Spin 3D terms.
     const mutated = replaceOnce(corpus, HISTORY,
-      "selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging",
-      "selectionLassoRef.current?.dragging || selectionMarqueeRef.current?.dragging");
-    expect(extract.historyRegionTerms(mutated)).toEqual(swapped(HISTORY_GUARD_REGION_TERMS, 0, 1));
+      "tableColumnHoldRef.current !== undefined || spin3dRotationHeld()",
+      "spin3dRotationHeld() || tableColumnHoldRef.current !== undefined");
+    expect(extract.historyRegionTerms(mutated)).toEqual(swapped(HISTORY_GUARD_REGION_TERMS, 2, 3));
   });
 });
