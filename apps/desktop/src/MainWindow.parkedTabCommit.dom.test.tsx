@@ -970,7 +970,7 @@ describe.each(["macos", "windows", "linux"] as const)("parked tab commits (%s)",
     });
   });
 
-  it("assistant write into a parked tab leaves the autosave idle and the unsaved marker hidden (assistant-write-hidden-tab-no-dirty, defect, pinned)", async () => {
+  it("assistant write into a parked tab shows the unsaved marker and autosaves it", async () => {
     const fixture = createPhase4Document("Untitled");
     const reference = structuredClone(fixture);
     await mount(fixture, false, platform);
@@ -1002,10 +1002,12 @@ describe.each(["macos", "windows", "linux"] as const)("parked tab commits (%s)",
     expect(bridge().snapshot().document).toBe(other);
     const written = structuredClone(read("initial"));
     captions(written, before, reference);
-    await autosave();
-    // PINS BUG assistant-write-hidden-tab-no-dirty: a parked assistant write marks the snapshot dirty. A render can show the marker. Autosave needs a dependency change or an already pending timer.
-    expect(native.saveSession).not.toHaveBeenCalled();
-    expect(dirtyDot("initial")).toBeNull();
+    // The write is announced: autosave runs while the other tab is still showing, and the marker is shown.
+    const parkedSaved = await autosave() as Saved;
+    expect(native.saveSession).toHaveBeenCalled();
+    expect(savedTab(parkedSaved, order, "initial")).toMatchObject({ dirty: true, pristine: false });
+    captions(JSON.parse(savedTab(parkedSaved, order, "initial").contents) as ChemDraftDocument, before, reference);
+    expect(dirtyDot("initial")).not.toBeNull();
 
     native.saveSession.mockClear();
     await command("document.activateTab.initial");
