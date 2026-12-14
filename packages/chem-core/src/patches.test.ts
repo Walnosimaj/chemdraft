@@ -625,6 +625,14 @@ describe("moving a graphic carries its page-space drawing", () => {
     expectCarriedBy(after, -6, 6);
   });
 
+  it("treats data: undefined as no new data, so the drawing moves with the frame", () => {
+    const plain = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 35 } }, { now }));
+    const undefinedData = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 35, data: undefined } }, { now }));
+    expect(undefinedData).toEqual(plain);
+    expect(undefinedData).toMatchObject({ x: 35, y: 20 });
+    expectCarriedBy(undefinedData, 25, 0);
+  });
+
   it("leaves the drawing as given when the update brings its own data or resizes the frame", () => {
     const data = { ...graphic().data, pathNodes: [{ point: { x: 1, y: 2 } }] };
     const withData = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 40, y: 40, data } }, { now }));

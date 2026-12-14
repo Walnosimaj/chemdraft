@@ -123,8 +123,14 @@ export const cdxmlFixtureDescriptors: FixtureDescriptor[] = [
   {
     id: "cdxml.bioshapes-drawn",
     format: "cdxml",
-    description: "Synthetic bioshapes of the eight types ChemDraft draws, placed by BoundingBox (one with a RotationAngle, which a box alone does not apply) and by oriented axes (one turned, one reversed, one with its minor axis on the mirrored side).",
+    description: "Synthetic bioshapes of eight of the eleven types ChemDraft draws (the antibody, receptor, enzymes, G protein subunits and cloud; the ion channel, membrane and DNA are in bioshapes-membrane.cdxml), placed by BoundingBox (one with a RotationAngle, which a box alone does not apply) and by oriented axes (one turned, one reversed, one with its minor axis on the mirrored side).",
     path: "packages/fixtures/cdxml/bioshapes-drawn.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-membrane",
+    format: "cdxml",
+    description: "Synthetic ion channel in a membrane, a membrane and DNA placed by oriented axes (the DNA turned upright, mirrored and unfilled), DNA in a BoundingBox with its wave parameters, and an undrawn helix protein.",
+    path: "packages/fixtures/cdxml/bioshapes-membrane.cdxml"
   }
 ];
 
