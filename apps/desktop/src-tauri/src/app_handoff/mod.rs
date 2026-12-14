@@ -36,7 +36,7 @@ mod wire_tests;
 pub(crate) use arming::MenuInvocation;
 pub(crate) use catalog::{installed_package_matches, ordered_filesystem, while_installs_hold};
 pub(crate) use dialogs::{Action as DialogAction, KIND as DIALOG_KIND};
-pub(crate) use endpoint::{arm_native_menu, cleanup, State};
+pub(crate) use endpoint::{arm_native_menu, cleanup, register_shared_tool_dispatch, State};
 
 pub(crate) fn registration_policy(identifier: &str) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     let allow_sideload = catalog::is_development_build(identifier);

@@ -31,6 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod assistant_binding;
 mod decisions;
 mod launch_race;
 mod parameters;
