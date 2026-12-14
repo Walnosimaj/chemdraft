@@ -20,8 +20,8 @@ export interface ParkedTabWriteRules {
   readonly announce: boolean;
 }
 export const DIALOG_PARKED_WRITE: ParkedTabWriteRules = { notifyUserEdit: true, announce: true };
-/** `announce: false` is the pinned defect assistant-write-hidden-tab-no-dirty, fixed later by setting it to `true`. */
-export const ASSISTANT_PARKED_WRITE: ParkedTabWriteRules = { notifyUserEdit: false, announce: false };
+/** The assistant's write marks the parked tab unsaved and requests autosave, but is not logged as the user's own edit. */
+export const ASSISTANT_PARKED_WRITE: ParkedTabWriteRules = { notifyUserEdit: false, announce: true };
 export type ParkedTabWriteOutcome = "written" | "unchanged" | "showing" | "missing";
 export const PARKED_TAB_WRITE_REFUSALS = {
   showing: "The drawing is now showing; the change was not applied. Try again.",

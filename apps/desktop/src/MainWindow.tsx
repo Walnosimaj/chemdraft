@@ -4257,8 +4257,9 @@ export function MainWindow({
   // A parked write the primitive announces as the user's own (`notifyUserEdit`: a dialog's edit to a parked tab, such
   // as spacing, an atom fix, reaction conditions, page size or a template insert), from the document it changes.
   // The store's next write of that tab logs it as the user's edit there (`userEditsRef`), as the showing tab's
-  // edits are; a write (the assistant's) announces nothing and is not logged. The primitive writes synchronously
-  // after announcing, so an announcement it did not follow with a write (nothing changed) lapses after the task.
+  // edits are; a write (the assistant's) is announced (unsaved marker, autosave) but not logged as a user edit.
+  // The primitive writes synchronously after announcing, so an announcement it did not follow with a write
+  // (nothing changed) lapses after the task.
   const parkedUserEditRef = useRef<{ tabId: string; before: ChemDraftDocument } | undefined>(undefined);
   // For writeParkedTabHistory. Built once: each member reads the refs when called.
   const parkedTabStore = useMemo(() => ({
