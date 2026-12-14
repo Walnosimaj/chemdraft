@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft Synthetic Fixture">
+  <page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="21" BioShapeType="Golgi" BoundingBox="80 90 170 150"/>
+    <bioshape id="22" BioShapeType="RibosomeA" BoundingBox="200 90 250 140"/>
+    <bioshape id="23" BioShapeType="Cylinder" BoundingBox="280 90 330 160"/>
+  </page>
+</CDXML>
