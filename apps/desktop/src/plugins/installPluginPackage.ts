@@ -75,6 +75,7 @@ import { runInstalledPluginSetup } from "./pluginSetup";
 export const PluginInstallErrorCodes = {
   ManifestMissing: "PLUGIN_INSTALL_MANIFEST_MISSING",
   ManifestInvalid: "PLUGIN_INSTALL_MANIFEST_INVALID",
+  ManifestTooLarge: "PLUGIN_INSTALL_MANIFEST_TOO_LARGE",
   EntryMissing: "PLUGIN_INSTALL_ENTRY_MISSING",
   IncompatibleApiVersion: "PLUGIN_INSTALL_INCOMPATIBLE_API_VERSION",
   DuplicateId: "PLUGIN_INSTALL_DUPLICATE_ID",
@@ -139,6 +140,13 @@ export interface PluginPackageInspection {
 export const PACKAGE_MANIFEST_FILE = "manifest.json";
 
 /**
+ * The largest `manifest.json` a package may carry, in bytes. The native side reads an installed
+ * manifest only up to this size (`MAX_MANIFEST_BYTES` in `src-tauri/src/app_handoff/catalog.rs`); the
+ * two values must stay equal.
+ */
+export const MAX_PLUGIN_MANIFEST_BYTES = 1024 * 1024;
+
+/**
  * Read, verify and describe a package without touching disk.
  *
  * Ordering matters and is deliberate: integrity is proven **before** the manifest is believed, and the
@@ -166,6 +174,14 @@ export async function inspectPluginPackage(options: {
     throw new PluginInstallError(
       PluginInstallErrorCodes.ManifestMissing,
       `This package contains no ${PACKAGE_MANIFEST_FILE}, so it is not a ChemDraft plugin package.`
+    );
+  }
+
+  if (manifestEntry.bytes.byteLength > MAX_PLUGIN_MANIFEST_BYTES) {
+    throw new PluginInstallError(
+      PluginInstallErrorCodes.ManifestTooLarge,
+      `This package's ${PACKAGE_MANIFEST_FILE} is ${manifestEntry.bytes.byteLength} bytes; ChemDraft accepts at most ` +
+        `${MAX_PLUGIN_MANIFEST_BYTES} bytes.`
     );
   }
 
@@ -430,6 +446,8 @@ export async function updateInstalledPluginPackage(
     await stagePluginEntries(fs, candidatePath, inspection.entries);
     const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
       !inspection.manifest.permissions.includes("apps.handoff");
+    // External tools need assistant.run and native.execute, and the manifest schema refuses
+    // assistant.run without native.execute: dropping either drops assistant.run.
     const dropsExternalTools = current.manifest.permissions.includes("assistant.run") &&
       !inspection.manifest.permissions.includes("assistant.run");
     let handoffInstallId: string | undefined;

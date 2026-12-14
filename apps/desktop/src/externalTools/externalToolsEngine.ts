@@ -10,7 +10,15 @@ import type {
 } from "@chemdraft/plugin-api";
 
 export type ExternalToolInstallProgress = NonNullable<PluginExternalToolStatus["progress"]>;
-export interface ExternalToolStatus extends PluginExternalToolStatus { publisher: string; progress?: ExternalToolInstallProgress }
+/**
+ * `installId` is the plugin install `consented` was read for, present when the status names a plugin.
+ * The host passes it back with a decision made from this status and never shows it to a plugin.
+ */
+export interface ExternalToolStatus extends PluginExternalToolStatus { publisher: string; progress?: ExternalToolInstallProgress; installId?: string }
+/** Rust's `INSTALL_CHANGED` (`external_tools/mod.rs`), verbatim: the install a decision named is no longer the plugin's. */
+export const INSTALL_CHANGED_MESSAGE = "The plugin installation changed during the request.";
+/** The `code` of a decision refused because the plugin's install changed after it was asked; ask again. */
+export const INSTALL_CHANGED = "installChanged";
 export interface ExternalToolConsent { tool: PluginExternalToolId; pluginId: string; granted: boolean; at: string }
 export interface ExternalToolsEngine {
   status(tool: PluginExternalToolId, refresh?: boolean, pluginId?: string): Promise<ExternalToolStatus>;
@@ -18,7 +26,8 @@ export interface ExternalToolsEngine {
   cancelInstall(tool: PluginExternalToolId): Promise<void>;
   uninstall(tool: PluginExternalToolId): Promise<void>;
   signIn(tool: PluginExternalToolId): Promise<{ launched: boolean; method: "terminal.command" | "newConsole"; detail?: string }>;
-  consentSet(tool: PluginExternalToolId, pluginId: string, granted: boolean): Promise<void>;
+  /** Saves a decision for `installId`, the install the status behind the prompt named; rejects with code {@link INSTALL_CHANGED} when that is no longer the plugin's install. */
+  consentSet(tool: PluginExternalToolId, pluginId: string, installId: string, granted: boolean): Promise<void>;
   consentRevoke(tool: PluginExternalToolId, pluginId: string): Promise<void>;
   consentClearPlugin(pluginId: string): Promise<void>;
   consentList(): Promise<ExternalToolConsent[]>;
@@ -46,7 +55,11 @@ export class TauriExternalToolsEngine implements ExternalToolsEngine {
   async cancelInstall(tool: PluginExternalToolId): Promise<void> { await this.call<void>("external_tool_cancel_install", { tool }); }
   async uninstall(tool: PluginExternalToolId): Promise<void> { await this.call<void>("external_tool_uninstall", { tool }); }
   signIn(tool: PluginExternalToolId) { return this.call<{ launched: boolean; method: "terminal.command" | "newConsole"; detail?: string }>("external_tool_sign_in", { tool }); }
-  async consentSet(tool: PluginExternalToolId, pluginId: string, granted: boolean): Promise<void> { await this.call<void>("external_tool_consent_set", { tool, pluginId, granted }); }
+  async consentSet(tool: PluginExternalToolId, pluginId: string, installId: string, granted: boolean): Promise<void> {
+    await this.call<void>("external_tool_consent_set", { tool, pluginId, installId, granted }).catch((error: unknown) => {
+      throw error === INSTALL_CHANGED_MESSAGE ? Object.assign(new Error(INSTALL_CHANGED_MESSAGE), { code: INSTALL_CHANGED }) : error;
+    });
+  }
   async consentRevoke(tool: PluginExternalToolId, pluginId: string): Promise<void> { await this.call<void>("external_tool_consent_revoke", { tool, pluginId }); }
   async consentClearPlugin(pluginId: string): Promise<void> { await this.call<void>("external_tool_consent_clear_plugin", { pluginId }); }
   consentList(): Promise<ExternalToolConsent[]> { return this.call("external_tool_consent_list"); }

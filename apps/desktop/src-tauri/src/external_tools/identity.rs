@@ -131,10 +131,11 @@ impl Snapshot {
             &record.source_checksum,
             &record.version,
         )
-        .map_err(|_| {
-            "The plugin's install record does not match an installed package, so its tool \
-             permissions are unavailable until the two agree."
-                .to_string()
+        .map_err(|mismatch| {
+            mismatch.explain(
+                "The plugin's install record does not match an installed package, so its tool \
+                 permissions are unavailable until the two agree.",
+            )
         })?;
         Ok(format!(
             "installed:{}",
