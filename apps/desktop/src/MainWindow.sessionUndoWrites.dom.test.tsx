@@ -175,7 +175,8 @@ async function cancelEnding({ host, driver, clone }: Mounted, armed: Armed, seed
   expect(state.dirty).toBe(true);
   expect(state.canUndo).toBe(true);
   expect(state.canRedo).toBe(true);
-  if (driver.id === "resize-molecule") expect(host.container.querySelector(RESIZE_READOUT)).not.toBeNull();
+  // A cancel clears the resize readout at once; only a release leaves it on its timer.
+  if (driver.id === "resize-molecule") expect(host.container.querySelector(RESIZE_READOUT)).toBeNull();
   expectSameChemistry(host.document(), clone);
   await expectHistory(host, { past: 1, future: 1, undo: [SEED_UNDO_STATUS], redo: [SEED_REDO_STATUS] });
   await seededFuture(host, seeded);
