@@ -16,14 +16,13 @@ import { createRequestHistory } from "./plugins/requestWrites/requestHistory";
 import "./electronMarkInteraction";
 import { installPopoverEscapeRouting } from "./window-manager/popoverEscape";
 import { BracketLabelEditor, type BracketLabelEditorHandle } from "./BracketLabelEditor";
-import { createBracketCommands, selectedBracketPair, toggleBracketRepeatUnit, setBracketRepeatLabel, bracketRepeatUnitStatus, prepareCleanupRepeatUnits } from "./bracketCommands";
+import { createBracketCommands, setBracketRepeatLabel, prepareCleanupRepeatUnits } from "./bracketCommands";
 import { bracketLabelPlan, bracketLabelContainsPoint, carriedElectronMarkSvgTransform, inverseTransformPointForObject, lonePairDragDirection, nativeElementWithChargeLabel, nativeRelabelElementAndCharge, transformPointForObject } from "@chemdraft/layout-engine";
 import { useCanvasHandwritingFont } from "./canvasHandwritingFont";
 import { nativeTemplateForToolCommand } from "./ringTemplates";
 import { ATOM_MAPS_REMOVED_STATUS, documentDrawingDefaults, stripSmilesAtomMaps } from "@chemdraft/document-workflow-core";
-import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 import "./AtomProblemMarker";
-import { atomProblemCommandId, atomProblemCommands, atomProblemSnapshot, type AtomProblemTarget } from "./atomProblemCommands";
+import { atomProblemCommandId, atomProblemSnapshot, type AtomProblemTarget } from "./atomProblemCommands";
 import { atomProblem, type AtomProblemAction } from "@chemdraft/document-workflow-core";
 import { applyNativeAtomProblemFix } from "./documentWorkflow";
 import { dropElectronMark, dropElectronMarksInSelection, electronMarkDropTarget, electronMarkName,
@@ -36,7 +35,7 @@ import {
   type CommitChemistryPolicy, type IndependentMarkMoves
 } from "./commitChemistryGuard";
 import { nativeBenzeneHotkeyAtAtomTarget, nativeFragmentSproutTarget, nativeDieneFuseTarget, nativeOxoHotkeyTarget, nativeBranchedHotkeyTarget, type FragmentSproutKind } from "./sproutHotkeys";
-import { applyTableCommand, applyTableFontCommand, applyTableObjectEdit, createTableCommands, createTableInsertAction, parseTableInsertCommandId, resolveActiveTableCell, selectedTable, tableInsertCommandId, tableInspectorSnapshot, type ActiveTableCell, type TableInsertDimensions } from "./tableCommands";
+import { applyTableFontCommand, applyTableObjectEdit, createTableCommands, createTableInsertAction, parseTableInsertCommandId, resolveActiveTableCell, selectedTable, tableInsertCommandId, tableInspectorSnapshot, type ActiveTableCell, type TableInsertDimensions } from "./tableCommands";
 import { TableCellEditor, TableColumnResizers, type TableCellEditorHandle, type TableColumnHold } from "./tableCellEditor";
 import { tableCellAtPoint, tableEditingContent, tableTextAtPoint, type TableEditingAction } from "./tableInteraction";
 import type { ActiveTableText } from "./tableCommands";
@@ -59,11 +58,11 @@ import { insertStructureTemplate } from "./structureTemplateInsertion";
 import { pageOcclusionRects, readCanvasOcclusion } from "./window-manager/canvasOcclusion";
 import { commitWithPageFit, PageEnlargementConsent, planDocumentPageFit, planRequestPageFit } from "./pageEnlargement";
 import { abbreviationBondedSpellings, abbreviationSpellings, structureTemplates } from "@chemdraft/template-library";
-import { templateInsertActions, templateInsertCommandId } from "./templateCommands";
+import { templateInsertCommandId } from "./templateCommands";
 import { isEditableTarget } from "./editableTarget";
 import { ORPHANED_COMPOSITION_IDLE_MS } from "./imeComposition";
 import { useExportPreviewEnabled } from "./dialogs/useExportPreviewEnabled";
-import { onPerfStarted, perfCanvasReady, perfHook, perfProbe, startPerfProbe, nativeWindowOpening, nativeWindowShown, perfToggleResolved } from "./perf/runtime";
+import { onPerfStarted, perfCanvasReady, perfHook, perfProbe, startPerfProbe, nativeWindowOpening, nativeWindowShown } from "./perf/runtime";
 import { assistantDocumentContentUnchanged, guardWithWriteBase, registerAssistantHistoryPort, writeBaseOfGuard,
   type AssistantHistoryPort, type FinalDocumentGuard } from "./assistant/historyPort";
 import { getAssistantTransactions } from "./assistant/assistantTransaction";
@@ -110,7 +109,6 @@ import {
   describeOpenWarningTarget,
   fileWarningReports,
   fileWarningsTooltip,
-  NO_OPEN_WARNINGS_REASON,
   OPEN_WARNINGS_LIST_ID,
   openWarningsHeading,
   restoreSessionWarningReports,
@@ -392,9 +390,7 @@ import {
   artBooleanOperationCommandIds,
   createLayerActions,
   createQuickActions,
-  createDoubleBondPositionActions,
   createBondStereoActions,
-  createFlippedBondStereoAction,
   moleculeBondStereoForCommand,
   moleculeDoubleBondPositionForCommand,
   convertTextToAtomLabelCommandId,
@@ -441,8 +437,6 @@ import {
   toggleRingInspectorCommandId,
   drawnStructureSettingsTemplateExportCommandId,
   drawnStructureSettingsTemplateImportCommandId,
-  nativeStylePresetActions,
-  nativeStylePresetIdForCommand,
   moleculeRingEffectColorForCommand,
   moleculeRingEffectDisableForCommand,
   moleculeRingEffectForCommand,
@@ -482,8 +476,6 @@ import {
   moleculeAtomLabelPlacementForCommand,
   moleculeAtomLabelShowTerminalCarbonsForCommand,
   moleculeAtomLabelHideImplicitHydrogensForCommand,
-  pageOrientationActions,
-  pageSizeActions,
   structureCleanup3dCommandId,
   structureCleanupCommandId,
   structureInteractive3dCommandId,
@@ -492,13 +484,7 @@ import {
   textStylePatchForCommand,
   copyAsActions,
   textToolbarActions,
-  toolbarCustomizationActions,
-  viewActions,
-  createOpenWarningsAction,
-  pageCustomSizeAction,
   PAGE_CUSTOM_SIZE_COMMAND_ID,
-  PREFERENCES_COMMAND_ID,
-  KEYBOARD_PREFERENCES_COMMAND_ID,
   toggleDrawnStructureSettingsCommandId,
   moleculeStructureNumberRanges,
   allShellCommands,
@@ -802,8 +788,6 @@ import {
   selectableDocumentObjectIdForSelection,
   selectDocumentObjects,
   toggleDocumentObjectSelection,
-  setDocumentPageOrientation,
-  setDocumentPageSize,
   setDocumentCustomPageSize,
   updateNativeTextObjectScript,
   updateNativeTextObjectScriptRange,
@@ -932,7 +916,6 @@ import {
   setMenuChecked,
   setToolbarsMenu,
   toolsetCommandSpecsSignature,
-  PREFERENCES_WINDOW_KIND,
   listenForSpin3dSettings,
   pushKeybindingSchemeToNativeMenu,
   closeToolsetWindow,
@@ -1098,7 +1081,6 @@ import {
 } from "./spin3dSettings";
 import {
   SPIN3D_DEBUGGER_COMMAND_ID,
-  SPIN3D_DEBUGGER_WINDOW_KIND,
   broadcastSpin3dTraceEvent,
   createSpin3dTraceEvent,
   createSpin3dTraceEventFromOcl,
@@ -1335,6 +1317,11 @@ import type {
   NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart, ObjectContextMenuState,
   SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
 } from "./documentWindow/types/selectionTypes";
+import {
+  registerAtomProblemCommands, registerBracketCommands, registerInspectorBondCommands, registerOpenWarningsCommands,
+  registerPageCommands, registerStylePresetCommands, registerTableCommands, registerTemplateInsertCommands,
+  registerToolbarCustomizationCommands, registerViewCommands
+} from "./commands/bindings";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
 export {
@@ -3874,7 +3861,7 @@ export function MainWindow({
         }
       }
       if (disarmed) {
-        for (const ref of [objectRotateMachineRef, projectedPlaneTiltMachineRef, objectDragMachineRef, groupTransformMachineRef]) {
+        for (const ref of interactionSessions.machines("disarm")) {
           ref.current = initialInteractionState();
         }
         setObjectResizeReadout(undefined);
@@ -10882,8 +10869,7 @@ export function MainWindow({
     // while any drag is held, Undo and Redo (menu, shortcut and panel alike) leave the document,
     // both stacks, the preview and the gesture exactly as they are (C-00 review, round 2). A marquee
     // or lasso counts once it drags; a bare press on the page previews nothing and commits nothing.
-    const heldGestures = interactionSessions.historyNavigationSlots();
-    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging ||
+    if (interactionSessions.undoRedoIsBlockedBySession() ||
         tableColumnHoldRef.current !== undefined || spin3dRotationHeld()) {
       setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
@@ -11024,7 +11010,11 @@ export function MainWindow({
       ref.current = null;
     }
     mechanismHandleBindingsRef.current.clear();
-    pathArtDrawRef.current = null;
+    // The slots without a pointer (the path draw, the typed entries, the previews, the style prompt, the
+    // Spin tug) go back to the value each family holds while idle.
+    for (const family of interactionSessions.families()) {
+      if (!family.traits.pointer) family.slot.current = family.traits.idle === "undefined" ? undefined : null;
+    }
     for (const ref of interactionSessions.machines("tab-cleanup")) {
       ref.current = initialInteractionState();
     }
@@ -11048,7 +11038,6 @@ export function MainWindow({
     setProjectedPlaneTiltReadout(undefined);
     setObjectResizeReadout(undefined);
     setCustomPageSizeDialog(undefined);
-    moleculeStyleOverridePromptRef.current = undefined;
     setMoleculeStyleOverridePrompt(undefined);
     templatePreviewKeyRef.current = undefined;
     templatePreviewTargetKeyRef.current = undefined;
@@ -13290,118 +13279,69 @@ export function MainWindow({
       else setStatus(`Moved selection ${dx ? (dx < 0 ? "left" : "right") : (dy < 0 ? "up" : "down")} by ${distance(dx || dy)} px`);
     }));
 
-    atomProblemCommands(document).forEach(({ spec, target, action }) => register(spec, async () => {
-      const tabId = activeDocumentTabIdRef.current;
-      if (action === "open") {
-        const coordinator = dialogCoordinatorRef.current;
-        if (!coordinator) { setStatus("Atom problem could not open: the native dialog host is unavailable."); return; }
-        atomProblemTargetRef.current = { tabId, target, source: documentHistoryRef.current.present, version: ++atomProblemVersionRef.current };
-        const data = atomProblemSnapshot(atomProblemTargetRef.current.source, target, atomProblemTargetRef.current.version);
-        await coordinator.openAtomProblem(tabId, data);
-      } else {
-        const result = applyNativeAtomProblemFix(documentHistoryRef.current.present, target.objectId, target.atomId, action);
-        if (!result) return;
-        if (isSnapshotSessionActive()) throw new Error("Finish the current drawing gesture before fixing the atom.");
-        commitDocumentChange(result.document, result.label, false, undefined, chemistryEditOf([target.objectId]));
-        setSelectedNativeMoleculePart({ kind: "atom", ...target });
-        setStatus(result.status);
-      }
-    }));
-
-    tableActions.forEach(action => register(action, async () => {
-      if (action.id === "table.insertDialog") {
-        const coordinator = dialogCoordinatorRef.current;
-        if (!coordinator) {
-          setStatus("Insert Table could not open: the dialog host is unavailable."); return;
-        }
-        const tabId = activeDocumentTabIdRef.current;
-        const title = documentTabsRef.current.find(tab => tab.id === tabId)?.title ?? "Untitled";
-        await coordinator.openInsertTable(tabId, { title: title.slice(0, 256), rows: 6, columns: 4, headerRows: 1, preset: "three-line" });
-      } else {
-        const editing = tableCellEditRef.current;
-        if (editing) {
-          const commit = tableCellEditorRef.current?.commit();
-          if (commit === "composing") {
-            setStatus("Finish typing in the table first.");
-            return;
-          }
-          if (commit === false) return;
-        }
-        try {
-          const result = applyTableCommand(documentRef.current, action.id, activeTableCellRef.current,
-            prefix => `${prefix}-${crypto.randomUUID()}`, editing);
-          if (result) { commitDocumentChange(result.document, result.label); setStatus(result.label); }
-        } catch (error) {
-          setStatus(tableValidationMessage(error));
-        }
-      }
-    }));
-
-    nativeStylePresetActions.forEach(action => register(action, () => {
-      const presetId = nativeStylePresetIdForCommand(action.id)!;
-      const warnings: CompatibilityWarning[] = [];
-      let appliedStructures = 0;
-      const changed = commitDocumentChange(current => {
-        const patch = nativeStylePresetPatchForSelection(current, presetId,
-          selectedNativeMoleculePartsRef.current.map(part => part.objectId), warnings);
-        const moleculeIds = new Set(current.pages.flatMap(page => page.objects.filter(object => object.type === "molecule").map(object => object.id)));
-        appliedStructures = patch.patches.filter(leaf => leaf.op === "updateObject" && moleculeIds.has(leaf.objectId)).length;
-        // Apply the flat leaves together: the external batch envelope has a 256-operation limit,
-        // while a native document-wide edit may contain more objects. Both paths are atomic.
-        return applyPatches(current, patch.patches);
-      }, action.title);
-      if (changed) setSelectedNativeMoleculeParts([]);
-      setActiveEditorObjectId(undefined);
-      const kinds = [...new Set(warnings.map(warning => warning.message.includes("radical") ? "radical" : "charge"))];
-      const reason = kinds.join(" or ");
-      setStatus(warnings.length ? `${changed ? `Applied ${action.title}${appliedStructures ? ` to ${appliedStructures} structure${appliedStructures === 1 ? "" : "s"}` : ""}; skipped` : "Skipped"} ${warnings.length} structure${warnings.length === 1 ? "" : "s"} because ${warnings.length === 1 ? "it" : "they"} would change a ${reason}.`
-        : changed ? `Applied ${action.title}` : `${action.title} already matches`);
-    }));
-
-    bracketActions.forEach(action => register(action, () => {
-      if (action.id === "bracket.repeatUnit.toggle") {
-        const parts = selectedNativeMoleculePartsRef.current;
-        const nextDocument = toggleBracketRepeatUnit(documentRef.current, parts);
-        const finish = (committed: ChemDraftDocument) => {
-          if (parts.length) {
-            const { past, present } = documentHistoryRef.current;
-            const before = past.at(-1);
-            if (before) repeatUnitHistorySelectionsRef.current.set(before, parts);
-            repeatUnitHistorySelectionsRef.current.set(present, []);
-          }
-          setSelectedNativeMoleculeParts([]);
-          setStatus(bracketRepeatUnitStatus(committed));
-        };
-        if (parts.length) commitDocumentChangeWithPageFit(nextDocument, action.title, finish);
-        else if (commitDocumentChange(nextDocument, action.title)) finish(nextDocument);
-      } else {
-        const closing = selectedBracketPair(documentRef.current).find(object => object.side === "close");
-        if (closing) {
-          clearScheduledTextEditorFocus();
-          setActiveTextEditObjectId(undefined);
-          setActiveAtomLabelEdit(undefined);
-          const tabId = activeDocumentTabIdRef.current;
-          const edit = { objectId: closing.id, tabId };
-          bracketLabelEditRef.current = edit;
-          setBracketLabelEdit(edit);
-        }
-      }
-    }));
-
-    templateInsertActions.forEach(action => register(action, () => {
-      const tabId = templateCommandTargetRef.current ?? activeDocumentTabIdRef.current;
-      templateCommandTargetRef.current = undefined;
-      return insertTemplateToTab(tabId, action.id.slice("template.insert.".length));
-    }));
-
-    createDoubleBondPositionActions(currentMoleculeInspector.structure.doubleBondTargetCount).forEach((action) => {
-      register(action, () => { applyMoleculeInspectorCommand(action.id); });
+    registerAtomProblemCommands(register, {
+      document,
+      activeDocumentTabIdRef,
+      dialogCoordinatorRef,
+      setStatus,
+      atomProblemTargetRef,
+      documentHistoryRef,
+      atomProblemVersionRef,
+      isSnapshotSessionActive,
+      commitDocumentChange,
+      setSelectedNativeMoleculePart
     });
-    [ ...createBondStereoActions(currentMoleculeInspector.structure.bondStereo!),
-      createFlippedBondStereoAction(currentMoleculeInspector.structure.bondStereo!,
-        nativeBondStereoFlipDisabledReason(document, currentMoleculeInspector.targets.bondTargets, bondStereoReader))
-    ].forEach((action) => {
-      register(action, () => { applyMoleculeInspectorCommand(action.id); });
+
+    registerTableCommands(register, {
+      tableActions,
+      dialogCoordinatorRef,
+      setStatus,
+      activeDocumentTabIdRef,
+      documentTabsRef,
+      tableCellEditRef,
+      tableCellEditorRef,
+      documentRef,
+      activeTableCellRef,
+      commitDocumentChange
+    });
+
+    registerStylePresetCommands(register, {
+      commitDocumentChange,
+      selectedNativeMoleculePartsRef,
+      setSelectedNativeMoleculeParts,
+      setActiveEditorObjectId,
+      setStatus
+    });
+
+    registerBracketCommands(register, {
+      bracketActions,
+      selectedNativeMoleculePartsRef,
+      documentRef,
+      documentHistoryRef,
+      repeatUnitHistorySelectionsRef,
+      setSelectedNativeMoleculeParts,
+      setStatus,
+      commitDocumentChangeWithPageFit,
+      commitDocumentChange,
+      clearScheduledTextEditorFocus,
+      setActiveTextEditObjectId,
+      setActiveAtomLabelEdit,
+      activeDocumentTabIdRef,
+      bracketLabelEditRef,
+      setBracketLabelEdit
+    });
+
+    registerTemplateInsertCommands(register, {
+      templateCommandTargetRef,
+      activeDocumentTabIdRef,
+      insertTemplateToTab
+    });
+
+    registerInspectorBondCommands(register, {
+      currentMoleculeInspector,
+      applyMoleculeInspectorCommand,
+      document,
+      bondStereoReader
     });
 
     registerVibeCodeStarter(register, {
@@ -14150,113 +14090,28 @@ export function MainWindow({
       });
     });
 
-    const keyboardPreferences: CommandSpec = {
-      id: KEYBOARD_PREFERENCES_COMMAND_ID, title: "Keyboard Preferences", icon: "inspector", source: "core"
-    };
-    [...viewActions, keyboardPreferences].forEach((action) => {
-      register(action, () => {
-        if (action.id === PREFERENCES_COMMAND_ID || action.id === KEYBOARD_PREFERENCES_COMMAND_ID) {
-          const keyboard = action.id === KEYBOARD_PREFERENCES_COMMAND_ID;
-          if (!isDesktopRuntime()) {
-            const perfWindow = perfHook(() => perfProbe?.expectSignal("command-finished", action.id));
-            setStatus(openBrowserUtilityWindow(PREFERENCES_WINDOW_KIND, keyboard ? "keyboard" : "")
-              ? "Preferences opened in browser"
-              : "Preferences pop-up blocked");
-            if (perfWindow) perfHook(() => perfProbe?.complete(perfWindow, "command-finished"));
-            return;
-          }
-          const input = perfHook(() => perfProbe?.expectSignal("window-painted", action.id));
-          void (async () => {
-            // Diagnostics have their own transport; the app command keeps its original contract.
-            const open = perfHook(() => nativeWindowOpening("preferences", action.id));
-            const { invoke } = await import("@tauri-apps/api/core");
-            if (keyboard) {
-              await invoke("toggle_preferences_window", { keyboard: true });
-            } else {
-              await invoke("toggle_preferences_window");
-            }
-            perfHook(() => perfToggleResolved("preferences", open, input));
-          })().catch((error: unknown) => {
-            if (input) perfHook(() => perfProbe?.complete(input, "failed"));
-            setStatus(`Preferences unavailable: ${error instanceof Error ? error.message : String(error)}`);
-          });
-          return;
-        }
-
-        if (action.id === SPIN3D_DEBUGGER_COMMAND_ID) {
-          if (!isDesktopRuntime()) {
-            setStatus(openBrowserUtilityWindow(SPIN3D_DEBUGGER_WINDOW_KIND)
-              ? "3D debugger opened in browser"
-              : "3D debugger pop-up blocked");
-            return;
-          }
-          const input = perfHook(() => perfProbe?.expectSignal("window-painted", action.id));
-          void (async () => {
-            // Diagnostics have their own transport; the app command keeps its original contract.
-            const open = perfHook(() => nativeWindowOpening("spin3d-debugger", action.id));
-            const { invoke } = await import("@tauri-apps/api/core");
-            await invoke("toggle_spin3d_debugger_window");
-            perfHook(() => perfToggleResolved("spin3d-debugger", open, input));
-          })().catch(() => {
-            if (input) perfHook(() => perfProbe?.complete(input, "failed"));
-            setStatus("3D debugger unavailable");
-          });
-          return;
-        }
-
-        if (action.id === toggleRingInspectorCommandId) {
-          void toggleToolset(ringInspectorToolsetId);
-          return;
-        }
-
-        if (action.id === toggleDrawnStructureSettingsCommandId) {
-          void toggleToolset(drawnStructureSettingsToolsetId);
-          return;
-        }
-
-        if (action.id === "view.toggleRulers") {
-          setRulersVisible((visible) => !visible);
-          return;
-        }
-
-        if (action.id === "view.toggleCrosshairs") {
-          setCrosshairsVisible((visible) => !visible);
-        }
-      });
+    registerViewCommands(register, {
+      setStatus,
+      toggleToolset,
+      setRulersVisible,
+      setCrosshairsVisible
     });
 
-    pageSizeActions.forEach((action) => {
-      register(action, () => {
-        const presetId = action.id.replace("page.setSize.", "");
-        commitDocumentChange((current) => setDocumentPageSize(current, presetId as Parameters<typeof setDocumentPageSize>[1]));
-        setStatus(action.title.replace("Set Page Size: ", "Page size: "));
-      });
+    registerPageCommands(register, {
+      commitDocumentChange,
+      setStatus,
+      openCustomPageSizeDialog
     });
 
-    pageOrientationActions.forEach((action) => {
-      register(action, () => {
-        const orientation = action.id.endsWith(".landscape") ? "landscape" : "portrait";
-        commitDocumentChange((current) => setDocumentPageOrientation(current, orientation));
-        setStatus(action.title.replace("Set Page Orientation: ", "Page orientation: "));
-      });
+    registerToolbarCustomizationCommands(register, {
+      setStatus
     });
 
-    register(pageCustomSizeAction, () => {
-      openCustomPageSizeDialog();
-    });
-
-    toolbarCustomizationActions.forEach((action) => {
-      register(action, () => {
-        setStatus(action.disabledReason ?? "Toolbar customization UI is not implemented yet");
-      });
-    });
-
-    register(createOpenWarningsAction({ hasOpenWarnings: openWarnings !== undefined }), () => {
-      if (!openWarningsRef.current) {
-        setStatus(NO_OPEN_WARNINGS_REASON);
-        return;
-      }
-      setOpenWarningsListOpen((open) => !open);
+    registerOpenWarningsCommands(register, {
+      openWarnings,
+      openWarningsRef,
+      setStatus,
+      setOpenWarningsListOpen
     });
 
     return bindings;
@@ -24484,20 +24339,7 @@ export function MainWindow({
     // Paint, generous catchers and HTML edit controls are separate DOM surfaces. Leaving
     // one for another surface owned by this object is still an object hover.
     if (objectHoverOwner(event.relatedTarget) === objectId) return;
-    if (
-      nativeBondDragRef.current?.objectId === objectId ||
-      nativeBondEditDragRef.current?.objectId === objectId ||
-      nativePartDragRef.current?.objectId === objectId ||
-      objectDragRef.current?.objectId === objectId ||
-      graphicCornerRadiusDragRef.current?.objectId === objectId ||
-      graphicPathEditDragRef.current?.objectId === objectId ||
-      graphicMarkerDragRef.current?.objectId === objectId ||
-      graphicGradientDragRef.current?.objectId === objectId ||
-      objectRotateDragRef.current?.objectId === objectId ||
-      objectResizeDragRef.current?.objectId === objectId
-    ) {
-      return;
-    }
+    if (interactionSessions.keepsObjectHover(objectId)) return;
 
     if (hoveredArrowIdRef.current === objectId) {
       hoveredArrowIdRef.current = undefined;
