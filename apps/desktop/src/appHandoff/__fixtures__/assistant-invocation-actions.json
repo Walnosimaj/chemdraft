@@ -1,0 +1,15 @@
+{
+  "arm": {
+    "phase": "arm",
+    "pluginId": "org.chemdraft.handoff.crystalBuilder",
+    "requestId": "request-one",
+    "invocationId": "build_framework-6f1c2a9e-3b4d-4c5e-8f70-1a2b3c4d5e6f",
+    "timeoutMs": 600000,
+    "mcpSessionId": "0123456789abcdef0123456789abcdef",
+    "mcpRequestId": "7"
+  },
+  "endRequest": {
+    "phase": "endRequest",
+    "requestId": "request-one"
+  }
+}
