@@ -11,8 +11,6 @@ coverage/
 .claude/
 .playwright-cli/
 Custom_Toolbar/
-native/avogadro3d-sidecar/build/
-native/avogadro3d-sidecar/_deps/
 
 # Downloaded by scripts/prepare-sparkle.sh. The framework and release tools are verified against a
 # pinned checksum but stay out of Git because the upstream universal binary distribution is large.

@@ -70,6 +70,11 @@ export interface Engine3dModuleTransportOptions {
   deadlineMs?: number;
   /** Milliseconds on a monotonic clock; `performance.now` unless a test passes its own. */
   now?: () => number;
+  /**
+   * The engine switches each new worker's `init` carries, read when the session starts: the ones
+   * set in the shell's environment, verbatim. Without it, none (the engine's defaults apply).
+   */
+  env?: () => Extract<Engine3dWorkerRequest, { kind: "init" }>["env"];
 }
 
 /**
@@ -163,7 +168,8 @@ export function createEngine3dModuleTransport({
   workerFactory = createEngine3dModuleWorker,
   log,
   deadlineMs = ENGINE3D_MODULE_DEFAULT_DEADLINE_MS,
-  now = () => performance.now()
+  now = () => performance.now(),
+  env
 }: Engine3dModuleTransportOptions = {}): Engine3dTransport {
   let sessionCount = 0;
   const deadlineText = `Interactive 3D engine stopped: no answer within ${deadlineMs / 1000} seconds.`;
@@ -407,8 +413,7 @@ export function createEngine3dModuleTransport({
         session.unlisten = () => signal.removeEventListener("abort", abandon);
       }
 
-      // No switches until A-09 passes them.
-      const init: Engine3dWorkerRequest = { kind: "init", env: {} };
+      const init: Engine3dWorkerRequest = { kind: "init", env: { ...env?.() } };
       if (!session.ended) {
         try {
           worker.postMessage(init);

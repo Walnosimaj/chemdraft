@@ -1,8 +1,7 @@
-// Shared helpers for the Engine 3D headless smokes: the helper and module runners, fixtures and
-// geometry measures. New smokes import from here instead of copying its helpers.
-import { existsSync, readFileSync } from "node:fs";
+// Shared helpers for the Engine 3D headless smokes: the module runner, fixtures and geometry
+// measures. New smokes import from here instead of copying its helpers.
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
 import { BOUNDS_PATH } from "./engine3d-conformance-lib.mjs";
 
 export const protocolVersion = 2;
@@ -21,31 +20,18 @@ export function argValue(name, fallback) {
   return value;
 }
 
-export function resolveSidecarPath() {
-  const sidecarPath = argValue("--sidecar", process.env.CHEMDRAFT_ENGINE3D_SIDECAR);
-  if (!sidecarPath) {
-    fail("Missing sidecar path. Pass --sidecar /path/to/avogadro3d-sidecar or set CHEMDRAFT_ENGINE3D_SIDECAR.");
-  }
-  if (!existsSync(sidecarPath)) {
-    fail(`Sidecar binary does not exist: ${sidecarPath}`);
-  }
-  return sidecarPath;
-}
-
-// `--engine sidecar` (the default) runs the native helper; `--engine module` runs the vendored
-// WebAssembly module in this process.
+// The 3D engine is the vendored WebAssembly module, run in this process. `--engine module` is still
+// accepted; any other engine is refused.
 export function resolveEngine() {
-  const engine = argValue("--engine", "sidecar");
-  if (engine !== "sidecar" && engine !== "module") {
-    fail(`Unknown --engine value: ${engine}. Use sidecar or module.`);
+  const engine = argValue("--engine", "module");
+  if (engine !== "module") {
+    fail(`Unknown engine: ${engine}. The only engine is module.`);
   }
   return engine;
 }
 
-export function engineLine(engine, sidecarPath) {
-  return engine === "module"
-    ? "Engine: module (packages/avogadro3d-adapter/vendor/avogadro3d.wasm)"
-    : `Engine: sidecar ${sidecarPath}`;
+export function engineLine() {
+  return "Engine: module (packages/avogadro3d-adapter/vendor/avogadro3d.wasm)";
 }
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
@@ -164,52 +150,10 @@ export function createTranscript(fixture, targetCoord, { approachFrames = 5, hol
   ];
 }
 
-// Spawn the sidecar with explicit control over the Engine 3D env flags. `envOverrides` values
-// of undefined DELETE the variable so flags leaking in from the caller's shell cannot skew an
-// A/B run; string values are set as given.
-export async function runSidecar(binaryPath, messages, envOverrides = {}) {
-  const env = { ...process.env };
-  for (const [key, value] of Object.entries(envOverrides)) {
-    if (value === undefined) {
-      delete env[key];
-    } else {
-      env[key] = value;
-    }
-  }
-
-  const child = spawn(binaryPath, ["--stdio"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env
-  });
-
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-
-  for (const message of messages) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-  child.stdin.end();
-
-  const result = await new Promise((resolve) => {
-    child.on("close", (exitCode, signal) => {
-      resolve({ code: exitCode, signal });
-    });
-  });
-
-  return { stdout, stderr, ...result };
-}
-
-// The module's counterpart of runSidecar: the same messages through `handle`, the same result shape.
-// The switches come from this process's environment with `envOverrides` applied as runSidecar applies
-// them. The adapter is TypeScript, so it is imported here only: helper runs work under bare `node`.
+// Run messages through the module's `handle`, with explicit control over the Engine 3D switches. They
+// come from this process's environment, then `envOverrides`: a value of undefined DELETES the
+// switch so flags leaking in from the caller's shell cannot skew an A/B run, a string is set as
+// given. The adapter is TypeScript, so it is imported here only (run under `--import tsx`).
 export async function runModule(messages, envOverrides = {}) {
   const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
   const { AVOGADRO3D_SWITCH_NAMES } = await import("../packages/avogadro3d-adapter/src/index.ts");
@@ -269,12 +213,6 @@ export function readModuleBounds(path = BOUNDS_PATH) {
     throw new Error(`${path}: module.rationale, when present, must say why the module bounds are what they are.`);
   }
   return { b: entry.b, be: entry.be };
-}
-
-export function runEngine(engine, sidecarPath, messages, envOverrides) {
-  return engine === "module"
-    ? runModule(messages, envOverrides)
-    : runSidecar(sidecarPath, messages, envOverrides);
 }
 
 export function parseProtocolLines(stdout) {

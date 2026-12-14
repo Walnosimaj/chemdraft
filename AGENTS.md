@@ -37,8 +37,8 @@ Every code change must work on all three. A change that works on only one build 
   - Paths and tools: backslashes, 8.3 temp paths, no bash, no `zip`, symlinks need privileges. Use
     `path` APIs, never hard-coded `/`. New repo scripts are Node (`scripts/*.mjs`), not bash, unless the
     job is macOS-only by nature (signing, notarizing, Sparkle, `./run-app`).
-  - Native binaries are per platform: the 3D sidecar is committed; the OPSIN Java runtime is built on
-    each host (`scripts/build-opsin-runtime.mjs`), never committed.
+  - Native binaries: the OPSIN Java runtime is built on each host (`scripts/build-opsin-runtime.mjs`),
+    never committed; the 3D engine is one committed WebAssembly module (`packages/avogadro3d-adapter`).
 - **CI runs three hosts:** Linux (types, tests, web build), macOS (Rust fmt, clippy, tests), and
   Windows (types, tests, web build, Rust fmt, clippy, tests). All of them, Windows included, must pass
   to merge.
@@ -262,7 +262,7 @@ row says so.
 | `isospec-adapter` | Vendored, **unpatched** IsoSpec WASM, pins, lookups read from the binary; `rdkit-adapter` depends on it, never the reverse | Patch IsoSpec; retype its abundance table; build results (`rdkit-adapter/src/envelope.ts` does); add a raw-array wrapper that skips length checks (IsoSpec reads past the heap silently). Disclose its ¹³C abundance (0.82% above CIAAW) wherever a derived number shows |
 | `avogadro3d-adapter` | The Interactive 3D engine: vendored WASM of ChemDraft's session code on unpatched avogadrolibs Core + Calc, its CI recipe, pins (avogadrolibs, Eigen, Emscripten image, SHA-256) and license texts | Patch avogadrolibs; load at startup (§13); be reached except through the `engine3d-api` protocol; return anything but coordinates (§7); ship bytes that differ from the pin |
 | `analysis-core` | Pure property-suite contracts: interpretations, classification, results, methods, provenance | Import an engine, derive chemistry, branch on `derivation`/`claim` |
-| `engine3d-api` | The versioned app↔sidecar protocol | Change shape without bumping `Engine3DProtocolVersion` |
+| `engine3d-api` | The versioned app↔engine protocol | Change shape without bumping `Engine3DProtocolVersion` |
 | `document-workflow-core` | Pure document builders shared by app, CLI, and MCP | React, Tauri, DOM, `apps/`, app state, loading an engine (callers inject it), a second copy of anything moved here |
 | `editor-shell`, `test-utils`, `fixtures`, `ui-kit` | Unused types; test helpers; test fixtures; original icons and controls | Grow speculatively; ship in production; proprietary or unredistributable content; chemistry in UI |
 
@@ -402,7 +402,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
 Scoped scripts when the work enters their area: `pnpm build:sdk`, `pnpm plugin:extract`,
-`pnpm plugin:package`, `pnpm audit:engine3d-sidecar`, `pnpm smoke:engine3d-*`, and
+`pnpm plugin:package`, `pnpm audit:engine3d-module`, `pnpm smoke:engine3d-*`, and
 `pnpm smoke:windows-menu-churn` (menus or windows). Pointer, hit-testing, or bridge changes also run
 the DOM, agent-bridge, and drawing-tool suites. Interactive surfaces get the hands-on pass in
 `docs/manual-stress-checklist.md` on both platforms; add to that list when a slice ships a new

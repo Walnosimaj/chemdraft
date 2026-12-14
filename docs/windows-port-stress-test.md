@@ -27,7 +27,8 @@ Fixed after review (all platforms unless noted): popovers and tooltips placed by
 monitor they land on rather than the moving window's own (mixed DPI); closing the document window or
 File ▸ Exit flushes the session before quitting (Windows/Linux); F5 and Ctrl+R no longer reload the
 webview (Windows/Linux); a maximized window restores maximized; opened documents join the fs scope so
-they can be saved; sidecar placeholders rejected by marker, PE header read correctly; clipboard — shell
+they can be saved; 3D helper placeholders rejected by marker, PE header read correctly (that native
+helper left in 1.2.5, when the WebAssembly module replaced it); clipboard — shell
 and Office formats never decoded as text, UTF-16 detection, MDLCT padding and cp1252, CRLF on write,
 PNG dpi carried into the DIB; Escape abandons a half-typed HEX value and RGB/CMYK settle once; shortcut
 labels (`Cmd++`, `CmdOrCtrl`, Mac glyph labels off macOS); OPSIN launch failures reported as engine
@@ -35,7 +36,8 @@ failures; launcher scripts keep Windows' `Path`, label builds, and give branch b
 identifier and product name (`ChemDraft (dev)`) so they neither replace nor hand off to a stable
 install; the Windows installer no longer takes over `.cdxml` from ChemDraw (NSIS ignores the
 Alternate rank; `tauri.windows.conf.json` registers `.chemdraft` only); plugin tooling works with 8.3 temp paths and GNU tar, and zip reads verify CRCs; NOTICE
-carries avogadrolibs and Eigen for the shipped sidecars.
+carries avogadrolibs and Eigen for the shipped 3D engine (since 1.2.5, as the WebAssembly module's
+entries).
 
 ## Verified working
 
@@ -46,7 +48,8 @@ and F5 never reload. A custom key set in Preferences ▸ Keyboard rebuilds the m
 the swatch and takes typing. Copy As SMILES → Notepad, Notepad → paste as structure, Copy As PNG → Paint.
 Save / reopen round trip (fill color preserved). Help ▸ About shows 0.3.4. File ▸ Exit and the close
 button both exit with code 0. Analyze ▸ Mass (IsoSpec WASM) in panel and pop-out window. Spin 3D and
-Interactive 3D (sidecar): rotate, flatten, and Esc cancel (Esc checked through DevTools input — see below).
+Interactive 3D (then on the native helper; since 1.2.5 on the WebAssembly module): rotate, flatten,
+and Esc cancel (Esc checked through DevTools input — see below).
 
 ## Known issues, not fixed
 

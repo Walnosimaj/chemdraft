@@ -31,7 +31,7 @@ vi.mock("./interactive3dStatus", async original => {
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./clipboard", async original => ({ ...await original<typeof import("./clipboard")>(), writeClipboardText: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn() }));
-// The mocked invoke stands in for the desktop shell and its sidecar, so keep Interactive 3D as the
+// The mocked invoke stands in for the desktop shell, so keep Interactive 3D as the
 // desktop build does while its status is pending; jsdom alone looks like the browser build, which
 // leaves the command out (sessionUnavailableCommands.ts).
 vi.mock("./sessionUnavailableCommands", async original => ({
@@ -80,14 +80,14 @@ function pointerAs(pointerId: number, target: Element, type: string, x: number, 
 
 /**
  * The desktop shell: its status stays on the mocked invoke (status and diagnostics are not session
- * commands), and its helper's session commands go to a test transport answering with `handler`.
+ * commands), and the engine's sessions go to a test transport answering with `handler`.
  */
 function fakeShell(
   status: object,
   handler: (request?: Engine3DRequest) => Engine3dTestReply | Promise<Engine3dTestReply>,
   options?: Engine3dTestTransportOptions
 ) {
-  vi.mocked(invoke).mockImplementation(async name => name === "engine3d_sidecar_status" ? status : undefined);
+  vi.mocked(invoke).mockImplementation(async name => name === "engine3d_status" ? status : undefined);
   const transport = createEngine3dTestTransport(request => handler(request), options);
   setEngine3dTransportForTesting(transport);
   fakeShellTransports.push(transport);
@@ -334,9 +334,9 @@ describe("Spin 3D on the canvas", () => {
     expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `);
     expect(status()).not.toMatch(rawStatus);
     // CHEMDRAFT_ENGINE3D_LOG: the press routing reaches the shell's stderr log.
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_sidecar_status",
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_status",
       { diagnostic: expect.stringMatching(/^press 1 at .*: rotate$/) }));
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_sidecar_status",
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_status",
       { diagnostic: "release 1: rotate ended after 1 moves" }));
   });
 
@@ -372,7 +372,7 @@ describe("Spin 3D on the canvas", () => {
       return output;
     });
     const diagnostics = () => vi.mocked(invoke).mock.calls
-      .filter(([name]) => name === "engine3d_sidecar_status")
+      .filter(([name]) => name === "engine3d_status")
       .map(([, args]) => (args as { diagnostic?: string } | undefined)?.diagnostic)
       .filter((line): line is string => typeof line === "string");
     await mount(initial, platform);
@@ -1071,7 +1071,7 @@ describe("Spin 3D on the canvas", () => {
     const types = () => requests.map(request => request.type);
     const endDrags = () => requests.filter(request => request.type === "endDrag");
     const diagnostics = () => vi.mocked(invoke).mock.calls
-      .filter(([name]) => name === "engine3d_sidecar_status")
+      .filter(([name]) => name === "engine3d_status")
       .map(([, args]) => (args as { diagnostic?: string } | undefined)?.diagnostic)
       .filter((line): line is string => typeof line === "string");
     const canUndoRedo = () => {
@@ -1115,7 +1115,7 @@ describe("Spin 3D on the canvas", () => {
       await act(async () => pointer(svg, "lostpointercapture", firstGrab.sx, firstGrab.sy - 5, 0));
       await vi.waitFor(() => expect(types()).toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
       expect(requests[3]).toMatchObject({ type: "endDrag", atomId: ids[0], cancelled: false });
-      await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_sidecar_status",
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("engine3d_status",
         { diagnostic: `lost capture 1: pull of atom ${ids[0]} settled` }));
       // No pointerup yet: the settled pull no longer blocks Undo.
       await finishUndo();
@@ -1131,7 +1131,7 @@ describe("Spin 3D on the canvas", () => {
       await act(async () => pointer(svg2, "pointerup", firstGrab.sx, firstGrab.sy - 5));
       expect(endDrags()).toHaveLength(2);
       expect(overlay()).toBe(svg2);
-      expect(invoke).not.toHaveBeenCalledWith("engine3d_sidecar_status",
+      expect(invoke).not.toHaveBeenCalledWith("engine3d_status",
         { diagnostic: `release 1: pull of atom ${ids[0]} ended` });
       await finishUndo();
       return;
@@ -1178,7 +1178,7 @@ describe("Spin 3D on the canvas", () => {
         third ? [...settledTypes, "beginDrag", "updateDrag", "endDrag"] : settledTypes));
       expectUpdate(requests[5], secondTarget);
       if (third) expectUpdate(requests[8], secondTarget);
-      expect(invoke).toHaveBeenCalledWith("engine3d_sidecar_status", { diagnostic: "lost capture 1: queued press released" });
+      expect(invoke).toHaveBeenCalledWith("engine3d_status", { diagnostic: "lost capture 1: queued press released" });
       const count = requests.length;
       await act(async () => pointer(svg, "pointerup", secondGrab.sx, secondGrab.sy - 4));
       expect(requests).toHaveLength(count);
@@ -1298,7 +1298,7 @@ describe("Spin 3D on the canvas", () => {
       await mount(modeledDrawing());
       const session = await openInteractive3d(transport);
       const svg = overlay();
-      const statusReads = () => vi.mocked(invoke).mock.calls.filter(([name]) => name === "engine3d_sidecar_status").length;
+      const statusReads = () => vi.mocked(invoke).mock.calls.filter(([name]) => name === "engine3d_status").length;
       const reads = statusReads();
       await command("structure.openInteractive3d");
       // The second open has read the shell's status and armed the attach, which finds the session open.

@@ -54,7 +54,7 @@ function fakeSidecar(failDrag = false) {
   const requests: Engine3DRequest[] = [];
   let revision = 0;
   vi.mocked(invoke).mockImplementation(async (name) => {
-    if (name === "engine3d_sidecar_status") return { available: true, source: "bundled", logEnabled: false };
+    if (name === "engine3d_status") return { available: true, source: "bundled", logEnabled: false };
     throw new Error(`${name} is a session command: the test transport answers it`);
   });
   setEngine3dTransportForTesting(createEngine3dTestTransport(request => {
@@ -158,13 +158,13 @@ describe("CHEMDRAFT_ENGINE3D_LOG diagnostic from the webview", () => {
     logEngine3dDiagnostic("press 1 at 10.0, 10.0: rotate");
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(invoke).toHaveBeenCalledWith("engine3d_sidecar_status");
+    expect(invoke).toHaveBeenCalledWith("engine3d_status");
 
     vi.mocked(invoke).mockResolvedValue({ available: true, source: "bundled", logEnabled: true });
     await readEngine3dSidecarStatus();
     logEngine3dDiagnostic("press 1 at 10.0, 10.0: rotate");
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith(
-      "engine3d_sidecar_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
+      "engine3d_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
   });
 
   it("sends the log when the shell reports it enabled, whatever the helper's availability", async () => {
@@ -175,6 +175,6 @@ describe("CHEMDRAFT_ENGINE3D_LOG diagnostic from the webview", () => {
     await readEngine3dSidecarStatus();
     logEngine3dDiagnostic("press 1 at 10.0, 10.0: rotate");
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith(
-      "engine3d_sidecar_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
+      "engine3d_status", { diagnostic: "press 1 at 10.0, 10.0: rotate" }));
   });
 });
