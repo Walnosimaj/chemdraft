@@ -139,6 +139,23 @@ fn main() {
             write_ticks("parent");
         }
         "writing-descendant" => write_ticks("descendant"),
+        // Leaves a file in its working folder, so a test can tell whether it ran at all.
+        "mark" => fs::write("marked", "").unwrap(),
+        // Prints the signals this process starts with blocked, so a test can compare starts.
+        #[cfg(unix)]
+        "signal-mask" => {
+            extern "C" {
+                fn pthread_sigmask(how: i32, set: *const u8, old: *mut u8) -> i32;
+            }
+            // Room for any platform's sigset_t. With no new set, `how` is ignored.
+            let mut mask = [0u8; 128];
+            assert_eq!(
+                unsafe { pthread_sigmask(0, std::ptr::null(), mask.as_mut_ptr()) },
+                0
+            );
+            let hex: String = mask.iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("{hex}");
+        }
         "report-bytes" => println!("\"{}\"", "x".repeat(950_000)),
         "report-nodes" => println!("[{}0]", "0,".repeat(125_000)),
         "pipes" => {

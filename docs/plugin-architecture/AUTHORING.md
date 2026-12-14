@@ -305,7 +305,12 @@ plugin success summary.
 
 Companion pipelines are declared in the manifest's `companions` array, including an ID, relative
 macOS and Windows tool paths inside the chosen app, tested versions, ordered steps with arguments and
-timeouts, and named `combinations` or [parameters](#shared-assistant-tools-and-companion-batches). The Windows tool must be an `.exe`. Start every pipeline with
+timeouts, and named `combinations` or [parameters](#shared-assistant-tools-and-companion-batches). The Windows tool must be an `.exe`. The macOS tool must
+be a Mach-O executable (thin or universal) with an embedded code signature, which may be ad hoc,
+and at most 512 MiB. ChemDraft starts it directly, so a script with an interpreter line (`#!`) is
+not accepted. Before each step ChemDraft reads the tool whole, checks it against the consented
+digest, starts its process suspended, and lets the process run only once it is confirmed to run
+those bytes. Start every pipeline with
 the `preflight` step and arguments `["capabilities", "--json"]`. Declare the XYZ inputs a companion
 step needs. When the pipeline declares combinations, the plugin supplies a declared combination
 ID. Host placeholders provide file paths and declared values. Each occupies a whole argument or
@@ -327,6 +332,8 @@ also require renewed consent. `sendFile` returns `sent`, `declined`, or
 `failed` with a code and message; `runCompanion` returns `done`, `declined`, or `failed`, with an
 optional bounded diagnostic. Handle cancellation and failure explicitly; failures include missing or
 changed apps, launch or write failures, and companion version, timeout, exit, or output errors.
+The code `tool-missing` is used when the companion is not installed and also when it could not be
+started or verified; read the message to tell these apart.
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
 

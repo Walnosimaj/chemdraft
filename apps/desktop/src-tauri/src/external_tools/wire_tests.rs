@@ -25,6 +25,7 @@ fn wire_fixtures_are_current() {
         progress: None,
         can_install: true,
         consented: false,
+        install_id: None,
         probed_at: at.into(),
     };
     fixtures.insert("status-missing".into(), to_value(&status).unwrap());
