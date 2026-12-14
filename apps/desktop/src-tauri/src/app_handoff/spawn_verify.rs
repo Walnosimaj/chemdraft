@@ -51,7 +51,7 @@ pub(in crate::app_handoff) const CHANGED: &str =
     "The companion executable changed while its process was starting, so ChemDraft stopped the process before it ran.";
 
 /// The largest companion executable read whole for a start.
-const LARGEST: u64 = 512 * 1024 * 1024;
+pub(in crate::app_handoff) const LARGEST: u64 = 512 * 1024 * 1024;
 
 extern "C" {
     // <spawn.h>, macOS 10.15 and later.
@@ -434,8 +434,8 @@ pub(in crate::app_handoff) fn refusal(error: &io::Error) -> Option<&Unconfirmed>
 pub(in crate::app_handoff) enum Unread {
     /// It could not be read, or its bytes do not hash to the recorded digest.
     Changed,
-    /// It is larger than `LARGEST`.
-    TooLarge,
+    /// It was larger than `LARGEST` when opened, with the stamp it had then.
+    TooLarge(Stamp),
 }
 
 /// What a started companion process must be confirmed to run: the file read and hashed through
@@ -447,8 +447,8 @@ pub(in crate::app_handoff) struct Expected {
 }
 
 /// A file's identity and the times any write or new name changes, read from its open handle.
-#[derive(PartialEq, Eq)]
-struct Stamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app_handoff) struct Stamp {
     dev: u64,
     ino: u64,
     size: u64,
@@ -458,7 +458,7 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(file: &File) -> io::Result<Self> {
+    pub(in crate::app_handoff) fn of(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
             dev: metadata.dev(),
@@ -477,15 +477,16 @@ impl Expected {
     pub(in crate::app_handoff) fn read(mut file: File, sha256: &str) -> Result<Self, Unread> {
         let stamp = Stamp::of(&file).map_err(|_| Unread::Changed)?;
         if stamp.size > LARGEST {
-            return Err(Unread::TooLarge);
+            return Err(Unread::TooLarge(stamp));
         }
         let mut bytes = Vec::new();
         file.by_ref()
             .take(LARGEST + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Unread::Changed)?;
+        // It grew past the size it had when opened.
         if bytes.len() as u64 > LARGEST {
-            return Err(Unread::TooLarge);
+            return Err(Unread::Changed);
         }
         if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
             return Err(Unread::Changed);

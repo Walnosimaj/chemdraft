@@ -1575,6 +1575,32 @@ fn only_the_authorized_companion_is_available_at_spawn() {
         .unwrap();
 }
 
+/// A companion that passed the launch's verification and then grew past the size a start reads
+/// whole reports the app changed, not a companion too large to check.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_companion_grown_too_large_after_verification_reports_the_app_changed() {
+    use super::{endpoint::run_identity_code, runner::spawn_verify::LARGEST};
+    let _guard = companion_test_guard();
+    let dir = TestDir::new();
+    let (platform, path, tool) = install_stub(&dir.0);
+    let pipeline = pipeline();
+    let target = App::read(platform, &path, Some(&pipeline)).unwrap();
+    target
+        .with_verified_launch(platform, Some(&pipeline), |current| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&tool)
+                .unwrap()
+                .set_len(LARGEST + 1)
+                .unwrap();
+            let error = current.tool_for_spawn().unwrap_err();
+            assert_eq!(error, identity::Error::Changed);
+            assert_eq!(run_identity_code(error), RunCode::AppChanged);
+        })
+        .unwrap();
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn app_and_companion_swapped_after_initial_identity_check_never_launch() {

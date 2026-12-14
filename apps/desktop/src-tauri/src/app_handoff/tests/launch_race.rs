@@ -15,7 +15,7 @@
 
 use super::super::{
     arming::{lock_wait, test_clock, Arm},
-    runner::{self, reaped, resuming, Child, ExitPoll},
+    runner::{reaped, Child, ExitPoll},
 };
 use super::*;
 use std::{
@@ -770,7 +770,6 @@ fn a_child_whose_start_failed_is_reaped_outside_the_launch_gate_and_every_lock()
                                 &["linger".into()],
                                 &dir.0,
                                 |_| Err::<(), _>(io::Error::other("job attach failed")),
-                                &|| true,
                                 poll,
                             )
                         })
@@ -864,7 +863,6 @@ fn a_child_whose_start_failed_is_reaped_even_when_polling_it_fails() {
                 started_tx.send(child.id()).unwrap();
                 Err::<(), _>(io::Error::other("setup failed"))
             },
-            &|| true,
             poll,
         )
         .err()
@@ -891,7 +889,6 @@ fn a_child_whose_setup_panicked_is_killed_and_reaped() {
                 started_tx.send(child.id()).unwrap();
                 panic!("setup panicked")
             },
-            &|| true,
             Box::new(Child::try_wait),
         )
     }));
@@ -900,50 +897,6 @@ fn a_child_whose_setup_panicked_is_killed_and_reaped() {
         .try_recv()
         .expect("the setup ran without a started child");
     assert_killed(wait_reaped(&reaped, pid));
-}
-
-/// A quit set after a start's setup has passed, right before its suspended child would be resumed,
-/// keeps the child from running: the start fails as ended, and the child is killed and reaped.
-#[test]
-fn a_quit_set_just_before_the_resume_keeps_the_child_from_running() {
-    let _guard = companion_test_guard();
-    let dir = TestDir::new();
-    let stub = rust_stub();
-    let reaped = reaped::watch();
-    let quitting = Arc::new(AtomicBool::new(false));
-    resuming::on_resume({
-        let quitting = quitting.clone();
-        move || runner::set_quit(&quitting)
-    });
-    // A child created suspended would mark its folder once resumed; elsewhere it already runs.
-    let command = if cfg!(any(target_os = "macos", windows)) {
-        "mark"
-    } else {
-        "linger"
-    };
-    let (started_tx, started) = mpsc::channel();
-    let result = ChildProcess::start_isolated(
-        stub,
-        &[command.into()],
-        &dir.0,
-        |child| {
-            started_tx.send(child.id()).unwrap();
-            Ok(())
-        },
-        &|| !quitting.load(Ordering::Acquire),
-        Box::new(Child::try_wait),
-    );
-    resuming::clear();
-    let error = result.err().expect("the child was resumed after the quit");
-    assert_eq!(error.to_string(), runner::PIPELINE_ENDED);
-    let pid = started
-        .try_recv()
-        .expect("the setup ran without a started child");
-    assert_killed(wait_reaped(&reaped, pid));
-    assert!(
-        !dir.0.join("marked").exists(),
-        "the child ran after the quit"
-    );
 }
 
 struct Held {

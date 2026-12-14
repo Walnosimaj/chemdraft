@@ -23,7 +23,7 @@ use std::{
     process::ExitStatus,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak,
+        mpsc, Arc, Mutex, PoisonError, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -579,28 +579,6 @@ impl std::fmt::Display for StepEnded {
 
 impl std::error::Error for StepEnded {}
 
-/// Orders the quit flag against the resume of a suspended companion process. Setting the flag
-/// (`set_quit`) and the last liveness check before a resume, together with the resume itself
-/// (`ChildProcess::start`), each run under this gate. So a quit set before that check always keeps
-/// the process from being resumed (it is killed instead), and a quit set after it lands once the
-/// process runs, where closing the process registry ends it.
-///
-/// Lock order: this gate is the innermost lock. Its holder takes no other lock except what reading
-/// a step's liveness takes, and holds it only for the flag store, or for the liveness check and the
-/// resume: never across hashing, verification or waiting. A start takes it while it holds the
-/// process registry, consent store and launch locks; `set_quit` takes it holding none of them.
-static QUIT_GATE: Mutex<()> = Mutex::new(());
-
-fn quit_gate() -> MutexGuard<'static, ()> {
-    QUIT_GATE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Sets the quit flag `quitting`, ordered against every resume of a suspended companion process.
-pub(super) fn set_quit(quitting: &AtomicBool) {
-    let _gate = quit_gate();
-    quitting.store(true, Ordering::Release);
-}
-
 /// The last check before a suspended process is resumed: its step must still be live.
 fn still_live(live: &dyn Fn() -> bool) -> io::Result<()> {
     if live() {
@@ -892,9 +870,8 @@ impl ChildProcess {
                     #[cfg(test)]
                     Check::Unchecked => {}
                 }
-                Ok(())
+                still_live(live)
             },
-            live,
             Box::new(Child::try_wait),
         )?;
         Ok(Self {
@@ -907,18 +884,22 @@ impl ChildProcess {
 
     #[cfg(not(target_os = "macos"))]
     fn spawn_program(command: Spawn, _: Program<'_>, live: &dyn Fn() -> bool) -> io::Result<Self> {
-        // A job that attached to a child that then did not resume is dropped in `start`, and
-        // closing it ends the child.
         #[cfg(windows)]
         let (child, job) = Self::start(
             command,
-            super::windows_process::WindowsJob::attach,
-            live,
+            |child| {
+                // A job that attached to a child that then did not resume is dropped here, and
+                // closing it ends the child.
+                let job = super::windows_process::WindowsJob::attach(child)?;
+                still_live(live)?;
+                super::windows_process::resume_windows_child(child)?;
+                Ok(job)
+            },
             Box::new(Child::try_wait),
         )?;
         // Elsewhere the process already runs; a step that ended meanwhile still stops it here.
         #[cfg(not(windows))]
-        let (child, ()) = Self::start(command, |_| Ok(()), live, Box::new(Child::try_wait))?;
+        let (child, ()) = Self::start(command, |_| still_live(live), Box::new(Child::try_wait))?;
         Ok(Self {
             tree: Arc::new(Mutex::new(ProcessTree {
                 child,
@@ -935,30 +916,26 @@ impl ChildProcess {
         args: &[OsString],
         cwd: &Path,
         setup: impl FnOnce(&Child) -> io::Result<S>,
-        live: &dyn Fn() -> bool,
         poll: ExitPoll,
     ) -> io::Result<(Child, S)> {
-        Self::start(isolated_command(program, args, cwd), setup, live, poll)
+        Self::start(isolated_command(program, args, cwd), setup, poll)
     }
 
     /// Starts `command`, then runs `setup`, which must succeed before the child may run: on Windows
-    /// the child is created suspended, and `setup` attaches its job; on macOS the child is created
-    /// suspended too, and `setup` confirms what it runs. Once `setup` has passed, `live` is checked
-    /// last, right before the child is resumed, under the quit gate (`QUIT_GATE`), so a quit set
-    /// before that check keeps the child from running. Elsewhere the child already runs, and
-    /// `live` still ends it if its step ended.
+    /// the child is created suspended, and `setup` attaches its job and resumes it; on macOS the
+    /// child is created suspended too, `setup` confirms what it runs, and the child is resumed
+    /// once `setup` has passed. Either way `setup` checks last, right before the resume, that the
+    /// step is still live.
     ///
     /// This runs in the click's launch gate, under the consent store lock (and the stage lock on a
     /// first launch). The reaper that will own the child if its start fails is established before
-    /// the child exists; without one, nothing starts. When `setup`, the liveness check or the resume
-    /// fails, or `setup` panics,
+    /// the child exists; without one, nothing starts. When `setup` or the resume fails, or panics,
     /// the child is asked to end here and handed to the reaper, which waits for it outside every
     /// lock until it is reaped (`poll` tells it whether the child has ended). The child is never
     /// resumed, and the error is returned as it is.
     fn start<S>(
         mut command: Spawn,
         setup: impl FnOnce(&Child) -> io::Result<S>,
-        live: &dyn Fn() -> bool,
         poll: ExitPoll,
     ) -> io::Result<(Child, S)> {
         let reaper = Reaper::establish()?;
@@ -967,13 +944,8 @@ impl ChildProcess {
             reaper,
         };
         let ready = setup(started.child())?;
-        #[cfg(test)]
-        resuming::before_resume();
-        {
-            let _gate = quit_gate();
-            still_live(live)?;
-            resume(started.child())?;
-        }
+        #[cfg(target_os = "macos")]
+        started.child().resume()?;
         Ok((started.release(), ready))
     }
 
@@ -1235,54 +1207,6 @@ fn reap_orphans(orphans: mpsc::Receiver<Orphan>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(pause),
         }
-    }
-}
-
-/// Lets a suspended child run.
-#[cfg(target_os = "macos")]
-fn resume(child: &Child) -> io::Result<()> {
-    child.resume()
-}
-
-#[cfg(windows)]
-fn resume(child: &Child) -> io::Result<()> {
-    super::windows_process::resume_windows_child(child)
-}
-
-/// Elsewhere a child is not created suspended: it already runs.
-#[cfg(not(any(target_os = "macos", windows)))]
-fn resume(_: &Child) -> io::Result<()> {
-    Ok(())
-}
-
-/// Lets a test act on the starting thread after a start's setup has passed, right before the
-/// quit gate is taken for the last liveness check and the resume.
-#[cfg(test)]
-pub(super) mod resuming {
-    use std::cell::RefCell;
-
-    type Hook = Box<dyn Fn()>;
-
-    thread_local! {
-        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
-
-    /// Calls `hook` each time this thread is about to resume a started process.
-    pub(in crate::app_handoff) fn on_resume(hook: impl Fn() + 'static) {
-        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    /// Removes this thread's hook.
-    pub(in crate::app_handoff) fn clear() {
-        HOOK.with(|slot| *slot.borrow_mut() = None);
-    }
-
-    pub(super) fn before_resume() {
-        HOOK.with(|slot| {
-            if let Some(hook) = &*slot.borrow() {
-                hook();
-            }
-        });
     }
 }
 
@@ -2399,25 +2323,6 @@ mod tests {
         wire::{Extension, Input, Retry, RetryCondition},
     };
     use serde_json::json;
-
-    /// Setting the quit flag waits while a start holds the quit gate for its last liveness check
-    /// and resume, so the flag never changes between the two.
-    #[test]
-    fn setting_the_quit_flag_waits_for_a_resume_in_progress() {
-        let quitting = AtomicBool::new(false);
-        thread::scope(|scope| {
-            let gate = quit_gate();
-            let setter = scope.spawn(|| set_quit(&quitting));
-            thread::sleep(Duration::from_millis(100));
-            assert!(
-                !quitting.load(Ordering::Acquire),
-                "the quit flag changed while the gate was held"
-            );
-            drop(gate);
-            setter.join().unwrap();
-        });
-        assert!(quitting.load(Ordering::Acquire));
-    }
 
     /// A start's error decides its failure: a step that ended before the resume is a timeout, a
     /// process that could not be inspected is reported as verification unavailable with the

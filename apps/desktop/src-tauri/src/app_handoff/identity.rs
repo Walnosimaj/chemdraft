@@ -45,6 +45,11 @@ pub(super) struct ExecutableIdentity {
     signing_identity: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
+    /// The file's stamp when it was last measured, kept for the launch that measurement verified
+    /// and never stored.
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    measured: Option<runner::spawn_verify::Stamp>,
 }
 
 fn file_hash(file: &mut fs::File) -> io::Result<String> {
@@ -78,7 +83,8 @@ impl ExecutableIdentity {
             return Err(Error::Changed);
         }
         let file = temp_files::open_plain_file(&self.path).map_err(|_| Error::Changed)?;
-        let expected = Expected::read(file, &self.sha256).map_err(unread_error)?;
+        let expected =
+            Expected::read(file, &self.sha256).map_err(|unread| self.unread_error(unread))?;
         #[cfg(test)]
         hashing::hashed();
         Ok(expected)
@@ -98,6 +104,8 @@ impl ExecutableIdentity {
             options.share_mode(FILE_SHARE_READ);
         }
         let mut file = temp_files::open_plain_with(path, &mut options).map_err(|_| unreadable)?;
+        #[cfg(target_os = "macos")]
+        let measured = runner::spawn_verify::Stamp::of(&file).map_err(|_| unreadable)?;
         let sha256 = file_hash(&mut file).map_err(|_| unreadable)?;
         let signing_identity = signature(signed_object)?;
         held.push(file);
@@ -106,7 +114,24 @@ impl ExecutableIdentity {
             sha256,
             signing_identity,
             extra: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            measured: Some(measured),
         })
+    }
+
+    /// The error for this executable when it could not be read for a start. Only one that was
+    /// already too large when it was measured, and is unchanged since, is reported as too large to
+    /// check: its bytes were never compared with the recorded digest. One that grew, or was
+    /// replaced, after it was measured has changed.
+    #[cfg(target_os = "macos")]
+    fn unread_error(&self, unread: runner::spawn_verify::Unread) -> Error {
+        use runner::spawn_verify::{Unread, TOO_LARGE};
+        match unread {
+            Unread::TooLarge(found) if self.measured == Some(found) => {
+                Error::Unverifiable(TOO_LARGE)
+            }
+            Unread::TooLarge(_) | Unread::Changed => Error::Changed,
+        }
     }
 
     pub(super) fn matches(&self, other: &Self) -> bool {
@@ -119,17 +144,6 @@ impl ExecutableIdentity {
         self.path.clone_from(&current.path);
         self.sha256.clone_from(&current.sha256);
         self.signing_identity.clone_from(&current.signing_identity);
-    }
-}
-
-/// The error for a companion executable that could not be read for a start. One too large to
-/// check is not a changed one: its bytes were never compared with the recorded digest.
-#[cfg(target_os = "macos")]
-fn unread_error(unread: runner::spawn_verify::Unread) -> Error {
-    use runner::spawn_verify::{Unread, TOO_LARGE};
-    match unread {
-        Unread::Changed => Error::Changed,
-        Unread::TooLarge => Error::Unverifiable(TOO_LARGE),
     }
 }
 
@@ -786,17 +800,83 @@ mod tests {
     use super::*;
     use temp_files::TestDirectory;
 
-    /// A companion too large to read for a start was never compared with its recorded digest, so
-    /// it is reported as not checkable, with the size as the reason, not as changed. Only bytes
-    /// that differ (or a read that fails) count as a change.
+    /// A sparse file `extra` bytes over the size a start reads whole, at `path`.
+    #[cfg(target_os = "macos")]
+    fn oversized(path: &Path, extra: u64) {
+        use runner::spawn_verify::LARGEST;
+        fs::File::create(path)
+            .unwrap()
+            .set_len(LARGEST + extra)
+            .unwrap();
+    }
+
+    /// A companion that was already too large to read whole when it was checked, and is unchanged
+    /// since, is reported as too large to check, not as changed. (Measuring hashes the whole file,
+    /// so the stamp a measurement records is taken here directly.)
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_companion_too_large_to_check_is_not_reported_as_changed() {
-        use runner::spawn_verify::{Unread, TOO_LARGE};
-        let error = unread_error(Unread::TooLarge);
-        assert_eq!(error, Error::Unverifiable(TOO_LARGE));
-        assert_eq!(error.message(), TOO_LARGE);
-        assert_eq!(unread_error(Unread::Changed), Error::Changed);
+    fn a_companion_too_large_when_measured_is_reported_as_too_large_to_check() {
+        use runner::spawn_verify::{Stamp, TOO_LARGE};
+        let dir = TestDirectory::new();
+        let path = dir.0.canonicalize().unwrap().join("tool");
+        oversized(&path, 1);
+        let identity = ExecutableIdentity {
+            path: path.clone(),
+            sha256: "0".repeat(64),
+            signing_identity: None,
+            extra: BTreeMap::new(),
+            measured: Some(Stamp::of(&fs::File::open(&path).unwrap()).unwrap()),
+        };
+        let error = identity.reread().err();
+        assert_eq!(error, Some(Error::Unverifiable(TOO_LARGE)));
+        assert_eq!(error.unwrap().message(), TOO_LARGE);
+    }
+
+    /// A companion that grew past the size a start reads whole after it was measured has changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_companion_that_grew_too_large_after_it_was_measured_has_changed() {
+        use runner::spawn_verify::LARGEST;
+        let dir = TestDirectory::new();
+        let path = dir.0.canonicalize().unwrap().join("tool");
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let identity =
+            ExecutableIdentity::measure(&path, &path, &mut Vec::new(), Error::ToolMissing).unwrap();
+        assert!(identity.measured.is_some(), "the measurement kept no stamp");
+        assert!(
+            identity.reread().is_ok(),
+            "the measured companion did not read"
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(LARGEST + 1)
+            .unwrap();
+        assert_eq!(identity.reread().err(), Some(Error::Changed));
+    }
+
+    /// A companion that was too large when measured, then replaced by another file too large to
+    /// read whole, has changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_too_large_companion_replaced_after_it_was_measured_has_changed() {
+        use runner::spawn_verify::Stamp;
+        let dir = TestDirectory::new();
+        let root = dir.0.canonicalize().unwrap();
+        let path = root.join("tool");
+        oversized(&path, 1);
+        let identity = ExecutableIdentity {
+            path: path.clone(),
+            sha256: "0".repeat(64),
+            signing_identity: None,
+            extra: BTreeMap::new(),
+            measured: Some(Stamp::of(&fs::File::open(&path).unwrap()).unwrap()),
+        };
+        let replacement = root.join("replacement");
+        oversized(&replacement, 2);
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(identity.reread().err(), Some(Error::Changed));
     }
 
     #[cfg(target_os = "macos")]
@@ -986,6 +1066,8 @@ mod tests {
                     sha256: String::new(),
                     signing_identity: None,
                     extra: BTreeMap::new(),
+                    #[cfg(target_os = "macos")]
+                    measured: None,
                 },
                 companion: None,
                 bundle_id: None,

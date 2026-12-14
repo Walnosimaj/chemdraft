@@ -139,9 +139,7 @@ impl State {
     }
 
     pub(crate) fn stop_processes(&self) {
-        // Under the quit gate, so no suspended companion process is resumed after this unless its
-        // last liveness check came first; closing the registry then ends that process.
-        runner::set_quit(&self.stopped);
+        self.stopped.store(true, Ordering::Release);
         self.processes.close();
     }
 
