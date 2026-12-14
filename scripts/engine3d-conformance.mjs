@@ -136,7 +136,9 @@ async function replayModule() {
   }
   if (failed > 0) {
     console.log(`${failed} of ${TRANSCRIPTS.length} module transcripts fail the parity gate (${problemCount} problems).`);
-    process.exit(1);
+    // exitCode, not process.exit: exit can drop stdout not yet flushed to a pipe.
+    process.exitCode = 1;
+    return;
   }
   console.log(`All ${TRANSCRIPTS.length} module transcripts pass the parity gate against ${RELEASE_NATIVES.join(", ")}.`);
 }
