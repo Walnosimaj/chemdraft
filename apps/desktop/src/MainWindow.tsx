@@ -1075,6 +1075,7 @@ import {
   quatNormalize,
   quatToViewMatrix,
   rotateVectorByQuat,
+  SPIN_TRACKBALL_RADIUS_CSS_PX,
   type Quaternion,
   type Vec3
 } from "./interaction/rotation3d";
@@ -6952,7 +6953,7 @@ export function MainWindow({
         x: rect.left + state.placement.centerX * scaleX,
         y: rect.top + state.placement.centerY * scaleY
       },
-      radius: Math.max(120, Math.min(rect.width, rect.height) * 0.4)
+      radius: SPIN_TRACKBALL_RADIUS_CSS_PX
     };
     const current = { x: event.clientX, y: event.clientY };
     const quat = applyTrackballDrag(state.quat, state.lastClient, current, trackball);

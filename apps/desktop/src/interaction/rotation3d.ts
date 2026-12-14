@@ -163,6 +163,13 @@ export function projectPoint(m: ViewMatrix, p: Vec3): Vec3 {
 // Trackball
 // ---------------------------------------------------------------------------
 
+/**
+ * A fixed CSS-pixel radius keeps rotation sensitivity independent of page zoom. From the centre,
+ * the hyperbolic projection turns by acos(1 / sqrt(4(d / r)^4 + 1)): at r = 120, d = 300 gives
+ * 85.43 degrees and d = 900 gives 89.49 degrees, approaching 90 without stalling at the sphere edge.
+ */
+export const SPIN_TRACKBALL_RADIUS_CSS_PX = 120;
+
 export interface TrackballConfig {
   /** Sphere center in screen coordinates (usually the molecule's screen centroid). */
   center: ScreenPoint;

@@ -12,6 +12,7 @@ import {
   quatNormalize,
   quatToViewMatrix,
   rotateVectorByQuat,
+  SPIN_TRACKBALL_RADIUS_CSS_PX,
   trackballRotation,
   type Quaternion,
   type Vec3
@@ -127,6 +128,28 @@ describe("rotation3d — trackball", () => {
     // Still a unit quaternion, and not the identity (we moved).
     expect(near(Math.hypot(q.x, q.y, q.z, q.w), 1, 1e-12)).toBe(true);
     expect(near(q.x, 0) && near(q.y, 0) && near(q.z, 0) && near(q.w, 1)).toBe(false);
+  });
+
+  const zoomIndependentConfig = { center: { x: 100, y: 100 }, radius: SPIN_TRACKBALL_RADIUS_CSS_PX };
+  const rotationDegrees = (q: Quaternion): number => 2 * Math.acos(Math.min(1, Math.abs(q.w))) * 180 / Math.PI;
+
+  it.each([
+    ["horizontal", { x: 400, y: 100 }],
+    ["vertical", { x: 100, y: 400 }]
+  ])("a 300 CSS px %s drag from the centre is roughly 90 degrees", (_direction, to) => {
+    const angle = rotationDegrees(trackballRotation(zoomIndependentConfig.center, to, zoomIndependentConfig));
+    expect(angle).toBeCloseTo(85.43, 2);
+    expect(angle).toBeGreaterThanOrEqual(75);
+    expect(angle).toBeLessThanOrEqual(105);
+  });
+
+  it("a 900 CSS px drag keeps rotating beyond the sphere edge", () => {
+    const from = zoomIndependentConfig.center;
+    const shortAngle = rotationDegrees(trackballRotation(from, { x: 400, y: 100 }, zoomIndependentConfig));
+    const longAngle = rotationDegrees(trackballRotation(from, { x: 1000, y: 100 }, zoomIndependentConfig));
+    expect(longAngle).toBeCloseTo(89.49, 2);
+    expect(longAngle).toBeGreaterThan(shortAngle);
+    expect(longAngle).toBeLessThan(90);
   });
 });
 
