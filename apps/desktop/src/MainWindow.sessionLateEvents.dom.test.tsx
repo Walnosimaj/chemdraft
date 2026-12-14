@@ -42,7 +42,7 @@ interface Row {
   readonly driver: SessionDriver;
   readonly pristine: SessionDocument;
   readonly resizerColumnId: string | undefined;
-  quiet: { absent: string[]; readouts?: "ignore" };
+  quiet: { absent: string[] };
 }
 
 interface Armed {
@@ -173,17 +173,15 @@ function expectNoHistory(host: SessionHost) {
 }
 
 function titleOf(driver: SessionDriver, platform: SessionPlatform) {
-  const base = `${driver.id} on ${platform}: late move and up after Escape, a tab switch and pointercancel change nothing`;
-  if (READOUTS[driver.id]) return `${base} (readout-stays-after-cancelled-resize, defect, pinned)`;
-  return base;
+  return `${driver.id} on ${platform}: late move and up after Escape, a tab switch and pointercancel change nothing`;
 }
 
 describe("late pointer events after a held gesture ends", () => {
   ALL_SESSION_DRIVERS.forEach((driver, index) => {
     const platform = SESSION_PLATFORMS[index % 3];
     // mechanism-handle: R-HD-03b fixes pointercancel to restore the start curve without a history entry.
-    // rotate-molecule, rotate-graphic, resize-molecule, resize-graphic: readout-stays-after-cancelled-resize,
-    // fixing package not yet assigned.
+    // rotate-molecule, rotate-graphic, resize-molecule, resize-graphic: each cancel route (Escape, tab switch,
+    // pointercancel) clears the rotate and resize readouts at once.
     it(titleOf(driver, platform), async () => {
       await mountRow(driver, platform, async row => {
         const { host } = row;
@@ -231,10 +229,9 @@ describe("late pointer events after a held gesture ends", () => {
         };
         const readout = READOUTS[driver.id];
         if (readout) {
-          // Pinned (readout-stays-after-cancelled-resize; fixing package not yet assigned): the readout stays after the cancel.
-          expect(host.container.querySelector(readout.shown), readout.shown).not.toBeNull();
+          // The cancel clears the readout at once, with the other one.
+          expect(host.container.querySelector(readout.shown), readout.shown).toBeNull();
           expect(host.container.querySelector(readout.other), readout.other).toBeNull();
-          row.quiet = { readouts: "ignore", absent: [...PREVIEW_SELECTORS, readout.other] };
         }
         if (driver.id !== "mechanism-handle") {
           ended(row, c, c.before, cancelCapture);

@@ -453,7 +453,7 @@ Only its object tags are written among its children; any other child is reported
 stands), an X/Y tilt (`cdxml.bioshape_tilt_not_written`), no outline or a gradient or other non-color paint
 (`cdxml.bioshape_paint_not_written`: written with its original outline or fill), an edit of a drawn outline's own nodes (`cdxml.bioshape_outline_not_written`) and a type binary CDX
 cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
-ChemDraw draws its own art for a written `<bioshape>`.
+another program that opens the file draws its own art for a written `<bioshape>`.
 
 CDXML text and attributes decode decimal and hexadecimal numeric character references and the five
 XML entities once. Named HTML entities remain literal. Text CR and attribute CR/TAB/LF export as
