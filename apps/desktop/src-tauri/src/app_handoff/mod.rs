@@ -34,59 +34,9 @@ mod windows_process;
 mod wire_tests;
 
 pub(crate) use arming::MenuInvocation;
+pub(crate) use catalog::ordered_filesystem;
 pub(crate) use dialogs::{Action as DialogAction, KIND as DIALOG_KIND};
 pub(crate) use endpoint::{arm_native_menu, cleanup, register_shared_tool_dispatch, State};
-
-/// The filesystem plugin, with each catalog commit (a rename) ordered against launches
-/// (`catalog::ordered_filesystem`) and against a click's consent store write
-/// (`arming::commit_after_saves`).
-pub(crate) fn ordered_filesystem<R: tauri::Runtime>() -> impl tauri::plugin::Plugin<R> {
-    SavesOrdered(catalog::ordered_filesystem())
-}
-
-struct SavesOrdered<P>(P);
-
-/// The filesystem command a catalog commit is: `installedPluginStore.ts` commits by renaming its
-/// temporary catalog.
-const CATALOG_COMMIT: &str = "rename";
-
-impl<P> SavesOrdered<P> {
-    /// Runs `call`, a command of the wrapped plugin (`commit`: a catalog commit), as
-    /// `extend_api` does: a commit once no click's consent store write is in progress
-    /// (`arming::commit_after_saves`), anything else at once. A write holds the save gate only for
-    /// its last checks and the write, never for slow work, so a commit on the main thread waits for
-    /// no codesign or app read.
-    fn run<T>(&mut self, commit: bool, call: impl FnOnce(&mut P) -> T) -> T {
-        if commit {
-            arming::commit_after_saves(|| call(&mut self.0))
-        } else {
-            call(&mut self.0)
-        }
-    }
-}
-
-impl<R: tauri::Runtime, P: tauri::plugin::Plugin<R>> tauri::plugin::Plugin<R> for SavesOrdered<P> {
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
-
-    fn initialize(
-        &mut self,
-        app: &tauri::AppHandle<R>,
-        config: serde_json::Value,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.0.initialize(app, config)
-    }
-
-    fn on_event(&mut self, app: &tauri::AppHandle<R>, event: &tauri::RunEvent) {
-        self.0.on_event(app, event)
-    }
-
-    fn extend_api(&mut self, invoke: tauri::ipc::Invoke<R>) -> bool {
-        let commit = invoke.message.command() == CATALOG_COMMIT;
-        self.run(commit, |plugin| plugin.extend_api(invoke))
-    }
-}
 
 pub(crate) fn registration_policy(identifier: &str) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     let allow_sideload = catalog::is_development_build(identifier);

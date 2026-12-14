@@ -78,20 +78,6 @@ fn installed_revision() -> Result<catalog::InstallRevision, String> {
     Ok(Default::default())
 }
 
-/// The production save boundary, with the plugin still installed as the revision the test clicks
-/// were armed for (`installed_revision`).
-struct SameInstall;
-
-impl super::arming::ConsentSave for SameInstall {
-    fn enter<'a>(
-        &self,
-        arm: &'a super::arming::Arm,
-        saving: super::arming::Saving,
-    ) -> Result<super::arming::SaveBoundary<'a>, String> {
-        arm.enter_save(saving, &Default::default(), || Ok(Default::default()))
-    }
-}
-
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {

@@ -336,6 +336,51 @@ async fn http_methods_paths_authentication_host_origin_and_no_cors() {
     .assert_status(404);
 }
 
+/// The webview's own origins (macOS and Linux, then Windows) and other browser origins, none of
+/// which an assistant CLI sends.
+const BROWSER_ORIGINS: [&str; 7] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://tauri.localhost:80",
+    "https://evil.example",
+    "chrome-extension://abcdefghijklmnop",
+    "file://",
+];
+
+#[tokio::test]
+async fn the_assistant_endpoint_refuses_browser_origins_and_preflights_with_valid_credentials() {
+    let f = Fixture::new(None).await;
+    f.initialize().await.assert_status(200);
+    let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string();
+    let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"get_document","arguments":{}}})
+    .to_string();
+    let session = format!("Mcp-Session-Id: {}\r\n", f.session_id);
+    for origin in BROWSER_ORIGINS {
+        for body in [&ping, &call] {
+            // Every credential is valid; only the origin differs from the assistant's own request.
+            f.send(f.raw("POST", &format!("{session}Origin: {origin}\r\n"), body))
+                .await
+                .assert_status(403);
+        }
+        // A CORS preflight, as a browser sends it before such a request, gets no CORS approval.
+        let preflight = format!(
+            "OPTIONS {} HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type, mcp-session-id\r\n\r\n",
+            f.path, f.host
+        );
+        let reply = f.send(preflight).await;
+        reply.assert_status(405);
+        assert!(reply.headers.to_ascii_lowercase().contains("allow: post"));
+    }
+    // No refused request reached the host.
+    assert!(f.receiver.lock().unwrap().try_recv().is_err());
+    // The same request without an origin, as the assistant sends it, is served.
+    f.send(f.raw("POST", &session, &ping))
+        .await
+        .assert_status(200);
+}
+
 #[tokio::test]
 async fn header_body_content_type_and_json_rpc_limits() {
     let f = Fixture::new(None).await;
@@ -1347,7 +1392,7 @@ async fn a_recorded_call_ends_with_a_cancellation_a_disconnect_or_the_session() 
 }
 
 #[tokio::test]
-async fn an_answer_is_delivered_only_after_a_start_holding_the_call() {
+async fn answering_a_claimed_call_never_waits_and_ends_its_lifetime_before_the_reply() {
     let (sender, receiver) = mpsc::channel();
     let (manager, _session) = super::session::memory_session(Arc::new(sender), shared_catalog());
     manager.set_shared_tool_resolver(resolver());
@@ -1359,43 +1404,81 @@ async fn an_answer_is_delivered_only_after_a_start_holding_the_call() {
             revision(1),
         )
         .unwrap();
-    // A process start bound to the call is in progress.
-    let start = life.hold().unwrap();
-    let (waiting, waited) = std::sync::mpsc::channel();
-    let answering = {
-        let manager = manager.clone();
-        let id = request.request_id.clone();
-        std::thread::spawn(move || {
-            super::session::end_wait::on_wait(move || waiting.send(()).unwrap());
-            manager.respond(
-                "session",
-                &id,
-                McpBridgeResponse::Result {
-                    result: json!({"content":[]}),
-                },
-            )
-        })
-    };
-    tokio::task::spawn_blocking(move || waited.recv().unwrap())
-        .await
+    assert!(life.is_live());
+    // Answered on this thread, as the host's reply is: it returns at once, with the call ended.
+    manager
+        .respond(
+            "session",
+            &request.request_id,
+            McpBridgeResponse::Result {
+                result: json!({"content":[]}),
+            },
+        )
         .unwrap();
-    // The call is ending: no new start may begin, and no answer has reached the caller.
-    assert!(life.hold().is_none());
+    assert!(!life.is_live());
     let mut reply = Vec::new();
     use tokio::io::AsyncReadExt;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), client.read_to_end(&mut reply))
-            .await
-            .is_err()
-    );
-    drop(start);
-    tokio::task::spawn_blocking(move || answering.join().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
     client.read_to_end(&mut reply).await.unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("\"result\":{\"content\":[]}"));
     assert_ends(life).await;
+}
+
+#[tokio::test]
+async fn an_answered_cancelled_or_abandoned_call_cannot_be_claimed() {
+    let (sender, receiver) = mpsc::channel();
+    let (manager, _session) = super::session::memory_session(Arc::new(sender), shared_catalog());
+    manager.set_shared_tool_resolver(resolver());
+    let attempt = |request_id: &str| {
+        manager
+            .claim_tool_call(
+                &claim("session", request_id, "request-one", "plugin.b"),
+                revision(1),
+            )
+            .err()
+    };
+
+    // Answered before any claim.
+    let _answered = serve_memory(&manager, tool_call(1, "build_framework")).await;
+    let (receiver, answered) = next_request(receiver).await;
+    manager
+        .respond(
+            "session",
+            &answered.request_id,
+            McpBridgeResponse::Result {
+                result: json!({"content":[]}),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        attempt(&answered.request_id),
+        Some(ClaimError::NoRecordedCall)
+    );
+
+    // Cancelled by the caller before any claim.
+    let _cancelled = serve_memory(&manager, tool_call(2, "build_framework")).await;
+    let (receiver, cancelled) = next_request(receiver).await;
+    let _notice = serve_memory(
+        &manager,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await;
+    let (receiver, cancel) = next_request(receiver).await;
+    assert_eq!(cancel.method, "cancel");
+    assert_eq!(
+        attempt(&cancelled.request_id),
+        Some(ClaimError::NoRecordedCall)
+    );
+
+    // Abandoned by a caller that disconnected before any claim.
+    let client = serve_memory(&manager, tool_call(3, "build_framework")).await;
+    let (receiver, abandoned) = next_request(receiver).await;
+    drop(client);
+    let (_receiver, cancel) = next_request(receiver).await;
+    assert_eq!(cancel.method, "cancel");
+    assert_eq!(
+        attempt(&abandoned.request_id),
+        Some(ClaimError::NoRecordedCall)
+    );
 }
 
 #[tokio::test]

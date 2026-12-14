@@ -1,28 +1,23 @@
 //! An assistant handoff must match a tool call recorded by the native MCP session: dispatched to
 //! the handing-off plugin's shared tool under its current install revision, in a session of the
 //! assistant request the arm names. Remembered decisions then apply to it as they do to a menu
-//! click. The call's end is ordered with the handoff's final start and with its consent writes,
-//! and the end of the assistant request with arming.
+//! click. The call's end never waits for the handoff: the click stops being live once the call
+//! ends, and the end of the assistant request is ordered with arming.
 use super::super::consent::{Authorization, Decision, Entry};
 use super::*;
 use crate::{
     app_handoff::{
-        arming::{
-            self, lock_wait, test_clock, Arm, AssistantArm, ConsentSave, MenuInvocation,
-            SaveBoundary, Saving,
-        },
+        arming::{self, lock_wait, Arm, AssistantArm, MenuInvocation},
         catalog::InstallRevision,
         dialogs::{NativeAnswer, NativePrompt},
         endpoint::{
             arm_assistant_call, authorize_call, resolve_consent, retire_assistant_arm,
-            same_revision, save_choice, shared_tool_revision, AssistantInvocationAction,
-            AuthorizedCall, InstalledAs,
+            same_revision, shared_tool_revision, AssistantInvocationAction, AuthorizedCall,
         },
         identity::ExecutableIdentity,
         wire::Request,
-        SavesOrdered, CATALOG_COMMIT,
     },
-    assistant_mcp::session::{end_wait, RecordedCalls, ToolCallClaim, ToolCallLife},
+    assistant_mcp::session::{RecordedCalls, ToolCallClaim, ToolCallLife},
 };
 use std::{
     future::Future,
@@ -51,55 +46,16 @@ fn install(dir: &Path) {
         .to_string(),
     )
     .unwrap();
-    install_as(dir, "today");
-}
-
-/// Records the plugin in the catalog as installed at `installed_at`. Each value is an install
-/// revision of its own, with the same remembered-consent install ID.
-fn install_as(dir: &Path, installed_at: &str) {
     fs::write(
         dir.join("installed-plugins.json"),
         json!({"version": 1, "plugins": [{
             "id": PLUGIN, "version": "1.0.0", "stagedPath": format!("installed-plugins/{PLUGIN}"),
-            "sourceChecksum": "a".repeat(64), "installedAt": installed_at,
+            "sourceChecksum": "a".repeat(64), "installedAt": "today",
             "handoffInstallId": INSTALL_ID
         }]})
         .to_string(),
     )
     .unwrap();
-}
-
-/// What happens to the plugin's installation after a click read it.
-#[derive(Clone, Copy, Debug)]
-enum Installation {
-    Unchanged,
-    Reinstalled,
-    Removed,
-}
-
-impl Installation {
-    const ALL: [Self; 3] = [Self::Unchanged, Self::Reinstalled, Self::Removed];
-
-    fn apply(self, catalog: &Path) {
-        match self {
-            Self::Unchanged => {}
-            Self::Reinstalled => install_as(catalog, "later"),
-            Self::Removed => fs::write(
-                catalog.join("installed-plugins.json"),
-                json!({"version": 1, "plugins": []}).to_string(),
-            )
-            .unwrap(),
-        }
-    }
-
-    /// The refusal a save reports for this change, if any.
-    fn refusal(self) -> Option<&'static str> {
-        match self {
-            Self::Unchanged => None,
-            Self::Reinstalled => Some("installation changed"),
-            Self::Removed => Some("no longer installed"),
-        }
-    }
 }
 
 /// Runs `future` to completion on a runtime of its own, for a test thread.
@@ -134,11 +90,14 @@ impl Fixture {
         }
     }
 
+    /// The plugin as installed.
+    fn plugin(&self) -> catalog::Plugin {
+        catalog::load(&self.catalog.0, PLUGIN, true).unwrap()
+    }
+
     /// The plugin's installed revision, which the session records with each call to its tool.
     fn revision(&self) -> InstallRevision {
-        catalog::load(&self.catalog.0, PLUGIN, true)
-            .unwrap()
-            .revision
+        self.plugin().revision
     }
 
     /// Records the assistant's call `mcp_request_id` of the plugin's shared tool.
@@ -226,18 +185,6 @@ impl Fixture {
         (invocation, arm)
     }
 
-    /// The production check of a save (`endpoint::InstalledAs`), with the revision the click's
-    /// call read the plugin as now and the catalog read again at the write.
-    fn installed_as<'a>(
-        &'a self,
-        revision: &'a InstallRevision,
-    ) -> InstalledAs<'a, impl Fn() -> Result<catalog::Plugin, String> + 'a> {
-        InstalledAs {
-            revision,
-            read: move || catalog::load(&self.catalog.0, PLUGIN, true),
-        }
-    }
-
     /// Claims the click with a send of the consent store's app, as the plugin does, and returns
     /// the submission with the app id its request names.
     fn submit(&self, invocation: &MenuInvocation) -> Result<(Submission, String), String> {
@@ -272,39 +219,10 @@ impl Fixture {
             &app_id,
             &Cell::new(false),
             NativeAnswer::default(),
-            &Installed(self),
         ))
         .unwrap()
         .expect("the remembered approval allows the handoff");
         (invocation, call, proof, grant)
-    }
-}
-
-/// The production save boundary, reading the plugin from the fixture's catalog.
-struct Installed<'a>(&'a Fixture);
-
-impl ConsentSave for Installed<'_> {
-    fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
-        arm.enter_save(saving, &self.0.revision(), || Ok(self.0.revision()))
-    }
-}
-
-/// The production save boundary, pausing once it holds the call and the save gate: `at` hears
-/// that it got there, and it reads the installed revision as `installed` when `go` hears back.
-struct Pausing {
-    expected: InstallRevision,
-    installed: InstallRevision,
-    at: mpsc::Sender<()>,
-    go: Mutex<mpsc::Receiver<()>>,
-}
-
-impl ConsentSave for Pausing {
-    fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
-        arm.enter_save(saving, &self.expected, || {
-            self.at.send(()).unwrap();
-            self.go.lock().unwrap().recv().unwrap();
-            Ok(self.installed.clone())
-        })
     }
 }
 
@@ -358,25 +276,19 @@ impl Consents {
         app_id: &str,
         shown: &Cell<bool>,
         answer: NativeAnswer,
-        saves: &impl ConsentSave,
     ) -> Result<Option<Authorization>, String> {
-        self.resolve_with(
-            proof,
-            app_id,
-            |remembered| {
-                dialogs::review(
-                    remembered,
-                    "Test",
-                    &[],
-                    async { Ok(Some(NativePrompt::send("Test App", "Test", &[]))) },
-                    move |_| {
-                        shown.set(true);
-                        async move { Ok(answer) }
-                    },
-                )
-            },
-            saves,
-        )
+        self.resolve_with(proof, app_id, |remembered| {
+            dialogs::review(
+                remembered,
+                "Test",
+                &[],
+                async { Ok(Some(NativePrompt::send("Test App", "Test", &[]))) },
+                move |_| {
+                    shown.set(true);
+                    async move { Ok(answer) }
+                },
+            )
+        })
         .await
     }
 
@@ -385,7 +297,6 @@ impl Consents {
         proof: &Submission,
         app_id: &str,
         review: impl FnOnce(bool) -> F,
-        saves: &impl ConsentSave,
     ) -> Result<Option<Authorization>, String> {
         resolve_consent(
             &self.store,
@@ -395,7 +306,6 @@ impl Consents {
             "digest".into(),
             INSTALL_ID,
             review,
-            saves,
         )
         .await
     }
@@ -586,13 +496,7 @@ async fn an_assistant_handoff_backed_by_a_recorded_call_keeps_a_remembered_appro
     let shown = Cell::new(false);
     let grant = f
         .consents
-        .resolve(
-            &proof,
-            &app_id,
-            &shown,
-            NativeAnswer::default(),
-            &Installed(&f),
-        )
+        .resolve(&proof, &app_id, &shown, NativeAnswer::default())
         .await
         .unwrap()
         .expect("the remembered approval allows the handoff");
@@ -614,13 +518,7 @@ async fn an_assistant_handoff_ends_with_its_tool_call() {
     let (proof, app_id) = f.submit(&invocation).unwrap();
     let grant = f
         .consents
-        .resolve(
-            &proof,
-            &app_id,
-            &Cell::new(false),
-            NativeAnswer::default(),
-            &Installed(&f),
-        )
+        .resolve(&proof, &app_id, &Cell::new(false), NativeAnswer::default())
         .await
         .unwrap()
         .unwrap();
@@ -642,45 +540,6 @@ async fn an_assistant_handoff_ends_with_its_tool_call() {
     let invocation = f.arm(SECOND_INVOCATION, "10").unwrap();
     f.calls.answer("10");
     assert!(f.submit(&invocation).is_err());
-}
-
-#[test]
-fn a_call_answered_during_the_final_start_is_answered_only_after_it() {
-    let f = Fixture::new(Some(Decision::Allow));
-    let (_, _, proof, grant) = f.approved("11");
-    let revision = f.revision();
-    let (at_start, starting) = mpsc::channel();
-    let (go, start) = mpsc::channel::<()>();
-    let (waiting, waited) = mpsc::channel();
-    thread::scope(|scope| {
-        let (f, proof, grant, revision) = (&f, &proof, &grant, &revision);
-        let launch = scope.spawn(move || {
-            f.consents.store.with_authorization(grant, |_| {
-                proof.launch_file(
-                    revision,
-                    || Ok(revision.clone()),
-                    || {
-                        // Paused inside the start, as a spawn, a Windows resume or an open is.
-                        at_start.send(()).unwrap();
-                        start.recv().unwrap();
-                        "opened"
-                    },
-                )
-            })
-        });
-        starting.recv().unwrap();
-        let answering = scope.spawn(move || {
-            end_wait::on_wait(move || waiting.send(()).unwrap());
-            f.calls.answer("11");
-        });
-        // The call is ending, and its answer waits for the start in progress.
-        waited.recv().unwrap();
-        assert!(!f.calls.answered("11"));
-        go.send(()).unwrap();
-        assert_eq!(launch.join().unwrap().unwrap(), Some(Ok("opened")));
-        answering.join().unwrap();
-    });
-    assert!(f.calls.answered("11"));
 }
 
 #[test]
@@ -707,113 +566,12 @@ fn a_call_answered_while_a_launch_waits_for_the_install_gate_starts_nothing() {
             })
         });
         reading.recv().unwrap();
-        // Nothing holds the call yet, so it is answered at once.
+        // Answering never waits for the launch.
         f.calls.answer("12");
         assert!(f.calls.answered("12"));
         go.send(()).unwrap();
         assert!(launch.join().unwrap().unwrap().unwrap().is_err());
     });
-}
-
-#[test]
-fn a_call_answered_during_a_consent_save_is_answered_only_after_the_write() {
-    let f = Fixture::new(None);
-    f.record("13");
-    let (proof, app_id) = f.submit(&f.arm(INVOCATION, "13").unwrap()).unwrap();
-    let (at, saving) = mpsc::channel();
-    let (go, release) = mpsc::channel();
-    let (waiting, waited) = mpsc::channel();
-    let (commit_waiting, commit_waited) = mpsc::channel();
-    let committed = AtomicBool::new(false);
-    let saves = Pausing {
-        expected: f.revision(),
-        installed: f.revision(),
-        at,
-        go: Mutex::new(release),
-    };
-    thread::scope(|scope| {
-        let (f, proof, app_id, saves, committed) = (&f, &proof, &app_id, &saves, &committed);
-        let resolving = scope.spawn(move || {
-            let _box = f.endpoint.arms.begin_confirmation(PLUGIN, proof).unwrap();
-            block_on(
-                f.consents
-                    .resolve(proof, app_id, &Cell::new(false), REMEMBER, saves),
-            )
-        });
-        saving.recv().unwrap();
-        let answering = scope.spawn(move || {
-            end_wait::on_wait(move || waiting.send(()).unwrap());
-            f.calls.answer("13");
-        });
-        let committing = scope.spawn(move || {
-            lock_wait::on_wait(move || commit_waiting.send(()).unwrap());
-            arming::commit_after_saves(|| committed.store(true, Ordering::SeqCst));
-        });
-        // The call's end and a catalog commit both wait for the write in progress.
-        waited.recv().unwrap();
-        commit_waited.recv().unwrap();
-        assert!(!f.calls.answered("13"));
-        assert!(!committed.load(Ordering::SeqCst));
-        go.send(()).unwrap();
-        assert!(resolving.join().unwrap().unwrap().is_some());
-        answering.join().unwrap();
-        committing.join().unwrap();
-    });
-    assert!(f.calls.answered("13"));
-    assert!(committed.load(Ordering::SeqCst));
-    assert!(f.consents.remembered());
-}
-
-#[test]
-fn a_consent_save_after_the_call_ended_or_the_plugin_changed_writes_nothing() {
-    // The call is answered between the box's answer and the save.
-    struct AnsweredFirst<'a>(&'a Fixture, &'a str);
-    impl ConsentSave for AnsweredFirst<'_> {
-        fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
-            self.0.calls.answer(self.1);
-            Installed(self.0).enter(arm, saving)
-        }
-    }
-    let f = Fixture::new(None);
-    f.record("14");
-    let (proof, app_id) = f.submit(&f.arm(INVOCATION, "14").unwrap()).unwrap();
-    let _box = f.endpoint.arms.begin_confirmation(PLUGIN, &proof).unwrap();
-    assert!(block_on(f.consents.resolve(
-        &proof,
-        &app_id,
-        &Cell::new(false),
-        REMEMBER,
-        &AnsweredFirst(&f, "14")
-    ))
-    .is_err());
-    drop(_box);
-    assert!(!f.consents.remembered());
-
-    // The plugin was updated while the box was open.
-    f.record("15");
-    let (proof, app_id) = f.submit(&f.arm(SECOND_INVOCATION, "15").unwrap()).unwrap();
-    let _box = f.endpoint.arms.begin_confirmation(PLUGIN, &proof).unwrap();
-    let (at, _at) = mpsc::channel();
-    let (go, release) = mpsc::channel();
-    go.send(()).unwrap();
-    let refusal = block_on(f.consents.resolve(
-        &proof,
-        &app_id,
-        &Cell::new(false),
-        REMEMBER,
-        &Pausing {
-            expected: f.revision(),
-            installed: InstallRevision::default(),
-            at,
-            go: Mutex::new(release),
-        },
-    ))
-    .err()
-    .unwrap();
-    assert!(refusal.contains("installation changed"), "{refusal}");
-    assert!(!f.consents.remembered());
-    // The click ended with the refusal.
-    assert!(proof.assert_pending().is_err());
 }
 
 #[tokio::test]
@@ -861,20 +619,17 @@ async fn the_retirement_task_closes_an_open_confirmation_when_the_call_is_answer
         Instant::now() + LIMIT,
         move || endpoint.arms.finish_assistant(&invocation),
     ));
-    let (arms, proof, saves) = (&f.endpoint.arms, &proof, Installed(&f));
-    let resolved = f.consents.resolve_with(
-        proof,
-        &app_id,
-        move |remembered| async move {
+    let (arms, proof) = (&f.endpoint.arms, &proof);
+    let resolved = f
+        .consents
+        .resolve_with(proof, &app_id, move |remembered| async move {
             assert!(!remembered);
             // The native box, as `dialogs::native_choice` holds it: dismissed when the click ends.
             let _box = arms.begin_confirmation(PLUGIN, proof)?;
             let mut ended = proof.invalidated();
             let _ = ended.wait_for(|ended| *ended).await;
             proof.assert_pending().map(|()| REMEMBER)
-        },
-        &saves,
-    );
+        });
     let (resolved, ()) = tokio::join!(resolved, async { f.calls.answer("17") });
     assert!(resolved.is_err());
     retired.await.unwrap();
@@ -882,7 +637,7 @@ async fn the_retirement_task_closes_an_open_confirmation_when_the_call_is_answer
 }
 
 #[test]
-fn the_retirement_task_waits_for_a_launch_in_progress_and_then_ends_the_click() {
+fn a_call_answered_during_a_start_is_answered_at_once_and_its_click_ends_after_the_start() {
     let f = Fixture::new(Some(Decision::Allow));
     let (invocation, call, proof, grant) = f.approved("18");
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -895,15 +650,15 @@ fn the_retirement_task_waits_for_a_launch_in_progress_and_then_ends_the_click() 
     let revision = f.revision();
     let (at_start, starting) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
-    let (waiting, waited) = mpsc::channel();
     thread::scope(|scope| {
-        let (f, proof, grant, revision, retired) = (&f, &proof, &grant, &revision, &retired);
+        let (f, proof, grant, revision) = (&f, &proof, &grant, &revision);
         let launch = scope.spawn(move || {
             f.consents.store.with_authorization(grant, |_| {
                 proof.launch_file(
                     revision,
                     || Ok(revision.clone()),
                     || {
+                        // Paused inside the start, as a spawn, a Windows resume or an open is.
                         at_start.send(()).unwrap();
                         start.recv().unwrap();
                     },
@@ -911,17 +666,11 @@ fn the_retirement_task_waits_for_a_launch_in_progress_and_then_ends_the_click() 
             })
         });
         starting.recv().unwrap();
-        let answering = scope.spawn(move || {
-            end_wait::on_wait(move || waiting.send(()).unwrap());
-            f.calls.answer("18");
-        });
-        waited.recv().unwrap();
-        // Neither the answer nor the click's retirement comes while the start runs.
-        assert!(!f.calls.answered("18"));
-        assert!(!retired.is_finished());
+        // The answer is delivered while the start is still running.
+        f.calls.answer("18");
+        assert!(f.calls.answered("18"));
         go.send(()).unwrap();
         assert!(launch.join().unwrap().unwrap().unwrap().is_ok());
-        answering.join().unwrap();
     });
     runtime.block_on(retired).unwrap();
     // The click ended with its call: no later step, attempt or open starts.
@@ -948,7 +697,6 @@ async fn an_assistant_handoff_without_a_remembered_decision_asks_in_the_native_b
                 allowed: true,
                 remember: false,
             },
-            &Installed(&f),
         )
         .await
         .unwrap();
@@ -969,13 +717,7 @@ async fn a_menu_click_with_a_remembered_approval_still_skips_the_box() {
     let shown = Cell::new(false);
     let grant = f
         .consents
-        .resolve(
-            &proof,
-            &f.consents.app_id,
-            &shown,
-            NativeAnswer::default(),
-            &Installed(&f),
-        )
+        .resolve(&proof, &f.consents.app_id, &shown, NativeAnswer::default())
         .await
         .unwrap()
         .expect("the remembered approval allows the menu handoff");
@@ -1020,7 +762,6 @@ async fn a_remembered_refusal_still_refuses_immediately() {
                     allowed: true,
                     remember: false,
                 },
-                &Installed(&f),
             )
             .await
             .err()
@@ -1118,331 +859,67 @@ fn store_with_companion() -> (TestDir, Store, PathBuf) {
 }
 
 #[test]
-fn the_production_save_check_remembers_a_decision_only_under_the_installation_the_call_read() {
-    for assistant in [true, false] {
-        for installation in Installation::ALL {
-            let case = format!("{installation:?}, assistant click: {assistant}");
-            let f = Fixture::new(None);
-            let (invocation, _) = f.click(assistant, "31");
-            let (proof, app_id) = f.submit(&invocation).unwrap();
-            let read = f.revision();
-            let _box = f.endpoint.arms.begin_confirmation(PLUGIN, &proof).unwrap();
-            installation.apply(&f.catalog.0);
-            let saved = block_on(f.consents.resolve(
-                &proof,
-                &app_id,
-                &Cell::new(false),
-                REMEMBER,
-                &f.installed_as(&read),
-            ));
-            match installation.refusal() {
-                None => {
-                    assert!(saved.unwrap().is_some(), "{case}");
-                    assert!(f.consents.remembered(), "{case}");
-                }
-                Some(expected) => {
-                    let refusal = saved.err().unwrap();
-                    assert!(refusal.contains(expected), "{case}: {refusal}");
-                    assert!(!f.consents.remembered(), "{case}");
-                    if assistant {
-                        // A changed installation ends an assistant click.
-                        assert!(proof.assert_pending().is_err(), "{case}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn a_picker_save_through_the_production_check_refuses_a_changed_installation() {
-    for assistant in [true, false] {
-        for installation in Installation::ALL {
-            let case = format!("{installation:?}, assistant click: {assistant}");
-            let f = Fixture::new(None);
-            let (_, arm) = f.click(assistant, "32");
-            let (_consents, store, path) = store_with_companion();
-            let before = fs::read(&path).unwrap();
-            let read = f.revision();
-            installation.apply(&f.catalog.0);
-            let saved = save_choice(
-                &f.endpoint.arms,
-                PLUGIN,
-                &arm,
-                &store,
-                stored_target(false),
-                |_| Some(other_companion()),
-                &f.installed_as(&read),
-            );
-            match installation.refusal() {
-                None => {
-                    assert!(
-                        matches!(&saved, Ok(ChooseResult::Chosen { app }) if app.app_id == APP_ID),
-                        "{case}"
-                    );
-                    // The changed companion was recorded for the build grant.
-                    assert_ne!(fs::read(&path).unwrap(), before, "{case}");
-                }
-                Some(expected) => {
-                    let refusal = saved.err().unwrap();
-                    assert!(refusal.contains(expected), "{case}: {refusal}");
-                    assert_eq!(fs::read(&path).unwrap(), before, "{case}");
-                    // A changed installation ends an assistant click, and leaves a menu click to
-                    // its own retirements.
-                    assert_eq!(*arm.cancellation().borrow(), assistant, "{case}");
-                }
-            }
-        }
-    }
-}
-
-/// A retirement of a click (`RetiredMidSave`).
-#[derive(Clone, Copy, Debug)]
-enum Retirement {
-    WindowClosed,
-    Rearmed,
-    Disarmed,
-    ConsentRevoked,
-    RequestEnded,
-    Finished,
-    DeadlinePassed,
-}
-
-impl Retirement {
-    const ASSISTANT: [Self; 6] = [
-        Self::WindowClosed,
-        Self::Disarmed,
-        Self::ConsentRevoked,
-        Self::RequestEnded,
-        Self::Finished,
-        Self::DeadlinePassed,
-    ];
-    const MENU: [Self; 4] = [
-        Self::WindowClosed,
-        Self::Rearmed,
-        Self::Disarmed,
-        Self::ConsentRevoked,
-    ];
-}
-
-/// The save check of a fixture's click, which retires the click once the save holds the consent
-/// lock, the save gate and the call, and before it takes the click's stage and gate. The
-/// retirement runs on a thread of its own, which must not wait for any lock the save holds (a
-/// wait panics); a deadline passes on the saving thread's own clock.
-struct RetiredMidSave<'a> {
-    f: &'a Fixture,
-    retirement: Retirement,
-    invocation: &'a MenuInvocation,
-    consent_id: String,
-}
-
-impl RetiredMidSave<'_> {
-    fn retire(&self, arm: &Arm) {
-        let (f, retirement, invocation, consent_id) =
-            (self.f, self.retirement, self.invocation, &self.consent_id);
-        if let Retirement::DeadlinePassed = retirement {
-            test_clock::pass(arm.deadline());
-            return;
-        }
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                lock_wait::on_wait(move || panic!("{retirement:?} waited for the save"));
-                let arms = &f.endpoint.arms;
-                match retirement {
-                    Retirement::WindowClosed => f.endpoint.discard_menu_invocations(false),
-                    Retirement::Rearmed => {
-                        drop(arms.arm(PLUGIN, COMMAND, Instant::now()).unwrap());
-                    }
-                    Retirement::Disarmed => arms.disarm(PLUGIN),
-                    Retirement::ConsentRevoked => arms.disarm_consent(PLUGIN, consent_id),
-                    Retirement::RequestEnded => arms.end_assistant_request_with(REQUEST, || {
-                        f.calls.manager.end_assistant_request(REQUEST);
-                    }),
-                    Retirement::Finished => arms.finish_assistant(invocation),
-                    Retirement::DeadlinePassed => unreachable!(),
-                }
-            });
-        });
-    }
-}
-
-impl ConsentSave for RetiredMidSave<'_> {
-    fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
-        let revision = self.f.revision();
-        arm.enter_save(saving, &revision, || {
-            self.retire(arm);
-            Ok(self.f.revision())
-        })
-    }
-}
-
-#[test]
-fn a_remembered_decision_is_not_saved_for_a_click_retired_before_the_write() {
-    for (assistant, retirements) in [
-        (true, &Retirement::ASSISTANT[..]),
-        (false, &Retirement::MENU[..]),
-    ] {
-        for &retirement in retirements {
-            let case = format!("{retirement:?}, assistant click: {assistant}");
-            let f = Fixture::new(None);
-            let (invocation, _) = f.click(assistant, "33");
-            let (proof, app_id) = f.submit(&invocation).unwrap();
-            let _box = f.endpoint.arms.begin_confirmation(PLUGIN, &proof).unwrap();
-            let saves = RetiredMidSave {
-                f: &f,
-                retirement,
-                invocation: &invocation,
-                consent_id: f.consents.entry(&app_id).row.consent_id(),
-            };
-            let _clock = test_clock::freeze(Instant::now());
-            let saved =
-                block_on(
-                    f.consents
-                        .resolve(&proof, &app_id, &Cell::new(false), REMEMBER, &saves),
-                );
-            assert!(saved.is_err(), "{case}");
-            assert!(!f.consents.remembered(), "{case}");
-        }
-    }
-}
-
-/// What ends a tool call, or its click, while the click's picker checks a companion.
-#[derive(Clone, Copy, Debug)]
-enum Ending {
-    Answered,
-    SessionClosed,
-    RequestEnded,
-    WindowClosed,
-}
-
-#[test]
-fn ending_a_call_or_its_click_and_a_catalog_commit_never_wait_for_a_slow_picker_check() {
-    for ending in [
-        Ending::Answered,
-        Ending::SessionClosed,
-        Ending::RequestEnded,
-        Ending::WindowClosed,
-    ] {
+fn a_claimed_click_stops_being_live_once_its_call_ends_without_waiting_for_retirement() {
+    // The recorded call is answered by the host, or its session closes. (The MCP tests cover the
+    // caller's cancellation and disconnect.)
+    for closed in [false, true] {
         let f = Fixture::new(None);
-        let (_, arm) = f.click(true, "34");
-        let (_consents, store, path) = store_with_companion();
-        let before = fs::read(&path).unwrap();
-        let read = f.revision();
-        let saves = f.installed_as(&read);
-        let (at, checking) = mpsc::channel();
-        let (go, checked) = mpsc::channel::<()>();
-        thread::scope(|scope| {
-            // Owned here, so a failure below drops it and lets the check finish.
-            let go = go;
-            let (f, arm, store, saves) = (&f, &arm, &store, &saves);
-            let picker = scope.spawn(move || {
-                let mut first = true;
-                let slow_check = move |_: &Row| {
-                    // Stands in for the companion's signature check (codesign), which can take
-                    // seconds: it lasts until the test lets it finish.
-                    if std::mem::take(&mut first) {
-                        at.send(()).unwrap();
-                        checked.recv().unwrap();
-                    }
-                    Some(other_companion())
-                };
-                save_choice(
-                    &f.endpoint.arms,
-                    PLUGIN,
-                    arm,
-                    store,
-                    stored_target(false),
-                    slow_check,
-                    saves,
-                )
-            });
-            checking.recv().unwrap();
-            // Each of these would have to wait if the check held the arms lock, the click's gate
-            // or the call; such a wait panics instead.
-            end_wait::on_wait(move || panic!("{ending:?}: the call's end waited for the check"));
-            lock_wait::on_wait(move || panic!("{ending:?}: waited for a lock the check held"));
-            match ending {
-                Ending::Answered => {
-                    f.calls.answer("34");
-                    assert!(f.calls.answered("34"));
-                }
-                Ending::SessionClosed => f.calls.manager.close(f.calls.id()),
-                Ending::RequestEnded => f.endpoint.arms.end_assistant_request_with(REQUEST, || {
-                    f.calls.manager.end_assistant_request(REQUEST);
-                }),
-                Ending::WindowClosed => f.endpoint.discard_menu_invocations(false),
-            }
-            // Later waits on this thread, such as the next fixture's for the consent store, which
-            // other tests share, are not this check's.
-            end_wait::on_wait(|| {});
-            lock_wait::on_wait(|| {});
-            // A catalog commit, as the filesystem plugin runs it, completes while the check still
-            // runs: the check cannot finish before `go`. Other tests share the save gate, so the
-            // commit can wait for them; the time limit only keeps a commit that waits for the
-            // check from hanging the test.
-            let (committed, commit) = mpsc::channel();
-            scope.spawn(move || {
-                SavesOrdered(()).run(true, |_| ());
-                committed.send(()).unwrap();
-            });
-            let finished = commit.recv_timeout(Duration::from_secs(60));
-            go.send(()).unwrap();
-            assert!(
-                finished.is_ok(),
-                "{ending:?}: a catalog commit waited for the check"
-            );
-            // The click or its call ended before the write, so the choice is not saved.
-            assert!(picker.join().unwrap().is_err(), "{ending:?}");
-        });
-        assert_eq!(fs::read(&path).unwrap(), before, "{ending:?}");
+        let (invocation, arm) = f.click(true, "36");
+        if closed {
+            f.calls.manager.close(f.calls.id());
+        } else {
+            f.calls.answer("36");
+        }
+        // No retirement has run: the click is still registered, and is refused anyway.
+        let refusal = f
+            .endpoint
+            .arms
+            .for_call(&invocation, Instant::now(), false)
+            .err()
+            .unwrap();
+        assert!(refusal.contains("native menu"), "{refusal}");
+        assert!(f.submit(&invocation).is_err());
+        assert!(arm.verify_install(Ok(f.plugin())).is_err());
     }
 }
 
 #[test]
-fn a_catalog_commit_through_the_filesystem_plugin_waits_only_for_a_consent_write_in_progress() {
-    assert_eq!(CATALOG_COMMIT, "rename");
+fn a_call_answered_during_a_picker_save_is_answered_at_once_and_the_choice_is_not_saved() {
     let f = Fixture::new(None);
-    let (_, arm) = f.click(false, "35");
-    let read = f.revision();
-    let (at, writing) = mpsc::channel();
-    let (go, write) = mpsc::channel::<()>();
-    let written = AtomicBool::new(false);
+    let (_, arm) = f.click(true, "37");
+    let (_consents, store, path) = store_with_companion();
+    let before = fs::read(&path).unwrap();
+    let (at, checking) = mpsc::channel();
+    let (go, checked) = mpsc::channel::<()>();
+    let (answered, answer) = mpsc::channel();
     thread::scope(|scope| {
-        let (arm, read, written) = (&arm, &read, &written);
-        let saving = scope.spawn(move || {
-            // A consent write in progress: inside its boundary, holding the save gate.
-            let boundary = arm
-                .enter_save(Saving::Choice, read, || {
+        let (f, arm, store) = (&f, &arm, &store);
+        let picker = scope.spawn(move || {
+            let mut first = true;
+            // Stands in for the companion's signature check (codesign), which can take seconds.
+            let slow_check = move |_: &Row| {
+                if std::mem::take(&mut first) {
                     at.send(()).unwrap();
-                    write.recv().unwrap();
-                    Ok(read.clone())
-                })
-                .unwrap();
-            written.store(true, Ordering::SeqCst);
-            drop(boundary);
+                    checked.recv().unwrap();
+                }
+                Some(other_companion())
+            };
+            f.endpoint.arms.save_picker_choice(PLUGIN, arm, || {
+                arm.pick(store, PLUGIN, stored_target(false), slow_check)
+                    .map_err(|error| error.to_string())
+            })
         });
-        writing.recv().unwrap();
-        let waits = std::rc::Rc::new(Cell::new(0));
-        let (counted, release) = (waits.clone(), go.clone());
-        lock_wait::on_wait(move || {
-            counted.set(counted.get() + 1);
-            let _ = go.send(());
+        checking.recv().unwrap();
+        scope.spawn(move || {
+            f.calls.answer("37");
+            answered.send(f.calls.answered("37")).unwrap();
         });
-        let mut filesystem = SavesOrdered(Vec::new());
-        // Any other filesystem command runs while the write holds the save gate.
-        filesystem.run(false, |calls| calls.push("read"));
-        let other_waits = waits.get();
-        // A catalog commit waits for the write, then runs.
-        let after_write = filesystem.run(true, |calls| {
-            calls.push(CATALOG_COMMIT);
-            written.load(Ordering::SeqCst)
-        });
-        // Lets the write finish even if the commit did not wait for it.
-        let _ = release.send(());
-        saving.join().unwrap();
-        assert_eq!(other_waits, 0);
-        assert_eq!(waits.get(), 1);
-        assert!(after_write);
-        assert_eq!(filesystem.0, ["read", CATALOG_COMMIT]);
+        // The answer is delivered while the check still runs: it cannot finish before `go`.
+        let delivered = answer.recv_timeout(Duration::from_secs(60));
+        go.send(()).unwrap();
+        assert_eq!(delivered, Ok(true));
+        // The call ended before the write, so the choice is not saved.
+        assert_eq!(picker.join().unwrap(), Ok(None));
     });
+    assert_eq!(fs::read(&path).unwrap(), before);
 }

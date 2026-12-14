@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -52,7 +52,7 @@ impl Pending {
             answer,
             dispatch,
             handoff_claimed: false,
-            life: LifeEnd(CallLife::new()),
+            life: LifeEnd::new(),
         }
     }
 }
@@ -68,143 +68,47 @@ pub(super) struct Dispatch {
     run: Option<String>,
 }
 
-#[derive(Default)]
-struct LifeState {
-    ended: bool,
-    holds: usize,
-}
-
-struct CallLife {
-    /// A leaf lock: held only to read or change this state, never across other work.
-    state: Mutex<LifeState>,
-    released: Condvar,
-    ended: watch::Sender<bool>,
-}
-
-impl CallLife {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::default(),
-            released: Condvar::new(),
-            ended: watch::channel(false).0,
-        })
-    }
-
-    fn state(&self) -> MutexGuard<'_, LifeState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Ends the lifetime. No hold is granted after this starts, and it returns only once every
-    /// hold granted before has been released.
-    fn end(&self) {
-        let mut state = self.state();
-        state.ended = true;
-        if state.holds > 0 {
-            #[cfg(test)]
-            {
-                drop(state);
-                end_wait::waiting();
-                state = self.state();
-            }
-            while state.holds > 0 {
-                state = self
-                    .released
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-        }
-        drop(state);
-        self.ended.send_replace(true);
-    }
-}
-
-/// Ends a recorded call's lifetime: explicitly with `end`, and in any case when dropped.
-pub(super) struct LifeEnd(Arc<CallLife>);
+/// Ends a recorded call's lifetime: explicitly with `end`, and in any case when dropped. Ending
+/// marks the lifetime and never waits.
+pub(super) struct LifeEnd(watch::Sender<bool>);
 
 impl LifeEnd {
-    /// Ends the call's lifetime, waiting for any hold on it (`ToolCallLife::hold`), such as a
-    /// process start or a consent write bound to the call, to be released.
+    fn new() -> Self {
+        Self(watch::channel(false).0)
+    }
+
     pub fn end(&self) {
-        self.0.end();
+        self.0.send_replace(true);
     }
 }
 
 impl Drop for LifeEnd {
     fn drop(&mut self) {
-        self.0.end();
+        self.end();
     }
 }
 
 /// The lifetime of one recorded `tools/call`: live until the session stops waiting for that call's
-/// answer, whichever way it ends. The end comes before the answer or cancellation is delivered,
-/// and waits for every hold.
+/// answer, whichever way it ends. It reads ended before the answer or cancellation is delivered.
 #[derive(Clone)]
-pub(crate) struct ToolCallLife(Arc<CallLife>);
+pub(crate) struct ToolCallLife(watch::Receiver<bool>);
 
 impl ToolCallLife {
     pub(crate) fn is_live(&self) -> bool {
-        !self.0.state().ended
-    }
-
-    /// Keeps the call from ending until the returned hold is dropped (`None`: it has ended).
-    /// Taking a hold never waits; only the call's end waits for holds.
-    pub(crate) fn hold(&self) -> Option<CallHold> {
-        let mut state = self.0.state();
-        if state.ended {
-            return None;
-        }
-        state.holds += 1;
-        Some(CallHold(self.0.clone()))
+        !*self.0.borrow()
     }
 
     /// Resolves once the call has ended.
     pub(crate) async fn ended(self) {
-        let life = self.0;
-        let mut ended = life.ended.subscribe();
-        let _ = ended.wait_for(|ended| *ended).await;
+        let mut life = self.0;
+        let _ = life.wait_for(|ended| *ended).await;
     }
 
     /// A lifetime that never ends, for tests that exercise a handoff past its binding.
     #[cfg(test)]
     pub(crate) fn unending() -> Self {
-        static HELD: OnceLock<Arc<CallLife>> = OnceLock::new();
-        Self(HELD.get_or_init(CallLife::new).clone())
-    }
-}
-
-/// Keeps a recorded call from ending while it is held (`ToolCallLife::hold`).
-pub(crate) struct CallHold(Arc<CallLife>);
-
-impl Drop for CallHold {
-    fn drop(&mut self) {
-        let mut state = self.0.state();
-        state.holds -= 1;
-        if state.holds == 0 {
-            self.0.released.notify_all();
-        }
-    }
-}
-
-/// Lets a test see that a call's end waits for a hold, without sleeping to find out.
-#[cfg(test)]
-pub(crate) mod end_wait {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
-    }
-
-    /// Calls `hook` each time a call's end on this thread has to wait for a hold.
-    pub(crate) fn on_wait(hook: impl Fn() + 'static) {
-        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn waiting() {
-        HOOK.with(|slot| {
-            if let Some(hook) = &*slot.borrow() {
-                hook();
-            }
-        });
+        static HELD: OnceLock<watch::Sender<bool>> = OnceLock::new();
+        Self(HELD.get_or_init(|| watch::channel(false).0).subscribe())
     }
 }
 
@@ -605,8 +509,7 @@ impl SessionManager {
             .unwrap()
             .remove(request_id)
             .ok_or("Unknown MCP request")?;
-        // The call's lifetime ends, after any start or consent write holding it, before its
-        // answer is delivered.
+        // The call's lifetime ends before its answer is delivered.
         pending.life.end();
         pending
             .answer
@@ -750,7 +653,7 @@ impl SessionManager {
         if !same_revision(&*dispatch.revision) {
             return Err(ClaimError::OtherRevision);
         }
-        let life = ToolCallLife(call.life.0.clone());
+        let life = ToolCallLife(call.life.0.subscribe());
         if !life.is_live() {
             return Err(ClaimError::NoRecordedCall);
         }
@@ -1078,27 +981,5 @@ mod binding_tests {
         assert!(open("plugin.c", "request-one"));
         assert!(!open("plugin.d", "request-three"));
         manager.shutdown();
-    }
-
-    #[test]
-    fn a_call_ends_only_after_its_holds_and_grants_none_once_ending() {
-        let life = CallLife::new();
-        let call = ToolCallLife(life.clone());
-        let hold = call.hold().unwrap();
-        let (waiting, waited) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let ending = scope.spawn(|| {
-                end_wait::on_wait(move || waiting.send(()).unwrap());
-                life.end();
-            });
-            waited.recv().unwrap();
-            // Ending has begun: no new hold, and the call reads as ended.
-            assert!(call.hold().is_none());
-            assert!(!call.is_live());
-            assert!(!ending.is_finished());
-            drop(hold);
-            ending.join().unwrap();
-        });
-        assert!(*life.ended.borrow());
     }
 }
