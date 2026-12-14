@@ -984,7 +984,7 @@ function updateObject(
     throw new DocumentPatchError("Cannot update object type through an updateObject patch.");
   }
 
-  const updated = mergeObjectChanges(location.object, changes, objectId);
+  const updated = mergeObjectChanges(location.object, graphicMoveChanges(location.object, changes), objectId);
   beforeObjectWrite?.(location.page.id, location.object, updated);
   retainBracketIdentity(location.object, updated);
   // An edit, restyle, or move keeps the object's host identity (objectIdentity.ts).
@@ -995,6 +995,44 @@ function updateObject(
   location.page.objects[location.objectIndex] = updated;
   pruneObjectNativeExtensions(document, location.page.id, new Set([objectId]), true);
   pruneCrossingsAfterObjectUpdate(location.page, location.object, updated);
+}
+
+/**
+ * A graphic keeps its drawing in page space (line ends, control and arc points, path nodes, freehand
+ * points), not relative to its frame. A move of the frame alone (`moveObject`, or an `updateObject`
+ * that changes x/y and nothing else of its geometry: no new `data`, no new size) carries every one of
+ * those points by the same offset, as the app's own drag does, so the drawing and the frame never part.
+ * Any other change is applied as given.
+ */
+function graphicMoveChanges(object: DocumentObject, changes: Partial<DocumentObject>): Partial<DocumentObject> {
+  if (object.type !== "graphic" || "data" in changes) return changes;
+  if (("width" in changes && changes.width !== object.width) || ("height" in changes && changes.height !== object.height)) return changes;
+  const dx = typeof changes.x === "number" ? changes.x - object.x : 0;
+  const dy = typeof changes.y === "number" ? changes.y - object.y : 0;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return changes;
+  return { ...changes, data: translatedGraphicData(object.data, dx, dy) } as Partial<DocumentObject>;
+}
+
+function translatedGraphicData(data: GraphicObject["data"], dx: number, dy: number): GraphicObject["data"] {
+  const move = (point: { x: number; y: number }) => ({ ...point, x: point.x + dx, y: point.y + dy });
+  const next: GraphicObject["data"] = { ...data };
+  for (const key of ["lineStart", "lineEnd", "pathControlPoint", "arcCenter"] as const) {
+    const point = data[key];
+    if (point) next[key] = move(point);
+  }
+  if (data.pathNodes) {
+    next.pathNodes = data.pathNodes.map(node => ({
+      ...node,
+      point: move(node.point),
+      ...(node.inControl ? { inControl: move(node.inControl) } : {}),
+      ...(node.outControl ? { outControl: move(node.outControl) } : {})
+    }));
+  }
+  if (data.freehandPoints) next.freehandPoints = data.freehandPoints.map(move);
+  // The cached freehand outline is in page space too: drop it, and it is rebuilt from the moved points.
+  delete next.cachedFreehandPathD;
+  delete next.cachedFreehandPathRevision;
+  return next;
 }
 
 function removeAnnotation(document: ChemDraftDocument, annotationId: string): void {

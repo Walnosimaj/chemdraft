@@ -418,15 +418,40 @@ visible CDX and CDXML layers are byte for byte what they were when these objects
 CDXML export without ChemDraft data has no picture where the embedded object was.
 
 A `<bioshape>` (CDX 0x8025: an antibody, receptor, enzyme, membrane, ribosome and the like) is preserved and
-written back, but not drawn yet: it opens as a placeholder box (`bioshapes.ts`), at its BoundingBox or, when
-it has none, the box its oriented axes (Center3D, MajorAxisEnd3D, MinorAxisEnd3D) span, with a
-`cdxml.bioshape_not_drawn` warning that names its type, or says the type is one the format does not
-define. Its source element stays in `raw`. Every visible CDXML and CDX export writes it back from there,
-with ChemDraft data embedded or not, under a new id: its type, per-type shape parameters (0x0AC1-0x0ACF)
-and other attributes as the file had them. A move shifts BoundingBox and every position point by the
-same offset; a color set in ChemDraft replaces `color` and `bgcolor` through the color table. Only its
-object tags are written among its children; any other child is reported (`cdxml.bioshape_children_not_written`),
-as are a resize or rotation it cannot carry (`cdxml.bioshape_transform_not_written`) and a type binary CDX
+written back. Eight types are **drawn** as real shapes: Immunoglobin (a Y-shaped antibody), Receptor,
+1SubstrateEnzyme, 2SubstrateEnzyme, GProteinAlpha, GProteinBeta, GProteinGamma and Cloud. Each opens as a
+native `graphic`: a closed Bezier path (`artPathKind: "bezier"`, `pathNodes`, `pathClosed`) with ChemDraft's
+own outline for the type (`bioshapeGeometry.ts`; original geometry built from the frame, never traced or copied
+from another program's art), stroked in its `color`, filled with its `bgcolor` (white when it names none; no
+fill when its `FillType` is None) at its `LineWidth`, with a `cdxml.bioshape_drawn_approximation` note that the outline is ChemDraft's own.
+NeckWidth sets an antibody's or receptor's stem and EnzymeReceptorSize the receptor's or enzyme's pocket;
+other proportions follow the frame. Placed by oriented axes (Center3D and MajorAxisEnd3D, with
+MinorAxisEnd3D), its frame is twice the major axis wide and twice the minor axis high, centred on Center3D and
+turned to the major axis (a minor axis counterclockwise of the major one mirrors the outline); placed by a
+BoundingBox alone, the box is its frame, unturned (a RotationAngle given with a box alone is not applied, and
+the note says so). It draws, selects, moves, resizes, recolors, deletes and groups like any native path, with
+the same path on the canvas and in SVG and PDF; a resize scales its nodes with the frame, so it still draws
+correctly. Its nodes are in page space, so chem-core's `moveObject` (and an `updateObject` that changes only
+x/y) carries them, with every other page-space point a graphic holds, by the same offset as the frame. A drawn
+type with no box or axes (p alone, Head3D and Tail3D alone, or nothing) stays a placeholder.
+
+Every other type opens as a placeholder box (`bioshapes.ts`), at its BoundingBox or, when it has none, the box
+its oriented axes span, with a `cdxml.bioshape_not_drawn` warning that names its type, or says the type is
+one the format does not define (or, for a drawn type, that the file gives it no area to draw in). Its source
+element stays in `raw`; a drawn bioshape keeps it in `compatibility.unknown.cdxmlBioshape`. Every visible
+CDXML and CDX export writes it back from there, with ChemDraft data embedded or not, under a new id: its
+type, per-type shape parameters (0x0AC1-0x0ACF) and other attributes as the file had them. A move shifts
+BoundingBox and every position point by the same offset (an axis point written "x y" is fitted to the page and
+restored as one, in CDXML and CDX alike); a color set in ChemDraft replaces `color` and `bgcolor` through the
+color table, read as the renderer reads it (an explicit fill or stroke paint over the color; for a drawn
+bioshape, only a paint changed from the one it was drawn in). No Fill is written as `FillType="None"`, a fill
+on a shape the file left unfilled as `FillType="Solid"`, and a changed stroke width of a drawn bioshape as
+`LineWidth`.
+Only its object tags are written among its children; any other child is reported
+(`cdxml.bioshape_children_not_written`), as are a resize or rotation it cannot carry
+(`cdxml.bioshape_transform_not_written`: written at its original size and orientation, centred where it now
+stands), an X/Y tilt (`cdxml.bioshape_tilt_not_written`), no outline or a gradient or other non-color paint
+(`cdxml.bioshape_paint_not_written`: written with its original outline or fill), an edit of a drawn outline's own nodes (`cdxml.bioshape_outline_not_written`) and a type binary CDX
 cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
 another program that opens the file draws its own art for a written `<bioshape>`.
 

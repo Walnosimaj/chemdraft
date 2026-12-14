@@ -571,3 +571,72 @@ describe("adoptDerivedDocument cost", () => {
     expect(hasObjectIdentity(adopted.pages[1]!.objects[0]!, objectIdentity(basePage1.objects[0]!))).toBe(false);
   });
 });
+
+describe("moving a graphic carries its page-space drawing", () => {
+  function graphic(): GraphicObject {
+    return GraphicObjectSchema.parse({
+      id: "g", type: "graphic", graphicKind: "path", x: 10, y: 20, width: 40, height: 30, rotation: 0, style: {},
+      data: {
+        artPathKind: "bezier", pathClosed: true,
+        pathNodes: [
+          { point: { x: 10, y: 20 }, outControl: { x: 20, y: 18 } },
+          { point: { x: 50, y: 20 }, inControl: { x: 45, y: 15 } },
+          { point: { x: 30, y: 50 } }
+        ],
+        lineStart: { x: 10, y: 20 }, lineEnd: { x: 50, y: 50 }, pathControlPoint: { x: 30, y: 25 }, arcCenter: { x: 30, y: 35 },
+        freehandPoints: [{ x: 11, y: 21, pressure: 0.5 }, { x: 12, y: 22 }],
+        cachedFreehandPathD: "M 1 1 L 2 2", cachedFreehandPathRevision: "r1"
+      }
+    });
+  }
+
+  function documentWithGraphic(): ChemDraftDocument {
+    const base = createEmptyDocument({ now });
+    return applyPatch(base, { op: "addObject", pageId: base.pages[0].id, object: graphic() }, { now });
+  }
+
+  const moved = (document: ChemDraftDocument) => document.pages[0].objects[0] as GraphicObject;
+
+  function expectCarriedBy(after: GraphicObject, dx: number, dy: number) {
+    const before = graphic();
+    const shift = (point: { x: number; y: number }) => ({ x: point.x + dx, y: point.y + dy });
+    expect(after.data.pathNodes).toEqual(before.data.pathNodes!.map(node => ({
+      point: shift(node.point),
+      ...(node.inControl ? { inControl: shift(node.inControl) } : {}),
+      ...(node.outControl ? { outControl: shift(node.outControl) } : {})
+    })));
+    for (const key of ["lineStart", "lineEnd", "pathControlPoint", "arcCenter"] as const) expect(after.data[key]).toEqual(shift(before.data[key]!));
+    expect(after.data.freehandPoints).toEqual([{ x: 11 + dx, y: 21 + dy, pressure: 0.5 }, { x: 12 + dx, y: 22 + dy }]);
+    expect(after.data.cachedFreehandPathD).toBeUndefined();
+    expect(after.data.cachedFreehandPathRevision).toBeUndefined();
+    expect(after.data.artPathKind).toBe("bezier");
+    expect(after.data.pathClosed).toBe(true);
+  }
+
+  it("moveObject moves the path nodes and every other page-space point with the frame", () => {
+    const after = moved(applyPatch(documentWithGraphic(), { op: "moveObject", objectId: "g", x: 35, y: 5 }, { now }));
+    expect(after).toMatchObject({ x: 35, y: 5, width: 40, height: 30 });
+    expectCarriedBy(after, 25, -15);
+  });
+
+  it("a frame-only updateObject that changes x/y moves the drawing too", () => {
+    const after = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 4, y: 26, width: 40, rotation: 30 } }, { now }));
+    expect(after).toMatchObject({ x: 4, y: 26, rotation: 30 });
+    expectCarriedBy(after, -6, 6);
+  });
+
+  it("leaves the drawing as given when the update brings its own data or resizes the frame", () => {
+    const data = { ...graphic().data, pathNodes: [{ point: { x: 1, y: 2 } }] };
+    const withData = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 40, y: 40, data } }, { now }));
+    expect(withData.data.pathNodes).toEqual([{ point: { x: 1, y: 2 } }]);
+    const resized = moved(applyPatch(documentWithGraphic(), { op: "updateObject", objectId: "g", changes: { x: 0, y: 0, width: 80 } }, { now }));
+    expect(resized.data.pathNodes).toEqual(graphic().data.pathNodes);
+    const unmoved = moved(applyPatch(documentWithGraphic(), { op: "moveObject", objectId: "g", x: 10, y: 20 }, { now }));
+    expect(unmoved.data).toEqual(graphic().data);
+  });
+
+  it("moves non-graphic objects by their frame alone, as before", () => {
+    const after = applyPatch(documentWith(1), { op: "moveObject", objectId: "t0", x: 50, y: 60 }, { now });
+    expect(after.pages[0].objects[0]).toMatchObject({ x: 50, y: 60, width: 10, height: 10 });
+  });
+});

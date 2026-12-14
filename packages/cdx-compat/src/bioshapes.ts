@@ -3,12 +3,15 @@ import { PROPS } from "./cdxTags";
 import { cdxmlToCssPx, formatNumber } from "./coordinates";
 import { elementView, type OrderedXmlNode, type OrderedXmlTree } from "./cdxmlXml";
 import { ChemDraftObjectTagPrefix } from "./cdxmlText";
+import { bioshapeOutline, isDrawnBioshapeType, translateBioshapeNodes, type BioshapePathNode, type DrawnBioshapeType } from "./bioshapeGeometry";
 
 /**
  * CDX/CDXML `<bioshape>` objects (object tag 0x8025): biological drawings such as an antibody, a
- * receptor or a ribosome. ChemDraft does not draw them yet; it shows each as a placeholder box and
- * writes its source attributes back on every CDXML and CDX export, so a figure that passes through
- * ChemDraft keeps them. The reader that opens the written file draws its own art for the type.
+ * receptor or a ribosome. ChemDraft draws eight common types with its own outlines
+ * (`bioshapeGeometry.ts`, `DRAWN_BIOSHAPE_TYPES`) as native closed paths; every other type is a
+ * placeholder box. Either way the source attributes are kept and written back on every CDXML and CDX
+ * export, so a figure that passes through ChemDraft keeps them. The reader that opens the written
+ * file draws its own art for the type.
  *
  * Coordinates: the attributes stay in CDXML points as the source file wrote them. The frame
  * (`bioshapeFrame`) is in ChemDraft's page space (CSS px), as every imported object's frame is.
@@ -219,12 +222,37 @@ export function normalizeBioshapeColor(value: unknown): string | undefined {
 }
 
 /**
+ * What a fill or stroke is painted with, read as the renderer reads it: an explicit paint first
+ * (`fillPaint`, `strokePaint`), else the color. "none" is no paint; a color ChemDraft's color setter
+ * accepts is that color ("#rrggbb"); a gradient or other paint a bioshape cannot store is "other";
+ * undefined when neither says anything a bioshape can use (absent, or a color it cannot read).
+ */
+export type BioshapePaint = { kind: "none" } | { kind: "color"; color: string } | { kind: "other" };
+
+export function bioshapePaint(paint: unknown, color: unknown): BioshapePaint | undefined {
+  if (typeof paint === "object" && paint !== null && typeof (paint as Record<string, unknown>).kind === "string") {
+    const { kind, color: paintColor } = paint as Record<string, unknown>;
+    if (kind === "none") return { kind: "none" };
+    if (kind === "solid") {
+      if (typeof paintColor === "string" && paintColor.trim().toLowerCase() === "none") return { kind: "none" };
+      const solid = normalizeBioshapeColor(paintColor);
+      return solid ? { kind: "color", color: solid } : { kind: "other" };
+    }
+    return { kind: "other" };
+  }
+  if (typeof color === "string" && color.trim().toLowerCase() === "none") return { kind: "none" };
+  const hex = normalizeBioshapeColor(color);
+  return hex ? { kind: "color", color: hex } : undefined;
+}
+
+/**
  * The import warning: what the placeholder stands for, and that export writes it back. The exceptions
  * (children a bioshape cannot hold, a type binary CDX cannot store) are each reported by export.
  */
 export function bioshapeImportWarning(sourceFormat: "CDXML" | "CDX", id: string | undefined, attributes: Readonly<Record<string, string>>): string {
   const type = bioshapeType(attributes.BioShapeType);
-  const reason = type.knownName ? "ChemDraft does not draw this bioshape type yet"
+  const reason = isDrawnBioshapeType(type.knownName) ? "the file gives it no box or axes to draw it in"
+    : type.knownName ? "ChemDraft does not draw this bioshape type yet"
     : type.name === undefined || type.description === "no bioshape type" ? "the file names no bioshape type for it"
       : "ChemDraft does not recognize this bioshape type";
   return `${sourceFormat} bioshape ${id ?? "(no id)"} (${type.description}) is shown as a placeholder box; ${reason}; it is saved back when you export CDXML or CDX.`;
@@ -278,4 +306,146 @@ export function bioshapeChildrenForExport(children: OrderedXmlTree): { kept: Ord
     else dropped.push(`<${element.name}>`);
   }
   return { kept, dropped };
+}
+
+/** The import note for a drawn bioshape: the outline is ChemDraft's own, and export writes the bioshape back. */
+export function bioshapeDrawnWarning(sourceFormat: "CDXML" | "CDX", id: string | undefined, attributes: Readonly<Record<string, string>>): string {
+  const type = bioshapeType(attributes.BioShapeType);
+  const angle = readBioshape(attributes).rotationAngle;
+  const unturned = bioshapePlacement(attributes)?.placedBy === "box" && angle !== undefined && normalizeBioshapeRotation(angle) !== 0
+    ? "; its RotationAngle is not applied, since its BoundingBox already gives the area it occupies" : "";
+  return `${sourceFormat} bioshape ${id ?? "(no id)"} (${type.description}) is drawn with ChemDraft's own outline for the type, which other programs may draw differently${unturned}; it is saved back as the same bioshape when you export CDXML or CDX.`;
+}
+
+export interface BioshapePlacement {
+  type: DrawnBioshapeType;
+  /** Page space (CSS px), unrotated: the shape is drawn in it and turned by `rotation` about its centre. */
+  frame: { x: number; y: number; width: number; height: number };
+  /** Degrees, clockwise on the page, in (-180, 180]. */
+  rotation: number;
+  /** The minor axis turns the other way from the major one: the outline is drawn upside down in its frame. */
+  mirrored: boolean;
+  /** Which attributes placed it: the oriented axes, or the BoundingBox. */
+  placedBy: "axes" | "box";
+}
+
+/** Degrees folded into (-180, 180]. */
+export function normalizeBioshapeRotation(degrees: number): number {
+  if (!Number.isFinite(degrees)) return 0;
+  const folded = ((degrees % 360) + 360) % 360;
+  return folded > 180 ? folded - 360 : folded;
+}
+
+/**
+ * Where and how a bioshape of a drawn type is drawn; undefined for a type that is not drawn, or one
+ * whose attributes give no area to draw it in (Head3D and Tail3D alone, p alone, nothing, or a box or
+ * axis under 1 px).
+ *
+ * Oriented axes come first when the file has them (Center3D and MajorAxisEnd3D, with MinorAxisEnd3D
+ * or, without it, a minor axis as long as the major one at right angles to it), since they carry the
+ * orientation: the frame is twice the major axis wide and twice the minor axis (its part at right
+ * angles to the major one) high, centred on Center3D, and turned to the major axis's direction
+ * (RotationAngle, which repeats it, is not read). A minor axis on the other side (counterclockwise of
+ * the major one on the page) mirrors the outline. Otherwise the BoundingBox is the frame, unturned: it
+ * is the area the shape occupies, so a RotationAngle given with a box alone is not applied (it would
+ * turn the shape out of its own box), and the import note says so.
+ */
+export function bioshapePlacement(attributes: Readonly<Record<string, string>>): BioshapePlacement | undefined {
+  const shape = readBioshape(attributes);
+  const type = shape.type.knownName;
+  if (!isDrawnBioshapeType(type)) return undefined;
+  if (shape.center && shape.majorAxisEnd) {
+    const c = shape.center;
+    const major = { x: shape.majorAxisEnd.x - c.x, y: shape.majorAxisEnd.y - c.y };
+    const minor = shape.minorAxisEnd ? { x: shape.minorAxisEnd.x - c.x, y: shape.minorAxisEnd.y - c.y } : { x: -major.y, y: major.x };
+    const majorLength = Math.hypot(major.x, major.y);
+    const cross = major.x * minor.y - major.y * minor.x;
+    const halfWidth = cdxmlToCssPx(majorLength), halfHeight = majorLength > 0 ? cdxmlToCssPx(Math.abs(cross) / majorLength) : 0;
+    if (halfWidth >= 0.5 && halfHeight >= 0.5) {
+      return {
+        type,
+        frame: { x: cdxmlToCssPx(c.x) - halfWidth, y: cdxmlToCssPx(c.y) - halfHeight, width: 2 * halfWidth, height: 2 * halfHeight },
+        rotation: normalizeBioshapeRotation(Math.atan2(major.y, major.x) * 180 / Math.PI),
+        mirrored: cross < 0,
+        placedBy: "axes"
+      };
+    }
+  }
+  if (shape.boundingBox) {
+    const { left, top, right, bottom } = shape.boundingBox;
+    if (cdxmlToCssPx(Math.abs(right - left)) < 1 || cdxmlToCssPx(Math.abs(bottom - top)) < 1) return undefined;
+    return { type, frame: frameFromBounds(left, top, right, bottom), rotation: 0, mirrored: false, placedBy: "box" };
+  }
+  return undefined;
+}
+
+/** A per-type size parameter (CDXML points) in page space, when it is a usable positive number. */
+function sizeParameter(value: string | undefined): number | undefined {
+  const number = optionalNumber(value);
+  return number !== undefined && number > 0 ? cdxmlToCssPx(number) : undefined;
+}
+
+/**
+ * The outline of a placed bioshape as page-space path nodes (closed), in its unrotated frame.
+ * NeckWidth sets an antibody's or receptor's stem; EnzymeReceptorSize the pocket of a receptor or enzyme.
+ */
+export function bioshapePathNodes(placement: BioshapePlacement, attributes: Readonly<Record<string, string>>): BioshapePathNode[] {
+  const { frame } = placement;
+  const nodes = bioshapeOutline(placement.type, {
+    width: frame.width,
+    height: frame.height,
+    neckWidth: sizeParameter(attributes.NeckWidth),
+    pocketWidth: sizeParameter(attributes.EnzymeReceptorSize),
+    mirrored: placement.mirrored
+  });
+  return translateBioshapeNodes(nodes, { x: frame.x, y: frame.y });
+}
+
+/**
+ * Whether `current` is `imported` carried from the frame `from` to the frame `to` (a move or a resize
+ * of the whole shape, each axis scaled on its own), within a thousandth of the frame. False when a
+ * node was edited, added or removed, or the shape flipped.
+ */
+export function bioshapeNodesFollowFrame(
+  current: readonly BioshapePathNode[] | undefined,
+  imported: readonly BioshapePathNode[],
+  from: { x: number; y: number; width: number; height: number },
+  to: { x: number; y: number; width: number; height: number }
+): boolean {
+  if (!current || current.length !== imported.length || from.width <= 0 || from.height <= 0) return false;
+  const sx = to.width / from.width, sy = to.height / from.height;
+  const tolerance = 1e-3 * Math.max(1, to.width, to.height);
+  const same = (actual: Point | undefined, original: Point | undefined) => {
+    if (!actual || !original) return !actual && !original;
+    const x = to.x + (original.x - from.x) * sx, y = to.y + (original.y - from.y) * sy;
+    return Math.abs(actual.x - x) <= tolerance && Math.abs(actual.y - y) <= tolerance;
+  };
+  return current.every((node, index) => same(node.point, imported[index].point)
+    && same(node.inControl, imported[index].inControl) && same(node.outControl, imported[index].outControl));
+}
+
+/** Path nodes read back from stored metadata; undefined unless every node is well formed. */
+export function storedBioshapeNodes(value: unknown): BioshapePathNode[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const point = (candidate: unknown): Point | undefined => {
+    if (typeof candidate !== "object" || candidate === null) return undefined;
+    const { x, y } = candidate as Record<string, unknown>;
+    return typeof x === "number" && Number.isFinite(x) && typeof y === "number" && Number.isFinite(y) ? { x, y } : undefined;
+  };
+  const nodes: BioshapePathNode[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) return undefined;
+    const record = entry as Record<string, unknown>;
+    const at = point(record.point);
+    if (!at) return undefined;
+    const node: BioshapePathNode = { point: at };
+    for (const key of ["inControl", "outControl"] as const) {
+      if (record[key] === undefined) continue;
+      const control = point(record[key]);
+      if (!control) return undefined;
+      node[key] = control;
+    }
+    nodes.push(node);
+  }
+  return nodes;
 }
