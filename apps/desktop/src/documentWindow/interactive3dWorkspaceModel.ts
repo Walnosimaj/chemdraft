@@ -66,8 +66,8 @@ export function interactive3dEnergyLabel(session: Engine3dWorkspaceSessionState)
   const forceField = session.forceField;
   if (forceField) {
     if ((forceField.status as string) === Interactive3dGuardedForceFieldStatus) {
-      // The report's energy belongs to the refused step, and the shape kept (which includes the pull)
-      // was never evaluated, so no number describes the shape on screen: show none. The engine's reason
+      // The report's energy belongs to the refused step, not to the shape kept (which includes the pull),
+      // so no number describes the shape on screen: show none. The engine's reason
       // (forceField.warning) is left out to keep the readout short.
       return `${forceField.name} step refused · energy not shown for this shape`;
     }

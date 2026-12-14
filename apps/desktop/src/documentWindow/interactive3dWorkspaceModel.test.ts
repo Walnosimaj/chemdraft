@@ -32,7 +32,7 @@ function guardedReport(overrides: Partial<Engine3DForceFieldReport> = {}): Engin
 }
 
 describe("interactive3dEnergyLabel", () => {
-  it("shows no energy for a refused (guarded) step, only that the shape was kept and not re-evaluated", () => {
+  it("hides the energy when a step is refused (guarded)", () => {
     const label = interactive3dEnergyLabel(session({ energy: 280.742, forceField: guardedReport() }));
     expect(label).toBe("UFF step refused · energy not shown for this shape");
     expect(label).not.toMatch(/\d/);
