@@ -51,7 +51,7 @@ function mockSidecar(
   let revision = 0;
   // Status and diagnostics are not session commands: they stay on the mocked invoke.
   vi.mocked(invoke).mockImplementation(async name => {
-    if (name === "engine3d_sidecar_status") return { available: true, source: "bundled", logEnabled: false };
+    if (name === "engine3d_status") return { available: true, source: "bundled", logEnabled: false };
     throw new Error(`${name} is a session command: the test transport answers it`);
   });
   setEngine3dTransportForTesting(createEngine3dTestTransport(request => {
