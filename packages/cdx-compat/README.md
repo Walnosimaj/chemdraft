@@ -428,7 +428,7 @@ same offset; a color set in ChemDraft replaces `color` and `bgcolor` through the
 object tags are written among its children; any other child is reported (`cdxml.bioshape_children_not_written`),
 as are a resize or rotation it cannot carry (`cdxml.bioshape_transform_not_written`) and a type binary CDX
 cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
-ChemDraw draws its own art for a written `<bioshape>`.
+another program that opens the file draws its own art for a written `<bioshape>`.
 
 CDXML text and attributes decode decimal and hexadecimal numeric character references and the five
 XML entities once. Named HTML entities remain literal. Text CR and attribute CR/TAB/LF export as
