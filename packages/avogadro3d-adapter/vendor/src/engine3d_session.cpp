@@ -1,24 +1,19 @@
+// The Interactive 3D session: one Engine3dSession per 3D workspace, fed one protocol request line
+// at a time. vendor/cmake compiles it with Emscripten into the WebAssembly module
+// (avogadro3d.wasm) that each Interactive 3D worker runs; vendor/BUILD.md gives the recipe.
 #include <algorithm>
 #include <chrono>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#endif
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#ifdef __EMSCRIPTEN__
 #include <emscripten/bind.h>
-#endif
 
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
 #include <Eigen/Core>
 #include <Eigen/Dense>
 #include <avogadro/calc/energyoptimizer.h>
@@ -26,21 +21,14 @@
 #include <avogadro/core/elements.h>
 #include <avogadro/core/molecule.h>
 #include <avogadro/core/vector.h>
-#endif
 
 namespace {
 
 constexpr int kProtocolVersion = 2;
 
-// The engine identity emitCommit reports. The WebAssembly module and the native helper run the same
-// session code, so only this name and version tell their results apart.
-#ifdef __EMSCRIPTEN__
+// The engine identity emitCommit and buildInfo report.
 constexpr const char kEngineName[] = "avogadro3d-wasm";
 constexpr const char kEngineVersion[] = "engine3d-module-1";
-#else
-constexpr const char kEngineName[] = "avogadro3d-sidecar";
-constexpr const char kEngineVersion[] = "protocol-scout";
-#endif
 
 struct Coordinate {
   double x;
@@ -746,7 +734,6 @@ void removeOptimizerRigidBodyDrift(
   const Coordinate currCentroid = centroidForIndices(coordinates, fitIndices);
   const Coordinate refCentroid = centroidForIndices(reference, fitIndices);
 
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
   if (fitIndices.size() >= 3) {
     Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
     for (const int index : fitIndices) {
@@ -784,7 +771,6 @@ void removeOptimizerRigidBodyDrift(
       coordinate.z = aligned.z();
     }
   } else
-#endif
   {
     const double dx = refCentroid.x - currCentroid.x;
     const double dy = refCentroid.y - currCentroid.y;
@@ -1150,8 +1136,8 @@ void clampDraggedAtomToBondReach(
 }
 
 // Dev/benchmark instrumentation. Off by default so the product pays nothing: timing lines are
-// emitted to stderr (protocol stays on stdout) only when CHEMDRAFT_ENGINE3D_TIMING is set, and
-// the headless smoke sets it. CHEMDRAFT_ENGINE3D_NO_REUSE forces a force-field rebuild per
+// written to the diagnostics stream (takeDiagnostics; never mixed into the protocol lines) only
+// when CHEMDRAFT_ENGINE3D_TIMING is set, and the headless smoke sets it. CHEMDRAFT_ENGINE3D_NO_REUSE forces a force-field rebuild per
 // optimize (the pre-reuse behavior) so the two can be A/B timed.
 //
 // `defaultWhenUnset` lets a flag ship ON as the product default while keeping an explicit
@@ -1190,25 +1176,16 @@ void emitEngine3dTiming(
 class AvogadroMechanics {
 public:
   bool usesAvogadro() const {
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
     return true;
-#else
-    return false;
-#endif
   }
 
   // When disabled, every optimize rebuilds the molecule + force field (pre-reuse behavior).
   // Used only by the benchmark toggle; the product leaves reuse on.
   void setForceFieldReuseEnabled(bool enabled) {
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
     m_reuseForceField = enabled;
-#else
-    (void)enabled;
-#endif
   }
 
   void reset() {
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
     m_state = Avogadro::Calc::OptimizerState{};
     // A new session means new topology; drop the cached molecule + force field so the next
     // optimize rebuilds them (see prepareForceField).
@@ -1216,14 +1193,11 @@ public:
     m_molecule.reset();
     m_forceFieldReady = false;
     m_forceFieldAtomCount = 0;
-#endif
     m_lastReport = notRunForceFieldReport();
   }
 
   void resetOptimizer() {
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
     m_state = Avogadro::Calc::OptimizerState{};
-#endif
   }
 
   const ForceFieldReport& lastReport() const {
@@ -1238,7 +1212,6 @@ public:
       int frozenAtomIndex,
       std::size_t chunkIterations,
       const std::vector<bool>* mobileAtoms = nullptr) {
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
     if (coordinates.size() < 2) {
       m_lastReport = {
           true,
@@ -1334,21 +1307,9 @@ public:
         energy,
         ""};
     return m_lastReport;
-#else
-    (void)elements;
-    (void)bonds;
-    (void)formalCharges;
-    (void)coordinates;
-    (void)frozenAtomIndex;
-    (void)chunkIterations;
-    (void)mobileAtoms;
-    m_lastReport = notRunForceFieldReport();
-    return m_lastReport;
-#endif
   }
 
 private:
-#ifdef CHEMDRAFT_AVOGADRO3D_USE_AVOGADRO_CALC
   // Build the reusable molecule + UFF force field for the current topology. Returns false and
   // sets m_lastReport (leaving the cache empty) when an element is unsupported.
   bool prepareForceField(
@@ -1440,7 +1401,6 @@ private:
   bool m_forceFieldReady = false;
   bool m_reuseForceField = true;
   std::size_t m_forceFieldAtomCount = 0;
-#endif
   ForceFieldReport m_lastReport = notRunForceFieldReport();
 };
 
@@ -1757,11 +1717,9 @@ ForceFieldReport annealedSettle(
   return bestReport;
 }
 
-// One Interactive 3D session: the state the stdin loop used to keep in local variables. The
-// stream handle() writes every line the moment it is emitted (the native helper passes
-// std::cout and std::cerr, so ready and embed still reach the app before the initial
-// relaxation); the string handle() returns one request's whole output for callers with no
-// stream, and takeDiagnostics() hands them the timing text.
+// One Interactive 3D session. The stream handle() writes every line the moment it is emitted; the
+// string handle() the module exports returns one request's whole output, and takeDiagnostics()
+// hands over the timing text.
 class Engine3dSession {
 public:
   // Continuous constrained drag is the product default: preserving FIRE optimizer state across
@@ -2089,29 +2047,15 @@ private:
   std::ostringstream diagnostics_;
 };
 
-#ifdef __EMSCRIPTEN__
 // The module's identity, the same engine object a commit reports, plus the protocol version.
 std::string buildInfo() {
   return std::string("{\"name\":\"") + kEngineName + "\",\"version\":\"" + kEngineVersion +
          "\",\"sourceCommit\":\"" + CHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT +
          "\",\"protocolVersion\":" + std::to_string(kProtocolVersion) + "}";
 }
-#endif
-
-#ifndef __EMSCRIPTEN__
-int runStdio() {
-  Engine3dSession session;
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    session.handle(line, std::cout, std::cerr);
-  }
-  return 0;
-}
-#endif
 
 }  // namespace
 
-#ifdef __EMSCRIPTEN__
 // The WebAssembly module's surface: one session per Engine3dSession, fed one request line at a time.
 EMSCRIPTEN_BINDINGS(avogadro3d_module) {
   emscripten::class_<Engine3dSession>("Engine3dSession")
@@ -2120,21 +2064,4 @@ EMSCRIPTEN_BINDINGS(avogadro3d_module) {
       .function("takeDiagnostics", &Engine3dSession::takeDiagnostics);
   emscripten::function("buildInfo", &buildInfo);
 }
-#endif
 
-#ifndef __EMSCRIPTEN__
-int main(int argc, char** argv) {
-#ifdef _WIN32
-  // The protocol is newline-delimited JSON; text-mode stdio on Windows would turn every "\n" into
-  // "\r\n" (readers cope, but the wire format should be identical on every platform).
-  _setmode(_fileno(stdout), _O_BINARY);
-  _setmode(_fileno(stdin), _O_BINARY);
-#endif
-  if (argc == 2 && std::string(argv[1]) == "--stdio") {
-    return runStdio();
-  }
-
-  std::cerr << "Usage: avogadro3d-sidecar --stdio" << std::endl;
-  return 2;
-}
-#endif

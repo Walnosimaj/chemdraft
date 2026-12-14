@@ -307,8 +307,8 @@ describe("Interactive 3D availability", () => {
   const commands = (sidecar?: Engine3dSidecarStatus, desktop = true) =>
     allShellCommands(createPhase4Document(), undefined, { unavailableCommandIds: sessionUnavailableCommandIds(sidecar, desktop) });
   const sidecar = (available: boolean): Engine3dSidecarStatus => ({
-    available, protocolVersion: 2, source: available ? "bundled" : "missing", envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-    bundledBinaryName: "avogadro3d-sidecar", targetTriple: "x86_64-unknown-linux-gnu"
+    available, protocolVersion: 2, source: available ? "bundled" : "missing",
+    bundledBinaryName: "avogadro3d.wasm", targetTriple: "x86_64-unknown-linux-gnu"
   });
 
   it("stays enabled when the sidecar can run, or while the desktop shell has not answered yet", () => {

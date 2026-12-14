@@ -21,13 +21,6 @@ import type { Engine3dWorkerRequest, Engine3dWorkerResponse } from "./engine3dWa
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const NativeSessionCommands = [
-  "engine3d_sidecar_start_session",
-  "engine3d_sidecar_send_session",
-  "engine3d_sidecar_poll_session",
-  "engine3d_sidecar_stop_session"
-];
-
 const ethanol: MoleculeObject = {
   id: "mol_ethanol", type: "molecule", x: 0, y: 0, width: 52, height: 15, rotation: 0, style: {},
   structureFormat: "molfile-v2000", structure: "",
@@ -50,7 +43,7 @@ function recordInvokes(): string[] {
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async name => {
     names.push(name);
-    return name === "engine3d_sidecar_status"
+    return name === "engine3d_status"
       ? { available: true, source: "bundled", targetTriple: "x86_64-apple-darwin", logEnabled: true }
       : undefined;
   });
@@ -161,8 +154,7 @@ describe("Interactive 3D without the native bridge", () => {
 
     // Status reads and the diagnostic lines that travel on the status command; nothing else.
     expect(names.length).toBeGreaterThan(0);
-    expect(new Set(names)).toEqual(new Set(["engine3d_sidecar_status"]));
-    for (const command of NativeSessionCommands) expect(names).not.toContain(command);
+    expect(names.filter(name => name !== "engine3d_status")).toEqual([]);
   }, 30_000);
 
   it("ends a silent engine at the 12 s deadline with the existing start failure", async () => {

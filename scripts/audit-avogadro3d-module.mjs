@@ -597,7 +597,7 @@ async function audit() {
   ];
   const firstParty = {
     name: "ChemDraft Interactive 3D session code",
-    patterns: [/main\.cpp\.o$/]
+    patterns: [/\/packages\/avogadro3d-adapter\/vendor\/src\/engine3d_session\.cpp\.o$/]
   };
   const required = new Set(["Eigen 5.0.1", "CppNumericalSolvers (cppoptlib)"]);
 

@@ -1,9 +1,9 @@
 # Interactive 3D WebAssembly module — build provenance
 
 `avogadro3d.js` + `avogadro3d.wasm` are ChemDraft's Interactive 3D session code,
-`native/avogadro3d-sidecar/src/main.cpp`, compiled with Emscripten into a single-threaded
-WebAssembly module on avogadrolibs Core and Calc (UFF and its optimizer). The native helper runs
-the same file from stdin; the module exposes the same session as a class:
+`vendor/src/engine3d_session.cpp`, compiled with Emscripten into a single-threaded
+WebAssembly module on avogadrolibs Core and Calc (UFF and its optimizer). The module exposes the
+session as a class:
 
 ```js
 const Module = await initAvogadro3dModule({ wasmBinary });
@@ -15,14 +15,13 @@ JSON.parse(Module.buildInfo());            // {"name":"avogadro3d-wasm","version
 ```
 
 A commit from the module reports engine `avogadro3d-wasm` / `engine3d-module-1` with the pinned
-avogadrolibs commit; the native helper keeps reporting `avogadro3d-sidecar` / `protocol-scout`.
-Under `__EMSCRIPTEN__` only, `main.cpp` adds the bindings and `buildInfo()` and leaves out
-`runStdio`, `main` and the Windows `_setmode` calls; every native byte is unchanged (the
-`native-parity` job proves it).
+avogadrolibs commit. Until 1.2.5 the same file also built a native helper that ran the session
+from stdin; that helper and its native-only code are gone, and the file now holds only what the
+module compiles.
 
 The `wasm-build` job in `.github/workflows/engine3d-module.yml` builds the module and uploads it
-as the `avogadro3d-wasm` workflow artifact. The bytes are committed here; nothing in the app loads
-them yet. A later package loads the module lazily in a worker (AGENTS.md section 13).
+as the `avogadro3d-wasm` workflow artifact. The bytes are committed here, and the app loads the
+module lazily, in a worker per Interactive 3D session (AGENTS.md section 13).
 
 ## Vendored artifact
 
@@ -84,7 +83,7 @@ PINNED_EIGEN_TARBALL_SHA256 = e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56
   image's apt (`ninja-build`) when the image has none.
 
 Nothing is patched, and nothing is fetched by tag or branch: avogadrolibs by commit with no tags
-(as `.github/workflows/linux-sidecar-build.yml` fetches the native helper's), Eigen and CMake as
+(its CMake runs `git describe`, and tags are movable), Eigen and CMake as
 tarballs checked with `sha256sum -c`.
 
 ## Recipe
@@ -203,7 +202,8 @@ would refuse every valid pin.
 ## Reproducibility
 
 Two builds from the same inputs did not always give the same `avogadro3d.wasm`. Experiments found
-`main.cpp.o` and every `wasm-opt` step deterministic, and four avogadrolibs objects (`avogadro/core`
+the session object (then `main.cpp.o`, now `engine3d_session.cpp.o`) and every `wasm-opt` step
+deterministic, and four avogadrolibs objects (`avogadro/core`
 `molecule.cpp.o`, `slaterset.cpp.o`, `internalcoordinates.cpp.o` and `avogadro/calc`
 `energyoptimizer.cpp.o`) compiling to two to four different outputs in six compiles under every
 flag tried. With ASLR disabled for the compiler they compiled to one output: clang's output for
@@ -267,7 +267,7 @@ Link: `-O3 -fwasm-exceptions --bind -sMODULARIZE=1 -sEXPORT_NAME=initAvogadro3dM
   check confirms the kind on every run.
 - **`EIGEN_MPL2_ONLY`.** Eigen is MPL-2.0 apart from a few LGPL modules. The define turns
   including any of them into a compile error, so a module that builds contains only MPL-2.0
-  Eigen code, as in the native helper.
+  Eigen code.
 - **Memory grows up to 2 GB**, like IsoSpec's.
 - **No file system** (`-sFILESYSTEM=0`). The module reads nothing from disk; requests and
   answers are strings.
@@ -276,8 +276,8 @@ Link: `-O3 -fwasm-exceptions --bind -sMODULARIZE=1 -sEXPORT_NAME=initAvogadro3dM
 - `MODULARIZE` + `EXPORT_NAME=initAvogadro3dModule` give it the same loader shape as
   `initRDKitModule` and `initIsoSpecModule`. `ENVIRONMENT=web,worker,node` lets one artifact
   serve the worker and node tests. `EXPORTED_RUNTIME_METHODS=ENV` lets a caller set
-  `CHEMDRAFT_ENGINE3D_*` switches before creating a session, as the native helper reads them
-  from its environment.
+  `CHEMDRAFT_ENGINE3D_*` switches before creating a session: the worker sets the ones the
+  desktop shell found in its own environment (`engine3d_status`).
 - The link needed no `--no-entry`: Emscripten links a module without `main` as it is.
 - `-ffile-prefix-map` keeps checkout paths out of the output. Together with the pinned image
   and sources and ASLR off (see Reproducibility), that lets two builds give the same bytes.

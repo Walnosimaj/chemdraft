@@ -12,13 +12,12 @@ const INTERACTIVE_3D_UNAVAILABLE: ReadonlySet<string> = new Set([structureIntera
  * from toolbars, menus, palettes and the Customize gallery, never shown permanently disabled;
  * `disabledReason` is only for transient, state-dependent unavailability.
  *
- * Interactive 3D needs the 3D sidecar. The shell reports `available: false` only when neither the
- * developer override nor the bundled binary can run (missing, a `binaries/` placeholder, or not
- * executable), and neither changes while the app runs. The browser build has no desktop bridge and
- * so no sidecar at all: it leaves Interactive 3D out from the start. In the desktop build, before
- * the status is known (`undefined`), nothing is removed. Spin 3D does not use the sidecar, so it
- * always stays. The native menu applies the same rule in Rust (`interactive3d_menu_item_shown` in
- * lib.rs).
+ * Interactive 3D runs on the WebAssembly module built into the app. The shell's `engine3d_status`
+ * reports `available: false` only for a build target that leaves it out (aarch64 Linux), which never
+ * changes while the app runs. The browser build has no desktop shell to ask, so it leaves Interactive
+ * 3D out from the start. In the desktop build, before the status is known (`undefined`), nothing is
+ * removed. Spin 3D does not use the 3D engine, so it always stays. The native menu reads the same
+ * Rust rule (`interactive3d_menu_item_shown` in lib.rs, `engine3d_rules.rs`).
  */
 export function sessionUnavailableCommandIds(
   sidecar: Engine3dSidecarStatus | undefined,

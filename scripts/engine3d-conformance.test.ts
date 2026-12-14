@@ -11,7 +11,6 @@ import {
   TRANSCRIPTS,
   compareTranscripts,
   goldenPath,
-  helperFor,
   inputPath,
   largestDifferences,
   measureBounds,
@@ -31,7 +30,8 @@ type Coordinate = { x: number; y: number; z: number };
 
 const b = 0.01;
 const be = 0.001;
-const engine = { name: "avogadro3d-sidecar", version: "protocol-scout", sourceCommit: "abc" };
+// A release native's engine values, as its goldens recorded them.
+const engine = { name: "release-native", version: "protocol-scout", sourceCommit: "abc" };
 
 function forceField(energy: number): Message {
   return { name: "UFF", status: "running", energy, energyUnits: "kJ/mol", avogadroBacked: true };
@@ -41,7 +41,7 @@ function coords(atom1: Coordinate = { x: 0, y: 0, z: 0 }): Record<string, Coordi
   return { atom_1: atom1, atom_2: { x: 1.5, y: 0.25, z: -0.5 } };
 }
 
-/** A small transcript shaped like the helper's: responses, events, an error and a commit. */
+/** A small transcript shaped like an engine's: responses, events, an error and a commit. */
 function crafted(): Message[] {
   const envelope = { protocolVersion: 2, sessionId: "engine3d-session-1" };
   return [
@@ -183,14 +183,6 @@ describe("transcript comparison", () => {
   it("formats energies through the app's own label: 3 decimals", () => {
     expect(interactive3dEnergyLabel(session(12.3451))).toBe(interactive3dEnergyLabel(session(12.3454)));
     expect(interactive3dEnergyLabel(session(12.3451))).not.toBe(interactive3dEnergyLabel(session(12.3461)));
-  });
-
-  it("names the committed helper for each platform, which is always passed in", () => {
-    expect(helperFor("darwin", "arm64")).toBe("aarch64-apple-darwin");
-    expect(helperFor("darwin", "x64")).toBe("x86_64-apple-darwin");
-    expect(helperFor("win32", "x64")).toBe("x86_64-pc-windows-msvc");
-    expect(helperFor("linux", "x64")).toBe("x86_64-unknown-linux-gnu");
-    expect(() => helperFor("linux", "arm64")).toThrow("No committed 3D helper for linux/arm64.");
   });
 
   it("measures the largest per-atom distance and energy difference", () => {
@@ -358,7 +350,7 @@ describe("transcript inputs", () => {
     }
   });
 
-  it("judges each drag frame of a stereo pull against frame 0 from the helper's JSON lines", () => {
+  it("judges each drag frame of a stereo pull against frame 0 from the engine's JSON lines", () => {
     const frame = (requestId: string, reason: string, n3: Coordinate) => JSON.stringify({
       requestId, type: "event", eventType: "coordinatesChanged", reason,
       coords3dByAtomId: { c: { x: 0, y: 0, z: 0 }, n1: { x: 1, y: 1, z: 1 }, n2: { x: 1, y: -1, z: -1 }, n3 }

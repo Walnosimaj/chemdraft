@@ -13,6 +13,7 @@ mod clipboard_limits;
 mod dialog_windows;
 mod document_session;
 mod download_diagnosis;
+mod engine3d_rules;
 mod export;
 mod external_tools;
 mod file_drop;
@@ -82,13 +83,12 @@ use clipboard_images::{ClipboardImageItem, SkippedClipboardImageItem};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-        Arc, Mutex,
+        Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -142,7 +142,7 @@ mod document_window_tests {
     }
 }
 
-/// Helper processes (the Engine 3D sidecar, OPSIN's JVM) are console programs. Spawned from a
+/// Helper processes (OPSIN's JVM among them) are console programs. Spawned from a
 /// GUI-subsystem app on Windows, each would flash a console window; CREATE_NO_WINDOW suppresses it.
 /// A no-op elsewhere.
 pub(crate) trait WithoutConsoleWindow {
@@ -228,20 +228,10 @@ const PLUGIN_COMMAND_PREFIX: &str = "plugin.";
 const AGENT_BRIDGE_ENV_VAR: &str = "CHEMDRAFT_AGENT_BRIDGE";
 const AGENT_BRIDGE_CLI_ARG: &str = "--chemdraft-agent-bridge";
 const ENGINE3D_PROTOCOL_VERSION: u32 = 2;
-const ENGINE3D_SIDECAR_BASENAME: &str = "avogadro3d-sidecar";
 const STRUCTURE_INTERACTIVE3D_COMMAND_ID: &str = "structure.openInteractive3d";
-const ENGINE3D_SIDECAR_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_SIDECAR";
 /// `CHEMDRAFT_ENGINE3D_LOG=1` turns on the Interactive 3D diagnostic on stderr (`engine3d_log`).
 /// Off by default, and the same on every platform.
 const ENGINE3D_LOG_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_LOG";
-const ENGINE3D_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-const ENGINE3D_MAX_BATCH_LINES: usize = 128;
-const ENGINE3D_SESSION_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
-const ENGINE3D_SESSION_OUTPUT_QUIET: Duration = Duration::from_millis(20);
-// A poll that finds nothing buffered returns after this instead of blocking the full output
-// timeout, so idle client polling never ties up a worker thread (or a session lock) for 250ms.
-const ENGINE3D_SESSION_POLL_EMPTY_TIMEOUT: Duration = Duration::from_millis(30);
-static ENGINE3D_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Set once app exit begins. Quit teardown destroys every palette window; without this guard those
 /// Destroyed events would be recorded as user closes (visible: false) and clobber the saved
 /// open-palette set that the next launch restores.
@@ -619,7 +609,7 @@ impl<R: Runtime> QuitHost for tauri::AppHandle<R> {
     /// decided, and nothing else waits for exit: updates install when accepted, frames and plugin
     /// storage are written as they change, there is no log to flush. Only the OCSR engine's
     /// children outlive a process (their own process group, no job object), so they are killed
-    /// first; interactive 3D sidecars end with their stdin, as they do at a normal exit.
+    /// first.
     #[cfg(windows)]
     fn force_exit(&self, waited: Duration, reason: QuitReason) {
         eprintln!("{}", forced_exit_message(reason, waited));
@@ -1271,28 +1261,11 @@ impl PendingOpenDocument {
 }
 
 #[derive(Default)]
-struct Engine3dSidecarSessions {
-    // Each session is behind its own Arc<Mutex>, so the map lock is only held for the brief
-    // lookup + clone — never across the (up to 250ms) output wait. That keeps start/stop and
-    // other sessions from serializing behind one session's blocking collect.
-    sessions: Mutex<HashMap<String, Arc<Mutex<Engine3dManagedSession>>>>,
-}
-
-#[derive(Default)]
 struct ToolsetWindowDirectory {
     // Palette window LABEL -> real toolset id. The label is lossy (non-alphanumerics collapse to
     // '-'), so it can't be reversed by parsing — we record the mapping when the window is created.
     // This lets label->id resolution and window enumeration stop scanning the manifest.
     labels: Mutex<HashMap<String, String>>,
-}
-
-struct Engine3dManagedSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout_rx: Receiver<String>,
-    stderr_rx: Receiver<String>,
-    /// The diagnostic reports the process's exit once, not on every later poll.
-    exit_logged: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1329,28 +1302,17 @@ struct AgentBridgeStatus {
     cli_arg: String,
 }
 
+/// The shell's answer to `engine3d_status`: whether this build offers Interactive 3D, the protocol
+/// it speaks, the build target, whether the diagnostic is on, and the engine switches set in the
+/// shell's environment (verbatim; unset ones are left out so the engine's defaults apply).
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Engine3dSidecarStatus {
+struct Engine3dStatus {
     available: bool,
     protocol_version: u32,
-    source: String,
-    env_var: String,
-    env_override_path: Option<String>,
-    resolved_path: Option<String>,
-    bundled_binary_name: String,
     target_triple: String,
     log_enabled: bool,
-}
-
-#[derive(Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Engine3dSidecarSessionOutput {
-    process_session_id: String,
-    stdout_lines: Vec<String>,
-    stderr: String,
-    exited: bool,
-    exit_code: Option<i32>,
+    switches: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -1509,7 +1471,6 @@ pub fn run() {
         .manage(canvas_context_menu::PopupState::default())
         .manage(panel_window::PanelFocusState::default())
         .manage(panel_full_size::State::default())
-        .manage(Engine3dSidecarSessions::default())
         .manage(ocsr_engine::OcsrEngineState::default())
         .manage(external_tools::ExternalToolsState::default())
         .manage(app_handoff::State::default())
@@ -2099,11 +2060,7 @@ pub fn run() {
             screen_capture::relaunch_app,
             screen_capture::retain_recognition_screen_capture,
             screen_capture::reveal_recognition_screen_captures,
-            engine3d_sidecar_status,
-            engine3d_sidecar_start_session,
-            engine3d_sidecar_send_session,
-            engine3d_sidecar_poll_session,
-            engine3d_sidecar_stop_session,
+            engine3d_status,
             take_pending_open_document,
             export::rasterize_svg,
             fonts::list_system_fonts
@@ -9763,93 +9720,26 @@ fn agent_bridge_flag_enabled(value: Option<&str>) -> bool {
 /// press on the 3D view was routed). It rides on this command because the app's command set is fixed
 /// by its ACL; the webview sends it only when the status said the log is on.
 #[tauri::command]
-fn engine3d_sidecar_status(diagnostic: Option<String>) -> Engine3dSidecarStatus {
+fn engine3d_status(diagnostic: Option<String>) -> Engine3dStatus {
     if let Some(line) = diagnostic {
         engine3d_log(format_args!("webview: {}", engine3d_log_text(&line)));
     }
-    engine3d_sidecar_status_from(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
-}
-
-#[tauri::command]
-fn engine3d_sidecar_start_session(
-    lines: Vec<String>,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let lines = normalize_engine3d_protocol_lines(lines, true)?;
-    let (path, _) = resolve_engine3d_sidecar(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
-        .ok_or_else(|| {
-            format!(
-                "Interactive 3D sidecar is not configured. Set {ENGINE3D_SIDECAR_ENV_VAR} to a sidecar executable or bundle {}.",
-                engine3d_bundled_binary_name()
-            )
-        })?;
-
-    start_engine3d_sidecar_session_from_path(&path, &lines, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_send_session(
-    process_session_id: String,
-    lines: Vec<String>,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let lines = normalize_engine3d_protocol_lines(lines, false)?;
-    send_engine3d_sidecar_session_lines(&process_session_id, &lines, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_poll_session(
-    process_session_id: String,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    poll_engine3d_sidecar_session(&process_session_id, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_stop_session(
-    process_session_id: String,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    stop_engine3d_sidecar_session(&process_session_id, &sessions)
-}
-
-/// Interactive 3D needs the 3D sidecar. A build where neither the override nor the bundled binary
-/// can run (missing, a `binaries/` placeholder, or not executable) cannot gain one while it runs,
-/// so the Structure menu leaves the item out for the session instead of showing it disabled
-/// (AGENTS.md §10). The webview applies the same rule to toolbars and the gallery
-/// (`sessionUnavailableCommandIds`).
-fn interactive3d_menu_item_shown() -> bool {
-    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHOWN.get_or_init(|| engine3d_sidecar_status(None).available)
-}
-
-fn engine3d_sidecar_status_from(env_override: Option<String>) -> Engine3dSidecarStatus {
-    let executable = std::env::current_exe().ok();
-    engine3d_sidecar_status_in(env_override, executable.as_deref().and_then(Path::parent))
-}
-
-/// The status for a sidecar resolved against `executable_dir`. The source comes from the branch
-/// that chose the path: an override that cannot run falls back to the bundled sidecar, and the
-/// status then says "bundled", not "environment".
-fn engine3d_sidecar_status_in(
-    env_override: Option<String>,
-    executable_dir: Option<&Path>,
-) -> Engine3dSidecarStatus {
-    let resolved = resolve_engine3d_sidecar_in(env_override.clone(), executable_dir);
-    let source = resolved.as_ref().map_or("missing", |(_, source)| *source);
-    let resolved_path = resolved.map(|(path, _)| path);
-
-    Engine3dSidecarStatus {
-        available: resolved_path.is_some(),
+    let target_triple = engine3d_target_triple();
+    Engine3dStatus {
+        available: engine3d_rules::interactive3d_available_for_target(target_triple),
         protocol_version: ENGINE3D_PROTOCOL_VERSION,
-        source: source.to_string(),
-        env_var: ENGINE3D_SIDECAR_ENV_VAR.to_string(),
-        env_override_path: env_override,
-        resolved_path: resolved_path.map(|path| path.to_string_lossy().to_string()),
-        bundled_binary_name: engine3d_bundled_binary_name(),
-        target_triple: engine3d_target_triple().to_string(),
+        target_triple: target_triple.to_string(),
         log_enabled: engine3d_log_enabled(),
+        switches: engine3d_rules::engine3d_switches_from(|name| std::env::var(name).ok()),
     }
+}
+
+/// Interactive 3D runs on the built-in WebAssembly module, offered on every build target but the
+/// ones `interactive3d_available_for_target` leaves out. Such a build cannot gain it while it runs,
+/// so the Structure menu leaves the item out instead of showing it disabled (AGENTS.md §10). The
+/// webview applies the same answer to toolbars and the gallery (`sessionUnavailableCommandIds`).
+fn interactive3d_menu_item_shown() -> bool {
+    engine3d_rules::interactive3d_available_for_target(engine3d_target_triple())
 }
 
 fn engine3d_log_enabled() -> bool {
@@ -9863,61 +9753,15 @@ fn engine3d_log_flag_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-/// One line of the opt-in Interactive 3D diagnostic: every sidecar start, exit and stop, the kind of
-/// every protocol message in each direction (`engine3d_protocol_line_summary`), the sidecar's own
-/// stderr, and the webview's phases and press routing. The tester reads it to tell "no input reached
-/// the 3D view" from "the sidecar never answered" from "the answer never reached the view".
+/// One line of the opt-in Interactive 3D diagnostic: the webview's session phases and press
+/// routing, sent on `engine3d_status`. The tester reads it to tell "no input reached the 3D view"
+/// from "the engine never answered" from "the answer never reached the view".
 ///
-/// Best effort: `eprintln!` panics when stderr rejects the write, which could interrupt a session
-/// start after the child spawned, or poison the session lock mid-send so stop could not clean up.
+/// Best effort: `eprintln!` panics when stderr rejects the write, which would fail the command.
 fn engine3d_log(message: std::fmt::Arguments<'_>) {
     if engine3d_log_enabled() {
         let _ = writeln!(std::io::stderr(), "[engine3d] {message}");
     }
-}
-
-fn engine3d_log_lines(process_session_id: &str, direction: &str, lines: &[String]) {
-    if !engine3d_log_enabled() {
-        return;
-    }
-    for line in lines {
-        engine3d_log(format_args!(
-            "{process_session_id} {direction} {}",
-            engine3d_protocol_line_summary(line)
-        ));
-    }
-}
-
-/// A protocol line as its type and the fields that say what happened (event type, ok/error, reason,
-/// error text, request id), never its payload: coordinates and molfiles would bury the sequence.
-/// Every field is untrusted text: a decoded `\n` in any of them must not start a second log line.
-fn engine3d_protocol_line_summary(line: &str) -> String {
-    let Ok(serde_json::Value::Object(message)) = serde_json::from_str::<serde_json::Value>(line)
-    else {
-        return format!("unparsed line ({} bytes)", line.len());
-    };
-    let raw = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
-    let text = |key: &str| raw(key).map(engine3d_log_field);
-    let mut summary = text("type").unwrap_or_else(|| "untyped".to_string());
-    if let Some(event_type) = text("eventType") {
-        summary.push(' ');
-        summary.push_str(&event_type);
-    }
-    match message.get("ok").and_then(serde_json::Value::as_bool) {
-        Some(true) => summary.push_str(" ok"),
-        Some(false) => summary.push_str(" failed"),
-        None => {}
-    }
-    if let Some(reason) = text("reason") {
-        summary.push_str(&format!(" reason={reason}"));
-    }
-    if let Some(error) = raw("error").or_else(|| raw("message")) {
-        summary.push_str(&format!(": {}", engine3d_log_text(error)));
-    }
-    if let Some(request_id) = text("requestId") {
-        summary.push_str(&format!(" ({request_id})"));
-    }
-    summary
 }
 
 /// Untrusted text for one log line: control characters become spaces and it stops at 300 chars.
@@ -9925,459 +9769,11 @@ fn engine3d_log_text(text: &str) -> String {
     engine3d_log_bounded(text, 300)
 }
 
-/// A protocol identifier (type, event type, reason, request id) for one log line: control
-/// characters become spaces and it stops at 80 chars, so metadata cannot bury the sequence.
-fn engine3d_log_field(text: &str) -> String {
-    engine3d_log_bounded(text, 80)
-}
-
 fn engine3d_log_bounded(text: &str, limit: usize) -> String {
     text.chars()
         .take(limit)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
-}
-
-fn normalize_engine3d_protocol_lines(
-    lines: Vec<String>,
-    allow_empty: bool,
-) -> Result<Vec<String>, String> {
-    if lines.is_empty() && !allow_empty {
-        return Err("Interactive 3D protocol batch cannot be empty.".to_string());
-    }
-    if lines.len() > ENGINE3D_MAX_BATCH_LINES {
-        return Err(format!(
-            "Interactive 3D protocol batch cannot exceed {ENGINE3D_MAX_BATCH_LINES} messages."
-        ));
-    }
-
-    lines
-        .into_iter()
-        .map(|line| {
-            if line.contains('\n') || line.contains('\r') {
-                return Err(
-                    "Interactive 3D protocol messages must be one JSON object per line."
-                        .to_string(),
-                );
-            }
-            if line.len() > ENGINE3D_MAX_MESSAGE_BYTES {
-                return Err(format!(
-                    "Interactive 3D protocol message exceeds {ENGINE3D_MAX_MESSAGE_BYTES} bytes."
-                ));
-            }
-            Ok(line)
-        })
-        .collect()
-}
-
-/// The sidecar to start and where it came from (`"environment"` or `"bundled"`).
-fn resolve_engine3d_sidecar(env_override: Option<String>) -> Option<(PathBuf, &'static str)> {
-    let executable = std::env::current_exe().ok();
-    resolve_engine3d_sidecar_in(env_override, executable.as_deref().and_then(Path::parent))
-}
-
-fn resolve_engine3d_sidecar_in(
-    env_override: Option<String>,
-    executable_dir: Option<&Path>,
-) -> Option<(PathBuf, &'static str)> {
-    // Development / explicit override: an absolute path to a locally built sidecar wins.
-    if let Some(path) = env_override {
-        let candidate = PathBuf::from(path.trim());
-        #[cfg(target_os = "linux")]
-        let candidate = linux_startup::user_path(&candidate).into_owned();
-        if is_runnable_sidecar(&candidate) {
-            return Some((candidate, "environment"));
-        }
-    }
-    // Packaged app: Tauri bundles the `externalBin` sidecar (target-triple suffix stripped) next to
-    // the main executable. Resolve it there so a normally launched bundle finds its sidecar instead
-    // of reporting Interactive 3D unavailable when the env override is unset.
-    let executable_dir = executable_dir?;
-    let sidecar_name = if cfg!(windows) {
-        "avogadro3d-sidecar.exe"
-    } else {
-        "avogadro3d-sidecar"
-    };
-    let bundled = executable_dir.join(sidecar_name);
-    is_runnable_sidecar(&bundled).then_some((bundled, "bundled"))
-}
-
-/// Marker text every `binaries/` placeholder carries (see binaries/README.md).
-const SIDECAR_PLACEHOLDER_MARKER: &[u8] = b"avogadro3d-sidecar placeholder";
-
-/// A file that can actually be started as the sidecar. The `binaries/` placeholders for targets
-/// without a real build (Linux) are small `#!/bin/sh … exit 2` scripts: `is_file`
-/// accepted them, so status said "bundled" and every session failed when the script exited. They
-/// are recognised by their marker on every platform; Windows additionally requires a PE image
-/// (a text placeholder there failed to start with OS error 193). On macOS and Linux ChemDraft must
-/// be allowed to execute the file (`access(X_OK)`, which applies the owner, group or other bits
-/// that fit this process, and ACLs): a non-executable override used to pass, win over a working
-/// bundled sidecar, and fail every session with "permission denied".
-fn is_runnable_sidecar(path: &Path) -> bool {
-    if !path.is_file() || is_sidecar_placeholder(path) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        is_pe_image(path)
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
-            // SAFETY: `path` is a NUL-terminated string that outlives the call; access only
-            // reads it.
-            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
-        })
-    }
-}
-
-fn is_sidecar_placeholder(path: &Path) -> bool {
-    let mut head = Vec::with_capacity(512);
-    let read = fs::File::open(path).and_then(|file| file.take(512).read_to_end(&mut head));
-    read.is_ok()
-        && head
-            .windows(SIDECAR_PLACEHOLDER_MARKER.len())
-            .any(|window| window == SIDECAR_PLACEHOLDER_MARKER)
-}
-
-/// `MZ` DOS header whose e_lfanew (offset 0x3C) points at a `PE\0\0` signature. Reads only those
-/// bytes — the real sidecar is a megabyte, and status is checked on every Interactive 3D start.
-#[cfg(windows)]
-fn is_pe_image(path: &Path) -> bool {
-    use std::io::{Seek, SeekFrom};
-
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 0x40];
-    if file.read_exact(&mut header).is_err() || &header[..2] != b"MZ" {
-        return false;
-    }
-    let offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]);
-    let mut signature = [0u8; 4];
-    file.seek(SeekFrom::Start(u64::from(offset))).is_ok()
-        && file.read_exact(&mut signature).is_ok()
-        && &signature == b"PE\0\0"
-}
-
-fn start_engine3d_sidecar_session_from_path(
-    path: &Path,
-    lines: &[String],
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    stop_all_engine3d_sidecar_sessions(sessions)?;
-
-    let process_session_id = format!(
-        "engine3d-sidecar-{}-{}",
-        std::process::id(),
-        ENGINE3D_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut child = child_command(path)
-        .arg("--stdio")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .without_console_window()
-        .spawn()
-        .map_err(|error| {
-            engine3d_log(format_args!(
-                "{process_session_id} could not start {}: {error}",
-                path.display()
-            ));
-            format!("Could not start interactive 3D sidecar: {error}")
-        })?;
-    engine3d_log(format_args!(
-        "{process_session_id} started {} (pid {})",
-        path.display(),
-        child.id()
-    ));
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Interactive 3D sidecar stdout is not available.".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Interactive 3D sidecar stderr is not available.".to_string())?;
-    let mut session = Engine3dManagedSession {
-        stdin: child.stdin.take(),
-        child,
-        stdout_rx: spawn_engine3d_line_reader(stdout),
-        stderr_rx: spawn_engine3d_line_reader(stderr),
-        exit_logged: false,
-    };
-
-    write_engine3d_protocol_lines(&process_session_id, &mut session, lines)?;
-    let mut output = collect_engine3d_session_output(
-        &process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    );
-    let mut guard = sessions
-        .sessions
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    guard.insert(process_session_id.clone(), Arc::new(Mutex::new(session)));
-    output.process_session_id = process_session_id;
-    Ok(output)
-}
-
-fn stop_all_engine3d_sidecar_sessions(sessions: &Engine3dSidecarSessions) -> Result<(), String> {
-    let process_session_ids = {
-        let guard = sessions
-            .sessions
-            .lock()
-            .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-        guard.keys().cloned().collect::<Vec<_>>()
-    };
-
-    for process_session_id in process_session_ids {
-        let _ = stop_engine3d_sidecar_session(&process_session_id, sessions);
-    }
-
-    Ok(())
-}
-
-/// Look up a session handle, holding the map lock only long enough to clone the Arc.
-fn engine3d_session_handle(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Arc<Mutex<Engine3dManagedSession>>, String> {
-    let guard = sessions
-        .sessions
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    guard
-        .get(process_session_id)
-        .cloned()
-        .ok_or_else(|| "Interactive 3D sidecar session is not active.".to_string())
-}
-
-fn send_engine3d_sidecar_session_lines(
-    process_session_id: &str,
-    lines: &[String],
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = engine3d_session_handle(process_session_id, sessions)?;
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    write_engine3d_protocol_lines(process_session_id, &mut session, lines)?;
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    ))
-}
-
-fn poll_engine3d_sidecar_session(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = engine3d_session_handle(process_session_id, sessions)?;
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    // A poll only drains what is already buffered, so return quickly when nothing is waiting
-    // instead of blocking the full output timeout on an idle session.
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_POLL_EMPTY_TIMEOUT,
-    ))
-}
-
-fn stop_engine3d_sidecar_session(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = {
-        let mut guard = sessions
-            .sessions
-            .lock()
-            .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-        guard
-            .remove(process_session_id)
-            .ok_or_else(|| "Interactive 3D sidecar session is not active.".to_string())?
-    };
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    engine3d_log(format_args!("{process_session_id} stopping"));
-    drop(session.stdin.take());
-    let graceful_started = Instant::now();
-    loop {
-        if session
-            .child
-            .try_wait()
-            .map_err(|error| format!("Could not poll interactive 3D sidecar: {error}"))?
-            .is_some()
-        {
-            break;
-        }
-        if graceful_started.elapsed() >= ENGINE3D_SESSION_OUTPUT_TIMEOUT {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    if session
-        .child
-        .try_wait()
-        .map_err(|error| format!("Could not poll interactive 3D sidecar: {error}"))?
-        .is_none()
-    {
-        engine3d_log(format_args!(
-            "{process_session_id} did not exit after stdin closed; killing it"
-        ));
-        let _ = session.child.kill();
-    }
-    let _ = session.child.wait();
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    ))
-}
-
-fn write_engine3d_protocol_lines(
-    process_session_id: &str,
-    session: &mut Engine3dManagedSession,
-    lines: &[String],
-) -> Result<(), String> {
-    let Some(stdin) = session.stdin.as_mut() else {
-        engine3d_log(format_args!(
-            "{process_session_id} -> not sent: stdin is not available"
-        ));
-        return Err("Interactive 3D sidecar stdin is not available.".to_string());
-    };
-    // Each line is traced only once its newline is written, so a pipe that closes mid-batch never
-    // shows the unwritten lines as sent.
-    for line in lines {
-        if let Err(error) = stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-        {
-            engine3d_log(format_args!(
-                "{process_session_id} -> write failed: {} ({error})",
-                engine3d_protocol_line_summary(line)
-            ));
-            return Err(format!("Could not write interactive 3D protocol: {error}"));
-        }
-        engine3d_log_lines(process_session_id, "->", std::slice::from_ref(line));
-    }
-    stdin.flush().map_err(|error| {
-        engine3d_log(format_args!(
-            "{process_session_id} -> flush failed ({error})"
-        ));
-        format!("Could not flush interactive 3D protocol: {error}")
-    })
-}
-
-fn collect_engine3d_session_output(
-    process_session_id: &str,
-    session: &mut Engine3dManagedSession,
-    timeout: Duration,
-    empty_timeout: Duration,
-) -> Engine3dSidecarSessionOutput {
-    let started = Instant::now();
-    let mut last_output = started;
-    let mut saw_output = false;
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
-
-    loop {
-        let mut drained = false;
-        drained |= drain_engine3d_receiver(&session.stdout_rx, &mut stdout_lines);
-        drained |= drain_engine3d_receiver(&session.stderr_rx, &mut stderr_lines);
-        if drained {
-            saw_output = true;
-            last_output = Instant::now();
-        }
-        if saw_output {
-            // Output is flowing: return once it has been quiet briefly (a coalesced batch).
-            if last_output.elapsed() >= ENGINE3D_SESSION_OUTPUT_QUIET {
-                break;
-            }
-        } else if started.elapsed() >= empty_timeout {
-            // Nothing has arrived yet: give up early rather than blocking the full timeout.
-            break;
-        }
-        if started.elapsed() >= timeout {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let status = session.child.try_wait().ok().flatten();
-    let exited = status.is_some();
-    let exit_code = status.and_then(|status| status.code());
-    engine3d_log_lines(process_session_id, "<-", &stdout_lines);
-    for line in &stderr_lines {
-        engine3d_log(format_args!(
-            "{process_session_id} stderr: {}",
-            engine3d_log_text(line)
-        ));
-    }
-    if let Some(status) = status.filter(|_| !session.exit_logged) {
-        session.exit_logged = true;
-        engine3d_log(format_args!("{process_session_id} exited ({status})"));
-    }
-
-    Engine3dSidecarSessionOutput {
-        process_session_id: process_session_id.to_string(),
-        stdout_lines,
-        stderr: stderr_lines.join("\n"),
-        exited,
-        exit_code,
-    }
-}
-
-fn drain_engine3d_receiver(receiver: &Receiver<String>, lines: &mut Vec<String>) -> bool {
-    let mut drained = false;
-    loop {
-        match receiver.try_recv() {
-            Ok(line) => {
-                lines.push(line);
-                drained = true;
-            }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return drained,
-        }
-    }
-}
-
-fn spawn_engine3d_line_reader<R>(pipe: R) -> Receiver<String>
-where
-    R: Read + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn engine3d_bundled_binary_name() -> String {
-    let stem = format!("{}-{}", ENGINE3D_SIDECAR_BASENAME, engine3d_target_triple());
-    if cfg!(target_os = "windows") {
-        format!("{stem}.exe")
-    } else {
-        stem
-    }
 }
 
 fn engine3d_target_triple() -> &'static str {
@@ -15499,6 +14895,7 @@ fn find_menu_item_by_id<R: Runtime>(
 mod tests {
 
     use super::*;
+    use std::sync::{mpsc, Arc};
 
     #[test]
     fn the_native_menu_has_one_shortcut_set() {
@@ -16240,58 +15637,6 @@ mod tests {
             [dir.join("first.chemdraft"), dir.join(second), third]
         );
         fs::remove_dir_all(dir).expect("cleanup");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn sidecar_placeholders_are_not_runnable_on_windows() {
-        let dir = std::env::temp_dir().join(format!("chemdraft-sidecar-pe-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let placeholder = dir.join("placeholder.exe");
-        fs::write(&placeholder, "ChemDraft avogadro3d-sidecar placeholder.").expect("placeholder");
-        let mut pe = vec![0u8; 0x80];
-        pe[..2].copy_from_slice(b"MZ");
-        pe[0x3c] = 0x40;
-        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        let image = dir.join("image.exe");
-        fs::write(&image, &pe).expect("image");
-
-        assert!(!is_runnable_sidecar(&placeholder));
-        assert!(is_runnable_sidecar(&image));
-        assert!(!is_runnable_sidecar(&dir.join("missing.exe")));
-        assert!(is_runnable_sidecar(
-            &std::env::current_exe().expect("test exe")
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn committed_sidecar_placeholders_are_never_runnable() {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let binaries = manifest.join("binaries");
-        let placeholder = binaries.join("avogadro3d-sidecar-aarch64-unknown-linux-gnu");
-        assert!(is_sidecar_placeholder(&placeholder));
-        assert!(!is_runnable_sidecar(&placeholder));
-        // The x86_64 Linux sidecar is a placeholder exactly until a maintainer commits the build
-        // pinned in scripts/engine3d-sidecar-linux.json.
-        let pin: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(manifest.join("../../../scripts/engine3d-sidecar-linux.json"))
-                .expect("Linux sidecar pin"),
-        )
-        .expect("Linux sidecar pin JSON");
-        let pending = pin["sha256"] == "PENDING-MAINTAINER-COMMIT";
-        let linux = binaries.join("avogadro3d-sidecar-x86_64-unknown-linux-gnu");
-        assert_eq!(is_sidecar_placeholder(&linux), pending);
-        // Windows also requires a PE image, which an ELF is not.
-        assert_eq!(is_runnable_sidecar(&linux), !pending && !cfg!(windows));
-        for real in [
-            "avogadro3d-sidecar-aarch64-apple-darwin",
-            "avogadro3d-sidecar-x86_64-apple-darwin",
-            "avogadro3d-sidecar-x86_64-pc-windows-msvc.exe",
-        ] {
-            assert!(!is_sidecar_placeholder(&binaries.join(real)), "{real}");
-        }
     }
 
     #[test]
@@ -21228,19 +20573,23 @@ mod tests {
             .pointer("/permissions")
             .and_then(serde_json::Value::as_array)
             .expect("default capability should declare permissions");
+        let granted = |expected: &str| {
+            permissions.iter().any(|permission| {
+                permission
+                    .as_str()
+                    .is_some_and(|permission| permission == expected)
+            })
+        };
 
-        for expected_permission in [
+        expect_true(granted("allow-engine3d-status"));
+        for removed in [
             "allow-engine3d-sidecar-status",
             "allow-engine3d-sidecar-start-session",
             "allow-engine3d-sidecar-send-session",
             "allow-engine3d-sidecar-poll-session",
             "allow-engine3d-sidecar-stop-session",
         ] {
-            expect_true(permissions.iter().any(|permission| {
-                permission
-                    .as_str()
-                    .is_some_and(|permission| permission == expected_permission)
-            }));
+            expect_false(granted(removed));
         }
         expect_false(permissions.iter().any(|permission| {
             permission
@@ -21324,25 +20673,6 @@ mod tests {
     }
 
     #[test]
-    fn bundle_config_declares_target_triple_sidecar_basename() {
-        let config = include_str!("../tauri.conf.json");
-        let parsed: serde_json::Value =
-            serde_json::from_str(config).expect("tauri config should parse");
-        let external_bins = parsed
-            .pointer("/bundle/externalBin")
-            .and_then(serde_json::Value::as_array)
-            .expect("bundle.externalBin should exist");
-
-        expect_true(external_bins.iter().any(|entry| {
-            entry
-                .as_str()
-                .is_some_and(|entry| entry == "binaries/avogadro3d-sidecar")
-        }));
-        expect_true(engine3d_bundled_binary_name().starts_with(ENGINE3D_SIDECAR_BASENAME));
-        expect_true(engine3d_bundled_binary_name().contains(engine3d_target_triple()));
-    }
-
-    #[test]
     fn open_document_rejects_oversized_file() {
         let path =
             std::env::temp_dir().join(format!("chemdraft-open-oversized-{}", std::process::id()));
@@ -21391,33 +20721,6 @@ mod tests {
     fn structure_menu_commands_are_routed() {
         expect_true(is_routed_menu_command("structure.cleanup2d"));
         expect_true(is_routed_menu_command("structure.openInteractive3d"));
-    }
-
-    #[test]
-    fn interactive3d_menu_item_is_omitted_without_a_runnable_sidecar() {
-        // Built only when the sidecar can run: never a permanently disabled item (AGENTS.md §10).
-        let source = include_str!("lib.rs");
-        let structure = source
-            .split("let structure_menu = Submenu::with_id_and_items(")
-            .nth(1)
-            .unwrap()
-            .split("let structure_plugin_items")
-            .next()
-            .unwrap();
-        let gated = structure
-            .split("if interactive3d_menu_item_shown() {")
-            .nth(1)
-            .expect("the Interactive 3D item is gated on the sidecar");
-        assert!(gated.contains("STRUCTURE_INTERACTIVE3D_COMMAND_ID,"));
-        assert_eq!(
-            structure
-                .matches("STRUCTURE_INTERACTIVE3D_COMMAND_ID")
-                .count(),
-            1
-        );
-        assert!(!structure.contains("\"structure.openInteractive3d\""));
-        let status = engine3d_sidecar_status_from(Some("/definitely/not/a/sidecar".to_owned()));
-        assert_eq!(status.available, status.source != "missing");
     }
 
     #[test]
@@ -21727,99 +21030,6 @@ mod tests {
     }
 
     #[test]
-    fn engine3d_sidecar_status_tracks_env_override_without_running_shell() {
-        // Windows accepts only a real PE image as the sidecar (see is_runnable_sidecar); the running
-        // test binary is one, and it is never written or removed here.
-        #[cfg(windows)]
-        let (path, owned) = (std::env::current_exe().expect("test executable"), false);
-        #[cfg(not(windows))]
-        let (path, owned) = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let path = std::env::temp_dir()
-                .join(format!("chemdraft-engine3d-status-{}", std::process::id()));
-            fs::write(&path, "").expect("fixture should write");
-            // A file its owner cannot execute is never the sidecar: the override is skipped (the
-            // bundled sidecar or "missing" decides) rather than winning and failing every session.
-            // Root may execute a file with any execute bit set (access(2)), so 0o055 only below it.
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let root = unsafe { libc::geteuid() } == 0;
-            for mode in [0o644, 0o600, 0o055] {
-                if mode == 0o055 && root {
-                    continue;
-                }
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
-                expect_true(!is_runnable_sidecar(&path));
-                let status = engine3d_sidecar_status_from(Some(path.to_string_lossy().to_string()));
-                expect_true(status.source != "environment");
-                expect_true(status.resolved_path != Some(path.to_string_lossy().to_string()));
-            }
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            (path, true)
-        };
-
-        let status = engine3d_sidecar_status_from(Some(path.to_string_lossy().to_string()));
-
-        expect_true(status.available);
-        expect_eq("environment", status.source.as_str());
-        expect_eq(ENGINE3D_PROTOCOL_VERSION, status.protocol_version);
-        expect_eq(
-            Some(path.to_string_lossy().to_string()),
-            status.resolved_path,
-        );
-
-        if owned {
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    #[test]
-    fn engine3d_sidecar_status_names_the_source_it_resolved() {
-        let dir =
-            std::env::temp_dir().join(format!("chemdraft-engine3d-source-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("fixture dir");
-        let missing_override = Some(dir.join("no-such-sidecar").to_string_lossy().to_string());
-
-        // An override that cannot run, and nothing bundled: missing.
-        let status = engine3d_sidecar_status_in(missing_override.clone(), Some(&dir));
-        expect_eq("missing", status.source.as_str());
-        expect_true(!status.available);
-        expect_eq(None, status.resolved_path);
-
-        // The same override beside a runnable bundled sidecar: the bundle is chosen, and the
-        // status says so rather than "environment".
-        #[cfg(windows)]
-        let bundled = {
-            // The smallest file is_pe_image accepts: MZ, e_lfanew = 0x40, then PE\0\0.
-            let mut image = vec![0u8; 0x44];
-            image[..2].copy_from_slice(b"MZ");
-            image[0x3c] = 0x40;
-            image[0x40..].copy_from_slice(b"PE\0\0");
-            let path = dir.join("avogadro3d-sidecar.exe");
-            fs::write(&path, image).expect("fixture should write");
-            path
-        };
-        #[cfg(not(windows))]
-        let bundled = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let path = dir.join("avogadro3d-sidecar");
-            fs::write(&path, "#!/bin/sh\n").expect("fixture should write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        let status = engine3d_sidecar_status_in(missing_override, Some(&dir));
-        expect_eq("bundled", status.source.as_str());
-        expect_true(status.available);
-        expect_eq(
-            Some(bundled.to_string_lossy().to_string()),
-            status.resolved_path,
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn engine3d_log_is_opt_in_with_exactly_one() {
         expect_true(engine3d_log_flag_enabled(Some("1")));
         expect_true(engine3d_log_flag_enabled(Some(" 1\n")));
@@ -21827,256 +21037,6 @@ mod tests {
         expect_true(!engine3d_log_flag_enabled(Some("")));
         expect_true(!engine3d_log_flag_enabled(Some("0")));
         expect_true(!engine3d_log_flag_enabled(Some("true")));
-    }
-
-    #[test]
-    fn engine3d_log_summarizes_protocol_lines_without_payloads() {
-        expect_eq(
-            "beginDrag (engine3d-4)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"type\":\"beginDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\"}",
-            ),
-        );
-        expect_eq(
-            "response ok (engine3d-4)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":true}",
-            ),
-        );
-        expect_eq(
-            "response failed: Unknown dragged atom id. (engine3d-5)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-5\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":false,\"error\":\"Unknown dragged atom id.\"}",
-            ),
-        );
-        let coordinates = engine3d_protocol_line_summary(
-            "{\"protocolVersion\":2,\"requestId\":\"engine3d-6.event\",\"sessionId\":\"s1\",\"type\":\"event\",\"eventType\":\"coordinatesChanged\",\"coordinateRevision\":7,\"reason\":\"settle\",\"coords3dByAtomId\":{\"a1\":{\"x\":1.25,\"y\":0,\"z\":0}}}",
-        );
-        expect_eq(
-            "event coordinatesChanged reason=settle (engine3d-6.event)".to_string(),
-            coordinates.clone(),
-        );
-        expect_true(!coordinates.contains("1.25"));
-        expect_eq(
-            "unparsed line (8 bytes)".to_string(),
-            engine3d_protocol_line_summary("not json"),
-        );
-        expect_eq("a b".to_string(), engine3d_log_text("a\nb"));
-        expect_eq(300, engine3d_log_text(&"x".repeat(400)).chars().count());
-        // Decoded newlines in metadata stay on one line, and long metadata is bounded.
-        let hostile = engine3d_protocol_line_summary(&format!(
-            "{{\"type\":\"event\\nforged\",\"eventType\":\"a\\rb\",\"reason\":\"r\\nq\",\"requestId\":\"{}\"}}",
-            "i".repeat(200)
-        ));
-        expect_true(!hostile.contains('\n') && !hostile.contains('\r'));
-        expect_true(hostile.starts_with("event forged a b reason=r q ("));
-        expect_eq(80, hostile.matches('i').count());
-    }
-
-    #[test]
-    fn engine3d_protocol_batches_are_bounded_ndjson() {
-        expect_true(normalize_engine3d_protocol_lines(vec!["{}".to_string()], false).is_ok());
-        expect_true(normalize_engine3d_protocol_lines(vec![], false).is_err());
-        expect_true(normalize_engine3d_protocol_lines(vec![], true).is_ok());
-        expect_true(normalize_engine3d_protocol_lines(vec!["{}\n{}".to_string()], false).is_err());
-        expect_true(
-            normalize_engine3d_protocol_lines(
-                vec!["x".repeat(ENGINE3D_MAX_MESSAGE_BYTES + 1)],
-                false,
-            )
-            .is_err(),
-        );
-        expect_true(
-            normalize_engine3d_protocol_lines(
-                vec!["{}".to_string(); ENGINE3D_MAX_BATCH_LINES + 1],
-                false,
-            )
-            .is_err(),
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_session_manager_round_trips_fake_protocol() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path =
-            std::env::temp_dir().join(format!("chemdraft-engine3d-fake-{}.sh", std::process::id()));
-        fs::write(
-            &path,
-            "#!/bin/sh\necho ready-event\nwhile IFS= read -r line; do\n  echo \"$line\"\ndone\n",
-        )
-        .expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let start = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("fake sidecar should start");
-        let start_poll = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should still be active");
-        let start_lines = start
-            .stdout_lines
-            .iter()
-            .chain(start_poll.stdout_lines.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut start_lines = start_lines;
-        for _ in 0..250 {
-            if start_lines.contains(&"ready-event".to_string())
-                && start_lines.contains(
-                    &"{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                        .to_string(),
-                )
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            let polled = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-                .expect("fake sidecar should still be active while waiting for startup output");
-            start_lines.extend(polled.stdout_lines);
-        }
-        expect_true(start_lines.contains(&"ready-event".to_string()));
-        expect_true(start_lines.contains(
-            &"{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}".to_string(),
-        ));
-
-        let sent = send_engine3d_sidecar_session_lines(
-            &start.process_session_id,
-            &["{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string()],
-            &sessions,
-        )
-        .expect("fake sidecar should receive forwarded command");
-        let sent_poll = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should still be active after send");
-        let sent_lines = sent
-            .stdout_lines
-            .iter()
-            .chain(sent_poll.stdout_lines.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut sent_lines = sent_lines;
-        for _ in 0..250 {
-            if sent_lines
-                .contains(&"{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string())
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            let polled = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-                .expect("fake sidecar should still be active while waiting for forwarded output");
-            sent_lines.extend(polled.stdout_lines);
-        }
-
-        expect_true(
-            sent_lines
-                .contains(&"{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string()),
-        );
-
-        let stopped = stop_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should stop");
-        expect_eq(start.process_session_id.clone(), stopped.process_session_id);
-        expect_true(poll_engine3d_sidecar_session(&start.process_session_id, &sessions).is_err());
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_captures_stderr_without_protocol_output() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = std::env::temp_dir().join(format!(
-            "chemdraft-engine3d-stderr-fake-{}.sh",
-            std::process::id()
-        ));
-        fs::write(&path, "#!/bin/sh\necho fake-sidecar-log >&2\n").expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let started = start_engine3d_sidecar_session_from_path(&path, &[], &sessions)
-            .expect("fake sidecar should start");
-
-        let mut stderr_text = started.stderr;
-        for _ in 0..250 {
-            if stderr_text.contains("fake-sidecar-log") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            if let Ok(polled) =
-                poll_engine3d_sidecar_session(&started.process_session_id, &sessions)
-            {
-                if !polled.stderr.is_empty() {
-                    stderr_text.push('\n');
-                    stderr_text.push_str(&polled.stderr);
-                }
-            }
-        }
-        expect_true(stderr_text.contains("fake-sidecar-log"));
-
-        let _ = stop_engine3d_sidecar_session(&started.process_session_id, &sessions);
-        let _ = fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_start_replaces_stale_sessions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = std::env::temp_dir().join(format!(
-            "chemdraft-engine3d-replace-fake-{}.sh",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            "#!/bin/sh\necho ready-event\nwhile IFS= read -r line; do\n  echo \"$line\"\ndone\n",
-        )
-        .expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let first = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("first fake sidecar should start");
-        let second = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("second fake sidecar should replace first");
-
-        expect_true(poll_engine3d_sidecar_session(&first.process_session_id, &sessions).is_err());
-        expect_true(poll_engine3d_sidecar_session(&second.process_session_id, &sessions).is_ok());
-
-        let _ = stop_engine3d_sidecar_session(&second.process_session_id, &sessions);
-        let _ = fs::remove_file(path);
     }
 
     #[test]
