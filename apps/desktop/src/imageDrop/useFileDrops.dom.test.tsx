@@ -423,7 +423,7 @@ describe("useFileDrops through a fake host", { timeout: 30_000 }, () => {
     native.desktop = true;
     await mount(host);
     const missed = async () => { await act(async () => { native.events.get(DOCUMENT_FILE_DROP_MISSED_EVENT)!(null); }); };
-    const text = "No file was dropped. To drop a file, hold it over the page for a moment before releasing.";
+    const text = "No file was dropped. Try dropping it again.";
     await missed();
     expect(host.setStatus.mock.calls).toEqual([[text]]);
     host.closeTabPromptRef.current = {};
