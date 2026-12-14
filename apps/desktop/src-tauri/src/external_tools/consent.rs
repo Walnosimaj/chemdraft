@@ -7,13 +7,32 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Consent {
     pub tool: ToolId,
     pub plugin_id: String,
     pub granted: bool,
     pub at: String,
+}
+/// The stored form: a grant plus the install it was given to. Rows written before installs were
+/// recorded have no identity; they load, are never honoured, and are replaced by the next decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Row {
+    tool: ToolId,
+    plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_id: Option<String>,
+    granted: bool,
+    at: String,
+}
+impl Row {
+    fn belongs_to(&self, tool: ToolId, plugin_id: &str, install_id: &str) -> bool {
+        self.tool == tool
+            && self.plugin_id == plugin_id
+            && self.install_id.as_deref() == Some(install_id)
+    }
 }
 // Commands construct stores independently. Protect the whole read-modify-write
 // transaction across every instance, including callers outside the Tauri state.
@@ -27,7 +46,7 @@ impl ConsentStore {
             path: base.join("consents.json"),
         }
     }
-    fn read(&self) -> io::Result<Vec<Consent>> {
+    fn read(&self) -> io::Result<Vec<Row>> {
         let file = match fs::File::open(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -43,45 +62,64 @@ impl ConsentStore {
         }
         serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
-    pub fn get(&self, tool: ToolId, plugin_id: &str) -> io::Result<bool> {
+    /// A grant counts only for the same plugin id and the same install identity.
+    pub fn get(&self, tool: ToolId, plugin_id: &str, install_id: &str) -> io::Result<bool> {
         let _guard = STORE_LOCK.lock().unwrap();
         Ok(self
             .read()?
             .iter()
-            .any(|c| c.tool == tool && c.plugin_id == plugin_id && c.granted))
+            .any(|c| c.granted && c.belongs_to(tool, plugin_id, install_id)))
     }
-    pub fn list(&self) -> io::Result<Vec<Consent>> {
+    /// Decisions that still apply: rows of the plugin's current install. `current` names that
+    /// install per plugin id (`None` when it cannot be determined); other rows stay on disk, unused.
+    pub fn list(&self, current: &dyn Fn(&str) -> Option<String>) -> io::Result<Vec<Consent>> {
         let _guard = STORE_LOCK.lock().unwrap();
-        self.read()
+        Ok(self
+            .read()?
+            .into_iter()
+            .filter(|row| row.install_id.is_some() && row.install_id == current(&row.plugin_id))
+            .map(|row| Consent {
+                tool: row.tool,
+                plugin_id: row.plugin_id,
+                granted: row.granted,
+                at: row.at,
+            })
+            .collect())
     }
-    pub fn set(&self, tool: ToolId, plugin_id: &str, granted: bool) -> io::Result<()> {
-        if !super::valid_plugin_id(plugin_id) {
+    pub fn set(
+        &self,
+        tool: ToolId,
+        plugin_id: &str,
+        install_id: &str,
+        granted: bool,
+    ) -> io::Result<()> {
+        if !super::valid_plugin_id(plugin_id) || install_id.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let _guard = STORE_LOCK.lock().unwrap();
         let mut entries = self.read()?;
+        // A new decision replaces whatever earlier install or legacy row said about this tool.
         entries.retain(|c| c.tool != tool || c.plugin_id != plugin_id);
-        entries.push(Consent {
+        entries.push(Row {
             tool,
             plugin_id: plugin_id.into(),
+            install_id: Some(install_id.into()),
             granted,
             at: chrono::Utc::now().to_rfc3339(),
         });
         self.write(&entries)
     }
-    pub fn revoke(&self, tool: ToolId, plugin_id: &str) -> io::Result<()> {
-        self.set(tool, plugin_id, false)
-    }
     pub fn clear_for_plugin(&self, plugin_id: &str) -> io::Result<()> {
+        // An id the store never accepts cannot hold rows, so there is nothing to clear.
         if !super::valid_plugin_id(plugin_id) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Ok(());
         }
         let _guard = STORE_LOCK.lock().unwrap();
         let mut entries = self.read()?;
         entries.retain(|c| c.plugin_id != plugin_id);
         self.write(&entries)
     }
-    fn write(&self, entries: &[Consent]) -> io::Result<()> {
+    fn write(&self, entries: &[Row]) -> io::Result<()> {
         let base = self.path.parent().expect("consent parent");
         super::private_dir(base)?;
         let temp = base.join(format!("consents-{}.tmp", super::nonce()));

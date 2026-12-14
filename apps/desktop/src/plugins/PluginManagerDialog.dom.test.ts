@@ -1028,6 +1028,39 @@ describe("PluginManagerDialog", () => {
     expect(document.querySelector(".plugin-manager-error")?.textContent).toContain(error.message);
   });
 
+  it("shows an external-tool permission clearing failure after finishing the uninstall follow-ups", async () => {
+    const runtime = createRuntime();
+    const onPluginsChanged = vi.fn();
+    const error = new PluginInstallError(
+      PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed,
+      "Plugin was uninstalled, but its external-tool permissions could not be deleted: consents.json could not be written"
+    );
+    function UninstallHarness() {
+      const [installed, setInstalled] = useState<readonly InstalledPluginCatalogEntry[]>([molscribeInstalled]);
+      return createElement(Harness, {
+        runtime,
+        installedPlugins: installed,
+        recognitionEngineStatus: { state: "notInstalled", requiredDiskBytes: 0, freeDiskBytes: 0 },
+        onUninstallRecognitionEngine: vi.fn(async () => undefined),
+        onUninstallPlugin: async () => {
+          setInstalled([]);
+          throw error;
+        },
+        onClose: vi.fn(),
+        onPluginsChanged
+      });
+    }
+    mount(createElement(UninstallHarness));
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(
+        `[data-action="uninstall-plugin"][data-plugin-id="${molscribeManifest.id}"]`
+      )!.click();
+    });
+    expect(onPluginsChanged).toHaveBeenCalledOnce();
+    expect(document.querySelector('[data-testid="molscribe-engine-row"]')).toBeNull();
+    expect(document.querySelector(".plugin-manager-error")?.textContent).toContain(error.message);
+  });
+
   it("does not offer engine removal after uninstalling MolScribe when no engine is installed", async () => {
     const runtime = createRuntime();
     const onUninstallRecognitionEngine = vi.fn(async () => undefined);
