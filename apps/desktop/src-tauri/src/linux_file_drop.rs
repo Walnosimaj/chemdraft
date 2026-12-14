@@ -222,8 +222,8 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 if carries_files(context) {
                     let is_accepted = watch.borrow_mut().position(
                         context.clone(),
-                        x,
-                        y,
+                        f64::from(x),
+                        f64::from(y),
                         f64::from(view.allocated_width()),
                         f64::from(view.allocated_height()),
                     );
