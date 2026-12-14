@@ -244,7 +244,7 @@
     "name": "external_tool_consent_set",
     "async": true,
     "generics": "<R: Runtime>",
-    "parameters": "app: tauri::AppHandle<R>, tool: ToolId, plugin_id: String, granted: bool,",
+    "parameters": "app: tauri::AppHandle<R>, tool: ToolId, plugin_id: String, install_id: String, granted: bool,",
     "returnType": "Result<(), String>"
   },
   {

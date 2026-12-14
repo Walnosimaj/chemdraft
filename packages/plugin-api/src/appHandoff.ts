@@ -362,6 +362,11 @@ export const PluginHandoffRunCompanionRequestSchema = z.object({
   message: "A companion retry requires an input.", path: ["retry"]
 });
 
+/**
+ * Wire codes for a failed `runCompanion`. `tool-missing` covers more than a companion that is not
+ * installed: the host also reports it when a companion could not be started or verified, so do
+ * not read it as proof that the file is absent. `message` says which.
+ */
 export const PluginHandoffRunCompanionFailureCodeSchema = z.enum([
   "app-missing", "app-changed", "tool-missing", "bad-param", "version-untested",
   "timeout", "exit-nonzero", "bad-output", "write-failed"

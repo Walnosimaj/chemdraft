@@ -5,7 +5,7 @@ import type {
   PluginExternalToolStatus, PluginExternalToolStatusRequest
 } from "@chemdraft/plugin-api";
 import type { PluginHostExternalTools } from "@chemdraft/plugin-host";
-import type { ExternalToolConsent, ExternalToolsEngine, ExternalToolStatus } from "./externalToolsEngine";
+import { INSTALL_CHANGED, type ExternalToolConsent, type ExternalToolsEngine, type ExternalToolStatus } from "./externalToolsEngine";
 import type { ExternalToolPlugin } from "./toolInstallSnapshot";
 
 export interface ExternalToolsPresenter {
@@ -13,6 +13,12 @@ export interface ExternalToolsPresenter {
   install(plugin: ExternalToolPlugin, status: ExternalToolStatus, signal: AbortSignal): Promise<ExternalToolStatus>;
 }
 const fail = (message: string): Error => Object.assign(new Error(message), { code: message });
+/** A native status as plugins see it, and apart from it the install it was read for, which stays with the host. */
+interface ReadStatus { status: ExternalToolStatus; installId?: string }
+function readStatus(raw: ExternalToolStatus): ReadStatus {
+  const { installId, ...status } = raw;
+  return { status: PluginExternalToolStatusSchema.parse(status), installId };
+}
 
 /** Host-side policy layer: native commands never receive a plugin request without ownership and consent. */
 export class ExternalToolsController implements PluginHostExternalTools {
@@ -20,7 +26,7 @@ export class ExternalToolsController implements PluginHostExternalTools {
   private readonly statuses = new Map<string, ExternalToolStatus>();
   private readonly generations = new Map<string, number>();
   private readonly pending = new Map<string, Set<AbortController>>();
-  private readonly consents = new Map<string, Promise<void>>();
+  private readonly consents = new Map<string, Promise<ExternalToolStatus>>();
   private presenter: ExternalToolsPresenter | undefined;
   constructor(private readonly engine: ExternalToolsEngine, presenter?: ExternalToolsPresenter) { this.presenter = presenter; }
   attachPresenter(presenter: ExternalToolsPresenter): () => void { this.presenter = presenter; return () => { if (this.presenter === presenter) this.presenter = undefined; }; }
@@ -30,13 +36,13 @@ export class ExternalToolsController implements PluginHostExternalTools {
   async status(plugin: ExternalToolPlugin, request: PluginExternalToolStatusRequest): Promise<PluginExternalToolStatus> {
     const cached = this.statuses.get(this.key(plugin.id, request.tool));
     if (!request.refresh && cached) return cached;
-    const value = PluginExternalToolStatusSchema.parse(await this.engine.status(request.tool, request.refresh, plugin.id)); this.statuses.set(this.key(plugin.id, request.tool), value); return value;
+    const { status: value } = readStatus(await this.engine.status(request.tool, request.refresh, plugin.id)); this.statuses.set(this.key(plugin.id, request.tool), value); return value;
   }
   async install(plugin: ExternalToolPlugin, request: PluginExternalToolInstallRequest, signal: AbortSignal): Promise<PluginExternalToolStatus> {
     return this.withPlugin(plugin.id, async (check, lifecycle) => {
-      const status = await this.current(plugin, request.tool, true, check);
+      const read = await this.current(plugin, request.tool, true, check);
       check();
-      await this.ensureConsent(plugin, status, check, lifecycle);
+      const status = await this.ensureConsent(plugin, read, check, lifecycle);
       check();
       if (!this.presenter) throw fail("External-tool installation UI is unavailable.");
       const combined = new AbortController();
@@ -44,7 +50,7 @@ export class ExternalToolsController implements PluginHostExternalTools {
       for (const source of [signal, lifecycle]) source.addEventListener("abort", abort, { once: true });
       if (signal.aborted || lifecycle.aborted) abort();
       try {
-        const installed = await this.presenter.install(plugin, status, combined.signal);
+        const { installId: _, ...installed } = await this.presenter.install(plugin, status, combined.signal);
         check();
         this.statuses.set(this.key(plugin.id, request.tool), installed);
         return installed;
@@ -62,9 +68,9 @@ export class ExternalToolsController implements PluginHostExternalTools {
   }
   async run(plugin: ExternalToolPlugin, request: PluginExternalToolRunRequest): Promise<PluginExternalToolRunHandle> {
     return this.withPlugin(plugin.id, async (check, signal) => {
-      const status = await this.current(plugin, request.tool, true, check);
+      const read = await this.current(plugin, request.tool, true, check);
       check();
-      await this.ensureConsent(plugin, status, check, signal);
+      await this.ensureConsent(plugin, read, check, signal);
       check();
       // Rust checks session ownership and reserves it atomically with the run binding.
       const run = await this.engine.runStart({ ...request, pluginId: plugin.id }).catch((error: unknown) => {
@@ -112,28 +118,48 @@ export class ExternalToolsController implements PluginHostExternalTools {
     catch (error) { check(); throw error; }
     finally { pending.delete(abort); if (!pending.size) this.pending.delete(pluginId); }
   }
-  private async current(plugin: ExternalToolPlugin, tool: "claude" | "codex", refresh: boolean, check: () => void): Promise<ExternalToolStatus> {
-    const value = PluginExternalToolStatusSchema.parse(await this.engine.status(tool, refresh, plugin.id));
-    check(); this.statuses.set(this.key(plugin.id, tool), value); return value;
+  private async current(plugin: ExternalToolPlugin, tool: "claude" | "codex", refresh: boolean, check: () => void): Promise<ReadStatus> {
+    const read = readStatus(await this.engine.status(tool, refresh, plugin.id));
+    check(); this.statuses.set(this.key(plugin.id, tool), read.status); return read;
   }
-  private async ensureConsent(plugin: ExternalToolPlugin, status: ExternalToolStatus, check: () => void, signal: AbortSignal): Promise<void> {
-    const key = this.key(plugin.id, status.tool);
-    if (status.consented || this.statuses.get(key)?.consented) return;
-    if (status.state === "unsupported") throw fail("unsupported");
+  /**
+   * Resolves once the plugin holds a grant for its current install, with the status that grant was
+   * given from. A grant is saved for the install its prompt was built from; when that install has
+   * changed by the time it is saved, nothing is saved and the user is asked again about the new one.
+   */
+  private async ensureConsent(plugin: ExternalToolPlugin, read: ReadStatus, check: () => void, signal: AbortSignal): Promise<ExternalToolStatus> {
+    const key = this.key(plugin.id, read.status.tool);
+    if (read.status.consented || this.statuses.get(key)?.consented) return read.status;
+    if (read.status.state === "unsupported") throw fail("unsupported");
     if (!this.presenter) throw fail("declined");
     const existing = this.consents.get(key);
-    if (existing) { await existing; check(); return; }
+    if (existing) { const status = await existing; check(); return status; }
     const presenter = this.presenter;
     const consent = (async () => {
-      const result = await presenter.consent(plugin, status, signal);
-      check();
-      if (result !== "granted") throw fail("declined");
-      await this.engine.consentSet(status.tool, plugin.id, true);
-      check();
-      this.statuses.set(key, { ...status, consented: true });
+      let { status, installId } = read;
+      for (;;) {
+        const result = await presenter.consent(plugin, status, signal);
+        check();
+        if (result !== "granted") throw fail("declined");
+        if (!installId) throw fail("External-tool consent has no install to apply to.");
+        try {
+          await this.engine.consentSet(status.tool, plugin.id, installId, true);
+        } catch (error) {
+          if (!(typeof error === "object" && error !== null && "code" in error && error.code === INSTALL_CHANGED)) throw error;
+          check();
+          ({ status, installId } = await this.current(plugin, status.tool, true, check));
+          if (status.consented) return status;
+          if (status.state === "unsupported") throw fail("unsupported");
+          continue;
+        }
+        check();
+        const granted = { ...status, consented: true };
+        this.statuses.set(key, granted);
+        return granted;
+      }
     })();
     this.consents.set(key, consent);
-    try { await consent; check(); }
+    try { const status = await consent; check(); return status; }
     finally { if (this.consents.get(key) === consent) this.consents.delete(key); }
   }
   private assertOwner(pluginId: string, runId: string): void { if (this.runs.get(runId) !== pluginId) throw fail("notOwner"); }

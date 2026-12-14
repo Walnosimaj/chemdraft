@@ -483,13 +483,13 @@ describe("usePluginRuntime installed catalog readiness", () => {
     );
   });
 
-  it("removes the UI entry and disabled flag before surfacing a post-uninstall storage deletion error", async () => {
+  it.each([
+    [PluginInstallErrorCodes.UninstallStorageDeleteFailed, "its stored settings could not be deleted: permission denied"],
+    [PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed, "its external-tool permissions could not be deleted: permission denied"]
+  ])("removes the UI entry and disabled flag before surfacing a post-uninstall cleanup error (%s)", async (code, detail) => {
     const initial = catalogEntry("1.0.0", "a".repeat(64));
     hookMocks.loadInstalledPlugins.mockResolvedValue({ installed: [initial], failures: [] });
-    const error = new PluginInstallError(
-      PluginInstallErrorCodes.UninstallStorageDeleteFailed,
-      `Plugin "${pluginId}" was uninstalled, but its stored settings could not be deleted: permission denied`
-    );
+    const error = new PluginInstallError(code, `Plugin "${pluginId}" was uninstalled, but ${detail}`);
     hookMocks.uninstallPlugin.mockRejectedValue(error);
     saveDisabledPluginIds(new Set([pluginId, "org.chemdraft.other"]));
 
