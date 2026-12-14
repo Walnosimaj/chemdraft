@@ -471,7 +471,7 @@ stands), an X/Y tilt (`cdxml.bioshape_tilt_not_written`), no outline or a gradie
 is not the imported one carried by a move or resize, compared on each axis to arithmetic rounding only, so a
 flip across a long thin shape or a sub-pixel control-point drag counts) and a type binary CDX
 cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
-ChemDraw draws its own art for a written `<bioshape>`.
+another program that opens the file draws its own art for a written `<bioshape>`.
 
 CDXML text and attributes decode decimal and hexadecimal numeric character references and the five
 XML entities once. Named HTML entities remain literal. Text CR and attribute CR/TAB/LF export as

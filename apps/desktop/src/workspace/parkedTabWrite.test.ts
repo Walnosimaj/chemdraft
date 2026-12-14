@@ -129,12 +129,12 @@ describe("writeParkedTabHistory", () => {
     expectS0Untouched(original);
   });
 
-  it("b. records an assistant update without notification or announcement", () => {
+  it("b. records an assistant update, announcing it without logging a user edit", () => {
     const original = captureS0();
     const outcome = writeParkedTabHistory(store, "t2", { update: U }, { parts: [] }, ASSISTANT_PARKED_WRITE);
 
     expect(outcome).toBe("written");
-    expect(calls).toEqual(["isShowing t2", "read t2", "update", "write t2"]);
+    expect(calls).toEqual(["isShowing t2", "read t2", "update", "write t2", "markNonPristine t2", "requestAutosave"]);
     const written = snapshots.get("t2")!;
     expectRecordedHistory(written.history);
     expect(written.parts).toEqual([]);
@@ -214,7 +214,7 @@ describe("writeParkedTabHistory", () => {
 
   it("h. keeps dialog and assistant rules distinct", () => {
     expect(DIALOG_PARKED_WRITE).toEqual({ notifyUserEdit: true, announce: true });
-    expect(ASSISTANT_PARKED_WRITE).toEqual({ notifyUserEdit: false, announce: false });
+    expect(ASSISTANT_PARKED_WRITE).toEqual({ notifyUserEdit: false, announce: true });
     expect(PARKED_TAB_WRITE_REFUSALS).toEqual({
       showing: "The drawing is now showing; the change was not applied. Try again.",
       missing: "The originating drawing is unavailable."
