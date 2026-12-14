@@ -414,15 +414,15 @@ through a label expansion, both geometry choices refuse rather than discarding t
 
 ## Interactive 3D availability (macOS, Windows and Linux)
 
-- In a build whose 3D sidecar is a placeholder (a Linux package built without the engine, or a
-  dev build with the `binaries/` placeholder): Interactive 3D Workspace is absent from the
-  Structure menu, from every toolbar (Main and Structure), from Customize Toolbars and the Main
-  toolbar's Customize gallery, and from the palette flyouts. There is no greyed-out copy anywhere,
-  and no empty separator at the end of the Structure menu. Spin 3D is still on its toolbar and works.
-  A saved toolbar layout that holds Interactive 3D keeps it: in a build with a real sidecar the
-  button is back in the same spot.
-- In a build with a real sidecar, Interactive 3D shows in the Structure menu and on its toolbar,
-  enabled, and opens on a selected molecule.
+- In an aarch64 Linux build (the one target that leaves Interactive 3D out): Interactive 3D
+  Workspace is absent from the Structure menu, from every toolbar (Main and Structure), from
+  Customize Toolbars and the Main toolbar's Customize gallery, and from the palette flyouts. There
+  is no greyed-out copy anywhere, and no empty separator at the end of the Structure menu. Spin 3D
+  is still on its toolbar and works. A saved toolbar layout that holds Interactive 3D keeps it: in
+  any other build the button is back in the same spot.
+- In every other build (macOS, Windows, x86_64 Linux), Interactive 3D runs on the built-in
+  WebAssembly module: it shows in the Structure menu and on its toolbar, enabled, and opens on a
+  selected molecule.
 
 ## Spin 3D (macOS and Windows)
 
@@ -2097,7 +2097,7 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
 ## Linux Interactive 3D (1.2.2)
 
 Run under KDE Plasma (Wayland session, so the app uses XWayland) from a terminal, with
-`CHEMDRAFT_ENGINE3D_LOG=1` set, using the x86_64 package that bundles the real sidecar.
+`CHEMDRAFT_ENGINE3D_LOG=1` set, using the x86_64 package.
 
 - Paste `CCO` (ethanol), select it and open Interactive 3D from the Main toolbar's 3D button and
   again from Structure ▸ Interactive 3D Workspace…. The status line reads "Drag empty space to
@@ -2112,7 +2112,7 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) from a terminal
   reached the 3D view; `rotate ended after 0 moves` means no pointer moves arrived during the drag.
 - Drag an atom: while dragging, the status reads "Pulling the atom · release to let the structure
   settle" and the atom follows the cursor; after release it reads the instructions again. stderr
-  shows `press … pull atom …`, then the sidecar lines `-> beginDrag`, `-> updateDrag`,
+  shows `press … pull atom …`, then the engine lines `-> beginDrag`, `-> updateDrag`,
   `<- event coordinatesChanged reason=drag`, `-> endDrag` and
   `<- event coordinatesChanged reason=settle`, each answered by `<- response ok`.
 - Arrow keys and typing a number (for example "90" then Enter) with the canvas focused do not

@@ -1,8 +1,8 @@
 # Interactive 3D on the WebAssembly module: parity gate and bench
 
-Lane A replaces the native helper behind Interactive 3D (the Spin 3D tug) with a WebAssembly
-module compiled from the same session code (`native/avogadro3d-sidecar/src/main.cpp`). Before the
-switch (A-09), the module has to give the same answers as the release natives. This page covers
+Interactive 3D (the Spin 3D tug) runs on a built-in WebAssembly module compiled from the session
+code in `packages/avogadro3d-adapter/vendor/src/engine3d_session.cpp`; it replaced the former native
+helper. The module has to give the same answers as the recorded goldens of the release natives. This page covers
 what the gate checks, where it runs, how to run the bench, and the stop rules for the switch.
 
 ## The parity gate
@@ -61,9 +61,7 @@ separate compilers of the same code. The module's measured drift (0.0036 Å, 0.0
 close to the natives' own energy spread, so a 1× bound would fail on compiler noise. 2× still
 catches a real change in geometry or energy. The entry's `source` and `rationale` record this.
 
-**Never widen a bound to make the module pass.** A gate failure is a finding. Run the
-`engine3d-report` job, and say whether the old-to-new native step or the new-native-to-module step
-moved.
+**Never widen a bound to make the module pass.** A gate failure is a finding.
 
 ### Where it runs
 
@@ -73,16 +71,8 @@ moved.
   artifact's `avogadro3d.js` and `avogadro3d.wasm` are copied over the vendored files in the job's
   own checkout and never committed. The required `wasm-pin` check needs it: whenever a rebuild was
   requested, `wasm-pin` fails unless `wasm-gate` succeeded.
-- **`engine3d-module.yml`, `engine3d-report` job:** does not gate (`continue-on-error`, and not in
-  `wasm-pin`'s needs). It builds the x86_64 Linux helper
-  at the adapter's pinned commit against Eigen 5.0.1. Then it uploads `engine3d-attribution`: for
-  each transcript and checkpoint, the largest per-atom distance from the committed Linux helper to
-  the new build and from the new build to the fresh module, plus the energy differences
-  (`attributionReport`). This traces a failure to upstream (old to new moved) or to the wasm
-  toolchain (new to module moved).
 
-A failed gate blocks the switch: A-09's activation does not land, and 1.2.5 ships the native
-helper active with the module built in but off (A-08b's state).
+A failed gate blocks the change that caused it from landing.
 
 The tests behind it: `scripts/engine3d-module-gate.test.ts` (the CLI on recorded candidates),
 `apps/desktop/src/engine3dWasm/engine3dStereoContract.real.test.ts` (the window's stereo check
@@ -93,11 +83,11 @@ transport: open, pull, release, flatten).
 ## The bench
 
 ```sh
-node --import tsx scripts/engine3d-bench.mjs [--sidecar <path>]
+node --import tsx scripts/engine3d-bench.mjs
 ```
 
-Without `--sidecar`, it benches the committed helper for the machine it runs on, if there is one.
-It runs the committed 43-atom smoke input (`inputs/hold200.jsonl`) and prints one table, in ms and
+It benches the built-in module only; the native helper was removed, and `--sidecar` is rejected
+with an error. It runs the committed 43-atom smoke input (`inputs/hold200.jsonl`) and prints one table, in ms and
 MB:
 
 - **Time to the `ready` event**, from the same cold-start boundary for both: the factory call for

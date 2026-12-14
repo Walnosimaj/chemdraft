@@ -135,6 +135,7 @@ fn main() {
             "relaunch_app",
             "retain_recognition_screen_capture",
             "reveal_recognition_screen_captures",
+            "engine3d_status",
             "agent_bridge_status",
             "palette_focus_diagnostic",
             "perf_log_clock",

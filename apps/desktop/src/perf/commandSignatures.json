@@ -817,43 +817,11 @@
   },
   {
     "file": "lib.rs",
-    "name": "engine3d_sidecar_status",
+    "name": "engine3d_status",
     "async": false,
     "generics": "",
     "parameters": "diagnostic: Option<String>",
-    "returnType": "Engine3dSidecarStatus"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_start_session",
-    "async": false,
-    "generics": "",
-    "parameters": "lines: Vec<String>, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_send_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, lines: Vec<String>, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_poll_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_stop_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
+    "returnType": "Engine3dStatus"
   },
   {
     "file": "lib.rs",

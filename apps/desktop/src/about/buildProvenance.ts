@@ -170,8 +170,6 @@ const noticeAliases: ReadonlyArray<readonly [RegExp, string]> = [
   [/^zlib 1\.3\.2 /, "zlib 1.3.2 (inside the RDKit MinimalLib WASM)"],
   [/^Telex Regular /, "Telex Regular (font embedded in the RDKit MinimalLib WASM)"],
   [/^Bundled Java runtime/, "OpenJDK runtime (jlink)"],
-  [/^Avogadro libraries/, "avogadrolibs (Avogadro Core + Calc)"],
-  [/^Eigen 5\.0\.1/, "Eigen 5.0.1"],
   // The Avogadro 3D WebAssembly module, built into every bundle's engine3d worker.
   [/^Avogadro 3D module: avogadrolibs Core \+ Calc$/, "avogadrolibs Core + Calc (Avogadro 3D module)"],
   [/^Avogadro 3D module: CppNumericalSolvers \(cppoptlib\)$/, "CppNumericalSolvers cppoptlib (Avogadro 3D module)"],
@@ -188,7 +186,7 @@ const noticeAliases: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 // Header-only build dependencies whose code is compiled into something the app ships: About lists them.
-const shippedBuildDependencies: readonly string[] = ["Eigen 5.0.1", "Eigen 5.0.1 (Avogadro 3D module)"];
+const shippedBuildDependencies: readonly string[] = ["Eigen 5.0.1 (Avogadro 3D module)"];
 
 function inventoryExclusion(row: InventoryRow): string | undefined {
   if (/development|build dependency/i.test(row.scope) && !/runtime/i.test(row.scope) && !shippedBuildDependencies.includes(row.name)) return "Development or build tooling";

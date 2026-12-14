@@ -1,29 +1,18 @@
 name: Interactive 3D engine module
 
-# Proves that the Interactive 3D helper built from the changed native source prints what the
-# committed helpers print. native-parity rebuilds the x86_64 Linux helper from the pinned sources
-# (as linux-sidecar-build.yml does), replays the 18 contract transcripts against the committed
-# x86_64 Linux goldens (scripts/engine3d-conformance.mjs), and checks that createSession's first
-# lines still reach stdout before the initial relaxation. It builds nothing that ships: the
-# committed helpers under apps/desktop/src-tauri/binaries/ are unchanged. It reads only public
-# sources, so it runs on pull requests from forks too.
-#
-# wasm-build compiles the same session code (native/avogadro3d-sidecar/src/main.cpp) into a
-# single-threaded WebAssembly module in the pinned Emscripten image, from the pins in
-# packages/avogadro3d-adapter/src/pins.ts and the recipe in packages/avogadro3d-adapter/vendor/BUILD.md.
+# wasm-build compiles the Interactive 3D session code
+# (packages/avogadro3d-adapter/vendor/src/engine3d_session.cpp) into a single-threaded WebAssembly
+# module in the pinned Emscripten image, from the pins in packages/avogadro3d-adapter/src/pins.ts
+# and the recipe in packages/avogadro3d-adapter/vendor/BUILD.md.
 # It builds the module twice, each time in a fresh container and fresh build folders with ASLR off
 # for the compilers, and requires equal bytes; it runs the contract handshake on it under node,
 # requires the same exception instructions as the vendored RDKit and IsoSpec modules, and uploads
-# the module with its provenance as the avogadro3d-wasm artifact. Nothing vendors it yet; the push
-# trigger gives the release branch a run whose artifact a later package can take.
+# the module with its provenance as the avogadro3d-wasm artifact; wasm-pin requires the vendored
+# module to equal it.
 #
 # wasm-gate runs the module parity gate (scripts/engine3d-conformance.mjs --engine module) on that
 # freshly built module, copied over the vendored files in its own checkout only, never committed:
-# the same gate ci.yml runs on the vendored module. engine3d-report gates nothing: it builds the
-# x86_64 Linux helper at the adapter's pinned avogadrolibs commit and uploads, per transcript and
-# checkpoint, how far the committed Linux helper is from that new build and the new build from the
-# fresh module (engine3d-attribution), so a gate failure can be traced to upstream or to the wasm
-# toolchain.
+# the same gate ci.yml runs on the vendored module.
 
 on:
   # No paths filter on pull_request: wasm-pin is a required check, and a filtered-out workflow
@@ -39,12 +28,9 @@ on:
     # "- path" per line at this indent, unquoted, with no blank lines or comments inside the list:
     # the changes job reads it strictly and fails on any other line.
     paths:
-      - native/avogadro3d-sidecar/**
+      - packages/avogadro3d-adapter/vendor/src/**
       - .github/workflows/engine3d-module.yml
       - .github/engine3d-module/**
-      - scripts/check-engine3d-streaming.mjs
-      - scripts/check-engine3d-relax-energy.mjs
-      - scripts/check-engine3d-sidecar.mjs
       - scripts/audit-avogadro3d-module.mjs
       - scripts/engine3d-conformance.mjs
       - scripts/engine3d-conformance-lib.mjs
@@ -96,12 +82,9 @@ jobs:
           # Keep this list and on.push.paths above identical, in the same order: they must change
           # together. Only exact paths and a trailing /** are supported.
           patterns=(
-            'native/avogadro3d-sidecar/**'
+            'packages/avogadro3d-adapter/vendor/src/**'
             '.github/workflows/engine3d-module.yml'
             '.github/engine3d-module/**'
-            'scripts/check-engine3d-streaming.mjs'
-            'scripts/check-engine3d-relax-energy.mjs'
-            'scripts/check-engine3d-sidecar.mjs'
             'scripts/audit-avogadro3d-module.mjs'
             'scripts/engine3d-conformance.mjs'
             'scripts/engine3d-conformance-lib.mjs'
@@ -216,99 +199,9 @@ jobs:
             printf '  %q\n' "${matched[@]}"
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No Avogadro 3D module inputs changed: native-parity and wasm-build are skipped."
+            echo "No Avogadro 3D module inputs changed: wasm-build is skipped."
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
-
-  native-parity:
-    needs: changes
-    if: needs.changes.outputs.run == 'true'
-    # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain that built the committed x86_64
-    # Linux helper and its goldens.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      NEEDRESTART_MODE: a
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      # The conformance scripts import only node: modules, so no pnpm and no install.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 24
-
-      - name: Install the sidecar build tools
-        run: |
-          sudo apt-get update
-          sudo -E apt-get install -y --no-install-recommends build-essential file
-          cmake --version
-
-      - name: Fetch the pinned 3D sidecar sources
-        working-directory: native/avogadro3d-sidecar
-        run: |
-          set -euo pipefail
-          commit=$(grep -oE '[0-9a-f]{40}' CMakeLists.txt | sort -u)
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::CMakeLists.txt must pin exactly one avogadrolibs commit.'; exit 1; }
-          rm -rf _deps
-          git init -q _deps/avogadrolibs
-          git -C _deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
-          git -C _deps/avogadrolibs fetch --no-tags --depth 1 origin "$commit"
-          git -C _deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
-          # Eigen 5.0.1 by its commit, not by the tag name, which upstream could move.
-          eigen=bc3b39870ecb690a623a3f49149a358b95c5781d
-          git init -q _deps/eigen
-          git -C _deps/eigen remote add origin https://gitlab.com/libeigen/eigen.git
-          git -C _deps/eigen fetch --no-tags --depth 1 origin "$eigen"
-          git -C _deps/eigen -c advice.detachedHead=false checkout FETCH_HEAD
-          [ "$(git -C _deps/avogadrolibs rev-parse HEAD)" = "$commit" ] || { echo "::error::avogadrolibs is not at $commit."; exit 1; }
-          [ -z "$(git -C _deps/avogadrolibs tag)" ] || { echo '::error::The avogadrolibs checkout has tags; git describe must not see any.'; exit 1; }
-          [ "$(git -C _deps/eigen rev-parse HEAD)" = "$eigen" ] || { echo "::error::Eigen is not at $eigen (5.0.1)."; exit 1; }
-          test -f _deps/eigen/Eigen/Core || { echo '::error::Eigen 5.0.1 checkout has no Eigen/Core.'; exit 1; }
-          echo "avogadrolibs $commit; Eigen 5.0.1 $(git -C _deps/eigen rev-parse HEAD)"
-
-      - name: Build the x86_64 Linux 3D helper
-        working-directory: native/avogadro3d-sidecar
-        run: |
-          set -euo pipefail
-          cmake --preset linux-x86_64
-          cmake --build --preset linux-x86_64 --parallel "$(nproc)"
-
-      - name: Check the helper (ELF, glibc 2.35, handshake)
-        run: node scripts/check-engine3d-sidecar.mjs native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
-
-      - name: Replay the contract transcripts against the x86_64 Linux goldens
-        run: >-
-          node scripts/engine3d-conformance.mjs --replay --platform x86_64-unknown-linux-gnu
-          --helper native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
-          --out engine3d-parity
-
-      # The native helper must write each line the moment it is emitted: createSession's response,
-      # ready and embed lines reach the app before the initial relaxation runs. A byte comparison
-      # after exit cannot see that, so time the lines of one large createSession as they arrive.
-      # A strained 5x5x5 simple-cubic carbon lattice (125 atoms, 1.3 Å apart) is far from any optimum,
-      # so its initial relaxation is long enough to see.
-      - name: Native helper streams createSession's first lines
-        env:
-          HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
-        run: node scripts/check-engine3d-streaming.mjs
-
-      # The rebuilt optimizer is much faster; this pins that it still reaches the energy the previous
-      # sidecar build reached on a 900-carbon chain (within 0.05%), not an earlier, worse stop.
-      - name: Native helper relaxes the 900-carbon chain to the reference energy
-        env:
-          HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
-        run: node scripts/check-engine3d-relax-energy.mjs
-
-      - name: Upload the rebuilt helper's output
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: engine3d-parity-x86_64-unknown-linux-gnu
-          path: engine3d-parity
-          if-no-files-found: ignore
 
   wasm-build:
     needs: changes
@@ -367,7 +260,7 @@ jobs:
           echo "pending=$pending" >> "$GITHUB_OUTPUT"
 
       # By commit and by checked tarball only, nothing by tag or branch. avogadrolibs is fetched with
-      # no tags, as linux-sidecar-build.yml does: its CMake runs `git describe`, and tags are movable.
+      # no tags: its CMake runs `git describe`, and tags are movable.
       - name: Fetch avogadrolibs, Eigen and CMake
         id: sources
         run: |
@@ -579,8 +472,8 @@ jobs:
           path: _wasm/mismatch
           if-no-files-found: ignore
 
-      # The ethanol handshake the native helper's check replays (createSession, ping, commit,
-      # dispose), fed line by line to Engine3dSession.handle in the image's node.
+      # The committed ethanol handshake (createSession, ping, commit, dispose), fed line by line to
+      # Engine3dSession.handle in the image's node.
       - name: Run the contract handshake on the module (emsdk image)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
@@ -731,7 +624,7 @@ jobs:
           def digest(name):
               return text(os.path.join(out, name + ".sha256")).split()[0]
           commands = (text("_wasm/info/commands.txt") or "").splitlines()
-          compile_line = next((line for line in commands if " -c " in line and "main.cpp" in line), None)
+          compile_line = next((line for line in commands if " -c " in line and "engine3d_session.cpp" in line), None)
           link_line = next((line for line in commands if " -o avogadro3d.js" in line), None)
           env = os.environ
           environment_bytes = text("_wasm/info/environment-bytes.txt")
@@ -788,7 +681,6 @@ jobs:
   # A required check, so it is never skipped (a skipped job passes a required check): it always
   # runs and fails unless changes succeeded and either no module input changed or both wasm-build
   # and the parity gate on its fresh build (wasm-gate) succeeded. A cancelled job counts as failed.
-  # engine3d-report is not in its needs: the report never gates.
   wasm-pin:
     needs: [changes, wasm-build, wasm-gate]
     if: always()
@@ -896,131 +788,3 @@ jobs:
 
       - name: Interactive 3D module parity gate on the fresh build
         run: pnpm contract:engine3d --engine module
-
-  # Not gating: it runs with continue-on-error and is not in wasm-pin's needs, so even a failed
-  # build or setup step here fails nothing. It explains a gate failure by putting
-  # the three engines side by side on every transcript: the committed x86_64 Linux helper (old), a
-  # helper built here at the adapter's pinned avogadrolibs commit against Eigen 5.0.1 (new, the
-  # module's sources and Eigen), and the fresh module.
-  engine3d-report:
-    needs: wasm-build
-    # Never gating: a failure here shows on the run but does not fail it, and wasm-pin ignores it.
-    continue-on-error: true
-    # Ubuntu 22.04 and the linux-x86_64 preset: the toolchain of the committed x86_64 Linux helper.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      NEEDRESTART_MODE: a
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Read the pins
-        run: |
-          set -euo pipefail
-          pins=packages/avogadro3d-adapter/src/pins.ts
-          for name in PINNED_AVOGADROLIBS_COMMIT PINNED_EIGEN_VERSION PINNED_EIGEN_TARBALL_SHA256; do
-            value=$(sed -n "s/^export const $name = \"\(.*\)\";\$/\1/p" "$pins")
-            [ -n "$value" ] || { echo "::error::$pins has no value for $name."; exit 1; }
-            [ "$(printf '%s\n' "$value" | wc -l)" -eq 1 ] || { echo "::error::$pins sets $name more than once."; exit 1; }
-            echo "$name=$value"
-            echo "$name=$value" >> "$GITHUB_ENV"
-            printf -v "$name" '%s' "$value"
-          done
-          [ "$PINNED_EIGEN_VERSION" = 5.0.1 ] || { echo "::error::The report builds against Eigen 5.0.1; pins.ts says $PINNED_EIGEN_VERSION."; exit 1; }
-          [ "$PINNED_EIGEN_TARBALL_SHA256" = e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec ] || {
-            echo "::error::pins.ts gives another SHA-256 for the Eigen 5.0.1 tarball."; exit 1; }
-
-      - name: Install the sidecar build tools
-        run: |
-          sudo apt-get update
-          sudo -E apt-get install -y --no-install-recommends build-essential file
-          cmake --version
-
-      # As linux-sidecar-build.yml fetches it: by commit alone, no tags, checked.
-      - name: Fetch avogadrolibs at the adapter's pinned commit
-        working-directory: native/avogadro3d-sidecar
-        run: |
-          set -euo pipefail
-          commit="$PINNED_AVOGADROLIBS_COMMIT"
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::PINNED_AVOGADROLIBS_COMMIT is not a 40-character commit.'; exit 1; }
-          rm -rf _deps
-          git init -q _deps/avogadrolibs
-          git -C _deps/avogadrolibs remote add origin https://github.com/OpenChemistry/avogadrolibs.git
-          git -C _deps/avogadrolibs fetch --no-tags --depth 1 origin "$commit"
-          git -C _deps/avogadrolibs -c advice.detachedHead=false checkout FETCH_HEAD
-          [ "$(git -C _deps/avogadrolibs rev-parse HEAD)" = "$commit" ] || { echo "::error::avogadrolibs is not at $commit."; exit 1; }
-          [ -z "$(git -C _deps/avogadrolibs tag)" ] || { echo '::error::The avogadrolibs checkout has tags; git describe must not see any.'; exit 1; }
-          # _deps/eigen stays absent: CMake must find the Eigen 5.0.1 installed below, not a local checkout.
-          test ! -e _deps/eigen
-          echo "avogadrolibs $commit"
-
-      - name: Install Eigen 5.0.1 from its checked tarball
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/eigen-src"
-          eigen="eigen-$PINNED_EIGEN_VERSION"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$eigen.tar.gz" \
-            "https://gitlab.com/libeigen/eigen/-/archive/$PINNED_EIGEN_VERSION/$eigen.tar.gz"
-          (cd "$RUNNER_TEMP" && echo "e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec  $eigen.tar.gz" | sha256sum -c -)
-          tar -xzf "$RUNNER_TEMP/$eigen.tar.gz" -C "$RUNNER_TEMP/eigen-src"
-          test -f "$RUNNER_TEMP/eigen-src/$eigen/Eigen/Core" || { echo "::error::The Eigen tarball has no Eigen/Core."; exit 1; }
-          cmake -S "$RUNNER_TEMP/eigen-src/$eigen" -B "$RUNNER_TEMP/eigen-build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/eigen" \
-            -DEIGEN_BUILD_TESTING=OFF -DEIGEN_BUILD_BLAS=OFF -DEIGEN_BUILD_LAPACK=OFF \
-            -DEIGEN_BUILD_DEMOS=OFF -DEIGEN_BUILD_DOC=OFF -DEIGEN_BUILD_PKGCONFIG=OFF
-          cmake --install "$RUNNER_TEMP/eigen-build"
-          echo "EIGEN_PREFIX=$RUNNER_TEMP/eigen" >> "$GITHUB_ENV"
-
-      - name: Build the x86_64 Linux 3D helper at the pinned commit
-        working-directory: native/avogadro3d-sidecar
-        run: |
-          set -euo pipefail
-          test ! -e _deps/eigen
-          cmake --preset linux-x86_64 -DCHEMDRAFT_AVOGADRO3D_AVOGADRO_COMMIT="$PINNED_AVOGADROLIBS_COMMIT" \
-            -DCMAKE_PREFIX_PATH="$EIGEN_PREFIX"
-          cmake --build --preset linux-x86_64 --parallel "$(nproc)"
-          file build/linux-x86_64/avogadro3d-sidecar
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: avogadro3d-wasm
-          path: _wasm/artifact
-
-      - name: Write the attribution report
-        env:
-          OLD_HELPER: apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-unknown-linux-gnu
-          NEW_HELPER: native/avogadro3d-sidecar/build/linux-x86_64/avogadro3d-sidecar
-          MODULE_DIR: _wasm/artifact
-        run: |
-          set -euo pipefail
-          mkdir -p engine3d-attribution
-          node --import tsx --input-type=module -e '
-            import { writeFileSync } from "node:fs";
-            import { resolve } from "node:path";
-            import { pathToFileURL } from "node:url";
-            const { attributionReport } = await import(pathToFileURL(resolve("scripts/engine3d-conformance-lib.mjs")).href);
-            const text = await attributionReport({
-              oldHelper: resolve(process.env.OLD_HELPER),
-              newHelper: resolve(process.env.NEW_HELPER),
-              moduleDir: resolve(process.env.MODULE_DIR)
-            });
-            writeFileSync("engine3d-attribution/engine3d-attribution.txt", text);
-          '
-          grep '^## \|^largest:' engine3d-attribution/engine3d-attribution.txt
-
-      - name: Upload the attribution report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: engine3d-attribution
-          path: engine3d-attribution
