@@ -239,11 +239,11 @@ test("DMG verifier mounts read-only, checks actual app contents against feed, an
   }
 });
 
-test("Intel workflow covers bundle inputs and requires the real sidecar plus all smokes", () => {
+test("Intel workflow covers bundle inputs and runs every smoke on the module", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/macos-intel-smoke.yml", import.meta.url), "utf8");
   for (const path of ["apps/desktop/**", "packages/**", "native/**", "scripts/**", "tools/release/**", "run-app"]) assert.ok(workflow.includes(`- ${path}\n`));
-  assert.match(workflow, /assertMachOArchitecture\(readFileSync\(process.env.CHEMDRAFT_ENGINE3D_SIDECAR\), "x86_64"\)/);
   assert.doesNotMatch(workflow, /allow-sidecar-placeholder|outputs\.real|continue-on-error/);
+  assert.doesNotMatch(workflow, /CHEMDRAFT_ENGINE3D_SIDECAR|binaries\/avogadro3d-sidecar/);
   for (const smoke of ["real-structure", "hold-steady", "anneal-energy"]) assert.ok(workflow.includes(`pnpm smoke:engine3d-${smoke}`));
   for (const smoke of ["real-structure", "hold-steady", "anneal-energy"]) assert.ok(workflow.includes(`pnpm smoke:engine3d-${smoke} --engine module`));
   assert.ok(workflow.includes("pnpm check:engine3d-module"));

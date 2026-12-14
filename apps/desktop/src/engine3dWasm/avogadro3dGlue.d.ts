@@ -2,6 +2,15 @@
 declare module "*?avogadro3d-module" {
   import type { Avogadro3dModule, Avogadro3dModuleFactoryOptions } from "@chemdraft/avogadro3d-adapter";
 
-  const initAvogadro3dModule: (options?: Avogadro3dModuleFactoryOptions) => Promise<Avogadro3dModule>;
+  /** The Emscripten options `avogadro3dModuleLoad.ts` adds: its abort and instantiation hooks. */
+  interface Avogadro3dGlueLoadOptions {
+    onAbort?: (what: unknown) => never;
+    instantiateWasm?: (
+      imports: WebAssembly.Imports,
+      receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => unknown
+    ) => Record<string, never>;
+  }
+
+  const initAvogadro3dModule: (options?: Avogadro3dModuleFactoryOptions & Avogadro3dGlueLoadOptions) => Promise<Avogadro3dModule>;
   export default initAvogadro3dModule;
 }

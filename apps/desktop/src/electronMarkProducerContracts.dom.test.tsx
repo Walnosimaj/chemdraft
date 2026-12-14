@@ -37,7 +37,8 @@ import * as chemistryGuard from "./commitChemistryGuard";
 import { PRESERVE_CHEMISTRY } from "./commitChemistryGuard";
 import * as workflow from "./documentWorkflow";
 import { rotateSpin3dXY } from "./documentWindow/gestures/transformInputMath";
-import type { Engine3dSidecarSessionOutput } from "./engine3dSidecar";
+import { setEngine3dTransportForTesting } from "./engine3dSidecar";
+import { createEngine3dTestTransport, type Engine3dTestTransport } from "./engine3dTestTransport";
 import { interactive3dPhaseLabel } from "./interactive3dStatus";
 import { quatFromAxisAngle, type Quaternion } from "./interaction/rotation3d";
 import { Spin3dStereoReference } from "./interaction/spin3dStereo";
@@ -82,9 +83,9 @@ import { DOM_COMMAND_EVENT } from "./window-manager";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn() }));
-// The mocked invoke stands in for the desktop shell and its sidecar, so keep Interactive 3D as the
-// desktop build does while its status is pending; jsdom alone looks like the browser build, which
-// leaves the command out (sessionUnavailableCommands.ts).
+// The mocked invoke stands in for the desktop shell's status (a test transport stands in for the
+// engine), so keep Interactive 3D as the desktop build does while its status is pending; jsdom alone
+// looks like the browser build, which leaves the command out (sessionUnavailableCommands.ts).
 vi.mock("./sessionUnavailableCommands", async original => ({
   ...await original<typeof import("./sessionUnavailableCommands")>(),
   useSessionUnavailableCommandIds: () => new Set<string>()
@@ -312,7 +313,7 @@ function pointer(target: EventTarget, type: string, point: Point) {
 
 interface MountedWindow {
   readonly container: HTMLDivElement;
-  /** Every native-session request the transport received, decoded from args.lines[0]. */
+  /** Every Interactive 3D request the session transport received (each start's and send's first line). */
   readonly requests: Engine3DRequest[];
   /** Every desktop-shell command the window invoked, by name. */
   readonly invokes: string[];
@@ -328,29 +329,30 @@ interface MountedWindow {
 type EmbedCoordinates = Readonly<Record<string, Engine3DCoordinate>>;
 
 /**
- * MainWindow.spin3d.dom.test.tsx's native-session transport: the sidecar is available, every request
- * is answered, and createSession's embed answers with the fixture's coordinates (`embed`, keyed by
- * the fixture's atom ids), not with the request's own.
+ * The window's Interactive 3D session transport: the engine is available, every request is
+ * answered, and createSession's embed answers with the fixture's coordinates (`embed`, keyed by the
+ * fixture's atom ids), not with the request's own. The mocked invoke answers only the status read.
  */
-function installSessionTransport(requests: Engine3DRequest[], invokes: string[], embed: EmbedCoordinates | undefined) {
-  vi.mocked(invoke).mockImplementation(async (name, args) => {
+function installSessionTransport(requests: Engine3DRequest[], invokes: string[], embed: EmbedCoordinates | undefined): Engine3dTestTransport {
+  vi.mocked(invoke).mockImplementation(async name => {
     invokes.push(name);
     if (name === "engine3d_sidecar_status") return { available: true, source: "bundled", logEnabled: true };
-    if (!name.startsWith("engine3d_sidecar_")) return undefined;
-    const line = (args as { lines?: string[] })?.lines?.[0];
-    const request = line ? JSON.parse(line) as Engine3DRequest : undefined;
-    if (request) requests.push(request);
-    const output: Engine3dSidecarSessionOutput = { processSessionId: "process", stdoutLines: [], stderr: "", exited: false };
-    if (!request) return output;
+    return undefined;
+  });
+  const transport = createEngine3dTestTransport(request => {
+    if (!request) return [];
+    requests.push(request);
     const envelope = { protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId };
-    output.stdoutLines.push(JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } }));
+    const stdoutLines = [JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } })];
     if (request.type === "createSession") {
       if (!embed) throw new Error("This mount's transport has no embed coordinates for a session");
-      output.stdoutLines.push(JSON.stringify({ ...envelope, type: "event", eventType: "coordinatesChanged", reason: "embed",
+      stdoutLines.push(JSON.stringify({ ...envelope, type: "event", eventType: "coordinatesChanged", reason: "embed",
         coordinateRevision: 1, coords3dByAtomId: embed }));
     }
-    return output;
-  });
+    return stdoutLines;
+  }, { processSessionId: () => "process" });
+  setEngine3dTransportForTesting(transport);
+  return transport;
 }
 
 async function mountWindow(document: ChemDraftDocument, embed?: EmbedCoordinates): Promise<MountedWindow> {
@@ -359,7 +361,7 @@ async function mountWindow(document: ChemDraftDocument, embed?: EmbedCoordinates
   const root: Root = createRoot(container);
   const requests: Engine3DRequest[] = [];
   const invokes: string[] = [];
-  installSessionTransport(requests, invokes, embed);
+  const transport = installSessionTransport(requests, invokes, embed);
   window.history.replaceState(null, "", "/?agentBridge=1");
   await act(async () => root.render(createElement(MainWindow, {
     initialDocument: document, initialActiveToolCommandId: "tool.select", initialPaletteMode: "hidden",
@@ -397,7 +399,7 @@ async function mountWindow(document: ChemDraftDocument, embed?: EmbedCoordinates
             window.document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
           });
           await act(async () => vi.waitFor(() => {
-            if (!invokes.includes("engine3d_sidecar_stop_session")) throw new Error("The Interactive 3D session was not stopped");
+            if (!transport.calls.some(call => call.kind === "stop")) throw new Error("The Interactive 3D session was not stopped");
           }, { timeout: 15000, interval: 20 }));
         }
       } finally {
@@ -960,6 +962,7 @@ afterAll(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.mocked(invoke).mockReset();
+  setEngine3dTransportForTesting();
   // Both loaders installDomRdkitLoader installed: the bare package's and the linked source module's.
   resetRdkitForTesting();
   resetLinkedRdkitForTesting();

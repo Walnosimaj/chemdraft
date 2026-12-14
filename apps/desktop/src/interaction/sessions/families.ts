@@ -272,6 +272,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: true,
     idle: "null", preview: "state"
   },
   "placement": {
@@ -280,6 +281,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "bond-edit": {
@@ -288,6 +290,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   // part-drag: a dragging part writes its start document on a session flush (F-save-during-preview);
@@ -298,6 +301,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   // object-drag: attached condition labels use page and retained moves use an overlay; css is not proof of an installed document preview.
@@ -307,6 +311,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: true,
     idle: "null", preview: "css"
   },
   "corner-radius": {
@@ -315,6 +320,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   "path-edit": {
@@ -323,6 +329,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   "marker": {
@@ -331,6 +338,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   "gradient": {
@@ -339,6 +347,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   "freehand": {
@@ -347,6 +356,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "dom"
   },
   "tape-measure": {
@@ -355,6 +365,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   "mechanism-arrow": {
@@ -363,6 +374,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   "mechanism-handle": {
@@ -371,6 +383,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "bezier-node": {
@@ -379,6 +392,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   // rotate: the preview depends on the target; document is the usual case.
@@ -388,6 +402,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   // tilt: spin3dModel uses page instead of document; this value is not proof of an installed document preview.
@@ -397,6 +412,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "resize": {
@@ -405,6 +421,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: true,
     idle: "null", preview: "document"
   },
   "group-transform": {
@@ -413,6 +430,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: true,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "text-resize": {
@@ -421,6 +439,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   // marquee: a bare press holds nothing; only a dragging marquee blocks Undo / Redo.
@@ -430,6 +449,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: true,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   // lasso: a bare press holds nothing; only a dragging lasso blocks Undo / Redo.
@@ -439,6 +459,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: true,
     resetMachineOnTabCleanup: true, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   // path-art: snapshotDrag false, polyline-finish-restores-undone-object defect, pinned
@@ -449,6 +470,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "null", preview: "state"
   },
   "rotation-entry": {
@@ -457,6 +479,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "undefined", preview: "document"
   },
   "resize-entry": {
@@ -465,6 +488,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "undefined", preview: "document"
   },
   "art-style-preview": {
@@ -473,6 +497,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "inspector-preview": {
@@ -481,6 +506,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: true, quitUnsavedBaseline: true,
+    keepsObjectHover: false,
     idle: "null", preview: "document"
   },
   "style-override-prompt": {
@@ -489,6 +515,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: false, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "undefined", preview: "none"
   },
   // spin-tug: state, because it drives the rendered Spin overlay.
@@ -498,6 +525,7 @@ export const SESSION_FAMILY_TRAITS: Readonly<Record<SessionFamilyId, SessionTrai
     blocksHistoryNavigation: true, historyNavigationWhenDragging: false,
     resetMachineOnTabCleanup: false, resetMachineOnDisarm: false,
     flushStartWhilePreviewing: false, quitUnsavedBaseline: false,
+    keepsObjectHover: false,
     idle: "undefined", preview: "state"
   }
 } satisfies { readonly [K in SessionFamilyId]: TraitsForFamily<K> });

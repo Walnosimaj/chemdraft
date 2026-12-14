@@ -59,6 +59,8 @@ export interface InteractionSessionRegistry {
   hoverOnlySlots(): readonly SessionSlot[];
   /** Whether any family holds hover. The caller keeps the two editors and the disarmed-pointer set. */
   holdsHover(): boolean;
+  /** Whether an active gesture of a `keepsObjectHover` family works on this object. */
+  keepsObjectHover(objectId: string): boolean;
   /** The held gestures of the Undo / Redo guard and of the lost-capture guard. Membership only. */
   historyNavigationSlots(): readonly PointerSessionSlot[];
   /**
@@ -191,6 +193,7 @@ export function createInteractionSessionRegistry(
   const foreignWriteList = slotsOf(foreignWriteIds);
   const foreignWriteIdleUndefinedList = slotsOf(foreignWriteIds.filter(id => SESSION_FAMILY_TRAITS[id].idle === "undefined"));
   const hoverHoldingList = slotsOf(SESSION_FAMILY_ORDER.filter(hasTrait("holdsHover")));
+  const objectHoverList = slotsOf(SESSION_FAMILY_ORDER.filter(hasTrait("keepsObjectHover")));
   const hoverOnlyList = slotsOf(SESSION_FAMILY_ORDER.filter(id =>
     SESSION_FAMILY_TRAITS[id].holdsHover && !SESSION_FAMILY_TRAITS[id].blocksForeignWrites));
   const historyList = frozen(HISTORY_NAVIGATION_ORDER.filter(blocksHistoryNavigation).map(id => pointerSlotsById[id]));
@@ -212,6 +215,7 @@ export function createInteractionSessionRegistry(
     blocksForeignWrites: () => foreignWriteList.some(isActive),
     hoverOnlySlots: () => hoverOnlyList,
     holdsHover: () => hoverHoldingList.some(isActive),
+    keepsObjectHover: objectId => objectHoverList.some(slot => slot.current?.objectId === objectId),
     historyNavigationSlots: () => historyList,
     undoRedoIsBlockedBySession: notHeld =>
       historyList.some(slot => isActive(slot) && !notHeld?.(slot)) || regionList.some(slot => slot.current?.dragging === true),

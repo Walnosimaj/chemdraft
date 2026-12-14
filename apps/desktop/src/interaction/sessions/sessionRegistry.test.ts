@@ -6,6 +6,8 @@ import {
   EXPECTED_DISARM_MACHINES,
   EXPECTED_HISTORY_HELD_GESTURES,
   EXPECTED_HISTORY_REGION_TERMS,
+  EXPECTED_OBJECT_HOVER_KEEPERS,
+  EXPECTED_TAB_NON_POINTER_RESETS,
   EXPECTED_HOVER_REHIT_BLOCKERS,
   EXPECTED_LOST_CAPTURE_HELD_GESTURES,
   EXPECTED_SNAPSHOT_DRAGS,
@@ -197,7 +199,7 @@ describe("interaction session registry", () => {
     expect(asSet(Object.keys(SESSION_FAMILY_TRAITS))).toEqual(sortedIds);
     expect(asSet(Object.values(SESSION_FAMILY_REFS))).toHaveLength(28);
     const fields = Object.keys(SESSION_FAMILY_TRAITS["bond-draw"]).sort();
-    expect(fields).toHaveLength(13);
+    expect(fields).toHaveLength(14);
     for (const id of SESSION_FAMILY_ORDER) expect(Object.keys(SESSION_FAMILY_TRAITS[id]).sort(), id).toEqual(fields);
 
     const families = registry.families();
@@ -349,6 +351,26 @@ describe("interaction session registry", () => {
         expect(registry.undoRedoIsBlockedBySession(), label).toBe(false);
       }
     }
+  });
+
+  it("keeps an object's hover while a gesture on it runs, for exactly the families the hand-written test named", () => {
+    const { registry, slots, refNames, activate, idleAll } = fixture();
+    const keepers = SESSION_FAMILY_ORDER.filter(id => SESSION_FAMILY_TRAITS[id].keepsObjectHover);
+    expect(refNames(keepers.map(id => slots[id]))).toEqual([...EXPECTED_OBJECT_HOVER_KEEPERS]);
+    for (const id of SESSION_FAMILY_ORDER) {
+      idleAll();
+      expect(registry.keepsObjectHover("object-a"), `${id} idle`).toBe(false);
+      (activate(id) as { objectId?: string }).objectId = "object-a";
+      const expected = (EXPECTED_OBJECT_HOVER_KEEPERS as readonly string[]).includes(SESSION_FAMILY_REFS[id]);
+      expect(registry.keepsObjectHover("object-a"), id).toBe(expected);
+      expect(registry.keepsObjectHover("object-b"), `${id} another object`).toBe(false);
+    }
+  });
+
+  it("resets the families without a pointer to their idle value, for exactly the families the cleanup cleared", () => {
+    const { registry, refNames } = fixture();
+    const slotsWithoutPointer = registry.families().filter(family => !family.traits.pointer).map(family => family.slot);
+    expect(refNames(slotsWithoutPointer)).toEqual([...EXPECTED_TAB_NON_POINTER_RESETS]);
   });
 
   it("blocks Undo / Redo for a marquee or lasso only while it drags, reading each slot live", () => {
