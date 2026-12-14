@@ -3683,6 +3683,22 @@ export function MainWindow({
     });
   }, []);
 
+  /** Drop the rotate and resize readouts at once, with any pending hide timer so it cannot fire on a later
+   *  gesture. The one clear every cancel route of a rotate or resize drag (Escape, pointercancel, lost
+   *  capture, tab switch) uses. */
+  const clearObjectTransformReadouts = useCallback(() => {
+    if (objectRotateReadoutTimeoutRef.current !== undefined) {
+      window.clearTimeout(objectRotateReadoutTimeoutRef.current);
+      objectRotateReadoutTimeoutRef.current = undefined;
+    }
+    if (objectResizeReadoutTimeoutRef.current !== undefined) {
+      window.clearTimeout(objectResizeReadoutTimeoutRef.current);
+      objectResizeReadoutTimeoutRef.current = undefined;
+    }
+    setObjectRotateReadout(undefined);
+    setObjectResizeReadout(undefined);
+  }, []);
+
   const assistantHistoryWritingRef = useRef(false);
   const assistantHistoryMountedRef = useRef(true);
   const assistantRecordedAfterRef = useRef(new WeakMap<ChemDraftDocument, ChemDraftDocument>());
@@ -11065,9 +11081,8 @@ export function MainWindow({
     setTapeMeasure(undefined);
     setMechanismArrowPreview(undefined);
     setGraphicCornerRadiusReadout(undefined);
-    setObjectRotateReadout(undefined);
+    clearObjectTransformReadouts();
     setProjectedPlaneTiltReadout(undefined);
-    setObjectResizeReadout(undefined);
     setCustomPageSizeDialog(undefined);
     setMoleculeStyleOverridePrompt(undefined);
     templatePreviewKeyRef.current = undefined;
@@ -11082,7 +11097,7 @@ export function MainWindow({
     resetFreehandArtPreviewPath(freehandArtPreviewPathRef.current);
     selectionClipboardPasteStateRef.current = undefined;
   }, [cancelMoleculeInspectorPreview, cancelObjectStylePreview, cancelSpin3dSession, clearObjectTransformPreview,
-    reconcileSavedDocumentDirtyState, releaseGesturePointer, replacePresentDocument, updateObjectResizeInput, updateRotationInput]);
+    clearObjectTransformReadouts, reconcileSavedDocumentDirtyState, releaseGesturePointer, replacePresentDocument, updateObjectResizeInput, updateRotationInput]);
 
   const clearDocumentInteractionState = useCallback((options: { clearSpin3dModelCache?: boolean } = {}) => {
     cancelSpin3dSession(undefined, { clearModelCache: options.clearSpin3dModelCache });
@@ -16493,8 +16508,7 @@ export function MainWindow({
         objectDragMachineRef.current = initialInteractionState();
         objectRotateMachineRef.current = initialInteractionState();
         groupTransformMachineRef.current = initialInteractionState();
-        setObjectResizeReadout(undefined);
-        setObjectRotateReadout(undefined);
+        clearObjectTransformReadouts();
         setProjectedPlaneTiltReadout(undefined);
         setNativeDoubleBondSidePreview(undefined);
       } else {
@@ -16505,10 +16519,10 @@ export function MainWindow({
         }
         if (ref === objectRotateDragRef) {
           objectRotateMachineRef.current = initialInteractionState();
-          setObjectRotateReadout(undefined);
+          clearObjectTransformReadouts();
         }
         if (ref === groupTransformDragRef) groupTransformMachineRef.current = initialInteractionState();
-        if (ref === objectResizeDragRef) setObjectResizeReadout(undefined);
+        if (ref === objectResizeDragRef) clearObjectTransformReadouts();
         if (ref === nativeBondEditDragRef) setNativeDoubleBondSidePreview(undefined);
       }
       if (releaseCapture) releaseGesturePointer(drag.pointerId);
@@ -16571,7 +16585,7 @@ export function MainWindow({
       return "Bond canceled";
     }
     return undefined;
-  }, [assignHoveredNativeDeleteTarget, clearObjectTransformPreview, releaseGesturePointer, replacePresentDocument]);
+  }, [assignHoveredNativeDeleteTarget, clearObjectTransformPreview, clearObjectTransformReadouts, releaseGesturePointer, replacePresentDocument]);
 
   const clearTapeMeasureDrag = useCallback((event?: { pointerId: number; currentTarget?: Element }) => {
     const drag = tapeMeasureDragRef.current;
@@ -21476,6 +21490,7 @@ export function MainWindow({
         replacePresentDocument(objectRotateDrag.startDocument);
       }
       clearObjectRotateDrag(event);
+      clearObjectTransformReadouts();
     }
 
     // Resize and corner-radius capture on the page like every drag family around them, but had no
@@ -21488,6 +21503,7 @@ export function MainWindow({
         replacePresentDocument(objectResizeDrag.startDocument);
       }
       clearObjectResizeDrag(event);
+      clearObjectTransformReadouts();
     }
 
     const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
@@ -21578,7 +21594,7 @@ export function MainWindow({
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
     }
-  }, [clearObjectDrag, clearGraphicCornerRadiusDrag, clearGraphicGradientDrag, clearGraphicPathEditDrag, clearGraphicMarkerDrag, clearNativeFreehandArtDrag, clearNativePathArtDraw, clearNativePartDrag, clearNativePlacementDrag, clearObjectResizeDrag, clearObjectRotateDrag, clearProjectedPlaneTiltDrag, clearTapeMeasureDrag, clearTextResize, replacePresentDocument]);
+  }, [clearObjectDrag, clearGraphicCornerRadiusDrag, clearGraphicGradientDrag, clearGraphicPathEditDrag, clearGraphicMarkerDrag, clearNativeFreehandArtDrag, clearNativePathArtDraw, clearNativePartDrag, clearNativePlacementDrag, clearObjectResizeDrag, clearObjectRotateDrag, clearObjectTransformReadouts, clearProjectedPlaneTiltDrag, clearTapeMeasureDrag, clearTextResize, replacePresentDocument]);
 
   const handlePagePointerLeave = useCallback(() => {
     cancelPendingCanvasContextMenu();
@@ -24288,12 +24304,13 @@ export function MainWindow({
     const objectRotateDrag = objectRotateDragRef.current;
     if (objectRotateDrag?.pointerId === event.pointerId && objectRotateDrag.dragging) {
       replacePresentDocument(objectRotateDrag.startDocument);
+      clearObjectTransformReadouts();
     }
 
     const objectResizeDrag = objectResizeDragRef.current;
     if (objectResizeDrag?.pointerId === event.pointerId && objectResizeDrag.dragging) {
       replacePresentDocument(objectResizeDrag.startDocument);
-      setObjectResizeReadout(undefined);
+      clearObjectTransformReadouts();
     }
 
     const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
@@ -24362,6 +24379,7 @@ export function MainWindow({
     clearObjectResizeDrag,
     clearObjectDrag,
     clearObjectRotateDrag,
+    clearObjectTransformReadouts,
     clearTextResize,
     replacePresentDocument
   ]);
