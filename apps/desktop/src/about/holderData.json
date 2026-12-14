@@ -63,6 +63,13 @@
       "from": "license file",
       "platforms": "all"
     },
+    "cargo:glob@0.3.3": {
+      "holders": [
+        "Copyright (c) 2014 The Rust Project Developers"
+      ],
+      "from": "license file",
+      "platforms": "all"
+    },
     "cargo:gtk@0.18.2": {
       "holders": [
         "The gtk-rs Project Developers"

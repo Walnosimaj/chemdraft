@@ -616,6 +616,7 @@ pub fn managed_status(base: &Path, pin: &ToolPin) -> ExternalToolStatus {
         progress: None,
         can_install: validate_pin(pin).is_ok(),
         consented: false,
+        install_id: None,
         probed_at: chrono::Utc::now().to_rfc3339(),
     };
     // A pin bump can change the version directory as well as the archive. Ignore staging,

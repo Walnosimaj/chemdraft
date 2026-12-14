@@ -509,6 +509,7 @@ dependencies = [
  "flate2",
  "futures-lite",
  "getrandom 0.3.4",
+ "glob",
  "gtk",
  "http",
  "http-body-util",

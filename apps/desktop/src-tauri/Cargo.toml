@@ -89,6 +89,9 @@ windows-sys = { version = "0.61", features = [
 # (Windows lib test executables have no common-controls v6 manifest). The feature adds no crates.
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+# Same crate and version Tauri's fs scope matches patterns with (already locked); the capability
+# scope test uses it so its matching cannot drift from the runtime's.
+glob = "=0.3.3"
 
 # The dialog template is data only and its encoding is tested on all hosts.
 [target.'cfg(not(windows))'.dev-dependencies]
