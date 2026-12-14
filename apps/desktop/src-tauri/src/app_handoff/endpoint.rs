@@ -1,13 +1,14 @@
 use super::{
     super::assistant_mcp::session::{self, ToolCallClaim, ToolCallLife},
     arming::{
-        self, ApprovedBuild, ApprovedRetry, AssistantArm, MenuInvocation, ResultSession, Submission,
+        self, ApprovedBuild, ApprovedRetry, AssistantArm, ConsentSave, MenuInvocation,
+        ResultSession, SaveBoundary, Saving, Submission,
     },
     catalog::{self, InstallRevision, Plugin},
     command_line::{Pipeline, Platform, Values},
     consent::{self, Authorization, Decision, Entry, ListedConsent, Row, Store},
     dialogs::{self, Action, NativeAnswer},
-    identity::{App, Error as IdentityError, Opening},
+    identity::{App, Error as IdentityError, ExecutableIdentity, Opening},
     picker, retry, runner, setup,
     temp_files::{self, TempFiles},
     wire::{
@@ -49,12 +50,6 @@ fn send_template_digest() -> String {
 
 const REMEMBERED_REFUSAL: &str = "You chose to refuse this app handoff. To ask again, revoke the decision under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
 
-/// Where a consent store write of a click's decision runs.
-pub(super) trait ConsentSave {
-    /// Runs `write` within `proof`'s save boundary (`arming::Arm::save`).
-    fn save<T>(&self, proof: &Submission, write: impl FnOnce() -> T) -> Result<T, String>;
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_consent<F: Future<Output = Result<NativeAnswer, String>>>(
     store: &Store,
@@ -92,13 +87,14 @@ pub(super) async fn resolve_consent<F: Future<Output = Result<NativeAnswer, Stri
         } else {
             Decision::Refuse
         };
-        // Saved only if, at the write, the click and its tool call are live and the plugin is the
-        // exact installation the decision was taken under.
-        let row = saves
-            .save(proof, || {
-                store.remember(&entry, target, digest, install_id, decision)
-            })?
-            .map_err(io_error)?;
+        // Saved only if, at the write, with the consent lock held, the click is live and still
+        // pending, its tool call is live, and the plugin is the exact installation the decision
+        // was taken under.
+        let row = store
+            .remember_guarded(&entry, target, digest, install_id, decision, || {
+                saves.enter(&proof.0, Saving::Decision)
+            })
+            .map_err(io_error)??;
         Ok(answer.allowed.then(|| row.into()))
     } else if answer.allowed {
         Store::allow_once(entry, target, digest, install_id)
@@ -363,7 +359,9 @@ pub(crate) enum AssistantInvocationAction {
 }
 
 /// The document host issues relay tokens. The worker capability protocol exposes only operations.
-#[tauri::command]
+/// Runs off the main thread: arming and ending a request wait for the arms lock, and retiring a
+/// click waits for a launch already starting inside its gate.
+#[tauri::command(async)]
 pub(crate) fn app_handoff_assistant_invocation(
     window: WebviewWindow,
     action: AssistantInvocationAction,
@@ -594,7 +592,11 @@ pub(crate) async fn app_handoff_call(
                 .transpose()
             },
             |platform, id, plugin, chosen| {
-                remember_choice(platform, id, plugin, &store(app)?, chosen, None)
+                let shown = chosen.name.clone();
+                let id = store(app)?
+                    .pick(id, chosen, companion_reader(platform, plugin))
+                    .map_err(io_error)?;
+                Ok(chosen_app(id, shown))
             },
         )
         .await;
@@ -711,16 +713,13 @@ fn invocation_allowed(app: &AppHandle, plugin: &Plugin, arm: &arming::Arm) -> bo
     }
 }
 
-fn remember_choice(
+/// Reads the companion a stored app of `plugin` has now, for a pick that rechecks it
+/// (`Store::pick_guarded`). Reading the app can check its signature (codesign), so this is slow.
+fn companion_reader(
     platform: Platform,
-    plugin_id: &str,
     plugin: &Plugin,
-    store: &Store,
-    chosen: App,
-    arm: Option<&arming::Arm>,
-) -> Result<ChooseResult, String> {
-    let shown = chosen.name.clone();
-    let read_companion = |row: &Row| {
+) -> impl Fn(&Row) -> Option<ExecutableIdentity> + '_ {
+    move |row| {
         let pipeline = plugin.pipeline(row.pipeline.as_deref()?).ok()?;
         if pipeline.digest() != row.template_digest {
             return None;
@@ -730,32 +729,53 @@ fn remember_choice(
             return None;
         }
         current.identity.companion
-    };
-    let id = match arm {
-        Some(arm) => arm
-            .pick(store, plugin_id, chosen, read_companion)
-            .map_err(io_error)?
-            .ok_or("The app handoff invocation ended before the chosen app could be saved.")?,
-        None => store
-            .pick(plugin_id, chosen, read_companion)
-            .map_err(io_error)?,
-    };
-    Ok(ChooseResult::Chosen {
-        app: ChosenApp {
-            app_id: id,
-            display_name: shown,
-        },
-    })
+    }
 }
 
-/// A decision is saved under the exact revision the call read the plugin as (`Context::plugin`).
-impl ConsentSave for Context<'_> {
-    fn save<T>(&self, proof: &Submission, write: impl FnOnce() -> T) -> Result<T, String> {
-        proof.save(
-            &self.plugin.revision,
-            || self.installed().map(|plugin| (plugin.revision, ())),
-            |()| write(),
-        )
+fn chosen_app(app_id: String, display_name: String) -> ChooseResult {
+    ChooseResult::Chosen {
+        app: ChosenApp {
+            app_id,
+            display_name,
+        },
+    }
+}
+
+/// Saves the app the picker of the click `arm` chose. `read_companion` (`companion_reader`) is slow
+/// and runs before any lock or hold is taken; the write runs inside the click's save boundary,
+/// where `saves` checks the installation (`arming::Arm::pick_saved`).
+pub(super) fn save_choice(
+    arms: &arming::State,
+    plugin_id: &str,
+    arm: &Arc<arming::Arm>,
+    store: &Store,
+    chosen: App,
+    read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
+    saves: &impl ConsentSave,
+) -> Result<ChooseResult, String> {
+    let shown = chosen.name.clone();
+    let id = arms.save_picker_choice(plugin_id, arm, || {
+        arm.pick_saved(store, plugin_id, chosen, read_companion, saves)
+            .map_err(io_error)?
+    })?;
+    Ok(chosen_app(id, shown))
+}
+
+/// The production check of a click's consent store write (`ConsentSave`): the plugin, read again
+/// by `read` inside the click's save boundary, must still be installed as `revision`, the exact
+/// revision the call read it as (`Context::plugin`). A changed installation also ends an
+/// assistant click (`arming::Arm::verify_install`).
+pub(super) struct InstalledAs<'a, R> {
+    pub revision: &'a InstallRevision,
+    pub read: R,
+}
+
+impl<R: Fn() -> Result<Plugin, String>> ConsentSave for InstalledAs<'_, R> {
+    fn enter<'a>(&self, arm: &'a arming::Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
+        arm.enter_save(saving, self.revision, || {
+            arm.verify_install((self.read)())
+                .map(|plugin| plugin.revision)
+        })
     }
 }
 
@@ -783,36 +803,26 @@ impl Context<'_> {
             return Ok(ChooseResult::Cancelled);
         };
         let chosen = App::read(self.platform, &path, None).map_err(|error| error.message())?;
-        self.app()
-            .state::<State>()
-            .arms
-            .save_picker_choice(self.plugin_id, self.arm, || {
-                // Saved only if, at the write, the click and its tool call are live and the
-                // plugin is still the exact installation this call read.
-                self.arm.save(
-                    &self.plugin.revision,
-                    || {
-                        self.installed()
-                            .map(|plugin| (plugin.revision.clone(), plugin))
-                    },
-                    |plugin| {
-                        remember_choice(
-                            self.platform,
-                            self.plugin_id,
-                            &plugin,
-                            &self.store,
-                            chosen,
-                            Some(self.arm),
-                        )
-                    },
-                )?
-            })
+        // Saved only if, at the write, the click and its tool call are live and the plugin is
+        // still the exact installation this call read.
+        save_choice(
+            &self.app().state::<State>().arms,
+            self.plugin_id,
+            self.arm,
+            &self.store,
+            chosen,
+            companion_reader(self.platform, &self.plugin),
+            &self.saves(),
+        )
     }
 
-    /// The plugin as installed now, ending an assistant click whose installation changed.
-    fn installed(&self) -> Result<Plugin, String> {
-        self.arm
-            .verify_install(Plugin::read(self.app(), self.plugin_id))
+    /// The check of this call's consent store writes: the plugin as installed at the write must be
+    /// the exact installation this call read.
+    fn saves(&self) -> InstalledAs<'_, impl Fn() -> Result<Plugin, String> + '_> {
+        InstalledAs {
+            revision: &self.plugin.revision,
+            read: move || Plugin::read(self.app(), self.plugin_id),
+        }
     }
 
     fn status(&self, id: &str) -> Result<StatusResult, String> {
@@ -890,7 +900,7 @@ impl Context<'_> {
             digest,
             install_id,
             review,
-            self,
+            &self.saves(),
         )
         .await
     }
@@ -2313,7 +2323,9 @@ pub(crate) fn app_handoff_consent_list(
         .collect())
 }
 
-#[tauri::command]
+/// Runs off the main thread: the revocation waits for launches that hold the consent lock through
+/// their app checks.
+#[tauri::command(async)]
 pub(crate) fn app_handoff_consent_revoke(
     window: WebviewWindow,
     plugin_id: String,
@@ -2333,7 +2345,8 @@ pub(crate) fn app_handoff_consent_revoke(
     Ok(operation_ids)
 }
 
-#[tauri::command]
+/// Runs off the main thread, as `app_handoff_consent_revoke` does.
+#[tauri::command(async)]
 pub(crate) fn app_handoff_consent_clear_plugin(
     window: WebviewWindow,
     plugin_id: String,

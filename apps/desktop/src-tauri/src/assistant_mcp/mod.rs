@@ -35,12 +35,16 @@ pub async fn assistant_mcp_session_open(
     )
 }
 
-#[tauri::command]
+/// Runs off the main thread: closing ends each unanswered call, which waits for a process start
+/// or consent store write holding it (`session::LifeEnd::end`).
+#[tauri::command(async)]
 pub fn assistant_mcp_session_close(session_id: String) {
     manager().close(&session_id);
 }
 
-#[tauri::command]
+/// Runs off the main thread, as `assistant_mcp_session_close` does: the answer waits for the call's
+/// end.
+#[tauri::command(async)]
 pub fn assistant_mcp_respond(
     session_id: String,
     request_id: String,

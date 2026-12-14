@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -16,6 +17,8 @@ use std::{
 const CONSENT_TEXT_VERSION: u32 = 2;
 const SCHEMA_VERSION: u32 = 2;
 const MAX_CONSENT_BYTES: usize = 1024 * 1024;
+/// How many times a pick reads its rows' companions, when the rows keep changing meanwhile.
+const PICK_READS: usize = 3;
 static LOCK: Mutex<()> = Mutex::new(());
 
 type AppScope<'a> = (&'a str, &'a str);
@@ -467,79 +470,60 @@ impl Store {
             .map(launch))
     }
 
+    /// `pick_guarded` with nothing else to check at the write (the setup's chooser).
     pub(super) fn pick(
         &self,
         plugin: &str,
         app: App,
         read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
     ) -> io::Result<String> {
-        self.pick_guarded(plugin, app, read_companion, || Some(()))
-            .map(|id| id.expect("unconditional setup picker"))
+        self.pick_guarded(plugin, app, read_companion, || Ok::<(), Infallible>(()))
+            .map(|picked| picked.unwrap_or_else(|never| match never {}))
     }
 
-    pub(super) fn pick_guarded<G>(
+    /// Saves `app` as a picked app of `plugin` and returns its ID, the ID of a row that already
+    /// names it if there is one. A row of that ID whose approved companion now reads differently
+    /// (`read_companion`) records the companion found, which only lets it reach a fresh consent
+    /// prompt.
+    ///
+    /// `read_companion` can be slow (it can check a signature with codesign), so it runs with no
+    /// lock held, on the rows as read just before. The consent lock is then taken, and those
+    /// readings are used only for rows that are still exactly as read; if any changed, the rows
+    /// are read again. `guard` runs last, with the consent lock held, and the write happens while
+    /// what it returned is held. Its refusal writes nothing and is returned as it is.
+    pub(super) fn pick_guarded<G, E>(
         &self,
         plugin: &str,
         app: App,
         mut read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
-        guard: impl FnOnce() -> Option<G>,
-    ) -> io::Result<Option<String>> {
-        let _lock = super::arming::wait_lock(&LOCK).unwrap();
-        let persist = |document: Option<Document>, id| {
-            let Some(_guard) = guard() else {
-                return Ok(None);
+        guard: impl FnOnce() -> Result<G, E>,
+    ) -> io::Result<Result<String, E>> {
+        for _ in 0..PICK_READS {
+            let rows = {
+                let _lock = super::arming::wait_lock(&LOCK).unwrap();
+                rechecked_rows(&self.read()?, plugin, &app)
             };
-            if let Some(document) = document {
+            let readings = rows
+                .iter()
+                .map(|row| Ok((row_key(row)?, read_companion(row))))
+                .collect::<io::Result<Vec<_>>>()?;
+            let _lock = super::arming::wait_lock(&LOCK).unwrap();
+            let mut document = self.read()?;
+            let Some((id, changed)) = apply_pick(&mut document, plugin, &app, &readings)? else {
+                continue;
+            };
+            let _guard = match guard() {
+                Ok(guard) => guard,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if changed {
                 self.write(document)?;
             }
-            Ok(Some(id))
-        };
-        let mut document = self.read()?;
-        // Legacy stores can already have aliases after a companion change. Reuse the first
-        // unambiguous match so later grants cannot change which ID a re-pick returns.
-        let matches_app = |row: &Row| {
-            row.plugin_id == plugin
-                && row.app_path == app.path
-                && row.app_identity.main_matches(&app.identity)
-        };
-        let existing = document.rows.iter().find(|row| matches_app(row));
-        if let Some(id) = existing.map(|row| row.app_id.clone()) {
-            let mut changed = false;
-            for row in document
-                .rows
-                .iter_mut()
-                .filter(|row| row.plugin_id == plugin && row.app_id == id)
-            {
-                let Some(approved) = &row.app_identity.companion else {
-                    continue;
-                };
-                let picked = read_companion(row).filter(|current| !approved.matches(current));
-                let same = match (&row.picked_companion, &picked) {
-                    (Some(previous), Some(current)) => previous.matches(current),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same {
-                    // This only lets the new companion reach a fresh consent prompt.
-                    row.picked_companion = picked;
-                    row.revision = Some(temp_files::nonce()?);
-                    changed = true;
-                }
-            }
-            return persist(changed.then_some(document), id);
+            return Ok(Ok(id));
         }
-        if document.quarantined_rows.iter().any(matches_app) {
-            return Err(io::Error::other(Conflict));
-        }
-        let id = temp_files::nonce()?;
-        document.rows.push(Row::ungranted(
-            plugin,
-            id.clone(),
-            app.path,
-            app.identity,
-            None,
-        ));
-        persist(Some(document), id)
+        Err(io::Error::other(
+            "The app handoff consent store kept changing while the chosen app was checked.",
+        ))
     }
 
     #[cfg(test)]
@@ -561,6 +545,8 @@ impl Store {
         self.remember(before, app, digest, install_id, Decision::Allow)
     }
 
+    /// `remember_guarded` with nothing else to check at the write.
+    #[cfg(test)]
     pub(super) fn remember(
         &self,
         before: &Entry,
@@ -569,24 +555,48 @@ impl Store {
         install_id: &str,
         decision: Decision,
     ) -> io::Result<Row> {
+        self.remember_guarded(before, app, digest, install_id, decision, || {
+            Ok::<(), Infallible>(())
+        })
+        .map(|saved| saved.unwrap_or_else(|never| match never {}))
+    }
+
+    /// Saves `decision` for `before`'s operation, as taken for `app`. Fails if the stored operation
+    /// changed since `before` was read. `guard` runs with the consent lock held, once the store is
+    /// read and before anything is checked or changed, and the write happens while what it
+    /// returned is held. Its refusal writes nothing and is returned as it is.
+    pub(super) fn remember_guarded<G, E>(
+        &self,
+        before: &Entry,
+        app: &App,
+        digest: String,
+        install_id: &str,
+        decision: Decision,
+        guard: impl FnOnce() -> Result<G, E>,
+    ) -> io::Result<Result<Row, E>> {
+        let _lock = super::arming::wait_lock(&LOCK).unwrap();
+        let mut document = self.read()?;
+        let _guard = match guard() {
+            Ok(guard) => guard,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let mut row = before.row.clone();
         row.record(app, digest, install_id, decision)?;
-        self.update(|document| {
-            document.require_unambiguous(row.app_scope())?;
-            let rows = &mut document.rows;
-            let current = before.operation_index(rows);
-            if !before.unchanged(rows, current.map(|i| &rows[i])) {
-                return Err(io::Error::other(
-                    "App handoff consent changed while it was open.",
-                ));
-            }
-            if let Some(index) = current {
-                rows[index] = row.clone();
-            } else {
-                rows.push(row.clone());
-            }
-            Ok(row)
-        })
+        document.require_unambiguous(row.app_scope())?;
+        let rows = &mut document.rows;
+        let current = before.operation_index(rows);
+        if !before.unchanged(rows, current.map(|i| &rows[i])) {
+            return Err(io::Error::other(
+                "App handoff consent changed while it was open.",
+            ));
+        }
+        if let Some(index) = current {
+            rows[index] = row.clone();
+        } else {
+            rows.push(row.clone());
+        }
+        self.write(document)?;
+        Ok(Ok(row))
     }
 
     pub(super) fn allow_once(
@@ -738,6 +748,7 @@ impl Store {
         Ok(document)
     }
 
+    #[cfg(test)]
     fn update<T>(&self, change: impl FnOnce(&mut Document) -> io::Result<T>) -> io::Result<T> {
         let _lock = LOCK.lock().unwrap();
         let mut document = self.read()?;
@@ -773,6 +784,101 @@ impl Store {
         }
         result
     }
+}
+
+/// Whether `row` of the store names `app` as a picked app of `plugin`.
+fn names_app(row: &Row, plugin: &str, app: &App) -> bool {
+    row.plugin_id == plugin
+        && row.app_path == app.path
+        && row.app_identity.main_matches(&app.identity)
+}
+
+/// The ID a pick of `app` reuses: the first row of `plugin` that names it. Legacy stores can
+/// already have aliases after a companion change; reusing the first unambiguous match keeps later
+/// grants from changing which ID a re-pick returns.
+fn picked_id(document: &Document, plugin: &str, app: &App) -> Option<String> {
+    document
+        .rows
+        .iter()
+        .find(|row| names_app(row, plugin, app))
+        .map(|row| row.app_id.clone())
+}
+
+/// The rows a pick of `app` rechecks for a changed companion: those of the ID it reuses that have
+/// an approved companion.
+fn rechecked_rows(document: &Document, plugin: &str, app: &App) -> Vec<Row> {
+    let Some(id) = picked_id(document, plugin, app) else {
+        return Vec::new();
+    };
+    document
+        .rows
+        .iter()
+        .filter(|row| {
+            row.plugin_id == plugin && row.app_id == id && row.app_identity.companion.is_some()
+        })
+        .cloned()
+        .collect()
+}
+
+/// A row exactly as stored, to tell whether a reading taken from it still applies.
+fn row_key(row: &Row) -> io::Result<Value> {
+    Ok(serde_json::to_value(row)?)
+}
+
+/// Applies a pick of `app` to `document` with the companions read before (`readings`, keyed by
+/// `row_key`), and returns the picked ID and whether the document changed. `None`: a row the pick
+/// rechecks changed since the readings were taken.
+fn apply_pick(
+    document: &mut Document,
+    plugin: &str,
+    app: &App,
+    readings: &[(Value, Option<ExecutableIdentity>)],
+) -> io::Result<Option<(String, bool)>> {
+    if let Some(id) = picked_id(document, plugin, app) {
+        let mut changed = false;
+        for row in document
+            .rows
+            .iter_mut()
+            .filter(|row| row.plugin_id == plugin && row.app_id == id)
+        {
+            let Some(approved) = &row.app_identity.companion else {
+                continue;
+            };
+            let key = row_key(row)?;
+            let Some((_, reading)) = readings.iter().find(|(read, _)| *read == key) else {
+                return Ok(None);
+            };
+            let picked = reading.clone().filter(|current| !approved.matches(current));
+            let same = match (&row.picked_companion, &picked) {
+                (Some(previous), Some(current)) => previous.matches(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                // This only lets the new companion reach a fresh consent prompt.
+                row.picked_companion = picked;
+                row.revision = Some(temp_files::nonce()?);
+                changed = true;
+            }
+        }
+        return Ok(Some((id, changed)));
+    }
+    if document
+        .quarantined_rows
+        .iter()
+        .any(|row| names_app(row, plugin, app))
+    {
+        return Err(io::Error::other(Conflict));
+    }
+    let id = temp_files::nonce()?;
+    document.rows.push(Row::ungranted(
+        plugin,
+        id.clone(),
+        app.path.clone(),
+        app.identity.clone(),
+        None,
+    ));
+    Ok(Some((id, true)))
 }
 
 /// Serializes the document as it will be saved, or returns `None` if the saved file (with its

@@ -82,13 +82,13 @@ fn installed_revision() -> Result<catalog::InstallRevision, String> {
 /// were armed for (`installed_revision`).
 struct SameInstall;
 
-impl super::endpoint::ConsentSave for SameInstall {
-    fn save<T>(&self, proof: &Submission, write: impl FnOnce() -> T) -> Result<T, String> {
-        proof.save(
-            &Default::default(),
-            || Ok((Default::default(), ())),
-            |()| write(),
-        )
+impl super::arming::ConsentSave for SameInstall {
+    fn enter<'a>(
+        &self,
+        arm: &'a super::arming::Arm,
+        saving: super::arming::Saving,
+    ) -> Result<super::arming::SaveBoundary<'a>, String> {
+        arm.enter_save(saving, &Default::default(), || Ok(Default::default()))
     }
 }
 

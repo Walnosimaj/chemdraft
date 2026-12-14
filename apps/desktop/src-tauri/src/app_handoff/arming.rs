@@ -17,12 +17,16 @@
 //! deadline, that call being unanswered is part of the click's liveness (`ToolCallLife`). The
 //! session ends a call's lifetime before the call's answer or cancellation is delivered, and that
 //! end waits for every hold on the call. A final process start or open holds the call
-//! (`Submission::start_if_live`), and so does a consent store write (`Arm::save`), so neither
+//! (`Submission::start_if_live`), and so does a consent store write (`Arm::enter_save`), so neither
 //! happens after the call was answered or cancelled. When the call ends the click is also retired.
 //!
 //! Consent store writes of a click are also ordered against catalog commits: both take the save
-//! gate (`Arm::save`, `commit_after_saves`), and the write checks the exact install revision the
-//! click's decision was taken under, with the gate held.
+//! gate (`Arm::enter_save`, `commit_after_saves`), and the write checks the exact install revision
+//! the click's decision was taken under, with the gate held. A write does its slow work first (a
+//! pick reads the chosen app's companions, which can run codesign) and only then takes the consent
+//! lock, the save gate and the call hold, for its last checks and the write itself. So answering or
+//! cancelling a tool call, closing its session, ending its assistant request, and a catalog commit
+//! never wait for that slow work.
 //!
 //! A launch holds the gate for its liveness and install checks and process or open start (`Command::spawn`, and
 //! on Windows attaching the job and resuming the suspended child). No receipt, output or exit is
@@ -32,16 +36,21 @@
 //!
 //! Locks, outermost first. Each is only taken while holding locks above it, never below:
 //!
-//! 1. `State::arms`, held by retirement, arming and a picker save. A picker checks its arm
-//!    and holds this lock through persistence. Launches never take it. Closing sets `closed`
-//!    and retires all arms under this lock, ordering it against arming;
-//! 2. the save gate (`SAVES`), held by a click's consent store write from its revision and
-//!    liveness checks through the write, and by a catalog commit around the commit's own gate;
-//! 3. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
-//!    launch. Revoke and clear release it before retiring any arms;
-//! 4. an arm's `stage`, held by a first launch or picker save around the gate, by `disarm_consent`
-//!    and a duplicate `submit` around their invalidation, and briefly elsewhere;
-//! 5. an arm's `gate`, held across a live picker save or the live check and process or open start;
+//! 1. `State::arms`, held by retirement and arming. A picker save checks its click under it and
+//!    releases it before any other work (`State::save_picker_choice`). Launches and consent store
+//!    writes never take it, and it is never held while taking the consent lock or the save gate.
+//!    Closing sets `closed` and retires all arms under this lock, ordering it against arming;
+//! 2. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
+//!    launch, and by a click's consent store write from reading the store through the write (a
+//!    pick reads its companions before taking it). Revoke and clear release it before retiring any
+//!    arms;
+//! 3. the save gate (`SAVES`), held by a click's consent store write from its revision and
+//!    liveness checks through the write (`Arm::enter_save`), always with the consent lock already
+//!    held, and by a catalog commit around the commit's own gate;
+//! 4. an arm's `stage`, held by a first launch or a consent store write around the gate, by
+//!    `disarm_consent` and a duplicate `submit` around their invalidation, and briefly elsewhere;
+//! 5. an arm's `gate`, held across a consent store write or the live check and process or open
+//!    start;
 //! 6. the catalog's install gate, held through the final revision check and launch. A catalog
 //!    commit takes this gate with only the save gate held. Waiting for it, or rereading the
 //!    catalog, can outlast an assistant click's deadline, so liveness is checked again inside it,
@@ -66,6 +75,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, LockResult, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
@@ -513,8 +523,9 @@ impl State {
         }
     }
 
-    /// Keep invocation retirement ordered with both a picker save and a duplicate submission
-    /// (which invalidates a menu click). Release the stage lock before calling into the store.
+    /// Finds a call's click and runs `action` on it under the arms lock, ordered with retirement,
+    /// arming and a duplicate submission (which invalidates a menu click). `action` must be quick
+    /// and must not call into the consent store: the main thread retires clicks under this lock.
     pub(super) fn with_call<T>(
         &self,
         invocation: &MenuInvocation,
@@ -544,6 +555,11 @@ impl State {
         action(arm)
     }
 
+    /// Saves a picker's choice for the click `expected` (`save`, which writes through
+    /// `Arm::pick_saved`). Refused at once unless the click is still this plugin's live click for
+    /// the call. `save` then runs with the arms lock released, so its slow work (reading the
+    /// app, checking companions) holds up no retirement or arming; its write rechecks the click
+    /// inside the click's save boundary (`Arm::enter_save`), which every retirement waits for.
     pub(super) fn save_picker_choice<T>(
         &self,
         plugin: &str,
@@ -554,8 +570,9 @@ impl State {
             if !Arc::ptr_eq(arm, expected) || Instant::now() >= arm.expires {
                 return Err(NO_ARMING.into());
             }
-            save()
-        })
+            Ok(())
+        })?;
+        save()
     }
 
     #[cfg(test)]
@@ -655,24 +672,45 @@ impl State {
 }
 
 impl Arm {
+    /// Saves the app this click's picker chose (`Store::pick_guarded`). The companion readings,
+    /// which can check signatures, are taken first with no lock held; the write runs inside this
+    /// click's save boundary, where `saves` checks the installation (`ConsentSave`). `Ok(Err)`:
+    /// the boundary refused, and nothing was written.
+    pub(super) fn pick_saved(
+        &self,
+        store: &Store,
+        plugin: &str,
+        chosen: App,
+        read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
+        saves: &impl ConsentSave,
+    ) -> io::Result<Result<String, String>> {
+        store.pick_guarded(plugin, chosen, read_companion, || {
+            saves.enter(self, Saving::Choice)
+        })
+    }
+
+    /// `pick_saved` with the plugin still installed as the revision the click was armed for (the
+    /// default revision for a menu click). `None`: the boundary refused.
+    #[cfg(test)]
     pub(super) fn pick(
         &self,
         store: &Store,
         plugin: &str,
         chosen: App,
         read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
-    ) -> std::io::Result<Option<String>> {
-        store.pick_guarded(plugin, chosen, read_companion, || {
-            // The consent lock is already held. Order the save against spending the
-            // arm (stage) and invalidation (gate), including a duplicate submission.
-            let stage = self.stage.lock().unwrap();
-            let gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
-            (matches!(*stage, Stage::Ready | Stage::Pending { .. })
-                && !*self.invalidated.borrow()
-                && Instant::now() < self.expires
-                && self.call_live())
-            .then_some((stage, gate))
-        })
+    ) -> io::Result<Option<String>> {
+        struct Unchanged(InstallRevision);
+        impl ConsentSave for Unchanged {
+            fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String> {
+                arm.enter_save(saving, &self.0, || Ok(self.0.clone()))
+            }
+        }
+        let revision = self
+            .assistant_request
+            .as_ref()
+            .map_or_else(InstallRevision::default, |request| request.revision.clone());
+        let saved = self.pick_saved(store, plugin, chosen, read_companion, &Unchanged(revision))?;
+        Ok(saved.ok())
     }
 
     pub(super) fn invocation(&self, plugin: &str) -> MenuInvocation {
@@ -742,6 +780,12 @@ impl Arm {
             && (!self.is_assistant() || (now() < self.expires && self.call_live()))
     }
 
+    /// `live`, for a caller holding the click's tool call (`hold_call`): the call has not ended,
+    /// and an end of it that began after the hold was taken waits for the hold.
+    fn live_held(&self) -> bool {
+        !*self.invalidated.borrow() && (!self.is_assistant() || now() < self.expires)
+    }
+
     /// For an assistant arm, whether the tool call it is bound to is still unanswered. Always true
     /// for a menu click.
     fn call_live(&self) -> bool {
@@ -759,26 +803,33 @@ impl Arm {
         }
     }
 
-    /// The save boundary for a consent store write of this click (the picker's chosen app, or a
-    /// remembered decision). With the save gate held, so no catalog commit lands meanwhile, and
-    /// with an assistant click's tool call held, so the call cannot end meanwhile: the click must
-    /// be live and `current` must read the plugin installed as `expected`, the exact revision the
-    /// decision was taken under (for an assistant click, also the revision it was armed for).
-    /// Only then does `write` run, with what `current` returned, before either is released.
-    pub(super) fn save<C, T>(
+    /// Enters the save boundary for a consent store write of this click (`saving`). Called with
+    /// the consent store's lock held, after any slow work (`Store::pick_guarded`,
+    /// `Store::remember_guarded`); the write happens while the returned boundary is held.
+    ///
+    /// Inside it the save gate is held, so no catalog commit lands meanwhile, and an assistant
+    /// click's tool call is held, so the call cannot end meanwhile. `installed` must read the
+    /// plugin installed as `expected`, the exact revision the decision was taken under (for an
+    /// assistant click, also the revision it was armed for). Then, with the click's stage and
+    /// launch gate held, as every spending of the click and every retirement takes them, the click
+    /// must be live and not yet spent. So a click retired for any reason (window close or reload,
+    /// a new arming, disarm, the end of its assistant request, its tool call's end, its deadline)
+    /// saves nothing after the retirement returns.
+    pub(super) fn enter_save(
         &self,
+        saving: Saving,
         expected: &InstallRevision,
-        current: impl FnOnce() -> Result<(InstallRevision, C), String>,
-        write: impl FnOnce(C) -> T,
-    ) -> Result<T, String> {
-        let _commits = wait_lock(&SAVES).unwrap_or_else(PoisonError::into_inner);
-        let _call = self
+        installed: impl FnOnce() -> Result<InstallRevision, String>,
+    ) -> Result<SaveBoundary<'_>, String> {
+        let saves = wait_lock(&SAVES).unwrap_or_else(PoisonError::into_inner);
+        let call = self
             .hold_call()
             .ok_or_else(|| refused_arm("tool call ended before the save"))?;
         if !self.live() {
             return Err(refused_arm("ended before the save"));
         }
-        let (installed, context) = current()?;
+        // Before the gate is taken: a changed installation ends an assistant click, at its gate.
+        let installed = installed()?;
         if installed != *expected
             || self
                 .assistant_request
@@ -793,7 +844,24 @@ impl Arm {
                     .into(),
             );
         }
-        Ok(write(context))
+        let stage = self.stage.lock().unwrap();
+        let gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
+        let unspent = match &*stage {
+            Stage::Ready => saving == Saving::Choice,
+            Stage::Pending { .. } => true,
+            Stage::Rejected | Stage::Used => false,
+        };
+        // A picker, like any read of a menu click, ends at the click's deadline. The call is held,
+        // so an end of it that began meanwhile waits for this write.
+        if !unspent || !self.live_held() || (saving == Saving::Choice && now() >= self.expires) {
+            return Err(refused_arm("ended before the save"));
+        }
+        Ok(SaveBoundary {
+            _gate: gate,
+            _stage: stage,
+            _call: call,
+            _saves: saves,
+        })
     }
 
     pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
@@ -880,16 +948,6 @@ impl Submission {
     pub(super) fn start_if_live<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
         let _call = self.0.hold_call()?;
         self.0.live().then(start)
-    }
-
-    /// The save boundary (`Arm::save`) for a consent store write of this submission's decision.
-    pub(super) fn save<C, T>(
-        &self,
-        expected: &InstallRevision,
-        current: impl FnOnce() -> Result<(InstallRevision, C), String>,
-        write: impl FnOnce(C) -> T,
-    ) -> Result<T, String> {
-        self.0.save(expected, current, write)
     }
 
     /// For a start inside `start_if_live` that first does slow work of its own (a macOS open
@@ -1267,6 +1325,32 @@ pub(super) mod test_clock {
 /// The save gate (see the module comment): a click's consent store write and a catalog commit
 /// never overlap.
 static SAVES: Mutex<()> = Mutex::new(());
+
+/// Which consent store write of a click a save boundary is for (`Arm::enter_save`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Saving {
+    /// The app the click's picker chose: the click must not be spent, and must be within its
+    /// deadline.
+    Choice,
+    /// A decision remembered from the click's confirmation: its submission must still be pending.
+    Decision,
+}
+
+/// Held through a consent store write of a click (`Arm::enter_save`). Released in the reverse of
+/// the order taken.
+pub(super) struct SaveBoundary<'a> {
+    _gate: MutexGuard<'a, ()>,
+    _stage: MutexGuard<'a, Stage>,
+    _call: Option<CallHold>,
+    _saves: MutexGuard<'static, ()>,
+}
+
+/// How a click's consent store write checks the plugin's installation: `enter` enters the click's
+/// save boundary (`Arm::enter_save`) with the revision the decision was taken under and a fresh
+/// read of the plugin as installed. Called with the consent store's lock held.
+pub(super) trait ConsentSave {
+    fn enter<'a>(&self, arm: &'a Arm, saving: Saving) -> Result<SaveBoundary<'a>, String>;
+}
 
 /// Runs a catalog commit with the save gate held, so it lands before or after a click's consent
 /// store write, never between that write's revision check and the write.
