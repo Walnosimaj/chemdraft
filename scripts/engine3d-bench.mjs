@@ -111,6 +111,9 @@ function table(columns) {
 }
 
 async function main() {
+  if (process.argv.includes("--sidecar")) {
+    throw new Error("--sidecar is no longer supported: the native helper was removed; the benchmark measures the built-in module");
+  }
   const engine = option("--engine") ?? "module";
   if (engine !== "module") throw new Error(`Unknown engine: ${engine}. The only engine is module.`);
   const requests = benchRequests();

@@ -2064,4 +2064,3 @@ EMSCRIPTEN_BINDINGS(avogadro3d_module) {
       .function("takeDiagnostics", &Engine3dSession::takeDiagnostics);
   emscripten::function("buildInfo", &buildInfo);
 }
-

@@ -28,15 +28,17 @@ module lazily, in a worker per Interactive 3D session (AGENTS.md section 13).
 The committed bytes are the `avogadro3d-wasm` artifact from `wasm-build` run **49015546449**,
 built with `-sDYNAMIC_EXECUTION=0 -sEMBIND_AOT=1`. Its build manifest names the ChemDraft source and
 the avogadrolibs, image and Eigen pins below. That run predates the two-build check: its
-`"reproducible": true` compared two links within one build. The wasm and link map are
-byte-identical to those from the earlier `wasm-build` run 48851834023.
+`"reproducible": true` compared two links within one build. The wasm is byte-identical to that
+from the earlier `wasm-build` run 48851834023.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `avogadro3d.js` | 48,886 | `291ce5cc5d1930325b49608f7c562d672cf27215374de27ec9b007eea0f4b2bd` |
 | `avogadro3d.wasm` | 831,098 | `57e8d444363ebf5904845b5d9ada1e2792205d6ce84179f57f4dc92573beb9f8` |
 
-`link-map.txt` records the objects in that link. `licenses/` carries the corresponding texts:
+`link-map.txt` is the record of the current pinned build: it lists the objects in that link. When
+the session source moved to `vendor/src/engine3d_session.cpp`, only the object path on its line 1
+changed; the module's JavaScript and WASM bytes did not. `licenses/` carries the corresponding texts:
 `avogadrolibs-LICENSE.txt`, `cppoptlib-LICENSE.txt`, `Eigen-COPYING.MPL2.txt`,
 `emscripten-LICENSE.txt`, `musl-COPYRIGHT.txt`, `libcxx-LICENSE.txt`,
 `libcxxabi-LICENSE.txt`, `compiler-rt-LICENSE.txt`, `libunwind-LICENSE.txt`, and

@@ -4,9 +4,9 @@
 // macOS keeps using `run-app --dev` unchanged: it also owns LaunchServices cleanup, stale-process
 // reaping, and Sparkle staging, none of which exist elsewhere. Every other platform gets the parts of
 // run-app that are not macOS-specific — the worktree label, the shared dev identifier (one dev
-// app_data_dir and lock, separate from stable), a free dev-server port, and
-// the local Engine 3D sidecar override — and then launches the Tauri CLI directly. pnpm runs package
-// scripts through cmd.exe on Windows, which cannot execute the bash launcher or `${VAR:-default}`.
+// app_data_dir and lock, separate from stable), and a free dev-server port — and then launches the
+// Tauri CLI directly. pnpm runs package scripts through cmd.exe on Windows, which cannot execute the
+// bash launcher or `${VAR:-default}`.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
