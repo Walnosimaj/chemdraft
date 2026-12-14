@@ -380,7 +380,7 @@ describe("Spin 3D gain rotation and Shift roll", () => {
     });
     setEngine3dTransportForTesting(transport);
     vi.mocked(invoke).mockImplementation(async name =>
-      name === "engine3d_sidecar_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
+      name === "engine3d_status" ? { available: true, source: "bundled", logEnabled: false } : undefined);
     await mount(drawing);
     await command("structure.openInteractive3d");
     await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));

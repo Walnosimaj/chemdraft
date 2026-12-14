@@ -40,7 +40,7 @@ function validBundle(architecture = "x86_64") {
     target,
     plist: { LSMinimumSystemVersion: "11.0", SUFeedURL: feedForTarget(target), CFBundleExecutable: "chemdraft" },
     records: [
-      ...["Contents/MacOS/chemdraft", "Contents/MacOS/avogadro3d-sidecar", "Contents/Resources/resources/opsin/jre/bin/java", "Contents/Resources/resources/opsin/jre/lib/server/libjvm.dylib"].map((path) => ({ path, slices: machOSlices(thinMachO(architecture)) })),
+      ...["Contents/MacOS/chemdraft", "Contents/Resources/resources/opsin/jre/bin/java", "Contents/Resources/resources/opsin/jre/lib/server/libjvm.dylib"].map((path) => ({ path, slices: machOSlices(thinMachO(architecture)) })),
       ...requiredLicenseFiles.map(({ target }) => ({ path: `Contents/Resources/${target}` }))
     ]
   };
@@ -50,7 +50,7 @@ test("both thin app targets pass with their own feed and compatible universal Sp
   for (const architecture of ["x86_64", "arm64"]) {
     const bundle = validBundle(architecture);
     bundle.records.push({ path: "Contents/Frameworks/Sparkle.framework/Sparkle", slices: machOSlices(fatMachO([thinMachO(), thinMachO("arm64")])) });
-    assert.equal(verifyInventory(bundle), 5);
+    assert.equal(verifyInventory(bundle), 4);
   }
 });
 
@@ -61,7 +61,7 @@ test("embedded release commit is a full SHA and matches the expected source", ()
   bundle.plist.ChemDraftSourceCommit = "short";
   assert.throws(() => verifyInventory(bundle), /ChemDraftSourceCommit.*invalid/);
   bundle.plist.ChemDraftSourceCommit = commit;
-  assert.equal(verifyInventory({ ...bundle, commit }), 4);
+  assert.equal(verifyInventory({ ...bundle, commit }), 3);
   assert.throws(() => verifyInventory({ ...bundle, commit: "b".repeat(40) }), /ChemDraftSourceCommit.*expected/);
 });
 
@@ -98,7 +98,7 @@ test("production rejects missing signatures, DMG staples, Gatekeeper failures an
   assert.throws(() => verifyReleaseTrust("ChemDraft.app", undefined, { teamId: "ABCDEFGHIJ" }), /--dmg/);
 });
 
-test("release app verification requires embedded commit and cannot exempt sidecars; unsigned smoke still works", () => {
+test("release app verification requires embedded commit; unsigned smoke still works", () => {
   const bundle = validBundle();
   const calls = [];
   const trust = trustRunner(calls);
@@ -126,23 +126,22 @@ test("release app verification requires embedded commit and cannot exempt sideca
   assert.throws(() => verifyApp("build-folder.app", bundle.target, options), /ChemDraftSourceCommit.*missing/);
   assert.equal(calls.at(-1).args[0], "detach");
   assert.throws(() => verifyApp("build-folder.app", bundle.target, { ...options, dmg: undefined }), /requires --dmg/);
-  assert.throws(() => verifyApp("build-folder.app", bundle.target, { ...options, allowSidecarPlaceholder: true }), /cannot allow/);
-  assert.equal(verifyApp(mounted, bundle.target, { run, inventory: () => bundle.records }), 4);
+  assert.equal(verifyApp(mounted, bundle.target, { run, inventory: () => bundle.records }), 3);
   bundle.plist.ChemDraftSourceCommit = options.commit;
   calls.length = 0;
-  assert.equal(verifyApp("build-folder.app", bundle.target, options), 4);
+  assert.equal(verifyApp("build-folder.app", bundle.target, options), 3);
   assert.deepEqual(calls.map(({ args }) => args[0]), ["attach", "--verify", "--display", "--assess", "stapler", "--assess", "detach"]);
   for (const { command, args } of calls) {
     if (command === "/usr/bin/codesign" || (command === "/usr/sbin/spctl" && args.includes("execute"))) assert.equal(args.at(-1), mounted);
     if (command === "/usr/bin/xcrun") assert.deepEqual(args, ["stapler", "validate", "ChemDraft.dmg"]);
   }
-  assert.equal(verifyApp(undefined, bundle.target, options), 4);
+  assert.equal(verifyApp(undefined, bundle.target, options), 3);
   bundle.plist.ChemDraftUnsignedBuild = true;
   calls.length = 0;
   assert.throws(() => verifyApp(undefined, bundle.target, options), /ChemDraftUnsignedBuild: UNSIGNED local build must NEVER be published/);
   assert.deepEqual(calls.map(({ args }) => args[0]), ["attach", "detach"]);
   // The unsigned marker is allowed for a local smoke check, never for production acceptance.
-  assert.equal(verifyApp(mounted, bundle.target, { run, inventory: () => bundle.records, commit: options.commit }), 4);
+  assert.equal(verifyApp(mounted, bundle.target, { run, inventory: () => bundle.records, commit: options.commit }), 3);
   delete bundle.plist.ChemDraftUnsignedBuild;
   assert.throws(() => verifyApp("build-folder.app", bundle.target, {
     ...options, run: (command, args, config) => command === "/usr/bin/codesign"
@@ -160,9 +159,9 @@ test("release app verification requires embedded commit and cannot exempt sideca
 test("wrong feed, missing runtime, wrong JVM, wrong helpers and high minos fail closed", () => {
   const feed = validBundle(); feed.plist.SUFeedURL = feedForTarget("arm64");
   assert.throws(() => verifyInventory(feed), /SUFeedURL/);
-  const missing = validBundle(); missing.records.splice(3, 1);
+  const missing = validBundle(); missing.records.splice(2, 1);
   assert.throws(() => verifyInventory(missing), /libjvm.*missing/);
-  const wrongJvm = validBundle(); wrongJvm.records[3].slices = machOSlices(thinMachO("arm64"));
+  const wrongJvm = validBundle(); wrongJvm.records[2].slices = machOSlices(thinMachO("arm64"));
   assert.throws(() => verifyInventory(wrongJvm), /libjvm.*missing x86_64/);
   const helper = validBundle(); helper.records.push({ path: "Contents/Resources/extra.dylib", slices: machOSlices(thinMachO("arm64")) });
   assert.throws(() => verifyInventory(helper), /extra.dylib.*missing x86_64/);
@@ -170,14 +169,6 @@ test("wrong feed, missing runtime, wrong JVM, wrong helpers and high minos fail 
   assert.throws(() => verifyInventory(high), /requires macOS 12.0.0/);
   const noMin = validBundle(); noMin.records[0].slices[0].minimum = undefined;
   assert.throws(() => verifyInventory(noMin), /no minimum/);
-});
-
-test("sidecar placeholder exemption is explicit and cannot exempt missing Java", () => {
-  const bundle = validBundle(); bundle.records[1] = { path: bundle.records[1].path, placeholder: true };
-  assert.throws(() => verifyInventory(bundle), /sidecar.*placeholder/);
-  assert.equal(verifyInventory({ ...bundle, allowSidecarPlaceholder: true }), 3);
-  bundle.records.splice(3, 1);
-  assert.throws(() => verifyInventory({ ...bundle, allowSidecarPlaceholder: true }), /libjvm/);
 });
 
 test("Intel release gate checks the bundled Java launcher and every loose JRE library", () => {
@@ -233,7 +224,7 @@ test("both macOS final app gates require every licence in Contents/Resources/lic
       const check = () => verifyApp(app, bundle.target, {
         run: () => ({ status: 0, stdout: JSON.stringify(bundle.plist) })
       });
-      assert.equal(check(), 4);
+      assert.equal(check(), 3);
       for (const { target } of requiredLicenseFiles) {
         const file = join(app, "Contents", "Resources", target);
         rmSync(file);
@@ -247,7 +238,7 @@ test("both macOS final app gates require every licence in Contents/Resources/lic
         rmSync(file, { recursive: true });
         writeFileSync(file, "fixture licence");
       }
-      assert.equal(check(), 4);
+      assert.equal(check(), 3);
     }
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });

@@ -38,7 +38,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/avogadro3d-sidecar"],
     "resources": {
       "resources/opsin/*.jar": "resources/opsin",
       "resources/opsin/*.txt": "resources/opsin",
@@ -51,9 +50,6 @@
       "../../../packages/export-engine/src/fonts/LICENSE_NOTO.txt": "licenses/LICENSE_NOTO.txt",
       "../../../packages/export-engine/src/fonts/LICENSE_DEJAVU.txt": "licenses/LICENSE_DEJAVU.txt",
       "../../../packages/export-engine/src/fonts/LICENSE_PATRICK_HAND.txt": "licenses/LICENSE_PATRICK_HAND.txt",
-      "../../../native/avogadro3d-sidecar/licenses/avogadrolibs-LICENSE.txt": "licenses/avogadrolibs-LICENSE.txt",
-      "../../../native/avogadro3d-sidecar/licenses/Eigen-COPYING.MPL2.txt": "licenses/Eigen-COPYING.MPL2.txt",
-      "../../../native/avogadro3d-sidecar/licenses/cppoptlib-LICENSE.txt": "licenses/cppoptlib-LICENSE.txt",
       "../../../packages/avogadro3d-adapter/vendor/licenses/Eigen-COPYING.MPL2.txt": "licenses/avogadro3d-module-Eigen-COPYING.MPL2.txt",
       "../../../packages/avogadro3d-adapter/vendor/licenses/avogadrolibs-LICENSE.txt": "licenses/avogadro3d-module-avogadrolibs-LICENSE.txt",
       "../../../packages/avogadro3d-adapter/vendor/licenses/compiler-rt-LICENSE.txt": "licenses/avogadro3d-module-compiler-rt-LICENSE.txt",

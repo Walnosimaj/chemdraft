@@ -453,10 +453,6 @@ describe("Interactive 3D transport seam", () => {
 });
 
 describe("the default transport", () => {
-  const NativeSessionCommands = [
-    "engine3d_sidecar_start_session", "engine3d_sidecar_send_session", "engine3d_sidecar_poll_session", "engine3d_sidecar_stop_session"
-  ];
-
   /**
    * `Worker` as the app's module host constructs it, each one the real module in-process
    * (engine3dNodeWorker.ts). Records how each was constructed and how many messages each was posted.
@@ -483,7 +479,7 @@ describe("the default transport", () => {
     const names: string[] = [];
     vi.mocked(invoke).mockImplementation(async name => {
       names.push(name);
-      if (name === "engine3d_sidecar_status") return { available: true, source, targetTriple: "x86_64-apple-darwin", logEnabled: false };
+      if (name === "engine3d_status") return { available: true, source, targetTriple: "x86_64-apple-darwin", logEnabled: false };
       throw new Error(`${name} reached the native bridge`);
     });
     return names;
@@ -525,8 +521,7 @@ describe("the default transport", () => {
     expect(created[0].options).toEqual({ type: "module" });
     // init, createSession, beginDrag, updateDrag, endDrag, dispose.
     expect(created[0].posted).toBe(6);
-    expect(names).toEqual(["engine3d_sidecar_status"]);
-    for (const command of NativeSessionCommands) expect(names).not.toContain(command);
+    expect(names).toEqual(["engine3d_status"]);
   }, 30_000);
 
   it("keeps a session on the transport it started on, whatever a later status read or installed transport says", async () => {

@@ -299,7 +299,7 @@ covered only the per-user updater):
 - Program Files holds the app, and the all-users Start Menu shortcut exists.
 - As a standard user, ChemDraft starts. The quoted HKLM `.chemdraft` command opens a document whose
   path has spaces. Win+R `chemdraft` starts it too (the HKLM App Paths entry). OPSIN, the naming
-  engine, installed plugins and the 3D sidecar work, with no writes to Program Files.
+  engine, installed plugins and Interactive 3D work, with no writes to Program Files.
 - Accepting an update asks for administrator credentials. With them, the machine copy is replaced,
   the drawing is restored in the original account, and no `%LOCALAPPDATA%\ChemDraft` copy appears.
 - Silent deployment works from an elevated prompt (`ChemDraft_<ver>_x64-allusers-setup.exe /S`), and

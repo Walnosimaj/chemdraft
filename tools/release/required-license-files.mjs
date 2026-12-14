@@ -6,10 +6,6 @@ export const requiredLicenseFiles = [
   { source: "packages/export-engine/src/fonts/LICENSE_NOTO.txt", target: "licenses/LICENSE_NOTO.txt" },
   { source: "packages/export-engine/src/fonts/LICENSE_DEJAVU.txt", target: "licenses/LICENSE_DEJAVU.txt" },
   { source: "packages/export-engine/src/fonts/LICENSE_PATRICK_HAND.txt", target: "licenses/LICENSE_PATRICK_HAND.txt" },
-  // Statically linked into the avogadro3d-sidecar shipped on every platform (NOTICE).
-  { source: "native/avogadro3d-sidecar/licenses/avogadrolibs-LICENSE.txt", target: "licenses/avogadrolibs-LICENSE.txt" },
-  { source: "native/avogadro3d-sidecar/licenses/Eigen-COPYING.MPL2.txt", target: "licenses/Eigen-COPYING.MPL2.txt" },
-  { source: "native/avogadro3d-sidecar/licenses/cppoptlib-LICENSE.txt", target: "licenses/cppoptlib-LICENSE.txt" },
   // Compiled into the Avogadro 3D WebAssembly module shipped inside the app (NOTICE).
   { source: "packages/avogadro3d-adapter/vendor/licenses/Eigen-COPYING.MPL2.txt", target: "licenses/avogadro3d-module-Eigen-COPYING.MPL2.txt" },
   { source: "packages/avogadro3d-adapter/vendor/licenses/avogadrolibs-LICENSE.txt", target: "licenses/avogadro3d-module-avogadrolibs-LICENSE.txt" },

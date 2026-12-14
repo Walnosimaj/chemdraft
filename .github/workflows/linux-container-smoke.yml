@@ -13,12 +13,7 @@ on:
       - apps/desktop/src-tauri/Cargo.lock
       - .github/workflows/linux-build.yml
       - apps/desktop/src-tauri/tauri.conf.json
-      - apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-unknown-linux-gnu
-      - native/avogadro3d-sidecar/**
       - scripts/build-opsin-runtime.mjs
-      - scripts/check-engine3d-sidecar.mjs
-      - scripts/engine3d-sidecar-linux.json
-      - scripts/verify-committed-linux-sidecar.mjs
       - scripts/desktop-tauri.mjs
       - tools/release/verify-bundle-licenses.mjs
       - tools/release/record-build.mjs
@@ -131,7 +126,8 @@ jobs:
             exit 1
           fi
 
-          # nodejs runs scripts/check-engine3d-sidecar.mjs on the installed sidecar.
+          # Every distro still installs Node.js. It ran the native 3D helper's check, which left with
+          # the helper in 1.2.5; the installs stay as they are, so a package check can use node again.
           if [[ "$DISTRO" == debian ]]; then
             apt-get update
             apt-get install -y --no-install-recommends \
@@ -215,23 +211,6 @@ jobs:
       - name: Check AppImage library resolution against host Mesa
         if: matrix.package == 'appimage'
         run: bash .github/workflows/linux-package-smoke/host-mesa.sh "$BUNDLE"
-
-      # Interactive 3D needs the native sidecar: the installed copy must be a real x86-64 ELF, not
-      # a placeholder, a regular file with mode 0755, need only glibc, and complete its protocol
-      # handshake on this distro's glibc.
-      - name: Check the installed 3D sidecar
-        run: |
-          set -euo pipefail
-          check="$GITHUB_WORKSPACE/scripts/check-engine3d-sidecar.mjs"
-          node --version
-          if [[ "$PACKAGE" == deb ]]; then
-            node "$check" --packaged /usr/bin/avogadro3d-sidecar
-          else
-            work=$(mktemp -d)
-            trap 'rm -rf -- "$work"' EXIT
-            (cd "$work" && "$BUNDLE" --appimage-extract > /dev/null)
-            node "$check" --packaged "$work/squashfs-root/usr/bin/avogadro3d-sidecar"
-          fi
 
       # Xvfb also runs the document, menu and clipboard checks. Weston exercises the XWayland
       # default, the .deb's native Wayland opt-out, and the AppImage without XWayland. Both use

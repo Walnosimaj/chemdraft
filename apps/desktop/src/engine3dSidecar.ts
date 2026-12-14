@@ -32,10 +32,7 @@ import { createEngine3dModuleTransport, createEngine3dModuleWorker } from "./eng
 export interface Engine3dSidecarStatus {
   available: boolean;
   protocolVersion: number;
-  source: "environment" | "bundled" | "missing" | string;
-  envVar: string;
-  envOverridePath?: string;
-  resolvedPath?: string;
+  source: "bundled" | "missing" | string;
   bundledBinaryName: string;
   targetTriple: string;
   /** The shell was started with CHEMDRAFT_ENGINE3D_LOG=1 (see `logEngine3dDiagnostic`). */
@@ -162,47 +159,51 @@ const Engine3dWorkspaceSettleTimeoutMs = 2_000;
 const WorkspaceSeedRefinementWarning = "Could not refine the 3D starting shape. The structure may look bent.";
 const Engine3dSettleTimedOutReason = "the sidecar timed out settling the tug";
 
+// Shell-wide, not document state: whether the shell's diagnostic is on, and the engine switches set
+// in its environment, both from the last `engine3d_status` reply.
 let engine3dDiagnosticsEnabled = false;
+let engine3dShellSwitches: Record<string, string> = {};
 
-/** The only target whose native Structure menu can leave Interactive 3D out (no helper ships for it). */
-const Interactive3dShellDecidedTarget = "aarch64-unknown-linux-gnu";
-
-/**
- * Whether Interactive 3D is offered on a build target. The WebAssembly module runs on every target,
- * so it is, except on aarch64 Linux: there the native Structure menu still reads the helper's status
- * (`interactive3d_menu_item_shown` in the shell) until the Rust bridge is removed, so the toolbar and
- * the menu follow the shell's answer together.
- */
-export function interactive3dAvailableForTarget(targetTriple: string, shellAvailable: boolean): boolean {
-  return targetTriple === Interactive3dShellDecidedTarget ? shellAvailable : true;
+/** The engine switches the last status reply carried, verbatim: each new worker's `init` gets them. */
+function engine3dSwitchesFromShell(): Record<string, string> {
+  return { ...engine3dShellSwitches };
 }
 
 /**
- * Interactive 3D's status, from the build target the shell reports: the engine is the WebAssembly
- * module built into the app, not the helper the shell resolves, so the helper's paths and source
- * never reach the window. `undefined` without a desktop shell (the browser build) or a usable reply.
+ * Interactive 3D's status, from the shell's `engine3d_status`: whether this build offers it (the
+ * shell holds the one rule, and its Structure menu reads the same answer), the build target and the
+ * diagnostic flag. The engine is the WebAssembly module built into the app. `undefined` without a
+ * desktop shell (the browser build) or a usable reply.
  */
 export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus | undefined> {
   let reply: unknown;
   try {
-    reply = await invoke<unknown>("engine3d_sidecar_status");
+    reply = await invoke<unknown>("engine3d_status");
   } catch {
     return undefined;
   }
-  const shell = isRecord(reply) ? reply as Partial<Engine3dSidecarStatus> : undefined;
+  const shell = isRecord(reply) ? reply : undefined;
   engine3dDiagnosticsEnabled = shell?.logEnabled === true;
+  engine3dShellSwitches = stringEntries(shell?.switches);
   if (!shell) return undefined;
   const targetTriple = typeof shell.targetTriple === "string" ? shell.targetTriple : "";
-  const available = interactive3dAvailableForTarget(targetTriple, shell.available === true);
+  const available = shell.available === true;
   return {
     available,
     protocolVersion: Engine3DProtocolVersion,
     source: available ? "bundled" : "missing",
-    envVar: typeof shell.envVar === "string" ? shell.envVar : "",
     bundledBinaryName: "avogadro3d.wasm",
     targetTriple,
     logEnabled: shell.logEnabled === true
   };
+}
+
+/** The string-valued entries of a reply's record, values unchanged; anything else is left out. */
+function stringEntries(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+  );
 }
 
 /**
@@ -215,22 +216,19 @@ export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus
 export function logEngine3dDiagnostic(line: string): void {
   if (!engine3dDiagnosticsEnabled) return;
   void (async () => {
-    await invoke("engine3d_sidecar_status", { diagnostic: line });
+    await invoke("engine3d_status", { diagnostic: line });
   })().catch(() => undefined);
 }
 
 /**
  * Why Interactive 3D cannot start, or `undefined` when it can (or when there is no desktop shell to
- * ask). `readEngine3dSidecarStatus` reports `available: false` only on aarch64 Linux, when the shell
- * finds no runnable helper there (`interactive3dAvailableForTarget`). Toolbars and menus then leave
- * Interactive 3D out (`sessionUnavailableCommandIds`); this reason is the status line for a click
- * that arrives before the status did.
+ * ask). `readEngine3dSidecarStatus` reports `available: false` only where the shell's rule leaves
+ * Interactive 3D out (aarch64 Linux). Toolbars and menus then leave it out
+ * (`sessionUnavailableCommandIds`); this reason is the status line for a click that arrives before
+ * the status did.
  */
 export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | undefined): string | undefined {
   if (!status || status.available) return undefined;
-  if (status.envOverridePath?.trim()) {
-    return `Interactive 3D isn't available: ${status.envVar} doesn't point to a runnable 3D engine`;
-  }
   const triple = status.targetTriple ?? "";
   const platform = triple.includes("linux") ? "Linux "
     : triple.includes("apple-darwin") ? "macOS "
@@ -241,13 +239,19 @@ export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | un
 
 /**
  * The WebAssembly module's transport, the default: each session in a worker of its own running the
- * vendored module, logging through `logEngine3dDiagnostic` and stopping a session that does not
+ * vendored module, its `init` carrying the engine switches set in the shell's environment (from the
+ * last status read), logging through `logEngine3dDiagnostic` and stopping a session that does not
  * answer within 12 s. The worker factory's default is the literal
  * `new Worker(new URL("./engine3dWorker.ts", import.meta.url), { type: "module" })`
  * (`createEngine3dModuleWorker`), the one form Vite bundles a worker from.
  */
 export function createDefaultEngine3dTransport(workerFactory: () => Worker = createEngine3dModuleWorker): Engine3dTransport {
-  return createEngine3dModuleTransport({ workerFactory, log: logEngine3dDiagnostic, deadlineMs: Engine3dWorkspaceReadyTimeoutMs });
+  return createEngine3dModuleTransport({
+    workerFactory,
+    log: logEngine3dDiagnostic,
+    deadlineMs: Engine3dWorkspaceReadyTimeoutMs,
+    env: engine3dSwitchesFromShell
+  });
 }
 
 // Which transport a new session starts on. Each value holds a transport object, never a session:
