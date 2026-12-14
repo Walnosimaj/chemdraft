@@ -696,7 +696,7 @@ describe("dropping picture files on the document window", { timeout: 3 * DROP_WA
       expect(centre(pictures()[0]!)).toEqual({ x: centreX, y: page.height / 2 });
     });
 
-    const MISSED = "No file was dropped. To drop a file, hold it over the page for a moment before releasing.";
+    const MISSED = "No file was dropped. Try dropping it again.";
     const missed = () => native.events.get(DOCUMENT_FILE_DROP_MISSED_EVENT)!;
     const missedSubscriptions = () => native.subscriptions.filter(entry => entry.endsWith(` ${DOCUMENT_FILE_DROP_MISSED_EVENT}`));
 
