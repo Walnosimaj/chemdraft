@@ -3,7 +3,7 @@ import { PROPS } from "./cdxTags";
 import { cdxmlToCssPx, formatNumber } from "./coordinates";
 import { elementView, type OrderedXmlNode } from "./cdxmlXml";
 import { ChemDraftObjectTagPrefix } from "./cdxmlText";
-import { bioshapeOutline, dnaDrawingParameters, isDrawnBioshapeType, runsAlongWidth, translateBioshapeNodes, type BioshapePathNode, type DrawnBioshapeType } from "./bioshapeGeometry";
+import { BIOSHAPE_MAX_OUTLINE_NODES, bioshapeOutline, dnaDrawingParameters, isDrawnBioshapeType, runsAlongWidth, translateBioshapeNodes, type BioshapePathNode, type DrawnBioshapeType } from "./bioshapeGeometry";
 
 /**
  * CDX/CDXML `<bioshape>` objects (object tag 0x8025): biological drawings such as an antibody, a
@@ -249,9 +249,15 @@ export function bioshapePaint(paint: unknown, color: unknown): BioshapePaint | u
  * The import warning: what the placeholder stands for, and that export writes it back. The exceptions
  * (children a bioshape cannot hold, a type binary CDX cannot store) are each reported by export.
  */
-export function bioshapeImportWarning(sourceFormat: "CDXML" | "CDX", id: string | undefined, attributes: Readonly<Record<string, string>>): string {
+export function bioshapeImportWarning(
+  sourceFormat: "CDXML" | "CDX",
+  id: string | undefined,
+  attributes: Readonly<Record<string, string>>,
+  overDrawingLimit = false
+): string {
   const type = bioshapeType(attributes.BioShapeType);
-  const reason = isDrawnBioshapeType(type.knownName) ? "the file gives it no box or axes to draw it in"
+  const reason = overDrawingLimit ? "the file has too many biological shapes for ChemDraft to draw them all"
+    : isDrawnBioshapeType(type.knownName) ? "the file gives it no box or axes to draw it in"
     : type.knownName ? "ChemDraft does not draw this bioshape type yet"
     : type.name === undefined || type.description === "no bioshape type" ? "the file names no bioshape type for it"
       : "ChemDraft does not recognize this bioshape type";
@@ -330,6 +336,46 @@ export function bioshapeChildrenForExport(children: readonly unknown[]): { kept:
     else dropped.push(`<${element.name}>`);
   }
   return { kept, dropped, malformed: skipped.count };
+}
+
+/**
+ * Most outline nodes one import draws for all of its bioshapes together: CDXML or binary CDX, every
+ * page, group and fragment. A drawn shape is admitted only while a shape of the largest possible
+ * outline (`BIOSHAPE_MAX_OUTLINE_NODES`, 520) still fits, so at least 384 of the largest membranes
+ * or DNA strands are drawn, and many thousands of the smaller types (an antibody or a cloud has a few
+ * dozen nodes). A real figure holds tens of bioshapes, a few thousand nodes in all; only a very large
+ * document reaches this. Past it, the remaining bioshapes are kept as placeholder boxes, as an
+ * undrawn type is, and written back unchanged, so opening such a document stays quick and its size in
+ * memory stays proportional to the file.
+ */
+export const BIOSHAPE_OUTLINE_NODE_BUDGET = 200_000;
+
+/** What one import has drawn of `BIOSHAPE_OUTLINE_NODE_BUDGET`, and how many bioshapes it kept as placeholders past it. */
+export interface BioshapeDrawingBudget {
+  nodes: number;
+  placeholders: number;
+}
+
+/** A fresh budget: one for each import. */
+export function bioshapeDrawingBudget(): BioshapeDrawingBudget {
+  return { nodes: 0, placeholders: 0 };
+}
+
+/**
+ * Whether one more bioshape may be drawn: checked before its outline is built, against the largest
+ * outline any type can have, so the nodes drawn never pass the budget. Every shape is measured
+ * against that same largest outline, so once one is refused every later one is too: the shapes drawn
+ * are the first ones the import reaches.
+ */
+export function bioshapeDrawingFits(budget: BioshapeDrawingBudget): boolean {
+  return budget.nodes + BIOSHAPE_MAX_OUTLINE_NODES <= BIOSHAPE_OUTLINE_NODE_BUDGET;
+}
+
+/** The one import warning for every bioshape kept as a placeholder box past the drawing limit. */
+export function bioshapeDrawingLimitWarning(sourceFormat: "CDXML" | "CDX", placeholders: number): string {
+  const many = placeholders !== 1;
+  return `This ${sourceFormat} file has too many biological shapes to draw: ${placeholders} bioshape${many ? "s are" : " is"} shown as placeholder box${many ? "es" : ""}. `
+    + `${many ? "They are" : "It is"} saved back unchanged when you export CDXML or CDX.`;
 }
 
 /** The import note for a drawn bioshape: the outline is ChemDraft's own, and export writes the bioshape back. */

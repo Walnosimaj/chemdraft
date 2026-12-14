@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { applyPatch, applyPatches, parseDocument, serializeDocument, type ChemDraftDocument, type DocumentObject, type GraphicObject, type GroupObject, type UnknownCompatibilityObject } from "@chemdraft/chem-core";
 import { cdxmlFixtures } from "@chemdraft/fixtures";
 import { planNativeArtVisual, planPageSvgRender, type PageSvgFragment } from "@chemdraft/layout-engine";
@@ -6,8 +6,14 @@ import { BIOSHAPE_MAX_OUTLINE_NODES, bioshapeOutline, translateBioshapeNodes, ty
 import { cdxmlToCssPx } from "./coordinates";
 import { readCdx, type CdxElement } from "./cdxBinary";
 import { elementView, parseCdxml, type OrderedXmlTree, type XmlElementView } from "./cdxmlXml";
-import { BIOSHAPE_PARAMETER_ATTRIBUTES, BIOSHAPE_TYPES, bioshapeFrame, bioshapePathNodes, bioshapePlacement, readBioshape, shiftBioshapeAttributes } from "./bioshapes";
+import { BIOSHAPE_OUTLINE_NODE_BUDGET, BIOSHAPE_PARAMETER_ATTRIBUTES, BIOSHAPE_TYPES, bioshapeFrame, bioshapePathNodes, bioshapePlacement, readBioshape, shiftBioshapeAttributes } from "./bioshapes";
 import { exportDocumentToCdx, exportDocumentToCdxml, importCdx, openChemDraftPayload, type ChemDraftOpenResult } from "./index";
+
+// Every outline the import builds goes through bioshapeOutline: wrapped (calling through) so a test can count what was built.
+vi.mock("./bioshapeGeometry", async importOriginal => {
+  const original = await importOriginal<typeof import("./bioshapeGeometry")>();
+  return { ...original, bioshapeOutline: vi.fn(original.bioshapeOutline) };
+});
 
 const common = cdxmlFixtures["bioshapes-common.cdxml"];
 const undrawn = cdxmlFixtures["bioshapes-undrawn.cdxml"];
@@ -1307,4 +1313,135 @@ describe("malformed children of a kept bioshape", () => {
         expect(tags.map(tag => tag.attributes.Value)).toEqual(["A", "B"]);
       }
     });
+});
+
+describe("the drawing limit for documents with very many bioshapes", () => {
+  /** A membrane long enough, with lipids small enough, to draw the most lipids a membrane draws. */
+  const membraneAttributes = (id: number): Record<string, string> => {
+    const x = 10 + (id % 5) * 700, y = 10 + (Math.floor(id / 5) * 25) % 3900;
+    return { id: String(id), BioShapeType: "MembraneLine", BoundingBox: `${x} ${y} ${x + 600} ${y + 20}`, MembraneElementSize: "2" };
+  };
+  const membrane = (id: number) => `<bioshape ${Object.entries(membraneAttributes(id)).map(([name, value]) => `${name}="${value}"`).join(" ")}/>`;
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+  const nodesPerMembrane = (() => {
+    const attributes = membraneAttributes(1);
+    return bioshapePathNodes(bioshapePlacement(attributes)!, attributes).length;
+  })();
+  /** How many such membranes fit: each is admitted while the largest outline still fits the budget. */
+  const drawnUnderBudget = Math.floor((BIOSHAPE_OUTLINE_NODE_BUDGET - BIOSHAPE_MAX_OUTLINE_NODES) / nodesPerMembrane) + 1;
+
+  /**
+   * `count` membranes over two pages: the first 40% at the top of page 1, the next 40% in a group on
+   * page 2, the rest in a molecule fragment on page 2.
+   */
+  function manyMembranes(count: number): string {
+    const first = Math.floor(count * 0.4), second = Math.floor(count * 0.8);
+    return `<CDXML><page id="900001" BoundingBox="0 0 4000 4000">${range(1, first).map(membrane).join("")}</page>`
+      + `<page id="900002" BoundingBox="0 0 4000 4000"><group id="900003">${range(first + 1, second).map(membrane).join("")}</group>`
+      + `<fragment id="900004"><n id="900005" p="3000 3950"/><n id="900006" p="3014 3958"/><b id="900007" B="900005" E="900006"/>${range(second + 1, count).map(membrane).join("")}</fragment>`
+      + `</page></CDXML>`;
+  }
+
+  function allBioshapes(document: ChemDraftDocument): BioshapeObject[] {
+    return document.pages.flatMap(page => page.objects.filter((object): object is BioshapeObject =>
+      (object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape")
+      || (object.type === "graphic" && object.compatibility?.unknown.cdxmlBioshape !== undefined)));
+  }
+
+  /** Open `source`, counting every outline node built while opening it. */
+  function openCounting(open: () => ChemDraftOpenResult): { result: ChemDraftOpenResult; built: number; outlines: number } {
+    const outline = vi.mocked(bioshapeOutline);
+    outline.mockClear();
+    const result = open();
+    const built = outline.mock.results.reduce((sum, entry) => sum + (entry.value as BioshapePathNode[]).length, 0);
+    const outlines = outline.mock.calls.length;
+    outline.mockClear();
+    return { result, built, outlines };
+  }
+
+  const limitWarnings = (result: ChemDraftOpenResult) => result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawing_limit");
+
+  it("is far above a real figure, and a membrane at its most lipids is the largest outline", () => {
+    expect(nodesPerMembrane).toBeGreaterThan(500);
+    expect(nodesPerMembrane).toBeLessThanOrEqual(BIOSHAPE_MAX_OUTLINE_NODES);
+    expect(Math.floor(BIOSHAPE_OUTLINE_NODE_BUDGET / BIOSHAPE_MAX_OUTLINE_NODES)).toBeGreaterThanOrEqual(384);
+    expect(drawnUnderBudget).toBeGreaterThan(380);
+  });
+
+  it("draws up to the limit across pages, groups and fragments, keeps the rest as placeholders and warns once", () => {
+    const count = drawnUnderBudget + 60;
+    const { result, built, outlines } = openCounting(() => openChemDraftPayload(manyMembranes(count)));
+    const document = requireDocument(result);
+    const shapes = allBioshapes(document);
+    expect(shapes).toHaveLength(count);
+    const drawn = shapes.filter(isDrawn), placeholders = shapes.filter(shape => !isDrawn(shape)) as UnknownCompatibilityObject[];
+    expect(drawn).toHaveLength(drawnUnderBudget);
+    expect(placeholders).toHaveLength(60);
+    // Only the drawn shapes' outlines were built, and they fit the budget.
+    expect(outlines).toBe(drawnUnderBudget);
+    expect(built).toBe(drawnUnderBudget * nodesPerMembrane);
+    expect(built).toBeLessThanOrEqual(BIOSHAPE_OUTLINE_NODE_BUDGET);
+    expect(drawn.reduce((sum, shape) => sum + shape.data.pathNodes!.length, 0)).toBe(built);
+    // The first shapes the import reaches are drawn: the page-1 ones and the start of the page-2 group.
+    expect(drawn.map(shape => shape.compatibility!.originalId)).toEqual(range(1, drawnUnderBudget).map(String));
+    expect(placeholders.map(shape => shape.compatibility!.originalId)).toEqual(range(drawnUnderBudget + 1, count).map(String));
+    // Placeholders keep their attributes, at the frame their box gives, as an undrawn type does.
+    for (const shape of placeholders) {
+      expect(shape.raw).toMatchObject({ name: "bioshape", attributes: membraneAttributes(Number(shape.compatibility!.originalId)) });
+      expect(frameOf(shape)).toEqual(bioshapeFrame(membraneAttributes(Number(shape.compatibility!.originalId))));
+      expect(shape.compatibility!.unknown.cdxmlBioshapeFrame).toEqual(frameOf(shape));
+      expect(shape.warning).toBe(`CDXML bioshape ${shape.compatibility!.originalId} (membrane line) is shown as a placeholder box; the file has too many biological shapes for ChemDraft to draw them all; it is saved back when you export CDXML or CDX.`);
+    }
+    // One warning for all of them, and none of their own.
+    expect(limitWarnings(result)).toEqual([{ code: "cdxml.bioshape_drawing_limit",
+      message: "This CDXML file has too many biological shapes to draw: 60 bioshapes are shown as placeholder boxes. They are saved back unchanged when you export CDXML or CDX." }]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn")).toEqual([]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawn_approximation")).toHaveLength(drawnUnderBudget);
+  });
+
+  it.each(["CDXML", "CDX"] as const)("writes every bioshape back to %s unchanged, and the reopened file is limited the same way", format => {
+    const count = drawnUnderBudget + 60;
+    const document = requireDocument(openChemDraftPayload(manyMembranes(count)));
+    const output = exporters[format](document, false);
+    expect(output.warnings.filter(warning => warning.code.startsWith("cdxml.bioshape"))).toEqual([]);
+    const written = writtenFile(output).bioshapes.map(withoutId);
+    const expected = range(1, count).map(id => withoutId(membraneAttributes(id)));
+    expect(written).toHaveLength(count);
+    expect(written).toEqual(expect.arrayContaining(expected));
+    const reopened = openCounting(() => reopen(output));
+    const after = allBioshapes(requireDocument(reopened.result));
+    expect(after).toHaveLength(count);
+    expect(after.filter(isDrawn)).toHaveLength(drawnUnderBudget);
+    expect(reopened.built).toBeLessThanOrEqual(BIOSHAPE_OUTLINE_NODE_BUDGET);
+    expect(limitWarnings(reopened.result).map(warning => warning.message)).toEqual([
+      `This ${format} file has too many biological shapes to draw: 60 bioshapes are shown as placeholder boxes. They are saved back unchanged when you export CDXML or CDX.`]);
+  });
+
+  it("builds no more outline nodes than the budget, however many bioshapes the file has", () => {
+    const { result, built, outlines } = openCounting(() => openChemDraftPayload(manyMembranes(5000)));
+    const shapes = allBioshapes(requireDocument(result));
+    expect(shapes).toHaveLength(5000);
+    expect(outlines).toBe(drawnUnderBudget);
+    expect(built).toBeLessThanOrEqual(BIOSHAPE_OUTLINE_NODE_BUDGET);
+    expect(limitWarnings(result)).toHaveLength(1);
+    expect(limitWarnings(result)[0].message).toContain(`${5000 - drawnUnderBudget} bioshapes are shown as placeholder boxes`);
+    expect(result.warnings.filter(warning => warning.code.startsWith("cdxml.bioshape_") && warning.code !== "cdxml.bioshape_drawn_approximation")).toHaveLength(1);
+  });
+
+  it("leaves a document under the limit as it was: every drawable shape drawn, no limit warning", () => {
+    for (const fixture of [common, undrawn, oriented, drawnFixture, membraneFixture]) {
+      const { result, built } = openCounting(() => openChemDraftPayload(fixture));
+      expect(limitWarnings(result)).toEqual([]);
+      const shapes = allBioshapes(requireDocument(result));
+      for (const shape of shapes) {
+        const attributes = rawAttributes(shape);
+        expect(isDrawn(shape), `bioshape ${attributes.id}`).toBe(bioshapePlacement(attributes) !== undefined);
+      }
+      expect(built).toBe(shapes.filter(isDrawn).reduce((sum, shape) => sum + (shape as GraphicObject).data.pathNodes!.length, 0));
+    }
+    // A document just at the limit draws every shape and warns nothing.
+    const atLimit = openCounting(() => openChemDraftPayload(manyMembranes(drawnUnderBudget)));
+    expect(allBioshapes(requireDocument(atLimit.result)).every(isDrawn)).toBe(true);
+    expect(limitWarnings(atLimit.result)).toEqual([]);
+  });
 });

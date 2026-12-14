@@ -88,7 +88,7 @@ import {
 import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, cdxmlConnectionPointDeclaresAtom, cdxmlNodeIsIsotopicElement, restoreCdxmlAbbreviations } from "./abbreviations";
 import { cdxmlElementReading, cdxmlElementTextReading, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, cdxmlTextShowsElement, elementFromCdxmlAtom, isCdxmlConnectionPoint, type CdxmlImportedElementAtom } from "./cdxmlNodeReading";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
-import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapeParameterWarning, bioshapePathNodes, bioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
+import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapeDrawingBudget, type BioshapeDrawingBudget, bioshapeDrawingFits, bioshapeDrawingLimitWarning, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapeParameterWarning, bioshapePathNodes, bioshapePlacement, type BioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
 import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
@@ -589,6 +589,8 @@ interface ImportPageContext {
   atomAnchorsBySourceId: Map<string, Anchor | undefined>;
   /** How many <n> elements on the whole page carry each id (nested and skipped fragments included). */
   nodeCountBySourceId: Map<string, number>;
+  /** The outline nodes this whole import has drawn for bioshapes, on every page (`BIOSHAPE_OUTLINE_NODE_BUDGET`). */
+  bioshapeBudget: BioshapeDrawingBudget;
 }
 
 type DoubleBondSide = NonNullable<MoleculeBond["display"]>["doubleBondSide"];
@@ -4306,12 +4308,14 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   const rootPageBudget = { chars: 0 };
   // One budget for the work of checking every embedded picture of this import, on every page.
   const pictureBudget = embeddedPictureCheckBudget();
+  // One drawing limit for the outlines of every bioshape of this import, on every page.
+  const bioshapeBudget = bioshapeDrawingBudget();
   try {
     importedPages = pageElements.map((pageElement, pageIndex) => {
       const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
-        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource, pictureBudget),
+        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
         importTransform
       );
       // Preserve page-local tags on their owning page; document-level tags use the first page.
@@ -4341,6 +4345,10 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
     warnings.push({ code: "cdxml.embedded_pictures_over_check_budget",
       message: `${pictureBudget.skipped} picture${many ? "s are" : " is"} kept but not shown: `
         + `together ${many ? "they are" : "with this document's other pictures, it is"} too large to check when opening this document.` });
+  }
+  // One warning for every bioshape past the drawing limit, in place of one for each.
+  if (bioshapeBudget.placeholders) {
+    warnings.push({ code: "cdxml.bioshape_drawing_limit", message: bioshapeDrawingLimitWarning(sourceFormat, bioshapeBudget.placeholders) });
   }
   attachDocumentColorTable(importedPages, colorTable);
   const objectCount = importedPages.reduce((count, page) => count + page.objects.length, 0);
@@ -4423,7 +4431,8 @@ function importPageObjects(
   curveLineDefaults: Record<string, string>,
   sourceFormat: "CDXML" | "CDX",
   isChemDraftSource: boolean,
-  pictureBudget: EmbeddedPictureCheckBudget
+  pictureBudget: EmbeddedPictureCheckBudget,
+  bioshapeBudget: BioshapeDrawingBudget
 ): { objects: DocumentObject[]; crossings: CrossingOverride[] } {
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
@@ -4441,7 +4450,8 @@ function importPageObjects(
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
     preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
     atomAnchorsBySourceId: new Map(),
-    nodeCountBySourceId: new Map()
+    nodeCountBySourceId: new Map(),
+    bioshapeBudget
   };
   const schemes: XmlElementView[] = [];
   // A step need not have a scheme wrapper. Collect these even inside containers whose
@@ -7054,6 +7064,10 @@ export function embeddedObjectSourceElement(object: DocumentObject): XmlElementV
  * name (`cdxmlBioshapeColors`), with the source color table they index (`cdxmlGraphicColorTable`), so
  * a save keeps both the color and, where it can, the index.
  * Its coordinates are x-first, as every graphic's are: the codec-v1 transpose leaves it alone.
+ *
+ * A drawn type is drawn only while the import's drawing limit (`bioshapeDrawingFits`) allows it,
+ * checked before its outline is built. Past the limit it is a placeholder like an undrawn type, and is
+ * counted (`BioshapeDrawingBudget.placeholders`) for the import's one warning, in place of its own.
  */
 function importBioshape(element: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): DocumentObject {
   const colors: Record<string, string> = {};
@@ -7062,12 +7076,14 @@ function importBioshape(element: XmlElementView, pageIndex: number, objectIndex:
     if (color !== undefined) colors[attribute] = color;
   }
   const colorRecord = Object.keys(colors).length ? { cdxmlBioshapeColors: colors, cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable) } : {};
-  const drawn = importDrawnBioshape(element, pageIndex, objectIndex, context, colors, colorRecord);
-  if (drawn) return drawn;
+  const placement = bioshapePlacement(element.attributes);
+  const overLimit = placement !== undefined && !bioshapeDrawingFits(context.bioshapeBudget);
+  if (placement && !overLimit) return importDrawnBioshape(element, placement, pageIndex, objectIndex, context, colors, colorRecord);
 
   const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
-  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes);
-  context.warnings.push({ code: "cdxml.bioshape_not_drawn", sourceObjectId: object.id, message });
+  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes, overLimit);
+  if (overLimit) context.bioshapeBudget.placeholders += 1;
+  else context.warnings.push({ code: "cdxml.bioshape_not_drawn", sourceObjectId: object.id, message });
   const frame = bioshapeFrame(element.attributes);
   return {
     ...object,
@@ -7104,22 +7120,23 @@ const defaultBioshapeLineWidthPoints = 1;
  * element (`cdxmlBioshape`), the frame and rotation it was placed at (`cdxmlBioshapeFrame`,
  * `cdxmlBioshapeRotation`), the colors it was drawn in (`cdxmlBioshapeStyle`), from which a recolor
  * is told apart, and the nodes as imported (`cdxmlBioshapeNodes`), from which an edit of the outline
- * itself is told apart from a move or resize. Undefined when the type is not drawn or the file gives no area.
+ * itself is told apart from a move or resize. Its nodes are counted against the import's drawing
+ * limit (`context.bioshapeBudget`), which the caller has checked.
  */
 function importDrawnBioshape(
   element: XmlElementView,
+  placement: BioshapePlacement,
   pageIndex: number,
   objectIndex: number,
   context: ImportPageContext,
   colors: Readonly<Record<string, string>>,
   colorRecord: Record<string, unknown>
-): GraphicObject | undefined {
-  const placement = bioshapePlacement(element.attributes);
-  if (!placement) return undefined;
+): GraphicObject {
   const id = `cdxml_bioshape_${pageIndex + 1}_${objectIndex}`;
   const message = bioshapeDrawnWarning(context.sourceFormat, element.attributes.id, element.attributes);
   context.warnings.push({ code: "cdxml.bioshape_drawn_approximation", sourceObjectId: id, message });
   const nodes = bioshapePathNodes(placement, element.attributes);
+  context.bioshapeBudget.nodes += nodes.length;
   const adjusted = bioshapeParameterWarning(context.sourceFormat, element.attributes.id, placement, element.attributes);
   if (adjusted) context.warnings.push({ code: "cdxml.bioshape_parameters_adjusted", sourceObjectId: id, message: adjusted });
   const lineWidth = parseNumber(element.attributes.LineWidth);

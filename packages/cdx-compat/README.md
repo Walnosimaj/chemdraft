@@ -450,6 +450,14 @@ correctly. Its nodes are in page space, so chem-core's `moveObject` (and an `upd
 x/y) carries them, with every other page-space point a graphic holds, by the same offset as the frame. A drawn
 type with no box or axes (p alone, Head3D and Tail3D alone, or nothing) stays a placeholder.
 
+One import draws at most 200,000 outline nodes for all of its bioshapes together, CDXML or binary CDX, on
+every page and in every group and fragment (`BIOSHAPE_OUTLINE_NODE_BUDGET`): at least 384 of the largest
+membranes or DNA strands, and thousands of the smaller types, far more than any real figure holds. Each shape
+is checked against the limit before its outline is built, as if it had the largest outline any type can have.
+Past the limit, every remaining bioshape opens as a placeholder box like an undrawn type, kept and written back
+unchanged, and the import gives one `cdxml.bioshape_drawing_limit` warning with how many there are, in place
+of a warning for each. A document under the limit opens exactly as before.
+
 Every other type opens as a placeholder box (`bioshapes.ts`), at its BoundingBox or, when it has none, the box
 its oriented axes span, with a `cdxml.bioshape_not_drawn` warning that names its type, or says the type is
 one the format does not define (or, for a drawn type, that the file gives it no area to draw in). Its source
