@@ -952,7 +952,7 @@ pub(in crate::app_handoff) fn stopped(pid: u32) -> bool {
 
 /// Retypes the index entries of every alternate code directory of the thin signed program in
 /// `bytes` to a slot nothing reads, so only its primary code directory counts. Returns how many.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(in crate::app_handoff) fn hide_alternate_code_directories(bytes: &mut [u8]) -> usize {
     let entries: Vec<usize> = {
         let view: &[u8] = bytes;
