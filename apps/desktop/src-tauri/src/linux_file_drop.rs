@@ -17,7 +17,8 @@
 //! last position was inside the page with the pointer at rest; native Wayland has no timer and
 //! reports only when the pointer comes back to the page. A file drag that reaches one of our other
 //! webviews cancels a pending miss, and one that crossed such a webview and then ended over the
-//! page with no drop is reported when the pointer comes back (it is not made to land).
+//! page with no drop is reported when the pointer comes back (it is not made to land). Ordinary
+//! pointer input on such a webview means the drag ended there, so it forgets the crossing.
 
 use std::time::{Duration, Instant};
 
@@ -151,7 +152,8 @@ impl<D: PartialEq> DropWatch<D> {
         }
     }
 
-    /// `for_drop`: GTK sends `drag-leave` just ahead of `drag-drop`; that leave is not a miss.
+    /// `for_drop`: GTK sends `drag-leave` just ahead of `drag-drop`; that leave is not a miss, and
+    /// it ends any toolbar crossing too (wry may take the drop before our `drag-drop` handler runs).
     /// A timer is armed only on X11 for an accepted drag whose last position was clearly inside
     /// the page and at rest; any other leave waits for the pointer to come back.
     fn leave(&mut self, drag: &D, for_drop: bool, now: Instant) -> Leave {
@@ -166,6 +168,7 @@ impl<D: PartialEq> DropWatch<D> {
                 self.over = None;
             }
             self.pending = None;
+            self.crossed = None;
             return Leave {
                 timer: None,
                 since_motion,
@@ -231,6 +234,13 @@ impl<D: PartialEq> DropWatch<D> {
     /// on the page soon after with no drop, the drag ended over the page (reported, not landed).
     fn toolbar_left(&mut self, now: Instant) {
         self.crossed = Some(now);
+    }
+
+    /// Ordinary pointer input on one of our other webviews: no drag is in progress, so a drag that
+    /// crossed it ended there (refused or cancelled) and is not a miss on the page. True when a
+    /// crossing was forgotten.
+    fn toolbar_pointer(&mut self) -> bool {
+        self.crossed.take().is_some()
     }
 
     /// Ordinary pointer input is back on the page; a miss (once) when a file drag left the page or
@@ -385,22 +395,52 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
 
         // Trace only (CHEMDRAFT_DROP_TRACE=1): samples `selected_action` every TRACE_POLL while an
         // accepted drag hovers the page and logs each change. Nothing is scheduled otherwise.
-        let poll: Rc<RefCell<Option<Rc<Cell<bool>>>>> = Rc::new(RefCell::new(None));
+        // The timer holds only weak references: it stops once this view's handlers (its owner)
+        // are gone, when a stop or a different drag starts a new generation, or when its drag is
+        // finalized.
+        struct TracePoll {
+            generation: Cell<u64>,
+            /// The drag being sampled, if any.
+            drag: RefCell<Option<glib::WeakRef<gdk::DragContext>>>,
+        }
+        let poll = Rc::new(TracePoll {
+            generation: Cell::new(0),
+            drag: RefCell::new(None),
+        });
         let start_poll = {
             let poll = poll.clone();
             move |context: &gdk::DragContext| {
-                if !trace_enabled || poll.borrow().is_some() {
+                if !trace_enabled {
                     return;
                 }
-                let active = Rc::new(Cell::new(true));
-                *poll.borrow_mut() = Some(active.clone());
-                let context = context.clone();
+                let sampling = poll.drag.borrow().as_ref().and_then(|drag| drag.upgrade());
+                if sampling.as_ref() == Some(context) {
+                    return;
+                }
+                // A different drag (or none): any older timer sees the new generation and stops.
+                let generation = poll.generation.get().wrapping_add(1);
+                poll.generation.set(generation);
+                *poll.drag.borrow_mut() = Some(context.downgrade());
+                let owner = Rc::downgrade(&poll);
+                let drag = context.downgrade();
                 let mut last = context.selected_action();
-                trace(&format!("signal=selected-poll start selected={last:?}"));
+                trace(&format!(
+                    "signal=selected-poll start generation={generation} selected={last:?}"
+                ));
                 let _ = glib::timeout_add_local(TRACE_POLL, move || {
-                    if !active.get() {
+                    let Some(poll) = owner.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if poll.generation.get() != generation {
                         return glib::ControlFlow::Break;
                     }
+                    let Some(context) = drag.upgrade() else {
+                        *poll.drag.borrow_mut() = None;
+                        trace(&format!(
+                            "signal=selected-poll stop on=drag-finalized generation={generation}"
+                        ));
+                        return glib::ControlFlow::Break;
+                    };
                     let selected = context.selected_action();
                     if selected != last {
                         trace(&format!(
@@ -413,11 +453,20 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             }
         };
         let stop_poll = Rc::new(move |why: &str| {
-            if let Some(active) = poll.borrow_mut().take() {
-                active.set(false);
-                trace(&format!("signal=selected-poll stop on={why}"));
+            if poll.drag.borrow_mut().take().is_some() {
+                let generation = poll.generation.get().wrapping_add(1);
+                poll.generation.set(generation);
+                trace(&format!(
+                    "signal=selected-poll stop on={why} generation={generation}"
+                ));
             }
         });
+        if trace_enabled {
+            view.connect_destroy({
+                let stop_poll = stop_poll.clone();
+                move |_| stop_poll("destroy")
+            });
+        }
 
         // Connected after wry's handlers (attached when the view was built) and ahead of
         // WebKitGTK's own class handlers, which run last.
@@ -459,6 +508,8 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         view.connect_drag_data_received({
             let state = state.clone();
             move |_, context, x, y, data, info, time| {
+                // Read before our own drag_status, as in drag-motion.
+                let selected_before = trace_enabled.then(|| context.selected_action());
                 let mut accepted = None;
                 let mut status = "unchanged";
                 // wry stored these paths one handler ago, so the drop this allows finds them.
@@ -473,7 +524,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 }
                 if trace_enabled {
                     trace(&format!(
-                        "signal=drag-data-received position=({x},{y}) info={info} selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?}",
+                        "signal=drag-data-received position=({x},{y}) info={info} selected_before={selected_before:?} selected={:?} suggested={:?} actions={:?} status={status} accepted={accepted:?}",
                         context.selected_action(),
                         context.suggested_action(),
                         context.actions()
@@ -574,8 +625,9 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
 /// ready hook in `webview_recovery::plugin`. Only watches: it never answers or takes a drag.
 #[cfg(target_os = "linux")]
 pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
-    use gtk::prelude::*;
+    use gtk::{glib, prelude::*};
     use gtk_side::{carries_files, trace};
+    use std::rc::Rc;
 
     let trace_enabled = gtk_side::trace_enabled();
     let label = webview.label().to_owned();
@@ -597,6 +649,33 @@ pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 }
                 false
             }
+        });
+        // Pointer events do not reach a webview during a drag, so ordinary input here means a file
+        // drag that crossed this view ended (a refused release gives only drag-leave here).
+        let pointer = {
+            let label = label.clone();
+            Rc::new(move |signal: &str| {
+                let mut forgot = false;
+                gtk_side::each_document(|document| {
+                    forgot |= document.watch.borrow_mut().toolbar_pointer();
+                });
+                if trace_enabled && forgot {
+                    trace(&format!(
+                        "signal=toolbar-{signal} view={label} crossing=forgotten"
+                    ));
+                }
+            })
+        };
+        view.connect_enter_notify_event({
+            let pointer = pointer.clone();
+            move |_, _| {
+                pointer("enter-notify-event");
+                glib::Propagation::Proceed
+            }
+        });
+        view.connect_motion_notify_event(move |_, _| {
+            pointer("motion-notify-event");
+            glib::Propagation::Proceed
         });
         view.connect_drag_leave(move |_, context, _| {
             let for_drop = gtk_side::leave_is_for_drop();
@@ -836,6 +915,34 @@ mod tests {
         // Reached another toolbar.
         watch.toolbar_left(start);
         watch.toolbar_reached();
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
+    }
+
+    #[test]
+    fn pointer_input_on_a_toolbar_forgets_its_crossing() {
+        let start = Instant::now();
+        let mut watch = x11();
+        // A release refused on the toolbar gives it only drag-leave; then the pointer moves there
+        // and on to the page within the return window.
+        watch.toolbar_left(start);
+        assert!(watch.toolbar_pointer(), "the crossing is forgotten");
+        assert!(!watch.toolbar_pointer(), "only once");
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
+        // Without that toolbar input the same return is a miss.
+        watch.toolbar_left(start);
+        assert_eq!(
+            watch.pointer_returned(start + ms(30)),
+            Some(Miss::CrossedToolbar)
+        );
+    }
+
+    #[test]
+    fn a_drop_leave_forgets_a_toolbar_crossing() {
+        let start = Instant::now();
+        let mut watch = x11();
+        // wry may take the drop before our drag-drop handler runs, so only the leave is seen.
+        watch.toolbar_left(start);
+        assert_eq!(watch.leave(&1, true, start + ms(10)).timer, None);
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
     }
 
