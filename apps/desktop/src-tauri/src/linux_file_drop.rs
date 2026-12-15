@@ -29,11 +29,13 @@
 //! when the drag entered (on the VM one came about 500 ms after the pointer reached the page). A
 //! never-accepted drag that leaves later than that window is reported by pointer input alone: the
 //! window decides only whether the timer may speak, not where the drag went. Native Wayland has no
-//! timer.
+//! missed-drop settle timer.
 //! A file drag that reaches one of our other webviews cancels a pending miss, and one that crossed
 //! such a webview and then ended over the page with no drop is reported when the pointer comes
-//! back (it is not made to land). Ordinary pointer input on such a webview means the drag ended
-//! there, so it forgets the crossing.
+//! back. Ordinary pointer input on such a webview means the drag ended there, so it forgets the
+//! crossing. On native Wayland the four palette kinds become input-transparent during an external
+//! file drag, so the page keeps its accepted drag and a fast crossing can land. A state-owned timer
+//! restores their input shapes even if every drag, pointer and focus signal is lost.
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,78 @@ const EDGE_MARGIN: f64 = 24.0;
 /// 5 ms puts COPY back at most 5 ms (plus one turn of the main loop) after such an answer, the
 /// only gap in which a release can still meet no action.
 const KEEP_PERIOD: Duration = Duration::from_millis(5);
+/// While native-Wayland palettes are input-transparent, poll the drag destination this often.
+const PASS_THROUGH_PERIOD: Duration = Duration::from_millis(100);
+
+/// Process-wide because a drag can cross palettes belonging to different document windows.
+#[derive(Default)]
+struct PassThrough {
+    on: bool,
+    generation: u64,
+    no_destination_since: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PassThroughTick {
+    Hold,
+    Restore(u64),
+    Stop,
+}
+
+impl PassThrough {
+    /// A file position on the page or a palette opens pass-through once on native Wayland.
+    fn file_motion(&mut self, backend: Backend, files: bool) -> Option<u64> {
+        if backend != Backend::Wayland || !files || self.on {
+            return None;
+        }
+        self.on = true;
+        self.no_destination_since = None;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// A non-drop leave is often only a crossing into another window; the timer owns that ending.
+    fn leave(&mut self, for_drop: bool) -> Option<u64> {
+        if for_drop {
+            self.close()
+        } else {
+            None
+        }
+    }
+
+    /// Any definite ending restores immediately. Advancing the generation stops the old timer.
+    fn close(&mut self) -> Option<u64> {
+        if !self.on {
+            return None;
+        }
+        self.on = false;
+        self.no_destination_since = None;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// `destination` is whether GDK still has a ChemDraft drag destination. No leave, pointer or
+    /// focus signal is needed: a null destination for RETURN_WINDOW restores the palettes.
+    fn tick(&mut self, generation: u64, destination: bool, now: Instant) -> PassThroughTick {
+        if !self.on || generation != self.generation {
+            return PassThroughTick::Stop;
+        }
+        if destination {
+            self.no_destination_since = None;
+            return PassThroughTick::Hold;
+        }
+        let since = *self.no_destination_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < RETURN_WINDOW {
+            return PassThroughTick::Hold;
+        }
+        let _ = self.close();
+        PassThroughTick::Restore(self.generation)
+    }
+
+    fn new_window_pass_through(&self) -> bool {
+        self.on
+    }
+}
 
 /// Files from another program: a URI list, and no source widget in this process.
 fn is_external_file_drag<S: AsRef<str>>(
@@ -110,13 +184,51 @@ struct Pending {
     armed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Crossing {
+    kind: CrossedWindow,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrossedWindow {
+    Toolbar,
+    Other,
+}
+
+fn crossed_window(label: &str) -> CrossedWindow {
+    if is_pass_through_label(label) {
+        CrossedWindow::Toolbar
+    } else {
+        CrossedWindow::Other
+    }
+}
+
+fn is_pass_through_label(label: &str) -> bool {
+    crate::PALETTE_LABEL_PREFIXES
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+}
+
+fn miss_reason(miss: Miss) -> &'static str {
+    match miss {
+        Miss::EndedHere => "the drag ended over the page without a drop",
+        Miss::CrossedWindow(CrossedWindow::Toolbar) => {
+            "the drag crossed a toolbar and ended without a drop"
+        }
+        Miss::CrossedWindow(CrossedWindow::Other) => {
+            "the drag crossed another ChemDraft window and ended without a drop"
+        }
+    }
+}
+
 /// Why a miss was reported.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Miss {
     /// The drag ended over the page without a drop.
     EndedHere,
     /// The drag crossed one of our other webviews, then the pointer came back with no drop.
-    CrossedToolbar,
+    CrossedWindow(CrossedWindow),
 }
 
 /// What a `drag-leave` decided.
@@ -150,7 +262,7 @@ struct DropWatch<D> {
     /// A leave that may have been a cancelled drop, with its timer generation.
     pending: Option<Pending>,
     /// When a file drag last left one of our other webviews without dropping there.
-    crossed: Option<Instant>,
+    crossed: Option<Crossing>,
     next_token: u64,
 }
 
@@ -311,8 +423,8 @@ impl<D: PartialEq> DropWatch<D> {
 
     /// A file drag left one of our other webviews without dropping there. If the pointer is back
     /// on the page soon after with no drop, the drag ended over the page (reported, not landed).
-    fn toolbar_left(&mut self, now: Instant) {
-        self.crossed = Some(now);
+    fn toolbar_left(&mut self, kind: CrossedWindow, now: Instant) {
+        self.crossed = Some(Crossing { kind, at: now });
     }
 
     /// Ordinary pointer input on one of our other webviews: no drag is in progress, so a drag that
@@ -335,13 +447,11 @@ impl<D: PartialEq> DropWatch<D> {
             .pending
             .take()
             .is_some_and(|pending| recent(pending.at));
-        let crossed = self.crossed.take().is_some_and(recent);
+        let crossed = self.crossed.take().filter(|crossing| recent(crossing.at));
         if left {
             Some(Miss::EndedHere)
-        } else if crossed {
-            Some(Miss::CrossedToolbar)
         } else {
-            None
+            crossed.map(|crossing| Miss::CrossedWindow(crossing.kind))
         }
     }
 
@@ -355,10 +465,10 @@ impl<D: PartialEq> DropWatch<D> {
 
 #[cfg(target_os = "linux")]
 mod gtk_side {
-    use super::{Backend, DropWatch, Miss};
-    use gtk::gdk;
+    use super::{Backend, DropWatch, PassThrough, PassThroughTick, PASS_THROUGH_PERIOD};
+    use gtk::{gdk, glib, prelude::*};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         rc::{Rc, Weak},
         sync::OnceLock,
         time::Instant,
@@ -370,10 +480,212 @@ mod gtk_side {
         pub(super) missed: Box<dyn Fn(&str)>,
     }
 
+    #[derive(Clone, Copy)]
+    struct PaintRequest {
+        on: bool,
+        generation: u64,
+        reason: &'static str,
+        requested: Instant,
+    }
+
+    struct Palette {
+        label: String,
+        window: glib::WeakRef<gtk::Window>,
+        paint: Cell<Option<PaintRequest>>,
+        warm_draw_pending: Cell<bool>,
+    }
+
+    impl Palette {
+        fn apply(&self, on: bool, generation: u64, reason: &'static str) {
+            let Some(window) = self.window.upgrade() else {
+                return;
+            };
+            self.paint.set(Some(PaintRequest {
+                on,
+                generation,
+                reason,
+                requested: Instant::now(),
+            }));
+            if on {
+                let empty = gtk::cairo::Region::create();
+                window.input_shape_combine_region(Some(&empty));
+            } else {
+                window.input_shape_combine_region(None);
+            }
+            // Wayland sends the stored input region from end-paint, on this window's next commit.
+            window.queue_draw();
+        }
+
+        fn painted(self: &Rc<Self>) {
+            if let Some(request) = self.paint.take() {
+                trace(&format!(
+                    "signal=palette-painted view={} pass_through={} reason={} generation={} request_to_paint_ms={}",
+                    self.label,
+                    request.on,
+                    request.reason,
+                    request.generation,
+                    request.requested.elapsed().as_millis()
+                ));
+            }
+            if self.warm_draw_pending.replace(false) {
+                // The draw handler runs before end-paint. Defer the OFF half so ON is committed
+                // first, including for a hidden palette whose first draw happens when it is shown.
+                let palette = Rc::downgrade(self);
+                glib::idle_add_local_once(move || {
+                    let Some(palette) = palette.upgrade() else {
+                        return;
+                    };
+                    let (on, generation) = PASS_THROUGH.with(|state| {
+                        let state = state.borrow();
+                        (state.new_window_pass_through(), state.generation)
+                    });
+                    if !on {
+                        trace(&format!(
+                            "signal=palette-warm view={} phase=off",
+                            palette.label
+                        ));
+                        palette.apply(false, generation, "warm-off");
+                    }
+                });
+            }
+        }
+    }
+
     thread_local! {
         /// Every document's watch, so a drag on another webview of ours can reach it. GTK
         /// signals all run on the main thread.
         static DOCUMENTS: RefCell<Vec<Weak<Document>>> = const { RefCell::new(Vec::new()) };
+        static PALETTES: RefCell<Vec<Rc<Palette>>> = const { RefCell::new(Vec::new()) };
+        static PASS_THROUGH: RefCell<PassThrough> = const {
+            RefCell::new(PassThrough {
+                on: false,
+                generation: 0,
+                no_destination_since: None,
+            })
+        };
+        static PASS_THROUGH_DRAG: RefCell<Option<glib::WeakRef<gdk::DragContext>>> =
+            const { RefCell::new(None) };
+    }
+
+    fn apply_palettes(on: bool, generation: u64, reason: &'static str) {
+        let palettes: Vec<Rc<Palette>> = PALETTES.with(|registered| {
+            let mut registered = registered.borrow_mut();
+            registered.retain(|palette| palette.window.upgrade().is_some());
+            registered.clone()
+        });
+        // No registry or state RefCell is borrowed across these GTK calls.
+        for palette in palettes {
+            palette.apply(on, generation, reason);
+        }
+    }
+
+    fn finish_close(generation: u64, reason: &'static str) {
+        PASS_THROUGH_DRAG.with(|drag| *drag.borrow_mut() = None);
+        trace(&format!(
+            "signal=pass-through off reason={reason} generation={generation}"
+        ));
+        apply_palettes(false, generation, reason);
+    }
+
+    pub(super) fn close(reason: &'static str) {
+        let generation = PASS_THROUGH.with(|state| state.borrow_mut().close());
+        if let Some(generation) = generation {
+            finish_close(generation, reason);
+        }
+    }
+
+    pub(super) fn leave(for_drop: bool) {
+        let generation = PASS_THROUGH.with(|state| state.borrow_mut().leave(for_drop));
+        if let Some(generation) = generation {
+            finish_close(generation, "drop-leave");
+        }
+    }
+
+    pub(super) fn open(
+        context: &gdk::DragContext,
+        backend: Backend,
+        files: bool,
+        reason: &'static str,
+    ) {
+        let generation = PASS_THROUGH.with(|state| state.borrow_mut().file_motion(backend, files));
+        let Some(generation) = generation else {
+            return;
+        };
+        PASS_THROUGH_DRAG.with(|drag| *drag.borrow_mut() = Some(context.downgrade()));
+        trace(&format!(
+            "signal=pass-through on reason={reason} generation={generation}"
+        ));
+        apply_palettes(true, generation, reason);
+        let _ = glib::timeout_add_local(PASS_THROUGH_PERIOD, move || {
+            let context = PASS_THROUGH_DRAG
+                .with(|drag| drag.borrow().as_ref().and_then(|drag| drag.upgrade()));
+            let destination = context.as_ref().is_some_and(|context| {
+                use glib::translate::ToGlibPtr;
+                let context_ptr: *mut gdk::ffi::GdkDragContext = context.to_glib_none().0;
+                // gtk-rs 0.18 wraps this getter as non-optional from_glib_none, but GDK clears
+                // dest_window to null at every drag leave; calling that wrapper could panic here.
+                let dest = unsafe { gdk::ffi::gdk_drag_context_get_dest_window(context_ptr) };
+                !dest.is_null()
+            });
+            match PASS_THROUGH.with(|state| {
+                state
+                    .borrow_mut()
+                    .tick(generation, destination, Instant::now())
+            }) {
+                PassThroughTick::Hold => glib::ControlFlow::Continue,
+                PassThroughTick::Restore(generation) => {
+                    finish_close(generation, "return-window");
+                    glib::ControlFlow::Break
+                }
+                PassThroughTick::Stop => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    pub(super) fn register_palette(window: &gtk::Window, label: &str) {
+        if backend() != Backend::Wayland || !super::is_pass_through_label(label) {
+            return;
+        }
+        let already_registered = PALETTES.with(|registered| {
+            let mut registered = registered.borrow_mut();
+            registered.retain(|palette| palette.window.upgrade().is_some());
+            registered.iter().any(|palette| palette.label == label)
+        });
+        if already_registered {
+            return;
+        }
+        let palette = Rc::new(Palette {
+            label: label.to_owned(),
+            window: window.downgrade(),
+            paint: Cell::new(None),
+            warm_draw_pending: Cell::new(false),
+        });
+        window.connect_draw({
+            let palette = Rc::downgrade(&palette);
+            move |_, _| {
+                if let Some(palette) = palette.upgrade() {
+                    palette.painted();
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        PALETTES.with(|registered| registered.borrow_mut().push(palette.clone()));
+        let (on, generation) = PASS_THROUGH.with(|state| {
+            let state = state.borrow();
+            (state.new_window_pass_through(), state.generation)
+        });
+        if on {
+            palette.apply(true, generation, "register-while-on");
+        } else {
+            // Pay GTK's first input-shape and first post-show paint cost before a real drag. The
+            // idle clock needs no permanent timer: an old frame deadline schedules immediately.
+            trace(&format!(
+                "signal=palette-warm view={} phase=on",
+                palette.label
+            ));
+            palette.warm_draw_pending.set(true);
+            palette.apply(true, generation, "warm-on");
+        }
     }
 
     pub(super) fn register(document: &Rc<Document>) {
@@ -423,7 +735,6 @@ mod gtk_side {
     }
 
     pub(super) fn carries_files(context: &gdk::DragContext) -> bool {
-        use gtk::prelude::*;
         let targets = context.list_targets();
         super::is_external_file_drag(
             context.drag_get_source_widget().is_some(),
@@ -434,13 +745,6 @@ mod gtk_side {
     /// GTK sends `drag-leave` just ahead of `drag-drop`, while handling the drop event.
     pub(super) fn leave_is_for_drop() -> bool {
         gtk::current_event().is_some_and(|event| event.event_type() == gdk::EventType::DropStart)
-    }
-
-    pub(super) fn reason(miss: Miss) -> &'static str {
-        match miss {
-            Miss::EndedHere => "the drag ended over the page without a drop",
-            Miss::CrossedToolbar => "the drag crossed a toolbar and ended without a drop",
-        }
     }
 }
 
@@ -585,7 +889,10 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         });
         view.connect_destroy({
             let stop_keeper = stop_keeper.clone();
-            move |_| stop_keeper("destroy")
+            move |_| {
+                stop_keeper("destroy");
+                gtk_side::close("document-destroy");
+            }
         });
 
         // Connected after wry's handlers (attached when the view was built) and ahead of
@@ -602,6 +909,8 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 let mut status = "unchanged";
                 let mut handled = false;
                 if carries_files(context) {
+                    // Switch on before the acceptance fast path can return true to WebKitGTK.
+                    gtk_side::open(context, backend, true, "page-motion");
                     let is_accepted = state.watch.borrow_mut().position(
                         context.clone(),
                         f64::from(x),
@@ -662,6 +971,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             let stop_keeper = stop_keeper.clone();
             move |_, context, _| {
                 let for_drop = gtk_side::leave_is_for_drop();
+                gtk_side::leave(for_drop);
                 // The last answer the keeper left in place.
                 let kept = context.selected_action();
                 stop_keeper("drag-leave");
@@ -688,7 +998,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                     ));
                 }
                 if let Some(miss) = leave.report {
-                    (state.missed)(gtk_side::reason(miss));
+                    (state.missed)(miss_reason(miss));
                 }
                 if let Some(token) = leave.timer {
                     let state = state.clone();
@@ -711,6 +1021,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             let state = state.clone();
             move |_, context, x, y, _| {
                 stop_keeper("drag-drop");
+                gtk_side::close("drag-drop");
                 let files = carries_files(context);
                 if files {
                     state.watch.borrow_mut().dropped();
@@ -732,6 +1043,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         // Pointer input does not reach the page during a drag: while one is over the page this
         // means it ended here (reported at its leave), otherwise it may follow a drag's leave.
         let returned = Rc::new(move |signal: &str| {
+            gtk_side::close("page-pointer");
             let (miss, remembered) = {
                 let mut watch = state.watch.borrow_mut();
                 let miss = watch.pointer_returned(Instant::now());
@@ -743,7 +1055,7 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
                 ));
             }
             if let Some(miss) = miss {
-                (state.missed)(gtk_side::reason(miss));
+                (state.missed)(miss_reason(miss));
             }
         });
         view.connect_enter_notify_event({
@@ -762,8 +1074,9 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
     }
 }
 
-/// Installed on every other webview (the floating toolbars and other utility windows) by the
-/// ready hook in `webview_recovery::plugin`. Only watches: it never answers or takes a drag.
+/// Installed on every other webview (the floating palettes and other utility windows) by the
+/// ready hook in `webview_recovery::plugin`. It never answers or takes a drag. Only the four
+/// palette kinds become input-transparent; panels, dialogs and preferences stay opaque.
 #[cfg(target_os = "linux")]
 pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
     use gtk::{glib, prelude::*};
@@ -774,18 +1087,32 @@ pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
     let label = webview.label().to_owned();
     if let Err(error) = webview.with_webview(move |platform| {
         let view = platform.inner();
+        let backend = gtk_side::backend();
+        let palette = is_pass_through_label(&label);
+        let window_kind = if palette { "toolbar" } else { "other-window" };
+        if palette {
+            if let Some(window) = view
+                .toplevel()
+                .and_then(|widget| widget.downcast::<gtk::Window>().ok())
+            {
+                gtk_side::register_palette(&window, &label);
+            }
+        }
         view.connect_drag_motion({
             let label = label.clone();
             move |_, context, x, y, _| {
                 let files = carries_files(context);
                 if files {
+                    if palette {
+                        gtk_side::open(context, backend, true, "palette-motion");
+                    }
                     gtk_side::each_document(|document| {
                         document.watch.borrow_mut().toolbar_reached();
                     });
                 }
                 if trace_enabled {
                     trace(&format!(
-                        "signal=toolbar-drag-motion view={label} position=({x},{y}) files={files} return=false"
+                        "signal={window_kind}-drag-motion view={label} position=({x},{y}) files={files} return=false"
                     ));
                 }
                 false
@@ -796,13 +1123,18 @@ pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         let pointer = {
             let label = label.clone();
             Rc::new(move |signal: &str| {
+                gtk_side::close(if palette {
+                    "palette-pointer"
+                } else {
+                    "other-window-pointer"
+                });
                 let mut forgot = false;
                 gtk_side::each_document(|document| {
                     forgot |= document.watch.borrow_mut().toolbar_pointer();
                 });
                 if trace_enabled && forgot {
                     trace(&format!(
-                        "signal=toolbar-{signal} view={label} crossing=forgotten"
+                        "signal={window_kind}-{signal} view={label} crossing=forgotten"
                     ));
                 }
             })
@@ -823,26 +1155,29 @@ pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             let files = carries_files(context);
             if files && !for_drop {
                 let now = Instant::now();
+                let kind = crossed_window(&label);
                 gtk_side::each_document(|document| {
-                    document.watch.borrow_mut().toolbar_left(now);
+                    document.watch.borrow_mut().toolbar_left(kind, now);
                 });
             }
             if trace_enabled {
                 trace(&format!(
-                    "signal=toolbar-drag-leave view={label} for_drop={for_drop} files={files}"
+                    "signal={window_kind}-drag-leave view={label} for_drop={for_drop} files={files}"
                 ));
             }
         });
     }) {
-        eprintln!("ChemDraft: could not watch file drags on a toolbar window: {error}");
+        eprintln!("ChemDraft: could not watch file drags on another ChemDraft window: {error}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_external_file_drag, Backend, DropWatch, Keep, Miss, DOCUMENT_FILE_DROP_MISSED_EVENT,
-        KEEP_PERIOD, RETURN_WINDOW, SETTLE, UNACCEPTED_WINDOW,
+        crossed_window, is_external_file_drag, is_pass_through_label, miss_reason, Backend,
+        CrossedWindow, DropWatch, Keep, Miss, PassThrough, PassThroughTick,
+        DOCUMENT_FILE_DROP_MISSED_EVENT, KEEP_PERIOD, PASS_THROUGH_PERIOD, RETURN_WINDOW, SETTLE,
+        UNACCEPTED_WINDOW,
     };
     use std::time::{Duration, Instant};
 
@@ -872,6 +1207,242 @@ mod tests {
             assert!(!watch.settle(token), "token {token}");
         }
         assert_eq!(watch.pointer_returned(at + RETURN_WINDOW + ms(1)), None);
+    }
+
+    fn open_pass_through() -> (PassThrough, u64) {
+        let mut state = PassThrough::default();
+        let generation = state
+            .file_motion(Backend::Wayland, true)
+            .unwrap_or_default();
+        assert_ne!(generation, 0);
+        (state, generation)
+    }
+
+    fn tick_without_signals(state: &mut PassThrough, generation: u64, start: Instant) {
+        assert_eq!(
+            state.tick(generation, false, start + PASS_THROUGH_PERIOD),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, false, start + RETURN_WINDOW),
+            PassThroughTick::Hold
+        );
+        let restored = state.tick(
+            generation,
+            false,
+            start + PASS_THROUGH_PERIOD + RETURN_WINDOW,
+        );
+        assert!(matches!(restored, PassThroughTick::Restore(_)));
+        assert!(!state.new_window_pass_through());
+        assert_eq!(
+            state.tick(
+                generation,
+                false,
+                start + PASS_THROUGH_PERIOD + RETURN_WINDOW + ms(100)
+            ),
+            PassThroughTick::Stop
+        );
+    }
+
+    #[test]
+    fn wayland_file_motion_opens_once_and_x11_never_opens() {
+        let (mut state, generation) = open_pass_through();
+        assert!(state.new_window_pass_through());
+        assert_eq!(state.file_motion(Backend::Wayland, true), None);
+        assert_eq!(state.file_motion(Backend::X11, true), None);
+        assert_eq!(state.file_motion(Backend::Wayland, false), None);
+
+        let mut x11 = PassThrough::default();
+        assert_eq!(x11.file_motion(Backend::X11, true), None);
+        assert!(!x11.new_window_pass_through());
+        assert_eq!(x11.file_motion(Backend::Wayland, false), None);
+        assert!(!x11.new_window_pass_through());
+        assert!(generation > 0);
+    }
+
+    #[test]
+    fn non_drop_leave_does_not_close_pass_through() {
+        let (mut state, _) = open_pass_through();
+        assert_eq!(state.leave(false), None);
+        assert!(state.new_window_pass_through());
+    }
+
+    #[test]
+    fn drop_restores_once_and_the_second_leave_does_nothing() {
+        let (mut state, generation) = open_pass_through();
+        let restored = state.leave(true);
+        assert!(restored.is_some());
+        assert_ne!(restored, Some(generation));
+        assert!(!state.new_window_pass_through());
+        assert_eq!(state.close(), None);
+        assert_eq!(state.leave(false), None);
+        assert_eq!(state.leave(true), None);
+    }
+
+    #[test]
+    fn refused_release_pointer_input_restores_exactly_once() {
+        let (mut state, _) = open_pass_through();
+        assert!(state.close().is_some());
+        assert!(state.close().is_none());
+        assert!(!state.new_window_pass_through());
+    }
+
+    #[test]
+    fn timer_holds_over_a_chemdraft_window_and_restores_after_the_return_window() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        assert_eq!(state.tick(generation, true, start), PassThroughTick::Hold);
+        assert_eq!(
+            state.tick(generation, false, start + ms(100)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, true, start + ms(200)),
+            PassThroughTick::Hold,
+            "a new destination restarts the absence window"
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(300)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(699)),
+            PassThroughTick::Hold
+        );
+        assert!(matches!(
+            state.tick(generation, false, start + ms(700)),
+            PassThroughTick::Restore(_)
+        ));
+    }
+
+    #[test]
+    fn motion_inside_a_window_does_not_close_or_reopen() {
+        let (mut state, generation) = open_pass_through();
+        assert_eq!(state.file_motion(Backend::Wayland, true), None);
+        assert!(state.new_window_pass_through());
+        assert_eq!(
+            state.tick(generation, true, Instant::now()),
+            PassThroughTick::Hold
+        );
+        assert!(state.new_window_pass_through());
+    }
+
+    #[test]
+    fn stale_pass_through_generation_stops_its_timer() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        let _ = state.close();
+        assert_eq!(state.tick(generation, true, start), PassThroughTick::Stop);
+        let next = state.file_motion(Backend::Wayland, true);
+        assert!(next.is_some());
+        assert_eq!(
+            state.tick(generation, false, start + RETURN_WINDOW + ms(1000)),
+            PassThroughTick::Stop
+        );
+        assert!(state.new_window_pass_through());
+    }
+
+    #[test]
+    fn palette_registering_while_on_gets_the_open_state() {
+        let (mut state, _) = open_pass_through();
+        assert!(state.new_window_pass_through());
+        let _ = state.close();
+        assert!(!state.new_window_pass_through());
+    }
+
+    #[test]
+    fn pass_through_labels_accept_only_the_four_palette_prefixes() {
+        for label in [
+            "toolset-core-art",
+            "toolset-plugin-example",
+            "toolset-user-custom",
+            "toolset-popover-core-art",
+        ] {
+            assert!(is_pass_through_label(label), "{label}");
+        }
+        for label in [
+            "toolset-tooltip",
+            "toolset-popover",
+            "main",
+            "plugin-panel-example",
+            "preferences",
+        ] {
+            assert!(!is_pass_through_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn no_further_drag_pointer_or_focus_signal_restores_within_the_stated_bound() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        assert_eq!(state.tick(generation, true, start), PassThroughTick::Hold);
+        tick_without_signals(&mut state, generation, start);
+        assert_eq!(PASS_THROUGH_PERIOD + RETURN_WINDOW, ms(500));
+    }
+
+    #[test]
+    fn drop_with_no_drop_event_restores_through_the_timer() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        tick_without_signals(&mut state, generation, start);
+    }
+
+    #[test]
+    fn esc_restores_through_the_timer_without_an_ending_signal() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        assert_eq!(state.leave(false), None, "an ordinary leave is not enough");
+        tick_without_signals(&mut state, generation, start);
+    }
+
+    #[test]
+    fn source_program_death_restores_through_the_timer_without_a_leave() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        tick_without_signals(&mut state, generation, start);
+    }
+
+    #[test]
+    fn leaving_for_another_program_restores_through_the_timer_without_pointer_input() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        assert_eq!(state.leave(false), None);
+        tick_without_signals(&mut state, generation, start);
+    }
+
+    #[test]
+    fn losing_chemdraft_focus_restores_through_the_timer_without_a_focus_signal() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through();
+        tick_without_signals(&mut state, generation, start);
+    }
+
+    #[test]
+    fn document_destroy_restores_immediately() {
+        let (mut state, _) = open_pass_through();
+        assert!(state.close().is_some());
+        assert!(!state.new_window_pass_through());
+    }
+
+    #[test]
+    fn crossed_window_reason_names_a_toolbar_only_for_a_palette() {
+        let toolbar = Miss::CrossedWindow(CrossedWindow::Toolbar);
+        let other = Miss::CrossedWindow(CrossedWindow::Other);
+        assert!(miss_reason(toolbar).contains("crossed a toolbar"));
+        assert!(miss_reason(other).contains("another ChemDraft window"));
+        assert!(!miss_reason(other).contains("toolbar"));
+    }
+
+    #[test]
+    fn non_palette_crossing_is_recorded_and_worded_as_another_window() {
+        let start = Instant::now();
+        assert_eq!(crossed_window("preferences"), CrossedWindow::Other);
+        assert_eq!(crossed_window("toolset-core-art"), CrossedWindow::Toolbar);
+        let mut watch = DropWatch::<i32>::new(Backend::Wayland);
+        watch.toolbar_left(CrossedWindow::Other, start);
+        let miss = watch.pointer_returned(start + ms(30));
+        assert_eq!(miss, Some(Miss::CrossedWindow(CrossedWindow::Other)));
+        assert!(!miss_reason(miss.unwrap_or(Miss::EndedHere)).contains("toolbar"));
     }
 
     #[test]
@@ -1318,11 +1889,11 @@ mod tests {
             // A fast pass onto a floating toolbar above the page and off it again.
             assert_eq!(watch.leave(&1, false, true, start + ms(10)).timer, None);
             watch.toolbar_reached();
-            watch.toolbar_left(start + ms(40));
+            watch.toolbar_left(CrossedWindow::Toolbar, start + ms(40));
             // Released over the page before it saw a position; the pointer is back.
             assert_eq!(
                 watch.pointer_returned(start + ms(90)),
-                Some(Miss::CrossedToolbar),
+                Some(Miss::CrossedWindow(CrossedWindow::Toolbar)),
                 "{backend:?}"
             );
             assert_eq!(watch.pointer_returned(start + ms(95)), None, "said once");
@@ -1334,18 +1905,18 @@ mod tests {
         let start = Instant::now();
         let mut watch = x11();
         // Back on the page: the ordinary watch takes over.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         position(&mut watch, 1, 200.0, 150.0, start + ms(20));
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Dropped on the page.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         watch.dropped();
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Released somewhere else, and the pointer came back much later.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert_eq!(watch.pointer_returned(start + RETURN_WINDOW + ms(1)), None);
         // Reached another toolbar.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         watch.toolbar_reached();
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
     }
@@ -1356,15 +1927,15 @@ mod tests {
         let mut watch = x11();
         // A release refused on the toolbar gives it only drag-leave; then the pointer moves there
         // and on to the page within the return window.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert!(watch.toolbar_pointer(), "the crossing is forgotten");
         assert!(!watch.toolbar_pointer(), "only once");
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Without that toolbar input the same return is a miss.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert_eq!(
             watch.pointer_returned(start + ms(30)),
-            Some(Miss::CrossedToolbar)
+            Some(Miss::CrossedWindow(CrossedWindow::Toolbar))
         );
     }
 
@@ -1373,7 +1944,7 @@ mod tests {
         let start = Instant::now();
         let mut watch = x11();
         // wry may take the drop before our drag-drop handler runs, so only the leave is seen.
-        watch.toolbar_left(start);
+        watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert_eq!(watch.leave(&1, true, true, start + ms(10)).timer, None);
         assert_eq!(watch.pointer_returned(start + ms(30)), None);
     }
