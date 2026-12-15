@@ -49,8 +49,8 @@ const SETTLE: Duration = RETURN_WINDOW;
 /// to it arms the settle timer. On the VM such misses left 2-127 ms after it. The four false
 /// statuses seen there left 600-1920 ms after their only position (three into another window, one
 /// by a page edge); but a drag released over the page with a slow file list also left that late,
-/// and pointer input reported all nine such tries. So this decides only whether the timer may
-/// speak, not where the drag went.
+/// and pointer input reported all nine counted tries in which the page saw the drag. So this
+/// decides only whether the timer may speak, not where the drag went.
 const UNACCEPTED_WINDOW: Duration = Duration::from_millis(400);
 /// GTK logical pixels. A fast pass also gets twice its last motion step as margin.
 const EDGE_MARGIN: f64 = 24.0;
