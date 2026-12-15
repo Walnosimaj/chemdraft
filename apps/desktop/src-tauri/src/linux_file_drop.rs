@@ -24,10 +24,12 @@
 //! reports an interior leave of a drag that was never accepted (it could not have been dropped) and
 //! left within [`UNACCEPTED_WINDOW`] of its last position, and of an accepted drag whose answer was
 //! not COPY at the leave (that release was refused); an accepted drag that still held COPY and left
-//! with no pointer input moved out. Before a drag is accepted the page gets only its first position
-//! (KWin sends the next one only after an answer), so for it the time since its last position is
-//! the time since it entered, and its last position is where it entered; a never-accepted drag that
-//! leaves later than that window is reported by pointer input alone. Native Wayland has no timer.
+//! with no pointer input moved out. Before a drag is accepted the page normally gets only one
+//! position (KWin sends the next one only after an answer); it is usually, not always, where and
+//! when the drag entered (on the VM one came about 500 ms after the pointer reached the page). A
+//! never-accepted drag that leaves later than that window is reported by pointer input alone: the
+//! window decides only whether the timer may speak, not where the drag went. Native Wayland has no
+//! timer.
 //! A file drag that reaches one of our other webviews cancels a pending miss, and one that crossed
 //! such a webview and then ended over the page with no drop is reported when the pointer comes
 //! back (it is not made to land). Ordinary pointer input on such a webview means the drag ended
@@ -43,9 +45,12 @@ pub(crate) const DOCUMENT_FILE_DROP_MISSED_EVENT: &str = "chemdraft://document-f
 const RETURN_WINDOW: Duration = Duration::from_millis(400);
 /// Matches the pointer-return window, giving prompt feedback without a separate timing policy.
 const SETTLE: Duration = RETURN_WINDOW;
-/// On X11, a never-accepted drag that leaves the page this soon after entering it arms the settle
-/// timer. On the VM such misses left 2-127 ms after entering, while never-accepted drags that left
-/// 600 ms or more after entering had gone into another window, where the timer gave a false status.
+/// On X11, a never-accepted drag that leaves the page this soon after the last position delivered
+/// to it arms the settle timer. On the VM such misses left 2-127 ms after it. The four false
+/// statuses seen there left 600-1920 ms after their only position (three into another window, one
+/// by a page edge); but a drag released over the page with a slow file list also left that late,
+/// and pointer input reported all nine such tries. So this decides only whether the timer may
+/// speak, not where the drag went.
 const UNACCEPTED_WINDOW: Duration = Duration::from_millis(400);
 /// GTK logical pixels. A fast pass also gets twice its last motion step as margin.
 const EDGE_MARGIN: f64 = 24.0;
@@ -217,10 +222,11 @@ impl<D: PartialEq> DropWatch<D> {
     /// here is reported at once. Otherwise X11 arms a timer for an interior leave of a drag that
     /// was accepted but no longer answered COPY, or that was never accepted and left within
     /// [`UNACCEPTED_WINDOW`] of its last position; any other leave waits for the pointer to come
-    /// back. Before a drag is accepted the page gets only its first position, so for it
-    /// `since_motion` is the time since it entered and its last position is where it entered. A
-    /// never-accepted drag released over the page later than that window with a second mouse button
-    /// still held gets no pointer input, so it is reported by nothing (accepted cost).
+    /// back. `since_motion` is the time since the last position delivered to the page; before a
+    /// drag is accepted that is normally its only position, usually but not always where and when
+    /// it entered. Accepted cost: a never-accepted drag released over the page later than that
+    /// window with no pointer input within [`RETURN_WINDOW`] of the leave (seen with a second mouse
+    /// button held) is reported by nothing.
     fn leave(&mut self, drag: &D, for_drop: bool, copy: bool, now: Instant) -> Leave {
         let current = self.over.as_ref().is_some_and(|over| over.drag == *drag);
         let over = if current { self.over.take() } else { None };
@@ -976,7 +982,9 @@ mod tests {
         let leave = watch.leave(&1, false, false, start + ms(9));
         assert_eq!(leave.report, None);
         assert!(!leave.pointer);
-        let token = leave.timer.expect("armed: it left soon after entering");
+        let token = leave
+            .timer
+            .expect("armed: it left soon after its only position");
         assert!(watch.settle(token));
         assert!(!watch.settle(token), "reported only once");
         assert_eq!(watch.pointer_returned(start + ms(500)), None);
@@ -1098,13 +1106,16 @@ mod tests {
         over_page(&mut watch, 1, false, start);
         let leave = watch.leave(&1, false, false, start + ms(399));
         assert_eq!(leave.since_motion, Some(ms(399)));
-        let token = leave.timer.expect("399 ms after entering: armed");
+        let token = leave.timer.expect("399 ms after its only position: armed");
         assert!(watch.settle(token));
 
         over_page(&mut watch, 2, false, start);
         let leave = watch.leave(&2, false, false, start + ms(400));
         assert_eq!(leave.since_motion, Some(ms(400)));
-        assert_eq!(leave.timer, None, "400 ms after entering: not armed");
+        assert_eq!(
+            leave.timer, None,
+            "400 ms after its only position: not armed"
+        );
         assert_eq!(
             watch.pointer_returned(start + ms(401)),
             Some(Miss::EndedHere),
@@ -1114,7 +1125,8 @@ mod tests {
 
     #[test]
     fn a_late_unaccepted_leave_is_reported_once_by_pointer_input_after_it() {
-        // The false statuses on the VM: one position, never accepted, left 600-1920 ms later.
+        // As seen on the VM: one position, never accepted, left 600-1920 ms later. Some went into
+        // another window (false statuses before), and some were released over the page.
         for late in [600, 887, 1920] {
             let start = Instant::now();
             let mut watch = x11();
@@ -1153,9 +1165,32 @@ mod tests {
     }
 
     #[test]
+    fn a_late_unaccepted_leave_is_reported_by_pointer_input_up_to_the_return_window() {
+        let start = Instant::now();
+        let mut watch = x11();
+        over_page(&mut watch, 1, false, start);
+        let leave_at = start + ms(600);
+        let leave = watch.leave(&1, false, false, leave_at);
+        assert_eq!((leave.report, leave.timer), (None, None), "no timer armed");
+        assert_eq!(
+            watch.pointer_returned(leave_at + RETURN_WINDOW),
+            Some(Miss::EndedHere)
+        );
+
+        let mut watch = x11();
+        over_page(&mut watch, 1, false, start);
+        let leave = watch.leave(&1, false, false, leave_at);
+        assert_eq!((leave.report, leave.timer), (None, None), "no timer armed");
+        assert_eq!(
+            watch.pointer_returned(leave_at + RETURN_WINDOW + ms(1)),
+            None
+        );
+    }
+
+    #[test]
     fn a_late_unaccepted_leave_with_no_pointer_input_reports_nothing() {
-        // The accepted cost: released over the page with a second button held, so no pointer
-        // input comes, or the drag went into another window.
+        // Went into another window, or (the accepted cost) released over the page with no pointer
+        // input within RETURN_WINDOW, as seen with a second button held.
         for late in [600, 887, 1920] {
             let start = Instant::now();
             let mut watch = x11();
