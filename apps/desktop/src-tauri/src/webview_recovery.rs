@@ -68,6 +68,9 @@ pub(super) fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
                 install(webview.clone());
                 // Accepts a file drag once wry has its file list, so a quick release is not lost.
                 crate::linux_file_drop::install(webview);
+            } else {
+                // Watches only: a file drag reaching a floating toolbar cancels a pending miss.
+                crate::linux_file_drop::install_elsewhere(webview);
             }
         })
         .build()
