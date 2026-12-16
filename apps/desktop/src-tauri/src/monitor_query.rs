@@ -165,6 +165,9 @@ pub(crate) struct X11Desktop {
     gtk_workareas: bool,
     /// GDK's primary monitor, in Tauri's monitor pixels (GDK geometry times the GDK scale).
     primary: Option<PhysicalRect>,
+    /// The rectangle that just holds every GDK monitor, in the same pixels; `None` when GDK
+    /// listed none or one could not be read.
+    monitors: Option<PhysicalRect>,
 }
 
 /// Slack, in pixels, for a window manager or GDK rounding one edge.
@@ -173,10 +176,20 @@ const X11_ROUNDING: i64 = 2;
 
 /// How many root (physical) pixels one `_NET_DESKTOP_GEOMETRY` pixel spans on each axis, when
 /// the two are in different spaces by one ratio: the desktop geometry is smaller than the root on
-/// both axes, by the same factor within [`X11_ROUNDING`] pixels. `None` when they agree (100%,
-/// or a window manager that reports physical pixels), when a value is missing or not positive,
-/// when the geometry is larger than the root (a desktop of several viewports, as Compiz has,
-/// whose `_NET_WORKAREA` is in root pixels already), or when the axes disagree.
+/// both axes, by the same factor. `None` when they agree (100%, or a window manager that reports
+/// physical pixels), when a value is missing or not positive, when the geometry is larger than
+/// the root (a desktop of several viewports, as Compiz has, whose `_NET_WORKAREA` is in root
+/// pixels already), or when the axes disagree.
+///
+/// The window manager rounds each logical size to a whole pixel, so a rounded `desk` stands for
+/// any scale from `root / (desk + 0.5)` to `root / (desk - 0.5)`. The axes agree when those two
+/// intervals share a scale, or when either axis's ratio predicts the other axis's root within
+/// [`X11_ROUNDING`] pixels. The first matters on a long screen: at 175% a 7680 x 2160 screen is
+/// 4388.57 x 1234.29 logical, published as 4389 x 1234, and the short axis's 0.29-px rounding,
+/// multiplied by the long axis, puts 4389 x (2160 / 1234) at 7682.5, 2.5 px off.
+///
+/// The ratios returned are each axis's own, `root / desk`, so the desktop geometry's far edge
+/// converts to the root's edge exactly on both axes.
 #[cfg(any(target_os = "linux", test))]
 fn logical_desktop_ratio(root: (i64, i64), desktop: (i64, i64)) -> Option<(f64, f64)> {
     let (root_w, root_h) = root;
@@ -192,9 +205,19 @@ fn logical_desktop_ratio(root: (i64, i64), desktop: (i64, i64)) -> Option<(f64, 
     }
     let ratio_x = root_w as f64 / desk_w as f64;
     let ratio_y = root_h as f64 / desk_h as f64;
-    let same_ratio = ((desk_w as f64 * ratio_y).round() as i64 - root_w).abs() <= X11_ROUNDING
+    let within_slack = ((desk_w as f64 * ratio_y).round() as i64 - root_w).abs() <= X11_ROUNDING
         && ((desk_h as f64 * ratio_x).round() as i64 - root_h).abs() <= X11_ROUNDING;
-    same_ratio.then_some((ratio_x, ratio_y))
+    // The scales each rounded size allows, from smallest to largest.
+    let scales = |root: i64, desk: i64| {
+        (
+            root as f64 / (desk as f64 + 0.5),
+            root as f64 / (desk as f64 - 0.5),
+        )
+    };
+    let (low_x, high_x) = scales(root_w, desk_w);
+    let (low_y, high_y) = scales(root_h, desk_h);
+    let common_scale = low_x.max(low_y) <= high_x.min(high_y);
+    (within_slack || common_scale).then_some((ratio_x, ratio_y))
 }
 
 /// `monitor`'s work area in physical pixels when Tauri's `reported` one is `_NET_WORKAREA` in
@@ -209,6 +232,20 @@ fn logical_desktop_ratio(root: (i64, i64), desktop: (i64, i64)) -> Option<(f64, 
 ///   root with `_GTK_WORKAREAS_D<desktop>`, or a monitor that is not GDK's primary, keeps its
 ///   area, and `reported` must be `_NET_WORKAREA` intersected with the monitor (a fullscreen
 ///   window on the primary makes GDK report the whole monitor instead).
+///
+///   When the raw (logical) `_NET_WORKAREA` does not meet the monitor at all (two 1920 x 1080
+///   monitors at 200%, the right one primary: `_NET_WORKAREA` 0,0,1920,494 against a primary at
+///   x 1920..3840), GDK's `gdk_rectangle_intersect` returns FALSE, `gdk_x11_monitor_get_workarea`
+///   keeps the monitor's geometry, and `reported` is the whole monitor. That is then the evidence
+///   that GDK used `_NET_WORKAREA`. A fullscreen window on the primary also gives the whole
+///   monitor, and here the two cannot be told apart: GDK reports the same rectangle either way.
+///   Converting is harmless then: the result is the area the panels leave, which lies inside the
+///   monitor, is where windows belong once the fullscreen window goes, and is what GDK would have
+///   meant had it read `_NET_WORKAREA` in the right space. Where the raw area does meet the
+///   monitor, the whole monitor still means a fullscreen window and keeps `reported`.
+/// - The X root is exactly as large as all of GDK's monitors together (within
+///   [`X11_ROUNDING`]): a root larger than its outputs (a 3840 x 2160 framebuffer showing one
+///   1920 x 1080 output) has a desktop geometry smaller than the root without any scale.
 /// - The X root and `_NET_DESKTOP_GEOMETRY` are in different spaces by one ratio on both axes
 ///   ([`logical_desktop_ratio`]), and `_NET_WORKAREA` lies inside the desktop geometry.
 /// - The area, multiplied by that ratio per axis, rounded, and intersected with the monitor's own
@@ -224,14 +261,21 @@ fn x11_scaled_work_area(
     }
     let geometry = desktop.desktop_geometry?;
     let area = desktop.net_workarea?;
+    let root = PhysicalRect::from_origin_size((0, 0), desktop.root_size);
+    if !desktop.monitors?.near(&root, X11_ROUNDING) {
+        return None;
+    }
     let (ratio_x, ratio_y) = logical_desktop_ratio(desktop.root_size, geometry)?;
     let inside_desktop = area.left >= 0
         && area.top >= 0
         && area.right <= geometry.0 + X11_ROUNDING
         && area.bottom <= geometry.1 + X11_ROUNDING;
+    // GDK's own rectangle from _NET_WORKAREA: the intersection, or, when there is none, the
+    // monitor it started from.
     let gdk_used_it = area
         .intersection(&monitor)
-        .is_some_and(|expected| expected.near(&reported, X11_ROUNDING));
+        .unwrap_or(monitor)
+        .near(&reported, X11_ROUNDING);
     if !inside_desktop || !gdk_used_it {
         return None;
     }
@@ -248,7 +292,7 @@ fn x11_scaled_work_area(
 /// [`x11_scaled_work_area`] for a primary monitor at (x, y, width, height) whose X server
 /// reports `root` and `desktop_geometry`, and whose `_NET_WORKAREA` is `net_workarea`: what
 /// [`work_area`] returns for it, as (x, y, width, height). Tauri's own area is built the way GDK
-/// builds it, `_NET_WORKAREA` intersected with the monitor.
+/// builds it, `_NET_WORKAREA` intersected with the monitor. The primary is the only monitor.
 #[cfg(test)]
 pub(crate) fn primary_x11_work_area(
     monitor: (i64, i64, i64, i64),
@@ -266,6 +310,7 @@ pub(crate) fn primary_x11_work_area(
         net_workarea: Some(net_workarea),
         gtk_workareas: false,
         primary: Some(monitor),
+        monitors: Some(monitor),
     };
     let area = x11_scaled_work_area(reported, monitor, &desktop).unwrap_or(reported);
     (area.left, area.top, area.width(), area.height())
@@ -354,7 +399,7 @@ mod x11_desktop {
         if display.type_().name() != "GdkX11Display" {
             return None;
         }
-        let primary = display.primary_monitor().map(|monitor| {
+        let physical = |monitor: gdk::Monitor| {
             let geometry = monitor.geometry();
             let scale = i64::from(monitor.scale_factor().max(1));
             PhysicalRect::from_origin_size(
@@ -367,7 +412,20 @@ mod x11_desktop {
                     i64::from(geometry.height()) * scale,
                 ),
             )
-        });
+        };
+        let primary = display.primary_monitor().map(physical);
+        // Every monitor together; any one GDK cannot return drops the whole extent.
+        let monitors = (0..display.n_monitors())
+            .map(|index| display.monitor(index).map(physical))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|rects| {
+                rects.into_iter().reduce(|all, rect| PhysicalRect {
+                    left: all.left.min(rect.left),
+                    top: all.top.min(rect.top),
+                    right: all.right.max(rect.right),
+                    bottom: all.bottom.max(rect.bottom),
+                })
+            });
         let display_ptr: *mut gdk::ffi::GdkDisplay = display.to_glib_none().0;
         // SAFETY: GTK's main thread (checked above), on an X11 display (checked above), inside an
         // error trap: any X error becomes a non-zero pop instead of Xlib's default handler.
@@ -378,7 +436,7 @@ mod x11_desktop {
             let reading = if xdisplay.is_null() {
                 None
             } else {
-                XRoot::new(xdisplay).desktop(primary)
+                XRoot::new(xdisplay).desktop(primary, monitors)
             };
             (reading, gdk_x11_display_error_trap_pop(display_ptr))
         };
@@ -496,7 +554,11 @@ mod x11_desktop {
 
         /// The whole reading, or `None` when the root and the desktop geometry are in the same
         /// space (or either is missing): then nothing is converted, and only two requests ran.
-        unsafe fn desktop(&self, primary: Option<PhysicalRect>) -> Option<X11Desktop> {
+        unsafe fn desktop(
+            &self,
+            primary: Option<PhysicalRect>,
+            monitors: Option<PhysicalRect>,
+        ) -> Option<X11Desktop> {
             let root_size = self.size()?;
             let desktop_geometry = self
                 .atom(c"_NET_DESKTOP_GEOMETRY")
@@ -536,6 +598,7 @@ mod x11_desktop {
                 net_workarea,
                 gtk_workareas,
                 primary,
+                monitors,
             })
         }
     }
@@ -1735,7 +1798,7 @@ mod tests {
     }
 
     /// KWin under XWayland: the primary monitor at `monitor`, `root` the X screen, and the
-    /// desktop geometry and work area as KWin publishes them.
+    /// desktop geometry and work area as KWin publishes them. GDK's monitors fill the root.
     fn kwin(
         monitor: PhysicalRect,
         root: (i64, i64),
@@ -1748,6 +1811,7 @@ mod tests {
             net_workarea: Some(net_workarea),
             gtk_workareas: false,
             primary: Some(monitor),
+            monitors: Some(PhysicalRect::from_origin_size((0, 0), root)),
         }
     }
 
@@ -1964,6 +2028,139 @@ mod tests {
                 (0, 30, 1344, 810)
             ),
             (0, 38, 1680, 1012)
+        );
+    }
+
+    #[test]
+    fn a_long_screen_at_175_percent_keeps_one_ratio_despite_rounding() {
+        // 7680 x 2160 is 4388.57 x 1234.29 logical. 4389 x (2160 / 1234) = 7682.5, 2.5 px off,
+        // but both rounded sizes allow scales from 1.74970 to 1.75003.
+        let ratio = logical_desktop_ratio((7680, 2160), (4389, 1234)).unwrap();
+        assert_eq!(ratio, (7680.0 / 4389.0, 2160.0 / 1234.0));
+        // A 44-px (logical) bottom panel; the right and bottom edges land on the screen's.
+        assert_eq!(
+            primary_x11_work_area(
+                (0, 0, 7680, 2160),
+                (7680, 2160),
+                (4389, 1234),
+                (0, 0, 4389, 1190)
+            ),
+            (0, 0, 7680, 2083)
+        );
+        assert_eq!(
+            primary_x11_work_area(
+                (0, 0, 7680, 2160),
+                (7680, 2160),
+                (4389, 1234),
+                (0, 44, 4389, 1190)
+            ),
+            (0, 77, 7680, 2083)
+        );
+        // Clearly different ratios still keep the reported area.
+        for geometry in [(4389, 1240), (4389, 1440), (4400, 1234), (5120, 1234)] {
+            assert_eq!(logical_desktop_ratio((7680, 2160), geometry), None);
+        }
+    }
+
+    #[test]
+    fn wide_and_4k_screens_convert_at_125_150_and_175_percent() {
+        // (screen, KWin's rounded logical size, a 44-px bottom panel converted)
+        for (screen, logical, height) in [
+            ((3840, 2160), (2194, 1234), 2083),
+            ((5120, 1440), (4096, 1152), 1385),
+            ((5120, 1440), (3413, 960), 1374),
+            ((5120, 1440), (2926, 823), 1363),
+        ] {
+            assert!(
+                logical_desktop_ratio(screen, logical).is_some(),
+                "{screen:?}"
+            );
+            assert_eq!(
+                primary_x11_work_area(
+                    (0, 0, screen.0, screen.1),
+                    screen,
+                    logical,
+                    (0, 0, logical.0, logical.1 - 44)
+                ),
+                (0, 0, screen.0, height),
+                "{screen:?} as {logical:?}"
+            );
+            // The whole desktop geometry converts to the whole screen.
+            assert_eq!(
+                primary_x11_work_area(
+                    (0, 0, screen.0, screen.1),
+                    screen,
+                    logical,
+                    (0, 0, logical.0, logical.1)
+                ),
+                (0, 0, screen.0, screen.1)
+            );
+        }
+    }
+
+    #[test]
+    fn a_primary_the_logical_work_area_never_reaches_is_converted() {
+        // Two 1920 x 1080 monitors at 200%, the right one primary. _NET_WORKAREA (0,0,1920,494)
+        // never meets x 1920..3840, so GDK keeps the primary's whole geometry.
+        let left = xywh(0, 0, 1920, 1080);
+        let primary = xywh(1920, 0, 1920, 1080);
+        let net = xywh(0, 0, 1920, 494);
+        let desktop = kwin(primary, (3840, 1080), (1920, 540), net);
+        assert_eq!(net.intersection(&primary), None);
+        assert_eq!(
+            x11_scaled_work_area(primary, primary, &desktop),
+            Some(xywh(1920, 0, 1920, 988))
+        );
+        // The left monitor is not the primary: GDK gave it its whole geometry, kept as it is.
+        assert_eq!(x11_scaled_work_area(left, left, &desktop), None);
+        // GDK reporting anything but the whole monitor did not come from this _NET_WORKAREA.
+        assert_eq!(
+            x11_scaled_work_area(xywh(1920, 0, 1920, 1040), primary, &desktop),
+            None
+        );
+        // Where the raw area does meet the primary, the whole monitor means a fullscreen window.
+        let left_primary = kwin(left, (3840, 1080), (1920, 540), net);
+        assert_eq!(x11_scaled_work_area(left, left, &left_primary), None);
+    }
+
+    #[test]
+    fn a_root_larger_than_its_monitors_keeps_the_reported_area() {
+        // A 3840 x 2160 framebuffer showing one 1920 x 1080 output: the desktop geometry is
+        // half the root on both axes without any scale.
+        let screen = xywh(0, 0, 1920, 1080);
+        let net = xywh(0, 0, 1920, 1040);
+        assert_eq!(
+            primary_x11_work_area(
+                (0, 0, 1920, 1080),
+                (3840, 2160),
+                (1920, 1080),
+                (0, 0, 1920, 1040)
+            ),
+            (0, 0, 1920, 1040)
+        );
+        let desktop = X11Desktop {
+            monitors: Some(screen),
+            ..kwin(screen, (3840, 2160), (1920, 1080), net)
+        };
+        assert_eq!(x11_scaled_work_area(net, screen, &desktop), None);
+        // No monitors read: nothing to compare the root with.
+        let desktop = X11Desktop {
+            monitors: None,
+            ..kwin(screen, (1680, 1050), (1120, 700), xywh(0, 0, 1120, 654))
+        };
+        assert_eq!(
+            x11_scaled_work_area(xywh(0, 0, 1120, 654), screen, &desktop),
+            None
+        );
+        // Monitors that fill the root within the rounding slack still convert.
+        let vm = xywh(0, 0, 1680, 1050);
+        let desktop = X11Desktop {
+            monitors: Some(xywh(0, 0, 1678, 1051)),
+            ..kwin(vm, (1680, 1050), (1120, 700), xywh(0, 0, 1120, 654))
+        };
+        assert_eq!(
+            x11_scaled_work_area(xywh(0, 0, 1120, 654), vm, &desktop),
+            Some(xywh(0, 0, 1680, 981))
         );
     }
 

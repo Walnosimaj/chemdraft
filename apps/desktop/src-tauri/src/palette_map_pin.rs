@@ -2753,8 +2753,10 @@ mod tests {
 
     #[test]
     fn the_rounding_slack_covers_kwins_logical_clamp_at_125_150_and_175_percent() {
+        // (how KWin snaps a logical position, how it converts the result back to X pixels)
+        type Model = (fn(f64) -> f64, fn(f64) -> f64);
         let exact: fn(f64) -> f64 = |value| value;
-        let models: [(fn(f64) -> f64, fn(f64) -> f64); 4] = [
+        let models: [Model; 4] = [
             (exact, f64::round),
             (exact, f64::floor),
             (f64::round, f64::round),
