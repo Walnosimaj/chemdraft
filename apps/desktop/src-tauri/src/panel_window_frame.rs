@@ -25,7 +25,7 @@ impl Monitor {
     pub fn from_native(monitor: &tauri::Monitor) -> Self {
         let origin = monitor.position();
         let size = monitor.size();
-        let area = monitor.work_area();
+        let area = crate::monitor_query::work_area(monitor);
         let scale = monitor.scale_factor();
         Self {
             identity: MonitorIdentity {

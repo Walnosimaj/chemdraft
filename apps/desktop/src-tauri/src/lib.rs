@@ -7975,7 +7975,11 @@ fn resize_toolset_window(
                 // the window's DPI before comparing it to another monitor's physical work area.
                 #[cfg(not(target_os = "macos"))]
                 {
-                    toolset_grip_rail_in_physical_work_area(rail, window_scale, monitor.work_area())
+                    toolset_grip_rail_in_physical_work_area(
+                        rail,
+                        window_scale,
+                        &monitor_query::work_area(monitor),
+                    )
                 }
             })
     {
@@ -9649,7 +9653,7 @@ fn palette_scale_log<R: Runtime>(webview: &tauri::Webview<R>, path: &'static str
             (position.x, position.y, size.width, size.height)
         });
         let work_area = monitor.as_ref().map(|monitor| {
-            let area = monitor.work_area();
+            let area = monitor_query::work_area(monitor);
             (
                 area.position.x,
                 area.position.y,
@@ -12081,18 +12085,19 @@ fn ensure_toolset_window<R: Runtime>(
     // title strip is reachable stays as the user left it).
     #[cfg(target_os = "linux")]
     if !resizable && !native_wayland {
-        let built = tauri::LogicalPosition::new(position.x, position.y)
-            .to_physical::<i32>(window.scale_factor().unwrap_or(1.0));
+        let window_scale = window.scale_factor().unwrap_or(1.0);
+        let built =
+            tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(window_scale);
+        // The frame the window manager maps and may clamp: the size the window is built with
+        // (pinned with min = max hints above; a borderless palette's outer frame is its content).
+        // Tao's `outer_size()` is no reading of it yet: until the first configure event it
+        // returns the window's root origin, a position (tao 0.35 linux/window.rs). The content
+        // fit records its own size later (resized_by_chemdraft), so both frames stay known.
+        let size = Some(creation_pin_frame((width, height), window_scale));
         palette_frame_log(format_args!(
-            "pin label={label} path=creation pin={:?}",
+            "pin label={label} path=creation pin={:?} size={size:?}",
             (built.x, built.y)
         ));
-        let size = window.outer_size().ok().map(|size| {
-            (
-                i32::try_from(size.width).unwrap_or(i32::MAX),
-                i32::try_from(size.height).unwrap_or(i32::MAX),
-            )
-        });
         palette_map_pin::with_pins(|pins| {
             pins.pin(&label, (built.x, built.y), size, std::time::Instant::now())
         });
@@ -12641,7 +12646,7 @@ fn scale_at_logical_point<R: Runtime>(app: &tauri::AppHandle<R>, x: f64, y: f64)
 /// A monitor's work area (minus menu bar and Dock) in the same logical points.
 fn monitor_logical_work_area(monitor: &tauri::Monitor) -> ScreenRect {
     let scale = monitor.scale_factor();
-    let area = monitor.work_area();
+    let area = monitor_query::work_area(monitor);
     let origin = area.position.to_logical::<f64>(scale);
     let size = area.size.to_logical::<f64>(scale);
     ScreenRect::new(origin.x, origin.y, size.width, size.height)
@@ -13750,6 +13755,17 @@ fn restore_keeps_hidden_frame(linux: bool, resizable: bool, hidden_at: Option<(i
     linux && !resizable && hidden_at.is_some()
 }
 
+/// The physical outer frame a palette built at logical `size` is mapped with, at the window's
+/// `scale`: the size its creation pin predicts the window manager's map clamp with.
+#[cfg(any(target_os = "linux", test))]
+fn creation_pin_frame(size: (f64, f64), scale: f64) -> (i32, i32) {
+    let frame = tauri::LogicalSize::new(size.0, size.1).to_physical::<u32>(scale);
+    (
+        i32::try_from(frame.width).unwrap_or(i32::MAX),
+        i32::try_from(frame.height).unwrap_or(i32::MAX),
+    )
+}
+
 /// What a pinned palette's positions are judged against (palette_map_pin::Layout): its outer frame,
 /// the monitors' work areas as they are now, and what the grip-rail test needs.
 struct PalettePinFrame {
@@ -13767,7 +13783,7 @@ impl PalettePinFrame {
         let monitor_areas = monitor_query::available_monitors(window.app_handle())
             .unwrap_or_default()
             .iter()
-            .map(|monitor| *monitor.work_area())
+            .map(monitor_query::work_area)
             .collect::<Vec<_>>();
         let work_areas = monitor_areas
             .iter()
@@ -14156,7 +14172,11 @@ fn toolset_grip_rail_reachable<R: Runtime>(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                toolset_grip_rail_in_physical_work_area(position, scale, monitor.work_area())
+                toolset_grip_rail_in_physical_work_area(
+                    position,
+                    scale,
+                    &monitor_query::work_area(monitor),
+                )
             }
         })
 }
@@ -15919,6 +15939,53 @@ mod tests {
             (placement.position, placement.size),
             ((100, 150), (300, 300))
         );
+    }
+
+    #[test]
+    fn palette_map_pin_rail_at_1300_counts_as_reachable_in_the_physical_150_percent_work_area() {
+        // KWin/XWayland at 150%: _NET_WORKAREA 0,0,1120,654 in logical pixels on a 1680 x 1050
+        // screen whose windows are placed in physical ones.
+        let rect = |(x, y, width, height): (i64, i64, i64, i64)| tauri::PhysicalRect {
+            position: tauri::PhysicalPosition::new(x as i32, y as i32),
+            size: tauri::PhysicalSize::new(width as u32, height as u32),
+        };
+        let logical = rect((0, 0, 1120, 654));
+        let physical = rect(monitor_query::primary_x11_work_area(
+            (0, 0, 1680, 1050),
+            (1680, 1050),
+            (1120, 700),
+            (0, 0, 1120, 654),
+        ));
+        // Tauri's area pulled every palette whose rail ended past 1120 back as unreachable.
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (1300, 300),
+            1.0,
+            &logical
+        ));
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1300, 300),
+            1.0,
+            &physical
+        ));
+        // The rail must still lie wholly on the screen: 1666 + 14 = 1680.
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1666, 300),
+            1.0,
+            &physical
+        ));
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (1667, 300),
+            1.0,
+            &physical
+        ));
+    }
+
+    #[test]
+    fn a_palette_creation_pin_records_the_frame_it_is_built_with() {
+        // Art at 150% under KWin/XWayland (GDK scale 1): built 638 x 58 before its content fit.
+        assert_eq!(creation_pin_frame((638.0, 58.0), 1.0), (638, 58));
+        // GDK scale 2: tao reports physical pixels.
+        assert_eq!(creation_pin_frame((638.0, 58.0), 2.0), (1276, 116));
     }
 
     #[test]

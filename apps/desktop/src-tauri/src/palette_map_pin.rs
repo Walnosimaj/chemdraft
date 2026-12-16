@@ -2579,4 +2579,271 @@ mod tests {
             .take_closed_pin(MAIN, Some((369, 315)), &fitted)
             .is_none());
     }
+
+    /// A work area as `monitor_query::work_area` gives it, from (x, y, width, height).
+    fn area_of((x, y, width, height): (i64, i64, i64, i64)) -> WorkArea {
+        let int = |value: i64| i32::try_from(value).unwrap();
+        WorkArea {
+            x: int(x),
+            y: int(y),
+            width: int(width),
+            height: int(height),
+        }
+    }
+
+    /// The Linux VM under KWin/XWayland at 150%: a 1680 x 1050 screen whose `_NET_WORKAREA`
+    /// (0,0,1120,654) and `_NET_DESKTOP_GEOMETRY` (1120 x 700) are in logical pixels.
+    fn vm_150() -> [WorkArea; 1] {
+        [area_of(crate::monitor_query::primary_x11_work_area(
+            (0, 0, 1680, 1050),
+            (1680, 1050),
+            (1120, 700),
+            (0, 0, 1120, 654),
+        ))]
+    }
+
+    /// What Tauri reported for it: `_NET_WORKAREA` as it is.
+    const VM_150_LOGICAL: [WorkArea; 1] = [WorkArea {
+        x: 0,
+        y: 0,
+        width: 1120,
+        height: 654,
+    }];
+
+    /// Main's outer frame on the VM at 150%.
+    const MAIN_150: (i32, i32) = (1306, 60);
+
+    #[test]
+    fn the_150_percent_vm_predicts_kwins_push_of_main_end_to_end() {
+        let areas = vm_150();
+        assert_eq!(
+            areas[0],
+            WorkArea {
+                x: 0,
+                y: 0,
+                width: 1680,
+                height: 981
+            }
+        );
+        assert_eq!(
+            predicted_clamp((495, 300), MAIN_150, &areas),
+            Some((374, 300))
+        );
+        assert_eq!(
+            predicted_clamp((496, 300), MAIN_150, &areas),
+            Some((374, 300))
+        );
+        assert_eq!(
+            predicted_clamp((495, 300), (1334, 60), &areas),
+            Some((346, 300))
+        );
+        // Tauri's logical area predicted x = 0, so KWin's push to 374 passed for a user's move.
+        assert_eq!(
+            predicted_clamp((495, 300), MAIN_150, &VM_150_LOGICAL),
+            Some((0, 300))
+        );
+        let layout = |work_areas| Layout {
+            size: MAIN_150,
+            work_areas,
+            title_reachable: &reachable,
+        };
+        let now = Instant::now();
+        let mut pins = MapPins::default();
+        pins.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        assert_eq!(
+            pins.moved(MAIN, (374, 300), &layout(&areas), now),
+            MovedDecision::Reassert((495, 300))
+        );
+        let mut before = MapPins::default();
+        before.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        assert_eq!(
+            before.moved(MAIN, (374, 300), &layout(&VM_150_LOGICAL), now),
+            MovedDecision::Moved
+        );
+        // Step 7: the toolbar resized while held, pushed for its new width.
+        let mut resized = MapPins::default();
+        resized.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        resized.resized_by_chemdraft(MAIN, (1334, 60), now);
+        let wider = Layout {
+            size: (1334, 60),
+            ..layout(&areas)
+        };
+        assert_eq!(
+            resized.moved(MAIN, (346, 300), &wider, now),
+            MovedDecision::Reassert((495, 300))
+        );
+    }
+
+    #[test]
+    fn art_pushed_for_its_creation_frame_at_150_percent_is_kwins_clamp_live_and_after_expiry() {
+        // Art fully on screen at 1105 with its fitted 558-px frame (right edge 1663 of 1680),
+        // mapped with the 638-px frame it was built with: KWin pushed it to 1680 - 638 = 1042.
+        const ART: &str = "toolset-core-art";
+        let areas = vm_150();
+        let created = crate::creation_pin_frame((638.0, 58.0), 1.0);
+        assert_eq!(created, (638, 58));
+        let fitted = Layout {
+            size: (558, 58),
+            work_areas: &areas,
+            title_reachable: &reachable,
+        };
+        assert_eq!(predicted_clamp((1105, 200), (558, 58), &areas), None);
+        assert_eq!(
+            predicted_clamp((1105, 200), created, &areas),
+            Some((1042, 200))
+        );
+        let now = Instant::now();
+        let pinned = |pins: &mut MapPins| {
+            pins.pin(ART, (1105, 200), Some(created), now);
+            pins.resized_by_chemdraft(ART, (558, 58), now);
+        };
+        let mut live = MapPins::default();
+        pinned(&mut live);
+        assert_eq!(
+            live.moved(ART, (1042, 200), &fitted, now),
+            MovedDecision::Reassert((1105, 200))
+        );
+        let mut late = MapPins::default();
+        pinned(&mut late);
+        let after = now + PIN_DURATION + Duration::from_millis(2200);
+        assert_eq!(
+            late.moved(ART, (1042, 200), &fitted, after),
+            MovedDecision::LateClamp((1105, 200))
+        );
+        assert_eq!(
+            late.position_to_keep(ART, Some((1042, 200)), Some(&fitted), after),
+            Some((1105, 200))
+        );
+        // With Tauri's logical area the 638-px frame's clamp was 1120 - 638 = 482: 1042 was saved.
+        let mut before = MapPins::default();
+        pinned(&mut before);
+        let logical = Layout {
+            work_areas: &VM_150_LOGICAL,
+            ..fitted
+        };
+        assert_eq!(
+            before.moved(ART, (1042, 200), &logical, now),
+            MovedDecision::Moved
+        );
+    }
+
+    /// KWin's map clamp under XWayland at `scale`, on one axis: the frame of `length` physical
+    /// pixels at `start` is pushed inside the logical area `[area.0, area.1)` in logical pixels
+    /// (doubles), its logical position snapped with `snap`, then converted back to X pixels with
+    /// `to_x`.
+    fn kwin_axis(
+        start: i32,
+        length: i32,
+        area: (i64, i64),
+        scale: f64,
+        snap: fn(f64) -> f64,
+        to_x: fn(f64) -> f64,
+    ) -> i32 {
+        let (area_start, area_end) = (area.0 as f64, area.1 as f64);
+        let length = f64::from(length) / scale;
+        let mut position = f64::from(start) / scale;
+        if position + length > area_end {
+            position = area_end - length;
+        }
+        if position < area_start {
+            position = area_start;
+        }
+        to_x(snap(position) * scale) as i32
+    }
+
+    #[test]
+    fn the_rounding_slack_covers_kwins_logical_clamp_at_125_150_and_175_percent() {
+        let exact: fn(f64) -> f64 = |value| value;
+        let models: [(fn(f64) -> f64, fn(f64) -> f64); 4] = [
+            (exact, f64::round),
+            (exact, f64::floor),
+            (f64::round, f64::round),
+            (f64::round, f64::floor),
+        ];
+        let mut worst = 0;
+        // (scale, physical screen, KWin's logical screen: the physical one over the scale,
+        // rounded)
+        for (scale, screen, logical) in [
+            (1.25, (1680, 1050), (1344, 840)),
+            (1.5, (1680, 1050), (1120, 700)),
+            (1.75, (1680, 1050), (960, 600)),
+            (1.25, (1920, 1080), (1536, 864)),
+            (1.5, (1920, 1080), (1280, 720)),
+            (1.75, (1920, 1080), (1097, 617)),
+        ] {
+            for (left_panel, bottom_panel) in [(0, 0), (0, 44), (25, 0), (37, 45)] {
+                let net = (
+                    left_panel,
+                    0,
+                    logical.0 - left_panel,
+                    logical.1 - bottom_panel,
+                );
+                let areas = [area_of(crate::monitor_query::primary_x11_work_area(
+                    (0, 0, screen.0, screen.1),
+                    screen,
+                    logical,
+                    net,
+                ))];
+                let area = areas[0];
+                for width in (300..=1400).step_by(37) {
+                    let height = 58 + width % 31;
+                    for overhang in [1, 2, 3, 7, 50, 333] {
+                        let cases = [
+                            // Past the right edge and the bottom.
+                            (
+                                area.x + area.width - width + overhang,
+                                area.y + area.height - height + overhang,
+                            ),
+                            // Past the left edge, inside vertically.
+                            (area.x - overhang, area.y + 10),
+                        ];
+                        for target in cases {
+                            let Some(predicted) = predicted_clamp(target, (width, height), &areas)
+                            else {
+                                continue;
+                            };
+                            for (snap, to_x) in models {
+                                let kwin = (
+                                    kwin_axis(
+                                        target.0,
+                                        width,
+                                        (left_panel, logical.0),
+                                        scale,
+                                        snap,
+                                        to_x,
+                                    ),
+                                    kwin_axis(
+                                        target.1,
+                                        height,
+                                        (0, logical.1 - bottom_panel),
+                                        scale,
+                                        snap,
+                                        to_x,
+                                    ),
+                                );
+                                let off = (kwin.0 - predicted.0)
+                                    .abs()
+                                    .max((kwin.1 - predicted.1).abs());
+                                worst = worst.max(off);
+                                assert!(
+                                    off <= TOLERANCE,
+                                    "{scale} {screen:?} {net:?} {target:?} {width}: KWin {kwin:?}, \
+                                     predicted {predicted:?}"
+                                );
+                                // A push the slack cannot tell from the target is no push.
+                                if !near(kwin, target) {
+                                    assert!(
+                                        is_clamp_of(target, (width, height), kwin, &areas),
+                                        "{scale} {net:?} {target:?} {width}: {kwin:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // KWin lands on the predicted pixel or one beside it.
+        assert_eq!(worst, 1);
+    }
 }
