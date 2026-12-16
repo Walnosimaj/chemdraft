@@ -74,7 +74,8 @@ describe("marks clear new neighbors", () => {
     expect(next.atoms).toHaveLength(molecule.atoms.length + 1);
     expect([mark.x, mark.y]).not.toEqual([before.x, before.y]);
     expect(mark).toMatchObject({ id: before.id, anchor: before.anchor, charge: before.charge, style: before.style });
-    expect(mark.atomAssociation).toEqual(before.atomAssociation);
+    // The best clear spot ties the neighbouring ring atom (22.0 / 22.0), so the owner is stored.
+    expect(mark.atomAssociation).toBe("explicit");
     if (route === "label") {
       const plan = planMoleculeAtomLabels(next).find(p => p.atom.id === next.atoms.at(-1)!.id)!;
       const glyph = atomLabelGlyphBounds(plan);

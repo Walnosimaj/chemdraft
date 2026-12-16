@@ -9639,12 +9639,7 @@ export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number],
   if (!owners.size) return [];
   const owned = new Set([...owners].filter(([, owner]) => owner?.objectId === molecule.id && owner.atomId === atomId).map(([id]) => id));
   const nextPage = { ...page, objects: page.objects.map(object => object.id === molecule.id ? next : object) };
-  const preservesOwner = (mark: ElectronMarkObject) => {
-    const candidatePage = { ...nextPage, objects: nextPage.objects.map(object => object.id === mark.id ? mark : object) };
-    const owner = committedElectronMarkAssignments(candidatePage).anchorByMarkId.get(mark.id);
-    return owner?.objectId === molecule.id && owner.atomId === atomId;
-  };
-  const moved = electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height, owned, preservesOwner);
+  const moved = electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height, owned);
   const movedById = new Map(moved.map(mark => [mark.id, mark]));
   const finalPage = { ...nextPage, objects: nextPage.objects.map(object => movedById.get(object.id) ?? object) };
   const afterOwners = committedElectronMarkAssignments(finalPage).anchorByMarkId;
@@ -9655,8 +9650,12 @@ export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number],
     const mark = movedById.get(object.id);
     const changedOwner = beforeOwner?.objectId !== afterOwner?.objectId || beforeOwner?.atomId !== afterOwner?.atomId;
     if (!mark && !changedOwner) continue;
+    // A moved mark that does not clearly resolve to its atom comes back with that atom stored.
+    const pinnedByMove = mark?.atomAssociation === "explicit" && mark.anchor.kind === "atom" && !changedOwner &&
+      (object.atomAssociation !== "explicit" || JSON.stringify(object.anchor) !== JSON.stringify(mark.anchor));
     patches.push({ op: "updateObject", objectId: object.id, changes: {
       ...(mark ? { x: mark.x, y: mark.y, rotation: mark.rotation } : {}),
+      ...(pinnedByMove ? { anchor: mark.anchor, atomAssociation: "explicit" as const } : {}),
       ...(changedOwner ? { anchor: beforeOwner
         ? { kind: "atom" as const, objectId: beforeOwner.objectId, atomId: beforeOwner.atomId }
         : { kind: "point" as const, point: nativeChargeMarkCenter(object) }, atomAssociation: "explicit" as const } : {})
@@ -9872,9 +9871,7 @@ function electronMarksClearedOfNewBondsOnPage(page: DocumentPage, nextPage: Docu
       if (!owned?.size) continue;
       prior ??= { ...molecule, atoms: molecule.atoms.filter(atom => sourceOf.has(atom.id)), bonds: oldBonds };
       const current = objects;
-      const preservesOwner = (mark: ElectronMarkObject) => sameOwner(committedElectronMarkAssignments(
-        { ...nextPage, objects: current.map(object => object.id === mark.id ? mark : object) }).anchorByMarkId.get(mark.id), owner);
-      const moved = electronMarksClearingNewNeighbors(prior, molecule, atomId, current, nextPage.width, nextPage.height, owned, preservesOwner);
+      const moved = electronMarksClearingNewNeighbors(prior, molecule, atomId, current, nextPage.width, nextPage.height, owned);
       if (!moved.length) continue;
       const movedById = new Map(moved.map(mark => [mark.id, mark]));
       objects = current.map(object => movedById.get(object.id) ?? object);

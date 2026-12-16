@@ -4768,13 +4768,21 @@ function electronMarkChargeScorer(
   return placed => chargeCenters.reduce((sum, center) => sum + Math.min(1, distance(placed, center) / (bondLength * 1.5)), 0);
 }
 
+/** Leads within this many px of the best count as equal, so floating-point noise never decides. */
+const electronMarkLeadTolerancePx = 0.5;
+
 /** Clear marks covered by atoms, labels and bonds added to the graph, or lying inside a ring that
  * an added bond closed (the smallest ring through each added bond). A mark with no clear place
- * keeps its position. */
+ * keeps its position.
+ *
+ * Each candidate is judged by its lead: the distance from its centre to the nearest other atom on
+ * the page (every molecule; `after` stands in for its own id in `objects`) less the distance to the
+ * owning atom. A moved mark whose lead is not clearly positive (at most 0.5 px) gets an explicit
+ * anchor on its owning atom, so an exact tie cannot hand it to the neighbour later. */
 export function electronMarksClearingNewNeighbors(
   before: MoleculeObject, after: MoleculeObject, atomId: string,
   objects: readonly DocumentObject[], pageWidth: number, pageHeight: number,
-  ownedMarkIds: ReadonlySet<string>, preservesOwner: (mark: ElectronMarkObject) => boolean
+  ownedMarkIds: ReadonlySet<string>
 ): ElectronMarkObject[] {
   const marks = objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark" &&
     ownedMarkIds.has(object.id));
@@ -4853,6 +4861,21 @@ export function electronMarksClearingNewNeighbors(
       const a = placedById.get(bond.fromAtomId), b = placedById.get(bond.toAtomId);
       return a && b && segmentHits(box, a, b);
     });
+  // Every atom on the page but the owner, for the lead.
+  let otherAtoms: LayoutPoint[] | undefined;
+  const otherAtomPoints = () => otherAtoms ??= [
+    ...after.atoms.flatMap((atom, index) => atom.id === atomId ? [] : [placed[index]!]),
+    ...objects.flatMap(object => object.type !== "molecule" || object.id === after.id ? []
+      : object.atoms.map(atom => transformPointForObject(object, atom)))
+  ];
+  const ownPoint = placedById.get(atomId);
+  const lead = (mark: ElectronMarkObject) => {
+    if (!ownPoint) return Infinity;
+    const center = electronMarkCenter(mark);
+    let nearest = Infinity;
+    for (const point of otherAtomPoints()) nearest = Math.min(nearest, distance(center, point));
+    return nearest - distance(center, ownPoint);
+  };
   let working = [...objects];
   const moved: ElectronMarkObject[] = [];
   for (const mark of marks) {
@@ -4881,8 +4904,9 @@ export function electronMarksClearingNewNeighbors(
       }
     }
     // Candidates clear of the new structure, on the page and off the other marks. A place clear of
-    // every bond, atom and ring interior (an old ring beside a spiro centre too) wins; within each tier, the
-    // first one that keeps the mark's owner, else the first one.
+    // every bond, atom and ring interior (an old ring beside a spiro centre too) wins; within each tier,
+    // the largest lead, the earliest candidate among leads within the tolerance of it. A place nearer
+    // another atom than its own is taken only when nothing in the tier does better.
     const clear: ElectronMarkObject[] = [], crowded: ElectronMarkObject[] = [];
     for (const candidate of candidates) {
       const next = { ...mark, x: candidate.center.x - mark.width / 2, y: candidate.center.y - mark.height / 2, rotation: candidate.rotation };
@@ -4891,10 +4915,16 @@ export function electronMarksClearingNewNeighbors(
       (clearOfGraph(box) ? clear : crowded).push(next);
     }
     const tier = clear.length ? clear : crowded;
-    const fallback = tier.find(next => preservesOwner(next)) ?? tier[0];
-    if (fallback) {
-      moved.push(fallback);
-      working = working.map(object => object.id === mark.id ? fallback : object);
+    const leads = tier.map(lead);
+    const best = Math.max(...leads);
+    const index = leads.findIndex(value => value >= best - electronMarkLeadTolerancePx);
+    const chosen = tier[index];
+    if (chosen) {
+      // Not clearly nearer its own atom: store the owner, so a tie never resolves to the neighbour.
+      const placedMark: ElectronMarkObject = leads[index]! > electronMarkLeadTolerancePx ? chosen
+        : { ...chosen, anchor: { kind: "atom", objectId: after.id, atomId }, atomAssociation: "explicit" };
+      moved.push(placedMark);
+      working = working.map(object => object.id === mark.id ? placedMark : object);
     }
   }
   return moved;
