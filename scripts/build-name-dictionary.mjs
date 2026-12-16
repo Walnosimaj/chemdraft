@@ -393,9 +393,10 @@ export async function cachedJson(cache, category, request, offline = false) {
 }
 export async function loadRDKit(options = {}) {
   // Reuse the repository's committed engine; no package install or native build is needed. It starts
-  // through the adapter's shared loader step, which gives the engine an 8 MB stack (engineStack.ts is
-  // self-contained, erasable TypeScript, so plain Node imports it directly).
-  const { createLargeStackRdkitLoader } = await import("../packages/rdkit-adapter/src/engineStack.ts");
+  // through the adapter's shared loader step, which gives the engine an 8 MB stack. Use tsx to load
+  // its TypeScript module even when Node's type stripping is disabled.
+  const { tsImport } = await import("tsx/esm/api");
+  const { createLargeStackRdkitLoader } = await tsImport("../packages/rdkit-adapter/src/engineStack.ts", import.meta.url);
   const glue = new URL("../packages/rdkit-adapter/vendor/RDKit_minimal.js", import.meta.url);
   const wasm = new URL("../packages/rdkit-adapter/vendor/RDKit_minimal.wasm", import.meta.url);
   const glueSource = readFileSync(glue, "utf8");
