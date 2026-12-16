@@ -8708,19 +8708,21 @@ fn build_toolset_tooltip_window(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const PALETTE_LABEL_PREFIXES: [&str; 4] = [
+    "toolset-core-",
+    "toolset-plugin-",
+    "toolset-user-",
+    "toolset-popover-",
+];
+
 #[tauri::command]
 fn set_palette_command_hit_boxes(
     window: tauri::WebviewWindow,
     boxes: Vec<panel_window::PaletteCommandHitBox>,
 ) -> Result<(), String> {
-    if ![
-        "toolset-core-",
-        "toolset-plugin-",
-        "toolset-user-",
-        "toolset-popover-",
-    ]
-    .iter()
-    .any(|prefix| window.label().starts_with(prefix))
+    if !PALETTE_LABEL_PREFIXES
+        .iter()
+        .any(|prefix| window.label().starts_with(prefix))
     {
         return Err("Expected a tool palette.".into());
     }
