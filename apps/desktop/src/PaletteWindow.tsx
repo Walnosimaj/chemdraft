@@ -162,6 +162,10 @@ function pendingPlaceholderToolset(toolsetId: string): DesktopToolsetDefinition 
 
 const PALETTE_FIT_ATTEMPTS = 3;
 const PALETTE_FIT_SETTLE_MS = 50;
+/** Linux: how many times, and how long apart, the fit measures again after a reading that asked for
+ *  a new ratio and could not be confirmed (a failed size read, or a frame still moving). */
+const PALETTE_RATIO_RETRIES = 3;
+const PALETTE_RATIO_RETRY_MS = 150;
 
 function readPalettePageRatio(): number {
   const ratio = window.devicePixelRatio;
@@ -696,6 +700,14 @@ export function PaletteWindow({
     let verifiedFit: { key: string; target: ToolsetWindowSize } | undefined;
     let failedKey: string | undefined;
     let handledPlacementKey: string | undefined;
+    // Linux: a reading asked for another ratio and its confirmation was inconclusive (a size read
+    // failed, or the frame moved between the two readings). Nothing else may follow it: a scale
+    // change sends no resize while the frame stays put, and the second reading failing left a
+    // toolbar at its 100% size at 150% for good. So the fit measures again, a bounded number of
+    // times (ratioRetries), until a reading is conclusive.
+    let ratioInconclusive = false;
+    let ratioRetries = 0;
+    let ratioRetryTimer: number | undefined;
     // Windows: a fit at another page ratio than the last accepted one (fittedRatioRef) follows a
     // live Text size change, and says so (`rescaled`), so native placement can bring a toolbar that
     // grew past its work area back inside it. A display-scale change moves the ratio too, but
@@ -721,11 +733,12 @@ export function PaletteWindow({
       const second = await readPaletteDrawRatio();
       const confirmed = confirmedDrawRatio(platform, accepted, first, second);
       linuxPixelRatioRef.current = confirmed;
-      // Settled when the second reading itself gives the ratio kept (a refused change keeps the
-      // previous state: a resize event measures again).
-      if (second.ratio !== undefined && sameLinuxPixelRatio(linuxReadingPixelRatio(platform, second), confirmed)) {
-        drawRatioSettledRef.current = true;
-      }
+      // Settled when the second reading itself gives the ratio kept. A refused change keeps the
+      // previous state, and is measured again (ratioInconclusive): a resize may never come.
+      const conclusive = second.ratio !== undefined
+        && sameLinuxPixelRatio(linuxReadingPixelRatio(platform, second), confirmed);
+      if (conclusive) drawRatioSettledRef.current = true;
+      ratioInconclusive = !conclusive;
       return confirmed;
     };
     const applySize = async () => {
@@ -852,6 +865,13 @@ export function PaletteWindow({
         console.error(`[palette-size] ${toolset.id} failed to fit after ${PALETTE_FIT_ATTEMPTS} attempts (target ${targetSize}, live ${liveSize})${resizeError ? `: ${resizeError}` : ""}`);
       } finally {
         sizing = false;
+        if (!ratioInconclusive) ratioRetries = 0;
+        else if (!disposed && ratioRetries < PALETTE_RATIO_RETRIES) {
+          ratioRetries += 1;
+          window.clearTimeout(ratioRetryTimer);
+          ratioRetryTimer = window.setTimeout(scheduleSize, PALETTE_RATIO_RETRY_MS);
+        }
+        ratioInconclusive = false;
         if (pending && !disposed) {
           pending = false;
           void applySize().catch(() => undefined);
@@ -905,9 +925,17 @@ export function PaletteWindow({
       if (!disposed && readPalettePageRatio() !== fittedRatioRef.current) scheduleSize();
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") refitIfRatioChanged();
+      if (document.visibilityState !== "visible") return;
+      // Linux: the scale can change while a palette is hidden (KDE 100% -> 150%), with no resize, no
+      // devicePixelRatio change and no work-area change to tell it. Measure again on every show; a
+      // ratio that has not changed costs one reading and no resize.
+      if (platform === "linux") {
+        ratioRetries = 0;
+        scheduleSize();
+      } else refitIfRatioChanged();
     };
     let unlistenDocumentResize: (() => void) | undefined;
+    if (platform === "linux") document.addEventListener("visibilitychange", onVisibilityChange);
     if (platform === "windows") {
       document.addEventListener("visibilitychange", onVisibilityChange);
       void listenForDocumentWindowResize(refitIfRatioChanged).then((cleanup) => {
@@ -923,6 +951,7 @@ export function PaletteWindow({
 
     return () => {
       disposed = true;
+      window.clearTimeout(ratioRetryTimer);
       observer?.disconnect();
       resolution?.removeEventListener("change", onResolutionChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);

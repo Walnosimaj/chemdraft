@@ -7,7 +7,7 @@ import { DefaultNativeTextStyle } from "@chemdraft/chem-core";
 import type { ArtInspectorEffectKind } from "./artInspectorModel";
 import { objectCustomColorCommandId, objectEffectColorCommandId } from "./commands";
 import {
-  popoverWorkAreaAt, setCurrentContentWindowSize, setCurrentWindowLogicalPosition, setCurrentWindowLogicalSize,
+  popoverWorkAreaAt, requestToolsetPopoverContent, setCurrentContentWindowSize, setCurrentWindowLogicalPosition, setCurrentWindowLogicalSize,
   showCurrentToolsetPopoverWindow,
   type ToolsetArtStylePayload, type ToolsetPopoverContentPayload, type ToolsetTextStylePayload
 } from "./window-manager";
@@ -584,5 +584,151 @@ describe("native palette color targets", () => {
       clearMocks();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+// linux-hidpi-scale, review of 393957a7: KDE on XWayland at 150%, GTK's scale 1 (logical = physical).
+describe("Linux popovers at a fractional scale", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const measure = (css: { width: number; height: number }) => vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockReturnValue({ x: 0, y: 0, left: 0, top: 0, ...css, right: css.width, bottom: css.height, toJSON: () => ({}) } as DOMRect);
+  const sizes = () => vi.mocked(setCurrentWindowLogicalSize).mock.calls.map(([size]) => size);
+  const positions = () => vi.mocked(setCurrentWindowLogicalPosition).mock.calls.map(([position]) => position);
+  const shell = () => container.querySelector<HTMLElement>(".palette-popover-shell")!;
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue(undefined);
+    container = document.createElement("div"); document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(() => { act(() => root.unmount()); container.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  // A 180 x 438 CSS flyout at 150% on a 1280 x 600 work area got a 270 x 657 window and lost its
+  // bottom 57 px. Capped to the work area, its content scrolls inside the shell.
+  const tallFlyout = (contentScale?: number): ToolsetPopoverContentPayload => ({
+    toolsetId: "core.main", kind: "flyout", openedAt: 1, generation: 1,
+    anchor: { x: 100, y: 40, flipY: 10, rect: { left: 100, top: 14, right: 136, bottom: 34 },
+      ...(contentScale === undefined ? {} : { linuxContentScale: contentScale }) },
+    flyout: { flyoutId: "shapes", title: "Shapes", commands: Array.from({ length: 16 }, (_, index) => ({
+      id: `shape-${index}`, title: `Shape ${index}`, enabled: true, active: false
+    })) }
+  });
+  it("caps a flyout taller than the work area to it at 150%, and lets its content scroll", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1280, bottom: 600, scale: 1 });
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    // The hidden placeholder sized itself on mount; only the opening's sizes count here.
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    await act(async () => bridge.content!(tallFlyout(1.5)));
+    await flush();
+    expect(sizes().length).toBeGreaterThan(0);
+    for (const size of sizes()) expect(size).toEqual({ width: 270, height: 600 });
+    for (const position of positions()) {
+      expect(position.y).toBeGreaterThanOrEqual(0);
+      expect(position.y + 600).toBeLessThanOrEqual(600);
+    }
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+    // 400 CSS px tall (600 px at 1.5), scrolling the rest; the width fits and is left alone.
+    expect(shell().style.maxHeight).toBe("400px");
+    expect(shell().style.overflowY).toBe("auto");
+    expect(shell().style.maxWidth).toBe("");
+    // Every item is reachable: the shell scrolls, and the popover's scroll guard leaves it scrolled.
+    shell().scrollTop = 38;
+    await act(async () => shell().dispatchEvent(new Event("scroll")));
+    expect(shell().scrollTop).toBe(38);
+    // Another scroll (a scrolled document) is still reset, and the next opening starts unscrolled.
+    document.documentElement.scrollTop = 12;
+    await act(async () => document.dispatchEvent(new Event("scroll")));
+    expect(document.documentElement.scrollTop).toBe(0);
+    expect(shell().scrollTop).toBe(38);
+    measure({ width: 180, height: 120 });
+    await act(async () => bridge.content!({ ...tallFlyout(1.5), openedAt: 2, generation: 2 }));
+    await flush();
+    expect(shell().style.maxHeight).toBe("");
+    expect(shell().scrollTop).toBe(0);
+    expect(sizes().at(-1)).toEqual({ width: 270, height: 180 });
+  });
+
+  it("caps nothing at 100%, as before", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1280, bottom: 400, scale: 1 });
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    await act(async () => bridge.content!(tallFlyout()));
+    await flush();
+    for (const size of sizes()) expect(size).toEqual({ width: 180, height: 438 });
+    expect(shell().style.maxHeight).toBe("");
+  });
+
+  // Art's color picker opened before its one-second prewarm: Rust builds the window cold, and it
+  // revealed its 310 x 220 placeholder at once, unscaled and unplaced (465 x 330 needed at 150%).
+  it("reveals a cold picker only with the palette's content, sized and placed", async () => {
+    vi.useFakeTimers();
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1680, bottom: 981, scale: 1 });
+    measure({ width: 310, height: 220 });
+    await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.art", platform: "linux" })));
+    expect(showCurrentToolsetPopoverWindow).not.toHaveBeenCalled();
+    // The safety net asks the palette again instead of showing the placeholder.
+    const asked = vi.mocked(requestToolsetPopoverContent).mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+    expect(showCurrentToolsetPopoverWindow).not.toHaveBeenCalled();
+    expect(vi.mocked(requestToolsetPopoverContent).mock.calls.length).toBe(asked + 1);
+    // Sizing the hidden placeholder shows nothing; only the opening's sizes count here.
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    const swatch = { left: 400, top: 100, right: 433, bottom: 133 };
+    await act(async () => bridge.content!({ toolsetId: "core.art", kind: "artColor", openedAt: 1, generation: 1,
+      anchor: { x: 400, y: 139, flipY: 94, rect: swatch, linuxContentScale: 1.5 } } as ToolsetPopoverContentPayload));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+    expect(sizes()).toEqual([{ width: 465, height: 330 }]);
+    const show = vi.mocked(showCurrentToolsetPopoverWindow).mock.invocationCallOrder[0]!;
+    expect(vi.mocked(setCurrentWindowLogicalSize).mock.invocationCallOrder[0]!).toBeLessThan(show);
+    expect(vi.mocked(setCurrentWindowLogicalPosition).mock.invocationCallOrder[0]!).toBeLessThan(show);
+    expect(positions()).toEqual([{ x: 400, y: 139 }]);
+    // Nothing more from the safety net once the content is in.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(vi.mocked(requestToolsetPopoverContent).mock.calls.length).toBe(asked + 1);
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+  });
+
+  it("still opens, placed, when one reading or write fails, and opens at its anchor when every reading fails", async () => {
+    const area = { left: 0, top: 0, right: 1680, bottom: 981, scale: 1 };
+    vi.mocked(popoverWorkAreaAt).mockResolvedValueOnce(undefined).mockResolvedValue(area);
+    vi.mocked(setCurrentWindowLogicalPosition).mockRejectedValueOnce(new Error("busy"));
+    measure({ width: 310, height: 220 });
+    await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.art", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    // A swatch near the work area's bottom: placed, the picker flips above it.
+    const swatch = { left: 400, top: 900, right: 433, bottom: 933 };
+    const anchor = { x: 400, y: 939, flipY: 894, rect: swatch, linuxContentScale: 1.5 };
+    await act(async () => bridge.content!({ toolsetId: "core.art", kind: "artColor", openedAt: 1, generation: 1, anchor } as ToolsetPopoverContentPayload));
+    await flush();
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+    expect(positions()).toEqual([{ x: 400, y: 564 }, { x: 400, y: 564 }]);
+    // Every reading fails: the popover still opens, at its anchor.
+    vi.mocked(popoverWorkAreaAt).mockReset().mockResolvedValue(undefined);
+    await act(async () => bridge.content!({ toolsetId: "core.art", kind: "artColor", openedAt: 2, generation: 2, anchor } as ToolsetPopoverContentPayload));
+    await flush();
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledTimes(2);
+    expect(positions().at(-1)).toEqual({ x: 400, y: 939 });
+    expect(popoverWorkAreaAt).toHaveBeenCalledTimes(2);
+  });
+
+  it("reveals a cold picker at 100% as soon as its content arrives, with no reading added", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1680, bottom: 981, scale: 1 });
+    measure({ width: 310, height: 220 });
+    await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.art", platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    const swatch = { left: 400, top: 100, right: 433, bottom: 133 };
+    await act(async () => bridge.content!({ toolsetId: "core.art", kind: "artColor", openedAt: 1, generation: 1,
+      anchor: { x: 400, y: 139, flipY: 94, rect: swatch } } as ToolsetPopoverContentPayload));
+    await flush();
+    expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+    expect(sizes()).toEqual([{ width: 310, height: 220 }]);
+    expect(popoverWorkAreaAt).toHaveBeenCalledOnce();
   });
 });

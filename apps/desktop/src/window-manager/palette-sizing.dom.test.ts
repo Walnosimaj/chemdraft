@@ -1405,20 +1405,22 @@ describe("palette work-area sizing", () => {
   // scale by more than a pixel, else the CSS size at GTK's scale.
   describe("Linux palette drawn at another ratio than GTK's scale (linux-hidpi-scale)", () => {
     const MAIN_CSS = { width: 1306, height: 60 };
-    const mountScaledMain = async (drawRatio: number, gtkScale = 1) => {
+    const mountScaledMain = async (drawRatio: number, gtkScale = 1, {
+      toolsetId = "core.main", css = MAIN_CSS, initial = { width: 1138, height: 128 }, rounding = Math.floor
+    }: { toolsetId?: string; css?: ToolsetWindowSize; initial?: ToolsetWindowSize; rounding?: (value: number) => number } = {}) => {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
       vi.stubGlobal("devicePixelRatio", gtkScale);
       vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0));
       vi.stubGlobal("cancelAnimationFrame", (handle: number) => window.clearTimeout(handle));
       native.workArea.mockResolvedValue({ left: 0, top: 0, right: 1680 / gtkScale, bottom: 981 / gtkScale, physicalHeight: 981 });
       vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
-        return this.matches(".palette-window-shell") ? new DOMRect(0, 0, MAIN_CSS.width, MAIN_CSS.height) : new DOMRect();
+        return this.matches(".palette-window-shell") ? new DOMRect(0, 0, css.width, css.height) : new DOMRect();
       });
       // The window as created, before any fit.
-      let live: ToolsetWindowSize = { width: 1138, height: 128 };
+      let live: ToolsetWindowSize = { ...initial };
       // The viewport WebKit reports: the frame in whole CSS pixels at the ratio it draws at.
-      vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live.width / drawRatio));
-      vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live.height / drawRatio));
+      vi.spyOn(window, "innerWidth", "get").mockImplementation(() => rounding(live.width / drawRatio));
+      vi.spyOn(window, "innerHeight", "get").mockImplementation(() => rounding(live.height / drawRatio));
       native.clientSize.mockImplementation(() => live);
       const base = native.invoke.getMockImplementation()!;
       native.invoke.mockImplementation(async (command: string, payload: unknown) =>
@@ -1439,7 +1441,7 @@ describe("palette work-area sizing", () => {
           await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 75)); });
         }
       };
-      await act(async () => root.render(createElement(PaletteWindow, { toolsetId: "core.main", platform: "linux" })));
+      await act(async () => root.render(createElement(PaletteWindow, { toolsetId, platform: "linux" })));
       await settle();
       return {
         settle,
@@ -1504,6 +1506,77 @@ describe("palette work-area sizing", () => {
         await settle();
         expect(live()).toEqual({ width: 1306, height: 60 });
         expect(native.resize.mock.calls.at(-1)?.[0]).toEqual(MAIN_CSS);
+      } finally {
+        await unmount();
+      }
+    });
+
+    // Review of 393957a7: at 125% Arrows (74 x 60 CSS px, created 60 x 60) resized nine times in
+    // 900 ms between 93 x 75 and 94 x 76, each frame's viewport measuring the other ratio.
+    it.each([Math.floor, Math.round])("fits Arrows at 125%% once from its 60 x 60 first frame (viewport %o)", async rounding => {
+      const { settle, live, requests, unmount } = await mountScaledMain(1.25, 1, {
+        toolsetId: "core.arrows", css: { width: 74, height: 60 }, initial: { width: 60, height: 60 }, rounding
+      });
+      try {
+        expect(live()).toEqual({ width: 93, height: 75 });
+        const settled = requests().length;
+        for (let event = 0; event < 3; event += 1) {
+          window.dispatchEvent(new Event("resize"));
+          native.workAreaEvents.get("tauri://resize")?.();
+          await settle();
+        }
+        expect(requests()).toHaveLength(settled);
+        expect(requests().filter(request => request.physicalSize)).toEqual([
+          { width: 74, height: 60, physicalSize: { width: 93, height: 75 } }
+        ]);
+      } finally {
+        await unmount();
+      }
+    });
+
+    // Review of 393957a7: Main hidden at 100%, KDE set to 150% (no devicePixelRatio, frame or
+    // work-area change), Main shown again: it stayed 1306 x 60 with 1959 x 90 px of content.
+    it("measures again when a hidden toolbar is shown after a scale change", async () => {
+      let visibility: DocumentVisibilityState = "visible";
+      vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+      vi.spyOn(document, "hidden", "get").mockImplementation(() => visibility === "hidden");
+      const { settle, live, unmount } = await mountScaledMain(1);
+      try {
+        expect(live()).toEqual({ width: 1306, height: 60 });
+        visibility = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live().width / 1.5));
+        vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live().height / 1.5));
+        await settle();
+        expect(live()).toEqual({ width: 1306, height: 60 });
+        visibility = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await settle();
+        expect(live()).toEqual({ width: 1959, height: 90 });
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("measures again when the confirming reading of a live scale change fails", async () => {
+      const { settle, live, unmount } = await mountScaledMain(1.5);
+      try {
+        expect(live()).toEqual({ width: 1959, height: 90 });
+        // KDE 150% -> 125%: the viewport grows, the frame does not. The second size read fails.
+        vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live().width / 1.25));
+        vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live().height / 1.25));
+        const reads = native.clientSize.getMockImplementation()!;
+        let read = 0;
+        native.clientSize.mockImplementation(() => {
+          read += 1;
+          if (read === 2) throw new Error("inner_size failed");
+          return reads();
+        });
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        await settle();
+        expect(read).toBeGreaterThan(2);
+        expect(live()).toEqual({ width: 1633, height: 75 });
       } finally {
         await unmount();
       }

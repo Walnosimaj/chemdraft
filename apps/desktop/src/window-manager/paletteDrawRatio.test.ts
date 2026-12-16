@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDrawnContentScale, linuxPalettePixelRatio, linuxReadingPixelRatio,
-  measurePaletteDrawRatio, paletteAvailableHeight, paletteFitPayload, sameDrawRatio
+  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDocumentContentScale, linuxDrawnContentScale, linuxPalettePixelRatio, linuxReadingPixelRatio,
+  measurePaletteDrawRatio, paletteAvailableHeight, paletteFitPayload, readingFitsDrawRatio, sameDrawRatio,
+  type DrawRatioReading, type PixelExtent
 } from "./paletteDrawRatio";
 import { contentPhysicalSize, cssToNativeLogicalFactor, paletteCssToNativeFactor } from "./index";
 
@@ -202,5 +203,135 @@ describe("no confirmation wait at 100% (linux-hidpi-scale)", () => {
     expect(confirmedDrawRatio("linux", undefined, first, first)).toBe(1.5);
     expect(confirmedDrawRatio("macos", undefined, first, first)).toBeUndefined();
     expect(confirmedDrawRatio("windows", undefined, first, first)).toBeUndefined();
+  });
+});
+
+// linux-hidpi-scale resize loop (review of 393957a7): at 125% Arrows, created 60 x 60 physical with
+// 74 x 60 CSS px of content, was fitted to 93 x 75, whose 74 x 60 viewport measured 121/96; that fit
+// 94 x 76, whose 75 x 60 viewport measured 120/96 again: nine alternating resizes in 900 ms. The
+// model below is the content fit (PaletteWindow's settle step: one reading, a second of the same
+// frame to confirm a change) and Rust's content_fit_physical_size at GTK scale 1, with WebKit's
+// viewport the frame over the real ratio in whole CSS px, rounded down or to the nearest.
+describe("no resize loop at a fractional scale (linux-hidpi-scale)", () => {
+  type Rounding = (value: number) => number;
+  const settleFit = (realRatio: number, css: PixelExtent, initial: PixelExtent, rounding: Rounding, gtkScale = 1) => {
+    let frame = initial;
+    let accepted: number | undefined;
+    let resizes = 0;
+    let firstAccepted: number | undefined;
+    const read = (): DrawRatioReading => {
+      const viewport = { width: rounding(frame.width / realRatio), height: rounding(frame.height / realRatio) };
+      return { physical: frame, viewport, nativeScale: gtkScale, ratio: measurePaletteDrawRatio(frame, viewport) };
+    };
+    for (let step = 0; step < 20; step += 1) {
+      const first = read();
+      if (drawRatioNeedsConfirmation("linux", accepted, first)) accepted = confirmedDrawRatio("linux", accepted, first, read());
+      firstAccepted ??= accepted;
+      const payload = paletteFitPayload(css, { top: 0, bottom: 100_000 }, undefined, accepted);
+      const cssFrame = { width: Math.ceil(payload.width * gtkScale), height: Math.ceil(payload.height * gtkScale) };
+      const page = payload.physicalSize;
+      const target = page && (Math.abs(page.width - cssFrame.width) > 1 || Math.abs(page.height - cssFrame.height) > 1)
+        ? page : cssFrame;
+      if (target.width === frame.width && target.height === frame.height) return { resizes, frame, accepted, firstAccepted };
+      frame = target;
+      resizes += 1;
+    }
+    return { resizes: Infinity, frame, accepted, firstAccepted };
+  };
+
+  it("fits Arrows at 125% once, from its 60 x 60 first frame", () => {
+    for (const rounding of [Math.floor, Math.round]) {
+      const fit = settleFit(1.25, { width: 74, height: 60 }, { width: 60, height: 60 }, rounding);
+      expect(fit).toEqual({ resizes: 1, frame: { width: 93, height: 75 }, accepted: 1.25, firstAccepted: 1.25 });
+    }
+  });
+
+  it("keeps the accepted ratio for a reading that fits it on both axes, and measured the other ratio before", () => {
+    // The 93 x 75 frame of Arrows' fit, over its 74 x 60 viewport.
+    const fitted: DrawRatioReading = {
+      physical: { width: 93, height: 75 }, viewport: { width: 74, height: 60 }, nativeScale: 1,
+      ratio: measurePaletteDrawRatio({ width: 93, height: 75 }, { width: 74, height: 60 })
+    };
+    expect(readingFitsDrawRatio(fitted, 1.25)).toBe(true);
+    expect(readingFitsDrawRatio(fitted, 1.5)).toBe(false);
+    expect(drawRatioNeedsConfirmation("linux", 1.25, fitted)).toBe(false);
+    expect(confirmedDrawRatio("linux", 1.25, fitted, fitted)).toBe(1.25);
+    // A real change on the same frame still asks: KDE 125% -> 150%, the viewport shrinks.
+    const changed = { ...fitted, viewport: { width: 62, height: 50 }, ratio: measurePaletteDrawRatio(fitted.physical!, { width: 62, height: 50 }) };
+    expect(readingFitsDrawRatio(changed, 1.25)).toBe(false);
+    expect(confirmedDrawRatio("linux", 1.25, changed, changed)).toBe(1.5);
+  });
+
+  it.each([1.25, 1.5, 1.75, 2])("settles every content size from 40 x 30 to 2000 x 600 at %s", ratio => {
+    const sizes: PixelExtent[] = [];
+    for (let width = 40; width <= 2000; width += 1) for (let height = 30; height <= 600; height += 19) sizes.push({ width, height });
+    for (let height = 30; height <= 600; height += 1) for (let width = 40; width <= 2000; width += 23) sizes.push({ width, height });
+    let refined = 0;
+    let fits = 0;
+    const failures: string[] = [];
+    for (const rounding of [Math.floor, Math.round]) {
+      for (const css of sizes) {
+        // Created at a 60 x 60 frame (Arrows), or at the CSS size, as the CSS path at GTK scale 1 sized it.
+        for (const initial of [{ width: 60, height: 60 }, css]) {
+          const fit = settleFit(ratio, css, initial, rounding);
+          fits += 1;
+          if (fit.resizes > 1) refined += 1;
+          // After the first accepted ratio the fit settles: one resize, or one more where the first
+          // frame was too small to tell neighbouring 96ths apart. Never a loop. The settled frame
+          // covers the content as drawn.
+          if (fit.resizes > 2 || fit.accepted === undefined
+            || fit.frame.width / ratio <= css.width - 1 || fit.frame.height / ratio <= css.height - 1) {
+            failures.push(`${css.width} x ${css.height} from ${initial.width} x ${initial.height}: ${JSON.stringify(fit)}`);
+          }
+        }
+      }
+    }
+    expect(failures.slice(0, 5)).toEqual([]);
+    expect(refined / fits).toBeLessThan(0.001);
+  });
+
+  it("changes nothing at 100% and at GTK scale 2 with page ratio 2: the CSS path, one fit", () => {
+    for (const [ratio, gtkScale] of [[1, 1], [2, 2]] as const) {
+      for (const css of [{ width: 74, height: 60 }, MAIN, { width: 40, height: 600 }]) {
+        const fit = settleFit(ratio, css, { width: 60 * gtkScale, height: 60 * gtkScale }, Math.floor, gtkScale);
+        expect(fit).toEqual({ resizes: 1, accepted: undefined, firstAccepted: undefined,
+          frame: { width: css.width * gtkScale, height: css.height * gtkScale } });
+      }
+    }
+  });
+
+  it("prefers a KDE scale step among the ratios a small frame allows", () => {
+    // 60 x 60 physical over 34 x 34 CSS px fits 165/96 to 174/96; 175% is 168/96. Before, 169/96.
+    expect(measurePaletteDrawRatio({ width: 60, height: 60 }, { width: 34, height: 34 })).toBe(1.75);
+    // The 96 x 30 CSS palette's frames at 175% that measured 169/96 and 167/96 by turns.
+    expect(measurePaletteDrawRatio({ width: 169, height: 53 }, { width: 97, height: 30 })).toBe(1.75);
+    expect(measurePaletteDrawRatio({ width: 167, height: 53 }, { width: 95, height: 30 })).toBe(1.75);
+    // A DPI that is no KDE step is still measured where the frame pins it down.
+    expect(measurePaletteDrawRatio({ width: 1320, height: 60 }, MAIN)).toBeCloseTo(97 / 96, 9);
+  });
+});
+
+// The E/Z menu opens from the document window, whose GTK menu bar is inside its native client area.
+describe("Linux document window drawn scale (linux-hidpi-scale)", () => {
+  const VIEWPORT = { width: 1200, height: 800 };
+  const withMenuBar = (ratio: number, gtkScale = 1) =>
+    ({ width: Math.round(VIEWPORT.width * ratio), height: Math.round(VIEWPORT.height * ratio) + 30 * gtkScale });
+
+  it.each([1.25, 1.5, 1.75, 2])("measures %s from the width, which the menu bar spans", ratio => {
+    expect(linuxDocumentContentScale("linux", withMenuBar(ratio).width, VIEWPORT.width, 1)).toBe(ratio);
+    // Both axes, as a palette measures, give nothing: the menu bar's height is no part of the page.
+    expect(measurePaletteDrawRatio(withMenuBar(ratio), VIEWPORT)).toBeUndefined();
+  });
+
+  it("is the CSS path at 100%, at GTK scale 2 with page ratio 2, off Linux and without a reading", () => {
+    expect(linuxDocumentContentScale("linux", 1200, 1200, 1)).toBeUndefined();
+    expect(linuxDocumentContentScale("linux", 2400, 1200, 2)).toBeUndefined();
+    expect(linuxDocumentContentScale("macos", 1800, 1200, 1)).toBeUndefined();
+    expect(linuxDocumentContentScale("windows", 1800, 1200, 1)).toBeUndefined();
+    expect(linuxDocumentContentScale("linux", undefined, 1200, 1)).toBeUndefined();
+    expect(linuxDocumentContentScale("linux", 1800, 0, 1)).toBeUndefined();
+    expect(linuxDocumentContentScale("linux", 1800, 1200, undefined)).toBeUndefined();
+    // GTK scale 2 with the page drawn at 3 (out of scope, but consistent): 1.5 logical px per CSS px.
+    expect(linuxDocumentContentScale("linux", 3600, 1200, 2)).toBe(1.5);
   });
 });

@@ -160,3 +160,31 @@ describe("Linux tooltip window sized and placed at the drawn ratio", () => {
       .toEqual({ width: 130, height: 27.5 });
   });
 });
+
+// Review of 393957a7: the native side never makes a popover window smaller than 96 x 56 logical px
+// (lib.rs, toolset_popover_window_config). At 125% the Group flyout (74 x 40.8 CSS px, drawn 93 x 51)
+// was placed for 93 px at the work area's right edge while its window was 96 wide: 3 px past it.
+describe("Linux popovers smaller than the native minimum window (linux-hidpi-scale)", () => {
+  const GROUP = { width: 74, height: 40.8 };
+  const area = { left: 0, top: 0, right: 1680, bottom: 981, scale: 1 };
+  // The Group button at the work area's right edge, in global logical px.
+  const button = { left: 1650, top: 100, right: 1675, bottom: 125 };
+  const anchor = (linuxContentScale?: number): PopoverPlacementAnchor => ({
+    x: button.left, y: button.bottom + 5, flipY: button.top - 5, rect: button,
+    ...(linuxContentScale === undefined ? {} : { linuxContentScale })
+  });
+
+  it("places with the window the native side really makes", async () => {
+    expect(drawnWindowLogicalSize(GROUP, "linux", 1.25)).toEqual({ width: 93, height: 51 });
+    expect(popoverLogicalSize(GROUP, { platform: "linux", pageRatio: 1, linuxContentScale: 1.25 })).toEqual({ width: 96, height: 56 });
+    const placed = await placePopoverForOpening({ anchor: anchor(1.25), cssSize: GROUP, platform: "linux", pageRatio: 1, area });
+    expect(placed.x + 96).toBeLessThanOrEqual(area.right);
+    expect(placed.x).toBe(1680 - 96);
+  });
+
+  it("changes nothing at 100% or off Linux", () => {
+    expect(popoverLogicalSize(GROUP, { platform: "linux", pageRatio: 1 })).toEqual({ width: 74, height: 41 });
+    expect(popoverLogicalSize(GROUP, { platform: "macos", pageRatio: 2, linuxContentScale: 1.25 })).toEqual({ width: 74, height: 41 });
+    expect(popoverLogicalSize(GROUP, { platform: "windows", pageRatio: 1, monitorScale: 1 })).toEqual({ width: 74, height: 41 });
+  });
+});

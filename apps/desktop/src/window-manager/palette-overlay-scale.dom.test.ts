@@ -118,7 +118,7 @@ it("converts the toolbar hover center and both tooltip gaps", async () => {
   }
 });
 
-async function renderBadge(badgeRect: typeof rect) {
+async function renderBadge(badgeRect: typeof rect, platform: "windows" | "linux" = "windows") {
   await ensureOclResources();
   const { molfile } = depictSmiles2D("CC=CC", { openUnspecifiedDoubleBonds: true });
   const document = insertNativeMolfileMolecule(createPhase4Document(), { x: 250, y: 250 }, molfile, "molfile-v2000");
@@ -128,7 +128,7 @@ async function renderBadge(badgeRect: typeof rect) {
     const open = useBondStereoPopover({
       document, targets: [{ objectId: molecule.id, bondId: bond.id }], reader: undefined,
       select() {}, invoke() {}, focusCanvas() {}
-    }, "windows");
+    }, platform);
     return createElement("button", { onClick: () => open({ objectId: molecule.id, bondId: bond.id, rect: badgeRect, keyboard: false }) });
   }
   await act(async () => root.render(createElement(Badge)));
@@ -267,5 +267,53 @@ describe("Linux palette popovers and tooltips at the drawn ratio", () => {
     expect(sizeReads()).toHaveLength(2);
     expect(await showTooltip()).toEqual(expect.objectContaining({ linuxContentScale: 1.5 }));
     expect(sizeReads()).toHaveLength(2);
+  });
+});
+
+// Review of 393957a7: the E/Z menu opens from the DOCUMENT window, which sent factor 1 and no drawn
+// scale, so at 125-200% on KDE XWayland the menu was a CSS size in logical px (too small) and its
+// anchor was the badge's CSS offset from the document's origin (misplaced). The document window
+// carries GTK's menu bar inside its client area, so only its width gives the ratio: here the native
+// inner height is the viewport's plus a 30 px menu bar.
+describe("Linux E/Z menu from the document window at the drawn ratio", () => {
+  const VIEWPORT = { width: 1200, height: 800 };
+  const MENU_BAR = 30;
+  const badge = { ...rect, x: 600, left: 600, right: 614, top: 351, bottom: 358, y: 351, width: 14, height: 7 };
+  const openAt = async (ratio: number, gtkScale = 1) => {
+    vi.stubGlobal("devicePixelRatio", gtkScale);
+    vi.spyOn(window, "innerWidth", "get").mockReturnValue(VIEWPORT.width);
+    vi.spyOn(window, "innerHeight", "get").mockReturnValue(VIEWPORT.height);
+    const physical = { width: Math.round(VIEWPORT.width * ratio), height: Math.round(VIEWPORT.height * ratio) + MENU_BAR };
+    invoke.mockImplementation(command => {
+      if (command === "window_logical_position") return { ...origin, scale: gtkScale };
+      if (command === "plugin:window|inner_size") return physical;
+    });
+    await renderBadge(badge, "linux");
+  };
+  const expected = (factor: number, linuxContentScale?: number): ToolsetPopoverAnchor => ({
+    x: origin.x + 600 * factor, y: origin.y + (358 + 4) * factor, flipY: origin.y + (351 - 4) * factor,
+    ...(linuxContentScale === undefined ? {} : { linuxContentScale })
+  });
+
+  it.each([1.25, 1.5, 1.75, 2])("anchors and scales the E/Z menu at draw ratio %s, GTK scale 1", async ratio => {
+    await openAt(ratio);
+    await expectScaledFlyout("core.bondStereo", () => container.querySelector("button")!.click(), expected(ratio, ratio));
+    // The menu (196 x 229 CSS px) is drawn and placed at that scale.
+    const placed = placePopoverWindow({ anchor: expected(ratio, ratio), cssSize: { width: 196, height: 229 },
+      platform: "linux", pageRatio: 1, area: { workArea: { left: 0, top: 0, right: 1680, bottom: 981 }, scale: 1 } });
+    expect(placed.y + Math.ceil(229 * ratio)).toBeLessThanOrEqual(981);
+  });
+
+  it.each([[1, 1], [2, 2]])("sends the anchor of before at draw ratio %s, GTK scale %s", async (ratio, gtkScale) => {
+    await openAt(ratio, gtkScale);
+    await expectScaledFlyout("core.bondStereo", () => container.querySelector("button")!.click(), expected(1));
+  });
+
+  it("reads the native size only on Linux", async () => {
+    invoke.mockImplementation(command => command === "window_logical_position" ? { ...origin, scale: 1.25 } : undefined);
+    vi.stubGlobal("devicePixelRatio", 1.25);
+    await renderBadge(badge, "windows");
+    await expectScaledFlyout("core.bondStereo", () => container.querySelector("button")!.click(), expected(1));
+    expect(invoke.mock.calls.filter(([command]) => command === "plugin:window|inner_size")).toEqual([]);
   });
 });

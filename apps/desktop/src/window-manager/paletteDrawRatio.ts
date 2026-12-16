@@ -54,10 +54,38 @@ export function measurePaletteDrawRatio(physical: PixelExtent | undefined, viewp
   const heightSlack = byHeight / viewport.height;
   if (Math.abs(byWidth - byHeight) > widthSlack + heightSlack + 0.002) return undefined;
   // The longer axis carries the least rounding.
-  const [raw, slack] = viewport.width >= viewport.height ? [byWidth, widthSlack] : [byHeight, heightSlack];
+  const raw = viewport.width >= viewport.height ? byWidth : byHeight;
   if (raw < MIN_RATIO || raw > MAX_RATIO) return undefined;
-  const step = Math.round(raw * RATIO_STEP) / RATIO_STEP;
-  return Math.abs(raw - step) <= slack + 1e-9 ? step : raw;
+  const step = consistentRatioStep([[physical.width, viewport.width], [physical.height, viewport.height]], raw);
+  return step === undefined ? raw : step / RATIO_STEP;
+}
+
+/** KDE's global scale comes in steps of 5%, and its font DPI is 96 times that scale, rounded. */
+const isScaleStep = (step: number) => Math.round(RATIO_STEP * Math.round(step / RATIO_STEP * 20) / 20) === step;
+
+/**
+ * The whole number of 96ths that fits a reading on both axes (each physical extent over the ratio
+ * within one CSS pixel of its whole-pixel viewport), or undefined when none does. Where several fit
+ * (a small frame: 60 x 60 physical over a 34 x 34 viewport fits 165/96 to 174/96), a KDE scale step
+ * is taken over another DPI, then the one nearest the longer axis's measurement.
+ *
+ * linux-hidpi-scale resize loop (175%): the nearest step to the longer axis alone could sit on the
+ * other side of the real ratio from the ratio the frame was fitted with. A 96 x 30 CSS palette fitted
+ * at 169/96 (169 x 53) measured 167/96 (169 / 97 wide), whose fit (167 x 53) measured 169/96 again,
+ * without end. Both readings fit 168/96, which is 175%.
+ */
+function consistentRatioStep(axes: readonly (readonly [number, number])[], raw: number): number | undefined {
+  const low = Math.max(...axes.map(([extent, css]) => extent / (css + 1)));
+  const high = Math.min(...axes.map(([extent, css]) => extent / (css - 1)));
+  let best: number | undefined;
+  const better = (step: number, than: number) => isScaleStep(step) !== isScaleStep(than)
+    ? isScaleStep(step) : Math.abs(step - raw * RATIO_STEP) < Math.abs(than - raw * RATIO_STEP);
+  for (let step = Math.floor(low * RATIO_STEP); step <= Math.ceil(high * RATIO_STEP); step += 1) {
+    const ratio = step / RATIO_STEP;
+    if (ratio <= low || ratio >= high) continue;
+    if (best === undefined || better(step, best)) best = step;
+  }
+  return best;
 }
 
 export function sameDrawRatio(a: number, b: number): boolean {
@@ -75,6 +103,34 @@ export function linuxPalettePixelRatio(
 ): number | undefined {
   if (platform !== "linux" || measured === undefined || nativeScale === undefined || !finitePositive(nativeScale)) return undefined;
   return sameDrawRatio(measured, nativeScale) ? undefined : measured;
+}
+
+/**
+ * Linux: native logical px per CSS px the DOCUMENT window's page is drawn at (`linuxDrawnContentScale`),
+ * for a popover it opens (the E/Z menu). Undefined, the CSS path as before, off Linux, at 100% and
+ * wherever GTK's scale already matches the page.
+ *
+ * Measured on the width alone: `physicalWidth` is the native inner width (`currentPaletteWindowSize`),
+ * `viewportWidth` the page's `innerWidth`. The document window carries GTK's menu bar above the webview
+ * inside its client area, so its native inner height is the viewport's plus the menu bar's and gives
+ * no ratio (a palette's two axes must agree: `measurePaletteDrawRatio`); the menu bar spans the full
+ * width, so the width is the webview's. A document window is hundreds of CSS px wide, so one axis
+ * pins the ratio down to a whole number of 96ths. It is read once per opening: the menu closes on
+ * any resize of the document window, so no frame can move under it.
+ */
+export function linuxDocumentContentScale(
+  platform: ShortcutPlatform, physicalWidth: number | undefined, viewportWidth: number, nativeScale: number | undefined
+): number | undefined {
+  if (platform !== "linux" || physicalWidth === undefined || !finitePositive(physicalWidth)
+    || !(viewportWidth >= MIN_VIEWPORT_EXTENT) || !Number.isFinite(viewportWidth)
+    || nativeScale === undefined || !finitePositive(nativeScale)) return undefined;
+  // Exactly at GTK's scale: the CSS path (see anAxisAtNativeScale).
+  if (Math.abs(physicalWidth - viewportWidth * nativeScale) < 0.5) return undefined;
+  const raw = physicalWidth / viewportWidth;
+  if (raw < MIN_RATIO || raw > MAX_RATIO) return undefined;
+  const step = consistentRatioStep([[physicalWidth, viewportWidth]], raw);
+  const ratio = step === undefined ? raw : step / RATIO_STEP;
+  return linuxDrawnContentScale(platform, linuxPalettePixelRatio(platform, ratio, nativeScale), nativeScale);
 }
 
 /** Two Linux pixel ratios are the same: both the CSS path (undefined), or the same ratio. */
@@ -135,12 +191,33 @@ export function linuxDrawnContentScale(
   return sameDrawRatio(scale, 1) ? undefined : scale;
 }
 
+/**
+ * Whether a reading fits `ratio` on both axes: each physical extent, over the ratio, is within one
+ * CSS pixel of the whole-pixel viewport WebKit reports for it (the viewport is that extent rounded,
+ * down or to the nearest, so it is never a whole pixel off).
+ *
+ * linux-hidpi-scale resize loop (125%, Arrows): a 60 x 60 first frame gave 120/96, the 74 x 60 CSS
+ * content was fitted to 93 x 75, whose 74 x 60 viewport measured 121/96 (93 / 74); that ratio fitted
+ * 94 x 76, whose 75 x 60 viewport measured 120/96 again, and the palette resized back and forth nine
+ * times in 900 ms. Each reading was only the other ratio within a CSS pixel of rounding. A reading
+ * that fits the ratio already accepted is no evidence of a change, so it keeps that ratio.
+ */
+export function readingFitsDrawRatio(reading: DrawRatioReading, ratio: number | undefined): boolean {
+  const { physical, viewport } = reading;
+  if (!physical || !viewport || ratio === undefined || !finitePositive(ratio)) return false;
+  const fits = (extent: number, css: number) =>
+    Number.isFinite(extent) && finitePositive(css) && Math.abs(extent / ratio - css) < 1;
+  return fits(physical.width, viewport.width) && fits(physical.height, viewport.height);
+}
+
 /** Whether `first` asks to replace the `accepted` ratio, so a second reading must confirm it. A
- *  reading that measured nothing never does. */
+ *  reading that measured nothing never does, nor one that still fits the accepted (non-CSS) ratio
+ *  on both axes within the viewport's rounding (`readingFitsDrawRatio`). */
 export function drawRatioNeedsConfirmation(
   platform: ShortcutPlatform, accepted: number | undefined, first: DrawRatioReading
 ): boolean {
-  return first.ratio !== undefined && !sameLinuxPixelRatio(linuxReadingPixelRatio(platform, first), accepted);
+  if (first.ratio === undefined || sameLinuxPixelRatio(linuxReadingPixelRatio(platform, first), accepted)) return false;
+  return !(platform === "linux" && readingFitsDrawRatio(first, accepted));
 }
 
 /**

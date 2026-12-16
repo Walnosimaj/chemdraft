@@ -27,13 +27,14 @@ import {
 
 export { compareToolsetPopoverOpenings } from "./flyoutOpeningRule";
 export {
-  contentPhysicalSize, drawnWindowLogicalSize, placePopoverForOpening, placePopoverInWorkArea, placePopoverWindow,
-  popoverAnchorProbe, popoverLogicalSize, popoverScreenAnchor,
+  contentPhysicalSize, drawnWindowLogicalSize, linuxPopoverCssCap, placePopoverForOpening, placePopoverInWorkArea,
+  placePopoverWindow, popoverAnchorProbe, popoverLogicalSize, popoverScreenAnchor, POPOVER_NATIVE_MIN_LOGICAL_SIZE,
   type PopoverFrameInsets, type PopoverPlacement, type PopoverPlacementAnchor, type PopoverWorkArea
 } from "./popoverPlacement";
 export type { AcceptedToolsetPopoverOpening, ToolsetPopoverDismissPayload, ToolsetPopoverOpening } from "./flyoutOpeningRule";
 export {
-  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDrawnContentScale, linuxPalettePixelRatio, linuxReadingPixelRatio,
+  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDocumentContentScale, linuxDrawnContentScale, linuxPalettePixelRatio,
+  linuxReadingPixelRatio,
   measurePaletteDrawRatio, paletteAvailableHeight, paletteFitPayload, sameDrawRatio, sameLinuxPixelRatio,
   type DrawRatioReading,
   type PaletteFitPayload

@@ -127,6 +127,36 @@ export function drawnWindowLogicalSize(
 }
 
 /**
+ * The smallest window the native side gives a palette popover, in logical px (lib.rs,
+ * toolset_popover_window_config: `min_width` 96, `min_height` 56). A flyout measuring less still
+ * gets a window this big.
+ */
+export const POPOVER_NATIVE_MIN_LOGICAL_SIZE: Readonly<PlacementSize> = { width: 96, height: 56 };
+
+/** Whether a Linux popover is drawn at a fractional KDE scale (`linuxContentScale`, not 1). */
+const linuxDrawnScale = (platform: ShortcutPlatform, linuxContentScale: number | undefined): number | undefined =>
+  platform === "linux" && finitePositive(linuxContentScale) && linuxContentScale !== 1 ? linuxContentScale : undefined;
+
+/**
+ * Linux at a fractional KDE scale: the largest CSS extent a popover's content may show so that its
+ * window, drawn at `linuxContentScale`, fits inside the work area `area` (logical px) in both
+ * dimensions; the content scrolls inside it beyond that. Undefined (no cap, as before) everywhere
+ * else and without a usable work area.
+ *
+ * linux-hidpi-scale: a 180 x 438 CSS flyout at 150% on a 1280 x 600 work area got a 270 x 657
+ * window, pinned to the work area's top, and lost its bottom 57 px.
+ */
+export function linuxPopoverCssCap(
+  area: PlacementBounds | undefined, platform: ShortcutPlatform, linuxContentScale: number | undefined
+): PlacementSize | undefined {
+  const scale = linuxDrawnScale(platform, linuxContentScale);
+  if (scale === undefined || !finiteBounds(area)) return undefined;
+  const width = Math.floor((area.right - area.left) / scale + EPSILON);
+  const height = Math.floor((area.bottom - area.top) / scale + EPSILON);
+  return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+/**
  * The extent, in global logical units of the destination monitor, of a popover window sized to a
  * CSS measurement the way the popover sizes itself. Windows fits the window in device pixels with
  * the page's own CSS-to-device ratio (`contentPhysicalSize`; Text size above 100% makes that ratio
@@ -146,7 +176,15 @@ export function popoverLogicalSize(
     const scale = finitePositive(monitorScale) ? monitorScale : finitePositive(pageRatio) ? pageRatio : 1;
     return { width: physical.width / scale, height: physical.height / scale };
   }
-  return drawnWindowLogicalSize(cssSize, platform, linuxContentScale);
+  const drawn = drawnWindowLogicalSize(cssSize, platform, linuxContentScale);
+  // Linux at a fractional KDE scale: placed with the size the native window really gets. The Group
+  // flyout's 93 x 51 (125%) was placed for 93 px at the work area's right edge, and its 96 px window
+  // ran 3 px past it. (At 100% and off Linux the size stays the content's, as before.)
+  if (linuxDrawnScale(platform, linuxContentScale) === undefined) return drawn;
+  return {
+    width: Math.max(drawn.width, POPOVER_NATIVE_MIN_LOGICAL_SIZE.width),
+    height: Math.max(drawn.height, POPOVER_NATIVE_MIN_LOGICAL_SIZE.height)
+  };
 }
 
 /**
