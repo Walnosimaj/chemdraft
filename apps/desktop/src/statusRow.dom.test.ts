@@ -108,8 +108,29 @@ describe("status row", () => {
     expect(cssRule(".open-warnings-button")).toMatch(/flex: 0 0 auto;/);
   });
 
-  // The open warnings list sits at bottom: 28px over the row. A status wrapped up under it lost its
-  // start, and in a narrow window carried the warnings count up into the list. While it is open the
+  it("places the count first and at the bottom independently of status and hint changes", () => {
+    const main = container.querySelector<HTMLElement>(".status-row-main")!;
+    const button = main.querySelector<HTMLElement>(".open-warnings-button")!;
+    expect(button.parentElement).toBe(main);
+    expect(main.querySelector(".status-message")?.parentElement).toBe(main);
+    expect(cssRule(".status-row-main")).toMatch(/display: flex;/);
+    expect(cssRule(".status-row-main")).not.toMatch(/(^|[ ;])(flex-direction|justify-content):/);
+    const count = cssRule(".open-warnings-button");
+    expect(count).toMatch(/order: -1;/);
+    expect(count).toMatch(/align-self: flex-end;/);
+    expect(count).toMatch(/flex: 0 0 auto;/);
+    expect(count).not.toMatch(/(^|[ ;])(position|margin|transform|translate|left|right|top|bottom):/);
+    // No other selector can reposition the count in response to a sibling or pointer state.
+    const css = readFileSync("apps/desktop/src/App.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const selectors = [...css.matchAll(/([^{}]+)\{[^{}]*\}/g)]
+      .map(match => match[1].trim())
+      .filter(selector => selector.includes(".open-warnings-button"));
+    expect(selectors).toEqual([".open-warnings-button", ".open-warnings-button:focus-visible"]);
+    expect(cssRule(".open-warnings-button:focus-visible")).not.toMatch(/(^|[ ;])(order|align-self|flex|position|margin|transform|translate|left|right|top|bottom):/);
+  });
+
+  // The web build's open warnings list sits at bottom: 28px over the row. A status wrapped up under
+  // it lost its start. While it is open the
   // status keeps to one line (App.css); that rule finds the list as a child of the workspace, which
   // is the status row's own parent, under the app shell.
   it("keeps the status to one line while the warnings list is open, nothing under the list", async () => {

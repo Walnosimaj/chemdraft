@@ -16,6 +16,24 @@ The compile needs Docker + Emscripten (multi-GB, long); everything needed to rep
 - Matches the native-spike RDKit version (algorithm parity with the recorded benchmark).
 - License: **BSD-3-Clause** — bundle RDKit's `license.txt` next to the artifacts.
 
+## Stack size at run time (no rebuild)
+The committed artifact was linked with Emscripten's default **64 KB** stack (global 0, the stack
+pointer, starts at 2,215,664; the stack ends at 2,150,128, directly above the static data). No recipe
+here sets `-sSTACK_SIZE`, and there is no runtime overflow check, so deep SMILES/tautomer recursion
+(about 1,011 chain atoms) and InChI on dense stereo (about 250 stereocenters) wrote over static data and
+damaged the instance for the rest of the session.
+
+Since 1.2.5 this is fixed at load time, not by rebuilding: every loader goes through
+`createLargeStackRdkitLoader` (`src/engineStack.ts`), which adds one export of global 0 to the bytes **in
+memory**, then allocates 8 MB with the engine's own `malloc` and moves the stack pointer to the top of
+that block before the first call. The files and the hashes below are unchanged. The step checks the
+pinned shape (global 0 a defined, mutable i32; the glue's `assignWasmExports` naming the memory,
+`_malloc` and `_emscripten_stack_get_end` exports) and refuses to load otherwise.
+
+**On the next rebuild**, add `-sSTACK_SIZE=8MB` to the link flags, then remove or adapt the loader step
+(it would otherwise reserve a second 8 MB block), and re-run `src/measureEngineLimits.mjs` and
+`src/engineGuard.real.test.ts`.
+
 ## Patches (`./patches/`, apply with `patch -p1` from the rdkit repo root)
 | Patch | Effect |
 |---|---|

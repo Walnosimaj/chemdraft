@@ -158,7 +158,11 @@ export class Spin3dStereoReference {
         return { index, label: atomLabel(index), neighbors: neighbors.slice().sort((a, b) => a - b),
           sign: neighbors.length ? parity(graph, index, neighbors) : 0 };
       });
-      return { bonds, centers, canonicalSmiles: mol.get_smiles!() };
+      // The identity every comparison below rests on. An empty string is a writer that failed, not a
+      // structure: two of them would compare equal and pass a changed molecule as unchanged.
+      const canonicalSmiles = mol.get_smiles!();
+      if (!canonicalSmiles && graph.atoms.length > 0) throw new Error("RDKit couldn't verify the drawing's stereochemistry.");
+      return { bonds, centers, canonicalSmiles };
     } finally {
       mol.delete();
     }

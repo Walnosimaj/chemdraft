@@ -195,6 +195,7 @@ import {
 import { PKA_GNN_TRAINING, PKA_INTERVAL_CALIBRATION, predictSitePka } from "./pkaGnn";
 import { siteContext } from "./pkaAromaticity";
 import { coordGenWithinSizeGuard } from "./conformer";
+import { throwIfRdkitEngineError } from "./engineGuard";
 
 /**
  * The held-out figure, read from the artifact the measurement wrote.
@@ -454,7 +455,8 @@ export function scanIonizableSites(
           byAtom.set(atom, candidates);
         }
       }
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error); // an engine failure is not a pattern this build cannot compile
       // A pattern this build cannot compile finds nothing. Silence here loses a site rather than
       // inventing one, which is the safe direction.
     } finally {
@@ -800,7 +802,8 @@ export function depictionFor(
     if (!molecule.set_new_coords(useCoordGen)) {
       if (!useCoordGen || !molecule.set_new_coords(false)) return undefined;
     }
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error);
     return undefined;
   }
 

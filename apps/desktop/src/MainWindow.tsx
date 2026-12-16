@@ -643,6 +643,8 @@ import {
   cleanUpStructureStatus,
   type NativeMoleculeRelayoutEngine,
   carryElectronMarksWithMovedAtoms,
+  clearElectronMarksOfNewBonds,
+  clearElectronMarksOfNewBondsForCommit,
   type AtomMotion,
   cleanUpNativeMolecules2dGuarded,
   cleanUpMoleculeSelections2dGuarded,
@@ -1294,8 +1296,12 @@ import {
   electronMarkSpecStatusNoun, eyedropperChooseTargetStatusLabel, eyedropperSameTargetStatusLabel, eyedropperStatusLabel,
   formatAnalysisRunStatus, formatAnalysisStatus, formatValidationFailure, freehandArtStatusLabel, nativePlaceholderAtomStatus,
   nativeTextObjectLabel, objectStyleResultStatus, pathArtDrawStatusLabel, scissorsStatusLabel, selectToolStatusLabel,
-  selectedNativeTextObjectLabel, validationResultReport
+  selectedNativeTextObjectLabel, validationNotCheckedReport, validationResultReport
 } from "./documentWindow/status/statusText";
+import {
+  containsRawEngineWording, engineFailureSentence, errorStatusText, errorStatusTextAfterChange, isEngineFailure,
+  withoutRawEngineWording, withoutRawEngineWordingAfterChange
+} from "./engineFailureStatus";
 import {
   TOOLSET_STAGGER_STEP_PX, createDefaultToolsetPositions, defaultToolsetPosition, toolsetStaggerIndex, updateVisibleToolsets
 } from "./documentWindow/toolsetPositions";
@@ -1513,13 +1519,16 @@ function cleanUpStereoReader() {
 }
 let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
+/** Validate's sentence when the drawn structure could not even be prepared for the engine. */
+const VALIDATION_NOT_PREPARED_SENTENCE = "This structure could not be prepared for checking. Nothing was changed.";
 const VALIDATION_RESULT_DISCARDED_STATUS =
   "Validation result discarded: the drawing changed while it was running. Run it again.";
 const spin3dDrawingChangedMessage =
   "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
 
 async function loadSpin3dRdkit(): Promise<RdkitMinimalModule> {
-  if (spin3dRdkit) return spin3dRdkit;
+  // Always through ensureRdkit, even once loaded: the module is a stable front, and awaiting it waits out
+  // a replacement that is still loading after an engine failure instead of failing on the restart.
   const { ensureRdkit } = await loadRdkitWithAppLoader(() => import("@chemdraft/rdkit-adapter"));
   return spin3dRdkit = await ensureRdkit();
 }
@@ -1600,6 +1609,26 @@ function commitChemistryRefusal(
   }, typeof undoLabel === "string" ? `apply "${undoLabel}"` : undefined);
   return messages.length > 0 ? chemistryRefusalStatus(messages) : undefined;
 }
+/**
+ * A bond, chain or template placement frame (the press and every drag move) as its commit will
+ * record it: compared with the document at the start of the drag, the marks of every atom that
+ * gained a bond already stand clear (`clearElectronMarksOfNewBonds`, as `prepareDocumentCommit`
+ * applies it), so a sign is shown where it lands and does not jump on release. Every other
+ * placement frame is shown as it is.
+ */
+function nativePlacementPreviewDocument(kind: string, startDocument: ChemDraftDocument, frame: ChemDraftDocument): ChemDraftDocument {
+  return kind === "single-bond" || kind === "chain" || kind === "template" ? clearElectronMarksOfNewBonds(startDocument, frame) : frame;
+}
+/**
+ * The marks of a commit as `prepareDocumentCommit` records them, before normalizing: carried with
+ * the atoms the edit moved, then, for a structure edit, cleared of each new bond. A held Bond tool
+ * drag previews its release's marks with this same step.
+ */
+function committedMarksOfEdit(before: ChemDraftDocument, next: ChemDraftDocument, chemistry: CommitChemistryPolicy | undefined): ChemDraftDocument {
+  return clearElectronMarksOfNewBondsForCommit(before, carryElectronMarksWithMovedAtoms(before, next, chemistry), chemistry);
+}
+/** A held Bond tool drag's release, planned for display: the page its marks are shown from, for the rubber band it belongs to. */
+type FreeformBondMarksPreview = { bond: FreeformNativeBondPreview; source: ChemDraftDocument; page: DocumentPage };
 const TABLE_DRAFT_RECOVERY_WARNING = "session.tableDraftDropped";
 const AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS = "Autosave skipped the open table entry: it is over the size limit.";
 
@@ -2640,6 +2669,9 @@ export function MainWindow({
     pendingCanvasContextMenu.current = undefined;
   }, []);
   const [freeformNativeBond, setFreeformNativeBond] = useState<FreeformNativeBondPreview | undefined>();
+  // Shown only while it belongs to the rubber band on screen: every path that drops the band
+  // (release, cancel, Escape, a tool change) drops it too, and the signs are drawn where they are.
+  const [freeformBondMarksPreview, setFreeformBondMarksPreview] = useState<FreeformBondMarksPreview | undefined>();
   const [nativeDoubleBondSidePreview, setNativeDoubleBondSidePreview] = useState<NativeDoubleBondSidePreview | undefined>();
   const nativeDoubleBondSidePreviewRef = useRef(nativeDoubleBondSidePreview);
   nativeDoubleBondSidePreviewRef.current = nativeDoubleBondSidePreview;
@@ -3423,8 +3455,17 @@ export function MainWindow({
   }, [labelDisplayPage]);
   // The double-bond hover plan changes SVG geometry only, as before label previews.
   // Object views keep real bond metadata for selection chrome and interaction.
-  const plannedDisplayPage = useCanvasHandwritingFont(useMemo(() => planDisplayPage(labelDisplayPage, undefined, nativeDoubleBondSidePreview),
-    [labelDisplayPage, nativeDoubleBondSidePreview]));
+  // A held Bond tool drag paints the page's marks where its release puts them (display only: the
+  // object views, their hit targets and the document keep the marks where they are).
+  const freeformBondPlannedMarks = freeformNativeBond !== undefined && freeformBondMarksPreview?.bond === freeformNativeBond &&
+    freeformBondMarksPreview.source === document ? freeformBondMarksPreview.page : undefined;
+  const plannedDisplayPage = useCanvasHandwritingFont(useMemo(() => planDisplayPage(labelDisplayPage, undefined, nativeDoubleBondSidePreview,
+    freeformBondPlannedMarks), [labelDisplayPage, nativeDoubleBondSidePreview, freeformBondPlannedMarks]));
+  // Hit catchers and interaction bounds read the marks where they are, also while a held Bond tool
+  // drag paints them elsewhere.
+  const interactionDisplayPage = useMemo(() => freeformBondPlannedMarks
+    ? planDisplayPage(plannedDisplayPage, undefined, undefined, labelDisplayPage) : plannedDisplayPage,
+  [freeformBondPlannedMarks, plannedDisplayPage, labelDisplayPage]);
   // One full-page plan supplies both the native overlays and the ordered SVG runs.
   // Move previews retain this plan and translate the paint/hits; crossing gaps stay at
   // their start geometry until the real document is rendered once on release.
@@ -4051,11 +4092,13 @@ export function MainWindow({
   // follows it first (owner ruling 2026-11-21, charge always follows): Clean Up, relayout, Spin 3D
   // flatten, bond-length scaling and any other edit that moves atoms commit with marks kept. A
   // commit whose policy rebuilt atoms under new ids (a structure-editor save) is not followed:
-  // its ids do not name the same atoms (`marksFollowAtoms`).
+  // its ids do not name the same atoms (`marksFollowAtoms`). A structure edit (a bond, chain, ring or
+  // template drawn onto existing atoms, by any route) then moves the marks of each atom that gained
+  // a bond clear of the new structure, each on its own atom (`clearElectronMarksOfNewBonds`).
   const prepareDocumentCommit = useCallback((nextDocument: ChemDraftDocument, undoLabel?: string,
     assertFinalDocument?: (document: ChemDraftDocument) => ChemDraftDocument | void, before?: ChemDraftDocument,
     chemistry?: CommitChemistryPolicy) => {
-    const normalized = normalizeCommittedDocument(before ? carryElectronMarksWithMovedAtoms(before, nextDocument, chemistry) : nextDocument);
+    const normalized = normalizeCommittedDocument(before ? committedMarksOfEdit(before, nextDocument, chemistry) : nextDocument);
     const present = assertFinalDocument?.(normalized) ?? normalized;
     claimDocumentUndoLabel(present, undoLabel ?? ownDocumentUndoLabel(nextDocument));
     return present;
@@ -5892,7 +5935,7 @@ export function MainWindow({
     const partialIds = new Set(partialSelections.map(selection => selection.objectId));
     const cleanupLabel = partialSelections.length ? "Clean Up Selection" : "Clean Up";
     const reportCleanupFailure = (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorStatusText(error);
       const refusal = /^(Clean Up:|Clean Up Selection:|Clean Up refused:|Clean Up could not check stereochemistry:)/.test(message);
       reportStatus(refusal ? message : `Clean up failed: ${message}`);
     };
@@ -6179,7 +6222,7 @@ export function MainWindow({
       stereoReference = state.stereoReference ?? spin3dStereoReference(flattenTarget, spin3dRdkit ?? await loadSpin3dRdkit());
     } catch (error) {
       if (spin3dSessionGenerationRef.current === sessionGeneration) {
-        reportSpin3dError(`Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`);
+        reportSpin3dError(`Cannot flatten this view: ${errorStatusText(error)}`);
       }
       return;
     }
@@ -6199,7 +6242,7 @@ export function MainWindow({
     } catch (error) {
       // A flatten guard (e.g. a stale atom reference) throws rather than silently committing
       // wrong stereo. Surface it as a clean refusal and keep the overlay alive for a retry.
-      reportSpin3dError(`Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`);
+      reportSpin3dError(`Cannot flatten this view: ${errorStatusText(error)}`);
       applySpin({ ...state, dragging: false, lastClient: undefined });
       return;
     }
@@ -6251,7 +6294,7 @@ export function MainWindow({
           // The exact document this commit installs: the design C hook lets it through while Spin is open.
           spinFlattenDocumentsRef.current.add(present);
         } catch (error) {
-          const message = `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`;
+          const message = `Cannot flatten this view: ${errorStatusText(error)}`;
           reportSpin3dError(message);
           throw new Error(message);
         }
@@ -6259,7 +6302,7 @@ export function MainWindow({
         // never commits: checked before the deferred write, not after it.
       }, undefined, () => spin3dSessionGenerationRef.current === sessionGeneration);
     } catch (error) {
-      reportSpin3dError(error instanceof Error ? error.message : String(error));
+      reportSpin3dError(errorStatusText(error));
     }
   }, [applySpin, cancelSpin3dSession, commitDocumentChangeWithPageFit, reportSpin3dError]);
 
@@ -6505,7 +6548,7 @@ export function MainWindow({
         if (spin3dRequestRef.current !== requestToken) return;
         spin3dPendingRef.current = undefined;
         commandSpan.fail(error);
-        setStatus(`Spin 3D couldn't verify stereochemistry: ${error instanceof Error ? error.message : String(error)}`);
+        setStatus(`Spin 3D couldn't verify stereochemistry: ${errorStatusText(error)}`);
         return;
       }
     } else {
@@ -6594,7 +6637,7 @@ export function MainWindow({
       spin3dPendingRef.current = undefined;
       molfileSpan.fail(error, { atomCount: molecule.atoms.length });
       commandSpan.fail(error);
-      setStatus(`3D spin unavailable: ${(error as Error).message}`);
+      setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
       return;
     }
     commandSpan.complete({ atomCount: molecule.atoms.length });
@@ -6672,7 +6715,7 @@ export function MainWindow({
       const rdkitUnavailable = conformer.warnings.find((warning) => warning.code === "rdkit.unavailable");
       setStatus(
         (rdkitUnavailable
-          ? `Spin 3D — ${rdkitUnavailable.message}`
+          ? `Spin 3D — ${withoutRawEngineWordingAfterChange(rdkitUnavailable.message)}`
           : "Spin 3D: drag the molecule to rotate · click outside to flatten · Esc to cancel") +
         (molfileWarnings.length ? ` — ${molfileWarnings.join(" ")}` : "")
       );
@@ -6770,7 +6813,7 @@ export function MainWindow({
           path,
           error: (error as Error).message
         });
-        setStatus(`3D spin unavailable: ${(error as Error).message}`);
+        setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
       }
     };
 
@@ -6804,7 +6847,7 @@ export function MainWindow({
               return;
             }
             setSpin3dGenerating(undefined);
-            setStatus(`Could not generate a 3D conformer: ${message}`);
+            setStatus(`Could not generate a 3D conformer: ${withoutRawEngineWording(message)}`);
           }
         }, { sessionId });
         spin3dPendingRef.current = { molecule, objectId, cancel };
@@ -7173,7 +7216,7 @@ export function MainWindow({
         );
         setStatus((changed ? "Rebuilt a clean 2D layout" : "Structure already matches the clean layout") + (warnings.length ? ` — ${[...new Set(warnings)].join(" ")}` : ""));
       } catch (error) {
-        setStatus(`3D cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+        setStatus(`3D cleanup failed: ${errorStatusText(error)}`);
       }
     })();
   }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit, selectedNativeMoleculePart]);
@@ -7513,7 +7556,7 @@ export function MainWindow({
       // Abandoned by a close: the close already put the window in order.
       if (startAbort.signal.aborted) return;
       setInteractive3dWorkspace((current) => current?.openId === openId ? undefined : current);
-      if (stillOpening()) setStatus(`Interactive 3D sidecar session failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (stillOpening()) setStatus(`Interactive 3D sidecar session failed: ${errorStatusText(error)}`);
     }
   }, [cancelInteractive3dDragScheduler, closeInteractive3dSession, pollInteractive3dSessionAfterOpen]);
 
@@ -8502,7 +8545,8 @@ export function MainWindow({
           if (unspecifiedStereoCount > 0 && unspecifiedStereoCount < stereoCount) stereoStatus += ` (${unspecifiedStereoCount} unspecified)`;
         }
       } catch (error) {
-        stereoWarnings.push(`Stereocenter counts unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        // The paste goes ahead: this note must not say that nothing was changed.
+        stereoWarnings.push(`Stereocenter counts unavailable: ${errorStatusTextAfterChange(error)}`);
       }
       terminal = terminalResult();
       if (terminal) return terminal;
@@ -8511,16 +8555,21 @@ export function MainWindow({
       resetPasteUiState();
       setPageFitPrompt(undefined);
       const pasteStatus = `Pasted SMILES structure — ${depiction.atoms.length} atoms${stereoStatus}`;
-      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
+      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []).map(withoutRawEngineWordingAfterChange), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
       return { outcome: "success" };
     } catch (error) {
       const terminal = terminalResult();
       if (terminal) return terminal;
-      const reason = error instanceof Error ? error.message : String(error);
-      if (reason.includes("the RDKit engine did not load:")) {
-        const detail = reason.slice(reason.indexOf("the structure could not be verified"));
-        return { outcome: "no-structure", reason: detail };
+      const rawReason = error instanceof Error ? error.message : String(error);
+      if (rawReason.includes("the RDKit engine did not load:")) {
+        const detail = rawReason.slice(rawReason.indexOf("the structure could not be verified"));
+        // The loader's own text can be the engine's raw wording; the user reads the plain part only.
+        return { outcome: "no-structure", reason: containsRawEngineWording(detail)
+          ? "the structure could not be verified because the RDKit engine did not load." : detail };
       }
+      // An engine error (typed, or carrying the engine's own wording) reads as its plain sentence and
+      // never as a fault of the pasted structure; an ordinary refusal keeps its wording.
+      const reason = errorStatusText(error);
       if ((error as { smilesChemistryRefusal?: boolean })?.smilesChemistryRefusal) return { outcome: "no-structure", reason };
       setStatus(reason.startsWith("SMILES paste refused:")
         ? reason : `Clipboard SMILES could not be placed: ${reason}`);
@@ -8933,12 +8982,16 @@ export function MainWindow({
     // The flush base, as Save writes it: a held, typed or hover preview is never copied. Open table and
     // repeat-label drafts are copied as Save writes them; one that fails validation is left out.
     const current = documentWithPrivateDrafts(interactionSessions.flushBaseDocument() ?? documentRef.current);
-    const writeText = async (text: string | undefined, label: string, warnings: readonly string[] = []) => {
+    const writeText = async (text: string | undefined, label: string, rawWarnings: readonly string[] = []) => {
+      // A warning that carries an engine failure's raw text says so in a plain sentence instead.
       if (!text) {
+        const warnings = rawWarnings.map(withoutRawEngineWording);
         setStatus(warnings.length ? warnings.join("; ") : `Nothing to copy as ${label}`);
         return;
       }
       const didWrite = await writeClipboardText(text);
+      // Text that rides a written copy must not say that nothing was changed.
+      const warnings = rawWarnings.map(didWrite ? withoutRawEngineWordingAfterChange : withoutRawEngineWording);
       // Lossy-copy warnings (dative bonds flattened, dummy-atom labels) ride the copy result so
       // the status bar never reports a silent success (AGENTS.md §6.7).
       const warningSuffix = warnings.length > 0 ? ` — ${warnings.join(" ")}` : "";
@@ -8951,8 +9004,8 @@ export function MainWindow({
         try {
           await writeText(await copyAsSmiles(current, warnings), "SMILES", warnings);
         } catch (error) {
-          const warningSuffix = warnings.length > 0 ? ` — ${warnings.join(" ")}` : "";
-          setStatus(`Copy as SMILES failed: ${error instanceof Error ? error.message : String(error)}${warningSuffix}`);
+          const warningSuffix = warnings.length > 0 ? ` — ${warnings.map(withoutRawEngineWording).join(" ")}` : "";
+          setStatus(`Copy as SMILES failed: ${errorStatusText(error)}${warningSuffix}`);
         }
         return;
       }
@@ -9020,7 +9073,7 @@ export function MainWindow({
           }
           await writeText(value, label, warnings);
         } catch (error) {
-          setStatus(`Copy as ${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+          setStatus(`Copy as ${label} failed: ${errorStatusText(error)}`);
         }
         return;
       }
@@ -13588,45 +13641,78 @@ export function MainWindow({
             setStatus("No selected structure");
             return;
           }
+          const publishValidationResult = (report: PluginPanelReport) => publishAnalysisWindow(
+            VALIDATION_RESULT_WINDOW_ID,
+            "Validation Result",
+            { kind: "report", report },
+            { open: true, focus: true, width: 500, height: 520 }
+          );
+          // Every exit that does not check this structure still replaces the window's result: an earlier
+          // structure's result must never stand for this one. Nothing is written to the drawing.
+          const showNotChecked = (reason: string, status: string) => {
+            setLastAnalysis(null);
+            publishValidationResult(validationNotCheckedReport(reason));
+            setStatus(status);
+          };
 
-          if (isNativeMoleculeGraph(molecule)) {
-            const nativeSmiles = tryNativeSingleBondGraphSmiles(molecule.atoms, molecule.bonds);
-            if ("refused" in nativeSmiles) {
-              setStatus(nativeSmiles.refused);
-              return;
+          // The refusals below run before the engine, on this structure as drawn; any error they throw
+          // (the native SMILES writer recursing on a very deep graph, say) is "not checked" too.
+          let refusal: string | undefined;
+          let validationInput: ReturnType<typeof validationFacingStructure> | undefined;
+          try {
+            if (isNativeMoleculeGraph(molecule)) {
+              const nativeSmiles = tryNativeSingleBondGraphSmiles(molecule.atoms, molecule.bonds);
+              if ("refused" in nativeSmiles) refusal = nativeSmiles.refused;
             }
+            // The live graph, expanded the way the Molecular Inspector reads it — never the stored
+            // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
+            // placeholder graph's formula over the drawing's (validationFacingStructure).
+            refusal ??= analysisFacingStructure(molecule, validatedDocument).refusalReason;
+            if (!refusal) validationInput = validationFacingStructure(molecule);
+          } catch (error) {
+            console.error("Validate could not prepare the selected structure.", error);
+            const reason = engineFailureSentence(error) ?? VALIDATION_NOT_PREPARED_SENTENCE;
+            showNotChecked(reason, reason);
+            return;
           }
-
-          // The chemistry adapter is the real RDKit engine now, so the WASM loader has to be
-          // registered before the first call. Dynamically imported for the same reason the SMILES
-          // paste path does it: `rdkitWasmLoader` inlines the 102 KB Emscripten glue, and neither it
-          // nor the 7.5 MB `.wasm` belongs in the static startup graph.
-          const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
-          registerRdkitWasmLoader();
-
-          // The live graph, expanded the way the Molecular Inspector reads it — never the stored
-          // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
-          // placeholder graph's formula over the drawing's (validationFacingStructure).
-          const bracketRefusal = analysisFacingStructure(molecule, validatedDocument).refusalReason;
-          if (bracketRefusal) { setStatus(bracketRefusal); return; }
-          const analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
+          if (refusal || !validationInput) {
+            showNotChecked(refusal ?? VALIDATION_NOT_PREPARED_SENTENCE, refusal ?? VALIDATION_NOT_PREPARED_SENTENCE);
+            return;
+          }
           // Same tab, same document, the same content (selection aside) and the same molecule selected.
           const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
             !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
             documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
             assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
+          let analysis: StructureAnalysisResult;
+          try {
+            // The chemistry adapter is the real RDKit engine now, so the WASM loader has to be
+            // registered before the first call. Dynamically imported for the same reason the SMILES
+            // paste path does it: `rdkitWasmLoader` inlines the 102 KB Emscripten glue, and neither it
+            // nor the 7.5 MB `.wasm` belongs in the static startup graph.
+            const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
+            registerRdkitWasmLoader();
+            analysis = await chemistryAdapter.analyzeStructure(validationInput);
+          } catch (error) {
+            // The engine failed, could not load, or refused the structure for size: this structure was
+            // not checked. One plain sentence, never "Invalid" and never the previous structure's result
+            // left standing in the window; nothing is written to the drawing or its history.
+            if (!mountedRef.current) return;
+            if (!validationResultStillCurrent(documentRef.current)) {
+              setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
+              return;
+            }
+            const reason = errorStatusText(error);
+            showNotChecked(reason, isEngineFailure(error) ? reason : `Validation unavailable: ${reason}`);
+            return;
+          }
           if (!mountedRef.current) return;
           if (!validationResultStillCurrent(documentRef.current)) {
             setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
             return;
           }
           setLastAnalysis(analysis);
-          publishAnalysisWindow(
-            VALIDATION_RESULT_WINDOW_ID,
-            "Validation Result",
-            { kind: "report", report: validationResultReport(analysis) },
-            { open: true, focus: true, width: 500, height: 520 }
-          );
+          publishValidationResult(validationResultReport(analysis));
 
           if (analysis.validation.valid) {
             const unspellableLabels = nativeMoleculeUnspellableLabels(molecule);
@@ -18049,7 +18135,7 @@ export function MainWindow({
       dragging: false
     };
     placementMachineRef.current = interactionReducer(initialInteractionState(), { type: "pointerDown", pointerId: event.pointerId, world: point, target: { kind: "empty" }, dragKind: "placement" });
-    replacePresentDocument(paintsOnPress ? placementDocument : startDocument);
+    replacePresentDocument(paintsOnPress ? nativePlacementPreviewDocument(placement.kind, startDocument, placementDocument) : startDocument);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -18441,14 +18527,26 @@ export function MainWindow({
     );
     drag.connectsForeignAtom = foreignTarget !== undefined;
     if (preview?.customLength) drag.freeformUnlocked = true;
-    setFreeformNativeBond(preview ? {
+    const bond = preview ? {
       objectId: molecule.id,
       atomId: preview.atomId,
       targetAtomId: preview.targetAtomId,
       newAtomPoint: preview.newAtomPoint,
       customLength: preview.customLength,
       lengthAngstrom: preview.lengthAngstrom
-    } : undefined);
+    } : undefined;
+    setFreeformNativeBond(bond);
+    // The marks where the release puts them: the release's own edit (`finishNativeBondDrag`, the same
+    // inputs) through the commit's own mark step. A page without marks does nothing more.
+    let marks: FreeformBondMarksPreview | undefined;
+    if (bond && page.objects.some(object => object.type === "electron-mark")) {
+      const release = nativeFreeformSingleBondToolAtPoint(selectDocumentObject(sourceDocument, drag.objectId), drag.objectId, drag.atomId,
+        point, { forceCustomLength: drag.freeformUnlocked || drag.connectsForeignAtom, bondStyle: drag.bondStyle,
+          bondOrder: drag.bondOrder, bondStereo: drag.bondStereo, placementAltKey: drag.altKey }).document;
+      const planned = committedMarksOfEdit(sourceDocument, release, structureEditChemistry("draw this bond"));
+      if (planned.pages[0] !== page && planned.pages[0]?.id === page.id) marks = { bond, source: sourceDocument, page: planned.pages[0] };
+    }
+    setFreeformBondMarksPreview(marks);
   }, []);
 
   const clearNativeBondDrag = useCallback((event: ObjectPointerEvent) => {
@@ -18456,6 +18554,7 @@ export function MainWindow({
     if (drag?.pointerId === event.pointerId) {
       nativeBondDragRef.current = null;
       setFreeformNativeBond(undefined);
+      setFreeformBondMarksPreview(undefined);
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
@@ -18570,7 +18669,7 @@ export function MainWindow({
 
   const previewNativePlacementDrag = useCallback((drag: NativePlacementDragState, point: ClientPoint) => {
     drag.latestPoint = point;
-    replacePresentDocument(nativePlacementDocumentFromDrag(drag, point));
+    replacePresentDocument(nativePlacementPreviewDocument(drag.kind, drag.startDocument, nativePlacementDocumentFromDrag(drag, point)));
   }, [nativePlacementDocumentFromDrag, replacePresentDocument]);
 
   const commitNativePlacementDrag = useCallback((drag: NativePlacementDragState, releasePoint: ClientPoint): boolean => {
@@ -25374,7 +25473,8 @@ export function MainWindow({
                   pageHeight={activePage.height}
                   pageWidth={activePage.width}
                   plan={pageSvgRenderPlan}
-                  page={plannedDisplayPage}
+                  // Hit catchers stay on the marks where they are; the plan paints a held Bond tool drag's planned marks.
+                  page={interactionDisplayPage}
                   documentPages={document.pages}
                   objectOverlayFragments={objectOverlayFragments}
                   objectTransformPreview={objectTransformPreview}
@@ -25609,7 +25709,7 @@ export function MainWindow({
                       object={moveArrowPreviewObjects?.get(object.id)?.object ?? object}
                       interactionBounds={moveArrowPreviewObjects?.get(object.id)?.interactionBounds ??
                         (object.type === "mechanism-arrow"
-                          ? documentObjectInteractionBounds(object, plannedDisplayPage.objects)
+                          ? documentObjectInteractionBounds(object, interactionDisplayPage.objects)
                           : undefined)}
                       layerIndex={layerIndex}
                       interactionLayer={interactionLayer}
