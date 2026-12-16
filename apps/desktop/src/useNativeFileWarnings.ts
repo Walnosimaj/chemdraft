@@ -4,6 +4,9 @@ import { currentWindowLogicalPosition, isDesktopRuntime } from "./window-manager
 import type { OpenWarningsReport, OpenWarningSelection } from "./openWarnings";
 import { createFileWarningsSession, fileWarningsSnapshot, routeFileWarningsAction } from "./fileWarningsProtocol";
 
+// Keep in sync with .status-message's line clamp in App.css.
+export const STATUS_MESSAGE_LINE_LIMIT = 3;
+
 export function useNativeFileWarnings(shown: boolean, tabId: string, reports: readonly OpenWarningsReport[], document: ChemDraftDocument,
   show: (selection: OpenWarningSelection, label: string) => void, close: () => void, error: (message: string) => void) {
   const current = useRef({ reports, document, show, close, error, tabId });
@@ -24,6 +27,9 @@ export function useNativeFileWarnings(shown: boolean, tabId: string, reports: re
     const button = window.document.querySelector<HTMLElement>("[data-open-warnings-button]");
     const bounds = button?.getBoundingClientRect();
     const rowBounds = window.document.querySelector<HTMLElement>("[data-status-row]")?.getBoundingClientRect();
+    const anchorY = rowBounds && bounds
+      ? Math.min(rowBounds.top, rowBounds.bottom - STATUS_MESSAGE_LINE_LIMIT * bounds.height)
+      : rowBounds?.top ?? bounds?.top ?? window.innerHeight;
     const focus = window.document.activeElement === button;
     const fail = (reason: unknown) => {
       if (disposed) return;
@@ -36,7 +42,7 @@ export function useNativeFileWarnings(shown: boolean, tabId: string, reports: re
     void currentWindowLogicalPosition("inner").then(origin => {
       if (disposed) return;
       if (!origin) throw new Error("Document position is unavailable");
-      const active = createFileWarningsSession(snapshot.current!, { x: origin.x + (bounds?.left ?? 8), y: origin.y + (rowBounds?.top ?? bounds?.top ?? window.innerHeight) }, focus,
+      const active = createFileWarningsSession(snapshot.current!, { x: origin.x + (bounds?.left ?? 8), y: origin.y + anchorY }, focus,
         action => {
           if (disposed || current.current.tabId !== tabId || !snapshot.current || opening.current !== sessionId) return;
           if (action.kind === "unavailable") {

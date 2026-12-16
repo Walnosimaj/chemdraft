@@ -6,7 +6,7 @@ import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { FileWarningsAction, FileWarningsSnapshot } from "./fileWarningsProtocol";
 import type { OpenWarningsReport } from "./openWarnings";
-import { useNativeFileWarnings } from "./useNativeFileWarnings";
+import { STATUS_MESSAGE_LINE_LIMIT, useNativeFileWarnings } from "./useNativeFileWarnings";
 import { OpenWarningsList } from "./OpenWarningsList";
 
 const native = vi.hoisted(() => ({ desktop: true, invoke: vi.fn(async (_command: string, _args?: unknown) => {}) }));
@@ -34,22 +34,49 @@ function opening(index = 0) {
   };
 }
 
-it.each([true, false])("anchors above the status row when present (row present: %s)", async hasRow => {
+it.each([20, 40, 58, 80])("anchors above a status row of height %i", async height => {
   const button = document.createElement("button");
   button.dataset.openWarningsButton = "";
-  button.getBoundingClientRect = () => ({ left: 8, top: 777 }) as DOMRect;
+  button.getBoundingClientRect = () => ({ left: 8, top: 780, height: 20 }) as DOMRect;
   const row = document.createElement("div");
   row.dataset.statusRow = "";
-  row.getBoundingClientRect = () => ({ top: 751 }) as DOMRect;
-  if (hasRow) document.body.append(row);
+  row.getBoundingClientRect = () => ({ top: 800 - height, bottom: 800 }) as DOMRect;
+  document.body.append(row);
   document.body.append(button);
   try {
     await act(async () => root.render(<Harness />));
-    expect(opening().anchor).toEqual({ x: 108, y: hasRow ? 951 : 977 });
+    expect(opening().anchor).toEqual({ x: 108, y: 200 + (height > 60 ? 800 - height : 740) });
+    if (height === 58) expect(opening().anchor.y).toBeLessThan(200 + 800 - height);
   } finally {
     button.remove();
     row.remove();
   }
+});
+
+it.each([[false, true, 977], [true, false, 951], [false, false, 200 + window.innerHeight]])(
+  "keeps fallback anchors (row: %s, button: %s)", async (hasRow, hasButton, y) => {
+    const button = document.createElement("button");
+    button.dataset.openWarningsButton = "";
+    button.getBoundingClientRect = () => ({ left: 8, top: 777, height: 20 }) as DOMRect;
+    const row = document.createElement("div");
+    row.dataset.statusRow = "";
+    row.getBoundingClientRect = () => ({ top: 751, bottom: 800 }) as DOMRect;
+    if (hasRow) document.body.append(row);
+    if (hasButton) document.body.append(button);
+    try {
+      await act(async () => root.render(<Harness />));
+      expect(opening().anchor).toEqual({ x: 108, y });
+    } finally {
+      button.remove();
+      row.remove();
+    }
+  },
+);
+
+it("keeps the status line limit in sync with CSS", () => {
+  const css = readFileSync("apps/desktop/src/App.css", "utf8");
+  const rule = css.match(/\.status-message\s*\{([^}]*)\}/)?.[1];
+  expect(rule).toMatch(new RegExp(`-webkit-line-clamp:\\s*${STATUS_MESSAGE_LINE_LIMIT}\\s*;`));
 });
 
 it("routes live Show actions to the owner, rejects an old tab session, and closes on its toggle", async () => {

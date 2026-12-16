@@ -6411,6 +6411,7 @@ textarea:focus-visible,
   pointer-events: auto;
   display: -webkit-box;
   -webkit-box-orient: vertical;
+  /* Keep in sync with STATUS_MESSAGE_LINE_LIMIT in useNativeFileWarnings.ts. */
   -webkit-line-clamp: 3;
   white-space: normal;
   overflow-wrap: anywhere;
