@@ -12,7 +12,6 @@ pub(super) enum Kind {
 #[derive(Debug, PartialEq, Eq)]
 enum TypeHint {
     Utility,
-    Tooltip,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -24,12 +23,12 @@ struct Policy {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_policy(kind: Kind, native_wayland: bool) -> Policy {
+fn linux_policy(kind: Kind) -> Policy {
     Policy {
-        // Keep the Wayland tooltip a transient toplevel. The compositor places it without
-        // a popup grab or global anchor.
+        // KWin is suspected, not proven, to have stacked the X11 Tooltip-hinted tooltip behind
+        // the palettes, so use Utility on X11 too. Keep the Wayland tooltip a transient toplevel;
+        // the compositor places it without a popup grab or global anchor.
         hint: match kind {
-            Kind::Tooltip if !native_wayland => TypeHint::Tooltip,
             Kind::Toolbar | Kind::Popover | Kind::Tooltip | Kind::FileWarnings => TypeHint::Utility,
         },
         skip_taskbar: true,
@@ -55,17 +54,16 @@ pub(super) fn uses_native_wayland<R: Runtime>(_app: &AppHandle<R>) -> Result<boo
 pub(super) fn prepare<R: Runtime>(
     window: &WebviewWindow<R>,
     kind: Kind,
-    native_wayland: bool,
+    _native_wayland: bool,
 ) -> Result<(), String> {
     let target = window.clone();
     let prepared = super::run_on_main_thread_blocking(window, move || {
         use gtk::{gdk::WindowTypeHint, prelude::GtkWindowExt};
 
         let native = target.gtk_window().map_err(|error| error.to_string())?;
-        let policy = linux_policy(kind, native_wayland);
+        let policy = linux_policy(kind);
         native.set_type_hint(match policy.hint {
             TypeHint::Utility => WindowTypeHint::Utility,
-            TypeHint::Tooltip => WindowTypeHint::Tooltip,
         });
         native.set_skip_taskbar_hint(policy.skip_taskbar);
         native.set_skip_pager_hint(policy.skip_pager);
@@ -644,11 +642,12 @@ mod tests {
         for (kind, x11_hint) in [
             (Kind::Toolbar, TypeHint::Utility),
             (Kind::Popover, TypeHint::Utility),
-            (Kind::Tooltip, TypeHint::Tooltip),
+            // The old X11 Tooltip expectation was the suspected KWin stacking fault being fixed.
+            (Kind::Tooltip, TypeHint::Utility),
             (Kind::FileWarnings, TypeHint::Utility),
         ] {
-            let x11 = linux_policy(kind, false);
-            let wayland = linux_policy(kind, true);
+            let x11 = linux_policy(kind);
+            let wayland = linux_policy(kind);
             assert_eq!(x11.hint, x11_hint);
             assert_eq!(wayland.hint, TypeHint::Utility);
             for policy in [x11, wayland] {
