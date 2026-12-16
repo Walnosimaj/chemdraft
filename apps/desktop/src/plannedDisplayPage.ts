@@ -18,7 +18,8 @@ export function planDisplayPage(
     const preview = labelPreview.document.pages[0].objects.find(object => object.id === target.objectId);
     if (source?.type === "molecule" && preview?.type === "molecule" &&
         !source.atoms.some(atom => atom.id === target.atomId)) {
-      result = { ...page, objects: page.objects.map(object => object.id === source.id ? preview : object) };
+      const planned = new Map(labelPreview.document.pages[0].objects.map(object => [object.id, object]));
+      result = { ...page, objects: page.objects.map(object => object.id === source.id || object.type === "electron-mark" ? planned.get(object.id) ?? object : object) };
     }
   }
   if (!doubleBondPreview) return result;

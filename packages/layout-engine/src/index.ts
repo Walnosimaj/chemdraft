@@ -4768,6 +4768,80 @@ function electronMarkChargeScorer(
   return placed => chargeCenters.reduce((sum, center) => sum + Math.min(1, distance(placed, center) / (bondLength * 1.5)), 0);
 }
 
+/** Clear marks covered by atoms, labels and bonds added to the graph. */
+export function electronMarksClearingNewNeighbors(
+  before: MoleculeObject, after: MoleculeObject, atomId: string,
+  objects: readonly DocumentObject[], pageWidth: number, pageHeight: number
+): ElectronMarkObject[] {
+  const marks = objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark" &&
+    object.anchor.kind === "atom" && object.anchor.objectId === before.id && object.anchor.atomId === atomId);
+  if (!marks.length) return [];
+  const oldIds = new Set(before.atoms.map(atom => atom.id));
+  const added = after.atoms.filter(atom => !oldIds.has(atom.id));
+  if (!added.length) return [];
+  const addedIds = new Set(added.map(atom => atom.id));
+  const bonds = after.bonds.filter(bond => addedIds.has(bond.fromAtomId) || addedIds.has(bond.toAtomId));
+  const labels = planMoleculeAtomLabels(after).filter(plan => addedIds.has(plan.atom.id)).map(plan => {
+    const glyph = atomLabelGlyphBounds(plan);
+    const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => transformPointForObject(after, {
+      x: plan.anchor.x + glyph.x + u! * glyph.width, y: plan.anchor.y + glyph.y + v! * glyph.height
+    }));
+    return { left: Math.min(...corners.map(p => p.x)), right: Math.max(...corners.map(p => p.x)),
+      top: Math.min(...corners.map(p => p.y)), bottom: Math.max(...corners.map(p => p.y)) };
+  });
+  const frame = (mark: ElectronMarkObject) => {
+    const center = electronMarkCenter(mark), half = electronMarkFrameHalfExtents(mark);
+    return { left: center.x - half.halfWidth, right: center.x + half.halfWidth,
+      top: center.y - half.halfHeight, bottom: center.y + half.halfHeight };
+  };
+  const intersects = (a: ReturnType<typeof frame>, b: ReturnType<typeof frame>) =>
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  const segmentHits = (box: ReturnType<typeof frame>, a: LayoutPoint, b: LayoutPoint) => {
+    let lo = 0, hi = 1;
+    for (const [start, delta, min, max] of [[a.x, b.x - a.x, box.left - 1, box.right + 1], [a.y, b.y - a.y, box.top - 1, box.bottom + 1]]) {
+      if (Math.abs(delta!) < 1e-10) { if (start! < min! || start! > max!) return false; continue; }
+      const t1 = (min! - start!) / delta!, t2 = (max! - start!) / delta!;
+      lo = Math.max(lo, Math.min(t1, t2)); hi = Math.min(hi, Math.max(t1, t2));
+      if (lo > hi) return false;
+    }
+    return true;
+  };
+  const covered = (mark: ElectronMarkObject) => {
+    const box = frame(mark);
+    if (labels.some(label => intersects(box, label))) return true;
+    if (added.some(atom => { const p = transformPointForObject(after, atom); return p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom; })) return true;
+    return bonds.some(bond => {
+      const a = after.atoms.find(atom => atom.id === bond.fromAtomId), b = after.atoms.find(atom => atom.id === bond.toAtomId);
+      return a && b && segmentHits(box, transformPointForObject(after, a), transformPointForObject(after, b));
+    });
+  };
+  let working = [...objects];
+  const moved: ElectronMarkObject[] = [];
+  for (const mark of marks) {
+    if (!covered(mark)) continue;
+    const others = working.filter((object): object is ElectronMarkObject => object.type === "electron-mark" && object.id !== mark.id);
+    const candidates: { center: LayoutPoint; rotation: number }[] = [];
+    if (mark.markKind !== "lone-pair") {
+      const center = nativeChargePlacementPointForAtom(after, atomId, working, pageWidth, pageHeight, mark);
+      if (center) candidates.push({ center, rotation: mark.rotation });
+    }
+    const without = working.filter(object => object.id !== mark.id);
+    for (let i = -1; i < 24; i++) {
+      const plan = lonePairPlacementPlanForAtom(after, atomId, without, pageWidth, pageHeight, i < 0 ? undefined : i * Math.PI / 12);
+      if (plan) candidates.push({ center: plan.center, rotation: mark.markKind === "lone-pair" ? plan.rotation : mark.rotation });
+    }
+    for (const candidate of candidates) {
+      const next = { ...mark, x: candidate.center.x - mark.width / 2, y: candidate.center.y - mark.height / 2, rotation: candidate.rotation };
+      const box = frame(next);
+      if (box.left < 0 || box.top < 0 || box.right > pageWidth || box.bottom > pageHeight || covered(next) || others.some(other => intersects(box, frame(other)))) continue;
+      moved.push(next);
+      working = working.map(object => object.id === mark.id ? next : object);
+      break;
+    }
+  }
+  return moved;
+}
+
 /** The atom tool and import use the same open bond-growth slot and label-placement policy.
  * Keep this module independent of container decoders so importers can reuse it directly.
  * `objects` is the page's object list, or an index of it (the same point, read in less time). */

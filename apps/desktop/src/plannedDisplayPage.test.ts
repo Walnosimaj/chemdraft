@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MoleculeObject } from "@chemdraft/chem-core";
-import { applyNativeAtomElementTarget, commitNativeAtomLabelTarget, createPhase4Document, insertNativeTemplateMolecule, insertNativeTextObject } from "./documentWorkflow";
+import { applyChargeToolAtNativeAtom, applyNativeAtomElementTarget, commitNativeAtomLabelTarget, createPhase4Document, insertNativeTemplateMolecule, insertNativeTextObject } from "./documentWorkflow";
 import { planDisplayPage } from "./plannedDisplayPage";
 
 function fixture() {
@@ -14,6 +14,16 @@ function fixture() {
 }
 
 describe("display page identity", () => {
+  it("shows a relocated mark in the attachment preview", () => {
+    const { document, target } = fixture();
+    const marked = applyChargeToolAtNativeAtom(document, 1, target);
+    const page = marked.pages[0];
+    const oldMark = page.objects.find(object => object.type === "electron-mark")!;
+    const preview = commitNativeAtomLabelTarget(marked, target, "OMe", { literal: true });
+    const newMark = preview.document.pages[0].objects.find(object => object.id === oldMark.id)!;
+    expect(newMark).not.toEqual(oldMark);
+    expect(planDisplayPage(page, preview).objects.find(object => object.id === oldMark.id)).toEqual(newMark);
+  });
   it("returns the exact page with no edit or double-bond hover", () => {
     const { page } = fixture();
     expect(planDisplayPage(page)).toBe(page);

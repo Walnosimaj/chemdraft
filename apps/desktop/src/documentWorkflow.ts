@@ -1,6 +1,6 @@
 import { bondDrawingToolCommandId } from "./bondToolCommands";
 import { canvasFontFallback } from "./canvasHandwritingFont";
-import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
+import { electronMarksClearingNewNeighbors, lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
@@ -9623,6 +9623,11 @@ export function applySingleBondToolAtNativeAtom(
   return nativeSingleBondHotkeyAtAtomTarget(document, target, plan).document;
 }
 
+function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number], molecule: MoleculeObject, next: MoleculeObject, atomId: string): DocumentPatch[] {
+  return electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height)
+    .map(mark => ({ op: "updateObject", objectId: mark.id, changes: { x: mark.x, y: mark.y, rotation: mark.rotation } }));
+}
+
 /** The hotkey outcome, with the existing placement decision and its refusal reason. */
 export function nativeSingleBondHotkeyAtAtomTarget(
   document: ChemDraftDocument,
@@ -9671,6 +9676,7 @@ export function nativeSingleBondHotkeyAtAtomTarget(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: extended },
+      ...newNeighborMarkPatches(page, molecule, extended, target.atomId),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9736,7 +9742,8 @@ function nativeMoleculePatched(
   document: ChemDraftDocument,
   page: ChemDraftDocument["pages"][number],
   molecule: MoleculeObject,
-  next: MoleculeObject | undefined
+  next: MoleculeObject | undefined,
+  sourceAtomId?: string
 ): ChemDraftDocument {
   if (!next) {
     return document;
@@ -9745,6 +9752,7 @@ function nativeMoleculePatched(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: next },
+      ...(sourceAtomId ? newNeighborMarkPatches(page, molecule, next, sourceAtomId) : []),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9820,7 +9828,7 @@ export function nativeAtomSproutHotkeyTarget(
         ? nativeBondWithOrderAndDisplay(grown, bond, "double")
         : bond
     );
-    return { document: nativeMoleculePatched(document, page, molecule, refreshNativeSingleBondGraph(grown, grown.atoms, bonds)) };
+    return { document: nativeMoleculePatched(document, page, molecule, refreshNativeSingleBondGraph(grown, grown.atoms, bonds), target.atomId) };
   }
 
   if (kind === "gemDimethyl") {
@@ -9854,7 +9862,7 @@ export function nativeAtomSproutHotkeyTarget(
       : second;
     // Plan the complete fragment before the single patch; geometry failure rolls it all back.
     return grown
-      ? { document: nativeMoleculePatched(document, page, molecule, grown) }
+      ? { document: nativeMoleculePatched(document, page, molecule, grown, target.atomId) }
       : { document, refusal: nativeSproutFailureReason(second, branchAtomId) };
   }
 
@@ -9971,7 +9979,7 @@ function nativeSproutPatched(
   next: MoleculeObject | undefined
 ): NativeAtomSproutHotkeyResult {
   return next
-    ? { document: nativeMoleculePatched(document, page, molecule, next) }
+    ? { document: nativeMoleculePatched(document, page, molecule, next, atomId) }
     : { document, refusal: nativeSproutFailureReason(molecule, atomId) };
 }
 
@@ -11872,7 +11880,7 @@ export function commitNativeAtomLabelTarget(
     return relabel(declined);
   }
   return {
-    document: applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: nextMolecule }, { now: phase4Timestamp }),
+    document: applyPatches(document, [{ op: "updateObject", objectId: molecule.id, changes: nextMolecule }, ...newNeighborMarkPatches(page, molecule, nextMolecule, atom.id)], { now: phase4Timestamp }),
     target: { ...target, kind: "atom", atomId: newAtom.id },
     message: `Attached ${normalized} as a substituent: ${normalized} ${decision.reason === "generic" ? "is a one-bond placeholder" : "takes one bond"} and this atom already has ${decision.bondCount}`
   };
