@@ -18,10 +18,11 @@
 //! back within [`KEEP_PERIOD`] whenever an answer already in flight undoes it.
 //!
 //! A drag that leaves the page into a window on top of it (a file manager, or one of ChemDraft's
-//! floating toolbars) is not a miss. A drag ended over the page when ordinary pointer input reaches
-//! the page after its last position, before its leave or within [`RETURN_WINDOW`] after it; pointer
-//! events do not reach the page while a drag is in progress. On native Wayland, pass-through also
-//! lets a pending leave or toolbar crossing from the current unfinished drag report at any age.
+//! floating toolbars) is not a miss. Ordinary pointer input reaching the page after a drag's last
+//! position, before its leave or within [`RETURN_WINDOW`] after it is treated as a miss; pointer
+//! events do not reach the page while a drag is in progress. Nothing identifies the drag in that
+//! input, so eligibility is only a time test. On native Wayland, pass-through also lets a pending
+//! leave or toolbar crossing recorded while the drag was being watched report at any age.
 //! On X11/XWayland a settle timer also reports an interior leave of a drag that was never accepted
 //! (it could not have been dropped) and left within [`UNACCEPTED_WINDOW`] of its last position, and
 //! of an accepted drag whose answer was not COPY at the leave (that release was refused); an
@@ -39,9 +40,10 @@
 //! can land. A state-owned timer restores their input shapes after the destination has been absent
 //! for [`PASS_THROUGH_ABSENCE`] or no qualifying file motion has arrived for
 //! [`PASS_THROUGH_INACTIVITY`], even if every drag, pointer and focus signal is lost. Only the
-//! inactivity restore retains late-report eligibility: with no newer file motion, the drag either
-//! ended here or remains here. Observed absence, a drop, pointer input or document destruction ends
-//! that eligibility too.
+//! inactivity restore retains late-report eligibility, and only for records made while pass-through
+//! was on. After that restore the drag may have gone elsewhere, so later records use
+//! [`RETURN_WINDOW`]. Observed absence, a drop, pointer input or document destruction ends that
+//! eligibility too.
 
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
@@ -77,7 +79,8 @@ const PASS_THROUGH_PERIOD: Duration = Duration::from_millis(50);
 const PASS_THROUGH_ABSENCE: Duration = Duration::from_millis(150);
 /// Restore even if a compositor abandons the offer without clearing GDK's destination. Every
 /// qualifying file motion restarts this limit, including one received while pass-through is on.
-/// This restore alone keeps late-report eligibility until the next motion or definite ending.
+/// This restore alone keeps late-report eligibility for records made no later than it, until the
+/// next motion or definite ending.
 const PASS_THROUGH_INACTIVITY: Duration = Duration::from_millis(3000);
 
 /// Process-wide because a drag can cross palettes belonging to different document windows.
@@ -88,6 +91,8 @@ struct PassThrough {
     /// When this pass-through opened. Inactivity retains it for late reporting; other closes
     /// clear it.
     opened_at: Option<Instant>,
+    /// When inactivity stopped watching the drag; later records get only the return window.
+    restored_at: Option<Instant>,
     no_destination_since: Option<Instant>,
     last_motion: Option<Instant>,
     polls: u64,
@@ -116,6 +121,7 @@ impl PassThrough {
         }
         self.on = true;
         self.opened_at = Some(now);
+        self.restored_at = None;
         self.polls = 0;
         self.last_poll = None;
         self.max_poll_gap = Duration::ZERO;
@@ -144,6 +150,7 @@ impl PassThrough {
     /// inactivity restore. Advancing a live generation stops its old timer.
     fn close(&mut self) -> Option<u64> {
         self.opened_at = None;
+        self.restored_at = None;
         if !self.on {
             return None;
         }
@@ -153,6 +160,12 @@ impl PassThrough {
     /// The start of this unfinished pass-through, retained only across an inactivity restore.
     fn late_since(&self) -> Option<Instant> {
         self.opened_at
+    }
+
+    /// Records from pass-through opening through an inactivity restore may report at any age.
+    fn late_window(&self) -> Option<(Instant, Option<Instant>)> {
+        self.late_since()
+            .map(|opened_at| (opened_at, self.restored_at))
     }
 
     /// Poll diagnostics only: no restore or reporting decision reads these values.
@@ -183,6 +196,7 @@ impl PassThrough {
             .last_motion
             .is_some_and(|last| now.saturating_duration_since(last) >= PASS_THROUGH_INACTIVITY)
         {
+            self.restored_at = Some(now);
             return PassThroughTick::Restore(self.restore(), "inactivity");
         }
         if destination {
@@ -505,15 +519,24 @@ impl<D: PartialEq> DropWatch<D> {
     /// Ordinary pointer input on the page. While a drag is over the page it is remembered and
     /// reported at that drag's leave. Otherwise a miss (once) when a file drag left the page or
     /// crossed a toolbar a moment ago, which only happens when the drag ended here without a drop.
-    /// During native-Wayland pass-through (including after its inactivity restore), a record from
-    /// `late_since` onward remains eligible at any age. Other-window crossings stay time-limited.
-    fn pointer_returned(&mut self, now: Instant, late_since: Option<Instant>) -> Option<Miss> {
+    /// A record made during native-Wayland pass-through remains eligible at any age, including
+    /// after its inactivity restore. Later records use the return window, as do other-window
+    /// crossings.
+    fn pointer_returned(
+        &mut self,
+        now: Instant,
+        late_window: Option<(Instant, Option<Instant>)>,
+    ) -> Option<Miss> {
         if let Some(over) = &mut self.over {
             over.pointer.get_or_insert(now);
             return None;
         }
         let recent = |at: Instant| now.saturating_duration_since(at) <= RETURN_WINDOW;
-        let late = |at: Instant| late_since.is_some_and(|since| at >= since);
+        let late = |at: Instant| {
+            late_window.is_some_and(|(opened_at, restored_at)| {
+                at >= opened_at && restored_at.is_none_or(|restored_at| at <= restored_at)
+            })
+        };
         let left = self
             .pending
             .take()
@@ -613,6 +636,7 @@ mod gtk_side {
                 on: false,
                 generation: 0,
                 opened_at: None,
+                restored_at: None,
                 no_destination_since: None,
                 last_motion: None,
                 polls: 0,
@@ -645,8 +669,8 @@ mod gtk_side {
         apply_palettes(false, generation, reason);
     }
 
-    pub(super) fn late_since() -> Option<Instant> {
-        PASS_THROUGH.with(|state| state.borrow().late_since())
+    pub(super) fn late_window() -> Option<(Instant, Option<Instant>)> {
+        PASS_THROUGH.with(|state| state.borrow().late_window())
     }
 
     pub(super) fn close(reason: &'static str) {
@@ -1128,11 +1152,11 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         // Pointer input does not reach the page during a drag: while one is over the page this
         // means it ended here (reported at its leave), otherwise it may follow a drag's leave.
         let returned = Rc::new(move |signal: &str| {
-            let late_since = gtk_side::late_since();
+            let late_window = gtk_side::late_window();
             gtk_side::close("page-pointer");
             let (miss, remembered) = {
                 let mut watch = state.watch.borrow_mut();
-                let miss = watch.pointer_returned(Instant::now(), late_since);
+                let miss = watch.pointer_returned(Instant::now(), late_window);
                 (miss, watch.pointer_remembered())
             };
             if trace_enabled {
@@ -1322,9 +1346,9 @@ mod tests {
         state: &mut PassThrough,
         now: Instant,
     ) -> Option<Miss> {
-        let late_since = state.late_since();
+        let late_window = state.late_window();
         let _ = state.close();
-        watch.pointer_returned(now, late_since)
+        watch.pointer_returned(now, late_window)
     }
 
     fn tick_with_null_destination_and_no_signals(
@@ -1541,9 +1565,11 @@ mod tests {
             state.tick(generation, true, start + ms(3000)),
             PassThroughTick::Restore(generation + 1, "inactivity")
         );
+        assert_eq!(state.late_window(), Some((start, Some(start + ms(3000)))));
         let reopened = state.file_motion(Backend::Wayland, true, start + ms(3100));
         assert!(reopened.is_some_and(|next| next > generation + 1));
         assert!(state.new_window_pass_through());
+        assert_eq!(state.late_window(), Some((start + ms(3100), None)));
         assert_eq!(
             state.tick(generation, true, start + ms(3150)),
             PassThroughTick::Stop
@@ -1666,6 +1692,7 @@ mod tests {
         assert!(state.close().is_some());
         assert!(!state.new_window_pass_through());
         assert_eq!(state.late_since(), None);
+        assert_eq!(state.late_window(), None);
     }
 
     fn replay_recorded_silent_loss(with_polls: bool) {
@@ -1758,6 +1785,51 @@ mod tests {
             page_pointer(&mut watch, &mut state, start + ms(10_100)),
             None
         );
+    }
+
+    #[test]
+    fn leave_after_inactivity_restore_uses_only_return_window() {
+        for (pointer_at, expected) in [(3600, Some(Miss::EndedHere)), (10_000, None)] {
+            let start = Instant::now();
+            let (mut state, generation) = open_pass_through_at(start);
+            let mut watch = DropWatch::new(Backend::Wayland);
+            over_page(&mut watch, 1, false, start);
+            assert_eq!(
+                state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
+                PassThroughTick::Restore(generation + 1, "inactivity")
+            );
+            let _ = watch.leave(&1, false, false, start + ms(3500));
+            assert_eq!(
+                page_pointer(&mut watch, &mut state, start + ms(pointer_at)),
+                expected,
+                "pointer at {pointer_at} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_crossing_after_inactivity_restore_uses_only_return_window() {
+        for (pointer_at, expected) in [
+            (3600, Some(Miss::CrossedWindow(CrossedWindow::Toolbar))),
+            (10_000, None),
+        ] {
+            let start = Instant::now();
+            let (mut state, generation) = open_pass_through_at(start);
+            let mut watch = DropWatch::new(Backend::Wayland);
+            over_page(&mut watch, 1, false, start);
+            let _ = watch.leave(&1, false, false, start + ms(2));
+            assert_eq!(
+                state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
+                PassThroughTick::Restore(generation + 1, "inactivity")
+            );
+            watch.toolbar_reached();
+            watch.toolbar_left(CrossedWindow::Toolbar, start + ms(3500));
+            assert_eq!(
+                page_pointer(&mut watch, &mut state, start + ms(pointer_at)),
+                expected,
+                "pointer at {pointer_at} ms"
+            );
+        }
     }
 
     #[test]
