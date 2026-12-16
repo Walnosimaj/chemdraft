@@ -39,7 +39,7 @@ function marked(template: "benzene" | "cyclohexane" | "cyclopentane", index: num
   const seeded = insertNativeTemplateMolecule(createPhase4Document(), { x: 300, y: 300 }, template);
   const molecule = moleculesOf(seeded)[0]!;
   const target = { objectId: molecule.id, kind: "atom" as const, atomId: molecule.atoms[index]!.id, distanceToPointer: 0 };
-  const document = selectDocumentObjects(applyChargeToolAtNativeAtom(seeded, kind === "charge" ? 1 : { kind }, target),
+  const document = selectDocumentObjects(normalizeCommittedDocument(applyChargeToolAtNativeAtom(seeded, kind === "charge" ? 1 : { kind }, target)),
     seeded.pages[0].id, [molecule.id]);
   const mark = document.pages[0].objects.find((object): object is ElectronMarkObject => object.type === "electron-mark")!;
   return { document, molecule, target, mark };
@@ -62,7 +62,7 @@ function apply(route: Route, fixture: ReturnType<typeof marked>): ChemDraftDocum
   return prepare(document, applyNativeTemplatePlacementPlan(document, plan!));
 }
 
-/** Distance from the mark's centre to its own atom and to the nearest other atom on the page. */
+/** Distance from the mark's center to its own atom and to the nearest other atom on the page. */
 function distances(document: ChemDraftDocument, markId: string, owner: { objectId: string; atomId: string }) {
   const c = center(markById(document, markId));
   let own = Infinity, other = Infinity;
@@ -98,27 +98,47 @@ function expectKeptOnOwnAtom(result: ChemDraftDocument, fixture: ReturnType<type
 const routes: Route[] = ["OMe", "hotkey", "bond tool", "fuse first bond", "fuse second bond"];
 const rings = [["benzene", 6], ["cyclohexane", 6], ["cyclopentane", 5]] as const;
 const matrix = rings.flatMap(([template, size]) =>
-  routes.flatMap(route => Array.from({ length: size }, (_, index) => [template, index, route] as const)));
+  routes.filter(route => template !== "benzene" || route !== "OMe")
+    .flatMap(route => Array.from({ length: size }, (_, index) => [template, index, route] as const)));
 
 describe("a moved mark keeps the largest lead", () => {
   it.each(matrix)("%s atom %i, + then %s", (template, index, route) => {
     const fixture = marked(template, index);
-    expectKeptOnOwnAtom(apply(route, fixture), fixture);
+    const result = apply(route, fixture);
+    expect(moleculesOf(result)[0]!.atoms.length).toBeGreaterThan(fixture.molecule.atoms.length);
+    expectKeptOnOwnAtom(result, fixture);
   });
 
-  it.each(["radical-dot", "lone-pair"] as const)("benzene, every atom and route, with a %s", kind => {
-    for (const route of routes) {
-      for (let index = 0; index < 6; index++) {
-        const fixture = marked("benzene", index, kind);
-        expectKeptOnOwnAtom(apply(route, fixture), fixture);
+  it("benzene OMe relabels the charged atom without adding atoms or moving its mark", () => {
+    for (let index = 0; index < 6; index++) {
+      const fixture = marked("benzene", index);
+      const result = apply("OMe", fixture);
+      expect(moleculesOf(result)[0]!.atoms).toHaveLength(6);
+      expect(center(markById(result, fixture.mark.id))).toEqual(center(fixture.mark));
+      for (const atom of moleculesOf(result)[0]!.atoms) {
+        expect(atom.formalCharge ?? 0).toBe(atom.id === fixture.target.atomId ? 1 : 0);
       }
     }
   });
 
-  it("benzene OMe puts the sign at 22 px from its own atom at all six positions, never nearer a neighbour", () => {
+  it.each(["radical-dot", "lone-pair"] as const)("benzene, every atom and applicable route, with a %s", kind => {
+    for (const route of routes) {
+      // OMe relabels the radical-bearing benzene atom instead of adding atoms.
+      if (kind === "radical-dot" && route === "OMe") continue;
+      for (let index = 0; index < 6; index++) {
+        const fixture = marked("benzene", index, kind);
+        const result = apply(route, fixture);
+        expect(moleculesOf(result)[0]!.atoms.length).toBeGreaterThan(fixture.molecule.atoms.length);
+        expectKeptOnOwnAtom(result, fixture);
+      }
+    }
+  });
+
+  it("benzene Bond tool moves the sign to a 22 px tie at all six positions", () => {
     for (let index = 0; index < 6; index++) {
       const fixture = marked("benzene", index);
-      const result = apply("OMe", fixture);
+      const result = apply("bond tool", fixture);
+      expect(center(markById(result, fixture.mark.id))).not.toEqual(center(fixture.mark));
       const { own, other } = distances(result, fixture.mark.id, { objectId: fixture.molecule.id, atomId: fixture.target.atomId });
       expect(own).toBeCloseTo(22, 1);
       expect(other).toBeCloseTo(22, 1);
@@ -128,11 +148,15 @@ describe("a moved mark keeps the largest lead", () => {
   it("stores the owner at a tie, and it survives an unrelated edit and a save and reopen", () => {
     const fixture = marked("benzene", 3);
     const owner = { objectId: fixture.molecule.id, atomId: fixture.target.atomId };
-    const result = apply("OMe", fixture);
+    const result = apply("bond tool", fixture);
+    expect(center(markById(result, fixture.mark.id))).not.toEqual(center(fixture.mark));
+    const tie = distances(result, fixture.mark.id, owner);
+    expect(tie.own).toBeCloseTo(22, 1);
+    expect(tie.other).toBeCloseTo(22, 1);
     const moved = markById(result, fixture.mark.id);
     expect(moved.anchor).toEqual({ kind: "atom", ...owner });
     expect(moved.atomAssociation).toBe("explicit");
-    // The neighbour the spot ties with gets a label.
+    // The neighbor the spot ties with gets a label.
     const c = center(moved);
     const molecule = moleculesOf(result)[0]!;
     const own = distance(c, atomPoint(molecule, owner.atomId));
@@ -152,7 +176,11 @@ describe("a moved mark keeps the largest lead", () => {
 
   it("a mark it stored the owner of is dragged by hand as before", () => {
     const fixture = marked("benzene", 0);
-    const pinned = apply("OMe", fixture);
+    const pinned = apply("bond tool", fixture);
+    expect(center(markById(pinned, fixture.mark.id))).not.toEqual(center(fixture.mark));
+    const tie = distances(pinned, fixture.mark.id, { objectId: fixture.molecule.id, atomId: fixture.target.atomId });
+    expect(tie.own).toBeCloseTo(22, 1);
+    expect(tie.other).toBeCloseTo(22, 1);
     expect(markById(pinned, fixture.mark.id).atomAssociation).toBe("explicit");
     // The same placement without the stored owner, as the mark was before this change.
     const unpinned = { ...pinned, pages: [{ ...pinned.pages[0], objects: pinned.pages[0].objects.map(object =>
