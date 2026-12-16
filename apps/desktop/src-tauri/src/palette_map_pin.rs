@@ -31,6 +31,17 @@
 //! VM, 1.2.3: Main pinned at -143,159 was clamped to 0,159 after a 1.5-s pin had expired, and
 //! 0,159 was saved).
 //!
+//! A move ChemDraft makes with a new frame size (a content fit) is not done until the window has
+//! that size. Until a judged frame has it, for at most [`SIZE_SETTLE_WAIT`], a report at a
+//! superseded target or its clamp is that target's, not the new one's, whatever the new target's
+//! clamp at the old size would say; the pin lives at least that long. At relaunch the Main toolbar
+//! saved at -279,300 on a 1680-px area is built at its registry's width, which fits, so creation
+//! moves it to 0,300; its first content fit sends it back to -279,300 at 1959 px. A report of
+//! 0,300 still measured at the creation width is the clamp of -279,300 at that width, whose rail
+//! is off screen, so it dropped the pin and 0,300 was saved over the user's spot. The time limit
+//! keeps a window manager that never grants the width from holding back moves for good; a move
+//! anywhere else, or a grip drag, is the user's as before.
+//!
 //! A palette shown again after a dialog at its reachable pre-hide position is a dialog-restore pin
 //! ([`MapPins::mark_dialog_restore`]). A window manager may place such a palette anywhere as it maps
 //! it (centered, cascaded), not only at the clamp, and may do so after an earlier placement was
@@ -67,6 +78,11 @@ const EXPIRED_PIN_MEMORY: Duration = Duration::from_secs(10);
 const MAX_CORRECTIONS: u8 = 2;
 /// Pixels of slack for a window manager rounding a position.
 const TOLERANCE: i32 = 2;
+/// How long after ChemDraft moves a pinned palette with a new frame size a report at a superseded
+/// target, measured at another size, still counts as that target's ([`Pin::settling`]). GTK and the
+/// window manager acknowledge a resize in a round trip, but a busy main thread can hand ChemDraft a
+/// Moved event over a second late ([`PIN_DURATION`]).
+const SIZE_SETTLE_WAIT: Duration = Duration::from_secs(3);
 /// How often a palette just shown again is looked at for a frame already at its pin's clamp.
 /// Only Linux waits for the map on the GTK main loop.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -83,6 +99,14 @@ type Pixels = (i32, i32);
 struct SupersededTarget {
     position: Pixels,
     sizes: Vec<Pixels>,
+}
+
+/// The outer frame size ChemDraft asked for as it moved a pinned palette, until a judged frame has it
+/// or `until` passes ([`Pin::settling`]).
+#[derive(Debug, Clone, Copy)]
+struct Settling {
+    size: Pixels,
+    until: Instant,
 }
 
 /// A palette closed while pinned, or while it held a late clamp: the position saved for it, and
@@ -157,6 +181,17 @@ pub(crate) enum MovedDecision {
     Unreachable((i32, i32)),
 }
 
+impl MovedDecision {
+    /// Whether the Moved event so judged must not be saved as the user's position: the window
+    /// manager's placement, or a move still on its way to a target ChemDraft has since replaced.
+    pub(crate) fn withholds_save(self) -> bool {
+        matches!(
+            self,
+            Self::Reassert(_) | Self::Hold(_) | Self::Superseded | Self::LateClamp(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pin {
     position: (i32, i32),
@@ -182,6 +217,10 @@ struct Pin {
     /// A dialog-restore pin ([`MapPins::mark_dialog_restore`]): any unexplained position is the
     /// map's placement, and the pin stays after a move back lands.
     restore: bool,
+    /// The frame size ChemDraft's last move asked for, while no judged frame has had it: a report
+    /// at a superseded target measured at another size is still on its way to that target
+    /// ([`Pin::unsettled`]).
+    settling: Option<Settling>,
 }
 
 /// A pin that expired by itself: its target, when it expired, every outer frame size the target
@@ -309,17 +348,17 @@ impl Pin {
         }
     }
 
-    fn spot(&self, position: (i32, i32), layout: &Layout<'_>) -> Spot {
-        let clamp = std::iter::once(layout.size)
-            .chain(self.sizes.iter().copied())
-            .any(|size| is_clamp_of(self.position, size, position, layout.work_areas));
-        if clamp {
-            return Spot::Clamp;
-        }
-        if near(position, self.position) {
-            return Spot::Target;
-        }
-        let superseded = self.superseded.iter().any(|old| {
+    /// Whether the frame does not yet have the size ChemDraft's last move asked for, within
+    /// [`SIZE_SETTLE_WAIT`] of that move.
+    fn unsettled(&self, size: Pixels, now: Instant) -> bool {
+        self.settling
+            .is_some_and(|settling| settling.size != size && now < settling.until)
+    }
+
+    /// Whether `position` is a superseded target, or that target's clamp with a frame it had (with
+    /// the current frame when none was known).
+    fn at_superseded(&self, position: (i32, i32), layout: &Layout<'_>) -> bool {
+        self.superseded.iter().any(|old| {
             if near(position, old.position) {
                 return true;
             }
@@ -329,8 +368,28 @@ impl Pin {
             old.sizes
                 .iter()
                 .any(|size| is_clamp_of(old.position, *size, position, layout.work_areas))
-        });
-        if superseded {
+        })
+    }
+
+    fn spot(&self, position: (i32, i32), layout: &Layout<'_>, now: Instant) -> Spot {
+        // Measured before the frame has the size ChemDraft moved it with: a report at a superseded
+        // target is that target's, even where it is also the new target's clamp at the old size.
+        if self.unsettled(layout.size, now)
+            && !near(position, self.position)
+            && self.at_superseded(position, layout)
+        {
+            return Spot::Superseded;
+        }
+        let clamp = std::iter::once(layout.size)
+            .chain(self.sizes.iter().copied())
+            .any(|size| is_clamp_of(self.position, size, position, layout.work_areas));
+        if clamp {
+            return Spot::Clamp;
+        }
+        if near(position, self.position) {
+            return Spot::Target;
+        }
+        if self.at_superseded(position, layout) {
             Spot::Superseded
         } else {
             Spot::Elsewhere
@@ -386,6 +445,7 @@ impl MapPins {
             answered: None,
             superseded: Vec::new(),
             restore: false,
+            settling: None,
         };
         if let Some(size) = size {
             pin.record_size(size);
@@ -398,6 +458,9 @@ impl MapPins {
     /// superseded, with every frame size it had: a correction or clamp still on its way to it is
     /// ignored, and the new target gets its own moves back. Every target keeps its own sizes, so a
     /// target replaced before any Moved event reached it is still judged with its own frames.
+    /// Until a judged frame has `size`, for at most [`SIZE_SETTLE_WAIT`], a report at a superseded
+    /// target measured at another size is that target's ([`Pin::unsettled`]), and the pin lives at
+    /// least that long.
     pub(crate) fn moved_by_chemdraft(
         &mut self,
         label: &str,
@@ -422,6 +485,13 @@ impl MapPins {
                 });
                 pin.corrections = 0;
                 pin.answered = None;
+                pin.settling = size.map(|size| Settling {
+                    size,
+                    until: now + SIZE_SETTLE_WAIT,
+                });
+                if size.is_some() {
+                    pin.until = pin.until.max(now + SIZE_SETTLE_WAIT);
+                }
             } else if let Some(size) = size {
                 pin.record_size(size);
             }
@@ -584,7 +654,7 @@ impl MapPins {
         };
         match (live, layout) {
             (Some(live), Some(layout)) => {
-                let spot = pin.spot(live, layout);
+                let spot = pin.spot(live, layout, now);
                 let keep_live = if pin.restore {
                     spot != Spot::Target && !(layout.title_reachable)(pin.position)
                 } else {
@@ -612,7 +682,7 @@ impl MapPins {
     ) -> Option<(i32, i32)> {
         self.prune(now);
         let pin = self.pins.get_mut(label)?;
-        let placement = match pin.spot(live, layout) {
+        let placement = match pin.spot(live, layout, now) {
             Spot::Clamp => true,
             Spot::Elsewhere => pin.restore,
             Spot::Target | Spot::Superseded => false,
@@ -710,7 +780,14 @@ impl MapPins {
             return self.moved_after_expiry(label, position, layout);
         };
         let target = pin.position;
-        match pin.spot(position, layout) {
+        if pin
+            .settling
+            .is_some_and(|settling| settling.size == layout.size || now >= settling.until)
+        {
+            // The frame has the size ChemDraft asked for (or the wait is over): judged as usual.
+            pin.settling = None;
+        }
+        match pin.spot(position, layout, now) {
             Spot::Target => {
                 pin.record_size(layout.size);
                 if pin.restore {

@@ -12113,6 +12113,29 @@ fn toolset_is_resizable(toolset_id: &str) -> bool {
     )
 }
 
+/// A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame: its
+/// creation events must not overwrite the saved one (B9). `to` and `to_size` are the physical frame
+/// it is built with. Windows: record_windows_creation_fit.
+#[cfg(any(not(windows), test))]
+fn record_creation_fit(
+    memory: &mut toolset_fit::ToolsetFitMemory,
+    label: &str,
+    to: (i32, i32),
+    to_size: (u32, u32),
+    scale: f64,
+) {
+    memory.record(
+        label,
+        toolset_fit::FittedFrame {
+            from: to,
+            to,
+            from_size: to_size,
+            to_size,
+            tolerance: toolset_fit::tolerance(scale),
+        },
+    );
+}
+
 fn ensure_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
     toolset_id: &str,
@@ -12192,23 +12215,6 @@ fn ensure_toolset_window<R: Runtime>(
             TOOLSET_DOCUMENT_CHROME_GAP,
         )
     });
-    // A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame:
-    // its creation events must not overwrite the saved one (B9). Windows: record_windows_creation_fit.
-    #[cfg(not(windows))]
-    let record_creation_fit = |to: (i32, i32), to_size: (u32, u32), scale: f64| {
-        toolset_fit::with_memory(|memory| {
-            memory.record(
-                &label,
-                toolset_fit::FittedFrame {
-                    from: to,
-                    to,
-                    from_size: to_size,
-                    to_size,
-                    tolerance: toolset_fit::tolerance(scale),
-                },
-            )
-        });
-    };
     #[cfg(not(windows))]
     let (position, width, height) = {
         let (position, width, height, adjusted) =
@@ -12217,7 +12223,15 @@ fn ensure_toolset_window<R: Runtime>(
             let scale = scale_at_logical_point(app, position.x, position.y);
             let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
             let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-            record_creation_fit((to.x, to.y), (to_size.width, to_size.height), scale);
+            toolset_fit::with_memory(|memory| {
+                record_creation_fit(
+                    memory,
+                    &label,
+                    (to.x, to.y),
+                    (to_size.width, to_size.height),
+                    scale,
+                )
+            });
         }
         (position, width, height)
     };
@@ -12978,7 +12992,13 @@ fn clamp_toolset_frame<R: Runtime>(
     // the frame the palette has (a recovery) or is built with (a creation, before its content fit
     // gives it its real width; a fit then returns it to its saved spot, B9).
     let reach = WidePaletteReach::current();
-    let area = toolset_work_area_for_origin(position, width, reach, &areas).unwrap_or_else(|| {
+    let area = toolset_work_area_for_origin(
+        position,
+        width,
+        toolset_monitor_choice_reach(resizable, reach),
+        &areas,
+    )
+    .unwrap_or_else(|| {
         let primary = monitor_query::primary_monitor(app).ok().flatten();
         monitor_logical_work_area(primary.as_ref().unwrap_or(&monitors[0]))
     });
@@ -13203,6 +13223,19 @@ fn saved_state_with_queued_position(
     state.y = Some(queued.y);
     state.position_scale = queued.scale;
     Some(state)
+}
+
+/// The wide-palette setting a clamp chooses a palette's monitor with
+/// ([`toolset_work_area_for_origin`]): `reach` for a fixed palette, the grip-rail rule alone for a
+/// resizable inspector, which is never judged by the exception (its whole frame is kept inside the
+/// work area), so its monitor is chosen as before the exception existed.
+#[cfg(any(not(windows), test))]
+fn toolset_monitor_choice_reach(resizable: bool, reach: WidePaletteReach) -> WidePaletteReach {
+    if resizable {
+        WidePaletteReach::RailOnly
+    } else {
+        reach
+    }
 }
 
 /// The logical work area of the monitor a palette at `position`, `width` points wide, belongs to:
@@ -14103,13 +14136,9 @@ impl PalettePinFrame {
     }
 
     /// The restore's grip-rail test (toolset_grip_rail_reachable) on the monitors as they are now,
-    /// with the platform's wide-palette exception ([`WidePaletteReach`]) judged at the frame the
-    /// palette has now. Pins exist only on Linux X11, which reports physical pixels and draws
+    /// with the wide-palette exception's setting `reach` ([`WidePaletteReach`]) judged at the frame
+    /// the palette has now. Pins exist only on Linux X11, which reports physical pixels and draws
     /// palettes with no frame outside their client area.
-    fn grip_rail_reachable(&self, target: (i32, i32)) -> bool {
-        self.reachable_with(target, WidePaletteReach::current())
-    }
-
     fn reachable_with(&self, target: (i32, i32), reach: WidePaletteReach) -> bool {
         self.monitor_areas.iter().any(|area| {
             toolset_reachable_in_physical_work_area(
@@ -14122,8 +14151,18 @@ impl PalettePinFrame {
         })
     }
 
+    /// Judge with this platform's setting of the wide-palette exception.
     fn judge<T>(&self, task: impl FnOnce(&palette_map_pin::Layout<'_>) -> T) -> T {
-        let title_reachable = |target: (i32, i32)| self.grip_rail_reachable(target);
+        self.judge_with(WidePaletteReach::current(), task)
+    }
+
+    /// [`Self::judge`] with the wide-palette setting `reach` (tests judge Linux's on any host).
+    fn judge_with<T>(
+        &self,
+        reach: WidePaletteReach,
+        task: impl FnOnce(&palette_map_pin::Layout<'_>) -> T,
+    ) -> T {
+        let title_reachable = |target: (i32, i32)| self.reachable_with(target, reach);
         task(&palette_map_pin::Layout {
             size: self.size,
             work_areas: &self.work_areas,
@@ -14390,7 +14429,6 @@ fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
                      expired-ago={ago:?} handled-as-usual"
                 ));
             }
-            false
         }
         palette_map_pin::MovedDecision::LateClamp(pin) => {
             if let Some((_, ago)) = expired {
@@ -14399,13 +14437,11 @@ fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
                      expired-ago={ago:?} not-saved late-clamp"
                 ));
             }
-            true
         }
         palette_map_pin::MovedDecision::AtPin => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager at={position:?} at-pin"
             ));
-            false
         }
         palette_map_pin::MovedDecision::Reassert(pin) => {
             let sent = utility_window::move_mapped(window, pin);
@@ -14413,35 +14449,32 @@ fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
                 "map label={label} path=window-manager moved={position:?} -> {pin:?} \
                  not-saved move-back={sent:?}"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Hold(pin) => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager moved={position:?} pin={pin:?} \
                  not-saved move-back-exhausted"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Superseded => {
             palette_frame_log(format_args!(
                 "map label={label} path=superseded moved={position:?} not-saved"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Moved => {
             palette_frame_log(format_args!(
                 "map label={label} path=user-move moved={position:?} pin-ended"
             ));
-            false
         }
         palette_map_pin::MovedDecision::Unreachable(pin) => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager moved={position:?} pin={pin:?} \
                  pin-dropped=title-unreachable"
             ));
-            false
         }
     }
+    // Not saved: the window manager's placement, or a move on its way to a superseded target.
+    decision.withholds_save()
 }
 
 /// Whether enough of a palette's grip rail (the close control at its top and the grip below it)
@@ -18495,50 +18528,250 @@ mod tests {
         assert_eq!(fit.placement.position, (0, 0));
     }
 
+    /// The Main toolbar's first frame, in CSS px: what the toolbar registry gives it
+    /// (toolsets.ts `initialToolsetWindowSize`), read from palette-sizing.dom.test.ts, which checks
+    /// that function against the real registry. ensure_toolset_window builds the palette at it.
+    fn registry_main_frame() -> (f64, f64) {
+        let test = include_str!("../../src/window-manager/palette-sizing.dom.test.ts");
+        let call = test
+            .find("initialToolsetWindowSize(main, getToolsetItemGroups(main.id))")
+            .expect("the vitest computes Main's registry frame");
+        let rest = &test[call..];
+        let checked = &rest[rest
+            .find("expect(initial).toEqual({")
+            .expect("the vitest checks Main's registry frame")..];
+        let number = |key: &str| -> f64 {
+            let from = checked.find(key).expect("a registry dimension") + key.len();
+            checked[from..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|digits| digits.parse().ok())
+                .expect("a whole number of CSS px")
+        };
+        (number("width:"), number("height:"))
+    }
+
+    /// The pin frame ([`PalettePinFrame`]) on the VM at 150% (GTK scale 1) while the palette's
+    /// outer frame measures `size`.
+    fn wide_vm_pin_frame(size: (i32, i32)) -> PalettePinFrame {
+        PalettePinFrame {
+            size,
+            scale: 1.0,
+            monitor_areas: vec![tauri::PhysicalRect {
+                position: tauri::PhysicalPosition::new(0, 0),
+                size: tauri::PhysicalSize::new(1680, 981),
+            }],
+            work_areas: vec![palette_map_pin::WorkArea {
+                x: 0,
+                y: 0,
+                width: 1680,
+                height: 981,
+            }],
+        }
+    }
+
+    /// The relaunch on the VM up to the first content fit, as ensure_toolset_window and
+    /// resize_toolset_window run it, with the wide-palette setting `reach`: returns the pins, the
+    /// fit memory, the fit, the frame the palette was built with and the one the fit asked for.
+    fn relaunch_wide_main(
+        saved: (i32, i32),
+        reach: WidePaletteReach,
+        now: std::time::Instant,
+    ) -> (
+        palette_map_pin::MapPins,
+        toolset_fit::ToolsetFitMemory,
+        ToolsetContentFit,
+        (i32, i32),
+        (i32, i32),
+    ) {
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let registry = registry_main_frame();
+        // Creation: built at the registry's frame, which fits the 1680-px area, so the grip-rail
+        // clamp moves the saved x = -279 to 0 and records the move as a creation fit.
+        let (created, _) = wide_clamp(
+            f64::from(saved.0),
+            f64::from(saved.1),
+            registry,
+            WIDE_VM_AREA,
+            reach,
+        );
+        assert_eq!(created, (0.0, f64::from(saved.1)));
+        let built = tauri::LogicalPosition::new(created.0, created.1).to_physical::<i32>(1.0);
+        let built = (built.x, built.y);
+        let built_size = tauri::LogicalSize::new(registry.0, registry.1).to_physical::<u32>(1.0);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        record_creation_fit(
+            &mut memory,
+            &label,
+            built,
+            (built_size.width, built_size.height),
+            1.0,
+        );
+        let creation_frame = creation_pin_frame(registry, 1.0);
+        let mut pins = palette_map_pin::MapPins::default();
+        pins.pin(&label, built, Some(creation_frame), now);
+        // The first look after the map sees it at its creation spot: nothing to move back.
+        let mut looks = palette_map_pin::AfterMapLooks::default();
+        assert!(!pins.mapped_look(&label, built, &mut looks, now));
+        // The page's first content fit, from the frame the palette was built with.
+        let live = (built_size.width, built_size.height);
+        let fit = wide_main_fit(&mut memory, built, live, Some(saved), reach);
+        let fitted_outer = palette_map_pin::outer_size_for_inner(live, live, fit.placement.size);
+        if fit.placement.position != built {
+            pins.moved_by_chemdraft(&label, fit.placement.position, Some(fitted_outer), now);
+        } else {
+            pins.resized_by_chemdraft(&label, fitted_outer, now);
+        }
+        (pins, memory, fit, creation_frame, fitted_outer)
+    }
+
+    /// One Moved event of the relaunched Main toolbar, at `position` while its frame measures
+    /// `size`, as the toolset event handler takes it on Linux: the map pin first
+    /// (palette_moved_by_map), then the fit memory. Returns the pin's decision and the position
+    /// saved, if any.
+    fn relaunch_moved(
+        pins: &mut palette_map_pin::MapPins,
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        position: (i32, i32),
+        size: (i32, i32),
+        now: std::time::Instant,
+    ) -> (palette_map_pin::MovedDecision, Option<(i32, i32)>) {
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let decision = wide_vm_pin_frame(size)
+            .judge_with(WidePaletteReach::VisibleWidth, |layout| {
+                pins.moved(&label, position, layout, now)
+            });
+        let saved = (!decision.withholds_save()
+            && memory.moved(&label, position) != toolset_fit::FitEventDecision::Skip)
+            .then_some(position);
+        (decision, saved)
+    }
+
     #[test]
     fn a_relaunch_keeps_a_wide_toolbars_saved_spot_until_its_content_fit_gives_its_real_width() {
-        // Launch order (ensure_toolset_window, then the page's first resize_toolset_window):
-        // 1. The palette is built at the manifest's 1138 x 128, which fits the 1680-px area, so the
-        //    grip-rail clamp moves the saved x = -279 to 0 and records the move as a creation fit
-        //    (record_creation_fit): never saved, the saved spot stays in toolbar-state.json.
-        // 2. The first content fit of a fitted palette starts from the saved spot, at the real
-        //    width 1959, where the exception keeps it (B9: back where the user left it).
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
         let saved = (-279, 300);
-        for reach in BOTH_REACHES {
-            let (created, _) = wide_clamp(-279.0, 300.0, (1138.0, 128.0), WIDE_VM_AREA, reach);
-            assert_eq!(created, (0.0, 300.0));
-            let label = toolset_window_label(MAIN_TOOLSET_ID);
-            let mut memory = toolset_fit::ToolsetFitMemory::default();
-            memory.record(
-                &label,
-                toolset_fit::FittedFrame {
-                    from: (0, 300),
-                    to: (0, 300),
-                    from_size: (1138, 128),
-                    to_size: (1138, 128),
-                    tolerance: toolset_fit::tolerance(1.0),
-                },
-            );
-            let fit = wide_main_fit(&mut memory, (0, 300), (1138, 128), Some(saved), reach);
-            assert_eq!(fit.source, saved);
-            if reach == WidePaletteReach::VisibleWidth {
-                assert_eq!(fit.placement.position, saved);
-                // Back at the user's frame: the fit memory is done, so later events are theirs.
-                assert!(!memory.is_fitted(&label));
-                // A dialog then judges the frame the palette has now (restore keeps it), and so
-                // does a reopen's recovery and the next content fit, which starts from its live spot.
-                assert_eq!(
-                    wide_clamp(-279.0, 300.0, (1959.0, 90.0), WIDE_VM_AREA, reach).0,
-                    (-279.0, 300.0)
-                );
-                let next = wide_main_fit(&mut memory, saved, WIDE_MAIN, Some(saved), reach);
-                assert_eq!(next.placement.position, saved);
-            } else {
-                // Today: still at the left edge, and still remembered as a fit.
-                assert_eq!(fit.placement.position, (0, 300));
-                assert!(memory.is_fitted(&label));
-            }
-        }
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+
+        // macOS and Windows (rail only): the fit leaves it at the left edge, still a fit.
+        let (_, memory, fit, _, _) = relaunch_wide_main(saved, WidePaletteReach::RailOnly, start);
+        assert_eq!(fit.source, saved);
+        assert_eq!(fit.placement.position, (0, 300));
+        assert!(memory.is_fitted(&label));
+
+        // Linux: the first content fit returns it to the saved spot at its real width (B9) and the
+        // fit memory is done; GTK has not acknowledged the new frame yet.
+        let relaunch = || relaunch_wide_main(saved, WidePaletteReach::VisibleWidth, start);
+        let (_, memory, fit, created, real) = relaunch();
+        assert_eq!(fit.source, saved);
+        assert_eq!(fit.placement.position, saved);
+        assert!(!memory.is_fitted(&label));
+        assert_eq!(real, (WIDE_MAIN.0 as i32, WIDE_MAIN.1 as i32));
+        // Built at the registry's frame: it fits the area, which is why creation moved it.
+        assert!(created.0 < 1680);
+        let edge = (0, 300);
+
+        // Move before resize: the creation spot, still reported at the creation width (where it is
+        // also the clamp of -279 at that width, whose rail is off screen), then the saved spot,
+        // then KWin pushing the real frame to 0 once the width has arrived.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(10)),
+            (Superseded, None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, created, ms(20)),
+            (AtPin, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(30)),
+            (Superseded, None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(40)),
+            (Reassert(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(50)),
+            (AtPin, Some(saved))
+        );
+
+        // Resize before move: the creation spot reported at the real width is KWin's push of the
+        // saved spot, moved back; then the move lands.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(10)),
+            (Reassert(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(20)),
+            (AtPin, Some(saved))
+        );
+
+        // Both in one configure, then KWin pushing it to 0: moved back, and a stale report at the
+        // creation width after the width was seen is judged as usual (moved back, not saved).
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(10)),
+            (AtPin, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(20)),
+            (Reassert(saved), None)
+        );
+
+        // No event at all: a look at the frame still at the creation spot sends no move back, and
+        // a hide or close keeps the saved spot.
+        let (mut pins, mut memory, ..) = relaunch();
+        let frame = wide_vm_pin_frame(created);
+        let (due, kept) = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            (
+                pins.correction_due(&label, edge, layout, ms(100)),
+                pins.position_to_keep(&label, Some(edge), Some(layout), ms(100)),
+            )
+        });
+        assert_eq!(due, None);
+        assert_eq!(kept, Some(saved));
+        // A stale report long after, but before the width wait is over, is still held back.
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(2_900)),
+            (Superseded, None)
+        );
+
+        // A move the user really makes meanwhile, at the creation width, is saved.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, (500, 300), created, ms(10)),
+            (Moved, Some((500, 300)))
+        );
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, (0, 420), created, ms(10)),
+            (Moved, Some((0, 420)))
+        );
+
+        // A window manager that never grants the width holds back the creation spot only for the
+        // wait: a later report there is judged as usual, so a move there is the user's again.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(3_001)),
+            (Unreachable(saved), Some(edge))
+        );
+
+        // Then the next content fit, from the saved spot, keeps it there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let next = wide_main_fit(
+            &mut memory,
+            saved,
+            WIDE_MAIN,
+            Some(saved),
+            WidePaletteReach::VisibleWidth,
+        );
+        assert_eq!(next.placement.position, saved);
     }
 
     #[test]
@@ -18571,8 +18804,47 @@ mod tests {
         }
         // The live judge uses this platform's setting.
         assert_eq!(
-            main.grip_rail_reachable((-279, 300)),
+            main.judge(|layout| (layout.title_reachable)((-279, 300))),
             WidePaletteReach::current() == WidePaletteReach::VisibleWidth
+        );
+    }
+
+    #[test]
+    fn a_resizable_inspector_chooses_its_monitor_by_its_grip_rail_alone() {
+        // A 1100-pt inspector at (960, 850): below the 1280 x 800 primary and left of the 900 x
+        // 1440 secondary at x = 1280, on neither monitor's bounds and with its rail on neither.
+        let primary = ScreenRect::new(0.0, 0.0, 1280.0, 800.0);
+        let secondary = ScreenRect::new(1280.0, 0.0, 900.0, 1440.0);
+        let monitors = [(primary, primary), (secondary, secondary)];
+        let position = ToolsetWindowPosition { x: 960.0, y: 850.0 };
+        for reach in BOTH_REACHES {
+            // No monitor found, so clamp_toolset_frame falls back to the primary, as before the
+            // wide-palette exception.
+            assert_eq!(
+                toolset_work_area_for_origin(
+                    position,
+                    1100.0,
+                    toolset_monitor_choice_reach(true, reach),
+                    &monitors
+                ),
+                None,
+                "{reach:?}"
+            );
+        }
+        // A fixed palette as wide is judged by the exception on Linux: 780 pt of it lie on the
+        // narrower secondary.
+        assert_eq!(
+            toolset_work_area_for_origin(
+                position,
+                1100.0,
+                toolset_monitor_choice_reach(false, WidePaletteReach::VisibleWidth),
+                &monitors
+            ),
+            Some(secondary)
+        );
+        assert_eq!(
+            toolset_monitor_choice_reach(false, WidePaletteReach::RailOnly),
+            WidePaletteReach::RailOnly
         );
     }
 
