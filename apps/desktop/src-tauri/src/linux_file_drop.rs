@@ -18,20 +18,18 @@
 //! back within [`KEEP_PERIOD`] whenever an answer already in flight undoes it.
 //!
 //! A drag that leaves the page into a window on top of it (a file manager, or one of ChemDraft's
-//! floating toolbars) is not a miss. Ordinary pointer input reaching the page after a drag's last
-//! position, before its leave or within [`RETURN_WINDOW`] after it is treated as a miss; pointer
-//! events do not reach the page while a drag is in progress. Nothing identifies the drag in that
-//! input, so eligibility is only a time test. On native Wayland, pass-through also lets a pending
-//! leave or toolbar crossing recorded while the drag was being watched report at any age.
-//! On X11/XWayland a settle timer also reports an interior leave of a drag that was never accepted
-//! (it could not have been dropped) and left within [`UNACCEPTED_WINDOW`] of its last position, and
-//! of an accepted drag whose answer was not COPY at the leave (that release was refused); an
-//! accepted drag that still held COPY and left with no pointer input moved out. Before a drag is
-//! accepted the page normally gets only one position (KWin sends the next one only after an
-//! answer); it is usually, not always, where and when the drag entered (on the VM one came about
-//! 500 ms after the pointer reached the page). A never-accepted drag that leaves later than that
-//! window is reported by pointer input alone: the window decides only whether the timer may speak,
-//! not where the drag went. Native Wayland has no missed-drop settle timer.
+//! floating toolbars) is not a miss. A drag ended over the page when ordinary pointer input reaches
+//! the page after its last position, before its leave or within [`RETURN_WINDOW`] after it; pointer
+//! events do not reach the page while a drag is in progress. On X11/XWayland a settle timer also
+//! reports an interior leave of a drag that was never accepted (it could not have been dropped) and
+//! left within [`UNACCEPTED_WINDOW`] of its last position, and of an accepted drag whose answer was
+//! not COPY at the leave (that release was refused); an accepted drag that still held COPY and left
+//! with no pointer input moved out. Before a drag is accepted the page normally gets only one
+//! position (KWin sends the next one only after an answer); it is usually, not always, where and
+//! when the drag entered (on the VM one came about 500 ms after the pointer reached the page). A
+//! never-accepted drag that leaves later than that window is reported by pointer input alone: the
+//! window decides only whether the timer may speak, not where the drag went. Native Wayland has no
+//! missed-drop settle timer.
 //! A file drag that reaches one of our other webviews cancels a pending miss, and one that crossed
 //! such a webview and then ended over the page with no drop is reported when the pointer comes
 //! back. Ordinary pointer input on such a webview means the drag ended there, so it forgets the
@@ -39,11 +37,7 @@
 //! external file drag has pass-through on, so the page keeps its accepted drag and a fast crossing
 //! can land. A state-owned timer restores their input shapes after the destination has been absent
 //! for [`PASS_THROUGH_ABSENCE`] or no qualifying file motion has arrived for
-//! [`PASS_THROUGH_INACTIVITY`], even if every drag, pointer and focus signal is lost. Only the
-//! inactivity restore retains late-report eligibility, and only for records made while pass-through
-//! was on. After that restore the drag may have gone elsewhere, so later records use
-//! [`RETURN_WINDOW`]. Observed absence, a drop, pointer input or document destruction ends that
-//! eligibility too.
+//! [`PASS_THROUGH_INACTIVITY`], even if every drag, pointer and focus signal is lost.
 
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
@@ -74,13 +68,11 @@ const KEEP_PERIOD: Duration = Duration::from_millis(5);
 /// While native-Wayland palettes are input-transparent, poll the drag destination this often.
 const PASS_THROUGH_PERIOD: Duration = Duration::from_millis(50);
 /// With pass-through on, toolbars are not drag destinations. A destination absent this long means
-/// the drag is outside ChemDraft; its first motion back reopens pass-through and ends late-report
-/// eligibility.
+/// the drag is outside ChemDraft; its first motion back reopens pass-through. Miss reporting keeps
+/// its independent, longer [`RETURN_WINDOW`].
 const PASS_THROUGH_ABSENCE: Duration = Duration::from_millis(150);
 /// Restore even if a compositor abandons the offer without clearing GDK's destination. Every
 /// qualifying file motion restarts this limit, including one received while pass-through is on.
-/// This restore alone keeps late-report eligibility for records made no later than it, until the
-/// next motion or definite ending.
 const PASS_THROUGH_INACTIVITY: Duration = Duration::from_millis(3000);
 
 /// Process-wide because a drag can cross palettes belonging to different document windows.
@@ -88,16 +80,8 @@ const PASS_THROUGH_INACTIVITY: Duration = Duration::from_millis(3000);
 struct PassThrough {
     on: bool,
     generation: u64,
-    /// When this pass-through opened. Inactivity retains it for late reporting; other closes
-    /// clear it.
-    opened_at: Option<Instant>,
-    /// When inactivity stopped watching the drag; later records get only the return window.
-    restored_at: Option<Instant>,
     no_destination_since: Option<Instant>,
     last_motion: Option<Instant>,
-    polls: u64,
-    last_poll: Option<Instant>,
-    max_poll_gap: Duration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,11 +104,6 @@ impl PassThrough {
             return Some(self.generation);
         }
         self.on = true;
-        self.opened_at = Some(now);
-        self.restored_at = None;
-        self.polls = 0;
-        self.last_poll = None;
-        self.max_poll_gap = Duration::ZERO;
         self.generation = self.generation.wrapping_add(1);
         Some(self.generation)
     }
@@ -138,43 +117,16 @@ impl PassThrough {
         }
     }
 
-    fn restore(&mut self) -> u64 {
+    /// Any definite ending restores immediately. Advancing the generation stops the old timer.
+    fn close(&mut self) -> Option<u64> {
+        if !self.on {
+            return None;
+        }
         self.on = false;
         self.no_destination_since = None;
         self.last_motion = None;
         self.generation = self.generation.wrapping_add(1);
-        self.generation
-    }
-
-    /// Any definite ending restores immediately and ends late reporting, including after an
-    /// inactivity restore. Advancing a live generation stops its old timer.
-    fn close(&mut self) -> Option<u64> {
-        self.opened_at = None;
-        self.restored_at = None;
-        if !self.on {
-            return None;
-        }
-        Some(self.restore())
-    }
-
-    /// The start of this unfinished pass-through, retained only across an inactivity restore.
-    fn late_since(&self) -> Option<Instant> {
-        self.opened_at
-    }
-
-    /// Records from pass-through opening through an inactivity restore may report at any age.
-    fn late_window(&self) -> Option<(Instant, Option<Instant>)> {
-        self.late_since()
-            .map(|opened_at| (opened_at, self.restored_at))
-    }
-
-    /// Poll diagnostics only: no restore or reporting decision reads these values.
-    fn poll_stats(&self, now: Instant) -> (u64, Duration) {
-        let close_gap = self
-            .last_poll
-            .or(self.opened_at)
-            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
-        (self.polls, self.max_poll_gap.max(close_gap))
+        Some(self.generation)
     }
 
     /// `destination` is whether GDK still has a mapped, live ChemDraft drag destination. No leave,
@@ -184,20 +136,12 @@ impl PassThrough {
         if !self.on || generation != self.generation {
             return PassThroughTick::Stop;
         }
-        let previous_poll = self.last_poll.or(self.opened_at);
-        if let Some(previous) = previous_poll {
-            self.max_poll_gap = self
-                .max_poll_gap
-                .max(now.saturating_duration_since(previous));
-        }
-        self.last_poll = Some(now);
-        self.polls = self.polls.saturating_add(1);
         if self
             .last_motion
             .is_some_and(|last| now.saturating_duration_since(last) >= PASS_THROUGH_INACTIVITY)
         {
-            self.restored_at = Some(now);
-            return PassThroughTick::Restore(self.restore(), "inactivity");
+            let _ = self.close();
+            return PassThroughTick::Restore(self.generation, "inactivity");
         }
         if destination {
             self.no_destination_since = None;
@@ -418,9 +362,9 @@ impl<D: PartialEq> DropWatch<D> {
     /// [`UNACCEPTED_WINDOW`] of its last position; any other leave waits for the pointer to come
     /// back. `since_motion` is the time since the last position delivered to the page; before a
     /// drag is accepted that is normally its only position, usually but not always where and when
-    /// it entered. Accepted cost on X11: a never-accepted drag released over the page later than
-    /// that window with no pointer input within [`RETURN_WINDOW`] of the leave (seen with a second
-    /// mouse button held) is reported by nothing. Native Wayland has its pass-through extension.
+    /// it entered. Accepted cost: a never-accepted drag released over the page later than that
+    /// window with no pointer input within [`RETURN_WINDOW`] of the leave (seen with a second mouse
+    /// button held) is reported by nothing.
     fn leave(&mut self, drag: &D, for_drop: bool, copy: bool, now: Instant) -> Leave {
         let current = self.over.as_ref().is_some_and(|over| over.drag == *drag);
         let over = if current { self.over.take() } else { None };
@@ -519,31 +463,17 @@ impl<D: PartialEq> DropWatch<D> {
     /// Ordinary pointer input on the page. While a drag is over the page it is remembered and
     /// reported at that drag's leave. Otherwise a miss (once) when a file drag left the page or
     /// crossed a toolbar a moment ago, which only happens when the drag ended here without a drop.
-    /// A record made during native-Wayland pass-through remains eligible at any age, including
-    /// after its inactivity restore. Later records use the return window, as do other-window
-    /// crossings.
-    fn pointer_returned(
-        &mut self,
-        now: Instant,
-        late_window: Option<(Instant, Option<Instant>)>,
-    ) -> Option<Miss> {
+    fn pointer_returned(&mut self, now: Instant) -> Option<Miss> {
         if let Some(over) = &mut self.over {
             over.pointer.get_or_insert(now);
             return None;
         }
         let recent = |at: Instant| now.saturating_duration_since(at) <= RETURN_WINDOW;
-        let late = |at: Instant| {
-            late_window.is_some_and(|(opened_at, restored_at)| {
-                at >= opened_at && restored_at.is_none_or(|restored_at| at <= restored_at)
-            })
-        };
         let left = self
             .pending
             .take()
-            .is_some_and(|pending| recent(pending.at) || late(pending.at));
-        let crossed = self.crossed.take().filter(|crossing| {
-            recent(crossing.at) || (crossing.kind == CrossedWindow::Toolbar && late(crossing.at))
-        });
+            .is_some_and(|pending| recent(pending.at));
+        let crossed = self.crossed.take().filter(|crossing| recent(crossing.at));
         if left {
             Some(Miss::EndedHere)
         } else {
@@ -568,7 +498,7 @@ mod gtk_side {
         cell::{Cell, RefCell},
         rc::{Rc, Weak},
         sync::OnceLock,
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     /// One document webview's watch and how it reports a miss.
@@ -635,13 +565,8 @@ mod gtk_side {
             RefCell::new(PassThrough {
                 on: false,
                 generation: 0,
-                opened_at: None,
-                restored_at: None,
                 no_destination_since: None,
                 last_motion: None,
-                polls: 0,
-                last_poll: None,
-                max_poll_gap: Duration::ZERO,
             })
         };
         static PASS_THROUGH_DRAG: RefCell<Option<glib::WeakRef<gdk::DragContext>>> =
@@ -660,40 +585,25 @@ mod gtk_side {
         }
     }
 
-    fn finish_close(generation: u64, reason: &'static str, polls: u64, max_poll_gap: Duration) {
+    fn finish_close(generation: u64, reason: &'static str) {
         PASS_THROUGH_DRAG.with(|drag| *drag.borrow_mut() = None);
         trace(&format!(
-            "signal=pass-through off reason={reason} generation={generation} polls={polls} max_poll_gap_ms={}",
-            max_poll_gap.as_millis()
+            "signal=pass-through off reason={reason} generation={generation}"
         ));
         apply_palettes(false, generation, reason);
     }
 
-    pub(super) fn late_window() -> Option<(Instant, Option<Instant>)> {
-        PASS_THROUGH.with(|state| state.borrow().late_window())
-    }
-
     pub(super) fn close(reason: &'static str) {
-        let now = Instant::now();
-        let (generation, polls, max_poll_gap) = PASS_THROUGH.with(|state| {
-            let mut state = state.borrow_mut();
-            let (polls, max_poll_gap) = state.poll_stats(now);
-            (state.close(), polls, max_poll_gap)
-        });
+        let generation = PASS_THROUGH.with(|state| state.borrow_mut().close());
         if let Some(generation) = generation {
-            finish_close(generation, reason, polls, max_poll_gap);
+            finish_close(generation, reason);
         }
     }
 
     pub(super) fn leave(for_drop: bool) {
-        let now = Instant::now();
-        let (generation, polls, max_poll_gap) = PASS_THROUGH.with(|state| {
-            let mut state = state.borrow_mut();
-            let (polls, max_poll_gap) = state.poll_stats(now);
-            (state.leave(for_drop), polls, max_poll_gap)
-        });
+        let generation = PASS_THROUGH.with(|state| state.borrow_mut().leave(for_drop));
         if let Some(generation) = generation {
-            finish_close(generation, "drop-leave", polls, max_poll_gap);
+            finish_close(generation, "drop-leave");
         }
     }
 
@@ -738,17 +648,14 @@ mod gtk_side {
                         && gdk::ffi::gdk_window_is_visible(dest) != 0
                 }
             });
-            let now = Instant::now();
-            let (decision, polls, max_poll_gap) = PASS_THROUGH.with(|state| {
-                let mut state = state.borrow_mut();
-                let decision = state.tick(generation, destination, now);
-                let (polls, max_poll_gap) = state.poll_stats(now);
-                (decision, polls, max_poll_gap)
-            });
-            match decision {
+            match PASS_THROUGH.with(|state| {
+                state
+                    .borrow_mut()
+                    .tick(generation, destination, Instant::now())
+            }) {
                 PassThroughTick::Hold => glib::ControlFlow::Continue,
                 PassThroughTick::Restore(generation, reason) => {
-                    finish_close(generation, reason, polls, max_poll_gap);
+                    finish_close(generation, reason);
                     glib::ControlFlow::Break
                 }
                 PassThroughTick::Stop => glib::ControlFlow::Break,
@@ -1152,11 +1059,10 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         // Pointer input does not reach the page during a drag: while one is over the page this
         // means it ended here (reported at its leave), otherwise it may follow a drag's leave.
         let returned = Rc::new(move |signal: &str| {
-            let late_window = gtk_side::late_window();
             gtk_side::close("page-pointer");
             let (miss, remembered) = {
                 let mut watch = state.watch.borrow_mut();
-                let miss = watch.pointer_returned(Instant::now(), late_window);
+                let miss = watch.pointer_returned(Instant::now());
                 (miss, watch.pointer_remembered())
             };
             if trace_enabled {
@@ -1322,10 +1228,7 @@ mod tests {
         for token in 0..8 {
             assert!(!watch.settle(token), "token {token}");
         }
-        assert_eq!(
-            watch.pointer_returned(at + RETURN_WINDOW + ms(1), None),
-            None
-        );
+        assert_eq!(watch.pointer_returned(at + RETURN_WINDOW + ms(1)), None);
     }
 
     fn open_pass_through_at(at: Instant) -> (PassThrough, u64) {
@@ -1339,16 +1242,6 @@ mod tests {
 
     fn open_pass_through() -> (PassThrough, u64) {
         open_pass_through_at(Instant::now())
-    }
-
-    fn page_pointer(
-        watch: &mut DropWatch<i32>,
-        state: &mut PassThrough,
-        now: Instant,
-    ) -> Option<Miss> {
-        let late_window = state.late_window();
-        let _ = state.close();
-        watch.pointer_returned(now, late_window)
     }
 
     fn tick_with_null_destination_and_no_signals(
@@ -1565,11 +1458,9 @@ mod tests {
             state.tick(generation, true, start + ms(3000)),
             PassThroughTick::Restore(generation + 1, "inactivity")
         );
-        assert_eq!(state.late_window(), Some((start, Some(start + ms(3000)))));
         let reopened = state.file_motion(Backend::Wayland, true, start + ms(3100));
         assert!(reopened.is_some_and(|next| next > generation + 1));
         assert!(state.new_window_pass_through());
-        assert_eq!(state.late_window(), Some((start + ms(3100), None)));
         assert_eq!(
             state.tick(generation, true, start + ms(3150)),
             PassThroughTick::Stop
@@ -1688,247 +1579,8 @@ mod tests {
     #[test]
     fn document_destroy_restores_immediately() {
         let (mut state, _) = open_pass_through();
-        assert!(state.late_since().is_some());
         assert!(state.close().is_some());
         assert!(!state.new_window_pass_through());
-        assert_eq!(state.late_since(), None);
-        assert_eq!(state.late_window(), None);
-    }
-
-    fn replay_recorded_silent_loss(with_polls: bool) {
-        let start = Instant::now();
-        let (mut state, generation) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        assert!(!position(&mut watch, 1, 200.0, 150.0, start));
-        let leave = watch.leave(&1, false, false, start + ms(2));
-        assert_eq!((leave.report, leave.timer), (None, None));
-        if with_polls {
-            for elapsed in (50..=2100).step_by(50) {
-                assert_eq!(
-                    state.tick(generation, true, start + ms(elapsed)),
-                    PassThroughTick::Hold,
-                    "destination stayed present at {elapsed} ms"
-                );
-            }
-        }
-        assert_eq!(state.late_since(), Some(start));
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(2144)),
-            Some(Miss::EndedHere)
-        );
-        assert_eq!(state.late_since(), None);
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(2200)),
-            None,
-            "the recorded miss is reported once"
-        );
-    }
-
-    #[test]
-    fn recorded_silent_loss_reports_at_2144_ms_with_regular_live_polls() {
-        replay_recorded_silent_loss(true);
-    }
-
-    #[test]
-    fn recorded_silent_loss_reports_at_2144_ms_with_no_poll() {
-        replay_recorded_silent_loss(false);
-    }
-
-    #[test]
-    fn late_toolbar_crossing_reports_but_other_window_keeps_the_return_window() {
-        let start = Instant::now();
-        let (mut state, _) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        watch.toolbar_reached();
-        watch.toolbar_left(CrossedWindow::Toolbar, start + ms(3));
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(2144)),
-            Some(Miss::CrossedWindow(CrossedWindow::Toolbar))
-        );
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2200)), None);
-
-        let (mut state, _) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        watch.toolbar_left(CrossedWindow::Other, start + ms(2));
-        assert!(state.late_since().is_some());
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2144)), None);
-    }
-
-    #[test]
-    fn pass_through_alone_never_reports_a_miss() {
-        let start = Instant::now();
-        let (mut state, _) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(5000)), None);
-    }
-
-    #[test]
-    fn inactivity_restore_retains_late_reporting_until_page_input() {
-        let start = Instant::now();
-        let (mut state, generation) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        assert_eq!(
-            state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
-            PassThroughTick::Restore(generation + 1, "inactivity")
-        );
-        assert!(!state.new_window_pass_through());
-        assert_eq!(state.late_since(), Some(start));
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(10_000)),
-            Some(Miss::EndedHere)
-        );
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(10_100)),
-            None
-        );
-    }
-
-    #[test]
-    fn leave_after_inactivity_restore_uses_only_return_window() {
-        for (pointer_at, expected) in [(3600, Some(Miss::EndedHere)), (10_000, None)] {
-            let start = Instant::now();
-            let (mut state, generation) = open_pass_through_at(start);
-            let mut watch = DropWatch::new(Backend::Wayland);
-            over_page(&mut watch, 1, false, start);
-            assert_eq!(
-                state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
-                PassThroughTick::Restore(generation + 1, "inactivity")
-            );
-            let _ = watch.leave(&1, false, false, start + ms(3500));
-            assert_eq!(
-                page_pointer(&mut watch, &mut state, start + ms(pointer_at)),
-                expected,
-                "pointer at {pointer_at} ms"
-            );
-        }
-    }
-
-    #[test]
-    fn toolbar_crossing_after_inactivity_restore_uses_only_return_window() {
-        for (pointer_at, expected) in [
-            (3600, Some(Miss::CrossedWindow(CrossedWindow::Toolbar))),
-            (10_000, None),
-        ] {
-            let start = Instant::now();
-            let (mut state, generation) = open_pass_through_at(start);
-            let mut watch = DropWatch::new(Backend::Wayland);
-            over_page(&mut watch, 1, false, start);
-            let _ = watch.leave(&1, false, false, start + ms(2));
-            assert_eq!(
-                state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
-                PassThroughTick::Restore(generation + 1, "inactivity")
-            );
-            watch.toolbar_reached();
-            watch.toolbar_left(CrossedWindow::Toolbar, start + ms(3500));
-            assert_eq!(
-                page_pointer(&mut watch, &mut state, start + ms(pointer_at)),
-                expected,
-                "pointer at {pointer_at} ms"
-            );
-        }
-    }
-
-    #[test]
-    fn destination_absent_restore_ends_late_reporting() {
-        let start = Instant::now();
-        let (mut state, generation) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        assert_eq!(state.tick(generation, false, start), PassThroughTick::Hold);
-        assert_eq!(
-            state.tick(generation, false, start + PASS_THROUGH_ABSENCE),
-            PassThroughTick::Restore(generation + 1, "destination-absent")
-        );
-        assert_eq!(state.late_since(), None);
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2144)), None);
-    }
-
-    #[test]
-    fn landed_drop_and_its_second_leave_end_late_reporting() {
-        let start = Instant::now();
-        let (mut state, _) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        assert!(state.leave(true).is_some());
-        assert_eq!(state.late_since(), None);
-        let _ = watch.leave(&1, true, false, start + ms(2));
-        assert_eq!(state.leave(false), None);
-        let _ = watch.leave(&1, false, false, start + ms(3));
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2144)), None);
-    }
-
-    #[test]
-    fn pending_record_older_than_this_pass_through_is_not_reported() {
-        let start = Instant::now();
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        let (mut state, _) = open_pass_through_at(start + ms(100));
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2144)), None);
-    }
-
-    #[test]
-    fn toolbar_pointer_first_ends_late_reporting_without_clearing_page_pending() {
-        let start = Instant::now();
-        let (mut state, _) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        let _ = state.close();
-        assert!(!watch.toolbar_pointer());
-        assert_eq!(state.late_since(), None);
-        assert_eq!(page_pointer(&mut watch, &mut state, start + ms(2144)), None);
-    }
-
-    #[test]
-    fn motion_after_inactivity_replaces_the_old_late_eligibility() {
-        let start = Instant::now();
-        let (mut state, generation) = open_pass_through_at(start);
-        let mut watch = DropWatch::new(Backend::Wayland);
-        over_page(&mut watch, 1, false, start);
-        let _ = watch.leave(&1, false, false, start + ms(2));
-        assert!(matches!(
-            state.tick(generation, true, start + ms(3000)),
-            PassThroughTick::Restore(_, "inactivity")
-        ));
-        let next = state.file_motion(Backend::Wayland, true, start + ms(4000));
-        assert!(next.is_some_and(|next| next > generation + 1));
-        assert_eq!(state.late_since(), Some(start + ms(4000)));
-        assert_eq!(
-            page_pointer(&mut watch, &mut state, start + ms(10_000)),
-            None
-        );
-    }
-
-    #[test]
-    fn x11_still_reports_nothing_after_the_return_window() {
-        let start = Instant::now();
-        let mut watch = x11();
-        over_page(&mut watch, 1, true, start);
-        let _ = watch.leave(&1, false, true, start);
-        assert_eq!(watch.pointer_returned(start + ms(401), None), None);
-    }
-
-    #[test]
-    fn poll_trace_counts_open_poll_and_close_gaps() {
-        let start = Instant::now();
-        let (mut state, generation) = open_pass_through_at(start);
-        assert_eq!(state.poll_stats(start + ms(25)), (0, ms(25)));
-        assert_eq!(
-            state.tick(generation, true, start + ms(50)),
-            PassThroughTick::Hold
-        );
-        assert_eq!(
-            state.tick(generation, true, start + ms(130)),
-            PassThroughTick::Hold
-        );
-        assert_eq!(state.poll_stats(start + ms(200)), (2, ms(80)));
-        assert!(state.close().is_some());
     }
 
     #[test]
@@ -1947,7 +1599,7 @@ mod tests {
         assert_eq!(crossed_window("toolset-core-art"), CrossedWindow::Toolbar);
         let mut watch = DropWatch::<i32>::new(Backend::Wayland);
         watch.toolbar_left(CrossedWindow::Other, start);
-        let miss = watch.pointer_returned(start + ms(30), None);
+        let miss = watch.pointer_returned(start + ms(30));
         assert_eq!(miss, Some(Miss::CrossedWindow(CrossedWindow::Other)));
         assert!(!miss_reason(miss.unwrap_or(Miss::EndedHere)).contains("toolbar"));
     }
@@ -1971,7 +1623,7 @@ mod tests {
         // The release right after: GTK's leave for the drop is not a miss.
         let leave = watch.leave(&1, true, true, now);
         assert_eq!((leave.report, leave.timer), (None, None));
-        assert_eq!(watch.pointer_returned(now + ms(10), None), None);
+        assert_eq!(watch.pointer_returned(now + ms(10)), None);
     }
 
     #[test]
@@ -2040,21 +1692,13 @@ mod tests {
             let mut watch = x11();
             over_page(&mut watch, 1, accepted, start);
             // The release over the page: the pointer's enter-notify 1 ms ahead of the leave.
-            assert_eq!(
-                watch.pointer_returned(start + ms(250), None),
-                None,
-                "not yet"
-            );
+            assert_eq!(watch.pointer_returned(start + ms(250)), None, "not yet");
             assert!(watch.pointer_remembered());
             let leave = watch.leave(&1, false, copy, start + ms(251));
             assert_eq!(leave.report, Some(Miss::EndedHere), "{accepted} {copy}");
             assert_eq!(leave.timer, None, "already reported: no timer");
             assert!(leave.pointer);
-            assert_eq!(
-                watch.pointer_returned(start + ms(260), None),
-                None,
-                "said once"
-            );
+            assert_eq!(watch.pointer_returned(start + ms(260)), None, "said once");
             reports_nothing_later(&mut watch, start + ms(251));
         }
     }
@@ -2073,7 +1717,7 @@ mod tests {
             .expect("armed: it left soon after its only position");
         assert!(watch.settle(token));
         assert!(!watch.settle(token), "reported only once");
-        assert_eq!(watch.pointer_returned(start + ms(500), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(500)), None);
 
         // Pointer input after the leave reports sooner; the timer then stays quiet.
         over_page(&mut watch, 2, false, start);
@@ -2082,7 +1726,7 @@ mod tests {
             .timer
             .expect("armed");
         assert_eq!(
-            watch.pointer_returned(start + ms(30), None),
+            watch.pointer_returned(start + ms(30)),
             Some(Miss::EndedHere)
         );
         assert!(!watch.settle(token));
@@ -2128,11 +1772,7 @@ mod tests {
         let token = leave.timer.expect("armed");
         assert!(watch.settle(token));
         assert!(!watch.settle(token));
-        assert_eq!(
-            watch.pointer_returned(start + ms(300), None),
-            None,
-            "said once"
-        );
+        assert_eq!(watch.pointer_returned(start + ms(300)), None, "said once");
     }
 
     #[test]
@@ -2140,7 +1780,7 @@ mod tests {
         let start = Instant::now();
         let mut watch = x11();
         over_page(&mut watch, 1, true, start);
-        assert_eq!(watch.pointer_returned(start + ms(5), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(5)), None);
         position(&mut watch, 1, 210.0, 150.0, start + ms(10));
         assert!(!watch.pointer_remembered());
         let leave = watch.leave(&1, false, true, start + ms(20));
@@ -2156,7 +1796,7 @@ mod tests {
         let start = Instant::now();
         let mut watch = x11();
         over_page(&mut watch, 1, true, start);
-        assert_eq!(watch.pointer_returned(start + ms(5), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(5)), None);
         let leave = watch.leave(&1, true, true, start + ms(6));
         assert_eq!((leave.report, leave.timer), (None, None));
         assert!(leave.pointer);
@@ -2170,26 +1810,19 @@ mod tests {
         position(&mut watch, 1, 200.0, 150.0, start);
         let _ = watch.leave(&1, false, false, start);
         assert_eq!(
-            watch.pointer_returned(start + ms(30), None),
+            watch.pointer_returned(start + ms(30)),
             Some(Miss::EndedHere)
         );
-        assert_eq!(
-            watch.pointer_returned(start + ms(40), None),
-            None,
-            "said once"
-        );
+        assert_eq!(watch.pointer_returned(start + ms(40)), None, "said once");
         // The drag went elsewhere and the pointer came back later.
         position(&mut watch, 3, 200.0, 150.0, start);
         let _ = watch.leave(&3, false, true, start);
-        assert_eq!(
-            watch.pointer_returned(start + RETURN_WINDOW + ms(1), None),
-            None
-        );
+        assert_eq!(watch.pointer_returned(start + RETURN_WINDOW + ms(1)), None);
         // The drag left and came back: nothing is pending while it is over the page again.
         position(&mut watch, 4, 200.0, 150.0, start);
         let _ = watch.leave(&4, false, false, start);
         position(&mut watch, 5, 200.0, 150.0, start);
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Another drag's leave is ignored, and so is the remembered input of drag 5.
         let leave = watch.leave(&4, false, false, start);
         assert_eq!((leave.report, leave.timer), (None, None));
@@ -2214,7 +1847,7 @@ mod tests {
             "400 ms after its only position: not armed"
         );
         assert_eq!(
-            watch.pointer_returned(start + ms(401), None),
+            watch.pointer_returned(start + ms(401)),
             Some(Miss::EndedHere),
             "still pending for pointer input"
         );
@@ -2233,15 +1866,11 @@ mod tests {
             assert_eq!((leave.report, leave.timer), (None, None), "{late}");
             // Released over the page: pointer input 1 ms after the leave.
             assert_eq!(
-                watch.pointer_returned(leave_at + ms(1), None),
+                watch.pointer_returned(leave_at + ms(1)),
                 Some(Miss::EndedHere),
                 "{late}"
             );
-            assert_eq!(
-                watch.pointer_returned(leave_at + ms(2), None),
-                None,
-                "said once"
-            );
+            assert_eq!(watch.pointer_returned(leave_at + ms(2)), None, "said once");
             reports_nothing_later(&mut watch, leave_at);
         }
     }
@@ -2253,22 +1882,14 @@ mod tests {
             let mut watch = x11();
             over_page(&mut watch, 1, false, start);
             let leave_at = start + ms(late);
-            assert_eq!(
-                watch.pointer_returned(leave_at - ms(6), None),
-                None,
-                "not yet"
-            );
+            assert_eq!(watch.pointer_returned(leave_at - ms(6)), None, "not yet");
             let leave = watch.leave(&1, false, false, leave_at);
             assert_eq!(
                 (leave.report, leave.timer),
                 (Some(Miss::EndedHere), None),
                 "{late}"
             );
-            assert_eq!(
-                watch.pointer_returned(leave_at + ms(1), None),
-                None,
-                "said once"
-            );
+            assert_eq!(watch.pointer_returned(leave_at + ms(1)), None, "said once");
             reports_nothing_later(&mut watch, leave_at);
         }
     }
@@ -2282,7 +1903,7 @@ mod tests {
         let leave = watch.leave(&1, false, false, leave_at);
         assert_eq!((leave.report, leave.timer), (None, None), "no timer armed");
         assert_eq!(
-            watch.pointer_returned(leave_at + RETURN_WINDOW, None),
+            watch.pointer_returned(leave_at + RETURN_WINDOW),
             Some(Miss::EndedHere)
         );
 
@@ -2291,7 +1912,7 @@ mod tests {
         let leave = watch.leave(&1, false, false, leave_at);
         assert_eq!((leave.report, leave.timer), (None, None), "no timer armed");
         assert_eq!(
-            watch.pointer_returned(leave_at + RETURN_WINDOW + ms(1), None),
+            watch.pointer_returned(leave_at + RETURN_WINDOW + ms(1)),
             None
         );
     }
@@ -2346,7 +1967,7 @@ mod tests {
             let leave_at = start + ms(at);
             assert_eq!(watch.leave(&1, false, false, leave_at).timer, None, "{at}");
             assert_eq!(
-                watch.pointer_returned(leave_at + ms(1), None),
+                watch.pointer_returned(leave_at + ms(1)),
                 Some(Miss::EndedHere),
                 "{at}"
             );
@@ -2362,26 +1983,22 @@ mod tests {
         assert_eq!(leave.timer, None, "no settle timer on native Wayland");
         assert_eq!(leave.since_motion, Some(ms(500)));
         assert_eq!(
-            watch.pointer_returned(start + ms(520), None),
+            watch.pointer_returned(start + ms(520)),
             Some(Miss::EndedHere)
         );
-        assert_eq!(
-            watch.pointer_returned(start + ms(530), None),
-            None,
-            "said once"
-        );
+        assert_eq!(watch.pointer_returned(start + ms(530)), None, "said once");
 
         // Not even for a drag that was never accepted.
         over_page(&mut watch, 2, false, start);
         assert_eq!(watch.leave(&2, false, false, start + ms(9)).timer, None);
         assert_eq!(
-            watch.pointer_returned(start + ms(9) + RETURN_WINDOW + ms(1), None),
+            watch.pointer_returned(start + ms(9) + RETURN_WINDOW + ms(1)),
             None
         );
 
         // Pointer input before the leave reports at the leave, as on X11.
         over_page(&mut watch, 3, true, start);
-        assert_eq!(watch.pointer_returned(start + ms(5), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(5)), None);
         let leave = watch.leave(&3, false, true, start + ms(6));
         assert_eq!((leave.report, leave.timer), (Some(Miss::EndedHere), None));
     }
@@ -2397,7 +2014,7 @@ mod tests {
             .expect("interior leave before acceptance");
         watch.toolbar_reached();
         assert!(!watch.settle(token), "the timer stays quiet");
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
 
         // Accepted with no action at the leave: cancelled the same way.
         over_page(&mut watch, 2, true, start);
@@ -2412,11 +2029,11 @@ mod tests {
         over_page(&mut watch, 3, true, start);
         let _ = watch.leave(&3, false, true, start + ms(5));
         watch.toolbar_reached();
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
 
         // And so is remembered pointer input.
         over_page(&mut watch, 4, true, start);
-        assert_eq!(watch.pointer_returned(start + ms(5), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(5)), None);
         watch.toolbar_reached();
         let leave = watch.leave(&4, false, true, start + ms(6));
         assert_eq!((leave.report, leave.timer), (None, None));
@@ -2434,15 +2051,11 @@ mod tests {
             watch.toolbar_left(CrossedWindow::Toolbar, start + ms(40));
             // Released over the page before it saw a position; the pointer is back.
             assert_eq!(
-                watch.pointer_returned(start + ms(90), None),
+                watch.pointer_returned(start + ms(90)),
                 Some(Miss::CrossedWindow(CrossedWindow::Toolbar)),
                 "{backend:?}"
             );
-            assert_eq!(
-                watch.pointer_returned(start + ms(95), None),
-                None,
-                "said once"
-            );
+            assert_eq!(watch.pointer_returned(start + ms(95)), None, "said once");
         }
     }
 
@@ -2453,21 +2066,18 @@ mod tests {
         // Back on the page: the ordinary watch takes over.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         position(&mut watch, 1, 200.0, 150.0, start + ms(20));
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Dropped on the page.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         watch.dropped();
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Released somewhere else, and the pointer came back much later.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
-        assert_eq!(
-            watch.pointer_returned(start + RETURN_WINDOW + ms(1), None),
-            None
-        );
+        assert_eq!(watch.pointer_returned(start + RETURN_WINDOW + ms(1)), None);
         // Reached another toolbar.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         watch.toolbar_reached();
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
     }
 
     #[test]
@@ -2479,11 +2089,11 @@ mod tests {
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert!(watch.toolbar_pointer(), "the crossing is forgotten");
         assert!(!watch.toolbar_pointer(), "only once");
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
         // Without that toolbar input the same return is a miss.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert_eq!(
-            watch.pointer_returned(start + ms(30), None),
+            watch.pointer_returned(start + ms(30)),
             Some(Miss::CrossedWindow(CrossedWindow::Toolbar))
         );
     }
@@ -2495,7 +2105,7 @@ mod tests {
         // wry may take the drop before our drag-drop handler runs, so only the leave is seen.
         watch.toolbar_left(CrossedWindow::Toolbar, start);
         assert_eq!(watch.leave(&1, true, true, start + ms(10)).timer, None);
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
     }
 
     #[test]
@@ -2509,7 +2119,7 @@ mod tests {
             .expect("armed");
         position(&mut watch, 1, 210.0, 150.0, start + ms(50));
         assert!(!watch.settle(token));
-        assert_eq!(watch.pointer_returned(start + ms(9) + SETTLE, None), None);
+        assert_eq!(watch.pointer_returned(start + ms(9) + SETTLE), None);
     }
 
     #[test]
@@ -2523,7 +2133,7 @@ mod tests {
             .expect("armed");
         watch.dropped();
         assert!(!watch.settle(token));
-        assert_eq!(watch.pointer_returned(start + ms(30), None), None);
+        assert_eq!(watch.pointer_returned(start + ms(30)), None);
 
         over_page(&mut watch, 2, true, start);
         let token = watch
