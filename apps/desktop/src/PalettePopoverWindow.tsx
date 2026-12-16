@@ -207,9 +207,10 @@ export function PalettePopoverWindow({
       ? anchorArea(anchor, opening) : undefined));
   };
   // Linux: one more try of a native size or position write that failed, so the reveal shows a
-  // popover sized and placed; it shows either way (never hidden for good).
-  const retryOnLinux = (write: () => Promise<unknown>) => platform === "linux"
-    ? write().catch(() => write()) : write();
+  // popover sized and placed; it shows either way (never hidden for good). The retry runs only while
+  // its opening and placement are still current (`holds`): a superseded write is dropped, not repeated.
+  const retryOnLinux = (write: () => Promise<unknown>, holds: () => boolean) => platform === "linux"
+    ? write().catch((error: unknown) => holds() ? write() : Promise.reject(error)) : write();
   // Linux at a fractional KDE scale: whether this opening's shell is capped to the work area and
   // scrolls its content inside (linuxPopoverCssCap). Each new content push clears it.
   const workAreaCapRef = useRef(false);
@@ -223,13 +224,16 @@ export function PalettePopoverWindow({
   // scale to what fits the anchor's work area, the rest scrolling inside the shell. A cap only
   // grows within an opening: the capped shell measures no more than the cap, which must not lift it.
   // Only Linux at a fractional scale waits for the work area before sizing; every other path sizes at
-  // once, as before.
+  // once, as before. A reply that arrives once its opening or placement is no longer current
+  // (`holds`) changes no style and gives no size (undefined): a newer opening owns the shell now.
   const capsToWorkArea = (anchor: ToolsetPopoverAnchor | undefined): anchor is ToolsetPopoverAnchor =>
     platform === "linux" && anchor?.linuxContentScale !== undefined;
   const fitToWorkArea = async (
-    size: ToolsetWindowSize, anchor: ToolsetPopoverAnchor, area: Promise<PopoverWorkArea | undefined>
-  ): Promise<ToolsetWindowSize> => {
+    size: ToolsetWindowSize, anchor: ToolsetPopoverAnchor, area: Promise<PopoverWorkArea | undefined>,
+    holds: () => boolean
+  ): Promise<ToolsetWindowSize | undefined> => {
     const cap = linuxPopoverCssCap(await area, platform, anchor.linuxContentScale);
+    if (!holds()) return undefined;
     const shell = shellRef.current;
     if (!cap) return size;
     if (shell && size.width > cap.width) {
@@ -489,15 +493,16 @@ export function PalettePopoverWindow({
       const done = (async () => {
         let fitted = size;
         if (capsToWorkArea(anchor)) {
-          fitted = await fitToWorkArea(size, anchor, area);
-          if (!holdsPlacement()) return;
+          const capped = await fitToWorkArea(size, anchor, area, holdsPlacement);
+          if (!capped || !holdsPlacement()) return;
+          fitted = capped;
         }
-        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor));
+        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor), holdsPlacement);
         if (!anchor || !holdsPlacement()) return;
         const placed = await area;
         if (!holdsPlacement()) return;
         const position = await popoverPosition(anchor, fitted, pageRatio, placed);
-        if (holdsPlacement()) await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId));
+        if (holdsPlacement()) await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId), holdsPlacement);
       })().catch(() => undefined).finally(() => { if (isCurrent()) resetScroll(); });
       // Published at once: a reveal this placement superseded waits for it before showing.
       resizePlacementRef.current = { generation: placement, content: opening, done };
@@ -633,9 +638,13 @@ export function PalettePopoverWindow({
     };
     const area = placementArea(anchor, content);
     void (async () => {
-      const fitted = size !== undefined && capsToWorkArea(anchor) ? await fitToWorkArea(size, anchor, area) : size;
-      if (fitted) {
-        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor)).catch(() => undefined);
+      // A capped size waits for the work area; a reply that comes once this reveal no longer holds
+      // its opening and placement sizes nothing (fitToWorkArea gives undefined).
+      const fitted = size !== undefined && capsToWorkArea(anchor) ? await fitToWorkArea(size, anchor, area, placing) : size;
+      // fitToWorkArea checked its holds before returning, but this continuation resumes a tick later:
+      // check again right before the first native size write.
+      if (fitted && placing()) {
+        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor), placing).catch(() => undefined);
       }
       if (anchor && placing()) {
         const placed = await area;
@@ -645,7 +654,7 @@ export function PalettePopoverWindow({
           const position = await popoverPosition(anchor, cssSize, pageRatio, placed)
             .catch(() => ({ x: anchor.x, y: anchor.y }));
           if (placing()) {
-            await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId)).catch(() => undefined);
+            await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId), placing).catch(() => undefined);
           }
         }
       }

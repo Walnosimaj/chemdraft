@@ -664,6 +664,117 @@ describe("Linux popovers at a fractional scale", () => {
     expect(shell().style.maxHeight).toBe("");
   });
 
+  // linux-main-size r4 review of e8c2562b: a slow work-area reply for an earlier, taller opening
+  // arrived after a shorter one opened in the same window and wrote 270 x 600 and its height cap
+  // over the new 270 x 180 frame.
+  it("drops a late work-area reply for an earlier opening, open or closed", async () => {
+    const area = { left: 0, top: 0, right: 1280, bottom: 600, scale: 1 };
+    let answerOld!: (value: typeof area) => void;
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    vi.mocked(setCurrentWindowLogicalPosition).mockClear();
+    vi.mocked(popoverWorkAreaAt).mockReset()
+      .mockImplementationOnce(() => new Promise(resolve => { answerOld = resolve; }))
+      .mockResolvedValue(area);
+    await act(async () => bridge.content!(tallFlyout(1.5)));
+    await flush();
+    expect(sizes()).toEqual([]);
+    measure({ width: 180, height: 120 });
+    await act(async () => bridge.content!({ ...tallFlyout(1.5), openedAt: 2, generation: 2 }));
+    await flush();
+    expect(sizes().at(-1)).toEqual({ width: 270, height: 180 });
+    const settled = { sizes: sizes().length, positions: positions().length };
+    await act(async () => answerOld(area));
+    await flush();
+    expect(sizes().length).toBe(settled.sizes);
+    expect(positions().length).toBe(settled.positions);
+    expect(sizes().at(-1)).toEqual({ width: 270, height: 180 });
+    expect(shell().style.maxHeight).toBe("");
+    expect(shell().style.overflowY).toBe("");
+
+    // Closed while the reply is out: it changes nothing when it comes.
+    vi.mocked(popoverWorkAreaAt).mockReset()
+      .mockImplementationOnce(() => new Promise(resolve => { answerOld = resolve; }))
+      .mockResolvedValue(area);
+    measure({ width: 180, height: 438 });
+    await act(async () => bridge.content!({ ...tallFlyout(1.5), openedAt: 3, generation: 3 }));
+    await flush();
+    const beforeClose = { sizes: sizes().length, positions: positions().length };
+    await act(async () => bridge.dismiss!());
+    await flush();
+    await act(async () => answerOld(area));
+    await flush();
+    expect(sizes().length).toBe(beforeClose.sizes);
+    expect(positions().length).toBe(beforeClose.positions);
+    expect(shell().style.maxHeight).toBe("");
+  });
+
+  // linux-main-size r5: fitToWorkArea checks its opening before it returns, but the reveal resumes a
+  // tick later; a dismissal or a newer opening in that gap must still stop the 270 x 600 write.
+  const interruptAfterCap = (interrupt: () => void) => {
+    const style = shell().style;
+    Object.defineProperty(style, "maxHeight", { configurable: true, get: () => "", set: (value: string) => {
+      delete (style as unknown as Record<string, unknown>).maxHeight;
+      style.maxHeight = value;
+      queueMicrotask(interrupt);
+    } });
+  };
+  const tallSizes = () => sizes().filter(size => size.width === 270 && size.height === 600);
+  it("writes no size for an opening dismissed between the work-area check and the write", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1280, bottom: 600, scale: 1 });
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    vi.mocked(setCurrentWindowLogicalPosition).mockClear();
+    interruptAfterCap(() => bridge.dismiss!());
+    await act(async () => bridge.content!(tallFlyout(1.5)));
+    await flush();
+    expect(sizes()).toEqual([]);
+    expect(positions()).toEqual([]);
+    expect(showCurrentToolsetPopoverWindow).not.toHaveBeenCalled();
+  });
+
+  it("writes no size for an opening replaced between the work-area check and the write", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1280, bottom: 600, scale: 1 });
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    interruptAfterCap(() => {
+      measure({ width: 180, height: 120 });
+      bridge.content!({ ...tallFlyout(1.5), openedAt: 2, generation: 2 });
+    });
+    await act(async () => bridge.content!(tallFlyout(1.5)));
+    await flush();
+    expect(tallSizes()).toEqual([]);
+    expect(sizes().at(-1)).toEqual({ width: 270, height: 180 });
+  });
+
+  it("does not retry a rejected size write once a newer opening replaced it", async () => {
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue({ left: 0, top: 0, right: 1280, bottom: 600, scale: 1 });
+    measure({ width: 180, height: 438 });
+    await act(async () => root.render(createElement(PalettePopoverWindow,
+      { toolsetId: "core.main", kind: "flyout", prewarm: true, platform: "linux" })));
+    vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    const rejecters: Array<(error: Error) => void> = [];
+    vi.mocked(setCurrentWindowLogicalSize).mockImplementation((size) => size.height === 600
+      ? new Promise<void>((_, reject) => { rejecters.push(reject); }) : Promise.resolve());
+    await act(async () => bridge.content!(tallFlyout(1.5)));
+    await flush();
+    const written = tallSizes().length;
+    expect(written).toBeGreaterThan(0);
+    measure({ width: 180, height: 120 });
+    await act(async () => bridge.content!({ ...tallFlyout(1.5), openedAt: 2, generation: 2 }));
+    await flush();
+    await act(async () => { for (const reject of rejecters) reject(new Error("busy")); });
+    await flush();
+    expect(tallSizes().length).toBe(written);
+    expect(sizes().at(-1)).toEqual({ width: 270, height: 180 });
+  });
+
   // Art's color picker opened before its one-second prewarm: Rust builds the window cold, and it
   // revealed its 310 x 220 placeholder at once, unscaled and unplaced (465 x 330 needed at 150%).
   it("reveals a cold picker only with the palette's content, sized and placed", async () => {
