@@ -2054,9 +2054,18 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
 - 1280-wide screen: set the display to 1280x800 and relaunch. The Main toolbar keeps its natural
   width (two rows of tools, about 1400 px with the zoom widget), stays where it was saved and runs
   off the right edge of the screen. It is not shrunk, does not wrap and shows no scrollbar. Drag it
-  left by its grip column until the last tool is on screen: it stays where it was dropped, and is still
-  there after Shift+Ctrl+S then Esc and after quitting and relaunching. At 1680x1050 the Main
-  toolbar also keeps its full width and saved position.
+  left, from a blank spot between its tools (its grip column cannot pass the screen's left edge with
+  the pointer), until the last tool is on screen and its grip column is off the left edge: it stays
+  where it was dropped, and is still there after Shift+Ctrl+S then Esc, after Ctrl+O then Esc,
+  after closing and reopening it from View ▸ Toolbars, and after quitting and relaunching (at
+  launch it may show at the left edge for a moment before its content fit puts it back). Its last
+  tools are clickable there. At 1680x1050 the Main toolbar also keeps its full width and saved
+  position.
+- Toolbar wider than the screen, lost (Linux): with Main wider than the screen as above, drag it
+  left from a blank spot near its right end until only a sliver of it is left on screen (less than
+  about 256 px; 512 px at 200%), or so that its top edge is above the screen, then press
+  Shift+Ctrl+S and Esc. It comes back on screen at the work area's left edge. Left with a wider
+  stretch on screen, it stays, and that stretch always has a blank spot to drag it from.
 - 1024-wide screen and 150% scale: set the display to 1024x768, relaunch, and repeat at
   1920x1080 with 150% scaling (and on a 1366x768 laptop at 100%). Each time the Main toolbar
   shows both rows at full width with no horizontal or vertical scrollbar and runs off the right
@@ -2081,10 +2090,11 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
   before (toolbar-state.json still holds that frame throughout). Repeat, but this time drag it a
   little while at 1024x768: back at 1680x1050 it stays where you dropped it. The same holds for
   the Main toolbar on Linux: at 1024 it keeps its natural width and stays at its saved spot while
-  at least 48 px of its top edge is still on the screen; only a Main saved farther right than that is
-  moved, to the work area's left edge (running off the right edge). Back at 1680 it returns to its
-  saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open at their 1680
-  positions, not the squeezed ones.
+  its grip column is on the screen or, being wider than the screen, while at least about 256 px of
+  it (512 px at 200%) are on the screen with its top row inside the work area; only a Main saved
+  farther off than that is moved, to the work area's left edge (running off the right edge). Back at
+  1680 it returns to its saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open
+  at their 1680 positions, not the squeezed ones.
 - Document menu bar stays clickable (Linux and Windows; macOS has the global menu bar and is
   unchanged): start from a fresh profile (delete toolbar-state.json) so every palette takes its
   first-ever position. With the document window unmaximized at its default size, the Main toolbar
@@ -2373,8 +2383,35 @@ in an ellipsis inside the window, still right of the ruler and never over the to
 status, no empty chip shows. Check on Windows and both macOS builds, at 100% and 150% display scale.
 
 Long status (macOS and Windows, 1.2.5): a long plugin refusal in the status bar (Mark Connection Points on a carboxylic-acid carbon; Crystal Builder's allene stereo refusal) is readable in full up to three lines, wrapping upward without moving the canvas, then ends in an ellipsis with the full text in its tooltip; a short status is still one line.
+With a long refusal showing, at inner widths 1187, 1387 and 1652 px, the warnings button stays still on hover and on press and opens the list above the whole message; then move the pointer off the button, and the message stays fully visible below the open list.
 
-Long status with a panel open (macOS and Windows, 1.2.5): with that long status showing, open the warnings list (open a file with warnings, click the count): the status stays one line, ending in an ellipsis, and nothing overlaps — the list does not cover the status, and the warnings count, the modifier hint and the build stamp stay in the row, not under the list. The same with the proposals badge, an analyzer notice or the recognition progress card showing. Close the list: the status wraps again. In a wide window a medium status that fits the row is one line, and the 3D workspace status is one line.
+Long status with a panel open (macOS and Windows, 1.2.5): with that long status showing, open the warnings list (open a file with warnings, click the count): in the web build the status stays one line, ending in an ellipsis, and nothing overlaps — the list does not cover the status, and the warnings count, the modifier hint and the build stamp stay in the row, not under the list. On desktop the list is its own window above the message. The same with the proposals badge, an analyzer notice or the recognition progress card showing. Close the list: in the web build the status wraps again. In a wide window a medium status that fits the row is one line, and the 3D workspace status is one line.
+
+## Large structures and the chemistry engine (macOS and Windows, 1.2.5)
+
+Run these in one session, in this order, without relaunching: the point is that one large structure
+never breaks the next one. Time each step. Throughout, no status, window or warning may contain
+"WebAssembly", "call_indirect", "out of bounds", "table index" or "[object"; an engine problem reads
+as a plain sentence such as "The chemistry engine stopped working on this structure and was
+restarted. Nothing was changed."
+
+1. Note how long the first Validate (step 2) takes to start: that is the engine load time.
+2. Draw or open the 13 × 10 fused saturated carbon sheet (306 carbons) and choose Validate Selected
+   Structure. It returns within a few seconds and the Validation Result shows Valid, C306H354 and its
+   masses; it never says "Invalid".
+3. The same with the 14 × 10 sheet (328 carbons): it returns within a few seconds, with no freeze.
+4. Select toluene and Validate: the window shows toluene (C7H8), not the sheet's formula or masses.
+5. Paste the SMILES of a 3,001-carbon chain (`C` typed 3,001 times), then select benzene and
+   Validate: benzene validates (C6H6).
+6. With the 306-carbon sheet selected, Edit > Copy As > SMILES, then InChI, then InChI Key: each
+   copies, or says in one plain sentence why it cannot.
+7. Open the Molecular Inspector on the sheet, then select caffeine: the Inspector shows caffeine
+   (C8H10N4O2).
+8. Select caffeine, open Interactive 3D, tug an atom and click outside to flatten: it accepts. Then
+   Clean Up a drawn chiral molecule (L-alanine with its wedge): the wedge and its stereocenter stay.
+9. If a Validate does fail with an engine message, the Validation Result window says "Not checked"
+   with that sentence, shows no formula or masses, the tab is not marked changed, and Edit > Undo has
+   no new step. The next Validate on another structure works.
 
 ## Typed element symbols become atoms (macOS and Windows, 1.2.3)
 

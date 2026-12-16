@@ -2564,8 +2564,8 @@ describe("ChemDraft desktop shell", () => {
     // (commitChemistryGuard.ts) on every commit. owner ruling 2026-11-21: charge always follows, so
     // a part drag carries its marks, is labelled plain "Move" and preserves chemistry (1.2.2 named a
     // charge-aware label with chargeAssociationUndoLabel and declared CHEMISTRY_EDIT).
-    // prepareDocumentCommit, given the document an edit started from, first carries every mark of
-    // an atom the edit moved (carryElectronMarksWithMovedAtoms) before normalizing, unless the
+    // prepareDocumentCommit, given the document an edit started from, first carries marks of moved
+    // atoms, then clears marks on new bonds for structure edits, before normalizing, unless the
     // commit's policy rebuilt atoms under new ids (a structure-editor save, review fix P1).
     expect(mainWindowSource.match(/normalizeCommittedDocument\(/g)).toHaveLength(15);
     expect(mainWindowSource).toContain(
@@ -2576,7 +2576,10 @@ describe("ChemDraft desktop shell", () => {
       mainWindowSource.indexOf("const pageFitPendingRef =")
     );
     expect(prepareDocumentCommitSource).toMatch(
-      /const normalized = normalizeCommittedDocument\(before \? carryElectronMarksWithMovedAtoms\(before, nextDocument, chemistry\) : nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
+      /const normalized = normalizeCommittedDocument\(before \? committedMarksOfEdit\(before, nextDocument, chemistry\) : nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
+    );
+    expect(mainWindowSource).toContain(
+      "return clearElectronMarksOfNewBondsForCommit(before, carryElectronMarksWithMovedAtoms(before, next, chemistry), chemistry);"
     );
     expect(prepareDocumentCommitSource).toContain("return present;");
     // A structure-editor (Ketcher) save may change only the molecule it edited, and its marks are

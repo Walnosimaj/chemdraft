@@ -4768,6 +4768,168 @@ function electronMarkChargeScorer(
   return placed => chargeCenters.reduce((sum, center) => sum + Math.min(1, distance(placed, center) / (bondLength * 1.5)), 0);
 }
 
+/** Leads within this many px of the best count as equal, so floating-point noise never decides. */
+const electronMarkLeadTolerancePx = 0.5;
+
+/** Clear marks covered by atoms, labels and bonds added to the graph, or lying inside a ring that
+ * an added bond closed (the smallest ring through each added bond). A mark with no clear place
+ * keeps its position.
+ *
+ * Each candidate is judged by its lead: the distance from its centre to the nearest other atom on
+ * the page (every molecule; `after` stands in for its own id in `objects`) less the distance to the
+ * owning atom. A moved mark whose lead is not clearly positive (at most 0.5 px) gets an explicit
+ * anchor on its owning atom, so an exact tie cannot hand it to the neighbour later. */
+export function electronMarksClearingNewNeighbors(
+  before: MoleculeObject, after: MoleculeObject, atomId: string,
+  objects: readonly DocumentObject[], pageWidth: number, pageHeight: number,
+  ownedMarkIds: ReadonlySet<string>
+): ElectronMarkObject[] {
+  const marks = objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark" &&
+    ownedMarkIds.has(object.id));
+  if (!marks.length) return [];
+  const oldIds = new Set(before.atoms.map(atom => atom.id));
+  const added = after.atoms.filter(atom => !oldIds.has(atom.id));
+  const addedIds = new Set(added.map(atom => atom.id));
+  const oldBondIds = new Set(before.bonds.map(bond => bond.id));
+  const bonds = after.bonds.filter(bond => !oldBondIds.has(bond.id));
+  if (!added.length && !bonds.length) return [];
+  const labels = planMoleculeAtomLabels(after).filter(plan => addedIds.has(plan.atom.id)).map(plan => {
+    const glyph = atomLabelGlyphBounds(plan);
+    const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => transformPointForObject(after, {
+      x: plan.anchor.x + glyph.x + u! * glyph.width, y: plan.anchor.y + glyph.y + v! * glyph.height
+    }));
+    return { left: Math.min(...corners.map(p => p.x)), right: Math.max(...corners.map(p => p.x)),
+      top: Math.min(...corners.map(p => p.y)), bottom: Math.max(...corners.map(p => p.y)) };
+  });
+  const frame = (mark: ElectronMarkObject) => {
+    const center = electronMarkCenter(mark), half = electronMarkFrameHalfExtents(mark);
+    return { left: center.x - half.halfWidth, right: center.x + half.halfWidth,
+      top: center.y - half.halfHeight, bottom: center.y + half.halfHeight };
+  };
+  const intersects = (a: ReturnType<typeof frame>, b: ReturnType<typeof frame>) =>
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  const segmentHits = (box: ReturnType<typeof frame>, a: LayoutPoint, b: LayoutPoint) => {
+    let lo = 0, hi = 1;
+    for (const [start, delta, min, max] of [[a.x, b.x - a.x, box.left - 1, box.right + 1], [a.y, b.y - a.y, box.top - 1, box.bottom + 1]]) {
+      if (Math.abs(delta!) < 1e-10) { if (start! < min! || start! > max!) return false; continue; }
+      const t1 = (min! - start!) / delta!, t2 = (max! - start!) / delta!;
+      lo = Math.max(lo, Math.min(t1, t2)); hi = Math.min(hi, Math.max(t1, t2));
+      if (lo > hi) return false;
+    }
+    return true;
+  };
+  // Interiors of the rings the new bonds closed, as page polygons; perceived on first use only.
+  let rings: LayoutPoint[][] | undefined;
+  const newRings = () => {
+    if (rings) return rings;
+    const ringAtomsByBond = smallestRingAtomIdsByBondId(after);
+    const atomById = new Map(after.atoms.map(atom => [atom.id, atom]));
+    const seen = new Set<string>();
+    rings = [];
+    for (const bond of bonds) {
+      const atomIds = ringAtomsByBond.get(bond.id);
+      if (!atomIds || atomIds.length < 3) continue;
+      const key = [...atomIds].sort().join("|");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const points = atomIds.flatMap(id => { const atom = atomById.get(id); return atom ? [transformPointForObject(after, atom)] : []; });
+      if (points.length === atomIds.length) rings.push(points);
+    }
+    return rings;
+  };
+  const covered = (mark: ElectronMarkObject) => {
+    const box = frame(mark);
+    if (labels.some(label => intersects(box, label))) return true;
+    if (bonds.length && newRings().some(ring => pointInPolygon(electronMarkCenter(mark), ring))) return true;
+    if (added.some(atom => { const p = transformPointForObject(after, atom); return p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom; })) return true;
+    return bonds.some(bond => {
+      const a = after.atoms.find(atom => atom.id === bond.fromAtomId), b = after.atoms.find(atom => atom.id === bond.toAtomId);
+      return a && b && segmentHits(box, transformPointForObject(after, a), transformPointForObject(after, b));
+    });
+  };
+  const placed = after.atoms.map(atom => transformPointForObject(after, atom));
+  const placedById = new Map(after.atoms.map((atom, index) => [atom.id, placed[index]!]));
+  let allRings: LayoutPoint[][] | undefined;
+  const ringInteriors = () => allRings ??= [...new Map([...smallestRingAtomIdsByBondId(after).values()]
+    .map(ids => [[...ids].sort().join("|"), ids] as const)).values()]
+    .map(ids => ids.flatMap(id => placedById.get(id) ?? []))
+    .filter(points => points.length >= 3);
+  const clearOfGraph = (box: ReturnType<typeof frame>) =>
+    !ringInteriors().some(points => pointInPolygon({ x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 }, points)) &&
+    !placed.some(p => p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom) &&
+    !after.bonds.some(bond => {
+      const a = placedById.get(bond.fromAtomId), b = placedById.get(bond.toAtomId);
+      return a && b && segmentHits(box, a, b);
+    });
+  // Every atom on the page but the owner, for the lead.
+  let otherAtoms: LayoutPoint[] | undefined;
+  const otherAtomPoints = () => otherAtoms ??= [
+    ...after.atoms.flatMap((atom, index) => atom.id === atomId ? [] : [placed[index]!]),
+    ...objects.flatMap(object => object.type !== "molecule" || object.id === after.id ? []
+      : object.atoms.map(atom => transformPointForObject(object, atom)))
+  ];
+  const ownPoint = placedById.get(atomId);
+  const lead = (mark: ElectronMarkObject) => {
+    if (!ownPoint) return Infinity;
+    const center = electronMarkCenter(mark);
+    let nearest = Infinity;
+    for (const point of otherAtomPoints()) nearest = Math.min(nearest, distance(center, point));
+    return nearest - distance(center, ownPoint);
+  };
+  let working = [...objects];
+  const moved: ElectronMarkObject[] = [];
+  for (const mark of marks) {
+    if (!covered(mark)) continue;
+    const others = working.filter((object): object is ElectronMarkObject => object.type === "electron-mark" && object.id !== mark.id);
+    const candidates: { center: LayoutPoint; rotation: number }[] = [];
+    if (mark.markKind !== "lone-pair") {
+      const center = nativeChargePlacementPointForAtom(after, atomId, working, pageWidth, pageHeight, mark);
+      if (center) candidates.push({ center, rotation: mark.rotation });
+    }
+    const without = working.filter(object => object.id !== mark.id);
+    for (let i = -1; i < 24; i++) {
+      const plan = lonePairPlacementPlanForAtom(after, atomId, without, pageWidth, pageHeight, i < 0 ? undefined : i * Math.PI / 12);
+      if (plan) candidates.push({ center: plan.center, rotation: mark.markKind === "lone-pair" ? plan.rotation : mark.rotation });
+    }
+    // A crowded atom (a spiro centre has four bonds) may leave room only a little further out.
+    const origin = placedById.get(atomId);
+    if (origin) {
+      const bondLength = nativeDrawingStyleFromObjectStyle(after.style).bondLengthPx;
+      for (const scale of [1, 1.25, 1.5]) {
+        for (let i = 0; i < 24; i++) {
+          const angle = i * Math.PI / 12;
+          candidates.push({ center: { x: origin.x + Math.cos(angle) * bondLength * scale, y: origin.y + Math.sin(angle) * bondLength * scale },
+            rotation: mark.markKind === "lone-pair" ? ((angle + Math.PI / 2) * 180 / Math.PI) % 360 : mark.rotation });
+        }
+      }
+    }
+    // Candidates clear of the new structure, on the page and off the other marks. A place clear of
+    // every bond, atom and ring interior (an old ring beside a spiro centre too) wins; within each tier,
+    // the largest lead, the earliest candidate among leads within the tolerance of it. A place nearer
+    // another atom than its own is taken only when nothing in the tier does better.
+    const clear: ElectronMarkObject[] = [], crowded: ElectronMarkObject[] = [];
+    for (const candidate of candidates) {
+      const next = { ...mark, x: candidate.center.x - mark.width / 2, y: candidate.center.y - mark.height / 2, rotation: candidate.rotation };
+      const box = frame(next);
+      if (box.left < 0 || box.top < 0 || box.right > pageWidth || box.bottom > pageHeight || covered(next) || others.some(other => intersects(box, frame(other)))) continue;
+      (clearOfGraph(box) ? clear : crowded).push(next);
+    }
+    const tier = clear.length ? clear : crowded;
+    const leads = tier.map(lead);
+    const best = Math.max(...leads);
+    const index = leads.findIndex(value => value >= best - electronMarkLeadTolerancePx);
+    const chosen = tier[index];
+    if (chosen) {
+      // Not clearly nearer its own atom: store the owner, so a tie never resolves to the neighbour.
+      const placedMark: ElectronMarkObject = leads[index]! > electronMarkLeadTolerancePx ? chosen
+        : { ...chosen, anchor: { kind: "atom", objectId: after.id, atomId }, atomAssociation: "explicit" };
+      moved.push(placedMark);
+      working = working.map(object => object.id === mark.id ? placedMark : object);
+    }
+  }
+  return moved;
+}
+
 /** The atom tool and import use the same open bond-growth slot and label-placement policy.
  * Keep this module independent of container decoders so importers can reuse it directly.
  * `objects` is the page's object list, or an index of it (the same point, read in less time). */

@@ -11,6 +11,8 @@ import type { AnalysisResult, AnalysisRun } from "@chemdraft/analysis-core";
 
 // Real RDKit ETKDGv3 3D conformer engine (custom MinimalLib WASM — see vendor/BUILD.md).
 export * from "./conformer";
+// The one loader step every real engine instance goes through (8 MB stack; see engineStack.ts).
+export * from "./engineStack";
 export * from "./relayout2d";
 export * from "./reactionAlignment";
 export * from "./depictionWorkerClient";

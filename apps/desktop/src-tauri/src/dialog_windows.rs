@@ -3303,13 +3303,16 @@ struct WorkArea {
 }
 impl WorkArea {
     fn from_monitor(m: &tauri::Monitor) -> Self {
-        let area = m.work_area();
-        let scale = m.scale_factor();
+        let id = m
+            .name()
+            .cloned()
+            .unwrap_or_else(|| format!("{},{}", m.position().x, m.position().y));
+        Self::from_physical(id, &crate::monitor_query::work_area(m), m.scale_factor())
+    }
+    /// A monitor's physical work area (`monitor_query::work_area`) in its logical points.
+    fn from_physical(id: String, area: &tauri::PhysicalRect<i32, u32>, scale: f64) -> Self {
         Self {
-            id: m
-                .name()
-                .cloned()
-                .unwrap_or_else(|| format!("{},{}", m.position().x, m.position().y)),
+            id,
             x: f64::from(area.position.x) / scale,
             y: f64::from(area.position.y) / scale,
             width: f64::from(area.size.width) / scale,
@@ -5783,6 +5786,49 @@ mod tests {
             ),
             (-1245.0, 202.5, 1.5)
         );
+    }
+    #[test]
+    fn preferences_saved_at_the_right_edge_at_150_percent_reopens_there_with_the_physical_work_area(
+    ) {
+        // The Linux VM under KWin/XWayland at 150%: Preferences saved at physical (1040, 0) with
+        // an 876-px frame (its content drawn 1.5x), reopened at (232, 12) and saved there.
+        let work = |(x, y, width, height): (i64, i64, i64, i64)| {
+            let rect = tauri::PhysicalRect {
+                position: tauri::PhysicalPosition::new(x as i32, y as i32),
+                size: tauri::PhysicalSize::new(width as u32, height as u32),
+            };
+            WorkArea::from_physical("vm".into(), &rect, 1.0).inset(12.0)
+        };
+        let saved = SavedPosition {
+            size: None,
+            monitor: "vm".into(),
+            x: 1040.0,
+            y: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        };
+        let size = (876.0, 600.0);
+        let owner_rect = (495.0, 300.0, 1306.0, 60.0);
+        let reopen_at = |area: (i64, i64, i64, i64), size: (f64, f64)| {
+            let monitors = vec![work(area)];
+            let saved = restorable_position(Some(&saved), &monitors);
+            position_for(saved, &monitors, &monitors[0], owner_rect, size)
+        };
+        let reopen = |area| reopen_at(area, size);
+        // Tauri's area is _NET_WORKAREA in KWin's logical pixels: the title's centre (1478) lies
+        // past its 1120-px right edge, so the dialog was clamped to 1108 - 876 = 232, y = 12:
+        // the "old spot" it reopened at, then saved over the user's position.
+        assert_eq!(reopen((0, 0, 1120, 654)), (232.0, 12.0, 1.0));
+        let physical = crate::monitor_query::primary_x11_work_area(
+            (0, 0, 1680, 1050),
+            (1680, 1050),
+            (1120, 700),
+            (0, 0, 1120, 654),
+        );
+        assert_eq!(physical, (0, 0, 1680, 981));
+        assert_eq!(reopen(physical), (1040.0, 0.0, 1.0));
+        // The 876-px width is inferred from 1108 - 232; the spec's 640-px frame restores too.
+        assert_eq!(reopen_at(physical, (640.0, 600.0)), (1040.0, 0.0, 1.0));
     }
     #[test]
     fn offscreen_page_size_and_preferences_clamp_but_removed_monitor_centres() {

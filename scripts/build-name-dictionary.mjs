@@ -392,11 +392,20 @@ export async function cachedJson(cache, category, request, offline = false) {
   }
 }
 export async function loadRDKit(options = {}) {
-  // Reuse the repository's committed engine; no package install or native build is needed.
+  // Reuse the repository's committed engine; no package install or native build is needed. It starts
+  // through the adapter's shared loader step, which gives the engine an 8 MB stack. Use tsx to load
+  // its TypeScript module even when Node's type stripping is disabled.
+  const { tsImport } = await import("tsx/esm/api");
+  const { createLargeStackRdkitLoader } = await tsImport("../packages/rdkit-adapter/src/engineStack.ts", import.meta.url);
   const glue = new URL("../packages/rdkit-adapter/vendor/RDKit_minimal.js", import.meta.url);
   const wasm = new URL("../packages/rdkit-adapter/vendor/RDKit_minimal.wasm", import.meta.url);
-  const factory = new Function("require", "__dirname", `${readFileSync(glue, "utf8")}\n;return initRDKitModule;`)(createRequire(import.meta.url), dirname(fileURLToPath(glue)));
-  return factory({ ...options, wasmBinary: new Uint8Array(readFileSync(wasm)), locateFile: () => fileURLToPath(wasm) });
+  const glueSource = readFileSync(glue, "utf8");
+  return createLargeStackRdkitLoader({
+    glueSource,
+    createFactory: () => new Function("require", "__dirname", `${glueSource}\n;return initRDKitModule;`)(createRequire(import.meta.url), dirname(fileURLToPath(glue))),
+    readWasm: () => new Uint8Array(readFileSync(wasm)),
+    factoryOptions: { ...options, locateFile: () => fileURLToPath(wasm) }
+  })();
 }
 export async function loadChemistry() {
   const rdkit = await loadRDKit();

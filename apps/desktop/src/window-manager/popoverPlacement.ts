@@ -52,6 +52,10 @@ export interface PopoverPlacementAnchor {
   flipY?: number;
   /** The control the popover opens from, when the opener measured it (`popoverScreenAnchor`). */
   rect?: PlacementBounds;
+  /** Linux at a fractional KDE scale: native logical pixels per CSS pixel the popover's page is
+   *  drawn at, from the opener's measured ratio (`linuxDrawnContentScale`). The popover sizes its
+   *  window and is placed with it (`popoverLogicalSize`). Missing: CSS px = logical px, as before. */
+  linuxContentScale?: number;
 }
 
 /** How one axis was resolved, for diagnostics and tests. */
@@ -105,15 +109,66 @@ export function contentPhysicalSize(size: PlacementSize, pixelRatio: number): Pl
 }
 
 /**
+ * The logical size a macOS or Linux popover or tooltip window is given for content measuring
+ * `cssSize` CSS px: whole CSS pixels, except on Linux with a `linuxContentScale`
+ * (`PopoverPlacementAnchor.linuxContentScale`), where WebKitGTK draws each CSS pixel that many
+ * logical pixels wide (KDE on XWayland at 150%: GTK's scale 1, the page drawn at 1.5), and the
+ * window covers the content as drawn. Windows sizes in device pixels instead (`contentPhysicalSize`).
+ */
+export function drawnWindowLogicalSize(
+  cssSize: PlacementSize, platform: ShortcutPlatform, linuxContentScale?: number
+): PlacementSize {
+  if (platform === "linux" && finitePositive(linuxContentScale) && linuxContentScale !== 1) {
+    // EPSILON: 81.6 x 1.25 comes back as 102.00000000000001, which is 102 logical pixels, not 103.
+    const covering = (length: number) => Math.max(length > 0 ? 1 : 0, Math.ceil(length * linuxContentScale - EPSILON));
+    return { width: covering(cssSize.width), height: covering(cssSize.height) };
+  }
+  return { width: Math.ceil(cssSize.width), height: Math.ceil(cssSize.height) };
+}
+
+/**
+ * The smallest window the native side gives a palette popover, in logical px (lib.rs,
+ * toolset_popover_window_config: `min_width` 96, `min_height` 56). A flyout measuring less still
+ * gets a window this big.
+ */
+export const POPOVER_NATIVE_MIN_LOGICAL_SIZE: Readonly<PlacementSize> = { width: 96, height: 56 };
+
+/** Whether a Linux popover is drawn at a fractional KDE scale (`linuxContentScale`, not 1). */
+const linuxDrawnScale = (platform: ShortcutPlatform, linuxContentScale: number | undefined): number | undefined =>
+  platform === "linux" && finitePositive(linuxContentScale) && linuxContentScale !== 1 ? linuxContentScale : undefined;
+
+/**
+ * Linux at a fractional KDE scale: the largest CSS extent a popover's content may show so that its
+ * window, drawn at `linuxContentScale`, fits inside the work area `area` (logical px) in both
+ * dimensions; the content scrolls inside it beyond that. Undefined (no cap, as before) everywhere
+ * else and without a usable work area.
+ *
+ * linux-hidpi-scale: a 180 x 438 CSS flyout at 150% on a 1280 x 600 work area got a 270 x 657
+ * window, pinned to the work area's top, and lost its bottom 57 px.
+ */
+export function linuxPopoverCssCap(
+  area: PlacementBounds | undefined, platform: ShortcutPlatform, linuxContentScale: number | undefined
+): PlacementSize | undefined {
+  const scale = linuxDrawnScale(platform, linuxContentScale);
+  if (scale === undefined || !finiteBounds(area)) return undefined;
+  const width = Math.floor((area.right - area.left) / scale + EPSILON);
+  const height = Math.floor((area.bottom - area.top) / scale + EPSILON);
+  return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+/**
  * The extent, in global logical units of the destination monitor, of a popover window sized to a
  * CSS measurement the way the popover sizes itself. Windows fits the window in device pixels with
  * the page's own CSS-to-device ratio (`contentPhysicalSize`; Text size above 100% makes that ratio
  * larger than the monitor scale), and the window then spans those pixels divided by the scale of
- * the monitor it is on. macOS and Linux size in logical units, whole CSS pixels.
+ * the monitor it is on. macOS and Linux size in logical units (`drawnWindowLogicalSize`): whole CSS
+ * pixels, times the drawn scale on Linux at a fractional KDE scale.
  */
 export function popoverLogicalSize(
   cssSize: PlacementSize,
-  { platform, pageRatio, monitorScale }: { platform: ShortcutPlatform; pageRatio: number; monitorScale?: number }
+  { platform, pageRatio, monitorScale, linuxContentScale }: {
+    platform: ShortcutPlatform; pageRatio: number; monitorScale?: number; linuxContentScale?: number;
+  }
 ): PlacementSize {
   if (platform === "windows") {
     const physical = contentPhysicalSize(cssSize, pageRatio);
@@ -121,7 +176,15 @@ export function popoverLogicalSize(
     const scale = finitePositive(monitorScale) ? monitorScale : finitePositive(pageRatio) ? pageRatio : 1;
     return { width: physical.width / scale, height: physical.height / scale };
   }
-  return { width: Math.ceil(cssSize.width), height: Math.ceil(cssSize.height) };
+  const drawn = drawnWindowLogicalSize(cssSize, platform, linuxContentScale);
+  // Linux at a fractional KDE scale: placed with the size the native window really gets. The Group
+  // flyout's 93 x 51 (125%) was placed for 93 px at the work area's right edge, and its 96 px window
+  // ran 3 px past it. (At 100% and off Linux the size stays the content's, as before.)
+  if (linuxDrawnScale(platform, linuxContentScale) === undefined) return drawn;
+  return {
+    width: Math.max(drawn.width, POPOVER_NATIVE_MIN_LOGICAL_SIZE.width),
+    height: Math.max(drawn.height, POPOVER_NATIVE_MIN_LOGICAL_SIZE.height)
+  };
 }
 
 /**
@@ -229,7 +292,9 @@ export function placePopoverWindow(input: {
   frame?: PopoverFrameInsets;
 }): PopoverPlacement {
   const { anchor, cssSize, platform, pageRatio, area, frame } = input;
-  const size = popoverLogicalSize(cssSize, { platform, pageRatio, monitorScale: area?.scale });
+  const size = popoverLogicalSize(cssSize, {
+    platform, pageRatio, monitorScale: area?.scale, linuxContentScale: anchor.linuxContentScale
+  });
   return placePopoverInWorkArea({ anchor, size, workArea: area?.workArea, frame });
 }
 
@@ -375,7 +440,9 @@ export async function placePopoverForOpening(input: {
   const textScaled = platform === "windows" &&
     (measuredScale === undefined || Math.abs(pageRatio - measuredScale) > EPSILON);
   if (rect && !sideFlip && !framed && !textScaled) {
-    const size = popoverLogicalSize(cssSize, { platform, pageRatio, monitorScale: measuredScale });
+    const size = popoverLogicalSize(cssSize, {
+      platform, pageRatio, monitorScale: measuredScale, linuxContentScale: anchor.linuxContentScale
+    });
     return resolveAnchoredPopoverPosition({ ...anchor, rect }, size, async () => area, anchor.y - rect.bottom);
   }
   const flipY = anchor.flipY ?? (rect ? rect.top - (anchor.y - rect.bottom) : undefined);

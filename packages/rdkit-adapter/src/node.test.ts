@@ -5,6 +5,7 @@ import {
   resetRdkitForTesting,
   setRdkitModuleLoader
 } from "./conformer";
+import { rdkitEngineInstanceKey } from "./engineGuard";
 import { installNodeRdkitModuleLoader } from "./node";
 
 afterEach(() => resetRdkitForTesting());
@@ -26,6 +27,19 @@ describe("installNodeRdkitModuleLoader", () => {
     resetRdkitForTesting();
     installNodeRdkitModuleLoader();
 
+    await expectRealRdkitCall();
+  }, 60_000);
+
+  it("keeps the active engine, its front and its replacement budget when installed again", async () => {
+    // The CLI installs the loader on every command, and the MCP server runs commands in one process.
+    installNodeRdkitModuleLoader();
+    const front = await ensureRdkit();
+    const instance = rdkitEngineInstanceKey(front);
+    installNodeRdkitModuleLoader();
+    installNodeRdkitModuleLoader();
+
+    expect(await ensureRdkit()).toBe(front);
+    expect(rdkitEngineInstanceKey(front)).toBe(instance);
     await expectRealRdkitCall();
   }, 60_000);
 
