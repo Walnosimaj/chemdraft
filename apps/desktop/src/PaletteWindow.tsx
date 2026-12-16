@@ -62,10 +62,19 @@ import {
   closeToolsetPopoverWindow,
   isToolsetPopoverWindowVisible,
   newToolsetPopoverOpening,
-  cssToNativeLogicalFactor,
+  confirmedDrawRatio,
+  drawRatioNeedsConfirmation,
+  linuxDrawnContentScale,
+  linuxReadingPixelRatio,
+  measurePaletteDrawRatio,
+  sameLinuxPixelRatio,
+  paletteAvailableHeight,
+  paletteCssToNativeFactor,
+  type DrawRatioReading,
   currentWindowLogicalPosition,
   currentWindowLogicalWorkArea,
   currentPaletteWindowSize,
+  currentWindowScaleFactor,
   clampCurrentInspectorFrame,
   isDesktopRuntime,
   fitCurrentPaletteWindow,
@@ -159,6 +168,25 @@ function readPalettePageRatio(): number {
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 }
 
+/**
+ * Linux: one reading of the physical pixels per CSS pixel this page is drawn at (paletteDrawRatio.ts):
+ * the native client size and GTK's window scale, read together, and the viewport after them.
+ */
+async function readPaletteDrawRatio(): Promise<DrawRatioReading> {
+  const [physical, nativeScale] = await Promise.all([
+    currentPaletteWindowSize().catch(() => undefined), currentWindowScaleFactor()
+  ]);
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  return { physical, nativeScale, viewport, ratio: measurePaletteDrawRatio(physical, viewport) };
+}
+
+/** CSS lengths of this page in native logical lengths, or 1 when the window's scale is unknown. */
+function paletteFactor(
+  platform: ShortcutPlatform, pageRatio: number, nativeScale: number | undefined, linuxPixelRatio: number | undefined
+): number {
+  return nativeScale === undefined ? 1 : paletteCssToNativeFactor(platform, pageRatio, nativeScale, linuxPixelRatio);
+}
+
 function paletteClientSizeMatches(
   live: ToolsetWindowSize | undefined, target: ToolsetWindowSize, mustCover: boolean
 ): boolean {
@@ -210,6 +238,39 @@ export function PaletteWindow({
   // effect restart (a fallback size or the color picker) cannot lose a ratio change it had not
   // fitted yet.
   const fittedRatioRef = useRef<number | undefined>(undefined);
+  // Linux: physical pixels per CSS pixel, measured by the content fit where it is not 1 (a
+  // fractional KDE scale on XWayland: GTK's scale 1, WebKitGTK drawing 1.5x). Undefined is the CSS
+  // path, as before. Read by the fit and by popovers and tooltips placed from this page's
+  // coordinates (paletteCssToNativeFactor).
+  const linuxPixelRatioRef = useRef<number | undefined>(undefined);
+  // Linux: whether linuxPixelRatioRef holds a ratio the content fit has measured (undefined there
+  // is then the CSS path, not "not measured yet"), so popovers and tooltips can use it without a
+  // reading of their own.
+  const drawRatioSettledRef = useRef(false);
+  // Linux: a reading taken for a popover or tooltip opening while the fit had none (a press during
+  // the first fit, or a resizable palette, which never fits), kept until this window resizes.
+  const openingDrawRatioRef = useRef<{ ratio: number | undefined } | undefined>(undefined);
+  // Linux: the drawn ratio a popover or tooltip opening places and sizes with. The fit's settled
+  // ratio, or a reading kept from an earlier opening, costs nothing (a plain value: no IPC, no
+  // wait, at 100% too). Otherwise one reading, which the caller runs alongside its own position
+  // read. Undefined off Linux and outside the desktop runtime.
+  const openingLinuxPixelRatio = (): number | undefined | Promise<number | undefined> => {
+    if (platform !== "linux" || !isDesktopRuntime()) return undefined;
+    if (drawRatioSettledRef.current) return linuxPixelRatioRef.current;
+    if (openingDrawRatioRef.current) return openingDrawRatioRef.current.ratio;
+    return readPaletteDrawRatio().then(reading => {
+      if (drawRatioSettledRef.current) return linuxPixelRatioRef.current;
+      const ratio = linuxReadingPixelRatio(platform, reading);
+      if (reading.ratio !== undefined) openingDrawRatioRef.current = { ratio };
+      return ratio;
+    }, () => undefined);
+  };
+  useEffect(() => {
+    if (platform !== "linux") return;
+    const forget = () => { openingDrawRatioRef.current = undefined; };
+    window.addEventListener("resize", forget);
+    return () => window.removeEventListener("resize", forget);
+  }, [platform]);
   const compoundLayoutSettings = useCompoundLayoutSettings();
   const compoundLayoutsEnabled = compoundLayoutSettings.enabled;
   const [unfilteredToolsetRegistry, setToolsetRegistry] = useState(() => initialRegistry ?? desktopToolsetRegistry);
@@ -355,9 +416,7 @@ export function PaletteWindow({
         ]);
         const body = bodyRef.current;
         if (!active || current !== request || !windowPosition || !area || !body) return;
-        const factor = windowPosition.scale === undefined
-          ? 1
-          : cssToNativeLogicalFactor(platform, window.devicePixelRatio, windowPosition.scale);
+        const factor = paletteFactor(platform, window.devicePixelRatio, windowPosition.scale, linuxPixelRatioRef.current);
         const onScreen = onScreenRowWidth(windowPosition.x, body.getBoundingClientRect().left, area, factor);
         setCustomizeBarMaxWidth(onScreen !== undefined && onScreen < body.clientWidth ? onScreen : undefined);
       })().catch(() => undefined);
@@ -643,6 +702,32 @@ export function PaletteWindow({
     // Windows has already resized the window for its new DPI by then, so native sees the grown size
     // as the size before and does not move the toolbar.
     const readClientSize = () => currentPaletteWindowSize().catch(() => undefined);
+    // Linux: the physical pixels per CSS pixel this page is drawn at (paletteDrawRatio.ts). A
+    // changed ratio is taken only when a second reading from the same native frame agrees, so a
+    // frame read just before WebKit's viewport followed it is never fitted to. At 100% (and GTK
+    // scale 2 at 200%) a reading never asks for that second one and its wait: the page is drawn at
+    // GTK's scale, and a reading taken while the viewport lags a fit's new frame still has an axis
+    // exactly at GTK's scale (linuxReadingPixelRatio).
+    const settleLinuxPixelRatio = async (): Promise<number | undefined> => {
+      const accepted = linuxPixelRatioRef.current;
+      const first = await readPaletteDrawRatio();
+      if (disposed) return accepted;
+      if (!drawRatioNeedsConfirmation(platform, accepted, first)) {
+        if (first.ratio !== undefined) drawRatioSettledRef.current = true;
+        return accepted;
+      }
+      await new Promise(resolve => window.setTimeout(resolve, PALETTE_FIT_SETTLE_MS));
+      if (disposed) return accepted;
+      const second = await readPaletteDrawRatio();
+      const confirmed = confirmedDrawRatio(platform, accepted, first, second);
+      linuxPixelRatioRef.current = confirmed;
+      // Settled when the second reading itself gives the ratio kept (a refused change keeps the
+      // previous state: a resize event measures again).
+      if (second.ratio !== undefined && sameLinuxPixelRatio(linuxReadingPixelRatio(platform, second), confirmed)) {
+        drawRatioSettledRef.current = true;
+      }
+      return confirmed;
+    };
     const applySize = async () => {
       if (disposed) return;
       if (sizing) {
@@ -655,11 +740,13 @@ export function PaletteWindow({
         if (disposed) return;
         const pageRatio = platform === "windows" ? readPalettePageRatio() : undefined;
         if (pageRatio !== undefined) watchResolution(pageRatio);
+        // Linux: undefined at 100% and wherever GTK's scale already matches the page (the CSS path).
+        const linuxPixelRatio = platform === "linux" && isDesktopRuntime() ? await settleLinuxPixelRatio() : undefined;
+        if (disposed) return;
         // Cap the shared body, not individual inspector sections. The grip rail sits beside the body,
         // not above it, so the body may use the full work-area height. Measure only after applying
         // the monitor-based cap (never a vh feedback loop).
-        const availableHeight = Math.floor(pageRatio !== undefined && area.physicalHeight !== undefined
-          ? area.physicalHeight / pageRatio : area.bottom - area.top);
+        const availableHeight = paletteAvailableHeight(area, pageRatio ?? linuxPixelRatio);
         if (bodyRef.current) bodyRef.current.style.maxHeight = `${Math.max(0, availableHeight)}px`;
         // Fit the window to the palette's own content in BOTH dimensions. The shell is
         // width/height:max-content (see CSS), so its measured box is the natural content size:
@@ -691,7 +778,8 @@ export function PaletteWindow({
           return;
         }
         const sizeKey = `${width}x${height}`;
-        const placedKey = `${sizeKey}:${placementKey}`;
+        // Linux: a measured ratio (fractional scale) gives the same CSS size another physical frame.
+        const placedKey = `${sizeKey}:${placementKey}${linuxPixelRatio === undefined ? "" : `@${linuxPixelRatio}`}`;
         // Linux: Rust places a palette against its monitor's work area (toolset_content_placement:
         // the height is capped there and the frame rounded at the monitor's scale; the width is
         // never capped), so one natural size can need a different frame on another monitor or scale.
@@ -729,7 +817,7 @@ export function PaletteWindow({
           : rescaled ? { pixelRatio: pageRatio, rescaled } : { pixelRatio: pageRatio };
         for (let attempt = 0; attempt < PALETTE_FIT_ATTEMPTS; attempt += 1) {
           try {
-            const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
+            const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing, linuxPixelRatio);
             // Minimized (Windows: or its document is). A work-area event can try again, and on
             // Windows the document's restore refits a ratio that changed meanwhile (refitIfRatioChanged).
             if (!requested) return;
@@ -1055,11 +1143,16 @@ export function PaletteWindow({
       const request = tooltipRequest;
       const pageRatio = window.devicePixelRatio;
       void (async () => {
+        const drawRatio = openingLinuxPixelRatio();
         const windowPosition = await currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined);
+        const linuxPixelRatio = drawRatio instanceof Promise ? await drawRatio : drawRatio;
         if (!windowPosition || request !== tooltipRequest) {
           return;
         }
-        const factor = windowPosition.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, windowPosition.scale);
+        const factor = paletteFactor(platform, pageRatio, windowPosition.scale, linuxPixelRatio);
+        // Linux at a fractional KDE scale: the tooltip's page is drawn at this palette's ratio, and
+        // it sizes its window with it (paletteTooltipWindowSize). Absent everywhere else.
+        const linuxContentScale = linuxDrawnContentScale(platform, linuxPixelRatio, windowPosition.scale);
         await showPaletteFloatingTooltip({
           title: title ?? "",
           description,
@@ -1067,6 +1160,7 @@ export function PaletteWindow({
           anchorCenterX: windowPosition.x + ((anchor.left + anchor.right) / 2) * factor,
           belowY: windowPosition.y + (anchor.bottom + 6) * factor,
           aboveY: windowPosition.y + (anchor.top - 6) * factor,
+          ...(linuxContentScale === undefined ? {} : { linuxContentScale }),
           sourceToolsetId: toolset.id
         });
       })().catch(() => undefined);
@@ -1274,6 +1368,7 @@ export function PaletteWindow({
     // open to the anchor offset from (0,0) — inches from its button — while every
     // later open worked. Retry once, then abort; a popout that doesn't appear (and
     // works on the next press) beats one that appears in the wrong place.
+    const drawRatio = openingLinuxPixelRatio();
     let windowPosition = await currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined);
     if (!isCurrent()) return false;
     if (!windowPosition) {
@@ -1283,11 +1378,17 @@ export function PaletteWindow({
     if (!windowPosition) {
       return false;
     }
-    const factor = windowPosition.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, windowPosition.scale);
+    const linuxPixelRatio = drawRatio instanceof Promise ? await drawRatio : drawRatio;
+    if (!isCurrent()) return false;
+    const factor = paletteFactor(platform, pageRatio, windowPosition.scale, linuxPixelRatio);
+    // Linux at a fractional KDE scale: the popover's page is drawn at this palette's ratio, so it
+    // sizes its window, and is placed, with it (drawnWindowLogicalSize). Absent everywhere else.
+    const linuxContentScale = linuxDrawnContentScale(platform, linuxPixelRatio, windowPosition.scale);
     // Opens below the button; `flipY` is where its bottom edge goes when the popover flips above
     // the button, and the button's own rect rides along, so the popover stays inside the work area,
     // never under the taskbar or Dock (popoverScreenAnchor, placePopoverForOpening).
-    const screenAnchor = popoverScreenAnchor(windowPosition, anchor, factor);
+    const placedAnchor = popoverScreenAnchor(windowPosition, anchor, factor);
+    const screenAnchor = linuxContentScale === undefined ? placedAnchor : { ...placedAnchor, linuxContentScale };
     // Armed only once the open is actually going through. Priming it before the abortable read
     // above meant a press that never opened anything still armed the replay, so the prewarmed
     // window's mount request got answered and revealed a popover nobody asked for at (0, 0).

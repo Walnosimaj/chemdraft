@@ -40,6 +40,7 @@ import {
   popoverAnchorProbe,
   setCurrentWindowLogicalPosition,
   setCurrentWindowLogicalSize,
+  drawnWindowLogicalSize,
   setPaletteCommandHitBoxes,
   showCurrentToolsetPopoverWindow,
   toolsetPopoverTimestamp,
@@ -160,9 +161,14 @@ export function PalettePopoverWindow({
   const shownContentRef = useRef<ToolsetPopoverContent | undefined>(undefined);
   const windowsSizeWorkRef = useRef(Promise.resolve());
   const scheduleWindowsRefitRef = useRef<() => void>(undefined);
-  const sizeToContent = (size: ToolsetWindowSize, pageRatio: number, isCurrent: () => boolean) => {
+  // macOS and Linux size in logical pixels: whole CSS pixels, or on Linux at a fractional KDE scale
+  // the content as WebKitGTK draws it, at the scale the palette measured and sent with the anchor
+  // (`linuxContentScale`). The placement uses the same size (popoverLogicalSize).
+  const sizeToContent = (
+    size: ToolsetWindowSize, pageRatio: number, isCurrent: () => boolean, anchor: ToolsetPopoverAnchor | undefined
+  ) => {
     if (platform !== "windows") {
-      return setCurrentWindowLogicalSize({ width: Math.ceil(size.width), height: Math.ceil(size.height) });
+      return setCurrentWindowLogicalSize(drawnWindowLogicalSize(size, platform, anchor?.linuxContentScale));
     }
     // A new reveal must size after any resize already sent for the previous opening.
     const work = windowsSizeWorkRef.current.then(() => {
@@ -421,7 +427,7 @@ export function PalettePopoverWindow({
       const placement = ++placementRef.current;
       const holdsPlacement = () => isCurrent() && placement === placementRef.current;
       const done = (async () => {
-        await sizeToContent(size, pageRatio, isCurrent);
+        await sizeToContent(size, pageRatio, isCurrent, anchor);
         if (!anchor || !holdsPlacement()) return;
         const placed = await area;
         if (!holdsPlacement()) return;
@@ -557,7 +563,7 @@ export function PalettePopoverWindow({
     const area = anchorArea(anchor, content);
     void (async () => {
       if (size) {
-        await sizeToContent(size, pageRatio, isCurrent).catch(() => undefined);
+        await sizeToContent(size, pageRatio, isCurrent, anchor).catch(() => undefined);
       }
       if (anchor && placing()) {
         const placed = await area;

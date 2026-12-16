@@ -7904,7 +7904,16 @@ fn resize_toolset_window(
         return Ok(Some(size.to_physical(scale)));
     }
     let scale = monitor.scale_factor();
-    let physical_size = if cfg!(windows) { physical_size } else { None };
+    // Linux: what the page asked for, before content_fit_physical_size may drop it (for the log).
+    #[cfg(target_os = "linux")]
+    let page_physical_size = physical_size;
+    let physical_size = content_fit_physical_size(
+        ContentFitPlatform::current(),
+        physical_size,
+        (width, height),
+        scale,
+        area,
+    );
     #[cfg(not(target_os = "macos"))]
     let window_scale = window.scale_factor().unwrap_or(scale);
     let position = window.outer_position().map_err(|error| error.to_string())?;
@@ -8022,7 +8031,8 @@ fn resize_toolset_window(
             webview,
             "content-fit",
             format!(
-                "css_size=({width}, {height}) monitor_scale={scale} window_scale={window_scale} \
+                "css_size=({width}, {height}) page_physical={page_physical_size:?} \
+                 used_physical={physical_size:?} monitor_scale={scale} window_scale={window_scale} \
                  origin={origin:?} placement_position={:?} placement_size={:?}",
                 placement.position, placement.size
             ),
@@ -8119,6 +8129,57 @@ struct ToolsetContentFit {
     kept_inside: Option<panel_window_frame::InsideRule>,
     /// Whether the palette was fitted when the fit began.
     fitted: bool,
+}
+
+/// The platform a content fit's size rule is for, passed in so every host can test each rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentFitPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl ContentFitPlatform {
+    fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// The physical client size a content fit takes from the page, if any (`requested`, sent with the
+/// page's CSS `content` size).
+///
+/// Windows: always; WebView2 content arrives in device pixels at the page's ratio. macOS: never.
+/// Linux: only when it differs by more than a pixel of rounding from what the CSS size gives at
+/// GTK's whole-number `scale`. On KDE at a fractional scale (XWayland, 150%: GTK scale 1, font DPI
+/// 144) WebKitGTK draws a CSS pixel 1.5 X pixels wide, so the CSS size times GTK's scale made the
+/// window a third too small: Main stayed 1306 x 60 physical px while its content needed 1959 x 90
+/// (Linux VM, 1.2.5). The page measures how many physical pixels its CSS pixels really take
+/// (PaletteWindow, `measurePaletteDrawRatio`) and sends that size; where it agrees with GTK's scale
+/// (100%, 200%) the CSS path is kept, so nothing changes there.
+fn content_fit_physical_size(
+    platform: ContentFitPlatform,
+    requested: Option<tauri::PhysicalSize<u32>>,
+    content: (f64, f64),
+    scale: f64,
+    area: ScreenRect,
+) -> Option<tauri::PhysicalSize<u32>> {
+    match platform {
+        ContentFitPlatform::Windows => requested,
+        ContentFitPlatform::MacOs => None,
+        ContentFitPlatform::Linux => requested.filter(|page| {
+            let (width, height) = palette_fit_math::physical_size_covering(
+                panel_window_frame::toolset_logical_size(content, area),
+                scale,
+            );
+            page.width.abs_diff(width) > 1 || page.height.abs_diff(height) > 1
+        }),
+    }
 }
 
 /// The frame a content fit (resize_toolset_window) gives a fixed palette, kept apart from the window
@@ -15724,6 +15785,98 @@ mod tests {
         assert_eq!(legacy.size, (2612, 120));
         assert_eq!(legacy.position, origin);
         assert_eq!(legacy.scale, 2.0);
+    }
+
+    #[test]
+    fn linux_content_fit_takes_the_page_size_only_where_gtk_scale_disagrees_with_the_page() {
+        // KDE XWayland, 1680 x 1050 physical: GTK's scale is 1 at 100%, 125% and 150%, 2 at 200%.
+        // Main measures 1306 x 60 CSS px; the work area is 1680 x 981 physical.
+        let css = (1306.0, 60.0);
+        let page = |width, height| Some(tauri::PhysicalSize::new(width, height));
+        for (gtk_scale, page_ratio, width, height, taken) in [
+            (1.0, 1.0, 1306, 60, false),
+            (1.0, 1.25, 1633, 75, true),
+            (1.0, 1.5, 1959, 90, true),
+            (2.0, 2.0, 2612, 120, false),
+        ] {
+            let area = ScreenRect::new(0.0, 0.0, 1680.0 / gtk_scale, 981.0 / gtk_scale);
+            let used = content_fit_physical_size(
+                ContentFitPlatform::Linux,
+                page(width, height),
+                css,
+                gtk_scale,
+                area,
+            );
+            assert_eq!(
+                used,
+                page(width, height).filter(|_| taken),
+                "page ratio {page_ratio}"
+            );
+            // The fit then gives the window the size the content is really drawn at, which before
+            // this rule was CSS x GTK scale: 1306 x 60 at every scale GTK reports as 1.
+            let fit = toolset_content_placement(
+                (100, 100),
+                css,
+                gtk_scale,
+                area,
+                used,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(fit.size, (width, height), "page ratio {page_ratio}");
+            // A second fit from the window it produced asks for the same frame: no resize loop.
+            let again = content_fit_physical_size(
+                ContentFitPlatform::Linux,
+                page(fit.size.0, fit.size.1),
+                css,
+                gtk_scale,
+                area,
+            );
+            let refit = toolset_content_placement(
+                fit.position,
+                css,
+                gtk_scale,
+                area,
+                again,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(refit.size, fit.size, "page ratio {page_ratio}");
+            assert_eq!(refit.position, fit.position, "page ratio {page_ratio}");
+        }
+        // One pixel of rounding either way is not a disagreement.
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 981.0);
+        for (width, height) in [(1307, 60), (1306, 61), (1305, 59)] {
+            assert_eq!(
+                content_fit_physical_size(
+                    ContentFitPlatform::Linux,
+                    page(width, height),
+                    css,
+                    1.0,
+                    area
+                ),
+                None
+            );
+        }
+        // No page size: the CSS path, as before.
+        assert_eq!(
+            content_fit_physical_size(ContentFitPlatform::Linux, None, css, 1.0, area),
+            None
+        );
+    }
+
+    #[test]
+    fn content_fit_physical_size_is_unchanged_on_macos_and_windows() {
+        let css = (1306.0, 60.0);
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 981.0);
+        for requested in [None, Some(tauri::PhysicalSize::new(1959, 90))] {
+            assert_eq!(
+                content_fit_physical_size(ContentFitPlatform::Windows, requested, css, 1.0, area),
+                requested
+            );
+            assert_eq!(
+                content_fit_physical_size(ContentFitPlatform::MacOs, requested, css, 1.0, area),
+                None
+            );
+        }
     }
 
     #[test]

@@ -52,6 +52,10 @@ export interface PopoverPlacementAnchor {
   flipY?: number;
   /** The control the popover opens from, when the opener measured it (`popoverScreenAnchor`). */
   rect?: PlacementBounds;
+  /** Linux at a fractional KDE scale: native logical pixels per CSS pixel the popover's page is
+   *  drawn at, from the opener's measured ratio (`linuxDrawnContentScale`). The popover sizes its
+   *  window and is placed with it (`popoverLogicalSize`). Missing: CSS px = logical px, as before. */
+  linuxContentScale?: number;
 }
 
 /** How one axis was resolved, for diagnostics and tests. */
@@ -105,15 +109,36 @@ export function contentPhysicalSize(size: PlacementSize, pixelRatio: number): Pl
 }
 
 /**
+ * The logical size a macOS or Linux popover or tooltip window is given for content measuring
+ * `cssSize` CSS px: whole CSS pixels, except on Linux with a `linuxContentScale`
+ * (`PopoverPlacementAnchor.linuxContentScale`), where WebKitGTK draws each CSS pixel that many
+ * logical pixels wide (KDE on XWayland at 150%: GTK's scale 1, the page drawn at 1.5), and the
+ * window covers the content as drawn. Windows sizes in device pixels instead (`contentPhysicalSize`).
+ */
+export function drawnWindowLogicalSize(
+  cssSize: PlacementSize, platform: ShortcutPlatform, linuxContentScale?: number
+): PlacementSize {
+  if (platform === "linux" && finitePositive(linuxContentScale) && linuxContentScale !== 1) {
+    // EPSILON: 81.6 x 1.25 comes back as 102.00000000000001, which is 102 logical pixels, not 103.
+    const covering = (length: number) => Math.max(length > 0 ? 1 : 0, Math.ceil(length * linuxContentScale - EPSILON));
+    return { width: covering(cssSize.width), height: covering(cssSize.height) };
+  }
+  return { width: Math.ceil(cssSize.width), height: Math.ceil(cssSize.height) };
+}
+
+/**
  * The extent, in global logical units of the destination monitor, of a popover window sized to a
  * CSS measurement the way the popover sizes itself. Windows fits the window in device pixels with
  * the page's own CSS-to-device ratio (`contentPhysicalSize`; Text size above 100% makes that ratio
  * larger than the monitor scale), and the window then spans those pixels divided by the scale of
- * the monitor it is on. macOS and Linux size in logical units, whole CSS pixels.
+ * the monitor it is on. macOS and Linux size in logical units (`drawnWindowLogicalSize`): whole CSS
+ * pixels, times the drawn scale on Linux at a fractional KDE scale.
  */
 export function popoverLogicalSize(
   cssSize: PlacementSize,
-  { platform, pageRatio, monitorScale }: { platform: ShortcutPlatform; pageRatio: number; monitorScale?: number }
+  { platform, pageRatio, monitorScale, linuxContentScale }: {
+    platform: ShortcutPlatform; pageRatio: number; monitorScale?: number; linuxContentScale?: number;
+  }
 ): PlacementSize {
   if (platform === "windows") {
     const physical = contentPhysicalSize(cssSize, pageRatio);
@@ -121,7 +146,7 @@ export function popoverLogicalSize(
     const scale = finitePositive(monitorScale) ? monitorScale : finitePositive(pageRatio) ? pageRatio : 1;
     return { width: physical.width / scale, height: physical.height / scale };
   }
-  return { width: Math.ceil(cssSize.width), height: Math.ceil(cssSize.height) };
+  return drawnWindowLogicalSize(cssSize, platform, linuxContentScale);
 }
 
 /**
@@ -229,7 +254,9 @@ export function placePopoverWindow(input: {
   frame?: PopoverFrameInsets;
 }): PopoverPlacement {
   const { anchor, cssSize, platform, pageRatio, area, frame } = input;
-  const size = popoverLogicalSize(cssSize, { platform, pageRatio, monitorScale: area?.scale });
+  const size = popoverLogicalSize(cssSize, {
+    platform, pageRatio, monitorScale: area?.scale, linuxContentScale: anchor.linuxContentScale
+  });
   return placePopoverInWorkArea({ anchor, size, workArea: area?.workArea, frame });
 }
 
@@ -375,7 +402,9 @@ export async function placePopoverForOpening(input: {
   const textScaled = platform === "windows" &&
     (measuredScale === undefined || Math.abs(pageRatio - measuredScale) > EPSILON);
   if (rect && !sideFlip && !framed && !textScaled) {
-    const size = popoverLogicalSize(cssSize, { platform, pageRatio, monitorScale: measuredScale });
+    const size = popoverLogicalSize(cssSize, {
+      platform, pageRatio, monitorScale: measuredScale, linuxContentScale: anchor.linuxContentScale
+    });
     return resolveAnchoredPopoverPosition({ ...anchor, rect }, size, async () => area, anchor.y - rect.bottom);
   }
   const flipY = anchor.flipY ?? (rect ? rect.top - (anchor.y - rect.bottom) : undefined);

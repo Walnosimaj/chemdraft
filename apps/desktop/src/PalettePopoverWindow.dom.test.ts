@@ -7,7 +7,8 @@ import { DefaultNativeTextStyle } from "@chemdraft/chem-core";
 import type { ArtInspectorEffectKind } from "./artInspectorModel";
 import { objectCustomColorCommandId, objectEffectColorCommandId } from "./commands";
 import {
-  popoverWorkAreaAt, setCurrentContentWindowSize, setCurrentWindowLogicalPosition, showCurrentToolsetPopoverWindow,
+  popoverWorkAreaAt, setCurrentContentWindowSize, setCurrentWindowLogicalPosition, setCurrentWindowLogicalSize,
+  showCurrentToolsetPopoverWindow,
   type ToolsetArtStylePayload, type ToolsetPopoverContentPayload, type ToolsetTextStylePayload
 } from "./window-manager";
 import { PalettePopoverWindow } from "./PalettePopoverWindow";
@@ -141,6 +142,59 @@ describe("native palette color targets", () => {
       for (const call of vi.mocked(setCurrentWindowLogicalPosition).mock.calls) {
         expect(call[1]).toBe("core.art");
       }
+    } finally {
+      measured.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+  // linux-hidpi-scale (1.2.5): KDE on XWayland, the work area 1680 x 981 physical. GTK's scale is 1
+  // at 100% to 175% and WebKitGTK draws each CSS px `ratio` px wide; at 200% GTK's scale is 2 and the
+  // page's too. The popover window used to be its CSS size in logical px, a third too small at 150%,
+  // and was clamped with that size, so its drawn content ran past the work area's right edge.
+  it.each([
+    [1, 1, undefined], [1.25, 1, 1.25], [1.5, 1, 1.5], [2, 1, 2], [2, 2, undefined]
+  ] as const)("sizes and places a Linux color picker at draw ratio %s, GTK scale %s", async (ratio, gtkScale, contentScale) => {
+    const workArea = { left: 0, top: 0, right: 1680 / gtkScale, bottom: 981 / gtkScale, scale: gtkScale };
+    vi.mocked(popoverWorkAreaAt).mockResolvedValue(workArea);
+    vi.stubGlobal("devicePixelRatio", gtkScale);
+    const css = { width: 252, height: 187 };
+    const measured = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      { x: 0, y: 0, left: 0, top: 0, ...css, right: css.width, bottom: css.height, toJSON: () => ({}) } as DOMRect
+    );
+    try {
+      act(() => root.unmount());
+      root = createRoot(container);
+      await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.art", prewarm: true, platform: "linux" })));
+      // A swatch 4 px from the work area's right and bottom edges, in global logical px, as the
+      // palette sends it: with the drawn content scale where one applies.
+      const factor = contentScale ?? 1;
+      const swatch = { left: workArea.right - 4 - 22 * factor, top: workArea.bottom - 4 - 22 * factor,
+        right: workArea.right - 4, bottom: workArea.bottom - 4 };
+      // The prewarmed placeholder sized itself on mount; only the opening's sizes count here.
+      vi.mocked(setCurrentWindowLogicalSize).mockClear();
+      vi.mocked(setCurrentWindowLogicalPosition).mockClear();
+      await act(async () => bridge.content!({
+        toolsetId: "core.art", kind: "artColor", openedAt: 1, generation: 1,
+        anchor: { x: swatch.left, y: swatch.bottom + 4 * factor, flipY: swatch.top - 4 * factor, rect: swatch,
+          ...(contentScale === undefined ? {} : { linuxContentScale: contentScale }) }
+      } as ToolsetPopoverContentPayload));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      // As large as the content is drawn: 252 x 187 CSS px at 1.5 are 378 x 281 px.
+      const drawn = { width: Math.ceil(css.width * factor), height: Math.ceil(css.height * factor) };
+      const sizes = vi.mocked(setCurrentWindowLogicalSize).mock.calls.map(([size]) => size);
+      expect(sizes.length).toBeGreaterThan(0);
+      for (const size of sizes) expect(size).toEqual(drawn);
+      expect(setCurrentContentWindowSize).not.toHaveBeenCalled();
+      const positions = vi.mocked(setCurrentWindowLogicalPosition).mock.calls.map(([position]) => position);
+      expect(positions.length).toBeGreaterThan(0);
+      for (const position of positions) {
+        // Wholly inside the work area, and flipped above its swatch rather than over it.
+        expect(position.x).toBeGreaterThanOrEqual(workArea.left);
+        expect(position.y).toBeGreaterThanOrEqual(workArea.top);
+        expect(position.x + drawn.width).toBeLessThanOrEqual(workArea.right);
+        expect(position.y + drawn.height).toBeLessThanOrEqual(swatch.top);
+      }
+      expect(showCurrentToolsetPopoverWindow).toHaveBeenCalled();
     } finally {
       measured.mockRestore();
       vi.unstubAllGlobals();
