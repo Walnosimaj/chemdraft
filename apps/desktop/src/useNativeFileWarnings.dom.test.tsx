@@ -30,9 +30,27 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
 function opening(index = 0) {
   return native.invoke.mock.calls.filter(([command]) => command === "file_warnings_open")[index]![1] as {
-    snapshot: FileWarningsSnapshot; onAction: { onmessage: (action: FileWarningsAction) => void };
+    snapshot: FileWarningsSnapshot; anchor: { x: number; y: number }; onAction: { onmessage: (action: FileWarningsAction) => void };
   };
 }
+
+it.each([true, false])("anchors above the status row when present (row present: %s)", async hasRow => {
+  const button = document.createElement("button");
+  button.dataset.openWarningsButton = "";
+  button.getBoundingClientRect = () => ({ left: 8, top: 777 }) as DOMRect;
+  const row = document.createElement("div");
+  row.dataset.statusRow = "";
+  row.getBoundingClientRect = () => ({ top: 751 }) as DOMRect;
+  if (hasRow) document.body.append(row);
+  document.body.append(button);
+  try {
+    await act(async () => root.render(<Harness />));
+    expect(opening().anchor).toEqual({ x: 108, y: hasRow ? 951 : 977 });
+  } finally {
+    button.remove();
+    row.remove();
+  }
+});
 
 it("routes live Show actions to the owner, rejects an old tab session, and closes on its toggle", async () => {
   await act(async () => root.render(<Harness />));
