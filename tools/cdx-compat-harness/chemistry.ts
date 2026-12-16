@@ -11,8 +11,14 @@ import { bracketValue, sorted, type BracketSummary, type MoleculeSummary, type R
 import { rdkitError, stageError } from "./errors";
 
 let loaderInstalled = false;
+let restartRequested = false;
 async function harnessRdkit() {
-  if (!loaderInstalled) { installNodeRdkitModuleLoader(); loaderInstalled = true; }
+  if (!loaderInstalled) {
+    // Installing the active loader again keeps its engine; a restart after a fault asks for a fresh one.
+    installNodeRdkitModuleLoader({ freshEngine: restartRequested });
+    loaderInstalled = true;
+    restartRequested = false;
+  }
   return ensureRdkit();
 }
 
@@ -20,7 +26,7 @@ async function harnessRdkit() {
 export class SummaryContext {
   readonly molecules = new Map<string, { summary?: MoleculeSummary; error?: StageError; warnings: Warning[] }>();
   private module?: Promise<RdkitMinimalModule>;
-  constructor(private readonly load = harnessRdkit, private readonly restart = () => { loaderInstalled = false; }) {}
+  constructor(private readonly load = harnessRdkit, private readonly restart = () => { loaderInstalled = false; restartRequested = true; }) {}
   rdkit(): Promise<RdkitMinimalModule> { return this.module ??= this.load(); }
   recover(error: unknown): void {
     if (!this.module || rdkitError(error).category !== "rdkit.wasm_oob") return;
@@ -149,7 +155,13 @@ function describeWithRdkit(rdkit: RdkitMinimalModule, structure: string, fallbac
     // One pass per distinct graph, including RDKit's unassigned potential centres.
     // Feature-only canonicalisation below disables further stereo assignment.
     const tags = (minimal ? { CIP_atoms: atoms.flatMap((a, i) => a.stereo && a.stereo !== "unspecified" ? [[i, a.stereo]] : []) } : JSON.parse(stereoMol.get_stereo_tags!())) as { CIP_atoms?: [number, string][]; CIP_bonds?: [number, number, string][] };
-    const smiles = mol.get_smiles();
+    // Every identity below is compared or stored. An empty string is a writer that failed, not a
+    // structure, and two of them would compare equal: refuse it as a summary failure instead.
+    const identity = (value: string | undefined, what: string): string => {
+      if (!value && atoms.length > 0) throw new Error(`Chemistry summary failed: RDKit returned an empty ${what}.`);
+      return value ?? "";
+    };
+    const smiles = identity(mol.get_smiles(), "SMILES");
     const stripStereo = (value: string) => value.replace(/@(?:TH|AL|SP|TB|OH)\d*|@+|[\\/]/g, "");
     const canonical = (input: string, feature: string) => {
       // Raw feature graphs are conservative comparison keys on this explicitly
@@ -159,7 +171,7 @@ function describeWithRdkit(rdkit: RdkitMinimalModule, structure: string, fallbac
       let failed = false;
       try {
         if (!handle?.get_smiles) throw new Error(`Chemistry summary failed: RDKit could not canonicalise ${feature}.`);
-        return handle.get_smiles();
+        return identity(handle.get_smiles(), `SMILES for ${feature}`);
       } catch (error) { failed = true; throw error; }
       finally { try { handle?.delete(); } catch (error) { if (!failed) throw error; } }
     };
@@ -203,7 +215,8 @@ function describeWithRdkit(rdkit: RdkitMinimalModule, structure: string, fallbac
         const fixed = inchiMol.get_inchi?.("/FixedH");
         if (fixed?.startsWith("InChI=1/")) fixedHInchi = fixed;
       } catch (error) { if (rdkitError(error, rdkit).category === "rdkit.wasm_oob") throw error; }
-      const explicitHSmiles = (mol.get_smiles as (options?: string) => string)(JSON.stringify({ allHsExplicit: true }));
+      const explicitHSmiles = identity((mol.get_smiles as (options?: string) => string)(JSON.stringify({ allHsExplicit: true })),
+        "explicit-hydrogen SMILES");
       species = {
         version: 2, ...(inchiKey ? { inchiKey } : {}), ...(fixedHInchi ? { fixedHInchi } : {}), explicitHSmiles,
         graph: {
@@ -499,7 +512,8 @@ export async function describeDocument(document: ChemDraftDocument, warnings: Wa
       context.recover(error);
     }
   }
-  const identities = new Map(molecules.map(m => [m.objectId, m.smiles]));
+  // Only real identities: an empty string never names a reaction participant.
+  const identities = new Map(molecules.flatMap(m => m.smiles ? [[m.objectId, m.smiles] as const] : []));
   const objectsById = new Map(objects.map(object => [object.id, object]));
   const participant = (objectId: string): ReactionParticipantSummary => {
     const smiles = identities.get(objectId);

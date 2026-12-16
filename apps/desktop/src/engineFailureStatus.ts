@@ -17,7 +17,10 @@ export const ENGINE_STEP_FAILED_SENTENCE = "The chemistry engine could not finis
 /** For an engine that could not be started, when the loader's own text is not plain. */
 export const ENGINE_LOAD_FAILED_SENTENCE = "The chemistry engine could not be started.";
 
-const RAW_ENGINE_WORDING = /WebAssembly|call_indirect|out of bounds|table index|\[object/i;
+// The trap texts of the WebAssembly engines ("unreachable", "function signature mismatch") as well as
+// the error class names and the serialised "[object ...]" form.
+const RAW_ENGINE_WORDING =
+  /WebAssembly|call_indirect|out of bounds|table index|\[object|\bunreachable\b|function signature mismatch/i;
 
 /** True when the text holds wording that must never reach the user. */
 export function containsRawEngineWording(text: string): boolean {
@@ -33,6 +36,14 @@ export function isEngineStateError(error: unknown): error is Error {
 /** The guard's refusal, before the engine runs, of a structure measured to be too large for a call. */
 export function isEngineSizeRefusal(error: unknown): error is Error {
   return error instanceof Error && error.name === "RdkitStructureTooLargeError";
+}
+
+/**
+ * The legacy adapter's rejection of an analysis that resolved without checking the structure (a method
+ * threw, an empty canonical SMILES, a call refused for size): its message is already a plain sentence.
+ */
+export function isIncompleteAnalysis(error: unknown): error is Error {
+  return error instanceof Error && error.name === "RdkitAnalysisIncompleteError";
 }
 
 /** A WebAssembly error object that escaped without the guard (a trap, an exception, a compile error). */
@@ -55,7 +66,7 @@ function rawText(error: unknown): string {
  * raw engine wording gives a generic one.
  */
 export function engineFailureSentence(error: unknown): string | undefined {
-  if (isEngineStateError(error) || isEngineSizeRefusal(error)) {
+  if (isEngineStateError(error) || isEngineSizeRefusal(error) || isIncompleteAnalysis(error)) {
     const message = error.message;
     return containsRawEngineWording(message) ? ENGINE_STEP_FAILED_SENTENCE : message;
   }

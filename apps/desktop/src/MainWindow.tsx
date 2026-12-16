@@ -1296,7 +1296,9 @@ import {
   nativeTextObjectLabel, objectStyleResultStatus, pathArtDrawStatusLabel, scissorsStatusLabel, selectToolStatusLabel,
   selectedNativeTextObjectLabel, validationNotCheckedReport, validationResultReport
 } from "./documentWindow/status/statusText";
-import { errorStatusText, isEngineFailure, withoutRawEngineWording } from "./engineFailureStatus";
+import {
+  containsRawEngineWording, engineFailureSentence, errorStatusText, isEngineFailure, withoutRawEngineWording
+} from "./engineFailureStatus";
 import {
   TOOLSET_STAGGER_STEP_PX, createDefaultToolsetPositions, defaultToolsetPosition, toolsetStaggerIndex, updateVisibleToolsets
 } from "./documentWindow/toolsetPositions";
@@ -1514,6 +1516,8 @@ function cleanUpStereoReader() {
 }
 let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
+/** Validate's sentence when the drawn structure could not even be prepared for the engine. */
+const VALIDATION_NOT_PREPARED_SENTENCE = "This structure could not be prepared for checking. Nothing was changed.";
 const VALIDATION_RESULT_DISCARDED_STATUS =
   "Validation result discarded: the drawing changed while it was running. Run it again.";
 const spin3dDrawingChangedMessage =
@@ -8504,7 +8508,7 @@ export function MainWindow({
           if (unspecifiedStereoCount > 0 && unspecifiedStereoCount < stereoCount) stereoStatus += ` (${unspecifiedStereoCount} unspecified)`;
         }
       } catch (error) {
-        stereoWarnings.push(`Stereocenter counts unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        stereoWarnings.push(`Stereocenter counts unavailable: ${errorStatusText(error)}`);
       }
       terminal = terminalResult();
       if (terminal) return terminal;
@@ -8513,16 +8517,21 @@ export function MainWindow({
       resetPasteUiState();
       setPageFitPrompt(undefined);
       const pasteStatus = `Pasted SMILES structure — ${depiction.atoms.length} atoms${stereoStatus}`;
-      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
+      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []).map(withoutRawEngineWording), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
       return { outcome: "success" };
     } catch (error) {
       const terminal = terminalResult();
       if (terminal) return terminal;
-      const reason = error instanceof Error ? error.message : String(error);
-      if (reason.includes("the RDKit engine did not load:")) {
-        const detail = reason.slice(reason.indexOf("the structure could not be verified"));
-        return { outcome: "no-structure", reason: detail };
+      const rawReason = error instanceof Error ? error.message : String(error);
+      if (rawReason.includes("the RDKit engine did not load:")) {
+        const detail = rawReason.slice(rawReason.indexOf("the structure could not be verified"));
+        // The loader's own text can be the engine's raw wording; the user reads the plain part only.
+        return { outcome: "no-structure", reason: containsRawEngineWording(detail)
+          ? "the structure could not be verified because the RDKit engine did not load." : detail };
       }
+      // An engine error (typed, or carrying the engine's own wording) reads as its plain sentence and
+      // never as a fault of the pasted structure; an ordinary refusal keeps its wording.
+      const reason = errorStatusText(error);
       if ((error as { smilesChemistryRefusal?: boolean })?.smilesChemistryRefusal) return { outcome: "no-structure", reason };
       setStatus(reason.startsWith("SMILES paste refused:")
         ? reason : `Clipboard SMILES could not be placed: ${reason}`);
@@ -13592,31 +13601,49 @@ export function MainWindow({
             setStatus("No selected structure");
             return;
           }
-
-          if (isNativeMoleculeGraph(molecule)) {
-            const nativeSmiles = tryNativeSingleBondGraphSmiles(molecule.atoms, molecule.bonds);
-            if ("refused" in nativeSmiles) {
-              setStatus(nativeSmiles.refused);
-              return;
-            }
-          }
-
-          // The live graph, expanded the way the Molecular Inspector reads it — never the stored
-          // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
-          // placeholder graph's formula over the drawing's (validationFacingStructure).
-          const bracketRefusal = analysisFacingStructure(molecule, validatedDocument).refusalReason;
-          if (bracketRefusal) { setStatus(bracketRefusal); return; }
-          // Same tab, same document, the same content (selection aside) and the same molecule selected.
-          const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
-            !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
-            documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
-            assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
           const publishValidationResult = (report: PluginPanelReport) => publishAnalysisWindow(
             VALIDATION_RESULT_WINDOW_ID,
             "Validation Result",
             { kind: "report", report },
             { open: true, focus: true, width: 500, height: 520 }
           );
+          // Every exit that does not check this structure still replaces the window's result: an earlier
+          // structure's result must never stand for this one. Nothing is written to the drawing.
+          const showNotChecked = (reason: string, status: string) => {
+            setLastAnalysis(null);
+            publishValidationResult(validationNotCheckedReport(reason));
+            setStatus(status);
+          };
+
+          // The refusals below run before the engine, on this structure as drawn; any error they throw
+          // (the native SMILES writer recursing on a very deep graph, say) is "not checked" too.
+          let refusal: string | undefined;
+          let validationInput: ReturnType<typeof validationFacingStructure> | undefined;
+          try {
+            if (isNativeMoleculeGraph(molecule)) {
+              const nativeSmiles = tryNativeSingleBondGraphSmiles(molecule.atoms, molecule.bonds);
+              if ("refused" in nativeSmiles) refusal = nativeSmiles.refused;
+            }
+            // The live graph, expanded the way the Molecular Inspector reads it — never the stored
+            // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
+            // placeholder graph's formula over the drawing's (validationFacingStructure).
+            refusal ??= analysisFacingStructure(molecule, validatedDocument).refusalReason;
+            if (!refusal) validationInput = validationFacingStructure(molecule);
+          } catch (error) {
+            console.error("Validate could not prepare the selected structure.", error);
+            const reason = engineFailureSentence(error) ?? VALIDATION_NOT_PREPARED_SENTENCE;
+            showNotChecked(reason, reason);
+            return;
+          }
+          if (refusal || !validationInput) {
+            showNotChecked(refusal ?? VALIDATION_NOT_PREPARED_SENTENCE, refusal ?? VALIDATION_NOT_PREPARED_SENTENCE);
+            return;
+          }
+          // Same tab, same document, the same content (selection aside) and the same molecule selected.
+          const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
+            !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
+            documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
+            assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
           let analysis: StructureAnalysisResult;
           try {
             // The chemistry adapter is the real RDKit engine now, so the WASM loader has to be
@@ -13625,7 +13652,7 @@ export function MainWindow({
             // nor the 7.5 MB `.wasm` belongs in the static startup graph.
             const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
             registerRdkitWasmLoader();
-            analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
+            analysis = await chemistryAdapter.analyzeStructure(validationInput);
           } catch (error) {
             // The engine failed, could not load, or refused the structure for size: this structure was
             // not checked. One plain sentence, never "Invalid" and never the previous structure's result
@@ -13636,9 +13663,7 @@ export function MainWindow({
               return;
             }
             const reason = errorStatusText(error);
-            setLastAnalysis(null);
-            publishValidationResult(validationNotCheckedReport(reason));
-            setStatus(isEngineFailure(error) ? reason : `Validation unavailable: ${reason}`);
+            showNotChecked(reason, isEngineFailure(error) ? reason : `Validation unavailable: ${reason}`);
             return;
           }
           if (!mountedRef.current) return;

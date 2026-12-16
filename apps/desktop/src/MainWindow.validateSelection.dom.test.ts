@@ -3,8 +3,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyPatch, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import type { ChemistryStructureInput, StructureAnalysisResult } from "@chemdraft/chemistry-adapter";
+import { applyPatch, type BracketObject, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import type { ChemistryAdapter, ChemistryStructureInput, StructureAnalysisResult } from "@chemdraft/chemistry-adapter";
 import {
   RDKIT_ENGINE_FAILURE_MESSAGE,
   RdkitEngineFailureError,
@@ -17,6 +17,7 @@ import { ENGINE_LOAD_FAILED_SENTENCE } from "./engineFailureStatus";
 import { VALIDATION_RESULT_WINDOW_ID } from "./plugins/panelBridge";
 import { commitUserEditForTests } from "./testing/userEditCommit";
 import { deferred } from "./testSupport/deferred";
+import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { expectHistory, readState, withSessionHost } from "./testSupport/sessionAssertions";
 import type { SessionHost } from "./testSupport/sessionDrivers";
 import { DOM_COMMAND_EVENT } from "./window-manager";
@@ -24,13 +25,33 @@ import { DOM_COMMAND_EVENT } from "./window-manager";
 // Validate's analysis is held until each test settles it, as a result or as a rejection; the Validation
 // Result window is a desktop window, so the desktop runtime is on and the window bridge records what it shows.
 const analysis = vi.hoisted(() => ({
-  pending: [] as Array<{ input: unknown; resolve: (result: unknown) => void; reject: (error: unknown) => void }>
+  pending: [] as Array<{ input: unknown; resolve: (result: unknown) => void; reject: (error: unknown) => void }>,
+  /** The real adapter, for the tests that settle Validate with what the engine actually returns. */
+  real: undefined as undefined | (() => ChemistryAdapter)
 }));
+// The native SMILES writer Validate runs before the engine; a test can make it throw, as it does when
+// it recurses past the JavaScript stack on a very deep graph.
+const nativeSmiles = vi.hoisted(() => ({ throwNext: undefined as unknown }));
+vi.mock("@chemdraft/document-workflow-core", async original => {
+  const actual = await original<typeof import("@chemdraft/document-workflow-core")>();
+  return {
+    ...actual,
+    tryNativeSingleBondGraphSmiles: (...args: Parameters<typeof actual.tryNativeSingleBondGraphSmiles>) => {
+      const error = nativeSmiles.throwNext;
+      if (error !== undefined) {
+        nativeSmiles.throwNext = undefined;
+        throw error;
+      }
+      return actual.tryNativeSingleBondGraphSmiles(...args);
+    }
+  };
+});
 const panels = vi.hoisted(() => ({ open: vi.fn(async (_request: unknown) => undefined), publish: vi.fn(async (_payload: unknown) => undefined) }));
 const loader = vi.hoisted(() => ({ register: vi.fn() }));
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: loader.register }));
 vi.mock("@chemdraft/rdkit-adapter/adapter", async original => {
   const actual = await original<typeof import("@chemdraft/rdkit-adapter/adapter")>();
+  analysis.real = actual.createRdkitAdapter;
   return {
     ...actual,
     createRdkitAdapter: () => new Proxy(actual.createRdkitAdapter(), {
@@ -194,7 +215,12 @@ async function startValidation(host: SessionHost) {
   };
   return {
     succeed: () => finish(() => call.resolve(validResult(call.input as ChemistryStructureInput))),
-    fail: (error: unknown) => finish(() => call.reject(error))
+    fail: (error: unknown) => finish(() => call.reject(error)),
+    /** Settles with what `outcome` (a real adapter call) gave: its result, or its rejection. */
+    settleWith: async (outcome: Promise<StructureAnalysisResult>) => {
+      const settled = await outcome.then(result => ({ result }), (error: unknown) => ({ error }));
+      await finish(() => "error" in settled ? call.reject(settled.error) : call.resolve(settled.result));
+    }
   };
 }
 
@@ -309,6 +335,111 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
     });
   });
 
+  /** Validates the selected cyclohexane successfully: its result is shown and written, as one Undo entry. */
+  async function validateSuccessfully(host: SessionHost) {
+    await (await startValidation(host)).succeed();
+    expect(validationReports().at(-1)).toContain("C6H12-sentinel");
+    return readState(host);
+  }
+
+  /** Commits `change` to the selected molecule as an ordinary user edit. */
+  async function edit(host: SessionHost, moleculeId: string, change: (molecule: MoleculeObject) => Partial<MoleculeObject>) {
+    const molecule = molecules(host.document()).find(candidate => candidate.id === moleculeId)!;
+    let committed = false;
+    await act(async () => {
+      committed = commitUserEditForTests(applyPatch(host.document(), { op: "updateObject", objectId: moleculeId,
+        changes: change(molecule) }), "Edit");
+    });
+    expect(committed).toBe(true);
+    await settle(host);
+  }
+
+  /** The last report replaced the successful one: "not checked" with `reason`, no earlier numbers. */
+  function expectNotChecked(reason: string, reports: number) {
+    expect(validationReports()).toHaveLength(reports);
+    const shown = validationReports().at(-1)!;
+    expect(shown).toContain("Not checked");
+    expect(shown).toContain(`This structure was not checked. ${reason}`);
+    expect(shown).not.toMatch(/Invalid|C6H12-sentinel|84\.162|84\.0939/);
+    expect(shown).not.toMatch(RAW_ENGINE_WORDING);
+  }
+
+  it("replaces an earlier result when the next structure is refused for an unknown bond, and writes nothing", async () => {
+    const { document, moleculeId } = selectedCyclohexane();
+    await withSessionHost({ document, platform }, async host => {
+      await validateSuccessfully(host);
+      await edit(host, moleculeId, molecule => ({
+        bonds: molecule.bonds.map((bond, index) => index === 0 ? { ...bond, order: "unknown" } : bond)
+      }));
+      const before = readState(host);
+      const bondId = molecules(before.document).find(molecule => molecule.id === moleculeId)!.bonds[0]!.id;
+      const refusal = `Cannot write SMILES: bond ${bondId} has an unknown bond order.`;
+
+      await host.command("chemistry.validateSelection");
+      await settle(host);
+
+      expect(readState(host).status).toBe(refusal);
+      expectNotChecked(refusal, 2);
+      expect(analysis.pending).toHaveLength(1); // the engine was never asked
+      expect(readState(host).document).toEqual(before.document);
+      await expectHistory(host, { past: 2, future: 0 });
+    });
+  });
+
+  it("replaces an earlier result when the next structure is refused as a repeat unit, and writes nothing", async () => {
+    const { document, moleculeId } = selectedCyclohexane();
+    await withSessionHost({ document, platform }, async host => {
+      await validateSuccessfully(host);
+      const molecule = molecules(host.document()).find(candidate => candidate.id === moleculeId)!;
+      const open: BracketObject = { id: "unit_open", type: "bracket", bracketKind: "square", side: "open",
+        pairId: "unit_pair", repeatUnit: true, bracketUsage: "sru", containedObjectIds: [moleculeId],
+        x: molecule.x - 20, y: molecule.y - 10, width: 10, height: molecule.height + 20, rotation: 0, style: {} };
+      const close: BracketObject = { ...open, id: "unit_close", side: "close", x: molecule.x + molecule.width + 10, label: "n" };
+      const pageId = host.document().pages[0]!.id;
+      let committed = false;
+      await act(async () => {
+        committed = commitUserEditForTests(applyPatch(host.document(), { op: "batch", patches: [
+          ...[open, close].map(object => ({ op: "addObject" as const, pageId, object })),
+          { op: "setSelection", pageId, objectIds: [moleculeId] }
+        ] }), "Add brackets");
+      });
+      expect(committed).toBe(true);
+      await settle(host);
+      const before = readState(host);
+
+      await host.command("chemistry.validateSelection");
+      await settle(host);
+
+      const status = readState(host).status;
+      expect(status).toContain(`Molecule ${moleculeId} is inside a repeat unit n`);
+      expectNotChecked(status, 2);
+      expect(analysis.pending).toHaveLength(1);
+      expect(readState(host).document).toEqual(before.document);
+      await expectHistory(host, { past: 2, future: 0 });
+    });
+  });
+
+  it("shows \"not checked\" in plain words when preparing the structure throws, and writes nothing", async () => {
+    const { document } = selectedCyclohexane();
+    await withSessionHost({ document, platform }, async host => {
+      const validated = await validateSuccessfully(host);
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        nativeSmiles.throwNext = new RangeError("Maximum call stack size exceeded");
+        await host.command("chemistry.validateSelection");
+        await settle(host);
+      } finally { consoleError.mockRestore(); }
+
+      const sentence = "This structure could not be prepared for checking. Nothing was changed.";
+      expect(readState(host).status).toBe(sentence);
+      expectNotChecked(sentence, 2);
+      expect(validationReports().at(-1)).not.toContain("Maximum call stack");
+      expect(analysis.pending).toHaveLength(1);
+      expect(readState(host).document).toEqual(validated.document);
+      await expectHistory(host, { past: 1, future: 0 });
+    });
+  });
+
   it("keeps the \"result discarded\" status when the drawing changed while a failing Validate ran", async () => {
     const { document, moleculeId } = selectedCyclohexane();
     await withSessionHost({ document, platform }, async host => {
@@ -331,4 +462,39 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
       await expectHistory(host, { past: 1, future: 0 });
     });
   });
+});
+
+describe("Validate with the real adapter's answer for a structure above its size limit", () => {
+  beforeEach(() => {
+    analysis.pending.length = 0;
+    panels.open.mockClear();
+    panels.publish.mockClear();
+    installDomRdkitLoader();
+  });
+
+  it("is \"not checked\" with the size sentence, never Valid, and writes nothing", async () => {
+    const { document } = selectedCyclohexane();
+    await withSessionHost({ document, platform: "macos" }, async host => {
+      const validated = await validateSuccessfully();
+      // What the real adapter gives Validate for a 2,200-carbon chain: one of its writers is over the
+      // measured chain limit, so the structure was not fully checked.
+      const validation = await startValidation(host);
+      await validation.settleWith(analysis.real!().analyzeStructure({ format: "smiles", value: "C".repeat(2_200) }));
+
+      const sizeSentence = new RdkitStructureTooLargeError("SMILES", 2_200, 2_100).message;
+      const after = readState(host);
+      expect(after.status).toBe(sizeSentence);
+      const shown = validationReports().at(-1)!;
+      expect(validationReports()).toHaveLength(2);
+      expect(shown).toContain(`This structure was not checked. ${sizeSentence}`);
+      expect(shown).not.toMatch(/"Valid"|Invalid|C2200/);
+      expect(after.document).toEqual(validated.document);
+      await expectHistory(host, { past: 1, future: 0 });
+
+      async function validateSuccessfully() {
+        await (await startValidation(host)).succeed();
+        return readState(host);
+      }
+    });
+  }, 60_000);
 });

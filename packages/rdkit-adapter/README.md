@@ -153,9 +153,12 @@ chain can exceed `RDKIT_CHAIN_ATOM_LIMIT` (2,100 atoms) is refused before the ca
 version of ChemDraft (a chain of up to 3,001 atoms; the limit is 2,100)." The chain length
 is an upper bound on the longest simple path, computed from the engine's JSON only when the
 molecule has more than 2,100 atoms. It is exact for chains and trees; a ring system counts
-all its atoms. This refuses nothing that worked on 1.2.4. Those calls overflowed the 64 KB
-stack beyond about 1,011 atoms of depth, and a tree whose longest path is over 2,100 atoms
-is more than 1,050 atoms deep from any root. No other call is limited. InChI refuses more
+all its atoms. For chains and trees this refuses nothing that worked on 1.2.4: those calls
+overflowed the 64 KB stack beyond about 1,011 atoms of depth, and a tree whose longest path
+is over 2,100 atoms is more than 1,050 atoms deep from any root. A large, compact fused-ring
+system can be refused although it worked: `'C12CCCCC(CCCC1)(CCCC2)'.repeat(151)` (2,114
+atoms) gave its SMILES on 1.2.4 in under a second and is refused here, because its ring
+system counts as a chain of all its atoms. No other call is limited. InChI refuses more
 than 1,023 atoms on its own, returning an empty string.
 
 **Measured times** (Apple silicon, Node 26, one child process per cell, killed at 60 s;

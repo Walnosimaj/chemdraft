@@ -48,9 +48,10 @@ export const RDKIT_ENGINE_REPLACEMENT_WINDOW_MS = 60_000;
  * Measured on the 8 MB stack in Node 26 (README): a 2,800-atom chain works for all five calls; 2,900
  * throws `RangeError` from the JavaScript engine's own stack for `get_cxsmiles` and the tautomer, and
  * 3,001 for all five. 2,100 keeps a quarter in reserve, and it is above
- * twice the 1,011-atom depth at which these calls overflowed the old 64 KB stack, so nothing that works
- * on 1.2.4 is refused: a tree whose longest path exceeds 2,100 atoms is more than 1,050 atoms deep from
- * any root.
+ * twice the 1,011-atom depth at which these calls overflowed the old 64 KB stack, so no chain or tree
+ * that works on 1.2.4 is refused: a tree whose longest path exceeds 2,100 atoms is more than 1,050 atoms
+ * deep from any root. A large compact fused-ring system can be (the bound counts all of a ring system's
+ * atoms); see the README.
  */
 export const RDKIT_CHAIN_ATOM_LIMIT = 2_100;
 
@@ -601,6 +602,15 @@ export class RdkitNotConfiguredError extends Error {
  */
 export function setRdkitEngineLoader(loader: RdkitModuleLoader): void {
   activeSlot = new EngineSlot(loader);
+}
+
+/**
+ * Whether `loader` is the loader of the active front. A platform that installs its one loader on every
+ * command (the Node CLI, which the long-running MCP server drives) asks this first: installing the
+ * active loader again must keep its engine and its replacement budget, not start a new front.
+ */
+export function isActiveRdkitEngineLoader(loader: RdkitModuleLoader): boolean {
+  return activeSlot !== undefined && activeSlot.loader === loader;
 }
 
 /** The guarded engine front (idempotent; retries after a failed first load). */

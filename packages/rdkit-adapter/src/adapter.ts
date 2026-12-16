@@ -107,6 +107,40 @@ function unsupportedFormatError(format: ChemistryStructureFormat): ChemistryWarn
   };
 }
 
+/** Mirrors `ENGINE_SIZE_REFUSAL_CODE` in analysis.ts, which this entry point must not import statically. */
+const ENGINE_SIZE_REFUSAL_CODE = "engine.structure_too_large";
+const CANONICAL_SMILES_METHOD_ID = "rdkit.canonical-smiles";
+
+export const RDKIT_ANALYSIS_INCOMPLETE_MESSAGE =
+  "The chemistry engine could not finish checking this structure. Nothing was changed.";
+
+/**
+ * The analysis resolved, but part of it never ran on this structure: a method threw, the engine wrote
+ * an empty canonical SMILES for a structure with atoms, or a call was refused for size. Such a run is
+ * not a verdict on the structure, so `analyzeStructure` rejects with this instead of reporting it valid
+ * or invalid. Its message is one plain sentence (the size refusal's own, when that is the reason); the
+ * raw wording, if any, stays in the run's warnings for developers.
+ */
+export class RdkitAnalysisIncompleteError extends Error {
+  readonly sizeRefusal: boolean;
+  constructor(message: string, sizeRefusal: boolean) {
+    super(message);
+    this.name = "RdkitAnalysisIncompleteError";
+    this.sizeRefusal = sizeRefusal;
+  }
+}
+
+function incompleteAnalysis(detailed: DetailedAnalysis): RdkitAnalysisIncompleteError | undefined {
+  const results = detailed.run.results;
+  const sized = results.flatMap((result) => result.warnings).find((entry) => entry.code === ENGINE_SIZE_REFUSAL_CODE);
+  if (sized) return new RdkitAnalysisIncompleteError(sized.message, true);
+  const threw = results.some((result) => result.warnings.some((entry) => entry.code === "method.threw"));
+  // `failed` canonical SMILES is the engine returning an empty string for a structure with atoms (the
+  // run stops earlier for an empty structure); an empty identity is never a valid structure.
+  const emptySmiles = results.some((result) => result.methodId === CANONICAL_SMILES_METHOD_ID && result.status === "failed");
+  return threw || emptySmiles ? new RdkitAnalysisIncompleteError(RDKIT_ANALYSIS_INCOMPLETE_MESSAGE, false) : undefined;
+}
+
 let runCounter = 0;
 
 /**
@@ -164,6 +198,10 @@ export function createRdkitAdapter(): ChemistryAdapter {
     },
     async analyzeStructure(input) {
       const outcome = await analyze(input);
+      if (!("severity" in outcome)) {
+        const incomplete = incompleteAnalysis(outcome);
+        if (incomplete) throw incomplete;
+      }
       if ("severity" in outcome) {
         return {
           input,

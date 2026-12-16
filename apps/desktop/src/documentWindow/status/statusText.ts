@@ -59,7 +59,9 @@ export function formatAnalysisRunStatus(run: AnalysisRun): string {
   const declined = run.results.filter((result) => result.status === "unsupported").length;
   const inapplicable = run.results.filter((result) => result.status === "not-applicable").length;
   if (computed === 0) {
-    return run.warnings[0]?.message ?? "Analysis produced no results";
+    // The run's own warning can carry what a worker caught (the engine's raw wording included).
+    const first = run.warnings[0]?.message;
+    return first === undefined ? "Analysis produced no results" : withoutRawEngineWording(first);
   }
   const parts = [`${computed} propert${computed === 1 ? "y" : "ies"}`];
   if (declined > 0) parts.push(`${declined} declined`);

@@ -9,7 +9,9 @@ import {
   RdkitStructureTooLargeError,
   isRdkitEngineError
 } from "@chemdraft/rdkit-adapter";
-import { validationNotCheckedReport } from "./documentWindow/status/statusText";
+import type { AnalysisRun } from "@chemdraft/analysis-core";
+import { RDKIT_ANALYSIS_INCOMPLETE_MESSAGE, RdkitAnalysisIncompleteError } from "@chemdraft/rdkit-adapter/adapter";
+import { formatAnalysisRunStatus, validationNotCheckedReport } from "./documentWindow/status/statusText";
 import {
   ENGINE_LOAD_FAILED_SENTENCE,
   ENGINE_STEP_FAILED_SENTENCE,
@@ -74,6 +76,33 @@ describe("engineFailureSentence", () => {
     const plainLoad = new RdkitEngineLoadError("its binary ends early.");
     expect(errorStatusText(plainLoad)).toBe(plainLoad.message);
     expect(errorStatusText(new RdkitEngineLoadError("its file is not a WebAssembly binary."))).toBe(ENGINE_LOAD_FAILED_SENTENCE);
+  });
+
+  it("recognises the trap texts \"unreachable\" and \"function signature mismatch\" once serialised", () => {
+    for (const raw of [new Error("unreachable"), "RuntimeError: unreachable executed", new Error("function signature mismatch"),
+      "Analysis failed: RuntimeError: Function signature mismatch"]) {
+      expect(engineFailureSentence(raw)).toBe(ENGINE_STEP_FAILED_SENTENCE);
+      expect(errorStatusText(raw)).toBe(ENGINE_STEP_FAILED_SENTENCE);
+    }
+    expect(withoutRawEngineWording("Canonical SMILES could not be computed: unreachable")).toBe(ENGINE_STEP_FAILED_SENTENCE);
+    // A word that merely contains it is ordinary text.
+    expect(containsRawEngineWording("The server is unreachableness-free")).toBe(false);
+  });
+
+  it("gives the adapter's incomplete-analysis rejection its own plain sentence", () => {
+    const incomplete = new RdkitAnalysisIncompleteError(RDKIT_ANALYSIS_INCOMPLETE_MESSAGE, false);
+    expect(engineFailureSentence(incomplete)).toBe(RDKIT_ANALYSIS_INCOMPLETE_MESSAGE);
+    expect(isEngineFailure(incomplete)).toBe(true);
+    const sized = new RdkitAnalysisIncompleteError(new RdkitStructureTooLargeError("SMILES", 2200, 2100).message, true);
+    expect(errorStatusText(sized)).toBe(sized.message);
+  });
+
+  it("keeps raw engine wording out of the Inspector's status line", () => {
+    const run = { results: [], warnings: [{ code: "analysis.worker_error", severity: "error",
+      message: "WebAssembly.instantiate(): expected magic word 00 61 73 6d", affectedResultIds: [] }] } as unknown as AnalysisRun;
+    expect(formatAnalysisRunStatus(run)).toBe(ENGINE_STEP_FAILED_SENTENCE);
+    const plain = { ...run, warnings: [{ ...run.warnings[0]!, message: "The analysis worker stopped unexpectedly." }] } as AnalysisRun;
+    expect(formatAnalysisRunStatus(plain)).toBe("The analysis worker stopped unexpectedly.");
   });
 
   it("leaves an ordinary error's wording alone", () => {

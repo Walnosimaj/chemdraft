@@ -10,9 +10,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { insertSmilesMolecule, pastedStructureDepictionFromMolfile, resolveStructureTemplateName } from "@chemdraft/document-workflow-core";
+import { inspectClipboardPayload } from "@chemdraft/clipboard-adapter";
 import { ensureRdkit, generateSmiles2DMolfile, resetRdkitForTesting, type RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 import {
+  RDKIT_ENGINE_FAILURE_MESSAGE,
   RdkitEngineFailureError,
   rdkitEngineInstanceKey,
   rdkitEngineRawModuleForTesting
@@ -22,6 +24,7 @@ import { CLEAN_UP_STEREO_ENGINE_FAILED, loadCleanUpStereoReader, type CleanUpSte
 import { SMILES_PASTE_OPTIONS, createPhase4Document, normalizeCommittedDocument } from "./documentWorkflow";
 import { Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { templateForSmiles } from "./structureTemplateInsertion";
+import { applyClipboardPastePayload } from "./testSupport/molPasteUnderTest";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("./plugins/rdkitAppLoader", () => ({ loadRdkitWithAppLoader: (load: () => Promise<unknown>) => load() }));
@@ -115,5 +118,30 @@ describe("after a real engine failure", () => {
     // The next molecule is looked up on the replacement.
     expect((await templateForSmiles(template.smiles))?.id).toBe(template.id);
     expectHealthy(front);
+  });
+
+  it("a 3D MOL paste reports an engine failure in plain words, not as a fault of the pasted structure", async () => {
+    // A stereocentre drawn with depth: the paste checks it with the engine before drawing it flat.
+    const row = (x: number, y: number, z: number, element: string) =>
+      `${[x, y, z].map(value => value.toFixed(4).padStart(10)).join("")} ${element.padEnd(3)} 0  0  0  0  0  0  0  0  0  0  0  0`;
+    const block = ["Depth", "  ChemDraft         3D", "", "  5  4  0  0  0  0  0  0  0  0999 V2000",
+      row(0, 0, 0, "C"), row(1, 0, 0, "F"), row(-0.5, 0.866, 0, "Cl"), row(-0.5, -0.866, 0, "Br"), row(0.3, 0.25, 1, "I"),
+      ...[[1, 2], [1, 3], [1, 4], [1, 5]].map(([a, b]) => `${String(a).padStart(3)}${String(b).padStart(3)}  1  0  0  0  0`),
+      "M  END", ""].join("\n");
+    const paste = () => applyClipboardPastePayload(createPhase4Document("3D MOL paste"),
+      inspectClipboardPayload({ types: ["text/plain"], textItems: [{ type: "text/plain", text: block }] }), { x: 300, y: 250 });
+    const pastedStatus = "Pasted editable MOL V2000 structure";
+    await vi.waitFor(() => expect(paste().status).toBe(pastedStatus), { timeout: 30_000 });
+
+    const front = await ensureRdkit();
+    trapNextEngineCall(front);
+    const failed = paste();
+    expect(failed.status).toBe(`3D MOL paste stopped: ${RDKIT_ENGINE_FAILURE_MESSAGE}`);
+    expect(failed.status).not.toMatch(/refused|does not match|cannot be verified|WebAssembly|out of bounds|unreachable/i);
+    expect(failed.selectedObjectId).toBeUndefined();
+
+    // The replacement engine checks the same block as before.
+    await ensureRdkit();
+    expect(paste().status).toBe(pastedStatus);
   });
 });

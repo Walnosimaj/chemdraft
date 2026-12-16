@@ -609,7 +609,9 @@ describe("synthetic format features", () => {
       return result;
     }) as typeof WebAssembly.instantiate);
     let real: RdkitMinimalModule;
-    try { installNodeRdkitModuleLoader(); real = await ensureRdkit(); }
+    // A fresh engine, so its instantiation (and its memory) is seen: installing the active loader again
+    // keeps the engine an earlier test loaded.
+    try { installNodeRdkitModuleLoader({ freshEngine: true }); real = await ensureRdkit(); }
     finally { spy.mockRestore(); }
     expect(memory).toBeInstanceOf(WebAssembly.Memory);
     let live = 0, created = 0, stereoCalls = 0;
@@ -753,6 +755,27 @@ describe("synthetic format features", () => {
       expect(mol?.get_smiles?.()).toBe("CCN");
       mol?.delete();
     } finally { consoleError.mockRestore(); }
+  });
+
+  it("refuses an empty SMILES as a summary failure instead of storing or comparing it", async () => {
+    await describeStructure("C");
+    const real = await ensureRdkit();
+    const emptyWriter = Object.create(real) as RdkitMinimalModule;
+    emptyWriter.get_mol = (structure, options) => {
+      const mol = real.get_mol(structure, options);
+      return mol && new Proxy(mol, { get(target, key) {
+        if (key === "get_smiles") return () => "";
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      } });
+    };
+    // Two different molecules would otherwise share the identity "" and compare as the same.
+    for (const structure of ["CCO", "c1ccccc1"]) {
+      await expect(describeStructure(structure, undefined, new SummaryContext(async () => emptyWriter)))
+        .rejects.toThrow("Chemistry summary failed: RDKit returned an empty SMILES.");
+    }
+    // Only the identity is refused; the real writer still summarises.
+    expect(await describeStructure("CCO")).toMatchObject({ smiles: "CCO" });
   });
 
   it("retries with sanitize false after a fresh strict rejection, without extra RDKit calls", async () => {
