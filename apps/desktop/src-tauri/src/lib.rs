@@ -1818,16 +1818,16 @@ pub fn run() {
                 // destroy-with-parent), so on Linux X11 it would stay up, unparented.
                 #[cfg(target_os = "linux")]
                 if utility_window::map_replaces_position(app) {
-                let owns_tooltip = toolset_tooltip_owned_by(
-                    TOOLSET_TOOLTIP_OWNER
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_deref(),
-                    &toolset_id,
-                );
-                if owns_tooltip {
-                    let _ = hide_toolset_tooltip(app);
-                }
+                    let owns_tooltip = toolset_tooltip_owned_by(
+                        TOOLSET_TOOLTIP_OWNER
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .as_deref(),
+                        &toolset_id,
+                    );
+                    if owns_tooltip {
+                        let _ = hide_toolset_tooltip(app);
+                    }
                 }
             }
 
