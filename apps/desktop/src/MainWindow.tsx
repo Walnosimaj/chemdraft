@@ -643,6 +643,8 @@ import {
   cleanUpStructureStatus,
   type NativeMoleculeRelayoutEngine,
   carryElectronMarksWithMovedAtoms,
+  clearElectronMarksOfNewBonds,
+  clearElectronMarksOfNewBondsForCommit,
   type AtomMotion,
   cleanUpNativeMolecules2dGuarded,
   cleanUpMoleculeSelections2dGuarded,
@@ -1600,6 +1602,26 @@ function commitChemistryRefusal(
   }, typeof undoLabel === "string" ? `apply "${undoLabel}"` : undefined);
   return messages.length > 0 ? chemistryRefusalStatus(messages) : undefined;
 }
+/**
+ * A bond, chain or template placement frame (the press and every drag move) as its commit will
+ * record it: compared with the document at the start of the drag, the marks of every atom that
+ * gained a bond already stand clear (`clearElectronMarksOfNewBonds`, as `prepareDocumentCommit`
+ * applies it), so a sign is shown where it lands and does not jump on release. Every other
+ * placement frame is shown as it is.
+ */
+function nativePlacementPreviewDocument(kind: string, startDocument: ChemDraftDocument, frame: ChemDraftDocument): ChemDraftDocument {
+  return kind === "single-bond" || kind === "chain" || kind === "template" ? clearElectronMarksOfNewBonds(startDocument, frame) : frame;
+}
+/**
+ * The marks of a commit as `prepareDocumentCommit` records them, before normalizing: carried with
+ * the atoms the edit moved, then, for a structure edit, cleared of each new bond. A held Bond tool
+ * drag previews its release's marks with this same step.
+ */
+function committedMarksOfEdit(before: ChemDraftDocument, next: ChemDraftDocument, chemistry: CommitChemistryPolicy | undefined): ChemDraftDocument {
+  return clearElectronMarksOfNewBondsForCommit(before, carryElectronMarksWithMovedAtoms(before, next, chemistry), chemistry);
+}
+/** A held Bond tool drag's release, planned for display: the page its marks are shown from, for the rubber band it belongs to. */
+type FreeformBondMarksPreview = { bond: FreeformNativeBondPreview; source: ChemDraftDocument; page: DocumentPage };
 const TABLE_DRAFT_RECOVERY_WARNING = "session.tableDraftDropped";
 const AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS = "Autosave skipped the open table entry: it is over the size limit.";
 
@@ -2640,6 +2662,9 @@ export function MainWindow({
     pendingCanvasContextMenu.current = undefined;
   }, []);
   const [freeformNativeBond, setFreeformNativeBond] = useState<FreeformNativeBondPreview | undefined>();
+  // Shown only while it belongs to the rubber band on screen: every path that drops the band
+  // (release, cancel, Escape, a tool change) drops it too, and the signs are drawn where they are.
+  const [freeformBondMarksPreview, setFreeformBondMarksPreview] = useState<FreeformBondMarksPreview | undefined>();
   const [nativeDoubleBondSidePreview, setNativeDoubleBondSidePreview] = useState<NativeDoubleBondSidePreview | undefined>();
   const nativeDoubleBondSidePreviewRef = useRef(nativeDoubleBondSidePreview);
   nativeDoubleBondSidePreviewRef.current = nativeDoubleBondSidePreview;
@@ -3423,8 +3448,17 @@ export function MainWindow({
   }, [labelDisplayPage]);
   // The double-bond hover plan changes SVG geometry only, as before label previews.
   // Object views keep real bond metadata for selection chrome and interaction.
-  const plannedDisplayPage = useCanvasHandwritingFont(useMemo(() => planDisplayPage(labelDisplayPage, undefined, nativeDoubleBondSidePreview),
-    [labelDisplayPage, nativeDoubleBondSidePreview]));
+  // A held Bond tool drag paints the page's marks where its release puts them (display only: the
+  // object views, their hit targets and the document keep the marks where they are).
+  const freeformBondPlannedMarks = freeformNativeBond !== undefined && freeformBondMarksPreview?.bond === freeformNativeBond &&
+    freeformBondMarksPreview.source === document ? freeformBondMarksPreview.page : undefined;
+  const plannedDisplayPage = useCanvasHandwritingFont(useMemo(() => planDisplayPage(labelDisplayPage, undefined, nativeDoubleBondSidePreview,
+    freeformBondPlannedMarks), [labelDisplayPage, nativeDoubleBondSidePreview, freeformBondPlannedMarks]));
+  // Hit catchers and interaction bounds read the marks where they are, also while a held Bond tool
+  // drag paints them elsewhere.
+  const interactionDisplayPage = useMemo(() => freeformBondPlannedMarks
+    ? planDisplayPage(plannedDisplayPage, undefined, undefined, labelDisplayPage) : plannedDisplayPage,
+  [freeformBondPlannedMarks, plannedDisplayPage, labelDisplayPage]);
   // One full-page plan supplies both the native overlays and the ordered SVG runs.
   // Move previews retain this plan and translate the paint/hits; crossing gaps stay at
   // their start geometry until the real document is rendered once on release.
@@ -4051,11 +4085,13 @@ export function MainWindow({
   // follows it first (owner ruling 2026-11-21, charge always follows): Clean Up, relayout, Spin 3D
   // flatten, bond-length scaling and any other edit that moves atoms commit with marks kept. A
   // commit whose policy rebuilt atoms under new ids (a structure-editor save) is not followed:
-  // its ids do not name the same atoms (`marksFollowAtoms`).
+  // its ids do not name the same atoms (`marksFollowAtoms`). A structure edit (a bond, chain, ring or
+  // template drawn onto existing atoms, by any route) then moves the marks of each atom that gained
+  // a bond clear of the new structure, each on its own atom (`clearElectronMarksOfNewBonds`).
   const prepareDocumentCommit = useCallback((nextDocument: ChemDraftDocument, undoLabel?: string,
     assertFinalDocument?: (document: ChemDraftDocument) => ChemDraftDocument | void, before?: ChemDraftDocument,
     chemistry?: CommitChemistryPolicy) => {
-    const normalized = normalizeCommittedDocument(before ? carryElectronMarksWithMovedAtoms(before, nextDocument, chemistry) : nextDocument);
+    const normalized = normalizeCommittedDocument(before ? committedMarksOfEdit(before, nextDocument, chemistry) : nextDocument);
     const present = assertFinalDocument?.(normalized) ?? normalized;
     claimDocumentUndoLabel(present, undoLabel ?? ownDocumentUndoLabel(nextDocument));
     return present;
@@ -18049,7 +18085,7 @@ export function MainWindow({
       dragging: false
     };
     placementMachineRef.current = interactionReducer(initialInteractionState(), { type: "pointerDown", pointerId: event.pointerId, world: point, target: { kind: "empty" }, dragKind: "placement" });
-    replacePresentDocument(paintsOnPress ? placementDocument : startDocument);
+    replacePresentDocument(paintsOnPress ? nativePlacementPreviewDocument(placement.kind, startDocument, placementDocument) : startDocument);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -18441,14 +18477,26 @@ export function MainWindow({
     );
     drag.connectsForeignAtom = foreignTarget !== undefined;
     if (preview?.customLength) drag.freeformUnlocked = true;
-    setFreeformNativeBond(preview ? {
+    const bond = preview ? {
       objectId: molecule.id,
       atomId: preview.atomId,
       targetAtomId: preview.targetAtomId,
       newAtomPoint: preview.newAtomPoint,
       customLength: preview.customLength,
       lengthAngstrom: preview.lengthAngstrom
-    } : undefined);
+    } : undefined;
+    setFreeformNativeBond(bond);
+    // The marks where the release puts them: the release's own edit (`finishNativeBondDrag`, the same
+    // inputs) through the commit's own mark step. A page without marks does nothing more.
+    let marks: FreeformBondMarksPreview | undefined;
+    if (bond && page.objects.some(object => object.type === "electron-mark")) {
+      const release = nativeFreeformSingleBondToolAtPoint(selectDocumentObject(sourceDocument, drag.objectId), drag.objectId, drag.atomId,
+        point, { forceCustomLength: drag.freeformUnlocked || drag.connectsForeignAtom, bondStyle: drag.bondStyle,
+          bondOrder: drag.bondOrder, bondStereo: drag.bondStereo, placementAltKey: drag.altKey }).document;
+      const planned = committedMarksOfEdit(sourceDocument, release, structureEditChemistry("draw this bond"));
+      if (planned.pages[0] !== page && planned.pages[0]?.id === page.id) marks = { bond, source: sourceDocument, page: planned.pages[0] };
+    }
+    setFreeformBondMarksPreview(marks);
   }, []);
 
   const clearNativeBondDrag = useCallback((event: ObjectPointerEvent) => {
@@ -18456,6 +18504,7 @@ export function MainWindow({
     if (drag?.pointerId === event.pointerId) {
       nativeBondDragRef.current = null;
       setFreeformNativeBond(undefined);
+      setFreeformBondMarksPreview(undefined);
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
@@ -18570,7 +18619,7 @@ export function MainWindow({
 
   const previewNativePlacementDrag = useCallback((drag: NativePlacementDragState, point: ClientPoint) => {
     drag.latestPoint = point;
-    replacePresentDocument(nativePlacementDocumentFromDrag(drag, point));
+    replacePresentDocument(nativePlacementPreviewDocument(drag.kind, drag.startDocument, nativePlacementDocumentFromDrag(drag, point)));
   }, [nativePlacementDocumentFromDrag, replacePresentDocument]);
 
   const commitNativePlacementDrag = useCallback((drag: NativePlacementDragState, releasePoint: ClientPoint): boolean => {
@@ -25374,7 +25423,8 @@ export function MainWindow({
                   pageHeight={activePage.height}
                   pageWidth={activePage.width}
                   plan={pageSvgRenderPlan}
-                  page={plannedDisplayPage}
+                  // Hit catchers stay on the marks where they are; the plan paints a held Bond tool drag's planned marks.
+                  page={interactionDisplayPage}
                   documentPages={document.pages}
                   objectOverlayFragments={objectOverlayFragments}
                   objectTransformPreview={objectTransformPreview}
@@ -25609,7 +25659,7 @@ export function MainWindow({
                       object={moveArrowPreviewObjects?.get(object.id)?.object ?? object}
                       interactionBounds={moveArrowPreviewObjects?.get(object.id)?.interactionBounds ??
                         (object.type === "mechanism-arrow"
-                          ? documentObjectInteractionBounds(object, plannedDisplayPage.objects)
+                          ? documentObjectInteractionBounds(object, interactionDisplayPage.objects)
                           : undefined)}
                       layerIndex={layerIndex}
                       interactionLayer={interactionLayer}
