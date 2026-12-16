@@ -50,7 +50,7 @@ import { separateProjectedStereoLigands, serializeSpin3dMolfile, type Spin3dSter
 import { projectPoint } from "./interaction/rotation3d";
 import { pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadDrawingSettings } from "./drawingSettings";
-import { marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
+import { marksClearNewBonds, marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
 import type { storedCoordinatesMatchStereo } from "@chemdraft/ocl-adapter";
 import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
 import { CLEAN_UP_STEREO_READER_UNAVAILABLE, CleanUpStereoEngineTimeoutError, cleanUpDrawingMayCarryStereo, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
@@ -9652,6 +9652,156 @@ export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number],
     } });
   }
   return patches;
+}
+
+/** Page positions closer than this name the same place when a merge re-mints an atom's id. */
+const MERGED_ATOM_MATCH_PX = 1e-3;
+
+type MarkOwner = { objectId: string; atomId: string };
+
+/**
+ * The commit step of every structure edit (`structureEditChemistry`: a bond, chain, ring or
+ * template drawn onto existing atoms, by click, drag or hotkey). Compares the document before the
+ * edit with the edit's result and, for every atom that existed before and gained a bond, moves the
+ * marks it owns clear of the new atoms, labels and bonds and out of any ring a new bond closed
+ * (`electronMarksClearingNewNeighbors`). Both ends of a bond joining two existing atoms count.
+ *
+ * Atoms are paired by id. A molecule the edit absorbed (a bond drawn to another molecule re-mints
+ * its atom ids) is paired by unchanged element, isotope and page position against the new atoms of
+ * a molecule that grew, one match only; an atom with no single match leaves its marks exactly as
+ * the edit left them. On a page where an atom gained a bond, every mark keeps the owner it had
+ * before (or keeps floating): an association the new geometry would change is pinned back.
+ *
+ * Pure, and idempotent from the same `before`: applied to its own result it changes nothing (the
+ * template route prepares one commit twice). A mark that is already clear is never touched.
+ */
+export function clearElectronMarksOfNewBonds(before: ChemDraftDocument, after: ChemDraftDocument): ChemDraftDocument {
+  if (before === after || before.pages === after.pages) return after;
+  let changed = false;
+  const pages = after.pages.map(nextPage => {
+    const page = before.pages.find(candidate => candidate.id === nextPage.id);
+    if (!page) return nextPage;
+    const cleared = electronMarksClearedOfNewBondsOnPage(page, nextPage);
+    if (cleared !== nextPage) changed = true;
+    return cleared;
+  });
+  return changed ? { ...after, pages } : after;
+}
+
+/** `clearElectronMarksOfNewBonds` only under a structure-edit policy; every other commit is returned as it is. */
+export function clearElectronMarksOfNewBondsForCommit(
+  before: ChemDraftDocument, after: ChemDraftDocument, policy: CommitChemistryPolicy | undefined
+): ChemDraftDocument {
+  return marksClearNewBonds(policy) ? clearElectronMarksOfNewBonds(before, after) : after;
+}
+
+function electronMarksClearedOfNewBondsOnPage(page: DocumentPage, nextPage: DocumentPage): DocumentPage {
+  // A drag frame or commit without marks on the page costs nothing more.
+  if (nextPage.objects === page.objects || !page.objects.some(object => object.type === "electron-mark") ||
+    !nextPage.objects.some(object => object.type === "electron-mark")) return nextPage;
+  const firstMolecules = (objects: readonly DocumentObject[]) => {
+    const molecules = new Map<string, MoleculeObject>();
+    for (const object of objects) if (object.type === "molecule" && !molecules.has(object.id)) molecules.set(object.id, object);
+    return molecules;
+  };
+  const beforeMolecules = firstMolecules(page.objects), afterMolecules = firstMolecules(nextPage.objects);
+  const grown = [...afterMolecules.values()].filter(molecule => beforeMolecules.get(molecule.id) !== molecule);
+  if (!grown.length) return nextPage;
+  const key = (owner: MarkOwner) => `${owner.objectId}\u0000${owner.atomId}`;
+  // Before atom -> after atom, and back.
+  const pairs = new Map<string, MarkOwner>(), sources = new Map<string, MarkOwner>();
+  const pair = (from: MarkOwner, to: MarkOwner) => { pairs.set(key(from), to); sources.set(key(to), from); };
+  for (const [id, molecule] of beforeMolecules) {
+    const next = afterMolecules.get(id);
+    if (!next) continue;
+    const ids = new Set(next.atoms.map(atom => atom.id));
+    for (const atom of molecule.atoms) if (ids.has(atom.id)) pair({ objectId: id, atomId: atom.id }, { objectId: id, atomId: atom.id });
+  }
+  const absorbed = [...beforeMolecules.values()].filter(molecule => !afterMolecules.has(molecule.id));
+  if (absorbed.length) {
+    const fresh = grown.flatMap(molecule => {
+      const prior = new Set(beforeMolecules.get(molecule.id)?.atoms.map(atom => atom.id));
+      return molecule.atoms.filter(atom => !prior.has(atom.id))
+        .map(atom => ({ owner: { objectId: molecule.id, atomId: atom.id }, atom, point: transformPointForObject(molecule, atom) }));
+    });
+    const matches = new Map<string, { from: MarkOwner; to: MarkOwner }[]>();
+    for (const molecule of absorbed) {
+      for (const atom of molecule.atoms) {
+        const point = transformPointForObject(molecule, atom);
+        const found = fresh.filter(candidate => candidate.atom.element === atom.element && candidate.atom.isotope === atom.isotope &&
+          Math.hypot(candidate.point.x - point.x, candidate.point.y - point.y) <= MERGED_ATOM_MATCH_PX);
+        if (found.length !== 1) continue;
+        const list = matches.get(key(found[0]!.owner)) ?? [];
+        list.push({ from: { objectId: molecule.id, atomId: atom.id }, to: found[0]!.owner });
+        matches.set(key(found[0]!.owner), list);
+      }
+    }
+    // One to one only: two old atoms claiming one new atom pair neither.
+    for (const list of matches.values()) if (list.length === 1) pair(list[0]!.from, list[0]!.to);
+  }
+  // Each grown molecule's graph as it was before (its paired atoms and the bonds they already had),
+  // and its paired atoms that gained a bond.
+  const work: { molecule: MoleculeObject; prior: MoleculeObject; atomIds: string[] }[] = [];
+  for (const molecule of grown) {
+    const oldBond = (bond: MoleculeBond) => {
+      const from = sources.get(key({ objectId: molecule.id, atomId: bond.fromAtomId }));
+      const to = sources.get(key({ objectId: molecule.id, atomId: bond.toAtomId }));
+      if (!from || !to || from.objectId !== to.objectId) return false;
+      return beforeMolecules.get(from.objectId)?.bonds.some(prior =>
+        (prior.fromAtomId === from.atomId && prior.toAtomId === to.atomId) ||
+        (prior.fromAtomId === to.atomId && prior.toAtomId === from.atomId)) ?? false;
+    };
+    const isOld = (atomId: string) => sources.has(key({ objectId: molecule.id, atomId }));
+    const oldBonds = molecule.bonds.filter(oldBond);
+    const oldBondIds = new Set(oldBonds.map(bond => bond.id));
+    const gained = new Set<string>();
+    for (const bond of molecule.bonds) {
+      if (oldBondIds.has(bond.id)) continue;
+      if (isOld(bond.fromAtomId)) gained.add(bond.fromAtomId);
+      if (isOld(bond.toAtomId)) gained.add(bond.toAtomId);
+    }
+    if (!gained.size) continue;
+    work.push({ molecule, prior: { ...molecule, atoms: molecule.atoms.filter(atom => isOld(atom.id)), bonds: oldBonds },
+      atomIds: molecule.atoms.filter(atom => gained.has(atom.id)).map(atom => atom.id) });
+  }
+  if (!work.length) return nextPage;
+  const beforeOwners = committedElectronMarkAssignments(page).anchorByMarkId;
+  // Where each mark belongs now: its old atom's partner, `null` for a mark that floated before, or
+  // `undefined` when its atom has no partner (removed, or no single match): leave that mark alone.
+  const expectedOwner = (markId: string): MarkOwner | null | undefined => {
+    if (!beforeOwners.has(markId)) return undefined;
+    const owner = beforeOwners.get(markId);
+    return owner ? pairs.get(key(owner)) : null;
+  };
+  const sameOwner = (a: MarkOwner | null | undefined, b: MarkOwner | null | undefined) =>
+    (a ?? undefined)?.objectId === (b ?? undefined)?.objectId && (a ?? undefined)?.atomId === (b ?? undefined)?.atomId;
+  let objects = nextPage.objects;
+  const markIds = objects.flatMap(object => object.type === "electron-mark" ? [object.id] : []);
+  for (const { molecule, prior, atomIds } of work) {
+    for (const atomId of atomIds) {
+      const owner = { objectId: molecule.id, atomId };
+      const owned = new Set(markIds.filter(id => sameOwner(expectedOwner(id), owner)));
+      if (!owned.size) continue;
+      const current = objects;
+      const preservesOwner = (mark: ElectronMarkObject) => sameOwner(committedElectronMarkAssignments(
+        { ...nextPage, objects: current.map(object => object.id === mark.id ? mark : object) }).anchorByMarkId.get(mark.id), owner);
+      const moved = electronMarksClearingNewNeighbors(prior, molecule, atomId, current, nextPage.width, nextPage.height, owned, preservesOwner);
+      if (!moved.length) continue;
+      const movedById = new Map(moved.map(mark => [mark.id, mark]));
+      objects = current.map(object => movedById.get(object.id) ?? object);
+    }
+  }
+  // Every mark keeps its owner, near the new atoms or not.
+  const afterOwners = committedElectronMarkAssignments({ ...nextPage, objects }).anchorByMarkId;
+  const pinned = objects.map(object => {
+    if (object.type !== "electron-mark") return object;
+    const expected = expectedOwner(object.id);
+    if (expected === undefined || sameOwner(expected, afterOwners.get(object.id))) return object;
+    return { ...object, atomAssociation: "explicit" as const, anchor: expected
+      ? { kind: "atom" as const, objectId: expected.objectId, atomId: expected.atomId }
+      : { kind: "point" as const, point: nativeChargeMarkCenter(object) } };
+  });
+  return pinned.every((object, index) => object === nextPage.objects[index]) ? nextPage : { ...nextPage, objects: pinned };
 }
 
 /** The hotkey outcome, with the existing placement decision and its refusal reason. */

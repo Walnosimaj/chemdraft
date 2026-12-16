@@ -643,6 +643,8 @@ import {
   cleanUpStructureStatus,
   type NativeMoleculeRelayoutEngine,
   carryElectronMarksWithMovedAtoms,
+  clearElectronMarksOfNewBonds,
+  clearElectronMarksOfNewBondsForCommit,
   type AtomMotion,
   cleanUpNativeMolecules2dGuarded,
   cleanUpMoleculeSelections2dGuarded,
@@ -1599,6 +1601,16 @@ function commitChemistryRefusal(
     before, next, after, normalize: committedNormalForm, markAtoms: committedElectronMarkAtoms
   }, typeof undoLabel === "string" ? `apply "${undoLabel}"` : undefined);
   return messages.length > 0 ? chemistryRefusalStatus(messages) : undefined;
+}
+/**
+ * A bond, chain or template placement frame (the press and every drag move) as its commit will
+ * record it: compared with the document at the start of the drag, the marks of every atom that
+ * gained a bond already stand clear (`clearElectronMarksOfNewBonds`, as `prepareDocumentCommit`
+ * applies it), so a sign is shown where it lands and does not jump on release. Every other
+ * placement frame is shown as it is.
+ */
+function nativePlacementPreviewDocument(kind: string, startDocument: ChemDraftDocument, frame: ChemDraftDocument): ChemDraftDocument {
+  return kind === "single-bond" || kind === "chain" || kind === "template" ? clearElectronMarksOfNewBonds(startDocument, frame) : frame;
 }
 const TABLE_DRAFT_RECOVERY_WARNING = "session.tableDraftDropped";
 const AUTOSAVE_SKIPPED_TABLE_DRAFT_STATUS = "Autosave skipped the open table entry: it is over the size limit.";
@@ -4051,11 +4063,14 @@ export function MainWindow({
   // follows it first (owner ruling 2026-11-21, charge always follows): Clean Up, relayout, Spin 3D
   // flatten, bond-length scaling and any other edit that moves atoms commit with marks kept. A
   // commit whose policy rebuilt atoms under new ids (a structure-editor save) is not followed:
-  // its ids do not name the same atoms (`marksFollowAtoms`).
+  // its ids do not name the same atoms (`marksFollowAtoms`). A structure edit (a bond, chain, ring or
+  // template drawn onto existing atoms, by any route) then moves the marks of each atom that gained
+  // a bond clear of the new structure, each on its own atom (`clearElectronMarksOfNewBonds`).
   const prepareDocumentCommit = useCallback((nextDocument: ChemDraftDocument, undoLabel?: string,
     assertFinalDocument?: (document: ChemDraftDocument) => ChemDraftDocument | void, before?: ChemDraftDocument,
     chemistry?: CommitChemistryPolicy) => {
-    const normalized = normalizeCommittedDocument(before ? carryElectronMarksWithMovedAtoms(before, nextDocument, chemistry) : nextDocument);
+    const normalized = normalizeCommittedDocument(before ? clearElectronMarksOfNewBondsForCommit(before,
+      carryElectronMarksWithMovedAtoms(before, nextDocument, chemistry), chemistry) : nextDocument);
     const present = assertFinalDocument?.(normalized) ?? normalized;
     claimDocumentUndoLabel(present, undoLabel ?? ownDocumentUndoLabel(nextDocument));
     return present;
@@ -18049,7 +18064,7 @@ export function MainWindow({
       dragging: false
     };
     placementMachineRef.current = interactionReducer(initialInteractionState(), { type: "pointerDown", pointerId: event.pointerId, world: point, target: { kind: "empty" }, dragKind: "placement" });
-    replacePresentDocument(paintsOnPress ? placementDocument : startDocument);
+    replacePresentDocument(paintsOnPress ? nativePlacementPreviewDocument(placement.kind, startDocument, placementDocument) : startDocument);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -18570,7 +18585,7 @@ export function MainWindow({
 
   const previewNativePlacementDrag = useCallback((drag: NativePlacementDragState, point: ClientPoint) => {
     drag.latestPoint = point;
-    replacePresentDocument(nativePlacementDocumentFromDrag(drag, point));
+    replacePresentDocument(nativePlacementPreviewDocument(drag.kind, drag.startDocument, nativePlacementDocumentFromDrag(drag, point)));
   }, [nativePlacementDocumentFromDrag, replacePresentDocument]);
 
   const commitNativePlacementDrag = useCallback((drag: NativePlacementDragState, releasePoint: ClientPoint): boolean => {
