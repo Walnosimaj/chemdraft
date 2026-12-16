@@ -14,6 +14,11 @@ const RDKIT_ENGINE_ERROR_BRAND = Symbol.for("chemdraft.rdkit-engine-error");
 
 /** For an engine failure that reached the app without the guard's typed error. */
 export const ENGINE_STEP_FAILED_SENTENCE = "The chemistry engine could not finish this step. Nothing was changed.";
+/**
+ * For an engine failure attached to an operation that DID change something (a paste that went through
+ * the OpenChemLib fallback, a copy that was written): only the step the engine could not finish.
+ */
+export const ENGINE_STEP_UNFINISHED_SENTENCE = "The chemistry engine could not finish this step.";
 /** For an engine that could not be started, when the loader's own text is not plain. */
 export const ENGINE_LOAD_FAILED_SENTENCE = "The chemistry engine could not be started.";
 
@@ -98,4 +103,42 @@ export function errorStatusText(error: unknown): string {
 /** A message already turned into text (a warning, a refusal reason): raw engine wording is replaced. */
 export function withoutRawEngineWording(text: string): string {
   return containsRawEngineWording(text) ? ENGINE_STEP_FAILED_SENTENCE : text;
+}
+
+const NOTHING_WAS_CHANGED = /\s*Nothing was changed\./g;
+const LOAD_FAILURE_LEAD = /\b(?:failed to load|did not load|could not load|could not be started|unavailable)$/i;
+
+/** Drops "Nothing was changed." from a message shown after something WAS changed. */
+function withoutNothingWasChanged(text: string): string {
+  return text.replace(NOTHING_WAS_CHANGED, "").trim();
+}
+
+/**
+ * `withoutRawEngineWording` for a warning attached to an operation that succeeded: it never says that
+ * nothing was changed. Where the warning is "<plain lead>: <raw engine text>[; <plain tail>]" only the
+ * raw part is replaced, so a fallback's own explanation ("RDKit failed to load; used OpenChemLib
+ * fallback.") stays; a trailing "Cause: <raw text>" is dropped. Anything else becomes one sentence
+ * saying the engine could not finish the step.
+ */
+export function withoutRawEngineWordingAfterChange(text: string): string {
+  if (!containsRawEngineWording(text)) return withoutNothingWasChanged(text);
+  const cause = /^(.*?\.)\s*Cause: (.*)$/s.exec(text);
+  if (cause && !containsRawEngineWording(cause[1]!)) return withoutNothingWasChanged(cause[1]!);
+  const parts = /^([^:]*?): (.*?)(?:; ([^;]*))?$/s.exec(text);
+  if (parts) {
+    const [, lead, , tail] = parts as unknown as [string, string, string, string | undefined];
+    if (lead.trim() && !containsRawEngineWording(lead) && (tail === undefined || !containsRawEngineWording(tail))) {
+      const plainLead = lead.trim();
+      if (tail !== undefined) return withoutNothingWasChanged(`${plainLead}; ${tail.trim()}`);
+      return LOAD_FAILURE_LEAD.test(plainLead) ? `${plainLead}.` : `${plainLead}: ${ENGINE_STEP_UNFINISHED_SENTENCE}`;
+    }
+  }
+  return ENGINE_STEP_UNFINISHED_SENTENCE;
+}
+
+/** `errorStatusText` for an error shown after an operation that succeeded: never "Nothing was changed". */
+export function errorStatusTextAfterChange(error: unknown): string {
+  const sentence = engineFailureSentence(error);
+  if (sentence === ENGINE_STEP_FAILED_SENTENCE) return ENGINE_STEP_UNFINISHED_SENTENCE;
+  return withoutNothingWasChanged(sentence ?? rawText(error)) || ENGINE_STEP_UNFINISHED_SENTENCE;
 }

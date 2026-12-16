@@ -1297,7 +1297,8 @@ import {
   selectedNativeTextObjectLabel, validationNotCheckedReport, validationResultReport
 } from "./documentWindow/status/statusText";
 import {
-  containsRawEngineWording, engineFailureSentence, errorStatusText, isEngineFailure, withoutRawEngineWording
+  containsRawEngineWording, engineFailureSentence, errorStatusText, errorStatusTextAfterChange, isEngineFailure,
+  withoutRawEngineWording, withoutRawEngineWordingAfterChange
 } from "./engineFailureStatus";
 import {
   TOOLSET_STAGGER_STEP_PX, createDefaultToolsetPositions, defaultToolsetPosition, toolsetStaggerIndex, updateVisibleToolsets
@@ -6678,7 +6679,7 @@ export function MainWindow({
       const rdkitUnavailable = conformer.warnings.find((warning) => warning.code === "rdkit.unavailable");
       setStatus(
         (rdkitUnavailable
-          ? `Spin 3D — ${withoutRawEngineWording(rdkitUnavailable.message)}`
+          ? `Spin 3D — ${withoutRawEngineWordingAfterChange(rdkitUnavailable.message)}`
           : "Spin 3D: drag the molecule to rotate · click outside to flatten · Esc to cancel") +
         (molfileWarnings.length ? ` — ${molfileWarnings.join(" ")}` : "")
       );
@@ -8508,7 +8509,8 @@ export function MainWindow({
           if (unspecifiedStereoCount > 0 && unspecifiedStereoCount < stereoCount) stereoStatus += ` (${unspecifiedStereoCount} unspecified)`;
         }
       } catch (error) {
-        stereoWarnings.push(`Stereocenter counts unavailable: ${errorStatusText(error)}`);
+        // The paste goes ahead: this note must not say that nothing was changed.
+        stereoWarnings.push(`Stereocenter counts unavailable: ${errorStatusTextAfterChange(error)}`);
       }
       terminal = terminalResult();
       if (terminal) return terminal;
@@ -8517,7 +8519,7 @@ export function MainWindow({
       resetPasteUiState();
       setPageFitPrompt(undefined);
       const pasteStatus = `Pasted SMILES structure — ${depiction.atoms.length} atoms${stereoStatus}`;
-      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []).map(withoutRawEngineWording), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
+      setStatus([pasteStatus, ...(inserted.status ? [inserted.status] : []), ...(parsed.warnings ?? []).map(withoutRawEngineWordingAfterChange), ...stereoWarnings, ...pastedRadicalWarnings(documentRef.current), ...atomMapNotes].join("; "));
       return { outcome: "success" };
     } catch (error) {
       const terminal = terminalResult();
@@ -8946,12 +8948,14 @@ export function MainWindow({
     const current = documentWithPrivateDrafts(interactionSessions.flushBaseDocument() ?? documentRef.current);
     const writeText = async (text: string | undefined, label: string, rawWarnings: readonly string[] = []) => {
       // A warning that carries an engine failure's raw text says so in a plain sentence instead.
-      const warnings = rawWarnings.map(withoutRawEngineWording);
       if (!text) {
+        const warnings = rawWarnings.map(withoutRawEngineWording);
         setStatus(warnings.length ? warnings.join("; ") : `Nothing to copy as ${label}`);
         return;
       }
       const didWrite = await writeClipboardText(text);
+      // Text that rides a written copy must not say that nothing was changed.
+      const warnings = rawWarnings.map(didWrite ? withoutRawEngineWordingAfterChange : withoutRawEngineWording);
       // Lossy-copy warnings (dative bonds flattened, dummy-atom labels) ride the copy result so
       // the status bar never reports a silent success (AGENTS.md §6.7).
       const warningSuffix = warnings.length > 0 ? ` — ${warnings.join(" ")}` : "";

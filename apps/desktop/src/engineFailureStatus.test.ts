@@ -15,13 +15,16 @@ import { formatAnalysisRunStatus, validationNotCheckedReport } from "./documentW
 import {
   ENGINE_LOAD_FAILED_SENTENCE,
   ENGINE_STEP_FAILED_SENTENCE,
+  ENGINE_STEP_UNFINISHED_SENTENCE,
   containsRawEngineWording,
   engineFailureSentence,
   errorStatusText,
+  errorStatusTextAfterChange,
   isEngineFailure,
   isEngineStateError,
   isTransientEngineFailure,
-  withoutRawEngineWording
+  withoutRawEngineWording,
+  withoutRawEngineWordingAfterChange
 } from "./engineFailureStatus";
 
 const RAW_WORDS = /WebAssembly|call_indirect|out of bounds|table index|\[object/i;
@@ -122,6 +125,61 @@ describe("engineFailureSentence", () => {
     }
     expect(withoutRawEngineWording("Canonical SMILES could not be computed: table index is out of bounds"))
       .toBe(ENGINE_STEP_FAILED_SENTENCE);
+  });
+});
+
+describe("text attached to an operation that succeeded", () => {
+  const NOTHING_CHANGED = /Nothing was changed/i;
+
+  it("keeps the fallback's own explanation and replaces only the raw load text", () => {
+    const pasteFallback = "RDKit failed to load: WebAssembly.instantiate(): expected magic word 00 61 73 6d; used OpenChemLib fallback.";
+    expect(withoutRawEngineWordingAfterChange(pasteFallback)).toBe("RDKit failed to load; used OpenChemLib fallback.");
+    expect(withoutRawEngineWordingAfterChange(
+      "OpenChemLib failed to load: [object WebAssembly.Exception]; stereo center counts are unavailable."))
+      .toBe("OpenChemLib failed to load; stereo center counts are unavailable.");
+    expect(withoutRawEngineWordingAfterChange("RDKit failed to load: [object WebAssembly.Exception]")).toBe("RDKit failed to load.");
+  });
+
+  it("says which step the engine could not finish, without saying nothing was changed", () => {
+    expect(withoutRawEngineWordingAfterChange("Paste layout repair failed: table index is out of bounds"))
+      .toBe(`Paste layout repair failed: ${ENGINE_STEP_UNFINISHED_SENTENCE}`);
+    expect(withoutRawEngineWordingAfterChange("table index is out of bounds")).toBe(ENGINE_STEP_UNFINISHED_SENTENCE);
+    expect(withoutRawEngineWordingAfterChange("[object WebAssembly.Exception]: x; y")).toBe(ENGINE_STEP_UNFINISHED_SENTENCE);
+  });
+
+  it("drops a raw cause after a plain explanation", () => {
+    const spin = "RDKit 3D engine unavailable — Spin 3D is using OpenChemLib, so atom/chain tug and MMFF94s planar cleanup are off." +
+      " Cause: WebAssembly.instantiate(): expected magic word 00 61 73 6d";
+    expect(withoutRawEngineWordingAfterChange(spin))
+      .toBe("RDKit 3D engine unavailable — Spin 3D is using OpenChemLib, so atom/chain tug and MMFF94s planar cleanup are off.");
+  });
+
+  it("leaves plain warnings alone and never says nothing was changed", () => {
+    const plain = "E/Z was not specified for 1 double bond(s) in the pasted structure. Confirm the geometry.";
+    expect(withoutRawEngineWordingAfterChange(plain)).toBe(plain);
+    expect(withoutRawEngineWordingAfterChange(new RdkitEngineRetiredError().message)).not.toMatch(NOTHING_CHANGED);
+    for (const text of ["table index is out of bounds", "RDKit failed to load: unreachable; used OpenChemLib fallback.",
+      `Paste layout repair failed: ${RDKIT_ENGINE_FAILURE_MESSAGE}`]) {
+      const result = withoutRawEngineWordingAfterChange(text);
+      expect(result).not.toMatch(NOTHING_CHANGED);
+      expect(result).not.toMatch(RAW_WORDS);
+    }
+  });
+
+  it("gives errors the same treatment, and keeps the ordinary sentences for operations that changed nothing", () => {
+    for (const error of [rawTrap(), new Error("[object WebAssembly.Exception]"), new RdkitEngineFailureError(rawTrap(), "get_mol"),
+      new RdkitEngineRestartingError()]) {
+      const text = errorStatusTextAfterChange(error);
+      expect(text).not.toMatch(NOTHING_CHANGED);
+      expect(text).not.toMatch(RAW_WORDS);
+      expect(text.length).toBeGreaterThan(0);
+    }
+    expect(errorStatusTextAfterChange(rawTrap())).toBe(ENGINE_STEP_UNFINISHED_SENTENCE);
+    expect(errorStatusTextAfterChange(new RdkitEngineLoadError("its file is not a WebAssembly binary."))).toBe(ENGINE_LOAD_FAILED_SENTENCE);
+    expect(errorStatusTextAfterChange(new Error("The pasted molecule was not found."))).toBe("The pasted molecule was not found.");
+    // Unchanged: an operation that changed nothing still says so.
+    expect(errorStatusText(rawTrap())).toBe(ENGINE_STEP_FAILED_SENTENCE);
+    expect(withoutRawEngineWording("table index is out of bounds")).toBe(ENGINE_STEP_FAILED_SENTENCE);
   });
 });
 
