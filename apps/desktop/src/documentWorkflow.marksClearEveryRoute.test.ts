@@ -146,6 +146,35 @@ function bondClick(kind: Kind = "charge") {
   return { before: document, raw, molecule, target };
 }
 
+/**
+ * A charged cyclohexane (+1 on its top atom) and, up and to the right, a second cyclohexane with
+ * a stored `rotation` whose atom 4 carries a -1. Its sign sits on the way to the first molecule, where
+ * a bond between them will run; with `legacy`, it is a floating sign that belongs to its atom by
+ * position only.
+ */
+function mergeFixture(rotation: number, anchor: "atom" | "legacy") {
+  const first = ring({ x: 200, y: 300 }, "charge");
+  const second = ring({ x: 300, y: 250 }, undefined, first.document);
+  let marked = applyPatch(second.document, { op: "updateObject", objectId: second.molecule.id, changes: { rotation } });
+  const right = moleculesOf(marked).find(molecule => molecule.id === second.molecule.id)!;
+  const rightAtomIndex = 4;
+  marked = applyChargeToolAtNativeAtom(marked, -1, { ...second.target, atomId: right.atoms[rightAtomIndex]!.id });
+  const left = moleculesOf(marked)[0]!;
+  const leftMark = marksOf(marked)[0]!, rightMark = marksOf(marked)[1]!;
+  const from = atomPoint(left, left.atoms[0]!.id), to = atomPoint(right, right.atoms[rightAtomIndex]!.id);
+  marked = moveMark(marked, rightMark.id, { x: to.x + (from.x - to.x) * 0.2, y: to.y + (from.y - to.y) * 0.2 },
+    anchor === "legacy" ? { anchor: { kind: "point", point: to }, atomAssociation: undefined } : {});
+  // The sign's atom, as the commit reads it: atom 4, except that a floating sign beside a turned
+  // molecule is read against the atoms' stored (unturned) places.
+  const owner = committedElectronMarkAssignments(marked.pages[0]).anchorByMarkId.get(rightMark.id);
+  const ownerIndex = right.atoms.findIndex(atom => owner?.objectId === right.id && atom.id === owner.atomId);
+  if (anchor === "atom" || rotation === 0) expect(ownerIndex).toBe(rightAtomIndex);
+  expect(ownerIndex).toBeGreaterThanOrEqual(0);
+  expect(moleculesOf(normalizeCommittedDocument(marked)).find(molecule => molecule.id === right.id)!.atoms
+    .map(atom => atom.formalCharge ?? 0)).toEqual(right.atoms.map((_, index) => index === ownerIndex ? -1 : 0));
+  return { marked, left, right, rightAtomIndex, ownerIndex, leftMark, rightMark };
+}
+
 describe("every structure edit clears the marks of an atom that gained a bond", () => {
   it.each(["charge", "radical-dot", "lone-pair"] as const)("Bond tool click on an atom with a %s", kind => {
     const { before, raw } = bondClick(kind);
@@ -195,22 +224,44 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
     expect(markById(prepare(marked, raw), leftMark.id)).toEqual(markById(normalizeCommittedDocument(raw), leftMark.id));
   });
 
-  it("leaves a merged mark exactly as the edit left it when its atom has no single match", () => {
-    const left = ring({ x: 200, y: 300 }, "charge");
-    const right = ring({ x: 300, y: 250 }, undefined, left.document);
-    const rightAtom = right.molecule.atoms[4];
-    let marked = applyChargeToolAtNativeAtom(right.document, -1, { ...right.target, atomId: rightAtom.id });
-    const from = atomPoint(left.molecule, left.target.atomId), to = atomPoint(right.molecule, rightAtom.id);
-    const rightMark = marksOf(marked)[1];
-    marked = moveMark(marked, rightMark.id, { x: to.x + (from.x - to.x) * 0.2, y: to.y + (from.y - to.y) * 0.2 },
-      { anchor: { kind: "point", point: to }, atomAssociation: undefined });
-    const merged = nativeFreeformSingleBondToolAtPoint(marked, left.molecule.id, left.target.atomId, to).document;
-    // The absorbed atoms sit half a pixel from where they were: no position match, no guess.
-    const molecule = moleculesOf(merged)[0];
-    const raw = applyPatch(merged, { op: "updateObject", objectId: molecule.id, changes: {
-      atoms: molecule.atoms.map((atom, index) => index >= 6 ? { ...atom, x: atom.x + 0.5 } : atom) } });
-    expect(markById(clearElectronMarksOfNewBonds(marked, raw), rightMark.id)).toBe(markById(raw, rightMark.id));
-  });
+  it.each([[0, "atom"], [0, "legacy"], [180, "atom"], [180, "legacy"]] as const)(
+    "Bond tool drag to another charged molecule with rotation %i (%s-anchored mark): the charge stays on its own atom", (rotation, anchor) => {
+      const { marked, left, right, rightAtomIndex, ownerIndex, rightMark, leftMark } = mergeFixture(rotation, anchor);
+      const to = atomPoint(right, right.atoms[rightAtomIndex]!.id);
+      const raw = nativeFreeformSingleBondToolAtPoint(marked, left.id, left.atoms[0]!.id, to).document;
+      const host = moleculesOf(raw)[0]!;
+      expect(moleculesOf(raw)).toHaveLength(1);
+      // `mergeNativeMoleculeObjects` appends the absorbed atoms after the host's, in their order.
+      const absorbedAtom = host.atoms[left.atoms.length + ownerIndex]!.id;
+      if (anchor === "atom") expect(markById(raw, rightMark.id).anchor).toEqual({ kind: "atom", objectId: host.id, atomId: absorbedAtom });
+      const committed = prepare(marked, raw);
+      const assignments = committedElectronMarkAssignments(committed.pages[0]).anchorByMarkId;
+      expect(assignments.get(rightMark.id)).toEqual({ objectId: host.id, atomId: absorbedAtom });
+      expect(assignments.get(leftMark.id)).toEqual({ objectId: host.id, atomId: left.atoms[0]!.id });
+      const charges = moleculesOf(committed)[0]!.atoms.map(atom => atom.formalCharge ?? 0);
+      expect(charges).toEqual(host.atoms.map((_, index) => index === 0 ? 1 : index === left.atoms.length + ownerIndex ? -1 : 0));
+      expect(prepare(marked, committed)).toEqual(committed);
+    });
+
+  it.each(["element", "isotope", "bond order", "atom count", "remapped anchor"] as const)(
+    "leaves a merged molecule's marks exactly as the edit left them when the merge order disagrees (%s)", tamper => {
+      const { marked, left, right, rightAtomIndex, rightMark } = mergeFixture(0, tamper === "remapped anchor" ? "atom" : "legacy");
+      const to = atomPoint(right, right.atoms[rightAtomIndex]!.id);
+      const merged = nativeFreeformSingleBondToolAtPoint(marked, left.id, left.atoms[0]!.id, to).document;
+      const host = moleculesOf(merged)[0]!, first = left.atoms.length;
+      // The untampered merge pairs the molecule and moves the covered sign.
+      expect(markById(clearElectronMarksOfNewBonds(marked, merged), rightMark.id)).not.toEqual(markById(merged, rightMark.id));
+      const other = host.atoms[first + 1]!;
+      const absorbedBond = host.bonds.find(bond => bond.fromAtomId === other.id || bond.toAtomId === other.id)!;
+      const raw = tamper === "remapped anchor"
+        ? applyPatch(merged, { op: "updateObject", objectId: rightMark.id, changes: { anchor: { kind: "atom", objectId: host.id, atomId: other.id } } })
+        : applyPatch(merged, { op: "updateObject", objectId: host.id, changes: tamper === "bond order"
+          ? { bonds: host.bonds.map(bond => bond.id === absorbedBond.id ? { ...bond, order: "double" as const } : bond) }
+          : { atoms: tamper === "atom count"
+            ? [...host.atoms, { ...host.atoms.at(-1)!, id: "atom_extra", x: host.atoms.at(-1)!.x + 200 }]
+            : host.atoms.map(atom => atom.id !== other.id ? atom : tamper === "element" ? { ...atom, element: "N" } : { ...atom, isotope: 13 }) } });
+      expect(markById(clearElectronMarksOfNewBonds(marked, raw), rightMark.id)).toBe(markById(raw, rightMark.id));
+    });
 
   it("chain tool off an atom", () => {
     const { document, molecule, target } = ring(undefined, "charge");
@@ -298,6 +349,54 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
     const { document, molecule, target } = ring();
     const raw = nativeSingleBondToolAtPoint(document, atomPoint(molecule, target.atomId)).document;
     expect(clearElectronMarksOfNewBonds(document, raw)).toBe(raw);
+  });
+
+  it("reads the earlier bonds a number of times in proportion to the molecule, not its square", () => {
+    const reads = (length: number) => {
+      // A chain of `length` carbons snaking across the page, its last atom charged; a Bond tool click there.
+      const { document, molecule } = ring({ x: 60, y: 60 });
+      const atoms = Array.from({ length }, (_, index) => {
+        const row = Math.floor(index / 25), column = row % 2 ? 24 - index % 25 : index % 25;
+        return { id: `atom_${String(index + 1).padStart(4, "0")}`, element: "C", x: 40 + column * 22, y: 40 + row * 22, formalCharge: 0 };
+      });
+      const bonds = atoms.slice(1).map((atom, index) => ({ id: `bond_${String(index + 1).padStart(4, "0")}`,
+        fromAtomId: atoms[index]!.id, toAtomId: atom.id, order: "single" as const }));
+      let chain = applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: { atoms, bonds } });
+      const last = { objectId: molecule.id, kind: "atom" as const, atomId: atoms.at(-1)!.id, distanceToPointer: 0 };
+      chain = selectDocumentObjects(applyChargeToolAtNativeAtom(chain, 1, last), chain.pages[0].id, [molecule.id]);
+      const raw = nativeSingleBondToolAtPoint(chain, atomPoint(moleculesOf(chain)[0]!, last.atomId)).document;
+      expect(moleculesOf(raw)[0]!.bonds).toHaveLength(length);
+      let count = 0;
+      const counted = new Proxy(moleculesOf(chain)[0]!.bonds, { get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) count += 1;
+        return Reflect.get(target, property, receiver);
+      } });
+      const before = { ...chain, pages: [{ ...chain.pages[0], objects: chain.pages[0].objects.map(object =>
+        object.id === molecule.id ? { ...object, bonds: counted } : object) }] };
+      const cleared = clearElectronMarksOfNewBonds(before, raw);
+      expect(cleared).not.toBe(raw);
+      return count;
+    };
+    const small = reads(200), large = reads(800);
+    expect(large).toBeLessThan(small * 4 * 1.5);
+  });
+
+  it("does no graph work when no mark belongs to the molecule that gained a bond", () => {
+    const charged = ring({ x: 150, y: 150 }, "charge");
+    const plain = ring({ x: 450, y: 450 }, undefined, charged.document);
+    const raw = nativeSingleBondToolAtPoint(plain.document, atomPoint(plain.molecule, plain.target.atomId)).document;
+    expect(moleculesOf(raw).find(molecule => molecule.id === plain.molecule.id)!.atoms).toHaveLength(7);
+    let count = 0;
+    const counted = new Proxy(plain.molecule.bonds, { get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) count += 1;
+      return Reflect.get(target, property, receiver);
+    } });
+    const page = plain.document.pages[0];
+    const before = { ...plain.document, pages: [{ ...page, objects: page.objects.map(object =>
+      object.id === plain.molecule.id ? { ...object, bonds: counted } : object) }] };
+    expect(clearElectronMarksOfNewBonds(before, raw)).toBe(raw);
+    // Reading the page's mark owners passes over them once; the graph work would pass again.
+    expect(count).toBeLessThanOrEqual(plain.molecule.bonds.length);
   });
 
   it("applies only to structure edits", () => {
