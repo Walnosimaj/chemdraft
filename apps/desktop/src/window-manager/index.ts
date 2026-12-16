@@ -16,6 +16,7 @@ import { isKeybindingSettings, KEYBINDING_SCHEME, type KeybindingSettings } from
 import { migrateLegacyToolsetIds } from "../toolbars/legacyToolsetIds";
 import { listenCurrentWindowEvent, listenTauriEvent, listenWindowEvent, safeTauriWindowListen } from "./tauriEvents";
 import type { ToolbarToolChoiceClaim } from "./toolbarToolChoice";
+import { linuxDrawnContentScale, paletteFitPayload } from "./paletteDrawRatio";
 import {
   contentPhysicalSize, type PopoverFrameInsets, type PopoverPlacementAnchor, type PopoverWorkArea
 } from "./popoverPlacement";
@@ -26,11 +27,18 @@ import {
 
 export { compareToolsetPopoverOpenings } from "./flyoutOpeningRule";
 export {
-  contentPhysicalSize, placePopoverForOpening, placePopoverInWorkArea, placePopoverWindow, popoverAnchorProbe,
-  popoverLogicalSize, popoverScreenAnchor,
+  contentPhysicalSize, drawnWindowLogicalSize, linuxPopoverCssCap, placePopoverForOpening, placePopoverInWorkArea,
+  placePopoverWindow, popoverAnchorProbe, popoverLogicalSize, popoverScreenAnchor, POPOVER_NATIVE_MIN_LOGICAL_SIZE,
   type PopoverFrameInsets, type PopoverPlacement, type PopoverPlacementAnchor, type PopoverWorkArea
 } from "./popoverPlacement";
 export type { AcceptedToolsetPopoverOpening, ToolsetPopoverDismissPayload, ToolsetPopoverOpening } from "./flyoutOpeningRule";
+export {
+  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDocumentContentScale, linuxDrawnContentScale, linuxPalettePixelRatio,
+  linuxReadingPixelRatio,
+  measurePaletteDrawRatio, paletteAvailableHeight, paletteFitPayload, sameDrawRatio, sameLinuxPixelRatio,
+  type DrawRatioReading,
+  type PaletteFitPayload
+} from "./paletteDrawRatio";
 
 import { isDocumentZoomState, type DocumentZoomState } from "../documentZoom";
 
@@ -1202,6 +1210,16 @@ const frameInsets = (value: unknown): PopoverFrameInsets | undefined => {
     : undefined;
 };
 
+/** A palette's CSS lengths in native logical lengths: on Linux, with the physical pixels per CSS
+ *  pixel its content fit measured (`linuxPixelRatio`, `linuxPalettePixelRatio`) over GTK's window
+ *  scale, so popovers and tooltips placed from the palette's coordinates land at its buttons at a
+ *  fractional KDE scale; otherwise `cssToNativeLogicalFactor`. */
+export function paletteCssToNativeFactor(
+  platform: ShortcutPlatform, pageRatio: number, nativeScale?: number, linuxPixelRatio?: number
+): number {
+  return linuxDrawnContentScale(platform, linuxPixelRatio, nativeScale) ?? cssToNativeLogicalFactor(platform, pageRatio, nativeScale);
+}
+
 /** Convert local CSS lengths to native logical lengths on Windows, where WebView2 may also apply Text size. */
 export function cssToNativeLogicalFactor(platform: ShortcutPlatform, pageRatio: number, nativeScale?: number): number {
   if (platform === "windows" && Number.isFinite(pageRatio) && pageRatio > 0 &&
@@ -1308,22 +1326,31 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
  * ran past before it grew (resize_toolset_window). A display-scale change is not covered: Windows
  * has already resized the window for its new DPI, so native judges the grown size as the old one. */
 export async function fitCurrentPaletteWindow(
-  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean }
+  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean },
+  linuxPixelRatio?: number
 ): Promise<ToolsetWindowSize | null> {
   if (!isDesktopRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<ToolsetWindowSize | null>("resize_toolset_window", windowsSizing ? {
-    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio),
-    ...(windowsSizing.rescaled ? { rescaled: true } : {})
-  } : {
-    width: size.width, height: Math.min(size.height, area.bottom - area.top)
-  });
+  return invoke<ToolsetWindowSize | null>("resize_toolset_window", paletteFitPayload(size, area, windowsSizing, linuxPixelRatio));
 }
 
 /** Read the live native client size in physical pixels. */
 export async function currentPaletteWindowSize(): Promise<ToolsetWindowSize> {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow().innerSize();
+}
+
+/** The calling window's native scale factor (on Linux GTK's whole-number scale, which tao reports),
+ *  or undefined when it cannot be read. */
+export async function currentWindowScaleFactor(): Promise<number | undefined> {
+  if (!isDesktopRuntime()) return undefined;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const scale: unknown = await getCurrentWindow().scaleFactor();
+    return typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? scale : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1793,6 +1820,9 @@ export interface PaletteTooltipPayload {
   anchorCenterX: number;
   belowY: number;
   aboveY: number;
+  /** Linux at a fractional KDE scale: native logical pixels per CSS pixel the tooltip's page is drawn
+   *  at (`linuxDrawnContentScale`); the tooltip sizes its window with it. Missing: CSS px = logical px. */
+  linuxContentScale?: number;
   /** The palette that asked. Rust refuses a reveal whose palette has since closed or hidden, and
    *  closing a palette hides only its own tooltip (show_toolset_tooltip_window). */
   sourceToolsetId?: string;

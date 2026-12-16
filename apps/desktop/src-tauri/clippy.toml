@@ -13,4 +13,5 @@ disallowed-methods = [
   { path = "tauri::webview::WebviewWindow::available_monitors", reason = "use monitor_query::available_monitors" },
   { path = "tauri::webview::WebviewWindow::primary_monitor", reason = "use monitor_query::primary_monitor" },
   { path = "tauri::webview::WebviewWindow::monitor_from_point", reason = "add a main-thread helper to monitor_query" },
+  { path = "tauri::window::Monitor::work_area", reason = "use monitor_query::work_area" },
 ]

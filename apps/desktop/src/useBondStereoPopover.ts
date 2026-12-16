@@ -6,7 +6,8 @@ import { listenCurrentWindowEvent } from "./window-manager/tauriEvents";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { detectDesktopShortcutPlatform } from "./keyboardShortcuts";
 import {
-  closeToolsetPopoverWindow, cssToNativeLogicalFactor, currentWindowLogicalPosition, listenForBondStereoPopoverActions,
+  closeToolsetPopoverWindow, cssToNativeLogicalFactor, currentPaletteWindowSize, currentWindowLogicalPosition,
+  linuxDocumentContentScale, listenForBondStereoPopoverActions,
   listenForToolsetPopoverContentRequests, listenForToolsetPopoverDismiss, openToolsetPopoverWindow,
   sendBondStereoPopoverAction, sendToolsetFlyoutKey, setToolsetPopoverContent, newToolsetPopoverOpening, compareToolsetPopoverOpenings,
   type ToolsetPopoverAnchor, type ToolsetPopoverContent
@@ -162,14 +163,24 @@ export function useBondStereoPopover(options: {
     session.current = opened;
     enqueue(async () => {
       if (session.current !== opened) return;
+      // Linux: the document's native inner width, read alongside its position, for the scale its page
+      // is drawn at (linuxDocumentContentScale). Nothing more is read on macOS and Windows.
+      const innerSize = platform === "linux" ? currentPaletteWindowSize().catch(() => undefined) : undefined;
       const position = await currentWindowLogicalPosition("inner", { includeScale: true });
+      const physical = await innerSize;
       if (session.current !== opened) return;
       if (!position) { close(); return; }
-      const factor = position.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, position.scale);
+      // Linux at a fractional KDE scale (GTK's scale 1, WebKitGTK drawing 1.25-2x): the badge's CSS
+      // offsets are that many logical px each, and the E/Z menu sizes and places itself with the same
+      // scale, which rides along with its anchor, as a palette's flyout's does.
+      const linuxContentScale = linuxDocumentContentScale(platform, physical?.width, window.innerWidth, position.scale);
+      const factor = linuxContentScale
+        ?? (position.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, position.scale));
       // Below the badge, or above it (bottom edge at `flipY`) when that keeps it inside the work area.
       opened.anchor = { x: position.x + request.rect.left * factor, y: position.y + (request.rect.bottom + 4) * factor,
         ...(typeof request.rect.top === "number" && Number.isFinite(request.rect.top)
-          ? { flipY: position.y + (request.rect.top - 4) * factor } : {}) };
+          ? { flipY: position.y + (request.rect.top - 4) * factor } : {}),
+        ...(linuxContentScale === undefined ? {} : { linuxContentScale }) };
       await openToolsetPopoverWindow(BOND_STEREO_POPOVER_ID, "flyout", opened.anchor.x, opened.anchor.y,
         request.keyboard && platform !== "windows" ? "focus" : "preserve");
       if (session.current !== opened) return;

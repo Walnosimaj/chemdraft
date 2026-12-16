@@ -40,6 +40,8 @@ import {
   popoverAnchorProbe,
   setCurrentWindowLogicalPosition,
   setCurrentWindowLogicalSize,
+  drawnWindowLogicalSize,
+  linuxPopoverCssCap,
   setPaletteCommandHitBoxes,
   showCurrentToolsetPopoverWindow,
   toolsetPopoverTimestamp,
@@ -81,6 +83,9 @@ function flyoutCommandOpening(toolsetId: string, content: ToolsetPopoverContent)
   return { toolsetId, flyoutId: content.flyout.flyoutId, openedAt: content.openedAt, generation: content.generation,
     ...(content.flyout.variant === "bondStereo" ? { bondStereoSessionId: content.flyout.id } : {}) };
 }
+
+/** Linux: how many times a cold popover with no content yet asks its palette for it, 600 ms apart. */
+const POPOVER_CONTENT_REQUESTS = 3;
 
 function readPopoverPageRatio(): number {
   const ratio = window.devicePixelRatio;
@@ -160,9 +165,14 @@ export function PalettePopoverWindow({
   const shownContentRef = useRef<ToolsetPopoverContent | undefined>(undefined);
   const windowsSizeWorkRef = useRef(Promise.resolve());
   const scheduleWindowsRefitRef = useRef<() => void>(undefined);
-  const sizeToContent = (size: ToolsetWindowSize, pageRatio: number, isCurrent: () => boolean) => {
+  // macOS and Linux size in logical pixels: whole CSS pixels, or on Linux at a fractional KDE scale
+  // the content as WebKitGTK draws it, at the scale the palette measured and sent with the anchor
+  // (`linuxContentScale`). The placement uses the same size (popoverLogicalSize).
+  const sizeToContent = (
+    size: ToolsetWindowSize, pageRatio: number, isCurrent: () => boolean, anchor: ToolsetPopoverAnchor | undefined
+  ) => {
     if (platform !== "windows") {
-      return setCurrentWindowLogicalSize({ width: Math.ceil(size.width), height: Math.ceil(size.height) });
+      return setCurrentWindowLogicalSize(drawnWindowLogicalSize(size, platform, anchor?.linuxContentScale));
     }
     // A new reveal must size after any resize already sent for the previous opening.
     const work = windowsSizeWorkRef.current.then(() => {
@@ -188,6 +198,56 @@ export function PalettePopoverWindow({
     });
     return area;
   };
+  // Linux: the anchor's work area, asked once more when a reading fails, so one failed reading
+  // neither places the popover blind nor keeps it hidden (it then opens at its anchor).
+  const placementArea = (anchor: ToolsetPopoverAnchor | undefined, opening: ToolsetPopoverContent) => {
+    const area = anchorArea(anchor, opening);
+    if (platform !== "linux" || !anchor) return area;
+    return area.then(found => found ?? (contentRef.current === opening && !dismissedRef.current
+      ? anchorArea(anchor, opening) : undefined));
+  };
+  // Linux: one more try of a native size or position write that failed, so the reveal shows a
+  // popover sized and placed; it shows either way (never hidden for good). The retry runs only while
+  // its opening and placement are still current (`holds`): a superseded write is dropped, not repeated.
+  const retryOnLinux = (write: () => Promise<unknown>, holds: () => boolean) => platform === "linux"
+    ? write().catch((error: unknown) => holds() ? write() : Promise.reject(error)) : write();
+  // Linux at a fractional KDE scale: whether this opening's shell is capped to the work area and
+  // scrolls its content inside (linuxPopoverCssCap). Each new content push clears it.
+  const workAreaCapRef = useRef(false);
+  const clearWorkAreaCap = () => {
+    const shell = shellRef.current;
+    if (!workAreaCapRef.current || !shell) return;
+    workAreaCapRef.current = false;
+    for (const property of ["maxWidth", "maxHeight", "overflowX", "overflowY"] as const) shell.style[property] = "";
+  };
+  // The CSS size a popover's window is given: its measurement, capped on Linux at a fractional
+  // scale to what fits the anchor's work area, the rest scrolling inside the shell. A cap only
+  // grows within an opening: the capped shell measures no more than the cap, which must not lift it.
+  // Only Linux at a fractional scale waits for the work area before sizing; every other path sizes at
+  // once, as before. A reply that arrives once its opening or placement is no longer current
+  // (`holds`) changes no style and gives no size (undefined): a newer opening owns the shell now.
+  const capsToWorkArea = (anchor: ToolsetPopoverAnchor | undefined): anchor is ToolsetPopoverAnchor =>
+    platform === "linux" && anchor?.linuxContentScale !== undefined;
+  const fitToWorkArea = async (
+    size: ToolsetWindowSize, anchor: ToolsetPopoverAnchor, area: Promise<PopoverWorkArea | undefined>,
+    holds: () => boolean
+  ): Promise<ToolsetWindowSize | undefined> => {
+    const cap = linuxPopoverCssCap(await area, platform, anchor.linuxContentScale);
+    if (!holds()) return undefined;
+    const shell = shellRef.current;
+    if (!cap) return size;
+    if (shell && size.width > cap.width) {
+      workAreaCapRef.current = true;
+      shell.style.maxWidth = `${cap.width}px`;
+      shell.style.overflowX = "auto";
+    }
+    if (shell && size.height > cap.height) {
+      workAreaCapRef.current = true;
+      shell.style.maxHeight = `${cap.height}px`;
+      shell.style.overflowY = "auto";
+    }
+    return { width: Math.min(size.width, cap.width), height: Math.min(size.height, cap.height) };
+  };
   // Every popover path places its sized window with one rule (placePopoverForOpening): under (or
   // beside) the anchor, flipped above when it would cross the work area's bottom and fits there,
   // else kept inside it with its VISIBLE frame; never under the taskbar, the Dock or the menu bar.
@@ -199,9 +259,11 @@ export function PalettePopoverWindow({
   const highlightedCommandRef = useRef<string | undefined>(undefined);
   const resetScroll = (phase: "reveal" | "release" | "guard" = "guard") => {
     const reset = () => {
-      // A reused WKWebView can retain scrolling from layout at its previous, smaller size.
+      // A reused WKWebView can retain scrolling from layout at its previous, smaller size. A shell
+      // capped to the work area (workAreaCapRef) is the user's to scroll: only a reveal resets it.
+      const keepShell = workAreaCapRef.current && phase !== "reveal";
       for (const element of [document.scrollingElement, document.documentElement, document.body,
-        document.getElementById("root"), shellRef.current, shellRef.current?.firstElementChild]) {
+        document.getElementById("root"), keepShell ? undefined : shellRef.current, shellRef.current?.firstElementChild]) {
         if (element) { element.scrollTop = 0; element.scrollLeft = 0; }
       }
       if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
@@ -211,7 +273,11 @@ export function PalettePopoverWindow({
       logToolsetPopoverGeometry(phase, shellRef.current, reset);
     } else reset();
   };
-  useLayoutEffect(resetScroll, [content]);
+  useLayoutEffect(() => {
+    // A new opening measures its content whole again.
+    clearWorkAreaCap();
+    resetScroll();
+  }, [content]);
   const notifyBondStereoClose = (current = contentRef.current) => {
     if (current.kind === "flyout" && current.flyout.variant === "bondStereo" && current.flyout.id) {
       void sendBondStereoPopoverAction({ sessionId: current.flyout.id, action: "close" }).catch(() => undefined);
@@ -250,7 +316,11 @@ export function PalettePopoverWindow({
     document.documentElement.classList.add("palette-popover-window-html");
     document.body.classList.add("palette-popover-window-body");
     // overflow:hidden prevents user scrolling; this also catches browser focus/scroll anchoring.
-    const guardScroll = () => resetScroll();
+    // The user's own scrolling of a shell capped to the work area is left alone.
+    const guardScroll = (event?: Event) => {
+      if (workAreaCapRef.current && event?.target === shellRef.current) return;
+      resetScroll();
+    };
     document.addEventListener("scroll", guardScroll, true);
     window.addEventListener("scroll", guardScroll);
     document.addEventListener("focusin", guardScroll);
@@ -417,16 +487,22 @@ export function PalettePopoverWindow({
       }
       const pageRatio = readPopoverPageRatio();
       const anchor = anchorRef.current;
-      const area = anchorArea(anchor, opening);
+      const area = placementArea(anchor, opening);
       const placement = ++placementRef.current;
       const holdsPlacement = () => isCurrent() && placement === placementRef.current;
       const done = (async () => {
-        await sizeToContent(size, pageRatio, isCurrent);
+        let fitted = size;
+        if (capsToWorkArea(anchor)) {
+          const capped = await fitToWorkArea(size, anchor, area, holdsPlacement);
+          if (!capped || !holdsPlacement()) return;
+          fitted = capped;
+        }
+        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor), holdsPlacement);
         if (!anchor || !holdsPlacement()) return;
         const placed = await area;
         if (!holdsPlacement()) return;
-        const position = await popoverPosition(anchor, size, pageRatio, placed);
-        if (holdsPlacement()) await setCurrentWindowLogicalPosition(position, toolsetId);
+        const position = await popoverPosition(anchor, fitted, pageRatio, placed);
+        if (holdsPlacement()) await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId), holdsPlacement);
       })().catch(() => undefined).finally(() => { if (isCurrent()) resetScroll(); });
       // Published at once: a reveal this placement superseded waits for it before showing.
       resizePlacementRef.current = { generation: placement, content: opening, done };
@@ -507,7 +583,13 @@ export function PalettePopoverWindow({
       dismissedRef.current = true;
       hidePopoverWindow();
     }
-    if (!ready || (prewarm && !contentPushedRef.current)) {
+    // Linux: never the placeholder a cold window mounts with, which has no anchor and no drawn scale
+    // (Art's picker opened before its prewarm finished showed 310 x 220 unplaced, then resized to
+    // 465 x 330 at 150%). Only content the palette pushed is revealed (every palette and document
+    // push carries its anchor and drawn scale), and only once sized and placed below; the push or
+    // its replay arrives on its own (and see the timeout below). A push without an anchor, which no
+    // opener sends, still shows where the native side put it rather than staying hidden for good.
+    if (!ready || ((prewarm || platform === "linux") && !contentPushedRef.current)) {
       return;
     }
     // One-frame background scrub before the reveal: a reused hidden webview can come back
@@ -554,20 +636,25 @@ export function PalettePopoverWindow({
     const endReveal = () => {
       if (pendingRevealRef.current === reveal) pendingRevealRef.current = undefined;
     };
-    const area = anchorArea(anchor, content);
+    const area = placementArea(anchor, content);
     void (async () => {
-      if (size) {
-        await sizeToContent(size, pageRatio, isCurrent).catch(() => undefined);
+      // A capped size waits for the work area; a reply that comes once this reveal no longer holds
+      // its opening and placement sizes nothing (fitToWorkArea gives undefined).
+      const fitted = size !== undefined && capsToWorkArea(anchor) ? await fitToWorkArea(size, anchor, area, placing) : size;
+      // fitToWorkArea checked its holds before returning, but this continuation resumes a tick later:
+      // check again right before the first native size write.
+      if (fitted && placing()) {
+        await retryOnLinux(() => sizeToContent(fitted, pageRatio, isCurrent, anchor), placing).catch(() => undefined);
       }
       if (anchor && placing()) {
         const placed = await area;
         if (placing()) {
           // Without a measurement yet, the viewport stands in for the content.
-          const cssSize = size ?? { width: window.innerWidth, height: window.innerHeight };
+          const cssSize = fitted ?? { width: window.innerWidth, height: window.innerHeight };
           const position = await popoverPosition(anchor, cssSize, pageRatio, placed)
             .catch(() => ({ x: anchor.x, y: anchor.y }));
           if (placing()) {
-            await setCurrentWindowLogicalPosition(position, toolsetId).catch(() => undefined);
+            await retryOnLinux(() => setCurrentWindowLogicalPosition(position, toolsetId), placing).catch(() => undefined);
           }
         }
       }
@@ -648,20 +735,44 @@ export function PalettePopoverWindow({
   // Safety net for a cold user-initiated open: if content never arrives (e.g. the owning palette went
   // away mid-open), show anyway so the window can't get stuck invisible. Prewarmed windows are the
   // opposite case — hidden is their correct resting state, so they get no net.
+  // Linux shows only pushed content, sized and placed (see the reveal), never this placeholder: the
+  // net asks the palette to send its opening again instead, a bounded number of times.
   useEffect(() => {
     if (prewarm || toolsetId === "core.bondStereo") {
       return undefined;
     }
-    const fallback = window.setTimeout(() => {
+    let requests = 0;
+    let fallback: number;
+    const check = () => {
       if (contentPushedRef.current || dismissedRef.current) {
+        return;
+      }
+      if (platform === "linux") {
+        void requestToolsetPopoverContent(toolsetId).catch(() => undefined);
+        if (++requests < POPOVER_CONTENT_REQUESTS) fallback = window.setTimeout(check, 600);
         return;
       }
       resetScroll();
       void showCurrentToolsetPopoverWindow(contentRef.current.kind === "flyout" ? "preserve" : "focus",
         contentRef.current.kind).then(shown => { if (shown) resetScroll("reveal"); }).catch(() => undefined);
-    }, 600);
+    };
+    fallback = window.setTimeout(check, 600);
     return () => window.clearTimeout(fallback);
-  }, [prewarm, toolsetId]);
+  }, [prewarm, toolsetId, platform]);
+
+  // Linux: keyboard navigation keeps the highlighted choice in view in a shell capped to the work area.
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!workAreaCapRef.current || !shell) return;
+    const item = shell.querySelector<HTMLElement>('[data-keyboard-highlighted="true"]');
+    if (!item) return;
+    const box = shell.getBoundingClientRect();
+    const itemBox = item.getBoundingClientRect();
+    if (itemBox.top < box.top) shell.scrollTop -= box.top - itemBox.top;
+    else if (itemBox.bottom > box.bottom) shell.scrollTop += itemBox.bottom - box.bottom;
+    if (itemBox.left < box.left) shell.scrollLeft -= box.left - itemBox.left;
+    else if (itemBox.right > box.right) shell.scrollLeft += itemBox.right - box.right;
+  }, [highlightedCommandId]);
 
   // Escape dismisses (and cancels any in-flight colour preview).
   useEffect(() => {

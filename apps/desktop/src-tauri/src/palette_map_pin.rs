@@ -7,7 +7,8 @@
 //! shown again: after a Save As or Open dialog had hidden it (utility_suspension), or when it was
 //! reopened from View ▸ Toolbars. The Moved event then saved that position as the user's (GitHub
 //! #304; Linux VM retest: Main moved from 450,315 to 369,315, 1680 - 1311, on a 1680-px screen).
-//! None of ChemDraft's own clamps move a palette whose title strip is reachable.
+//! None of ChemDraft's own clamps move a palette whose title strip is reachable (on Linux, nor one
+//! wider than the work area with enough of it on it: lib.rs `WidePaletteReach`).
 //!
 //! Before such a map ChemDraft pins the palette at the position it must keep. For a short time
 //! afterwards a Moved event that lands exactly where that clamp would put the pinned frame (pushed
@@ -29,6 +30,17 @@
 //! on until the pin ends: KWin can report its placement long after the show was requested (Linux
 //! VM, 1.2.3: Main pinned at -143,159 was clamped to 0,159 after a 1.5-s pin had expired, and
 //! 0,159 was saved).
+//!
+//! A move ChemDraft makes with a new frame size (a content fit) is not done until the window has
+//! that size. Until a judged frame has it, for at most [`SIZE_SETTLE_WAIT`], a report at a
+//! superseded target or its clamp is that target's, not the new one's, whatever the new target's
+//! clamp at the old size would say; the pin lives at least that long. At relaunch the Main toolbar
+//! saved at -279,300 on a 1680-px area is built at its registry's width, which fits, so creation
+//! moves it to 0,300; its first content fit sends it back to -279,300 at 1959 px. A report of
+//! 0,300 still measured at the creation width is the clamp of -279,300 at that width, whose rail
+//! is off screen, so it dropped the pin and 0,300 was saved over the user's spot. The time limit
+//! keeps a window manager that never grants the width from holding back moves for good; a move
+//! anywhere else, or a grip drag, is the user's as before.
 //!
 //! A palette shown again after a dialog at its reachable pre-hide position is a dialog-restore pin
 //! ([`MapPins::mark_dialog_restore`]). A window manager may place such a palette anywhere as it maps
@@ -66,6 +78,11 @@ const EXPIRED_PIN_MEMORY: Duration = Duration::from_secs(10);
 const MAX_CORRECTIONS: u8 = 2;
 /// Pixels of slack for a window manager rounding a position.
 const TOLERANCE: i32 = 2;
+/// How long after ChemDraft moves a pinned palette with a new frame size a report at a superseded
+/// target, measured at another size, still counts as that target's ([`Pin::settling`]). GTK and the
+/// window manager acknowledge a resize in a round trip, but a busy main thread can hand ChemDraft a
+/// Moved event over a second late ([`PIN_DURATION`]).
+const SIZE_SETTLE_WAIT: Duration = Duration::from_secs(3);
 /// How often a palette just shown again is looked at for a frame already at its pin's clamp.
 /// Only Linux waits for the map on the GTK main loop.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -82,6 +99,14 @@ type Pixels = (i32, i32);
 struct SupersededTarget {
     position: Pixels,
     sizes: Vec<Pixels>,
+}
+
+/// The outer frame size ChemDraft asked for as it moved a pinned palette, until a judged frame has it
+/// or `until` passes ([`Pin::settling`]).
+#[derive(Debug, Clone, Copy)]
+struct Settling {
+    size: Pixels,
+    until: Instant,
 }
 
 /// A palette closed while pinned, or while it held a late clamp: the position saved for it, and
@@ -117,7 +142,11 @@ pub(crate) struct WorkArea {
 }
 
 /// What a Moved event is judged against: the palette's outer frame size, the current work areas,
-/// and whether the palette's title strip could be grabbed at a given outer position.
+/// and whether the palette's title strip could be grabbed at a given outer position (its grip
+/// rail; on Linux also, for a palette wider than the work area, enough of the frame on it: lib.rs
+/// `WidePaletteReach`). A frame wider than its work area is always pushed to the area's left edge
+/// ([`clamp_axis`]), so such a palette dropped with its rail off the left edge and pushed to x = 0
+/// as it is mapped again is moved back to where it was dropped.
 pub(crate) struct Layout<'a> {
     pub(crate) size: (i32, i32),
     pub(crate) work_areas: &'a [WorkArea],
@@ -152,6 +181,17 @@ pub(crate) enum MovedDecision {
     Unreachable((i32, i32)),
 }
 
+impl MovedDecision {
+    /// Whether the Moved event so judged must not be saved as the user's position: the window
+    /// manager's placement, or a move still on its way to a target ChemDraft has since replaced.
+    pub(crate) fn withholds_save(self) -> bool {
+        matches!(
+            self,
+            Self::Reassert(_) | Self::Hold(_) | Self::Superseded | Self::LateClamp(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pin {
     position: (i32, i32),
@@ -177,17 +217,53 @@ struct Pin {
     /// A dialog-restore pin ([`MapPins::mark_dialog_restore`]): any unexplained position is the
     /// map's placement, and the pin stays after a move back lands.
     restore: bool,
+    /// The frame size ChemDraft's last move asked for, while no judged frame has had it: a report
+    /// at a superseded target measured at another size is still on its way to that target
+    /// ([`Pin::unsettled`]).
+    settling: Option<Settling>,
 }
 
 /// A pin that expired by itself: its target, when it expired, every outer frame size the target
 /// had (the pin's `sizes`, which predict its clamp), and the late clamp it holds, once a Moved event
-/// was judged one ([`MovedDecision::LateClamp`]).
+/// was judged one ([`MovedDecision::LateClamp`]). A content fit that moved the palette with no live
+/// pin gives the record its new target and frame ([`MapPins::fit_moved_unpinned`]), and `left`: the
+/// spot it moved the palette from, with the frame it had there.
 #[derive(Debug, Clone)]
 struct ExpiredPin {
     position: Pixels,
     at: Instant,
     sizes: Vec<Pixels>,
     held: Option<Pixels>,
+    left: Option<SupersededTarget>,
+}
+
+impl ExpiredPin {
+    /// Whether a content fit with no live pin made this record ([`MapPins::fit_moved_unpinned`])
+    /// within the last [`EXPIRED_PIN_MEMORY`]. That deadline is never extended.
+    fn fit_live(&self, now: Instant) -> bool {
+        self.left.is_some() && now.saturating_duration_since(self.at) < EXPIRED_PIN_MEMORY
+    }
+
+    /// Whether `position` is at the spot the fit left: within the rounding slack, and nearer it
+    /// than the target when it is near both (a fit that moved the palette by a pixel or two).
+    fn at_left(&self, position: Pixels) -> bool {
+        self.left.as_ref().is_some_and(|left| {
+            near(position, left.position)
+                && (!near(position, self.position)
+                    || distance(position, left.position) < distance(position, self.position))
+        })
+    }
+
+    /// Whether `position` measured at `size` is a late report of the frame the fit replaced: at
+    /// the spot it left, with the frame it had there, within the fit's memory.
+    fn left_report(&self, position: Pixels, size: Pixels, now: Instant) -> bool {
+        self.fit_live(now)
+            && self.at_left(position)
+            && self
+                .left
+                .as_ref()
+                .is_some_and(|left| left.sizes.contains(&size))
+    }
 }
 
 /// Where a reported position lies relative to a pin.
@@ -304,17 +380,17 @@ impl Pin {
         }
     }
 
-    fn spot(&self, position: (i32, i32), layout: &Layout<'_>) -> Spot {
-        let clamp = std::iter::once(layout.size)
-            .chain(self.sizes.iter().copied())
-            .any(|size| is_clamp_of(self.position, size, position, layout.work_areas));
-        if clamp {
-            return Spot::Clamp;
-        }
-        if near(position, self.position) {
-            return Spot::Target;
-        }
-        let superseded = self.superseded.iter().any(|old| {
+    /// Whether the frame does not yet have the size ChemDraft's last move asked for, within
+    /// [`SIZE_SETTLE_WAIT`] of that move.
+    fn unsettled(&self, size: Pixels, now: Instant) -> bool {
+        self.settling
+            .is_some_and(|settling| settling.size != size && now < settling.until)
+    }
+
+    /// Whether `position` is a superseded target, or that target's clamp with a frame it had (with
+    /// the current frame when none was known).
+    fn at_superseded(&self, position: (i32, i32), layout: &Layout<'_>) -> bool {
+        self.superseded.iter().any(|old| {
             if near(position, old.position) {
                 return true;
             }
@@ -324,8 +400,28 @@ impl Pin {
             old.sizes
                 .iter()
                 .any(|size| is_clamp_of(old.position, *size, position, layout.work_areas))
-        });
-        if superseded {
+        })
+    }
+
+    fn spot(&self, position: (i32, i32), layout: &Layout<'_>, now: Instant) -> Spot {
+        // Measured before the frame has the size ChemDraft moved it with: a report at a superseded
+        // target is that target's, even where it is also the new target's clamp at the old size.
+        if self.unsettled(layout.size, now)
+            && !near(position, self.position)
+            && self.at_superseded(position, layout)
+        {
+            return Spot::Superseded;
+        }
+        let clamp = std::iter::once(layout.size)
+            .chain(self.sizes.iter().copied())
+            .any(|size| is_clamp_of(self.position, size, position, layout.work_areas));
+        if clamp {
+            return Spot::Clamp;
+        }
+        if near(position, self.position) {
+            return Spot::Target;
+        }
+        if self.at_superseded(position, layout) {
             Spot::Superseded
         } else {
             Spot::Elsewhere
@@ -346,6 +442,7 @@ impl MapPins {
                         at: pin.until,
                         sizes: pin.sizes.clone(),
                         held: None,
+                        left: None,
                     },
                 );
             }
@@ -381,6 +478,7 @@ impl MapPins {
             answered: None,
             superseded: Vec::new(),
             restore: false,
+            settling: None,
         };
         if let Some(size) = size {
             pin.record_size(size);
@@ -393,6 +491,9 @@ impl MapPins {
     /// superseded, with every frame size it had: a correction or clamp still on its way to it is
     /// ignored, and the new target gets its own moves back. Every target keeps its own sizes, so a
     /// target replaced before any Moved event reached it is still judged with its own frames.
+    /// Until a judged frame has `size`, for at most [`SIZE_SETTLE_WAIT`], a report at a superseded
+    /// target measured at another size is that target's ([`Pin::unsettled`]), and the pin lives at
+    /// least that long.
     pub(crate) fn moved_by_chemdraft(
         &mut self,
         label: &str,
@@ -417,10 +518,62 @@ impl MapPins {
                 });
                 pin.corrections = 0;
                 pin.answered = None;
+                pin.settling = size.map(|size| Settling {
+                    size,
+                    until: now + SIZE_SETTLE_WAIT,
+                });
+                if size.is_some() {
+                    pin.until = pin.until.max(now + SIZE_SETTLE_WAIT);
+                }
             } else if let Some(size) = size {
                 pin.record_size(size);
             }
         }
+    }
+
+    /// X11/XWayland: ChemDraft's content fit moved `label` from `left` (outer frame `left_size`) to
+    /// `position` (outer frame `size`), each frame when known. With a live pin this does nothing:
+    /// [`Self::moved_by_chemdraft`] retargets the pin. With none (the fit came after the pin had
+    /// expired, on a slow machine), the record of the expired pin is given the new target and frame
+    /// and a fresh [`EXPIRED_PIN_MEMORY`], or is created if it is gone. A Moved event at the new
+    /// target's predicted clamp is then a late clamp ([`MovedDecision::LateClamp`]), and one at
+    /// `left` measured at `left_size` (when that differs from `size`) within the memory is a late
+    /// report of the frame the fit replaced: neither is saved. Until that memory ends, a report at
+    /// the new target does not end the record (the window manager may push the frame again), and a
+    /// hide or close of a palette at the spot it left, or at the target's clamp, keeps the target
+    /// ([`Self::keeps_position`]). This only decides what is saved; it moves nothing and starts no
+    /// pin.
+    pub(crate) fn fit_moved_unpinned(
+        &mut self,
+        label: &str,
+        left: Pixels,
+        left_size: Option<Pixels>,
+        position: Pixels,
+        size: Option<Pixels>,
+        now: Instant,
+    ) {
+        self.prune(now);
+        // Exactly: a fit that moves the palette by a pixel or two still replaces its frame.
+        if self.pins.contains_key(label) || left == position {
+            return;
+        }
+        self.expired.insert(
+            label.to_string(),
+            ExpiredPin {
+                position,
+                at: now,
+                sizes: size.into_iter().collect(),
+                held: None,
+                // Only a frame the fit replaced tells a late report from a move back there.
+                left: Some(SupersededTarget {
+                    position: left,
+                    sizes: left_size
+                        .filter(|left_size| Some(*left_size) != size)
+                        .into_iter()
+                        .collect(),
+                }),
+            },
+        );
     }
 
     /// ChemDraft resized a pinned palette without moving it (a content fit in place): the target
@@ -469,19 +622,29 @@ impl MapPins {
     /// is still recognized after a content fit has resized it. With no live pin but a held late
     /// clamp, a record is kept only when `kept` is exactly the expired target (what
     /// [`Self::position_to_keep`] returns when it keeps it), with the held clamp and the frame sizes
-    /// that predicted it; any other `kept` leaves no record.
+    /// that predicted it; any other `kept` leaves no record. A record of a content fit with no live
+    /// pin ([`Self::fit_moved_unpinned`]) is closed the same way, with the spot the fit left as its
+    /// held position when no clamp was held.
     pub(crate) fn close(&mut self, label: &str, kept: Option<(i32, i32)>) {
         let expired = self.expired.remove(label);
         let pin = self.pins.remove(label);
         if pin.is_none() {
-            if let Some(record) = expired.filter(|record| record.held.is_some()) {
+            // The caller judged a record of a content fit with no live pin as it began the close
+            // ([`Self::keeps_position`]); it is kept like a held late clamp.
+            if let Some(record) =
+                expired.filter(|record| record.held.is_some() || record.left.is_some())
+            {
                 if kept == Some(record.position) {
+                    // A hidden window still at the spot the fit left reopens at the target too.
+                    let held = record
+                        .held
+                        .or_else(|| record.left.as_ref().map(|left| left.position));
                     self.closed.insert(
                         label.to_string(),
                         ClosedPin {
                             position: record.position,
                             sizes: record.sizes,
-                            held: record.held,
+                            held,
                         },
                     );
                 } else {
@@ -555,7 +718,11 @@ impl MapPins {
     /// With no live pin but a held late clamp ([`MovedDecision::LateClamp`]), the expired target
     /// wins when `live` is unknown, or within the rounding slack of the held clamp and (given a
     /// `layout`) the target's title is reachable; with no `layout`, the coordinates alone decide.
-    /// Anything else keeps `live`. The record is not changed.
+    /// Within the memory of a content fit with no live pin ([`Self::fit_moved_unpinned`]), the
+    /// fit's target also wins when `live` is unknown, at the spot the fit left measured at the frame
+    /// it had there, or at the target's predicted clamp with its title reachable; with no `layout`,
+    /// at the spot it left by its coordinates alone. Anything else keeps `live`. The record is not
+    /// changed.
     pub(crate) fn position_to_keep(
         &mut self,
         label: &str,
@@ -565,21 +732,34 @@ impl MapPins {
     ) -> Option<(i32, i32)> {
         self.prune(now);
         let Some(pin) = self.pins.get(label) else {
-            let Some((target, held)) = self
-                .expired
-                .get(label)
-                .and_then(|record| record.held.map(|held| (record.position, held)))
-            else {
+            let Some(record) = self.expired.get(label) else {
                 return live;
             };
-            let keep_target = live.is_none_or(|live| {
-                near(live, held) && layout.is_none_or(|layout| (layout.title_reachable)(target))
+            let target = record.position;
+            let reachable = |layout: &Layout<'_>| (layout.title_reachable)(target);
+            let keep_held = record.held.is_some_and(|held| {
+                live.is_none_or(|live| near(live, held) && layout.is_none_or(reachable))
             });
-            return if keep_target { Some(target) } else { live };
+            let keep_fit = record.fit_live(now)
+                && live.is_none_or(|live| match layout {
+                    Some(layout) => {
+                        record.left_report(live, layout.size, now)
+                            || (std::iter::once(layout.size)
+                                .chain(record.sizes.iter().copied())
+                                .any(|size| is_clamp_of(target, size, live, layout.work_areas))
+                                && reachable(layout))
+                    }
+                    None => record.at_left(live),
+                });
+            return if keep_held || keep_fit {
+                Some(target)
+            } else {
+                live
+            };
         };
         match (live, layout) {
             (Some(live), Some(layout)) => {
-                let spot = pin.spot(live, layout);
+                let spot = pin.spot(live, layout, now);
                 let keep_live = if pin.restore {
                     spot != Spot::Target && !(layout.title_reachable)(pin.position)
                 } else {
@@ -607,7 +787,7 @@ impl MapPins {
     ) -> Option<(i32, i32)> {
         self.prune(now);
         let pin = self.pins.get_mut(label)?;
-        let placement = match pin.spot(live, layout) {
+        let placement = match pin.spot(live, layout, now) {
             Spot::Clamp => true,
             Spot::Elsewhere => pin.restore,
             Spot::Target | Spot::Superseded => false,
@@ -681,14 +861,16 @@ impl MapPins {
     }
 
     /// Whether a hide or close of `label` must judge its live frame with [`Self::position_to_keep`]:
-    /// it has a live pin, or it holds a late clamp ([`MovedDecision::LateClamp`]).
+    /// it has a live pin, it holds a late clamp ([`MovedDecision::LateClamp`]), or a content fit
+    /// with no live pin moved it within the last [`EXPIRED_PIN_MEMORY`]
+    /// ([`Self::fit_moved_unpinned`]).
     pub(crate) fn keeps_position(&mut self, label: &str, now: Instant) -> bool {
         self.prune(now);
         self.pins.contains_key(label)
             || self
                 .expired
                 .get(label)
-                .is_some_and(|record| record.held.is_some())
+                .is_some_and(|record| record.held.is_some() || record.fit_live(now))
     }
 
     /// A Moved event of `label` at `position`, judged against its live pin, or with none against
@@ -702,10 +884,17 @@ impl MapPins {
     ) -> MovedDecision {
         self.prune(now);
         let Some(pin) = self.pins.get_mut(label) else {
-            return self.moved_after_expiry(label, position, layout);
+            return self.moved_after_expiry(label, position, layout, now);
         };
         let target = pin.position;
-        match pin.spot(position, layout) {
+        if pin
+            .settling
+            .is_some_and(|settling| settling.size == layout.size || now >= settling.until)
+        {
+            // The frame has the size ChemDraft asked for (or the wait is over): judged as usual.
+            pin.settling = None;
+        }
+        match pin.spot(position, layout, now) {
             Spot::Target => {
                 pin.record_size(layout.size);
                 if pin.restore {
@@ -757,22 +946,35 @@ impl MapPins {
     /// limit; anything else ends the memory, another remembered size's clamp included. Not held
     /// yet, a report at the predicted clamp of the expired target, for the current frame or any
     /// frame the target had, is held when the target's title is reachable; anything else keeps
-    /// the record only at the target.
+    /// the record only at the target. Within [`EXPIRED_PIN_MEMORY`] of a content fit that moved the
+    /// palette with no live pin, a report at the spot the fit left, measured at the frame it had
+    /// there, is a late report of that frame: it is not saved and changes nothing. For such a
+    /// record a report at the target (the fit's move landing after the window manager pushed the
+    /// new frame) lets go of the held clamp but keeps the record until that memory ends, never
+    /// longer, so a push that follows is held again.
     fn moved_after_expiry(
         &mut self,
         label: &str,
         position: (i32, i32),
         layout: &Layout<'_>,
+        now: Instant,
     ) -> MovedDecision {
         let Some(record) = self.expired.get_mut(label) else {
             return MovedDecision::Unpinned;
         };
         let target = record.position;
+        if record.left_report(position, layout.size, now) {
+            return MovedDecision::LateClamp(target);
+        }
         if let Some(held) = record.held {
             if near(position, held) && (layout.title_reachable)(target) {
                 return MovedDecision::LateClamp(target);
             }
-            self.expired.remove(label);
+            if record.fit_live(now) && near(position, target) && !record.at_left(position) {
+                record.held = None;
+            } else {
+                self.expired.remove(label);
+            }
             return MovedDecision::Unpinned;
         }
         let clamp = std::iter::once(layout.size)
@@ -1113,6 +1315,145 @@ mod tests {
         pins.pin("toolset-core-rings", (10, 10), None, now);
         assert_eq!(pins.target(MAIN, later), Some((0, 315)));
         assert_eq!(pins.pins.len(), 1);
+    }
+
+    #[test]
+    fn a_content_fit_with_no_live_pin_only_decides_what_is_saved() {
+        let now = Instant::now();
+        let wide = (1959, 80);
+        let layout = |size| Layout {
+            size,
+            work_areas: &SCREEN,
+            title_reachable: &reachable,
+        };
+        // A live pin: the fit retargets it as before, and the call changes nothing.
+        let mut pins = MapPins::default();
+        pins.pin(MAIN, (0, 315), Some(MAIN_SIZE), now);
+        pins.moved_by_chemdraft(MAIN, (-279, 315), Some(wide), now);
+        pins.fit_moved_unpinned(
+            MAIN,
+            (0, 315),
+            Some(MAIN_SIZE),
+            (-279, 315),
+            Some(wide),
+            now,
+        );
+        assert!(pins.expired.is_empty());
+        assert_eq!(pins.target(MAIN, now), Some((-279, 315)));
+        // A fit in place records nothing.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (450, 315),
+            Some(MAIN_SIZE),
+            (450, 315),
+            Some(wide),
+            now,
+        );
+        assert!(pins.expired.is_empty());
+        // A move that keeps the frame: a report at the spot it left is a move like any other.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (450, 315),
+            Some(MAIN_SIZE),
+            (369, 315),
+            Some(MAIN_SIZE),
+            now,
+        );
+        assert_eq!(
+            pins.moved(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(pins.expired_pin(MAIN, now), None);
+        // A new frame: the late report of the old one is withheld and changes nothing, and no pin
+        // starts.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (0, 315),
+            Some(MAIN_SIZE),
+            (-279, 315),
+            Some(wide),
+            now,
+        );
+        assert_eq!(
+            pins.moved(MAIN, (0, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::LateClamp((-279, 315))
+        );
+        assert_eq!(pins.target(MAIN, now), None);
+        // A hide or close in the memory keeps the target (the palette may still be at that spot).
+        assert!(pins.keeps_position(MAIN, now));
+        // ... until the memory ends.
+        let later = now + EXPIRED_PIN_MEMORY;
+        assert!(!pins.keeps_position(MAIN, later));
+        assert_eq!(
+            pins.moved(MAIN, (0, 315), &layout(MAIN_SIZE), later),
+            MovedDecision::Unpinned
+        );
+    }
+
+    #[test]
+    fn a_content_fit_that_moves_a_pixel_or_two_with_no_live_pin_is_recorded() {
+        let now = Instant::now();
+        let fitted = (1200, 80);
+        let layout = |size| Layout {
+            size,
+            work_areas: &SCREEN,
+            title_reachable: &reachable,
+        };
+        let fit = || {
+            let mut pins = MapPins::default();
+            pins.fit_moved_unpinned(
+                MAIN,
+                (450, 315),
+                Some(MAIN_SIZE),
+                (449, 315),
+                Some(fitted),
+                now,
+            );
+            pins
+        };
+        // A late report of the old frame at the spot the fit left is withheld, even when it is
+        // also within the target's rounding slack, as long as it is nearer the spot it left.
+        for at in [(450, 315), (451, 315)] {
+            let mut pins = fit();
+            assert_eq!(
+                pins.moved(MAIN, at, &layout(MAIN_SIZE), now),
+                MovedDecision::LateClamp((449, 315))
+            );
+            assert!(pins.keeps_position(MAIN, now));
+            assert_eq!(
+                pins.position_to_keep(MAIN, Some(at), Some(&layout(MAIN_SIZE)), now),
+                Some((449, 315))
+            );
+        }
+        // Nearer the target, it is the target.
+        let mut pins = fit();
+        assert_eq!(
+            pins.moved(MAIN, (448, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(
+            pins.position_to_keep(MAIN, Some((448, 315)), Some(&layout(MAIN_SIZE)), now),
+            Some((448, 315))
+        );
+        // The fit's move landing is saved as usual and leaves the record.
+        let mut pins = fit();
+        assert_eq!(
+            pins.moved(MAIN, (449, 315), &layout(fitted), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(
+            pins.moved(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::LateClamp((449, 315))
+        );
+        // Nothing moves and no pin starts.
+        assert_eq!(pins.target(MAIN, now), None);
+        assert_eq!(
+            pins.correction_due(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            None
+        );
     }
 
     #[test]
@@ -2578,5 +2919,404 @@ mod tests {
         assert!(pins
             .take_closed_pin(MAIN, Some((369, 315)), &fitted)
             .is_none());
+    }
+
+    /// A work area as `monitor_query::work_area` gives it, from (x, y, width, height).
+    fn area_of((x, y, width, height): (i64, i64, i64, i64)) -> WorkArea {
+        let int = |value: i64| i32::try_from(value).unwrap();
+        WorkArea {
+            x: int(x),
+            y: int(y),
+            width: int(width),
+            height: int(height),
+        }
+    }
+
+    /// The Linux VM under KWin/XWayland at 150%: a 1680 x 1050 screen whose `_NET_WORKAREA`
+    /// (0,0,1120,654) and `_NET_DESKTOP_GEOMETRY` (1120 x 700) are in logical pixels.
+    fn vm_150() -> [WorkArea; 1] {
+        [area_of(crate::monitor_query::primary_x11_work_area(
+            (0, 0, 1680, 1050),
+            (1680, 1050),
+            (1120, 700),
+            (0, 0, 1120, 654),
+        ))]
+    }
+
+    /// What Tauri reported for it: `_NET_WORKAREA` as it is.
+    const VM_150_LOGICAL: [WorkArea; 1] = [WorkArea {
+        x: 0,
+        y: 0,
+        width: 1120,
+        height: 654,
+    }];
+
+    /// Main's outer frame on the VM at 150%.
+    const MAIN_150: (i32, i32) = (1306, 60);
+
+    #[test]
+    fn the_150_percent_vm_predicts_kwins_push_of_main_end_to_end() {
+        let areas = vm_150();
+        assert_eq!(
+            areas[0],
+            WorkArea {
+                x: 0,
+                y: 0,
+                width: 1680,
+                height: 981
+            }
+        );
+        assert_eq!(
+            predicted_clamp((495, 300), MAIN_150, &areas),
+            Some((374, 300))
+        );
+        assert_eq!(
+            predicted_clamp((496, 300), MAIN_150, &areas),
+            Some((374, 300))
+        );
+        assert_eq!(
+            predicted_clamp((495, 300), (1334, 60), &areas),
+            Some((346, 300))
+        );
+        // Tauri's logical area predicted x = 0, so KWin's push to 374 passed for a user's move.
+        assert_eq!(
+            predicted_clamp((495, 300), MAIN_150, &VM_150_LOGICAL),
+            Some((0, 300))
+        );
+        let layout = |work_areas| Layout {
+            size: MAIN_150,
+            work_areas,
+            title_reachable: &reachable,
+        };
+        let now = Instant::now();
+        let mut pins = MapPins::default();
+        pins.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        assert_eq!(
+            pins.moved(MAIN, (374, 300), &layout(&areas), now),
+            MovedDecision::Reassert((495, 300))
+        );
+        let mut before = MapPins::default();
+        before.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        assert_eq!(
+            before.moved(MAIN, (374, 300), &layout(&VM_150_LOGICAL), now),
+            MovedDecision::Moved
+        );
+        // Step 7: the toolbar resized while held, pushed for its new width.
+        let mut resized = MapPins::default();
+        resized.pin(MAIN, (495, 300), Some(MAIN_150), now);
+        resized.resized_by_chemdraft(MAIN, (1334, 60), now);
+        let wider = Layout {
+            size: (1334, 60),
+            ..layout(&areas)
+        };
+        assert_eq!(
+            resized.moved(MAIN, (346, 300), &wider, now),
+            MovedDecision::Reassert((495, 300))
+        );
+    }
+
+    #[test]
+    fn art_pushed_for_its_creation_frame_at_150_percent_is_kwins_clamp_live_and_after_expiry() {
+        // Art fully on screen at 1105 with its fitted 558-px frame (right edge 1663 of 1680),
+        // mapped with the 638-px frame it was built with: KWin pushed it to 1680 - 638 = 1042.
+        const ART: &str = "toolset-core-art";
+        let areas = vm_150();
+        let created = crate::creation_pin_frame((638.0, 58.0), 1.0);
+        assert_eq!(created, (638, 58));
+        let fitted = Layout {
+            size: (558, 58),
+            work_areas: &areas,
+            title_reachable: &reachable,
+        };
+        assert_eq!(predicted_clamp((1105, 200), (558, 58), &areas), None);
+        assert_eq!(
+            predicted_clamp((1105, 200), created, &areas),
+            Some((1042, 200))
+        );
+        let now = Instant::now();
+        let pinned = |pins: &mut MapPins| {
+            pins.pin(ART, (1105, 200), Some(created), now);
+            pins.resized_by_chemdraft(ART, (558, 58), now);
+        };
+        let mut live = MapPins::default();
+        pinned(&mut live);
+        assert_eq!(
+            live.moved(ART, (1042, 200), &fitted, now),
+            MovedDecision::Reassert((1105, 200))
+        );
+        let mut late = MapPins::default();
+        pinned(&mut late);
+        let after = now + PIN_DURATION + Duration::from_millis(2200);
+        assert_eq!(
+            late.moved(ART, (1042, 200), &fitted, after),
+            MovedDecision::LateClamp((1105, 200))
+        );
+        assert_eq!(
+            late.position_to_keep(ART, Some((1042, 200)), Some(&fitted), after),
+            Some((1105, 200))
+        );
+        // With Tauri's logical area the 638-px frame's clamp was 1120 - 638 = 482: 1042 was saved.
+        let mut before = MapPins::default();
+        pinned(&mut before);
+        let logical = Layout {
+            work_areas: &VM_150_LOGICAL,
+            ..fitted
+        };
+        assert_eq!(
+            before.moved(ART, (1042, 200), &logical, now),
+            MovedDecision::Moved
+        );
+    }
+
+    /// KWin's map clamp under XWayland at `scale`, on one axis: the frame of `length` physical
+    /// pixels at `start` is pushed inside the logical area `[area.0, area.1)` in logical pixels
+    /// (doubles), its logical position snapped with `snap`, then converted back to X pixels with
+    /// `to_x`.
+    fn kwin_axis(
+        start: i32,
+        length: i32,
+        area: (i64, i64),
+        scale: f64,
+        snap: fn(f64) -> f64,
+        to_x: fn(f64) -> f64,
+    ) -> i32 {
+        let (area_start, area_end) = (area.0 as f64, area.1 as f64);
+        let length = f64::from(length) / scale;
+        let mut position = f64::from(start) / scale;
+        if position + length > area_end {
+            position = area_end - length;
+        }
+        if position < area_start {
+            position = area_start;
+        }
+        to_x(snap(position) * scale) as i32
+    }
+
+    #[test]
+    fn the_rounding_slack_covers_kwins_logical_clamp_at_125_150_and_175_percent() {
+        // (how KWin snaps a logical position, how it converts the result back to X pixels)
+        type Model = (fn(f64) -> f64, fn(f64) -> f64);
+        let exact: fn(f64) -> f64 = |value| value;
+        let models: [Model; 4] = [
+            (exact, f64::round),
+            (exact, f64::floor),
+            (f64::round, f64::round),
+            (f64::round, f64::floor),
+        ];
+        let mut worst = 0;
+        // (scale, physical screen, KWin's logical screen: the physical one over the scale,
+        // rounded)
+        for (scale, screen, logical) in [
+            (1.25, (1680, 1050), (1344, 840)),
+            (1.5, (1680, 1050), (1120, 700)),
+            (1.75, (1680, 1050), (960, 600)),
+            (1.25, (1920, 1080), (1536, 864)),
+            (1.5, (1920, 1080), (1280, 720)),
+            (1.75, (1920, 1080), (1097, 617)),
+        ] {
+            for (left_panel, bottom_panel) in [(0, 0), (0, 44), (25, 0), (37, 45)] {
+                let net = (
+                    left_panel,
+                    0,
+                    logical.0 - left_panel,
+                    logical.1 - bottom_panel,
+                );
+                let areas = [area_of(crate::monitor_query::primary_x11_work_area(
+                    (0, 0, screen.0, screen.1),
+                    screen,
+                    logical,
+                    net,
+                ))];
+                let area = areas[0];
+                for width in (300..=1400).step_by(37) {
+                    let height = 58 + width % 31;
+                    for overhang in [1, 2, 3, 7, 50, 333] {
+                        let cases = [
+                            // Past the right edge and the bottom.
+                            (
+                                area.x + area.width - width + overhang,
+                                area.y + area.height - height + overhang,
+                            ),
+                            // Past the left edge, inside vertically.
+                            (area.x - overhang, area.y + 10),
+                        ];
+                        for target in cases {
+                            let Some(predicted) = predicted_clamp(target, (width, height), &areas)
+                            else {
+                                continue;
+                            };
+                            for (snap, to_x) in models {
+                                let kwin = (
+                                    kwin_axis(
+                                        target.0,
+                                        width,
+                                        (left_panel, logical.0),
+                                        scale,
+                                        snap,
+                                        to_x,
+                                    ),
+                                    kwin_axis(
+                                        target.1,
+                                        height,
+                                        (0, logical.1 - bottom_panel),
+                                        scale,
+                                        snap,
+                                        to_x,
+                                    ),
+                                );
+                                let off = (kwin.0 - predicted.0)
+                                    .abs()
+                                    .max((kwin.1 - predicted.1).abs());
+                                worst = worst.max(off);
+                                assert!(
+                                    off <= TOLERANCE,
+                                    "{scale} {screen:?} {net:?} {target:?} {width}: KWin {kwin:?}, \
+                                     predicted {predicted:?}"
+                                );
+                                // A push the slack cannot tell from the target is no push.
+                                if !near(kwin, target) {
+                                    assert!(
+                                        is_clamp_of(target, (width, height), kwin, &areas),
+                                        "{scale} {net:?} {target:?} {width}: {kwin:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // KWin lands on the predicted pixel or one beside it.
+        assert_eq!(worst, 1);
+    }
+
+    /// Main's real frame on the VM at 150% (GTK scale 1, the content drawn at 1.5x): wider than
+    /// the 1680-px work area.
+    const WIDE_MAIN_150: (i32, i32) = (1959, 90);
+
+    /// The restore's reachable test (lib.rs `PalettePinFrame`) for that frame on the VM at 150%,
+    /// with the wide-palette setting `reach`.
+    fn wide_main_reachable(reach: crate::WidePaletteReach) -> impl Fn((i32, i32)) -> bool {
+        move |position| {
+            vm_150().iter().any(|area| {
+                crate::toolset_reachable_in_physical_work_area(
+                    position,
+                    f64::from(WIDE_MAIN_150.0),
+                    1.0,
+                    &tauri::PhysicalRect {
+                        position: tauri::PhysicalPosition::new(area.x, area.y),
+                        size: tauri::PhysicalSize::new(
+                            u32::try_from(area.width).unwrap(),
+                            u32::try_from(area.height).unwrap(),
+                        ),
+                    },
+                    reach,
+                )
+            })
+        }
+    }
+
+    #[test]
+    fn kwins_push_of_a_toolbar_wider_than_the_screen_lands_at_its_left_edge() {
+        let areas = vm_150();
+        // keepInArea moves the right edge in first (1680 - 1959 = -279), then the left edge, which
+        // wins: every push of a frame wider than the area lands at x = 0, y unchanged.
+        for x in [-1703, -279, -200, -14, -13, 300, 1660] {
+            assert_eq!(
+                predicted_clamp((x, 300), WIDE_MAIN_150, &areas),
+                Some((0, 300)),
+                "x {x}"
+            );
+        }
+        // Already at the left edge: the left edge is inside, the right overhang cannot be fixed.
+        assert_eq!(predicted_clamp((0, 300), WIDE_MAIN_150, &areas), None);
+        // KWin's own clamp in its logical pixels (1120 x 654 at 150%) agrees.
+        let exact: fn(f64) -> f64 = |value| value;
+        for x in [-1703, -279, -200, -14, -13, 300, 1660] {
+            for (snap, to_x) in [
+                (exact, f64::round as fn(f64) -> f64),
+                (f64::round, f64::floor),
+            ] {
+                assert_eq!(
+                    kwin_axis(x, WIDE_MAIN_150.0, (0, 1120), 1.5, snap, to_x),
+                    0,
+                    "x {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_toolbar_dropped_off_the_left_edge_is_moved_back_after_kwins_push() {
+        let areas = vm_150();
+        let now = Instant::now();
+        for reach in [
+            crate::WidePaletteReach::RailOnly,
+            crate::WidePaletteReach::VisibleWidth,
+        ] {
+            let rule = wide_main_reachable(reach);
+            let layout = Layout {
+                size: WIDE_MAIN_150,
+                work_areas: &areas,
+                title_reachable: &rule,
+            };
+            let on = reach == crate::WidePaletteReach::VisibleWidth;
+            // Dropped with its right end flush (x = -279), then a dialog or a reopen maps it again
+            // and KWin pushes it to 0.
+            let mut pins = MapPins::default();
+            pins.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                pins.moved(MAIN, (0, 300), &layout, now),
+                if on {
+                    MovedDecision::Reassert((-279, 300))
+                } else {
+                    // Today: its grip rail is off screen, so the pin is dropped and 0 is saved.
+                    MovedDecision::Unreachable((-279, 300))
+                }
+            );
+            if on {
+                assert_eq!(
+                    pins.moved(MAIN, (-279, 300), &layout, now),
+                    MovedDecision::AtPin
+                );
+            }
+            // Hidden again while it still sits at the push: the dropped spot is what is kept.
+            let mut hidden = MapPins::default();
+            hidden.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            hidden.mark_dialog_restore(MAIN, now);
+            assert_eq!(
+                hidden.position_to_keep(MAIN, Some((0, 300)), Some(&layout), now),
+                Some(if on { (-279, 300) } else { (0, 300) })
+            );
+            // A real move by the user (another row, or anywhere but the push) ends the pin and is
+            // saved, with the setting on or off.
+            let mut user = MapPins::default();
+            user.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                user.moved(MAIN, (0, 420), &layout, now),
+                MovedDecision::Moved
+            );
+            user.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                user.moved(MAIN, (-600, 300), &layout, now),
+                MovedDecision::Moved
+            );
+            // Its rail on screen (overhanging only the right edge): moved back either way.
+            let mut right = MapPins::default();
+            right.pin(MAIN, (300, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                right.moved(MAIN, (0, 300), &layout, now),
+                MovedDecision::Reassert((300, 300))
+            );
+            // Truly lost (less than the minimum on screen): dropped, so the usual recovery keeps it
+            // reachable, with the setting on or off.
+            let lost = 256 - 1 - WIDE_MAIN_150.0;
+            let mut far = MapPins::default();
+            far.pin(MAIN, (lost, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                far.moved(MAIN, (0, 300), &layout, now),
+                MovedDecision::Unreachable((lost, 300))
+            );
+        }
     }
 }
