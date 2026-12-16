@@ -4771,16 +4771,18 @@ function electronMarkChargeScorer(
 /** Clear marks covered by atoms, labels and bonds added to the graph. */
 export function electronMarksClearingNewNeighbors(
   before: MoleculeObject, after: MoleculeObject, atomId: string,
-  objects: readonly DocumentObject[], pageWidth: number, pageHeight: number
+  objects: readonly DocumentObject[], pageWidth: number, pageHeight: number,
+  ownedMarkIds: ReadonlySet<string>, preservesOwner: (mark: ElectronMarkObject) => boolean
 ): ElectronMarkObject[] {
   const marks = objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark" &&
-    object.anchor.kind === "atom" && object.anchor.objectId === before.id && object.anchor.atomId === atomId);
+    ownedMarkIds.has(object.id));
   if (!marks.length) return [];
   const oldIds = new Set(before.atoms.map(atom => atom.id));
   const added = after.atoms.filter(atom => !oldIds.has(atom.id));
-  if (!added.length) return [];
   const addedIds = new Set(added.map(atom => atom.id));
-  const bonds = after.bonds.filter(bond => addedIds.has(bond.fromAtomId) || addedIds.has(bond.toAtomId));
+  const oldBondIds = new Set(before.bonds.map(bond => bond.id));
+  const bonds = after.bonds.filter(bond => !oldBondIds.has(bond.id));
+  if (!added.length && !bonds.length) return [];
   const labels = planMoleculeAtomLabels(after).filter(plan => addedIds.has(plan.atom.id)).map(plan => {
     const glyph = atomLabelGlyphBounds(plan);
     const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => transformPointForObject(after, {
@@ -4830,13 +4832,19 @@ export function electronMarksClearingNewNeighbors(
       const plan = lonePairPlacementPlanForAtom(after, atomId, without, pageWidth, pageHeight, i < 0 ? undefined : i * Math.PI / 12);
       if (plan) candidates.push({ center: plan.center, rotation: mark.markKind === "lone-pair" ? plan.rotation : mark.rotation });
     }
+    let fallback: ElectronMarkObject | undefined;
     for (const candidate of candidates) {
       const next = { ...mark, x: candidate.center.x - mark.width / 2, y: candidate.center.y - mark.height / 2, rotation: candidate.rotation };
       const box = frame(next);
       if (box.left < 0 || box.top < 0 || box.right > pageWidth || box.bottom > pageHeight || covered(next) || others.some(other => intersects(box, frame(other)))) continue;
-      moved.push(next);
-      working = working.map(object => object.id === mark.id ? next : object);
+      fallback ??= next;
+      if (!preservesOwner(next)) continue;
+      fallback = next;
       break;
+    }
+    if (fallback) {
+      moved.push(fallback);
+      working = working.map(object => object.id === mark.id ? fallback : object);
     }
   }
   return moved;

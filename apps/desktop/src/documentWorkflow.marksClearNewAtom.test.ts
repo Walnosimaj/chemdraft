@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { applyPatch, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { atomLabelGlyphBounds, planMoleculeAtomLabels, transformPointForObject } from "@chemdraft/layout-engine";
-import { applyChargeToolAtNativeAtom, commitNativeAtomLabelTarget, createPhase4Document, insertNativeSingleBondMolecule, insertNativeTemplateMolecule, nativeAtomSproutHotkeyTarget, nativeSingleBondHotkeyAtAtomTarget, normalizeCommittedDocument } from "./documentWorkflow";
+import { applyChargeToolAtNativeAtom, commitNativeAtomLabelTarget, createPhase4Document, insertNativeSingleBondMolecule, insertNativeTemplateMolecule, nativeAtomSproutHotkeyTarget, nativeCarbonylHotkeyAtAtomTarget, nativeSingleBondHotkeyAtAtomTarget, normalizeCommittedDocument } from "./documentWorkflow";
+import { nativeFragmentSproutTarget } from "./sproutHotkeys";
 
 function fixture(point = { x: 300, y: 300 }) {
   const document = insertNativeTemplateMolecule(createPhase4Document(), point, "cyclohexane");
@@ -96,6 +97,75 @@ function edit(document: ChemDraftDocument, target: ReturnType<typeof fixture>["t
 function moleculeOf(document: ChemDraftDocument) {
   return document.pages[0].objects.find((o): o is MoleculeObject => o.type === "molecule")!;
 }
+function expectChemistryPreserved(beforeDocument: ChemDraftDocument, afterDocument: ChemDraftDocument) {
+  const before = moleculeOf(normalizeCommittedDocument(beforeDocument));
+  const after = moleculeOf(normalizeCommittedDocument(afterDocument));
+  for (const atom of before.atoms) {
+    const actual = after.atoms.find(a => a.id === atom.id)!;
+    expect([actual.formalCharge, actual.markCharge ?? 0, actual.markRadicals ?? 0]).toEqual([atom.formalCharge, atom.markCharge ?? 0, atom.markRadicals ?? 0]);
+  }
+  for (const atom of after.atoms.filter(a => !before.atoms.some(b => b.id === a.id))) {
+    expect([atom.formalCharge, atom.markCharge ?? 0, atom.markRadicals ?? 0]).toEqual([0, 0, 0]);
+  }
+}
+
+describe("ownership across new neighbors", () => {
+  it.each(["bond", "object"] as const)("preserves a legacy %s anchor's chemistry", kind => {
+    const { document, molecule, target } = fixture();
+    const charged = applyChargeToolAtNativeAtom(document, 1, target);
+    const mark = markOf(charged);
+    const anchor = kind === "bond" ? { kind: "bond" as const, objectId: molecule.id, bondId: molecule.bonds[0].id }
+      : { kind: "object" as const, objectId: molecule.id };
+    const marked = applyPatch(charged, { op: "updateObject", objectId: mark.id, changes: { anchor, atomAssociation: undefined } });
+    const result = commitNativeAtomLabelTarget(marked, target, "OMe", { literal: true }).document;
+    expect([markOf(result).x, markOf(result).y]).not.toEqual([mark.x, mark.y]);
+    expectChemistryPreserved(marked, result);
+  });
+  it.each(["carbonyl", "alkyne", "phenyl"] as const)("clears and preserves charge for %s", route => {
+    const { document, target } = fixture();
+    const marked = applyChargeToolAtNativeAtom(document, 1, target);
+    const result = route === "carbonyl" ? nativeCarbonylHotkeyAtAtomTarget(marked, target).document
+      : nativeFragmentSproutTarget(marked, target, route).document;
+    expect(moleculeOf(result).atoms.length).toBeGreaterThan(moleculeOf(marked).atoms.length);
+    expect([markOf(result).x, markOf(result).y]).not.toEqual([markOf(marked).x, markOf(marked).y]);
+    expectChemistryPreserved(marked, result);
+  });
+  it("preserves charge beside a large lone-pair frame", () => {
+    const { document, target } = fixture();
+    const charged = applyChargeToolAtNativeAtom(document, 1, target);
+    const pairAdded = applyChargeToolAtNativeAtom(charged, { kind: "lone-pair" }, target);
+    const pair = pairAdded.pages[0].objects.find((o): o is ElectronMarkObject => o.type === "electron-mark" && o.markKind === "lone-pair")!;
+    const marked = applyPatch(pairAdded, { op: "updateObject", objectId: pair.id, changes: { width: 60, height: 60 } });
+    const result = commitNativeAtomLabelTarget(marked, target, "OMe", { literal: true }).document;
+    expectChemistryPreserved(marked, result);
+  });
+  it("does not let a new atom capture a previously floating mark", () => {
+    const { document, target } = fixture();
+    const charged = applyChargeToolAtNativeAtom(document, 1, target);
+    const mark = markOf(charged);
+    const initial = commitNativeAtomLabelTarget(document, target, "OMe", { literal: true }).document;
+    const added = moleculeOf(initial).atoms.at(-1)!;
+    const floating = applyPatch(charged, { op: "updateObject", objectId: mark.id, changes: {
+      x: added.x - mark.width / 2, y: added.y - mark.height / 2,
+      anchor: { kind: "point", point: { x: added.x, y: added.y } }, atomAssociation: "explicit"
+    } });
+    const result = commitNativeAtomLabelTarget(floating, target, "OMe", { literal: true }).document;
+    expect(markOf(result)).toEqual(markOf(floating));
+    expectChemistryPreserved(floating, result);
+  });
+  it("clears a new bond to an existing atom", () => {
+    const { document, molecule, target } = fixture();
+    const charged = applyChargeToolAtNativeAtom(document, 1, target);
+    const mark = markOf(charged);
+    const a = molecule.atoms[0], b = molecule.atoms[2];
+    const center = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const marked = applyPatch(charged, { op: "updateObject", objectId: mark.id, changes: { x: center.x - mark.width / 2, y: center.y - mark.height / 2 } });
+    const result = nativeSingleBondHotkeyAtAtomTarget(marked, target, { newAtomPoint: b, targetAtomId: b.id, direction: { x: 1, y: 0 } }).document;
+    expect(moleculeOf(result).bonds).toHaveLength(molecule.bonds.length + 1);
+    expect([markOf(result).x, markOf(result).y]).not.toEqual([markOf(marked).x, markOf(marked).y]);
+    expectChemistryPreserved(marked, result);
+  });
+});
 function frame(mark: ElectronMarkObject) {
   const angle = mark.rotation * Math.PI / 180;
   const hw = (Math.abs(Math.cos(angle)) * mark.width + Math.abs(Math.sin(angle)) * mark.height) / 2;

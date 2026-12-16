@@ -9623,9 +9623,35 @@ export function applySingleBondToolAtNativeAtom(
   return nativeSingleBondHotkeyAtAtomTarget(document, target, plan).document;
 }
 
-function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number], molecule: MoleculeObject, next: MoleculeObject, atomId: string): DocumentPatch[] {
-  return electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height)
-    .map(mark => ({ op: "updateObject", objectId: mark.id, changes: { x: mark.x, y: mark.y, rotation: mark.rotation } }));
+export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number], molecule: MoleculeObject, next: MoleculeObject, atomId: string): DocumentPatch[] {
+  const owners = committedElectronMarkAssignments(page).anchorByMarkId;
+  if (!owners.size) return [];
+  const owned = new Set([...owners].filter(([, owner]) => owner?.objectId === molecule.id && owner.atomId === atomId).map(([id]) => id));
+  const nextPage = { ...page, objects: page.objects.map(object => object.id === molecule.id ? next : object) };
+  const preservesOwner = (mark: ElectronMarkObject) => {
+    const candidatePage = { ...nextPage, objects: nextPage.objects.map(object => object.id === mark.id ? mark : object) };
+    const owner = committedElectronMarkAssignments(candidatePage).anchorByMarkId.get(mark.id);
+    return owner?.objectId === molecule.id && owner.atomId === atomId;
+  };
+  const moved = electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height, owned, preservesOwner);
+  const movedById = new Map(moved.map(mark => [mark.id, mark]));
+  const finalPage = { ...nextPage, objects: nextPage.objects.map(object => movedById.get(object.id) ?? object) };
+  const afterOwners = committedElectronMarkAssignments(finalPage).anchorByMarkId;
+  const patches: DocumentPatch[] = [];
+  for (const object of page.objects) {
+    if (object.type !== "electron-mark" || !owners.has(object.id)) continue;
+    const beforeOwner = owners.get(object.id), afterOwner = afterOwners.get(object.id);
+    const mark = movedById.get(object.id);
+    const changedOwner = beforeOwner?.objectId !== afterOwner?.objectId || beforeOwner?.atomId !== afterOwner?.atomId;
+    if (!mark && !changedOwner) continue;
+    patches.push({ op: "updateObject", objectId: object.id, changes: {
+      ...(mark ? { x: mark.x, y: mark.y, rotation: mark.rotation } : {}),
+      ...(changedOwner ? { anchor: beforeOwner
+        ? { kind: "atom" as const, objectId: beforeOwner.objectId, atomId: beforeOwner.atomId }
+        : { kind: "point" as const, point: nativeChargeMarkCenter(object) }, atomAssociation: "explicit" as const } : {})
+    } });
+  }
+  return patches;
 }
 
 /** The hotkey outcome, with the existing placement decision and its refusal reason. */
@@ -9718,6 +9744,7 @@ export function nativeCarbonylHotkeyAtAtomTarget(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: nextMolecule },
+      ...newNeighborMarkPatches(page, molecule, nextMolecule, target.atomId),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9941,7 +9968,7 @@ function nativeCyclicClosurePatched(
   if (!closed) {
     return { document, refusal: nativeSproutConnectionFailureReason(molecule, target.atomId, closureAtomId) };
   }
-  return { document: nativeMoleculePatched(document, page, molecule, closed) };
+  return { document: nativeMoleculePatched(document, page, molecule, closed, target.atomId) };
 }
 
 /** Refusal diagnostics only: these helpers never decide whether a sprout is placed. */
