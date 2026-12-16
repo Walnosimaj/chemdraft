@@ -225,13 +225,16 @@ struct Pin {
 
 /// A pin that expired by itself: its target, when it expired, every outer frame size the target
 /// had (the pin's `sizes`, which predict its clamp), and the late clamp it holds, once a Moved event
-/// was judged one ([`MovedDecision::LateClamp`]).
+/// was judged one ([`MovedDecision::LateClamp`]). A content fit that moved the palette with no live
+/// pin gives the record its new target and frame ([`MapPins::fit_moved_unpinned`]), and `left`: the
+/// spot it moved the palette from, with the frame it had there.
 #[derive(Debug, Clone)]
 struct ExpiredPin {
     position: Pixels,
     at: Instant,
     sizes: Vec<Pixels>,
     held: Option<Pixels>,
+    left: Option<SupersededTarget>,
 }
 
 /// Where a reported position lies relative to a pin.
@@ -410,6 +413,7 @@ impl MapPins {
                         at: pin.until,
                         sizes: pin.sizes.clone(),
                         held: None,
+                        left: None,
                     },
                 );
             }
@@ -496,6 +500,47 @@ impl MapPins {
                 pin.record_size(size);
             }
         }
+    }
+
+    /// X11/XWayland: ChemDraft's content fit moved `label` from `left` (outer frame `left_size`) to
+    /// `position` (outer frame `size`), each frame when known. With a live pin this does nothing:
+    /// [`Self::moved_by_chemdraft`] retargets the pin. With none (the fit came after the pin had
+    /// expired, on a slow machine), the record of the expired pin is given the new target and frame
+    /// and a fresh [`EXPIRED_PIN_MEMORY`], or is created if it is gone. A Moved event at the new
+    /// target's predicted clamp is then a late clamp ([`MovedDecision::LateClamp`]), and one at
+    /// `left` measured at `left_size` (when that differs from `size`) within the memory is a late
+    /// report of the frame the fit replaced: neither is saved. This only decides what is saved; it moves nothing and starts no
+    /// pin.
+    pub(crate) fn fit_moved_unpinned(
+        &mut self,
+        label: &str,
+        left: Pixels,
+        left_size: Option<Pixels>,
+        position: Pixels,
+        size: Option<Pixels>,
+        now: Instant,
+    ) {
+        self.prune(now);
+        if self.pins.contains_key(label) || near(left, position) {
+            return;
+        }
+        self.expired.insert(
+            label.to_string(),
+            ExpiredPin {
+                position,
+                at: now,
+                sizes: size.into_iter().collect(),
+                held: None,
+                // Only a frame the fit replaced tells a late report from a move back there.
+                left: Some(SupersededTarget {
+                    position: left,
+                    sizes: left_size
+                        .filter(|left_size| Some(*left_size) != size)
+                        .into_iter()
+                        .collect(),
+                }),
+            },
+        );
     }
 
     /// ChemDraft resized a pinned palette without moving it (a content fit in place): the target
@@ -777,7 +822,7 @@ impl MapPins {
     ) -> MovedDecision {
         self.prune(now);
         let Some(pin) = self.pins.get_mut(label) else {
-            return self.moved_after_expiry(label, position, layout);
+            return self.moved_after_expiry(label, position, layout, now);
         };
         let target = pin.position;
         if pin
@@ -839,17 +884,28 @@ impl MapPins {
     /// limit; anything else ends the memory, another remembered size's clamp included. Not held
     /// yet, a report at the predicted clamp of the expired target, for the current frame or any
     /// frame the target had, is held when the target's title is reachable; anything else keeps
-    /// the record only at the target.
+    /// the record only at the target. Within [`EXPIRED_PIN_MEMORY`] of a content fit that moved the
+    /// palette with no live pin, a report at the spot the fit left, measured at the frame it had
+    /// there, is a late report of that frame: it is not saved and changes nothing.
     fn moved_after_expiry(
         &mut self,
         label: &str,
         position: (i32, i32),
         layout: &Layout<'_>,
+        now: Instant,
     ) -> MovedDecision {
         let Some(record) = self.expired.get_mut(label) else {
             return MovedDecision::Unpinned;
         };
         let target = record.position;
+        let left_report = record.left.as_ref().is_some_and(|left| {
+            near(position, left.position)
+                && left.sizes.contains(&layout.size)
+                && now.saturating_duration_since(record.at) < EXPIRED_PIN_MEMORY
+        });
+        if left_report {
+            return MovedDecision::LateClamp(target);
+        }
         if let Some(held) = record.held {
             if near(position, held) && (layout.title_reachable)(target) {
                 return MovedDecision::LateClamp(target);
@@ -1195,6 +1251,80 @@ mod tests {
         pins.pin("toolset-core-rings", (10, 10), None, now);
         assert_eq!(pins.target(MAIN, later), Some((0, 315)));
         assert_eq!(pins.pins.len(), 1);
+    }
+
+    #[test]
+    fn a_content_fit_with_no_live_pin_only_decides_what_is_saved() {
+        let now = Instant::now();
+        let wide = (1959, 80);
+        let layout = |size| Layout {
+            size,
+            work_areas: &SCREEN,
+            title_reachable: &reachable,
+        };
+        // A live pin: the fit retargets it as before, and the call changes nothing.
+        let mut pins = MapPins::default();
+        pins.pin(MAIN, (0, 315), Some(MAIN_SIZE), now);
+        pins.moved_by_chemdraft(MAIN, (-279, 315), Some(wide), now);
+        pins.fit_moved_unpinned(
+            MAIN,
+            (0, 315),
+            Some(MAIN_SIZE),
+            (-279, 315),
+            Some(wide),
+            now,
+        );
+        assert!(pins.expired.is_empty());
+        assert_eq!(pins.target(MAIN, now), Some((-279, 315)));
+        // A fit in place records nothing.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (450, 315),
+            Some(MAIN_SIZE),
+            (450, 315),
+            Some(wide),
+            now,
+        );
+        assert!(pins.expired.is_empty());
+        // A move that keeps the frame: a report at the spot it left is a move like any other.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (450, 315),
+            Some(MAIN_SIZE),
+            (369, 315),
+            Some(MAIN_SIZE),
+            now,
+        );
+        assert_eq!(
+            pins.moved(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(pins.expired_pin(MAIN, now), None);
+        // A new frame: the late report of the old one is withheld and changes nothing, and no pin
+        // starts.
+        let mut pins = MapPins::default();
+        pins.fit_moved_unpinned(
+            MAIN,
+            (0, 315),
+            Some(MAIN_SIZE),
+            (-279, 315),
+            Some(wide),
+            now,
+        );
+        assert_eq!(
+            pins.moved(MAIN, (0, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::LateClamp((-279, 315))
+        );
+        assert_eq!(pins.target(MAIN, now), None);
+        assert!(!pins.keeps_position(MAIN, now));
+        // ... until the memory ends.
+        let later = now + EXPIRED_PIN_MEMORY;
+        assert_eq!(
+            pins.moved(MAIN, (0, 315), &layout(MAIN_SIZE), later),
+            MovedDecision::Unpinned
+        );
     }
 
     #[test]

@@ -8191,7 +8191,8 @@ fn resize_toolset_window(
     // A palette pinned through a map (palette_map_pin) is held where this fit puts it, with the
     // outer frame the fit gives it. A fit in place keeps the pin's target but still records the
     // new frame, so a later retarget archives the target with the size it really had.
-    let fitted_outer = window.outer_size().ok().map(|outer| {
+    let outer = window.outer_size().ok();
+    let fitted_outer = outer.map(|outer| {
         palette_map_pin::outer_size_for_inner(
             (outer.width, outer.height),
             (live_size.width, live_size.height),
@@ -8204,13 +8205,30 @@ fn resize_toolset_window(
              fitted={} size->{:?}",
             placement.position, fit.fitted, placement.size
         ));
-        palette_map_pin::with_pins(|pins| {
-            pins.moved_by_chemdraft(
-                label,
-                placement.position,
-                fitted_outer,
-                std::time::Instant::now(),
+        // X11/XWayland: a fit after the pin expired (a slow machine) still keeps the window
+        // manager's late push of the new frame, or a late report of the old one, from being saved
+        // (palette_map_pin::MapPins::fit_moved_unpinned). It moves nothing.
+        let unpinned_fit = utility_window::map_replaces_position(app);
+        let left_outer = outer.map(|outer| {
+            palette_map_pin::outer_size_for_inner(
+                (outer.width, outer.height),
+                (live_size.width, live_size.height),
+                (live_size.width, live_size.height),
             )
+        });
+        palette_map_pin::with_pins(|pins| {
+            let now = std::time::Instant::now();
+            pins.moved_by_chemdraft(label, placement.position, fitted_outer, now);
+            if unpinned_fit {
+                pins.fit_moved_unpinned(
+                    label,
+                    origin,
+                    left_outer,
+                    placement.position,
+                    fitted_outer,
+                    now,
+                );
+            }
         });
     } else if let Some(fitted_outer) = fitted_outer {
         palette_map_pin::with_pins(|pins| {
@@ -18587,6 +18605,23 @@ mod tests {
         (i32, i32),
         (i32, i32),
     ) {
+        relaunch_wide_main_fitted_at(saved, reach, now, now)
+    }
+
+    /// [`relaunch_wide_main`] with the first content fit at `fit_at`, which may come after the
+    /// creation pin has expired on a slow machine.
+    fn relaunch_wide_main_fitted_at(
+        saved: (i32, i32),
+        reach: WidePaletteReach,
+        now: std::time::Instant,
+        fit_at: std::time::Instant,
+    ) -> (
+        palette_map_pin::MapPins,
+        toolset_fit::ToolsetFitMemory,
+        ToolsetContentFit,
+        (i32, i32),
+        (i32, i32),
+    ) {
         let label = toolset_window_label(MAIN_TOOLSET_ID);
         let registry = registry_main_frame();
         // Creation: built at the registry's frame, which fits the 1680-px area, so the grip-rail
@@ -18621,9 +18656,21 @@ mod tests {
         let fit = wide_main_fit(&mut memory, built, live, Some(saved), reach);
         let fitted_outer = palette_map_pin::outer_size_for_inner(live, live, fit.placement.size);
         if fit.placement.position != built {
-            pins.moved_by_chemdraft(&label, fit.placement.position, Some(fitted_outer), now);
+            pins.moved_by_chemdraft(&label, fit.placement.position, Some(fitted_outer), fit_at);
+            // Only X11 (the wide-palette setting's platform here) records a fit with no live pin.
+            if reach == WidePaletteReach::VisibleWidth {
+                let left = palette_map_pin::outer_size_for_inner(live, live, live);
+                pins.fit_moved_unpinned(
+                    &label,
+                    built,
+                    Some(left),
+                    fit.placement.position,
+                    Some(fitted_outer),
+                    fit_at,
+                );
+            }
         } else {
-            pins.resized_by_chemdraft(&label, fitted_outer, now);
+            pins.resized_by_chemdraft(&label, fitted_outer, fit_at);
         }
         (pins, memory, fit, creation_frame, fitted_outer)
     }
@@ -18774,6 +18821,138 @@ mod tests {
             WidePaletteReach::VisibleWidth,
         );
         assert_eq!(next.placement.position, saved);
+    }
+
+    #[test]
+    fn a_content_fit_after_the_creation_pin_expired_keeps_the_saved_spot_of_a_wide_toolbar() {
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
+        let saved = (-279, 300);
+        let edge = (0, 300);
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        // A slow machine: the first content fit comes 5.5 s after creation, when the 5-s creation
+        // pin has expired, and moves Main back to its saved spot at its real width.
+        let relaunch = |fit_at: u64| {
+            relaunch_wide_main_fitted_at(saved, WidePaletteReach::VisibleWidth, start, ms(fit_at))
+        };
+        let (mut pins, mut memory, fit, created, real) = relaunch(5_500);
+        assert_eq!(fit.placement.position, saved);
+        assert!(!memory.is_fitted(&label));
+        assert_eq!(pins.target(&label, ms(5_500)), None);
+
+        // A late report of the creation frame at its spot, then KWin pushing the real frame to 0,
+        // then the push reported again, at once and much later: none is saved.
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(6_000)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(60_000)),
+            (LateClamp(saved), None)
+        );
+        // Nothing was started that would move it back: it stays at 0 for the session.
+        assert_eq!(pins.target(&label, ms(60_000)), None);
+        let frame = wide_vm_pin_frame(real);
+        let due = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.correction_due(&label, edge, layout, ms(60_000))
+        });
+        assert_eq!(due, None);
+        // A hide (a dialog, or the close) keeps the saved spot, and a reopen starts from it.
+        assert!(pins.keeps_position(&label, ms(60_000)));
+        let kept = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.position_to_keep(&label, Some(edge), Some(layout), ms(60_000))
+        });
+        assert_eq!(kept, Some(saved));
+        pins.close(&label, kept);
+        let reopened = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.take_closed_pin(&label, Some(edge), layout)
+        });
+        assert_eq!(reopened.map(|closed| closed.position), Some(saved));
+
+        // The push first, then the late report of the creation frame.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        // The move landing where the fit put it is saved as usual.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(5_600)),
+            (Unpinned, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+            (LateClamp(saved), None)
+        );
+
+        // With the expired pin's record already gone, the fit makes one.
+        let (mut pins, mut memory, ..) = relaunch(20_000);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(20_100)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(20_100)),
+            (LateClamp(saved), None)
+        );
+
+        // The user's moves are saved: anywhere else, by the window manager (a keyboard move) ...
+        for to in [(500, 300), (0, 420), (-100, 300)] {
+            let (mut pins, mut memory, ..) = relaunch(5_500);
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, to, real, ms(5_600)),
+                (Unpinned, Some(to))
+            );
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+                (Unpinned, Some(edge))
+            );
+        }
+        // ... or a grip or gap drag (window_drag::start), even one that ends at 0, before or after
+        // the push was held.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        pins.forget(&label);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (Unpinned, Some(edge))
+        );
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        pins.forget(&label);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(9_000)),
+            (Unpinned, Some(edge))
+        );
+
+        // A window manager that never grants the width: the late report of the creation frame is
+        // held back only for the memory after the fit, then judged as before.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(15_500)),
+            (Unpinned, Some(edge))
+        );
     }
 
     #[test]
