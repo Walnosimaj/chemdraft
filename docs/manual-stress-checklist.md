@@ -2054,9 +2054,18 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
 - 1280-wide screen: set the display to 1280x800 and relaunch. The Main toolbar keeps its natural
   width (two rows of tools, about 1400 px with the zoom widget), stays where it was saved and runs
   off the right edge of the screen. It is not shrunk, does not wrap and shows no scrollbar. Drag it
-  left by its grip column until the last tool is on screen: it stays where it was dropped, and is still
-  there after Shift+Ctrl+S then Esc and after quitting and relaunching. At 1680x1050 the Main
-  toolbar also keeps its full width and saved position.
+  left, from a blank spot between its tools (its grip column cannot pass the screen's left edge with
+  the pointer), until the last tool is on screen and its grip column is off the left edge: it stays
+  where it was dropped, and is still there after Shift+Ctrl+S then Esc, after Ctrl+O then Esc,
+  after closing and reopening it from View ▸ Toolbars, and after quitting and relaunching (at
+  launch it may show at the left edge for a moment before its content fit puts it back). Its last
+  tools are clickable there. At 1680x1050 the Main toolbar also keeps its full width and saved
+  position.
+- Toolbar wider than the screen, lost (Linux): with Main wider than the screen as above, drag it
+  left from a blank spot near its right end until only a sliver of it is left on screen (less than
+  about 256 px; 512 px at 200%), or so that its top edge is above the screen, then press
+  Shift+Ctrl+S and Esc. It comes back on screen at the work area's left edge. Left with a wider
+  stretch on screen, it stays, and that stretch always has a blank spot to drag it from.
 - 1024-wide screen and 150% scale: set the display to 1024x768, relaunch, and repeat at
   1920x1080 with 150% scaling (and on a 1366x768 laptop at 100%). Each time the Main toolbar
   shows both rows at full width with no horizontal or vertical scrollbar and runs off the right
@@ -2081,10 +2090,11 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
   before (toolbar-state.json still holds that frame throughout). Repeat, but this time drag it a
   little while at 1024x768: back at 1680x1050 it stays where you dropped it. The same holds for
   the Main toolbar on Linux: at 1024 it keeps its natural width and stays at its saved spot while
-  at least 48 px of its top edge is still on the screen; only a Main saved farther right than that is
-  moved, to the work area's left edge (running off the right edge). Back at 1680 it returns to its
-  saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open at their 1680
-  positions, not the squeezed ones.
+  its grip column is on the screen or, being wider than the screen, while at least about 256 px of
+  it (512 px at 200%) are on the screen with its top row inside the work area; only a Main saved
+  farther off than that is moved, to the work area's left edge (running off the right edge). Back at
+  1680 it returns to its saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open
+  at their 1680 positions, not the squeezed ones.
 - Document menu bar stays clickable (Linux and Windows; macOS has the global menu bar and is
   unchanged): start from a fresh profile (delete toolbar-state.json) so every palette takes its
   first-ever position. With the document window unmaximized at its default size, the Main toolbar

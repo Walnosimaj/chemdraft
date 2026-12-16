@@ -7,7 +7,8 @@
 //! shown again: after a Save As or Open dialog had hidden it (utility_suspension), or when it was
 //! reopened from View ▸ Toolbars. The Moved event then saved that position as the user's (GitHub
 //! #304; Linux VM retest: Main moved from 450,315 to 369,315, 1680 - 1311, on a 1680-px screen).
-//! None of ChemDraft's own clamps move a palette whose title strip is reachable.
+//! None of ChemDraft's own clamps move a palette whose title strip is reachable (on Linux, nor one
+//! wider than the work area with enough of it on it: lib.rs `WidePaletteReach`).
 //!
 //! Before such a map ChemDraft pins the palette at the position it must keep. For a short time
 //! afterwards a Moved event that lands exactly where that clamp would put the pinned frame (pushed
@@ -117,7 +118,11 @@ pub(crate) struct WorkArea {
 }
 
 /// What a Moved event is judged against: the palette's outer frame size, the current work areas,
-/// and whether the palette's title strip could be grabbed at a given outer position.
+/// and whether the palette's title strip could be grabbed at a given outer position (its grip
+/// rail; on Linux also, for a palette wider than the work area, enough of the frame on it: lib.rs
+/// `WidePaletteReach`). A frame wider than its work area is always pushed to the area's left edge
+/// ([`clamp_axis`]), so such a palette dropped with its rail off the left edge and pushed to x = 0
+/// as it is mapped again is moved back to where it was dropped.
 pub(crate) struct Layout<'a> {
     pub(crate) size: (i32, i32),
     pub(crate) work_areas: &'a [WorkArea],
@@ -2847,5 +2852,135 @@ mod tests {
         }
         // KWin lands on the predicted pixel or one beside it.
         assert_eq!(worst, 1);
+    }
+
+    /// Main's real frame on the VM at 150% (GTK scale 1, the content drawn at 1.5x): wider than
+    /// the 1680-px work area.
+    const WIDE_MAIN_150: (i32, i32) = (1959, 90);
+
+    /// The restore's reachable test (lib.rs `PalettePinFrame`) for that frame on the VM at 150%,
+    /// with the wide-palette setting `reach`.
+    fn wide_main_reachable(reach: crate::WidePaletteReach) -> impl Fn((i32, i32)) -> bool {
+        move |position| {
+            vm_150().iter().any(|area| {
+                crate::toolset_reachable_in_physical_work_area(
+                    position,
+                    f64::from(WIDE_MAIN_150.0),
+                    1.0,
+                    &tauri::PhysicalRect {
+                        position: tauri::PhysicalPosition::new(area.x, area.y),
+                        size: tauri::PhysicalSize::new(
+                            u32::try_from(area.width).unwrap(),
+                            u32::try_from(area.height).unwrap(),
+                        ),
+                    },
+                    reach,
+                )
+            })
+        }
+    }
+
+    #[test]
+    fn kwins_push_of_a_toolbar_wider_than_the_screen_lands_at_its_left_edge() {
+        let areas = vm_150();
+        // keepInArea moves the right edge in first (1680 - 1959 = -279), then the left edge, which
+        // wins: every push of a frame wider than the area lands at x = 0, y unchanged.
+        for x in [-1703, -279, -200, -14, -13, 300, 1660] {
+            assert_eq!(
+                predicted_clamp((x, 300), WIDE_MAIN_150, &areas),
+                Some((0, 300)),
+                "x {x}"
+            );
+        }
+        // Already at the left edge: the left edge is inside, the right overhang cannot be fixed.
+        assert_eq!(predicted_clamp((0, 300), WIDE_MAIN_150, &areas), None);
+        // KWin's own clamp in its logical pixels (1120 x 654 at 150%) agrees.
+        let exact: fn(f64) -> f64 = |value| value;
+        for x in [-1703, -279, -200, -14, -13, 300, 1660] {
+            for (snap, to_x) in [
+                (exact, f64::round as fn(f64) -> f64),
+                (f64::round, f64::floor),
+            ] {
+                assert_eq!(
+                    kwin_axis(x, WIDE_MAIN_150.0, (0, 1120), 1.5, snap, to_x),
+                    0,
+                    "x {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_toolbar_dropped_off_the_left_edge_is_moved_back_after_kwins_push() {
+        let areas = vm_150();
+        let now = Instant::now();
+        for reach in [
+            crate::WidePaletteReach::RailOnly,
+            crate::WidePaletteReach::VisibleWidth,
+        ] {
+            let rule = wide_main_reachable(reach);
+            let layout = Layout {
+                size: WIDE_MAIN_150,
+                work_areas: &areas,
+                title_reachable: &rule,
+            };
+            let on = reach == crate::WidePaletteReach::VisibleWidth;
+            // Dropped with its right end flush (x = -279), then a dialog or a reopen maps it again
+            // and KWin pushes it to 0.
+            let mut pins = MapPins::default();
+            pins.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                pins.moved(MAIN, (0, 300), &layout, now),
+                if on {
+                    MovedDecision::Reassert((-279, 300))
+                } else {
+                    // Today: its grip rail is off screen, so the pin is dropped and 0 is saved.
+                    MovedDecision::Unreachable((-279, 300))
+                }
+            );
+            if on {
+                assert_eq!(
+                    pins.moved(MAIN, (-279, 300), &layout, now),
+                    MovedDecision::AtPin
+                );
+            }
+            // Hidden again while it still sits at the push: the dropped spot is what is kept.
+            let mut hidden = MapPins::default();
+            hidden.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            hidden.mark_dialog_restore(MAIN, now);
+            assert_eq!(
+                hidden.position_to_keep(MAIN, Some((0, 300)), Some(&layout), now),
+                Some(if on { (-279, 300) } else { (0, 300) })
+            );
+            // A real move by the user (another row, or anywhere but the push) ends the pin and is
+            // saved, with the setting on or off.
+            let mut user = MapPins::default();
+            user.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                user.moved(MAIN, (0, 420), &layout, now),
+                MovedDecision::Moved
+            );
+            user.pin(MAIN, (-279, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                user.moved(MAIN, (-600, 300), &layout, now),
+                MovedDecision::Moved
+            );
+            // Its rail on screen (overhanging only the right edge): moved back either way.
+            let mut right = MapPins::default();
+            right.pin(MAIN, (300, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                right.moved(MAIN, (0, 300), &layout, now),
+                MovedDecision::Reassert((300, 300))
+            );
+            // Truly lost (less than the minimum on screen): dropped, so the usual recovery keeps it
+            // reachable, with the setting on or off.
+            let lost = 256 - 1 - WIDE_MAIN_150.0;
+            let mut far = MapPins::default();
+            far.pin(MAIN, (lost, 300), Some(WIDE_MAIN_150), now);
+            assert_eq!(
+                far.moved(MAIN, (0, 300), &layout, now),
+                MovedDecision::Unreachable((lost, 300))
+            );
+        }
     }
 }
