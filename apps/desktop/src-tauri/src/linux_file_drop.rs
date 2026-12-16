@@ -33,10 +33,14 @@
 //! A file drag that reaches one of our other webviews cancels a pending miss, and one that crossed
 //! such a webview and then ended over the page with no drop is reported when the pointer comes
 //! back. Ordinary pointer input on such a webview means the drag ended there, so it forgets the
-//! crossing. On native Wayland the four palette kinds become input-transparent during an external
-//! file drag, so the page keeps its accepted drag and a fast crossing can land. A state-owned timer
-//! restores their input shapes even if every drag, pointer and focus signal is lost.
+//! crossing. On native Wayland the four palette kinds become input-transparent only while an
+//! external file drag has pass-through on, so the page keeps its accepted drag and a fast crossing
+//! can land. A state-owned timer restores their input shapes after the destination has been absent
+//! for [`PASS_THROUGH_ABSENCE`] or no qualifying file motion has arrived for
+//! [`PASS_THROUGH_INACTIVITY`], even if every drag, pointer and focus signal is lost.
 
+#[cfg(target_os = "linux")]
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 /// Sent to the document window when a file drag ended over it without a drop.
@@ -62,7 +66,14 @@ const EDGE_MARGIN: f64 = 24.0;
 /// only gap in which a release can still meet no action.
 const KEEP_PERIOD: Duration = Duration::from_millis(5);
 /// While native-Wayland palettes are input-transparent, poll the drag destination this often.
-const PASS_THROUGH_PERIOD: Duration = Duration::from_millis(100);
+const PASS_THROUGH_PERIOD: Duration = Duration::from_millis(50);
+/// With pass-through on, toolbars are not drag destinations. A destination absent this long means
+/// the drag is outside ChemDraft; its first motion back reopens pass-through. Miss reporting keeps
+/// its independent, longer [`RETURN_WINDOW`].
+const PASS_THROUGH_ABSENCE: Duration = Duration::from_millis(150);
+/// Restore even if a compositor abandons the offer without clearing GDK's destination. Every
+/// qualifying file motion restarts this limit, including one received while pass-through is on.
+const PASS_THROUGH_INACTIVITY: Duration = Duration::from_millis(3000);
 
 /// Process-wide because a drag can cross palettes belonging to different document windows.
 #[derive(Default)]
@@ -70,23 +81,29 @@ struct PassThrough {
     on: bool,
     generation: u64,
     no_destination_since: Option<Instant>,
+    last_motion: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PassThroughTick {
     Hold,
-    Restore(u64),
+    Restore(u64, &'static str),
     Stop,
 }
 
 impl PassThrough {
-    /// A file position on the page or a palette opens pass-through once on native Wayland.
-    fn file_motion(&mut self, backend: Backend, files: bool) -> Option<u64> {
-        if backend != Backend::Wayland || !files || self.on {
+    /// A file position on the page or a palette opens pass-through once on native Wayland. Every
+    /// later qualifying position restarts both restore clocks without changing the generation.
+    fn file_motion(&mut self, backend: Backend, files: bool, now: Instant) -> Option<u64> {
+        if backend != Backend::Wayland || !files {
             return None;
         }
-        self.on = true;
+        self.last_motion = Some(now);
         self.no_destination_since = None;
+        if self.on {
+            return Some(self.generation);
+        }
+        self.on = true;
         self.generation = self.generation.wrapping_add(1);
         Some(self.generation)
     }
@@ -107,26 +124,35 @@ impl PassThrough {
         }
         self.on = false;
         self.no_destination_since = None;
+        self.last_motion = None;
         self.generation = self.generation.wrapping_add(1);
         Some(self.generation)
     }
 
-    /// `destination` is whether GDK still has a ChemDraft drag destination. No leave, pointer or
-    /// focus signal is needed: a null destination for RETURN_WINDOW restores the palettes.
+    /// `destination` is whether GDK still has a mapped, live ChemDraft drag destination. No leave,
+    /// pointer or focus signal is needed: absence restores independently of the reporting window,
+    /// and inactivity restores even when GDK retains a stale destination.
     fn tick(&mut self, generation: u64, destination: bool, now: Instant) -> PassThroughTick {
         if !self.on || generation != self.generation {
             return PassThroughTick::Stop;
+        }
+        if self
+            .last_motion
+            .is_some_and(|last| now.saturating_duration_since(last) >= PASS_THROUGH_INACTIVITY)
+        {
+            let _ = self.close();
+            return PassThroughTick::Restore(self.generation, "inactivity");
         }
         if destination {
             self.no_destination_since = None;
             return PassThroughTick::Hold;
         }
         let since = *self.no_destination_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < RETURN_WINDOW {
+        if now.saturating_duration_since(since) < PASS_THROUGH_ABSENCE {
             return PassThroughTick::Hold;
         }
         let _ = self.close();
-        PassThroughTick::Restore(self.generation)
+        PassThroughTick::Restore(self.generation, "destination-absent")
     }
 
     fn new_window_pass_through(&self) -> bool {
@@ -467,6 +493,7 @@ impl<D: PartialEq> DropWatch<D> {
 mod gtk_side {
     use super::{Backend, DropWatch, PassThrough, PassThroughTick, PASS_THROUGH_PERIOD};
     use gtk::{gdk, glib, prelude::*};
+    use std::io::Write as _;
     use std::{
         cell::{Cell, RefCell},
         rc::{Rc, Weak},
@@ -492,7 +519,6 @@ mod gtk_side {
         label: String,
         window: glib::WeakRef<gtk::Window>,
         paint: Cell<Option<PaintRequest>>,
-        warm_draw_pending: Cell<bool>,
     }
 
     impl Palette {
@@ -527,27 +553,6 @@ mod gtk_side {
                     request.requested.elapsed().as_millis()
                 ));
             }
-            if self.warm_draw_pending.replace(false) {
-                // The draw handler runs before end-paint. Defer the OFF half so ON is committed
-                // first, including for a hidden palette whose first draw happens when it is shown.
-                let palette = Rc::downgrade(self);
-                glib::idle_add_local_once(move || {
-                    let Some(palette) = palette.upgrade() else {
-                        return;
-                    };
-                    let (on, generation) = PASS_THROUGH.with(|state| {
-                        let state = state.borrow();
-                        (state.new_window_pass_through(), state.generation)
-                    });
-                    if !on {
-                        trace(&format!(
-                            "signal=palette-warm view={} phase=off",
-                            palette.label
-                        ));
-                        palette.apply(false, generation, "warm-off");
-                    }
-                });
-            }
         }
     }
 
@@ -561,6 +566,7 @@ mod gtk_side {
                 on: false,
                 generation: 0,
                 no_destination_since: None,
+                last_motion: None,
             })
         };
         static PASS_THROUGH_DRAG: RefCell<Option<glib::WeakRef<gdk::DragContext>>> =
@@ -607,11 +613,21 @@ mod gtk_side {
         files: bool,
         reason: &'static str,
     ) {
-        let generation = PASS_THROUGH.with(|state| state.borrow_mut().file_motion(backend, files));
+        let (generation, already_on) = PASS_THROUGH.with(|state| {
+            let mut state = state.borrow_mut();
+            let already_on = state.new_window_pass_through();
+            let generation = state.file_motion(backend, files, Instant::now());
+            (generation, already_on)
+        });
         let Some(generation) = generation else {
             return;
         };
+        // A motion while already on refreshes the tracked context and both clocks, but does not
+        // repaint palettes, advance the generation or add another timer.
         PASS_THROUGH_DRAG.with(|drag| *drag.borrow_mut() = Some(context.downgrade()));
+        if already_on {
+            return;
+        }
         trace(&format!(
             "signal=pass-through on reason={reason} generation={generation}"
         ));
@@ -624,8 +640,13 @@ mod gtk_side {
                 let context_ptr: *mut gdk::ffi::GdkDragContext = context.to_glib_none().0;
                 // gtk-rs 0.18 wraps this getter as non-optional from_glib_none, but GDK clears
                 // dest_window to null at every drag leave; calling that wrapper could panic here.
-                let dest = unsafe { gdk::ffi::gdk_drag_context_get_dest_window(context_ptr) };
-                !dest.is_null()
+                // A destroyed or unmapped destination cannot receive the drag either.
+                unsafe {
+                    let dest = gdk::ffi::gdk_drag_context_get_dest_window(context_ptr);
+                    !dest.is_null()
+                        && gdk::ffi::gdk_window_is_destroyed(dest) == 0
+                        && gdk::ffi::gdk_window_is_visible(dest) != 0
+                }
             });
             match PASS_THROUGH.with(|state| {
                 state
@@ -633,8 +654,8 @@ mod gtk_side {
                     .tick(generation, destination, Instant::now())
             }) {
                 PassThroughTick::Hold => glib::ControlFlow::Continue,
-                PassThroughTick::Restore(generation) => {
-                    finish_close(generation, "return-window");
+                PassThroughTick::Restore(generation, reason) => {
+                    finish_close(generation, reason);
                     glib::ControlFlow::Break
                 }
                 PassThroughTick::Stop => glib::ControlFlow::Break,
@@ -658,7 +679,6 @@ mod gtk_side {
             label: label.to_owned(),
             window: window.downgrade(),
             paint: Cell::new(None),
-            warm_draw_pending: Cell::new(false),
         });
         window.connect_draw({
             let palette = Rc::downgrade(&palette);
@@ -676,15 +696,6 @@ mod gtk_side {
         });
         if on {
             palette.apply(true, generation, "register-while-on");
-        } else {
-            // Pay GTK's first input-shape and first post-show paint cost before a real drag. The
-            // idle clock needs no permanent timer: an old frame deadline schedules immediately.
-            trace(&format!(
-                "signal=palette-warm view={} phase=on",
-                palette.label
-            ));
-            palette.warm_draw_pending.set(true);
-            palette.apply(true, generation, "warm-on");
         }
     }
 
@@ -727,7 +738,8 @@ mod gtk_side {
         static STARTED: OnceLock<Instant> = OnceLock::new();
         if trace_enabled() {
             let started = *STARTED.get_or_init(Instant::now);
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "chemdraft-drop-trace: {}ms {message}",
                 started.elapsed().as_millis()
             );
@@ -774,13 +786,17 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
         let state = Rc::new(Document {
             watch: RefCell::new(DropWatch::<gdk::DragContext>::new(backend)),
             missed: Box::new(move |why: &str| {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "ChemDraft: a dragged file was not dropped on the document window ({why})"
                 );
                 if let Err(error) =
                     document.emit_to(document.label(), DOCUMENT_FILE_DROP_MISSED_EVENT, ())
                 {
-                    eprintln!("ChemDraft: could not report a missed file drop: {error}");
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "ChemDraft: could not report a missed file drop: {error}"
+                    );
                 }
             }),
         });
@@ -1070,7 +1086,10 @@ pub(super) fn install<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             glib::Propagation::Proceed
         });
     }) {
-        eprintln!("ChemDraft: could not watch file drags on the document window: {error}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "ChemDraft: could not watch file drags on the document window: {error}"
+        );
     }
 }
 
@@ -1167,7 +1186,10 @@ pub(super) fn install_elsewhere<R: tauri::Runtime>(webview: tauri::Webview<R>) {
             }
         });
     }) {
-        eprintln!("ChemDraft: could not watch file drags on another ChemDraft window: {error}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "ChemDraft: could not watch file drags on another ChemDraft window: {error}"
+        );
     }
 }
 
@@ -1176,8 +1198,8 @@ mod tests {
     use super::{
         crossed_window, is_external_file_drag, is_pass_through_label, miss_reason, Backend,
         CrossedWindow, DropWatch, Keep, Miss, PassThrough, PassThroughTick,
-        DOCUMENT_FILE_DROP_MISSED_EVENT, KEEP_PERIOD, PASS_THROUGH_PERIOD, RETURN_WINDOW, SETTLE,
-        UNACCEPTED_WINDOW,
+        DOCUMENT_FILE_DROP_MISSED_EVENT, KEEP_PERIOD, PASS_THROUGH_ABSENCE,
+        PASS_THROUGH_INACTIVITY, PASS_THROUGH_PERIOD, RETURN_WINDOW, SETTLE, UNACCEPTED_WINDOW,
     };
     use std::time::{Duration, Instant};
 
@@ -1209,36 +1231,44 @@ mod tests {
         assert_eq!(watch.pointer_returned(at + RETURN_WINDOW + ms(1)), None);
     }
 
-    fn open_pass_through() -> (PassThrough, u64) {
+    fn open_pass_through_at(at: Instant) -> (PassThrough, u64) {
         let mut state = PassThrough::default();
         let generation = state
-            .file_motion(Backend::Wayland, true)
+            .file_motion(Backend::Wayland, true, at)
             .unwrap_or_default();
         assert_ne!(generation, 0);
         (state, generation)
     }
 
-    fn tick_without_signals(state: &mut PassThrough, generation: u64, start: Instant) {
+    fn open_pass_through() -> (PassThrough, u64) {
+        open_pass_through_at(Instant::now())
+    }
+
+    fn tick_with_null_destination_and_no_signals(
+        state: &mut PassThrough,
+        generation: u64,
+        start: Instant,
+    ) {
         assert_eq!(
             state.tick(generation, false, start + PASS_THROUGH_PERIOD),
             PassThroughTick::Hold
         );
         assert_eq!(
-            state.tick(generation, false, start + RETURN_WINDOW),
+            state.tick(generation, false, start + PASS_THROUGH_ABSENCE),
             PassThroughTick::Hold
         );
         let restored = state.tick(
             generation,
             false,
-            start + PASS_THROUGH_PERIOD + RETURN_WINDOW,
+            start + PASS_THROUGH_PERIOD + PASS_THROUGH_ABSENCE,
         );
-        assert!(matches!(restored, PassThroughTick::Restore(_)));
+        assert!(matches!(restored, PassThroughTick::Restore(..)));
         assert!(!state.new_window_pass_through());
         assert_eq!(
             state.tick(
                 generation,
                 false,
-                start + PASS_THROUGH_PERIOD + RETURN_WINDOW + ms(100)
+                start + PASS_THROUGH_PERIOD + PASS_THROUGH_ABSENCE + ms(50)
             ),
             PassThroughTick::Stop
         );
@@ -1246,16 +1276,24 @@ mod tests {
 
     #[test]
     fn wayland_file_motion_opens_once_and_x11_never_opens() {
-        let (mut state, generation) = open_pass_through();
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
         assert!(state.new_window_pass_through());
-        assert_eq!(state.file_motion(Backend::Wayland, true), None);
-        assert_eq!(state.file_motion(Backend::X11, true), None);
-        assert_eq!(state.file_motion(Backend::Wayland, false), None);
+        assert_eq!(
+            state.file_motion(Backend::Wayland, true, start + ms(10)),
+            Some(generation),
+            "a repeated motion refreshes without reopening"
+        );
+        assert_eq!(state.file_motion(Backend::X11, true, start + ms(20)), None);
+        assert_eq!(
+            state.file_motion(Backend::Wayland, false, start + ms(30)),
+            None
+        );
 
         let mut x11 = PassThrough::default();
-        assert_eq!(x11.file_motion(Backend::X11, true), None);
+        assert_eq!(x11.file_motion(Backend::X11, true, start), None);
         assert!(!x11.new_window_pass_through());
-        assert_eq!(x11.file_motion(Backend::Wayland, false), None);
+        assert_eq!(x11.file_motion(Backend::Wayland, false, start), None);
         assert!(!x11.new_window_pass_through());
         assert!(generation > 0);
     }
@@ -1288,55 +1326,161 @@ mod tests {
     }
 
     #[test]
-    fn timer_holds_over_a_chemdraft_window_and_restores_after_the_return_window() {
+    fn a_new_destination_restarts_the_absence_clock() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
+        let (mut state, generation) = open_pass_through_at(start);
         assert_eq!(state.tick(generation, true, start), PassThroughTick::Hold);
         assert_eq!(
-            state.tick(generation, false, start + ms(100)),
+            state.tick(generation, false, start + ms(50)),
             PassThroughTick::Hold
         );
         assert_eq!(
-            state.tick(generation, true, start + ms(200)),
+            state.tick(generation, true, start + ms(100)),
             PassThroughTick::Hold,
             "a new destination restarts the absence window"
         );
         assert_eq!(
-            state.tick(generation, false, start + ms(300)),
+            state.tick(generation, false, start + ms(150)),
             PassThroughTick::Hold
         );
         assert_eq!(
-            state.tick(generation, false, start + ms(699)),
+            state.tick(generation, false, start + ms(299)),
             PassThroughTick::Hold
         );
         assert!(matches!(
-            state.tick(generation, false, start + ms(700)),
-            PassThroughTick::Restore(_)
+            state.tick(generation, false, start + ms(300)),
+            PassThroughTick::Restore(..)
         ));
     }
 
     #[test]
-    fn motion_inside_a_window_does_not_close_or_reopen() {
-        let (mut state, generation) = open_pass_through();
-        assert_eq!(state.file_motion(Backend::Wayland, true), None);
+    fn destination_absence_restores_at_150_ms_and_less_does_not() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(state.tick(generation, false, start), PassThroughTick::Hold);
+        assert_eq!(
+            state.tick(generation, false, start + ms(149)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(150)),
+            PassThroughTick::Restore(generation + 1, "destination-absent")
+        );
+    }
+
+    #[test]
+    fn motion_inside_a_window_refreshes_without_closing_or_reopening() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(
+            state.file_motion(Backend::Wayland, true, start + ms(100)),
+            Some(generation)
+        );
         assert!(state.new_window_pass_through());
         assert_eq!(
-            state.tick(generation, true, Instant::now()),
+            state.tick(generation, true, start + ms(200)),
             PassThroughTick::Hold
         );
         assert!(state.new_window_pass_through());
+    }
+
+    #[test]
+    fn stale_non_null_destination_restores_at_the_inactivity_limit() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        for elapsed in (0..3000).step_by(50) {
+            assert_eq!(
+                state.tick(generation, true, start + ms(elapsed)),
+                PassThroughTick::Hold,
+                "destination stayed non-null at {elapsed} ms"
+            );
+        }
+        assert_eq!(
+            state.tick(generation, true, start + PASS_THROUGH_INACTIVITY),
+            PassThroughTick::Restore(generation + 1, "inactivity")
+        );
+        assert!(!state.new_window_pass_through());
+    }
+
+    #[test]
+    fn motion_just_before_the_inactivity_limit_keeps_pass_through_on() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(
+            state.file_motion(Backend::Wayland, true, start + ms(2999)),
+            Some(generation)
+        );
+        assert_eq!(
+            state.tick(generation, true, start + ms(3000)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, true, start + ms(5998)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, true, start + ms(5999)),
+            PassThroughTick::Restore(generation + 1, "inactivity")
+        );
+    }
+
+    #[test]
+    fn motion_between_null_polls_restarts_the_absence_clock() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(state.tick(generation, false, start), PassThroughTick::Hold);
+        assert_eq!(
+            state.file_motion(Backend::Wayland, true, start + ms(100)),
+            Some(generation),
+            "the short return does not reopen or repaint"
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(150)),
+            PassThroughTick::Hold,
+            "the first null interval was forgotten"
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(299)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, false, start + ms(300)),
+            PassThroughTick::Restore(generation + 1, "destination-absent"),
+            "150 ms after the next null poll"
+        );
+    }
+
+    #[test]
+    fn motion_after_inactivity_restore_reopens_with_a_new_generation() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(
+            state.tick(generation, true, start + ms(3000)),
+            PassThroughTick::Restore(generation + 1, "inactivity")
+        );
+        let reopened = state.file_motion(Backend::Wayland, true, start + ms(3100));
+        assert!(reopened.is_some_and(|next| next > generation + 1));
+        assert!(state.new_window_pass_through());
+        assert_eq!(
+            state.tick(generation, true, start + ms(3150)),
+            PassThroughTick::Stop
+        );
     }
 
     #[test]
     fn stale_pass_through_generation_stops_its_timer() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
+        let (mut state, generation) = open_pass_through_at(start);
         let _ = state.close();
         assert_eq!(state.tick(generation, true, start), PassThroughTick::Stop);
-        let next = state.file_motion(Backend::Wayland, true);
+        let next = state.file_motion(Backend::Wayland, true, start + ms(10));
         assert!(next.is_some());
         assert_eq!(
-            state.tick(generation, false, start + RETURN_WINDOW + ms(1000)),
+            state.tick(
+                generation,
+                false,
+                start + PASS_THROUGH_INACTIVITY + ms(1000)
+            ),
             PassThroughTick::Stop
         );
         assert!(state.new_window_pass_through());
@@ -1372,49 +1516,64 @@ mod tests {
     }
 
     #[test]
-    fn no_further_drag_pointer_or_focus_signal_restores_within_the_stated_bound() {
+    fn null_destination_with_no_further_signals_restores_within_absence_poll_bound() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
+        let (mut state, generation) = open_pass_through_at(start);
         assert_eq!(state.tick(generation, true, start), PassThroughTick::Hold);
-        tick_without_signals(&mut state, generation, start);
-        assert_eq!(PASS_THROUGH_PERIOD + RETURN_WINDOW, ms(500));
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
+        assert_eq!(PASS_THROUGH_PERIOD + PASS_THROUGH_ABSENCE, ms(200));
+        assert_eq!(RETURN_WINDOW, ms(400), "reporting policy is unchanged");
     }
 
     #[test]
-    fn drop_with_no_drop_event_restores_through_the_timer() {
+    fn drop_with_null_destination_and_no_drop_event_restores_through_absence_timer() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
-        tick_without_signals(&mut state, generation, start);
+        let (mut state, generation) = open_pass_through_at(start);
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
     }
 
     #[test]
-    fn esc_restores_through_the_timer_without_an_ending_signal() {
+    fn esc_with_null_destination_restores_through_absence_timer_without_ending_signal() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
+        let (mut state, generation) = open_pass_through_at(start);
         assert_eq!(state.leave(false), None, "an ordinary leave is not enough");
-        tick_without_signals(&mut state, generation, start);
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
     }
 
     #[test]
-    fn source_program_death_restores_through_the_timer_without_a_leave() {
+    fn source_program_death_with_null_destination_restores_through_absence_timer() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
-        tick_without_signals(&mut state, generation, start);
+        let (mut state, generation) = open_pass_through_at(start);
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
     }
 
     #[test]
-    fn leaving_for_another_program_restores_through_the_timer_without_pointer_input() {
+    fn source_program_death_with_stale_non_null_destination_restores_at_inactivity_limit() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
+        let (mut state, generation) = open_pass_through_at(start);
+        assert_eq!(
+            state.tick(generation, true, start + ms(2999)),
+            PassThroughTick::Hold
+        );
+        assert_eq!(
+            state.tick(generation, true, start + ms(3000)),
+            PassThroughTick::Restore(generation + 1, "inactivity")
+        );
+    }
+
+    #[test]
+    fn leaving_for_another_program_with_null_destination_restores_through_absence_timer() {
+        let start = Instant::now();
+        let (mut state, generation) = open_pass_through_at(start);
         assert_eq!(state.leave(false), None);
-        tick_without_signals(&mut state, generation, start);
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
     }
 
     #[test]
-    fn losing_chemdraft_focus_restores_through_the_timer_without_a_focus_signal() {
+    fn losing_focus_with_null_destination_restores_through_absence_timer() {
         let start = Instant::now();
-        let (mut state, generation) = open_pass_through();
-        tick_without_signals(&mut state, generation, start);
+        let (mut state, generation) = open_pass_through_at(start);
+        tick_with_null_destination_and_no_signals(&mut state, generation, start);
     }
 
     #[test]
