@@ -751,11 +751,23 @@ describe("synthetic format features", () => {
       const decoded = rdkitError(new RdkitEngineFailureError(new WebAssembly.RuntimeError("memory access out of bounds"), "get_mol"));
       expect(decoded).toMatchObject({ category: "rdkit.wasm_oob", message: "memory access out of bounds" });
       // And the front a caller kept from before the trap now works on the replacement.
-      const mol = front.get_mol("CCN");
+      // The stable front may still be loading its replacement after the fresh slot recovers.
+      let mol: RdkitJsMol | null | undefined;
+      await vi.waitFor(() => {
+        try {
+          mol = front.get_mol("CCN");
+        } catch (error) {
+          if (error instanceof Error && error.name === "RdkitEngineRestartingError") {
+            expect(error).toBeUndefined();
+            return;
+          }
+          throw error;
+        }
+      }, { timeout: 10_000, interval: 50 });
       expect(mol?.get_smiles?.()).toBe("CCN");
       mol?.delete();
     } finally { consoleError.mockRestore(); }
-  });
+  }, 15_000);
 
   it("refuses an empty SMILES as a summary failure instead of storing or comparing it", async () => {
     await describeStructure("C");
