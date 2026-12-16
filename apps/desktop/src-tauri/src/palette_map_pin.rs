@@ -237,6 +237,35 @@ struct ExpiredPin {
     left: Option<SupersededTarget>,
 }
 
+impl ExpiredPin {
+    /// Whether a content fit with no live pin made this record ([`MapPins::fit_moved_unpinned`])
+    /// within the last [`EXPIRED_PIN_MEMORY`]. That deadline is never extended.
+    fn fit_live(&self, now: Instant) -> bool {
+        self.left.is_some() && now.saturating_duration_since(self.at) < EXPIRED_PIN_MEMORY
+    }
+
+    /// Whether `position` is at the spot the fit left: within the rounding slack, and nearer it
+    /// than the target when it is near both (a fit that moved the palette by a pixel or two).
+    fn at_left(&self, position: Pixels) -> bool {
+        self.left.as_ref().is_some_and(|left| {
+            near(position, left.position)
+                && (!near(position, self.position)
+                    || distance(position, left.position) < distance(position, self.position))
+        })
+    }
+
+    /// Whether `position` measured at `size` is a late report of the frame the fit replaced: at
+    /// the spot it left, with the frame it had there, within the fit's memory.
+    fn left_report(&self, position: Pixels, size: Pixels, now: Instant) -> bool {
+        self.fit_live(now)
+            && self.at_left(position)
+            && self
+                .left
+                .as_ref()
+                .is_some_and(|left| left.sizes.contains(&size))
+    }
+}
+
 /// Where a reported position lies relative to a pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spot {
@@ -509,7 +538,10 @@ impl MapPins {
     /// and a fresh [`EXPIRED_PIN_MEMORY`], or is created if it is gone. A Moved event at the new
     /// target's predicted clamp is then a late clamp ([`MovedDecision::LateClamp`]), and one at
     /// `left` measured at `left_size` (when that differs from `size`) within the memory is a late
-    /// report of the frame the fit replaced: neither is saved. This only decides what is saved; it moves nothing and starts no
+    /// report of the frame the fit replaced: neither is saved. Until that memory ends, a report at
+    /// the new target does not end the record (the window manager may push the frame again), and a
+    /// hide or close of a palette at the spot it left, or at the target's clamp, keeps the target
+    /// ([`Self::keeps_position`]). This only decides what is saved; it moves nothing and starts no
     /// pin.
     pub(crate) fn fit_moved_unpinned(
         &mut self,
@@ -521,7 +553,8 @@ impl MapPins {
         now: Instant,
     ) {
         self.prune(now);
-        if self.pins.contains_key(label) || near(left, position) {
+        // Exactly: a fit that moves the palette by a pixel or two still replaces its frame.
+        if self.pins.contains_key(label) || left == position {
             return;
         }
         self.expired.insert(
@@ -589,19 +622,29 @@ impl MapPins {
     /// is still recognized after a content fit has resized it. With no live pin but a held late
     /// clamp, a record is kept only when `kept` is exactly the expired target (what
     /// [`Self::position_to_keep`] returns when it keeps it), with the held clamp and the frame sizes
-    /// that predicted it; any other `kept` leaves no record.
+    /// that predicted it; any other `kept` leaves no record. A record of a content fit with no live
+    /// pin ([`Self::fit_moved_unpinned`]) is closed the same way, with the spot the fit left as its
+    /// held position when no clamp was held.
     pub(crate) fn close(&mut self, label: &str, kept: Option<(i32, i32)>) {
         let expired = self.expired.remove(label);
         let pin = self.pins.remove(label);
         if pin.is_none() {
-            if let Some(record) = expired.filter(|record| record.held.is_some()) {
+            // The caller judged a record of a content fit with no live pin as it began the close
+            // ([`Self::keeps_position`]); it is kept like a held late clamp.
+            if let Some(record) =
+                expired.filter(|record| record.held.is_some() || record.left.is_some())
+            {
                 if kept == Some(record.position) {
+                    // A hidden window still at the spot the fit left reopens at the target too.
+                    let held = record
+                        .held
+                        .or_else(|| record.left.as_ref().map(|left| left.position));
                     self.closed.insert(
                         label.to_string(),
                         ClosedPin {
                             position: record.position,
                             sizes: record.sizes,
-                            held: record.held,
+                            held,
                         },
                     );
                 } else {
@@ -675,7 +718,11 @@ impl MapPins {
     /// With no live pin but a held late clamp ([`MovedDecision::LateClamp`]), the expired target
     /// wins when `live` is unknown, or within the rounding slack of the held clamp and (given a
     /// `layout`) the target's title is reachable; with no `layout`, the coordinates alone decide.
-    /// Anything else keeps `live`. The record is not changed.
+    /// Within the memory of a content fit with no live pin ([`Self::fit_moved_unpinned`]), the
+    /// fit's target also wins when `live` is unknown, at the spot the fit left measured at the frame
+    /// it had there, or at the target's predicted clamp with its title reachable; with no `layout`,
+    /// at the spot it left by its coordinates alone. Anything else keeps `live`. The record is not
+    /// changed.
     pub(crate) fn position_to_keep(
         &mut self,
         label: &str,
@@ -685,17 +732,30 @@ impl MapPins {
     ) -> Option<(i32, i32)> {
         self.prune(now);
         let Some(pin) = self.pins.get(label) else {
-            let Some((target, held)) = self
-                .expired
-                .get(label)
-                .and_then(|record| record.held.map(|held| (record.position, held)))
-            else {
+            let Some(record) = self.expired.get(label) else {
                 return live;
             };
-            let keep_target = live.is_none_or(|live| {
-                near(live, held) && layout.is_none_or(|layout| (layout.title_reachable)(target))
+            let target = record.position;
+            let reachable = |layout: &Layout<'_>| (layout.title_reachable)(target);
+            let keep_held = record.held.is_some_and(|held| {
+                live.is_none_or(|live| near(live, held) && layout.is_none_or(reachable))
             });
-            return if keep_target { Some(target) } else { live };
+            let keep_fit = record.fit_live(now)
+                && live.is_none_or(|live| match layout {
+                    Some(layout) => {
+                        record.left_report(live, layout.size, now)
+                            || (std::iter::once(layout.size)
+                                .chain(record.sizes.iter().copied())
+                                .any(|size| is_clamp_of(target, size, live, layout.work_areas))
+                                && reachable(layout))
+                    }
+                    None => record.at_left(live),
+                });
+            return if keep_held || keep_fit {
+                Some(target)
+            } else {
+                live
+            };
         };
         match (live, layout) {
             (Some(live), Some(layout)) => {
@@ -801,14 +861,16 @@ impl MapPins {
     }
 
     /// Whether a hide or close of `label` must judge its live frame with [`Self::position_to_keep`]:
-    /// it has a live pin, or it holds a late clamp ([`MovedDecision::LateClamp`]).
+    /// it has a live pin, it holds a late clamp ([`MovedDecision::LateClamp`]), or a content fit
+    /// with no live pin moved it within the last [`EXPIRED_PIN_MEMORY`]
+    /// ([`Self::fit_moved_unpinned`]).
     pub(crate) fn keeps_position(&mut self, label: &str, now: Instant) -> bool {
         self.prune(now);
         self.pins.contains_key(label)
             || self
                 .expired
                 .get(label)
-                .is_some_and(|record| record.held.is_some())
+                .is_some_and(|record| record.held.is_some() || record.fit_live(now))
     }
 
     /// A Moved event of `label` at `position`, judged against its live pin, or with none against
@@ -886,7 +948,10 @@ impl MapPins {
     /// frame the target had, is held when the target's title is reachable; anything else keeps
     /// the record only at the target. Within [`EXPIRED_PIN_MEMORY`] of a content fit that moved the
     /// palette with no live pin, a report at the spot the fit left, measured at the frame it had
-    /// there, is a late report of that frame: it is not saved and changes nothing.
+    /// there, is a late report of that frame: it is not saved and changes nothing. For such a
+    /// record a report at the target (the fit's move landing after the window manager pushed the
+    /// new frame) lets go of the held clamp but keeps the record until that memory ends, never
+    /// longer, so a push that follows is held again.
     fn moved_after_expiry(
         &mut self,
         label: &str,
@@ -898,19 +963,18 @@ impl MapPins {
             return MovedDecision::Unpinned;
         };
         let target = record.position;
-        let left_report = record.left.as_ref().is_some_and(|left| {
-            near(position, left.position)
-                && left.sizes.contains(&layout.size)
-                && now.saturating_duration_since(record.at) < EXPIRED_PIN_MEMORY
-        });
-        if left_report {
+        if record.left_report(position, layout.size, now) {
             return MovedDecision::LateClamp(target);
         }
         if let Some(held) = record.held {
             if near(position, held) && (layout.title_reachable)(target) {
                 return MovedDecision::LateClamp(target);
             }
-            self.expired.remove(label);
+            if record.fit_live(now) && near(position, target) && !record.at_left(position) {
+                record.held = None;
+            } else {
+                self.expired.remove(label);
+            }
             return MovedDecision::Unpinned;
         }
         let clamp = std::iter::once(layout.size)
@@ -1318,12 +1382,77 @@ mod tests {
             MovedDecision::LateClamp((-279, 315))
         );
         assert_eq!(pins.target(MAIN, now), None);
-        assert!(!pins.keeps_position(MAIN, now));
+        // A hide or close in the memory keeps the target (the palette may still be at that spot).
+        assert!(pins.keeps_position(MAIN, now));
         // ... until the memory ends.
         let later = now + EXPIRED_PIN_MEMORY;
+        assert!(!pins.keeps_position(MAIN, later));
         assert_eq!(
             pins.moved(MAIN, (0, 315), &layout(MAIN_SIZE), later),
             MovedDecision::Unpinned
+        );
+    }
+
+    #[test]
+    fn a_content_fit_that_moves_a_pixel_or_two_with_no_live_pin_is_recorded() {
+        let now = Instant::now();
+        let fitted = (1200, 80);
+        let layout = |size| Layout {
+            size,
+            work_areas: &SCREEN,
+            title_reachable: &reachable,
+        };
+        let fit = || {
+            let mut pins = MapPins::default();
+            pins.fit_moved_unpinned(
+                MAIN,
+                (450, 315),
+                Some(MAIN_SIZE),
+                (449, 315),
+                Some(fitted),
+                now,
+            );
+            pins
+        };
+        // A late report of the old frame at the spot the fit left is withheld, even when it is
+        // also within the target's rounding slack, as long as it is nearer the spot it left.
+        for at in [(450, 315), (451, 315)] {
+            let mut pins = fit();
+            assert_eq!(
+                pins.moved(MAIN, at, &layout(MAIN_SIZE), now),
+                MovedDecision::LateClamp((449, 315))
+            );
+            assert!(pins.keeps_position(MAIN, now));
+            assert_eq!(
+                pins.position_to_keep(MAIN, Some(at), Some(&layout(MAIN_SIZE)), now),
+                Some((449, 315))
+            );
+        }
+        // Nearer the target, it is the target.
+        let mut pins = fit();
+        assert_eq!(
+            pins.moved(MAIN, (448, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(
+            pins.position_to_keep(MAIN, Some((448, 315)), Some(&layout(MAIN_SIZE)), now),
+            Some((448, 315))
+        );
+        // The fit's move landing is saved as usual and leaves the record.
+        let mut pins = fit();
+        assert_eq!(
+            pins.moved(MAIN, (449, 315), &layout(fitted), now),
+            MovedDecision::Unpinned
+        );
+        assert_eq!(
+            pins.moved(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            MovedDecision::LateClamp((449, 315))
+        );
+        // Nothing moves and no pin starts.
+        assert_eq!(pins.target(MAIN, now), None);
+        assert_eq!(
+            pins.correction_due(MAIN, (450, 315), &layout(MAIN_SIZE), now),
+            None
         );
     }
 
