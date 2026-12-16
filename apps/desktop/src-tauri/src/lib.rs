@@ -1816,6 +1816,8 @@ pub fn run() {
                 palette_map_pin::with_pins(|pins| pins.forget(window.label()));
                 // Nor its tooltip: GTK only drops a destroyed parent (the tooltip is not
                 // destroy-with-parent), so on Linux X11 it would stay up, unparented.
+                #[cfg(target_os = "linux")]
+                if utility_window::map_replaces_position(app) {
                 let owns_tooltip = toolset_tooltip_owned_by(
                     TOOLSET_TOOLTIP_OWNER
                         .lock()
@@ -1825,6 +1827,7 @@ pub fn run() {
                 );
                 if owns_tooltip {
                     let _ = hide_toolset_tooltip(app);
+                }
                 }
             }
 
@@ -21081,9 +21084,13 @@ mod tests {
             .find("// A destroyed palette's pin must not outlive it")
             .unwrap()..];
         let handler = &handler[..handler.find("if utility_windows_suspended()").unwrap()];
+        let gate = handler
+            .find("#[cfg(target_os = \"linux\")]\n                if utility_window::map_replaces_position(app) {")
+            .unwrap();
         let owned = handler
             .find("let owns_tooltip = toolset_tooltip_owned_by(")
             .unwrap();
+        expect_true(gate < owned);
         expect_true(owned < handler.find("hide_toolset_tooltip(app)").unwrap());
     }
 
