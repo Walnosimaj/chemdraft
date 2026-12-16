@@ -272,8 +272,15 @@ export function PaletteWindow({
   useEffect(() => {
     if (platform !== "linux") return;
     const forget = () => { openingDrawRatioRef.current = undefined; };
+    // The scale can change while the palette is hidden, with no resize; a resizable palette never
+    // runs the fit, which measures again on show, so a kept reading is dropped on show too.
+    const forgetOnShow = () => { if (document.visibilityState === "visible") forget(); };
     window.addEventListener("resize", forget);
-    return () => window.removeEventListener("resize", forget);
+    document.addEventListener("visibilitychange", forgetOnShow);
+    return () => {
+      window.removeEventListener("resize", forget);
+      document.removeEventListener("visibilitychange", forgetOnShow);
+    };
   }, [platform]);
   const compoundLayoutSettings = useCompoundLayoutSettings();
   const compoundLayoutsEnabled = compoundLayoutSettings.enabled;
@@ -726,11 +733,17 @@ export function PaletteWindow({
       if (disposed) return accepted;
       if (!drawRatioNeedsConfirmation(platform, accepted, first)) {
         if (first.ratio !== undefined) drawRatioSettledRef.current = true;
+        // A reading that measured nothing cannot say a ratio measured before still holds (after a
+        // scale change while hidden it is the only reading the show takes, and no resize follows):
+        // measure again. Where no reading has ever measured one, nothing changes.
+        else if (drawRatioSettledRef.current) ratioInconclusive = true;
         return accepted;
       }
       await new Promise(resolve => window.setTimeout(resolve, PALETTE_FIT_SETTLE_MS));
       if (disposed) return accepted;
       const second = await readPaletteDrawRatio();
+      // A restarted effect has measured for itself by now: this older reading must not overwrite it.
+      if (disposed) return accepted;
       const confirmed = confirmedDrawRatio(platform, accepted, first, second);
       linuxPixelRatioRef.current = confirmed;
       // Settled when the second reading itself gives the ratio kept. A refused change keeps the

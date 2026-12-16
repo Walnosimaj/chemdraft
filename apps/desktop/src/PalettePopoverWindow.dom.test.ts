@@ -790,15 +790,31 @@ describe("Linux popovers at a fractional scale", () => {
     expect(vi.mocked(requestToolsetPopoverContent).mock.calls.length).toBe(asked + 1);
     // Sizing the hidden placeholder shows nothing; only the opening's sizes count here.
     vi.mocked(setCurrentWindowLogicalSize).mockClear();
+    vi.mocked(setCurrentWindowLogicalPosition).mockClear();
+    // Hold both writes, so the reveal is checked against their completion, not their start.
+    const heldSizes: Array<() => void> = [];
+    const heldPositions: Array<() => void> = [];
+    vi.mocked(setCurrentWindowLogicalSize).mockImplementationOnce(() => new Promise<void>(resolve => { heldSizes.push(resolve); }));
+    vi.mocked(setCurrentWindowLogicalPosition).mockImplementationOnce(() => new Promise<void>(resolve => { heldPositions.push(resolve); }));
     const swatch = { left: 400, top: 100, right: 433, bottom: 133 };
     await act(async () => bridge.content!({ toolsetId: "core.art", kind: "artColor", openedAt: 1, generation: 1,
       anchor: { x: 400, y: 139, flipY: 94, rect: swatch, linuxContentScale: 1.5 } } as ToolsetPopoverContentPayload));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    // Not revealed while the size write is pending, even once any position write already started
+    // has completed.
+    expect(heldSizes).toHaveLength(1);
+    await act(async () => { for (const resolve of heldPositions.splice(0)) resolve(); await vi.advanceTimersByTimeAsync(0); });
+    expect(showCurrentToolsetPopoverWindow).not.toHaveBeenCalled();
+    await act(async () => { heldSizes.shift()!(); await vi.advanceTimersByTimeAsync(0); });
+    // Sized, but not revealed while the position write is pending.
+    expect(heldPositions).toHaveLength(1);
+    expect(showCurrentToolsetPopoverWindow).not.toHaveBeenCalled();
+    await act(async () => { heldPositions.shift()!(); await vi.advanceTimersByTimeAsync(0); });
+    // Revealed exactly once, after both writes completed.
     expect(showCurrentToolsetPopoverWindow).toHaveBeenCalledOnce();
+    expect(heldSizes).toEqual([]);
+    expect(heldPositions).toEqual([]);
     expect(sizes()).toEqual([{ width: 465, height: 330 }]);
-    const show = vi.mocked(showCurrentToolsetPopoverWindow).mock.invocationCallOrder[0]!;
-    expect(vi.mocked(setCurrentWindowLogicalSize).mock.invocationCallOrder[0]!).toBeLessThan(show);
-    expect(vi.mocked(setCurrentWindowLogicalPosition).mock.invocationCallOrder[0]!).toBeLessThan(show);
     expect(positions()).toEqual([{ x: 400, y: 139 }]);
     // Nothing more from the safety net once the content is in.
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
