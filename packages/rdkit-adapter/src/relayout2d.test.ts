@@ -17,6 +17,20 @@ function identity(input: string) {
 }
 
 describe("RDKit identity-preserving molfile re-layout (real WASM)", () => {
+  it.each([["the source", 1], ["the read-back", 2]])("refuses when %s canonical SMILES is empty, even if both are", (_label, emptyFrom) => {
+    const input = molfile("CCO");
+    let parses = 0;
+    const engine = Object.create(rdkit) as RdkitMinimalModule;
+    engine.get_mol = (text, options) => {
+      const mol = rdkit.get_mol(text, options);
+      if (mol && ++parses >= emptyFrom) mol.get_smiles = () => "";
+      return mol;
+    };
+    expect(() => relayoutMolfile2DWithRdkit(input, engine, false)).toThrow(RdkitRelayoutIdentityError);
+    expect(() => relayoutMolfile2DWithRdkit(input, engine, false)).toThrow(/could not be computed/);
+  });
+
+
   it.each([true, false])("keeps explicit hydrogens, atom order, isotopes and charges (CoordGen=%s)", useCoordGen => {
     const input = molfile("[H][13C]([H])([2H])[C@H](F)[NH2+]CC(=O)[O-]");
     const output = relayoutMolfile2DWithRdkit(input, rdkit, useCoordGen);

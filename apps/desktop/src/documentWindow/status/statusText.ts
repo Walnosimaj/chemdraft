@@ -7,6 +7,7 @@ import { electronMarkStyleCommands, objectWaveForCommand } from "../../commands"
 import { drawingToolStatusLabel } from "../../drawingTools";
 import type { GraphicStylePaintTarget, NativeElectronMarkSpec } from "../../documentWorkflow";
 import { findDocumentObject } from "../documentLookup";
+import { withoutRawEngineWording } from "../../engineFailureStatus";
 import type { PathArtDrawKind } from "../types/gestureStateTypes";
 
 export function selectToolStatusLabel(): string {
@@ -58,7 +59,9 @@ export function formatAnalysisRunStatus(run: AnalysisRun): string {
   const declined = run.results.filter((result) => result.status === "unsupported").length;
   const inapplicable = run.results.filter((result) => result.status === "not-applicable").length;
   if (computed === 0) {
-    return run.warnings[0]?.message ?? "Analysis produced no results";
+    // The run's own warning can carry what a worker caught (the engine's raw wording included).
+    const first = run.warnings[0]?.message;
+    return first === undefined ? "Analysis produced no results" : withoutRawEngineWording(first);
   }
   const parts = [`${computed} propert${computed === 1 ? "y" : "ies"}`];
   if (declined > 0) parts.push(`${declined} declined`);
@@ -122,7 +125,22 @@ export function electronMarkSpecStatusNoun(spec: NativeElectronMarkSpec, placedC
 
 export function formatValidationFailure(analysis: StructureAnalysisResult): string {
   const firstError = analysis.validation.errors[0] ?? analysis.validation.warnings[0];
-  return firstError ? `Validation unavailable: ${firstError.message}` : "Validation unavailable";
+  return firstError ? `Validation unavailable: ${withoutRawEngineWording(firstError.message)}` : "Validation unavailable";
+}
+
+/**
+ * The Validation Result for a structure the engine never finished checking (the engine failed, could
+ * not load, or refused the structure for size). Never "Invalid" and no numbers: nothing was computed for
+ * this structure, and an earlier molecule's formula or masses must not stand in for it.
+ */
+export function validationNotCheckedReport(reason: string): PluginPanelReport {
+  return {
+    title: "Validation Result",
+    sections: [
+      { kind: "keyValue", title: "Selected structure", rows: [{ label: "Status", value: "Not checked" }] },
+      { kind: "text", body: `This structure was not checked. ${reason}` }
+    ]
+  };
 }
 
 /** Host-owned presentation of the adapter result; no chemistry is derived at this UI boundary. */
@@ -164,7 +182,7 @@ export function validationResultReport(analysis: StructureAnalysisResult): Plugi
               kind: "table" as const,
               title: "Warnings and errors",
               columns: ["Severity", "Code", "Message"],
-              rows: notices.map((notice) => [notice.severity, notice.code, notice.message])
+              rows: notices.map((notice) => [notice.severity, notice.code, withoutRawEngineWording(notice.message)])
             }
           ]
         : [{ kind: "text" as const, body: "No validation warnings or errors were reported." }])

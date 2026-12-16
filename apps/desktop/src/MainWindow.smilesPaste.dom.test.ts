@@ -11,6 +11,7 @@ import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { MainWindow } from "./MainWindow";
 import { createPhase4Document, pastedStructureDepictionFromMolfile } from "./documentWorkflow";
 import * as depictionClient from "./depiction2d/client";
+import { depictInWorker } from "./depiction2d/depict";
 import * as smilesIdentity from "./smilesPasteIdentity";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { inspectStructureOffThread } from "./depiction2d/identityClient";
@@ -151,6 +152,22 @@ describe("MainWindow SMILES paste", () => {
       expect(container.querySelectorAll(".molecule-object")).toHaveLength(0);
       expect(container.querySelectorAll(".text-object")).toHaveLength(1);
     });
+
+  it("pastes through the OpenChemLib fallback when the engine does not load and never says nothing was changed", async () => {
+    // The depiction worker's own fallback path, with the loader's raw WebAssembly text as the load failure.
+    const rawLoadFailure = "WebAssembly.instantiate(): expected magic word 00 61 73 6d, found 3c 21 44 4f @+0";
+    vi.spyOn(depictionClient, "depictSmilesOffThread").mockImplementation((smiles, options) =>
+      depictInWorker(smiles, generateSmiles2DMolfile, () => {}, { ...options, rdkitLoadFailure: rawLoadFailure }));
+
+    const status = await paste("CCCCO", "text/plain", "Pasted SMILES structure");
+
+    expect(status).toContain("Pasted SMILES structure — 5 atoms");
+    expect(status).toContain("RDKit failed to load; used OpenChemLib fallback.");
+    expect(status).not.toMatch(/WebAssembly|magic word|\[object/);
+    expect(status).not.toMatch(/Nothing was changed/i);
+    const after = getAssistantHistoryPort().read("initial")!;
+    expect(after.pages[0]!.objects.filter(object => object.type === "molecule")).toHaveLength(1);
+  });
 
   it("inserts into the current document after an edit while identity verification waits", async () => {
     let release!: () => void;

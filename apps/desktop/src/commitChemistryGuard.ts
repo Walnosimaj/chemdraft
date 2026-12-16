@@ -172,6 +172,15 @@ export function marksFollowAtoms(policy: CommitChemistryPolicy | undefined): boo
 }
 
 /**
+ * Whether the commit funnel moves the marks of an atom that gained a bond clear of the new
+ * structure (`clearElectronMarksOfNewBonds`): structure edits only (`structureEditChemistry`).
+ * Plugin and assistant writes, label edits and every other commit are left as they were.
+ */
+export function marksClearNewBonds(policy: CommitChemistryPolicy | undefined): boolean {
+  return policy?.kind === "preserve" && policy.structureEdit === true;
+}
+
+/**
  * A move or selection transform (align, rotate, nudge, a drag…). Owner ruling 2026-11-21 (charge
  * always follows): marks move with their atoms, so a move preserves every molecule's chemistry,
  * moved or not, with no exempt atom. Only the marks the transform itself reports it moved without

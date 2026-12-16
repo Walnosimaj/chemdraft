@@ -70,6 +70,8 @@ export function relayoutMolfile2DWithRdkit(
     const before = atomIdentity(source);
     if (before.length !== inputAtoms.length) throw new RdkitRelayoutIdentityError("parsing changed the atom count.");
     const identityBefore = source.get_smiles();
+    // An empty identity is a failure, never a value: two empty strings would otherwise compare equal.
+    if (!identityBefore) throw new RdkitRelayoutIdentityError("the canonical isomeric SMILES could not be computed.");
     if (useCoordGen && !coordGenWithinSizeGuard(source)) throw new Error("RDKit CoordGen skipped: structure exceeds the size guard.");
     if (!source.set_new_coords(useCoordGen)) throw new Error("RDKit could not generate 2D coordinates for the structure.");
     let output = source.get_molblock();
@@ -104,7 +106,9 @@ export function relayoutMolfile2DWithRdkit(
           JSON.stringify(before) !== JSON.stringify(after)) {
         throw new RdkitRelayoutIdentityError("atom count, elements, charges, isotopes or atom order changed.");
       }
-      if (identityBefore !== readBack.get_smiles?.()) throw new RdkitRelayoutIdentityError("canonical isomeric SMILES changed.");
+      const identityAfter = readBack.get_smiles?.();
+      if (!identityAfter) throw new RdkitRelayoutIdentityError("the read-back canonical isomeric SMILES could not be computed.");
+      if (identityBefore !== identityAfter) throw new RdkitRelayoutIdentityError("canonical isomeric SMILES changed.");
       return {
         molfile: output,
         // No y reflection here: both adapters return the molfile's y-UP coordinates. The host

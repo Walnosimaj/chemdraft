@@ -1,6 +1,6 @@
 import { bondDrawingToolCommandId } from "./bondToolCommands";
 import { canvasFontFallback } from "./canvasHandwritingFont";
-import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
+import { electronMarksClearingNewNeighbors, lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
@@ -50,7 +50,7 @@ import { separateProjectedStereoLigands, serializeSpin3dMolfile, type Spin3dSter
 import { projectPoint } from "./interaction/rotation3d";
 import { pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadDrawingSettings } from "./drawingSettings";
-import { marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
+import { marksClearNewBonds, marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
 import type { storedCoordinatesMatchStereo } from "@chemdraft/ocl-adapter";
 import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
 import { CLEAN_UP_STEREO_READER_UNAVAILABLE, CleanUpStereoEngineTimeoutError, cleanUpDrawingMayCarryStereo, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
@@ -269,6 +269,7 @@ import {
   type LayoutDefects
 } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
+import { engineFailureSentence } from "./engineFailureStatus";
 import {
   extractRxnMolfileBlocks,
   findSingleReadableSdRecord,
@@ -6289,6 +6290,14 @@ const molPaste3dMismatch = molPaste3dPrefix + "the drawing does not match the so
 const molPaste3dWaiting = "3D MOL paste is waiting for the chemistry engine to load. Paste again in a moment.";
 const molPaste3dLoadFailed = molPaste3dPrefix + "the chemistry engine could not load. Paste again to retry.";
 const molPaste3dReadOptions = JSON.stringify({ removeHs: false });
+/** An engine failure during the paste's checks: the engine's plain sentence, never a fault of the source. */
+const molPaste3dEngineStopped = "3D MOL paste stopped: ";
+
+/** A message this paste shows as its status (a refusal, the engine loading, or the engine failing). */
+function isMolPaste3dMessage(error: unknown): error is Error {
+  return error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix) ||
+    error.message.startsWith(molPaste3dEngineStopped));
+}
 
 type MolPasteTable = ReturnType<typeof readMolfilePasteTable>;
 type MolPasteRdkit = typeof import("@chemdraft/rdkit-adapter");
@@ -6364,7 +6373,10 @@ function withMolPasteRead<T>(rdkit: RdkitMinimalModule, text: string, status: st
     if (!mol) throw new Error(status);
     return read(mol);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(molPaste3dPrefix)) throw error;
+    if (isMolPaste3dMessage(error)) throw error;
+    // The engine failing (or restarting) says nothing about the pasted structure.
+    const engineSentence = engineFailureSentence(error);
+    if (engineSentence) throw new Error(molPaste3dEngineStopped + engineSentence, { cause: error });
     throw new Error(status);
   } finally {
     mol?.delete();
@@ -6624,8 +6636,7 @@ function createClipboardMolfileMolecule(document: ChemDraftDocument, point: Page
   try {
     graph = parseMolfileGraph(text, { includeZ: depth });
   } catch (error) {
-    if (!depth || (error instanceof Error && error.message.startsWith(molPaste3dPrefix)) ||
-      isMolPasteUnrepresentableFeatureError(error)) throw error;
+    if (!depth || isMolPaste3dMessage(error) || isMolPasteUnrepresentableFeatureError(error)) throw error;
     throw new Error(table.unreadRecords ? molPaste3dSkipped : molPaste3dUnverifiable);
   }
   if (!depth) return createNativeMolfileMolecule(document, point, text, format, graph);
@@ -6771,7 +6782,7 @@ export function applyClipboardPastePayload(
       };
     };
     const molfile3dResult = (error: unknown): ClipboardPasteResult | undefined =>
-      error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix))
+      isMolPaste3dMessage(error)
         ? {
           document, kind: payload.kind, status: error.message,
           warnings: [...payload.warnings, { code: "clipboard.molfile_3d_paste", message: error.message }]
@@ -9623,6 +9634,262 @@ export function applySingleBondToolAtNativeAtom(
   return nativeSingleBondHotkeyAtAtomTarget(document, target, plan).document;
 }
 
+export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number], molecule: MoleculeObject, next: MoleculeObject, atomId: string): DocumentPatch[] {
+  const owners = committedElectronMarkAssignments(page).anchorByMarkId;
+  if (!owners.size) return [];
+  const owned = new Set([...owners].filter(([, owner]) => owner?.objectId === molecule.id && owner.atomId === atomId).map(([id]) => id));
+  const nextPage = { ...page, objects: page.objects.map(object => object.id === molecule.id ? next : object) };
+  const moved = electronMarksClearingNewNeighbors(molecule, next, atomId, page.objects, page.width, page.height, owned);
+  const movedById = new Map(moved.map(mark => [mark.id, mark]));
+  const finalPage = { ...nextPage, objects: nextPage.objects.map(object => movedById.get(object.id) ?? object) };
+  const afterOwners = committedElectronMarkAssignments(finalPage).anchorByMarkId;
+  const patches: DocumentPatch[] = [];
+  for (const object of page.objects) {
+    if (object.type !== "electron-mark" || !owners.has(object.id)) continue;
+    const beforeOwner = owners.get(object.id), afterOwner = afterOwners.get(object.id);
+    const mark = movedById.get(object.id);
+    const changedOwner = beforeOwner?.objectId !== afterOwner?.objectId || beforeOwner?.atomId !== afterOwner?.atomId;
+    if (!mark && !changedOwner) continue;
+    // A moved mark that does not clearly resolve to its atom comes back with that atom stored.
+    const pinnedByMove = mark?.atomAssociation === "explicit" && mark.anchor.kind === "atom" && !changedOwner &&
+      (object.atomAssociation !== "explicit" || JSON.stringify(object.anchor) !== JSON.stringify(mark.anchor));
+    patches.push({ op: "updateObject", objectId: object.id, changes: {
+      ...(mark ? { x: mark.x, y: mark.y, rotation: mark.rotation } : {}),
+      ...(pinnedByMove ? { anchor: mark.anchor, atomAssociation: "explicit" as const } : {}),
+      ...(changedOwner ? { anchor: beforeOwner
+        ? { kind: "atom" as const, objectId: beforeOwner.objectId, atomId: beforeOwner.atomId }
+        : { kind: "point" as const, point: nativeChargeMarkCenter(object) }, atomAssociation: "explicit" as const } : {})
+    } });
+  }
+  return patches;
+}
+
+type MarkOwner = { objectId: string; atomId: string };
+
+const markOwnerKey = (owner: MarkOwner) => `${owner.objectId}\u0000${owner.atomId}`;
+const bondEndsKey = (a: string, b: string) => a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+
+/**
+ * The commit step of every structure edit (`structureEditChemistry`: a bond, chain, ring or
+ * template drawn onto existing atoms, by click, drag or hotkey). Compares the document before the
+ * edit with the edit's result and, for every atom that existed before and gained a bond, moves the
+ * marks it owns clear of the new atoms, labels and bonds and out of any ring a new bond closed
+ * (`electronMarksClearingNewNeighbors`). Both ends of a bond joining two existing atoms count.
+ *
+ * Atoms are paired by id. A molecule the edit absorbed (a bond drawn to another molecule re-mints
+ * its atom ids) is paired from the merge's own order (`absorbedMoleculeAtomPairing`), never by page
+ * position: a stored rotation moves the absorbed atoms, and a symmetric molecule would match the
+ * wrong ones. A molecule whose pairing does not agree in full leaves its marks exactly as the edit
+ * left them. On a page where an atom gained a bond, every mark keeps the owner it had before (or
+ * keeps floating): an association the new geometry would change is pinned back.
+ *
+ * Pure, and idempotent from the same `before`: applied to its own result it changes nothing (the
+ * template route prepares one commit twice). A mark that is already clear is never touched. Its
+ * cost grows with the size of the page's molecules, not with its square.
+ */
+export function clearElectronMarksOfNewBonds(before: ChemDraftDocument, after: ChemDraftDocument): ChemDraftDocument {
+  if (before === after || before.pages === after.pages) return after;
+  let changed = false;
+  const pages = after.pages.map(nextPage => {
+    const page = before.pages.find(candidate => candidate.id === nextPage.id);
+    if (!page) return nextPage;
+    const cleared = electronMarksClearedOfNewBondsOnPage(page, nextPage);
+    if (cleared !== nextPage) changed = true;
+    return cleared;
+  });
+  return changed ? { ...after, pages } : after;
+}
+
+/** `clearElectronMarksOfNewBonds` only under a structure-edit policy; every other commit is returned as it is. */
+export function clearElectronMarksOfNewBondsForCommit(
+  before: ChemDraftDocument, after: ChemDraftDocument, policy: CommitChemistryPolicy | undefined
+): ChemDraftDocument {
+  return marksClearNewBonds(policy) ? clearElectronMarksOfNewBonds(before, after) : after;
+}
+
+/**
+ * Old atom id -> new atom id for a molecule a merge absorbed into `host`, or undefined.
+ * `mergeNativeMoleculeObjects` keeps the host's atoms and appends the absorbed atoms after them, in
+ * their order, on fresh ids, and their bonds with them; joining the two adds one bond and no atom.
+ * So the host's new atoms (`newAtoms`, those not in the host before, in order) are the absorbed
+ * atoms, in order. The pairing is accepted only when the whole molecule agrees: as many new atoms
+ * as it had, each with its element and isotope, and the bonds among them exactly its bonds, each
+ * joining the paired atoms with the same order. The edit's own remap of a mark anchor wins: an
+ * anchor it moved onto the host that names another atom than the pairing rejects the pairing.
+ */
+function absorbedMoleculeAtomPairing(
+  absorbed: MoleculeObject, host: MoleculeObject, newAtoms: readonly MoleculeAtom[],
+  page: DocumentPage, nextMarks: ReadonlyMap<string, ElectronMarkObject>
+): Map<string, string> | undefined {
+  if (newAtoms.length !== absorbed.atoms.length) return undefined;
+  const pairing = new Map<string, string>();
+  for (let index = 0; index < newAtoms.length; index += 1) {
+    const was = absorbed.atoms[index]!, now = newAtoms[index]!;
+    if (was.element !== now.element || was.isotope !== now.isotope || pairing.has(was.id)) return undefined;
+    pairing.set(was.id, now.id);
+  }
+  const paired = new Set(pairing.values());
+  const bondsBetween = new Map<string, MoleculeBond>();
+  let count = 0;
+  for (const bond of host.bonds) {
+    if (!paired.has(bond.fromAtomId) || !paired.has(bond.toAtomId)) continue;
+    count += 1;
+    bondsBetween.set(bondEndsKey(bond.fromAtomId, bond.toAtomId), bond);
+  }
+  if (count !== absorbed.bonds.length || bondsBetween.size !== count) return undefined;
+  for (const bond of absorbed.bonds) {
+    const from = pairing.get(bond.fromAtomId), to = pairing.get(bond.toAtomId);
+    const now = from !== undefined && to !== undefined ? bondsBetween.get(bondEndsKey(from, to)) : undefined;
+    if (!now || now.order !== bond.order) return undefined;
+  }
+  for (const object of page.objects) {
+    if (object.type !== "electron-mark" || object.anchor.objectId !== absorbed.id || object.anchor.atomId === undefined) continue;
+    const anchor = nextMarks.get(object.id)?.anchor;
+    if (!anchor || anchor.objectId === absorbed.id) continue;
+    if (anchor.objectId !== host.id || anchor.atomId !== pairing.get(object.anchor.atomId)) return undefined;
+  }
+  return pairing;
+}
+
+function electronMarksClearedOfNewBondsOnPage(page: DocumentPage, nextPage: DocumentPage): DocumentPage {
+  // A drag frame or commit without marks on the page costs nothing more.
+  if (nextPage.objects === page.objects || !page.objects.some(object => object.type === "electron-mark") ||
+    !nextPage.objects.some(object => object.type === "electron-mark")) return nextPage;
+  const firstMolecules = (objects: readonly DocumentObject[]) => {
+    const molecules = new Map<string, MoleculeObject>();
+    for (const object of objects) if (object.type === "molecule" && !molecules.has(object.id)) molecules.set(object.id, object);
+    return molecules;
+  };
+  const beforeMolecules = firstMolecules(page.objects), afterMolecules = firstMolecules(nextPage.objects);
+  const grown = [...afterMolecules.values()].filter(molecule => beforeMolecules.get(molecule.id) !== molecule);
+  if (!grown.length) return nextPage;
+  const absorbed = [...beforeMolecules.values()].filter(molecule => !afterMolecules.has(molecule.id));
+  const sameOwner = (a: MarkOwner | null | undefined, b: MarkOwner | null | undefined) =>
+    (a ?? undefined)?.objectId === (b ?? undefined)?.objectId && (a ?? undefined)?.atomId === (b ?? undefined)?.atomId;
+  const beforeOwners = committedElectronMarkAssignments(page).anchorByMarkId;
+  // Nothing to do when no mark belonged to a molecule the edit changed or absorbed (so none can
+  // belong to an atom that gained a bond) and every mark still has its owner.
+  const touched = new Set([...grown, ...absorbed].map(molecule => molecule.id));
+  if (![...beforeOwners.values()].some(owner => owner && touched.has(owner.objectId))) {
+    const nowOwners = committedElectronMarkAssignments(nextPage).anchorByMarkId;
+    if ([...beforeOwners].every(([markId, owner]) => sameOwner(owner, nowOwners.get(markId)))) return nextPage;
+  }
+  const atomIdSets = new Map<MoleculeObject, Set<string>>();
+  const atomIdsOf = (molecule: MoleculeObject) => {
+    let ids = atomIdSets.get(molecule);
+    if (!ids) atomIdSets.set(molecule, ids = new Set(molecule.atoms.map(atom => atom.id)));
+    return ids;
+  };
+  const bondKeySets = new Map<MoleculeObject, Set<string>>();
+  const bondKeysOf = (molecule: MoleculeObject) => {
+    let keys = bondKeySets.get(molecule);
+    if (!keys) bondKeySets.set(molecule, keys = new Set(molecule.bonds.map(bond => bondEndsKey(bond.fromAtomId, bond.toAtomId))));
+    return keys;
+  };
+  const newAtomsOf = (molecule: MoleculeObject) => {
+    const prior = beforeMolecules.get(molecule.id);
+    const priorIds = prior ? atomIdsOf(prior) : new Set<string>();
+    return molecule.atoms.filter(atom => !priorIds.has(atom.id));
+  };
+  // Absorbed molecule id -> the molecule that absorbed it and its atom pairing. One host per
+  // absorbed molecule and one absorbed molecule per host, or none.
+  const absorbedPairs = new Map<string, { hostId: string; pairing: Map<string, string> }>();
+  if (absorbed.length) {
+    const nextMarks = new Map(nextPage.objects.flatMap(object => object.type === "electron-mark" ? [[object.id, object] as const] : []));
+    const newAtoms = new Map(grown.map(molecule => [molecule.id, newAtomsOf(molecule)]));
+    const claims = new Map<string, string[]>();
+    for (const molecule of absorbed) {
+      const matches = grown.flatMap(host => {
+        const pairing = absorbedMoleculeAtomPairing(molecule, host, newAtoms.get(host.id)!, page, nextMarks);
+        return pairing ? [{ hostId: host.id, pairing }] : [];
+      });
+      if (matches.length !== 1) continue;
+      absorbedPairs.set(molecule.id, matches[0]!);
+      claims.set(matches[0]!.hostId, [...(claims.get(matches[0]!.hostId) ?? []), molecule.id]);
+    }
+    for (const ids of claims.values()) if (ids.length > 1) for (const id of ids) absorbedPairs.delete(id);
+  }
+  // Where a before atom is now, or undefined (removed, or in a molecule with no accepted pairing).
+  const pairOf = (owner: MarkOwner): MarkOwner | undefined => {
+    const merged = absorbedPairs.get(owner.objectId);
+    if (merged) {
+      const atomId = merged.pairing.get(owner.atomId);
+      return atomId === undefined ? undefined : { objectId: merged.hostId, atomId };
+    }
+    const next = afterMolecules.get(owner.objectId);
+    if (!next) return undefined;
+    return next === beforeMolecules.get(owner.objectId) || atomIdsOf(next).has(owner.atomId) ? owner : undefined;
+  };
+  // Each grown molecule's atoms that existed before and gained a bond, and its graph as it was
+  // before (those atoms, under their new ids, and the bonds they already had).
+  const work: { molecule: MoleculeObject; sourceOf: ReadonlyMap<string, MarkOwner>; oldBonds: MoleculeBond[]; atomIds: string[] }[] = [];
+  for (const molecule of grown) {
+    const prior = beforeMolecules.get(molecule.id);
+    const sourceOf = new Map<string, MarkOwner>();
+    if (prior) {
+      const priorIds = atomIdsOf(prior);
+      for (const atom of molecule.atoms) if (priorIds.has(atom.id)) sourceOf.set(atom.id, { objectId: molecule.id, atomId: atom.id });
+    }
+    for (const [absorbedId, { hostId, pairing }] of absorbedPairs) {
+      if (hostId === molecule.id) for (const [from, to] of pairing) sourceOf.set(to, { objectId: absorbedId, atomId: from });
+    }
+    const oldBonds: MoleculeBond[] = [];
+    const gained = new Set<string>();
+    for (const bond of molecule.bonds) {
+      const from = sourceOf.get(bond.fromAtomId), to = sourceOf.get(bond.toAtomId);
+      if (from && to && from.objectId === to.objectId &&
+        bondKeysOf(beforeMolecules.get(from.objectId)!).has(bondEndsKey(from.atomId, to.atomId))) {
+        oldBonds.push(bond);
+        continue;
+      }
+      if (from) gained.add(bond.fromAtomId);
+      if (to) gained.add(bond.toAtomId);
+    }
+    if (gained.size) work.push({ molecule, sourceOf, oldBonds, atomIds: molecule.atoms.filter(atom => gained.has(atom.id)).map(atom => atom.id) });
+  }
+  if (!work.length) return nextPage;
+  // Where each mark belongs now: its old atom's partner, `null` for a mark that floated before, or
+  // `undefined` when its atom has no partner (removed, or no accepted pairing): leave that mark alone.
+  const expected = new Map<string, MarkOwner | null>();
+  const marksByOwner = new Map<string, Set<string>>();
+  for (const [markId, owner] of beforeOwners) {
+    const now = owner ? pairOf(owner) : null;
+    if (now === undefined) continue;
+    expected.set(markId, now);
+    if (!now) continue;
+    const owned = marksByOwner.get(markOwnerKey(now)) ?? new Set<string>();
+    owned.add(markId);
+    marksByOwner.set(markOwnerKey(now), owned);
+  }
+  const expectedOwner = (markId: string) => expected.has(markId) ? expected.get(markId) : undefined;
+  let objects = nextPage.objects;
+  for (const { molecule, sourceOf, oldBonds, atomIds } of work) {
+    let prior: MoleculeObject | undefined;
+    for (const atomId of atomIds) {
+      const owner = { objectId: molecule.id, atomId };
+      const owned = marksByOwner.get(markOwnerKey(owner));
+      if (!owned?.size) continue;
+      prior ??= { ...molecule, atoms: molecule.atoms.filter(atom => sourceOf.has(atom.id)), bonds: oldBonds };
+      const current = objects;
+      const moved = electronMarksClearingNewNeighbors(prior, molecule, atomId, current, nextPage.width, nextPage.height, owned);
+      if (!moved.length) continue;
+      const movedById = new Map(moved.map(mark => [mark.id, mark]));
+      objects = current.map(object => movedById.get(object.id) ?? object);
+    }
+  }
+  // Every mark keeps its owner, near the new atoms or not.
+  const afterOwners = committedElectronMarkAssignments({ ...nextPage, objects }).anchorByMarkId;
+  const pinned = objects.map(object => {
+    if (object.type !== "electron-mark") return object;
+    const owner = expectedOwner(object.id);
+    if (owner === undefined || sameOwner(owner, afterOwners.get(object.id))) return object;
+    return { ...object, atomAssociation: "explicit" as const, anchor: owner
+      ? { kind: "atom" as const, objectId: owner.objectId, atomId: owner.atomId }
+      : { kind: "point" as const, point: nativeChargeMarkCenter(object) } };
+  });
+  return pinned.every((object, index) => object === nextPage.objects[index]) ? nextPage : { ...nextPage, objects: pinned };
+}
+
 /** The hotkey outcome, with the existing placement decision and its refusal reason. */
 export function nativeSingleBondHotkeyAtAtomTarget(
   document: ChemDraftDocument,
@@ -9671,6 +9938,7 @@ export function nativeSingleBondHotkeyAtAtomTarget(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: extended },
+      ...newNeighborMarkPatches(page, molecule, extended, target.atomId),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9712,6 +9980,7 @@ export function nativeCarbonylHotkeyAtAtomTarget(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: nextMolecule },
+      ...newNeighborMarkPatches(page, molecule, nextMolecule, target.atomId),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9736,7 +10005,8 @@ function nativeMoleculePatched(
   document: ChemDraftDocument,
   page: ChemDraftDocument["pages"][number],
   molecule: MoleculeObject,
-  next: MoleculeObject | undefined
+  next: MoleculeObject | undefined,
+  sourceAtomId?: string
 ): ChemDraftDocument {
   if (!next) {
     return document;
@@ -9745,6 +10015,7 @@ function nativeMoleculePatched(
     document,
     [
       { op: "updateObject", objectId: molecule.id, changes: next },
+      ...(sourceAtomId ? newNeighborMarkPatches(page, molecule, next, sourceAtomId) : []),
       { op: "setSelection", pageId: page.id, objectIds: [molecule.id] }
     ],
     { now: phase4Timestamp }
@@ -9820,7 +10091,7 @@ export function nativeAtomSproutHotkeyTarget(
         ? nativeBondWithOrderAndDisplay(grown, bond, "double")
         : bond
     );
-    return { document: nativeMoleculePatched(document, page, molecule, refreshNativeSingleBondGraph(grown, grown.atoms, bonds)) };
+    return { document: nativeMoleculePatched(document, page, molecule, refreshNativeSingleBondGraph(grown, grown.atoms, bonds), target.atomId) };
   }
 
   if (kind === "gemDimethyl") {
@@ -9854,7 +10125,7 @@ export function nativeAtomSproutHotkeyTarget(
       : second;
     // Plan the complete fragment before the single patch; geometry failure rolls it all back.
     return grown
-      ? { document: nativeMoleculePatched(document, page, molecule, grown) }
+      ? { document: nativeMoleculePatched(document, page, molecule, grown, target.atomId) }
       : { document, refusal: nativeSproutFailureReason(second, branchAtomId) };
   }
 
@@ -9933,7 +10204,7 @@ function nativeCyclicClosurePatched(
   if (!closed) {
     return { document, refusal: nativeSproutConnectionFailureReason(molecule, target.atomId, closureAtomId) };
   }
-  return { document: nativeMoleculePatched(document, page, molecule, closed) };
+  return { document: nativeMoleculePatched(document, page, molecule, closed, target.atomId) };
 }
 
 /** Refusal diagnostics only: these helpers never decide whether a sprout is placed. */
@@ -9971,7 +10242,7 @@ function nativeSproutPatched(
   next: MoleculeObject | undefined
 ): NativeAtomSproutHotkeyResult {
   return next
-    ? { document: nativeMoleculePatched(document, page, molecule, next) }
+    ? { document: nativeMoleculePatched(document, page, molecule, next, atomId) }
     : { document, refusal: nativeSproutFailureReason(molecule, atomId) };
 }
 
@@ -11872,7 +12143,7 @@ export function commitNativeAtomLabelTarget(
     return relabel(declined);
   }
   return {
-    document: applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: nextMolecule }, { now: phase4Timestamp }),
+    document: applyPatches(document, [{ op: "updateObject", objectId: molecule.id, changes: nextMolecule }, ...newNeighborMarkPatches(page, molecule, nextMolecule, atom.id)], { now: phase4Timestamp }),
     target: { ...target, kind: "atom", atomId: newAtom.id },
     message: `Attached ${normalized} as a substituent: ${normalized} ${decision.reason === "generic" ? "is a one-bond placeholder" : "takes one bond"} and this atom already has ${decision.bondCount}`
   };
