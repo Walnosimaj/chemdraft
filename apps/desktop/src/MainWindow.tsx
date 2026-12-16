@@ -1294,8 +1294,9 @@ import {
   electronMarkSpecStatusNoun, eyedropperChooseTargetStatusLabel, eyedropperSameTargetStatusLabel, eyedropperStatusLabel,
   formatAnalysisRunStatus, formatAnalysisStatus, formatValidationFailure, freehandArtStatusLabel, nativePlaceholderAtomStatus,
   nativeTextObjectLabel, objectStyleResultStatus, pathArtDrawStatusLabel, scissorsStatusLabel, selectToolStatusLabel,
-  selectedNativeTextObjectLabel, validationResultReport
+  selectedNativeTextObjectLabel, validationNotCheckedReport, validationResultReport
 } from "./documentWindow/status/statusText";
+import { errorStatusText, isEngineFailure, withoutRawEngineWording } from "./engineFailureStatus";
 import {
   TOOLSET_STAGGER_STEP_PX, createDefaultToolsetPositions, defaultToolsetPosition, toolsetStaggerIndex, updateVisibleToolsets
 } from "./documentWindow/toolsetPositions";
@@ -1519,7 +1520,8 @@ const spin3dDrawingChangedMessage =
   "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
 
 async function loadSpin3dRdkit(): Promise<RdkitMinimalModule> {
-  if (spin3dRdkit) return spin3dRdkit;
+  // Always through ensureRdkit, even once loaded: the module is a stable front, and awaiting it waits out
+  // a replacement that is still loading after an engine failure instead of failing on the restart.
   const { ensureRdkit } = await loadRdkitWithAppLoader(() => import("@chemdraft/rdkit-adapter"));
   return spin3dRdkit = await ensureRdkit();
 }
@@ -5892,7 +5894,7 @@ export function MainWindow({
     const partialIds = new Set(partialSelections.map(selection => selection.objectId));
     const cleanupLabel = partialSelections.length ? "Clean Up Selection" : "Clean Up";
     const reportCleanupFailure = (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorStatusText(error);
       const refusal = /^(Clean Up:|Clean Up Selection:|Clean Up refused:|Clean Up could not check stereochemistry:)/.test(message);
       reportStatus(refusal ? message : `Clean up failed: ${message}`);
     };
@@ -6179,7 +6181,7 @@ export function MainWindow({
       stereoReference = state.stereoReference ?? spin3dStereoReference(flattenTarget, spin3dRdkit ?? await loadSpin3dRdkit());
     } catch (error) {
       if (spin3dSessionGenerationRef.current === sessionGeneration) {
-        reportSpin3dError(`Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`);
+        reportSpin3dError(`Cannot flatten this view: ${errorStatusText(error)}`);
       }
       return;
     }
@@ -6199,7 +6201,7 @@ export function MainWindow({
     } catch (error) {
       // A flatten guard (e.g. a stale atom reference) throws rather than silently committing
       // wrong stereo. Surface it as a clean refusal and keep the overlay alive for a retry.
-      reportSpin3dError(`Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`);
+      reportSpin3dError(`Cannot flatten this view: ${errorStatusText(error)}`);
       applySpin({ ...state, dragging: false, lastClient: undefined });
       return;
     }
@@ -6251,7 +6253,7 @@ export function MainWindow({
           // The exact document this commit installs: the design C hook lets it through while Spin is open.
           spinFlattenDocumentsRef.current.add(present);
         } catch (error) {
-          const message = `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`;
+          const message = `Cannot flatten this view: ${errorStatusText(error)}`;
           reportSpin3dError(message);
           throw new Error(message);
         }
@@ -6259,7 +6261,7 @@ export function MainWindow({
         // never commits: checked before the deferred write, not after it.
       }, undefined, () => spin3dSessionGenerationRef.current === sessionGeneration);
     } catch (error) {
-      reportSpin3dError(error instanceof Error ? error.message : String(error));
+      reportSpin3dError(errorStatusText(error));
     }
   }, [applySpin, cancelSpin3dSession, commitDocumentChangeWithPageFit, reportSpin3dError]);
 
@@ -6505,7 +6507,7 @@ export function MainWindow({
         if (spin3dRequestRef.current !== requestToken) return;
         spin3dPendingRef.current = undefined;
         commandSpan.fail(error);
-        setStatus(`Spin 3D couldn't verify stereochemistry: ${error instanceof Error ? error.message : String(error)}`);
+        setStatus(`Spin 3D couldn't verify stereochemistry: ${errorStatusText(error)}`);
         return;
       }
     } else {
@@ -6594,7 +6596,7 @@ export function MainWindow({
       spin3dPendingRef.current = undefined;
       molfileSpan.fail(error, { atomCount: molecule.atoms.length });
       commandSpan.fail(error);
-      setStatus(`3D spin unavailable: ${(error as Error).message}`);
+      setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
       return;
     }
     commandSpan.complete({ atomCount: molecule.atoms.length });
@@ -6672,7 +6674,7 @@ export function MainWindow({
       const rdkitUnavailable = conformer.warnings.find((warning) => warning.code === "rdkit.unavailable");
       setStatus(
         (rdkitUnavailable
-          ? `Spin 3D — ${rdkitUnavailable.message}`
+          ? `Spin 3D — ${withoutRawEngineWording(rdkitUnavailable.message)}`
           : "Spin 3D: drag the molecule to rotate · click outside to flatten · Esc to cancel") +
         (molfileWarnings.length ? ` — ${molfileWarnings.join(" ")}` : "")
       );
@@ -6770,7 +6772,7 @@ export function MainWindow({
           path,
           error: (error as Error).message
         });
-        setStatus(`3D spin unavailable: ${(error as Error).message}`);
+        setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
       }
     };
 
@@ -6804,7 +6806,7 @@ export function MainWindow({
               return;
             }
             setSpin3dGenerating(undefined);
-            setStatus(`Could not generate a 3D conformer: ${message}`);
+            setStatus(`Could not generate a 3D conformer: ${withoutRawEngineWording(message)}`);
           }
         }, { sessionId });
         spin3dPendingRef.current = { molecule, objectId, cancel };
@@ -7173,7 +7175,7 @@ export function MainWindow({
         );
         setStatus((changed ? "Rebuilt a clean 2D layout" : "Structure already matches the clean layout") + (warnings.length ? ` — ${[...new Set(warnings)].join(" ")}` : ""));
       } catch (error) {
-        setStatus(`3D cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+        setStatus(`3D cleanup failed: ${errorStatusText(error)}`);
       }
     })();
   }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit, selectedNativeMoleculePart]);
@@ -7513,7 +7515,7 @@ export function MainWindow({
       // Abandoned by a close: the close already put the window in order.
       if (startAbort.signal.aborted) return;
       setInteractive3dWorkspace((current) => current?.openId === openId ? undefined : current);
-      if (stillOpening()) setStatus(`Interactive 3D sidecar session failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (stillOpening()) setStatus(`Interactive 3D sidecar session failed: ${errorStatusText(error)}`);
     }
   }, [cancelInteractive3dDragScheduler, closeInteractive3dSession, pollInteractive3dSessionAfterOpen]);
 
@@ -8933,7 +8935,9 @@ export function MainWindow({
     // The flush base, as Save writes it: a held, typed or hover preview is never copied. Open table and
     // repeat-label drafts are copied as Save writes them; one that fails validation is left out.
     const current = documentWithPrivateDrafts(interactionSessions.flushBaseDocument() ?? documentRef.current);
-    const writeText = async (text: string | undefined, label: string, warnings: readonly string[] = []) => {
+    const writeText = async (text: string | undefined, label: string, rawWarnings: readonly string[] = []) => {
+      // A warning that carries an engine failure's raw text says so in a plain sentence instead.
+      const warnings = rawWarnings.map(withoutRawEngineWording);
       if (!text) {
         setStatus(warnings.length ? warnings.join("; ") : `Nothing to copy as ${label}`);
         return;
@@ -8951,8 +8955,8 @@ export function MainWindow({
         try {
           await writeText(await copyAsSmiles(current, warnings), "SMILES", warnings);
         } catch (error) {
-          const warningSuffix = warnings.length > 0 ? ` — ${warnings.join(" ")}` : "";
-          setStatus(`Copy as SMILES failed: ${error instanceof Error ? error.message : String(error)}${warningSuffix}`);
+          const warningSuffix = warnings.length > 0 ? ` — ${warnings.map(withoutRawEngineWording).join(" ")}` : "";
+          setStatus(`Copy as SMILES failed: ${errorStatusText(error)}${warningSuffix}`);
         }
         return;
       }
@@ -9020,7 +9024,7 @@ export function MainWindow({
           }
           await writeText(value, label, warnings);
         } catch (error) {
-          setStatus(`Copy as ${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+          setStatus(`Copy as ${label} failed: ${errorStatusText(error)}`);
         }
         return;
       }
@@ -13597,36 +13601,53 @@ export function MainWindow({
             }
           }
 
-          // The chemistry adapter is the real RDKit engine now, so the WASM loader has to be
-          // registered before the first call. Dynamically imported for the same reason the SMILES
-          // paste path does it: `rdkitWasmLoader` inlines the 102 KB Emscripten glue, and neither it
-          // nor the 7.5 MB `.wasm` belongs in the static startup graph.
-          const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
-          registerRdkitWasmLoader();
-
           // The live graph, expanded the way the Molecular Inspector reads it — never the stored
           // structure, which after a 3D flatten spells every label as a dummy "*" and would put the
           // placeholder graph's formula over the drawing's (validationFacingStructure).
           const bracketRefusal = analysisFacingStructure(molecule, validatedDocument).refusalReason;
           if (bracketRefusal) { setStatus(bracketRefusal); return; }
-          const analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
           // Same tab, same document, the same content (selection aside) and the same molecule selected.
           const validationResultStillCurrent = (present: ChemDraftDocument) => mountedRef.current &&
             !quitInteractionRef.current && activeDocumentTabIdRef.current === validatedTabId &&
             documentIdentityRef.current === validatedIdentity && getSelectedMolecule(present)?.id === molecule.id &&
             assistantDocumentContentUnchanged(validatedDocument, present, { checkBracketIdentity: true });
+          const publishValidationResult = (report: PluginPanelReport) => publishAnalysisWindow(
+            VALIDATION_RESULT_WINDOW_ID,
+            "Validation Result",
+            { kind: "report", report },
+            { open: true, focus: true, width: 500, height: 520 }
+          );
+          let analysis: StructureAnalysisResult;
+          try {
+            // The chemistry adapter is the real RDKit engine now, so the WASM loader has to be
+            // registered before the first call. Dynamically imported for the same reason the SMILES
+            // paste path does it: `rdkitWasmLoader` inlines the 102 KB Emscripten glue, and neither it
+            // nor the 7.5 MB `.wasm` belongs in the static startup graph.
+            const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
+            registerRdkitWasmLoader();
+            analysis = await chemistryAdapter.analyzeStructure(validationFacingStructure(molecule));
+          } catch (error) {
+            // The engine failed, could not load, or refused the structure for size: this structure was
+            // not checked. One plain sentence, never "Invalid" and never the previous structure's result
+            // left standing in the window; nothing is written to the drawing or its history.
+            if (!mountedRef.current) return;
+            if (!validationResultStillCurrent(documentRef.current)) {
+              setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
+              return;
+            }
+            const reason = errorStatusText(error);
+            setLastAnalysis(null);
+            publishValidationResult(validationNotCheckedReport(reason));
+            setStatus(isEngineFailure(error) ? reason : `Validation unavailable: ${reason}`);
+            return;
+          }
           if (!mountedRef.current) return;
           if (!validationResultStillCurrent(documentRef.current)) {
             setStatus(VALIDATION_RESULT_DISCARDED_STATUS);
             return;
           }
           setLastAnalysis(analysis);
-          publishAnalysisWindow(
-            VALIDATION_RESULT_WINDOW_ID,
-            "Validation Result",
-            { kind: "report", report: validationResultReport(analysis) },
-            { open: true, focus: true, width: 500, height: 520 }
-          );
+          publishValidationResult(validationResultReport(analysis));
 
           if (analysis.validation.valid) {
             const unspellableLabels = nativeMoleculeUnspellableLabels(molecule);

@@ -32,10 +32,20 @@ const canonicalize = async (smiles: string): Promise<string | null> => {
   const molecule = module.get_mol(smiles);
   if (!molecule) return null;
   try { return molecule.get_smiles?.() || null; }
+  catch (error) {
+    // Refused for size before the engine ran (engineGuard.ts): no template is anywhere near that large.
+    if (error instanceof rdkit.RdkitStructureTooLargeError) return null;
+    throw error;
+  }
   finally { molecule.delete(); }
 };
 
-/** Resolve only coordinate-less input, never a document graph or molfile. */
+/**
+ * Resolve only coordinate-less input, never a document graph or molfile. Any failure, an engine failure
+ * included, means "no template": the paste goes on through its ordinary depiction path. The engine
+ * replaces itself after a failure, and every lookup awaits `ensureRdkit()` afresh, so the next molecule
+ * is canonicalized on the replacement; the core drops a size bucket whose lookup failed.
+ */
 export async function templateForSmiles(smiles: string) {
   return structureTemplateForSmiles(smiles, canonicalize).catch(() => undefined);
 }
