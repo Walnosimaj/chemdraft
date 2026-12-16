@@ -1814,6 +1814,18 @@ pub fn run() {
             // A destroyed palette's pin must not outlive it, suspended or not.
             if matches!(event, WindowEvent::Destroyed) {
                 palette_map_pin::with_pins(|pins| pins.forget(window.label()));
+                // Nor its tooltip: GTK only drops a destroyed parent (the tooltip is not
+                // destroy-with-parent), so on Linux X11 it would stay up, unparented.
+                let owns_tooltip = toolset_tooltip_owned_by(
+                    TOOLSET_TOOLTIP_OWNER
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_deref(),
+                    &toolset_id,
+                );
+                if owns_tooltip {
+                    let _ = hide_toolset_tooltip(app);
+                }
             }
 
             if utility_windows_suspended() {
@@ -7376,6 +7388,23 @@ const TOOLSET_TOOLTIP_WINDOW_LABEL: &str = "toolset-tooltip";
 /// every hide (hide_toolset_tooltip). Closing a palette hides only its own tooltip.
 static TOOLSET_TOOLTIP_OWNER: Mutex<Option<String>> = Mutex::new(None);
 
+/// Counts tooltip reveals and hides, so a raise queued for one reveal (Linux X11) can tell that
+/// the tooltip was hidden or shown again before it ran.
+static TOOLSET_TOOLTIP_REVEALS: AtomicU64 = AtomicU64::new(0);
+
+/// The window the tooltip stacks above on Linux X11: the palette it describes, like a popover's
+/// (`toolset_popover_owner_label`); the document window when the reveal names no palette.
+#[cfg(any(target_os = "linux", test))]
+fn toolset_tooltip_owner_label(
+    source_toolset_id: Option<&str>,
+    window_exists: impl Fn(&str) -> bool,
+) -> String {
+    source_toolset_id.map_or_else(
+        || MAIN_WINDOW_LABEL.to_string(),
+        |toolset_id| toolset_popover_owner_label(toolset_id, window_exists),
+    )
+}
+
 fn toolset_tooltip_owned_by(owner: Option<&str>, toolset_id: &str) -> bool {
     owner == Some(toolset_id)
 }
@@ -7451,6 +7480,22 @@ fn show_toolset_tooltip_window(
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (width, height);
+    // Linux X11/XWayland: KWin stacked the tooltip behind the palettes, as it did the flyouts
+    // (B7). Make it transient for the palette it describes before it maps, as a flyout is
+    // (attach_toolset_popover_to_owner). Best-effort: a failure must not stop the tooltip.
+    #[cfg(target_os = "linux")]
+    let x11_stacking = utility_window::map_replaces_position(&app);
+    #[cfg(target_os = "linux")]
+    if x11_stacking {
+        let owner_label = toolset_tooltip_owner_label(source_toolset_id.as_deref(), |label| {
+            app.get_webview_window(label).is_some()
+        });
+        if let Some(owner) = app.get_webview_window(&owner_label) {
+            if let Err(error) = utility_window::set_transient_owner(&window, &owner) {
+                eprintln!("chemdraft: could not parent the tooltip to {owner_label}: {error}");
+            }
+        }
+    }
     // Placing and showing in one command halves the tooltip's IPC round trips (it used to be
     // monitor query → set size → set position → show, all strictly sequential).
     if let (Some(x), Some(y)) = (x, y) {
@@ -7482,6 +7527,21 @@ fn show_toolset_tooltip_window(
         // On Linux Tao queues this after the position request, so it maps at the new anchor.
         window.show().map_err(|error| error.to_string())?;
     }
+    let reveal = TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst) + 1;
+    // Linux X11: then raise it, without activating it, as a flyout is (utility_window::raise), but
+    // only once Tao has mapped it, and not if it was hidden or shown again, or a dialog suspended
+    // the palettes, meanwhile.
+    #[cfg(target_os = "linux")]
+    if x11_stacking {
+        let current = move || {
+            TOOLSET_TOOLTIP_REVEALS.load(Ordering::SeqCst) == reveal && !utility_windows_suspended()
+        };
+        if let Err(error) = utility_window::raise_after_queued_show(&window, current) {
+            eprintln!("chemdraft: could not raise the tooltip: {error}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reveal;
     *TOOLSET_TOOLTIP_OWNER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = source_toolset_id;
@@ -7769,7 +7829,9 @@ fn hide_toolset_tooltip_window(app: tauri::AppHandle) -> Result<(), String> {
 fn hide_toolset_tooltip<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
     // A hidden tooltip belongs to no palette. Whatever hid it (the pointer left, its palette
     // closed, the palette's own hide), it must not come back when a dialog's suspension ends:
-    // drop its restore entry, as a closed utility's (UtilitySuspension::closed).
+    // drop its restore entry, as a closed utility's (UtilitySuspension::closed). A raise still
+    // queued for the last reveal (Linux X11) must not run.
+    TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst);
     TOOLSET_TOOLTIP_OWNER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -20936,6 +20998,93 @@ mod tests {
         let owner = show.find("*TOOLSET_TOOLTIP_OWNER").unwrap();
         expect_true(show.find("window.show()").unwrap() < owner);
         expect_true(show.find("orderFront(None)").unwrap() < owner);
+    }
+
+    #[test]
+    fn linux_x11_tooltips_stack_above_their_palette_like_flyouts() {
+        let open = ["main", "toolset-core-main", "toolset-plugin-my-tools"];
+        let exists = |label: &str| open.contains(&label);
+        expect_eq(
+            "toolset-core-main",
+            &toolset_tooltip_owner_label(Some("core.main"), exists),
+        );
+        expect_eq(
+            "toolset-plugin-my-tools",
+            &toolset_tooltip_owner_label(Some("plugin.my_tools"), exists),
+        );
+        // A gone palette, or a reveal that names none, falls back to the document window.
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_tooltip_owner_label(Some("core.arrows"), exists),
+        );
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_tooltip_owner_label(None, exists),
+        );
+
+        // Wiring: X11/XWayland only, owner then show then raise, all best-effort, no activation.
+        let source = include_str!("lib.rs");
+        let start = source.find("fn show_toolset_tooltip_window(").unwrap();
+        let show = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let gate = show
+            .find("let x11_stacking = utility_window::map_replaces_position(&app);")
+            .unwrap();
+        let parent = show
+            .find("utility_window::set_transient_owner(&window, &owner)")
+            .unwrap();
+        let shown = show.find("window.show()").unwrap();
+        let raise = show
+            .find("utility_window::raise_after_queued_show(&window, current)")
+            .unwrap();
+        expect_true(gate < parent && parent < shown && shown < raise);
+        for call in [parent, raise] {
+            let before = &show[..call];
+            let block = before.rfind("#[cfg(target_os = \"linux\")]\n    if x11_stacking {");
+            expect_true(block.is_some_and(|block| !before[block..].contains("\n    }\n")));
+        }
+        expect_true(show[..parent].rfind("if let Err(error) =").unwrap() > gate);
+        expect_true(show[..raise].rfind("if let Err(error) =").unwrap() > shown);
+        // The raise is for this reveal only, and never while a dialog suspends the palettes.
+        let current = &show[show.find("let current = move ||").unwrap()..raise];
+        expect_true(current.contains("TOOLSET_TOOLTIP_REVEALS.load(Ordering::SeqCst) == reveal"));
+        expect_true(current.contains("!utility_windows_suspended()"));
+        expect_true(
+            show.find("TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst)")
+                .unwrap()
+                < raise,
+        );
+        for activation in ["present", "set_focus", "request_user_attention"] {
+            expect_false(show.contains(activation));
+        }
+        // Every hide invalidates a raise still queued for the last reveal.
+        let start = source.find("fn hide_toolset_tooltip<R: Runtime>(").unwrap();
+        let hide = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        expect_true(
+            hide.find("TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst)")
+                .unwrap()
+                < hide.find("window.hide()").unwrap(),
+        );
+        // The raise waits for Tao's queued map and skips a hidden or replaced tooltip.
+        let utility = include_str!("utility_window.rs");
+        let start = utility
+            .find("pub(super) fn raise_after_queued_show<R: Runtime>(")
+            .unwrap();
+        let queued = &utility[start..start + utility[start..].find("\n}\n").unwrap()];
+        let idle = queued.find("gtk::glib::idle_add_local_once(").unwrap();
+        let checks = queued
+            .find("if !still_current() || !target.is_visible().unwrap_or(false) {")
+            .unwrap();
+        let raised = queued.find("raise(&target)").unwrap();
+        expect_true(idle < checks && checks < raised);
+        // A destroyed palette takes the tooltip it owns down with it (hidden, not destroyed).
+        let handler = &source[source
+            .find("// A destroyed palette's pin must not outlive it")
+            .unwrap()..];
+        let handler = &handler[..handler.find("if utility_windows_suspended()").unwrap()];
+        let owned = handler
+            .find("let owns_tooltip = toolset_tooltip_owned_by(")
+            .unwrap();
+        expect_true(owned < handler.find("hide_toolset_tooltip(app)").unwrap());
     }
 
     #[test]

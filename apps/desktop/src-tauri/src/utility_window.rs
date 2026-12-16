@@ -221,6 +221,31 @@ pub(super) fn raise<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String>
     })?
 }
 
+/// `raise` a window once Tao has carried out the show queued before this call.
+///
+/// Tao queues `show` (and the size and position before it) on a default-priority GLib channel and
+/// maps the window only when the main loop drains it, so a raise made at once would reach the X
+/// server before the map. This idle callback (default-idle priority) runs only after that channel
+/// is drained. It skips a window that was hidden, or whose reveal `still_current` says was
+/// replaced, meanwhile; it only logs a failed raise.
+#[cfg(target_os = "linux")]
+pub(super) fn raise_after_queued_show<R: Runtime>(
+    window: &WebviewWindow<R>,
+    still_current: impl FnOnce() -> bool + Send + 'static,
+) -> Result<(), String> {
+    let target = window.clone();
+    super::run_on_main_thread_blocking(window, move || {
+        gtk::glib::idle_add_local_once(move || {
+            if !still_current() || !target.is_visible().unwrap_or(false) {
+                return;
+            }
+            if let Err(error) = raise(&target) {
+                eprintln!("chemdraft: could not raise {}: {error}", target.label());
+            }
+        });
+    })
+}
+
 /// Whether the window manager places a palette again each time it is mapped, so ChemDraft must
 /// hold it where it was (palette_map_pin). X11 and XWayland only: a native Wayland client has no
 /// global position, and macOS and Windows show a window where it was.
