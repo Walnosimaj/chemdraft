@@ -115,10 +115,9 @@ describe("a long status in the status row", () => {
     expect(cssRule(".status-message-line")).toMatch(/display: block;.*overflow: hidden;.*text-overflow: ellipsis;/);
   });
 
-  // The open warnings list, the proposals tray (and the pending-proposals badge, same class), an
+  // The web build's open warnings list, the proposals tray (and the pending-proposals badge, same class), an
   // analyzer's refusal notice and the recognition progress card sit at bottom: 28px, drawn over the
-  // row. A status wrapped up under one of them lost its start, and in a narrow window carried the
-  // warnings count up into the open list; the build stamp went under the progress card.
+  // row. A status wrapped up under one of them lost its start; the build stamp went under the progress card.
   it.each([
     ["the open warnings list", "> .workspace > .open-warnings-list"],
     ["the plugin proposals tray or badge", "> .workspace > .patch-review-tray"],

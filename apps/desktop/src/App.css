@@ -6346,8 +6346,9 @@ textarea:focus-visible,
   gap: 8px;
 }
 
-/* The status row along the bottom of the workspace (MainWindow): the status, the warnings count and
-   the modifier hint on the left, the build stamp on the right. When the row is short of room the
+/* The status row along the bottom of the workspace (MainWindow): the warnings count, status and
+   modifier hint on the left, the build stamp on the right. The count sits first at the bottom edge,
+   independent of status wrapping and hint changes. When the row is short of room the
    stamp gives way first, truncating with an ellipsis down to a floor that keeps its start (the build
    and the start of the worktree label) readable; then the status wraps, up to three lines. The warnings count never
    shrinks. A long branch-build stamp at a high display scale is wider than a narrow window's row, so
@@ -6415,14 +6416,13 @@ textarea:focus-visible,
   overflow-wrap: anywhere;
 }
 
-/* The panels that sit just above the status row, at bottom: 28px and drawn over it: the open warnings
-   list, the plugin proposals tray (or the pending-proposals badge, same class), an analyzer's refusal
+/* The panels that sit just above the status row, at bottom: 28px and drawn over it: the web build's
+   open warnings list, the plugin proposals tray (or the pending-proposals badge, same class), an analyzer's refusal
    notice, and the recognition progress card (fixed to the window's bottom right, a direct child of the
    shell). While any of them shows, a wrapped status would run up under it, hiding the start of the
-   message, and in a narrow window carry the warnings count up into the open list. So the status keeps
-   to one line, truncating with an ellipsis as it did before the wrap, and the count, the hint and the
-   build stamp stay where they were; the full text is still in the tooltip. A handoff status's own
-   layout (below) sets the same values, so it is unchanged. */
+   message. So the status keeps to one line, truncating with an ellipsis; the full text is still in
+   the tooltip. On desktop the warnings list is a native window, so it does not trigger this rule.
+   A handoff status's own layout (below) sets the same values, so it is unchanged. */
 .app-shell:has(> .recognition-progress, > .workspace > .open-warnings-list, > .workspace > .patch-review-tray, > .workspace > .analyzer-notice) .status-message {
   display: block;
   -webkit-line-clamp: none;
@@ -6459,6 +6459,8 @@ textarea:focus-visible,
 /* The warnings a file open reported: a count in the status line, and a list above it. The list
    fits the window it is in and scrolls, so a small window at a high display scale still shows it. */
 .open-warnings-button {
+  order: -1;
+  align-self: flex-end;
   flex: 0 0 auto;
   pointer-events: auto;
   border: 0;
