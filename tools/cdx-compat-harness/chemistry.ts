@@ -5,6 +5,7 @@ import { expandNativeMoleculeLabelGroups, nativeMoleculeUnspellableLabels, nativ
 import { nativeBondOrderResolution } from "../../packages/layout-engine/src/index";
 import { installNodeRdkitModuleLoader } from "../../packages/rdkit-adapter/src/node";
 import { ensureRdkit, type RdkitMinimalModule, type RdkitJsMol } from "../../packages/rdkit-adapter/src/conformer";
+import { isRdkitEngineError, rdkitEngineInstanceKey } from "../../packages/rdkit-adapter/src/engineGuard";
 import { compositionFromRdkitJson, type RdkitJson } from "../../packages/rdkit-adapter/src/composition";
 import { bracketValue, sorted, type BracketSummary, type MoleculeSummary, type ReactionParticipantSummary, type Summary, type StageError, type Warning, warning } from "./model";
 import { rdkitError, stageError } from "./errors";
@@ -47,8 +48,14 @@ export function nativeGraphHash(molecule: MoleculeObject): string {
 interface LogCapture { get_buffer(): string; clear_buffer(): void; }
 type LoggingModule = RdkitMinimalModule & { enable_logging(): void; set_log_capture(channel: string): LogCapture | null };
 // MinimalLib permits one capture per channel per WASM instance. Wrappers can share
-// that instance, so key by its binding rather than the wrapper's object identity.
-const captures = new WeakMap<LoggingModule["set_log_capture"], { error: LogCapture; warning: LogCapture }>();
+// that instance, so key by the instance rather than the wrapper's object identity: the
+// engine guard's instance behind a front (a replacement starts with no captures, and the
+// retired instance's captures refuse), or, for a raw module, its own binding.
+const captures = new WeakMap<object, { error: LogCapture; warning: LogCapture }>();
+function captureKey(rdkit: RdkitMinimalModule): object {
+  const instance = rdkitEngineInstanceKey(rdkit);
+  return instance === rdkit ? (rdkit as LoggingModule).set_log_capture : instance;
+}
 
 /** Only a closed vocabulary and a validated element symbol can reach public reports. */
 export function rdkitReason(message: string): string {
@@ -65,7 +72,8 @@ export function rdkitReason(message: string): string {
 
 function parse(rdkit: RdkitMinimalModule, structure: string, options: Record<string, unknown>): { mol: RdkitJsMol | null; message: string } {
   const logging = rdkit as LoggingModule;
-  let capture = captures.get(logging.set_log_capture);
+  const key = captureKey(rdkit);
+  let capture = captures.get(key);
   if (!capture) {
     logging.enable_logging();
     // Keep warnings private too: JSON serialization of unsanitized/query bonds can log
@@ -73,7 +81,7 @@ function parse(rdkit: RdkitMinimalModule, structure: string, options: Record<str
     const error = logging.set_log_capture("rdApp.error"), warning = logging.set_log_capture("rdApp.warning");
     if (!error || !warning) throw new Error("Chemistry summary failed: RDKit lacks available log capture.");
     capture = { error, warning };
-    captures.set(logging.set_log_capture, capture);
+    captures.set(key, capture);
   }
   capture.error.clear_buffer();
   capture.warning.clear_buffer();
@@ -463,7 +471,7 @@ export async function describeDocument(document: ChemDraftDocument, warnings: Wa
         const moleculeWarnings: Warning[] = [];
         try { cached = { summary: await describeMolecule(object, moleculeWarnings, context), warnings: moleculeWarnings }; }
         catch (error) {
-          const decoded = error instanceof WebAssembly.RuntimeError ? rdkitError(error) : error;
+          const decoded = error instanceof WebAssembly.RuntimeError || isRdkitEngineError(error) ? rdkitError(error) : error;
           cached = { error: stageError("summary", decoded), warnings: moleculeWarnings };
           context.recover(decoded);
         }

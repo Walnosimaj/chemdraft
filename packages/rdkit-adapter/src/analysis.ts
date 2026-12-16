@@ -41,6 +41,7 @@ import {
 
 import { compositionFromRdkitJson, elementSymbol, rdkitHasIndeterminateBonds, type DerivedComposition, type RdkitJson } from "./composition";
 import { ensureRdkit, type RdkitJsMol, type RdkitMinimalModule } from "./conformer";
+import { RdkitStructureTooLargeError, rdkitEngineInstanceKey, throwIfRdkitEngineError } from "./engineGuard";
 import {
   deriveInterpretation,
   describeInterpretation,
@@ -196,6 +197,21 @@ interface AnalysisModule extends RdkitMinimalModule {
   get_inchikey_for_inchi(inchi: string): string;
 }
 
+/**
+ * The structure's V2000 molblock, or undefined when V2000 cannot hold it (more than 999 atoms or bonds).
+ *
+ * RDKit's V2000 writer throws a C++ exception past that size. An exception escaping the engine retires
+ * the instance (engineGuard.ts) and rejects the whole analysis, so the two derivations that read this
+ * text ask first and decline, as they do for any structure they cannot build. On 1.2.4 the same
+ * exception surfaced as the pKa method's "[object WebAssembly.Exception]" failure and made a valid
+ * 1,000-atom chain read as invalid.
+ */
+const V2000_MAX_ATOMS_OR_BONDS = 999;
+function v2000Molblock(mol: AnalysisMol): string | undefined {
+  if (mol.get_num_atoms() > V2000_MAX_ATOMS_OR_BONDS || mol.get_num_bonds() > V2000_MAX_ATOMS_OR_BONDS) return undefined;
+  return mol.get_v2Kmolblock();
+}
+
 const REQUIRED_MOL_METHODS = [
   "get_descriptors",
   "get_json",
@@ -266,7 +282,8 @@ function probeCanonicalTautomer(module: AnalysisModule): boolean {
     } finally {
       rebuilt.delete();
     }
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error); // an engine failure is not "this build lacks the patch"
     return false;
   } finally {
     probe.delete();
@@ -274,7 +291,10 @@ function probeCanonicalTautomer(module: AnalysisModule): boolean {
 }
 
 export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCapabilities {
-  const cached = CAPABILITY_CACHE.get(module);
+  // Per engine INSTANCE, not per module object: the object callers hold is a front that outlives the
+  // instances behind it (engineGuard.ts).
+  const instanceKey = rdkitEngineInstanceKey(module);
+  const cached = CAPABILITY_CACHE.get(instanceKey);
   if (cached) return cached;
 
   let capabilities = UNPATCHED_CAPABILITIES;
@@ -290,7 +310,8 @@ export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCap
           withFlag.tpsa !== withoutFlag.tpsa,
         canonicalTautomer: probeCanonicalTautomer(module)
       };
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       // A binding that rejects the argument outright is simply unpatched.
       capabilities = UNPATCHED_CAPABILITIES;
     } finally {
@@ -298,7 +319,7 @@ export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCap
     }
   }
 
-  CAPABILITY_CACHE.set(module, capabilities);
+  CAPABILITY_CACHE.set(instanceKey, capabilities);
   return capabilities;
 }
 
@@ -340,7 +361,8 @@ export function rdkitAnalysisContracts(
 const ION_MASS_CACHE = new WeakMap<object, Map<string, number>>();
 
 export function resolveIonComponentMasses(module: AnalysisModule): ReadonlyMap<string, number> {
-  const cached = ION_MASS_CACHE.get(module);
+  const instanceKey = rdkitEngineInstanceKey(module);
+  const cached = ION_MASS_CACHE.get(instanceKey);
   if (cached) return cached;
 
   const masses = new Map<string, number>();
@@ -356,7 +378,7 @@ export function resolveIonComponentMasses(module: AnalysisModule): ReadonlyMap<s
     }
   }
 
-  ION_MASS_CACHE.set(module, masses);
+  ION_MASS_CACHE.set(instanceKey, masses);
   return masses;
 }
 
@@ -856,6 +878,10 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
       try {
         runOneMethod(contract);
       } catch (error) {
+        // Except an engine failure: the instance behind every handle in this run was retired, so no
+        // result of this run can be trusted. It rejects the whole analysis instead of becoming one
+        // method's "failed".
+        throwIfRdkitEngineError(error);
         results.push(failedMethod(contract, primary, error));
       }
     }
@@ -1279,7 +1305,8 @@ function ionizationResultFor(
       if (!target || target.charge !== graph.atoms[atomIndex]!.charge + 1) return undefined;
       if (target.hydrogens !== graph.atoms[atomIndex]!.hydrogens + 1) return undefined;
       return built;
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     } finally {
       protonated.delete();
@@ -1351,7 +1378,8 @@ function ionizationResultFor(
         if (out.atoms[i]!.element !== graph.atoms[i]!.element) return undefined;
       }
       return out;
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     } finally {
       built.delete();
@@ -1589,7 +1617,9 @@ function resolveDerivedContext(
     const start =
       resolveDerivedContext("largest-organic-fragment", module, source, sourceJson, cache, descriptorDetails) ??
       source;
-    const built = referenceProtomerMolblock(start.mol.get_v2Kmolblock(), (candidate) => {
+    const startMolblock = v2000Molblock(start.mol);
+    if (startMolblock === undefined) return undefined;
+    const built = referenceProtomerMolblock(startMolblock, (candidate) => {
       const trial = module.get_mol(candidate) as AnalysisMol | null;
       if (!trial) return false;
       trial.delete();
@@ -1643,7 +1673,8 @@ function resolveDerivedContext(
     let molblock: string;
     try {
       molblock = start.mol.get_canonical_tautomer_molblock();
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     }
     if (!molblock) return undefined;
@@ -1680,7 +1711,9 @@ function resolveDerivedContext(
 
   // The molblock is the single source of truth for "is there a charge to remove": it also catches the
   // zwitterion, whose net charge is zero while two of its atoms are charged.
-  const stripped = stripMolblockCharges(base.mol.get_v2Kmolblock());
+  const baseMolblock = v2000Molblock(base.mol);
+  if (baseMolblock === undefined) return undefined;
+  const stripped = stripMolblockCharges(baseMolblock);
   if (stripped.chargedAtomCount === 0) return undefined;
 
   // `null` here is RDKit refusing to make a neutral molecule — a quaternary ammonium or a nitro group
@@ -1839,6 +1872,7 @@ function computeResult(
       try {
         inchi = mol.get_inchi();
       } catch (error) {
+        throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchi", error instanceof Error ? error.message : String(error));
       }
       if (!inchi.startsWith("InChI=")) {
@@ -1869,6 +1903,7 @@ function computeResult(
         const inchi = mol.get_inchi();
         key = inchi.startsWith("InChI=") ? module.get_inchikey_for_inchi(inchi) : "";
       } catch (error) {
+        throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchikey", error instanceof Error ? error.message : String(error));
       }
       if (!key) {
@@ -1892,7 +1927,14 @@ function computeResult(
     }
 
     case "rdkit.canonical-smiles": {
-      const smiles = mol.get_smiles?.() ?? "";
+      let smiles: string;
+      try {
+        smiles = mol.get_smiles?.() ?? "";
+      } catch (error) {
+        // A measured size limit is a decline with its plain sentence, not a failure (engineGuard.ts).
+        if (error instanceof RdkitStructureTooLargeError) return unsupportedIdentifier(context, "canonical-smiles", error.message);
+        throw error;
+      }
       if (!smiles) {
         return failedIdentifier(context, "canonical-smiles", "RDKit returned an empty canonical SMILES.");
       }

@@ -46,9 +46,19 @@ depiction for callers on a UI thread; it defaults to true for worker/headless an
 ## Loading
 
 Importing this package never instantiates RDKit. The adapter holds a registered
-`RdkitModuleLoader`; the engine is created only when `ensureRdkit` calls that loader,
-and the resulting module is cached. AGENTS.md §13 Security, errors, and performance
-asks not to load heavy engines at startup unless required, and to prefer lazy loading.
+`RdkitModuleLoader`; the engine is created only when `ensureRdkit` calls that loader.
+AGENTS.md §13 Security, errors, and performance asks not to load heavy engines at
+startup unless required, and to prefer lazy loading.
+
+`ensureRdkit` resolves to a stable front, not to the engine instance itself: the same
+object every time, forwarding each call to the current instance. A fatal engine error
+retires that instance and a replacement starts at once, so a reference a caller kept
+keeps working. See [Engine stack and limits](#engine-stack-and-limits).
+
+Every real loader goes through one shared step,
+`createLargeStackRdkitLoader` ([`src/engineStack.ts`](src/engineStack.ts)), which gives
+each instance an 8 MB stack before its first use and compiles the bytes once per loader,
+so a replacement never refetches them.
 
 One path starts it soon after launch. When the document window opens,
 [`apps/desktop/src/MainWindow.tsx`](../../apps/desktop/src/MainWindow.tsx) schedules a
@@ -61,9 +71,10 @@ In desktop browser and Web Worker code,
 [`apps/desktop/src/rdkitWasmLoader.ts`](../../apps/desktop/src/rdkitWasmLoader.ts)
 uses Vite's `?raw` import for `RDKit_minimal.js` and `?url` import for
 `RDKit_minimal.wasm`. `registerRdkitWasmLoader` evaluates the UMD glue to obtain its
-factory, supplies the emitted WASM URL, and first tries to fetch bytes for the
-factory's `wasmBinary` option before falling back to the glue's own loading path.
-Registration does not instantiate the module.
+factory and hands it to `createLargeStackRdkitLoader` with a byte reader that tries
+`fetch` and then XMLHttpRequest for the emitted WASM URL. The glue's own fetch and
+streaming path is never used, because the stack step needs the bytes. Registration does
+not instantiate the module.
 
 [`apps/desktop/src/analysisWorker.ts`](../../apps/desktop/src/analysisWorker.ts)
 registers the RDKit and IsoSpec loaders once when it first handles a non-cancellation
@@ -77,10 +88,133 @@ deferred until then.
 
 In Node,
 [`src/node.ts`](src/node.ts)'s `installNodeRdkitModuleLoader` installs the Node IsoSpec
-loader and an RDKit loader. The latter reads the vendored glue source and WASM bytes,
-constructs the Emscripten factory with Node's `require` context, and provides the
-artifact path and bytes to the factory. Installation is process-wide and idempotent;
-it reads the bootstrap assets, but instantiation still waits for `ensureRdkit`.
+loader and an RDKit loader. The latter reads the vendored glue source, constructs the
+Emscripten factory with Node's `require` context, and passes both to
+`createLargeStackRdkitLoader`, which reads the WASM bytes on first use. Each call starts
+a new front; a front obtained earlier keeps its own loader. Instantiation waits for
+`ensureRdkit`.
+
+## Engine stack and limits
+
+**The stack.** The vendored `RDKit_minimal.wasm` was linked with Emscripten's default
+64 KB stack, placed directly above its static data with no overflow check. The SMILES
+writer and parser and the canonical tautomer recurse about 64 bytes per atom of
+traversal depth, so a chain of about 1,011 atoms overflowed it, and InChI needs about
+213 bytes per undefined stereocenter, so about 250 overflowed it. An overflow writes
+over static data, after which later calls on any molecule trap, return null or an empty
+string, or loop.
+
+`createLargeStackRdkitLoader` fixes this without vendoring another build (AGENTS.md §6).
+The files on disk and their SHA-256 pins are unchanged. In memory only, it checks that
+the binary still has the pinned shape: global 0 is the mutable i32 stack pointer, no
+global is imported, and the glue names the memory, `malloc` and
+`emscripten_stack_get_end` exports. It then adds one export, `chemdraft_stack_pointer`,
+for global 0, compiles that once, and instantiates it through the glue's
+`instantiateWasm` hook. When the glue has finished starting up, it allocates 8 MB with
+the engine's own `malloc` and points the stack pointer at the 16-byte-aligned top of that
+block. If any check fails, the load fails with `RdkitEngineLoadError`; the engine never
+runs on its small stack. The extra memory is 8 MB per instance (one per window or
+worker that uses RDKit).
+
+**The guard** ([`src/engineGuard.ts`](src/engineGuard.ts)). `WebAssembly.RuntimeError`,
+`WebAssembly.Exception` and `RangeError` thrown out of any engine call (a module function
+or a molecule-handle method) retire the instance. They are judged by class, never by
+message. The call throws `RdkitEngineFailureError` and is not retried. Handles of the
+retired instance refuse with `RdkitEngineRetiredError` without entering the engine, and
+their `delete()` is a quiet no-op. A synchronous caller that arrives while the
+replacement loads gets `RdkitEngineRestartingError`. At most five replacements are made
+in a minute; after that, `RdkitEngineUnavailableError` until the minute has passed. An
+Embind `BindingError`, a null from `get_mol`, and an error our own code throws outside an
+engine call are ordinary and retire nothing.
+
+The typed errors carry plain sentences: "The chemistry engine stopped working on this
+structure and was restarted. Nothing was changed." and "The chemistry engine is
+restarting. Try again in a moment." The raw engine error is the `cause`; it goes to the
+console when the instance retires and never into user-facing text. Catch blocks that
+turn an engine refusal into a decline or a fallback call `throwIfRdkitEngineError`
+first, so an engine failure rejects the whole analysis or identifier read. It never
+becomes one method's `failed` result, a parse failure, or an empty identity. Caches of
+engine-derived values or handles are keyed with `rdkitEngineInstanceKey`, so a
+replacement starts with empty caches.
+
+Two deliberate C++ exceptions are now avoided before the call, because an exception that
+escapes the engine retires it. The V2000 writer is not asked to write more than 999 atoms
+or bonds (the derived interpretations decline instead). The JSON writer is not asked to
+describe an empty molecule (identifiers return `undefined`).
+
+**The one limit.** On the 8 MB stack, the SMILES and SMARTS writers (`get_smiles`,
+`get_cxsmiles`, `get_smarts`, `get_cxsmarts`) and `get_canonical_tautomer_molblock`
+still overflow the JavaScript engine's own call stack on deep chains. In Node 26 (V8), a
+2,800-atom chain worked for all five; 2,900 failed for `get_cxsmiles` and the tautomer, and
+3,001 for all five (a clean `RangeError`, which the guard would also catch; the limit spares
+the restart). So for those calls only, a structure whose longest
+chain can exceed `RDKIT_CHAIN_ATOM_LIMIT` (2,100 atoms) is refused before the call with
+`RdkitStructureTooLargeError`, for example "This structure is too large for SMILES in this
+version of ChemDraft (a chain of up to 3,001 atoms; the limit is 2,100)." The chain length
+is an upper bound on the longest simple path, computed from the engine's JSON only when the
+molecule has more than 2,100 atoms. It is exact for chains and trees; a ring system counts
+all its atoms. This refuses nothing that worked on 1.2.4. Those calls overflowed the 64 KB
+stack beyond about 1,011 atoms of depth, and a tree whose longest path is over 2,100 atoms
+is more than 1,050 atoms deep from any root. No other call is limited. InChI refuses more
+than 1,023 atoms on its own, returning an empty string.
+
+**Measured times** (Apple silicon, Node 26, one child process per cell, killed at 60 s;
+`node --import tsx packages/rdkit-adapter/src/measureEngineLimits.mjs`). "Validate" is the
+desktop's path, `createRdkitAdapter().analyzeStructure`, the full method suite. "Next"
+is toluene's SMILES read on the same engine right after. The 1.2.4 column ran the 1.2.4
+adapter code on the 64 KB stack.
+
+| Structure | Call | 1.2.4 (64 KB) | ms | next | 1.2.5 (8 MB + guard) | ms | next |
+| --- | --- | --- | ---: | --- | --- | ---: | --- |
+| Chain, 1,000 C | `get_mol` (molfile) | ok | 22 | ok | ok | 27 | ok |
+| Chain, 1,000 C | `get_mol` (SMILES text) | ok | 19 | ok | ok | 22 | ok |
+| Chain, 1,000 C | `get_smiles` | ok | 40 | ok | ok | 47 | ok |
+| Chain, 1,000 C | `get_inchi` | ok | 63 | ok | ok | 81 | ok |
+| Chain, 1,000 C | canonical tautomer | empty string | 53 | ok | empty string | 65 | ok |
+| Chain, 1,000 C | Validate (full suite) | "Invalid" (1 method threw) | 367 | ok | valid | 558 | ok |
+| Chain, 2,000 C | `get_mol` (molfile) | ok | 25 | ok | ok | 33 | ok |
+| Chain, 2,000 C | `get_mol` (SMILES text) | **trap**: memory access out of bounds | 17 | **trap** | ok | 39 | ok |
+| Chain, 2,000 C | `get_smiles` | **hang** (killed at 60 s) | 60,005 | — | ok | 101 | ok |
+| Chain, 2,000 C | `get_inchi` | empty string | 33 | ok | empty string | 41 | ok |
+| Chain, 2,000 C | canonical tautomer | **hang** (killed at 60 s) | 60,005 | — | empty string | 113 | ok |
+| Chain, 2,000 C | Validate (full suite) | **trap**: memory access out of bounds | 771 | **trap** | valid | 980 | ok |
+| Chain, 3,001 C | `get_mol` (molfile) | ok | 28 | ok | ok | 30 | ok |
+| Chain, 3,001 C | `get_mol` (SMILES text) | **trap**: memory access out of bounds | 18 | **trap** | ok | 23 | ok |
+| Chain, 3,001 C | `get_smiles` | **hang** (killed at 60 s) | 60,005 | — | refused: too large for SMILES | 44 | ok |
+| Chain, 3,001 C | `get_inchi` | empty string | 63 | ok | empty string | 47 | ok |
+| Chain, 3,001 C | canonical tautomer | **trap**: memory access out of bounds | 190 | **trap** | refused: too large for the tautomer | 43 | ok |
+| Chain, 3,001 C | Validate (full suite) | **trap**: function signature mismatch | 2,074 | **trap** | valid | 1,830 | ok |
+| Chain, 5,000 C | `get_mol` (molfile) | ok | 46 | ok | ok | 38 | ok |
+| Chain, 5,000 C | `get_mol` (SMILES text) | **trap**: memory access out of bounds | 28 | **trap** | ok | 29 | ok |
+| Chain, 5,000 C | `get_smiles` | **trap**: memory access out of bounds | 471 | **trap** | refused: too large for SMILES | 61 | ok |
+| Chain, 5,000 C | `get_inchi` | empty string | 106 | ok | empty string | 85 | ok |
+| Chain, 5,000 C | canonical tautomer | **trap**: memory access out of bounds | 461 | **trap** | refused: too large for the tautomer | 54 | ok |
+| Chain, 5,000 C | Validate (full suite) | **trap**: function signature mismatch | 11,475 | **trap** | valid | 5,917 | ok |
+| 13 × 10 sheet, 306 C | `get_mol` (molfile) | ok | 82 | ok | ok | 25 | ok |
+| 13 × 10 sheet, 306 C | `get_smiles` | ok | 73 | ok | ok | 29 | ok |
+| 13 × 10 sheet, 306 C | `get_inchi` | ok | 59 | **trap** | ok | 43 | ok |
+| 13 × 10 sheet, 306 C | canonical tautomer | ok | 61 | ok | ok | 42 | ok |
+| 13 × 10 sheet, 306 C | Validate (full suite) | "Invalid" (2 methods threw) | 506 | **trap** | valid | 394 | ok |
+| 14 × 10 sheet, 328 C | `get_mol` (molfile) | ok | 38 | ok | ok | 24 | ok |
+| 14 × 10 sheet, 328 C | `get_smiles` | ok | 44 | ok | ok | 29 | ok |
+| 14 × 10 sheet, 328 C | `get_inchi` | ok | 51 | **empty SMILES** | ok | 42 | ok |
+| 14 × 10 sheet, 328 C | canonical tautomer | ok | 53 | ok | ok | 44 | ok |
+| 14 × 10 sheet, 328 C | Validate (full suite) | valid | 505 | **empty SMILES** | valid | 445 | ok |
+
+"empty string" from InChI is InChI's own refusal beyond 1,023 atoms, and from the
+tautomer call it is RDKit's own decline; both are ordinary results, unchanged. The
+1.2.4 Validate failures are the damage described above: "function signature mismatch"
+and "table index is out of bounds" are traps on overwritten data. The 14 × 10 sheet
+"passed" on 1.2.4 but left the engine writing an empty SMILES for toluene. Validate of
+the 5,000-atom chain still takes about 6 s, against 11.5 s to a trap on 1.2.4. It is not
+refused, because a branched structure of that size with short chains works on 1.2.4 and
+would be refused by any atom-count limit. No call
+measured here overflows the 8 MB WASM stack itself.
+
+Engine start-up in Node (three fresh processes each, the first `get_mol` included): the
+first instance takes about 44 ms before and after. A later instance took 17-19 ms on
+1.2.4, which read and compiled the bytes again. On 1.2.5 it takes 9.6-9.7 ms, because it
+reuses the loader's compiled module. Unmeasured in WebKit and WebView2.
 
 ## Consumers
 
@@ -119,7 +253,7 @@ RDKit.
 
 ## Vendored build and licence
 
-`vendor/` contains `RDKit_minimal.js`, `RDKit_minimal.wasm`, the seven local patches,
+`vendor/` contains `RDKit_minimal.js`, `RDKit_minimal.wasm`, the eight local patches,
 [`BUILD.md`](vendor/BUILD.md), and
 [`RDKit-LICENSE.txt`](vendor/RDKit-LICENSE.txt), as well as the pKa-model assets.
 `vendor/BUILD.md` is the rebuild record for the custom MinimalLib artifact, including

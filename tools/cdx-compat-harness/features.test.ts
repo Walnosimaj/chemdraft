@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { describeDocument, describeStructure, rdkitReason, SummaryContext, nativeGraphHash } from "./chemistry";
 import { ensureRdkit, type RdkitMinimalModule, type RdkitJsMol } from "../../packages/rdkit-adapter/src/conformer";
 import { installNodeRdkitModuleLoader } from "../../packages/rdkit-adapter/src/node";
+import { RdkitEngineFailureError, rdkitEngineRawModuleForTesting } from "../../packages/rdkit-adapter/src/engineGuard";
+import { rdkitEngineStackForTesting } from "../../packages/rdkit-adapter/src/engineStack";
 import { rdkitError, stageError } from "./errors";
 import { compare, compareSurvival, warning, guardDifferences, chemistryFeatures, jsonEqual, type MoleculeSummary, type Summary } from "./model";
 import { sourceSurvival, nativeSurvival } from "./survival";
@@ -728,6 +730,29 @@ describe("synthetic format features", () => {
       expect(result.molecules[0].recovery).toBe("fresh-molfile");
       expect(await ensureRdkit()).not.toBe(poisoned);
     } finally { spy.mockRestore(); }
+  });
+
+  it("recovers in a fresh instance after a real engine trap behind the stable front", async () => {
+    await describeStructure("C");
+    const front = await ensureRdkit();
+    const raw = rdkitEngineRawModuleForTesting(front);
+    const stack = raw && rdkitEngineStackForTesting(raw);
+    expect(stack).toBeDefined();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The engine's own stack pointer at the bottom of memory: its next call really traps.
+      stack!.pointer.value = 64;
+      const recovered = await describeStructure("CCO");
+      expect(recovered).toMatchObject({ smiles: "CCO", recovery: "fresh-molfile" });
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("retired"), expect.any(WebAssembly.RuntimeError));
+      // The typed error still decodes to the harness's OOB category, so its retry policy is unchanged.
+      const decoded = rdkitError(new RdkitEngineFailureError(new WebAssembly.RuntimeError("memory access out of bounds"), "get_mol"));
+      expect(decoded).toMatchObject({ category: "rdkit.wasm_oob", message: "memory access out of bounds" });
+      // And the front a caller kept from before the trap now works on the replacement.
+      const mol = front.get_mol("CCN");
+      expect(mol?.get_smiles?.()).toBe("CCN");
+      mol?.delete();
+    } finally { consoleError.mockRestore(); }
   });
 
   it("retries with sanitize false after a fresh strict rejection, without extra RDKit calls", async () => {

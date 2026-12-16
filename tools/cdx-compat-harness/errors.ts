@@ -1,3 +1,4 @@
+import { isRdkitEngineError, RdkitEngineFailureError } from "../../packages/rdkit-adapter/src/engineGuard";
 import { errorStages, publicSanitizationReason, type ErrorStage, type Result, type StageError } from "./model";
 
 /** Categories are a closed vocabulary: dependency messages and file content never become keys. */
@@ -46,6 +47,18 @@ export function thrownMessage(error: unknown): string {
 
 export function rdkitError(error: unknown, module?: object): HarnessFailure {
   if (error instanceof HarnessFailure) return error;
+  if (isRdkitEngineError(error)) {
+    // The adapter's engine guard retired the instance and typed the error. Classify what the engine
+    // actually threw, so the categories (and the OOB retry in a fresh instance) are unchanged. Never
+    // decode it through `module`: that front now forwards to the replacement instance.
+    if (error instanceof RdkitEngineFailureError && error.cause !== undefined) {
+      const decoded = rdkitError(error.cause);
+      if (error.stack) decoded.stack = error.stack;
+      return decoded;
+    }
+    // A handle of the retired instance, or the replacement still loading: retry like an OOB.
+    return new HarnessFailure("RdkitWasmOobError", "rdkit.wasm_oob", error.message);
+  }
   let message = thrownMessage(error);
   const decoder = module as { getExceptionMessage?: (value: unknown) => unknown } | undefined;
   if (!(error instanceof Error) && decoder?.getExceptionMessage) {
