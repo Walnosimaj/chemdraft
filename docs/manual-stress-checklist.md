@@ -2377,6 +2377,32 @@ With a long refusal showing, at inner widths 1187, 1387 and 1652 px, the warning
 
 Long status with a panel open (macOS and Windows, 1.2.5): with that long status showing, open the warnings list (open a file with warnings, click the count): in the web build the status stays one line, ending in an ellipsis, and nothing overlaps — the list does not cover the status, and the warnings count, the modifier hint and the build stamp stay in the row, not under the list. On desktop the list is its own window above the message. The same with the proposals badge, an analyzer notice or the recognition progress card showing. Close the list: in the web build the status wraps again. In a wide window a medium status that fits the row is one line, and the 3D workspace status is one line.
 
+## Large structures and the chemistry engine (macOS and Windows, 1.2.5)
+
+Run these in one session, in this order, without relaunching: the point is that one large structure
+never breaks the next one. Time each step. Throughout, no status, window or warning may contain
+"WebAssembly", "call_indirect", "out of bounds", "table index" or "[object"; an engine problem reads
+as a plain sentence such as "The chemistry engine stopped working on this structure and was
+restarted. Nothing was changed."
+
+1. Note how long the first Validate (step 2) takes to start: that is the engine load time.
+2. Draw or open the 13 × 10 fused saturated carbon sheet (306 carbons) and choose Validate Selected
+   Structure. It returns within a few seconds and the Validation Result shows Valid, C306H354 and its
+   masses; it never says "Invalid".
+3. The same with the 14 × 10 sheet (328 carbons): it returns within a few seconds, with no freeze.
+4. Select toluene and Validate: the window shows toluene (C7H8), not the sheet's formula or masses.
+5. Paste the SMILES of a 3,001-carbon chain (`C` typed 3,001 times), then select benzene and
+   Validate: benzene validates (C6H6).
+6. With the 306-carbon sheet selected, Edit > Copy As > SMILES, then InChI, then InChI Key: each
+   copies, or says in one plain sentence why it cannot.
+7. Open the Molecular Inspector on the sheet, then select caffeine: the Inspector shows caffeine
+   (C8H10N4O2).
+8. Select caffeine, open Interactive 3D, tug an atom and click outside to flatten: it accepts. Then
+   Clean Up a drawn chiral molecule (L-alanine with its wedge): the wedge and its stereocenter stay.
+9. If a Validate does fail with an engine message, the Validation Result window says "Not checked"
+   with that sentence, shows no formula or masses, the tab is not marked changed, and Edit > Undo has
+   no new step. The next Validate on another structure works.
+
 ## Typed element symbols become atoms (macOS and Windows, 1.2.3)
 
 Beside a drawn ligand, take the Text tool, click empty canvas, type `Zn`, click away: it becomes a

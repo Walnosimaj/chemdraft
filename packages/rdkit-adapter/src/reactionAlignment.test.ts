@@ -86,3 +86,20 @@ it("refuses an aligned molfile whose directed wedge was inverted", async () => {
     expect(inverted).toBe(true);
   } finally { spy.mockRestore(); }
 });
+
+it("treats an empty canonical SMILES as a failed identity, never as a match", async () => {
+  const rdkit = await ensureRdkit();
+  const reference = await generateSmiles2DMolfile("OC(=O)c1ccccc1O");
+  const product = await generateSmiles2DMolfile("CC(=O)Oc1ccccc1C(=O)O");
+  const parse = rdkit.get_mol.bind(rdkit);
+  // Every reading of the product (before and after alignment) comes back empty: equal, but no identity.
+  const spy = vi.spyOn(rdkit, "get_mol").mockImplementation((value, options) => {
+    const molecule = parse(value, options);
+    if (molecule && value !== reference) molecule.get_smiles = () => "";
+    return molecule;
+  });
+  try {
+    const align = await createReactionProductAligner();
+    await expect(align([reference], product)).rejects.toThrow("canonical isomeric SMILES could not be computed");
+  } finally { spy.mockRestore(); }
+});

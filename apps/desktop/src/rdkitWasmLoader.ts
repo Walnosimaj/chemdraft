@@ -1,51 +1,80 @@
 /**
  * Registers the custom RDKit MinimalLib WASM (vendored — see
- * packages/rdkit-adapter/vendor/BUILD.md) as the RDKit module loader, so the conformer
- * worker can embed with ETKDGv3 (the fast Spin 3D engine).
+ * packages/rdkit-adapter/vendor/BUILD.md) as the RDKit module loader, for the window and every worker
+ * that uses RDKit (analysis, conformer, 3D chemistry, depiction, identity).
  *
  * The vendored glue is a UMD Emscripten module that declares `var initRDKitModule` (no ESM
  * syntax). We inline its source via Vite's `?raw` and evaluate it in a fresh function scope
  * to obtain that factory — a module worker can't `importScripts`, and CSP is `null` in this
- * app so eval-class loading is allowed. The factory is called with an explicit `locateFile`
- * pointing at the hashed `.wasm` asset URL Vite emits via `?url`.
+ * app so eval-class loading is allowed.
+ *
+ * Every instance is started by the adapter's shared loader step (`createLargeStackRdkitLoader`), which
+ * gives it an 8 MB stack instead of the build's 64 KB one. That step needs the wasm BYTES, so the glue's
+ * own fetch/streaming path is never used: we fetch the hashed `.wasm` asset Vite emits via `?url`
+ * ourselves. In the packaged Tauri build that matters for a second reason: over Tauri's custom asset
+ * protocol `WebAssembly.instantiateStreaming` can reject because the response lacks an
+ * `application/wasm` Content-Type (WKWebView enforces this; Chromium dev over http does not), and the
+ * glue's streaming→ArrayBuffer fallback has proven unreliable there. If `fetch` fails we read the same
+ * asset with XMLHttpRequest (the glue's own fallback transport), and those bytes go through the same
+ * step; there is no path that starts the engine on its small stack. The bytes are read and compiled once
+ * per window or worker, so a replacement after an engine failure reuses them.
  */
-import { setRdkitModuleLoader, type RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
+import { createLargeStackRdkitLoader, setRdkitModuleLoader, type RdkitGlueFactory } from "@chemdraft/rdkit-adapter";
 import rdkitGlueSource from "../node_modules/@chemdraft/rdkit-adapter/vendor/RDKit_minimal.js?raw";
 import rdkitWasmUrl from "../node_modules/@chemdraft/rdkit-adapter/vendor/RDKit_minimal.wasm?url";
 
-type RdkitFactory = (opts: {
-  locateFile: (file: string) => string;
-  /** Pre-fetched wasm bytes; when present Emscripten skips its own fetch + instantiateStreaming. */
-  wasmBinary?: Uint8Array;
-}) => Promise<RdkitMinimalModule>;
-
 let registered = false;
+
+function readWithXhr(url: string): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("GET", url, true);
+    request.responseType = "arraybuffer";
+    request.onload = () => {
+      // Status 0 with a body is how custom-scheme and file responses report success.
+      if ((request.status === 200 || request.status === 0) && request.response instanceof ArrayBuffer &&
+          request.response.byteLength > 0) {
+        resolve(request.response);
+      } else {
+        reject(new Error(`The chemistry engine file could not be read (status ${request.status}).`));
+      }
+    };
+    request.onerror = () => reject(new Error("The chemistry engine file could not be read."));
+    request.send(null);
+  });
+}
+
+/** The vendored wasm bytes: `fetch` first, then XMLHttpRequest. */
+export async function readRdkitWasmBytes(
+  url: string = rdkitWasmUrl,
+  transports: { fetch?: typeof fetch; xhr?: (url: string) => Promise<ArrayBuffer> } = {}
+): Promise<ArrayBuffer> {
+  const fetchBytes = transports.fetch ?? (typeof fetch === "function" ? fetch : undefined);
+  let fetchFailure: unknown;
+  if (fetchBytes) {
+    try {
+      const response = await fetchBytes(url);
+      if (response.ok) return await response.arrayBuffer();
+      fetchFailure = new Error(`The chemistry engine file could not be fetched (status ${response.status}).`);
+    } catch (error) {
+      fetchFailure = error;
+    }
+  }
+  const xhr = transports.xhr ?? (typeof XMLHttpRequest === "function" ? readWithXhr : undefined);
+  if (!xhr) throw fetchFailure ?? new Error("The chemistry engine file cannot be read here.");
+  return xhr(url);
+}
 
 export function registerRdkitWasmLoader(): void {
   if (registered) return;
   registered = true;
-  setRdkitModuleLoader(async (): Promise<RdkitMinimalModule> => {
+  setRdkitModuleLoader(createLargeStackRdkitLoader({
+    glueSource: rdkitGlueSource,
     // The UMD glue declares `var initRDKitModule`; run it in a fresh function scope and
     // return that factory. `module`/`exports`/`define` are undefined here, so the glue's
     // CJS/AMD footer branches are skipped.
-    const factory = new Function(`${rdkitGlueSource}\n;return initRDKitModule;`)() as RdkitFactory;
-    const locateFile = (file: string): string => (file.endsWith(".wasm") ? rdkitWasmUrl : file);
-    // Prefer handing Emscripten the wasm bytes directly via `wasmBinary`. In the packaged Tauri
-    // build the conformer worker fetches this over Tauri's custom asset protocol, where
-    // `WebAssembly.instantiateStreaming` can reject because the response lacks an
-    // `application/wasm` Content-Type (WKWebView enforces this; Chromium dev over http does not),
-    // and the glue's streaming→ArrayBuffer fallback has proven unreliable there. Fetching the
-    // bytes ourselves and passing them in skips streaming entirely. If the fetch itself fails we
-    // fall through to the glue's own loading path, so this never makes loading worse.
-    try {
-      const response = await fetch(rdkitWasmUrl);
-      if (response.ok) {
-        const wasmBinary = new Uint8Array(await response.arrayBuffer());
-        return await factory({ wasmBinary, locateFile });
-      }
-    } catch {
-      /* fall through to the glue's built-in fetch/streaming path */
-    }
-    return factory({ locateFile });
-  });
+    createFactory: () => new Function(`${rdkitGlueSource}\n;return initRDKitModule;`)() as RdkitGlueFactory,
+    readWasm: () => readRdkitWasmBytes(),
+    factoryOptions: { locateFile: (file: string): string => (file.endsWith(".wasm") ? rdkitWasmUrl : file) }
+  }));
 }

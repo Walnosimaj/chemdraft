@@ -269,6 +269,7 @@ import {
   type LayoutDefects
 } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
+import { engineFailureSentence } from "./engineFailureStatus";
 import {
   extractRxnMolfileBlocks,
   findSingleReadableSdRecord,
@@ -6289,6 +6290,14 @@ const molPaste3dMismatch = molPaste3dPrefix + "the drawing does not match the so
 const molPaste3dWaiting = "3D MOL paste is waiting for the chemistry engine to load. Paste again in a moment.";
 const molPaste3dLoadFailed = molPaste3dPrefix + "the chemistry engine could not load. Paste again to retry.";
 const molPaste3dReadOptions = JSON.stringify({ removeHs: false });
+/** An engine failure during the paste's checks: the engine's plain sentence, never a fault of the source. */
+const molPaste3dEngineStopped = "3D MOL paste stopped: ";
+
+/** A message this paste shows as its status (a refusal, the engine loading, or the engine failing). */
+function isMolPaste3dMessage(error: unknown): error is Error {
+  return error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix) ||
+    error.message.startsWith(molPaste3dEngineStopped));
+}
 
 type MolPasteTable = ReturnType<typeof readMolfilePasteTable>;
 type MolPasteRdkit = typeof import("@chemdraft/rdkit-adapter");
@@ -6364,7 +6373,10 @@ function withMolPasteRead<T>(rdkit: RdkitMinimalModule, text: string, status: st
     if (!mol) throw new Error(status);
     return read(mol);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(molPaste3dPrefix)) throw error;
+    if (isMolPaste3dMessage(error)) throw error;
+    // The engine failing (or restarting) says nothing about the pasted structure.
+    const engineSentence = engineFailureSentence(error);
+    if (engineSentence) throw new Error(molPaste3dEngineStopped + engineSentence, { cause: error });
     throw new Error(status);
   } finally {
     mol?.delete();
@@ -6624,8 +6636,7 @@ function createClipboardMolfileMolecule(document: ChemDraftDocument, point: Page
   try {
     graph = parseMolfileGraph(text, { includeZ: depth });
   } catch (error) {
-    if (!depth || (error instanceof Error && error.message.startsWith(molPaste3dPrefix)) ||
-      isMolPasteUnrepresentableFeatureError(error)) throw error;
+    if (!depth || isMolPaste3dMessage(error) || isMolPasteUnrepresentableFeatureError(error)) throw error;
     throw new Error(table.unreadRecords ? molPaste3dSkipped : molPaste3dUnverifiable);
   }
   if (!depth) return createNativeMolfileMolecule(document, point, text, format, graph);
@@ -6771,7 +6782,7 @@ export function applyClipboardPastePayload(
       };
     };
     const molfile3dResult = (error: unknown): ClipboardPasteResult | undefined =>
-      error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix))
+      isMolPaste3dMessage(error)
         ? {
           document, kind: payload.kind, status: error.message,
           warnings: [...payload.warnings, { code: "clipboard.molfile_3d_paste", message: error.message }]

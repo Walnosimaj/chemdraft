@@ -22,6 +22,7 @@
 import { analyzeStructure, type AnalyzeStructureRequest } from "@chemdraft/rdkit-adapter";
 import type { AnalysisRun } from "@chemdraft/analysis-core";
 
+import { errorStatusText } from "./engineFailureStatus";
 import { registerIsoSpecWasmLoader } from "./isospecWasmLoader";
 import { registerRdkitWasmLoader } from "./rdkitWasmLoader";
 
@@ -35,6 +36,7 @@ export interface AnalysisWorkResponse {
   id: number;
   kind: "run" | "error" | "ready";
   run?: AnalysisRun;
+  /** A plain sentence for the Inspector: an engine error's own sentence, never the engine's raw wording. */
   message?: string;
 }
 
@@ -93,7 +95,7 @@ async function handle(message: AnalysisWorkRequest): Promise<void> {
       self.postMessage({
         id,
         kind: "error",
-        message: error instanceof Error ? error.message : String(error)
+        message: errorStatusText(error)
       } satisfies AnalysisWorkResponse);
     }
     return;
@@ -114,7 +116,7 @@ async function handle(message: AnalysisWorkRequest): Promise<void> {
     self.postMessage({
       id,
       kind: "error",
-      message: error instanceof Error ? error.message : String(error)
+      message: errorStatusText(error)
     } satisfies AnalysisWorkResponse);
   }
 }
