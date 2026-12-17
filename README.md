@@ -31,7 +31,7 @@
 ChemDraft is a desktop app for drawing molecules and reactions, checking them, and putting them into
 papers, slides, exams and figures. It opens and saves CDXML and CDX, keeps your documents as ordinary
 files on your own computer, and needs no account. New chemistry goes into plugins, so the core app
-stays small. This README describes ChemDraft 1.2.2.
+stays small. This README describes ChemDraft 1.2.5.
 
 ## Download
 
@@ -49,9 +49,11 @@ Get them from the [latest release](https://github.com/jgassens/ChemDraft/release
 
 For managed or shared Windows machines, the all-users installer installs to `C:\Program Files\ChemDraft` and requires administrator rights for installation and every update. It uses a separate `latest-allusers.json` update feed; installing it alongside the per-user installer gives you two copies. For silent deployment from an elevated prompt, run `ChemDraft_<version>_x64-allusers-setup.exe /S`. The offline all-users installer, `ChemDraft_<version>_x64-allusers-offline-setup.exe`, carries the WebView2 runtime for machines that cannot download it; it has no update feed of its own. Release installers are built only by the GitHub-hosted Windows release workflow. See the [Windows release guide](docs/releasing/windows-updates.md).
 
-**Linux (beta).** Linux is a community-tested beta. Each Linux build is named after the release it
-comes from, plus β: ChemDraft 1.2.3β is the Linux beta of 1.2.3, attached to the same release as
-`ChemDraft_1.2.3-beta_amd64.deb` and `ChemDraft_1.2.3-beta_amd64.AppImage`. It offers a `.deb`
+**Linux (beta).** Linux is a community-tested beta. Each Linux beta is named after the release it
+comes from, plus β, and is attached to that release as a `.deb` and an AppImage; for example
+ChemDraft 1.2.3β ships as `ChemDraft_1.2.3-beta_amd64.deb` and
+`ChemDraft_1.2.3-beta_amd64.AppImage`. Not every release has a Linux beta; the
+[releases page](https://github.com/jgassens/ChemDraft/releases) lists those that do. It offers a `.deb`
 (Ubuntu 22.04+, Linux Mint 21+, Debian 12+ and relatives) and an x86-64 AppImage
 (glibc 2.35 or later). How it differs from the macOS and Windows builds:
 
@@ -70,14 +72,14 @@ To install the Linux beta:
 2. Download the `.deb` or the AppImage, and `SHA256SUMS-linux.txt`. To check the download, run
    `sha256sum --ignore-missing -c SHA256SUMS-linux.txt` in the same folder, and make sure the
    `OK` line names the file you are about to install. If your browser renamed the download (for
-   example `ChemDraft_1.2.3-beta_amd64(1).deb`), the check skips it; give it its original name
+   example `ChemDraft_<version>-beta_amd64(1).deb`), the check skips it; give it its original name
    first.
-3. Install it. Use the name of the file you downloaded; the examples are for 1.2.3β.
-   - `.deb`: `sudo apt install ./ChemDraft_1.2.3-beta_amd64.deb`, then start ChemDraft from your
+3. Install it. Use the name of the file you downloaded; replace `<version>` with the version in it, such as 1.2.3.
+   - `.deb`: `sudo apt install ./ChemDraft_<version>-beta_amd64.deb`, then start ChemDraft from your
      app menu or with `chemdraft`. To remove it: `sudo apt remove chem-draft`.
-   - AppImage: `chmod +x ChemDraft_1.2.3-beta_amd64.AppImage`, then
-     `./ChemDraft_1.2.3-beta_amd64.AppImage`. If it stops with "Cannot mount AppImage, please
-     check your FUSE setup", run `./ChemDraft_1.2.3-beta_amd64.AppImage --appimage-extract-and-run`
+   - AppImage: `chmod +x ChemDraft_<version>-beta_amd64.AppImage`, then
+     `./ChemDraft_<version>-beta_amd64.AppImage`. If it stops with "Cannot mount AppImage, please
+     check your FUSE setup", run `./ChemDraft_<version>-beta_amd64.AppImage --appimage-extract-and-run`
      instead, or install your distribution's FUSE 2 package (`libfuse2t64` on Ubuntu 24.04,
      `libfuse2` on Ubuntu 22.04).
 
@@ -100,6 +102,11 @@ AppImage) and paste what it prints.
   [preset values and sources](packages/chem-core/README.md#native-drawing-presets).
 - New to the app? **Help ▸ Take the Tour**.
 
+<p align="center">
+  <img src="site/assets/brevetoxin-nicolaou.webp" width="480" alt="Brevetoxin B drawn by ChemDraft with eleven fused oxygen-containing rings shaded in pastel colors and lettered A to K">
+  <br><sub>Brevetoxin B with shaded rings lettered A–K, and H and Me at the ring fusions.</sub>
+</p>
+
 **Check**
 
 - The Molecular Inspector computes about sixty properties offline with RDKit, including formula,
@@ -108,18 +115,29 @@ AppImage) and paste what it prints.
 - Search a selected structure in PubChem or Reaxys through your browser, with consent on first use
   for each site. Turn it off under Preferences ▸ Online structure search.
 
+<p align="center">
+  <img src="site/assets/inspector-isotope-envelope.webp" width="380" alt="Diclofenac beside the Molecular Inspector showing ion m/z values and its theoretical isotope envelope">
+  <img src="site/assets/inspector-ionizable-sites.webp" width="380" alt="A lipopeptide beside the Molecular Inspector showing estimated pKa values at ionizable sites">
+  <br><sub>Diclofenac's isotope envelope and estimated pKa values on a lipopeptide's ionizable sites.</sub>
+</p>
+
 **See it in 3D**
 
 - **Spin 3D** builds a 3D conformer with RDKit, lets you turn it with the mouse, and lays the view
   you choose back onto the page. It warns or refuses when flattening would change stereochemistry.
-- **Interactive 3D Workspace** (Structure menu) is experimental. It is backed by a bundled native
-  engine running Avogadro's UFF force field.
+- **Interactive 3D Workspace** (Structure menu) is experimental. It runs on a module built into
+  ChemDraft, using Avogadro's UFF force field, not a separate helper program.
+
+<p align="center">
+  <img src="site/assets/spin-3d-helicene.gif" width="420" alt="Spin 3D turning a helicene out of the page in the ChemDraft Mac app">
+  <br><sub>Spin 3D in the Mac app, turning a helicene out of the page.</sub>
+</p>
 
 **Files and sharing**
 
 - Open and save ChemDraft documents, CDXML and binary CDX.
 - Export SVG, PDF, PNG, JPEG, TIFF, GIF, BMP, CDXML, CDX, SDF and SMILES. To get a molfile, use **Edit ▸ Copy As ▸ MOL Text**.
-- Copy tables into Word, Excel or PowerPoint as real tables. There is no Office add-in in 1.2.2.
+- Copy tables into Word, Excel or PowerPoint as real tables. There is no Office add-in in 1.2.5.
 
 **About CDXML and CDX compatibility.** We claim only what our test fixtures cover. Atoms, bonds,
 coordinates, charges, isotopes, radicals, wedges, E/Z geometry, superatoms, basic R-groups, text,
@@ -152,11 +170,10 @@ to touch, and updates only from its own GitHub releases, checked against a SHA-2
   before it is inserted. Installing it downloads a local recognition engine (about 2.5 GB), and
   recognition runs on your computer.
 
-**AI assistant.** ChemDraft 1.2.2 contains the host side of an in-app assistant: a plugin can run a
-local Claude Code or Codex session that reads your document and places results on the page through
-ChemDraft's own tools, with one undo step per request. The assistant plugin itself is developed and
-distributed separately; it is not part of this open-source repository and is not in the built-in
-plugin list.
+<p align="center">
+  <img src="site/assets/brevetoxin-nmr-1h.webp" width="480" alt="Predicted proton NMR spectrum of brevetoxin B beside its structure, with peaks assigned to drawn atoms">
+  <br><sub>Predicted ¹H NMR from the optional NMR plugin: shift estimates with first-order multiplets, assigned to drawn atoms. Predicted, not measured.</sub>
+</p>
 
 **Vibe code your own plugin.** **Plugins ▸ Vibe Code Your Own Plugin…** saves a starter brief you
 hand to a coding assistant. It explains the plugin interface and walks the assistant through
@@ -172,6 +189,11 @@ These three surfaces run from a copy of the source code, not from the downloaded
 Git, Node 24 and pnpm 10.12.1 on macOS or Windows, plus a JDK for name-to-structure. They all call
 the same document code as the desktop app, so a drawing made by an assistant matches the one on the
 canvas. Setup for each is in [skills/chemdraft/references/setup.md](skills/chemdraft/references/setup.md).
+
+<p align="center">
+  <img src="site/assets/fujita-cage.webp" width="360" alt="ChemDraft drawing of a Fujita palladium cage with four differently colored ligand panels">
+  <br><sub>Real output: Claude Code, with the ChemDraft skill, built and rendered a Fujita cage with shaded ligand panels.</sub>
+</p>
 
 **Headless CLI** ([packages/chemdraft-cli](packages/chemdraft-cli/README.md)). Render, build
 documents, draw grids and reactions, analyze, convert names, check stereochemistry, predict NMR and
