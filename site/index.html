@@ -23,7 +23,7 @@
         "name": "ChemDraft",
         "applicationCategory": "ScientificApplication",
         "operatingSystem": "macOS, Windows, Linux",
-        "softwareVersion": "1.2.0",
+        "softwareVersion": "1.2.5",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
         "url": "https://chemdraft.ai/",
         "downloadUrl": "https://github.com/jgassens/ChemDraft/releases/latest",
@@ -93,18 +93,24 @@
         </div>
         <p class="hero-support"><a class="coffee-button" href="https://buymeacoffee.com/gassensmith" rel="noopener"><svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 11h1.5a2.5 2.5 0 0 1 0 5H16.5"/><path d="M8 3v3M12 3v3"/></svg><span>Buy me a coffee</span></a></p>
         <section class="release-highlights" aria-labelledby="release-highlights-title">
-          <p class="index-number">1.2</p>
+          <p class="index-number">1.2.5</p>
           <div>
-            <h2 id="release-highlights-title">New in 1.2</h2>
+            <h2 id="release-highlights-title">New in 1.2.5</h2>
             <ul>
-              <li><strong>Unknown stereochemistry.</strong> Use a wavy single bond to mark an unknown stereocenter.</li>
-              <li><strong>Reaction conditions.</strong> Add formatted, multiline conditions that follow a reaction arrow. Turn on Compound layout tools, then Formatted Reaction Conditions, in Preferences.</li>
-              <li><strong>CDX files.</strong> Open, save and export binary CDX files, with warnings where content cannot be represented.</li>
-              <li><strong>Name to Structure.</strong> An offline dictionary can find common names, trade names and CAS registry numbers.</li>
-              <li><strong>Search by structure.</strong> Search a selected structure in PubChem or Reaxys.</li>
-              <li><strong>Intel Mac download.</strong> ChemDraft is now available for Intel Macs as well as Apple silicon.</li>
+              <li><strong>Spin 3D is easier to turn.</strong> The area you grab to rotate is at least 48 px on screen, a drag of 300 px turns the molecule 90 degrees at any zoom, and Shift-drag rolls it. The selection handles are hidden while Spin 3D is open.</li>
+              <li><strong>Interactive 3D runs inside ChemDraft.</strong> It now uses a module built into the app instead of a separate helper program, and typed labels such as OH and NH2 are sent to it as those atoms.</li>
+              <li><strong>Radicals from SMILES.</strong> A single pasted SMILES with unpaired electrons, such as TEMPO, is drawn with radical dots instead of being refused.</li>
+              <li><strong>Deleting an atom removes its charge marks.</strong> Charge and radical marks that belong to a deleted atom go with it.</li>
+              <li><strong>Text boxes.</strong> The caret takes the style of the letter to its left, as in a word processor, Bold follows the caret and the selection, and a new text box wraps at the page margin.</li>
+              <li><strong>Steadier zoom.</strong> Wheel and pinch zoom no longer drift sideways, and zooming back out returns exactly.</li>
+              <li><strong>Benzene fusion explains itself.</strong> When a ring fused onto a bond cannot be a benzene, the status line says why.</li>
+              <li><strong>Held drags are safer.</strong> While you hold a drag, saving, autosave, export and plugin writes no longer commit the half-drawn result.</li>
+              <li><strong>Undo and the unsaved marker.</strong> After Undo or Redo, the unsaved marker is recomputed against the saved drawing.</li>
+              <li><strong>Windows toolbars stay on screen.</strong> Toolbars are refit to the screen after a Text size change, and Done stays on screen while you customize the Main toolbar.</li>
+              <li><strong>More fixes.</strong> On macOS, Cmd+A is ignored while a Save, Export or Open panel is open. Dragging a table column edge works while you type in a table cell, and a click on a toolbar button closes its own open flyout again.</li>
+              <li><strong>Also in 1.2:</strong> Keyboard preferences and a guided tour, wavy bonds for unknown stereochemistry, CDX files, dropping pictures onto the canvas, zoom controls, 3D MOL paste that keeps stereochemistry, a Clean Up that keeps stereocenters, and an Intel Mac download.</li>
             </ul>
-            <a class="text-link" href="https://github.com/jgassens/ChemDraft/releases/tag/v1.2.0">See all changes</a>
+            <a class="text-link" href="https://github.com/jgassens/ChemDraft/releases/tag/v1.2.5">See all changes</a>
           </div>
         </section>
         <div class="action-line">
@@ -135,7 +141,7 @@
                 </div>
                 <figure class="feature-shot example-shot">
                   <a class="feature-shot-link" href="assets/fujita-cage.webp">
-                    <img src="assets/fujita-cage.webp" width="2400" height="2799" decoding="async" alt="ChemDraft drawing of the Fujita Pd6L4 cage [{Pd(en)}6(TPT)4]12+: six palladium(II) ethylenediamine corners joined by four tris(4-pyridyl)triazine panels, each panel shaded a different colour.">
+                    <img src="assets/fujita-cage.webp" width="2400" height="2799" decoding="async" alt="ChemDraft drawing of the Fujita Pd6L4 cage [{Pd(en)}6(TPT)4]12+: six palladium(II) ethylenediamine corners joined by four tris(4-pyridyl)triazine panels, each panel shaded a different color.">
                   </a>
                   <figcaption>Real output. Claude Code, with the ChemDraft skill, built the cage from its structure, laid it out as a 3D-style view, shaded each ligand panel, and rendered the figure with ChemDraft.</figcaption>
                 </figure>
@@ -148,7 +154,7 @@
                 </div>
                 <figure class="feature-shot example-shot">
                   <a class="feature-shot-link" href="assets/brevetoxin-nicolaou.webp">
-                    <img src="assets/brevetoxin-nicolaou.webp" width="2000" height="824" loading="lazy" decoding="async" alt="Brevetoxin B drawn by ChemDraft: a ladder of eleven fused oxygen-containing rings shaded in pastel colours and lettered A to K, with H and Me marked at the ring fusions.">
+                    <img src="assets/brevetoxin-nicolaou.webp" width="2000" height="824" loading="lazy" decoding="async" alt="Brevetoxin B drawn by ChemDraft: a ladder of eleven fused oxygen-containing rings shaded in pastel colors and lettered A to K, with H and Me marked at the ring fusions.">
                   </a>
                   <figcaption>Real output. Brevetoxin B in the requested style: shaded rings lettered A–K, with H and Me at the ring fusions.</figcaption>
                 </figure>
@@ -158,7 +164,7 @@
                 </div>
                 <figure class="feature-shot example-shot">
                   <a class="feature-shot-link" href="assets/brevetoxin-nmr-1h.webp">
-                    <img src="assets/brevetoxin-nmr-1h.webp" width="3200" height="724" loading="lazy" decoding="async" alt="Predicted ¹H NMR spectrum of brevetoxin B beside the structure, with each peak labelled by letter and matched to the atom it belongs to.">
+                    <img src="assets/brevetoxin-nmr-1h.webp" width="3200" height="724" loading="lazy" decoding="async" alt="Predicted ¹H NMR spectrum of brevetoxin B beside the structure, with each peak labeled by letter and matched to the atom it belongs to.">
                   </a>
                   <figcaption>Real output. Predicted ¹H NMR from the optional NMR plugin: shift estimates with first-order multiplets, each assigned to a drawn atom. Predicted, not measured.</figcaption>
                 </figure>
@@ -176,7 +182,7 @@
             <li><strong>Properties.</strong> Formula, exact and average mass, m/z, isotope patterns, logP, TPSA and estimated pKa.</li>
             <li><strong>NMR estimates.</strong> Predict ¹H and ¹³C shift estimates with the <a class="text-link" href="https://github.com/jgassens/ChemDraft-NMR-Plugin/releases">NMR plugin</a>, a separate download you install and mark as trusted (see the <a class="text-link" href="https://github.com/jgassens/ChemDraft/blob/main/skills/chemdraft/references/setup.md">setup guide</a>).</li>
             <li><strong>Export.</strong> CDXML, SDF, MOL, PDF and SMILES.</li>
-            <li><strong>Styled figures.</strong> Coloured or shaded rings, highlighted substructures, colour-coded atoms, hand-sketched looks, arrows and annotations.</li>
+            <li><strong>Styled figures.</strong> Colored or shaded rings, highlighted substructures, color-coded atoms, hand-sketched looks, arrows and annotations.</li>
           </ul>
         </div>
 
@@ -203,7 +209,7 @@
 
         <div class="feature-row feature-row-wide">
           <figure class="feature-shot">
-            <a class="feature-shot-link" href="assets/workspace-reaction-scheme.webp"><img src="assets/workspace-reaction-scheme.webp" width="1120" height="381" decoding="async" alt="ChemDraft window with the Main toolbar above a letter-size page showing a Suzuki coupling: 4-bromoanisole plus phenylboronic acid, a reaction arrow labelled Pd(PPh3)4 above and K2CO3, 80 °C below with subscripts, giving 4-methoxybiphenyl."></a>
+            <a class="feature-shot-link" href="assets/workspace-reaction-scheme.webp"><img src="assets/workspace-reaction-scheme.webp" width="1120" height="381" decoding="async" alt="ChemDraft window with the Main toolbar above a letter-size page showing a Suzuki coupling: 4-bromoanisole plus phenylboronic acid, a reaction arrow labeled Pd(PPh3)4 above and K2CO3, 80 °C below with subscripts, giving 4-methoxybiphenyl."></a>
             <figcaption>A Suzuki coupling. The three structures were pasted as SMILES; the reagent labels were typed and set as formula text.</figcaption>
           </figure>
           <div class="feature-copy">
@@ -238,7 +244,7 @@
 
         <div class="feature-row feature-row-wide">
           <figure class="feature-shot">
-            <a class="feature-shot-link" href="assets/inspector-ionizable-sites.webp"><img src="assets/inspector-ionizable-sites.webp" width="2000" height="1145" loading="lazy" decoding="async" alt="The ChemDraft Mac app with a large lipopeptide selected on the page beside the Molecular Inspector, open to Ionizable sites: the structure is redrawn with a ring on every acidic and basic atom, each labelled with its estimated pKa and uncertainty, ring colour showing confidence. The footer names the RDKit and IsoSpec builds with their SHA-256 fingerprints."></a>
+            <a class="feature-shot-link" href="assets/inspector-ionizable-sites.webp"><img src="assets/inspector-ionizable-sites.webp" width="2000" height="1145" loading="lazy" decoding="async" alt="The ChemDraft Mac app with a large lipopeptide selected on the page beside the Molecular Inspector, open to Ionizable sites: the structure is redrawn with a ring on every acidic and basic atom, each labeled with its estimated pKa and uncertainty, ring color showing confidence. The footer names the RDKit and IsoSpec builds with their SHA-256 fingerprints."></a>
             <figcaption>Ionizable sites on a large lipopeptide in the Mac app: an estimated pKa on every acidic (red) and basic (blue) atom, with a confidence ring.</figcaption>
           </figure>
           <div class="feature-copy">
@@ -246,7 +252,7 @@
             <ul class="feature-list">
               <li><strong>pKa, built in.</strong> Estimated pKa values and the charge-state mix at pH 7.4, from a model trained for ChemDraft and combined across protonation microstates.</li>
               <li><strong>Site by site.</strong> The Ionizable sites view shows the per-atom values that the macroscopic numbers are built from.</li>
-              <li><strong>NMR prediction as a plugin.</strong> The free <a class="text-link" href="https://github.com/jgassens/ChemDraft-NMR-Plugin/releases">NMR predictor plugin</a> gives estimated ¹H and ¹³C shifts from NMRShiftDB2-derived statistics; its ¹H multiplicities are first-order estimates, not measurements.</li>
+              <li><strong>NMR prediction as a plugin.</strong> The free <a class="text-link" href="https://github.com/jgassens/ChemDraft-NMR-Plugin/releases">NMR predictor plugin</a> gives estimated ¹H and ¹³C shifts using HOSE-fragment lookup over statistics from NMRShiftDB2 assignments; its ¹H multiplicities are first-order estimates, not measurements.</li>
             </ul>
           </div>
         </div>
