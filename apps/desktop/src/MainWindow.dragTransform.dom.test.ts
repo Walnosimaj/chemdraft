@@ -12,6 +12,7 @@ import { Molecule } from "openchemlib";
 import { MainWindow, groupedDragObjectIdsForPointer } from "./MainWindow";
 import * as workflow from "./documentWorkflow";
 import { DOM_COMMAND_EVENT } from "./window-manager";
+import { commitUserEditForTests } from "./testing/userEditCommit";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
@@ -238,17 +239,26 @@ describe("object move retained SVG preview", () => {
     expect(paintedSvg()).toEqual(paint);
   });
 
-  it.each(["layout.rotate90"].flatMap(action =>
+  // A menu command during the hold is refused (owner decision 2, F-undo-write-mid-drag), so the external
+  // install is an edit committed from outside the gesture, through the same commit funnel.
+  it.each(["an edit committed from outside"].flatMap(action =>
     [false, true].map(beforeFrame => ({ action, beforeFrame }))
-  ))("cancels the retained gesture on external document install: $action (before frame: $beforeFrame)", async ({ action, beforeFrame }) => {
+  ))("cancels the retained gesture on external document install: $action (before frame: $beforeFrame)", async ({ beforeFrame }) => {
     await mount(rings(1));
     await command("layout.rotate90");
     const drag = await start();
     if (beforeFrame) {
       await act(async () => pointer(drag.target, "pointermove", { x: drag.point.x + 40, y: drag.point.y + 30 }));
     } else await move(drag.target, { x: drag.point.x + 40, y: drag.point.y + 30 });
-    await command(action);
+    await command("layout.rotate90");
+    expect(container.querySelector("[data-status-message]")?.textContent).toBe("Finish or cancel the current drag first");
+    expect(snapshot()).toBe(drag.before);
+    const molecule = snapshot().pages[0]!.objects.find(object => object.type === "molecule")!;
+    await act(async () => {
+      expect(commitUserEditForTests(applyPatch(snapshot(), { op: "moveObject", objectId: molecule.id, x: molecule.x + 100, y: molecule.y }), "Move")).toBe(true);
+    });
     const installed = snapshot();
+    expect(installed).not.toBe(drag.before);
     expect(container.querySelector("[data-object-move-preview]")).toBeNull();
     expect(drag.target.style.translate).toBe("");
     await move(drag.target, { x: drag.point.x + 60, y: drag.point.y + 50 });

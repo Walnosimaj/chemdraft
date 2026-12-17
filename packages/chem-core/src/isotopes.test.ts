@@ -60,6 +60,29 @@ describe("native isotope storage", () => {
       .toBe(true);
   });
 
+  it("rejects an isotope on an atom marked as a group label", () => {
+    const result = MoleculeAtomSchema.safeParse({
+      id: "ac", element: "Ac", isotope: 227, x: 0, y: 0, formalCharge: 1,
+      labelLiteral: true, labelAsGroup: true
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.issues).toContainEqual(expect.objectContaining({
+      path: ["isotope"], message: "A group label cannot carry an isotope mass number."
+    }));
+  });
+
+  it("accepts an isotope-bearing element without the group marker", () => {
+    expect(MoleculeAtomSchema.safeParse({
+      id: "ac", element: "Ac", isotope: 227, x: 0, y: 0, formalCharge: 1, labelLiteral: true
+    }).success).toBe(true);
+  });
+
+  it("accepts a marked group label without an isotope", () => {
+    expect(MoleculeAtomSchema.safeParse({
+      id: "ac", element: "Ac", x: 0, y: 0, formalCharge: 1, labelLiteral: true, labelAsGroup: true
+    }).success).toBe(true);
+  });
+
   it("normalizes hydrogen-2/3 once and keeps all other atom fields", () => {
     for (const [isotope, element] of [[2, "D"], [3, "T"]] as const) {
       const atom = { id: "h", element: "H", isotope, x: 1, y: 2, formalCharge: 0 };

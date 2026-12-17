@@ -8,6 +8,7 @@
     "tools/plugin-extract",
     "tools/agent-skill",
     "tools/plugin-package",
+    "tools/engine3d-module",
     "vitest.config.ts",
     "vitest.setup.ts"
   ]

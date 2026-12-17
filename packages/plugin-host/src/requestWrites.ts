@@ -10,11 +10,65 @@ import {
 import { sameDocumentValue } from "./documentValue";
 import { rebasePluginPatch } from "./rebasePluginPatch";
 import type { PluginWriteScopePages } from "./pageObjects";
+import type { DocumentWriteBase } from "./queuedWriteTargets";
 import { assertAuthoredBracketReferences, assertRequestReferences, requestReferenceScope } from "./requestReferences";
 
 export class RequestWriteError extends Error {
   /** API 0.1.27 refusal fields, forwarded to plugins whose SDK accepts them. */
   constructor(readonly code: PluginRequestError["code"], message: string, readonly refusal?: PluginRefusalFields) { super(message); }
+}
+
+/** The refusal reason a `LabelEditWriteRefusal` carries beside its code ("busy"), on every route it crosses. */
+export const LABEL_EDIT_WRITE_REFUSAL_REASON = "atom_label_edit_open";
+
+/** The typed fields of a `LabelEditWriteRefusal`. A value that crosses a serialization boundary (a request
+ * result, a worker error payload, an assistant tool result, an MCP error) carries these, and a receiver
+ * branches on them with `isLabelEditWriteRefusal`, never on the message text. */
+export const LABEL_EDIT_WRITE_REFUSAL_FIELDS = { code: "busy", reason: LABEL_EDIT_WRITE_REFUSAL_REASON } as const;
+
+/**
+ * A document write from code the user is not typing into (a plugin, the assistant, an accepted
+ * proposal), refused at once because the user is typing an atom label in that document's window. The
+ * label editor writes each half-typed key into the document ("NH3" on the way to "NH3+"), so nothing
+ * may be read, planned or verified against it, and a write that waited would land over the label.
+ * Nothing is queued: the caller tries again after Enter or Escape (`PluginHost.admitDocumentWrite`).
+ * Its `code` ("busy") and `reason` (`LABEL_EDIT_WRITE_REFUSAL_REASON`) identify it; the reason also
+ * rides as a refusal field, so request results and worker payloads keep it.
+ */
+export class LabelEditWriteRefusal extends RequestWriteError {
+  readonly reason = LABEL_EDIT_WRITE_REFUSAL_REASON;
+  constructor(source: string) {
+    super(LABEL_EDIT_WRITE_REFUSAL_FIELDS.code, labelEditWriteRefusalMessage(source), { reason: LABEL_EDIT_WRITE_REFUSAL_REASON });
+    this.name = "LabelEditWriteRefusal";
+  }
+}
+
+/** "<plugin or Assistant>: finish or cancel the label you are typing, then try again." */
+export function labelEditWriteRefusalMessage(source: string): string {
+  return `${source}: finish or cancel the label you are typing, then try again.`;
+}
+
+/**
+ * Whether `value` is a label-edit write refusal, by its typed fields only: a `LabelEditWriteRefusal`, or
+ * any error, request error, worker payload or structured tool result carrying code "busy" and reason
+ * `LABEL_EDIT_WRITE_REFUSAL_REASON` (directly, or as a `RequestWriteError`'s refusal fields).
+ */
+export function isLabelEditWriteRefusal(value: unknown): boolean {
+  if (value instanceof LabelEditWriteRefusal) return true;
+  if (typeof value !== "object" || value === null) return false;
+  const { code, reason, refusal } = value as { code?: unknown; reason?: unknown; refusal?: { reason?: unknown } };
+  return code === LABEL_EDIT_WRITE_REFUSAL_FIELDS.code &&
+    (reason === LABEL_EDIT_WRITE_REFUSAL_REASON || refusal?.reason === LABEL_EDIT_WRITE_REFUSAL_REASON);
+}
+
+/**
+ * Whether a write failed because the document changed under it: a stale-document check, or a
+ * verification recheck that found the draft it verified had changed (`RequestWriteError` code "stale").
+ * Only such a failure can be a late label edit's doing (`PluginHost.labelEditWriteFailure`); every other
+ * failure (a chemistry or permission refusal, a timeout, a cancellation, a plugin's own error) is its own.
+ */
+export function isStaleWriteFailure(error: unknown): boolean {
+  return error instanceof RequestWriteError && error.code === "stale";
 }
 
 export interface RequestObjectRef { pageId: string; objectId: string }
@@ -55,6 +109,11 @@ export interface RequestDocument {
    * one; a host that omits it has the request refused once the active document is no longer this
    * one. The plugin host never reads it, only carries it to the assistant (AssistantSendCapture). */
   tabId?: string;
+  /** The base of a write built from this document as it is now (`DocumentWriteBase`): the version of its tab's
+   * log of the user's own edits. The host takes it as it hands this document's content to a plugin (the first
+   * such read of a command or request is the base of every write it issues), or as a write is issued when
+   * nothing was read. `undefined` once the document is gone; a write with no base is refused at its commit. */
+  writeBase?(): DocumentWriteBase | undefined;
 }
 
 type VerifyWrite = (before: ChemDraftDocument, draft: ChemDraftDocument, scope: ReadonlySet<string>,
@@ -69,14 +128,19 @@ export interface RequestHistory {
   run<T>(apply: () => T): Promise<T>;
   /** Check history continuity before preparing and again inside the history guard. */
   check?(): void;
+  /** `base`: the write's base (`BoundRequestWrite.base`). The history refuses the commit, naming the object,
+   * when the user committed an edit after it to an object the write changes. */
   write(after: ChemDraftDocument, touched: readonly string[],
-    assertFinalDocument: (final: ChemDraftDocument) => void): void;
+    assertFinalDocument: (final: ChemDraftDocument) => void, base?: DocumentWriteBase): void;
   close?(): void;
 }
 
 export interface BoundRequestWrite {
   document: RequestDocument;
   history: RequestHistory;
+  /** What the patch was built from (`RequestDocument.writeBase`): the request's first read of the document, or
+   * the document as the write was issued when the request read nothing. Handed to `history.write`. */
+  base?: DocumentWriteBase;
   selection: readonly RequestObjectRef[];
   /** Host-only pins of the selection refs, Send-time and insertion (pageObjects.ts): a ref grants only the
    * object holding its pin's identity, never a different object that reuses its id; a ref without a pin
@@ -84,6 +148,9 @@ export interface BoundRequestWrite {
   selectionPins?: PluginWriteScopePages;
   signal: AbortSignal;
   authorize(): void;
+  /** The host's write admission (`PluginHost.admitDocumentWrite`), checked again where the write
+   * commits: it throws `LabelEditWriteRefusal` if an atom-label edit opened while it was prepared. */
+  admit?(): void;
   enterGestureWait?(): (() => void) | undefined;
   pageSpace?: {
     plan: RequestPageSpaceProvider["plan"];
@@ -379,6 +446,8 @@ export async function commitRequestPatch(binding: BoundRequestWrite, proposal: N
   const finishWait = binding.enterGestureWait?.();
   return binding.history.run(() => {
     finishWait?.();
+    // The commit point: everything from here to the history write is synchronous.
+    binding.admit?.();
     const live = read();
     const plan = prepare(live);
     if (!equal(planned.insertionRefs, plan.insertionRefs) || !equal([...planned.expected], [...plan.expected]) ||
@@ -475,7 +544,7 @@ export async function commitRequestPatch(binding: BoundRequestWrite, proposal: N
       binding.validate?.(commit);
       const current = read();
       if (approvedFit) pageSpace!.checkApproval(current); // Last synchronous check before history installs the drawing.
-    });
+    }, binding.base);
     binding.publish(commit);
     return commit;
   }).finally(finishWait);

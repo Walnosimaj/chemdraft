@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft Synthetic Fixture">
+  <colortable>
+    <color r="1" g="1" b="1"/>
+    <color r="0" g="0" b="0"/>
+    <color r="0.8" g="0.2" b="0.2"/>
+    <color r="0.2" g="0.4" b="0.8"/>
+    <color r="0.6" g="0.8" b="0.4"/>
+  </colortable>
+  <page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="61" BioShapeType="Immunoglobin" BoundingBox="40 40 100 120" color="4" bgcolor="5" LineWidth="2" NeckWidth="8"/>
+    <bioshape id="62" BioShapeType="Receptor" BoundingBox="130 40 180 130" EnzymeReceptorSize="18" NeckWidth="10"/>
+    <bioshape id="63" BioShapeType="1SubstrateEnzyme" BoundingBox="210 50 290 110" color="6" EnzymeReceptorSize="16"/>
+    <bioshape id="64" BioShapeType="2SubstrateEnzyme" BoundingBox="320 50 420 110" EnzymeReceptorSize="14"/>
+    <bioshape id="65" BioShapeType="GProteinAlpha" BoundingBox="40 170 100 220" bgcolor="6" GproteinUpperHeight="18"/>
+    <bioshape id="66" BioShapeType="GProteinBeta" BoundingBox="120 170 180 215"/>
+    <bioshape id="67" BioShapeType="GProteinGamma" BoundingBox="190 170 240 185"/>
+    <bioshape id="68" BioShapeType="Cloud" BoundingBox="260 160 360 220" bgcolor="4"/>
+    <bioshape id="71" BioShapeType="Receptor" Center3D="120 320 0" MajorAxisEnd3D="144 352 0" MinorAxisEnd3D="96 338 0" RotationAngle="53"/>
+    <bioshape id="72" BioShapeType="Cloud" Center3D="300 320 0" MajorAxisEnd3D="250 320 0" MinorAxisEnd3D="300 300 0"/>
+    <bioshape id="73" BioShapeType="Immunoglobin" Center3D="450 320 0" MajorAxisEnd3D="450 280 0" MinorAxisEnd3D="420 320 0"/>
+    <bioshape id="74" BioShapeType="GProteinGamma" BoundingBox="40 400 100 420" RotationAngle="30"/>
+  </page>
+</CDXML>

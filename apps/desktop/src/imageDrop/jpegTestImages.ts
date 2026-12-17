@@ -51,6 +51,31 @@ export function iccSegment(): number[] {
   return segment(0xe2, [...new TextEncoder().encode("ICC_PROFILE\0"), 1, 1, ...Array.from({ length: 32 }, (_, index) => index)]);
 }
 
+/** An application segment (`marker` 0xE0-0xEF) whose payload is `signature` followed by `data`. */
+export function appSegment(marker: number, signature: string, data: readonly number[] = [1, 2, 3, 4]): number[] {
+  return segment(marker, [...new TextEncoder().encode(signature), ...data]);
+}
+
+/** A comment (COM) segment. */
+export function commentSegment(text = "Owner: A. Person, GPS 32.99N 96.75W"): number[] {
+  return segment(0xfe, [...new TextEncoder().encode(text)]);
+}
+
+/** A JFXX APP0 extension: a thumbnail of the picture, here a stand-in JPEG-coded one. */
+export function jfxxSegment(): number[] {
+  return appSegment(0xe0, "JFXX\0", [0x10, 0xff, 0xd8, 0xff, 0xd9]);
+}
+
+/** An APP2 Multi-Picture Format segment (a phone's embedded preview index). */
+export function mpfSegment(): number[] {
+  return appSegment(0xe2, "MPF\0", [0x4d, 0x4d, 0x00, 0x2a, 0, 0, 0, 8]);
+}
+
+/** Adobe's APP14 segment: version, flags, and the colour transform (1, YCbCr). */
+export function adobeSegment(): number[] {
+  return appSegment(0xee, "Adobe", [0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x01]);
+}
+
 export function photoshopSegment(): number[] {
   return segment(0xed, [...new TextEncoder().encode("Photoshop 3.0\0"), 0x38, 0x42, 0x49, 0x4d, 4, 4, 0, 0, 0, 0, 0, 0]);
 }

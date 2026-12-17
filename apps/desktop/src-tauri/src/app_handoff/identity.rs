@@ -1,10 +1,17 @@
-//! macOS LaunchServices takes a bundle path. We resolve its main executable again and hash it
-//! immediately before spawning `/usr/bin/open`. The bundle or Info.plist can change after its
-//! final lookup, and executable bytes can change during or after the final hash, until
-//! LaunchServices resolves the request and loads the executable.
+//! The identity of a chosen app and its companion: their paths, SHA-256 digests and signing
+//! identities, recorded at consent and checked again before every launch.
+//!
+//! On macOS an app opens through LaunchServices (`/usr/bin/open` with the bundle path). Right
+//! before the open starts, the bundle's path is resolved again, its main executable is looked up
+//! again from its Info.plist, and that executable is hashed again; the open starts only if the
+//! path, the executable and its digest all match the consented identity.
+//!
+//! A companion step's executable is read and hashed again the same way, through one handle, and
+//! its process starts suspended: it runs only once verified to run those bytes
+//! (`runner::spawn_verify`).
 use super::{
     command_line::{self, OpenRoute, Pipeline, Platform},
-    temp_files,
+    runner, temp_files,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +45,11 @@ pub(super) struct ExecutableIdentity {
     signing_identity: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
+    /// The file's stamp when it was last measured, kept for the launch that measurement verified
+    /// and never stored.
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    measured: Option<runner::spawn_verify::Stamp>,
 }
 
 fn file_hash(file: &mut fs::File) -> io::Result<String> {
@@ -61,6 +73,23 @@ impl ExecutableIdentity {
         Ok(())
     }
 
+    /// Reads the executable again through one handle, whole, and checks that its bytes still hash
+    /// to the recorded digest. The handle and those bytes' code directory hashes go to the start,
+    /// which confirms that its process runs this very file.
+    #[cfg(target_os = "macos")]
+    fn reread(&self) -> Result<runner::spawn_verify::Expected, Error> {
+        use runner::spawn_verify::Expected;
+        if self.path.canonicalize().map_err(|_| Error::Changed)? != self.path {
+            return Err(Error::Changed);
+        }
+        let file = temp_files::open_plain_file(&self.path).map_err(|_| Error::Changed)?;
+        let expected =
+            Expected::read(file, &self.sha256).map_err(|unread| self.unread_error(unread))?;
+        #[cfg(test)]
+        hashing::hashed();
+        Ok(expected)
+    }
+
     fn measure(
         path: &Path,
         signed_object: &Path,
@@ -75,6 +104,8 @@ impl ExecutableIdentity {
             options.share_mode(FILE_SHARE_READ);
         }
         let mut file = temp_files::open_plain_with(path, &mut options).map_err(|_| unreadable)?;
+        #[cfg(target_os = "macos")]
+        let measured = runner::spawn_verify::Stamp::of(&file).map_err(|_| unreadable)?;
         let sha256 = file_hash(&mut file).map_err(|_| unreadable)?;
         let signing_identity = signature(signed_object)?;
         held.push(file);
@@ -83,7 +114,24 @@ impl ExecutableIdentity {
             sha256,
             signing_identity,
             extra: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            measured: Some(measured),
         })
+    }
+
+    /// The error for this executable when it could not be read for a start. Only one that was
+    /// already too large when it was measured, and is unchanged since, is reported as too large to
+    /// check: its bytes were never compared with the recorded digest. One that grew, or was
+    /// replaced, after it was measured has changed.
+    #[cfg(target_os = "macos")]
+    fn unread_error(&self, unread: runner::spawn_verify::Unread) -> Error {
+        use runner::spawn_verify::{Unread, TOO_LARGE};
+        match unread {
+            Unread::TooLarge(found) if self.measured == Some(found) => {
+                Error::Unverifiable(TOO_LARGE)
+            }
+            Unread::TooLarge(_) | Unread::Changed => Error::Changed,
+        }
     }
 
     pub(super) fn matches(&self, other: &Self) -> bool {
@@ -104,6 +152,10 @@ pub(super) enum Error {
     Missing,
     Changed,
     ToolMissing,
+    /// The companion executable could not be checked before its start, for the reason given. It
+    /// was not found to differ from the consented one.
+    #[cfg(target_os = "macos")]
+    Unverifiable(&'static str),
     #[cfg(any(windows, target_os = "macos"))]
     Signature(&'static str),
     #[cfg(windows)]
@@ -115,6 +167,8 @@ impl Error {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
             Self::Signature(message) => message,
+            #[cfg(target_os = "macos")]
+            Self::Unverifiable(message) => message,
             #[cfg(windows)]
             Self::WinTrust(status) => {
                 use windows_sys::Win32::Foundation::{CERT_E_UNTRUSTEDROOT, TRUST_E_BAD_DIGEST};
@@ -290,13 +344,16 @@ impl App {
             .map(|companion| companion.path.as_path())
     }
 
-    pub(super) fn tool_for_spawn(&self) -> Result<&Path, Error> {
+    pub(super) fn tool_for_spawn(&self) -> Result<runner::Program<'_>, Error> {
         let companion = self.identity.companion.as_ref().ok_or(Error::ToolMissing)?;
         // Called inside the process registry's start callback. On Windows the handles from
-        // with_verified_launch still deny replacement; macOS needs a fresh path lookup and hash.
+        // with_verified_launch still deny replacement until the process has started. macOS needs
+        // a fresh path lookup and hash, and the start confirms its process runs those bytes.
         #[cfg(target_os = "macos")]
-        companion.recheck_bytes()?;
-        Ok(&companion.path)
+        let program = runner::Program::confirmed(&companion.path, companion.reread()?);
+        #[cfg(not(target_os = "macos"))]
+        let program = runner::Program::held(&companion.path);
+        Ok(program)
     }
 
     pub(super) fn with_verified_launch<T>(
@@ -437,12 +494,11 @@ impl App {
         if platform == Platform::Mac {
             // open exits after submitting the LaunchServices request. The GUI app has
             // its own lifetime, so checking this receipt does not wait on or own it.
-            return command
-                .spawn()
+            return start_process(&mut command)
                 .map(|open| Some(Opening::LaunchServicesRequest(open)));
         }
         // On Windows the process is the GUI app itself. Drop the detached process handle.
-        command.spawn()?;
+        start_process(&mut command)?;
         Ok(Some(Opening::started()))
     }
 
@@ -462,9 +518,32 @@ impl App {
     }
 }
 
+/// Starts `command`. On macOS it starts while no companion start is creating its pipes
+/// (`runner::spawn_verify::outside_pipe_creation`), so the new process holds none of their ends.
+#[cfg(target_os = "macos")]
+fn start_process(command: &mut Command) -> io::Result<Child> {
+    runner::spawn_verify::outside_pipe_creation(|| command.spawn())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_process(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// `Command::output` through `start_process`: the output and errors are captured, and only the
+/// start itself waits for pipe creation.
+#[cfg(target_os = "macos")]
+fn output(command: &mut Command) -> io::Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    start_process(command)?.wait_with_output()
+}
+
 /// Lets a test act on the thread that rereads and hashes an executable, right after the hash.
 #[cfg(all(test, target_os = "macos"))]
-mod hashing {
+pub(super) mod hashing {
     use std::cell::RefCell;
 
     thread_local! {
@@ -472,7 +551,7 @@ mod hashing {
     }
 
     /// Calls `hook` each time this thread finishes hashing an executable again before a launch.
-    pub(super) fn on_hash(hook: impl Fn() + 'static) {
+    pub(in crate::app_handoff) fn on_hash(hook: impl Fn() + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
@@ -545,13 +624,13 @@ impl Identity {
 #[cfg(target_os = "macos")]
 fn plist_key(path: &Path, key: &str) -> Option<String> {
     // PlistBuddy reads XML and binary plists on the app's macOS 11 minimum.
-    let output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", &format!("Print :{key}")])
-        .arg(path)
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let output = output(
+        Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", &format!("Print :{key}")])
+            .arg(path)
+            .env_clear(),
+    )
+    .ok()?;
     output.status.success().then(|| {
         String::from_utf8_lossy(&output.stdout)
             .trim_end_matches(['\r', '\n'])
@@ -567,13 +646,13 @@ fn plist_key(_path: &Path, _key: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn signature(path: &Path) -> Result<Option<String>, Error> {
     let codesign = |args: &[&str]| {
-        Command::new("/usr/bin/codesign")
-            .args(args)
-            .arg(path)
-            .env_clear()
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| Error::Signature("Could not run codesign to verify the macOS signature."))
+        output(
+            Command::new("/usr/bin/codesign")
+                .args(args)
+                .arg(path)
+                .env_clear(),
+        )
+        .map_err(|_| Error::Signature("Could not run codesign to verify the macOS signature."))
     };
     let verified = if path.is_dir() {
         codesign(&["--verify", "--strict", "--deep"])?
@@ -720,6 +799,85 @@ fn signature(_path: &Path) -> Result<Option<String>, Error> {
 mod tests {
     use super::*;
     use temp_files::TestDirectory;
+
+    /// A sparse file `extra` bytes over the size a start reads whole, at `path`.
+    #[cfg(target_os = "macos")]
+    fn oversized(path: &Path, extra: u64) {
+        use runner::spawn_verify::LARGEST;
+        fs::File::create(path)
+            .unwrap()
+            .set_len(LARGEST + extra)
+            .unwrap();
+    }
+
+    /// A companion that was already too large to read whole when it was checked, and is unchanged
+    /// since, is reported as too large to check, not as changed. (Measuring hashes the whole file,
+    /// so the stamp a measurement records is taken here directly.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_companion_too_large_when_measured_is_reported_as_too_large_to_check() {
+        use runner::spawn_verify::{Stamp, TOO_LARGE};
+        let dir = TestDirectory::new();
+        let path = dir.0.canonicalize().unwrap().join("tool");
+        oversized(&path, 1);
+        let identity = ExecutableIdentity {
+            path: path.clone(),
+            sha256: "0".repeat(64),
+            signing_identity: None,
+            extra: BTreeMap::new(),
+            measured: Some(Stamp::of(&fs::File::open(&path).unwrap()).unwrap()),
+        };
+        let error = identity.reread().err();
+        assert_eq!(error, Some(Error::Unverifiable(TOO_LARGE)));
+        assert_eq!(error.unwrap().message(), TOO_LARGE);
+    }
+
+    /// A companion that grew past the size a start reads whole after it was measured has changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_companion_that_grew_too_large_after_it_was_measured_has_changed() {
+        use runner::spawn_verify::LARGEST;
+        let dir = TestDirectory::new();
+        let path = dir.0.canonicalize().unwrap().join("tool");
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let identity =
+            ExecutableIdentity::measure(&path, &path, &mut Vec::new(), Error::ToolMissing).unwrap();
+        assert!(identity.measured.is_some(), "the measurement kept no stamp");
+        assert!(
+            identity.reread().is_ok(),
+            "the measured companion did not read"
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(LARGEST + 1)
+            .unwrap();
+        assert_eq!(identity.reread().err(), Some(Error::Changed));
+    }
+
+    /// A companion that was too large when measured, then replaced by another file too large to
+    /// read whole, has changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_too_large_companion_replaced_after_it_was_measured_has_changed() {
+        use runner::spawn_verify::Stamp;
+        let dir = TestDirectory::new();
+        let root = dir.0.canonicalize().unwrap();
+        let path = root.join("tool");
+        oversized(&path, 1);
+        let identity = ExecutableIdentity {
+            path: path.clone(),
+            sha256: "0".repeat(64),
+            signing_identity: None,
+            extra: BTreeMap::new(),
+            measured: Some(Stamp::of(&fs::File::open(&path).unwrap()).unwrap()),
+        };
+        let replacement = root.join("replacement");
+        oversized(&replacement, 2);
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(identity.reread().err(), Some(Error::Changed));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -908,6 +1066,8 @@ mod tests {
                     sha256: String::new(),
                     signing_identity: None,
                     extra: BTreeMap::new(),
+                    #[cfg(target_os = "macos")]
+                    measured: None,
                 },
                 companion: None,
                 bundle_id: None,

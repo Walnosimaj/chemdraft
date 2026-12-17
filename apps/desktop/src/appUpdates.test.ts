@@ -15,6 +15,7 @@ import {
   downloadProgressLabel,
   readLastAutoCheck,
   runUpdateFlow,
+  showWindowIfHidden,
   updatePromptText,
   writeLastAutoCheck,
   type AvailableUpdate,
@@ -143,6 +144,9 @@ function deps(overrides: Partial<UpdateFlowDeps> = {}, order: string[] = []): Up
     flushSession: vi.fn(async () => {
       order.push("flush");
     }),
+    showDocumentWindow: vi.fn(async () => {
+      order.push("show-window");
+    }),
     ...overrides
   };
 }
@@ -232,5 +236,91 @@ describe("runUpdateFlow", () => {
     expect(flow.flushSession).not.toHaveBeenCalled();
     expect(update.install).not.toHaveBeenCalled();
     expect(flow.message).toHaveBeenCalledWith(expect.stringContaining("signature verification failed"), expect.anything());
+  });
+
+  it("after a cancelled UAC prompt, shows the window, reports the error, closes the update handle and returns install-failed", async () => {
+    const order: string[] = [];
+    const cancelled = "The operation was canceled by the user. (os error 1223)";
+    const update = fakeUpdate({
+      install: vi.fn(() => Promise.reject(new Error(cancelled))),
+      close: vi.fn(async () => {
+        order.push("close");
+      })
+    });
+    const flow = deps(
+      {
+        check: vi.fn(async () => update),
+        message: vi.fn(async () => {
+          order.push("message");
+        })
+      },
+      order
+    );
+    expect(await runUpdateFlow("manual", flow)).toBe("install-failed");
+    expect(order).toEqual(["flush", "show-window", "message", "close"]);
+    expect(flow.message).toHaveBeenCalledWith(
+      `ChemDraft 0.3.6 could not be installed: ${cancelled}`,
+      expect.objectContaining({ kind: "error" })
+    );
+    expect(flow.setStatus).toHaveBeenLastCalledWith("ChemDraft 0.3.6 was not installed");
+    // The native handle is released once, after the error was reported; the plugin's own check
+    // decides whether the next check offers the version again.
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(update.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("still reports the failed install when the window cannot be shown", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const update = fakeUpdate({ install: vi.fn(() => Promise.reject(new Error("installer missing"))) });
+    const flow = deps({
+      check: vi.fn(async () => update),
+      showDocumentWindow: vi.fn(() => Promise.reject(new Error("window gone")))
+    });
+    expect(await runUpdateFlow("automatic", flow)).toBe("install-failed");
+    expect(flow.message).toHaveBeenCalledWith(
+      "ChemDraft 0.3.6 could not be installed: installer missing",
+      expect.objectContaining({ kind: "error" })
+    );
+    expect(update.close).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("leaves the window alone when nothing failed or nothing was installed", async () => {
+    const installed = deps({ check: vi.fn(async () => fakeUpdate()) });
+    expect(await runUpdateFlow("manual", installed)).toBe("installing");
+    expect(installed.showDocumentWindow).not.toHaveBeenCalled();
+
+    const declined = deps({ check: vi.fn(async () => fakeUpdate()), confirm: vi.fn(async () => false) });
+    expect(await runUpdateFlow("manual", declined)).toBe("declined");
+    expect(declined.showDocumentWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe("showWindowIfHidden", () => {
+  function fakeWindow(visible: boolean) {
+    const calls: string[] = [];
+    return {
+      calls,
+      isVisible: vi.fn(async () => visible),
+      show: vi.fn(async () => {
+        calls.push("show");
+      }),
+      setFocus: vi.fn(async () => {
+        calls.push("focus");
+      })
+    };
+  }
+
+  it("shows, then focuses, a hidden window", async () => {
+    const hidden = fakeWindow(false);
+    await showWindowIfHidden(hidden);
+    expect(hidden.calls).toEqual(["show", "focus"]);
+  });
+
+  it("leaves a visible window as it is", async () => {
+    const visible = fakeWindow(true);
+    await showWindowIfHidden(visible);
+    expect(visible.calls).toEqual([]);
   });
 });

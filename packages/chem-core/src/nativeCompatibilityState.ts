@@ -146,8 +146,18 @@ function resolveExtensionTarget(root: unknown, extension: NativeExtension): {
   return {};
 }
 
+/**
+ * The root version header. Only the serializer writes it, from the active document: no preserved
+ * extension may restore it, or a stale or forged entry could declare known chemistry ignorable.
+ */
+export const NativeDocumentHeaderKeys: readonly string[] = ["formatVersion", "minAppVersion", "ignorableFields"];
+
 /** Restore only while the owning object and its fallback still exist. Edits/deletes win. */
-export function restoreNativeExtensions(root: unknown, extensions: NativeExtension[]): { restored: number; warnings: NativeDocumentWriteWarning[] } {
+export function restoreNativeExtensions(root: unknown, allExtensions: NativeExtension[]): { restored: number; warnings: NativeDocumentWriteWarning[] } {
+  const extensions = allExtensions.filter((extension) => {
+    const [first] = extension.path;
+    return typeof first !== "string" || !NativeDocumentHeaderKeys.includes(first);
+  });
   let restored = 0;
   const warnings: NativeDocumentWriteWarning[] = [];
   const warned = new Set<string>();

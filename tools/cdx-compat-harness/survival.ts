@@ -1,6 +1,7 @@
 import { parseSourceXml } from "./xml";
 import { readCdx, type CdxElement } from "../../packages/cdx-compat/src/cdxBinary";
 import { abbreviationExpansionIssue } from "../../packages/cdx-compat/src/abbreviations";
+import { isCdxmlConnectionPoint } from "../../packages/cdx-compat/src/cdxmlNodeReading";
 import type { ChemDraftDocument } from "../../packages/chem-core/src/index";
 import { isGenericAtomLabel } from "../../packages/template-library/src/index";
 
@@ -88,13 +89,13 @@ export function sourceSurvival(bytes: Uint8Array): SurvivalCounts {
   // expansions also hide their inner labels; unexpanded nicknames create literal atoms only.
   const countFragment = (fragment: CdxElement, depth: number) => {
     const connectionPoints = new Set(depth > 0 ? fragment.kids.filter(child => child.name === "n" &&
-      ["ExternalConnectionPoint", "12"].includes(child.attrs.NodeType)).map(child => child.attrs.id ?? "") : []);
+      isCdxmlConnectionPoint(child.attrs)).map(child => child.attrs.id ?? "") : []);
     // Import strips the enclosing expansion's connection bonds before recursing. Such a bond
     // must not make an inner node appear to require another attachment of its own.
     const bonds = fragment.kids.filter(child => child.name === "b" &&
       !connectionPoints.has(child.attrs.B ?? "") && !connectionPoints.has(child.attrs.E ?? "")).map(bond => bond.attrs);
     for (const node of fragment.kids.filter(child => child.name === "n")) {
-      if (depth > 0 && ["ExternalConnectionPoint", "12"].includes(node.attrs.NodeType)) continue;
+      if (depth > 0 && isCdxmlConnectionPoint(node.attrs)) continue;
       const nested = node.kids.filter(child => child.name === "fragment");
       if (!nested.length || abbreviationExpansionIssue(node.attrs, nested.map(fragment => ({
         atoms: fragment.kids.filter(child => child.name === "n").map(atom => atom.attrs),

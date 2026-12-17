@@ -45,6 +45,9 @@ export function compatibilityTools(createContext: AssistantToolsControllerOption
         if (!toolSchemas[tool.name].safeParse(input).success) throw new RequestWriteError("invalid", `Invalid arguments for ${name}.`);
       },
       execute: async (call, signal, timing) => {
+        // A writing tool is admitted up front, like every other write route: while the user types an atom
+        // label it is refused whole, before it reads, plans, verifies or asks about page space.
+        if (!tool.readOnly) binding.admitWrite?.();
         let output: McpToolResult | undefined;
         let pageSpaceUnanswered = false;
         let guard: ((document: ChemDraftDocument) => void) | undefined;
@@ -126,7 +129,9 @@ export function compatibilityTools(createContext: AssistantToolsControllerOption
             return { ok: true, value: null };
           }
         });
-        if (!result.ok) throw new RequestWriteError(result.error.code, result.error.message);
+        // Keep the refusal's typed fields (a label refusal's reason among them) on the way out.
+        if (!result.ok) throw new RequestWriteError(result.error.code, result.error.message,
+          result.error.reason !== undefined ? { reason: result.error.reason, details: result.error.details } : undefined);
         if (!output) throw new Error("The host tool did not return a result.");
         return output;
       }

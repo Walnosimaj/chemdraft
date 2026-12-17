@@ -371,7 +371,9 @@ describe.each(["macos", "windows"] as const)("native flyout keyboard routing (%s
     expect((await key("ArrowDown")).defaultPrevented).toBe(true);
     expect((await key("Enter")).defaultPrevented).toBe(true);
     expect(sendToolsetFlyoutKey).not.toHaveBeenCalled();
-    // Native has hidden the window, but the renderer has yet to report the close.
+    // Native has hidden the window, but the renderer has yet to report the close. (The palette's own
+    // open-flyout watcher reads visibility too; count only the router's read after the focus reply.)
+    native.isVisible.mockClear();
     native.isVisible.mockResolvedValueOnce(false);
     await act(async () => resolveFocus("main"));
     expect(native.isVisible).toHaveBeenCalledOnce();

@@ -108,6 +108,20 @@ describe("assistant request history", () => {
     expect(select.mock.calls[0]?.[2]).toBe(push.mock.calls[0]?.[3]);
   });
 
+  it.each([
+    ["draw caffeine", "ChemDraft Assistant: draw caffeine"],
+    ["ChemDraft Assistant: draw caffeine", "ChemDraft Assistant: draw caffeine"],
+    [`ChemDraft Assistant: ${"b".repeat(70)}`, `ChemDraft Assistant: ${"b".repeat(60)}`]
+  ])("names the assistant once for the request label %j", (label, expected) => {
+    const f = fixture(); const push = vi.spyOn(f.port, "push"); const amend = vi.spyOn(f.port, "amend");
+    const select = vi.spyOn(f.port, "select");
+    const tx = f.begin(label); f.add(tx, "one"); f.add(tx, "two");
+    f.transactions.endAssistantTransaction(tx, { touchedIds: [] });
+    expect(push.mock.calls[0]?.[3]).toBe(expected);
+    expect(amend.mock.calls[0]?.[2]).toBe(expected);
+    expect(select.mock.calls[0]?.[2]).toBe(expected);
+  });
+
   it("selects changed and created objects, excluding removed and missing ids", () => {
     const f = fixture(); const tx = f.begin(); f.add(tx, "one"); f.add(tx, "two");
     const changed = applyPatch(f.history().present, { op: "updateObject", objectId: "two", changes: { text: "updated" } });

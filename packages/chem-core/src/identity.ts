@@ -133,7 +133,9 @@ function fnv1a(input: string): string {
 function atomInitialColor(atom: MoleculeAtom): string {
   const element = atom.element === "D" || atom.element === "T" ? "H" : atom.element;
   const isotope = atom.element === "D" ? 2 : atom.element === "T" ? 3 : atom.isotope;
-  return `${element}:${atom.formalCharge ?? 0}${isotope === undefined ? "" : `:${isotope}`}`;
+  // A typed acylium (`labelAsGroup`) is the acetyl group, not the element its label spells.
+  const group = atom.labelAsGroup === true ? ":group" : "";
+  return `${element}:${atom.formalCharge ?? 0}${isotope === undefined ? "" : `:${isotope}`}${group}`;
 }
 
 /**

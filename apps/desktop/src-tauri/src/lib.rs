@@ -1,4 +1,5 @@
 mod app_handoff;
+mod app_update_install;
 #[cfg(target_os = "linux")]
 mod appimage_dialogs;
 #[cfg(target_os = "linux")]
@@ -12,6 +13,7 @@ mod clipboard_limits;
 mod dialog_windows;
 mod document_session;
 mod download_diagnosis;
+mod engine3d_rules;
 mod export;
 mod external_tools;
 mod file_drop;
@@ -21,6 +23,8 @@ mod fonts;
 mod installed_plugins;
 #[cfg(target_os = "linux")]
 mod linux_clipboard;
+#[cfg(any(target_os = "linux", test))]
+mod linux_file_drop;
 mod linux_session_end;
 #[cfg(any(target_os = "linux", test))]
 mod linux_startup;
@@ -29,15 +33,19 @@ mod local_engine;
 mod macos_quit;
 #[cfg(target_os = "macos")]
 mod macos_single_instance;
+mod macos_version;
 mod main_window_placement;
 mod monitor_query;
 mod naming_engine;
+#[cfg(any(target_os = "linux", test))]
+mod native_dialog_parent;
 mod network_error;
 #[cfg(test)]
 mod network_test_http;
 mod ocsr_engine;
 mod opsin;
 mod palette_first_paint;
+mod palette_fit_math;
 mod palette_map_pin;
 mod panel_full_size;
 mod panel_window;
@@ -75,19 +83,19 @@ use clipboard_images::{ClipboardImageItem, SkippedClipboardImageItem};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-        Arc, Mutex,
+        Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 
 use download_diagnosis::diagnose_download_host;
+use panel_window_frame::{toolset_content_placement, toolset_position_in_work_area};
 use plugin_starter::plugin_starter_computer;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
@@ -134,7 +142,7 @@ mod document_window_tests {
     }
 }
 
-/// Helper processes (the Engine 3D sidecar, OPSIN's JVM) are console programs. Spawned from a
+/// Helper processes (OPSIN's JVM among them) are console programs. Spawned from a
 /// GUI-subsystem app on Windows, each would flash a console window; CREATE_NO_WINDOW suppresses it.
 /// A no-op elsewhere.
 pub(crate) trait WithoutConsoleWindow {
@@ -220,20 +228,10 @@ const PLUGIN_COMMAND_PREFIX: &str = "plugin.";
 const AGENT_BRIDGE_ENV_VAR: &str = "CHEMDRAFT_AGENT_BRIDGE";
 const AGENT_BRIDGE_CLI_ARG: &str = "--chemdraft-agent-bridge";
 const ENGINE3D_PROTOCOL_VERSION: u32 = 2;
-const ENGINE3D_SIDECAR_BASENAME: &str = "avogadro3d-sidecar";
 const STRUCTURE_INTERACTIVE3D_COMMAND_ID: &str = "structure.openInteractive3d";
-const ENGINE3D_SIDECAR_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_SIDECAR";
 /// `CHEMDRAFT_ENGINE3D_LOG=1` turns on the Interactive 3D diagnostic on stderr (`engine3d_log`).
 /// Off by default, and the same on every platform.
 const ENGINE3D_LOG_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_LOG";
-const ENGINE3D_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-const ENGINE3D_MAX_BATCH_LINES: usize = 128;
-const ENGINE3D_SESSION_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
-const ENGINE3D_SESSION_OUTPUT_QUIET: Duration = Duration::from_millis(20);
-// A poll that finds nothing buffered returns after this instead of blocking the full output
-// timeout, so idle client polling never ties up a worker thread (or a session lock) for 250ms.
-const ENGINE3D_SESSION_POLL_EMPTY_TIMEOUT: Duration = Duration::from_millis(30);
-static ENGINE3D_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Set once app exit begins. Quit teardown destroys every palette window; without this guard those
 /// Destroyed events would be recorded as user closes (visible: false) and clobber the saved
 /// open-palette set that the next launch restores.
@@ -611,7 +609,7 @@ impl<R: Runtime> QuitHost for tauri::AppHandle<R> {
     /// decided, and nothing else waits for exit: updates install when accepted, frames and plugin
     /// storage are written as they change, there is no log to flush. Only the OCSR engine's
     /// children outlive a process (their own process group, no job object), so they are killed
-    /// first; interactive 3D sidecars end with their stdin, as they do at a normal exit.
+    /// first.
     #[cfg(windows)]
     fn force_exit(&self, waited: Duration, reason: QuitReason) {
         eprintln!("{}", forced_exit_message(reason, waited));
@@ -1263,28 +1261,11 @@ impl PendingOpenDocument {
 }
 
 #[derive(Default)]
-struct Engine3dSidecarSessions {
-    // Each session is behind its own Arc<Mutex>, so the map lock is only held for the brief
-    // lookup + clone — never across the (up to 250ms) output wait. That keeps start/stop and
-    // other sessions from serializing behind one session's blocking collect.
-    sessions: Mutex<HashMap<String, Arc<Mutex<Engine3dManagedSession>>>>,
-}
-
-#[derive(Default)]
 struct ToolsetWindowDirectory {
     // Palette window LABEL -> real toolset id. The label is lossy (non-alphanumerics collapse to
     // '-'), so it can't be reversed by parsing — we record the mapping when the window is created.
     // This lets label->id resolution and window enumeration stop scanning the manifest.
     labels: Mutex<HashMap<String, String>>,
-}
-
-struct Engine3dManagedSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout_rx: Receiver<String>,
-    stderr_rx: Receiver<String>,
-    /// The diagnostic reports the process's exit once, not on every later poll.
-    exit_logged: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1321,28 +1302,17 @@ struct AgentBridgeStatus {
     cli_arg: String,
 }
 
+/// The shell's answer to `engine3d_status`: whether this build offers Interactive 3D, the protocol
+/// it speaks, the build target, whether the diagnostic is on, and the engine switches set in the
+/// shell's environment (verbatim; unset ones are left out so the engine's defaults apply).
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Engine3dSidecarStatus {
+struct Engine3dStatus {
     available: bool,
     protocol_version: u32,
-    source: String,
-    env_var: String,
-    env_override_path: Option<String>,
-    resolved_path: Option<String>,
-    bundled_binary_name: String,
     target_triple: String,
     log_enabled: bool,
-}
-
-#[derive(Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Engine3dSidecarSessionOutput {
-    process_session_id: String,
-    stdout_lines: Vec<String>,
-    stderr: String,
-    exited: bool,
-    exit_code: Option<i32>,
+    switches: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -1421,6 +1391,11 @@ struct MainWindowGeometry {
 /// Logical points of title bar that must remain on a monitor for the window to stay grabbable.
 const MAIN_WINDOW_TITLE_GRAB_PT: f64 = 22.0;
 
+/// The document window's content size on first launch, in logical points (also tauri.conf.json).
+const DOCUMENT_WINDOW_DEFAULT_CONTENT: (f64, f64) = (1280.0, 820.0);
+/// The document window's minimum content size, in logical points (also tauri.conf.json).
+const DOCUMENT_WINDOW_MIN_CONTENT: (f64, f64) = (900.0, 640.0);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -1496,7 +1471,6 @@ pub fn run() {
         .manage(canvas_context_menu::PopupState::default())
         .manage(panel_window::PanelFocusState::default())
         .manage(panel_full_size::State::default())
-        .manage(Engine3dSidecarSessions::default())
         .manage(ocsr_engine::OcsrEngineState::default())
         .manage(external_tools::ExternalToolsState::default())
         .manage(app_handoff::State::default())
@@ -1514,12 +1488,10 @@ pub fn run() {
         .register_uri_scheme_protocol("tauri", installed_plugins::handle_tauri_request);
     let dialogs = tauri_plugin_dialog::init();
     // Every Linux build wraps the dialog plugin: message prompts need a parent (rfd drops it), and
-    // AppImage builds also take over the file pickers.
+    // the file pickers hold one app-wide chooser slot per request and are made transient for the
+    // window that asked (rfd drops that parent too; see native_dialog_parent.rs).
     #[cfg(target_os = "linux")]
-    let builder = builder.plugin(appimage_dialogs::AppImageDialogs {
-        inner: dialogs,
-        appimage: is_appimage,
-    });
+    let builder = builder.plugin(appimage_dialogs::AppImageDialogs { inner: dialogs });
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(dialogs);
     let builder = builder
@@ -1533,9 +1505,9 @@ pub fn run() {
 
     // Windows app updates: a signed manifest on main (`plugins.updater` in tauri.windows.conf.json)
     // and a signed NSIS installer. The webview drives the flow, and only a stable build ever checks;
-    // see docs/releasing/windows-updates.md.
+    // see docs/releasing/windows-updates.md. Wrapped so a cancelled UAC prompt leaves the window.
     #[cfg(windows)]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder.plugin(app_update_install::updater_plugin());
 
     // Only macOS has an app-wide menu bar. Elsewhere an app-wide Tauri menu is attached to EVERY
     // window, which subclasses each palette/popover with muda's menu proc; see `install_app_menu`
@@ -1818,6 +1790,22 @@ pub fn run() {
                 return;
             };
 
+            // Linux: GDK's integer scale changed (Tao's only scale event there). Its absence across
+            // a display scale change shows that GDK never saw that change.
+            #[cfg(target_os = "linux")]
+            if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+                if palette_frame_log_enabled() {
+                    if let Some(palette) = app.get_webview_window(window.label()) {
+                        let webview: &tauri::Webview<_> = palette.as_ref();
+                        palette_scale_log(
+                            webview,
+                            "scale-changed",
+                            format!("event_scale={scale_factor}"),
+                        );
+                    }
+                }
+            }
+
             // Linux X11: a window manager placing a palette it just mapped again is undone, and
             // never saved, even while a restore keeps the suspension active.
             if matches!(event, WindowEvent::Moved(_)) && palette_moved_by_map(window) {
@@ -1826,6 +1814,21 @@ pub fn run() {
             // A destroyed palette's pin must not outlive it, suspended or not.
             if matches!(event, WindowEvent::Destroyed) {
                 palette_map_pin::with_pins(|pins| pins.forget(window.label()));
+                // Nor its tooltip: GTK only drops a destroyed parent (the tooltip is not
+                // destroy-with-parent), so on Linux X11 it would stay up, unparented.
+                #[cfg(target_os = "linux")]
+                if utility_window::map_replaces_position(app) {
+                    let owns_tooltip = toolset_tooltip_owned_by(
+                        TOOLSET_TOOLTIP_OWNER
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .as_deref(),
+                        &toolset_id,
+                    );
+                    if owns_tooltip {
+                        let _ = hide_toolset_tooltip(app);
+                    }
+                }
             }
 
             if utility_windows_suspended() {
@@ -1975,6 +1978,7 @@ pub fn run() {
             external_tools::external_tool_conversation_clear,
             diagnose_download_host,
             plugin_starter_computer,
+            macos_version::macos_product_version,
             plugin_package::read_plugin_package,
             dialog_windows::dialog_open,
             dialog_windows::dialog_request,
@@ -2071,11 +2075,7 @@ pub fn run() {
             screen_capture::relaunch_app,
             screen_capture::retain_recognition_screen_capture,
             screen_capture::reveal_recognition_screen_captures,
-            engine3d_sidecar_status,
-            engine3d_sidecar_start_session,
-            engine3d_sidecar_send_session,
-            engine3d_sidecar_poll_session,
-            engine3d_sidecar_stop_session,
+            engine3d_status,
             take_pending_open_document,
             export::rasterize_svg,
             fonts::list_system_fonts
@@ -2200,6 +2200,9 @@ fn setup_primary_app(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
     ocsr.remove_stale_staging(app);
     external_tools::setup(app);
     app_handoff::cleanup(app);
+    // Before the document window can open an MCP session, so every shared tool call is recorded
+    // with the companion it reaches.
+    app_handoff::register_shared_tool_dispatch(app);
     let naming = app.state::<naming_engine::NamingEngineState>();
     naming.start_idle_reaper();
     naming.remove_stale_staging(app);
@@ -2429,7 +2432,7 @@ fn ensure_main_window_visible<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(
                     errors,
                 ),
                 MainWindowFrameAction::Center => {
-                    errors.record("center", window.center());
+                    center_main_window(&window, None, errors, "center");
                     false
                 }
             }
@@ -2924,8 +2927,11 @@ fn create_main_window<R: Runtime>(
 
     let window = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("/".into()))
         .title(&title)
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(900.0, 640.0)
+        .inner_size(
+            DOCUMENT_WINDOW_DEFAULT_CONTENT.0,
+            DOCUMENT_WINDOW_DEFAULT_CONTENT.1,
+        )
+        .min_inner_size(DOCUMENT_WINDOW_MIN_CONTENT.0, DOCUMENT_WINDOW_MIN_CONTENT.1)
         .resizable(true)
         .accept_first_mouse(true)
         // Match the config window: ensure_main_window_visible places it before revealing it.
@@ -3379,8 +3385,13 @@ fn restore_utility_labels<R: Runtime>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .hidden_position(&label);
             let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(&label));
+            // Linux: a fixed palette comes back at the frame it had when the dialog hid it, even one
+            // ChemDraft fitted earlier (GitHub #304: Main came back somewhere else after the
+            // page-size question at 150%). Only an unreachable title still recovers.
+            let keep_hidden_frame =
+                restore_keeps_hidden_frame(cfg!(target_os = "linux"), resizable, hidden_at);
             let mut title_reachable = None;
-            let refit = restore_refits_toolset(resizable, fitted, || {
+            let refit = restore_refits_toolset(resizable, fitted && !keep_hidden_frame, || {
                 let reachable = toolset_grip_rail_reachable(app, &window, hidden_at);
                 title_reachable = Some(reachable);
                 reachable
@@ -3388,8 +3399,8 @@ fn restore_utility_labels<R: Runtime>(
             if palette_frame_log_enabled() {
                 palette_frame_log(format_args!(
                     "restore label={label} path=dialog-end hidden_at={hidden_at:?} live={:?} \
-                     resizable={resizable} fitted={fitted} title_reachable={title_reachable:?} \
-                     refit={refit}",
+                     resizable={resizable} fitted={fitted} keep_hidden_frame={keep_hidden_frame} \
+                     title_reachable={title_reachable:?} refit={refit}",
                     window
                         .outer_position()
                         .ok()
@@ -3410,6 +3421,22 @@ fn restore_utility_labels<R: Runtime>(
                 hidden_at.map(Into::into),
                 "dialog-end",
             );
+            // X11/XWayland: a palette that keeps its pre-hide frame holds it through any placement
+            // the window manager makes as it maps it again (centered, cascaded, or a late one after
+            // an earlier move back), not only its clamp (GitHub #304; QN-08). The same pin and the
+            // same looks after the show do it; a grip-rail drag ends the pin at once
+            // (window_drag::start). The pin exists only where pin_palette_for_map made one: on
+            // X11/XWayland, with the pre-hide grip rail reachable.
+            if keep_hidden_frame && !refit {
+                let marked = palette_map_pin::with_pins(|pins| {
+                    pins.mark_dialog_restore(&label, std::time::Instant::now())
+                });
+                if marked {
+                    palette_frame_log(format_args!(
+                        "pin label={label} path=dialog-end dialog-restore"
+                    ));
+                }
+            }
         }
         if dialog_windows::is_dialog_label(&label) {
             dialog_windows::mark_transient(&label);
@@ -3421,7 +3448,8 @@ fn restore_utility_labels<R: Runtime>(
         } else {
             if toolset_id_for_window_label(app, &label).is_some() {
                 buffer_utility_recovery_position(&window);
-                // X11: a palette mapped again at the clamp of its pin may get no Moved event.
+                // X11: a palette mapped again at the clamp of its pin, or after a dialog anywhere
+                // else, may get no Moved event.
                 correct_pinned_palette_after_map(&window, "dialog-end");
             }
             if dialog_windows::is_dialog_label(&label) {
@@ -3860,8 +3888,13 @@ fn close_toolset_window(
     // decides both the position saved and whether a reopen starts from it, even if the pin
     // expires while the close runs.
     let now = std::time::Instant::now();
-    let pinned = window.as_ref().is_some_and(|window| {
-        palette_map_pin::with_pins(|pins| pins.target(window.label(), now)).is_some()
+    // `late_clamp`: no live pin, but a held late clamp (palette_map_pin::MovedDecision::LateClamp),
+    // or a content fit with no live pin moments ago (palette_map_pin::MapPins::fit_moved_unpinned).
+    let (pinned, late_clamp) = window.as_ref().map_or((false, false), |window| {
+        palette_map_pin::with_pins(|pins| {
+            let pinned = pins.keeps_position(window.label(), now);
+            (pinned, pinned && pins.target(window.label(), now).is_none())
+        })
     });
     let mut closed_at = None;
     if let Some(window) = window.as_ref().filter(|_| !fitted) {
@@ -3871,9 +3904,21 @@ fn close_toolset_window(
         // A palette closed this way and reopened starts from that pin too, not from the clamp
         // its hidden window may still sit at (palette_map_pin::MapPins::take_closed_pin).
         let native = webview.window();
-        let position = visible_toolset_physical_position(&native).and_then(|live| {
-            palette_position_to_keep_at(&native, Some((live.x, live.y)), pinned, now)
-        });
+        // Visibility and transient state are read once: only a shown palette reads its position.
+        let position = if toolset_frame_is_shown(&native) {
+            match native.outer_position() {
+                Ok(live) => {
+                    palette_position_to_keep_at(&native, Some((live.x, live.y)), pinned, now)
+                }
+                // A shown palette holding a late clamp whose position cannot be read keeps its
+                // saved overhang, and a reopen starts from it: the unread frame may well be the
+                // clamp.
+                Err(_) if late_clamp => palette_position_to_keep_at(&native, None, pinned, now),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         closed_at = position;
         if let Some((x, y)) = position {
             let position = tauri::PhysicalPosition::new(x, y);
@@ -6648,6 +6693,133 @@ impl ScreenRect {
     fn contains_grip_rail(&self, x: f64, y: f64) -> bool {
         self.contains_grip_rail_at_scale(x, y, 1.0)
     }
+
+    /// The one exception to the grip-rail rule ([`WidePaletteReach`]): with
+    /// [`WidePaletteReach::VisibleWidth`], a palette whose frame (`width`, this rectangle's units)
+    /// is WIDER than this work area also counts as reachable while its rows are on the area
+    /// vertically, as the rail rule asks ([`TOOLSET_GRIP_RAIL_REACH_HEIGHT`] from its top), and
+    /// at least [`wide_palette_min_visible_width`] of its width lies on the area. A palette that
+    /// fits the area, a platform with [`WidePaletteReach::RailOnly`], or less than that width on
+    /// the area gives `false`, so the rail rule alone decides. `scale` is as for
+    /// [`Self::contains_grip_rail_at_scale`].
+    fn contains_wide_palette_at_scale(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        scale: f64,
+        reach: WidePaletteReach,
+    ) -> bool {
+        if reach != WidePaletteReach::VisibleWidth
+            || !(width.is_finite() && scale.is_finite() && scale > 0.0)
+            || width <= self.width
+        {
+            return false;
+        }
+        let visible = (x + width).min(self.x + self.width) - x.max(self.x);
+        visible >= wide_palette_min_visible_width(scale)
+            && y >= self.y
+            && y + TOOLSET_GRIP_RAIL_REACH_HEIGHT * scale <= self.y + self.height
+    }
+
+    /// Whether a palette with its outer (visible) frame at (`x`, `y`), `width` wide, can be grabbed
+    /// on this work area: by its grip rail ([`Self::contains_grip_rail_at_scale`]) or, for a
+    /// palette wider than the area, by the part of it on the area
+    /// ([`Self::contains_wide_palette_at_scale`]).
+    fn contains_palette_reach_at_scale(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        scale: f64,
+        reach: WidePaletteReach,
+    ) -> bool {
+        self.contains_grip_rail_at_scale(x, y, scale)
+            || self.contains_wide_palette_at_scale(x, y, width, scale, reach)
+    }
+}
+
+/// The platform setting of the palette reach rule ([`ScreenRect::contains_palette_reach_at_scale`]):
+/// whether a palette WIDER than its work area may be judged by how much of it is on that area
+/// rather than by its grip rail. Passed in, so the rule has one copy and every platform's setting
+/// can be tested on any host.
+///
+/// Why (Linux, owner decision 1.2.3, commit 8adf1484): a fixed toolbar keeps its natural width,
+/// even wider than the screen, and the user drags it. At KDE 150% the Main toolbar is 1959 px wide
+/// on a 1680 px work area, so its right-hand tools can be used only with its grip rail off the
+/// left edge. Judged by its rail alone (commit 636e0b1a) every dialog, reopen and relaunch pulled
+/// it back to x = 0. A palette can be dragged from any spot that is not a control
+/// (PaletteWindow.tsx `startDragFromPaletteSurface`), so the part left on screen is enough when it
+/// is at least [`wide_palette_min_visible_width`] wide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidePaletteReach {
+    /// The grip rail alone decides (macOS and Windows today).
+    RailOnly,
+    /// A palette wider than its work area also counts as reachable with enough of it on the area
+    /// (Linux).
+    VisibleWidth,
+}
+
+impl WidePaletteReach {
+    /// The setting for `platform`. macOS and Windows can switch it on here.
+    fn for_platform(platform: ContentFitPlatform) -> Self {
+        match platform {
+            ContentFitPlatform::Linux => Self::VisibleWidth,
+            ContentFitPlatform::MacOs | ContentFitPlatform::Windows => Self::RailOnly,
+        }
+    }
+
+    /// The setting for the platform this build runs on.
+    fn current() -> Self {
+        Self::for_platform(ContentFitPlatform::current())
+    }
+}
+
+/// M, in CSS px at the content's own drawing size: how much of a palette wider than its work area
+/// must be on that area ([`ScreenRect::contains_wide_palette_at_scale`]). Whichever part of the
+/// toolbar is showing, at any end position, a stretch this wide holds a real drag spot: a place
+/// where a press reaches PaletteWindow.tsx `startDragFromPaletteSurface` (no button, select,
+/// input, textarea, `[data-palette-control]`, scroll owner or disabled control under it), at
+/// least 3 px wide.
+///
+/// Derivation (Main toolbar: 61 items, one `core.main.items` group on a fixed two-row grid; App.css
+/// and ToolPalette.tsx):
+/// - Cells are `--cd-control-height` = 24 px buttons, `--cd-space-2` = 4 px apart in both
+///   directions; the toolbar's padding is 4 px on every side (`.palette-window-shell
+///   .tool-palette.floating.horizontal`), so it is 4 + 24 + 4 + 24 + 4 = 60 px tall (90 px at
+///   KDE 150%). A press in the padding, a column gap or the row gap lands on the `.tool-palette`
+///   aside or the `.tool-group` grid: neither is a control nor a scroll owner (`overflow:
+///   visible`, hidden scrollbars), so it drags. The top padding runs the whole width above the
+///   tools, so strictly the longest stretch with no drag spot is 0.
+/// - Not counting on the 4 px padding or row-gap strips (thin targets, and a hanging-off-the-bottom
+///   toolbar is only judged on its top 22 px), the drag spots left are the 4 px column gaps, which
+///   run the grid's full height. A gap is missing only inside a multi-cell control: Document Zoom
+///   is one `[data-palette-control]` element 4 cells wide (4 x 24 + 3 x 4 = 108 px, one row,
+///   gaps included), and a select's `label` spans at most 4 cells (the font selects, 108 px).
+///   Separators and spacers are drag spots themselves. The style widget (11 x 2 cells) is not a
+///   control: its cells, swatch, alignment and toggle groups sit 4 px apart (flex gaps that drag),
+///   and so do its two rows. So the longest stretch is 108 px.
+/// - A window of width M is sure to hold 3 px of a gap beside a 108 px stretch when
+///   M >= 3 + 108 + 3 = 114 px; 128 px leaves a margin.
+///
+/// Scale: the frame is judged in physical pixels or logical points, and the content can be drawn
+/// larger than the window's scale (KDE 150% under XWayland: GTK scale 1, the content drawn at 1.5
+/// physical px per CSS px; a larger Text size zooms it further). [`wide_palette_min_visible_width`]
+/// therefore uses [`WIDE_PALETTE_DRAW_HEADROOM`] times the window's scale.
+const WIDE_PALETTE_MIN_VISIBLE_CSS_WIDTH: f64 = 128.0;
+
+/// How much larger than the window's own scale a palette's content may be drawn while
+/// [`WIDE_PALETTE_MIN_VISIBLE_CSS_WIDTH`] still holds: twice. GTK's scale is a whole number and KDE
+/// draws at most one step above it (150% and 175% at GTK scale 1, 250% at 2), so 2x covers every
+/// fractional scale, and Text size 125% on top at 150% (1.875x). 128 x 2 = 256 also covers the
+/// strict 114 px need at up to 2.2x.
+const WIDE_PALETTE_DRAW_HEADROOM: f64 = 2.0;
+
+/// [`WIDE_PALETTE_MIN_VISIBLE_CSS_WIDTH`] in a work area's units, where `scale` converts points
+/// to those units as for the grip rail (1 for logical points, the window's scale for physical
+/// pixels): 256 px on Linux at GTK scale 1 (100%, 150%, 175%), 512 px at GTK scale 2.
+fn wide_palette_min_visible_width(scale: f64) -> f64 {
+    WIDE_PALETTE_MIN_VISIBLE_CSS_WIDTH * WIDE_PALETTE_DRAW_HEADROOM * scale
 }
 
 /// Where a new analysis window opens: beside the main window when the screen has room, otherwise
@@ -7036,7 +7208,8 @@ async fn open_toolset_popover(
         window
             .set_title(toolset_popover_title(&label, &kind))
             .map_err(|error| error.to_string())?;
-        set_window_global_logical_position(&window, x, y)?;
+        let owner_scale = monitor_query::popover_owner_scale(&app, &toolset_id);
+        set_window_global_logical_position(&window, x, y, owner_scale)?;
         return Ok(());
     }
 
@@ -7165,7 +7338,8 @@ fn build_toolset_popover_window(
     // can nudge the frame, and builder-time positioning has proven less trustworthy than an
     // explicit post-build LogicalPosition set (first opens landed away from the anchor).
     // Prewarm builds pass (0, 0), where this is harmless — the warm open repositions.
-    set_window_global_logical_position(&window, position.0, position.1)?;
+    let owner_scale = monitor_query::popover_owner_scale(app, toolset_id);
+    set_window_global_logical_position(&window, position.0, position.1, owner_scale)?;
     Ok(())
 }
 
@@ -7232,10 +7406,10 @@ fn toolset_popover_window_label(toolset_id: &str) -> String {
     format!("toolset-popover-{}", toolset_id.replace('.', "-"))
 }
 
-/// The window a popover stacks above on Linux: the palette that opened it, since every palette
-/// opens and prewarms popovers under its own toolset id. The canvas's E/Z popover has no palette,
-/// and a palette may be gone; both fall back to the document window, the builder's parent.
-#[cfg(any(target_os = "linux", test))]
+/// The window that owns a popover: the palette that opened it, since every palette opens and
+/// prewarms popovers under its own toolset id. The canvas's E/Z popover has no palette, and a
+/// palette may be gone; both fall back to the document window, the builder's parent. On Linux the
+/// popover stacks above it; on every host the monitor query reads the anchor's scale from it.
 fn toolset_popover_owner_label(toolset_id: &str, window_exists: impl Fn(&str) -> bool) -> String {
     let palette = toolset_window_label(toolset_id);
     if window_exists(&palette) {
@@ -7345,6 +7519,23 @@ const TOOLSET_TOOLTIP_WINDOW_LABEL: &str = "toolset-tooltip";
 /// every hide (hide_toolset_tooltip). Closing a palette hides only its own tooltip.
 static TOOLSET_TOOLTIP_OWNER: Mutex<Option<String>> = Mutex::new(None);
 
+/// Counts tooltip reveals and hides, so a raise queued for one reveal (Linux X11) can tell that
+/// the tooltip was hidden or shown again before it ran.
+static TOOLSET_TOOLTIP_REVEALS: AtomicU64 = AtomicU64::new(0);
+
+/// The window the tooltip stacks above on Linux X11: the palette it describes, like a popover's
+/// (`toolset_popover_owner_label`); the document window when the reveal names no palette.
+#[cfg(any(target_os = "linux", test))]
+fn toolset_tooltip_owner_label(
+    source_toolset_id: Option<&str>,
+    window_exists: impl Fn(&str) -> bool,
+) -> String {
+    source_toolset_id.map_or_else(
+        || MAIN_WINDOW_LABEL.to_string(),
+        |toolset_id| toolset_popover_owner_label(toolset_id, window_exists),
+    )
+}
+
 fn toolset_tooltip_owned_by(owner: Option<&str>, toolset_id: &str) -> bool {
     owner == Some(toolset_id)
 }
@@ -7420,10 +7611,31 @@ fn show_toolset_tooltip_window(
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (width, height);
+    // Linux X11/XWayland: KWin stacked the tooltip behind the palettes, as it did the flyouts
+    // (B7). Make it transient for the palette it describes before it maps, as a flyout is
+    // (attach_toolset_popover_to_owner). Best-effort: a failure must not stop the tooltip.
+    #[cfg(target_os = "linux")]
+    let x11_stacking = utility_window::map_replaces_position(&app);
+    #[cfg(target_os = "linux")]
+    if x11_stacking {
+        let owner_label = toolset_tooltip_owner_label(source_toolset_id.as_deref(), |label| {
+            app.get_webview_window(label).is_some()
+        });
+        if let Some(owner) = app.get_webview_window(&owner_label) {
+            if let Err(error) = utility_window::set_transient_owner(&window, &owner) {
+                eprintln!("chemdraft: could not parent the tooltip to {owner_label}: {error}");
+            }
+        }
+    }
     // Placing and showing in one command halves the tooltip's IPC round trips (it used to be
     // monitor query → set size → set position → show, all strictly sequential).
     if let (Some(x), Some(y)) = (x, y) {
-        set_window_global_logical_position(&window, x, y)?;
+        // The anchor was measured in the source palette: its scale picks the monitor, as in the
+        // tooltip's work-area query, not the monitor the tooltip was last shown on.
+        let owner_scale = source_toolset_id
+            .as_deref()
+            .and_then(|id| monitor_query::popover_owner_scale(&app, id));
+        set_window_global_logical_position(&window, x, y, owner_scale)?;
     }
     #[cfg(windows)]
     {
@@ -7446,6 +7658,21 @@ fn show_toolset_tooltip_window(
         // On Linux Tao queues this after the position request, so it maps at the new anchor.
         window.show().map_err(|error| error.to_string())?;
     }
+    let reveal = TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst) + 1;
+    // Linux X11: then raise it, without activating it, as a flyout is (utility_window::raise), but
+    // only once Tao has mapped it, and not if it was hidden or shown again, or a dialog suspended
+    // the palettes, meanwhile.
+    #[cfg(target_os = "linux")]
+    if x11_stacking {
+        let current = move || {
+            TOOLSET_TOOLTIP_REVEALS.load(Ordering::SeqCst) == reveal && !utility_windows_suspended()
+        };
+        if let Err(error) = utility_window::raise_after_queued_show(&window, current) {
+            eprintln!("chemdraft: could not raise the tooltip: {error}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reveal;
     *TOOLSET_TOOLTIP_OWNER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = source_toolset_id;
@@ -7472,8 +7699,8 @@ fn tooltip_physical_size(
 ) -> Option<tauri::PhysicalSize<u32>> {
     let (width, height) = tooltip_content_size(width, height)?;
     Some(tauri::PhysicalSize::new(
-        physical_extent_covering(width, scale),
-        physical_extent_covering(height, scale),
+        palette_fit_math::physical_extent_covering(width, scale),
+        palette_fit_math::physical_extent_covering(height, scale),
     ))
 }
 
@@ -7733,7 +7960,9 @@ fn hide_toolset_tooltip_window(app: tauri::AppHandle) -> Result<(), String> {
 fn hide_toolset_tooltip<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
     // A hidden tooltip belongs to no palette. Whatever hid it (the pointer left, its palette
     // closed, the palette's own hide), it must not come back when a dialog's suspension ends:
-    // drop its restore entry, as a closed utility's (UtilitySuspension::closed).
+    // drop its restore entry, as a closed utility's (UtilitySuspension::closed). A raise still
+    // queued for the last reveal (Linux X11) must not run.
+    TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst);
     TOOLSET_TOOLTIP_OWNER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7748,87 +7977,30 @@ fn hide_toolset_tooltip<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Str
     window.hide().map_err(|error| error.to_string())
 }
 
-/// A monitor's frame in physical pixels plus its scale factor.
-#[derive(Clone, Copy, Debug)]
-struct MonitorFrame {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    scale: f64,
-}
-
-/// Convert a point in ChemDraft's "global logical" space — each monitor's logical frame is its
-/// physical frame divided by ITS scale factor, the space `window_logical_position` and
-/// `monitorLogicalBoundsAt` report in — to physical pixels, using the scale of the monitor that
-/// contains the point. Tauri's `set_position(LogicalPosition)` converts with the moving window's
-/// OWN current scale instead, so on mixed-DPI setups (e.g. a 150% display beside a 100% one) a
-/// popover or tooltip anchored to a palette on one monitor landed hundreds of pixels away on the
-/// other. On a single scale factor both conversions agree.
+/// Move `window` to the point (x, y) in ChemDraft's global logical space, converted to physical
+/// pixels with the monitor that contains it (`monitor_query::global_logical_to_physical`).
+/// Tauri's `set_position(LogicalPosition)` converts with the moving window's OWN current scale, so
+/// on mixed-DPI setups (e.g. a 150% display beside a 100% one) a popover or tooltip anchored to a
+/// palette on one monitor landed hundreds of pixels away on the other. On a single scale factor
+/// every conversion agrees.
 ///
-/// This space is not one-to-one: a higher-scale display to the right of (or below) a lower-scale
-/// one has a logical frame that starts inside its neighbour's (a 200% display at physical x = 1920
-/// spans logical 960..2880 beside a 100% primary's 0..1920). When several monitors contain the
-/// point, the one at `current_scale` (the moving window's own) wins, so a palette dragged within
-/// the overlap stays on its display instead of jumping; otherwise the first match. A point on no
-/// monitor uses `current_scale`.
-fn global_logical_to_physical(
-    monitors: &[MonitorFrame],
-    x: f64,
-    y: f64,
-    current_scale: f64,
-) -> (f64, f64) {
-    let effective_scale = |monitor: &MonitorFrame| {
-        if monitor.scale > 0.0 {
-            monitor.scale
-        } else {
-            1.0
-        }
-    };
-    let containing = monitors
-        .iter()
-        .filter(|monitor| {
-            let scale = effective_scale(monitor);
-            let left = monitor.x / scale;
-            let top = monitor.y / scale;
-            x >= left
-                && x < left + monitor.width / scale
-                && y >= top
-                && y < top + monitor.height / scale
-        })
-        .map(effective_scale)
-        .collect::<Vec<_>>();
-    let scale = containing
-        .iter()
-        .copied()
-        .find(|scale| (scale - current_scale).abs() < f64::EPSILON)
-        .or_else(|| containing.first().copied())
-        .unwrap_or(current_scale);
-    (x * scale, y * scale)
-}
-
+/// Where mixed-scale monitors overlap in that space, `measuring_scale` picks the monitor: the
+/// scale of the window the point was measured in (a popover's or tooltip's owner, the same scale
+/// its work-area query used). Without one, the moving window's own scale, for windows that
+/// measure their own position.
 fn set_window_global_logical_position<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     x: f64,
     y: f64,
+    measuring_scale: Option<f64>,
 ) -> Result<(), String> {
     // On native Wayland the compositor positions transient toplevels.
     if utility_window::uses_native_wayland(window.app_handle())? {
         return Ok(());
     }
-    let monitors = monitor_query::available_monitors(window.app_handle())
-        .unwrap_or_default()
-        .iter()
-        .map(|monitor| MonitorFrame {
-            x: monitor.position().x as f64,
-            y: monitor.position().y as f64,
-            width: monitor.size().width as f64,
-            height: monitor.size().height as f64,
-            scale: monitor.scale_factor(),
-        })
-        .collect::<Vec<_>>();
-    let current_scale = window.scale_factor().unwrap_or(1.0);
-    let (physical_x, physical_y) = global_logical_to_physical(&monitors, x, y, current_scale);
+    let measuring_scale = measuring_scale.unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+    let (physical_x, physical_y) =
+        monitor_query::global_logical_to_physical(window.app_handle(), x, y, measuring_scale);
     let position =
         tauri::PhysicalPosition::new(physical_x.round() as i32, physical_y.round() as i32);
     if is_plugin_panel_window_label(window.label()) || window.label().starts_with("toolset-") {
@@ -7845,15 +8017,23 @@ fn set_window_global_logical_position<R: Runtime>(
 }
 
 /// Move the calling window to a point in global logical coordinates (see
-/// [`global_logical_to_physical`]). Replaces the JS `setPosition(new LogicalPosition(...))`, which
-/// converted with the window's own scale factor.
+/// [`set_window_global_logical_position`]). Replaces the JS `setPosition(new LogicalPosition(...))`,
+/// which converted with the window's own scale factor. A toolset popover passes its `toolset_id`:
+/// its position was measured in its owner window, whose scale picks the monitor, as in its
+/// work-area query. The id counts only from that toolset's own popover window; any other caller
+/// converts with its own scale.
 #[tauri::command]
 fn set_current_window_global_position(
     window: tauri::WebviewWindow,
     x: f64,
     y: f64,
+    toolset_id: Option<String>,
 ) -> Result<(), String> {
-    set_window_global_logical_position(&window, x, y)
+    let measuring_scale = toolset_id
+        .as_deref()
+        .filter(|id| window.label() == toolset_popover_window_label(id))
+        .and_then(|id| monitor_query::popover_owner_scale(window.app_handle(), id));
+    set_window_global_logical_position(&window, x, y, measuring_scale)
 }
 
 /// Constrain the live frame after the inspector webview observes a move or work-area change.
@@ -7869,12 +8049,15 @@ fn clamp_current_inspector_frame(window: tauri::WebviewWindow) {
 }
 
 /// Request a content resize and return its physical client-size target for settled readback.
+/// `rescaled`: the fit follows a UI scale change (Windows sends it when the page ratio moved, for
+/// example after a live Text size change); see [`panel_window_frame::toolset_position_after_rescale`].
 #[tauri::command]
 fn resize_toolset_window(
     window: tauri::WebviewWindow,
     width: f64,
     height: f64,
     physical_size: Option<tauri::PhysicalSize<u32>>,
+    rescaled: Option<bool>,
 ) -> Result<Option<tauri::PhysicalSize<u32>>, String> {
     let app = window.app_handle();
     let toolset_id = toolset_id_for_window_label(app, window.label());
@@ -7890,6 +8073,7 @@ fn resize_toolset_window(
     }
     // This synchronous command runs on the UI thread. On macOS, applying the frame directly
     // also avoids Tao queuing independent resize and top-left updates on the AppKit queue.
+    let palette_window = &window;
     let webview: &tauri::Webview = window.as_ref();
     let window = webview.window();
     if toolset_frame_is_transient(app, &window) {
@@ -7901,41 +8085,89 @@ fn resize_toolset_window(
         .ok_or("The tool palette's monitor is unavailable.")?;
     let area = monitor_logical_work_area(&monitor);
     // Only Linux builds use native Wayland (uses_native_wayland is false elsewhere). The compositor
-    // places the window, so cap both sides to the work area and leave the position alone.
+    // places the window, so leave the position alone. Like every other platform, a fixed palette
+    // keeps its natural width even when that is wider than the work area (owner rule: a toolbar is
+    // never shrunk or given a scrollbar; it runs off the screen and the user drags it). Only the
+    // height is capped, as toolset_content_placement does.
     if utility_window::uses_native_wayland(app)? {
-        let size = tauri::LogicalSize::new(width.min(area.width), height.min(area.height));
+        let (width, height) = panel_window_frame::toolset_logical_size((width, height), area);
+        let size = tauri::LogicalSize::new(width, height);
         let scale = window.scale_factor().map_err(|error| error.to_string())?;
         window.set_size(size).map_err(|error| error.to_string())?;
         return Ok(Some(size.to_physical(scale)));
     }
     let scale = monitor.scale_factor();
-    let physical_size = if cfg!(windows) { physical_size } else { None };
+    // Linux: what the page asked for, before content_fit_physical_size may drop it (for the log).
+    #[cfg(target_os = "linux")]
+    let page_physical_size = physical_size;
+    let physical_size = content_fit_physical_size(
+        ContentFitPlatform::current(),
+        physical_size,
+        (width, height),
+        scale,
+        area,
+    );
     #[cfg(not(target_os = "macos"))]
     let window_scale = window.scale_factor().unwrap_or(scale);
     let position = window.outer_position().map_err(|error| error.to_string())?;
     let origin = (position.x, position.y);
     let label = window.label();
-    // A palette ChemDraft moved to fit a smaller work area starts from the user's saved position,
-    // so it returns there once the work area can hold it again (B9).
-    let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
-    let source = fitted
-        .then(|| saved_toolset_state(app, label))
-        .flatten()
-        .and_then(|state| {
-            let saved = state.position()?;
-            let saved_scale = state
-                .position_scale
-                .unwrap_or_else(|| window.scale_factor().unwrap_or(scale));
-            Some((
-                (saved.x * saved_scale).round() as i32,
-                (saved.y * saved_scale).round() as i32,
-            ))
-        })
-        .unwrap_or(origin);
-    let mut placement =
-        toolset_content_placement(source, (width, height), scale, area, physical_size);
+    let live_size = window.inner_size().map_err(|error| error.to_string())?;
+    // The palette's visible frame (Windows: the outer origin includes the invisible resize border,
+    // and the visible frame is a little larger than the client area), which the work-area clamp,
+    // the keep-inside rule and Main's sideways step judge by.
+    let palette = refit_palette_of(palette_window);
+    let memory = toolset_fit::with_memory(|memory| ContentFitMemory::take(memory, label));
+    let rescaled = rescaled.unwrap_or(false);
+    let reach = WidePaletteReach::current();
+    let mut fit = plan_toolset_content_fit(
+        origin,
+        // The user's saved position, read only for a fitted palette.
+        memory
+            .fitted
+            .then(|| content_fit_saved_toolset_state(app, label))
+            .flatten()
+            .and_then(|state| {
+                let saved = state.position()?;
+                let saved_scale = state
+                    .position_scale
+                    .unwrap_or_else(|| window.scale_factor().unwrap_or(scale));
+                Some((
+                    (saved.x * saved_scale).round() as i32,
+                    (saved.y * saved_scale).round() as i32,
+                ))
+            }),
+        memory,
+        rescaled,
+        (live_size.width, live_size.height),
+        (width, height),
+        scale,
+        area,
+        physical_size,
+        palette,
+        reach,
+        || {
+            // The Main toolbar in the work area's logical space (physical over the monitor's scale).
+            main_toolbar_frame(app, label).map(|(toolbar, _)| {
+                ScreenRect::new(
+                    toolbar.x / scale,
+                    toolbar.y / scale,
+                    toolbar.width / scale,
+                    toolbar.height / scale,
+                )
+            })
+        },
+    );
+    let source = fit.source;
+    let edges = palette.visible_edges();
+    // Where the palette's grip rail is visible, at the fit's source, and its visible frame's width
+    // at the size this fit gives it (physical), for the wide-palette exception (WidePaletteReach).
+    let rail = edges.visible_position(source);
+    let (visible_left, visible_right) = edges.span(source.0, fit.placement.size.0);
+    let visible_width = (visible_right - visible_left) as f64;
     // The monitor under most of the palette can differ from the one under its grip rail.
-    if placement.position != source
+    if fit.kept_inside.is_none()
+        && fit.placement.position != source
         && monitor_query::available_monitors(app)
             .unwrap_or_default()
             .iter()
@@ -7943,76 +8175,109 @@ fn resize_toolset_window(
                 // AppKit reports the outer position in the window's backing scale.
                 #[cfg(target_os = "macos")]
                 {
-                    monitor_logical_work_area(monitor).contains_grip_rail(
-                        f64::from(source.0) / scale,
-                        f64::from(source.1) / scale,
+                    monitor_logical_work_area(monitor).contains_palette_reach_at_scale(
+                        f64::from(rail.0) / scale,
+                        f64::from(rail.1) / scale,
+                        visible_width / scale,
+                        1.0,
+                        reach,
                     )
                 }
                 // Windows uses one virtual desktop in physical pixels. Size the rail with
                 // the window's DPI before comparing it to another monitor's physical work area.
                 #[cfg(not(target_os = "macos"))]
                 {
-                    toolset_grip_rail_in_physical_work_area(
-                        source,
+                    toolset_reachable_in_physical_work_area(
+                        rail,
+                        visible_width,
                         window_scale,
-                        monitor.work_area(),
+                        &monitor_query::work_area(monitor),
+                        reach,
                     )
                 }
             })
     {
-        placement.position = source;
+        fit.placement.position = source;
     }
-    // A move made only to fit the work area is not saved as the user's position (B9).
-    let plan = toolset_fit::plan_fit(
-        placement.position == origin,
-        placement.position != source,
-        fitted,
-    );
-    let live_size = window.inner_size().map_err(|error| error.to_string())?;
-    toolset_fit::with_memory(|memory| match plan.memory {
-        toolset_fit::FitMemoryChange::Keep => {}
-        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
-        toolset_fit::FitMemoryChange::Record => memory.record(
-            label,
-            toolset_fit::FittedFrame {
-                from: origin,
-                to: placement.position,
-                from_size: (live_size.width, live_size.height),
-                to_size: placement.size,
-                tolerance: toolset_fit::tolerance(scale),
-            },
-        ),
-    });
-    let target = tauri::PhysicalSize::new(placement.size.0, placement.size.1);
-    // A palette pinned through a map (palette_map_pin) is held where this fit puts it, with the
-    // outer frame the fit gives it. A fit in place keeps the pin's target but still records the
-    // new frame, so a later retarget archives the target with the size it really had.
-    let fitted_outer = window.outer_size().ok().map(|outer| {
-        palette_map_pin::outer_size_for_inner(
-            (outer.width, outer.height),
+    let placement = fit.placement;
+    // The keep-inside decision of a rescaled fit, and of every Main toolbar fit, also when the
+    // palette keeps its place (the move line below is written only when it moves): what it
+    // started from, the size before and after, which frame it was judged by (`judged=visible` on
+    // Windows, `outer` where the window has no frame outside its client area) and that frame
+    // before and after as (left, top, right, bottom) in physical pixels, and the result.
+    if palette_frame_log_enabled() && (rescaled || palette.is_main()) {
+        palette_frame_log(format_args!(
+            "content-fit-rule label={label} rescaled={rescaled} opening={} remembered={:?} \
+             fitted={} origin={origin:?} source={source:?} before={:?} size->{:?} \
+             judged={} visible_edges={edges:?} visible={:?} -> {:?} \
+             work_area=({:.1},{:.1} {:.1}x{:.1}) scale={scale} kept_inside={:?} position={:?} \
+             moved={}",
+            memory.opening,
+            memory.rescaled,
+            fit.fitted,
             (live_size.width, live_size.height),
             placement.size,
+            edges.judged(),
+            edges.rect(origin, (live_size.width, live_size.height)),
+            edges.rect(placement.position, placement.size),
+            area.x,
+            area.y,
+            area.width,
+            area.height,
+            fit.kept_inside,
+            placement.position,
+            placement.position != origin,
+        ));
+    }
+    // Linux: the CSS size the page measured and the physical frame this fit gives it.
+    #[cfg(target_os = "linux")]
+    if palette_frame_log_enabled() {
+        palette_scale_log(
+            webview,
+            "content-fit",
+            format!(
+                "css_size=({width}, {height}) page_physical={page_physical_size:?} \
+                 used_physical={physical_size:?} monitor_scale={scale} window_scale={window_scale} \
+                 origin={origin:?} placement_position={:?} placement_size={:?}",
+                placement.position, placement.size
+            ),
+        );
+    }
+    // A move made only to fit the work area is not saved as the user's position (B9).
+    toolset_fit::with_memory(|memory| {
+        remember_toolset_content_fit(
+            memory,
+            label,
+            &fit,
+            origin,
+            (live_size.width, live_size.height),
         )
     });
+    let target = tauri::PhysicalSize::new(placement.size.0, placement.size.1);
     if placement.position != origin {
         palette_frame_log(format_args!(
             "content-fit label={label} path=content-fit {origin:?} -> {:?} source={source:?} \
-             fitted={fitted} size->{:?}",
-            placement.position, placement.size
+             fitted={} size->{:?}",
+            placement.position, fit.fitted, placement.size
         ));
-        palette_map_pin::with_pins(|pins| {
-            pins.moved_by_chemdraft(
-                label,
-                placement.position,
-                fitted_outer,
-                std::time::Instant::now(),
-            )
-        });
-    } else if let Some(fitted_outer) = fitted_outer {
-        palette_map_pin::with_pins(|pins| {
-            pins.resized_by_chemdraft(label, fitted_outer, std::time::Instant::now())
-        });
     }
+    let outer = window
+        .outer_size()
+        .ok()
+        .map(|outer| (outer.width, outer.height));
+    let unpinned_fit = utility_window::map_replaces_position(app);
+    palette_map_pin::with_pins(|pins| {
+        record_content_fit_in_pins(
+            pins,
+            label,
+            origin,
+            &placement,
+            outer,
+            (live_size.width, live_size.height),
+            unpinned_fit,
+            std::time::Instant::now(),
+        )
+    });
     // X11/XWayland: pin the GtkWindow to the new size before resizing it. GTK clamps a resize to
     // the window's current hints, which still hold the previous content size.
     #[cfg(target_os = "linux")]
@@ -8022,121 +8287,434 @@ fn resize_toolset_window(
         windows_activation_log::frame_set(window.label(), "toolbar content fit", "pixels", || {
             (placement.position, placement.size)
         });
-        window.set_size(target).map_err(|error| error.to_string())?;
-        return Ok(Some(target));
+        let frame = window.set_size(target).map_err(|error| error.to_string());
+        return toolset_fit::content_fit_result(
+            frame,
+            || refresh_toolset_webview_bounds(webview),
+            target,
+        );
     }
-    panel_full_size::apply(&window, placement, "toolbar content fit")?;
-    Ok(Some(target))
+    let frame = panel_full_size::apply(&window, placement, "toolbar content fit");
+    toolset_fit::content_fit_result(frame, || refresh_toolset_webview_bounds(webview), target)
+}
+
+/// What a content fit (resize_toolset_window) reads from the fit memory for a palette.
+#[derive(Clone, Copy, Debug)]
+struct ContentFitMemory {
+    fitted: bool,
+    rescaled: Option<toolset_fit::RescaledFrom>,
+    /// The first content fit since the palette was created (Windows): the opening rule applies.
+    opening: bool,
+}
+
+impl ContentFitMemory {
+    /// Read the palette's memory, clearing its opening mark ([`toolset_fit::ToolsetFitMemory::take_opening`]).
+    fn take(memory: &mut toolset_fit::ToolsetFitMemory, label: &str) -> Self {
+        Self {
+            fitted: memory.is_fitted(label),
+            rescaled: memory.rescaled_from(label),
+            opening: memory.take_opening(label),
+        }
+    }
+}
+
+/// What a content fit of `label` from `origin` to `placement` records in the map pins
+/// (palette_map_pin) at `now`: `outer` is the window's outer frame before the fit, when it can be
+/// read, and `live` its inner size. A palette pinned through a map is held where the fit puts it,
+/// with the outer frame the fit gives it. A fit in place keeps the pin's target but still records
+/// the new frame, so a later retarget archives the target with the size it really had. Where a map
+/// replaces the position (`unpinned_fit`: X11/XWayland), a fit that moves the palette after its pin
+/// expired (a slow machine) still keeps the window manager's late push of the new frame, or a late
+/// report of the old one, from being saved (palette_map_pin::MapPins::fit_moved_unpinned). Nothing
+/// is moved and no pin starts.
+#[allow(clippy::too_many_arguments)]
+fn record_content_fit_in_pins(
+    pins: &mut palette_map_pin::MapPins,
+    label: &str,
+    origin: (i32, i32),
+    placement: &panel_window_frame::Placement,
+    outer: Option<(u32, u32)>,
+    live: (u32, u32),
+    unpinned_fit: bool,
+    now: std::time::Instant,
+) {
+    let outer_for =
+        |inner| outer.map(|outer| palette_map_pin::outer_size_for_inner(outer, live, inner));
+    let fitted_outer = outer_for(placement.size);
+    if placement.position != origin {
+        pins.moved_by_chemdraft(label, placement.position, fitted_outer, now);
+        if unpinned_fit {
+            pins.fit_moved_unpinned(
+                label,
+                origin,
+                outer_for(live),
+                placement.position,
+                fitted_outer,
+                now,
+            );
+        }
+    } else if let Some(fitted_outer) = fitted_outer {
+        pins.resized_by_chemdraft(label, fitted_outer, now);
+    }
+}
+
+/// A content fit's frame ([`plan_toolset_content_fit`]).
+#[derive(Clone, Copy, Debug)]
+struct ToolsetContentFit {
+    /// Where the fit starts: the user's saved position for a fitted palette, else where a
+    /// keep-inside move of a never-dragged palette started, else its live position.
+    source: (i32, i32),
+    placement: panel_window_frame::Placement,
+    /// The rule that moved it to keep it inside its work area, if one did.
+    kept_inside: Option<panel_window_frame::InsideRule>,
+    /// Whether the palette was fitted when the fit began.
+    fitted: bool,
+}
+
+/// The platform a content fit's size rule is for, passed in so every host can test each rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentFitPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl ContentFitPlatform {
+    fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// The physical client size a content fit takes from the page, if any (`requested`, sent with the
+/// page's CSS `content` size).
+///
+/// Windows: always; WebView2 content arrives in device pixels at the page's ratio. macOS: never.
+/// Linux: only when it differs by more than a pixel of rounding from what the CSS size gives at
+/// GTK's whole-number `scale`. On KDE at a fractional scale (XWayland, 150%: GTK scale 1, font DPI
+/// 144) WebKitGTK draws a CSS pixel 1.5 X pixels wide, so the CSS size times GTK's scale made the
+/// window a third too small: Main stayed 1306 x 60 physical px while its content needed 1959 x 90
+/// (Linux VM, 1.2.5). The page measures how many physical pixels its CSS pixels really take
+/// (PaletteWindow, `measurePaletteDrawRatio`) and sends that size; where it agrees with GTK's scale
+/// (100%, 200%) the CSS path is kept, so nothing changes there.
+fn content_fit_physical_size(
+    platform: ContentFitPlatform,
+    requested: Option<tauri::PhysicalSize<u32>>,
+    content: (f64, f64),
+    scale: f64,
+    area: ScreenRect,
+) -> Option<tauri::PhysicalSize<u32>> {
+    match platform {
+        ContentFitPlatform::Windows => requested,
+        ContentFitPlatform::MacOs => None,
+        ContentFitPlatform::Linux => requested.filter(|page| {
+            let (width, height) = palette_fit_math::physical_size_covering(
+                panel_window_frame::toolset_logical_size(content, area),
+                scale,
+            );
+            page.width.abs_diff(width) > 1 || page.height.abs_diff(height) > 1
+        }),
+    }
+}
+
+/// The frame a content fit (resize_toolset_window) gives a fixed palette, kept apart from the window
+/// so it can be tested; the command then checks the other monitors' grip rails.
+///
+/// A palette ChemDraft moved to fit a smaller work area starts from the user's saved position
+/// (`saved`, physical, read only when fitted), so it returns there once the work area can hold it
+/// again (B9); one ChemDraft moved to keep it inside with no saved position (never dragged) starts
+/// from where it was before that move, so it returns there too. Then the keep-inside rule
+/// ([`panel_window_frame::toolset_position_after_rescale`]) applies, the first of: the rule that
+/// moved it before (judged from the user's position at its size from before a rescale, so it stays
+/// moved while the grown frame cannot fit there and goes back once it can); the opening rule on its
+/// first fit after creation (Windows: a toolbar opens fully on screen); the rescale rule when the
+/// fit follows a UI scale change (`rescaled`; a toolbar that grew past its work area moves back
+/// inside it, unless it already ran past before it grew). `toolbar` gives the Main toolbar in the
+/// work area's logical space, and is asked only when a rule applies. `palette` says whether the
+/// palette is the Main toolbar, which a rule also keeps inside horizontally
+/// ([`panel_window_frame::fixed_position_after_refit`]), and carries the palette window's
+/// visible-frame edges, which the work-area clamp and the rule judge it by. `reach` is the
+/// platform's setting of the wide-palette exception to the grip-rail rule ([`WidePaletteReach`]),
+/// judged at the size this fit gives the palette, never the one it had before.
+#[allow(clippy::too_many_arguments)]
+fn plan_toolset_content_fit(
+    origin: (i32, i32),
+    saved: Option<(i32, i32)>,
+    memory: ContentFitMemory,
+    rescaled: bool,
+    live_size: (u32, u32),
+    content: (f64, f64),
+    scale: f64,
+    area: ScreenRect,
+    physical_size: Option<tauri::PhysicalSize<u32>>,
+    palette: panel_window_frame::RefitPalette,
+    reach: WidePaletteReach,
+    toolbar: impl FnOnce() -> Option<ScreenRect>,
+) -> ToolsetContentFit {
+    let source = saved
+        .filter(|_| memory.fitted)
+        .or_else(|| {
+            memory
+                .rescaled
+                .filter(|_| memory.fitted)
+                .map(|rescale| rescale.position)
+        })
+        .unwrap_or(origin);
+    let mut placement = toolset_content_placement(
+        source,
+        content,
+        scale,
+        area,
+        physical_size,
+        palette.visible_edges(),
+    );
+    // The clamp above judged the palette by its grip rail. One wider than its work area at the
+    // width this fit gives it keeps its place while enough of it is on the area (WidePaletteReach):
+    // the Linux Main toolbar dragged left to reach its last tools stays where it was dropped.
+    if wide_palette_keeps_place(source, &placement, area, palette.visible_edges(), reach) {
+        placement.position = source;
+    }
+    let rule = memory
+        .rescaled
+        .filter(|_| memory.fitted)
+        .map(|rescale| rescale.rule)
+        .or_else(|| {
+            memory
+                .opening
+                .then_some(panel_window_frame::InsideRule::Opening)
+        })
+        .or_else(|| rescaled.then_some(panel_window_frame::InsideRule::Rescaled(live_size)));
+    let kept_inside = rule.and_then(|rule| {
+        // A rescale is judged from where the palette was; an opening from where the work-area
+        // clamp puts it.
+        let start = match rule {
+            panel_window_frame::InsideRule::Rescaled(_) => source,
+            panel_window_frame::InsideRule::Opening => placement.position,
+        };
+        let moved = panel_window_frame::fixed_position_after_refit(
+            start,
+            rule,
+            &placement,
+            area,
+            toolbar(),
+            palette,
+        )?;
+        placement.position = moved;
+        Some(rule)
+    });
+    ToolsetContentFit {
+        source,
+        placement,
+        kept_inside,
+        fitted: memory.fitted,
+    }
+}
+
+/// Whether a fixed palette at physical outer `position`, with the client size `placement` gives it
+/// (physical, at `placement.scale`, the monitor's), counts as reachable on `area` (that monitor's
+/// logical work area) by the wide-palette exception alone ([`ScreenRect::contains_wide_palette_at_scale`]):
+/// its visible frame (`edges`) is wider than `area` and enough of it is on it. The content fit then
+/// keeps it at `position` where the grip-rail clamp would have moved it.
+fn wide_palette_keeps_place(
+    position: (i32, i32),
+    placement: &panel_window_frame::Placement,
+    area: ScreenRect,
+    edges: panel_window_frame::VisibleFrameEdges,
+    reach: WidePaletteReach,
+) -> bool {
+    let scale = placement.scale;
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let (left, right) = edges.span(position.0, placement.size.0);
+    let top = i64::from(position.1) + i64::from(edges.top);
+    area.contains_wide_palette_at_scale(
+        left as f64 / scale,
+        top as f64 / scale,
+        (right - left) as f64 / scale,
+        1.0,
+        reach,
+    )
+}
+
+/// The fit memory after a content fit from the live `origin` and client size: a move made only to
+/// fit the work area is remembered as a fit, never saved as the user's position (B9). A keep-inside
+/// move also remembers its rule and where it started, so later fits and recoveries start from there.
+fn remember_toolset_content_fit(
+    memory: &mut toolset_fit::ToolsetFitMemory,
+    label: &str,
+    fit: &ToolsetContentFit,
+    origin: (i32, i32),
+    live_size: (u32, u32),
+) {
+    let plan = toolset_fit::plan_fit(
+        fit.placement.position == origin,
+        fit.placement.position != fit.source,
+        fit.fitted,
+    );
+    match plan.memory {
+        toolset_fit::FitMemoryChange::Keep => {}
+        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+        toolset_fit::FitMemoryChange::Record => memory.record(
+            label,
+            toolset_fit::FittedFrame {
+                from: origin,
+                to: fit.placement.position,
+                from_size: live_size,
+                to_size: fit.placement.size,
+                tolerance: refit_tolerance(label, fit.kept_inside, fit.placement.scale),
+            },
+        ),
+    }
+    if let Some(rule) = fit.kept_inside {
+        memory.set_rescaled_from(
+            label,
+            toolset_fit::RescaledFrom {
+                rule,
+                position: fit.source,
+            },
+        );
+    }
+}
+
+/// Re-apply a palette window's client rectangle to its WebView2 controller after a content fit.
+///
+/// windows-toolbar-webview-stale-after-text-change (1.2.5, display 200%, Text 125% -> 150% live):
+/// the Text toolbar window grew to 1282x268 but its WebView2 content stayed about 1069x224 (the old
+/// size), clipping buttons and leaving a blank strip, while the page reported the full innerWidth.
+/// Wry resizes the controller from the parent's WM_SIZE with an asynchronous host move; this sets
+/// the host window and the controller bounds to the parent's client rect synchronously, then tells
+/// WebView2 its parent changed.
+///
+/// A refresh that fails fails the content fit (toolset_fit::content_fit_result), so the renderer
+/// retries the fit rather than verifying a toolbar whose painted content is still clipped.
+#[cfg(windows)]
+fn refresh_toolset_webview_bounds(webview: &tauri::Webview) -> Result<(), String> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetParent, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+    let label = webview.label().to_string();
+    // with_webview runs the closure before returning when called on the UI thread, as this
+    // synchronous command is; the closure reports its result here.
+    let reported = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let report = std::sync::Arc::clone(&reported);
+    if let Err(error) = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let mut host = HWND::default();
+        // SAFETY: with_webview runs on the webview's owning UI thread. The controller and the
+        // window handles read from it stay in this closure and belong to this live webview; each
+        // RECT outlives the call that writes it. These inherent controller methods use wry's
+        // existing webview2-com dependency, so no direct crate dependency is needed.
+        let result = unsafe {
+            controller
+                .ParentWindow(&mut host)
+                .and_then(|()| GetParent(host))
+                .and_then(|parent| {
+                    let mut client = RECT::default();
+                    GetClientRect(parent, &mut client).map(|()| client)
+                })
+                .and_then(|client| {
+                    let (width, height) = (client.right - client.left, client.bottom - client.top);
+                    if width <= 0 || height <= 0 {
+                        return Ok(());
+                    }
+                    SetWindowPos(
+                        host,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                    )?;
+                    controller.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    })?;
+                    controller.NotifyParentWindowPositionChanged()
+                })
+        };
+        let result = result.map_err(|error| {
+            let message = format!("Could not refresh the WebView2 bounds for {label}: {error}");
+            eprintln!("{message}");
+            message
+        });
+        *report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+    }) {
+        let message = format!(
+            "Could not reach the WebView2 controller for {}: {error}",
+            webview.label()
+        );
+        eprintln!("{message}");
+        return Err(message);
+    }
+    let reported = reported
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    toolset_fit::webview_refresh_outcome(reported)
+}
+
+/// WebView2 only: other webviews follow their window's size natively.
+#[cfg(not(windows))]
+fn refresh_toolset_webview_bounds(_webview: &tauri::Webview) -> Result<(), String> {
+    Ok(())
 }
 
 /// Whether a palette's grip rail lies on a physical work area. The rail is sized with the palette
 /// window's own scale, which can differ from the monitor's (Windows mixes monitor scales in one
-/// virtual desktop).
+/// virtual desktop). The rail rule alone: every caller now uses
+/// [`toolset_reachable_in_physical_work_area`], which adds the wide-palette exception.
+#[cfg(test)]
 fn toolset_grip_rail_in_physical_work_area(
     position: (i32, i32),
     window_scale: f64,
     area: &tauri::PhysicalRect<i32, u32>,
 ) -> bool {
+    physical_work_area_rect(area).contains_grip_rail_at_scale(
+        f64::from(position.0),
+        f64::from(position.1),
+        window_scale,
+    )
+}
+
+/// Whether a palette whose visible frame starts at physical `position`, `width` physical pixels
+/// wide, can be grabbed on a physical work area: by its grip rail, or by the wide-palette exception
+/// with `reach` ([`ScreenRect::contains_palette_reach_at_scale`]). The rail and the minimum visible
+/// width are sized with the palette window's own scale.
+fn toolset_reachable_in_physical_work_area(
+    position: (i32, i32),
+    width: f64,
+    window_scale: f64,
+    area: &tauri::PhysicalRect<i32, u32>,
+    reach: WidePaletteReach,
+) -> bool {
+    physical_work_area_rect(area).contains_palette_reach_at_scale(
+        f64::from(position.0),
+        f64::from(position.1),
+        width,
+        window_scale,
+        reach,
+    )
+}
+
+fn physical_work_area_rect(area: &tauri::PhysicalRect<i32, u32>) -> ScreenRect {
     ScreenRect::new(
         f64::from(area.position.x),
         f64::from(area.position.y),
         f64::from(area.size.width),
         f64::from(area.size.height),
     )
-    .contains_grip_rail_at_scale(f64::from(position.0), f64::from(position.1), window_scale)
-}
-
-fn toolset_content_placement(
-    position: (i32, i32),
-    size: (f64, f64),
-    scale: f64,
-    area: ScreenRect,
-    physical_size: Option<tauri::PhysicalSize<u32>>,
-) -> panel_window_frame::Placement {
-    let position =
-        logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
-    let (width, height, size) = if let Some(physical) = physical_size {
-        // Windows content arrives in device pixels at the webview's ratio. The monitor scale
-        // is still the conversion for placement. Cap against the current monitor in case it
-        // changed since the page measured the work area.
-        let height = physical.height.min((area.height * scale).round() as u32);
-        (
-            f64::from(physical.width) / scale,
-            f64::from(height) / scale,
-            (physical.width, height),
-        )
-    } else {
-        // A fixed palette keeps its measured width on every platform, even one wider than the work
-        // area (owner decision, 1.2.3): on Linux the Main toolbar is not narrowed to the screen or
-        // given a sideways scrollbar. It may run off the screen's edge, and the user drags it.
-        let (width, height) = (size.0, size.1.min(area.height));
-        // Linux: round the physical size up, never to nearest. At a fractional scale rounding could
-        // leave the window a fraction of a CSS pixel smaller than the content it was asked to fit,
-        // and WebKitGTK then shows a scrollbar (GitHub #304, 150%).
-        #[cfg(target_os = "linux")]
-        let physical = (
-            physical_extent_covering(width, scale),
-            physical_extent_covering(height, scale),
-        );
-        #[cfg(not(target_os = "linux"))]
-        let physical = {
-            let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-            (size.width, size.height)
-        };
-        (width, height, physical)
-    };
-    let position = toolset_position_in_work_area(position, width, height, area);
-    let position = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
-    panel_window_frame::Placement {
-        position: (position.x, position.y),
-        size,
-        scale,
-    }
-}
-
-/// Rounding slack for a product that should be a whole number of pixels: binary floating point can
-/// land a hair above it, which must not round up a whole extra pixel.
-const PIXEL_ROUNDING_EPSILON: f64 = 1e-6;
-
-/// The smallest whole number of physical pixels that covers `logical` CSS pixels at `scale`.
-/// Linux content fit uses it so a palette window is never a fraction of a pixel short of its
-/// content (GitHub #304).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn physical_extent_covering(logical: f64, scale: f64) -> u32 {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    if !logical.is_finite() || logical <= 0.0 {
-        return 0;
-    }
-    let physical = (logical * scale - PIXEL_ROUNDING_EPSILON).ceil().max(1.0);
-    if physical >= f64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        physical as u32
-    }
-}
-
-/// The smallest whole number of GTK (logical) units that covers `physical` pixels at GTK's window
-/// `scale`. GTK3 scales are whole numbers, so this only differs from rounding at scale 3 and up
-/// (1966 / 3 = 655.33 rounds to 655, 1965 pixels: one short).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn logical_extent_covering(physical: u32, scale: f64) -> i32 {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let logical = (f64::from(physical) / scale - PIXEL_ROUNDING_EPSILON)
-        .ceil()
-        .max(1.0);
-    if logical >= f64::from(i32::MAX) {
-        i32::MAX
-    } else {
-        logical as i32
-    }
 }
 
 /// Pre-build the single shared floating tooltip window, hidden. Palettes can't paint a tooltip
@@ -8231,19 +8809,21 @@ fn build_toolset_tooltip_window(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const PALETTE_LABEL_PREFIXES: [&str; 4] = [
+    "toolset-core-",
+    "toolset-plugin-",
+    "toolset-user-",
+    "toolset-popover-",
+];
+
 #[tauri::command]
 fn set_palette_command_hit_boxes(
     window: tauri::WebviewWindow,
     boxes: Vec<panel_window::PaletteCommandHitBox>,
 ) -> Result<(), String> {
-    if ![
-        "toolset-core-",
-        "toolset-plugin-",
-        "toolset-user-",
-        "toolset-popover-",
-    ]
-    .iter()
-    .any(|prefix| window.label().starts_with(prefix))
+    if !PALETTE_LABEL_PREFIXES
+        .iter()
+        .any(|prefix| window.label().starts_with(prefix))
     {
         return Err("Expected a tool palette.".into());
     }
@@ -9399,13 +9979,85 @@ fn palette_frame_log_enabled() -> bool {
     palette_focus_env_log_enabled()
 }
 
+/// When the first palette-frame line was written. Every line ends with the milliseconds since then,
+/// so the time between a show, the window manager's placement and a save can be read off the log.
+static PALETTE_FRAME_LOG_START: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
 /// One line per palette move on a restore or re-show (a dialog ending, View ▸ Toolbars, a window
 /// manager placement): which path, the frame it read, the fit memory, whether the title strip was
-/// reachable, and the old and new position. Off by default.
+/// reachable, and the old and new position, then `t=<ms>`. Off by default.
 fn palette_frame_log(message: std::fmt::Arguments<'_>) {
     if palette_frame_log_enabled() {
-        eprintln!("[palette-frame] {message}");
+        eprintln!(
+            "[palette-frame] {message} t={}ms",
+            PALETTE_FRAME_LOG_START.elapsed().as_millis()
+        );
     }
+}
+
+/// Linux: one `scale` line per call with every scale a palette's frame depends on (only with
+/// CHEMDRAFT_PALETTE_FOCUS_LOG=1). On KDE XWayland at 150% palettes opened at 1x frames around
+/// 1.5x content, and positions saved there came back multiplied by 1.5 (Linux VM, 1.2.3). Tao's
+/// window and monitor scales on Linux are GDK's integer scale (tao window.rs, monitor.rs), and
+/// ChemDraft sizes and saves frames by them; nothing here reads a fractional scale. This line shows
+/// what GDK, GTK's font DPI and WebKitGTK each report, next to the frame, so the next run shows
+/// which of them the 1.5 comes from. Read on the main thread, after `detail` (the caller's own
+/// figures) was taken.
+#[cfg(target_os = "linux")]
+fn palette_scale_log<R: Runtime>(webview: &tauri::Webview<R>, path: &'static str, detail: String) {
+    let window = webview.window();
+    let _ = webview.with_webview(move |platform| {
+        use gtk::prelude::{GtkSettingsExt, WidgetExt};
+        use webkit2gtk::WebViewExt;
+
+        let view = platform.inner();
+        let label = window.label();
+        let tao_window_scale = window.scale_factor().ok();
+        let monitor = monitor_query::current_monitor(&window).ok().flatten();
+        let tao_monitor_scale = monitor.as_ref().map(tauri::Monitor::scale_factor);
+        let bounds = monitor.as_ref().map(|monitor| {
+            let (position, size) = (monitor.position(), monitor.size());
+            (position.x, position.y, size.width, size.height)
+        });
+        let work_area = monitor.as_ref().map(|monitor| {
+            let area = monitor_query::work_area(monitor);
+            (
+                area.position.x,
+                area.position.y,
+                area.size.width,
+                area.size.height,
+            )
+        });
+        let gdk_window_scale = window.gtk_window().ok().map(|native| native.scale_factor());
+        let webview_widget_scale = view.scale_factor();
+        let webview_zoom = view.zoom_level();
+        // GTK keeps the Xft DPI in 1024ths of a dot per inch: 96 is 1x, 144 is 1.5x.
+        let xft_dpi =
+            gtk::Settings::default().map(|settings| f64::from(settings.gtk_xft_dpi()) / 1024.0);
+        let gdk_scale = std::env::var("GDK_SCALE").ok();
+        let gdk_dpi_scale = std::env::var("GDK_DPI_SCALE").ok();
+        let outer_position = window
+            .outer_position()
+            .ok()
+            .map(|position| (position.x, position.y));
+        let outer_size = window
+            .outer_size()
+            .ok()
+            .map(|size| (size.width, size.height));
+        let inner_size = window
+            .inner_size()
+            .ok()
+            .map(|size| (size.width, size.height));
+        palette_frame_log(format_args!(
+            "scale label={label} path={path} {detail} tao_window_scale={tao_window_scale:?} \
+             tao_monitor_scale={tao_monitor_scale:?} gdk_window_scale={gdk_window_scale:?} \
+             webview_widget_scale={webview_widget_scale} webview_zoom={webview_zoom} \
+             xft_dpi={xft_dpi:?} GDK_SCALE={gdk_scale:?} GDK_DPI_SCALE={gdk_dpi_scale:?} \
+             monitor={bounds:?} work_area={work_area:?} outer_position={outer_position:?} \
+             outer_size={outer_size:?} inner_size={inner_size:?}"
+        ));
+    });
 }
 
 fn agent_bridge_status_from<I, S>(env_value: Option<&str>, args: I) -> AgentBridgeStatus
@@ -9443,93 +10095,26 @@ fn agent_bridge_flag_enabled(value: Option<&str>) -> bool {
 /// press on the 3D view was routed). It rides on this command because the app's command set is fixed
 /// by its ACL; the webview sends it only when the status said the log is on.
 #[tauri::command]
-fn engine3d_sidecar_status(diagnostic: Option<String>) -> Engine3dSidecarStatus {
+fn engine3d_status(diagnostic: Option<String>) -> Engine3dStatus {
     if let Some(line) = diagnostic {
         engine3d_log(format_args!("webview: {}", engine3d_log_text(&line)));
     }
-    engine3d_sidecar_status_from(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
-}
-
-#[tauri::command]
-fn engine3d_sidecar_start_session(
-    lines: Vec<String>,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let lines = normalize_engine3d_protocol_lines(lines, true)?;
-    let (path, _) = resolve_engine3d_sidecar(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
-        .ok_or_else(|| {
-            format!(
-                "Interactive 3D sidecar is not configured. Set {ENGINE3D_SIDECAR_ENV_VAR} to a sidecar executable or bundle {}.",
-                engine3d_bundled_binary_name()
-            )
-        })?;
-
-    start_engine3d_sidecar_session_from_path(&path, &lines, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_send_session(
-    process_session_id: String,
-    lines: Vec<String>,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let lines = normalize_engine3d_protocol_lines(lines, false)?;
-    send_engine3d_sidecar_session_lines(&process_session_id, &lines, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_poll_session(
-    process_session_id: String,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    poll_engine3d_sidecar_session(&process_session_id, &sessions)
-}
-
-#[tauri::command]
-fn engine3d_sidecar_stop_session(
-    process_session_id: String,
-    sessions: tauri::State<'_, Engine3dSidecarSessions>,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    stop_engine3d_sidecar_session(&process_session_id, &sessions)
-}
-
-/// Interactive 3D needs the 3D sidecar. A build where neither the override nor the bundled binary
-/// can run (missing, a `binaries/` placeholder, or not executable) cannot gain one while it runs,
-/// so the Structure menu leaves the item out for the session instead of showing it disabled
-/// (AGENTS.md §10). The webview applies the same rule to toolbars and the gallery
-/// (`sessionUnavailableCommandIds`).
-fn interactive3d_menu_item_shown() -> bool {
-    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHOWN.get_or_init(|| engine3d_sidecar_status(None).available)
-}
-
-fn engine3d_sidecar_status_from(env_override: Option<String>) -> Engine3dSidecarStatus {
-    let executable = std::env::current_exe().ok();
-    engine3d_sidecar_status_in(env_override, executable.as_deref().and_then(Path::parent))
-}
-
-/// The status for a sidecar resolved against `executable_dir`. The source comes from the branch
-/// that chose the path: an override that cannot run falls back to the bundled sidecar, and the
-/// status then says "bundled", not "environment".
-fn engine3d_sidecar_status_in(
-    env_override: Option<String>,
-    executable_dir: Option<&Path>,
-) -> Engine3dSidecarStatus {
-    let resolved = resolve_engine3d_sidecar_in(env_override.clone(), executable_dir);
-    let source = resolved.as_ref().map_or("missing", |(_, source)| *source);
-    let resolved_path = resolved.map(|(path, _)| path);
-
-    Engine3dSidecarStatus {
-        available: resolved_path.is_some(),
+    let target_triple = engine3d_target_triple();
+    Engine3dStatus {
+        available: engine3d_rules::interactive3d_available_for_target(target_triple),
         protocol_version: ENGINE3D_PROTOCOL_VERSION,
-        source: source.to_string(),
-        env_var: ENGINE3D_SIDECAR_ENV_VAR.to_string(),
-        env_override_path: env_override,
-        resolved_path: resolved_path.map(|path| path.to_string_lossy().to_string()),
-        bundled_binary_name: engine3d_bundled_binary_name(),
-        target_triple: engine3d_target_triple().to_string(),
+        target_triple: target_triple.to_string(),
         log_enabled: engine3d_log_enabled(),
+        switches: engine3d_rules::engine3d_switches_from(|name| std::env::var(name).ok()),
     }
+}
+
+/// Interactive 3D runs on the built-in WebAssembly module, offered on every build target but the
+/// ones `interactive3d_available_for_target` leaves out. Such a build cannot gain it while it runs,
+/// so the Structure menu leaves the item out instead of showing it disabled (AGENTS.md §10). The
+/// webview applies the same answer to toolbars and the gallery (`sessionUnavailableCommandIds`).
+fn interactive3d_menu_item_shown() -> bool {
+    engine3d_rules::interactive3d_available_for_target(engine3d_target_triple())
 }
 
 fn engine3d_log_enabled() -> bool {
@@ -9543,61 +10128,15 @@ fn engine3d_log_flag_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-/// One line of the opt-in Interactive 3D diagnostic: every sidecar start, exit and stop, the kind of
-/// every protocol message in each direction (`engine3d_protocol_line_summary`), the sidecar's own
-/// stderr, and the webview's phases and press routing. The tester reads it to tell "no input reached
-/// the 3D view" from "the sidecar never answered" from "the answer never reached the view".
+/// One line of the opt-in Interactive 3D diagnostic: the webview's session phases and press
+/// routing, sent on `engine3d_status`. The tester reads it to tell "no input reached the 3D view"
+/// from "the engine never answered" from "the answer never reached the view".
 ///
-/// Best effort: `eprintln!` panics when stderr rejects the write, which could interrupt a session
-/// start after the child spawned, or poison the session lock mid-send so stop could not clean up.
+/// Best effort: `eprintln!` panics when stderr rejects the write, which would fail the command.
 fn engine3d_log(message: std::fmt::Arguments<'_>) {
     if engine3d_log_enabled() {
         let _ = writeln!(std::io::stderr(), "[engine3d] {message}");
     }
-}
-
-fn engine3d_log_lines(process_session_id: &str, direction: &str, lines: &[String]) {
-    if !engine3d_log_enabled() {
-        return;
-    }
-    for line in lines {
-        engine3d_log(format_args!(
-            "{process_session_id} {direction} {}",
-            engine3d_protocol_line_summary(line)
-        ));
-    }
-}
-
-/// A protocol line as its type and the fields that say what happened (event type, ok/error, reason,
-/// error text, request id), never its payload: coordinates and molfiles would bury the sequence.
-/// Every field is untrusted text: a decoded `\n` in any of them must not start a second log line.
-fn engine3d_protocol_line_summary(line: &str) -> String {
-    let Ok(serde_json::Value::Object(message)) = serde_json::from_str::<serde_json::Value>(line)
-    else {
-        return format!("unparsed line ({} bytes)", line.len());
-    };
-    let raw = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
-    let text = |key: &str| raw(key).map(engine3d_log_field);
-    let mut summary = text("type").unwrap_or_else(|| "untyped".to_string());
-    if let Some(event_type) = text("eventType") {
-        summary.push(' ');
-        summary.push_str(&event_type);
-    }
-    match message.get("ok").and_then(serde_json::Value::as_bool) {
-        Some(true) => summary.push_str(" ok"),
-        Some(false) => summary.push_str(" failed"),
-        None => {}
-    }
-    if let Some(reason) = text("reason") {
-        summary.push_str(&format!(" reason={reason}"));
-    }
-    if let Some(error) = raw("error").or_else(|| raw("message")) {
-        summary.push_str(&format!(": {}", engine3d_log_text(error)));
-    }
-    if let Some(request_id) = text("requestId") {
-        summary.push_str(&format!(" ({request_id})"));
-    }
-    summary
 }
 
 /// Untrusted text for one log line: control characters become spaces and it stops at 300 chars.
@@ -9605,459 +10144,11 @@ fn engine3d_log_text(text: &str) -> String {
     engine3d_log_bounded(text, 300)
 }
 
-/// A protocol identifier (type, event type, reason, request id) for one log line: control
-/// characters become spaces and it stops at 80 chars, so metadata cannot bury the sequence.
-fn engine3d_log_field(text: &str) -> String {
-    engine3d_log_bounded(text, 80)
-}
-
 fn engine3d_log_bounded(text: &str, limit: usize) -> String {
     text.chars()
         .take(limit)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
-}
-
-fn normalize_engine3d_protocol_lines(
-    lines: Vec<String>,
-    allow_empty: bool,
-) -> Result<Vec<String>, String> {
-    if lines.is_empty() && !allow_empty {
-        return Err("Interactive 3D protocol batch cannot be empty.".to_string());
-    }
-    if lines.len() > ENGINE3D_MAX_BATCH_LINES {
-        return Err(format!(
-            "Interactive 3D protocol batch cannot exceed {ENGINE3D_MAX_BATCH_LINES} messages."
-        ));
-    }
-
-    lines
-        .into_iter()
-        .map(|line| {
-            if line.contains('\n') || line.contains('\r') {
-                return Err(
-                    "Interactive 3D protocol messages must be one JSON object per line."
-                        .to_string(),
-                );
-            }
-            if line.len() > ENGINE3D_MAX_MESSAGE_BYTES {
-                return Err(format!(
-                    "Interactive 3D protocol message exceeds {ENGINE3D_MAX_MESSAGE_BYTES} bytes."
-                ));
-            }
-            Ok(line)
-        })
-        .collect()
-}
-
-/// The sidecar to start and where it came from (`"environment"` or `"bundled"`).
-fn resolve_engine3d_sidecar(env_override: Option<String>) -> Option<(PathBuf, &'static str)> {
-    let executable = std::env::current_exe().ok();
-    resolve_engine3d_sidecar_in(env_override, executable.as_deref().and_then(Path::parent))
-}
-
-fn resolve_engine3d_sidecar_in(
-    env_override: Option<String>,
-    executable_dir: Option<&Path>,
-) -> Option<(PathBuf, &'static str)> {
-    // Development / explicit override: an absolute path to a locally built sidecar wins.
-    if let Some(path) = env_override {
-        let candidate = PathBuf::from(path.trim());
-        #[cfg(target_os = "linux")]
-        let candidate = linux_startup::user_path(&candidate).into_owned();
-        if is_runnable_sidecar(&candidate) {
-            return Some((candidate, "environment"));
-        }
-    }
-    // Packaged app: Tauri bundles the `externalBin` sidecar (target-triple suffix stripped) next to
-    // the main executable. Resolve it there so a normally launched bundle finds its sidecar instead
-    // of reporting Interactive 3D unavailable when the env override is unset.
-    let executable_dir = executable_dir?;
-    let sidecar_name = if cfg!(windows) {
-        "avogadro3d-sidecar.exe"
-    } else {
-        "avogadro3d-sidecar"
-    };
-    let bundled = executable_dir.join(sidecar_name);
-    is_runnable_sidecar(&bundled).then_some((bundled, "bundled"))
-}
-
-/// Marker text every `binaries/` placeholder carries (see binaries/README.md).
-const SIDECAR_PLACEHOLDER_MARKER: &[u8] = b"avogadro3d-sidecar placeholder";
-
-/// A file that can actually be started as the sidecar. The `binaries/` placeholders for targets
-/// without a real build (Linux) are small `#!/bin/sh … exit 2` scripts: `is_file`
-/// accepted them, so status said "bundled" and every session failed when the script exited. They
-/// are recognised by their marker on every platform; Windows additionally requires a PE image
-/// (a text placeholder there failed to start with OS error 193). On macOS and Linux ChemDraft must
-/// be allowed to execute the file (`access(X_OK)`, which applies the owner, group or other bits
-/// that fit this process, and ACLs): a non-executable override used to pass, win over a working
-/// bundled sidecar, and fail every session with "permission denied".
-fn is_runnable_sidecar(path: &Path) -> bool {
-    if !path.is_file() || is_sidecar_placeholder(path) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        is_pe_image(path)
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
-            // SAFETY: `path` is a NUL-terminated string that outlives the call; access only
-            // reads it.
-            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
-        })
-    }
-}
-
-fn is_sidecar_placeholder(path: &Path) -> bool {
-    let mut head = Vec::with_capacity(512);
-    let read = fs::File::open(path).and_then(|file| file.take(512).read_to_end(&mut head));
-    read.is_ok()
-        && head
-            .windows(SIDECAR_PLACEHOLDER_MARKER.len())
-            .any(|window| window == SIDECAR_PLACEHOLDER_MARKER)
-}
-
-/// `MZ` DOS header whose e_lfanew (offset 0x3C) points at a `PE\0\0` signature. Reads only those
-/// bytes — the real sidecar is a megabyte, and status is checked on every Interactive 3D start.
-#[cfg(windows)]
-fn is_pe_image(path: &Path) -> bool {
-    use std::io::{Seek, SeekFrom};
-
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 0x40];
-    if file.read_exact(&mut header).is_err() || &header[..2] != b"MZ" {
-        return false;
-    }
-    let offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]);
-    let mut signature = [0u8; 4];
-    file.seek(SeekFrom::Start(u64::from(offset))).is_ok()
-        && file.read_exact(&mut signature).is_ok()
-        && &signature == b"PE\0\0"
-}
-
-fn start_engine3d_sidecar_session_from_path(
-    path: &Path,
-    lines: &[String],
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    stop_all_engine3d_sidecar_sessions(sessions)?;
-
-    let process_session_id = format!(
-        "engine3d-sidecar-{}-{}",
-        std::process::id(),
-        ENGINE3D_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut child = child_command(path)
-        .arg("--stdio")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .without_console_window()
-        .spawn()
-        .map_err(|error| {
-            engine3d_log(format_args!(
-                "{process_session_id} could not start {}: {error}",
-                path.display()
-            ));
-            format!("Could not start interactive 3D sidecar: {error}")
-        })?;
-    engine3d_log(format_args!(
-        "{process_session_id} started {} (pid {})",
-        path.display(),
-        child.id()
-    ));
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Interactive 3D sidecar stdout is not available.".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Interactive 3D sidecar stderr is not available.".to_string())?;
-    let mut session = Engine3dManagedSession {
-        stdin: child.stdin.take(),
-        child,
-        stdout_rx: spawn_engine3d_line_reader(stdout),
-        stderr_rx: spawn_engine3d_line_reader(stderr),
-        exit_logged: false,
-    };
-
-    write_engine3d_protocol_lines(&process_session_id, &mut session, lines)?;
-    let mut output = collect_engine3d_session_output(
-        &process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    );
-    let mut guard = sessions
-        .sessions
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    guard.insert(process_session_id.clone(), Arc::new(Mutex::new(session)));
-    output.process_session_id = process_session_id;
-    Ok(output)
-}
-
-fn stop_all_engine3d_sidecar_sessions(sessions: &Engine3dSidecarSessions) -> Result<(), String> {
-    let process_session_ids = {
-        let guard = sessions
-            .sessions
-            .lock()
-            .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-        guard.keys().cloned().collect::<Vec<_>>()
-    };
-
-    for process_session_id in process_session_ids {
-        let _ = stop_engine3d_sidecar_session(&process_session_id, sessions);
-    }
-
-    Ok(())
-}
-
-/// Look up a session handle, holding the map lock only long enough to clone the Arc.
-fn engine3d_session_handle(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Arc<Mutex<Engine3dManagedSession>>, String> {
-    let guard = sessions
-        .sessions
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    guard
-        .get(process_session_id)
-        .cloned()
-        .ok_or_else(|| "Interactive 3D sidecar session is not active.".to_string())
-}
-
-fn send_engine3d_sidecar_session_lines(
-    process_session_id: &str,
-    lines: &[String],
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = engine3d_session_handle(process_session_id, sessions)?;
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    write_engine3d_protocol_lines(process_session_id, &mut session, lines)?;
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    ))
-}
-
-fn poll_engine3d_sidecar_session(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = engine3d_session_handle(process_session_id, sessions)?;
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    // A poll only drains what is already buffered, so return quickly when nothing is waiting
-    // instead of blocking the full output timeout on an idle session.
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_POLL_EMPTY_TIMEOUT,
-    ))
-}
-
-fn stop_engine3d_sidecar_session(
-    process_session_id: &str,
-    sessions: &Engine3dSidecarSessions,
-) -> Result<Engine3dSidecarSessionOutput, String> {
-    let handle = {
-        let mut guard = sessions
-            .sessions
-            .lock()
-            .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-        guard
-            .remove(process_session_id)
-            .ok_or_else(|| "Interactive 3D sidecar session is not active.".to_string())?
-    };
-    let mut session = handle
-        .lock()
-        .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    engine3d_log(format_args!("{process_session_id} stopping"));
-    drop(session.stdin.take());
-    let graceful_started = Instant::now();
-    loop {
-        if session
-            .child
-            .try_wait()
-            .map_err(|error| format!("Could not poll interactive 3D sidecar: {error}"))?
-            .is_some()
-        {
-            break;
-        }
-        if graceful_started.elapsed() >= ENGINE3D_SESSION_OUTPUT_TIMEOUT {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    if session
-        .child
-        .try_wait()
-        .map_err(|error| format!("Could not poll interactive 3D sidecar: {error}"))?
-        .is_none()
-    {
-        engine3d_log(format_args!(
-            "{process_session_id} did not exit after stdin closed; killing it"
-        ));
-        let _ = session.child.kill();
-    }
-    let _ = session.child.wait();
-    Ok(collect_engine3d_session_output(
-        process_session_id,
-        &mut session,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-        ENGINE3D_SESSION_OUTPUT_TIMEOUT,
-    ))
-}
-
-fn write_engine3d_protocol_lines(
-    process_session_id: &str,
-    session: &mut Engine3dManagedSession,
-    lines: &[String],
-) -> Result<(), String> {
-    let Some(stdin) = session.stdin.as_mut() else {
-        engine3d_log(format_args!(
-            "{process_session_id} -> not sent: stdin is not available"
-        ));
-        return Err("Interactive 3D sidecar stdin is not available.".to_string());
-    };
-    // Each line is traced only once its newline is written, so a pipe that closes mid-batch never
-    // shows the unwritten lines as sent.
-    for line in lines {
-        if let Err(error) = stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-        {
-            engine3d_log(format_args!(
-                "{process_session_id} -> write failed: {} ({error})",
-                engine3d_protocol_line_summary(line)
-            ));
-            return Err(format!("Could not write interactive 3D protocol: {error}"));
-        }
-        engine3d_log_lines(process_session_id, "->", std::slice::from_ref(line));
-    }
-    stdin.flush().map_err(|error| {
-        engine3d_log(format_args!(
-            "{process_session_id} -> flush failed ({error})"
-        ));
-        format!("Could not flush interactive 3D protocol: {error}")
-    })
-}
-
-fn collect_engine3d_session_output(
-    process_session_id: &str,
-    session: &mut Engine3dManagedSession,
-    timeout: Duration,
-    empty_timeout: Duration,
-) -> Engine3dSidecarSessionOutput {
-    let started = Instant::now();
-    let mut last_output = started;
-    let mut saw_output = false;
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
-
-    loop {
-        let mut drained = false;
-        drained |= drain_engine3d_receiver(&session.stdout_rx, &mut stdout_lines);
-        drained |= drain_engine3d_receiver(&session.stderr_rx, &mut stderr_lines);
-        if drained {
-            saw_output = true;
-            last_output = Instant::now();
-        }
-        if saw_output {
-            // Output is flowing: return once it has been quiet briefly (a coalesced batch).
-            if last_output.elapsed() >= ENGINE3D_SESSION_OUTPUT_QUIET {
-                break;
-            }
-        } else if started.elapsed() >= empty_timeout {
-            // Nothing has arrived yet: give up early rather than blocking the full timeout.
-            break;
-        }
-        if started.elapsed() >= timeout {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let status = session.child.try_wait().ok().flatten();
-    let exited = status.is_some();
-    let exit_code = status.and_then(|status| status.code());
-    engine3d_log_lines(process_session_id, "<-", &stdout_lines);
-    for line in &stderr_lines {
-        engine3d_log(format_args!(
-            "{process_session_id} stderr: {}",
-            engine3d_log_text(line)
-        ));
-    }
-    if let Some(status) = status.filter(|_| !session.exit_logged) {
-        session.exit_logged = true;
-        engine3d_log(format_args!("{process_session_id} exited ({status})"));
-    }
-
-    Engine3dSidecarSessionOutput {
-        process_session_id: process_session_id.to_string(),
-        stdout_lines,
-        stderr: stderr_lines.join("\n"),
-        exited,
-        exit_code,
-    }
-}
-
-fn drain_engine3d_receiver(receiver: &Receiver<String>, lines: &mut Vec<String>) -> bool {
-    let mut drained = false;
-    loop {
-        match receiver.try_recv() {
-            Ok(line) => {
-                lines.push(line);
-                drained = true;
-            }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return drained,
-        }
-    }
-}
-
-fn spawn_engine3d_line_reader<R>(pipe: R) -> Receiver<String>
-where
-    R: Read + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn engine3d_bundled_binary_name() -> String {
-    let stem = format!("{}-{}", ENGINE3D_SIDECAR_BASENAME, engine3d_target_triple());
-    if cfg!(target_os = "windows") {
-        format!("{stem}.exe")
-    } else {
-        stem
-    }
 }
 
 fn engine3d_target_triple() -> &'static str {
@@ -12125,6 +12216,29 @@ fn toolset_is_resizable(toolset_id: &str) -> bool {
     )
 }
 
+/// A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame: its
+/// creation events must not overwrite the saved one (B9). `to` and `to_size` are the physical frame
+/// it is built with. Windows: record_windows_creation_fit.
+#[cfg(any(not(windows), test))]
+fn record_creation_fit(
+    memory: &mut toolset_fit::ToolsetFitMemory,
+    label: &str,
+    to: (i32, i32),
+    to_size: (u32, u32),
+    scale: f64,
+) {
+    memory.record(
+        label,
+        toolset_fit::FittedFrame {
+            from: to,
+            to,
+            from_size: to_size,
+            to_size,
+            tolerance: toolset_fit::tolerance(scale),
+        },
+    );
+}
+
 fn ensure_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
     toolset_id: &str,
@@ -12147,7 +12261,8 @@ fn ensure_toolset_window<R: Runtime>(
         } else {
             None
         };
-        let moved_to = recover_offscreen_toolset_window(app, &window, resizable, "reopen");
+        let moved_to =
+            recover_offscreen_toolset_window(app, &window, resizable, TOOLSET_REOPEN_PATH);
         // Its page has painted, so show it now — unless it is still waiting for its first paint
         // (Windows, palette_first_paint.rs), whose reveal will show it.
         if !palette_first_paint::reopened(&label) {
@@ -12203,22 +12318,6 @@ fn ensure_toolset_window<R: Runtime>(
             TOOLSET_DOCUMENT_CHROME_GAP,
         )
     });
-    // A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame:
-    // its creation events must not overwrite the saved one (B9).
-    let record_creation_fit = |to: (i32, i32), to_size: (u32, u32), scale: f64| {
-        toolset_fit::with_memory(|memory| {
-            memory.record(
-                &label,
-                toolset_fit::FittedFrame {
-                    from: to,
-                    to,
-                    from_size: to_size,
-                    to_size,
-                    tolerance: toolset_fit::tolerance(scale),
-                },
-            )
-        });
-    };
     #[cfg(not(windows))]
     let (position, width, height) = {
         let (position, width, height, adjusted) =
@@ -12227,10 +12326,22 @@ fn ensure_toolset_window<R: Runtime>(
             let scale = scale_at_logical_point(app, position.x, position.y);
             let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
             let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-            record_creation_fit((to.x, to.y), (to_size.width, to_size.height), scale);
+            toolset_fit::with_memory(|memory| {
+                record_creation_fit(
+                    memory,
+                    &label,
+                    (to.x, to.y),
+                    (to_size.width, to_size.height),
+                    scale,
+                )
+            });
         }
         (position, width, height)
     };
+    // Windows: a toolbar opens fully on screen (owner rule, 1.2.5). One whose frame at this size
+    // runs past the work area moves up/left just enough, and the move is a fit: never saved, so
+    // the toolbar opens at the user's spot again once it fits there (B9). Its size here is the
+    // registry's; the first content fit, which gives it its real size, applies the same rule.
     #[cfg(windows)]
     let placement = clamp_windows_toolset_frame(
         app,
@@ -12238,11 +12349,16 @@ fn ensure_toolset_window<R: Runtime>(
         ToolsetFrameOrigin::Logical(position, saved.and_then(|state| state.position_scale)),
         (width, height),
         resizable,
+        Some(panel_window_frame::InsideRule::Opening),
     )
-    .map(|(placement, adjusted)| {
-        if adjusted && saved_position.is_some() {
-            record_creation_fit(placement.position, placement.size, placement.scale);
-        }
+    .map(|(placement, adjusted, kept_inside_from)| {
+        record_windows_creation_fit(
+            &label,
+            placement,
+            adjusted,
+            saved_position.is_some(),
+            kept_inside_from,
+        );
         placement
     });
 
@@ -12351,24 +12467,41 @@ fn ensure_toolset_window<R: Runtime>(
     // title strip is reachable stays as the user left it).
     #[cfg(target_os = "linux")]
     if !resizable && !native_wayland {
-        let built = tauri::LogicalPosition::new(position.x, position.y)
-            .to_physical::<i32>(window.scale_factor().unwrap_or(1.0));
+        let window_scale = window.scale_factor().unwrap_or(1.0);
+        let built =
+            tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(window_scale);
+        // The frame the window manager maps and may clamp: the size the window is built with
+        // (pinned with min = max hints above; a borderless palette's outer frame is its content).
+        // Tao's `outer_size()` is no reading of it yet: until the first configure event it
+        // returns the window's root origin, a position (tao 0.35 linux/window.rs). The content
+        // fit records its own size later (resized_by_chemdraft), so both frames stay known.
+        let size = Some(creation_pin_frame((width, height), window_scale));
         palette_frame_log(format_args!(
-            "pin label={label} path=creation pin={:?}",
+            "pin label={label} path=creation pin={:?} size={size:?}",
             (built.x, built.y)
         ));
-        let size = window.outer_size().ok().map(|size| {
-            (
-                i32::try_from(size.width).unwrap_or(i32::MAX),
-                i32::try_from(size.height).unwrap_or(i32::MAX),
-            )
-        });
         palette_map_pin::with_pins(|pins| {
             pins.pin(&label, (built.x, built.y), size, std::time::Instant::now())
         });
     }
     #[cfg(target_os = "linux")]
-    utility_window::set_visible(&window, true)?;
+    {
+        utility_window::set_visible(&window, true)?;
+        // X11: the first map is judged like a re-show, and starts the creation pin's clock.
+        correct_pinned_palette_after_map(&window, "creation");
+        if palette_frame_log_enabled() {
+            let webview: &tauri::Webview<R> = window.as_ref();
+            palette_scale_log(
+                webview,
+                "creation",
+                format!(
+                    "requested_logical_size=({width}, {height}) \
+                     requested_logical_position=({}, {})",
+                    position.x, position.y
+                ),
+            );
+        }
+    }
     #[cfg(windows)]
     {
         let target = window.clone();
@@ -12895,28 +13028,10 @@ fn scale_at_logical_point<R: Runtime>(app: &tauri::AppHandle<R>, x: f64, y: f64)
 /// A monitor's work area (minus menu bar and Dock) in the same logical points.
 fn monitor_logical_work_area(monitor: &tauri::Monitor) -> ScreenRect {
     let scale = monitor.scale_factor();
-    let area = monitor.work_area();
+    let area = monitor_query::work_area(monitor);
     let origin = area.position.to_logical::<f64>(scale);
     let size = area.size.to_logical::<f64>(scale);
     ScreenRect::new(origin.x, origin.y, size.width, size.height)
-}
-
-fn toolset_position_in_work_area(
-    position: ToolsetWindowPosition,
-    width: f64,
-    height: f64,
-    area: ScreenRect,
-) -> ToolsetWindowPosition {
-    // A palette the user left partly off-screen keeps its place while its grip rail (and the
-    // close control at its top) can still be grabbed.
-    if area.contains_grip_rail(position.x, position.y) {
-        return position;
-    }
-    // Pin oversized palettes to the top-left of the work area.
-    ToolsetWindowPosition {
-        x: position.x.min(area.x + area.width - width).max(area.x),
-        y: position.y.min(area.y + area.height - height).max(area.y),
-    }
 }
 
 fn inspector_frame_in_work_area(
@@ -12924,13 +13039,18 @@ fn inspector_frame_in_work_area(
     size: (f64, f64),
     area: ScreenRect,
 ) -> (ToolsetWindowPosition, f64, f64) {
-    let width = size.0.min(area.width);
-    let height = size.1.min(area.height);
-    let position = ToolsetWindowPosition {
-        x: position.x.clamp(area.x, area.x + (area.width - width)),
-        y: position.y.clamp(area.y, area.y + (area.height - height)),
-    };
-    (position, width, height)
+    let frame = ScreenRect::new(position.x, position.y, size.0, size.1);
+    match panel_window_frame::fit_frame_in_work_area(frame, area, (0.0, 0.0)) {
+        Some(fitted) => (
+            ToolsetWindowPosition {
+                x: fitted.x,
+                y: fitted.y,
+            },
+            fitted.width,
+            fitted.height,
+        ),
+        None => (position, size.0, size.1),
+    }
 }
 
 /// Pull a palette back onto an attached monitor. Scrolling inspectors need the full viewport
@@ -12971,11 +13091,29 @@ fn clamp_toolset_frame<R: Runtime>(
             )
         })
         .collect::<Vec<_>>();
-    let area = toolset_work_area_for_origin(position, &areas).unwrap_or_else(|| {
+    // The platform's setting of the wide-palette exception to the grip-rail rule, judged at `size`:
+    // the frame the palette has (a recovery) or is built with (a creation, before its content fit
+    // gives it its real width; a fit then returns it to its saved spot, B9).
+    let reach = WidePaletteReach::current();
+    let area = toolset_work_area_for_origin(
+        position,
+        width,
+        toolset_monitor_choice_reach(resizable, reach),
+        &areas,
+    )
+    .unwrap_or_else(|| {
         let primary = monitor_query::primary_monitor(app).ok().flatten();
         monitor_logical_work_area(primary.as_ref().unwrap_or(&monitors[0]))
     });
-    let (clamped, width, height) = toolset_frame_in_work_area(position, size, resizable, area);
+    // macOS and Linux draw palettes with no frame outside their client area.
+    let (clamped, width, height) = toolset_frame_in_work_area(
+        position,
+        size,
+        resizable,
+        area,
+        panel_window_frame::LogicalFrameEdges::NONE,
+        reach,
+    );
     if !toolset_frame_differs(position, size, clamped, (width, height)) {
         return (clamped, width, height, false);
     }
@@ -13015,6 +13153,94 @@ fn toolset_frame_differs(
     ]
     .into_iter()
     .any(|difference| difference.abs() >= 0.5)
+}
+
+/// Whether the palette with this window label is the Main toolbar, for the keep-inside rule
+/// ([`panel_window_frame::fixed_position_after_refit`]), with `edges`, its window's visible-frame
+/// edges ([`refit_palette_of`]), which the rule and the work-area clamp judge every palette by.
+fn refit_palette(
+    label: &str,
+    edges: panel_window_frame::VisibleFrameEdges,
+) -> panel_window_frame::RefitPalette {
+    if label == toolset_window_label(MAIN_TOOLSET_ID) {
+        panel_window_frame::RefitPalette::Main(edges)
+    } else {
+        panel_window_frame::RefitPalette::Other(edges)
+    }
+}
+
+/// [`refit_palette`] for a live palette window, reading its visible-frame edges natively
+/// ([`palette_visible_frame_edges`]).
+fn refit_palette_of<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> panel_window_frame::RefitPalette {
+    refit_palette(window.label(), palette_visible_frame_edges(window))
+}
+
+/// A palette window's visible frame against its outer origin and client size, in physical pixels
+/// ([`panel_window_frame::VisibleFrameEdges`]).
+///
+/// Windows: `outer_position` is `GetWindowRect`'s, which includes the invisible resize border
+/// (11 px at 200% on the 12-13 hands-on: Main at outer x 39 showed its frame from 50, and its
+/// visible frame was 4 px wider and 4 px taller than its client area); DWM's
+/// extended frame bounds are what is visible ([`monitor_query::window_visible_frame`], also used for
+/// the popovers and the document window). Its insets come back in the window's logical units, so
+/// they are scaled back by the same window scale. A window whose frame cannot be read keeps its
+/// whole outer rectangle as visible (the reader's fallback), which can only keep it further inside.
+/// macOS and Linux draw these borderless windows with no separate frame, and send no rescale.
+#[cfg(not(target_os = "linux"))]
+fn palette_visible_frame_edges<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> panel_window_frame::VisibleFrameEdges {
+    if !cfg!(windows) {
+        return panel_window_frame::VisibleFrameEdges::NONE;
+    }
+    let Ok(scale) = window.scale_factor() else {
+        return panel_window_frame::VisibleFrameEdges::NONE;
+    };
+    monitor_query::window_visible_frame(window)
+        .map(monitor_query::VisibleFrameInsets::sides)
+        .and_then(|(left, top, right, bottom)| {
+            let physical = |inset: f64| {
+                let inset = (inset * scale).round();
+                (inset.is_finite() && inset.abs() <= f64::from(u16::MAX)).then_some(inset as i32)
+            };
+            Some(panel_window_frame::VisibleFrameEdges {
+                left: physical(left)?,
+                top: physical(top)?,
+                right: physical(right)?,
+                bottom: physical(bottom)?,
+            })
+        })
+        .unwrap_or(panel_window_frame::VisibleFrameEdges::NONE)
+}
+
+#[cfg(target_os = "linux")]
+fn palette_visible_frame_edges<R: Runtime>(
+    _window: &tauri::WebviewWindow<R>,
+) -> panel_window_frame::VisibleFrameEdges {
+    panel_window_frame::VisibleFrameEdges::NONE
+}
+
+/// The rounding allowance (physical pixels) a fit's own native events get
+/// ([`toolset_fit::FittedFrame::tolerance`]): none for a rescale move of the Main toolbar
+/// (`kept_inside`, the rule that moved it), so a small drag the user makes right after it (Main
+/// moved from 50 to 35, then dragged to 37) is theirs and later recoveries keep it, not skipped as
+/// the fit's own report. Windows sets and reports these frames in whole physical pixels, and only
+/// Windows sends a rescale. Every other fit keeps [`toolset_fit::tolerance`].
+fn refit_tolerance(
+    label: &str,
+    kept_inside: Option<panel_window_frame::InsideRule>,
+    scale: f64,
+) -> i32 {
+    match kept_inside {
+        Some(panel_window_frame::InsideRule::Rescaled(_))
+            if refit_palette(label, panel_window_frame::VisibleFrameEdges::NONE).is_main() =>
+        {
+            0
+        }
+        _ => toolset_fit::tolerance(scale),
+    }
 }
 
 /// The Main toolbar's live outer frame in physical pixels, and its scale, unless it is the palette
@@ -13060,9 +13286,69 @@ fn saved_toolset_state<R: Runtime>(
         .cloned()
 }
 
+/// The saved layout entry a content fit returns a fitted palette to. On Windows a position still
+/// queued on the layout writer (a drag it has not saved yet) replaces the file's, so the fit returns
+/// it to where the user last put it rather than to the position before
+/// (toolset_fit::QueuedPositions). Recovery and every other platform read the file as it is.
+fn content_fit_saved_toolset_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+) -> Option<PersistedToolsetState> {
+    let queued = toolset_id_for_window_label(app, label).and_then(|toolset_id| {
+        toolset_fit::with_queued_positions(|queued| queued.get(&toolset_id))
+    });
+    saved_state_with_queued_position(
+        saved_toolset_state(app, label),
+        content_fit_queued_position(queued, cfg!(windows)),
+    )
+}
+
+/// The queued position a content fit overlays: Windows only (`windows`), where queued positions are
+/// recorded at all.
+fn content_fit_queued_position(
+    queued: Option<toolset_fit::QueuedPosition>,
+    windows: bool,
+) -> Option<toolset_fit::QueuedPosition> {
+    queued.filter(|_| windows)
+}
+
+/// [`content_fit_saved_toolset_state`]'s overlay: the queued position and its scale replace the
+/// file's.
+fn saved_state_with_queued_position(
+    saved: Option<PersistedToolsetState>,
+    queued: Option<toolset_fit::QueuedPosition>,
+) -> Option<PersistedToolsetState> {
+    let Some(queued) = queued else {
+        return saved;
+    };
+    let mut state = saved.unwrap_or_default();
+    state.x = Some(queued.x);
+    state.y = Some(queued.y);
+    state.position_scale = queued.scale;
+    Some(state)
+}
+
+/// The wide-palette setting a clamp chooses a palette's monitor with
+/// ([`toolset_work_area_for_origin`]): `reach` for a fixed palette, the grip-rail rule alone for a
+/// resizable inspector, which is never judged by the exception (its whole frame is kept inside the
+/// work area), so its monitor is chosen as before the exception existed.
+#[cfg(any(not(windows), test))]
+fn toolset_monitor_choice_reach(resizable: bool, reach: WidePaletteReach) -> WidePaletteReach {
+    if resizable {
+        WidePaletteReach::RailOnly
+    } else {
+        reach
+    }
+}
+
+/// The logical work area of the monitor a palette at `position`, `width` points wide, belongs to:
+/// the one whose bounds hold its origin, else one it can be grabbed on (its grip rail, or with
+/// `reach` the part of a palette wider than the area, [`WidePaletteReach`]).
 #[cfg(any(not(windows), test))]
 fn toolset_work_area_for_origin(
     position: ToolsetWindowPosition,
+    width: f64,
+    reach: WidePaletteReach,
     monitors: &[(ScreenRect, ScreenRect)],
 ) -> Option<ScreenRect> {
     monitors
@@ -13073,25 +13359,39 @@ fn toolset_work_area_for_origin(
                 && (bounds.y..bounds.y + bounds.height).contains(&position.y)
         })
         .or_else(|| {
-            monitors
-                .iter()
-                .find(|(_, area)| area.contains_grip_rail(position.x, position.y))
+            monitors.iter().find(|(_, area)| {
+                area.contains_grip_rail(position.x, position.y)
+                    || area
+                        .contains_wide_palette_at_scale(position.x, position.y, width, 1.0, reach)
+            })
         })
         .map(|(_, area)| *area)
 }
 
+/// `edges`: a fixed palette's visible-frame edges in `area`'s logical points, which its work-area
+/// clamp judges by ([`toolset_position_in_work_area`]); resizable inspectors ignore them. `reach`:
+/// the platform's setting of the wide-palette exception ([`WidePaletteReach`]): a fixed palette
+/// whose visible frame at `size` is wider than `area` keeps its place while enough of it is on
+/// `area`, where the grip-rail clamp would move it.
 fn toolset_frame_in_work_area(
     position: ToolsetWindowPosition,
     size: (f64, f64),
     resizable: bool,
     area: ScreenRect,
+    edges: panel_window_frame::LogicalFrameEdges,
+    reach: WidePaletteReach,
 ) -> (ToolsetWindowPosition, f64, f64) {
     if resizable {
         return inspector_frame_in_work_area(position, size, area);
     }
     let (width, height) = size;
+    let visible = edges.visible_position(position);
+    let (visible_width, _) = edges.visible_size(size);
+    if area.contains_wide_palette_at_scale(visible.x, visible.y, visible_width, 1.0, reach) {
+        return (position, width, height);
+    }
     (
-        toolset_position_in_work_area(position, width, height, area),
+        toolset_position_in_work_area(position, width, height, area, edges),
         width,
         height,
     )
@@ -13132,15 +13432,39 @@ fn clamp_toolset_frame_in_physical_space(
     monitors: &[ToolsetMonitor],
     primary: &ToolsetMonitor,
 ) -> panel_window_frame::Placement {
-    clamp_toolset_frame_in_physical_space_clear_of(origin, size, resizable, monitors, primary, None)
-        .0
+    clamp_toolset_frame_in_physical_space_clear_of(
+        origin,
+        size,
+        resizable,
+        monitors,
+        primary,
+        None,
+        None,
+        panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
+    )
+    .0
 }
 
 /// Select a Windows monitor in virtual-desktop pixels. Only after selecting it do we use its
 /// scale to clamp the frame in monitor-local points and convert it back to pixels. A frame this
 /// moves keeps its title strip out from under `toolbar` (the Main toolbar's frame in virtual-desktop
-/// pixels). Also returns whether the frame differs from the one given.
+/// pixels). Also returns whether the frame differs from the one given, and, when `rule` moved it,
+/// the position (virtual-desktop pixels) it was moved from, for [`toolset_fit::RescaledFrom`].
+///
+/// `palette` carries the palette window's visible-frame edges (physical), which the monitor pick,
+/// the grip-rail test, the work-area clamp, the rule and the clearance of Main judge it by, as the
+/// content fit does.
+///
+/// `rule` keeps a fixed palette fully inside the work area
+/// ([`panel_window_frame::fixed_position_after_refit`], which also keeps the Main toolbar, `palette`,
+/// inside horizontally), as in the content fit:
+/// - [`panel_window_frame::InsideRule::Rescaled`]: ChemDraft moved it for a UI scale change; the
+///   size is its client size (physical) from before it grew. A recovery keeps that move while the
+///   grown frame cannot fit at `origin`.
+/// - [`panel_window_frame::InsideRule::Opening`]: it is being created or reopened, so it opens
+///   fully on screen, moved up/left just enough from where the work-area clamp puts it.
 #[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
 fn clamp_toolset_frame_in_physical_space_clear_of(
     origin: ToolsetFrameOrigin,
     size: (f64, f64),
@@ -13148,7 +13472,9 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
     monitors: &[ToolsetMonitor],
     primary: &ToolsetMonitor,
     toolbar: Option<ScreenRect>,
-) -> (panel_window_frame::Placement, bool) {
+    rule: Option<panel_window_frame::InsideRule>,
+    palette: panel_window_frame::RefitPalette,
+) -> (panel_window_frame::Placement, bool, Option<(i32, i32)>) {
     let (physical, source_scale) = match origin {
         ToolsetFrameOrigin::Physical((x, y), scale) => ((f64::from(x), f64::from(y)), scale),
         ToolsetFrameOrigin::Logical(position, saved_scale) => {
@@ -13175,7 +13501,22 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         physical.0 + size.0 * source_scale / 2.0,
         physical.1 + size.1 * source_scale / 2.0,
     );
-    let monitor = monitor_containing_physical_point(monitors, physical)
+    // The palette's visible frame (Windows), which the grip-rail test and the work-area clamp judge.
+    let edges = palette.visible_edges();
+    // Windows' setting of the wide-palette exception to the grip-rail rule (off today), judged at
+    // the visible frame's physical width.
+    let reach = WidePaletteReach::for_platform(ContentFitPlatform::Windows);
+    let visible_width = size.0 * source_scale + f64::from(edges.right);
+    let rail = (
+        physical.0 + f64::from(edges.left),
+        physical.1 + f64::from(edges.top),
+    );
+    // The monitor under the visible frame's top-left (its grip rail) comes first: on Windows the
+    // outer origin lies in the invisible resize border, so a Main toolbar pinned at outer x -11
+    // (visible 0) on a display with another to its left has its outer origin on that other display
+    // while all of it shows on its own. The outer origin and the centre stay as fallbacks.
+    let monitor = monitor_containing_physical_point(monitors, rail)
+        .or_else(|| monitor_containing_physical_point(monitors, physical))
         .or_else(|| monitor_containing_physical_point(monitors, center))
         .or_else(|| {
             if resizable {
@@ -13192,7 +13533,13 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
                     area.width * scale,
                     area.height * scale,
                 )
-                .contains_grip_rail_at_scale(physical.0, physical.1, source_scale)
+                .contains_palette_reach_at_scale(
+                    rail.0,
+                    rail.1,
+                    visible_width,
+                    source_scale,
+                    reach,
+                )
             })
         })
         .unwrap_or(primary);
@@ -13202,27 +13549,115 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
         x: (physical.0 - f64::from(x)) / scale,
         y: (physical.1 - f64::from(y)) / scale,
     };
-    let (clamped, width, height) =
-        toolset_frame_in_work_area(position, size, resizable, monitor.work_area);
+    // The Main toolbar in monitor-local points.
+    let toolbar = toolbar.map(|toolbar| {
+        ScreenRect::new(
+            (toolbar.x - f64::from(x)) / scale,
+            (toolbar.y - f64::from(y)) / scale,
+            toolbar.width / scale,
+            toolbar.height / scale,
+        )
+    });
+    let (clamped, width, height) = toolset_frame_in_work_area(
+        position,
+        size,
+        resizable,
+        monitor.work_area,
+        edges.logical(scale),
+        reach,
+    );
+    // The keep-inside rule, in monitor-local pixels; it keeps the title strip clear of the toolbar
+    // too. A rescale is judged from the origin; an opening from where the clamp puts the palette.
+    let rescaled = rule.filter(|_| !resizable).and_then(|rule| {
+        let local = match rule {
+            panel_window_frame::InsideRule::Rescaled(_) => (
+                (physical.0 - f64::from(x)).round() as i32,
+                (physical.1 - f64::from(y)).round() as i32,
+            ),
+            panel_window_frame::InsideRule::Opening => (
+                (clamped.x * scale).round() as i32,
+                (clamped.y * scale).round() as i32,
+            ),
+        };
+        let grown = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+        // Where the work-area clamp puts it: kept when the rule leaves it, and where the Main
+        // toolbar's sideways step starts, so the clamp's vertical correction stays.
+        let placement = panel_window_frame::Placement {
+            position: (
+                (clamped.x * scale).round() as i32,
+                (clamped.y * scale).round() as i32,
+            ),
+            size: (grown.width, grown.height),
+            scale,
+        };
+        panel_window_frame::fixed_position_after_refit(
+            local,
+            rule,
+            &placement,
+            monitor.work_area,
+            toolbar,
+            palette,
+        )
+        .map(|(moved_x, moved_y)| ToolsetWindowPosition {
+            x: f64::from(moved_x) / scale,
+            y: f64::from(moved_y) / scale,
+        })
+    });
+    let clamped = rescaled.unwrap_or(clamped);
     let adjusted = toolset_frame_differs(position, size, clamped, (width, height));
-    let (position, width, height) = match toolbar.filter(|_| adjusted) {
-        Some(toolbar) => {
-            let toolbar = ScreenRect::new(
-                (toolbar.x - f64::from(x)) / scale,
-                (toolbar.y - f64::from(y)) / scale,
-                toolbar.width / scale,
-                toolbar.height / scale,
-            );
-            let (position, width, height, _) = toolset_fit::frame_clear_of_toolbar(
-                clamped,
-                (width, height),
-                resizable,
+    let opening = !resizable && rule == Some(panel_window_frame::InsideRule::Opening);
+    // Main's clearance below is judged on the palette's visible frame, as the work-area clamp and
+    // the rule above are (a resizable inspector on its outer frame, as its clamp): judged on the
+    // outer origin with the client size, a toolbar with a 268 px client area went below Main to
+    // outer y 2050, client bottom 2318 but visible bottom 2322 (200%, work area to 2318), when a
+    // spot above Main held it whole. A palette whose visible frame is wider than the work area keeps
+    // its outer placement horizontally, as in the clamp.
+    let visible_edges = if resizable {
+        panel_window_frame::LogicalFrameEdges::NONE
+    } else {
+        edges
+            .logical(scale)
+            .within_width(width, monitor.work_area.width)
+    };
+    let visible = visible_edges.visible_position(clamped);
+    let visible_size = visible_edges.visible_size((width, height));
+    let (position, width, height) = match toolbar.filter(|_| adjusted && rescaled.is_none()) {
+        // The work-area clamp alone brought an opening palette inside, so the rule kept it there:
+        // its title strip still clears Main the rule's way, preferring a whole frame with the strip
+        // above Main to a clipped one below it.
+        Some(toolbar) if opening => {
+            let cleared = panel_window_frame::fixed_position_clear_of_toolbar(
+                visible,
+                visible_size,
                 monitor.work_area,
                 toolbar,
-                TOOLSET_TITLE_HEIGHT,
-                TOOLSET_INSPECTOR_MIN_SIZE.1,
+                scale,
             );
+            let position = if cleared.x == visible.x && cleared.y == visible.y {
+                clamped
+            } else {
+                visible_edges.outer_position(cleared)
+            };
             (position, width, height)
+        }
+        Some(toolbar) => {
+            let (cleared, cleared_width, cleared_height, moved) =
+                toolset_fit::frame_clear_of_toolbar(
+                    visible,
+                    visible_size,
+                    resizable,
+                    monitor.work_area,
+                    toolbar,
+                    TOOLSET_TITLE_HEIGHT,
+                    TOOLSET_INSPECTOR_MIN_SIZE.1,
+                );
+            match (moved, resizable) {
+                (false, _) => (clamped, width, height),
+                // An inspector, judged on its outer frame, may also be shortened.
+                (true, true) => (cleared, cleared_width, cleared_height),
+                // A fixed palette keeps its size.
+                (true, false) => (visible_edges.outer_position(cleared), width, height),
+            }
         }
         None => (clamped, width, height),
     };
@@ -13237,10 +13672,14 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
             scale,
         },
         adjusted,
+        rescaled.map(|_| (physical.0.round() as i32, physical.1.round() as i32)),
     )
 }
 
-/// Also returns whether the frame differs from the one given (see
+#[cfg(windows)]
+type WindowsClampResult = (panel_window_frame::Placement, bool, Option<(i32, i32)>);
+
+/// Also returns whether the frame differs from the one given and where `rule` moved it from (see
 /// [`clamp_toolset_frame_in_physical_space_clear_of`]); `label` is the palette being placed.
 #[cfg(windows)]
 fn clamp_windows_toolset_frame<R: Runtime>(
@@ -13249,7 +13688,31 @@ fn clamp_windows_toolset_frame<R: Runtime>(
     origin: ToolsetFrameOrigin,
     size: (f64, f64),
     resizable: bool,
-) -> Option<(panel_window_frame::Placement, bool)> {
+    rule: Option<panel_window_frame::InsideRule>,
+) -> Option<WindowsClampResult> {
+    let (monitors, primary) = windows_toolset_monitors(app)?;
+    Some(clamp_toolset_frame_in_physical_space_clear_of(
+        origin,
+        size,
+        resizable,
+        &monitors,
+        &primary,
+        main_toolbar_frame(app, label).map(|(toolbar, _)| toolbar),
+        rule,
+        // Only toolbar creation clamps here, before the window is built, so it has no visible frame
+        // to read yet and is judged on its outer frame. Creation marks it opening, so its first
+        // content fit applies the opening rule again on its visible frame, at its real size
+        // ([`remember_windows_creation_fit`]).
+        refit_palette(label, panel_window_frame::VisibleFrameEdges::NONE),
+    ))
+}
+
+/// The attached monitors and the primary one (the first attached when none is reported), in
+/// virtual-desktop pixels.
+#[cfg(windows)]
+fn windows_toolset_monitors<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<(Vec<ToolsetMonitor>, ToolsetMonitor)> {
     let monitors: Vec<_> = monitor_query::available_monitors(app)
         .ok()?
         .iter()
@@ -13259,16 +13722,165 @@ fn clamp_windows_toolset_frame<R: Runtime>(
         .ok()
         .flatten()
         .as_ref()
-        .map(ToolsetMonitor::from_native);
-    let primary = primary.as_ref().or_else(|| monitors.first())?;
-    Some(clamp_toolset_frame_in_physical_space_clear_of(
+        .map(ToolsetMonitor::from_native)
+        .or_else(|| monitors.first().cloned())?;
+    Some((monitors, primary))
+}
+
+/// The fit memory for a Windows toolbar being created at `placement` (open_toolset_window), kept
+/// apart from the window so it can be tested. `adjusted`: the clamp changed its frame;
+/// `kept_inside_from`: the opening rule moved it, from there. A saved frame squeezed onto a smaller
+/// work area, or a toolbar moved to open fully on screen, is a fit: its creation events must not
+/// overwrite the saved position (B9). The toolbar is marked opening, so its first content fit
+/// applies the opening rule at its real size.
+#[cfg(windows)]
+fn record_windows_creation_fit(
+    label: &str,
+    placement: panel_window_frame::Placement,
+    adjusted: bool,
+    has_saved_position: bool,
+    kept_inside_from: Option<(i32, i32)>,
+) {
+    toolset_fit::with_memory(|memory| {
+        remember_windows_creation_fit(
+            memory,
+            label,
+            placement,
+            adjusted,
+            has_saved_position,
+            kept_inside_from,
+        )
+    });
+}
+
+/// [`record_windows_creation_fit`] on a given memory.
+#[cfg(any(windows, test))]
+fn remember_windows_creation_fit(
+    memory: &mut toolset_fit::ToolsetFitMemory,
+    label: &str,
+    placement: panel_window_frame::Placement,
+    adjusted: bool,
+    has_saved_position: bool,
+    kept_inside_from: Option<(i32, i32)>,
+) {
+    if adjusted && (has_saved_position || kept_inside_from.is_some()) {
+        memory.record(
+            label,
+            toolset_fit::FittedFrame {
+                from: placement.position,
+                to: placement.position,
+                from_size: placement.size,
+                to_size: placement.size,
+                tolerance: toolset_fit::tolerance(placement.scale),
+            },
+        );
+    }
+    if let Some(position) = kept_inside_from {
+        memory.set_rescaled_from(
+            label,
+            toolset_fit::RescaledFrom {
+                rule: panel_window_frame::InsideRule::Opening,
+                position,
+            },
+        );
+    }
+    memory.mark_opening(label);
+}
+
+/// The Windows recovery of one palette, kept apart from the window so it can be tested: the frame
+/// to give it and the plan, with the fit memory already updated for that plan.
+///
+/// `live` is the palette's outer position, client size and scale; `saved` its saved layout entry
+/// (read only for a fitted palette); `toolbar` the Main toolbar's frame, all in virtual-desktop
+/// pixels. A palette ChemDraft fitted to a smaller work area is re-placed from the user's saved
+/// frame, so it returns there once the work area can hold it again (B9). One ChemDraft moved for a
+/// UI scale change (or as it opened) starts from the position that move started from when none is
+/// saved, and keeps that move, and its fit memory, while the grown frame still cannot fit there.
+/// `opening`: the toolbar is being reopened, so it opens fully on screen
+/// ([`panel_window_frame::InsideRule::Opening`]): one the user left partly off-screen moves up/left
+/// just enough, as a fit that is never saved (B9). `edges`: the palette window's visible-frame
+/// edges ([`palette_visible_frame_edges`]), which the work-area clamp, the keep-inside rule and the
+/// Main toolbar's sideways step judge by, as the content fit does, so a recovery keeps the content
+/// fit's move rather than undoing it.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn plan_windows_toolset_recovery(
+    memory: &mut toolset_fit::ToolsetFitMemory,
+    label: &str,
+    live: panel_window_frame::Placement,
+    saved: Option<&PersistedToolsetState>,
+    resizable: bool,
+    monitors: &[ToolsetMonitor],
+    primary: &ToolsetMonitor,
+    toolbar: Option<ScreenRect>,
+    opening: bool,
+    edges: panel_window_frame::VisibleFrameEdges,
+) -> (panel_window_frame::Placement, toolset_fit::FitPlan) {
+    let (physical, scale) = (live.position, live.scale);
+    let logical_size = tauri::PhysicalSize::new(live.size.0, live.size.1).to_logical::<f64>(scale);
+    let live_logical = (logical_size.width, logical_size.height);
+    let fitted = memory.is_fitted(label);
+    let rescaled = memory.rescaled_from(label);
+    let (origin, source_size) = saved
+        .filter(|_| fitted)
+        .and_then(|state| {
+            let position = state.position()?;
+            Some((
+                ToolsetFrameOrigin::Logical(position, state.position_scale),
+                state.window_size(resizable).unwrap_or(live_logical),
+            ))
+        })
+        .or_else(|| {
+            rescaled.map(|rescaled| {
+                (
+                    ToolsetFrameOrigin::Physical(rescaled.position, scale),
+                    live_logical,
+                )
+            })
+        })
+        .unwrap_or((ToolsetFrameOrigin::Physical(physical, scale), live_logical));
+    let rule = opening
+        .then_some(panel_window_frame::InsideRule::Opening)
+        .or(rescaled.map(|rescaled| rescaled.rule));
+    let (placement, adjusted, kept_inside_from) = clamp_toolset_frame_in_physical_space_clear_of(
         origin,
-        size,
+        source_size,
         resizable,
-        &monitors,
+        monitors,
         primary,
-        main_toolbar_frame(app, label).map(|(toolbar, _)| toolbar),
-    ))
+        toolbar,
+        rule,
+        refit_palette(label, edges),
+    );
+    let plan = toolset_fit::plan_fit(
+        placement.position == physical && placement.size == live.size,
+        adjusted,
+        fitted,
+    );
+    match plan.memory {
+        toolset_fit::FitMemoryChange::Keep => {}
+        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+        toolset_fit::FitMemoryChange::Record => memory.record(
+            label,
+            toolset_fit::FittedFrame {
+                from: physical,
+                to: placement.position,
+                from_size: live.size,
+                to_size: placement.size,
+                tolerance: refit_tolerance(
+                    label,
+                    rule.filter(|_| kept_inside_from.is_some()),
+                    scale,
+                ),
+            },
+        ),
+    }
+    // A keep-inside move starts later fits and recoveries from where it started (ignored unless
+    // the palette is fitted). For a remembered rescale this is the position already remembered.
+    if let (Some(rule), Some(position)) = (rule, kept_inside_from) {
+        memory.set_rescaled_from(label, toolset_fit::RescaledFrom { rule, position });
+    }
+    (placement, plan)
 }
 
 /// Move an already-built palette back onscreen if its current spot is unreachable. Best-effort: a
@@ -13400,8 +14012,13 @@ fn recover_offscreen_toolset_window<R: Runtime>(
     Some((to.x, to.y))
 }
 
+/// The `path` of the recovery that reopens a closed (hidden) palette: on Windows a toolbar then
+/// opens fully on screen ([`plan_windows_toolset_recovery`], `opening`).
+const TOOLSET_REOPEN_PATH: &str = "reopen";
+
 /// Recover a Windows palette in virtual-desktop pixels. `path` and the result are as on the other
 /// platforms: the caller, for the diagnostic, and the physical position it moved the palette to.
+/// A reopen ([`TOOLSET_REOPEN_PATH`]) applies the opening rule.
 #[cfg(windows)]
 fn recover_offscreen_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -13429,53 +14046,45 @@ fn recover_offscreen_toolset_window<R: Runtime>(
             return None;
         };
         let physical = (position.x, position.y);
-        let logical_size = size.to_logical::<f64>(scale);
-        let live_size = (logical_size.width, logical_size.height);
-        let label = window.label();
-        // A palette ChemDraft fitted to a smaller work area is re-placed from the user's saved
-        // frame, so it returns there once the work area can hold it again (B9).
-        let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
-        let (origin, source_size) = fitted
-            .then(|| saved_toolset_state(&app, label))
-            .flatten()
-            .and_then(|state| {
-                let position = state.position()?;
-                Some((
-                    ToolsetFrameOrigin::Logical(position, state.position_scale),
-                    state.window_size(resizable).unwrap_or(live_size),
-                ))
-            })
-            .unwrap_or((ToolsetFrameOrigin::Physical(physical, scale), live_size));
-        let (placement, adjusted) =
-            clamp_windows_toolset_frame(&app, label, origin, source_size, resizable)?;
         let live_size = (size.width, size.height);
-        let plan = toolset_fit::plan_fit(
-            placement.position == physical && placement.size == live_size,
-            adjusted,
-            fitted,
-        );
-        toolset_fit::with_memory(|memory| match plan.memory {
-            toolset_fit::FitMemoryChange::Keep => {}
-            toolset_fit::FitMemoryChange::Forget => memory.forget(label),
-            toolset_fit::FitMemoryChange::Record => memory.record(
+        let label = window.label();
+        // The saved frame and the monitors are read before the fit memory is locked for the plan.
+        let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
+        let saved = fitted.then(|| saved_toolset_state(&app, label)).flatten();
+        let (monitors, primary) = windows_toolset_monitors(&app)?;
+        let toolbar = main_toolbar_frame(&app, label).map(|(toolbar, _)| toolbar);
+        // The palette's visible frame, which the clamp and the rules judge by, as the content fit.
+        let edges = refit_palette_of(&target).visible_edges();
+        let (placement, plan) = toolset_fit::with_memory(|memory| {
+            plan_windows_toolset_recovery(
+                memory,
                 label,
-                toolset_fit::FittedFrame {
-                    from: physical,
-                    to: placement.position,
-                    from_size: live_size,
-                    to_size: placement.size,
-                    tolerance: toolset_fit::tolerance(scale),
+                panel_window_frame::Placement {
+                    position: physical,
+                    size: live_size,
+                    scale,
                 },
-            ),
+                saved.as_ref(),
+                resizable,
+                &monitors,
+                &primary,
+                toolbar,
+                path == TOOLSET_REOPEN_PATH,
+                edges,
+            )
         });
         if palette_frame_log_enabled() {
             palette_frame_log(format_args!(
                 "recover label={label} path={path} read={physical:?} size={live_size:?} \
-                 fitted={fitted} title_reachable={} -> {:?} size->{:?} apply={}",
+                 fitted={fitted} title_reachable={} -> {:?} size->{:?} apply={} \
+                 judged={} visible_edges={edges:?} visible={:?} -> {:?}",
                 toolset_grip_rail_reachable(&app, &target, Some(physical)),
                 placement.position,
                 placement.size,
                 plan.apply,
+                edges.judged(),
+                edges.rect(physical, live_size),
+                edges.rect(placement.position, placement.size),
             ));
         }
         if !plan.apply {
@@ -13549,6 +14158,12 @@ fn visible_toolset_physical_position<R: Runtime>(
     window.outer_position().ok()
 }
 
+/// Whether a toolset's frame is visible and not transient ([`toolset_frame_is_transient`]): the
+/// frame [`visible_toolset_physical_position`] reads, whether or not the read then succeeds.
+fn toolset_frame_is_shown<R: Runtime>(window: &tauri::Window<R>) -> bool {
+    window.is_visible().unwrap_or(false) && !toolset_frame_is_transient(window.app_handle(), window)
+}
+
 /// Whether restoring utilities after a dialog runs the full-frame fit on a toolset window.
 /// Resizable inspectors always do, as they did before palettes got the grip-rail-only test; a
 /// palette does only when ChemDraft fitted its frame earlier or its grip rail can no longer be
@@ -13559,6 +14174,29 @@ fn restore_refits_toolset(
     grip_rail_reachable: impl FnOnce() -> bool,
 ) -> bool {
     resizable || fitted || !grip_rail_reachable()
+}
+
+/// Whether restoring a palette after a dialog keeps the frame it had when the dialog hid it, rather
+/// than re-placing a palette ChemDraft fitted earlier from the user's saved frame (B9).
+///
+/// Linux only, and only for a fixed-content palette whose pre-hide position is known: there the
+/// re-place could put the Main toolbar somewhere other than where the user last saw it (GitHub
+/// #304). The work area did not change for the dialog, and the next content fit still runs the B9
+/// return when it does. macOS and Windows keep the re-place they always had. A palette whose title
+/// is unreachable still recovers (restore_refits_toolset).
+fn restore_keeps_hidden_frame(linux: bool, resizable: bool, hidden_at: Option<(i32, i32)>) -> bool {
+    linux && !resizable && hidden_at.is_some()
+}
+
+/// The physical outer frame a palette built at logical `size` is mapped with, at the window's
+/// `scale`: the size its creation pin predicts the window manager's map clamp with.
+#[cfg(any(target_os = "linux", test))]
+fn creation_pin_frame(size: (f64, f64), scale: f64) -> (i32, i32) {
+    let frame = tauri::LogicalSize::new(size.0, size.1).to_physical::<u32>(scale);
+    (
+        i32::try_from(frame.width).unwrap_or(i32::MAX),
+        i32::try_from(frame.height).unwrap_or(i32::MAX),
+    )
 }
 
 /// What a pinned palette's positions are judged against (palette_map_pin::Layout): its outer frame,
@@ -13578,7 +14216,7 @@ impl PalettePinFrame {
         let monitor_areas = monitor_query::available_monitors(window.app_handle())
             .unwrap_or_default()
             .iter()
-            .map(|monitor| *monitor.work_area())
+            .map(monitor_query::work_area)
             .collect::<Vec<_>>();
         let work_areas = monitor_areas
             .iter()
@@ -13600,16 +14238,34 @@ impl PalettePinFrame {
         })
     }
 
-    /// The restore's grip-rail test (toolset_grip_rail_reachable) on the monitors as they are now.
-    /// Pins exist only on Linux X11, which reports physical pixels.
-    fn grip_rail_reachable(&self, target: (i32, i32)) -> bool {
-        self.monitor_areas
-            .iter()
-            .any(|area| toolset_grip_rail_in_physical_work_area(target, self.scale, area))
+    /// The restore's grip-rail test (toolset_grip_rail_reachable) on the monitors as they are now,
+    /// with the wide-palette exception's setting `reach` ([`WidePaletteReach`]) judged at the frame
+    /// the palette has now. Pins exist only on Linux X11, which reports physical pixels and draws
+    /// palettes with no frame outside their client area.
+    fn reachable_with(&self, target: (i32, i32), reach: WidePaletteReach) -> bool {
+        self.monitor_areas.iter().any(|area| {
+            toolset_reachable_in_physical_work_area(
+                target,
+                f64::from(self.size.0),
+                self.scale,
+                area,
+                reach,
+            )
+        })
     }
 
+    /// Judge with this platform's setting of the wide-palette exception.
     fn judge<T>(&self, task: impl FnOnce(&palette_map_pin::Layout<'_>) -> T) -> T {
-        let title_reachable = |target: (i32, i32)| self.grip_rail_reachable(target);
+        self.judge_with(WidePaletteReach::current(), task)
+    }
+
+    /// [`Self::judge`] with the wide-palette setting `reach` (tests judge Linux's on any host).
+    fn judge_with<T>(
+        &self,
+        reach: WidePaletteReach,
+        task: impl FnOnce(&palette_map_pin::Layout<'_>) -> T,
+    ) -> T {
+        let title_reachable = |target: (i32, i32)| self.reachable_with(target, reach);
         task(&palette_map_pin::Layout {
             size: self.size,
             work_areas: &self.work_areas,
@@ -13653,7 +14309,7 @@ fn palette_position_to_keep<R: Runtime>(
     live: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     let now = std::time::Instant::now();
-    let pinned = palette_map_pin::with_pins(|pins| pins.target(window.label(), now)).is_some();
+    let pinned = palette_map_pin::with_pins(|pins| pins.keeps_position(window.label(), now));
     palette_position_to_keep_at(window, live, pinned, now)
 }
 
@@ -13681,8 +14337,12 @@ fn palette_position_to_keep_at<R: Runtime>(
 /// clamp puts its pin, the map may report no move (the frame was clamped by an earlier map and the
 /// move back was lost when it was hidden): move it back instead of waiting for a Moved event. The
 /// show is queued on the GTK main loop, so on Linux the frame is judged from that loop once the
-/// palette is mapped (palette_map_pin::after_map_step), not before the map has happened. A no-op
-/// for an unpinned palette, and so on macOS, Windows and native Wayland.
+/// palette is mapped (palette_map_pin::after_map_step), not before the map has happened. The first
+/// look that sees it mapped starts the pin's clock, and the looks go on while the pin lives: KWin's
+/// placement can come long after GTK reports the requested position. A dialog-restore pin
+/// (palette_map_pin::MapPins::mark_dialog_restore) is moved back from any position the window
+/// manager settles it at, not only the clamp. A no-op for an unpinned palette, and so on macOS,
+/// Windows and native Wayland.
 fn correct_pinned_palette_after_map<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     path: &'static str,
@@ -13692,13 +14352,20 @@ fn correct_pinned_palette_after_map<R: Runtime>(
         let target = window.clone();
         let _ = window.run_on_main_thread(move || {
             let started = std::time::Instant::now();
+            let mut looks = palette_map_pin::AfterMapLooks::default();
             let _ = gtk::glib::timeout_add_local(palette_map_pin::AFTER_MAP_INTERVAL, move || {
                 use gtk::prelude::WidgetExt;
 
                 let mapped = target
                     .gtk_window()
                     .is_ok_and(|native| native.is_mapped() && native.is_visible());
-                if look_at_pinned_palette_after_map(&target, mapped, started.elapsed(), path) {
+                if look_at_pinned_palette_after_map(
+                    &target,
+                    mapped,
+                    &mut looks,
+                    started.elapsed(),
+                    path,
+                ) {
                     gtk::glib::ControlFlow::Continue
                 } else {
                     gtk::glib::ControlFlow::Break
@@ -13709,32 +14376,47 @@ fn correct_pinned_palette_after_map<R: Runtime>(
     #[cfg(not(target_os = "linux"))]
     {
         let mapped = window.is_visible().unwrap_or(false);
-        let _ = look_at_pinned_palette_after_map(window, mapped, std::time::Duration::ZERO, path);
+        let _ = look_at_pinned_palette_after_map(
+            window,
+            mapped,
+            &mut palette_map_pin::AfterMapLooks::default(),
+            std::time::Duration::ZERO,
+            path,
+        );
     }
 }
 
 /// One look at a pinned palette just shown again ([`correct_pinned_palette_after_map`]): moves it
-/// back when it is mapped at its pin's clamp. Returns whether to look again later.
+/// back when it is mapped at its pin's clamp (or, for a dialog-restore pin, anywhere else). `looks` is what this run's earlier looks saw. Returns
+/// whether to look again later: while the pin lives and the palette stays shown.
 fn look_at_pinned_palette_after_map<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     mapped: bool,
+    looks: &mut palette_map_pin::AfterMapLooks,
     elapsed: std::time::Duration,
     path: &str,
 ) -> bool {
     let label = window.label();
     let now = std::time::Instant::now();
     let pinned = palette_map_pin::with_pins(|pins| pins.target(label, now)).is_some();
-    match palette_map_pin::after_map_step(pinned, mapped, elapsed) {
+    match palette_map_pin::after_map_step(pinned, mapped, looks.seen_mapped(), elapsed) {
         palette_map_pin::AfterMapStep::Wait => return true,
         palette_map_pin::AfterMapStep::Stop => return false,
         palette_map_pin::AfterMapStep::Check => {}
     }
-    let webview: &tauri::Webview<R> = window.as_ref();
-    let native = webview.window();
-    let (Ok(live), Some(frame)) = (window.outer_position(), PalettePinFrame::read(&native)) else {
+    let Ok(live) = window.outer_position() else {
         return false;
     };
     let live = (live.x, live.y);
+    // Also starts the pin's clock at the first look. Monitors are read only for a frame to judge.
+    if !palette_map_pin::with_pins(|pins| pins.mapped_look(label, live, looks, now)) {
+        return true;
+    }
+    let webview: &tauri::Webview<R> = window.as_ref();
+    let native = webview.window();
+    let Some(frame) = PalettePinFrame::read(&native) else {
+        return false;
+    };
     let due = frame.judge(|layout| {
         palette_map_pin::with_pins(|pins| pins.correction_due(label, live, layout, now))
     });
@@ -13745,7 +14427,7 @@ fn look_at_pinned_palette_after_map<R: Runtime>(
              after={elapsed:?}"
         ));
     }
-    false
+    true
 }
 
 /// X11/XWayland: hold a palette that is about to be mapped again at the position it must keep
@@ -13804,32 +14486,65 @@ fn pin_palette_for_map<R: Runtime>(
 /// (palette_map_pin). If so the palette is moved back to its pin, and the caller must not save the
 /// position. Only a position where the window manager's clamp would put the pinned frame counts;
 /// anywhere else is a real move (a drag, or a window-manager move the user asked for), which ends
-/// the pin and is saved as usual. A pin whose title strip can no longer be grabbed on the current
+/// the pin and is saved as usual. A dialog-restore pin counts any position but its target as the
+/// map's (palette_map_pin::MapPins::mark_dialog_restore); a grip-rail drag ends it first. A pin whose title strip can no longer be grabbed on the current
 /// monitors is dropped rather than restored, so the usual handling keeps the palette reachable.
 /// Unpinned palettes, and every palette off Linux X11, report false.
+///
+/// After the hold, a Moved event at the predicted clamp of a pin that expired by itself is a late
+/// clamp (palette_map_pin::MovedDecision::LateClamp): it reports true, so the position is not
+/// saved, but the palette is not moved back; later reports of that same clamp are not saved
+/// either. Any other Moved event after the expiry is handled as usual, and logged.
 fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
     let label = window.label();
     let now = std::time::Instant::now();
-    if palette_map_pin::with_pins(|pins| pins.target(label, now)).is_none() {
+    let pinned = palette_map_pin::with_pins(|pins| pins.target(label, now)).is_some();
+    // With no live pin, a pin that expired by itself (or a late clamp it holds) is the only reason
+    // to judge the event. Only Linux X11 pins palettes, so elsewhere this is `None`.
+    let expired = if pinned {
+        None
+    } else {
+        palette_map_pin::with_pins(|pins| pins.expired_pin(label, now))
+    };
+    if !pinned && expired.is_none() {
         return false;
     }
     let Some(position) = visible_toolset_physical_position(window) else {
         return false;
     };
     let position = (position.x, position.y);
-    let Some(frame) = PalettePinFrame::read(window) else {
-        return false;
+    let decision = match PalettePinFrame::read(window) {
+        Some(frame) => frame.judge(|layout| {
+            palette_map_pin::with_pins(|pins| pins.moved(label, position, layout, now))
+        }),
+        None if pinned => return false,
+        // Only a late clamp already held is judged without a frame, by its coordinates alone.
+        None => palette_map_pin::with_pins(|pins| pins.moved_without_frame(label, position, now)),
     };
-    let decision = frame.judge(|layout| {
-        palette_map_pin::with_pins(|pins| pins.moved(label, position, layout, now))
-    });
     match decision {
-        palette_map_pin::MovedDecision::Unpinned => false,
+        palette_map_pin::MovedDecision::Unpinned => {
+            // A Moved event just after a pin expired by itself that is not its late clamp is
+            // handled as usual and may be saved: log it, so a window manager placement that was
+            // not recognized shows in the log.
+            if let Some((pin, ago)) = expired {
+                palette_frame_log(format_args!(
+                    "map label={label} path=after-pin-expired moved={position:?} pin={pin:?} \
+                     expired-ago={ago:?} handled-as-usual"
+                ));
+            }
+        }
+        palette_map_pin::MovedDecision::LateClamp(pin) => {
+            if let Some((_, ago)) = expired {
+                palette_frame_log(format_args!(
+                    "map label={label} path=after-pin-expired moved={position:?} pin={pin:?} \
+                     expired-ago={ago:?} not-saved late-clamp"
+                ));
+            }
+        }
         palette_map_pin::MovedDecision::AtPin => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager at={position:?} at-pin"
             ));
-            false
         }
         palette_map_pin::MovedDecision::Reassert(pin) => {
             let sent = utility_window::move_mapped(window, pin);
@@ -13837,42 +14552,44 @@ fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
                 "map label={label} path=window-manager moved={position:?} -> {pin:?} \
                  not-saved move-back={sent:?}"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Hold(pin) => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager moved={position:?} pin={pin:?} \
                  not-saved move-back-exhausted"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Superseded => {
             palette_frame_log(format_args!(
                 "map label={label} path=superseded moved={position:?} not-saved"
             ));
-            true
         }
         palette_map_pin::MovedDecision::Moved => {
             palette_frame_log(format_args!(
                 "map label={label} path=user-move moved={position:?} pin-ended"
             ));
-            false
         }
         palette_map_pin::MovedDecision::Unreachable(pin) => {
             palette_frame_log(format_args!(
                 "map label={label} path=window-manager moved={position:?} pin={pin:?} \
                  pin-dropped=title-unreachable"
             ));
-            false
         }
     }
+    // Not saved: the window manager's placement, or a move on its way to a superseded target.
+    decision.withholds_save()
 }
 
 /// Whether enough of a palette's grip rail (the close control at its top and the grip below it)
 /// lies on a monitor's work area for the user to grab it. Uses the same per-platform test as the
 /// content fit: points on macOS, virtual-desktop pixels elsewhere (Windows mixes monitor scales;
 /// Linux X11 reports pixels). `position` is the physical outer position to test, such as the one
-/// recorded before a hide; `None` reads the window's own.
+/// recorded before a hide; `None` reads the window's own. The rail is judged where it is visible
+/// ([`palette_visible_frame_edges`]): on Windows the outer origin includes the invisible resize
+/// border, so a toolbar whose visible frame starts at the work area's left edge (outer x -11 at
+/// 200%) has its rail on screen. With the platform's wide-palette exception
+/// ([`WidePaletteReach`]), a palette wider than a work area also counts when enough of it is on
+/// that area, judged at the client width the window has now (a hide or a dialog keeps it).
 fn toolset_grip_rail_reachable<R: Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
@@ -13885,23 +14602,38 @@ fn toolset_grip_rail_reachable<R: Runtime>(
             Err(_) => return false,
         },
     };
+    let edges = palette_visible_frame_edges(window);
     let Ok(scale) = window.scale_factor() else {
         return false;
     };
+    // The visible frame's physical width; 0 (the rail rule alone) if the size cannot be read.
+    let (left, right) = edges.span(position.0, window.inner_size().map_or(0, |size| size.width));
+    let width = (right - left) as f64;
+    let position = edges.visible_position(position);
+    let reach = WidePaletteReach::current();
     monitor_query::available_monitors(app)
         .unwrap_or_default()
         .iter()
         .any(|monitor| {
             #[cfg(target_os = "macos")]
             {
-                monitor_logical_work_area(monitor).contains_grip_rail(
+                monitor_logical_work_area(monitor).contains_palette_reach_at_scale(
                     f64::from(position.0) / scale,
                     f64::from(position.1) / scale,
+                    width / scale,
+                    1.0,
+                    reach,
                 )
             }
             #[cfg(not(target_os = "macos"))]
             {
-                toolset_grip_rail_in_physical_work_area(position, scale, monitor.work_area())
+                toolset_reachable_in_physical_work_area(
+                    position,
+                    width,
+                    scale,
+                    &monitor_query::work_area(monitor),
+                    reach,
+                )
             }
         })
 }
@@ -13959,12 +14691,54 @@ fn persist_toolset_position<R: Runtime>(
     let toolset_id = toolset_id.to_string();
     let position =
         logical_toolset_position_from_physical(f64::from(physical.x), f64::from(physical.y), scale);
-    update_toolset_layout_state(app, move |layout_state| {
+    // Linux: the window manager can move a palette with no user action (KDE rescaling XWayland
+    // positions on a display scale change); this shows what was saved, from what, with which scale.
+    if cfg!(target_os = "linux") && palette_frame_log_enabled() {
+        palette_frame_log(format_args!(
+            "save-position toolset={toolset_id} physical=({}, {}) scale={scale} saved=({}, {})",
+            physical.x, physical.y, position.x, position.y
+        ));
+    }
+    let position_scale = (cfg!(windows) && scale.is_finite() && scale > 0.0).then_some(scale);
+    if toolset_layout_writes_suspended() {
+        return Ok(());
+    }
+    // Until the writer has saved it, a Windows content fit reads this position from memory
+    // (content_fit_saved_toolset_state). The writer is serial, so the mark clears after the save.
+    // Other platforms queue the write alone, as before.
+    let token = cfg!(windows).then(|| {
+        let queued = toolset_fit::QueuedPosition {
+            x: position.x,
+            y: position.y,
+            scale: position_scale,
+        };
+        toolset_fit::with_queued_positions(|queued_positions| {
+            queued_positions.queue(&toolset_id, queued)
+        })
+    });
+    let written_id = toolset_id.clone();
+    let result = queue_toolset_layout_update(app, move |layout_state| {
         let state = layout_state.toolsets.entry(toolset_id).or_default();
         state.x = Some(position.x);
         state.y = Some(position.y);
-        state.position_scale = (cfg!(windows) && scale.is_finite() && scale > 0.0).then_some(scale);
-    })
+        state.position_scale = position_scale;
+    });
+    if let Some(token) = token {
+        let mark_written = move || {
+            toolset_fit::with_queued_positions(|queued_positions| {
+                queued_positions.written(&written_id, token)
+            })
+        };
+        // A write that could not be queued, or a mark that could not follow it, clears at once.
+        let tracked = result.is_ok()
+            && LAYOUT_POSITION_WRITER
+                .dispatch(mark_written.clone())
+                .is_ok();
+        if !tracked {
+            mark_written();
+        }
+    }
+    result
 }
 
 fn persist_toolset_size<R: Runtime>(
@@ -13978,12 +14752,16 @@ fn persist_toolset_size<R: Runtime>(
         return Ok(());
     }
     let scale = window.scale_factor().map_err(|error| error.to_string())?;
-    let size = window
-        .inner_size()
-        .map_err(|error| error.to_string())?
-        .to_logical::<f64>(scale);
+    let physical = window.inner_size().map_err(|error| error.to_string())?;
+    let size = physical.to_logical::<f64>(scale);
     if size.width <= 0.0 || size.height <= 0.0 {
         return Ok(());
+    }
+    if cfg!(target_os = "linux") && palette_frame_log_enabled() {
+        palette_frame_log(format_args!(
+            "save-size toolset={toolset_id} physical=({}, {}) scale={scale} saved=({}, {})",
+            physical.width, physical.height, size.width, size.height
+        ));
     }
     let toolset_id = toolset_id.to_string();
     update_toolset_layout_state(window.app_handle(), move |layout_state| {
@@ -14206,20 +14984,31 @@ fn restore_main_window_geometry<R: Runtime>(
     for step in main_window_restore_steps(reachable, geometry.maximized) {
         match step {
             MainWindowRestoreStep::Frame => {
+                // The saved frame fitted to its monitor's work area (macOS and Windows); as saved
+                // when it cannot be fitted.
+                let frame =
+                    fitted_main_window_frame(window, Some(geometry), Some(geometry)).unwrap_or(
+                        ScreenRect::new(geometry.x, geometry.y, geometry.width, geometry.height),
+                    );
                 let positioned = errors.record(
                     "restore position",
-                    window.set_position(tauri::LogicalPosition::new(geometry.x, geometry.y)),
+                    window.set_position(tauri::LogicalPosition::new(frame.x, frame.y)),
                 );
                 let sized = errors.record(
                     "restore size",
-                    window.set_size(tauri::LogicalSize::new(geometry.width, geometry.height)),
+                    window.set_size(tauri::LogicalSize::new(frame.width, frame.height)),
                 );
                 if positioned.is_none() || sized.is_none() {
-                    errors.record("center after restore failure", window.center());
+                    center_main_window(
+                        window,
+                        Some(geometry),
+                        errors,
+                        "center after restore failure",
+                    );
                 }
             }
             MainWindowRestoreStep::Center => {
-                errors.record("center saved frame", window.center());
+                center_main_window(window, Some(geometry), errors, "center saved frame");
             }
             MainWindowRestoreStep::Maximize => return true,
         }
@@ -14241,25 +15030,112 @@ fn main_window_geometry_reachable<R: Runtime>(
     if monitors.is_empty() {
         return true;
     }
-    monitors.iter().any(|monitor| {
-        let scale_factor = monitor.scale_factor();
-        let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let position = monitor.position();
-        let size = monitor.size();
-        let min_x = position.x as f64 / scale_factor;
-        let min_y = position.y as f64 / scale_factor;
-        title_bar_reachable_in_monitor(
-            geometry,
-            min_x,
-            min_y,
-            min_x + size.width as f64 / scale_factor,
-            min_y + size.height as f64 / scale_factor,
-        )
-    })
+    monitors
+        .iter()
+        .any(|monitor| main_window_title_on_monitor(monitor, geometry))
+}
+
+/// Whether the saved frame's title-bar strip lies on `monitor`'s whole bounds, in that monitor's
+/// own logical space.
+fn main_window_title_on_monitor(monitor: &tauri::Monitor, geometry: &MainWindowGeometry) -> bool {
+    let scale_factor = monitor.scale_factor();
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let position = monitor.position();
+    let size = monitor.size();
+    let min_x = position.x as f64 / scale_factor;
+    let min_y = position.y as f64 / scale_factor;
+    title_bar_reachable_in_monitor(
+        geometry,
+        min_x,
+        min_y,
+        min_x + size.width as f64 / scale_factor,
+        min_y + size.height as f64 / scale_factor,
+    )
+}
+
+/// The monitor the document window is placed on: the one whose whole bounds hold the saved title
+/// bar (the sibling of [`main_window_geometry_reachable`]), else the window's current monitor, else
+/// the primary. Never chosen by the window's own current scale.
+#[cfg(not(target_os = "linux"))]
+fn main_window_target_monitor<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    geometry: Option<&MainWindowGeometry>,
+) -> Option<tauri::Monitor> {
+    let saved = geometry.and_then(|geometry| {
+        monitor_query::available_monitors(window.app_handle())
+            .ok()?
+            .into_iter()
+            .find(|monitor| main_window_title_on_monitor(monitor, geometry))
+    });
+    saved
+        .or_else(|| monitor_query::current_monitor(window).ok().flatten())
+        .or_else(|| {
+            monitor_query::primary_monitor(window.app_handle())
+                .ok()
+                .flatten()
+        })
+}
+
+/// The document window's normal frame (outer top-left and content size, logical points) fitted to
+/// its monitor's work area by `panel_window_frame::document_window_frame`: `frame`, or the default
+/// size centered when `None`. `monitor_hint` is the saved frame that picks the monitor. `None` when
+/// no monitor can be read or the frame cannot be fitted; the caller then places it as before.
+#[cfg(not(target_os = "linux"))]
+fn fitted_main_window_frame<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    frame: Option<&MainWindowGeometry>,
+    monitor_hint: Option<&MainWindowGeometry>,
+) -> Option<ScreenRect> {
+    let monitor = main_window_target_monitor(window, monitor_hint)?;
+    let insets = monitor_query::window_visible_frame(window)
+        .map(monitor_query::VisibleFrameInsets::sides)
+        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+    panel_window_frame::document_window_frame(
+        frame.map(|frame| ScreenRect::new(frame.x, frame.y, frame.width, frame.height)),
+        DOCUMENT_WINDOW_DEFAULT_CONTENT,
+        DOCUMENT_WINDOW_MIN_CONTENT,
+        insets,
+        monitor_logical_work_area(&monitor),
+    )
+}
+
+/// Linux keeps the frame as saved and the window manager's centering.
+#[cfg(target_os = "linux")]
+fn fitted_main_window_frame<R: Runtime>(
+    _window: &tauri::WebviewWindow<R>,
+    _frame: Option<&MainWindowGeometry>,
+    _monitor_hint: Option<&MainWindowGeometry>,
+) -> Option<ScreenRect> {
+    None
+}
+
+/// Center the document window: on macOS and Windows the default size fitted to the work area of
+/// the monitor `monitor_hint` (a saved frame) picks; `window.center()` on Linux, without a readable
+/// monitor, or when placing the fitted frame fails. `step` names it in the setup errors.
+fn center_main_window<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    monitor_hint: Option<&MainWindowGeometry>,
+    errors: &mut main_window_placement::SetupErrors,
+    step: &str,
+) {
+    if let Some(frame) = fitted_main_window_frame(window, None, monitor_hint) {
+        let positioned = errors.record(
+            step,
+            window.set_position(tauri::LogicalPosition::new(frame.x, frame.y)),
+        );
+        let sized = errors.record(
+            step,
+            window.set_size(tauri::LogicalSize::new(frame.width, frame.height)),
+        );
+        if positioned.is_some() && sized.is_some() {
+            return;
+        }
+    }
+    errors.record(step, window.center());
 }
 
 fn title_bar_reachable_in_monitor(
@@ -14300,14 +15176,18 @@ fn update_toolset_layout_state<R: Runtime>(
     app: &tauri::AppHandle<R>,
     update: impl FnOnce(&mut ToolsetLayoutState) + Send + 'static,
 ) -> Result<(), String> {
-    let suspended = UTILITY_SUSPENSION
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .active();
-    if suspended {
+    if toolset_layout_writes_suspended() {
         return Ok(());
     }
     queue_toolset_layout_update(app, update)
+}
+
+/// A prompt suspends the utility windows: their frame events are not saved meanwhile.
+fn toolset_layout_writes_suspended() -> bool {
+    UTILITY_SUSPENSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .active()
 }
 
 fn queue_toolset_layout_update<R: Runtime>(
@@ -14495,6 +15375,7 @@ fn find_menu_item_by_id<R: Runtime>(
 mod tests {
 
     use super::*;
+    use std::sync::{mpsc, Arc};
 
     #[test]
     fn the_native_menu_has_one_shortcut_set() {
@@ -14928,6 +15809,46 @@ mod tests {
     }
 
     #[test]
+    fn toolset_recovery_reads_saved_state_without_queued_overlay() {
+        // win-toolbar-fit-edge-cases: only the Windows content fit (resize_toolset_window) overlays
+        // a queued drag position; recovery and restore read the saved file as it is.
+        let source = include_str!("lib.rs");
+        let overlay_call = concat!("content_fit_saved_", "toolset_state(app");
+        let fn_start = |name: &str| {
+            source
+                .find(&format!("\nfn {name}"))
+                .unwrap_or_else(|| panic!("{name} not found"))
+        };
+        let body = |name: &str| {
+            let rest = &source[fn_start(name) + 1..];
+            let end = rest[1..].find("\nfn ").map_or(rest.len(), |at| at + 1);
+            &rest[..end]
+        };
+        let callers: Vec<usize> = source
+            .match_indices(overlay_call)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            callers.len(),
+            1,
+            "one content-fit caller of the queued overlay"
+        );
+        let resize = fn_start("resize_toolset_window(");
+        let next = resize + 1 + source[resize + 1..].find("\nfn ").unwrap();
+        assert!(resize < callers[0] && callers[0] < next);
+        let recover = body("recover_offscreen_toolset_window<");
+        assert!(recover.contains(".then(|| saved_toolset_state(app, label))"));
+        assert!(!recover.contains(overlay_call));
+        for name in [
+            "restore_utility_window<",
+            "restore_utility_labels<",
+            "buffer_utility_recovery_position<",
+        ] {
+            assert!(!body(name).contains(overlay_call), "{name}");
+        }
+    }
+
+    #[test]
     fn main_window_starts_hidden_so_setup_can_place_it_before_showing() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("Tauri config");
@@ -15198,58 +16119,6 @@ mod tests {
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn sidecar_placeholders_are_not_runnable_on_windows() {
-        let dir = std::env::temp_dir().join(format!("chemdraft-sidecar-pe-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let placeholder = dir.join("placeholder.exe");
-        fs::write(&placeholder, "ChemDraft avogadro3d-sidecar placeholder.").expect("placeholder");
-        let mut pe = vec![0u8; 0x80];
-        pe[..2].copy_from_slice(b"MZ");
-        pe[0x3c] = 0x40;
-        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        let image = dir.join("image.exe");
-        fs::write(&image, &pe).expect("image");
-
-        assert!(!is_runnable_sidecar(&placeholder));
-        assert!(is_runnable_sidecar(&image));
-        assert!(!is_runnable_sidecar(&dir.join("missing.exe")));
-        assert!(is_runnable_sidecar(
-            &std::env::current_exe().expect("test exe")
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn committed_sidecar_placeholders_are_never_runnable() {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let binaries = manifest.join("binaries");
-        let placeholder = binaries.join("avogadro3d-sidecar-aarch64-unknown-linux-gnu");
-        assert!(is_sidecar_placeholder(&placeholder));
-        assert!(!is_runnable_sidecar(&placeholder));
-        // The x86_64 Linux sidecar is a placeholder exactly until a maintainer commits the build
-        // pinned in scripts/engine3d-sidecar-linux.json.
-        let pin: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(manifest.join("../../../scripts/engine3d-sidecar-linux.json"))
-                .expect("Linux sidecar pin"),
-        )
-        .expect("Linux sidecar pin JSON");
-        let pending = pin["sha256"] == "PENDING-MAINTAINER-COMMIT";
-        let linux = binaries.join("avogadro3d-sidecar-x86_64-unknown-linux-gnu");
-        assert_eq!(is_sidecar_placeholder(&linux), pending);
-        // Windows also requires a PE image, which an ELF is not.
-        assert_eq!(is_runnable_sidecar(&linux), !pending && !cfg!(windows));
-        for real in [
-            "avogadro3d-sidecar-aarch64-apple-darwin",
-            "avogadro3d-sidecar-x86_64-apple-darwin",
-            "avogadro3d-sidecar-x86_64-pc-windows-msvc.exe",
-        ] {
-            assert!(!is_sidecar_placeholder(&binaries.join(real)), "{real}");
-        }
-    }
-
     #[test]
     fn a_minimized_palette_or_document_frame_is_never_persisted_where_windows_parks_it() {
         assert!(!toolset_frame_state_is_transient(false, false));
@@ -15274,7 +16143,14 @@ mod tests {
             (2.0, 2.0, 2612, 120),
         ] {
             let measured = tauri::PhysicalSize::new(width, height);
-            let fit = toolset_content_placement(origin, css, scale, area, Some(measured));
+            let fit = toolset_content_placement(
+                origin,
+                css,
+                scale,
+                area,
+                Some(measured),
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, (width, height), "page ratio {page_ratio}");
             assert_eq!(fit.position, origin);
             assert_eq!(fit.scale, scale);
@@ -15288,15 +16164,115 @@ mod tests {
             scale,
             work_area,
             Some(tauri::PhysicalSize::new(2041, 1440)),
+            panel_window_frame::VisibleFrameEdges::NONE,
         );
         assert_eq!(fit.size, (2041, 1000));
         assert_eq!(fit.position, origin);
         assert_eq!(fit.scale, scale);
 
-        let legacy = toolset_content_placement(origin, css, 2.0, area, None);
+        let legacy = toolset_content_placement(
+            origin,
+            css,
+            2.0,
+            area,
+            None,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
         assert_eq!(legacy.size, (2612, 120));
         assert_eq!(legacy.position, origin);
         assert_eq!(legacy.scale, 2.0);
+    }
+
+    #[test]
+    fn linux_content_fit_takes_the_page_size_only_where_gtk_scale_disagrees_with_the_page() {
+        // KDE XWayland, 1680 x 1050 physical: GTK's scale is 1 at 100%, 125% and 150%, 2 at 200%.
+        // Main measures 1306 x 60 CSS px; the work area is 1680 x 981 physical.
+        let css = (1306.0, 60.0);
+        let page = |width, height| Some(tauri::PhysicalSize::new(width, height));
+        for (gtk_scale, page_ratio, width, height, taken) in [
+            (1.0, 1.0, 1306, 60, false),
+            (1.0, 1.25, 1633, 75, true),
+            (1.0, 1.5, 1959, 90, true),
+            (2.0, 2.0, 2612, 120, false),
+        ] {
+            let area = ScreenRect::new(0.0, 0.0, 1680.0 / gtk_scale, 981.0 / gtk_scale);
+            let used = content_fit_physical_size(
+                ContentFitPlatform::Linux,
+                page(width, height),
+                css,
+                gtk_scale,
+                area,
+            );
+            assert_eq!(
+                used,
+                page(width, height).filter(|_| taken),
+                "page ratio {page_ratio}"
+            );
+            // The fit then gives the window the size the content is really drawn at, which before
+            // this rule was CSS x GTK scale: 1306 x 60 at every scale GTK reports as 1.
+            let fit = toolset_content_placement(
+                (100, 100),
+                css,
+                gtk_scale,
+                area,
+                used,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(fit.size, (width, height), "page ratio {page_ratio}");
+            // A second fit from the window it produced asks for the same frame: no resize loop.
+            let again = content_fit_physical_size(
+                ContentFitPlatform::Linux,
+                page(fit.size.0, fit.size.1),
+                css,
+                gtk_scale,
+                area,
+            );
+            let refit = toolset_content_placement(
+                fit.position,
+                css,
+                gtk_scale,
+                area,
+                again,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(refit.size, fit.size, "page ratio {page_ratio}");
+            assert_eq!(refit.position, fit.position, "page ratio {page_ratio}");
+        }
+        // One pixel of rounding either way is not a disagreement.
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 981.0);
+        for (width, height) in [(1307, 60), (1306, 61), (1305, 59)] {
+            assert_eq!(
+                content_fit_physical_size(
+                    ContentFitPlatform::Linux,
+                    page(width, height),
+                    css,
+                    1.0,
+                    area
+                ),
+                None
+            );
+        }
+        // No page size: the CSS path, as before.
+        assert_eq!(
+            content_fit_physical_size(ContentFitPlatform::Linux, None, css, 1.0, area),
+            None
+        );
+    }
+
+    #[test]
+    fn content_fit_physical_size_is_unchanged_on_macos_and_windows() {
+        let css = (1306.0, 60.0);
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 981.0);
+        for requested in [None, Some(tauri::PhysicalSize::new(1959, 90))] {
+            assert_eq!(
+                content_fit_physical_size(ContentFitPlatform::Windows, requested, css, 1.0, area),
+                requested
+            );
+            assert_eq!(
+                content_fit_physical_size(ContentFitPlatform::MacOs, requested, css, 1.0, area),
+                None
+            );
+        }
     }
 
     #[test]
@@ -15313,8 +16289,14 @@ mod tests {
                 (940.0, 110.0),
                 (310.0, 640.0),
             ] {
-                let fit =
-                    toolset_content_placement(physical(origin), (940.0, 200.0), scale, area, None);
+                let fit = toolset_content_placement(
+                    physical(origin),
+                    (940.0, 200.0),
+                    scale,
+                    area,
+                    None,
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                );
                 assert_ne!(fit.position, physical(origin));
                 assert!(area.contains_grip_rail(
                     f64::from(fit.position.0) / scale,
@@ -15330,7 +16312,14 @@ mod tests {
                 (936.0, 110.0),
             ] {
                 let dragged = physical(origin);
-                let fit = toolset_content_placement(dragged, (940.0, 660.0), scale, area, None);
+                let fit = toolset_content_placement(
+                    dragged,
+                    (940.0, 660.0),
+                    scale,
+                    area,
+                    None,
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                );
                 assert_eq!(fit.position, dragged);
                 assert_eq!(fit.size, ((940.0 * scale) as u32, (636.0 * scale) as u32));
             }
@@ -15348,6 +16337,8 @@ mod tests {
         };
         let area = toolset_work_area_for_origin(
             origin,
+            500.0,
+            WidePaletteReach::RailOnly,
             &[(primary, primary), (secondary, secondary_work_area)],
         )
         .unwrap();
@@ -15462,14 +16453,19 @@ mod tests {
         let monitors = [monitor];
         let main = Some(ScreenRect::new(0.0, 135.0, 1024.0, 85.0));
         let clamp = |origin: (i32, i32), size: (f64, f64), toolbar: Option<ScreenRect>| {
-            clamp_toolset_frame_in_physical_space_clear_of(
+            let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
                 ToolsetFrameOrigin::Physical(origin, 1.0),
                 size,
                 true,
                 &monitors,
                 &monitors[0],
                 toolbar,
-            )
+                None,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
+            );
+            (placement, adjusted)
         };
 
         // The 1680 frame squeezed onto 1024: its clamped title (y 124) would sit inside Main, so
@@ -15494,6 +16490,53 @@ mod tests {
             (placement.position, placement.size),
             ((100, 150), (300, 300))
         );
+    }
+
+    #[test]
+    fn palette_map_pin_rail_at_1300_counts_as_reachable_in_the_physical_150_percent_work_area() {
+        // KWin/XWayland at 150%: _NET_WORKAREA 0,0,1120,654 in logical pixels on a 1680 x 1050
+        // screen whose windows are placed in physical ones.
+        let rect = |(x, y, width, height): (i64, i64, i64, i64)| tauri::PhysicalRect {
+            position: tauri::PhysicalPosition::new(x as i32, y as i32),
+            size: tauri::PhysicalSize::new(width as u32, height as u32),
+        };
+        let logical = rect((0, 0, 1120, 654));
+        let physical = rect(monitor_query::primary_x11_work_area(
+            (0, 0, 1680, 1050),
+            (1680, 1050),
+            (1120, 700),
+            (0, 0, 1120, 654),
+        ));
+        // Tauri's area pulled every palette whose rail ended past 1120 back as unreachable.
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (1300, 300),
+            1.0,
+            &logical
+        ));
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1300, 300),
+            1.0,
+            &physical
+        ));
+        // The rail must still lie wholly on the screen: 1666 + 14 = 1680.
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1666, 300),
+            1.0,
+            &physical
+        ));
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (1667, 300),
+            1.0,
+            &physical
+        ));
+    }
+
+    #[test]
+    fn a_palette_creation_pin_records_the_frame_it_is_built_with() {
+        // Art at 150% under KWin/XWayland (GDK scale 1): built 638 x 58 before its content fit.
+        assert_eq!(creation_pin_frame((638.0, 58.0), 1.0), (638, 58));
+        // GDK scale 2: tao reports physical pixels.
+        assert_eq!(creation_pin_frame((638.0, 58.0), 2.0), (1276, 116));
     }
 
     #[test]
@@ -15556,9 +16599,20 @@ mod tests {
         assert!(area.contains_title_strip(saved.x, saved.y, 300.0, TOOLSET_TITLE_HEIGHT));
         assert!(!area.contains_grip_rail(saved.x, saved.y));
         // No work area can explain the origin, so the caller falls back to the primary.
-        assert_eq!(toolset_work_area_for_origin(saved, &[(bounds, area)]), None);
-        let (position, width, height) =
-            toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+        for reach in [WidePaletteReach::RailOnly, WidePaletteReach::VisibleWidth] {
+            assert_eq!(
+                toolset_work_area_for_origin(saved, 300.0, reach, &[(bounds, area)]),
+                None
+            );
+        }
+        let (position, width, height) = toolset_frame_in_work_area(
+            saved,
+            (300.0, 60.0),
+            false,
+            area,
+            panel_window_frame::LogicalFrameEdges::NONE,
+            WidePaletteReach::RailOnly,
+        );
         assert_eq!(
             (position.x, position.y, width, height),
             (0.0, 200.0, 300.0, 60.0)
@@ -15567,7 +16621,14 @@ mod tests {
         // The content fit moves it too, at every scale.
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((saved.x * scale) as i32, (saved.y * scale) as i32);
-            let fit = toolset_content_placement(origin, (300.0, 60.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (300.0, 60.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.position, (0, (200.0 * scale) as i32));
         }
         // And so does the Windows clamp in virtual-desktop pixels.
@@ -15580,16 +16641,1463 @@ mod tests {
             scale: 1.0,
             work_area: area,
         };
-        let (placement, adjusted) = clamp_toolset_frame_in_physical_space_clear_of(
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
             ToolsetFrameOrigin::Physical((-100, 200), 1.0),
             (300.0, 60.0),
             false,
             std::slice::from_ref(&monitor),
             &monitor,
             None,
+            None,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
         );
         assert!(adjusted);
         assert_eq!(placement.position, (0, 200));
+    }
+
+    #[test]
+    fn only_a_windows_content_fit_reads_a_queued_drag() {
+        let queued = toolset_fit::QueuedPosition {
+            x: 640.0,
+            y: 480.0,
+            scale: Some(2.0),
+        };
+        assert_eq!(
+            content_fit_queued_position(Some(queued), true),
+            Some(queued)
+        );
+        // macOS and Linux content fits read the file as before.
+        assert_eq!(content_fit_queued_position(Some(queued), false), None);
+        assert_eq!(content_fit_queued_position(None, true), None);
+        let saved = PersistedToolsetState {
+            x: Some(100.0),
+            y: Some(200.0),
+            position_scale: None,
+            width: None,
+            height: None,
+        };
+        let state = saved_state_with_queued_position(
+            Some(saved),
+            content_fit_queued_position(Some(queued), false),
+        )
+        .unwrap();
+        assert_eq!((state.x, state.y), (Some(100.0), Some(200.0)));
+    }
+
+    #[test]
+    fn a_queued_drag_replaces_the_saved_position_a_fit_returns_to() {
+        let saved = PersistedToolsetState {
+            x: Some(100.0),
+            y: Some(200.0),
+            position_scale: Some(1.5),
+            width: Some(400.0),
+            height: Some(300.0),
+        };
+        let queued = toolset_fit::QueuedPosition {
+            x: 640.0,
+            y: 480.0,
+            scale: Some(2.0),
+        };
+        // A drag the writer has not saved yet wins over the file; the saved size stays.
+        let state = saved_state_with_queued_position(Some(saved.clone()), Some(queued)).unwrap();
+        assert_eq!(
+            (
+                state.x,
+                state.y,
+                state.position_scale,
+                state.width,
+                state.height
+            ),
+            (
+                Some(640.0),
+                Some(480.0),
+                Some(2.0),
+                Some(400.0),
+                Some(300.0)
+            )
+        );
+        // Nothing queued: the file as it is.
+        let state = saved_state_with_queued_position(Some(saved), None).unwrap();
+        assert_eq!(
+            (state.x, state.y, state.position_scale),
+            (Some(100.0), Some(200.0), Some(1.5))
+        );
+        // A first drag with no entry in the file yet.
+        let state = saved_state_with_queued_position(None, Some(queued)).unwrap();
+        assert_eq!(
+            (state.x, state.y, state.position_scale, state.width),
+            (Some(640.0), Some(480.0), Some(2.0), None)
+        );
+        assert!(saved_state_with_queued_position(None, None).is_none());
+    }
+
+    /// A content fit as resize_toolset_window runs it on a monitor at the origin, through its own
+    /// memory read, placement and memory update (the command adds only the other monitors'
+    /// grip-rail check): the placement, with the fit memory updated for it. `rescaled`: the fit
+    /// follows a UI scale change.
+    #[allow(clippy::too_many_arguments)]
+    fn content_fit(
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        label: &str,
+        live: panel_window_frame::Placement,
+        saved: Option<(i32, i32)>,
+        grown: (u32, u32),
+        rescaled: bool,
+        area: ScreenRect,
+        toolbar: Option<ScreenRect>,
+    ) -> panel_window_frame::Placement {
+        content_fit_with_edges(
+            memory,
+            label,
+            panel_window_frame::VisibleFrameEdges::NONE,
+            live,
+            saved,
+            grown,
+            rescaled,
+            area,
+            toolbar,
+        )
+    }
+
+    /// [`content_fit`] for a palette window whose visible frame has these `edges` against its
+    /// outer origin and client width (Windows).
+    #[allow(clippy::too_many_arguments)]
+    fn content_fit_with_edges(
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        label: &str,
+        edges: panel_window_frame::VisibleFrameEdges,
+        live: panel_window_frame::Placement,
+        saved: Option<(i32, i32)>,
+        grown: (u32, u32),
+        rescaled: bool,
+        area: ScreenRect,
+        toolbar: Option<ScreenRect>,
+    ) -> panel_window_frame::Placement {
+        let read = ContentFitMemory::take(memory, label);
+        let fit = plan_toolset_content_fit(
+            live.position,
+            saved.filter(|_| read.fitted),
+            read,
+            rescaled,
+            live.size,
+            (1.0, 1.0),
+            live.scale,
+            area,
+            Some(tauri::PhysicalSize::new(grown.0, grown.1)),
+            refit_palette(label, edges),
+            WidePaletteReach::RailOnly,
+            || toolbar,
+        );
+        remember_toolset_content_fit(memory, label, &fit, live.position, live.size);
+        fit.placement
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_moves_left_inside_the_screen_without_saving_the_move() {
+        // windows-main-refit-not-clamped-horizontally: a 3304 x 2414 screen at 200%, work area to
+        // y 2318. Text 100% -> 125% grew Main from 2616 x 124 to 3269 x 154 at x 50, 15 px past
+        // the right edge. Its bottom already ran 5 points past the work area before it grew, so the
+        // keep-inside rule alone (judging the whole frame from before it grew) left it there.
+        let area = ScreenRect::new(0.0, 0.0, 1652.0, 1159.0);
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: area,
+        };
+        let monitors = std::slice::from_ref(&monitor);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+        assert_eq!(fit.size, (3269, 154));
+        // ChemDraft's move (B9): its Moved event is not saved as the user's position.
+        assert!(memory.is_fitted(&main));
+        assert_eq!(
+            memory.moved(&main, (35, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // A later Windows recovery (dialog close, restore) keeps it there.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((35, 2204), (3269, 154)),
+            None,
+            false,
+            monitors,
+            &monitor,
+            None,
+            false,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
+        assert_eq!(placement.position, (35, 2204));
+        assert!(!plan.apply);
+        assert!(memory.is_fitted(&main));
+        // Text back to 100%: it returns to where it was.
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((35, 2204), (3269, 154)),
+            None,
+            (2616, 124),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted(&main));
+
+        // Any other toolbar keeps the keep-inside rule as it was.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            "toolset-core-text",
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted("toolset-core-text"));
+
+        // A fit that reads the grown size as the size before cannot tell that the growth pushed
+        // Main out, so it stays where it is (owner ruling: only our growth moves it sideways).
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 40), (3269, 154)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 40));
+        assert!(!memory.is_fitted(&main));
+
+        // No overshoot: at x 36 it would end one pixel past the work area; it ends exactly inside.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((36, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+
+        // One pixel wider than the work area: never moved sideways.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2720, 124)),
+            None,
+            (3305, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (50, 2204));
+        assert!(!memory.is_fitted(&main));
+    }
+
+    /// windows-main-refit-not-clamped-horizontally: the 3304 x 2414 screen at 200% of the reported
+    /// case (work area to y 2318), optionally with a second one to its right.
+    fn main_refit_monitors(second: bool) -> Vec<ToolsetMonitor> {
+        let monitor = |x: i32| ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (x, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1652.0, 1159.0),
+        };
+        let mut monitors = vec![monitor(0)];
+        if second {
+            monitors.push(monitor(3304));
+        }
+        monitors
+    }
+
+    /// The Windows palette frame of the hands-on at 8e5746cb (3304 x 2414 at 200%): an 11 px
+    /// invisible resize border left of the visible frame, which is 4 px wider and 4 px taller than
+    /// the client area (content-fit-rule ... visible_edges=VisibleFrameEdges { left: 11, right: 4 }).
+    const WINDOWS_PALETTE_EDGES: panel_window_frame::VisibleFrameEdges =
+        panel_window_frame::VisibleFrameEdges {
+            left: 11,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+
+    #[test]
+    fn windows_toolbar_refits_end_inside_the_work_area_by_their_visible_frame() {
+        // windows-toolbar-clamp-outer-vs-visible-frame: work area (0, 0)-(3304, 2318).
+        let monitors = main_refit_monitors(false);
+        let area = monitors[0].work_area;
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let edges = WINDOWS_PALETTE_EDGES;
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        // Main at visible (50, 2187)-(2666, 2311), Text 100% -> 125%: round 3 gave outer
+        // (24, 2168), visible bottom 2322; it now ends at outer (24, 2164), visible bottom 2318.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((39, 2187), (2612, 120)),
+            None,
+            (3265, 150),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (24, 2164));
+        assert_eq!(edges.rect(fit.position, fit.size), (35, 2164, 3304, 2318));
+        // ChemDraft's move, never saved as the user's position (B9), and kept by a recovery.
+        assert!(memory.is_fitted(&main));
+        assert_eq!(
+            memory.moved(&main, (24, 2164)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((24, 2164), (3265, 150)),
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            edges,
+        );
+        assert_eq!(placement.position, (24, 2164));
+        assert!(!plan.apply);
+        // Text back to 100%: it returns to where it was.
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((24, 2164), (3265, 150)),
+            None,
+            (2612, 120),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (39, 2187));
+        assert!(!memory.is_fitted(&main));
+
+        // The Text toolbar at outer (2100, 2060): judged by its outer origin it ended at outer
+        // (2022, 2050), visible to (3319, 2322); by its visible frame at (2007, 2046), visible to
+        // (3304, 2318), a move that is never saved.
+        let text = "toolset-core-text";
+        for (edges, expected) in [
+            (panel_window_frame::VisibleFrameEdges::NONE, (2022, 2050)),
+            (edges, (2007, 2046)),
+        ] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let fit = content_fit_with_edges(
+                &mut memory,
+                text,
+                edges,
+                at((2100, 2060), (1069, 224)),
+                None,
+                (1282, 268),
+                true,
+                area,
+                None,
+            );
+            assert_eq!(fit.position, expected, "{edges:?}");
+            assert!(memory.is_fitted(text));
+            assert_eq!(
+                memory.moved(text, expected),
+                toolset_fit::FitEventDecision::Skip
+            );
+        }
+        assert_eq!(
+            edges.rect((2007, 2046), (1282, 268)),
+            (2018, 2046, 3304, 2318)
+        );
+        // Ruling kept: parked with its visible frame already past the right edge (outer 2230,
+        // visible to 3314) before it grew, it stays where the user put it.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            text,
+            edges,
+            at((2230, 1828), (1069, 224)),
+            None,
+            (1282, 268),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (2230, 1828));
+        assert!(!memory.is_fitted(text));
+    }
+
+    #[test]
+    fn a_windows_recovery_keeps_a_work_area_wide_main_toolbar_pinned_at_its_visible_left_edge() {
+        // Main with a visible frame exactly the work area's width (client 3300 + 4) at outer -11,
+        // visible 0..3304. The outer-space grip-rail test read it as off screen and moved it to
+        // outer 0, visible 11..3315, 11 px past the right edge.
+        let monitors = main_refit_monitors(false);
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let live = panel_window_frame::Placement {
+            position: (-11, 1828),
+            size: (3300, 150),
+            scale: 2.0,
+        };
+        let recover = |edges| {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            plan_windows_toolset_recovery(
+                &mut memory,
+                &main,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+                false,
+                edges,
+            )
+        };
+        let (placement, plan) = recover(panel_window_frame::VisibleFrameEdges::NONE);
+        assert_eq!(placement.position, (0, 1828));
+        assert!(plan.apply);
+        let (placement, plan) = recover(WINDOWS_PALETTE_EDGES);
+        assert_eq!(placement.position, (-11, 1828));
+        assert!(!plan.apply);
+        // A palette the user parked with its grip rail on screen and its far end past the edge
+        // still keeps its place.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            "toolset-core-text",
+            panel_window_frame::Placement {
+                position: (3000, 1828),
+                size: (1282, 268),
+                scale: 2.0,
+            },
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (3000, 1828));
+        assert!(!plan.apply);
+    }
+
+    #[test]
+    fn a_windows_recovery_picks_the_monitor_under_the_visible_frame() {
+        // Two 3304 x 2414 displays at 200%, the second immediately LEFT of the first. Main with a
+        // visible frame the work area's width at outer -11, visible 0..3304: all of it shows on the
+        // right display, but its outer origin lies on the left one. Picked by the outer origin,
+        // the left display took it and moved it onto itself.
+        let monitor = |x: i32| ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (x, 0),
+                size: (3304, 2414),
+            },
+            scale: 2.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1652.0, 1159.0),
+        };
+        let monitors = vec![monitor(-3304), monitor(0)];
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let live = panel_window_frame::Placement {
+            position: (-11, 1828),
+            size: (3300, 150),
+            scale: 2.0,
+        };
+        for opening in [false, true] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let (placement, plan) = plan_windows_toolset_recovery(
+                &mut memory,
+                &main,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[1],
+                None,
+                opening,
+                WINDOWS_PALETTE_EDGES,
+            );
+            assert_eq!(placement.position, (-11, 1828), "opening {opening}");
+            assert!(!plan.apply, "opening {opening}");
+            assert!(!memory.is_fitted(&main), "opening {opening}");
+        }
+        // A toolbar showing on the left display near its right edge stays there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            "toolset-core-text",
+            panel_window_frame::Placement {
+                position: (-1300, 1828),
+                size: (1282, 268),
+                scale: 2.0,
+            },
+            None,
+            false,
+            &monitors,
+            &monitors[1],
+            None,
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (-1300, 1828));
+        assert!(!plan.apply);
+    }
+
+    #[test]
+    fn a_windows_recovery_clears_main_by_the_palettes_visible_frame() {
+        // Work area (0, 0)-(3304, 2318) at 200%, Main's frame at y 1900-2050. A toolbar with a
+        // 600 x 268 client area (visible 604 x 272) recovered from off the right edge lands with
+        // its grip rail under Main. Judged by the outer origin with the client size it went below
+        // Main to outer y 2050 (client bottom 2318, visible bottom 2322); by its visible frame the
+        // spot below runs past the work area, and the spot above Main holds it whole.
+        let monitors = main_refit_monitors(false);
+        let toolbar = ScreenRect::new(24.0, 1900.0, 3280.0, 150.0);
+        let text = "toolset-core-text";
+        let live = panel_window_frame::Placement {
+            position: (3400, 1960),
+            size: (600, 268),
+            scale: 2.0,
+        };
+        let recover = |edges, opening| {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            plan_windows_toolset_recovery(
+                &mut memory,
+                text,
+                live,
+                None,
+                false,
+                &monitors,
+                &monitors[0],
+                Some(toolbar),
+                opening,
+                edges,
+            )
+        };
+        for opening in [false, true] {
+            let (placement, plan) = recover(panel_window_frame::VisibleFrameEdges::NONE, opening);
+            assert_eq!(placement.position, (2704, 2050), "opening {opening}");
+            assert!(plan.apply);
+            let (placement, plan) = recover(WINDOWS_PALETTE_EDGES, opening);
+            assert_eq!(placement.position, (2689, 1628), "opening {opening}");
+            assert!(plan.apply);
+            // Its visible frame ends at Main's top and at the work area's right edge.
+            assert_eq!(
+                WINDOWS_PALETTE_EDGES.rect(placement.position, placement.size),
+                (2700, 1628, 3304, 1900)
+            );
+        }
+        // A palette whose visible frame fits below Main still goes there.
+        let short = panel_window_frame::Placement {
+            size: (600, 264),
+            ..live
+        };
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let (placement, _) = plan_windows_toolset_recovery(
+            &mut memory,
+            text,
+            short,
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            Some(toolbar),
+            false,
+            WINDOWS_PALETTE_EDGES,
+        );
+        assert_eq!(placement.position, (2689, 2050));
+        assert_eq!(
+            WINDOWS_PALETTE_EDGES.rect(placement.position, placement.size),
+            (2700, 2050, 3304, 2318)
+        );
+    }
+
+    #[test]
+    fn a_windows_main_refit_is_judged_by_its_visible_frame_and_recovery_keeps_the_move() {
+        // Windows hands-on of 12-13 (PR #696 at c622dc29, the same screen): Main at visible x 50 is
+        // outer x 39 (an 11 px invisible resize border), and its visible frame is 4 px wider than
+        // its client area. Text 100% -> 125%: client 2612 x 120 -> 3265 x 150, visible 2616 x 124
+        // -> 3269 x 154, which ran from 50 to 3319 on the 3304 px work area.
+        let monitors = main_refit_monitors(false);
+        let area = monitors[0].work_area;
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let edges = panel_window_frame::VisibleFrameEdges {
+            left: 11,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        let none = panel_window_frame::VisibleFrameEdges::NONE;
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let (before, grown) = ((2612, 120), (3265, 150));
+        // Round 2 judged the outer origin with the client width: 39 + 3265 = 3304 fit, so nothing
+        // moved and nothing was logged.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            none,
+            at((39, 1828), before),
+            None,
+            grown,
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (39, 1828));
+        // By its visible frame it moves to end exactly inside: outer 24, visible 35..3304.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((39, 1828), before),
+            None,
+            grown,
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (24, 1828));
+        assert_eq!(fit.size, grown);
+        assert_eq!(edges.span(fit.position.0, fit.size.0), (35, 3304));
+        // ChemDraft's move (B9), never saved as the user's position.
+        assert!(memory.is_fitted(&main));
+        assert_eq!(
+            memory.moved(&main, (24, 1828)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // A later recovery (dialog close, restore) judges by the same visible frame and keeps it.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((24, 1828), grown),
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            edges,
+        );
+        assert_eq!(placement.position, (24, 1828));
+        assert!(!plan.apply);
+        assert!(memory.is_fitted(&main));
+        // Text back to 100%: it returns to where the user had it.
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((24, 1828), grown),
+            None,
+            before,
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (39, 1828));
+        assert!(!memory.is_fitted(&main));
+
+        // From its default spot (visible 187, outer 176): round 2 stopped at outer 39, visible
+        // 50..3319, as seen; by its visible frame it ends at outer 24.
+        for (edges, expected) in [(none, (39, 1828)), (edges, (24, 1828))] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let fit = content_fit_with_edges(
+                &mut memory,
+                &main,
+                edges,
+                at((176, 1828), before),
+                None,
+                grown,
+                true,
+                area,
+                None,
+            );
+            assert_eq!(fit.position, expected, "{edges:?}");
+        }
+
+        // The Windows clamp under a remembered rescale judges the same way.
+        let (placement, adjusted, kept_inside_from) =
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical((39, 1828), 2.0),
+                (1632.5, 75.0),
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+                Some(panel_window_frame::InsideRule::Rescaled(before)),
+                panel_window_frame::RefitPalette::Main(edges),
+            );
+        assert!(adjusted);
+        assert_eq!(placement.position, (24, 1828));
+        assert_eq!(kept_inside_from, Some((39, 1828)));
+
+        // Ruling kept: a Main whose visible frame already ran past the edge before it grew stays
+        // (outer 690: visible 701..3317 at 2612), though its outer origin plus client width
+        // (3302) fit.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit_with_edges(
+            &mut memory,
+            &main,
+            edges,
+            at((690, 1828), before),
+            None,
+            grown,
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (690, 1828));
+        assert!(!memory.is_fitted(&main));
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_keeps_the_work_area_clamps_vertical_correction() {
+        // Round 1 started the sideways step from the frame before the clamp and kept its y: Main at
+        // (50, 2300) ended at (35, 2300), mostly below the work area.
+        let monitors = main_refit_monitors(false);
+        let area = monitors[0].work_area;
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        // The content fit.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2300), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2164));
+        // The Windows clamp and recovery under a remembered rescale.
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((50, 2300), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+            panel_window_frame::RefitPalette::Main(panel_window_frame::VisibleFrameEdges::NONE),
+        );
+        assert!(adjusted);
+        assert_eq!(placement.position, (35, 2164));
+        // Where the clamp leaves it in place, the sideways step still moves it.
+        let (placement, adjusted, kept_inside_from) =
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical((50, 2204), 2.0),
+                (1634.5, 77.0),
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+                Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+                panel_window_frame::RefitPalette::Main(panel_window_frame::VisibleFrameEdges::NONE),
+            );
+        assert!(adjusted);
+        assert_eq!(placement.position, (35, 2204));
+        assert_eq!(kept_inside_from, Some((50, 2204)));
+    }
+
+    #[test]
+    fn a_refit_main_toolbar_the_user_parked_past_an_edge_stays_put() {
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let rule = Some(panel_window_frame::InsideRule::Rescaled((2616, 124)));
+        // Parked at x 900: its right part already ran past the edge before Text grew it.
+        let monitors = main_refit_monitors(false);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((900, 40), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (900, 40));
+        assert!(!memory.is_fitted(&main));
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((900, 40), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            rule,
+            panel_window_frame::RefitPalette::Main(panel_window_frame::VisibleFrameEdges::NONE),
+        );
+        assert!(!adjusted);
+        assert_eq!(placement.position, (900, 40));
+        // Straddling two monitors side by side: it stays across them.
+        let monitors = main_refit_monitors(true);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((2000, 40), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (2000, 40));
+        assert!(!memory.is_fitted(&main));
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((2000, 40), 2.0),
+            (1634.5, 77.0),
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            rule,
+            panel_window_frame::RefitPalette::Main(panel_window_frame::VisibleFrameEdges::NONE),
+        );
+        assert!(!adjusted);
+        assert_eq!(placement.position, (2000, 40));
+    }
+
+    #[test]
+    fn a_small_drag_after_a_main_refit_is_the_users_and_recovery_keeps_it() {
+        // Sol (round 1): after the fit moved Main from 50 to 35, a drag to 37 fell inside the fit
+        // event's two-pixel tolerance, so it was skipped, the remembered origin stayed 50, and a
+        // dialog-close recovery put Main back at 35.
+        let monitors = main_refit_monitors(false);
+        let main = toolset_window_label(MAIN_TOOLSET_ID);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = content_fit(
+            &mut memory,
+            &main,
+            at((50, 2204), (2616, 124)),
+            None,
+            (3269, 154),
+            true,
+            monitors[0].work_area,
+            None,
+        );
+        assert_eq!(fit.position, (35, 2204));
+        // The fit's own report, and a late one of the frame it replaced, are still not the user's.
+        assert_eq!(
+            memory.moved(&main, (35, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        assert_eq!(
+            memory.moved(&main, (50, 2204)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // The user's two-pixel drag is.
+        assert_eq!(
+            memory.moved(&main, (37, 2204)),
+            toolset_fit::FitEventDecision::PersistFrame
+        );
+        assert!(!memory.is_fitted(&main));
+        assert_eq!(memory.rescaled_from(&main), None);
+        // A later recovery (dialog close) leaves Main where the user put it.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            &main,
+            at((37, 2204), (3269, 154)),
+            None,
+            false,
+            &monitors,
+            &monitors[0],
+            None,
+            false,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
+        assert_eq!(placement.position, (37, 2204));
+        assert!(!plan.apply);
+        assert!(!memory.is_fitted(&main));
+        // Other palettes' fits keep their rounding allowance.
+        assert_eq!(
+            refit_tolerance(
+                "toolset-core-text",
+                Some(panel_window_frame::InsideRule::Rescaled((2616, 124))),
+                2.0
+            ),
+            2
+        );
+        assert_eq!(refit_tolerance(&main, None, 2.0), 2);
+        assert_eq!(
+            refit_tolerance(&main, Some(panel_window_frame::InsideRule::Opening), 2.0),
+            2
+        );
+    }
+
+    #[test]
+    fn a_rescale_move_survives_a_windows_dialog_close_or_reopen_and_returns_when_text_goes_back() {
+        // A 4K display at 200% with a 48 px taskbar; the Text toolbar near the bottom grows from
+        // 1069 x 224 to 1282 x 268 when Text goes from 125% to 150%.
+        let area = ScreenRect::new(0.0, 0.0, 1920.0, 1032.0);
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (3840, 2160),
+            },
+            scale: 2.0,
+            work_area: area,
+        };
+        let monitors = std::slice::from_ref(&monitor);
+        let at = |position: (i32, i32), size: (u32, u32)| panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        };
+        let label = "toolset-core-text";
+        let saved_state = PersistedToolsetState {
+            x: Some(200.0),
+            y: Some(900.0),
+            position_scale: Some(2.0),
+            ..Default::default()
+        };
+        // The Main toolbar just above the toolbar's title strip (logical y 880-899), so the move
+        // up would put the strip under it, and nowhere near it.
+        let main_over = ScreenRect::new(600.0, 1760.0, 2000.0, 38.0);
+        let main_clear = ScreenRect::new(600.0, 0.0, 2000.0, 80.0);
+        for (saved, toolbar, moved_to) in [
+            (Some((400, 1800)), main_clear, (400, 2064 - 268)),
+            // Never dragged: no saved position.
+            (None, main_clear, (400, 2064 - 268)),
+            // Above the Main toolbar, not under it.
+            (Some((400, 1800)), main_over, (400, (880 - 134) * 2)),
+        ] {
+            let mut memory = toolset_fit::ToolsetFitMemory::default();
+            let saved_state = saved.map(|_| &saved_state);
+            let local_toolbar = ScreenRect::new(
+                toolbar.x / 2.0,
+                toolbar.y / 2.0,
+                toolbar.width / 2.0,
+                toolbar.height / 2.0,
+            );
+            let fit = content_fit(
+                &mut memory,
+                label,
+                at((400, 1800), (1069, 224)),
+                saved,
+                (1282, 268),
+                true,
+                area,
+                Some(local_toolbar),
+            );
+            assert_eq!(fit.position, moved_to);
+            assert!(memory.is_fitted(label));
+
+            // The toolbar is closed and reopened: the opening rule keeps the same move and the fit
+            // memory, so the close that follows saves nothing.
+            let mut reopened = memory.clone();
+            let (placement, plan) = plan_windows_toolset_recovery(
+                &mut reopened,
+                label,
+                at(moved_to, (1282, 268)),
+                saved_state,
+                false,
+                monitors,
+                &monitor,
+                Some(toolbar),
+                true,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(placement.position, moved_to);
+            assert!(!plan.apply);
+            assert!(reopened.is_fitted(label));
+            assert_eq!(
+                reopened
+                    .rescaled_from(label)
+                    .map(|rescaled| rescaled.position),
+                Some((400, 1800))
+            );
+
+            // A native dialog closes: the recovery keeps the move and the fit memory too.
+            let (placement, plan) = plan_windows_toolset_recovery(
+                &mut memory,
+                label,
+                at(moved_to, (1282, 268)),
+                saved_state,
+                false,
+                monitors,
+                &monitor,
+                Some(toolbar),
+                false,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(placement.position, moved_to);
+            assert!(!plan.apply);
+            assert!(memory.is_fitted(label));
+            assert_eq!(
+                memory.rescaled_from(label),
+                Some(toolset_fit::RescaledFrom {
+                    rule: panel_window_frame::InsideRule::Rescaled((1069, 224)),
+                    position: (400, 1800),
+                })
+            );
+
+            // Text goes back to 125%: the next content fit returns it to where it was, and it is
+            // no longer ChemDraft's frame.
+            let mut back = memory.clone();
+            let fit = content_fit(
+                &mut back,
+                label,
+                at(moved_to, (1069, 224)),
+                saved,
+                (1069, 224),
+                true,
+                area,
+                Some(local_toolbar),
+            );
+            assert_eq!(fit.position, (400, 1800));
+            assert!(!back.is_fitted(label));
+            // So does a recovery that runs first.
+            let (placement, plan) = plan_windows_toolset_recovery(
+                &mut memory,
+                label,
+                at(moved_to, (1069, 224)),
+                saved_state,
+                false,
+                monitors,
+                &monitor,
+                Some(toolbar),
+                false,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
+            assert_eq!(placement.position, (400, 1800));
+            assert!(plan.apply);
+            assert!(!memory.is_fitted(label));
+        }
+    }
+
+    /// A 4K display at 200% with a 48 px taskbar (logical work area 1920 x 1032), its placement
+    /// helper, and the Text toolbar's label.
+    fn opening_monitor() -> ToolsetMonitor {
+        ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (3840, 2160),
+            },
+            scale: 2.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1920.0, 1032.0),
+        }
+    }
+
+    fn at_200(position: (i32, i32), size: (u32, u32)) -> panel_window_frame::Placement {
+        panel_window_frame::Placement {
+            position,
+            size,
+            scale: 2.0,
+        }
+    }
+
+    /// The Windows creation step of open_toolset_window: the clamp with the opening rule, then the
+    /// fit memory for it (record_windows_creation_fit).
+    fn windows_creation(
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        label: &str,
+        position: ToolsetWindowPosition,
+        saved: bool,
+        size: (f64, f64),
+        toolbar: Option<ScreenRect>,
+    ) -> panel_window_frame::Placement {
+        let monitor = opening_monitor();
+        let (placement, adjusted, kept_inside_from) =
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Logical(position, Some(2.0)),
+                size,
+                false,
+                std::slice::from_ref(&monitor),
+                &monitor,
+                toolbar,
+                Some(panel_window_frame::InsideRule::Opening),
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
+            );
+        remember_windows_creation_fit(memory, label, placement, adjusted, saved, kept_inside_from);
+        placement
+    }
+
+    #[test]
+    fn an_opening_toolbar_the_work_area_clamp_brings_inside_takes_the_whole_fit_with_its_grip_above_main(
+    ) {
+        // win-toolbar-fit-edge-cases (Sol, round 2): a 641 x 900 toolbar opening at (-30, 132) on a
+        // 1920 x 1032 work area (scale 1), Main at y 125-200. The work-area clamp alone moves it to
+        // (0, 132), fully inside, so the opening rule keeps that spot; its title strip is still
+        // under Main. Below Main (y 200) it would run 68 points past the work area; y 103 holds it
+        // whole with its 22-point grip rail ending at Main's top.
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1920, 1080),
+            },
+            scale: 1.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1920.0, 1032.0),
+        };
+        let main = ScreenRect::new(0.0, 125.0, 1920.0, 75.0);
+        let clamp = |rule| {
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical((-30, 132), 1.0),
+                (641.0, 900.0),
+                false,
+                std::slice::from_ref(&monitor),
+                &monitor,
+                Some(main),
+                rule,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
+            )
+        };
+        let (placement, adjusted, kept_inside_from) =
+            clamp(Some(panel_window_frame::InsideRule::Opening));
+        assert_eq!(placement.position, (0, 103));
+        assert_eq!(placement.size, (641, 900));
+        assert!(adjusted);
+        assert_eq!(kept_inside_from, None);
+        // Without the opening rule (the recovery), the reachable-grip move below Main is unchanged.
+        let (placement, adjusted, _) = clamp(None);
+        assert_eq!(placement.position, (0, 200));
+        assert!(adjusted);
+    }
+
+    #[test]
+    fn a_windows_toolbar_restarted_at_a_larger_text_size_opens_fully_on_screen_without_saving_the_move(
+    ) {
+        // The user left the Text toolbar at 200,900 (logical) at Text 125%, where its 112-point
+        // height ended at 1012, inside the 1032-point work area. After a restart at Text 150% it is
+        // 134 points high and would end at 1034.
+        let area = opening_monitor().work_area;
+        let label = "toolset-core-text";
+        let saved = ToolsetWindowPosition { x: 200.0, y: 900.0 };
+        let moved_to = (400, 2064 - 268);
+
+        // The registry's size fits at the saved spot, so the window is created there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let created = windows_creation(&mut memory, label, saved, true, (427.0, 89.0), None);
+        assert_eq!(created.position, (400, 1800));
+        assert!(!memory.is_fitted(label));
+        // Its first content fit gives it its real size and moves it up just enough.
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200((400, 1800), (854, 178)),
+            Some((400, 1800)),
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, moved_to);
+        // That move is ChemDraft's fit: its Moved events are not saved (B9), nor is a late report
+        // of the user's spot, and a close saves nothing while the toolbar is fitted.
+        assert!(memory.is_fitted(label));
+        assert_eq!(
+            memory.clone().moved(label, moved_to),
+            toolset_fit::FitEventDecision::Skip
+        );
+        assert_eq!(
+            memory.clone().moved(label, (400, 1800)),
+            toolset_fit::FitEventDecision::Skip
+        );
+        // Only the first content fit is an opening: a later fit keeps the move because the memory
+        // remembers it, not because of the mark.
+        assert!(!memory.clone().take_opening(label));
+        let again = content_fit(
+            &mut memory,
+            label,
+            at_200(moved_to, (1282, 268)),
+            Some((400, 1800)),
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(again.position, moved_to);
+        assert!(memory.is_fitted(label));
+        // A dialog-end recovery keeps it too.
+        let monitor = opening_monitor();
+        let saved_state = PersistedToolsetState {
+            x: Some(200.0),
+            y: Some(900.0),
+            position_scale: Some(2.0),
+            ..Default::default()
+        };
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory.clone(),
+            label,
+            at_200(moved_to, (1282, 268)),
+            Some(&saved_state),
+            false,
+            std::slice::from_ref(&monitor),
+            &monitor,
+            None,
+            false,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
+        assert_eq!(placement.position, moved_to);
+        assert!(!plan.apply);
+        // Text goes back to 125%: it fits at the user's spot again and returns there, no longer
+        // ChemDraft's frame.
+        let back = content_fit(
+            &mut memory,
+            label,
+            at_200(moved_to, (1282, 268)),
+            Some((400, 1800)),
+            (1069, 224),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(back.position, (400, 1800));
+        assert!(!memory.is_fitted(label));
+
+        // When the registry's size already runs past, the creation itself moves it, as a fit, and
+        // the first content fit at the same size leaves it there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let created = windows_creation(&mut memory, label, saved, true, (641.0, 134.0), None);
+        assert_eq!(created.position, moved_to);
+        assert!(memory.is_fitted(label));
+        assert_eq!(
+            memory.rescaled_from(label),
+            Some(toolset_fit::RescaledFrom {
+                rule: panel_window_frame::InsideRule::Opening,
+                position: (400, 1800),
+            })
+        );
+        assert_eq!(
+            memory.clone().moved(label, moved_to),
+            toolset_fit::FitEventDecision::Skip
+        );
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200(moved_to, (1282, 268)),
+            Some((400, 1800)),
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, moved_to);
+        assert!(memory.is_fitted(label));
+
+        // Never dragged: its default spot is not saved either, and it returns there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let created = windows_creation(&mut memory, label, saved, false, (641.0, 134.0), None);
+        assert_eq!(created.position, moved_to);
+        assert!(memory.is_fitted(label));
+        let back = content_fit(
+            &mut memory,
+            label,
+            at_200(moved_to, (1282, 268)),
+            None,
+            (1069, 224),
+            true,
+            area,
+            None,
+        );
+        assert_eq!(back.position, (400, 1800));
+        assert!(!memory.is_fitted(label));
+
+        // The move keeps the title strip out from under the Main toolbar (logical y 880-899):
+        // above it, in the creation and in the content fit alike.
+        let main = ScreenRect::new(600.0, 1760.0, 2000.0, 38.0);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let created = windows_creation(&mut memory, label, saved, true, (641.0, 134.0), Some(main));
+        assert_eq!(created.position, (400, (880 - 134) * 2));
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        windows_creation(&mut memory, label, saved, true, (427.0, 89.0), Some(main));
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200((400, 1800), (854, 178)),
+            Some((400, 1800)),
+            (1282, 268),
+            false,
+            area,
+            Some(ScreenRect::new(300.0, 880.0, 1000.0, 19.0)),
+        );
+        assert_eq!(fit.position, (400, (880 - 134) * 2));
+
+        // A toolbar that fits stays at the user's spot and is not ChemDraft's frame.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let high = ToolsetWindowPosition { x: 200.0, y: 400.0 };
+        let created = windows_creation(&mut memory, label, high, true, (641.0, 134.0), None);
+        assert_eq!(created.position, (400, 800));
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200((400, 800), (1282, 268)),
+            Some((400, 800)),
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (400, 800));
+        assert!(!memory.is_fitted(label));
+    }
+
+    #[test]
+    fn a_windows_toolbar_left_partly_off_screen_keeps_its_place_until_it_is_reopened() {
+        // The user drags the Text toolbar so it runs 104 pixels past the bottom of the work area.
+        let monitor = opening_monitor();
+        let monitors = std::slice::from_ref(&monitor);
+        let area = monitor.work_area;
+        let label = "toolset-core-text";
+        let partly_off = (400, 1900);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        // Content fits and dialog-end recoveries in this session leave it there.
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200(partly_off, (1282, 268)),
+            None,
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, partly_off);
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            label,
+            at_200(partly_off, (1282, 268)),
+            None,
+            false,
+            monitors,
+            &monitor,
+            None,
+            false,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
+        assert_eq!(placement.position, partly_off);
+        assert!(!plan.apply);
+        assert!(!memory.is_fitted(label));
+
+        // Closed (its close saved 200,950) and reopened: it opens fully on screen, moved up just
+        // enough, and the move is a fit, so it is not saved and the next close saves nothing.
+        let (placement, plan) = plan_windows_toolset_recovery(
+            &mut memory,
+            label,
+            at_200(partly_off, (1282, 268)),
+            None,
+            false,
+            monitors,
+            &monitor,
+            None,
+            true,
+            panel_window_frame::VisibleFrameEdges::NONE,
+        );
+        assert_eq!(placement.position, (400, 2064 - 268));
+        assert!(plan.apply);
+        assert!(memory.is_fitted(label));
+        assert_eq!(
+            memory.clone().moved(label, placement.position),
+            toolset_fit::FitEventDecision::Skip
+        );
+        assert_eq!(
+            memory.rescaled_from(label),
+            Some(toolset_fit::RescaledFrom {
+                rule: panel_window_frame::InsideRule::Opening,
+                position: partly_off,
+            })
+        );
+        // A later content fit keeps it inside.
+        let fit = content_fit(
+            &mut memory,
+            label,
+            at_200(placement.position, (1282, 268)),
+            Some(partly_off),
+            (1282, 268),
+            false,
+            area,
+            None,
+        );
+        assert_eq!(fit.position, (400, 2064 - 268));
+        // The user's own drag makes the frame theirs again.
+        assert_eq!(
+            memory.moved(label, (400, 1950)),
+            toolset_fit::FitEventDecision::PersistFrame
+        );
+        assert!(!memory.is_fitted(label));
+
+        // An inspector is never moved by the opening rule: it is clamped by its own rule.
+        let (_, _, kept_inside_from) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical(partly_off, 2.0),
+            (641.0, 134.0),
+            true,
+            monitors,
+            &monitor,
+            None,
+            Some(panel_window_frame::InsideRule::Opening),
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
+        );
+        assert_eq!(kept_inside_from, None);
     }
 
     #[test]
@@ -15601,10 +18109,22 @@ mod tests {
             let saved = ToolsetWindowPosition { x, y: 200.0 };
             assert!(area.contains_grip_rail(saved.x, saved.y));
             assert_eq!(
-                toolset_work_area_for_origin(saved, &[(bounds, area)]),
+                toolset_work_area_for_origin(
+                    saved,
+                    300.0,
+                    WidePaletteReach::RailOnly,
+                    &[(bounds, area)]
+                ),
                 Some(area)
             );
-            let (position, _, _) = toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+            let (position, _, _) = toolset_frame_in_work_area(
+                saved,
+                (300.0, 60.0),
+                false,
+                area,
+                panel_window_frame::LogicalFrameEdges::NONE,
+                WidePaletteReach::RailOnly,
+            );
             assert_eq!((position.x, position.y), (x, 200.0));
         }
         // One point further and the rail's right edge leaves the screen.
@@ -15617,6 +18137,8 @@ mod tests {
             (300.0, 60.0),
             false,
             area,
+            panel_window_frame::LogicalFrameEdges::NONE,
+            WidePaletteReach::RailOnly,
         );
         assert_eq!((position.x, position.y), (1140.0, 200.0));
         let monitor = ToolsetMonitor {
@@ -15628,13 +18150,15 @@ mod tests {
             scale: 1.0,
             work_area: area,
         };
-        let (placement, adjusted) = clamp_toolset_frame_in_physical_space_clear_of(
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
             ToolsetFrameOrigin::Physical((1400, 200), 1.0),
             (300.0, 60.0),
             false,
             std::slice::from_ref(&monitor),
             &monitor,
             None,
+            None,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
         );
         assert!(!adjusted);
         assert_eq!(placement.position, (1400, 200));
@@ -15665,14 +18189,19 @@ mod tests {
             },
         ];
         let clamp = |origin: (i32, i32), scale: f64| {
-            clamp_toolset_frame_in_physical_space_clear_of(
+            let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
                 ToolsetFrameOrigin::Physical(origin, scale),
                 (300.0, 60.0),
                 false,
                 &monitors,
                 &monitors[0],
                 None,
-            )
+                None,
+                panel_window_frame::RefitPalette::Other(
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                ),
+            );
+            (placement, adjusted)
         };
         // On the 200% display the rail is 28 pixels: at 1240 points its rail (to 1254) is on
         // the 1280-point work area while most of the 300-point palette is past the edge.
@@ -15706,6 +18235,1039 @@ mod tests {
         // A 200% palette's rail needs 28 pixels on the 100% display, a 100% palette's only 14.
         assert!(!reachable((1900, 200), 2.0));
         assert!(reachable((1900, 200), 1.0));
+    }
+
+    /// The Linux VM at KDE 150% (GTK scale 1): a 1680 x 981 work area, in physical pixels and
+    /// logical points alike, and the Main toolbar's real frame there.
+    const WIDE_VM_AREA: ScreenRect = ScreenRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1680.0,
+        height: 981.0,
+    };
+    const WIDE_MAIN: (u32, u32) = (1959, 90);
+    const BOTH_REACHES: [WidePaletteReach; 2] =
+        [WidePaletteReach::RailOnly, WidePaletteReach::VisibleWidth];
+
+    /// Where the logical clamp ([`toolset_frame_in_work_area`]) puts a fixed palette, and what it
+    /// gave before the wide-palette exception (the grip-rail clamp alone).
+    fn wide_clamp(
+        x: f64,
+        y: f64,
+        size: (f64, f64),
+        area: ScreenRect,
+        reach: WidePaletteReach,
+    ) -> ((f64, f64), (f64, f64)) {
+        let position = ToolsetWindowPosition { x, y };
+        let (now, _, _) = toolset_frame_in_work_area(
+            position,
+            size,
+            false,
+            area,
+            panel_window_frame::LogicalFrameEdges::NONE,
+            reach,
+        );
+        let today = toolset_position_in_work_area(
+            position,
+            size.0,
+            size.1,
+            area,
+            panel_window_frame::LogicalFrameEdges::NONE,
+        );
+        ((now.x, now.y), (today.x, today.y))
+    }
+
+    #[test]
+    fn the_wide_palette_minimum_holds_a_drag_spot_at_every_scale_it_is_drawn_at() {
+        // The derivation: a 108 px Document Zoom control between two 4 px column gaps needs
+        // 3 + 108 + 3 = 114 CSS px; M is 128, doubled for content drawn above the window's scale.
+        assert_eq!(WIDE_PALETTE_MIN_VISIBLE_CSS_WIDTH, 128.0);
+        // A control `cells` grid cells wide (24 px cells, 4 px gaps) between 3 px of gap each side.
+        let need = |cells: f64| 3.0 + cells * 24.0 + (cells - 1.0) * 4.0 + 3.0;
+        assert_eq!(need(4.0), 114.0);
+        assert!(wide_palette_min_visible_width(1.0) / WIDE_PALETTE_DRAW_HEADROOM >= need(4.0));
+        assert_eq!(wide_palette_min_visible_width(1.0), 256.0);
+        assert_eq!(wide_palette_min_visible_width(2.0), 512.0);
+        // GTK scale 1 with the content drawn at 1.5x (KDE 150%) or 1.75x: 114 CSS px take at
+        // most 200 physical px of the 256.
+        for (window_scale, drawn) in [
+            (1.0, 1.0),
+            (1.0, 1.25),
+            (1.0, 1.5),
+            (1.0, 1.75),
+            (2.0, 2.0),
+            (2.0, 2.5),
+        ] {
+            assert!(wide_palette_min_visible_width(window_scale) >= 114.0 * drawn);
+        }
+        // The frame's own size: Main is 60 CSS px tall, so 90 px at 1.5x; 256 px is 170 of its
+        // CSS px there, still more than 114.
+        assert!(256.0 / (f64::from(WIDE_MAIN.1) / 60.0) >= 114.0);
+    }
+
+    #[test]
+    fn a_palette_wider_than_the_work_area_stays_where_it_was_dropped_while_enough_of_it_shows() {
+        let (width, height) = (f64::from(WIDE_MAIN.0), f64::from(WIDE_MAIN.1));
+        let m = wide_palette_min_visible_width(1.0);
+        // (x, kept with the exception on). Off, every case is today's grip-rail result.
+        let cases = [
+            (-279.0, true), // right end flush with the screen's right edge
+            (-200.0, true),
+            (-14.0, true),
+            (-13.0, true),
+            (0.0, true),
+            (300.0, true),
+            (1660.0, true),
+            (m - width, true),        // exactly M on screen, on the left
+            (m - 1.0 - width, false), // M - 1 on screen: truly lost
+            (-width + 10.0, false),
+        ];
+        for (x, kept) in cases {
+            for reach in BOTH_REACHES {
+                let (now, today) = wide_clamp(x, 300.0, (width, height), WIDE_VM_AREA, reach);
+                let expected = if reach == WidePaletteReach::VisibleWidth && kept {
+                    (x, 300.0)
+                } else {
+                    today
+                };
+                assert_eq!(now, expected, "x {x} {reach:?}");
+            }
+        }
+        // Today's rule pulls every one whose rail is off screen back to the left edge.
+        assert_eq!(
+            wide_clamp(
+                -279.0,
+                300.0,
+                (width, height),
+                WIDE_VM_AREA,
+                WidePaletteReach::RailOnly
+            )
+            .0,
+            (0.0, 300.0)
+        );
+        assert_eq!(
+            wide_clamp(
+                -13.0,
+                300.0,
+                (width, height),
+                WIDE_VM_AREA,
+                WidePaletteReach::RailOnly
+            )
+            .0,
+            (0.0, 300.0)
+        );
+        // Exactly M and M - 1 showing, in the rule itself.
+        for reach in BOTH_REACHES {
+            let on = reach == WidePaletteReach::VisibleWidth;
+            assert_eq!(
+                WIDE_VM_AREA.contains_wide_palette_at_scale(m - width, 300.0, width, 1.0, reach),
+                on
+            );
+            assert!(!WIDE_VM_AREA.contains_wide_palette_at_scale(
+                m - 1.0 - width,
+                300.0,
+                width,
+                1.0,
+                reach
+            ));
+        }
+    }
+
+    #[test]
+    fn a_wide_palette_above_or_below_the_work_area_is_recovered_as_before() {
+        let size = (f64::from(WIDE_MAIN.0), f64::from(WIDE_MAIN.1));
+        // Its rows must be on the area as the rail rule asks: the top 22 px.
+        for (y, kept) in [(0.0, true), (-1.0, false), (959.0, true), (960.0, false)] {
+            for reach in BOTH_REACHES {
+                let (now, today) = wide_clamp(-279.0, y, size, WIDE_VM_AREA, reach);
+                let expected = if reach == WidePaletteReach::VisibleWidth && kept {
+                    (-279.0, y)
+                } else {
+                    today
+                };
+                assert_eq!(now, expected, "y {y} {reach:?}");
+            }
+        }
+        // Lost above or below: pulled onto the area at its left edge, as today.
+        assert_eq!(
+            wide_clamp(
+                -279.0,
+                -1.0,
+                size,
+                WIDE_VM_AREA,
+                WidePaletteReach::VisibleWidth
+            )
+            .0,
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            wide_clamp(
+                -279.0,
+                960.0,
+                size,
+                WIDE_VM_AREA,
+                WidePaletteReach::VisibleWidth
+            )
+            .0,
+            (0.0, 891.0)
+        );
+    }
+
+    #[test]
+    fn a_palette_that_fits_its_work_area_keeps_the_grip_rail_rule() {
+        // 1306 wide on 1680 fits: the rail decides, with the exception on or off.
+        for reach in BOTH_REACHES {
+            for x in [-200.0, -14.0, -13.0] {
+                let (now, today) = wide_clamp(x, 300.0, (1306.0, 60.0), WIDE_VM_AREA, reach);
+                assert_eq!(now, today);
+                assert_eq!(now, (0.0, 300.0));
+            }
+            assert_eq!(
+                wide_clamp(1660.0, 300.0, (1306.0, 60.0), WIDE_VM_AREA, reach).0,
+                (1660.0, 300.0)
+            );
+        }
+        // The same 1306-wide palette on a 1024-wide area is wider than it: the exception applies.
+        let narrow = ScreenRect::new(0.0, 0.0, 1024.0, 728.0);
+        let m = wide_palette_min_visible_width(1.0);
+        for (x, kept) in [
+            (-279.0, true),
+            (-13.0, true),
+            (m - 1306.0, true),
+            (m - 1.0 - 1306.0, false),
+        ] {
+            for reach in BOTH_REACHES {
+                let (now, today) = wide_clamp(x, 300.0, (1306.0, 60.0), narrow, reach);
+                let expected = if reach == WidePaletteReach::VisibleWidth && kept {
+                    (x, 300.0)
+                } else {
+                    today
+                };
+                assert_eq!(now, expected, "x {x} {reach:?}");
+            }
+        }
+        // Wider than one screen, then the screen grew (or the scale went down) so it fits: the
+        // rail rule again. Main's 1959 px on a 2560 px area at x = -279 moves to the edge.
+        let wide = ScreenRect::new(0.0, 0.0, 2560.0, 1400.0);
+        assert_eq!(
+            wide_clamp(
+                -279.0,
+                300.0,
+                (1959.0, 90.0),
+                wide,
+                WidePaletteReach::VisibleWidth
+            )
+            .0,
+            (0.0, 300.0)
+        );
+        // Exactly the area's width is not wider than it.
+        assert!(!WIDE_VM_AREA.contains_wide_palette_at_scale(
+            -13.0,
+            300.0,
+            1680.0,
+            1.0,
+            WidePaletteReach::VisibleWidth
+        ));
+    }
+
+    #[test]
+    fn a_wide_palette_is_judged_on_each_of_two_monitors() {
+        // A 1680-px monitor with a 1024-px one to its left.
+        let right_bounds = ScreenRect::new(0.0, 0.0, 1680.0, 1050.0);
+        let right = ScreenRect::new(0.0, 0.0, 1680.0, 981.0);
+        let left_bounds = ScreenRect::new(-1024.0, 0.0, 1024.0, 768.0);
+        let left = ScreenRect::new(-1024.0, 0.0, 1024.0, 728.0);
+        let monitors = [(right_bounds, right), (left_bounds, left)];
+        let width = f64::from(WIDE_MAIN.0);
+        let m = wide_palette_min_visible_width(1.0);
+        // Its origin off both monitors, M of it on the left one: that one explains it.
+        let far_left = ToolsetWindowPosition {
+            x: -1024.0 + m - width,
+            y: 300.0,
+        };
+        assert_eq!(
+            toolset_work_area_for_origin(
+                far_left,
+                width,
+                WidePaletteReach::VisibleWidth,
+                &monitors
+            ),
+            Some(left)
+        );
+        assert_eq!(
+            toolset_work_area_for_origin(far_left, width, WidePaletteReach::RailOnly, &monitors),
+            None
+        );
+        assert_eq!(
+            wide_clamp(
+                far_left.x,
+                300.0,
+                (width, 90.0),
+                left,
+                WidePaletteReach::VisibleWidth
+            )
+            .0,
+            (far_left.x, 300.0)
+        );
+        // One pixel less: lost, recovered on the primary as today.
+        let lost = ToolsetWindowPosition {
+            x: far_left.x - 1.0,
+            y: 300.0,
+        };
+        for reach in BOTH_REACHES {
+            assert_eq!(
+                toolset_work_area_for_origin(lost, width, reach, &monitors),
+                None
+            );
+        }
+        // In physical pixels (the content fit's other-monitor test and the restore's test).
+        let physical = |area: ScreenRect| tauri::PhysicalRect {
+            position: tauri::PhysicalPosition::new(area.x as i32, area.y as i32),
+            size: tauri::PhysicalSize::new(area.width as u32, area.height as u32),
+        };
+        let areas = [physical(right), physical(left)];
+        let reachable = |x: i32, reach| {
+            areas.iter().any(|area| {
+                toolset_reachable_in_physical_work_area((x, 300), width, 1.0, area, reach)
+            })
+        };
+        // Its rail is on the left monitor here, so the rail rule alone already holds.
+        assert!(reachable(-279, WidePaletteReach::RailOnly));
+        assert!(reachable(far_left.x as i32, WidePaletteReach::VisibleWidth));
+        assert!(!reachable(far_left.x as i32, WidePaletteReach::RailOnly));
+        assert!(!reachable(
+            far_left.x as i32 - 1,
+            WidePaletteReach::VisibleWidth
+        ));
+        // Off the right monitor's right edge with its rail off: the rail rule decides there.
+        assert!(!reachable(1667, WidePaletteReach::VisibleWidth));
+        assert!(reachable(1666, WidePaletteReach::RailOnly));
+    }
+
+    /// A Main toolbar content fit on the VM ([`plan_toolset_content_fit`]): the page's CSS size
+    /// 1306 x 60 and its physical size 1959 x 90 at GTK scale 1.
+    fn wide_main_fit(
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        origin: (i32, i32),
+        live: (u32, u32),
+        saved: Option<(i32, i32)>,
+        reach: WidePaletteReach,
+    ) -> ToolsetContentFit {
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let read = ContentFitMemory::take(memory, &label);
+        let fit = plan_toolset_content_fit(
+            origin,
+            saved.filter(|_| read.fitted),
+            read,
+            false,
+            live,
+            (1306.0, 60.0),
+            1.0,
+            WIDE_VM_AREA,
+            Some(tauri::PhysicalSize::new(WIDE_MAIN.0, WIDE_MAIN.1)),
+            refit_palette(&label, panel_window_frame::VisibleFrameEdges::NONE),
+            reach,
+            || None,
+        );
+        remember_toolset_content_fit(memory, &label, &fit, origin, live);
+        fit
+    }
+
+    #[test]
+    fn a_content_fit_keeps_a_toolbar_wider_than_the_work_area_where_it_was_dropped() {
+        let m = wide_palette_min_visible_width(1.0) as i32;
+        let width = WIDE_MAIN.0 as i32;
+        for (x, kept) in [
+            (-279, true),
+            (-200, true),
+            (-14, true),
+            (-13, true),
+            (0, true),
+            (300, true),
+            (1660, true),
+            (m - width, true),
+            (m - 1 - width, false),
+        ] {
+            for reach in BOTH_REACHES {
+                let mut memory = toolset_fit::ToolsetFitMemory::default();
+                let fit = wide_main_fit(&mut memory, (x, 300), WIDE_MAIN, None, reach);
+                let today = toolset_content_placement(
+                    (x, 300),
+                    (1306.0, 60.0),
+                    1.0,
+                    WIDE_VM_AREA,
+                    Some(tauri::PhysicalSize::new(WIDE_MAIN.0, WIDE_MAIN.1)),
+                    panel_window_frame::VisibleFrameEdges::NONE,
+                );
+                let expected = if reach == WidePaletteReach::VisibleWidth && kept {
+                    (x, 300)
+                } else {
+                    today.position
+                };
+                assert_eq!(fit.placement.position, expected, "x {x} {reach:?}");
+                assert_eq!(fit.placement.size, WIDE_MAIN);
+                assert_eq!(fit.kept_inside, None);
+            }
+        }
+        // Judged at the width the fit gives it, not the width it had: a 1306-px frame at -279
+        // (rail off, fits) that the fit widens to 1959 px keeps its place.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let fit = wide_main_fit(
+            &mut memory,
+            (-279, 300),
+            (1306, 60),
+            None,
+            WidePaletteReach::VisibleWidth,
+        );
+        assert_eq!(fit.placement.position, (-279, 300));
+        // Above the work area: lost, moved onto it as today.
+        let fit = wide_main_fit(
+            &mut memory,
+            (-279, -1),
+            WIDE_MAIN,
+            None,
+            WidePaletteReach::VisibleWidth,
+        );
+        assert_eq!(fit.placement.position, (0, 0));
+    }
+
+    /// The Main toolbar's first frame, in CSS px: what the toolbar registry gives it
+    /// (toolsets.ts `initialToolsetWindowSize`), read from palette-sizing.dom.test.ts, which checks
+    /// that function against the real registry. ensure_toolset_window builds the palette at it.
+    fn registry_main_frame() -> (f64, f64) {
+        let test = include_str!("../../src/window-manager/palette-sizing.dom.test.ts");
+        let call = test
+            .find("initialToolsetWindowSize(main, getToolsetItemGroups(main.id))")
+            .expect("the vitest computes Main's registry frame");
+        let rest = &test[call..];
+        let checked = &rest[rest
+            .find("expect(initial).toEqual({")
+            .expect("the vitest checks Main's registry frame")..];
+        let number = |key: &str| -> f64 {
+            let from = checked.find(key).expect("a registry dimension") + key.len();
+            checked[from..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|digits| digits.parse().ok())
+                .expect("a whole number of CSS px")
+        };
+        (number("width:"), number("height:"))
+    }
+
+    /// The pin frame ([`PalettePinFrame`]) on the VM at 150% (GTK scale 1) while the palette's
+    /// outer frame measures `size`.
+    fn wide_vm_pin_frame(size: (i32, i32)) -> PalettePinFrame {
+        PalettePinFrame {
+            size,
+            scale: 1.0,
+            monitor_areas: vec![tauri::PhysicalRect {
+                position: tauri::PhysicalPosition::new(0, 0),
+                size: tauri::PhysicalSize::new(1680, 981),
+            }],
+            work_areas: vec![palette_map_pin::WorkArea {
+                x: 0,
+                y: 0,
+                width: 1680,
+                height: 981,
+            }],
+        }
+    }
+
+    /// The relaunch on the VM up to the first content fit, as ensure_toolset_window and
+    /// resize_toolset_window run it, with the wide-palette setting `reach`: returns the pins, the
+    /// fit memory, the fit, the frame the palette was built with and the one the fit asked for.
+    fn relaunch_wide_main(
+        saved: (i32, i32),
+        reach: WidePaletteReach,
+        now: std::time::Instant,
+    ) -> (
+        palette_map_pin::MapPins,
+        toolset_fit::ToolsetFitMemory,
+        ToolsetContentFit,
+        (i32, i32),
+        (i32, i32),
+    ) {
+        relaunch_wide_main_fitted_at(saved, reach, now, now)
+    }
+
+    /// [`relaunch_wide_main`] with the first content fit at `fit_at`, which may come after the
+    /// creation pin has expired on a slow machine.
+    fn relaunch_wide_main_fitted_at(
+        saved: (i32, i32),
+        reach: WidePaletteReach,
+        now: std::time::Instant,
+        fit_at: std::time::Instant,
+    ) -> (
+        palette_map_pin::MapPins,
+        toolset_fit::ToolsetFitMemory,
+        ToolsetContentFit,
+        (i32, i32),
+        (i32, i32),
+    ) {
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let registry = registry_main_frame();
+        // Creation: built at the registry's frame, which fits the 1680-px area, so the grip-rail
+        // clamp moves the saved x = -279 to 0 and records the move as a creation fit.
+        let (created, _) = wide_clamp(
+            f64::from(saved.0),
+            f64::from(saved.1),
+            registry,
+            WIDE_VM_AREA,
+            reach,
+        );
+        assert_eq!(created, (0.0, f64::from(saved.1)));
+        let built = tauri::LogicalPosition::new(created.0, created.1).to_physical::<i32>(1.0);
+        let built = (built.x, built.y);
+        let built_size = tauri::LogicalSize::new(registry.0, registry.1).to_physical::<u32>(1.0);
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        record_creation_fit(
+            &mut memory,
+            &label,
+            built,
+            (built_size.width, built_size.height),
+            1.0,
+        );
+        let creation_frame = creation_pin_frame(registry, 1.0);
+        let mut pins = palette_map_pin::MapPins::default();
+        pins.pin(&label, built, Some(creation_frame), now);
+        // The first look after the map sees it at its creation spot: nothing to move back.
+        let mut looks = palette_map_pin::AfterMapLooks::default();
+        assert!(!pins.mapped_look(&label, built, &mut looks, now));
+        // The page's first content fit, from the frame the palette was built with.
+        let live = (built_size.width, built_size.height);
+        let fit = wide_main_fit(&mut memory, built, live, Some(saved), reach);
+        let fitted_outer = palette_map_pin::outer_size_for_inner(live, live, fit.placement.size);
+        // Only X11 (the wide-palette setting's platform here) records a fit with no live pin.
+        record_content_fit_in_pins(
+            &mut pins,
+            &label,
+            built,
+            &fit.placement,
+            Some(live),
+            live,
+            reach == WidePaletteReach::VisibleWidth,
+            fit_at,
+        );
+        (pins, memory, fit, creation_frame, fitted_outer)
+    }
+
+    /// One Moved event of the relaunched Main toolbar, at `position` while its frame measures
+    /// `size`, as the toolset event handler takes it on Linux: the map pin first
+    /// (palette_moved_by_map), then the fit memory. Returns the pin's decision and the position
+    /// saved, if any.
+    fn relaunch_moved(
+        pins: &mut palette_map_pin::MapPins,
+        memory: &mut toolset_fit::ToolsetFitMemory,
+        position: (i32, i32),
+        size: (i32, i32),
+        now: std::time::Instant,
+    ) -> (palette_map_pin::MovedDecision, Option<(i32, i32)>) {
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let decision = wide_vm_pin_frame(size)
+            .judge_with(WidePaletteReach::VisibleWidth, |layout| {
+                pins.moved(&label, position, layout, now)
+            });
+        let saved = (!decision.withholds_save()
+            && memory.moved(&label, position) != toolset_fit::FitEventDecision::Skip)
+            .then_some(position);
+        (decision, saved)
+    }
+
+    #[test]
+    fn a_relaunch_keeps_a_wide_toolbars_saved_spot_until_its_content_fit_gives_its_real_width() {
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
+        let saved = (-279, 300);
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+
+        // macOS and Windows (rail only): the fit leaves it at the left edge, still a fit.
+        let (_, memory, fit, _, _) = relaunch_wide_main(saved, WidePaletteReach::RailOnly, start);
+        assert_eq!(fit.source, saved);
+        assert_eq!(fit.placement.position, (0, 300));
+        assert!(memory.is_fitted(&label));
+
+        // Linux: the first content fit returns it to the saved spot at its real width (B9) and the
+        // fit memory is done; GTK has not acknowledged the new frame yet.
+        let relaunch = || relaunch_wide_main(saved, WidePaletteReach::VisibleWidth, start);
+        let (_, memory, fit, created, real) = relaunch();
+        assert_eq!(fit.source, saved);
+        assert_eq!(fit.placement.position, saved);
+        assert!(!memory.is_fitted(&label));
+        assert_eq!(real, (WIDE_MAIN.0 as i32, WIDE_MAIN.1 as i32));
+        // Built at the registry's frame: it fits the area, which is why creation moved it.
+        assert!(created.0 < 1680);
+        let edge = (0, 300);
+
+        // Move before resize: the creation spot, still reported at the creation width (where it is
+        // also the clamp of -279 at that width, whose rail is off screen), then the saved spot,
+        // then KWin pushing the real frame to 0 once the width has arrived.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(10)),
+            (Superseded, None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, created, ms(20)),
+            (AtPin, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(30)),
+            (Superseded, None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(40)),
+            (Reassert(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(50)),
+            (AtPin, Some(saved))
+        );
+
+        // Resize before move: the creation spot reported at the real width is KWin's push of the
+        // saved spot, moved back; then the move lands.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(10)),
+            (Reassert(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(20)),
+            (AtPin, Some(saved))
+        );
+
+        // Both in one configure, then KWin pushing it to 0: moved back, and a stale report at the
+        // creation width after the width was seen is judged as usual (moved back, not saved).
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(10)),
+            (AtPin, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(20)),
+            (Reassert(saved), None)
+        );
+
+        // No event at all: a look at the frame still at the creation spot sends no move back, and
+        // a hide or close keeps the saved spot.
+        let (mut pins, mut memory, ..) = relaunch();
+        let frame = wide_vm_pin_frame(created);
+        let (due, kept) = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            (
+                pins.correction_due(&label, edge, layout, ms(100)),
+                pins.position_to_keep(&label, Some(edge), Some(layout), ms(100)),
+            )
+        });
+        assert_eq!(due, None);
+        assert_eq!(kept, Some(saved));
+        // A stale report long after, but before the width wait is over, is still held back.
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(2_900)),
+            (Superseded, None)
+        );
+
+        // A move the user really makes meanwhile, at the creation width, is saved.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, (500, 300), created, ms(10)),
+            (Moved, Some((500, 300)))
+        );
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, (0, 420), created, ms(10)),
+            (Moved, Some((0, 420)))
+        );
+
+        // A window manager that never grants the width holds back the creation spot only for the
+        // wait: a later report there is judged as usual, so a move there is the user's again.
+        let (mut pins, mut memory, ..) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(3_001)),
+            (Unreachable(saved), Some(edge))
+        );
+
+        // Then the next content fit, from the saved spot, keeps it there.
+        let mut memory = toolset_fit::ToolsetFitMemory::default();
+        let next = wide_main_fit(
+            &mut memory,
+            saved,
+            WIDE_MAIN,
+            Some(saved),
+            WidePaletteReach::VisibleWidth,
+        );
+        assert_eq!(next.placement.position, saved);
+    }
+
+    #[test]
+    fn a_content_fit_after_the_creation_pin_expired_keeps_the_saved_spot_of_a_wide_toolbar() {
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
+        let saved = (-279, 300);
+        let edge = (0, 300);
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        // A slow machine: the first content fit comes 5.5 s after creation, when the 5-s creation
+        // pin has expired, and moves Main back to its saved spot at its real width.
+        let relaunch = |fit_at: u64| {
+            relaunch_wide_main_fitted_at(saved, WidePaletteReach::VisibleWidth, start, ms(fit_at))
+        };
+        let (mut pins, mut memory, fit, created, real) = relaunch(5_500);
+        assert_eq!(fit.placement.position, saved);
+        assert!(!memory.is_fitted(&label));
+        assert_eq!(pins.target(&label, ms(5_500)), None);
+
+        // A late report of the creation frame at its spot, then KWin pushing the real frame to 0,
+        // then the push reported again, at once and much later: none is saved.
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(6_000)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(60_000)),
+            (LateClamp(saved), None)
+        );
+        // Nothing was started that would move it back: it stays at 0 for the session.
+        assert_eq!(pins.target(&label, ms(60_000)), None);
+        let frame = wide_vm_pin_frame(real);
+        let due = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.correction_due(&label, edge, layout, ms(60_000))
+        });
+        assert_eq!(due, None);
+        // A hide (a dialog, or the close) keeps the saved spot, and a reopen starts from it.
+        assert!(pins.keeps_position(&label, ms(60_000)));
+        let kept = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.position_to_keep(&label, Some(edge), Some(layout), ms(60_000))
+        });
+        assert_eq!(kept, Some(saved));
+        pins.close(&label, kept);
+        let reopened = frame.judge_with(WidePaletteReach::VisibleWidth, |layout| {
+            pins.take_closed_pin(&label, Some(edge), layout)
+        });
+        assert_eq!(reopened.map(|closed| closed.position), Some(saved));
+
+        // The push first, then the late report of the creation frame.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        // The move landing where the fit put it is saved as usual.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(5_600)),
+            (Unpinned, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+            (LateClamp(saved), None)
+        );
+
+        // With the expired pin's record already gone, the fit makes one.
+        let (mut pins, mut memory, ..) = relaunch(20_000);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(20_100)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(20_100)),
+            (LateClamp(saved), None)
+        );
+
+        // The user's moves are saved: anywhere else, by the window manager (a keyboard move) ...
+        for to in [(500, 300), (0, 420), (-100, 300)] {
+            let (mut pins, mut memory, ..) = relaunch(5_500);
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, to, real, ms(5_600)),
+                (Unpinned, Some(to))
+            );
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_700)),
+                (Unpinned, Some(edge))
+            );
+        }
+        // ... or a grip or gap drag (window_drag::start), even one that ends at 0, before or after
+        // the push was held.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        pins.forget(&label);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (Unpinned, Some(edge))
+        );
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        pins.forget(&label);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(9_000)),
+            (Unpinned, Some(edge))
+        );
+
+        // A window manager that never grants the width: the late report of the creation frame is
+        // held back only for the memory after the fit, then judged as before.
+        let (mut pins, mut memory, ..) = relaunch(5_500);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(15_500)),
+            (Unpinned, Some(edge))
+        );
+    }
+
+    #[test]
+    fn a_late_content_fit_keeps_the_saved_spot_through_the_push_after_its_move_lands() {
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
+        let saved = (-279, 300);
+        let edge = (0, 300);
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let relaunch = || {
+            relaunch_wide_main_fitted_at(saved, WidePaletteReach::VisibleWidth, start, ms(5_500))
+        };
+        // The frame at its real width is reported at 0 first (the resize lands before the move),
+        // then the move lands at the saved spot, then KWin pushes the frame back to 0.
+        let pushed_after_the_move = || {
+            let (mut pins, mut memory, _, _, real) = relaunch();
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+                (LateClamp(saved), None)
+            );
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, saved, real, ms(5_700)),
+                (Unpinned, Some(saved))
+            );
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_800)),
+                (LateClamp(saved), None)
+            );
+            (pins, memory, real)
+        };
+        let (mut pins, mut memory, real) = pushed_after_the_move();
+        // Held with no time limit, as any late clamp; nothing moves it back.
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(60_000)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(pins.target(&label, ms(60_000)), None);
+        // The user's move afterwards is saved, and so is a drag that ends at 0.
+        let (mut pins, mut memory, real) = pushed_after_the_move();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, (400, 300), real, ms(6_000)),
+            (Unpinned, Some((400, 300)))
+        );
+        let (mut pins, mut memory, real) = pushed_after_the_move();
+        pins.forget(&label);
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(6_000)),
+            (Unpinned, Some(edge))
+        );
+
+        // Past the fit's memory (15.5 s) the record is not extended: the landing move ends it and
+        // the next push is saved. A push already held stays held.
+        let (mut pins, mut memory, _, _, real) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(16_000)),
+            (LateClamp(saved), None)
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(16_100)),
+            (Unpinned, Some(saved))
+        );
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, real, ms(16_200)),
+            (Unpinned, Some(edge))
+        );
+        // With nothing held, nothing is withheld past the memory.
+        let (mut pins, mut memory, _, created, real) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, saved, real, ms(5_600)),
+            (Unpinned, Some(saved))
+        );
+        assert!(!pins.keeps_position(&label, ms(15_500)));
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(15_500)),
+            (Unpinned, Some(edge))
+        );
+    }
+
+    #[test]
+    fn a_hide_after_a_late_content_fit_keeps_the_saved_spot_before_the_real_width_is_reported() {
+        use palette_map_pin::MovedDecision::*;
+        use std::time::Duration;
+        let saved = (-279, 300);
+        let edge = (0, 300);
+        let start = std::time::Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let label = toolset_window_label(MAIN_TOOLSET_ID);
+        let reach = WidePaletteReach::VisibleWidth;
+        let relaunch = || relaunch_wide_main_fitted_at(saved, reach, start, ms(5_500));
+        // The fit, a stale report of the creation frame at 0, then a hide (a dialog, or the close)
+        // before any report at the real width: the saved spot is kept, whichever frame is read.
+        let (mut pins, mut memory, _, created, real) = relaunch();
+        assert_eq!(
+            relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+            (LateClamp(saved), None)
+        );
+        let now = ms(5_700);
+        assert!(pins.keeps_position(&label, now));
+        for size in [created, real] {
+            let kept = wide_vm_pin_frame(size).judge_with(reach, |layout| {
+                pins.position_to_keep(&label, Some(edge), Some(layout), now)
+            });
+            assert_eq!(kept, Some(saved));
+        }
+        assert_eq!(
+            pins.position_to_keep(&label, Some(edge), None, now),
+            Some(saved)
+        );
+        assert_eq!(pins.position_to_keep(&label, None, None, now), Some(saved));
+        // A frame anywhere else is a move whose Moved event has yet to run: it wins.
+        let kept = wide_vm_pin_frame(real).judge_with(reach, |layout| {
+            pins.position_to_keep(&label, Some((400, 300)), Some(layout), now)
+        });
+        assert_eq!(kept, Some((400, 300)));
+        // The close keeps the saved spot, and a reopen of the hidden window still at 0 starts
+        // from it, whichever frame it has.
+        for size in [created, real] {
+            let (mut pins, mut memory, ..) = relaunch();
+            assert_eq!(
+                relaunch_moved(&mut pins, &mut memory, edge, created, ms(5_600)),
+                (LateClamp(saved), None)
+            );
+            assert!(pins.keeps_position(&label, now));
+            pins.close(&label, Some(saved));
+            let reopened = wide_vm_pin_frame(size).judge_with(reach, |layout| {
+                pins.take_closed_pin(&label, Some(edge), layout)
+            });
+            assert_eq!(reopened.map(|closed| closed.position), Some(saved));
+        }
+        // Nothing was started that would move it.
+        assert_eq!(pins.target(&label, now), None);
+        // Once the fit's memory has ended, the live frame is kept as before.
+        let later = ms(15_500);
+        assert!(!pins.keeps_position(&label, later));
+        let kept = wide_vm_pin_frame(created).judge_with(reach, |layout| {
+            pins.position_to_keep(&label, Some(edge), Some(layout), later)
+        });
+        assert_eq!(kept, Some(edge));
+    }
+
+    #[test]
+    fn the_map_pin_judges_a_wide_palette_by_the_same_rule() {
+        let frame = |size: (i32, i32)| PalettePinFrame {
+            size,
+            scale: 1.0,
+            monitor_areas: vec![tauri::PhysicalRect {
+                position: tauri::PhysicalPosition::new(0, 0),
+                size: tauri::PhysicalSize::new(1680, 981),
+            }],
+            work_areas: vec![palette_map_pin::WorkArea {
+                x: 0,
+                y: 0,
+                width: 1680,
+                height: 981,
+            }],
+        };
+        let main = frame((1959, 90));
+        let m = wide_palette_min_visible_width(1.0) as i32;
+        for reach in BOTH_REACHES {
+            let on = reach == WidePaletteReach::VisibleWidth;
+            assert_eq!(main.reachable_with((-279, 300), reach), on);
+            assert_eq!(main.reachable_with((m - 1959, 300), reach), on);
+            assert!(!main.reachable_with((m - 1 - 1959, 300), reach));
+            assert!(main.reachable_with((0, 300), reach));
+            assert!(!main.reachable_with((-279, -1), reach));
+            // A palette that fits: the rail alone.
+            assert!(!frame((1306, 60)).reachable_with((-13, 300), reach));
+        }
+        // The live judge uses this platform's setting.
+        assert_eq!(
+            main.judge(|layout| (layout.title_reachable)((-279, 300))),
+            WidePaletteReach::current() == WidePaletteReach::VisibleWidth
+        );
+    }
+
+    #[test]
+    fn a_resizable_inspector_chooses_its_monitor_by_its_grip_rail_alone() {
+        // A 1100-pt inspector at (960, 850): below the 1280 x 800 primary and left of the 900 x
+        // 1440 secondary at x = 1280, on neither monitor's bounds and with its rail on neither.
+        let primary = ScreenRect::new(0.0, 0.0, 1280.0, 800.0);
+        let secondary = ScreenRect::new(1280.0, 0.0, 900.0, 1440.0);
+        let monitors = [(primary, primary), (secondary, secondary)];
+        let position = ToolsetWindowPosition { x: 960.0, y: 850.0 };
+        for reach in BOTH_REACHES {
+            // No monitor found, so clamp_toolset_frame falls back to the primary, as before the
+            // wide-palette exception.
+            assert_eq!(
+                toolset_work_area_for_origin(
+                    position,
+                    1100.0,
+                    toolset_monitor_choice_reach(true, reach),
+                    &monitors
+                ),
+                None,
+                "{reach:?}"
+            );
+        }
+        // A fixed palette as wide is judged by the exception on Linux: 780 pt of it lie on the
+        // narrower secondary.
+        assert_eq!(
+            toolset_work_area_for_origin(
+                position,
+                1100.0,
+                toolset_monitor_choice_reach(false, WidePaletteReach::VisibleWidth),
+                &monitors
+            ),
+            Some(secondary)
+        );
+        assert_eq!(
+            toolset_monitor_choice_reach(false, WidePaletteReach::RailOnly),
+            WidePaletteReach::RailOnly
+        );
+    }
+
+    #[test]
+    fn the_wide_palette_setting_is_on_for_linux_only() {
+        assert_eq!(
+            WidePaletteReach::for_platform(ContentFitPlatform::Linux),
+            WidePaletteReach::VisibleWidth
+        );
+        assert_eq!(
+            WidePaletteReach::for_platform(ContentFitPlatform::MacOs),
+            WidePaletteReach::RailOnly
+        );
+        assert_eq!(
+            WidePaletteReach::for_platform(ContentFitPlatform::Windows),
+            WidePaletteReach::RailOnly
+        );
+        assert_eq!(
+            WidePaletteReach::current(),
+            WidePaletteReach::for_platform(ContentFitPlatform::current())
+        );
     }
 
     #[test]
@@ -15811,81 +19373,6 @@ mod tests {
         assert!(rects_overlap((0, 0, 100, 100), (50, 50, 150, 150)));
         assert!(!rects_overlap((0, 0, 100, 100), (100, 0, 200, 100)));
         assert!(!rects_overlap((0, 0, 100, 100), (200, 200, 300, 300)));
-    }
-
-    #[test]
-    fn global_logical_points_convert_with_their_monitors_scale() {
-        // 150% laptop at the origin (logical 0..1920); 100% display to its right from physical
-        // x = 2880 (logical 2880..4800). The logical frames do not overlap.
-        let disjoint = [
-            MonitorFrame {
-                x: 0.0,
-                y: 0.0,
-                width: 2880.0,
-                height: 1800.0,
-                scale: 1.5,
-            },
-            MonitorFrame {
-                x: 2880.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-                scale: 1.0,
-            },
-        ];
-        // The window's own scale does not matter once only one monitor contains the point.
-        assert_eq!(
-            global_logical_to_physical(&disjoint, 1000.0, 100.0, 1.0),
-            (1500.0, 150.0)
-        );
-        assert_eq!(
-            global_logical_to_physical(&disjoint, 3000.0, 100.0, 1.5),
-            (3000.0, 100.0)
-        );
-
-        // 100% primary at the origin; 200% display to its right from physical x = 1920, whose
-        // logical frame (960..2880) overlaps the primary's (0..1920).
-        let monitors = [
-            MonitorFrame {
-                x: 0.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-                scale: 1.0,
-            },
-            MonitorFrame {
-                x: 1920.0,
-                y: 0.0,
-                width: 3840.0,
-                height: 2160.0,
-                scale: 2.0,
-            },
-        ];
-        // Inside the overlap the moving window's own display wins: a palette at physical
-        // x = 2400 on the 200% display reports logical 1200 and must stay there...
-        assert_eq!(
-            global_logical_to_physical(&monitors, 1200.0, 100.0, 2.0),
-            (2400.0, 200.0)
-        );
-        // ...while a window on the primary at logical 1200 stays on the primary.
-        assert_eq!(
-            global_logical_to_physical(&monitors, 1200.0, 100.0, 1.0),
-            (1200.0, 100.0)
-        );
-        // Outside the overlap only one monitor contains the point, whatever the window's scale.
-        assert_eq!(
-            global_logical_to_physical(&monitors, 500.0, 100.0, 2.0),
-            (500.0, 100.0)
-        );
-        assert_eq!(
-            global_logical_to_physical(&monitors, 2400.0, 100.0, 1.0),
-            (4800.0, 200.0)
-        );
-        // Off every monitor: the fallback scale.
-        assert_eq!(
-            global_logical_to_physical(&monitors, -50.0, -50.0, 1.5),
-            (-75.0, -75.0)
-        );
     }
 
     #[test]
@@ -17819,7 +21306,14 @@ mod tests {
         let area = ScreenRect::new(0.0, 24.0, 950.0, 636.0);
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((160.0 * scale) as i32, (104.0 * scale) as i32);
-            let fit = toolset_content_placement(origin, (60.0, 54.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (60.0, 54.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.position, origin);
             assert_eq!(fit.size, ((60.0 * scale) as u32, (54.0 * scale) as u32));
         }
@@ -17834,48 +21328,40 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let physical = |(x, y): (f64, f64)| ((x * scale) as i32, (y * scale) as i32);
             let origin = physical((88.0, 154.0));
-            let fit = toolset_content_placement(origin, (1311.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1311.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             let size = ((1311.0 * scale).ceil() as u32, (85.0 * scale).ceil() as u32);
             assert_eq!(fit.size, size);
             assert_eq!(fit.position, origin);
             // About 1400 px, the Main toolbar with the zoom widget: still its natural width.
-            let fit = toolset_content_placement(origin, (1400.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1400.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, ((1400.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
             // A palette that fits keeps its frame on every platform.
-            let fit = toolset_content_placement(origin, (1180.0, 85.0), scale, area, None);
+            let fit = toolset_content_placement(
+                origin,
+                (1180.0, 85.0),
+                scale,
+                area,
+                None,
+                panel_window_frame::VisibleFrameEdges::NONE,
+            );
             assert_eq!(fit.size, ((1180.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
         }
-    }
-
-    #[test]
-    fn content_fit_extents_round_up_to_cover_the_content() {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
-            for logical in 1..=2000 {
-                let logical = f64::from(logical);
-                let physical = physical_extent_covering(logical, scale);
-                // Never short of the content, and never a whole pixel over it.
-                assert!(
-                    f64::from(physical) / scale + 1e-9 >= logical,
-                    "{logical} at {scale}"
-                );
-                assert!(
-                    f64::from(physical) < logical * scale + 1.0,
-                    "{logical} at {scale}"
-                );
-            }
-        }
-        // 81 CSS px at 1.25 is 101.25 px: nearest gives 101 (80.8 CSS px), covering gives 102.
-        assert_eq!(physical_extent_covering(81.0, 1.25), 102);
-        // A product a hair under a whole number is not pushed up a pixel.
-        assert_eq!(physical_extent_covering(1243.0 + 1.0 / 3.0, 1.5), 1865);
-        assert_eq!(physical_extent_covering(0.0, 1.5), 0);
-        assert_eq!(physical_extent_covering(f64::NAN, 1.5), 0);
-        // GTK units: 1966 px at GTK scale 3 needs 656 units (655 would cover only 1965 px).
-        assert_eq!(logical_extent_covering(1966, 3.0), 656);
-        assert_eq!(logical_extent_covering(1966, 2.0), 983);
-        assert_eq!(logical_extent_covering(1967, 1.0), 1967);
     }
 
     #[test]
@@ -18755,19 +22241,23 @@ mod tests {
             .pointer("/permissions")
             .and_then(serde_json::Value::as_array)
             .expect("default capability should declare permissions");
+        let granted = |expected: &str| {
+            permissions.iter().any(|permission| {
+                permission
+                    .as_str()
+                    .is_some_and(|permission| permission == expected)
+            })
+        };
 
-        for expected_permission in [
+        expect_true(granted("allow-engine3d-status"));
+        for removed in [
             "allow-engine3d-sidecar-status",
             "allow-engine3d-sidecar-start-session",
             "allow-engine3d-sidecar-send-session",
             "allow-engine3d-sidecar-poll-session",
             "allow-engine3d-sidecar-stop-session",
         ] {
-            expect_true(permissions.iter().any(|permission| {
-                permission
-                    .as_str()
-                    .is_some_and(|permission| permission == expected_permission)
-            }));
+            expect_false(granted(removed));
         }
         expect_false(permissions.iter().any(|permission| {
             permission
@@ -18851,25 +22341,6 @@ mod tests {
     }
 
     #[test]
-    fn bundle_config_declares_target_triple_sidecar_basename() {
-        let config = include_str!("../tauri.conf.json");
-        let parsed: serde_json::Value =
-            serde_json::from_str(config).expect("tauri config should parse");
-        let external_bins = parsed
-            .pointer("/bundle/externalBin")
-            .and_then(serde_json::Value::as_array)
-            .expect("bundle.externalBin should exist");
-
-        expect_true(external_bins.iter().any(|entry| {
-            entry
-                .as_str()
-                .is_some_and(|entry| entry == "binaries/avogadro3d-sidecar")
-        }));
-        expect_true(engine3d_bundled_binary_name().starts_with(ENGINE3D_SIDECAR_BASENAME));
-        expect_true(engine3d_bundled_binary_name().contains(engine3d_target_triple()));
-    }
-
-    #[test]
     fn open_document_rejects_oversized_file() {
         let path =
             std::env::temp_dir().join(format!("chemdraft-open-oversized-{}", std::process::id()));
@@ -18918,33 +22389,6 @@ mod tests {
     fn structure_menu_commands_are_routed() {
         expect_true(is_routed_menu_command("structure.cleanup2d"));
         expect_true(is_routed_menu_command("structure.openInteractive3d"));
-    }
-
-    #[test]
-    fn interactive3d_menu_item_is_omitted_without_a_runnable_sidecar() {
-        // Built only when the sidecar can run: never a permanently disabled item (AGENTS.md §10).
-        let source = include_str!("lib.rs");
-        let structure = source
-            .split("let structure_menu = Submenu::with_id_and_items(")
-            .nth(1)
-            .unwrap()
-            .split("let structure_plugin_items")
-            .next()
-            .unwrap();
-        let gated = structure
-            .split("if interactive3d_menu_item_shown() {")
-            .nth(1)
-            .expect("the Interactive 3D item is gated on the sidecar");
-        assert!(gated.contains("STRUCTURE_INTERACTIVE3D_COMMAND_ID,"));
-        assert_eq!(
-            structure
-                .matches("STRUCTURE_INTERACTIVE3D_COMMAND_ID")
-                .count(),
-            1
-        );
-        assert!(!structure.contains("\"structure.openInteractive3d\""));
-        let status = engine3d_sidecar_status_from(Some("/definitely/not/a/sidecar".to_owned()));
-        assert_eq!(status.available, status.source != "missing");
     }
 
     #[test]
@@ -19007,6 +22451,29 @@ mod tests {
         // A frame ChemDraft fitted earlier still recovers.
         expect_true(restore_refits_toolset(false, true, || true));
         expect_true(toolset_is_resizable("core.molecularInspector"));
+    }
+
+    #[test]
+    fn a_linux_palette_returns_to_its_pre_hide_frame_after_a_dialog() {
+        // With the Linux decision folded in, a fitted palette whose title is reachable keeps its
+        // frame; macOS and Windows still re-place it (restore_keeps_hidden_frame is false there).
+        for linux in [false, true] {
+            let keep = restore_keeps_hidden_frame(linux, false, Some((0, 150)));
+            expect_eq(!linux, restore_refits_toolset(false, !keep, || true));
+            expect_true(restore_refits_toolset(false, !keep, || false));
+        }
+    }
+
+    #[test]
+    fn only_linux_fixed_palettes_with_a_known_pre_hide_position_keep_it() {
+        let hidden = Some((0, 150));
+        expect_true(restore_keeps_hidden_frame(true, false, hidden));
+        // Inspectors are fitted whole on restore, on every platform.
+        expect_false(restore_keeps_hidden_frame(true, true, hidden));
+        // No frame recorded before the hide: nothing to keep.
+        expect_false(restore_keeps_hidden_frame(true, false, None));
+        // macOS and Windows are unchanged.
+        expect_false(restore_keeps_hidden_frame(false, false, hidden));
     }
 
     #[test]
@@ -19135,6 +22602,97 @@ mod tests {
     }
 
     #[test]
+    fn linux_x11_tooltips_stack_above_their_palette_like_flyouts() {
+        let open = ["main", "toolset-core-main", "toolset-plugin-my-tools"];
+        let exists = |label: &str| open.contains(&label);
+        expect_eq(
+            "toolset-core-main",
+            &toolset_tooltip_owner_label(Some("core.main"), exists),
+        );
+        expect_eq(
+            "toolset-plugin-my-tools",
+            &toolset_tooltip_owner_label(Some("plugin.my_tools"), exists),
+        );
+        // A gone palette, or a reveal that names none, falls back to the document window.
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_tooltip_owner_label(Some("core.arrows"), exists),
+        );
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_tooltip_owner_label(None, exists),
+        );
+
+        // Wiring: X11/XWayland only, owner then show then raise, all best-effort, no activation.
+        let source = include_str!("lib.rs");
+        let start = source.find("fn show_toolset_tooltip_window(").unwrap();
+        let show = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let gate = show
+            .find("let x11_stacking = utility_window::map_replaces_position(&app);")
+            .unwrap();
+        let parent = show
+            .find("utility_window::set_transient_owner(&window, &owner)")
+            .unwrap();
+        let shown = show.find("window.show()").unwrap();
+        let raise = show
+            .find("utility_window::raise_after_queued_show(&window, current)")
+            .unwrap();
+        expect_true(gate < parent && parent < shown && shown < raise);
+        for call in [parent, raise] {
+            let before = &show[..call];
+            let block = before.rfind("#[cfg(target_os = \"linux\")]\n    if x11_stacking {");
+            expect_true(block.is_some_and(|block| !before[block..].contains("\n    }\n")));
+        }
+        expect_true(show[..parent].rfind("if let Err(error) =").unwrap() > gate);
+        expect_true(show[..raise].rfind("if let Err(error) =").unwrap() > shown);
+        // The raise is for this reveal only, and never while a dialog suspends the palettes.
+        let current = &show[show.find("let current = move ||").unwrap()..raise];
+        expect_true(current.contains("TOOLSET_TOOLTIP_REVEALS.load(Ordering::SeqCst) == reveal"));
+        expect_true(current.contains("!utility_windows_suspended()"));
+        expect_true(
+            show.find("TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst)")
+                .unwrap()
+                < raise,
+        );
+        for activation in ["present", "set_focus", "request_user_attention"] {
+            expect_false(show.contains(activation));
+        }
+        // Every hide invalidates a raise still queued for the last reveal.
+        let start = source.find("fn hide_toolset_tooltip<R: Runtime>(").unwrap();
+        let hide = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        expect_true(
+            hide.find("TOOLSET_TOOLTIP_REVEALS.fetch_add(1, Ordering::SeqCst)")
+                .unwrap()
+                < hide.find("window.hide()").unwrap(),
+        );
+        // The raise waits for Tao's queued map and skips a hidden or replaced tooltip.
+        let utility = include_str!("utility_window.rs");
+        let start = utility
+            .find("pub(super) fn raise_after_queued_show<R: Runtime>(")
+            .unwrap();
+        let queued = &utility[start..start + utility[start..].find("\n}\n").unwrap()];
+        let idle = queued.find("gtk::glib::idle_add_local_once(").unwrap();
+        let checks = queued
+            .find("if !still_current() || !target.is_visible().unwrap_or(false) {")
+            .unwrap();
+        let raised = queued.find("raise(&target)").unwrap();
+        expect_true(idle < checks && checks < raised);
+        // A destroyed palette takes the tooltip it owns down with it (hidden, not destroyed).
+        let handler = &source[source
+            .find("// A destroyed palette's pin must not outlive it")
+            .unwrap()..];
+        let handler = &handler[..handler.find("if utility_windows_suspended()").unwrap()];
+        let gate = handler
+            .find("#[cfg(target_os = \"linux\")]\n                if utility_window::map_replaces_position(app) {")
+            .unwrap();
+        let owned = handler
+            .find("let owns_tooltip = toolset_tooltip_owned_by(")
+            .unwrap();
+        expect_true(gate < owned);
+        expect_true(owned < handler.find("hide_toolset_tooltip(app)").unwrap());
+    }
+
+    #[test]
     fn a_hidden_tooltip_is_not_restored_when_a_dialog_ends() {
         let mut state = utility_suspension::UtilitySuspension::default();
         state.begin(
@@ -19231,99 +22789,6 @@ mod tests {
     }
 
     #[test]
-    fn engine3d_sidecar_status_tracks_env_override_without_running_shell() {
-        // Windows accepts only a real PE image as the sidecar (see is_runnable_sidecar); the running
-        // test binary is one, and it is never written or removed here.
-        #[cfg(windows)]
-        let (path, owned) = (std::env::current_exe().expect("test executable"), false);
-        #[cfg(not(windows))]
-        let (path, owned) = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let path = std::env::temp_dir()
-                .join(format!("chemdraft-engine3d-status-{}", std::process::id()));
-            fs::write(&path, "").expect("fixture should write");
-            // A file its owner cannot execute is never the sidecar: the override is skipped (the
-            // bundled sidecar or "missing" decides) rather than winning and failing every session.
-            // Root may execute a file with any execute bit set (access(2)), so 0o055 only below it.
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let root = unsafe { libc::geteuid() } == 0;
-            for mode in [0o644, 0o600, 0o055] {
-                if mode == 0o055 && root {
-                    continue;
-                }
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
-                expect_true(!is_runnable_sidecar(&path));
-                let status = engine3d_sidecar_status_from(Some(path.to_string_lossy().to_string()));
-                expect_true(status.source != "environment");
-                expect_true(status.resolved_path != Some(path.to_string_lossy().to_string()));
-            }
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            (path, true)
-        };
-
-        let status = engine3d_sidecar_status_from(Some(path.to_string_lossy().to_string()));
-
-        expect_true(status.available);
-        expect_eq("environment", status.source.as_str());
-        expect_eq(ENGINE3D_PROTOCOL_VERSION, status.protocol_version);
-        expect_eq(
-            Some(path.to_string_lossy().to_string()),
-            status.resolved_path,
-        );
-
-        if owned {
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    #[test]
-    fn engine3d_sidecar_status_names_the_source_it_resolved() {
-        let dir =
-            std::env::temp_dir().join(format!("chemdraft-engine3d-source-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("fixture dir");
-        let missing_override = Some(dir.join("no-such-sidecar").to_string_lossy().to_string());
-
-        // An override that cannot run, and nothing bundled: missing.
-        let status = engine3d_sidecar_status_in(missing_override.clone(), Some(&dir));
-        expect_eq("missing", status.source.as_str());
-        expect_true(!status.available);
-        expect_eq(None, status.resolved_path);
-
-        // The same override beside a runnable bundled sidecar: the bundle is chosen, and the
-        // status says so rather than "environment".
-        #[cfg(windows)]
-        let bundled = {
-            // The smallest file is_pe_image accepts: MZ, e_lfanew = 0x40, then PE\0\0.
-            let mut image = vec![0u8; 0x44];
-            image[..2].copy_from_slice(b"MZ");
-            image[0x3c] = 0x40;
-            image[0x40..].copy_from_slice(b"PE\0\0");
-            let path = dir.join("avogadro3d-sidecar.exe");
-            fs::write(&path, image).expect("fixture should write");
-            path
-        };
-        #[cfg(not(windows))]
-        let bundled = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let path = dir.join("avogadro3d-sidecar");
-            fs::write(&path, "#!/bin/sh\n").expect("fixture should write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        let status = engine3d_sidecar_status_in(missing_override, Some(&dir));
-        expect_eq("bundled", status.source.as_str());
-        expect_true(status.available);
-        expect_eq(
-            Some(bundled.to_string_lossy().to_string()),
-            status.resolved_path,
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn engine3d_log_is_opt_in_with_exactly_one() {
         expect_true(engine3d_log_flag_enabled(Some("1")));
         expect_true(engine3d_log_flag_enabled(Some(" 1\n")));
@@ -19331,256 +22796,6 @@ mod tests {
         expect_true(!engine3d_log_flag_enabled(Some("")));
         expect_true(!engine3d_log_flag_enabled(Some("0")));
         expect_true(!engine3d_log_flag_enabled(Some("true")));
-    }
-
-    #[test]
-    fn engine3d_log_summarizes_protocol_lines_without_payloads() {
-        expect_eq(
-            "beginDrag (engine3d-4)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"type\":\"beginDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\"}",
-            ),
-        );
-        expect_eq(
-            "response ok (engine3d-4)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":true}",
-            ),
-        );
-        expect_eq(
-            "response failed: Unknown dragged atom id. (engine3d-5)".to_string(),
-            engine3d_protocol_line_summary(
-                "{\"protocolVersion\":2,\"requestId\":\"engine3d-5\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":false,\"error\":\"Unknown dragged atom id.\"}",
-            ),
-        );
-        let coordinates = engine3d_protocol_line_summary(
-            "{\"protocolVersion\":2,\"requestId\":\"engine3d-6.event\",\"sessionId\":\"s1\",\"type\":\"event\",\"eventType\":\"coordinatesChanged\",\"coordinateRevision\":7,\"reason\":\"settle\",\"coords3dByAtomId\":{\"a1\":{\"x\":1.25,\"y\":0,\"z\":0}}}",
-        );
-        expect_eq(
-            "event coordinatesChanged reason=settle (engine3d-6.event)".to_string(),
-            coordinates.clone(),
-        );
-        expect_true(!coordinates.contains("1.25"));
-        expect_eq(
-            "unparsed line (8 bytes)".to_string(),
-            engine3d_protocol_line_summary("not json"),
-        );
-        expect_eq("a b".to_string(), engine3d_log_text("a\nb"));
-        expect_eq(300, engine3d_log_text(&"x".repeat(400)).chars().count());
-        // Decoded newlines in metadata stay on one line, and long metadata is bounded.
-        let hostile = engine3d_protocol_line_summary(&format!(
-            "{{\"type\":\"event\\nforged\",\"eventType\":\"a\\rb\",\"reason\":\"r\\nq\",\"requestId\":\"{}\"}}",
-            "i".repeat(200)
-        ));
-        expect_true(!hostile.contains('\n') && !hostile.contains('\r'));
-        expect_true(hostile.starts_with("event forged a b reason=r q ("));
-        expect_eq(80, hostile.matches('i').count());
-    }
-
-    #[test]
-    fn engine3d_protocol_batches_are_bounded_ndjson() {
-        expect_true(normalize_engine3d_protocol_lines(vec!["{}".to_string()], false).is_ok());
-        expect_true(normalize_engine3d_protocol_lines(vec![], false).is_err());
-        expect_true(normalize_engine3d_protocol_lines(vec![], true).is_ok());
-        expect_true(normalize_engine3d_protocol_lines(vec!["{}\n{}".to_string()], false).is_err());
-        expect_true(
-            normalize_engine3d_protocol_lines(
-                vec!["x".repeat(ENGINE3D_MAX_MESSAGE_BYTES + 1)],
-                false,
-            )
-            .is_err(),
-        );
-        expect_true(
-            normalize_engine3d_protocol_lines(
-                vec!["{}".to_string(); ENGINE3D_MAX_BATCH_LINES + 1],
-                false,
-            )
-            .is_err(),
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_session_manager_round_trips_fake_protocol() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path =
-            std::env::temp_dir().join(format!("chemdraft-engine3d-fake-{}.sh", std::process::id()));
-        fs::write(
-            &path,
-            "#!/bin/sh\necho ready-event\nwhile IFS= read -r line; do\n  echo \"$line\"\ndone\n",
-        )
-        .expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let start = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("fake sidecar should start");
-        let start_poll = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should still be active");
-        let start_lines = start
-            .stdout_lines
-            .iter()
-            .chain(start_poll.stdout_lines.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut start_lines = start_lines;
-        for _ in 0..250 {
-            if start_lines.contains(&"ready-event".to_string())
-                && start_lines.contains(
-                    &"{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                        .to_string(),
-                )
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            let polled = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-                .expect("fake sidecar should still be active while waiting for startup output");
-            start_lines.extend(polled.stdout_lines);
-        }
-        expect_true(start_lines.contains(&"ready-event".to_string()));
-        expect_true(start_lines.contains(
-            &"{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}".to_string(),
-        ));
-
-        let sent = send_engine3d_sidecar_session_lines(
-            &start.process_session_id,
-            &["{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string()],
-            &sessions,
-        )
-        .expect("fake sidecar should receive forwarded command");
-        let sent_poll = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should still be active after send");
-        let sent_lines = sent
-            .stdout_lines
-            .iter()
-            .chain(sent_poll.stdout_lines.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut sent_lines = sent_lines;
-        for _ in 0..250 {
-            if sent_lines
-                .contains(&"{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string())
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            let polled = poll_engine3d_sidecar_session(&start.process_session_id, &sessions)
-                .expect("fake sidecar should still be active while waiting for forwarded output");
-            sent_lines.extend(polled.stdout_lines);
-        }
-
-        expect_true(
-            sent_lines
-                .contains(&"{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string()),
-        );
-
-        let stopped = stop_engine3d_sidecar_session(&start.process_session_id, &sessions)
-            .expect("fake sidecar should stop");
-        expect_eq(start.process_session_id.clone(), stopped.process_session_id);
-        expect_true(poll_engine3d_sidecar_session(&start.process_session_id, &sessions).is_err());
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_captures_stderr_without_protocol_output() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = std::env::temp_dir().join(format!(
-            "chemdraft-engine3d-stderr-fake-{}.sh",
-            std::process::id()
-        ));
-        fs::write(&path, "#!/bin/sh\necho fake-sidecar-log >&2\n").expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let started = start_engine3d_sidecar_session_from_path(&path, &[], &sessions)
-            .expect("fake sidecar should start");
-
-        let mut stderr_text = started.stderr;
-        for _ in 0..250 {
-            if stderr_text.contains("fake-sidecar-log") {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-            if let Ok(polled) =
-                poll_engine3d_sidecar_session(&started.process_session_id, &sessions)
-            {
-                if !polled.stderr.is_empty() {
-                    stderr_text.push('\n');
-                    stderr_text.push_str(&polled.stderr);
-                }
-            }
-        }
-        expect_true(stderr_text.contains("fake-sidecar-log"));
-
-        let _ = stop_engine3d_sidecar_session(&started.process_session_id, &sessions);
-        let _ = fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine3d_sidecar_start_replaces_stale_sessions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = std::env::temp_dir().join(format!(
-            "chemdraft-engine3d-replace-fake-{}.sh",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            "#!/bin/sh\necho ready-event\nwhile IFS= read -r line; do\n  echo \"$line\"\ndone\n",
-        )
-        .expect("fixture should write");
-        let mut permissions = fs::metadata(&path)
-            .expect("fixture should exist")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fixture should be executable");
-
-        let sessions = Engine3dSidecarSessions::default();
-        let first = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("first fake sidecar should start");
-        let second = start_engine3d_sidecar_session_from_path(
-            &path,
-            &[
-                "{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"createSession\"}"
-                    .to_string(),
-            ],
-            &sessions,
-        )
-        .expect("second fake sidecar should replace first");
-
-        expect_true(poll_engine3d_sidecar_session(&first.process_session_id, &sessions).is_err());
-        expect_true(poll_engine3d_sidecar_session(&second.process_session_id, &sessions).is_ok());
-
-        let _ = stop_engine3d_sidecar_session(&second.process_session_id, &sessions);
-        let _ = fs::remove_file(path);
     }
 
     #[test]

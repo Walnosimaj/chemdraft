@@ -306,6 +306,19 @@ describe("diffChemicalIdentity", () => {
     expect(diff.atomMultisetChanged).toBe(true);
   });
 
+  it("a typed acylium's marker is part of the atom's identity", () => {
+    const actinium = molecule([{ id: "ac", element: "Ac", formalCharge: 1 }], []);
+    actinium.atoms = actinium.atoms.map((a) => ({ ...a, labelLiteral: true }));
+    const acylium = molecule([{ id: "ac", element: "Ac", formalCharge: 1 }], []);
+    acylium.atoms = acylium.atoms.map((a) => ({ ...a, labelLiteral: true, labelAsGroup: true }));
+    expect(snapshotChemicalIdentity(actinium).graph.atomMultiset).toEqual(["Ac:1"]);
+    expect(snapshotChemicalIdentity(acylium).graph.atomMultiset).toEqual(["Ac:1:group"]);
+    const diff = diffChemicalIdentity(snapshotChemicalIdentity(acylium), snapshotChemicalIdentity(actinium));
+    expect(diff.verdict).toBe("changed");
+    expect(diff.atomMultisetChanged).toBe(true);
+    expect(diffChemicalIdentity(snapshotChemicalIdentity(actinium), snapshotChemicalIdentity(actinium)).verdict).toBe("identical");
+  });
+
   it("isotope / radical change → changed; preserved graph and metadata → no delta", () => {
     const base = chiralCenter("wedge");
     base.chemistry = { isotopeLabels: [], stereochemistry: [], radicalCount: 0, warnings: [] } as MoleculeObject["chemistry"];

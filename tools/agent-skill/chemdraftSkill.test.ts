@@ -10,8 +10,16 @@ import {
   moleculeToMolfileV3000, nativeDrawingStyleFromObjectStyle
 } from "@chemdraft/chem-core";
 import { createNameDictionary, resolveChemicalName } from "../../packages/document-workflow-core/src/nameDictionary";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createChemDraftMcpServer } from "../../packages/chemdraft-mcp/src/server";
+import { depictSmiles, depictSmilesInWorker } from "../../packages/chemdraft-cli/src/document";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+/** The radical refusal every surface states for input RDKit did not read. */
+const rdkitOutageRule = "When RDKit has not read a SMILES (it is unavailable, failed to load, or cannot parse it), any '[' or '|' " +
+  "anywhere in the SMILES is refused, naming the first one and its character position, because its radicals cannot be " +
+  "checked; only SMILES with neither may then use the OpenChemLib fallback.";
 const skillRoot = join(root, "skills", "chemdraft");
 const read = (path: string) => readFileSync(path, "utf8").replace(/\r\n?/g, "\n");
 
@@ -551,6 +559,64 @@ describe("ChemDraft agent skill drift guard", () => {
     const mcp = read(join(root, "packages", "chemdraft-mcp", "src", "server.ts"));
     expect(mcp.match(/style: z\.enum\(FigureStyles\)\.optional\(\)/g)).toHaveLength(documentCommands.length);
   });
+
+  it("keeps the radical rule aligned with CLI, MCP and README", () => {
+    const collapse = (text: string) => text.replace(/\s+/g, " ");
+    const files = {
+      cliReadme: join(root, "packages", "chemdraft-cli", "README.md"),
+      mcpReadme: join(root, "packages", "chemdraft-mcp", "README.md"),
+      skill: join(skillRoot, "SKILL.md"),
+      files: join(skillRoot, "references", "files.md"),
+      drawing: join(skillRoot, "references", "drawing.md"),
+      server: join(root, "packages", "chemdraft-mcp", "src", "server.ts"),
+      reaction: join(root, "packages", "chemdraft-cli", "src", "commands", "reaction.ts")
+    };
+    const text = Object.fromEntries(Object.entries(files).map(([key, path]) => [key, collapse(read(path))])) as Record<keyof typeof files, string>;
+    const rule = "Radicals with one or two unpaired electrons on an atom are drawn with editable radical dots and exported only when their identity is verified; any other radical is refused rather than silently changed.";
+    const agents = "Agent labels are formulas; a radical agent is refused, so give a radical as a reactant or product or name it in the conditions.";
+    const help = "Agents are validated and shown above the arrow as composition formulas; an agent whose composition cannot be computed fails the job, and so does a radical agent: give a radical as a reactant or product, or name it in --conditions.";
+    for (const key of ["cliReadme", "mcpReadme", "skill", "files", "server"] as const) expect(text[key], key).toContain(rule);
+    for (const key of ["mcpReadme", "drawing", "server"] as const) expect(text[key], key).toContain(agents);
+    for (const key of ["cliReadme", "reaction"] as const) expect(text[key], key).toContain(help);
+    // stereo and nmr refuse every radical, and each surface says so for both tools.
+    const nmrRefusal = "A radical SMILES is refused, naming the atom that carries it, rather than silently changed.";
+    for (const key of ["cliReadme", "mcpReadme", "skill", "files", "server"] as const) expect(text[key], key).toContain(rdkitOutageRule);
+    expect(text.mcpReadme).toContain("check_stereo and predict_nmr still refuse radicals: a radical SMILES is refused, naming the atom that carries it, rather than silently changed.");
+    expect(text.cliReadme).toContain("The stereo and nmr commands still refuse radical SMILES, naming the atom that carries the radical.");
+    expect(text.skill).toContain("stereo/check_stereo and nmr/predict_nmr still refuse radicals.");
+    for (const [key, value] of Object.entries(text)) {
+      expect(value, key).not.toContain("Radical inputs remain refused");
+      expect(value, key).not.toContain("Refused radicals remain refusals");
+    }
+  });
+
+  it("states the radical refusals in the live MCP descriptions, worded as the CLI actually refuses", async () => {
+    const server = createChemDraftMcpServer();
+    const client = new Client({ name: "chemdraft-skill-test", version: "0.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      const { tools: listed } = await client.listTools();
+      const description = (name: string) => listed.find(tool => tool.name === name)?.description ?? "";
+      expect(description("predict_nmr")).toContain("A radical SMILES is refused, naming the atom that carries it, rather than silently changed.");
+      for (const name of ["predict_nmr", "check_stereo", "render_structure", "export_structure", "build_document"]) {
+        expect(description(name), name).toContain(rdkitOutageRule);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+    // predict_nmr reads its structure through depictSmiles: its refusals name the atom, as the description says.
+    await expect(depictSmiles("C[CH]C")).rejects.toThrow(/^Atom 2 carries 1 radical electron; this command does not accept radicals\.$/);
+    // Without RDKit's reading, the refusal names the first "[" or "|" and its position.
+    const outage = { standardOnly: true, rdkitLoadFailure: "skill test" };
+    await expect(depictSmilesInWorker("CC[Cu]", () => undefined, outage)).rejects.toThrow(
+      'SMILES "CC[Cu]": RDKit did not read it (RDKit failed to load: skill test), so ChemDraft cannot check the bracket "[Cu]" at character 3 ' +
+      "for radicals and refuses rather than draw it with the OpenChemLib fallback.");
+    await expect(depictSmilesInWorker("CC |^1:1|", () => undefined, outage)).rejects.toThrow(
+      'cannot check the CXSMILES "|" at character 4 ("|^1:1|", a radical field on atom 2) for radicals');
+  }, 60_000);
 
   it("states the verified desktop-only structure-to-name path", () => {
     const plugins = read(join(skillRoot, "references", "plugins.md"));

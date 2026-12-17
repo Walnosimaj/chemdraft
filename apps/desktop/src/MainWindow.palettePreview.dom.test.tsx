@@ -117,15 +117,20 @@ describe.each(["macos", "windows"] as const)("palette preview interruption (%s)"
     expect(original().style.bondColor).toBe("#0000ff");
   });
 
-  it.each(["tab switch", "new", "open", "close"])("settles an uncommitted colour before %s cleanup chooses its rollback snapshot", async navigation => {
+  it.each(["tab switch", "new", "open", "close"])("rolls back an uncommitted colour on %s cleanup, leaving the tab clean and its pre-hover document", async navigation => {
     const tabs = () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const dirty = () => window.__CHEMDRAFT_AGENT__!.snapshot().file.dirty;
+    const canUndo = () => container.querySelector("main")?.getAttribute("data-can-undo");
     // Close Document Tab is disabled while only one document is open, so the close case needs a second tab, like the tab switch.
     if (navigation === "tab switch" || navigation === "close") {
       await command("document.new");
       await act(async () => tabs()[0]!.click());
     }
     const before = structuredClone(snapshot().pages[0].objects);
+    expect(dirty()).toBe(false);
     await palette(PALETTE_COMMAND_PREVIEW_EVENT); // No native change or blur.
+    expect(original().style.bondColor).toBe("#0000ff");
+    expect(dirty(), "a hover preview never makes the tab unsaved").toBe(false);
     if (navigation === "tab switch") {
       await act(async () => tabs()[1]!.click());
     } else if (navigation === "new") {
@@ -144,27 +149,34 @@ describe.each(["macos", "windows"] as const)("palette preview interruption (%s)"
       }));
       try {
         await command("document.closeTab");
-        expect(pendingPrompt?.prompt.title).toBe("Save changes before closing?");
-        const { prompt, resolve } = pendingPrompt!;
-        const cancel = prompt.choices.find(choice => choice.label === "Cancel");
-        expect(cancel).toBeDefined();
-        await act(async () => resolve(cancel!.id));
+        // The cleanup rolled the hover back, so the tab is clean and closes without asking: a committed
+        // colour would have left it unsaved and prompted "Save changes before closing?".
+        expect(pendingPrompt, "a rolled-back hover leaves nothing to save").toBeUndefined();
       } finally {
         restorePromptProvider();
       }
+      expect(tabs()).toHaveLength(1);
+      expect(molecules()).toHaveLength(0);
+      await palette(PALETTE_COMMAND_CANCEL_EVENT); // A late chooser dismissal reaches nothing.
+      expect(molecules()).toHaveLength(0);
+      expect(dirty()).toBe(false);
+      expect(canUndo()).toBe("false");
+      return;
     }
-    if (navigation !== "close") {
-      expect(tabs()).toHaveLength(2);
-      await act(async () => tabs()[0]!.click());
-    }
-    expect(original().style.bondColor).toBe("#0000ff");
-    await palette(PALETTE_COMMAND_CANCEL_EVENT); // Late chooser dismissal cannot undo settlement.
-    expect(original().style.bondColor).toBe("#0000ff");
-    await command("edit.undo");
+    expect(tabs()).toHaveLength(2);
+    await act(async () => tabs()[0]!.click());
+    // Rolled back, not committed: the pre-hover document, no history entry, and a clean tab.
+    expect(original().style.bondColor).toBe("#000000");
     expect(snapshot().pages[0].objects).toEqual(before);
-    expect(container.querySelector("main")?.getAttribute("data-can-undo")).toBe("false");
+    expect(dirty()).toBe(false);
+    expect(canUndo()).toBe("false");
+    await palette(PALETTE_COMMAND_CANCEL_EVENT); // A late chooser dismissal finds nothing to cancel.
+    expect(original().style.bondColor).toBe("#000000");
+    expect(snapshot().pages[0].objects).toEqual(before);
+    expect(dirty()).toBe(false);
+    expect(canUndo()).toBe("false");
     await command("edit.redo");
-    expect(original().style.bondColor).toBe("#0000ff");
+    expect(original().style.bondColor).toBe("#000000");
   });
 
   it("records consecutive distinct number commits as separate undo entries", async () => {

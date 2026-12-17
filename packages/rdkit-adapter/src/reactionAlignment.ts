@@ -84,6 +84,8 @@ export async function createReactionProductAligner(): Promise<ReactionProductAli
       }
       if (!template) return { matchedAtomCount: 0, warnings: [timedOut ? "timeout" : "skipped"] };
       const before = target.get_smiles();
+      // An empty identity is a failure, never a value: two empty strings would otherwise compare equal.
+      if (!before) throw new Error("Reaction alignment refused: the product's canonical isomeric SMILES could not be computed.");
       const atomsBefore = parseV2000AtomBlock(product);
       // Rigid alignment retains the existing depiction and bond lengths. RDKit adjusts directed
       // wedge/hash spelling when a reflection is needed; callers must retain the returned bonds.
@@ -94,7 +96,8 @@ export async function createReactionProductAligner(): Promise<ReactionProductAli
       const atomsAfter = parseV2000AtomBlock(molfile);
       const check = rdkit.get_mol(molfile, JSON.stringify({ removeHs: false })) as AlignmentMol | null;
       try {
-        if (!check || check.get_smiles() !== before || !atomsBefore || !atomsAfter ||
+        const after = check?.get_smiles();
+        if (!check || !after || after !== before || !atomsBefore || !atomsAfter ||
             atomsBefore.length !== atomsAfter.length || atomsBefore.some((atom, i) => atom.element !== atomsAfter[i].element)) {
           throw new Error("Reaction alignment refused: atom order or canonical isomeric SMILES changed.");
         }

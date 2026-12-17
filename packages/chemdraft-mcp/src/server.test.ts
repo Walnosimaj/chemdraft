@@ -6,30 +6,61 @@ import {
   readdir,
   rm,
   stat,
+  symlink,
+  truncate,
   utimes,
   writeFile
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, extname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createEmptyDocument, serializeDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import { openChemDraftPayload } from "@chemdraft/cdx-compat";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { createEmptyDocument, moleculeToMolfileV3000, serializeDocument, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
+// The parser belongs to cdx-compat, not the desktop app; this path follows per-package module folders.
+import { XMLParser } from "../../cdx-compat/node_modules/fast-xml-parser";
+import { cdxElementFromOrderedTree, type CdxElement } from "../../cdx-compat/src/cdxBinary";
+import { electronMarkDrawing, isolatedMethylRadicalDrawing, storedMarkView } from "../../document-workflow-core/test/electronMarkContractFixtures";
+import { compositionFromRdkitJson, type RdkitJson } from "../../rdkit-adapter/src/composition";
+import { ensureRdkit, resetRdkitForTesting } from "../../rdkit-adapter/src/conformer";
+import { resetIsoSpecForTesting } from "../../isospec-adapter/src/index";
+import type { CliIo } from "../../chemdraft-cli/src/output";
+import { exportDocumentToCdxml, openChemDraftPayload } from "@chemdraft/cdx-compat";
+import { committedElectronMarkAssignments, nativeElectronMarkAssignments } from "@chemdraft/document-workflow-core";
 import { runRenderDocumentCommand } from "../../chemdraft-cli/src/commands/renderDocument";
+import { canonicalSmiles } from "../../chemdraft-cli/src/document";
+import { loadAgentDocument } from "../../chemdraft-cli/src/documentInput";
 import { NMR_PLUGIN_DIR_ENV, NMR_PLUGIN_ID, runNmrCommand } from "../../chemdraft-cli/src/commands/nmr";
-import { molfileCoordinateScale } from "@chemdraft/layout-engine";
+import { CDXML_STYLE_REFERENCE_ENV, MAX_STYLE_REFERENCE_BYTES } from "../../chemdraft-cli/src/styleReference";
+import { molfileCoordinateScale, nativeBondOrderResolution } from "@chemdraft/layout-engine";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { metalHydrogenLossCases, preservedRadicalExportCases, radicalExportCases, readAtomStates } from "../../document-workflow-core/test/radicalExportFixtures";
 import { chargeSeparationCases } from "../../document-workflow-core/test/chargeSeparationFixtures";
+import {
+  electronMarkSurfaceAtomFields,
+  electronMarkSurfaceAtomFieldsOf,
+  electronMarkSurfaceCommittedOwners,
+  electronMarkSurfaceDocument,
+  electronMarkSurfacePageIds,
+  electronMarkSurfaceRawOwners,
+  electronMarkSurfaceSmiles
+} from "../../document-workflow-core/test/electronMarkSurfaceFixture";
 
 import {
   createChemDraftMcpServer,
   type ChemDraftMcpDependencies,
   type CliCommand
 } from "./server";
+
+// A pass-through spy on the real exporter: the CLI's import of it resolves to this one module
+// (vitest.config.ts), so the owner cases can see the options it receives, and every other case of
+// this file still gets the real function's result.
+vi.mock("@chemdraft/cdx-compat", async importOriginal => {
+  const actual = await importOriginal<typeof import("@chemdraft/cdx-compat")>();
+  return { ...actual, exportDocumentToCdxml: vi.fn(actual.exportDocumentToCdxml) };
+});
 
 const connections: Array<{ client: Client; server: ReturnType<typeof createChemDraftMcpServer> }> = [];
 
@@ -78,12 +109,196 @@ function jsonPayload(content: unknown): Record<string, unknown> {
   return JSON.parse(text.text) as Record<string, unknown>;
 }
 
+afterAll(() => {
+  resetRdkitForTesting();
+  resetIsoSpecForTesting();
+});
+
 afterEach(async () => {
   await Promise.all(connections.splice(0).flatMap(({ client, server }) => [client.close(), server.close()]));
   await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
 describe("ChemDraft MCP server", () => {
+  it("CLI and MCP native renders preserve stored electron marks and literal links", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-marks-"));
+    temporaryDirectories.push(directory);
+    const client = await connect();
+    const descendants = (node: CdxElement): CdxElement[] => [node, ...node.kids.flatMap(descendants)];
+    const boundingBoxes = new Map<number, string>();
+    for (const angle of [0, 37, 90, 180] as const) {
+      for (const target of ["oxygen", "b0", "b1", "point"] as const) {
+        for (const radical of angle === 0 && target === "oxygen" ? [false, true] : [false]) {
+          const input: ChemDraftDocument = electronMarkDrawing(angle);
+          const freshPair = electronMarkDrawing(angle).pages[0]!.objects.find((object): object is ElectronMarkObject =>
+            object.type === "electron-mark" && object.id === "lp");
+          if (!freshPair) throw new Error("Missing fresh lone pair");
+          const expectedAnchor: ElectronMarkObject["anchor"] = target === "point"
+            ? { kind: "point", point: { x: freshPair.x + freshPair.width / 2, y: freshPair.y + freshPair.height / 2 } }
+            : { kind: "atom", objectId: target === "oxygen" ? "A" : "B", atomId: target === "oxygen" ? "o" : target };
+          const pair = input.pages[0]!.objects.find((object): object is ElectronMarkObject =>
+            object.type === "electron-mark" && object.id === "lp");
+          if (!pair) throw new Error("Missing lone pair");
+          if (target === "b0" || target === "b1") pair.anchor = { kind: "atom", objectId: "B", atomId: target };
+          if (target === "point") pair.anchor = { kind: "point", point: { x: pair.x + pair.width / 2, y: pair.y + pair.height / 2 } };
+          if (radical) {
+            const extra: ChemDraftDocument = isolatedMethylRadicalDrawing();
+            const carbon = extra.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule");
+            const dot = extra.pages[0]!.objects.find((object): object is ElectronMarkObject => object.type === "electron-mark");
+            if (!carbon || !dot) throw new Error("Missing radical control");
+            carbon.id = "R"; carbon.x = 700; carbon.y = 700;
+            carbon.atoms[0]!.id = "r0"; carbon.atoms[0]!.x = 700; carbon.atoms[0]!.y = 700;
+            dot.x = 710; dot.y = 696;
+            dot.anchor = { kind: "atom", objectId: "R", atomId: "r0" };
+            input.pages[0]!.objects.push(carbon, dot);
+          }
+          const snapshot: ChemDraftDocument = structuredClone(input);
+          const source = serializeDocument(input);
+          const inputPath = join(directory, "source.json");
+          await writeFile(inputPath, source, "utf8");
+          const lines: string[] = [], errors: string[] = [];
+          const io: CliIo = { stdout: line => lines.push(line), stderr: line => errors.push(line) };
+          const exit = await runRenderDocumentCommand(["--document", inputPath, "--out", join(directory, "cli.chemdraft"), "--format", "chemdraft"], io);
+          expect(exit, errors.join("\n")).toBe(0);
+          expect(lines).toHaveLength(1);
+          const cliPayload: Record<string, unknown> = JSON.parse(lines[0]!);
+          const outputPath = (payload: Record<string, unknown>): string => {
+            expect(payload).toMatchObject({ ok: true, format: "chemdraft" });
+            const expectedRows = [
+              { objectId: "A", canonicalSmiles: "C[O-]", stereoCenters: 0 },
+              { objectId: "B", canonicalSmiles: "CC", stereoCenters: 0 },
+              ...(radical ? [{ objectId: "R", canonicalSmiles: "[CH3]", stereoCenters: 0 }] : [])
+            ];
+            if (!Array.isArray(payload.molecules)) throw new Error("Expected molecule results");
+            expect(payload.molecules.map((row: { objectId: string }) => row.objectId).sort()).toStrictEqual(expectedRows.map(row => row.objectId).sort());
+            for (const row of expectedRows) {
+              expect(payload.molecules.find((candidate: { objectId: string }) => candidate.objectId === row.objectId)).toMatchObject(row);
+            }
+            if (!Array.isArray(payload.files) || payload.files.length !== 1 || typeof payload.files[0] !== "string") throw new Error("Expected one output path");
+            expect(extname(payload.files[0])).toBe(".chemdraft");
+            return payload.files[0];
+          };
+          const checkFile = async (path: string) => {
+            const xml = await readFile(path, "utf8");
+            const decoded = openChemDraftPayload(xml).document;
+            if (!decoded) throw new Error("Missing native document");
+            expect(storedMarkView(decoded)).toStrictEqual(storedMarkView(snapshot));
+            const marks = decoded.pages[0]!.objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark");
+            expect(marks.map(mark => mark.id)).toStrictEqual(radical ? ["m", "lp", "free", "dot"] : ["m", "lp", "free"]);
+            expect(marks[0]!.anchor).toStrictEqual({ kind: "atom", objectId: "A", atomId: "o" });
+            expect(marks[1]!.anchor).toStrictEqual(expectedAnchor);
+            expect(marks[2]!.anchor).toStrictEqual({ kind: "point", point: { x: 540, y: 430 } });
+            if (radical) expect(marks[3]!.anchor).toStrictEqual({ kind: "atom", objectId: "R", atomId: "r0" });
+            const root: CdxElement = cdxElementFromOrderedTree(new XMLParser({ preserveOrder: true,
+              ignoreAttributes: false, attributeNamePrefix: "", trimValues: false }).parse(xml));
+            const pages = descendants(root).filter(node => node.name === "page");
+            expect(pages).toHaveLength(1);
+            const fragments = descendants(pages[0]!).filter(node => node.name === "fragment");
+            const oxygenFragment = fragments.find(fragment => fragment.kids.some(node => node.name === "n" && node.attrs.Element === "8"));
+            if (!oxygenFragment) throw new Error("Missing oxygen fragment");
+            const oxygen = oxygenFragment.kids.find(node => node.name === "n" && node.attrs.Element === "8");
+            if (!oxygen) throw new Error("Missing oxygen node");
+            const ethane = fragments.find(fragment => fragment !== oxygenFragment && fragment.kids.filter(node => node.name === "n").length === 2);
+            if (!ethane) throw new Error("Missing ethane fragment");
+            const nodes = ethane.kids.filter(node => node.name === "n");
+            expect(nodes).toHaveLength(2);
+            expect(nodes[0]!.attrs.Element).toBeUndefined();
+            expect(nodes[1]!.attrs.Element).toBeUndefined();
+            expect(nodes[0]!.attrs.id).toBeTruthy();
+            expect(nodes[1]!.attrs.id).toBeTruthy();
+            expect(nodes[0]!.attrs.id).not.toBe(nodes[1]!.attrs.id);
+            const bonds = ethane.kids.filter(node => node.name === "b");
+            expect(bonds).toHaveLength(1);
+            expect(bonds[0]!.attrs).toMatchObject({ B: nodes[0]!.attrs.id, E: nodes[1]!.attrs.id, Order: "1" });
+            const graphics = descendants(pages[0]!).filter(node => node.name === "graphic" && node.attrs.GraphicType === "Symbol" && node.attrs.SymbolType === "LonePair");
+            expect(graphics).toHaveLength(1);
+            const boundingBox = graphics[0]!.attrs.BoundingBox;
+            expect(typeof boundingBox).toBe("string");
+            if (typeof boundingBox !== "string") throw new Error("Missing lone pair bounding box");
+            if (!boundingBoxes.has(angle)) boundingBoxes.set(angle, boundingBox);
+            expect(boundingBox).toBe(boundingBoxes.get(angle));
+            const links = graphics[0]!.kids.filter(node => node.name === "represent");
+            if (target === "point") expect(links).toHaveLength(0);
+            else {
+              expect(links).toHaveLength(1);
+              const id = target === "oxygen" ? oxygen.attrs.id : nodes[target === "b0" ? 0 : 1]!.attrs.id;
+              expect(id).toBeTruthy();
+              expect(links[0]!.attrs).toMatchObject({ attribute: "Radical", object: id });
+            }
+            const molecules = decoded.pages[0]!.objects.filter((object): object is MoleculeObject => object.type === "molecule");
+            expect(molecules).toHaveLength(radical ? 3 : 2);
+            expect(decoded.pages.map(page => page.id)).toStrictEqual(["p"]);
+            expect(molecules.map(molecule => molecule.id)).toStrictEqual(radical ? ["A", "B", "R"] : ["A", "B"]);
+            expect(molecules[0]!.atoms.map(({ id, element, formalCharge, markCharge, markRadicals }) =>
+              ({ id, element, formalCharge, markCharge, markRadicals }))).toStrictEqual([
+              { id: "c", element: "C", formalCharge: 0, markCharge: undefined, markRadicals: undefined },
+              { id: "o", element: "O", formalCharge: -1, markCharge: -1, markRadicals: undefined }
+            ]);
+            expect(molecules[1]!.atoms.map(({ id, element, formalCharge, markCharge, markRadicals }) =>
+              ({ id, element, formalCharge, markCharge, markRadicals }))).toStrictEqual([
+              { id: "b0", element: "C", formalCharge: 0, markCharge: undefined, markRadicals: undefined },
+              { id: "b1", element: "C", formalCharge: 0, markCharge: undefined, markRadicals: undefined }
+            ]);
+            expect(molecules[0]!.bonds).toStrictEqual([{ id: "co", fromAtomId: "c", toAtomId: "o", order: "single" }]);
+            expect(molecules[1]!.bonds).toStrictEqual([{ id: "bb", fromAtomId: "b0", toAtomId: "b1", order: "single" }]);
+            if (radical) {
+              expect(molecules[2]!.atoms[0]).toMatchObject({ id: "r0", element: "C", formalCharge: 0, markRadicals: 1 });
+              expect(molecules[2]!.bonds).toStrictEqual([]);
+            }
+            const rdkit = await ensureRdkit();
+            const expected = [
+              { id: "A", smiles: "C[O-]", formula: "CH3O", charge: -1, radicals: 0, atoms: 2, bonds: 1 },
+              { id: "B", smiles: "CC", formula: "C2H6", charge: 0, radicals: 0, atoms: 2, bonds: 1 },
+              ...(radical ? [{ id: "R", smiles: "[CH3]", formula: "CH3", charge: 0, radicals: 1, atoms: 1, bonds: 0 }] : [])
+            ];
+            for (const item of expected) {
+              const molecule = molecules.find(candidate => candidate.id === item.id);
+              if (!molecule) throw new Error(`Missing molecule ${item.id}`);
+              const molfile = moleculeToMolfileV3000(molecule, { fromDocFrame: true,
+                kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders }).contents;
+              const parsed = rdkit.get_mol(molfile);
+              if (!parsed) throw new Error(`RDKit could not read ${item.id}`);
+              try {
+                const composition = compositionFromRdkitJson(JSON.parse(parsed.get_json!()) as RdkitJson);
+                expect(composition.elements).toStrictEqual(item.id === "A"
+                  ? [{ symbol: "C", count: 1 }, { symbol: "H", count: 3 }, { symbol: "O", count: 1 }]
+                  : [{ symbol: "C", count: item.id === "B" ? 2 : 1 }, { symbol: "H", count: item.id === "B" ? 6 : 3 }]);
+                expect(parsed.get_smiles!()).toBe(item.smiles);
+                expect(composition).toMatchObject({ formula: item.formula, formalCharge: item.charge,
+                  radicalElectronCount: item.radicals, atomCount: item.atoms, bondCount: item.bonds });
+                const stereo = JSON.parse((parsed as typeof parsed & { get_stereo_tags(): string }).get_stereo_tags()) as { CIP_atoms?: unknown[]; CIP_bonds?: unknown[] };
+                expect(stereo.CIP_atoms ?? []).toHaveLength(0);
+                expect(stereo.CIP_bonds ?? []).toHaveLength(0);
+              } finally { parsed.delete(); }
+            }
+            return xml;
+          };
+          const cliPath = outputPath(cliPayload);
+          const cliXml = await checkFile(cliPath);
+          for (const args of [{ documentJson: source }, { documentPath: cliPath }]) {
+            const callDirectory = await mkdtemp(join(tmpdir(), "chemdraft-marks-mcp-"));
+            temporaryDirectories.push(callDirectory);
+            const result = await client.callTool({ name: "render_document", arguments: { ...args, format: "chemdraft", outDir: callDirectory } });
+            expect(result.isError, JSON.stringify(result)).not.toBe(true);
+            const payload = jsonPayload(result.content);
+            if ("documentPath" in args) expect(payload.document).toBe(cliPath);
+            const reported = outputPath(payload);
+            const withinCall = relative(callDirectory, reported);
+            expect(withinCall).not.toBe("");
+            expect(withinCall.startsWith("..")).toBe(false);
+            expect(isAbsolute(withinCall)).toBe(false);
+            expect(reported).not.toBe(cliPath);
+            await checkFile(reported);
+          }
+          expect(await readFile(cliPath, "utf8")).toBe(cliXml);
+          expect(await readFile(inputPath, "utf8")).toBe(source);
+          expect(input).toStrictEqual(snapshot);
+        }
+      }
+    }
+    expect(boundingBoxes.size).toBe(4);
+    expect(new Set(boundingBoxes.values()).size).toBe(4);
+  }, 120_000);
   it("reads a bundled model for predict_nmr only while the plugin directory is trusted", async () => {
     const root = await mkdtemp(join(tmpdir(), "chemdraft-mcp-nmr-trust-"));
     temporaryDirectories.push(root);
@@ -291,6 +506,79 @@ describe("ChemDraft MCP server", () => {
       .toContain("not-requested");
     expect(result.tools.find((tool) => tool.name === "check_stereo")!.description)
       .toContain("E/Z");
+    const radicalRule = "Radicals with one or two unpaired electrons on an atom are drawn with editable radical dots and exported only when their identity is verified; any other radical is refused rather than silently changed.";
+    const description = (name: string) => result.tools.find((tool) => tool.name === name)!.description!;
+    for (const name of ["build_document", "render_structure", "render_grid", "render_reaction", "name_to_structure", "export_structure"]) {
+      expect(description(name), name).toContain(radicalRule);
+    }
+    expect(description("check_stereo")).toContain("Radicals are refused rather than silently changed");
+    expect(description("render_reaction")).toContain(
+      "Agent labels are formulas; a radical agent is refused, so give a radical as a reactant or product or name it in the conditions."
+    );
+    expect(description("render_reaction")).not.toContain("SMILES fallback");
+  });
+
+  describe("radicals", () => {
+    const TEMPO = "CC1(C)CCCC(C)(C)N1[O]";
+    const freshOutDir = async () => {
+      const outDir = await mkdtemp(join(tmpdir(), "chemdraft-mcp-radical-"));
+      temporaryDirectories.push(outDir);
+      return outDir;
+    };
+    const listing = async (outDir: string) => (await readdir(outDir, { recursive: true })).map(String);
+
+    it("refuses a radical reaction agent with one text block that says what to do, and draws nothing", async () => {
+      const client = await connect();
+      const outDir = await freshOutDir();
+      const result = await client.callTool({ name: "render_reaction",
+        arguments: { reactants: ["CCO"], agents: [TEMPO], products: ["CC=O"], outDir } });
+      expect(result.isError).toBe(true);
+      expect(result.content).toHaveLength(1);
+      expect(textBlocks(result.content)).toEqual([
+        `Reaction agent "${TEMPO}" is a radical. ChemDraft cannot yet show a radical above the reaction arrow; give it as a reactant or product, or name it in the conditions text.`
+      ]);
+      expect((await listing(outDir)).filter((file) => /\.(?:png|svg)$/.test(file))).toEqual([]);
+    });
+
+    it("builds TEMPO as a native document with one dot anchored to its oxygen", async () => {
+      const client = await connect();
+      const result = await client.callTool({ name: "build_document", arguments: { smiles: TEMPO } });
+      expect(result.isError).not.toBe(true);
+      const page = openChemDraftPayload(textBlocks(result.content)[1]!).document!.pages[0]!;
+      const molecule = page.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+      const oxygen = molecule.atoms.find((atom) => atom.element === "O")!;
+      expect(oxygen.markRadicals).toBe(1);
+      const marks = page.objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark");
+      expect(marks).toHaveLength(1);
+      expect(marks[0]!.anchor).toEqual({ kind: "atom", objectId: molecule.id, atomId: oxygen.id });
+    });
+
+    it("renders TEMPO's radical dot in SVG", async () => {
+      const client = await connect();
+      const result = await client.callTool({ name: "render_structure", arguments: { smiles: TEMPO, format: "svg" } });
+      expect(result.isError).not.toBe(true);
+      expect(textBlocks(result.content)[1]).toContain('data-mark-kind="radical-dot"');
+    });
+
+    it("exports TEMPO to SDF with its identity", async () => {
+      const client = await connect();
+      const result = await client.callTool({ name: "export_structure", arguments: { smiles: TEMPO, format: "sdf" } });
+      expect(result.isError).not.toBe(true);
+      const sdf = textBlocks(result.content)[1]!;
+      expect(await canonicalSmiles(sdf.split("> <")[0]!, "export")).toBe(await canonicalSmiles(TEMPO, "input"));
+    });
+
+    it("refuses [C] in build_document with one text block naming it, and writes no file", async () => {
+      const client = await connect();
+      const outDir = await freshOutDir();
+      const result = await client.callTool({ name: "build_document", arguments: { smiles: "[C]", outDir } });
+      expect(result.isError).toBe(true);
+      expect(result.content).toHaveLength(1);
+      expect(textBlocks(result.content)).toEqual([
+        'Unable to build a document from SMILES "[C]": Atom 1 carries 4 radical electrons; ChemDraft can draw at most two unpaired electrons on one atom.'
+      ]);
+      expect((await listing(outDir)).filter((file) => file.endsWith(".json"))).toEqual([]);
+    });
   });
 
   it.each([
@@ -673,13 +961,14 @@ describe("ChemDraft MCP server", () => {
   it.each(["cdxml", "mol", "sdf", "smi"] as const)(
     "returns %s export contents inline along with the path",
     async (format) => {
-      const client = await connect();
+      const client = await connect({ env: {} });
       const result = await client.callTool({
         name: "export_structure",
         arguments: { smiles: "CC(=O)Oc1ccccc1C(=O)O", format }
       });
       expect(result.isError).not.toBe(true);
       expect(jsonPayload(result.content).out).toMatch(new RegExp(`\\.${format}$`));
+      expect(jsonPayload(result.content)).not.toHaveProperty("styleReference");
       expect(textBlocks(result.content).length).toBeGreaterThan(1);
       if (format === "mol" || format === "sdf") {
         const contents = textBlocks(result.content).find(text => /V(?:2000|3000)/.test(text))!;
@@ -690,6 +979,142 @@ describe("ChemDraft MCP server", () => {
     },
     60_000
   );
+
+  it("styles CDXML exports with the reference named in the server's environment", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mcp-style-"));
+    temporaryDirectories.push(directory);
+    const reference = join(directory, "reference.cdxml");
+    await writeFile(reference, '<?xml version="1.0"?><CDXML BondLength="14.4" LabelSize="10"><page id="1"/></CDXML>');
+    vi.stubEnv(CDXML_STYLE_REFERENCE_ENV, reference);
+    try {
+      const client = await connect();
+      const result = await client.callTool({ name: "export_structure", arguments: { smiles: "CCO", format: "cdxml" } });
+      expect(result.isError).not.toBe(true);
+      expect(jsonPayload(result.content)).toMatchObject({
+        ok: true, styleReference: { path: reference, source: "environment" }
+      });
+      expect(textBlocks(result.content).join("\n")).toContain('BondLength="14.4"');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  it("uses the argument in preference to the server environment and reports its source", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mcp-style-"));
+    temporaryDirectories.push(directory);
+    const reference = join(directory, "argument.CDXML");
+    await writeFile(reference, '<CDXML BondLength="20" LabelSize="11"><page id="1"/></CDXML>');
+    const client = await connect({ env: { [CDXML_STYLE_REFERENCE_ENV]: join(directory, "missing.cdxml") } });
+    const result = await client.callTool({
+      name: "export_structure",
+      arguments: { smiles: "CCO", format: "cdxml", styleReference: reference, outDir: directory }
+    });
+    expect(result.isError).not.toBe(true);
+    expect(jsonPayload(result.content)).toMatchObject({
+      ok: true, styleReference: { path: reference, source: "argument" }
+    });
+    expect(textBlocks(result.content).join("\n")).toContain('BondLength="20"');
+  }, 60_000);
+
+  it("preserves the reference report when a CDXML export fails after validation", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mcp-style-"));
+    temporaryDirectories.push(directory);
+    const reference = join(directory, "reference.cdxml");
+    await writeFile(reference, '<CDXML BondLength="20"/>');
+    const client = await connect({ env: {} });
+    const result = await client.callTool({
+      name: "export_structure",
+      arguments: { smiles: "C1CC", format: "cdxml", styleReference: reference, outDir: directory }
+    });
+    expect(result.isError).toBe(true);
+    expect(jsonPayload(result.content)).toMatchObject({
+      ok: false, styleReference: { path: reference, source: "argument" }
+    });
+  }, 60_000);
+
+  it.for([
+    ["missing.cdxml", "no such file"],
+    ["directory.cdxml", "it is not a regular file"],
+    ["reference.txt", "does not have a .cdxml extension"],
+    ["reference.cdx", "does not have a .cdxml extension"],
+    ["linked.cdxml", "it is a symbolic link"],
+    ["sub/../reference.cdxml", "parent traversal"],
+    ["large.cdxml", "input limit"],
+    ["broken.cdxml", "not well-formed XML"],
+    ["other.cdxml", "no top-level <CDXML> element"],
+    ["invalid-style.cdxml", 'BondLength="0" is not a usable value'],
+    ["deep.cdxml", "Maximum nested tags exceeded"]
+  ] as const)("rejects styleReference %s before creating output", async ([name, reason], context) => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mcp-style-"));
+    temporaryDirectories.push(directory);
+    const valid = '<CDXML BondLength="20"><page id="1"/></CDXML>';
+    const fallback = join(directory, "fallback.cdxml");
+    await writeFile(fallback, valid);
+    await writeFile(join(directory, "reference.cdxml"), valid);
+    await writeFile(join(directory, "reference.txt"), valid);
+    await mkdir(join(directory, "directory.cdxml"));
+    await writeFile(join(directory, "large.cdxml"), valid);
+    await truncate(join(directory, "large.cdxml"), MAX_STYLE_REFERENCE_BYTES + 1);
+    await writeFile(join(directory, "broken.cdxml"), "<CDXML><page></CDXML>");
+    await writeFile(join(directory, "other.cdxml"), "<svg/>");
+    await writeFile(join(directory, "invalid-style.cdxml"), '<CDXML BondLength="0"/>');
+    await writeFile(join(directory, "deep.cdxml"), `<CDXML>${"<group>".repeat(150)}${"</group>".repeat(150)}</CDXML>`);
+    await writeFile(join(directory, "reference.cdx"), valid);
+    if (name === "linked.cdxml") {
+      try {
+        await symlink(join(directory, "reference.cdxml"), join(directory, "linked.cdxml"));
+      } catch (error) {
+        // Windows without Developer Mode or the symlink privilege cannot create one.
+        if (["EPERM", "EACCES", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+          context.skip("this platform cannot create symbolic links without extra privileges");
+        }
+        throw error;
+      }
+    }
+
+    const outDir = join(directory, "output");
+    const client = await connect({ env: { [CDXML_STYLE_REFERENCE_ENV]: fallback } });
+    // Keep ".." in the input so the shared validator sees the actual path the caller supplied.
+    const styleReference = `${directory}/${name}`;
+    const result = await client.callTool({
+      name: "export_structure",
+      arguments: { smiles: "CCO", format: "cdxml", styleReference, outDir }
+    });
+    expect(result.isError).toBe(true);
+    expect(textBlocks(result.content)[0]).toContain(styleReference);
+    expect(textBlocks(result.content)[0]).toContain(reason);
+    await expect(access(outDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("accepts a styleReference whose name the output-filename rules would refuse", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mcp-style-"));
+    temporaryDirectories.push(directory);
+    // An existing input: spaces, a comma and a tilde (as in a Windows 8.3 short name) are all fine.
+    for (const name of ["ACS 1996, house style.CDXML", "STYLE~1.CDX"]) {
+      const reference = join(directory, name);
+      await writeFile(reference, '<CDXML BondLength="20"><page id="1"/></CDXML>');
+      const client = await connect({ env: {} });
+      const result = await client.callTool({
+        name: "export_structure",
+        arguments: { smiles: "CCO", format: "cdxml", styleReference: reference, outDir: join(directory, "out") }
+      });
+      expect(result.isError, textBlocks(result.content)[0]).not.toBe(true);
+      expect(jsonPayload(result.content)).toMatchObject({ ok: true, styleReference: { path: reference, source: "argument" } });
+    }
+  }, 60_000);
+
+  it("ignores the environment for other formats and rejects an explicit style argument for them", async () => {
+    const client = await connect({ env: { [CDXML_STYLE_REFERENCE_ENV]: "missing.cdxml" } });
+    const request = { name: "export_structure", arguments: { smiles: "CCO", format: "mol" } };
+    const plain = await client.callTool(request);
+    expect(plain.isError).not.toBe(true);
+    expect(jsonPayload(plain.content)).not.toHaveProperty("styleReference");
+    const refused = await client.callTool({
+      ...request, arguments: { ...request.arguments, styleReference: "style.cdxml" }
+    });
+    expect(refused.isError).toBe(true);
+    expect(textBlocks(refused.content)[0]).toContain("styleReference applies only to CDXML exports");
+  }, 60_000);
 
   it("returns PDF exports as embedded resources along with the path", async () => {
     const client = await connect();
@@ -797,5 +1222,110 @@ describe("ChemDraft MCP server", () => {
     });
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.content)).toContain("not a smiles");
+  });
+});
+
+describe("desktop, CLI and MCP agree on electron-mark owners", () => {
+  // apps/desktop/src/electronMarkSurfaceOwner.test.ts pins the desktop answer for the same drawing.
+  type OwnerBatch = typeof committedElectronMarkAssignments;
+
+  /** The batch's pages and maps, and the maps at the codec boundary. */
+  function expectOwnersHandedToCodec(spy: ReturnType<typeof vi.fn<OwnerBatch>>) {
+    expect(spy.mock.calls.map(([page]) => page.id)).toStrictEqual([...electronMarkSurfacePageIds]);
+    const maps = spy.mock.results.map(result => {
+      if (result.type !== "return") throw new Error("The owner batch threw.");
+      return result.value.anchorByMarkId;
+    });
+    expect(maps[0]).toStrictEqual(new Map(electronMarkSurfaceCommittedOwners));
+    // The raw pass on the same page argument still gives `m` to oxygen: the commit rule floats it.
+    expect(nativeElectronMarkAssignments(spy.mock.calls[0]![0]).anchorByMarkId.get("m"))
+      .toStrictEqual(electronMarkSurfaceRawOwners.get("m"));
+    const exports = vi.mocked(exportDocumentToCdxml).mock.calls;
+    expect(exports).toHaveLength(1);
+    const owners = exports[0]![1]?.electronMarkOwners;
+    expect(owners).toHaveLength(2);
+    expect(owners![0]).toBe(maps[0]);
+    expect(owners![1]).toBe(maps[1]);
+  }
+
+  /** One lone-pair graphic whose `<represent>` names oxygen's node: the file's only `Element="8"` node,
+   * which is also the end (`E`) of the one bond in that node's fragment. */
+  function expectLonePairOnOxygen(contents: string) {
+    const descendants = (node: CdxElement): CdxElement[] => [node, ...node.kids.flatMap(descendants)];
+    const all = descendants(cdxElementFromOrderedTree(new XMLParser({ preserveOrder: true,
+      ignoreAttributes: false, attributeNamePrefix: "", trimValues: false }).parse(contents)));
+    const oxygens = all.filter(node => node.name === "n" && node.attrs.Element === "8");
+    expect(oxygens).toHaveLength(1);
+    const oxygenId = oxygens[0]!.attrs.id;
+    expect(oxygenId).toBeTruthy();
+    const fragments = all.filter(node => node.name === "fragment" && node.kids.includes(oxygens[0]!));
+    expect(fragments).toHaveLength(1);
+    const bonds = fragments[0]!.kids.filter(node => node.name === "b");
+    expect(bonds).toHaveLength(1);
+    expect(bonds[0]!.attrs.E).toBe(oxygenId);
+    const graphics = all.filter(node => node.name === "graphic" && node.attrs.SymbolType === "LonePair");
+    expect(graphics).toHaveLength(1);
+    const represents = graphics[0]!.kids.filter(node => node.name === "represent");
+    expect(represents).toHaveLength(1);
+    expect(represents[0]!.attrs.object).toBe(oxygenId);
+  }
+
+  /** The file is the plain exporter's bytes, links the lone pair to oxygen and keeps the atom fields. */
+  async function expectSavedFile(file: string, input: string) {
+    const contents = await readFile(file, "utf8");
+    const loaded = (await loadAgentDocument(input)).document;
+    if (!loaded) throw new Error("The input did not load.");
+    expect(contents).toBe(exportDocumentToCdxml(loaded).contents);
+    expectLonePairOnOxygen(contents);
+    const reopened = openChemDraftPayload(contents).document;
+    if (!reopened) throw new Error("The saved envelope has no native document.");
+    expect(electronMarkSurfaceAtomFieldsOf(reopened)).toStrictEqual(electronMarkSurfaceAtomFields);
+  }
+
+  const smilesOf = (molecules: unknown) => {
+    if (!Array.isArray(molecules)) throw new Error("Expected molecule results.");
+    return Object.fromEntries(molecules.map((row: { objectId: string; canonicalSmiles: string | null }) =>
+      [row.objectId, row.canonicalSmiles]));
+  };
+
+  it("the CLI native save hands each page's commit owners to the codec without changing a byte", async () => {
+    const spy = vi.fn<OwnerBatch>(committedElectronMarkAssignments);
+    vi.mocked(exportDocumentToCdxml).mockClear();
+    const directory = await mkdtemp(join(tmpdir(), "chemdraft-mark-owners-"));
+    temporaryDirectories.push(directory);
+    const input = join(directory, "input.json");
+    await writeFile(input, serializeDocument(electronMarkSurfaceDocument()));
+    const out = join(directory, "owners.chemdraft");
+    const lines: string[] = [];
+    const io: CliIo = { stdout: line => lines.push(line), stderr: () => {} };
+    expect(await runRenderDocumentCommand(["--document", input, "--out", out, "--format", "chemdraft"], io,
+      { committedOwners: spy })).toBe(0);
+    const result = JSON.parse(lines.at(-1)!) as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    expectOwnersHandedToCodec(spy);
+    await expectSavedFile(out, input);
+    expect(smilesOf(result.molecules)).toStrictEqual(electronMarkSurfaceSmiles);
+  });
+
+  it("the MCP native save hands each page's commit owners to the codec without changing a byte", async () => {
+    const spy = vi.fn<OwnerBatch>(committedElectronMarkAssignments);
+    vi.mocked(exportDocumentToCdxml).mockClear();
+    const outDir = await mkdtemp(join(tmpdir(), "chemdraft-mark-owners-mcp-"));
+    temporaryDirectories.push(outDir);
+    const client = await connect({ commands: {
+      renderDocument: (argv, io) => runRenderDocumentCommand(argv, io, { committedOwners: spy })
+    } });
+    const result = await client.callTool({ name: "render_document", arguments: {
+      documentJson: serializeDocument(electronMarkSurfaceDocument()), format: "chemdraft", outDir } });
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    const payload = jsonPayload(result.content);
+    expect(payload.files).toStrictEqual([expect.any(String)]);
+    const file = (payload.files as string[])[0]!;
+    expectOwnersHandedToCodec(spy);
+    // The server writes the inline document beside its output, in a per-call folder under outDir.
+    const callFolder = relative(outDir, dirname(file));
+    expect(callFolder !== "" && !callFolder.startsWith("..") && !isAbsolute(callFolder), callFolder).toBe(true);
+    await expectSavedFile(file, join(dirname(file), "input.json"));
+    expect(smilesOf(payload.molecules)).toStrictEqual(electronMarkSurfaceSmiles);
   });
 });

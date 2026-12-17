@@ -7,6 +7,7 @@ import {
   type RequestViewport
 } from "./requestWrites";
 import type { PagePin, PluginWriteScopePages } from "./pageObjects";
+import type { DocumentWriteBase } from "./queuedWriteTargets";
 
 export interface RequestPageAnswer {
   requestId: string;
@@ -37,6 +38,16 @@ export interface RequestState {
   pageAnswers: Map<string, RequestPageAnswer>;
   pageDecisions: Map<string, { pageId: string; revision: string; requiredBounds: RequestViewport; outcome: "fits" | "keep" | "enlarge"; answer?: RequestPageAnswer }>;
   cursors: Map<string, { pageId: string; revision: string; filter: string; offset: number }>;
+  /** The base of every write of this request (`RequestDocument.writeBase`), taken at its first read of the
+   * document (`readRequestDocument`), or at the initiating command's first read before the request began.
+   * Unset while nothing was read: a write then takes its base as it is issued. */
+  readBase?: DocumentWriteBase;
+}
+
+/** The request's document as handed to a plugin: the first such read is the base of the request's writes. */
+export function readRequestDocument(state: RequestState): ChemDraftDocument | undefined {
+  state.readBase ??= state.document.writeBase?.();
+  return state.document.read();
 }
 
 /** Resolve the command's grant while capturing Send, before the plugin can yield or switch tabs. */
@@ -67,7 +78,7 @@ export function createRequestState(pluginId: string, owner: symbol, document: Re
 }
 
 export function requestContext(state: RequestState) {
-  const document = state.document.read()!;
+  const document = readRequestDocument(state)!;
   const refs = document.pages.flatMap(page => page.objects.filter(object =>
     state.inserted.get(object.id)?.pageId === page.id || state.selection.some(ref => ref.objectId === object.id && ref.pageId === page.id)
   ).map(object => ({ pageId: page.id, objectId: object.id, revision: state.revisions.object(object) })));
@@ -81,7 +92,7 @@ export function requestContext(state: RequestState) {
 }
 
 export function readRequestPage(state: RequestState, input: PluginRequestArguments<"documents", "readRequest">) {
-  const page = state.document.read()!.pages.find(page => page.id === input.pageId);
+  const page = readRequestDocument(state)!.pages.find(page => page.id === input.pageId);
   if (!page) throw new RequestWriteError("stale", `Page "${input.pageId}" is unavailable in this request.`);
   const revision = state.revisions.page(page);
   const ids = input.objectIds && new Set(input.objectIds);

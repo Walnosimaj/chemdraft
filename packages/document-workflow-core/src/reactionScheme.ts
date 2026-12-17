@@ -6,13 +6,14 @@ import {
   moleculeToMolfileV2000,
   type ArrowObject,
   type ChemDraftDocument,
+  type ElectronMarkObject,
   type MoleculeObject,
   type NativeTextStyle,
   type ReactionObject,
   type TextObject,
   textStyleToObjectStyle
 } from "@chemdraft/chem-core";
-import { moleculeInkBounds, nativeBondOrderResolution, reactionArrowInkBounds, reactionSchemeDrawingMetrics, representativeMoleculeBondLength,
+import { electronMarkInkBounds, moleculeInkBounds, nativeBondOrderResolution, reactionArrowInkBounds, reactionSchemeDrawingMetrics, representativeMoleculeBondLength,
   type FigureStyle } from "@chemdraft/layout-engine";
 import type { ReactionAlignmentBudget, ReactionProductAligner } from "@chemdraft/rdkit-adapter/depiction";
 import { createNativeReactionArrow } from "./reactionArrows";
@@ -22,6 +23,7 @@ import { layoutReactionLabels, planReactionLabels } from "./reactionLabels";
 import { phase4Timestamp } from "./shared";
 import { nativeTextObjectSizeForText } from "./textObjects";
 import { nativeSingleBondGraphMetadata } from "./atoms";
+import { radicalDotMarksForMolecule, recordRadicalPlacementWarnings } from "./radicalRepresentation";
 
 export interface LayoutBounds {
   minX: number;
@@ -47,6 +49,7 @@ export interface ReactionAlignmentWarning {
 export interface ReactionSchemeLayout {
   document: ChemDraftDocument;
   molecules: MoleculeObject[];
+  radicalDots: ElectronMarkObject[];
   pluses: TextObject[];
   arrow: ArrowObject;
   above?: TextObject;
@@ -62,6 +65,8 @@ export interface ReactionSchemeLayoutOptions {
   textStyle?: Partial<NativeTextStyle>;
   reactants: readonly ReactionSchemeComponent[];
   products: readonly ReactionSchemeComponent[];
+  /** Place a native radical dot for each unpaired electron on a component atom. */
+  radicalDots?: boolean;
   arrowKind: ArrowObject["arrowKind"];
   above?: readonly string[];
   below?: readonly string[];
@@ -196,6 +201,8 @@ export function documentReactionSummary(document: ChemDraftDocument) {
 export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, "alignProduct" | "alignmentScheduler">): ReactionSchemeLayout {
   const textStyle = { ...(options.style === "document" ? DocumentTextStyle : {}), ...options.textStyle };
   const warnings: string[] = [];
+  const empty = createEmptyDocument({ title: "Reaction scheme", now: phase4Timestamp });
+  const page = empty.pages[0]!;
   // Bounds supplied by older callers may include storage padding. Always measure the same bond
   // and atom-label plans that paint the canvas, after orientation matching has finished.
   const measure = (component: ReactionSchemeComponent) => {
@@ -207,8 +214,16 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
       const retained = labels.includes("NaOH") ? "keeps Na⁺ and OH⁻ separate" : "keeps its original atoms";
       warnings.push(`Pinned component "${molecule.id}" ${retained}. Native layout would use ${labels.join(", ")}, which can shift the reaction arrow.`);
     }
-    const b = moleculeInkBounds(molecule);
-    return { molecule, bounds: { minX: b.x, minY: b.y, maxX: b.x + b.width, maxY: b.y + b.height } };
+    // The scheme places each component's dots once, here, where they are drawn; a caller passes
+    // components without dots and reports only these warnings, which the molecule also records.
+    const { marks, warnings: markWarnings } = options.radicalDots
+      ? radicalDotMarksForMolecule(page, molecule, { unbounded: true })
+      : { marks: [], warnings: [] };
+    warnings.push(...markWarnings);
+    const recorded = recordRadicalPlacementWarnings(molecule, markWarnings);
+    // Space components by the dots' drawn ink, as the molecule's own ink is measured; the 18 px
+    // frames around the dots still bound the page fit below.
+    return { molecule: recorded, marks, bounds: objectBounds([moleculeInkBounds(molecule), ...marks.map(electronMarkInkBounds)]) };
   };
   const reactants = options.reactants.map(measure);
   const measuredProducts = options.products.map(measure);
@@ -236,6 +251,7 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
   let cursor = options.anchor.x;
   let moleculeNumber = 0;
   let molecules: MoleculeObject[] = [];
+  let radicalDots: ElectronMarkObject[] = [];
   const moleculeFrames: Array<{ x: number; y: number; width: number; height: number }> = [];
   const plusPoints: Array<{ x: number; y: number }> = [];
   const placeGroup = (components: readonly ReturnType<typeof measure>[]): void => {
@@ -243,12 +259,19 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
       const width = component.bounds.maxX - component.bounds.minX;
       const height = component.bounds.maxY - component.bounds.minY;
       moleculeFrames.push({ x: cursor, y: options.anchor.y - height / 2, width, height });
-      molecules.push(translateMolecule(
-        component.molecule,
-        `mol_reaction_${String(moleculeNumber + 1).padStart(3, "0")}`,
-        cursor - component.bounds.minX,
-        options.anchor.y - height / 2 - component.bounds.minY
-      ));
+      const id = nextLayoutId("mol_reaction", moleculeNumber + 1);
+      const dx = cursor - component.bounds.minX;
+      const dy = options.anchor.y - height / 2 - component.bounds.minY;
+      molecules.push(translateMolecule(component.molecule, id, dx, dy));
+      for (const mark of component.marks) {
+        radicalDots.push({
+          ...mark,
+          id: id + mark.id.slice(component.molecule.id.length),
+          x: mark.x + dx,
+          y: mark.y + dy,
+          anchor: { ...mark.anchor, objectId: id }
+        });
+      }
       moleculeNumber += 1;
       cursor += width;
       if (index < components.length - 1) {
@@ -272,8 +295,6 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
     options.bondLength,
     ...visible.map((component) => component.bounds.maxY - component.bounds.minY)
   );
-  const empty = createEmptyDocument({ title: "Reaction scheme", now: phase4Timestamp });
-  const page = empty.pages[0]!;
   let arrow = createNativeReactionArrow(
     { ...empty, pages: [{ ...page, objects: molecules }] },
     { x: arrowStart, y: options.anchor.y },
@@ -296,12 +317,13 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
   });
   // Preserve the anchor whenever it leaves enough room. If labels extend beyond the page's
   // top/left margin, translate the complete scheme together, never individual text blocks.
-  const bounds = objectBounds([...molecules, ...moleculeFrames, arrow, ...pluses,
+  const bounds = objectBounds([...molecules, ...moleculeFrames, ...radicalDots, arrow, ...pluses,
     ...[above, below, caption].filter((text) => text !== undefined)]);
   const dx = options.preserveAnchor ? 0 : Math.max(0, options.pagePadding - bounds.minX);
   const dy = options.preserveAnchor ? 0 : Math.max(0, options.pagePadding - bounds.minY);
   if (dx || dy) {
     molecules = molecules.map((molecule) => translateMolecule(molecule, molecule.id, dx, dy));
+    radicalDots = radicalDots.map(mark => ({ ...mark, x: mark.x + dx, y: mark.y + dy }));
     arrow = {
       ...arrow, x: arrow.x + dx, y: arrow.y + dy,
       start: { kind: "point", point: { x: arrowStart + dx, y: options.anchor.y + dy } },
@@ -315,7 +337,7 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
   }
   const pageWidth = Math.max(cursor, bounds.maxX) + dx + options.pagePadding;
   const pageHeight = Math.max(options.anchor.y + maximumMoleculeHeight / 2, bounds.maxY) + dy + options.pagePadding;
-  const objects = [...molecules, arrow, ...pluses, ...[above, below, caption].filter((text) => text !== undefined)];
+  const objects = [...molecules, ...radicalDots, arrow, ...pluses, ...[above, below, caption].filter((text) => text !== undefined)];
 
   return {
     document: {
@@ -336,6 +358,7 @@ export function layoutReactionScheme(options: Omit<ReactionSchemeLayoutOptions, 
       selection: { objectIds: [caption?.id ?? below?.id ?? above?.id ?? pluses.at(-1)?.id ?? arrow.id] }
     },
     molecules,
+    radicalDots,
     pluses,
     arrow,
     warnings, alignmentWarnings: [],

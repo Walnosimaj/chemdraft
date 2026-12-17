@@ -79,3 +79,22 @@ export function formatOpenFailure(warnings: readonly { code: string; message: st
   }
   return warnings.map((warning) => warning.message).join(" ");
 }
+
+/**
+ * An open of a file that is already open in a tab: the open switches to that tab instead of adding
+ * another, and says so, by the file's name only. A native path is cut to its base name; a browser
+ * File.name is already a bare name (a backslash is legal in one on macOS), so the caller says
+ * `bareName` and it is used as is.
+ */
+export function formatAlreadyOpenStatus(displayName: string, options?: { bareName?: boolean }): string {
+  const name = options?.bareName ? displayName : displayName.split(/[\\/]/).at(-1) || displayName;
+  return `${name} is already open`;
+}
+
+/**
+ * A drop's batch summary when some of its files failed, led by each file that was already open (the
+ * failure summary alone would hide that outcome). Undefined, like the summary, when nothing failed.
+ */
+export function withAlreadyOpenStatuses(summary: string | undefined, alreadyOpen: readonly string[]): string | undefined {
+  return summary && alreadyOpen.length ? `${alreadyOpen.join("; ")}; ${summary}` : summary;
+}

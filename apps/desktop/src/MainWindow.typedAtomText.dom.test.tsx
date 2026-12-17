@@ -1,24 +1,68 @@
 // @vitest-environment jsdom
 // Owner report for 1.2.3: "Zn" and "Zn2+" typed with the Text tool on empty canvas stayed text, so no
 // bond could be drawn to them. A finished new text box holding one element symbol, with an optional
-// charge, becomes a one-atom molecule in the typing's own undo entry; everything else stays text.
+// charge, becomes a one-atom molecule in the typing's own undo entry. A typed ion becomes that ion
+// in its own undo entry; text outside either trigger stays text.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatch, DocumentObjectSchema, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
+import type { PluginCommandContext } from "@chemdraft/plugin-api";
 import { MainWindow } from "./MainWindow";
 import {
   applyNativeAtomElementTarget,
+  createNativeSavePayload,
   createPhase4Document,
   insertNativeSingleBondMolecule,
   insertNativeTextObject,
+  openNativeDocument,
   selectDocumentObjects
 } from "./documentWorkflow";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
+import type { DesktopPluginRuntime } from "./plugins/createPluginRuntime";
+import { ANALYSIS_WINDOW_ACTION_EVENT } from "./plugins/panelBridge";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("@scena/react-ruler", () => ({ default: () => <canvas /> }));
+
+const outsideReaction = vi.hoisted(() => ({ boxId: "", proposalId: "" }));
+
+vi.mock("./plugins/registerBundledPlugins", async importOriginal => {
+  const actual = await importOriginal<typeof import("./plugins/registerBundledPlugins")>();
+  const { PluginManifestSchema } = await import("@chemdraft/plugin-api");
+  return {
+    ...actual,
+    registerBundledPlugins(runtime: DesktopPluginRuntime, disabledIds?: ReadonlySet<string>) {
+      const descriptors = [...actual.registerBundledPlugins(runtime, disabledIds), {
+        manifest: PluginManifestSchema.parse({
+          id: "org.chemdraft.test.reactionConditions", name: "Reaction Conditions Test", version: "1.0.0",
+          apiVersion: "^0.1.6", entry: "test:reaction-conditions", permissions: ["document.read", "document.proposePatch"],
+          contributes: { commands: [
+            { id: "plugin.reactionConditions.attach", title: "Attach text to reaction conditions",
+              requiredPermissions: ["document.read", "document.proposePatch"], enabled: true }
+          ] }
+        }),
+        options: { commandHandlers: {
+          "plugin.reactionConditions.attach": async (context: PluginCommandContext) => {
+            const document = (await context.documents.getActiveDocument())!;
+            const object = DocumentObjectSchema.parse({
+              id: "reaction", type: "reaction", x: 0, y: 0, width: 10, height: 10,
+              mappingState: "absent", components: [], conditionsTextObjectIds: [outsideReaction.boxId]
+            });
+            const receipt = await context.documents.proposePatch({
+              reason: "Attach text to reaction conditions",
+              patch: { op: "addObject", pageId: document.pages[0].id, object }
+            });
+            outsideReaction.proposalId = receipt.id;
+          }
+        } }
+      }];
+      actual.applyEnabledPlugins(runtime, disabledIds ?? new Set(), descriptors);
+      return descriptors;
+    }
+  };
+});
 
 /** A two-atom ligand on the right of the page whose left atom is a nitrogen. */
 function documentWithLigandNitrogen(): { document: ChemDraftDocument; nitrogenId: string } {
@@ -29,6 +73,21 @@ function documentWithLigandNitrogen(): { document: ChemDraftDocument; nitrogenId
     objectId: molecule.id, kind: "atom", atomId: nitrogen.id, distanceToPointer: 0
   }, "N");
   return { document: selectDocumentObjects(withNitrogen, withNitrogen.pages[0].id, []), nitrogenId: nitrogen.id };
+}
+
+function documentWithOlderFloatingPlus(): ChemDraftDocument {
+  const typed = insertNativeTextObject(createPhase4Document("Older floating plus"), { x: 200, y: 300 }, "Na+");
+  const text = typed.pages[0].objects[0]!;
+  if (text.type !== "text") throw new Error("Expected text");
+  const center = { x: text.x + text.width / 2 + 8, y: text.y + text.height / 2 };
+  const mark: ElectronMarkObject = {
+    id: "legacy-plus", type: "electron-mark", markKind: "charge", charge: 1,
+    x: center.x - 5, y: center.y - 5, width: 10, height: 10, rotation: 0, style: {},
+    anchor: { kind: "point", point: center }
+  };
+  const withMark = applyPatch(typed, { op: "addObject", pageId: typed.pages[0].id, object: mark });
+  const opened = openNativeDocument(createNativeSavePayload(withMark).contents).document!;
+  return applyPatch(opened, { op: "removeObject", objectId: text.id });
 }
 
 describe.each(["macos", "windows"] as const)("typed element symbols become atoms (%s)", platform => {
@@ -48,6 +107,7 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
   ];
 
   beforeEach(() => {
+    Object.assign(outsideReaction, { boxId: "", proposalId: "" });
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     vi.stubGlobal("localStorage", new MemoryStorage());
@@ -165,6 +225,34 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
     expect(historyState()).toEqual(["true", "false"]);
   });
 
+  it.each([
+    ["OH-", "OH", -1, "Made OH- ion; Undo restores the text"],
+    ["NH4+", "NH4", 1, "Made NH4+ ion; Undo restores the text"]
+  ] as const)("turns '%s' into a selected ion with its own undo entry", async (typed, label, formalCharge, message) => {
+    await mount();
+    await click(container.querySelector(".page")!, 200, 300);
+    await typeText(typed);
+    const box = texts()[0]!;
+    await click(container.querySelector(".page")!, 600, 520);
+
+    expect(editor()).toBeNull();
+    expect(texts()).toHaveLength(0);
+    expect(molecules()).toHaveLength(1);
+    expect(molecules()[0]!.atoms).toEqual([expect.objectContaining({ element: label, formalCharge, labelLiteral: true })]);
+    expect(molecules()[0]!.bonds).toHaveLength(0);
+    expect(snapshot().selection.objectIds).toEqual([molecules()[0]!.id]);
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(message);
+
+    await command("edit.undo");
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Undid Convert Text to Ion");
+    expect(texts()).toEqual([box]);
+    expect(molecules()).toHaveLength(0);
+    await command("edit.redo");
+    expect(texts()).toHaveLength(0);
+    expect(molecules()).toHaveLength(1);
+    expect(molecules()[0]!.atoms).toEqual([expect.objectContaining({ element: label, formalCharge, labelLiteral: true })]);
+  });
+
   it("reads a charge typed as superscript: Zn with a superscript 2+ becomes Zn2+", async () => {
     await mount();
     await click(container.querySelector(".page")!, 200, 300);
@@ -182,6 +270,31 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
     expect(molecules().map(molecule => molecule.atoms)).toEqual([[expect.objectContaining({ element: "Zn", formalCharge: 2 })]]);
   });
 
+  it("turns NH4 with a subscript 4 and superscript + into an NH4+ ion", async () => {
+    await mount();
+    await click(container.querySelector(".page")!, 200, 300);
+    await typeText("NH4+");
+    await act(async () => {
+      editor()!.setSelectionRange(2, 3);
+      editor()!.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true, cancelable: true }));
+    });
+    await command("text.script.subscript");
+    await act(async () => {
+      editor()!.setSelectionRange(3, 4);
+      editor()!.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true, cancelable: true }));
+    });
+    await command("text.script.superscript");
+    expect(texts()[0]).toMatchObject({ text: "NH4+", spans: [
+      expect.objectContaining({ text: "NH", script: "normal" }),
+      expect.objectContaining({ text: "4", script: "subscript" }),
+      expect.objectContaining({ text: "+", script: "superscript" })
+    ] });
+    await click(container.querySelector(".page")!, 600, 520);
+    expect(texts()).toHaveLength(0);
+    expect(molecules()).toHaveLength(1);
+    expect(molecules()[0]!.atoms).toEqual([expect.objectContaining({ element: "NH4", formalCharge: 1, labelLiteral: true })]);
+  });
+
   it.each([["Zn", "Zn", 0], ["Zn+2", "Zn", 2], ["Fe3+", "Fe", 3], ["Cl-", "Cl", -1], ["Na+", "Na", 1]] as const)(
     "turns '%s' into %s with charge %d", async (typed, element, charge) => {
       await mount();
@@ -190,6 +303,18 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
       expect(molecules().map(molecule => molecule.atoms)).toEqual([[expect.objectContaining({ element, formalCharge: charge })]]);
     }
   );
+
+  it("keeps Na+ as text and shows the refusal when an older floating plus would attach to it", async () => {
+    await mount(documentWithOlderFloatingPlus());
+    const marksBefore = objects().filter(object => object.type === "electron-mark");
+    expect(marksBefore).toHaveLength(1);
+    await typeOnEmptyCanvas("Na+");
+    expect(molecules()).toHaveLength(0);
+    expect(texts()).toEqual([expect.objectContaining({ text: "Na+" })]);
+    expect(objects().filter(object => object.type === "electron-mark")).toEqual(marksBefore);
+    expect(container.querySelector('[role="status"]')?.textContent)
+      .toBe('Text kept: The nearby + charge mark would attach to this ion; move or remove it first.');
+  });
 
   it("draws a bond from the typed zinc atom to a ligand nitrogen and back from the nitrogen", async () => {
     const { document: initial, nitrogenId } = documentWithLigandNitrogen();
@@ -228,7 +353,10 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
       [bond.fromAtomId, bond.toAtomId].includes(nitrogenId))).toBe(true);
   });
 
-  it.each(["H2O", "hello", "CO2", "Xx", "zn", "Zn 2+", "Zn++", "Zn2+\nZn"])("keeps '%s' typed on empty canvas as text", async value => {
+  it.each([
+    "H2O", "hello", "CO2", "Xx", "zn", "Zn 2+", "Zn++", "Zn2+\nZn",
+    "OH- ion", "OH NH4+", "Add OH- to the flask.", "OH", "Me", " OH-", "OH-\nOH-"
+  ])("keeps '%s' typed on empty canvas as text", async value => {
     await mount();
     await typeOnEmptyCanvas(value);
     expect(molecules()).toHaveLength(0);
@@ -290,6 +418,67 @@ describe.each(["macos", "windows"] as const)("typed element symbols become atoms
     expect(editor()).toBeNull();
     expect(molecules()).toHaveLength(1);
     expect(texts()).toEqual([expect.objectContaining({ text: "Mg", style: expect.objectContaining({ fontSizePx: 32, fontWeight: 700 }) })]);
+  });
+
+  it("keeps an existing OH box as text when a later edit changes it to OH-", async () => {
+    await mount();
+    await typeOnEmptyCanvas("OH");
+    const box = texts()[0]!;
+    await command("tool.text");
+    const glyph = container.querySelector(`[data-page-svg-object-visual="${box.id}"] text`)!;
+    await click(glyph, 210, 308);
+    expect(editor()).not.toBeNull();
+    await typeText("OH-");
+    await click(container.querySelector(".page")!, 600, 520);
+    expect(editor()).toBeNull();
+    expect(molecules()).toHaveLength(0);
+    expect(texts()).toEqual([expect.objectContaining({ id: box.id, text: "OH-" })]);
+  });
+
+  it("keeps a Text-tool OH- box as text when a reaction lists it as conditions before it finishes", async () => {
+    await mount();
+    await click(container.querySelector(".page")!, 200, 300);
+    await typeText("OH-");
+    outsideReaction.boxId = texts()[0]!.id;
+
+    vi.useRealTimers();
+    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command("plugin.reactionConditions.attach"); });
+    await act(async () => {
+      await vi.waitFor(() => expect(outsideReaction.proposalId).not.toBe(""), { timeout: 5000 });
+    });
+    await act(async () => { window.dispatchEvent(new CustomEvent(ANALYSIS_WINDOW_ACTION_EVENT, {
+      detail: { kind: "acceptPluginProposal", proposalId: outsideReaction.proposalId }
+    })); });
+    await act(async () => {
+      await vi.waitFor(() => expect(objects().some(object => object.type === "reaction")).toBe(true),
+        { timeout: 20000, interval: 20 });
+    });
+    expect(editor()).not.toBeNull();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await click(container.querySelector(".page")!, 600, 520);
+
+    expect(editor()).toBeNull();
+    expect(molecules()).toHaveLength(0);
+    expect(texts()).toEqual([expect.objectContaining({ id: outsideReaction.boxId, text: "OH-" })]);
+    expect(objects().find(object => object.type === "reaction")).toMatchObject({
+      conditionsTextObjectIds: [outsideReaction.boxId]
+    });
+  }, 60000);
+
+  it("leaves a text 'OH-' in an opened document as text, even after it is opened for editing and finished unchanged", async () => {
+    const opened = insertNativeTextObject(createPhase4Document("Opened"), { x: 220, y: 200 }, "OH-");
+    await mount(selectDocumentObjects(opened, opened.pages[0].id, []), "tool.select");
+    expect(texts()).toHaveLength(1);
+    expect(molecules()).toHaveLength(0);
+    await click(container.querySelector(".page")!, 600, 520);
+    await command("tool.text");
+    const glyph = container.querySelector(`[data-page-svg-object-visual="${texts()[0]!.id}"] text`)!;
+    await click(glyph, 230, 208);
+    expect(editor()).not.toBeNull();
+    await click(container.querySelector(".page")!, 600, 520);
+    expect(editor()).toBeNull();
+    expect(molecules()).toHaveLength(0);
+    expect(texts()).toEqual([expect.objectContaining({ text: "OH-" })]);
   });
 
   it("leaves a text 'Zn' in an opened document as text, even after it is opened for editing and finished unchanged", async () => {

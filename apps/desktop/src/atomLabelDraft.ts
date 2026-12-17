@@ -40,7 +40,7 @@ export function createAtomLabelDraftRollback(molecule: MoleculeObject): AtomLabe
  * (`restoreAtomLabelFields`).
  */
 const atomLabelFields = new Set<string>([
-  "element", "isotope", "labelVisible", "labelLiteral", "labelBondSide", "warningSuppressed", "hydrogenCount"
+  "element", "isotope", "labelVisible", "labelLiteral", "labelAsGroup", "labelBondSide", "warningSuppressed", "hydrogenCount"
 ]);
 /** Every field a draft may write on its atom: the label fields and the formal charge. */
 const atomLabelDraftFields = new Set<string>([...atomLabelFields, "formalCharge"]);
@@ -223,7 +223,8 @@ function restoreAtomLabelFields(
 ): MoleculeAtom {
   const restored = { ...atom };
   const fields = [
-    "element", "isotope", "labelVisible", "labelLiteral", "labelBondSide", "warningSuppressed", "hydrogenCount"
+    "element", "isotope", "labelVisible", "labelLiteral", "labelAsGroup", "labelBondSide", "warningSuppressed",
+    "hydrogenCount"
   ] as const;
   for (const key of fields) {
     if (Object.hasOwn(before, key)) Object.assign(restored, { [key]: before[key] });

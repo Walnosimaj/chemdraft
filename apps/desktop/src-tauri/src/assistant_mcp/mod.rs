@@ -16,14 +16,23 @@ impl BridgeSink for Channel<McpBridgeRequest> {
     }
 }
 
+/// `assistant_request_id` names the assistant request a session serves, which a claim of one of
+/// its calls for an app handoff must name too (`session::claim_tool_call`).
 #[tauri::command]
 pub async fn assistant_mcp_session_open(
     plugin_id: String,
     plugin_name: String,
     catalog: protocol::SessionCatalog,
     on_request: Channel<McpBridgeRequest>,
+    assistant_request_id: Option<String>,
 ) -> Result<SessionOpened, String> {
-    manager().open_catalog(plugin_id, plugin_name, catalog, Arc::new(on_request))
+    manager().open_session(
+        plugin_id,
+        plugin_name,
+        catalog,
+        Arc::new(on_request),
+        assistant_request_id,
+    )
 }
 
 #[tauri::command]

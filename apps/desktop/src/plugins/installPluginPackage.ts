@@ -75,6 +75,7 @@ import { runInstalledPluginSetup } from "./pluginSetup";
 export const PluginInstallErrorCodes = {
   ManifestMissing: "PLUGIN_INSTALL_MANIFEST_MISSING",
   ManifestInvalid: "PLUGIN_INSTALL_MANIFEST_INVALID",
+  ManifestTooLarge: "PLUGIN_INSTALL_MANIFEST_TOO_LARGE",
   EntryMissing: "PLUGIN_INSTALL_ENTRY_MISSING",
   IncompatibleApiVersion: "PLUGIN_INSTALL_INCOMPATIBLE_API_VERSION",
   DuplicateId: "PLUGIN_INSTALL_DUPLICATE_ID",
@@ -84,6 +85,7 @@ export const PluginInstallErrorCodes = {
   UpdateStateChanged: "PLUGIN_UPDATE_STATE_CHANGED",
   UpdateFailed: "PLUGIN_UPDATE_FAILED",
   UninstallHandoffConsentClearFailed: "PLUGIN_UNINSTALL_HANDOFF_CONSENT_CLEAR_FAILED",
+  UninstallExternalToolConsentClearFailed: "PLUGIN_UNINSTALL_EXTERNAL_TOOL_CONSENT_CLEAR_FAILED",
   UninstallStorageDeleteFailed: "PLUGIN_UNINSTALL_STORAGE_DELETE_FAILED",
   Unsupported: "PLUGIN_INSTALL_UNSUPPORTED"
 } as const;
@@ -103,8 +105,19 @@ export class PluginInstallError extends Error {
 export function isCommittedUninstallError(error: unknown): error is PluginInstallError {
   return error instanceof PluginInstallError && (
     error.code === PluginInstallErrorCodes.UninstallStorageDeleteFailed ||
-    error.code === PluginInstallErrorCodes.UninstallHandoffConsentClearFailed
+    error.code === PluginInstallErrorCodes.UninstallHandoffConsentClearFailed ||
+    error.code === PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed
   );
+}
+
+/**
+ * Whether a package's saved permissions (app handoff, external tools) are bound to one install. The
+ * install ID that carries that binding is shared by both: it is recorded as `handoffInstallId`. An
+ * update that drops either permission takes a new ID, so a saved decision for the dropped one can
+ * never apply again, whether or not deleting its rows succeeded.
+ */
+function bindsPermissionsToInstall(manifest: PluginManifest): boolean {
+  return manifest.permissions.includes("apps.handoff") || manifest.permissions.includes("assistant.run");
 }
 
 /**
@@ -125,6 +138,13 @@ export interface PluginPackageInspection {
 }
 
 export const PACKAGE_MANIFEST_FILE = "manifest.json";
+
+/**
+ * The largest `manifest.json` a package may carry, in bytes. The native side reads an installed
+ * manifest only up to this size (`MAX_MANIFEST_BYTES` in `src-tauri/src/app_handoff/catalog.rs`); the
+ * two values must stay equal.
+ */
+export const MAX_PLUGIN_MANIFEST_BYTES = 1024 * 1024;
 
 /**
  * Read, verify and describe a package without touching disk.
@@ -154,6 +174,14 @@ export async function inspectPluginPackage(options: {
     throw new PluginInstallError(
       PluginInstallErrorCodes.ManifestMissing,
       `This package contains no ${PACKAGE_MANIFEST_FILE}, so it is not a ChemDraft plugin package.`
+    );
+  }
+
+  if (manifestEntry.bytes.byteLength > MAX_PLUGIN_MANIFEST_BYTES) {
+    throw new PluginInstallError(
+      PluginInstallErrorCodes.ManifestTooLarge,
+      `This package's ${PACKAGE_MANIFEST_FILE} is ${manifestEntry.bytes.byteLength} bytes; ChemDraft accepts at most ` +
+        `${MAX_PLUGIN_MANIFEST_BYTES} bytes.`
     );
   }
 
@@ -264,7 +292,7 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
       sourceChecksum: inspection.sourceChecksum,
       installedAt,
       provenance: options.provenance,
-      handoffInstallId: inspection.manifest.permissions.includes("apps.handoff") ? crypto.randomUUID() : undefined
+      handoffInstallId: bindsPermissionsToInstall(inspection.manifest) ? crypto.randomUUID() : undefined
     });
     descriptor = await loadAndRegisterInstalledPlugin({
       runtime,
@@ -416,12 +444,19 @@ export async function updateInstalledPluginPackage(
   let committed = false;
   try {
     await stagePluginEntries(fs, candidatePath, inspection.entries);
+    const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
+      !inspection.manifest.permissions.includes("apps.handoff");
+    // External tools need assistant.run and native.execute, and the manifest schema refuses
+    // assistant.run without native.execute: dropping either drops assistant.run.
+    const dropsExternalTools = current.manifest.permissions.includes("assistant.run") &&
+      !inspection.manifest.permissions.includes("assistant.run");
     let handoffInstallId: string | undefined;
-    if (inspection.manifest.permissions.includes("apps.handoff")) {
+    if (bindsPermissionsToInstall(inspection.manifest)) {
       // Match the native fallback for records written before the install ID was introduced.
-      handoffInstallId = current.manifest.permissions.includes("apps.handoff")
-        ? persisted.handoffInstallId ?? `legacy:${persisted.installedAt}:${persisted.sourceChecksum}`
-        : crypto.randomUUID();
+      handoffInstallId =
+        bindsPermissionsToInstall(current.manifest) && !dropsHandoff && !dropsExternalTools
+          ? persisted.handoffInstallId ?? `legacy:${persisted.installedAt}:${persisted.sourceChecksum}`
+          : crypto.randomUUID();
     }
     const record = createInstalledPluginRecord({
       id: pluginId,
@@ -444,8 +479,6 @@ export async function updateInstalledPluginPackage(
 
     // Consent rows are cleared only after the catalog names the replacement (below): a failed
     // commit keeps the installed version, so it must keep that version's remembered choices too.
-    const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
-      !candidate.manifest.permissions.includes("apps.handoff");
     if (!disabled) {
       closePluginPanels(runtime, pluginId);
       runtime.replacePlugin(pluginId, candidate.manifest, candidate.options, record);
@@ -472,16 +505,27 @@ export async function updateInstalledPluginPackage(
         );
       }
 
-      if (dropsHandoff) {
+      // The new install ID already stops any leftover row from applying, so a failed clear is only
+      // reported: the update stands, and the rows are deleted to keep the saved list tidy.
+      if (dropsHandoff || dropsExternalTools) {
         try {
           await runtime.appHandoffConsents?.clearPlugin(pluginId);
         } catch (clearFailure: unknown) {
-          // The update stands. A leftover row cannot apply again: it belongs to the old handoff
-          // install ID, and re-adding the permission later assigns a new one.
           runtime.panels.reportDiagnostic(
             "installed-plugin-update-handoff-consent-clear-failed",
-            `Plugin "${pluginId}" updated to ${record.version} without app handoff, but its saved app handoff ` +
+            `Plugin "${pluginId}" updated to ${record.version}${dropsHandoff ? " without app handoff" : ""}, but its saved app handoff ` +
               `choices could not be deleted: ${clearFailure instanceof Error ? clearFailure.message : String(clearFailure)}`
+          );
+        }
+      }
+      if (dropsExternalTools) {
+        try {
+          await runtime.externalTools.consentClearPlugin(pluginId);
+        } catch (clearFailure: unknown) {
+          runtime.panels.reportDiagnostic(
+            "installed-plugin-update-external-tool-consent-clear-failed",
+            `Plugin "${pluginId}" updated to ${record.version} without external tools, but its saved ` +
+              `external-tool choices could not be deleted: ${clearFailure instanceof Error ? clearFailure.message : String(clearFailure)}`
           );
         }
       }
@@ -708,12 +752,41 @@ export async function loadInstalledPlugins(options: {
       installed.push({ record, manifest, descriptor });
     } catch (cause: unknown) {
       descriptor?.deactivate?.();
-      // One broken install must not stop the others, or the app, from starting.
-      failures.push({ record, message: cause instanceof Error ? cause.message : String(cause) });
+      // One broken install must not stop the others, or the app, from starting. The failure keeps the
+      // manifest when one was read, so the manager can list the record by name, say why it did not load,
+      // and offer Uninstall; nothing about it was registered.
+      const message = cause instanceof Error ? cause.message : String(cause);
+      failures.push({
+        record,
+        message,
+        manifest,
+        reason: unloadableInstallReason(manifest, hostApiVersion) ?? message
+      });
     }
   }
 
   return { installed, failures };
+}
+
+/**
+ * The short reason the manager shows for an install whose manifest names a plugin API this build does
+ * not provide. The worker handshake is what actually refused it; this only words it for a person.
+ */
+function unloadableInstallReason(manifest: PluginManifest | undefined, hostApiVersion: string): string | undefined {
+  if (!manifest || isPluginApiVersionCompatible(manifest.apiVersion, hostApiVersion)) return undefined;
+  const declared = manifest.apiVersion.trim().replace(/^[\^~=]/, "");
+  let newer: boolean | undefined;
+  try {
+    newer = comparePluginVersions(declared, hostApiVersion) > 0;
+  } catch {
+    // Not a version this build can read; name it as declared.
+  }
+  if (newer === undefined) {
+    return `Declares plugin API "${manifest.apiVersion}"; this ChemDraft supports ${hostApiVersion}.`;
+  }
+  return newer
+    ? `Needs plugin API ${declared}; this ChemDraft supports ${hostApiVersion}.`
+    : `Built for plugin API ${declared}; this ChemDraft supports ${hostApiVersion}.`;
 }
 
 /**
@@ -807,9 +880,34 @@ export interface InstalledPluginCatalogEntry {
   descriptor: PackagedPluginDescriptor | undefined;
 }
 
+/**
+ * An installed record that did not load (a newer `apiVersion`, a failed handshake, missing files). It
+ * is listed so it can be uninstalled; it never has a descriptor, so it has nothing to enable or update.
+ */
+export interface UnloadableInstalledPluginEntry {
+  record: InstalledPluginRecord;
+  /** Absent when the staged manifest itself could not be read. */
+  manifest: PluginManifest | undefined;
+  descriptor: undefined;
+  /** Short, specific reason shown in the manager. */
+  loadError: string;
+}
+
+/** Every installed record the manager lists: loaded (enabled or not) or unloadable. */
+export type InstalledPluginListEntry = InstalledPluginCatalogEntry | UnloadableInstalledPluginEntry;
+
+export function isUnloadableInstalledPlugin(entry: InstalledPluginListEntry): entry is UnloadableInstalledPluginEntry {
+  return "loadError" in entry && typeof entry.loadError === "string";
+}
+
 export interface InstalledPluginFailure {
   record: InstalledPluginRecord;
+  /** Full message for diagnostics. */
   message: string;
+  /** The staged manifest, when it was read before the failure. */
+  manifest?: PluginManifest;
+  /** Short reason for the manager row. */
+  reason?: string;
 }
 
 /**
@@ -833,8 +931,23 @@ export async function uninstallPlugin(options: {
   bundledPlugins?: readonly BundledPluginDescriptor[];
   /** Honored when restoring: a bundled plugin the user disabled must not come back enabled. */
   disabledIds?: ReadonlySet<string>;
+  /**
+   * True for a record that could not load, so it never registered and never replaced anything. Uninstall
+   * then leaves the host alone: whatever is registered under this id (a bundled copy of the same id) is
+   * not this install, so it is neither torn down nor re-registered. The id's external-tool and app
+   * handoff permissions are cleared as for any uninstall, so whatever next runs under this id asks to be
+   * allowed again. When a bundled plugin shares the id, that plugin keeps its setup receipt and stored
+   * settings (the receipt only records that setup saved those settings); with no such plugin those are
+   * cleared as usual.
+   */
+  neverRegistered?: boolean;
 }): Promise<void> {
-  const { runtime, fs, pluginId, descriptor, restores, disabledIds } = options;
+  const { runtime, fs, pluginId, descriptor, disabledIds, neverRegistered = false } = options;
+  // A record that never registered took nothing from a bundled plugin, so there is nothing to hand back.
+  const restores = neverRegistered ? undefined : options.restores;
+  const bundledOwner = neverRegistered
+    ? options.restores ?? options.bundledPlugins?.find((plugin) => plugin.manifest.id === pluginId)
+    : undefined;
 
   // Validate before touching runtime state, but do not let a rejected path abort the uninstall. A
   // path this validator refuses — an id like "packages" that an older build was able to install —
@@ -855,14 +968,16 @@ export async function uninstallPlugin(options: {
     );
   }
 
-  const registered = runtime.host.getPlugin(pluginId);
-  runtime.host.cancelPluginSetup(pluginId);
+  if (!neverRegistered) {
+    const registered = runtime.host.getPlugin(pluginId);
+    runtime.host.cancelPluginSetup(pluginId);
 
-  closePluginPanels(runtime, pluginId);
-  descriptor?.deactivate?.();
-  runtime.externalTools.cancelAllForPlugin(pluginId);
-  if (registered) {
-    runtime.unregisterPlugin(pluginId);
+    closePluginPanels(runtime, pluginId);
+    descriptor?.deactivate?.();
+    runtime.externalTools.cancelAllForPlugin(pluginId);
+    if (registered) {
+      runtime.unregisterPlugin(pluginId);
+    }
   }
   if (stagedPath !== undefined) {
     try {
@@ -875,12 +990,19 @@ export async function uninstallPlugin(options: {
   }
   const remainingInstalls = await removeInstalledPluginRecord(fs, pluginId);
 
-  // Clear consent after the host and catalog stop exposing the plugin. A later install has a
-  // different handoff install ID even if deleting its previous rows fails.
+  // Clear consent after the host and catalog stop exposing the plugin, for every install record —
+  // including one that never loaded beside a bundled plugin of the same id. Each grant also names the
+  // install it was given to, so a later package with this id does not inherit it even if deleting
+  // the rows fails; clearing keeps the saved list free of rows nothing can use. A failed clear is
+  // reported, with its own code, once the uninstall is otherwise complete.
+  let externalToolCleanupError: PluginInstallError | undefined;
   try {
     await runtime.externalTools.consentClearPlugin(pluginId);
   } catch (error) {
-    console.warn(`Uninstalling "${pluginId}": could not clear external-tool consent.`, error);
+    externalToolCleanupError = new PluginInstallError(
+      PluginInstallErrorCodes.UninstallExternalToolConsentClearFailed,
+      `Plugin "${pluginId}" was uninstalled, but its external-tool permissions could not be deleted: ${error instanceof Error ? error.message : String(error)}`
+    );
   }
   let handoffCleanupError: PluginInstallError | undefined;
   try {
@@ -890,6 +1012,18 @@ export async function uninstallPlugin(options: {
       PluginInstallErrorCodes.UninstallHandoffConsentClearFailed,
       `Plugin "${pluginId}" was uninstalled, but its app handoff consents could not be deleted: ${error instanceof Error ? error.message : String(error)}`
     );
+  }
+  const consentCleanupError =
+    externalToolCleanupError && handoffCleanupError
+      ? new PluginInstallError(
+          externalToolCleanupError.code,
+          `${externalToolCleanupError.message} ${handoffCleanupError.message}`
+        )
+      : externalToolCleanupError ?? handoffCleanupError;
+  if (bundledOwner) {
+    // The bundled copy is still the live plugin for this id; its setup receipt and settings are its own.
+    if (consentCleanupError) throw consentCleanupError;
+    return;
   }
 
   // Hand the id back to the bundled copy the install had taken it from, so uninstalling a package
@@ -919,20 +1053,24 @@ export async function uninstallPlugin(options: {
         `Uninstalling "${pluginId}": stored settings are left in place because plugin "${otherId}" ` +
           "has the same case-insensitive storage path."
       );
-      if (handoffCleanupError) throw handoffCleanupError;
+      if (consentCleanupError) throw consentCleanupError;
       return;
     }
     try {
       await deletePersistentPluginStorage(pluginId);
     } catch (error) {
-      throw new PluginInstallError(
-        PluginInstallErrorCodes.UninstallStorageDeleteFailed,
-        `Plugin "${pluginId}" was uninstalled, but its stored settings could not be deleted: ${error instanceof Error ? error.message : String(error)}` +
-          (handoffCleanupError ? ` ${handoffCleanupError.message}` : "")
-      );
+      const storageMessage = `Plugin "${pluginId}" was uninstalled, but its stored settings could not be deleted: ${error instanceof Error ? error.message : String(error)}`;
+      // Whenever the external-tool permissions could not be cleared, that is the reported code; the
+      // other cleanup failures ride along in the message.
+      throw externalToolCleanupError && consentCleanupError
+        ? new PluginInstallError(externalToolCleanupError.code, `${consentCleanupError.message} ${storageMessage}`)
+        : new PluginInstallError(
+            PluginInstallErrorCodes.UninstallStorageDeleteFailed,
+            storageMessage + (consentCleanupError ? ` ${consentCleanupError.message}` : "")
+          );
     }
   }
-  if (handoffCleanupError) throw handoffCleanupError;
+  if (consentCleanupError) throw consentCleanupError;
 }
 
 /**

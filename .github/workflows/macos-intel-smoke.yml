@@ -27,8 +27,6 @@ jobs:
   intel-smoke:
     runs-on: macos-15-intel
     timeout-minutes: 60
-    env:
-      CHEMDRAFT_ENGINE3D_SIDECAR: apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Assert native Intel host
@@ -59,19 +57,14 @@ jobs:
         run: node --test "scripts/*.test.mjs" "tools/release/*.test.mjs" "docs/plugin-architecture/*.test.mjs"
       - name: Build Intel OPSIN runtime and smoke test benzene
         run: node scripts/build-opsin-runtime.mjs --arch x86_64
-      - name: Inspect committed Intel sidecar
+      - name: Interactive 3D module smokes and handshake
         shell: bash
         run: |
-          node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            import { assertMachOArchitecture } from "./tools/release/macos-mach-o.mjs";
-            assertMachOArchitecture(readFileSync(process.env.CHEMDRAFT_ENGINE3D_SIDECAR), "x86_64");
-          '
-      - name: Smoke committed Intel sidecar (never rebuild it here)
-        run: |
-          pnpm smoke:engine3d-real-structure
-          pnpm smoke:engine3d-hold-steady
-          pnpm smoke:engine3d-anneal-energy
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
       - name: Build unsigned Intel app only (no DMG)
         env:
           # Stable resource/product layout for inspection; no stable app is installed or launched.

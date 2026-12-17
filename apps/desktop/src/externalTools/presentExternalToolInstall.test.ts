@@ -14,7 +14,7 @@ function deferred<T>() {
 const plugin = { id: "plugin", name: "Plugin" };
 const other = { id: "other", name: "Other" };
 const request = { tool: "claude" as const, conversationId: "conversation", prompt: "p", systemPrompt: "s", mcpSessionId: "" };
-const status = (consented = false): ExternalToolStatus => ({ tool: "claude", publisher: "Anthropic", state: "missing", pinnedVersion: "2", pinnedDownloadBytes: 100, freeDiskBytes: null, canInstall: true, consented, probedAt: "now" });
+const status = (consented = false): ExternalToolStatus => ({ tool: "claude", publisher: "Anthropic", state: "missing", pinnedVersion: "2", pinnedDownloadBytes: 100, freeDiskBytes: null, canInstall: true, consented, probedAt: "now", installId: "installed:a" });
 const coordinators: DialogCoordinator[] = [];
 afterEach(async () => { for (const coordinator of coordinators.splice(0)) await coordinator.dispose(); });
 

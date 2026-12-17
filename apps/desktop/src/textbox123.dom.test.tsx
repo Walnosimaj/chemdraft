@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 // Spec: docs/plans/textbox-behavior.md (lines H1-H3, C1-C2, S1-S2, W1, and line breaks). Real
 // events only; the agent bridge is read for the committed document and never used to drive the editor.
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight } from "@chemdraft/layout-engine";
+import type { TextObject } from "@chemdraft/chem-core";
+import {
+  nativeTextEditorCaret, nativeTextEditorOffsetAtPoint, nativeTextObjectBoxHeight, planNativeTextEditorLayout, planTextObjectPlacement
+} from "@chemdraft/layout-engine";
 import {
   OWNER_TEXT, TEXTBOX_TEST_TIMEOUT, TEXTBOX_TYPING_TEST_TIMEOUT, textareaText, textboxHarness
 } from "./textbox123.testHelpers";
+import { textObjectFormattingRuns, updateNativeTextObjectText } from "./documentWorkflow";
+import { DOM_COMMAND_EVENT } from "./window-manager";
 
 describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => {
   const h = textboxHarness(platform);
@@ -220,7 +226,8 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
     }
   }, TEXTBOX_TEST_TIMEOUT);
 
-  it("H1/H3: an auto-width box keeps one line's height while typing one line, even capped at the page edge", async () => {
+  it("H1/H3: an opened auto-width box keeps one line's height while typing one line, even capped at the page edge", async () => {
+    // The harness mounts a copy of the document, as a file opens: the box is not new, so it never wraps.
     await h.mount("", { width: 36, mode: "auto", x: 360 });
     const oneLine = nativeTextObjectBoxHeight({ ...h.object(), text: "x", spans: [] });
     let frameHeight: number | undefined;
@@ -231,6 +238,283 @@ describe.each(["macos", "windows"] as const)("text box 1.2.3 (%s)", platform => 
       const frame = parseFloat(h.chrome().style.height);
       if (frameHeight !== undefined) expect(frame).toBe(frameHeight);
       frameHeight = frame;
+    }
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  /** Place a new box with a real Text-tool click on empty page, beside an opened box (H3). */
+  const placeNewBox = async () => {
+    // An opened box far below, so the page renders; the new box is placed on empty page with a click.
+    await h.mount("x", { width: 36, mode: "auto", x: 100, y: 500 });
+    const openedId = h.object().id;
+    const pageElement = h.container.querySelector<HTMLElement>(".page")!;
+    const textBoxes = () => window.__CHEMDRAFT_AGENT__!.snapshot().document.pages[0]!.objects
+      .filter((candidate): candidate is TextObject => candidate.type === "text");
+    const placedBox = () => textBoxes().find(candidate => candidate.id !== openedId);
+    // The first click away may only close the open editor; the next one places the new box.
+    for (let attempt = 0; attempt < 2 && !placedBox(); attempt += 1) {
+      await h.click(pageElement, { x: 300 * h.scale(), y: 150 * h.scale() }, { timeGap: 1000 });
+      await h.settle(100);
+    }
+    const placed = placedBox();
+    expect(placed, "the Text tool placed a new box").toBeDefined();
+    expect(placed!.style.textBoxSizingMode).toBe("auto");
+    return { placed: placed!, placedBox };
+  };
+
+  it("H3: a box placed with the Text tool wraps at the page's right margin once typed past it", async () => {
+    const { placedBox } = await placeNewBox();
+    await h.type(`${OWNER_TEXT} ${OWNER_TEXT}`);
+    await h.settle(100);
+    const typed = placedBox()!;
+    const page = window.__CHEMDRAFT_AGENT__!.snapshot().document.pages[0]!;
+    const margin = page.width - page.layout.marginRightPx;
+    expect(typed.text).toBe(`${OWNER_TEXT} ${OWNER_TEXT}`);
+    expect(typed.style.textBoxSizingMode).toBe("fixed-width");
+    expect(typed.x + typed.width).toBeLessThanOrEqual(margin + 1e-6);
+    expect(typed.x + typed.width).toBeCloseTo(margin, 1);
+    expect(planNativeTextEditorLayout(typed).lines.length).toBeGreaterThan(1);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: Undo of the edit that made a new box wrap returns it to auto sizing with its old width", async () => {
+    // Placing the box and its first typing are one edit; finish a short one first.
+    const { placedBox } = await placeNewBox();
+    await h.type("Short");
+    const scale = h.scale();
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+    const before = placedBox()!;
+    expect(before.style.textBoxSizingMode).toBe("auto");
+
+    // Reopen the box with a Text-tool click on its glyphs and type past the margin: a second edit.
+    const glyph = h.container.querySelector(`.page-svg-visual-layer [data-page-svg-object-visual="${before.id}"] text > tspan`)!;
+    const anchor = planTextObjectPlacement(before);
+    await h.click(glyph, { x: (anchor.x + 2) * scale, y: (anchor.y - 2) * scale }, { timeGap: 1000 });
+    await h.settle(100);
+    expect(h.editor(), "the placed box reopened").not.toBeNull();
+    // Where the click put the caret does not matter: the line passes the margin either way.
+    await h.type(` ${OWNER_TEXT} ${OWNER_TEXT}`);
+    await h.settle(100);
+    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+
+    const command = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", bubbles: true, cancelable: true, ...command })));
+    await h.settle(100);
+    const undone = placedBox()!;
+    expect(undone.text).toBe(before.text);
+    expect(undone.style.textBoxSizingMode).toBe("auto");
+    expect(undone.width).toBe(before.width);
+    expect([undone.x, undone.y]).toEqual([before.x, before.y]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  /** A native textarea undo or redo puts back the value and caret, then fires input with its type. */
+  const nativeHistory = async (inputType: "historyUndo" | "historyRedo", value: string) => {
+    await act(async () => {
+      const editor = h.editor();
+      h.setValue(editor, value);
+      editor.setSelectionRange(value.length, value.length);
+      editor.dispatchEvent(new InputEvent("input", { inputType, bubbles: true }));
+    });
+    await h.settle(20);
+  };
+  const pages = () => structuredClone(window.__CHEMDRAFT_AGENT__!.snapshot().document.pages);
+  const appUndo = async () => {
+    const command = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", bubbles: true, cancelable: true, ...command })));
+    await h.settle(100);
+  };
+  const frame = (box: TextObject) => ({
+    x: box.x, y: box.y, width: box.width, height: box.height, mode: box.style.textBoxSizingMode
+  });
+
+  /** Place a new box, finish a short first edit, and reopen it: a second edit with its own history entry. */
+  const reopenNewBox = async () => {
+    const { placedBox } = await placeNewBox();
+    await h.type("Short");
+    const scale = h.scale();
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+    const before = placedBox()!;
+    expect(before.style.textBoxSizingMode).toBe("auto");
+    const glyph = h.container.querySelector(`.page-svg-visual-layer [data-page-svg-object-visual="${before.id}"] text > tspan`)!;
+    const anchor = planTextObjectPlacement(before);
+    await h.click(glyph, { x: (anchor.x + 2) * scale, y: (anchor.y - 2) * scale }, { timeGap: 1000 });
+    await h.settle(100);
+    expect(h.editor(), "the placed box reopened").not.toBeNull();
+    // Type at the end, wherever the click put the caret.
+    await act(async () => h.editor().setSelectionRange(before.text.length, before.text.length));
+    return { before, placedBox };
+  };
+
+  /** Close the editor and undo once: with no Edit Text entry, that undoes placing the box. */
+  const expectNoEditTextEntry = async (placedBox: () => TextObject | undefined) => {
+    await h.press("Escape");
+    expect(h.editor()).toBeNull();
+    await appUndo();
+    expect(placedBox(), "undo removed the placed box: the edit left no history entry").toBeUndefined();
+  };
+
+  it("H3: in-editor undo back to the start returns a wrapped new box to auto width, leaving no edit", async () => {
+    const { before, placedBox } = await reopenNewBox();
+    const start = pages();
+    await h.type(` ${OWNER_TEXT}`);
+    await h.settle(100);
+    expect(placedBox()!.style.textBoxSizingMode).toBe("fixed-width");
+
+    await nativeHistory("historyUndo", before.text);
+    const undone = placedBox()!;
+    expect(undone.text).toBe(before.text);
+    expect(frame(undone)).toEqual(frame(before));
+    expect(pages()).toEqual(start);
+    await expectNoEditTextEntry(placedBox);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: in-editor undo through a Backspace to a pre-wrap text returns every step to its own frame", async () => {
+    const { before, placedBox } = await reopenNewBox();
+    const start = pages();
+    // Every input is its own native undo step here; record the text and frame each one left.
+    const steps = [{ text: before.text, frame: frame(before) }];
+    const record = () => {
+      const box = placedBox()!;
+      steps.push({ text: box.text, frame: frame(box) });
+    };
+    // Type until the box wraps at the margin, then three characters more.
+    let wrappedAt = -1;
+    for (const character of ` ${OWNER_TEXT}`) {
+      await h.type(character);
+      record();
+      if (wrappedAt < 0 && steps.at(-1)!.frame.mode === "fixed-width") wrappedAt = steps.length - 1;
+      if (wrappedAt >= 0 && steps.length - 1 === wrappedAt + 3) break;
+    }
+    expect(wrappedAt, "the box wrapped").toBeGreaterThan(1);
+    const longest = steps.at(-1)!.text;
+    const shortestWrapped = steps[wrappedAt]!.text.length;
+    // Backspace to a text from before the wrap: shorter than any text that wrapped. The box stays fixed-width.
+    while (placedBox()!.text.length > shortestWrapped - 3) {
+      await h.deleteKey("Backspace");
+      record();
+    }
+    const preWrap = steps.at(-1)!;
+    expect(preWrap.text.length).toBeLessThan(shortestWrapped);
+    expect(preWrap.frame.mode).toBe("fixed-width");
+    const firstReached = steps.findIndex(step => step.text === preWrap.text);
+    expect(firstReached).toBeLessThan(wrappedAt);
+    expect(steps[firstReached]!.frame.mode, "the same text, first reached before the wrap, was auto").toBe("auto");
+    // Type past the margin again.
+    for (const character of longest.slice(preWrap.text.length)) {
+      await h.type(character);
+      record();
+    }
+    expect(placedBox()!.text).toBe(longest);
+    const modeAt = (index: number) => index < wrappedAt ? "auto" : "fixed-width";
+    steps.forEach((step, index) => expect(step.frame.mode, `step ${index}`).toBe(modeAt(index)));
+
+    // Undo one step at a time to the start: each step gets back its own frame, whatever its text.
+    for (let index = steps.length - 2; index >= 0; index -= 1) {
+      await nativeHistory("historyUndo", steps[index]!.text);
+      const box = placedBox()!;
+      expect(box.text, `undo to step ${index}`).toBe(steps[index]!.text);
+      expect(box.style.textBoxSizingMode, `undo to step ${index}`).toBe(modeAt(index));
+      expect(frame(box), `undo to step ${index}`).toEqual(steps[index]!.frame);
+    }
+    expect(pages()).toEqual(start);
+    // And redo goes forward through the same steps again.
+    for (let index = 1; index < steps.length; index += 1) {
+      await nativeHistory("historyRedo", steps[index]!.text);
+      const box = placedBox()!;
+      expect(box.text, `redo to step ${index}`).toBe(steps[index]!.text);
+      expect(box.style.textBoxSizingMode, `redo to step ${index}`).toBe(modeAt(index));
+      expect(frame(box), `redo to step ${index}`).toEqual(steps[index]!.frame);
+    }
+    await nativeHistory("historyUndo", before.text);
+    expect(pages()).toEqual(start);
+    await expectNoEditTextEntry(placedBox);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: an alignment change made while editing is kept by in-editor undo, as a resize is", async () => {
+    const { before, placedBox } = await reopenNewBox();
+    expect(before.style.textAlign ?? "left").toBe("left");
+    await h.type(" ab");
+    const typed = placedBox()!;
+    await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "text.align.right" } })));
+    await h.settle(50);
+    expect(h.editor(), "the editor stayed open").not.toBeNull();
+    const aligned = placedBox()!;
+    expect(aligned.style.textAlign).toBe("right");
+    expect(frame(aligned), "the alignment change alone leaves the frame as it was").toEqual(frame(typed));
+    const right = aligned.x + aligned.width;
+    await act(async () => h.editor().setSelectionRange(typed.text.length, typed.text.length));
+    await h.type(" cd");
+    const more = placedBox()!;
+    expect(more.x + more.width, "a right-aligned box grows to the left").toBeCloseTo(right, 6);
+
+    await nativeHistory("historyUndo", typed.text);
+    expect(frame(placedBox()!)).toEqual(frame(aligned));
+    // Undone past the alignment change, the box is laid out for the alignment it has now: its right edge stays.
+    await nativeHistory("historyUndo", before.text);
+    const undone = placedBox()!;
+    expect(undone.text).toBe(before.text);
+    expect(undone.style.textAlign).toBe("right");
+    expect(undone.style.textBoxSizingMode).toBe("auto");
+    expect(undone.width).toBeCloseTo(before.width, 6);
+    expect(undone.x + undone.width).toBeCloseTo(right, 6);
+    await nativeHistory("historyRedo", typed.text);
+    expect(frame(placedBox()!)).toEqual(frame(aligned));
+    await nativeHistory("historyRedo", more.text);
+    expect(frame(placedBox()!)).toEqual(frame(more));
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: a handle resize made while editing survives in-editor undo and redo", async () => {
+    const { before, placedBox } = await reopenNewBox();
+    await h.type(" ab");
+    const typed = placedBox()!.text;
+    const page = h.container.querySelector(".page")!;
+    const handle = h.container.querySelector('[data-text-resize-edge="right"]')!;
+    const current = placedBox()!;
+    const y = (current.y + 5) * h.scale();
+    await h.pointer(handle, "pointerdown", { x: (current.x + current.width) * h.scale(), y }, { timeGap: 1000 });
+    await h.pointer(page, "pointermove", { x: (current.x + 150) * h.scale(), y });
+    await h.pointer(page, "pointerup", { x: (current.x + 150) * h.scale(), y });
+    expect(h.editor(), "the editor stayed open").not.toBeNull();
+    const resized = placedBox()!;
+    expect([resized.width, resized.style.textBoxSizingMode]).toEqual([150, "fixed-width"]);
+    await act(async () => h.editor().setSelectionRange(typed.length, typed.length));
+    await h.type(" cd");
+    const more = placedBox()!.text;
+    expect(placedBox()!.width).toBe(150);
+
+    await nativeHistory("historyUndo", typed);
+    expect(placedBox()!.text).toBe(typed);
+    expect(frame(placedBox()!)).toEqual(frame(resized));
+    await nativeHistory("historyRedo", more);
+    expect(placedBox()!.text).toBe(more);
+    expect([placedBox()!.width, placedBox()!.style.textBoxSizingMode]).toEqual([150, "fixed-width"]);
+    // Even undone past the resize, the text undo leaves the resize alone.
+    await nativeHistory("historyUndo", typed);
+    await nativeHistory("historyUndo", before.text);
+    expect(placedBox()!.text).toBe(before.text);
+    expect([placedBox()!.width, placedBox()!.style.textBoxSizingMode]).toEqual([150, "fixed-width"]);
+  }, TEXTBOX_TYPING_TEST_TIMEOUT);
+
+  it("H3: an opened or imported auto box never wraps, and in-editor undo re-measures it as before", async () => {
+    for (const stored of [false, true]) {
+      await h.mount("Short", { width: 36, mode: "auto", x: 300, stored });
+      const opened = h.object();
+      await act(async () => h.editor().setSelectionRange(5, 5));
+      await h.type(` ${OWNER_TEXT}`);
+      expect(h.object().style.textBoxSizingMode).toBe("auto");
+      expect(h.layout().lines).toHaveLength(1);
+      const typed = window.__CHEMDRAFT_AGENT__!.snapshot().document;
+      await nativeHistory("historyUndo", "Short");
+      const undone = h.object();
+      expect(undone.text).toBe("Short");
+      expect(undone.style.textBoxSizingMode).toBe("auto");
+      // Re-measured from the text as before 1.2.5, not put back to a recorded frame.
+      const expected = updateNativeTextObjectText(typed, opened.id, "Short", opened, undefined, textObjectFormattingRuns(opened));
+      expect(undone).toEqual(expected.pages[0]!.objects.find(candidate => candidate.id === opened.id));
+      h.teardown();
+      h.setup();
     }
   }, TEXTBOX_TYPING_TEST_TIMEOUT);
 

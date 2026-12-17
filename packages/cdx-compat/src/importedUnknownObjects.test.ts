@@ -43,7 +43,8 @@ describe("unrecognised CDXML elements keep their source position", () => {
 
   it("places each unknown object at its BoundingBox instead of stacking it at the page origin", () => {
     const document = requireDocument(openChemDraftPayload(source));
-    const bioshape = unknownBySourceId(document, "bs1");
+    // An immunoglobulin is drawn as a native path (bioshapes.test.ts), at the same frame.
+    const bioshape = graphicBySourceId(document, "bs1");
     const cylinder = unknownBySourceId(document, "bs2");
     const embedded = unknownBySourceId(document, "eo1");
     expect(frameOf(bioshape)).toEqual(frame(300, 240, 360, 320));
@@ -70,24 +71,35 @@ describe("unrecognised CDXML elements keep their source position", () => {
     const result = openChemDraftPayload(source);
     const unsupported = result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported");
     expect(unsupported.map(warning => warning.message)).toEqual([
-      'Imported unsupported CDXML object "bioshape" as an unknown compatibility object.',
-      'Imported unsupported CDXML object "bioshape" as an unknown compatibility object.',
       'Imported unsupported CDXML object "embeddedobject" as an unknown compatibility object.'
+    ]);
+    // Bioshapes have their own warnings, naming the type (bioshapes.test.ts covers them): the
+    // immunoglobulin is drawn, the unknown type is a placeholder.
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_drawn_approximation").map(warning => warning.message)).toEqual([
+      "CDXML bioshape bs1 (immunoglobulin) is drawn with ChemDraft's own outline for the type, which other programs may draw differently; it is saved back as the same bioshape when you export CDXML or CDX."
+    ]);
+    const bioshapes = result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn");
+    expect(bioshapes.map(warning => warning.message)).toEqual([
+      "CDXML bioshape bs2 (unknown bioshape type \"Cylinder\") is shown as a placeholder box; ChemDraft does not recognize this bioshape type; it is saved back when you export CDXML or CDX."
     ]);
   });
 
   it("preserves the raw source element through a CDXML round trip", () => {
     const document = requireDocument(openChemDraftPayload(source));
-    const before = ["bs1", "bs2", "eo1"].map(id => unknownBySourceId(document, id));
-    // Unknown objects are not drawn in visible CDXML; the embedded native payload carries them.
+    const before = ["bs2", "eo1"].map(id => unknownBySourceId(document, id));
+    const antibody = graphicBySourceId(document, "bs1");
+    // The embedded native payload carries them (visible CDXML also writes the bioshapes back; bioshapes.test.ts).
     const reopened = requireDocument(openChemDraftPayload(exportDocumentToCdxml(document).contents));
+    // The drawn bioshape keeps its source element in its compatibility data.
+    expect(graphicBySourceId(reopened, "bs1").compatibility?.unknown.cdxmlBioshape).toEqual(antibody.compatibility?.unknown.cdxmlBioshape);
+    expect(frameOf(graphicBySourceId(reopened, "bs1"))).toEqual(frameOf(antibody));
     for (const original of before) {
       const after = unknownBySourceId(reopened, original.compatibility!.originalId!);
       expect(after.raw).toEqual(original.raw);
       expect(after.sourceObjectType).toBe(original.sourceObjectType);
       expect(frameOf(after)).toEqual(frameOf(original));
     }
-    expect(before[2].raw).toMatchObject({ name: "embeddedobject", attributes: { id: "eo1", BoundingBox: "430 260 470 290" } });
+    expect(before[1].raw).toMatchObject({ name: "embeddedobject", attributes: { id: "eo1", BoundingBox: "430 260 470 290" } });
   });
 
   it("falls back to p, then to the origin, when there is no usable BoundingBox", () => {
@@ -333,7 +345,7 @@ describe("unknown objects in binary CDX keep their raw source through the native
 
   it("round-trips raw bioshape and embeddedobject data through a binary CDX save", () => {
     const document = requireDocument(openChemDraftPayload(fixture));
-    const before = ["bs1", "bs2", "eo1"].map(id => unknownBySourceId(document, id));
+    const before = ["bs2", "eo1"].map(id => unknownBySourceId(document, id));
     const reopened = importCdx(exportDocumentToCdx(document, { embedNativePayload: true }).bytes);
     expect(reopened.source).toBe("native-payload");
     const after = requireDocument(reopened);
@@ -344,7 +356,11 @@ describe("unknown objects in binary CDX keep their raw source through the native
       expect(frameOf(restored)).toEqual(frameOf(original));
     }
     expect(unknownBySourceId(after, "eo1").raw).toMatchObject({ name: "embeddedobject", attributes: { id: "eo1", BoundingBox: "430 260 470 290" } });
-    expect(unknownBySourceId(after, "bs1").raw).toMatchObject({ name: "bioshape", attributes: { BioShapeType: "Immunoglobin" } });
+    // The drawn immunoglobulin keeps its whole source element in its compatibility data, and its frame.
+    const antibody = graphicBySourceId(document, "bs1");
+    expect(graphicBySourceId(after, "bs1").compatibility?.unknown.cdxmlBioshape).toEqual(antibody.compatibility?.unknown.cdxmlBioshape);
+    expect(frameOf(graphicBySourceId(after, "bs1"))).toEqual(frameOf(antibody));
+    expect(graphicBySourceId(after, "bs1").data.pathNodes).toEqual(antibody.data.pathNodes);
   });
 });
 
@@ -474,8 +490,10 @@ describe("a byte-authored binary CDX group of unknown objects, without a native 
     for (const key of ["x", "y", "width", "height"] as const) expect(actualGroup[key]).toBeCloseTo(expectedGroup[key]);
     const unsupported = result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported");
     expect(unsupported.map(warning => warning.message)).toEqual([
-      'Imported unsupported CDX object "bioshape" as an unknown compatibility object.',
       'Imported unsupported CDX object "embeddedobject" as an unknown compatibility object.'
+    ]);
+    expect(result.warnings.filter(warning => warning.code === "cdxml.bioshape_not_drawn").map(warning => warning.message)).toEqual([
+      "CDX bioshape 11 (no bioshape type) is shown as a placeholder box; the file names no bioshape type for it; it is saved back when you export CDXML or CDX."
     ]);
   });
 });

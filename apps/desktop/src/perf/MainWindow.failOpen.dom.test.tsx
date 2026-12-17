@@ -730,6 +730,9 @@ it.each((["documentOpenStarted", "documentOpenCommitted", "documentOpenSkipped",
         close: native.fileClose
       };
     });
+    // The skipped variant opens the file first, so its second open lands on an already-open tab and
+    // reports that instead of "Opened"; the check is that the open still completes when the hook fails.
+    const openedStatus = method === "documentOpenSkipped" ? "opened.chemdraft is already open" : "Opened opened.chemdraft";
     if (method === "documentOpenSkipped") await command("document.open");
     if (method === "documentOpenFailed") bytes = new TextEncoder().encode("{ invalid document");
     let reject!: (error: Error) => void;
@@ -746,12 +749,12 @@ it.each((["documentOpenStarted", "documentOpenCommitted", "documentOpenSkipped",
       await act(async () => {});
       expect(fault).toHaveBeenCalled();
       if (method === "documentOpenFailed") expect(container.textContent).toMatch(/failed|invalid|Unexpected/i);
-      else expect(container.textContent).toContain("Opened opened.chemdraft");
+      else expect(container.textContent).toContain(openedStatus);
     }, { interval: 0, timeout: 15_000 });
     expect(fault).toHaveBeenCalled(); expect(Date.now()).toBe(start);
     if (method === "documentOpenFailed") expect(container.textContent).toMatch(/failed|invalid|Unexpected/i);
     else {
-      expect(container.textContent).toContain("Opened opened.chemdraft");
+      expect(container.textContent).toContain(openedStatus);
       expect((window as Window & { __CHEMDRAFT_AGENT__: import("../agentBridge").ChemDraftAgentBridge }).__CHEMDRAFT_AGENT__.snapshot().file.path).toBe("/drawings/opened.chemdraft");
     }
     expect(native.stat).toHaveBeenCalledWith("/drawings/opened.chemdraft");

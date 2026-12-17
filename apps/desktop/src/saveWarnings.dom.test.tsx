@@ -151,7 +151,7 @@ describe("save warnings in the existing file warnings list", () => {
   const status = () => container.querySelector<HTMLElement>("[data-status-message]")!;
   /**
    * The file-warnings part of the status title, which begins with the status as displayed (a long
-   * status truncates); "" when the title is the status alone.
+   * status wraps to three lines and then clamps); "" when the title is the status alone.
    */
   const warningsTitle = () => {
     const { title, textContent } = status();
@@ -177,7 +177,8 @@ describe("save warnings in the existing file warnings list", () => {
     expect(getComputedStyle(status().parentElement!).pointerEvents).toBe("none");
     expect(getComputedStyle(status()).pointerEvents).toBe("auto");
     expect(getComputedStyle(status()).flexGrow).toBe("0");
-    expect(getComputedStyle(status()).whiteSpace).toBe("nowrap");
+    // The status is one line while the warnings list is open, and wraps otherwise.
+    expect(getComputedStyle(status()).whiteSpace).toBe(list() ? "nowrap" : "normal");
     expect(getComputedStyle(status()).textOverflow).toBe("ellipsis");
   }
 

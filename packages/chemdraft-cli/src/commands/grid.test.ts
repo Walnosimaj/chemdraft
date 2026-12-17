@@ -69,7 +69,9 @@ describe("chemdraft grid", () => {
       background: "white"
     }, capture.io);
 
+    // Each entry's warning names its grid cell.
     expect(rendered.warnings).toContain(
+      'Grid cell 1 "unspecified-alkene" (row 1, column 1, label A): ' +
       "E/Z unspecified for 1 double bond(s); the 2D drawing necessarily shows one geometry"
     );
     expect(rendered.svg.match(/stroke-dasharray=/g)).toHaveLength(2);

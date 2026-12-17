@@ -1,5 +1,5 @@
 import {
-  ATOM_MAPS_WRITE_REFUSAL_REASON, changedElectronMarkAssignments, moleculeSmiles, nativeSingleBondGraphMetadata,
+  ATOM_MAPS_WRITE_REFUSAL_REASON, changedElectronMarkOwners, moleculeSmiles, nativeSingleBondGraphMetadata,
   nativeSingleBondGraphSmiles, smilesAtomMapNumbers
 } from "@chemdraft/document-workflow-core";
 import { adoptDerivedDocument, type ChemDraftDocument, type DocumentObject, type MoleculeObject } from "@chemdraft/chem-core";
@@ -30,7 +30,7 @@ export function assertNormalizedWriteScope(before: ChemDraftDocument, patched: C
     const original = before.pages[index]!;
     if (original.objects === page.objects) continue;
     assertRepeatUnitIdentity(original, page);
-    for (const { from, to } of changedElectronMarkAssignments(original, page)) {
+    for (const { from, to } of changedElectronMarkOwners(original, page)) {
       if (from) affectedOwners.add(from.objectId);
       if (to) affectedOwners.add(to.objectId);
     }

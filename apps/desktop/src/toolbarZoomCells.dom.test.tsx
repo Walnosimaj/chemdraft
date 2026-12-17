@@ -162,7 +162,8 @@ function zoomParts(slot: HTMLElement) {
   const controls = slot.querySelector<HTMLElement>(".document-zoom-controls")!;
   expect(controls).not.toBeNull();
   const parts = Array.from(controls.children) as HTMLElement[];
-  expect(parts.map(part => part.getAttribute("aria-label"))).toEqual([
+  // The percentage menu sits in the span that holds its tooltip, so that part's label is on the menu.
+  expect(parts.map(part => part.getAttribute("aria-label") ?? part.querySelector("[aria-label]")?.getAttribute("aria-label"))).toEqual([
     "Zoom Out", "Document zoom percentage", "Zoom In"
   ]);
   const style = getComputedStyle(controls);
@@ -254,7 +255,7 @@ describe("Document Zoom on the Main tool grid", () => {
     // longhand over that shorthand, so read the rules): both 5px triangles, moved in to end 4px from
     // the edge, fit inside the trimmed right padding.
     expect(style.getPropertyValue("background")).toMatch(/linear-gradient\(45deg[^]*linear-gradient\(135deg/);
-    const zoomSelectRule = /\.document-zoom-controls > \.toolbar-select \{([^}]*)\}/.exec(appCssText)?.[1] ?? "";
+    const zoomSelectRule = /\.document-zoom-percent > \.toolbar-select \{([^}]*)\}/.exec(appCssText)?.[1] ?? "";
     expect(zoomSelectRule).toContain("background-position: calc(100% - 8px) 50%, calc(100% - 4px) 50%;");
     expect(px(style.paddingRight)).toBeGreaterThanOrEqual(8 + 5 - 1);
   });

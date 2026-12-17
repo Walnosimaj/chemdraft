@@ -4,7 +4,8 @@ import {
 } from "@chemdraft/chem-core";
 import { planNativeArtVisual } from "@chemdraft/layout-engine";
 import {
-  documentObjectInteractionBounds, documentObjectVisualBounds, nativeMoleculePartDeletePatch, promoteDocumentObjectIdsToSelectableGroups
+  documentObjectInteractionBounds, documentObjectVisualBounds, nativeMoleculePartDeletePatch, promoteDocumentObjectIdsToSelectableGroups,
+  withOwnedElectronMarksRemoved
 } from "../../documentWorkflow";
 import { clientPointDistance } from "../canvasPrimitives";
 import { isNativeMoleculeGraph } from "../documentLookup";
@@ -174,16 +175,19 @@ function isBareSkeletonCarbon(atom: MoleculeAtom): boolean {
 /**
  * Apply an eraser sweep as one document change: whole objects first, then each molecule's touched
  * parts. A molecule the part-delete path refuses (not an editable native graph) is removed whole,
- * as the eraser always did.
+ * as the eraser always did. The electron marks the erased atoms owned, by the commit's owner rule
+ * read on the page before the sweep, go in the same change (`withOwnedElectronMarksRemoved`).
  */
 export function applyEraserSweep(document: ChemDraftDocument, sweep: EraserSweep): ChemDraftDocument {
   const wholeObjects = new Set(sweep.objectIds);
   const patches: DocumentPatch[] = [...wholeObjects].map(objectId => ({ op: "removeObject", objectId }));
+  const touched = [...wholeObjects];
   for (const part of sweep.moleculeParts) {
     if (wholeObjects.has(part.objectId) || (!part.atomIds.length && !part.bondIds.length)) continue;
     patches.push(nativeMoleculePartDeletePatch(document, part) ?? { op: "removeObject", objectId: part.objectId });
+    touched.push(part.objectId);
   }
-  return applyPatches(document, patches);
+  return withOwnedElectronMarksRemoved(document, applyPatches(document, patches), touched);
 }
 
 export function eraserSweepStatus(sweep: EraserSweep): string {

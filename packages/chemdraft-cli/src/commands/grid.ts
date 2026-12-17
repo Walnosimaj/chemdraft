@@ -4,7 +4,9 @@ import { dirname, extname } from "node:path";
 import { createEmptyDocument } from "@chemdraft/chem-core";
 import { ensureSvgFontsLoaded, exportDocumentToSvg } from "@chemdraft/export-engine";
 import {
-  layoutGrid
+  layoutGrid,
+  possibleRadicalDotOverlapWarnings,
+  radicalDotOverlapWarnings
 } from "@chemdraft/document-workflow-core";
 
 import { integerOption, numericOption, parseOptions, stringOption } from "../args";
@@ -182,11 +184,16 @@ async function prepareEntries(jobs: readonly GridJob[], labels: GridLabels, io: 
   for (let index = 0; index < jobs.length; index += 1) {
     const job = jobs[index]!;
     writeProgress(io, `Preparing ${job.name}…`);
-    const built = await buildSmilesDocument(job.smiles.trim(), {
-      name: job.name,
-      style,
-      bondLength: renderDefaults.bondLength
-    });
+    const smiles = job.smiles.trim();
+    let built: BuiltSmilesDocument;
+    try {
+      built = await buildSmilesDocument(smiles, { name: job.name, style, bondLength: renderDefaults.bondLength });
+    } catch (error) {
+      // A refusal (a radical ChemDraft cannot draw exactly, say) names the atom, not the input: name the
+      // SMILES in quotes, as render does, so the failed line reports which entry it was.
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(message.includes(`"${smiles}"`) ? message : `Unable to render SMILES "${smiles}": ${message}`);
+    }
     const bounds = documentVisualBounds(built.document);
     entries.push({
       ...job,
@@ -221,7 +228,13 @@ export async function renderGrid(
   if (!pageWidth) throw new Error("The grid document has no page.");
   const layout = layoutGrid({
     style: args.style,
-    entries: entries.map((entry) => ({ molecule: entry.built.molecule, bounds: entry.bounds, label: entry.label })),
+    entries: entries.map(({ built, bounds, label }) => ({
+      molecule: built.molecule,
+      marks: built.document.pages[0]!.objects.flatMap(object => object.type === "electron-mark" &&
+        object.anchor.kind === "atom" && object.anchor.objectId === built.molecule.id ? [object] : []),
+      bounds,
+      label
+    })),
     columns: args.columns,
     gutter: args.gutter,
     anchor: { x: 24, y: 24 },
@@ -233,6 +246,19 @@ export async function renderGrid(
     const column = index % layout.columns;
     const row = Math.floor(index / layout.columns);
     return { name: entry.name, smiles: entry.smiles, label: entry.label, column, row, layout: entry.built.layout };
+  });
+  // Each entry's radical dots were checked against text on the entry's own page; the grid moves them,
+  // so check them again on the final page, and name the cell in every warning of its entry.
+  const finalObjects = document.pages[0]!.objects;
+  const entryWarnings = entries.flatMap((entry, index) => {
+    const cell = cells[index]!;
+    const prefix = `Grid cell ${index + 1} "${entry.name}" (row ${cell.row + 1}, column ${cell.column + 1}` +
+      `${entry.label !== null && entry.label !== entry.name ? `, label ${entry.label}` : ""}): `;
+    const earlierOverlaps = new Set(possibleRadicalDotOverlapWarnings(entry.built.molecule));
+    return [
+      ...entry.built.warnings.filter(warning => !earlierOverlaps.has(warning)),
+      ...radicalDotOverlapWarnings(finalObjects, layout.molecules[index]!)
+    ].map(warning => prefix + warning);
   });
 
   await ensureSvgFontsLoaded(document);
@@ -255,7 +281,7 @@ export async function renderGrid(
     columns: layout.columns,
     rows: layout.rows,
     cells,
-    warnings: [...entries.flatMap((entry) => entry.built.warnings), ...exported.warnings.map((warning) => warning.message)]
+    warnings: [...entryWarnings, ...exported.warnings.map((warning) => warning.message)]
   };
 }
 

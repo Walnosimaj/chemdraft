@@ -14,6 +14,7 @@
  */
 import type { Classification, MethodContract, Uncertainty } from "@chemdraft/analysis-core";
 
+import { rdkitEngineInstanceKey, throwIfRdkitEngineError } from "./engineGuard";
 import { JOBACK_GROUPS, type JobackGroup } from "./jobackGroups";
 
 export const JOBACK_TB_METHOD_ID = "joback.normal-boiling-point";
@@ -94,7 +95,8 @@ export function fragmentForJoback(
         for (const atom of match.atoms) claimed.add(atom);
         counts.set(group.id, (counts.get(group.id) ?? 0) + 1);
       }
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error); // an engine failure is not a pattern this build cannot compile
       // A pattern this build cannot compile contributes nothing; the atoms it would have claimed stay
       // unassigned and the structure declines, which is the safe direction.
     }
@@ -122,16 +124,18 @@ const ORDERED_GROUPS: readonly JobackGroup[] = [...JOBACK_GROUPS].sort((a, b) =>
  * them recursive patterns that are the most expensive form to compile. The patterns are module
  * constants and a compiled query is valid for the lifetime of the module, so this is the same
  * WeakMap-per-module idiom `ION_MASS_CACHE` and the IsoSpec table cache already use. Keyed on the
- * module so a reset (tests, a rebuilt engine) drops the cache with it, and never deleted — the entries
- * die with the module.
+ * engine INSTANCE (`rdkitEngineInstanceKey`), not on the module object: callers hold a front that
+ * outlives the instances behind it, and these entries are live query handles that only their own
+ * instance may use. A replaced instance starts with an empty cache; entries die with their instance.
  */
-const QUERY_CACHE = new WeakMap<JobackMatcher, Map<number, unknown>>();
+const QUERY_CACHE = new WeakMap<object, Map<number, unknown>>();
 
 function queryFor(rdkit: JobackMatcher, group: JobackGroup): unknown {
-  let byGroup = QUERY_CACHE.get(rdkit);
+  const instanceKey = rdkitEngineInstanceKey(rdkit);
+  let byGroup = QUERY_CACHE.get(instanceKey);
   if (!byGroup) {
     byGroup = new Map<number, unknown>();
-    QUERY_CACHE.set(rdkit, byGroup);
+    QUERY_CACHE.set(instanceKey, byGroup);
   }
   if (!byGroup.has(group.id)) byGroup.set(group.id, rdkit.get_qmol(group.smarts));
   return byGroup.get(group.id);

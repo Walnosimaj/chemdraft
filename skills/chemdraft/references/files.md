@@ -93,6 +93,7 @@ host-specific; see [setup](setup.md) if missing.
 | `--out` | Required single file; combined batch `sdf`/`smi` destination |
 | `--out-dir` | Batch per-job destination for `cdxml`, `pdf`, `mol` |
 | `--format` | One format above; infer single extension, required in batch |
+| `--style-reference` | CDXML only: take bond length, line widths and label font/size from this CDXML file |
 | `--help` | Print help |
 
 ```sh
@@ -103,8 +104,29 @@ pnpm -s --config.shell-emulator=true --dir "$checkout" chemdraft export --batch 
 pnpm -s --config.shell-emulator=true --dir "$checkout" chemdraft export --batch "$scratch/choices.json" --out "$scratch/choices.smi" --format smi
 ```
 
-MCP takes one `smiles`, required `format`, optional `outDir` root; it creates
-a fresh child directory. It has no batch input, so a multi-record SDF or
+CDXML exports use a style file only when named. Pass the user's path via
+`--style-reference` in the CLI or `styleReference` in MCP `export_structure`.
+Either takes precedence over the `CHEMDRAFT_CDXML_STYLE_REFERENCE` variable
+in its process environment. With neither, CDXML uses ChemDraft's built-in
+style and omits the `styleReference` result field. A result that uses a
+reference includes its `path` and `source` (`"flag"`, `"argument"`, or
+`"environment"`) in that field. [Environment setup](setup.md)
+
+The reference supplies bond length, line widths, hash and bond spacing,
+chain angle and label font, size and face. ChemDraft scales the molecule,
+template layouts included, so its typical bond matches that bond length, and
+declares the settings in the exported file. Report any
+warning naming settings the reference left unset.
+
+```sh
+pnpm -s --config.shell-emulator=true --dir "$checkout" chemdraft export --smiles 'CCO' --out "$scratch/ethanol.cdxml" --style-reference "$scratch/house-style.cdxml"
+```
+
+MCP takes one `smiles`, required `format`, an optional `outDir` root and,
+for CDXML only, an optional `styleReference` path. The path must point to an
+existing regular `.cdxml` file (or a Windows 8.3 short name ending in `.CDX` whose content is CDXML) up to 5 MB on the server. Its final component must not be a symbolic link,
+and on Windows an agent-supplied path is checked part by part before the file is opened and refused if any part is a link. It must have no `..` segment (network (UNC) and device-namespace paths, and a relative path whose working directory is a network share, are refused on Windows; mapped network drive letters are not refused by this rule, so copy a file on a share to a local folder); output filename rules do not apply to it. An invalid
+reference fails before MCP creates its output directory. MCP has no batch input, so a multi-record SDF or
 SMILES dataset needs the CLI `--batch` form above. SDF records include
 `SMILES`, `Index` and `Name`.
 For a batch combined dataset, a failed job is omitted from the written
@@ -114,10 +136,16 @@ Chemical exports check that canonical SMILES equals the input's. CDXML
 is reopened and checked; MOL/SDF/SMILES representations are checked through
 the engine. A mismatch fails the job. PDF is a visual export after source
 identity validation, not a chemical file that can be parsed back from a
-picture. Never claim a PDF chemical round trip. Isotope labels and positions are preserved. Refused radicals
-must not be removed from the input to force success. `analyze` does accept
-radicals and keeps them in its composition and masses; report the export
-refusal and the computed numbers separately.
+picture. Never claim a PDF chemical round trip. Isotope labels and positions are preserved.
+Radicals with one or two unpaired electrons on an atom are drawn with
+editable radical dots and exported only when their identity is verified;
+any other radical is refused rather than silently changed. When RDKit
+has not read a SMILES (it is unavailable, failed to load, or cannot
+parse it), any '[' or '|' anywhere in the SMILES is refused, naming the
+first one and its character position, because its radicals cannot be
+checked; only SMILES with neither may then use the OpenChemLib fallback. Never remove radical notation to force success. `analyze` accepts radicals and keeps
+them in its composition and masses; report an export refusal and the
+computed numbers separately.
 
 PDF output currently misplaces atom labels and text: labels are drawn off
 their atoms (and sometimes twice), "HO" splits into separate letters, and

@@ -17,7 +17,10 @@ import { AppHandoffConsentSection } from "../appHandoff/AppHandoffConsentSection
 import {
   type PluginInstallError,
   isCommittedUninstallError,
+  isUnloadableInstalledPlugin,
   type InstalledPluginCatalogEntry,
+  type InstalledPluginListEntry,
+  type UnloadableInstalledPluginEntry,
   type PluginPackageInspection
 } from "./installPluginPackage";
 import { keepFocusInsideDialog } from "./PluginImageRequestDialog";
@@ -38,6 +41,7 @@ import { pluginSetupCommandId } from "./pluginSetup";
 import type { StructureRecognitionInstallRun } from "./StructureRecognitionController";
 import { formatDiskBytes, recognitionInstallErrorMessage } from "./StructureRecognitionInstallDialog";
 import type { StructureRecognitionEngineStatus } from "./structureRecognitionEngine";
+import "./PluginManagerDialog.css";
 
 /**
  * True when an Escape belongs to another modal dialog: it was pressed inside one, or one is open over
@@ -68,8 +72,9 @@ export interface PluginManagerDialogProps {
   onShown?: () => void;
   runtime: DesktopPluginRuntime;
   bundledPlugins: readonly BundledPluginDescriptor[];
-  /** Plugins installed from a package (M36). Empty where installing is unsupported (browser build, tests). */
-  installedPlugins?: readonly InstalledPluginCatalogEntry[];
+  /** Plugins installed from a package (M36), including records that could not load (listed with their
+   *  reason and Uninstall only). Empty where installing is unsupported (browser build, tests). */
+  installedPlugins?: readonly InstalledPluginListEntry[];
   /** False only while the desktop is still reading its on-disk install catalog. */
   installedPluginCatalogReady?: boolean;
   /** Show the native picker and describe the chosen package. `undefined` means the user cancelled.
@@ -151,7 +156,7 @@ const NO_PLUGIN_UPDATE_RESULTS: ReadonlyMap<string, TimedPluginUpdateCheckResult
 export function PluginManagerDialog({
   runtime,
   bundledPlugins,
-  installedPlugins = [],
+  installedPlugins: installedRecords = NO_INSTALLED_PLUGINS,
   installedPluginCatalogReady = true,
   onPickPackage,
   onInstallPackage,
@@ -198,7 +203,19 @@ export function PluginManagerDialog({
     onShown?.();
   }, [onShown]);
 
+  // Unloadable records are listed on their own (reason and Uninstall): they have no descriptor to toggle,
+  // update, or shadow a bundled copy with, so everything else below works on the installs that loaded.
+  const installedPlugins = installedRecords.filter(
+    (entry): entry is InstalledPluginCatalogEntry => !isUnloadableInstalledPlugin(entry)
+  );
+  const unloadablePlugins = installedRecords.filter(isUnloadableInstalledPlugin);
   const installedCatalogKey = installedPluginCatalogKey(installedPlugins);
+  // The update checks above key on the loaded installs only. The consent list also covers unloadable
+  // installs, so it reloads whenever any installed record, loaded or not, is added or removed.
+  const consentCatalogKey = JSON.stringify([
+    installedCatalogKey,
+    unloadablePlugins.map(({ record }) => [record.id, record.installedAt]).sort()
+  ]);
   const pendingUpdate =
     pendingUpdateState?.catalogKey === installedCatalogKey ? pendingUpdateState.prepared : undefined;
   const manualResults = updateResultsState?.catalogKey === installedCatalogKey ? updateResultsState : undefined;
@@ -273,7 +290,10 @@ export function PluginManagerDialog({
   // the ordinary case — the **installed copy shadows the bundled one**, matching what the host actually
   // has registered. Listing both would show two rows for one live plugin and let the toggle fight itself.
   const installedIds = new Set(installedPlugins.map((entry) => entry.record.id));
-  const availableOfficialPlugins = OFFICIAL_PLUGIN_CATALOG.filter((entry) => !installedIds.has(entry.pluginId));
+  // An official plugin installed but unable to load is not offered again: its install would be refused
+  // as a duplicate until the record is uninstalled.
+  const recordedIds = new Set(installedRecords.map((entry) => entry.record.id));
+  const availableOfficialPlugins = OFFICIAL_PLUGIN_CATALOG.filter((entry) => !recordedIds.has(entry.pluginId));
   const catalog: readonly BundledPluginDescriptor[] = [
     ...bundledPlugins.filter((descriptor) => !installedIds.has(descriptor.manifest.id)),
     ...installedPlugins.map(
@@ -429,7 +449,7 @@ export function PluginManagerDialog({
       {
         kind: "uninstallPlugin",
         pluginId,
-        pluginName: installedPlugins.find((entry) => entry.record.id === pluginId)?.manifest.name ?? pluginId
+        pluginName: installedRecordName(installedRecords.find((entry) => entry.record.id === pluginId)) ?? pluginId
       },
       async () => {
         let cleanupError: PluginInstallError | undefined;
@@ -745,11 +765,19 @@ export function PluginManagerDialog({
                 </li>
               );
             })}
+            {unloadablePlugins.map((entry) => (
+              <UnloadablePluginRow
+                key={`unloadable:${entry.record.id}`}
+                entry={entry}
+                busyOperation={busyOperation}
+                onUninstall={onUninstallPlugin ? () => void uninstall(entry.record.id) : undefined}
+              />
+            ))}
           </ul>
 
           {runtime.appHandoffConsents && <AppHandoffConsentSection consents={runtime.appHandoffConsents}
-            pluginNames={new Map(installedPlugins.map(({ record }) => [record.id, record.name]))}
-            catalogKey={installedCatalogKey} disabled={busy} />}
+            pluginNames={new Map(installedRecords.map(({ record }) => [record.id, record.name]))}
+            catalogKey={consentCatalogKey} disabled={busy} />}
 
           <section className="plugin-manager-available" aria-labelledby={`${titleId}-available`}>
             <h3 id={`${titleId}-available`}>Available</h3>
@@ -1298,6 +1326,57 @@ function NetworkPackageHelp({ message }: { message: string }) {
   return isNetworkDownloadFailure(message)
     ? <span style={{ display: "block" }}>You can also download the package and use Add plugin from package…</span>
     : null;
+}
+
+const NO_INSTALLED_PLUGINS: readonly InstalledPluginListEntry[] = [];
+
+function installedRecordName(entry: InstalledPluginListEntry | undefined): string | undefined {
+  return entry ? entry.manifest?.name ?? entry.record.name : undefined;
+}
+
+/**
+ * An installed record that could not load. It is never registered, so it has no Enable toggle, setup or
+ * update; the row says why it did not load and offers the same Uninstall as any installed plugin.
+ */
+function UnloadablePluginRow({
+  entry,
+  busyOperation,
+  onUninstall
+}: {
+  entry: UnloadableInstalledPluginEntry;
+  busyOperation: PluginManagerBusyOperation | undefined;
+  onUninstall: (() => void) | undefined;
+}) {
+  const { record } = entry;
+  const uninstalling = busyOperation?.kind === "uninstallPlugin" && busyOperation.pluginId === record.id;
+  return (
+    <li className="plugin-manager-item" data-plugin-id={record.id} data-load-failed="true">
+      <div className="plugin-manager-details">
+        <div className="plugin-manager-name">
+          {installedRecordName(entry)} <span>v{record.version}</span>
+          <span className="plugin-manager-badge">Installed</span>
+        </div>
+        <div className="plugin-manager-id">{record.id}</div>
+        <p className="plugin-manager-load-error" data-load-error={record.id}>
+          Could not load: {entry.loadError}
+        </p>
+      </div>
+      <div className="plugin-manager-actions">
+        {onUninstall ? (
+          <button
+            className="plugin-manager-button"
+            data-action="uninstall-plugin"
+            data-plugin-id={record.id}
+            disabled={busyOperation !== undefined}
+            onClick={onUninstall}
+            type="button"
+          >
+            {uninstalling ? "Uninstalling…" : "Uninstall"}
+          </button>
+        ) : null}
+      </div>
+    </li>
+  );
 }
 
 function pluginUpdateCheckSummary(

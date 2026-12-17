@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { beforeAll, expect, it } from "vitest";
 import { createDepictionWorkerClient } from "@chemdraft/rdkit-adapter";
+import { isRadicalRepresentationRefusal } from "@chemdraft/document-workflow-core";
 import { createNodeDepictionWorker } from "./depictionClient";
 import { buildSmilesDocument, currentMoleculeIdentityMolfile } from "./document";
 import { installIsotopeTestEngine } from "./isotopes.testUtils";
@@ -80,3 +81,20 @@ it("a Node depiction command exits promptly after its result despite the 60 s id
     expect(performance.now() - finishedAt!).toBeLessThan(1_000);
   } finally { child.kill(); }
 }, 20_000);
+
+it("refuses radicals in the Node worker unless the request opts in, and keeps a refusal's flag on this thread", async () => {
+  const worker = createNodeDepictionWorker();
+  const depict = createDepictionWorkerClient(() => worker);
+  try {
+    // Stereo and nmr send no opt-in: the worker itself refuses, whatever the caller checked first.
+    await expect(depict("C[CH2]")).rejects.toThrow("Atom 2 carries 1 radical electron; this command does not accept radicals.");
+    const admitted = await depict("C[CH2]", { radicals: "verified" });
+    expect(admitted.depiction.atoms.map(atom => atom.markRadicals ?? 0)).toEqual([0, 1]);
+    const refusal = await depict("[C]", { radicals: "verified" }).then(() => undefined, (error: unknown) => error);
+    expect(refusal).toMatchObject({ name: "RadicalRepresentationError",
+      message: "Atom 1 carries 4 radical electrons; ChemDraft can draw at most two unpaired electrons on one atom." });
+    expect(isRadicalRepresentationRefusal(refusal)).toBe(true);
+    // A closed-shell layout is the same with or without the opt-in.
+    expect((await depict("CCO", { radicals: "verified" })).molfile).toBe((await depict("CCO")).molfile);
+  } finally { worker.terminate(); }
+}, 30_000);

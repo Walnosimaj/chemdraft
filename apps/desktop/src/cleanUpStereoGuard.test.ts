@@ -7,7 +7,7 @@
 // MainWindow's commit funnel; what the app writes for it (the exported SMILES and the formula) is
 // compared before and after. Harness adapted from the 2026-11-25 silent-chemistry sweep.
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { molfileWritableBonds, moleculeToMolfileV2000, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { cleanUpMoleculeSelection2d, insertSmilesMolecule, moleculeSmiles, nativeSingleBondGraphMetadata, pastedStructureDepictionFromMolfile, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import * as ocl from "@chemdraft/ocl-adapter";
 import { reflectPointAcrossLine } from "@chemdraft/layout-engine";
@@ -274,7 +274,7 @@ describe("Clean Up 2D stereo guard", () => {
       let loadError: string | undefined;
       expect(await loadCleanUpStereoReader(message => { loadError = message; })).toBeUndefined();
       expect(cleanUpSkipStatus(skipped, [m], loadError))
-        .toBe("Clean Up skipped the selected structures: the structure checker couldn't load (WASM file is missing).");
+        .toBe("Clean Up skipped this structure: the structure checker couldn't load (WASM file is missing).");
     } finally {
       installRealRdkitModuleLoader();
     }
@@ -293,7 +293,88 @@ describe("Clean Up 2D stereo guard", () => {
     const verdict = await cleanUpStereoVerdict(chain, chain, reader);
     expect(verdict?.reason).toBe("unchecked");
     expect(cleanUpSkipStatus([{ objectId: chain.id, ...verdict! }], [chain]))
-      .toBe("Clean Up skipped C1001H2004: the structure checker couldn't read this molecule (more than 999 atoms in the V2000 export).");
+      .toBe("Clean Up skipped C1001H2004: the structure checker reads at most 999 atoms, and this molecule has 1,001.");
+  });
+
+  it("says the overflow count is after abbreviations are expanded, only when expansion changed it", async () => {
+    const { m } = await drawn("CC");
+    // 999 drawn atoms, the last an abbreviation (NMe2: three atoms), so 1,001 once expanded.
+    const chain = {
+      ...m,
+      atoms: Array.from({ length: 999 }, (_, i) => ({ ...m.atoms[0]!, id: `c${i}`, x: i * 20,
+        ...(i === 998 ? { element: "NMe2", labelLiteral: true } : {}) })),
+      bonds: Array.from({ length: 998 }, (_, i) => ({
+        ...m.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}`,
+        ...(i === 0 ? { display: { bondStyle: "wedge" as const } } : {})
+      }))
+    };
+    const verdict = await cleanUpStereoVerdict(chain, chain, reader);
+    expect(verdict?.reason).toBe("unchecked");
+    expect(verdict?.detail).toBe("the structure checker reads at most 999 atoms, and this molecule has 1,001 with its abbreviations expanded");
+    expect(cleanUpSkipStatus([{ objectId: chain.id, ...verdict! }], [chain]))
+      .toMatch(/^Clean Up skipped .+: the structure checker reads at most 999 atoms, and this molecule has 1,001 with its abbreviations expanded\.$/);
+  });
+
+  it("counts bonds in the overflow sentence the way the V2000 writer does, leaving out a bond with a missing endpoint", async () => {
+    const { m } = await drawn("CC");
+    const chain = {
+      ...m,
+      atoms: Array.from({ length: 900 }, (_, i) => ({ ...m.atoms[0]!, id: `c${i}`, x: i * 20 })),
+      bonds: [
+        ...Array.from({ length: 1000 }, (_, i) => ({
+          ...m.bonds[0]!, id: `b${i}`,
+          fromAtomId: `c${i < 899 ? i : 0}`, toAtomId: `c${i < 899 ? i + 1 : i - 897}`,
+          ...(i === 0 ? { display: { bondStyle: "wedge" as const } } : {})
+        })),
+        { ...m.bonds[0]!, id: "dangling", fromAtomId: "c0", toAtomId: "gone" }
+      ]
+    };
+    expect(chain.bonds).toHaveLength(1001);
+    const verdict = await cleanUpStereoVerdict(chain, chain, reader);
+    expect(verdict?.reason).toBe("unchecked");
+    expect(verdict?.detail).toBe("the structure checker reads at most 999 bonds, and this molecule has 1,000");
+    // The sentence's count is the writer's own count, and the writer refuses with that same number.
+    const writable = molfileWritableBonds(chain).length;
+    expect(writable).toBe(1000);
+    expect(verdict?.detail).toContain(`this molecule has ${writable.toLocaleString("en-US")}`);
+    expect(() => moleculeToMolfileV2000(chain, { kekuleBondOrders: new Map() })).toThrow(`got 900 atoms, ${writable} bonds`);
+  });
+
+  it("says how many structures Clean Up skipped without claiming all of the targets", async () => {
+    const { m } = await drawn("C[S@](=O)c1ccccc1");
+    const second = { ...m, id: `${m.id}-second` };
+    const clean = { ...m, id: `${m.id}-clean` };
+    // Three targets, one already clean (it records no skip), two skipped.
+    const skipped = [m, second].map(molecule => ({ objectId: molecule.id, reason: "unchecked" as const, detail: CLEAN_UP_STEREO_READER_UNAVAILABLE }));
+    const status = cleanUpSkipStatus(skipped, [m, second, clean], "WASM file is missing");
+    expect(status).toBe("Clean Up skipped 2 structures: the structure checker couldn't load (WASM file is missing).");
+    expect(status).not.toMatch(/\ball\b/);
+    expect(status).not.toMatch(/selected/);
+  });
+
+  it("reports the export limit with its count for a stereo-marked structure with more than 999 bonds", async () => {
+    const { m } = await drawn("CC");
+    const chain = {
+      ...m,
+      atoms: Array.from({ length: 900 }, (_, i) => ({ ...m.atoms[0]!, id: `c${i}`, x: i * 20 })),
+      bonds: Array.from({ length: 1000 }, (_, i) => ({
+        ...m.bonds[0]!, id: `b${i}`,
+        fromAtomId: `c${i < 899 ? i : 0}`, toAtomId: `c${i < 899 ? i + 1 : i - 897}`,
+        ...(i === 0 ? { display: { bondStyle: "wedge" as const } } : {})
+      }))
+    };
+    const verdict = await cleanUpStereoVerdict(chain, chain, reader);
+    expect(verdict?.reason).toBe("unchecked");
+    expect(cleanUpSkipStatus([{ objectId: chain.id, ...verdict! }], [chain]))
+      .toMatch(/^Clean Up skipped C900H\d+: the structure checker reads at most 999 bonds, and this molecule has 1,000\.$/);
+  });
+
+  it("says the checker could not load for several skipped structures without naming a selection", async () => {
+    const { m } = await drawn("C[S@](=O)c1ccccc1");
+    const second = { ...m, id: `${m.id}-second` };
+    const skipped = [m, second].map(molecule => ({ objectId: molecule.id, reason: "unchecked" as const, detail: CLEAN_UP_STEREO_READER_UNAVAILABLE }));
+    expect(cleanUpSkipStatus([...skipped, skipped[0]!], [m, second], "WASM file is missing"))
+      .toBe("Clean Up skipped 2 structures: the structure checker couldn't load (WASM file is missing).");
   });
 
   it("reports the export valence diagnostic for a neutral four-bond nitrogen", async () => {

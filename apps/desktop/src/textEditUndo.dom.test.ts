@@ -8,6 +8,7 @@ import { MainWindow } from "./MainWindow";
 import { createPhase4Document, insertNativeArtGraphicObject, insertNativeTextObject, selectDocumentObjects } from "./documentWorkflow";
 import * as workflow from "./documentWorkflow";
 import { beginAssistantTransaction, endAssistantTransaction, writeAssistantTransaction } from "./assistant/assistantTransaction";
+import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { forceDocumentHistoryCommandId } from "./editHistoryRouting";
 import { DOM_COMMAND_EVENT, PALETTE_COMMAND_CANCEL_EVENT, PALETTE_COMMAND_COMMIT_EVENT, PALETTE_COMMAND_PREVIEW_EVENT } from "./window-manager";
 import { moleculeStructureBondColorCommandId } from "./commands";
@@ -454,7 +455,10 @@ describe.each(["macos", "windows"] as const)("text edit history (%s)", platform 
       const current = snapshot().document;
       const tx = beginAssistantTransaction({ pluginId: "org.chemdraft.assistant", runId: "text-edit",
         tabId: "initial", label: "Insert caption", sendSelection: current.selection });
-      try { writeAssistantTransaction(tx, insertNativeTextObject(current, { x: 500, y: 350 }, "Gamma")); }
+      // The write's base, taken as the assistant route takes it (`AssistantHistoryPort.writeBase`) as the call
+      // reads the document it builds from.
+      const base = getAssistantHistoryPort().writeBase?.("initial");
+      try { writeAssistantTransaction(tx, insertNativeTextObject(current, { x: 500, y: 350 }, "Gamma"), undefined, base); }
       finally { endAssistantTransaction(tx, { touchedIds: [] }); }
     });
     expect(editor()?.value).toBe("Alpha123");

@@ -7,7 +7,7 @@
 // atom in place — invisible to the 5-frame real-structure smoke, so this script holds the
 // dragged atom at one FIXED target for many frames and checks accumulation.
 //
-// Signal design: atoms OUTSIDE the sidecar's drag mobile shell are frozen by the optimizer
+// Signal design: atoms OUTSIDE the engine's drag mobile shell are frozen by the optimizer
 // mask, so ONLY the Kabsch alignment can move them — their motion is pure rigid-body drift,
 // uncontaminated by legitimate shell relaxation. Healthy behavior (measured on the default
 // 43-atom cyanine fixture): the frozen set is carried a small bounded amount while the shell
@@ -23,11 +23,12 @@
 // should expect to re-derive caps before trusting failures.
 import {
   argValue,
-  resolveSidecarPath,
+  resolveEngine,
+  engineLine,
   createFixtureFromSmiles,
   outwardDragTarget,
   createTranscript,
-  runSidecar,
+  runModule,
   parseProtocolLines,
   commitResponse,
   coordinateEvents,
@@ -40,7 +41,8 @@ import {
 
 const defaultSmiles = String.raw`CCN1/C(=C\C=C\C=C\C=C\C2=[N+](C3=C(C2)C=C(C=C3)S(=O)(=O)[O-])CCCCCC(=O)O)/CC4=C1C=CC(=C4)S(=O)(=O)O`;
 
-const sidecarPath = resolveSidecarPath();
+resolveEngine();
+console.log(engineLine());
 const smiles = argValue("--smiles", defaultSmiles);
 const selectedAtomNumber = Number(argValue("--selected-atom", "2"));
 const targetScale = Number(argValue("--target-scale", "1.7"));
@@ -48,7 +50,7 @@ const targetZ = Number(argValue("--target-z", "0.85"));
 const holdFrames = Number(argValue("--hold-frames", "200"));
 const approachFrames = 5;
 
-// Must mirror the sidecar's updateDrag mobile shell (localDragMobileAtoms radius 4): atoms
+// Must mirror the engine's updateDrag mobile shell (localDragMobileAtoms radius 4): atoms
 // beyond this graph distance from the dragged atom are mask-frozen during drag frames.
 const dragMobileShellRadius = 4;
 
@@ -83,7 +85,7 @@ if (frozenAtomIds.length < 3) {
 }
 
 // Pin CHEMDRAFT_ENGINE3D_CONTINUOUS_DRAG explicitly in both modes: continuous is now the
-// sidecar default, so "0" is required to exercise the legacy cold-reset control (an unset
+// engine default, so "0" is required to exercise the legacy cold-reset control (an unset
 // var would run continuous).
 const modes = [
   { label: "continuous", assertSaturation: true, env: { CHEMDRAFT_ENGINE3D_CONTINUOUS_DRAG: "1", CHEMDRAFT_ENGINE3D_ANNEAL_SETTLE: undefined } },
@@ -91,9 +93,9 @@ const modes = [
 ];
 
 for (const mode of modes) {
-  const { stdout, stderr, code, signal } = await runSidecar(sidecarPath, transcript, mode.env);
+  const { stdout, stderr, code, signal } = await runModule(transcript, mode.env);
   if (code !== 0) {
-    fail(`[${mode.label}] Sidecar exited with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
+    fail(`[${mode.label}] The engine failed with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
   }
   assertHoldSteady(mode.label, mode.assertSaturation, parseProtocolLines(stdout));
 }

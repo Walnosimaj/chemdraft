@@ -227,3 +227,9 @@ the existing label, setReactionArrowConditions creates/updates/removes formatted
 ordinary arrow, and reconcileReactionArrowAttachments follows geometry changes. Callers own the
 authoring preference and history transaction. nativeFormattedTextObjectSize measures the explicit
 formatted lines using layout-engine metrics; no chemistry is changed.
+
+## Known limitations
+
+Desktop single SMILES paste (depicted with `radicals: "verified"`) is the only place a pasted radical is drawn: a verified radical on H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, Te, I or a noble gas becomes an editable dot. A metal is never drawn with a dot there, and is never refused for a radical. The metal rule is opt-in (`closedShellMetals`, `radicalAtomCountsFromEngineGraph`, `besideLabels`); every other caller (the CLI, MCP, list and grid paste, plugins, render-document, MOL, SDF and SMILES export) keeps release 1.2.5's behaviour.
+
+When the full chemistry engine is unavailable, or a radical cannot be verified atom by atom, single paste draws what release 1.2.5 draws and its identity check decides as it does there.

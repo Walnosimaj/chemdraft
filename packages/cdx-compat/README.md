@@ -67,7 +67,58 @@ in native `rGroups`; visible CDXML and CDX exports write the full label on a `Ge
 node. Bare `R`, `R'`, and `R''` keep their text without acquiring a numeric index.
 `cdx.atom_label_unexpanded` names each label exported without an expanded atom graph: the text and
 drawn attachments are preserved, but the file does not supply an explicit chemical expansion to
-other readers. A nameless unexpanded node imports as an unknown atom with a warning, never carbon.
+other readers. Whether a node reads its own label or its `Element` decides it is one rule,
+`cdxmlNodeLabelRead`, shared by the import, the CDX writer's label choice and the acylium warning
+below. A node's own label is its text, or its `GenericNickname` when the text is blank. The first
+case that applies decides:
+1. a node stating both an `Element` that names an element and an `Isotope` reads no label of its own;
+2. a node holding a fragment reads its own label, or none when it has none;
+3. a label kind (`Nickname`, `Fragment`, `Formula`, `GenericNickname`, `Monomer`) reads its own label,
+   or the unknown atom `*` when it has none;
+4. an `Unspecified` node whose `Element` names no element reads its own label when it has one;
+5. every other node, a plain node (no `NodeType`) included, reads no label of its own.
+
+Where a node reads no label of its own, its `Element` decides what it is: a plain node with
+`Element="Ar"` and the text `Ph` is aryl, so CDX writes `Ar` and the warning names the text that was
+not read. On import,
+`cdxml.atom_label_text_not_read` names such a node and the text it did not import, whatever its
+`Element`: `Ph` on `Element="8"` (oxygen), on an isotopic node (`Element="Pr" Isotope="141"`), or on
+a node whose `Element` names no element (`1x`, `+6`), which imports as the unknown atom `*`. Text that
+only draws the atom the node imports as, its isotope, charge and hydrogens as the import reads them
+included (`OH` on an oxygen with one hydrogen, `141Pr` on praseodymium-141, `Na+` on sodium with
+`Charge="1"`), loses nothing and is not named; element text that disagrees with the imported atom
+(`13CH3` on an ordinary carbon, `Na+` on a neutral sodium, `NH` on a nitrogen with three hydrogens)
+is named. Text that says less than the atom loses nothing and is not named: text with no isotope on
+an isotopic atom (`CH3` on carbon-13), text with no hydrogens whatever the atom's count, stated or
+derived (`C` on a carbon with `NumHydrogens="3"`), and text with no charge or radical on an atom that
+has one (`C` on a carbon with `Charge="1"`). A charge the text draws, a drawn zero included, must be
+the atom's: `C0+` or `C-0` on a carbon with `Charge="1"` is named, on a neutral carbon it is not. A
+different element is always named. An unknown atom `*`
+read from CDXML reopens from binary CDX as a literal `*` label, because CDX cannot hold a non-literal
+unknown atom. The warning names the format the node was read from
+(CDX or CDXML). A node inside an
+expanded abbreviation is not named: the abbreviation's stored source keeps its text, and a CDXML save
+writes it back. A numeric `Element` is written to CDX as the import reads it: an atomic number, or,
+for a spelling the import reads as no element (`+6`, `6.0`, `-6`), the unknown atom `*`, which
+`cdx.element_spelling_not_written` names, so CDX never reopens such a node as carbon. A textual
+`Element` the import reads as naming no element (`1x`) on a node that reads no label of its own (a
+plain node, or one holding a fragment) is written as `*` too, with the same warning, never as the
+label `1x`. When an edit makes an unexpanded group's kept fragment expandable, the fragment is not
+written (`cdxml.abbreviation_expansion_not_written`) and the node keeps its typed kind (`Nickname`,
+`Fragment`, `Unspecified`) when its text still reads as the live label; otherwise the live node's kind,
+`Element` and label are written. After an isotope edit, a kept label's mass number (`13CH3`) is
+rewritten in its own run, or dropped when the isotope is cleared; text that cannot be read as the
+element's label is written unchanged and named (`cdxml.atom_snapshot_attribute_not_written`).
+`cdx.acylium_label_not_preserved` names a node whose `Element="Ac"` with charge +1 ChemDraft reads as
+the acylium ion. CDX holds only an atomic number in `Element`, so the visible CDX layer holds the
+nickname `Ac` with charge +1: where the file embeds the ChemDraft document, ChemDraft reopens the
+acylium ion intact; other readers receive only that nickname with charge +1 and no atomic number,
+and ChemDraft opening the file without the embedded document reads an ungrouped text label. A CDXML save keeps the reading for ChemDraft.
+A rebuilt expanded abbreviation carries its source connection point's declared atom (`Element`,
+`Isotope`, `Charge`, `Radical`) only from its one source connection point, when the `Element` names an
+atom; otherwise (an `Element` naming no element, several connection points or a shared id, or a group
+that does not attach) `cdxml.connection_point_declaration_not_written` names the declaration that
+was not written. A connection point inside a node is never written to CDX as a nickname. A nameless unexpanded node imports as an unknown atom with a warning, never carbon.
 Text-only `Unspecified` nodes also retain their literal label, charge and source annotations on
 visible export, without creating superatom records. Nested `AnonymousAlternativeGroup` and
 `NamedAlternativeGroup` nodes cannot be ordinary superatoms: `cdxml.abbreviation_not_expanded`
@@ -294,6 +345,141 @@ naming the object and explicitly saying it is **NOT written**. The embedded nati
 all native geometry exactly; no native schema fields were added.
 Curves receive the same styling limitation warnings as other native graphics, including non-oval
 gloss and reflection; those effects survive exactly only in embedded saves.
+
+An `<embeddedobject>` (CDX 0x8009) whose `PNG` or `JPEG` data is valid opens as a ChemDraft picture at
+its BoundingBox (`embeddedPictures.ts`). Its source element, the element a placeholder keeps in `raw`, is
+kept in `compatibility.unknown.cdxmlEmbeddedObject` with its picture text replaced by
+`EMBEDDED_PICTURE_DATA_MARKER`: the picture's bytes are stored once, as the picture, and
+`compatibility.unknown.cdxmlEmbeddedPictureSource` records what rebuilds the text from them byte for byte
+(its hex case, its white space, the SHA-256 of the source bytes, the length and SHA-256 of the attribute
+text itself, and a JPEG's removed segments). `embeddedObjectSourceElement` returns the element as the importer parsed it, the
+one a placeholder keeps in `raw` (its attributes, the picture text among them byte for byte, and its
+children), not the file's original serialization; its rebuilt text is checked against the recorded lengths
+and both SHA-256s, so a record whose bytes, hex case or white space has changed is damaged and gives none.
+The recorded text length must be the one the byte count and white space give, and at most 64 Mi characters
+(the largest file ChemDraft opens), before any text is built.
+An object whose hex text would not rebuild exactly (digits of both cases, or white space too irregular to
+record) is not shown: it stays the placeholder release keeps, its text unchanged, so its picture is never
+stored twice and its saves are release's. A JPEG is read by chem-core's `readKeepableJpegSource`, the reader
+a dropped JPEG goes through, and stored in the same SVG form.
+
+Before a picture is shown its image data is checked without a webview (`embeddedPictureChecks.ts`): a PNG's
+chunk types (an unknown critical chunk is refused, an unknown ancillary one skipped), critical CRCs, IHDR
+depth and colour type, a PLTE chunk the colour type allows (none in greyscale; whole entries, at most 256,
+and in an indexed PNG no more than its bit depth can index), and its image data inflated (fflate's
+streaming `Inflate`; each stored block's NLEN is checked as well, which fflate does not do) to the size IHDR
+implies, with at most 64 KiB of surplus (some encoders write it, and the drop path accepts it), valid
+filter bytes, a zlib header PNG allows and the Adler-32 found where the deflate stream ends (bytes after it
+are accepted, as libpng accepts them). The image data goes to the inflater 1 KiB at a time, and inflating
+stops after the first 1 KiB that takes it past that size. One 1 KiB slice can inflate to about 1 MiB, so a
+picture may inflate up to `MAX_INFLATE_OVERSHOOT_BYTES` (1 KiB × 1044, plus one stored block of at most
+65,535 bytes) more than that size before it is stopped.
+
+Known limitation: fflate may accept some incomplete Huffman codes (code lengths that do not fill the code
+space) that zlib refuses. zlib itself accepts a few incomplete codes, such as a single one-bit code. No
+check is added for this. Such data is still refused when its size, a filter byte or its Adler-32 is wrong,
+but a PNG like that whose rows, filter bytes and Adler-32 are all intact is shown, even though zlib-based
+viewers may refuse it.
+
+PNG pixel data is not decoded: an indexed PNG whose pixels name a palette entry its PLTE chunk does not
+have is not detected. A
+JPEG's quantization and Huffman tables (code counts a decoder can build, no all-ones code; DC values up to
+15, or 16 in a lossless frame), frame and scan headers (in a progressive frame, a DC scan codes no AC
+coefficients and an AC scan has one component), DRI segments of exactly a two-byte restart interval, and a
+first scan holding at least the bits its blocks take with the shortest codes of the Huffman tables in
+force when it starts (a lower bound: each block's DC code and, in a sequential scan, at least one AC code,
+with their extra bits). JPEG scan data is not decoded: a JPEG whose compressed data is damaged may display
+partly.
+
+One budget per import (`EMBEDDED_PICTURE_CHECK_BUDGET_BYTES`, 256 MiB) limits the work of checking all of
+a document's pictures, and that work never exceeds 256 MiB. It counts two things: the bytes PNG image data
+inflates to, and each JPEG's declared width × height × components (a JPEG is not decoded; its declared size
+is charged instead). Before each 1 KiB slice of PNG data is inflated, the most it can inflate to (at most
+`MAX_INFLATE_OVERSHOOT_BYTES`, about 1.1 MiB) is reserved from the budget, and the unused part is given back
+afterwards unless inflating the slice failed. A slice whose reservation does not fit in what is left is not
+inflated, and its picture stays a placeholder, as a picture over the budget does. A PNG is charged what
+its slices took, or the size its IHDR gives its image data when that is more; a picture whose IHDR size is
+more than is left is not checked. A PNG is also refused once it inflates past the size its IHDR gives plus
+the 64 KiB surplus. The budget does not count reading the compressed data: walking PNG chunks and checking their CRCs, setting up Huffman
+tables, and walking a JPEG's markers and scan data. That work grows with the size of the file, not of the
+picture, and the 64 MB limit on the files ChemDraft opens bounds it.
+
+Every other embedded object, and PNG or JPEG data that cannot be shown (damaged, cut short, over a
+picture limit, a PNG whose image data is split into more than `MAX_PNG_IDAT_CHUNKS` (65,536) IDAT chunks, a CMYK JPEG, a JPEG of more than `MAX_JPEG_SEGMENTS` marker segments, a JPEG whose SVG form
+exceeds the 20 MiB picture-source limit, hex text that would not rebuild exactly, which is kept but not
+shown because its data layout is unusual, a picture past the import's check budget, rotated, or a
+BoundingBox under 1 page unit on a side), stays the unknown-object placeholder box, the latter with a
+`cdxml.embedded_picture_not_shown` warning that says why (and, for pictures past the budget, one
+`cdxml.embedded_pictures_over_check_budget` warning that counts them). These warnings are in the open
+result for the user, and are not stored in the document's compatibility warnings, so a document of
+placeholders saves (.chemdraft and CDX alike) byte for byte as release saves it. Export is unchanged: the
+visible CDX and CDXML layers are byte for byte what they were when these objects were placeholders, and no
+`<embeddedobject>` is written; the picture travels in ChemDraft data only, like any picture, so a CDX or
+CDXML export without ChemDraft data has no picture where the embedded object was.
+
+A `<bioshape>` (CDX 0x8025: an antibody, receptor, enzyme, membrane, ribosome and the like) is preserved and
+written back. Eleven types are **drawn** as real shapes: Immunoglobin (a Y-shaped antibody), Receptor,
+1SubstrateEnzyme, 2SubstrateEnzyme, GProteinAlpha, GProteinBeta, GProteinGamma, Cloud, IonChannel (subunits
+around a gated pore), MembraneLine (a lipid bilayer) and DNA (a double helix with base-pair rungs). Each opens as a
+native `graphic`: a closed Bezier path (`artPathKind: "bezier"`, `pathNodes`, `pathClosed`) with ChemDraft's
+own outline for the type (`bioshapeGeometry.ts`; original geometry built from the frame, never traced or copied
+from another program's art), stroked in its `color`, filled with its `bgcolor` (white when it names none; no
+fill when its `FillType` is None) at its `LineWidth`, with a `cdxml.bioshape_drawn_approximation` note that the outline is ChemDraft's own.
+NeckWidth sets an antibody's or receptor's stem and EnzymeReceptorSize the receptor's or enzyme's pocket;
+CylinderDistance an ion channel's pore, MembraneElementSize the spacing of a membrane's lipids, and
+DNAWaveLength and DNAWaveOffset the length of a turn of DNA and the shift of its second strand; other
+proportions (and the other per-type parameters, which are still written back) follow the frame. DNA is drawn
+with at least one full turn along its length, and its second strand never within a fifth of a turn of half a
+turn, where the two strands would lie on each other: a DNAWaveLength longer than the helix or a DNAWaveOffset
+near half a turn is drawn adjusted, with a `cdxml.bioshape_parameters_adjusted` note, and still written back as
+the file had it. A membrane and DNA run along the frame's longer side; a near-square frame (sides within 0.1%)
+runs along its width, so a move or a CDXML or CDX round trip, which can change a side by a rounding error, never
+turns one by 90 degrees. Each shape is one closed outline, since a native path holds a single
+subpath: a channel's subunits meet at its gate, a membrane's two leaflets hang on its midplane, and DNA's two
+strands are joined at both ends (they cross, and every region between them is filled under either fill rule;
+rungs are drawn out and back, enclosing nothing). A long membrane draws at most 32 lipids per leaflet and DNA at
+most 16 turns, the parts widening beyond that, so no outline has more than 520 nodes
+(`BIOSHAPE_MAX_OUTLINE_NODES`): a drawn bioshape keeps its nodes twice, in its path and as imported, in every
+saved document. Placed by oriented axes (Center3D and MajorAxisEnd3D, with
+MinorAxisEnd3D), its frame is twice the major axis wide and twice the minor axis high, centred on Center3D and
+turned to the major axis (a minor axis counterclockwise of the major one mirrors the outline); placed by a
+BoundingBox alone, the box is its frame, unturned (a RotationAngle given with a box alone is not applied, and
+the note says so). It draws, selects, moves, resizes, recolors, deletes and groups like any native path, with
+the same path on the canvas and in SVG and PDF; a resize scales its nodes with the frame, so it still draws
+correctly. Its nodes are in page space, so chem-core's `moveObject` (and an `updateObject` that changes only
+x/y) carries them, with every other page-space point a graphic holds, by the same offset as the frame. A drawn
+type with no box or axes (p alone, Head3D and Tail3D alone, or nothing) stays a placeholder.
+
+One import draws at most 200,000 outline nodes for all of its bioshapes together, CDXML or binary CDX, on
+every page and in every group and fragment (`BIOSHAPE_OUTLINE_NODE_BUDGET`): at least 384 of the largest
+membranes or DNA strands, and thousands of the smaller types, far more than any real figure holds. Each shape
+is checked against the limit before its outline is built, as if it had the largest outline any type can have.
+Past the limit, every remaining bioshape opens as a placeholder box like an undrawn type, kept and written back
+unchanged, and the import gives one `cdxml.bioshape_drawing_limit` warning with how many there are, in place
+of a warning for each. A document under the limit opens exactly as before.
+
+Every other type opens as a placeholder box (`bioshapes.ts`), at its BoundingBox or, when it has none, the box
+its oriented axes span, with a `cdxml.bioshape_not_drawn` warning that names its type, or says the type is
+one the format does not define (or, for a drawn type, that the file gives it no area to draw in). Its source
+element stays in `raw`; a drawn bioshape keeps it in `compatibility.unknown.cdxmlBioshape`. Every visible
+CDXML and CDX export writes it back from there, with ChemDraft data embedded or not, under a new id: its
+type, per-type shape parameters (0x0AC1-0x0ACF) and other attributes as the file had them. A move shifts
+BoundingBox and every position point by the same offset (an axis point written "x y" is fitted to the page and
+restored as one, in CDXML and CDX alike); a color set in ChemDraft replaces `color` and `bgcolor` through the
+color table, read as the renderer reads it (an explicit fill or stroke paint over the color; for a drawn
+bioshape, only a paint changed from the one it was drawn in). No Fill is written as `FillType="None"`, a fill
+on a shape the file left unfilled as `FillType="Solid"`, and a changed stroke width of a drawn bioshape as
+`LineWidth`.
+Only its object tags are written among its children; any other child is reported
+(`cdxml.bioshape_children_not_written`), a malformed child node kept in a damaged ChemDraft document (null,
+a number or an array, at any depth) is skipped with a warning (`cdxml.bioshape_children_malformed`), as are a resize or rotation it cannot carry
+(`cdxml.bioshape_transform_not_written`: written at its original size and orientation, centred where it now
+stands), an X/Y tilt (`cdxml.bioshape_tilt_not_written`), no outline or a gradient or other non-color paint
+(`cdxml.bioshape_paint_not_written`: written with its original outline or fill), an edit of a drawn outline's own nodes (`cdxml.bioshape_outline_not_written`: any node or control point that
+is not the imported one carried by a move or resize, compared on each axis to arithmetic rounding only, so a
+flip across a long thin shape or a sub-pixel control-point drag counts) and a type binary CDX
+cannot store (`cdxml.bioshape_type_not_written`). ChemDraft writes only the bioshape's description;
+another program that opens the file draws its own art for a written `<bioshape>`.
 
 CDXML text and attributes decode decimal and hexadecimal numeric character references and the five
 XML entities once. Named HTML entities remain literal. Text CR and attribute CR/TAB/LF export as

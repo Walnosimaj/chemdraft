@@ -160,7 +160,8 @@ the user asks for a particular size; do not combine document style with
    Keep `source` and `matchedName` or `matchedCas` with dictionary results.
    For hosts such as beta-cyclodextrin, β-CD,
    cucurbit[7]uril and 18-crown-6, use the template name rather than writing SMILES.
-   Templates work without Java and supply an original layout at default bond length.
+   Templates work without Java and supply an original layout at default bond length
+   (a CDXML export with a style reference rescales it to the reference's bond length).
    Only exact canonical isomeric SMILES matches receive that layout; never remove
    stereo or charge to force a match. OPSIN parses
    systematic names, not every trivial or trade name. When the full lookup fails on a
@@ -265,10 +266,18 @@ preserves unknown content and its source minimum version; unsupported chemistry 
 - Keep estimates labeled estimates, including NMR multiplicities and J
   couplings. Predicted shifts are predictions, not measurements.
 - Isotopes and their positions are preserved, including D/T and labeled C, N and O.
-- Refused radicals remain refusals. Do not remove their SMILES
-  notation to make a command succeed. `render`, `document` and `export`
-  refuse a radical such as `C[CH2]`, while `analyze` keeps it and reports
-  its composition (C2H5) and masses. Say which part was refused.
+- Radicals with one or two unpaired electrons on an atom are drawn with
+  editable radical dots and exported only when their identity is verified;
+  any other radical is refused rather than silently changed. Never remove
+  radical notation to make a command succeed; report the refused atom.
+  stereo/check_stereo and nmr/predict_nmr still refuse radicals. When RDKit
+  has not read a SMILES (it is unavailable, failed to load, or cannot parse
+  it), any '[' or '|' anywhere in the SMILES is refused, naming the first
+  one and its character position, because its radicals cannot be checked;
+  only SMILES with neither may then use the OpenChemLib fallback. Report that refusal; never strip brackets to pass
+  it. A radical
+  reaction agent is refused: give it as a reactant or product, or name it
+  in the conditions.
 - Request only the analysis methods you need (`--methods` or MCP
   `methods`): an unrestricted `analyze` returns every method, over 100 KB
   of JSON even for ethanol.

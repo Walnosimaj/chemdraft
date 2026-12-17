@@ -1,9 +1,8 @@
-// Shared helpers for the Engine 3D headless smokes that need explicit sidecar env control
-// (hold-steady drift regression, anneal energy A/B). The original real-structure smoke stays
-// self-contained; new sibling smokes import from here instead of copying its helpers.
-import { existsSync } from "node:fs";
+// Shared helpers for the Engine 3D headless smokes: the module runner, fixtures and geometry
+// measures. New smokes import from here instead of copying its helpers.
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
+import { BOUNDS_PATH } from "./engine3d-conformance-lib.mjs";
 
 export const protocolVersion = 2;
 export const commitRequestId = "req_commit";
@@ -21,15 +20,18 @@ export function argValue(name, fallback) {
   return value;
 }
 
-export function resolveSidecarPath() {
-  const sidecarPath = argValue("--sidecar", process.env.CHEMDRAFT_ENGINE3D_SIDECAR);
-  if (!sidecarPath) {
-    fail("Missing sidecar path. Pass --sidecar /path/to/avogadro3d-sidecar or set CHEMDRAFT_ENGINE3D_SIDECAR.");
+// The 3D engine is the vendored WebAssembly module, run in this process. `--engine module` is still
+// accepted; any other engine is refused.
+export function resolveEngine() {
+  const engine = argValue("--engine", "module");
+  if (engine !== "module") {
+    fail(`Unknown engine: ${engine}. The only engine is module.`);
   }
-  if (!existsSync(sidecarPath)) {
-    fail(`Sidecar binary does not exist: ${sidecarPath}`);
-  }
-  return sidecarPath;
+  return engine;
+}
+
+export function engineLine() {
+  return "Engine: module (packages/avogadro3d-adapter/vendor/avogadro3d.wasm)";
 }
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
@@ -148,47 +150,69 @@ export function createTranscript(fixture, targetCoord, { approachFrames = 5, hol
   ];
 }
 
-// Spawn the sidecar with explicit control over the Engine 3D env flags. `envOverrides` values
-// of undefined DELETE the variable so flags leaking in from the caller's shell cannot skew an
-// A/B run; string values are set as given.
-export async function runSidecar(binaryPath, messages, envOverrides = {}) {
-  const env = { ...process.env };
+// Run messages through the module's `handle`, with explicit control over the Engine 3D switches. They
+// come from this process's environment, then `envOverrides`: a value of undefined DELETES the
+// switch so flags leaking in from the caller's shell cannot skew an A/B run, a string is set as
+// given. The adapter is TypeScript, so it is imported here only (run under `--import tsx`).
+export async function runModule(messages, envOverrides = {}) {
+  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+  const { AVOGADRO3D_SWITCH_NAMES } = await import("../packages/avogadro3d-adapter/src/index.ts");
+  const switches = {};
+  for (const name of AVOGADRO3D_SWITCH_NAMES) {
+    if (process.env[name] !== undefined) switches[name] = process.env[name];
+  }
   for (const [key, value] of Object.entries(envOverrides)) {
     if (value === undefined) {
-      delete env[key];
+      delete switches[key];
     } else {
-      env[key] = value;
+      switches[key] = value;
     }
   }
 
-  const child = spawn(binaryPath, ["--stdio"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env
-  });
-
   let stdout = "";
   let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-
-  for (const message of messages) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
+  let code = 0;
+  let session;
+  try {
+    session = await createNodeAvogadro3dSession(switches);
+    for (const message of messages) {
+      for (const line of session.handle(JSON.stringify(message))) {
+        stdout += `${line}\n`;
+      }
+      stderr += session.takeDiagnostics();
+    }
+    session.dispose();
+  } catch (error) {
+    code = 1;
+    stderr += `${error?.message ?? error}\n`;
+    try {
+      session?.dispose();
+    } catch {
+      // A module that threw may not dispose; the first error is the one to report.
+    }
   }
-  child.stdin.end();
 
-  const result = await new Promise((resolve) => {
-    child.on("close", (exitCode, signal) => {
-      resolve({ code: exitCode, signal });
-    });
-  });
+  return { stdout, stderr, code, signal: null };
+}
 
-  return { stdout, stderr, ...result };
+// How far the module may sit from a release native: the `module` entry of the conformance bounds.json,
+// with b in angstroms per atom and be in kJ/mol. A missing, zero or infinite bound is refused, so the
+// module comparisons can never pass by having no bound. The entry's `source` says where the numbers
+// came from; its optional `rationale` says why the bound is 2x the natives' spread (top-level b, be).
+export function readModuleBounds(path = BOUNDS_PATH) {
+  const entry = JSON.parse(readFileSync(path, "utf8")).module;
+  for (const key of ["b", "be"]) {
+    if (!Number.isFinite(entry?.[key]) || !(entry[key] > 0)) {
+      throw new Error(`${path}: module.${key} must be a finite number above 0.`);
+    }
+  }
+  if (typeof entry.source !== "string" || !entry.source.trim()) {
+    throw new Error(`${path}: module.source must say where the module bounds came from.`);
+  }
+  if (entry.rationale !== undefined && (typeof entry.rationale !== "string" || !entry.rationale.trim())) {
+    throw new Error(`${path}: module.rationale, when present, must say why the module bounds are what they are.`);
+  }
+  return { b: entry.b, be: entry.be };
 }
 
 export function parseProtocolLines(stdout) {

@@ -179,7 +179,7 @@ function storedRecord(molecule: MoleculeObject): string {
 function graphSignature(molecule: MoleculeObject): string {
   return JSON.stringify([
     molecule.atoms.map(atom => JSON.stringify([atom.id, atom.element, atom.formalCharge, atom.isotope,
-      atom.markRadicals, atom.schemeAbbreviation, atom.labelLiteral, atom.hydrogenCount,
+      atom.markRadicals, atom.schemeAbbreviation, atom.labelLiteral, atom.labelAsGroup, atom.hydrogenCount,
       atom.labelBondSide?.side, atom.labelBondSide?.atomId])).sort(),
     molecule.bonds.map(bond => {
       const style = bond.display?.bondStyle;

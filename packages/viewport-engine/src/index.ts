@@ -166,6 +166,114 @@ export function zoomViewportBy(viewport: ViewportState, scaleDelta: number, foca
   return zoomViewportAtPoint(viewport, viewport.scale * scaleDelta, focalScreenPoint);
 }
 
+/** One axis of the layout fix-up after a zoom, in client pixels. */
+export interface ZoomAnchorAxis {
+  /** Where the anchored page point sits now: new scale laid out, current scroll and translate. */
+  focal: number;
+  /** Where it has to sit (the pointer for wheel/pinch, the visible centre for buttons). */
+  target: number;
+  /**
+   * The current scroll offset on this axis, measured from the page stage's origin (the desktop app
+   * moves the stage away from the scroll origin while a negative translate would otherwise carry
+   * the page out of scroll reach; see `.page-stage` in App.css). May be negative after the user
+   * scrolls into that shift.
+   */
+  scroll: number;
+  /** The largest scroll the page stage allows by itself, without any translate. */
+  maxScroll: number;
+  /** The page translate (ViewportState.translateX/Y) currently laid out. */
+  translate: number;
+}
+
+/**
+ * Scroll and page translate that move the anchored page point from `focal` to `target`.
+ *
+ * Scrolling moves the page by -scroll and the translate by +translate, so any pair with the same
+ * (translate - scroll) puts the point in the same place. Scroll is preferred; the translate takes
+ * only what the scroll range cannot. That is what holds the anchor while the page is narrower or
+ * shorter than the window: the page stage centres a narrow page and clamps scroll at 0, so a
+ * scroll-only fix-up was silently cut short and the point drifted toward the window centre.
+ * Once the page outgrows the window, the translate goes back to 0 at the next zoom wherever the
+ * scroll range can carry the whole shift.
+ */
+export function resolveZoomAnchorAxis(axis: ZoomAnchorAxis): { scroll: number; translate: number } {
+  // The scroll that would hold the anchor with no translate at all.
+  const wanted = axis.scroll - axis.translate + (axis.focal - axis.target);
+  const scroll = clamp(wanted, 0, Math.max(0, axis.maxScroll));
+  const translate = scroll - wanted;
+  // Drop float dust so an exact fit leaves the viewport state unchanged.
+  return { scroll, translate: Math.abs(translate) < 1e-6 ? 0 : translate };
+}
+
+export interface ZoomAnchorInput {
+  focal: Point;
+  target: Point;
+  scroll: Point;
+  maxScroll: Point;
+  translate: Point;
+}
+
+/** Both axes of `resolveZoomAnchorAxis`. */
+export function resolveZoomAnchor(input: ZoomAnchorInput): { scroll: Point; translate: Point } {
+  const pick = (key: "x" | "y") => resolveZoomAnchorAxis({
+    focal: input.focal[key], target: input.target[key], scroll: input.scroll[key],
+    maxScroll: input.maxScroll[key], translate: input.translate[key]
+  });
+  const x = pick("x"), y = pick("y");
+  return { scroll: { x: x.scroll, y: y.scroll }, translate: { x: x.translate, y: y.translate } };
+}
+
+/**
+ * The viewport with its page translate back at 0: the page's resting place (centred horizontally
+ * while it fits the window). The translate only holds a pointer zoom's anchor for the moment; it is
+ * not a view setting, so the session file stores and restores this, never an off-centre page.
+ * Returns the same object when the translate is already 0.
+ */
+export function restingViewport<V extends { translateX: number; translateY: number }>(viewport: V): V {
+  return viewport.translateX === 0 && viewport.translateY === 0 ? viewport : { ...viewport, translateX: 0, translateY: 0 };
+}
+
+/**
+ * The scroll on one axis once its page translate is taken off, in scroll coordinates of the resting
+ * layout. The translate moves the page by +translate and the page stage sits `offset` from the
+ * scroll origin (App.css gives the stage that reach shift only while a negative translate needs it),
+ * so `scroll - offset - translate` keeps the page where it was on screen. That is then clamped to
+ * the resting layout's scroll range, `[0, maxScroll]`, where the page sits as the resting layout puts
+ * it. A translate of 0 leaves the scroll as it is.
+ */
+export function restingScrollAxis(scroll: number, translate: number, offset = 0, maxScroll = Number.POSITIVE_INFINITY): number {
+  return translate === 0 ? scroll : clamp(scroll - offset - translate, 0, Math.max(0, maxScroll));
+}
+
+/** What restingView needs from the layout the view was captured in; see restingScrollAxis. */
+export interface RestingViewLayout {
+  /** The page stage's offset from the scroll origin (its reach shift); 0 when left out. */
+  offset?: Point;
+  /** The scroll range with the translate at 0 (stage size less the client size); unbounded when left out. */
+  maxScroll?: Point;
+}
+
+/**
+ * A saved or resized view with its page translate back at 0 and its scroll moved to match
+ * (restingScrollAxis on each axis), so the page sits where the resting layout puts it rather than
+ * where the old scroll would carry a page that has lost its translate. Zeroing the translate alone
+ * once put a page that was in full view entirely above the canvas. Returns the same object when the
+ * translate is already 0.
+ */
+export function restingView<V extends { translateX: number; translateY: number }, T extends { viewport: V; scrollLeft: number; scrollTop: number }>(
+  view: T,
+  layout: RestingViewLayout = {}
+): T {
+  const { translateX, translateY } = view.viewport;
+  if (translateX === 0 && translateY === 0) return view;
+  return {
+    ...view,
+    viewport: restingViewport(view.viewport),
+    scrollLeft: restingScrollAxis(view.scrollLeft, translateX, layout.offset?.x, layout.maxScroll?.x),
+    scrollTop: restingScrollAxis(view.scrollTop, translateY, layout.offset?.y, layout.maxScroll?.y)
+  };
+}
+
 export function wheelDeltaToZoomFactor(deltaY: number, sensitivity = 0.002): number {
   return Math.exp(-deltaY * sensitivity);
 }

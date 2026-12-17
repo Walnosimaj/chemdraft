@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { ChemDraftDocumentSchema, type ChemDraftDocument } from "./schemas";
 import { normalizeBracketPairs } from "./brackets";
-import { nativeSchemaInventory, NativeDocumentBaselineAppVersion, NativeDocumentFeatureVersions, NativeDocumentFormatVersion, NativeDocumentReaderVersion } from "./documentFeatures";
-import { NativeFieldPatternSchema, nativeFieldPatternMatches, nativeFieldPatternsOverlap } from "./nativeFieldPatterns";
+import { nativeSchemaInventory, NativeDocumentBaselineAppVersion, NativeDocumentFeatureVersions, NativeDocumentForwardReadVersion, NativeDocumentFormatVersion } from "./documentFeatures";
+import { NativeFieldPatternSchema, nativeFieldPatternMatches, nativeFieldPatternsOverlap, nativeFieldPatternValues } from "./nativeFieldPatterns";
 import { DefaultNativeDrawingStyle, NativeStylePresets } from "./styles";
 import {
   compareNativeVersions, isNativeRecord, NativeVersionSchema, ownNativeValue,
@@ -59,9 +59,9 @@ export function readNativeDocument(
 ): NativeDocumentReadResult {
   const formatVersion = fileVersion(candidate, "formatVersion");
   const minAppVersion = fileVersion(candidate, "minAppVersion") ?? NativeDocumentBaselineAppVersion;
-  const ignorableFields = fileIgnorableFields(candidate);
+  const { patterns: ignorableFields, droppedUnused } = fileIgnorableFields(candidate);
   const newer = (formatVersion !== undefined && compareNativeVersions(formatVersion, NativeDocumentFormatVersion) > 0)
-    || compareNativeVersions(minAppVersion, NativeDocumentReaderVersion) > 0;
+    || compareNativeVersions(minAppVersion, NativeDocumentForwardReadVersion) > 0;
 
   if (!newer) {
     // This field is internal state, never a file capability. Do not accept a forged sidecar.
@@ -80,6 +80,11 @@ export function readNativeDocument(
     }
     return value;
   })) as unknown;
+  // An unused declaration the 1.2.4 reader accepted is dropped, so the document never carries it.
+  if (droppedUnused && isNativeRecord(working)) {
+    if (ignorableFields.length) setNativeValue(working, "ignorableFields", ignorableFields);
+    else delete working.ignorableFields;
+  }
   const warnings: NativeDocumentReadWarning[] = [];
   const extensions: NativeExtension[] = [];
 
@@ -217,28 +222,62 @@ function fileVersion(candidate: unknown, key: string): string | undefined {
 
 let knownFields: string[] | undefined;
 
-function fileIgnorableFields(candidate: unknown): string[] {
+/**
+ * Known chemistry fields the 1.2.4 reader did not know, so it accepted a header declaring one
+ * ignorable. A file that never uses such a field keeps opening as it did there: the unused
+ * declaration is dropped (no chemistry is involved). A file that uses the field is refused.
+ */
+const FieldsUnknownToReader124: readonly string[] = ["pages.*.objects.*[type=molecule].atoms.*.labelAsGroup"];
+
+function fileIgnorableFields(candidate: unknown): { patterns: string[]; droppedUnused: boolean } {
   const value = ownNativeValue(candidate, "ignorableFields");
-  if (value === undefined) return [];
+  if (value === undefined) return { patterns: [], droppedUnused: false };
   const parsed = z.array(NativeFieldPatternSchema).safeParse(value);
   if (!parsed.success) {
     const issue = parsed.error.issues[0]!;
     throw new NativeDocumentReadError("NATIVE_INVALID_DOCUMENT", ["ignorableFields", ...issue.path], value,
       `Malformed ignorableFields header: ${issue.message}`);
   }
-  knownFields ??= [...nativeSchemaInventory(ChemDraftDocumentSchema)].filter((token) => token.startsWith("field:"));
-  parsed.data.forEach((pattern, index) => {
-    for (const token of knownFields!) {
-      if (!nativeFieldPatternsOverlap(pattern, token.slice(6))) continue;
-      const feature = NativeDocumentFeatureVersions[token];
-      // Baseline fields never belong in this header. In particular a file cannot override
-      // known chemistry semantics, even when that field is absent from the actual payload.
-      if (feature?.kind === "feature" && feature.ignorable) continue;
-      throw new NativeDocumentReadError("NATIVE_INVALID_DOCUMENT", ["ignorableFields", index], pattern,
-        `Malformed ignorableFields header: known field ${token.slice(6)} is not registered as a newer display-only field and cannot be declared ignorable.`);
-    }
+  const droppable = (field: string) => FieldsUnknownToReader124.includes(field)
+    && nativeFieldPatternValues(candidate, field).length === 0;
+  const patterns = parsed.data.filter((pattern, index) => {
+    const fields = knownNonIgnorableFieldsOverlapping(pattern);
+    if (!fields.length) return true;
+    const field = fields.find((known) => !droppable(known));
+    if (field === undefined) return false;
+    throw new NativeDocumentReadError("NATIVE_INVALID_DOCUMENT", ["ignorableFields", index], pattern,
+      `Malformed ignorableFields header: known field ${field} is not registered as a newer display-only field and cannot be declared ignorable.`);
   });
-  return parsed.data;
+  return { patterns, droppedUnused: patterns.length !== parsed.data.length };
+}
+
+/** Every known field a header pattern could name that is not a registered display-only addition. */
+function knownNonIgnorableFieldsOverlapping(pattern: string): string[] {
+  knownFields ??= [...nativeSchemaInventory(ChemDraftDocumentSchema)].filter((token) => token.startsWith("field:"));
+  const fields: string[] = [];
+  for (const token of knownFields) {
+    if (!nativeFieldPatternsOverlap(pattern, token.slice(6))) continue;
+    const feature = NativeDocumentFeatureVersions[token];
+    // Baseline fields never belong in this header. In particular a file cannot override
+    // known chemistry semantics, even when that field is absent from the actual payload.
+    if (feature?.kind === "feature" && feature.ignorable) continue;
+    fields.push(token.slice(6));
+  }
+  return fields;
+}
+
+/**
+ * Writer-side guard: refuse to save an ignorableFields header that names known chemistry or any
+ * other known field that is not a registered display-only addition. Such a file would not reopen
+ * here, and an older forward reader could drop the field from active chemistry.
+ */
+export function assertWritableIgnorableFields(patterns: readonly string[]): void {
+  for (const pattern of patterns) {
+    const [field] = knownNonIgnorableFieldsOverlapping(pattern);
+    if (field !== undefined) {
+      throw new Error(`Cannot save ignorableFields pattern ${pattern}: known field ${field} is not registered as a newer display-only field and cannot be declared ignorable.`);
+    }
+  }
 }
 
 function valueAtPath(root: unknown, path: (string | number)[]): unknown {

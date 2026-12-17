@@ -14,7 +14,13 @@ const eitherIndices = (bonds: readonly { stereo?: string }[]) =>
 
 describe.each(["rdkit", "ocl"] as const)("%s SMILES/native storage", (engine) => {
   it("keeps native and stored stereo consistent by default", async () => {
-    const smiles = "CC=CC/C=C/C[C@H](F)Cl";
+    // Without RDKit's reading the fallback refuses every bracket atom ([C@H] included), as nothing can
+    // check it for radicals; the OpenChemLib case uses the same chain with its stereocentre unspecified.
+    const smiles = engine === "rdkit" ? "CC=CC/C=C/C[C@H](F)Cl" : "CC=CC/C=C/CC(F)Cl";
+    if (engine === "ocl") {
+      await expect(depictSmilesInWorker("CC=CC/C=C/C[C@H](F)Cl", () => undefined, { standardOnly: true, rdkitLoadFailure: "test fallback" }))
+        .rejects.toThrow('cannot check the bracket "[C@H]" at character 12 for radicals');
+    }
     const depicted = await depictSmilesInWorker(smiles, () => undefined, {
       standardOnly: true,
       ...(engine === "ocl" ? { rdkitLoadFailure: "test fallback" } : {})

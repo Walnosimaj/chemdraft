@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -10,16 +10,20 @@ use tauri::{
     AppHandle, Manager, Runtime, Window,
 };
 use tauri_plugin_dialog::{
-    DialogExt, FileDialogBuilder, FilePath, MessageDialogBuilder, MessageDialogButtons,
-    MessageDialogKind, MessageDialogResult,
+    DialogExt, FileAccessMode, FileDialogBuilder, FilePath, MessageDialogBuilder,
+    MessageDialogButtons, MessageDialogKind, MessageDialogResult, PickerMode,
 };
 use tauri_plugin_fs::FsExt;
 
-/// The dialog plugin as every Linux build registers it. AppImage builds take over the file pickers
-/// (default folders, scope grants); every build shows its message prompts through [`prompt`].
+use super::native_dialog_parent::{begin_file_chooser, opens_chooser};
+
+/// The dialog plugin as every Linux build registers it. Every build serves the file pickers itself,
+/// so that each Open or Save holds the app-wide chooser slot from its decoded arguments until it
+/// returns and its chooser is made transient for the window that asked (`native_dialog_parent`).
+/// AppImage builds keep their own default folder and scope handling; other builds do what the
+/// dialog plugin's own commands do. Every build shows its message prompts through [`prompt`].
 pub(super) struct AppImageDialogs<R: Runtime> {
     pub(super) inner: TauriPlugin<R>,
-    pub(super) appimage: bool,
 }
 
 impl<R: Runtime> Plugin<R> for AppImageDialogs<R> {
@@ -43,7 +47,7 @@ impl<R: Runtime> Plugin<R> for AppImageDialogs<R> {
         // Keep the existing dialog command names and Tauri ACL. Use its native builder, and
         // continue to grant access only to the picked paths in both filesystem scopes.
         match invoke.message.command() {
-            "open" | "save" if self.appimage => {
+            command if opens_chooser(command) => {
                 let handler: fn(Invoke<R>) -> bool =
                     tauri::generate_handler![#![plugin(dialog)] open, save];
                 handler(invoke)
@@ -227,6 +231,19 @@ fn gtk_buttons(buttons: MessageDialogButtons) -> MessageDialogButtons {
     }
 }
 
+/// The document window's GTK window while it is visible, else nothing: the parent for a prompt or
+/// chooser whose caller is hidden or gone. Callers look it up on every poll, since the document
+/// window may be shown, or hidden, after the poll started.
+pub(super) fn visible_document_parent<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Option<gtk::ApplicationWindow> {
+    use gtk::prelude::WidgetExt;
+
+    app.get_webview_window(super::MAIN_WINDOW_LABEL)
+        .and_then(|main| main.gtk_window().ok())
+        .filter(|main| main.is_visible())
+}
+
 /// Make this prompt's GTK message dialog transient for the document window.
 ///
 /// tauri-plugin-dialog passes the calling window as the parent, but rfd's GTK backend builds its
@@ -260,10 +277,7 @@ fn parent_message_dialog<R: Runtime>(
 
         // Prefer the document window: palettes are hidden while a prompt is up.
         let owner = move || {
-            handle
-                .get_webview_window(super::MAIN_WINDOW_LABEL)
-                .and_then(|main| main.gtk_window().ok())
-                .filter(|main| main.is_visible())
+            visible_document_parent(&handle)
                 .or_else(|| caller.as_ref().and_then(|caller| caller.gtk_window().ok()))
         };
         let message_dialogs = || {
@@ -364,38 +378,145 @@ struct Filter {
     extensions: Vec<String>,
 }
 
+/// The options `save` takes, and the part of `open`'s that both commands share (the dialog plugin's
+/// `SaveDialogOptions`).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Options {
+struct SaveOptions {
     title: Option<String>,
     default_path: Option<PathBuf>,
     can_create_directories: Option<bool>,
     #[serde(default)]
     filters: Vec<Filter>,
+}
+
+/// The options `open` takes: [`SaveOptions`] plus the pick mode, under the same flat camelCase keys
+/// as the dialog plugin's `OpenDialogOptions`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    #[serde(flatten)]
+    common: SaveOptions,
     #[serde(default)]
     directory: bool,
     #[serde(default)]
     multiple: bool,
     #[serde(default)]
     recursive: bool,
+    /// Decoded as the dialog plugin's `PickerMode` on ordinary builds only ([`PickerOptions`]).
+    /// AppImage builds have always ignored it, whatever its value, and still do.
+    picker_mode: Option<serde_json::Value>,
+    /// Decoded as the dialog plugin's `FileAccessMode` on ordinary builds only, as `picker_mode`.
+    file_access_mode: Option<serde_json::Value>,
 }
 
-fn file_dialog<R: Runtime>(window: &Window<R>, options: &Options) -> FileDialogBuilder<R> {
-    let startup = window.state::<super::linux_startup::Startup>();
-    let appimage = startup.appimage.as_ref().expect("AppImage dialog plugin");
-    let path = super::linux_startup::file_dialog_default_path(
-        options.default_path.as_deref(),
-        &appimage.dialogs,
-    );
-    let mut dialog = window.dialog().file();
-    if !path.is_dir() {
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            dialog = dialog
-                .set_directory(parent)
-                .set_file_name(name.to_string_lossy());
+/// `open`'s picker and access modes, decoded with the dialog plugin's own types.
+#[derive(Default)]
+struct PickerOptions {
+    picker_mode: Option<PickerMode>,
+    file_access_mode: Option<FileAccessMode>,
+}
+
+impl PickerOptions {
+    fn decode(options: &Options) -> tauri_plugin_dialog::Result<Self> {
+        fn field<T: serde::de::DeserializeOwned>(
+            value: &Option<serde_json::Value>,
+        ) -> tauri_plugin_dialog::Result<Option<T>> {
+            value
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error).into()
+                })
         }
-    } else {
-        dialog = dialog.set_directory(path);
+        Ok(Self {
+            picker_mode: field(&options.picker_mode)?,
+            file_access_mode: field(&options.file_access_mode)?,
+        })
+    }
+}
+
+/// The AppImage's launch-folder directory for file dialogs, or `None` on every other Linux build.
+fn appimage_dialog_directory<R: Runtime>(window: &Window<R>) -> Option<PathBuf> {
+    window
+        .state::<super::linux_startup::Startup>()
+        .appimage
+        .as_ref()
+        .map(|appimage| appimage.dialogs.clone())
+}
+
+/// Where a chooser opens: its folder, and the file name it suggests.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartLocation {
+    directory: Option<PathBuf>,
+    file_name: Option<String>,
+}
+
+/// AppImage builds: a relative or missing default path is taken from the launch folder
+/// (`linux_startup::file_dialog_default_path`); an existing folder opens as itself, and anything
+/// else opens its parent with its name suggested.
+fn appimage_start_location(default_path: Option<&Path>, dialogs: &Path) -> StartLocation {
+    let path = super::linux_startup::file_dialog_default_path(default_path, dialogs);
+    if path.is_dir() {
+        return StartLocation {
+            directory: Some(path),
+            file_name: None,
+        };
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => StartLocation {
+            directory: Some(parent.to_owned()),
+            file_name: Some(name.to_string_lossy().into_owned()),
+        },
+        _ => StartLocation::default(),
+    }
+}
+
+/// Other Linux builds: the dialog plugin's own default path (2.7.1 `set_default_path`). No default
+/// path sets nothing; the path is normalized; an existing folder opens as itself; a file or a path
+/// that does not exist opens its parent, when it has a nonempty one, with its name suggested; a
+/// path that cannot be split opens as a folder.
+fn plugin_start_location(default_path: Option<&Path>) -> StartLocation {
+    let Some(default_path) = default_path else {
+        return StartLocation::default();
+    };
+    let default_path: PathBuf = default_path.components().collect();
+    if !default_path.is_file() && default_path.exists() {
+        return StartLocation {
+            directory: Some(default_path),
+            file_name: None,
+        };
+    }
+    match (default_path.parent(), default_path.file_name()) {
+        (Some(parent), Some(name)) => StartLocation {
+            directory: (parent.components().count() > 0).then(|| parent.to_owned()),
+            file_name: Some(name.to_string_lossy().into_owned()),
+        },
+        _ => StartLocation {
+            directory: Some(default_path),
+            file_name: None,
+        },
+    }
+}
+
+/// The chooser both commands open: start location by packaging (`appimage` is the AppImage's
+/// dialog folder), then title, create-folder setting and filters.
+fn file_dialog<R: Runtime>(
+    window: &Window<R>,
+    options: &SaveOptions,
+    appimage: Option<&Path>,
+) -> FileDialogBuilder<R> {
+    let start = match appimage {
+        Some(dialogs) => appimage_start_location(options.default_path.as_deref(), dialogs),
+        None => plugin_start_location(options.default_path.as_deref()),
+    };
+    let mut dialog = window.dialog().file();
+    if let Some(directory) = start.directory {
+        dialog = dialog.set_directory(directory);
+    }
+    if let Some(file_name) = start.file_name {
+        dialog = dialog.set_file_name(file_name);
     }
     if let Some(title) = &options.title {
         dialog = dialog.set_title(title);
@@ -417,49 +538,107 @@ enum Selection {
     Many(Option<Vec<FilePath>>),
 }
 
+impl Selection {
+    fn picked(&self) -> &[FilePath] {
+        match self {
+            Selection::One(path) => path.as_slice(),
+            Selection::Many(paths) => paths.as_deref().unwrap_or_default(),
+        }
+    }
+
+    /// What `open` returns once the picked paths are in scope: the AppImage returns them as picked;
+    /// other builds return them simplified, as the dialog plugin does.
+    fn returned(self, appimage: bool) -> Self {
+        if appimage {
+            return self;
+        }
+        match self {
+            Selection::One(path) => Selection::One(path.map(FilePath::simplified)),
+            Selection::Many(paths) => Selection::Many(
+                paths.map(|paths| paths.into_iter().map(FilePath::simplified).collect()),
+            ),
+        }
+    }
+}
+
+/// What `save` returns once the chosen path is in scope, as [`Selection::returned`].
+fn saved_path(chosen: Option<FilePath>, appimage: bool) -> Option<FilePath> {
+    if appimage {
+        chosen
+    } else {
+        chosen.map(FilePath::simplified)
+    }
+}
+
 #[tauri::command]
 async fn open<R: Runtime>(
     window: Window<R>,
     options: Options,
 ) -> tauri_plugin_dialog::Result<Selection> {
-    let dialog = file_dialog(&window, &options);
+    let appimage = appimage_dialog_directory(&window);
+    let picker = match appimage {
+        Some(_) => PickerOptions::default(),
+        None => PickerOptions::decode(&options)?,
+    };
+    // Held until this command returns, whatever it returns.
+    let _chooser_request = begin_file_chooser(window.clone()).await?;
+    let mut dialog = file_dialog(&window, &options.common, appimage.as_deref());
+    if let Some(picker_mode) = picker.picker_mode {
+        dialog = dialog.set_picker_mode(picker_mode);
+    }
+    if let Some(file_access_mode) = picker.file_access_mode {
+        dialog = dialog.set_file_access_mode(file_access_mode);
+    }
     let selection = match (options.directory, options.multiple) {
         (false, false) => Selection::One(dialog.blocking_pick_file()),
         (false, true) => Selection::Many(dialog.blocking_pick_files()),
         (true, false) => Selection::One(dialog.blocking_pick_folder()),
         (true, true) => Selection::Many(dialog.blocking_pick_folders()),
     };
-    let picked = match &selection {
-        Selection::One(path) => path.as_slice(),
-        Selection::Many(paths) => paths.as_deref().unwrap_or_default(),
-    };
-    for path in picked {
-        grant_path(&window, path, options.directory, options.recursive)?;
+    for path in selection.picked() {
+        grant_path(
+            &window,
+            path,
+            options.directory,
+            options.recursive,
+            appimage.is_some(),
+        )?;
     }
-    Ok(selection)
+    Ok(selection.returned(appimage.is_some()))
 }
 
 #[tauri::command]
 async fn save<R: Runtime>(
     window: Window<R>,
-    options: Options,
+    options: SaveOptions,
 ) -> tauri_plugin_dialog::Result<Option<FilePath>> {
-    let chosen = file_dialog(&window, &options)
+    let appimage = appimage_dialog_directory(&window);
+    // Held until this command returns, whatever it returns.
+    let _chooser_request = begin_file_chooser(window.clone()).await?;
+    let chosen = file_dialog(&window, &options, appimage.as_deref())
         .set_parent(&window)
         .blocking_save_file();
     if let Some(path) = &chosen {
-        grant_path(&window, path, false, false)?;
+        grant_path(&window, path, false, false, appimage.is_some())?;
     }
-    Ok(chosen)
+    Ok(saved_path(chosen, appimage.is_some()))
 }
 
+/// Grant one picked path: a folder to the fs scope as `recursive` asks and to Tauri's own scope
+/// recursively; a file to each scope by itself. A pick that is not a local path fails the command
+/// on the AppImage (`strict`, as before) and is skipped elsewhere, as the dialog plugin skips it.
 fn grant_path<R: Runtime>(
     window: &Window<R>,
     picked: &FilePath,
     directory: bool,
     recursive: bool,
+    strict: bool,
 ) -> tauri_plugin_dialog::Result<()> {
-    let path = picked.clone().into_path()?;
+    let path = match picked.clone().into_path() {
+        Ok(path) => path,
+        Err(error) if strict => return Err(error.into()),
+        Err(_) => return Ok(()),
+    };
     let scope = window.state::<tauri::scope::Scopes>();
     if directory {
         if let Some(fs_scope) = window.try_fs_scope() {
@@ -637,6 +816,175 @@ mod tests {
         assert_eq!(
             parent_poll_step(true, false, true, true, ms(25)),
             PollStep::GiveUp
+        );
+    }
+
+    /// A fresh, empty folder for one test.
+    fn scratch_folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!(
+            "chemdraft-dialog-start-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn start(directory: Option<PathBuf>, file_name: Option<&str>) -> StartLocation {
+        StartLocation {
+            directory,
+            file_name: file_name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_appimage_opens_its_choosers_from_the_launch_folder() {
+        let launch = scratch_folder("appimage");
+        std::fs::create_dir(launch.join("molecules")).unwrap();
+        let at = |default: Option<&Path>| appimage_start_location(default, &launch);
+        // No default path, or an empty one: the launch folder itself.
+        assert_eq!(at(None), start(Some(launch.clone()), None));
+        assert_eq!(at(Some(Path::new(""))), start(Some(launch.clone()), None));
+        // A relative name: in the launch folder, suggested.
+        assert_eq!(
+            at(Some(Path::new("benzene.cdxml"))),
+            start(Some(launch.clone()), Some("benzene.cdxml"))
+        );
+        // A relative folder that exists opens as itself.
+        assert_eq!(
+            at(Some(Path::new("molecules"))),
+            start(Some(launch.join("molecules")), None)
+        );
+        // An absolute path is kept.
+        let elsewhere = scratch_folder("appimage-elsewhere");
+        assert_eq!(
+            at(Some(&elsewhere.join("new.cdxml"))),
+            start(Some(elsewhere.clone()), Some("new.cdxml"))
+        );
+        let _ = std::fs::remove_dir_all(launch);
+        let _ = std::fs::remove_dir_all(elsewhere);
+    }
+
+    #[test]
+    fn other_linux_builds_open_their_choosers_as_the_dialog_plugin_does() {
+        let root = scratch_folder("plugin");
+        std::fs::create_dir(root.join("molecules")).unwrap();
+        std::fs::write(root.join("benzene.cdxml"), "").unwrap();
+        // No default path: nothing is set, and the chooser picks its own folder.
+        assert_eq!(plugin_start_location(None), StartLocation::default());
+        // An existing folder opens as itself, normalized.
+        assert_eq!(
+            plugin_start_location(Some(&root.join("molecules/."))),
+            start(Some(root.join("molecules")), None)
+        );
+        // An existing file, or a path that does not exist: its folder, its name suggested.
+        assert_eq!(
+            plugin_start_location(Some(&root.join("benzene.cdxml"))),
+            start(Some(root.clone()), Some("benzene.cdxml"))
+        );
+        assert_eq!(
+            plugin_start_location(Some(&root.join("new.cdxml"))),
+            start(Some(root.clone()), Some("new.cdxml"))
+        );
+        // A bare name has no parent to open: only the name is suggested (no launch folder here).
+        assert_eq!(
+            plugin_start_location(Some(Path::new("draft-without-a-folder.cdxml"))),
+            start(None, Some("draft-without-a-folder.cdxml"))
+        );
+        // A path that cannot be split is set as the folder.
+        assert_eq!(
+            plugin_start_location(Some(Path::new(""))),
+            start(Some(PathBuf::new()), None)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_and_save_take_the_dialog_plugin_s_flat_options() {
+        let open: Options = serde_json::from_value(serde_json::json!({
+            "title": "Open", "defaultPath": "/tmp/a.cdxml", "canCreateDirectories": true,
+            "filters": [{ "name": "CDXML", "extensions": ["cdxml"] }],
+            "directory": true, "multiple": true, "recursive": true,
+            "pickerMode": "document", "fileAccessMode": "scoped"
+        }))
+        .unwrap();
+        assert_eq!(open.common.title.as_deref(), Some("Open"));
+        assert_eq!(
+            open.common.default_path.as_deref(),
+            Some(Path::new("/tmp/a.cdxml"))
+        );
+        assert_eq!(open.common.can_create_directories, Some(true));
+        assert_eq!(open.common.filters[0].name, "CDXML");
+        assert_eq!(open.common.filters[0].extensions, ["cdxml"]);
+        assert!(open.directory && open.multiple && open.recursive);
+        let picker = PickerOptions::decode(&open).unwrap();
+        assert!(matches!(picker.picker_mode, Some(PickerMode::Document)));
+        assert!(matches!(
+            picker.file_access_mode,
+            Some(FileAccessMode::Scoped)
+        ));
+
+        let bare: Options = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!bare.directory && !bare.multiple && !bare.recursive);
+        assert!(bare.common.filters.is_empty());
+        let picker = PickerOptions::decode(&bare).unwrap();
+        assert!(picker.picker_mode.is_none() && picker.file_access_mode.is_none());
+
+        // The AppImage has always accepted (and ignored) any picker value; the dialog plugin, which
+        // ordinary builds follow, rejects one it does not know.
+        let unknown: Options =
+            serde_json::from_value(serde_json::json!({ "pickerMode": "everything" })).unwrap();
+        assert!(PickerOptions::decode(&unknown).is_err());
+
+        let save: SaveOptions = serde_json::from_value(serde_json::json!({
+            "title": "Save As", "defaultPath": "benzene.cdxml", "directory": true
+        }))
+        .unwrap();
+        assert_eq!(save.title.as_deref(), Some("Save As"));
+        assert_eq!(
+            save.default_path.as_deref(),
+            Some(Path::new("benzene.cdxml"))
+        );
+    }
+
+    #[test]
+    fn open_and_save_return_the_shapes_the_frontend_reads() {
+        let file = |path: &str| FilePath::Path(PathBuf::from(path));
+        for appimage in [true, false] {
+            let returned =
+                |selection: Selection| serde_json::to_value(selection.returned(appimage)).unwrap();
+            assert_eq!(
+                returned(Selection::One(Some(file("/tmp/a.cdxml")))),
+                serde_json::json!("/tmp/a.cdxml")
+            );
+            assert_eq!(
+                returned(Selection::Many(Some(vec![
+                    file("/tmp/a.cdxml"),
+                    file("/tmp/molecules")
+                ]))),
+                serde_json::json!(["/tmp/a.cdxml", "/tmp/molecules"])
+            );
+            // Cancelled.
+            assert_eq!(returned(Selection::One(None)), serde_json::Value::Null);
+            assert_eq!(returned(Selection::Many(None)), serde_json::Value::Null);
+            assert_eq!(
+                serde_json::to_value(saved_path(Some(file("/tmp/a.cdxml")), appimage)).unwrap(),
+                serde_json::json!("/tmp/a.cdxml")
+            );
+            assert_eq!(
+                serde_json::to_value(saved_path(None, appimage)).unwrap(),
+                serde_json::Value::Null
+            );
+        }
+        // Only what was actually picked is granted a scope.
+        assert_eq!(Selection::One(None).picked().len(), 0);
+        assert_eq!(Selection::Many(None).picked().len(), 0);
+        assert_eq!(Selection::One(Some(file("/tmp/a"))).picked().len(), 1);
+        assert_eq!(
+            Selection::Many(Some(vec![file("/tmp/a"), file("/tmp/b")]))
+                .picked()
+                .len(),
+            2
         );
     }
 

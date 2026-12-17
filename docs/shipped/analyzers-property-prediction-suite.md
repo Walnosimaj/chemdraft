@@ -326,6 +326,7 @@ identity and hash capture. CPU, memory, wall-clock, and output-size limits. Netw
 Controlled environment. Retention rules for input decks and outputs. Cancellation semantics that include
 child processes. The Avogadro sidecar under `apps/desktop/src-tauri/binaries/` is the existing pattern
 to extend, including its `pnpm audit:engine3d-sidecar` gate.
+(Historical: in 1.2.5 a WebAssembly module replaced this helper.)
 
 Runtime failures — SCF non-convergence, elements PM7 does not cover — map onto `AnalysisStatus` and
 `applicability`, **never** onto prose warnings.
@@ -336,6 +337,7 @@ codesigning and notarization through `externalBin`. ChemDraft ships **macOS arm6
 `avogadro3d-sidecar-aarch64-apple-darwin` is a real 1.1 MB binary — the Linux, Intel-macOS, and Windows
 entries are 113–141-byte stubs), so scope the first MOPAC integration to macOS arm64 and treat
 cross-platform as a separate, later cost rather than assuming three platforms up front.
+(Historical: in 1.2.5 a WebAssembly module replaced this helper.)
 
 ## 6. Corrections register
 

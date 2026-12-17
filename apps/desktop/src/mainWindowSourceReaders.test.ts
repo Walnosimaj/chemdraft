@@ -14,7 +14,9 @@ const MAY_NAME_THE_MAIN_WINDOW_FILE: Record<string, string> = {
   "testSupport/mainWindowSources.dom.test.ts": "tests the helper against the raw file",
   "documentWindowBoundary.test.ts": "names the file that split-out code must not import",
   "buildStamp.test.ts":
-    "lists the modules allowed to import the build stamp; it names the file and does not read it"
+    "lists the modules allowed to import the build stamp; it names the file and does not read it",
+  "cleanUpTestOnlyExports.test.ts":
+    "checks that its app-source scanner reaches the main window file; asserts nothing about its code"
 };
 
 // A string literal that names the file, with or without a leading path.

@@ -186,12 +186,42 @@ describe("2D depiction worker deadline", () => {
     expect(factory).toHaveBeenCalledOnce();
   });
 
-  it.each(["smilesChemistryRefusal", "notSmiles"] as const)("keeps the %s marker across the worker boundary", async (marker) => {
+  it.each(["smilesChemistryRefusal", "notSmiles", "radicalRepresentationRefusal"] as const)("keeps the %s marker across the worker boundary", async (marker) => {
     const worker = port();
     const result = createDepictionWorkerClient(() => worker)("bad SMILES");
     const rejection = expect(result).rejects.toMatchObject({ message: "specific reason", [marker]: true });
     await flush();
     worker.onmessage?.({ data: { id: 1, stage: "error", message: "specific reason", [marker]: true } });
     await rejection;
+  });
+
+  it("marks no radical refusal the worker did not report", async () => {
+    const worker = port();
+    const result = createDepictionWorkerClient(() => worker)("CCO");
+    const rejection = result.then(() => undefined, (error: Error & { radicalRepresentationRefusal?: boolean }) => error);
+    await flush();
+    worker.onmessage?.({ data: { id: 1, stage: "error", message: "other reason" } });
+    expect((await rejection)?.radicalRepresentationRefusal).toBeUndefined();
+  });
+
+  it("sends the radicals opt-in with every attempt, the fresh-worker retry included, and leaves it out by default", async () => {
+    vi.useFakeTimers();
+    const first = port(), second = port();
+    const depict = createDepictionWorkerClient(vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second), 200);
+    const result = depict("[CH3]", { radicals: "verified" });
+    await flush();
+    expect(first.postMessage).toHaveBeenCalledWith({ id: 1, smiles: "[CH3]", radicals: "verified" });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    expect(second.postMessage).toHaveBeenCalledWith({ id: 2, smiles: "[CH3]", standardOnly: true, radicals: "verified" });
+    second.onmessage?.({ data: { id: 2, stage: "result", result: standard } });
+    await expect(result).resolves.toMatchObject(standard);
+
+    const plain = port();
+    const closed = createDepictionWorkerClient(() => plain)("CCO");
+    await flush();
+    expect(plain.postMessage).toHaveBeenCalledWith({ id: 1, smiles: "CCO" });
+    reply(plain);
+    await closed;
   });
 });

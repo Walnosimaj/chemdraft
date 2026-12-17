@@ -6,10 +6,11 @@
 
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allShellCommands, type CommandSpec } from "./commands";
 import { createPhase4Document } from "./documentWorkflow";
 import { createPaletteRegistryFromLayoutState, PaletteWindow } from "./PaletteWindow";
+import { CustomizeBar } from "./toolbars/CustomizeMainToolbar/CustomizeBar";
 import {
   broadcastToolsetCommandSpecs,
   broadcastToolsetCustomizeMode,
@@ -18,6 +19,39 @@ import {
 } from "./window-manager";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// The desktop runtime is off for every test but the work-area one, which turns it on and answers the
+// window position and work-area reads itself; with it off, every mocked export is the real one.
+const desktop = vi.hoisted(() => ({
+  on: false,
+  area: { left: 0, top: 0, right: 1652, bottom: 989 },
+  areaReads: 0
+}));
+vi.mock("@tauri-apps/api/core", async (original) => {
+  const actual = await original<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...actual,
+    invoke: (async (...args: Parameters<typeof actual.invoke>) =>
+      desktop.on ? undefined : actual.invoke(...args)) as typeof actual.invoke
+  };
+});
+vi.mock("./window-manager", async (original) => {
+  const actual = await original<typeof import("./window-manager")>();
+  return {
+    ...actual,
+    isDesktopRuntime: () => desktop.on || actual.isDesktopRuntime(),
+    currentWindowLogicalPosition: async (...args: Parameters<typeof actual.currentWindowLogicalPosition>) =>
+      desktop.on ? { x: 0, y: 0, scale: 1 } : actual.currentWindowLogicalPosition(...args),
+    currentWindowLogicalWorkArea: async () => {
+      if (!desktop.on) return actual.currentWindowLogicalWorkArea();
+      desktop.areaReads += 1;
+      return { ...desktop.area };
+    },
+    // No window event ever fires here: a change can only be seen by polling.
+    listenForCurrentWindowWorkAreaChanges: async (...args: Parameters<typeof actual.listenForCurrentWindowWorkAreaChanges>) =>
+      desktop.on ? () => undefined : actual.listenForCurrentWindowWorkAreaChanges(...args)
+  };
+});
 
 describe("PaletteWindow customize mode bridge", () => {
   let container: HTMLDivElement;
@@ -45,6 +79,10 @@ describe("PaletteWindow customize mode bridge", () => {
       root.unmount();
     });
     container.remove();
+    vi.useRealTimers();
+    desktop.on = false;
+    desktop.area = { left: 0, top: 0, right: 1652, bottom: 989 };
+    desktop.areaReads = 0;
   });
 
   async function renderMainPalette(initialRegistry?: Parameters<typeof PaletteWindow>[0]["initialRegistry"]) {
@@ -182,5 +220,62 @@ describe("PaletteWindow customize mode bridge", () => {
     expect(button?.disabled).toBe(true);
     expect(button?.getAttribute("aria-label")).toBe("Toggle Final Quick Tools: Temporarily unavailable");
     expect(button?.querySelector(".title-glyph-icon")).toBeNull();
+  });
+
+  it("caps the customize bar's row at a given width and leaves it uncapped without one", async () => {
+    const noop = () => undefined;
+    await act(async () => {
+      root.render(createElement(CustomizeBar, { onDone: noop, onRestoreDefaults: noop, maxWidth: 1087 }));
+    });
+    expect(container.querySelector<HTMLElement>(".customize-main-toolbar-bar")!.style.maxWidth).toBe("1087px");
+
+    await act(async () => {
+      root.render(createElement(CustomizeBar, { onDone: noop, onRestoreDefaults: noop }));
+    });
+    expect(container.querySelector<HTMLElement>(".customize-main-toolbar-bar")!.style.maxWidth).toBe("");
+  });
+
+  it("re-measures the customize cap when the work area changes with no window event, until customize closes", async () => {
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    desktop.on = true;
+    await act(async () => {
+      root.render(createElement(PaletteWindow, { toolsetId: "core.main", platform: "macos" }));
+    });
+    await act(settle);
+    // jsdom does no layout: give the palette a natural width wider than the work area.
+    const content = container.querySelector<HTMLElement>(".palette-window-content")!;
+    Object.defineProperty(content, "clientWidth", { configurable: true, value: 3000 });
+    vi.useFakeTimers();
+
+    await act(async () => {
+      await broadcastToolsetCustomizeMode({ toolsetId: "core.main", active: true });
+      await settle();
+    });
+    const bar = () => container.querySelector<HTMLElement>(".customize-main-toolbar-bar");
+    // Window at x 0, content at 0, factor 1 (macOS): the on-screen row is the work area's right edge.
+    expect(bar()!.style.maxWidth).toBe("1652px");
+
+    // A taskbar or Dock change shrinks the work area; the window does not move.
+    desktop.area = { left: 0, top: 0, right: 1200, bottom: 989 };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      await settle();
+    });
+    expect(bar()!.style.maxWidth).toBe("1200px");
+
+    await act(async () => {
+      await broadcastToolsetCustomizeMode({ toolsetId: "core.main", active: false });
+      await settle();
+    });
+    expect(bar()).toBeNull();
+    const readsAfterClose = desktop.areaReads;
+    desktop.area = { left: 0, top: 0, right: 900, bottom: 989 };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+      await settle();
+    });
+    expect(desktop.areaReads).toBe(readsAfterClose);
   });
 });

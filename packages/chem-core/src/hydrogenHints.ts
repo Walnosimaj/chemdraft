@@ -95,11 +95,12 @@ export function moleculeRadicalCount(atoms: readonly MoleculeAtom[], bonds: read
  * - "agrees": 0 on a label naming no element or an abbreviation, which is exactly what it counts;
  * - "ignored": stored, and nothing counts it — an H, D or T atom, a label naming no element, or an
  *   abbreviation, stating a count other than 0. Decided before "label" and "aromatic"; the label's
- *   literalness and bonds take part only where the label grammar reads them, deciding whether "Ac",
- *   "Pr" or "Ts" is the element or the group it names when typed on a bond (`statedCountCarrier`).
+ *   literalness, bonds and group marker take part only where the label grammar reads them, deciding
+ *   whether "Ac", "Pr" or "Ts" is the element or the group it names when typed on a bond, or a typed
+ *   "Ac" carrying `labelAsGroup` (the acylium ion) with no bond (`statedCountCarrier`).
  * "Naming no element" is read from chem-core's own element table (`statedCountCarrier`), not from a
  * list of placeholder labels; "an abbreviation" from template-library's abbreviation table, the one
- * the label grammar reads (`isTableAbbreviationLabel`, `readsAsBondedAbbreviation`), not from a
+ * the label grammar reads (`isTableAbbreviationLabel`, `readsAsTypedGroupLabel`), not from a
  * second list.
  */
 function statedHydrogenCountUse(
@@ -130,12 +131,16 @@ function statedHydrogenCountUse(
  *   stated hydrogens, the formula counts none, the molfile writes a placeholder with no valence
  *   field and RDKit gives a placeholder no hydrogens;
  * - an abbreviation (OMe, Ph, Bu, CF3 …: `isTableAbbreviationLabel`), or a typed "Ac", "Pr" or "Ts"
- *   on an atom with bonds (acetyl, n-propyl, tosyl: `readsAsBondedAbbreviation`): its label,
- *   formula and SMILES read the hydrogens of what it stands for, never a count stated on the atom.
+ *   on an atom with bonds (acetyl, n-propyl, tosyl: `readsAsTypedGroupLabel`): its label, formula and
+ *   SMILES read the hydrogens of what it stands for, never a count stated on the atom;
+ * - a typed "Ac" carrying `labelAsGroup`, bonded or not (the acylium ion: `readsAsTypedGroupLabel`).
+ *   This check reads it as an abbreviation whose stated count is not counted. The label grammar reads
+ *   the marker too (L-03b), so with no bond its label, formula and SMILES also read the group.
  *
- * `bonds` are the molecule's bonds (or at least the atom's own): they decide whether a typed "Ac",
- * "Pr" or "Ts" is the group or the element. Left out, the atom is read as unbonded, so such a label
- * is its element; every caller that has the molecule passes them. The one-argument form is its own
+ * `bonds` are the molecule's bonds (or at least the atom's own): they decide whether an unflagged
+ * typed "Ac", "Pr" or "Ts" is the group or the element. Left out, the atom is read as unbonded, so
+ * such a label without `labelAsGroup` is its element (a flagged "Ac" is the group either way); every
+ * caller that has the molecule passes them. The one-argument form is its own
  * overload, so `atoms.filter(atomIgnoresStatedHydrogenCount)` still type-checks, and the array
  * method's index it then receives is not read as bonds.
  * Patches store it as written (chem-core never refuses it, so opening, restoring, pasting or undoing
@@ -152,8 +157,9 @@ export function atomIgnoresStatedHydrogenCount(atom: MoleculeAtom, bonds?: unkno
 
 /**
  * Which kind of atom counts no stated hydrogens of its own: hydrogen atoms, the unknown atom "*",
- * an abbreviation (its hydrogens come from what it stands for: `isTableAbbreviationLabel`, or a
- * typed "Ac", "Pr" or "Ts" on a bond: `readsAsBondedAbbreviation`), and any other label naming no
+ * an abbreviation (its hydrogens come from what it stands for: `isTableAbbreviationLabel`, a typed
+ * "Ac", "Pr" or "Ts" on a bond, or a typed "Ac" carrying `labelAsGroup` with no bond:
+ * `readsAsTypedGroupLabel`), and any other label naming no
  * element — no element symbol of chem-core's table starts it (A, Q, M, X, R1). A label an element
  * symbol starts that is no abbreviation ("NH2", "CH3", "NHMe") names that element, and its own text
  * says what hydrogens it has, as a typed label does; it is no carrier.
@@ -165,7 +171,7 @@ function statedCountCarrier(
   if (atom.element === "H" || atom.element === "D" || atom.element === "T") return "hydrogen";
   if (atom.element === "*") return "unknown";
   const label = atom.element.trim();
-  if (isTableAbbreviationLabel(label) || readsAsBondedAbbreviation(atom, bonds)) return "abbreviation";
+  if (isTableAbbreviationLabel(label) || readsAsTypedGroupLabel(atom, bonds)) return "abbreviation";
   const namesElement = atomicNumberForElementSymbol(label.slice(0, 2)) !== undefined ||
     atomicNumberForElementSymbol(label.slice(0, 1)) !== undefined;
   return namesElement ? undefined : "generic";
@@ -178,13 +184,16 @@ function statedCountCarrier(
  * decision, layout-engine `nativeAtomLabelReading` (bonded, and typed — a stored atom's
  * `labelLiteral` — reads template-library's `bondedSpellings` as the group). chem-core may not import
  * layout-engine (layout-engine depends on chem-core), so it reads the same table through
- * `abbreviationForBondedElementLabel`, not a list of its own. Unbonded, or not typed (an element read
- * from a molfile, a SMILES or a numeric CDXML `Element`), the label is its element.
+ * `abbreviationForBondedElementLabel`, not a list of its own. A typed label that carries `labelAsGroup`
+ * is the group with no bond too: a flagged "Ac" is the acylium ion (the acetyl group at +1, from
+ * 1.2.5), bonded or not. Unbonded and unflagged (every older file's lone typed "Ac+" is actinium), or
+ * not typed (an element read from a molfile, a SMILES or a numeric CDXML `Element`), the label is
+ * its element.
  */
-function readsAsBondedAbbreviation(atom: MoleculeAtom, bonds: readonly MoleculeBond[]): boolean {
+function readsAsTypedGroupLabel(atom: MoleculeAtom, bonds: readonly MoleculeBond[]): boolean {
   return atom.labelLiteral === true &&
     abbreviationForBondedElementLabel(atom.element) !== undefined &&
-    bonds.some((bond) => bond.fromAtomId === atom.id || bond.toAtomId === atom.id);
+    (atom.labelAsGroup === true || bonds.some((bond) => bond.fromAtomId === atom.id || bond.toAtomId === atom.id));
 }
 
 /**
@@ -370,7 +379,8 @@ export function clearChangedAtomHydrogenHints(
  * mark's share (`markCharge` only records which part came from a mark), and `markRadicals` is each
  * radical mark's unpaired electron, which costs the atom one hydrogen. A retyped label counts too,
  * even as the same element (`labelLiteral` set or cleared, as typing "O" over an O drawn "OH"
- * sets it): retyping is an explicit statement by the user, so the typed label wins and the chemistry
+ * sets it, and `labelAsGroup` set or cleared, which makes a typed "Ac" the acylium ion or actinium):
+ * retyping is an explicit statement by the user, so the typed label wins and the chemistry
  * follows it (master decision 2026-11-22). A typed label that equals the label already drawn for
  * the atom never reaches here: the label commit treats it as no edit at all, so the count stays
  * (`commitNativeAtomLabelTarget` in the desktop app). Label position, color, visibility, a dismissed
@@ -379,6 +389,7 @@ export function clearChangedAtomHydrogenHints(
 function sameAtomStatement(atom: MoleculeAtom, old: MoleculeAtom): boolean {
   return atom.element === old.element &&
     (atom.labelLiteral === true) === (old.labelLiteral === true) &&
+    (atom.labelAsGroup === true) === (old.labelAsGroup === true) &&
     atom.formalCharge === old.formalCharge &&
     atom.isotope === old.isotope &&
     (atom.markRadicals ?? 0) === (old.markRadicals ?? 0) &&

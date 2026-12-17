@@ -116,6 +116,15 @@ export function readSvgInfo(source: string): ImagePixelInfo | undefined {
   if (!root) return undefined;
   const attributes = new Map([...root[2].matchAll(/([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)]
     .map((match) => [match[1], match[2] ?? match[3]]));
+  return svgRootPixelInfo((name) => attributes.get(name));
+}
+
+/**
+ * An SVG root's size from its `width`, `height` and `viewBox` attribute values, by the rules
+ * `readSvgInfo` applies: px, unitless, pt, in, cm and mm lengths; a percentage or missing length
+ * from the viewBox (keeping its aspect ratio when the other length is given); 300 × 150 otherwise.
+ */
+export function svgRootPixelInfo(attribute: (name: "width" | "height" | "viewBox") => string | undefined): ImagePixelInfo {
   const length = (value: string | undefined): number | undefined => {
     const match = value?.trim().match(/^([+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|in|mm|cm)?$/i);
     if (!match) return undefined;
@@ -126,11 +135,11 @@ export function readSvgInfo(source: string): ImagePixelInfo | undefined {
     const result = Number(match[1]) * scale[(match[2] ?? "px").toLowerCase()];
     return Number.isFinite(result) && result > 0 ? result : undefined;
   };
-  const viewBox = attributes.get("viewBox")?.trim().split(/[\s,]+/).map(Number);
+  const viewBox = attribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
   const box = viewBox?.length === 4 && viewBox.every(Number.isFinite) && viewBox[2] > 0 && viewBox[3] > 0
     ? { width: viewBox[2], height: viewBox[3] } : undefined;
-  let width = length(attributes.get("width"));
-  let height = length(attributes.get("height"));
+  let width = length(attribute("width"));
+  let height = length(attribute("height"));
   if (box) {
     if (width === undefined && height !== undefined) width = height * box.width / box.height;
     if (height === undefined && width !== undefined) height = width * box.height / box.width;
@@ -141,4 +150,85 @@ export function readSvgInfo(source: string): ImagePixelInfo | undefined {
   const physicalSize = { width: width ?? 300, height: height ?? 150 };
   return { pixelWidth: Math.max(1, Math.round(physicalSize.width)),
     pixelHeight: Math.max(1, Math.round(physicalSize.height)), physicalSize };
+}
+
+/** A raster's pixel size, read from its own header without decoding any pixels. */
+export interface RasterHeaderSize {
+  width: number;
+  height: number;
+}
+
+const u32At = (bytes: Uint8Array, offset: number) =>
+  ((bytes[offset]! << 24) >>> 0) + (bytes[offset + 1]! << 16) + (bytes[offset + 2]! << 8) + bytes[offset + 3]!;
+const asciiAt = (bytes: Uint8Array, offset: number, length: number) =>
+  offset + length <= bytes.length ? String.fromCharCode(...bytes.subarray(offset, offset + length)) : "";
+
+/**
+ * A PNG's size from its IHDR chunk alone: the size a decoder allocates for it. Unlike `readPngInfo`,
+ * the rest of the file (its chunk framing) is not checked, so a PNG whose later chunks are damaged
+ * still gives the size a lenient decoder would draw it at. Needs only the first 24 bytes.
+ */
+export function readPngHeaderSize(bytes: Uint8Array): RasterHeaderSize | undefined {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (bytes.length < 24 || !signature.every((value, index) => bytes[index] === value)) return undefined;
+  if (u32At(bytes, 8) !== 13 || asciiAt(bytes, 12, 4) !== "IHDR") return undefined;
+  const width = u32At(bytes, 16);
+  const height = u32At(bytes, 20);
+  return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+/**
+ * A GIF's logical screen, widened by its first frame when that frame reaches past it (the size a
+ * decoder allocates). Undefined when the file ends before the first image descriptor.
+ */
+export function readGifHeaderSize(bytes: Uint8Array): RasterHeaderSize | undefined {
+  if (bytes.length < 13 || !/^GIF8[79]a$/.test(asciiAt(bytes, 0, 6))) return undefined;
+  const u16 = (offset: number) => bytes[offset]! | (bytes[offset + 1]! << 8);
+  let width = u16(6);
+  let height = u16(8);
+  const flags = bytes[10]!;
+  let offset = 13 + ((flags & 0x80) ? 3 * (1 << ((flags & 7) + 1)) : 0);
+  for (;;) {
+    if (offset >= bytes.length) return undefined;
+    const block = bytes[offset]!;
+    if (block === 0x2c) {
+      if (offset + 10 > bytes.length) return undefined;
+      width = Math.max(width, u16(offset + 1) + u16(offset + 5));
+      height = Math.max(height, u16(offset + 3) + u16(offset + 7));
+      break;
+    }
+    if (block !== 0x21 || offset + 2 > bytes.length) return undefined;
+    offset += 2;
+    // Extension sub-blocks end with a zero-length block.
+    for (;;) {
+      if (offset >= bytes.length) return undefined;
+      const size = bytes[offset]!;
+      offset += 1 + size;
+      if (size === 0) break;
+    }
+  }
+  return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+/** A WebP's size from its first chunk: simple lossy (VP8), lossless (VP8L) or extended (VP8X canvas). */
+export function readWebpHeaderSize(bytes: Uint8Array): RasterHeaderSize | undefined {
+  if (asciiAt(bytes, 0, 4) !== "RIFF" || asciiAt(bytes, 8, 4) !== "WEBP") return undefined;
+  const chunk = asciiAt(bytes, 12, 4);
+  if (chunk === "VP8 ") {
+    if (bytes.length < 30 || bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return undefined;
+    const width = (bytes[26]! | (bytes[27]! << 8)) & 0x3fff;
+    const height = (bytes[28]! | (bytes[29]! << 8)) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : undefined;
+  }
+  if (chunk === "VP8L") {
+    if (bytes.length < 25 || bytes[20] !== 0x2f) return undefined;
+    const bits = bytes[21]! | (bytes[22]! << 8) | (bytes[23]! << 16) | (bytes[24]! << 24);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  if (chunk === "VP8X") {
+    if (bytes.length < 30) return undefined;
+    const u24 = (offset: number) => bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16);
+    return { width: u24(24) + 1, height: u24(27) + 1 };
+  }
+  return undefined;
 }

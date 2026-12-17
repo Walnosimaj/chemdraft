@@ -26,9 +26,9 @@ export const withoutGeometry = ({ x, y, width, height, style, rotation, transfor
 const abbreviationRecords = (molecule: MoleculeObject) => {
   const { atoms, superatoms, rGroups } = withoutGeometry(molecule);
   return stableRecord({ superatoms, rGroups, atoms: atoms.filter(atom =>
-    atom.schemeAbbreviation || atom.labelLiteral || !nativeElementFromAtomLabel(atom.element))
-    .map(({ id, element, labelLiteral, schemeAbbreviation, labelBondSide }) =>
-      ({ id, element, labelLiteral, schemeAbbreviation, labelBondSide })) });
+    atom.schemeAbbreviation || atom.labelLiteral || atom.labelAsGroup || !nativeElementFromAtomLabel(atom.element))
+    .map(({ id, element, labelLiteral, labelAsGroup, schemeAbbreviation, labelBondSide }) =>
+      ({ id, element, labelLiteral, labelAsGroup, schemeAbbreviation, labelBondSide })) });
 };
 const retainedCompatibility = (molecule: MoleculeObject) => {
   if (!molecule.compatibility) return undefined;

@@ -108,3 +108,12 @@ export async function listenCurrentWindowEvent<T>(eventName: string, handler: Ev
   const currentWindow = getCurrentWebviewWindow();
   return safeTauriWindowListen<T>(currentWindow, eventName, handler).attached;
 }
+
+/** Another native window's own events (events targeted at the window `label`), with a stop that cannot fail. */
+export async function listenWindowEvent<T>(label: string, eventName: string, handler: EventCallback<T>): Promise<SafeUnlisten> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return () => undefined;
+  const { listen } = await import("@tauri-apps/api/event");
+  return safeTauriListen<T>(
+    eventName, (wrapped) => listen<T>(eventName, wrapped, { target: { kind: "WebviewWindow", label } }), handler
+  ).attached;
+}

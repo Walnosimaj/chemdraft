@@ -3,21 +3,22 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyPatches, SketchStylePreset, type MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatches, SketchStylePreset, type ChemDraftDocument, type GraphicObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule, isEditableNativeMoleculeGraph, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
 import {
-  atomLabelLayout, distanceToSegment, inverseTransformPointForObject, planMoleculeAtomLabels, planPageSvgRender, transformPointForObject
+  atomDisplayLabel, atomLabelLayout, distanceToSegment, inverseTransformPointForObject, planMoleculeAtomLabels, planPageSvgRender, transformPointForObject
 } from "@chemdraft/layout-engine";
 import { atomLabelGlyphBoxes, elementFragments } from "@chemdraft/layout-engine/testing";
 import { MainWindow } from "./MainWindow";
 import {
-  createNativeArtGraphicObject, createNativeSingleBondMolecule, createPhase4Document, findNativeMoleculeDeleteHit,
-  nativeAtomHitRadiusPx, nativeOrbitalAnchorPoint, selectDocumentObjects
+  applyChargeToolAtNativeAtom, applyChargeToolAtPoint, canAutoConvertNativeTextObjectToAtom, createNativeArtGraphicObject, createNativeSingleBondMolecule, createPhase4Document,
+  findNativeMoleculeDeleteHit, insertNativeArtGraphicObject, insertNativeSingleBondMolecule, nativeAtomHitRadiusPx,
+  nativeOrbitalAnchorPoint, reconcileNativeChargeMarks, selectDocumentObjects
 } from "./documentWorkflow";
 import { nativeMoleculeHitFromPointerTarget } from "./interaction/hitTest";
-import { DEFAULT_KEYBINDING_SETTINGS, saveKeybindingSettings } from "./keybindingSettings";
+import { DEFAULT_KEYBINDING_SETTINGS, KEYBINDING_STORAGE_KEY, saveKeybindingSettings } from "./keybindingSettings";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -67,8 +68,10 @@ function terminalAmmonium(object: MoleculeObject, style: MoleculeObject["style"]
 }
 
 // Relabelling an existing atom with an element and its charge ("Zn2+") through the atom label
-// editor sets that element and exactly that charge, as the same text in a free text box does; one
-// undo and a cancel both put back the element and the charge the atom had.
+// editor sets that element and exactly that charge, as the same text in a free text box does; a
+// spelled group with its charge ("NH3+") sets that group and exactly that charge, and one with no
+// charge ("OH" over O-) is neutral and says so. One undo and a cancel both put back the element and
+// the charge the atom had.
 describe.each(["macos", "windows"] as const)("relabel an atom with a typed charge (%s)", platform => {
   let container: HTMLDivElement;
   let root: Root;
@@ -92,7 +95,8 @@ describe.each(["macos", "windows"] as const)("relabel an atom with a typed charg
       ["CCCC", { x: 250, y: 200 }],
       ["NCCC", { x: 500, y: 400 }],
       ["C[N+](C)(C)C", { x: 250, y: 450 }],
-      ["CC", { x: 550, y: 150 }]
+      ["CC", { x: 550, y: 150 }],
+      ["CC[O-]", { x: 120, y: 330 }]
     ] as const) {
       const depiction = pastedStructureDepictionFromMolfile(depictSmiles2D(smiles).molfile);
       const object = createSmilesMolecule(initial, point, depiction, smiles);
@@ -125,6 +129,7 @@ describe.each(["macos", "windows"] as const)("relabel an atom with a typed charg
     expect(molecule(1).atoms[0]).toMatchObject({ element: "N", formalCharge: 0 });
     expect(chargedNitrogen()).toMatchObject({ element: "N", formalCharge: 1 });
     expect(molecule(3).atoms[0]).toMatchObject({ element: "Zn2+", formalCharge: 0 });
+    expect(oxide()).toMatchObject({ element: "O", formalCharge: -1 });
   });
 
   afterEach(async () => {
@@ -152,6 +157,15 @@ describe.each(["macos", "windows"] as const)("relabel an atom with a typed charg
 
   function chargedNitrogen() {
     return molecule(2).atoms.find(atom => atom.element === "N");
+  }
+
+  /** The O- of the CC[O-] fixture (molecule 4). */
+  function oxide() {
+    return molecule(4).atoms.find(atom => atom.element === "O");
+  }
+
+  function status() {
+    return container.querySelector('[role="status"]')?.textContent;
   }
 
   function editor() {
@@ -270,13 +284,49 @@ describe.each(["macos", "windows"] as const)("relabel an atom with a typed charg
     expect(molecule(2).atoms.find(atom => atom.id === nitrogen.id)).toMatchObject({ element: "P", formalCharge: 1 });
   });
 
-  it("keeps an unknown or formula label as typed text with the charge unchanged", async () => {
+  it("relabels a nitrogen typed NH4+ as the spelled group NH4 with charge +1", async () => {
     await openEditor(1);
     await typeLabel("NH4+");
     await press("Enter");
-    const atom = molecule(1).atoms[0]!;
-    expect(atom.formalCharge).toBe(0);
-    expect(atom.element).not.toBe("N");
+    expect(molecule(1).atoms[0]).toMatchObject({ element: "NH4", formalCharge: 1, labelLiteral: true });
+  });
+
+  it("keeps a charged table group OMe- as typed text with the charge unchanged", async () => {
+    await openEditor(1);
+    await typeLabel("OMe-");
+    await press("Enter");
+    expect(molecule(1).atoms[0]).toMatchObject({ element: "OMe-", formalCharge: 0 });
+  });
+
+  it("relabels an O- typed NH3+ as NH3 with charge +1, drawn with one plus and no minus, undone in one step", async () => {
+    const before = molecule(4);
+    const oxygen = oxide()!;
+    await openEditor(4, oxygen.id);
+    await typeLabel("NH3+");
+    await press("Enter");
+    expect(editor()).toBeNull();
+    const after = molecule(4);
+    const relabeled = after.atoms.find(atom => atom.id === oxygen.id)!;
+    expect(relabeled).toMatchObject({ element: "NH3", formalCharge: 1, labelLiteral: true });
+    expect(after.atoms).toHaveLength(before.atoms.length);
+    expect(status()).toBe("Labeled atom NH3+");
+    const drawn = atomDisplayLabel(relabeled, after.bonds, undefined, after.atoms) ?? "";
+    expect(drawn.split("+")).toHaveLength(2);
+    expect(drawn).not.toContain("-");
+    await history();
+    expect(status()).toBe("Undid Edit Atom Label");
+    expect(molecule(4)).toEqual(before);
+    expectNoUndo();
+  });
+
+  it("relabels an O- typed OH as a neutral OH and says the charge was removed", async () => {
+    const oxygen = oxide()!;
+    await openEditor(4, oxygen.id);
+    await typeLabel("OH");
+    await press("Enter");
+    expect(editor()).toBeNull();
+    expect(molecule(4).atoms.find(atom => atom.id === oxygen.id)).toMatchObject({ element: "OH", formalCharge: 0 });
+    expect(status()).toBe("Relabeled OH: charge -1 removed");
   });
 
   it.each(["Enter", "Escape"])("leaves an older document's element 'Zn2+' as stored when its label is opened and closed with %s", async key => {
@@ -293,6 +343,307 @@ describe.each(["macos", "windows"] as const)("relabel an atom with a typed charg
     await typeLabel("Zn2+");
     await press("Enter");
     expect(molecule(3).atoms[0]).toMatchObject({ element: "Zn", formalCharge: 2 });
+  });
+});
+
+// A new Text-tool box finished on an atom goes through the same commit as the label editor: a typed
+// NH3+ relabels an unmarked atom as NH3 with +1, in one undo step; on an atom with a charge mark the
+// box stays text and the status shows the refusal; away from an atom it becomes a one-atom NH3+ ion.
+// A Text click on a bare atom opens its label editor, so the box is placed the one way a fresh box
+// lands on an atom: with a click on a filled shape that covers it.
+describe.each(["macos", "windows"] as const)("a Text-tool box typed NH3+ and finished on an atom (%s)", platform => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let originalResizeObserver: typeof ResizeObserver | undefined;
+  const captureMethods = ["setPointerCapture", "releasePointerCapture", "hasPointerCapture"] as const;
+  let captureDescriptors: Array<PropertyDescriptor | undefined>;
+  // What each test overrides and the teardown puts back: the platform, the URL with its history
+  // state, and the stored shortcut settings.
+  let platformDescriptor: PropertyDescriptor | undefined;
+  let originalUrl: string;
+  let originalHistoryState: unknown;
+  let storedShortcuts: string | null;
+
+  beforeEach(() => {
+    platformDescriptor = Object.getOwnPropertyDescriptor(navigator, "platform");
+    originalUrl = window.location.href;
+    originalHistoryState = window.history.state;
+    storedShortcuts = globalThis.localStorage?.getItem(KEYBINDING_STORAGE_KEY) ?? null;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    saveKeybindingSettings({ scheme: "chemdraw" });
+    Object.defineProperty(navigator, "platform", {
+      configurable: true, value: platform === "macos" ? "MacIntel" : "Win32"
+    });
+    originalResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = TestResizeObserver;
+    captureDescriptors = captureMethods.map(name => Object.getOwnPropertyDescriptor(HTMLElement.prototype, name));
+    for (const name of captureMethods) {
+      Object.defineProperty(HTMLElement.prototype, name, { configurable: true, value: name === "hasPointerCapture" ? () => false : () => {} });
+    }
+    window.history.replaceState(null, "", "/?agentBridge=1");
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    captureMethods.forEach((name, index) => {
+      const descriptor = captureDescriptors[index];
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
+      else Reflect.deleteProperty(HTMLElement.prototype, name);
+    });
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    // Saved as the settings module reads them: through `globalThis.localStorage`, when there is one.
+    if (storedShortcuts === null) globalThis.localStorage?.removeItem(KEYBINDING_STORAGE_KEY);
+    else globalThis.localStorage?.setItem(KEYBINDING_STORAGE_KEY, storedShortcuts);
+    window.history.replaceState(originalHistoryState, "", originalUrl);
+    delete window.__CHEMDRAFT_AGENT__;
+    if (platformDescriptor) Object.defineProperty(navigator, "platform", platformDescriptor);
+    else Reflect.deleteProperty(navigator, "platform");
+    if (originalResizeObserver) globalThis.ResizeObserver = originalResizeObserver;
+    else Reflect.deleteProperty(globalThis, "ResizeObserver");
+  });
+
+  /** Ethane, its first carbon optionally carrying a + charge mark, under a filled rectangle centered on that carbon. */
+  function fixture(markCarbon: boolean): { document: ChemDraftDocument; moleculeId: string; atomId: string; shapeId: string } {
+    let current = insertNativeSingleBondMolecule(createPhase4Document("Box on atom"), { x: 300, y: 300 });
+    const ethane = current.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    const carbon = ethane.atoms[0]!;
+    if (markCarbon) {
+      current = reconcileNativeChargeMarks(applyChargeToolAtNativeAtom(current, 1, {
+        objectId: ethane.id, kind: "atom", atomId: carbon.id, distanceToPointer: 0
+      }));
+    }
+    current = structuredClone(insertNativeArtGraphicObject(current, carbon, "tool.art.rect"));
+    const shape = current.pages[0].objects.at(-1) as GraphicObject;
+    expect(shape.type).toBe("graphic");
+    shape.style = { ...shape.style, fillColor: "#ffeeaa", fillMode: "solid" };
+    return {
+      document: selectDocumentObjects(current, current.pages[0].id, []),
+      moleculeId: ethane.id, atomId: carbon.id, shapeId: shape.id
+    };
+  }
+
+  async function mount(initialDocument: ChemDraftDocument) {
+    await act(async () => {
+      root.render(createElement(MainWindow, {
+        initialActiveToolCommandId: "tool.text",
+        initialCrosshairsVisible: false,
+        initialDocument,
+        initialPaletteMode: "hidden",
+        initialRulersVisible: false,
+        nativePalette: true
+      }));
+    });
+    const rect = {
+      x: 0, y: 0, left: 0, top: 0, right: 792, bottom: 612,
+      width: 792, height: 612, toJSON: () => ({})
+    };
+    for (const element of container.querySelectorAll<HTMLElement>(".page, .canvas-region")) {
+      element.getBoundingClientRect = () => rect;
+    }
+  }
+
+  function snapshot() {
+    return window.__CHEMDRAFT_AGENT__!.snapshot();
+  }
+
+  function objects() {
+    return snapshot().document.pages[0].objects;
+  }
+
+  function moleculeById(id: string): MoleculeObject {
+    const object = objects().find(candidate => candidate.id === id);
+    if (object?.type !== "molecule") throw new Error("Expected molecule");
+    return object;
+  }
+
+  function texts() {
+    return objects().filter(object => object.type === "text");
+  }
+
+  function textEditor() {
+    return container.querySelector<HTMLTextAreaElement>(".text-object-editor");
+  }
+
+  function status() {
+    return container.querySelector('[role="status"]')?.textContent;
+  }
+
+  async function click(target: Element, point: { x: number; y: number }) {
+    for (const type of ["pointerdown", "pointerup"]) {
+      const event = new MouseEvent(type, {
+        bubbles: true, cancelable: true, button: 0, buttons: type === "pointerdown" ? 1 : 0,
+        clientX: point.x, clientY: point.y, detail: 1
+      });
+      Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
+      await act(async () => { target.dispatchEvent(event); });
+      // jsdom omits pointerdown's native focus default; perform the blur a browser would.
+      if (type === "pointerdown" && !event.defaultPrevented && document.activeElement === textEditor() && target !== textEditor()) {
+        await act(async () => { textEditor()?.blur(); });
+      }
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+  }
+
+  /**
+   * Text tool: place a box with a click on `target` at `point`, type `value`, and finish it by moving
+   * focus away. Returns the box's id and the page's other objects immediately before the finish.
+   */
+  async function typeBox(target: Element, point: { x: number; y: number }, value: string) {
+    await click(target, point);
+    const editor = textEditor();
+    expect(editor).not.toBeNull();
+    expect(document.activeElement).toBe(editor);
+    expect(container.querySelector('[data-atom-label-editor="true"]')).toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, value);
+      editor!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(texts()).toEqual([expect.objectContaining({ text: value, x: point.x, y: point.y })]);
+    const box = texts()[0]!;
+    const boxId = box.id;
+    const othersBeforeFinish = objects().filter(object => object.id !== boxId);
+    // Focus leaving the editor commits the box (Escape would keep it literal text).
+    await act(async () => { editor!.blur(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(textEditor()).toBeNull();
+    return { box, boxId, othersBeforeFinish };
+  }
+
+  async function undo() {
+    await act(async () => {
+      container.querySelector<HTMLElement>(".page")!.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "z", bubbles: true, cancelable: true,
+        metaKey: platform === "macos", ctrlKey: platform === "windows"
+      }));
+    });
+  }
+
+  it("relabels an unmarked carbon as NH3 with +1, and one undo puts the carbon back", async () => {
+    const { document: initial, moleculeId, atomId, shapeId } = fixture(false);
+    await mount(initial);
+    const before = moleculeById(moleculeId);
+    const carbon = before.atoms.find(atom => atom.id === atomId)!;
+    await typeBox(container.querySelector(`[data-object-id="${shapeId}"] .graphic-glyph-hit-target`)!, carbon, "NH3+");
+    expect(texts()).toEqual([]);
+    const after = moleculeById(moleculeId);
+    expect(after.atoms.find(atom => atom.id === atomId)).toMatchObject({ element: "NH3", formalCharge: 1, labelLiteral: true });
+    expect(after.atoms).toHaveLength(before.atoms.length);
+    expect(after.bonds).toEqual(before.bonds);
+    expect(status()).toBe("Converted “NH3+” to an atom label");
+    await undo();
+    expect(status()).toBe("Undid Convert Text to Atom Label");
+    expect(moleculeById(moleculeId)).toEqual(before);
+  });
+
+  it("keeps the box as text on a charge-marked carbon and shows the refusal, changing nothing", async () => {
+    const { document: initial, moleculeId, atomId, shapeId } = fixture(true);
+    await mount(initial);
+    const before = moleculeById(moleculeId);
+    const carbon = before.atoms.find(atom => atom.id === atomId)!;
+    expect(carbon).toMatchObject({ element: "C", formalCharge: 1, markCharge: 1 });
+    const marksBefore = objects().filter(object => object.type === "electron-mark");
+    expect(marksBefore).toHaveLength(1);
+    const { boxId, othersBeforeFinish } =
+      await typeBox(container.querySelector(`[data-object-id="${shapeId}"] .graphic-glyph-hit-target`)!, carbon, "NH3+");
+    expect(status()).toBe("Text kept: Remove the charge mark before typing a charged label.");
+    expect(moleculeById(moleculeId)).toEqual(before);
+    expect(objects().filter(object => object.type === "electron-mark")).toEqual(marksBefore);
+    expect(texts()).toEqual([expect.objectContaining({ text: "NH3+" })]);
+    expect(objects().filter(object => object.id !== boxId)).toEqual(othersBeforeFinish);
+  });
+
+  it("turns an NH3+ box anchored between the atom hit radius and one bond length into an ion, with no refusal", async () => {
+    const { document: initial, moleculeId, atomId, shapeId } = fixture(false);
+    await mount(initial);
+    const before = moleculeById(moleculeId);
+    const carbon = before.atoms.find(atom => atom.id === atomId)!;
+    const neighbor = before.atoms.find(atom => atom.id !== atomId)!;
+    // 15 px from the carbon, on the side away from its bond: past the radius the finish converts
+    // with (`nativeAtomHitRadiusPx`), within one bond length, and still on the shape over the carbon.
+    const length = Math.hypot(carbon.x - neighbor.x, carbon.y - neighbor.y);
+    const anchor = {
+      x: carbon.x + (carbon.x - neighbor.x) / length * 15,
+      y: carbon.y + (carbon.y - neighbor.y) / length * 15
+    };
+    expect(Math.hypot(anchor.x - carbon.x, anchor.y - carbon.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
+    const { box, boxId, othersBeforeFinish } =
+      await typeBox(container.querySelector(`[data-object-id="${shapeId}"] .graphic-glyph-hit-target`)!, anchor, "NH3+");
+    expect(texts()).toEqual([]);
+    const molecules = objects().filter(object => object.type === "molecule");
+    expect(molecules).toHaveLength(2);
+    const ion = molecules.find(molecule => molecule.id !== moleculeId)!;
+    expect(ion.atoms).toHaveLength(1);
+    expect(ion.atoms[0]).toMatchObject({ element: "NH3", formalCharge: 1, labelLiteral: true });
+    expect(ion.atoms[0]!.x).toBeCloseTo(box.x + box.width / 2);
+    expect(ion.atoms[0]!.y).toBeCloseTo(box.y + box.height / 2);
+    expect(ion.bonds).toEqual([]);
+    expect(objects().filter(object => object.id !== boxId && object.id !== ion.id)).toEqual(othersBeforeFinish);
+    expect(moleculeById(moleculeId)).toEqual(before);
+    expect(status()).toBe("Made NH3+ ion; Undo restores the text");
+  });
+
+  it("refuses NH3+ typed in the label editor over a carbon owning cancelling +1 and -1 marks, changing nothing", async () => {
+    let current = insertNativeSingleBondMolecule(createPhase4Document("Cancelling marks"), { x: 300, y: 300 });
+    const ethane = current.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    const [carbon, neighbor] = ethane.atoms;
+    current = applyChargeToolAtNativeAtom(current, 1, { objectId: ethane.id, kind: "atom", atomId: carbon!.id, distanceToPointer: 0 });
+    // A -1 dropped half a bond out on the side away from the bond: this carbon is the nearest atom.
+    const away = { x: carbon!.x + (carbon!.x - neighbor!.x) / 2, y: carbon!.y + (carbon!.y - neighbor!.y) / 2 };
+    current = reconcileNativeChargeMarks(applyChargeToolAtPoint(current, -1, away));
+    await mount(selectDocumentObjects(current, current.pages[0].id, []));
+    const before = moleculeById(ethane.id);
+    expect(before.atoms[0]).toMatchObject({ element: "C", formalCharge: 0 });
+    const marksBefore = objects().filter(object => object.type === "electron-mark");
+    expect(marksBefore.map(mark => mark.type === "electron-mark" ? mark.charge : undefined).sort()).toEqual([-1, 1]);
+    const wrapper = container.querySelector<HTMLElement>(`[data-object-id="${ethane.id}"]`)!;
+    await act(async () => {
+      const event = new MouseEvent("pointerdown", {
+        bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: carbon!.x, clientY: carbon!.y, detail: 1
+      });
+      Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
+      wrapper.dispatchEvent(event);
+    });
+    const labelEditor = () => container.querySelector<HTMLInputElement>('[data-atom-label-editor="true"]');
+    expect(labelEditor()?.getAttribute("data-atom-id")).toBe(carbon!.id);
+    expect(document.activeElement).toBe(labelEditor());
+    // The whole draft in one input, as a paste does: no uncharged "NH3" preview comes first.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(labelEditor(), "NH3+");
+      labelEditor()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(labelEditor()?.value).toBe("NH3+");
+    expect(moleculeById(ethane.id)).toEqual(before);
+    await press("Enter");
+    expect(labelEditor()).toBeNull();
+    expect(moleculeById(ethane.id)).toEqual(before);
+    expect(objects().filter(object => object.type === "electron-mark")).toEqual(marksBefore);
+    expect(status()).toBe("Remove the charge mark before typing a charged label.");
+  });
+
+  it("turns an NH3+ box in empty space into an ion", async () => {
+    const { document: initial, moleculeId } = fixture(false);
+    await mount(initial);
+    const before = moleculeById(moleculeId);
+    const { box, boxId, othersBeforeFinish } = await typeBox(container.querySelector(".page")!, { x: 120, y: 500 }, "NH3+");
+    expect(texts()).toEqual([]);
+    const molecules = objects().filter(object => object.type === "molecule");
+    expect(molecules).toHaveLength(2);
+    const ion = molecules.find(molecule => molecule.id !== moleculeId)!;
+    expect(ion.atoms).toHaveLength(1);
+    expect(ion.atoms[0]).toMatchObject({ element: "NH3", formalCharge: 1, labelLiteral: true });
+    expect(ion.atoms[0]!.x).toBeCloseTo(box.x + box.width / 2);
+    expect(ion.atoms[0]!.y).toBeCloseTo(box.y + box.height / 2);
+    expect(ion.bonds).toEqual([]);
+    expect(objects().filter(object => object.id !== boxId && object.id !== ion.id)).toEqual(othersBeforeFinish);
+    expect(moleculeById(moleculeId)).toEqual(before);
+    expect(status()).toBe("Made NH3+ ion; Undo restores the text");
   });
 });
 
@@ -408,9 +759,9 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     await typeLabel("NH3+");
     await press("Enter");
     expect(editor()).toBeNull();
-    // Depiction only: the typed text and the charge stay as stored, every id and coordinate too.
+    // A typed NH3+ stores the spelled group NH3 with charge +1; every other id and coordinate stays.
     const after = molecule();
-    expect(after.atoms[atomIndex]).toMatchObject({ id: atom.id, element: "NH3+", formalCharge: 0, x: atom.x, y: atom.y });
+    expect(after.atoms[atomIndex]).toMatchObject({ id: atom.id, element: "NH3", formalCharge: 1, labelLiteral: true, x: atom.x, y: atom.y });
     expect(after.atoms.filter((_, index) => index !== atomIndex)).toEqual(before.atoms.filter((_, index) => index !== atomIndex));
     expect(after.bonds).toEqual(before.bonds);
     await act(async () => { await window.__CHEMDRAFT_AGENT__!.command("tool.select"); });

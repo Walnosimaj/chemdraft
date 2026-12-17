@@ -12,7 +12,6 @@ pub(super) enum Kind {
 #[derive(Debug, PartialEq, Eq)]
 enum TypeHint {
     Utility,
-    Tooltip,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -24,12 +23,12 @@ struct Policy {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_policy(kind: Kind, native_wayland: bool) -> Policy {
+fn linux_policy(kind: Kind) -> Policy {
     Policy {
-        // Keep the Wayland tooltip a transient toplevel. The compositor places it without
-        // a popup grab or global anchor.
+        // KWin is suspected, not proven, to have stacked the X11 Tooltip-hinted tooltip behind
+        // the palettes, so use Utility on X11 too. Keep the Wayland tooltip a transient toplevel;
+        // the compositor places it without a popup grab or global anchor.
         hint: match kind {
-            Kind::Tooltip if !native_wayland => TypeHint::Tooltip,
             Kind::Toolbar | Kind::Popover | Kind::Tooltip | Kind::FileWarnings => TypeHint::Utility,
         },
         skip_taskbar: true,
@@ -55,17 +54,16 @@ pub(super) fn uses_native_wayland<R: Runtime>(_app: &AppHandle<R>) -> Result<boo
 pub(super) fn prepare<R: Runtime>(
     window: &WebviewWindow<R>,
     kind: Kind,
-    native_wayland: bool,
+    _native_wayland: bool,
 ) -> Result<(), String> {
     let target = window.clone();
     let prepared = super::run_on_main_thread_blocking(window, move || {
         use gtk::{gdk::WindowTypeHint, prelude::GtkWindowExt};
 
         let native = target.gtk_window().map_err(|error| error.to_string())?;
-        let policy = linux_policy(kind, native_wayland);
+        let policy = linux_policy(kind);
         native.set_type_hint(match policy.hint {
             TypeHint::Utility => WindowTypeHint::Utility,
-            TypeHint::Tooltip => WindowTypeHint::Tooltip,
         });
         native.set_skip_taskbar_hint(policy.skip_taskbar);
         native.set_skip_pager_hint(policy.skip_pager);
@@ -114,8 +112,8 @@ pub(super) fn pin_content_fit_frame<R: Runtime>(
 
         let native = target.gtk_window().map_err(|error| error.to_string())?;
         // GTK sizes are logical at the window's integer scale. Round up, never to nearest, so the
-        // min = max pin always covers the physical frame (GitHub #304).
-        use super::{logical_extent_covering, physical_extent_covering};
+        // min = max pin always covers the physical frame (palette_fit_math; GitHub #304).
+        use super::palette_fit_math::{logical_extent_covering, physical_extent_covering};
         let gtk_scale = f64::from(native.scale_factor());
         let whole = |logical: f64| i32::try_from(physical_extent_covering(logical, 1.0));
         let (width, height) = match size {
@@ -221,6 +219,31 @@ pub(super) fn raise<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String>
         }
         Ok(())
     })?
+}
+
+/// `raise` a window once Tao has carried out the show queued before this call.
+///
+/// Tao queues `show` (and the size and position before it) on a default-priority GLib channel and
+/// maps the window only when the main loop drains it, so a raise made at once would reach the X
+/// server before the map. This idle callback (default-idle priority) runs only after that channel
+/// is drained. It skips a window that was hidden, or whose reveal `still_current` says was
+/// replaced, meanwhile; it only logs a failed raise.
+#[cfg(target_os = "linux")]
+pub(super) fn raise_after_queued_show<R: Runtime>(
+    window: &WebviewWindow<R>,
+    still_current: impl FnOnce() -> bool + Send + 'static,
+) -> Result<(), String> {
+    let target = window.clone();
+    super::run_on_main_thread_blocking(window, move || {
+        gtk::glib::idle_add_local_once(move || {
+            if !still_current() || !target.is_visible().unwrap_or(false) {
+                return;
+            }
+            if let Err(error) = raise(&target) {
+                eprintln!("chemdraft: could not raise {}: {error}", target.label());
+            }
+        });
+    })
 }
 
 /// Whether the window manager places a palette again each time it is mapped, so ChemDraft must
@@ -644,11 +667,12 @@ mod tests {
         for (kind, x11_hint) in [
             (Kind::Toolbar, TypeHint::Utility),
             (Kind::Popover, TypeHint::Utility),
-            (Kind::Tooltip, TypeHint::Tooltip),
+            // The old X11 Tooltip expectation was the suspected KWin stacking fault being fixed.
+            (Kind::Tooltip, TypeHint::Utility),
             (Kind::FileWarnings, TypeHint::Utility),
         ] {
-            let x11 = linux_policy(kind, false);
-            let wayland = linux_policy(kind, true);
+            let x11 = linux_policy(kind);
+            let wayland = linux_policy(kind);
             assert_eq!(x11.hint, x11_hint);
             assert_eq!(wayland.hint, TypeHint::Utility);
             for policy in [x11, wayland] {

@@ -3,6 +3,7 @@ import { detectShortcutPlatform, type ShortcutPlatform } from "@chemdraft/shortc
 import {
   cssToNativeLogicalFactor,
   currentWindowLogicalPosition,
+  drawnWindowLogicalSize,
   listenForPaletteTooltipHide,
   listenForPaletteTooltipShow,
   monitorLogicalWorkAreaAt,
@@ -61,6 +62,23 @@ function showTooltipWindow(
   void import("@tauri-apps/api/core")
     .then(({ invoke }) => isCurrent() ? invoke("show_toolset_tooltip_window", args) : undefined)
     .catch(() => undefined);
+}
+
+/**
+ * The size the tooltip asks for, in the units its show path takes: device-independent logical
+ * pixels on macOS and Linux, Windows' CSS size times its page-to-native `factor`. On Linux at a
+ * fractional KDE scale WebKitGTK draws each CSS pixel `linuxContentScale` logical pixels wide (the
+ * palette's measured ratio, sent with the show), so the window covers the tooltip as drawn; a window
+ * of its CSS size cut the text off at 125% and up.
+ */
+export function paletteTooltipWindowSize(
+  rect: { width: number; height: number },
+  platform: ShortcutPlatform,
+  { windowsFactor = 1, linuxContentScale }: { windowsFactor?: number; linuxContentScale?: number } = {}
+): { width: number; height: number } {
+  return platform === "windows"
+    ? { width: rect.width * windowsFactor, height: rect.height * windowsFactor }
+    : drawnWindowLogicalSize(rect, platform, linuxContentScale);
 }
 
 /**
@@ -156,7 +174,7 @@ export function PaletteTooltipWindow({
       return;
     }
     const pageRatio = window.devicePixelRatio;
-    const logicalSize = { width: Math.ceil(rect.width), height: Math.ceil(rect.height) };
+    const logicalSize = paletteTooltipWindowSize(rect, platform, { linuxContentScale: payload.linuxContentScale });
     let cancelled = false;
     const generation = generationRef.current;
     const superseded = () => cancelled || generationRef.current !== generation;
@@ -167,7 +185,7 @@ export function PaletteTooltipWindow({
       // and Windows apply the size in the show command (paletteTooltipShowArgs).
       const anchorProbeY = (payload.aboveY + payload.belowY) / 2;
       const [bounds, measurementWindow] = await Promise.all([
-        monitorLogicalWorkAreaAt(payload.anchorCenterX, anchorProbeY),
+        monitorLogicalWorkAreaAt(payload.anchorCenterX, anchorProbeY, payload.sourceToolsetId),
         platform === "windows"
           ? currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined) : undefined,
         platform === "macos" ? setCurrentWindowLogicalSize(logicalSize) : undefined
@@ -179,7 +197,7 @@ export function PaletteTooltipWindow({
       }
       const scale = measurementWindow?.scale;
       const factor = scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, scale);
-      const size = platform === "windows" ? { width: rect.width * factor, height: rect.height * factor } : logicalSize;
+      const size = platform === "windows" ? paletteTooltipWindowSize(rect, platform, { windowsFactor: factor }) : logicalSize;
       const position = placePaletteTooltip({
         anchorCenterX: payload.anchorCenterX,
         belowY: payload.belowY,

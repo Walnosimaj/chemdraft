@@ -53,6 +53,9 @@ importers:
       '@chemdraft/art-engine':
         specifier: workspace:*
         version: link:../../packages/art-engine
+      '@chemdraft/avogadro3d-adapter':
+        specifier: workspace:*
+        version: link:../../packages/avogadro3d-adapter
       '@chemdraft/cdx-compat':
         specifier: workspace:*
         version: link:../../packages/cdx-compat
@@ -236,6 +239,12 @@ importers:
         specifier: 2.2.1
         version: 2.2.1
 
+  packages/avogadro3d-adapter:
+    dependencies:
+      '@chemdraft/engine3d-api':
+        specifier: workspace:*
+        version: link:../engine3d-api
+
   packages/cdx-compat:
     dependencies:
       '@chemdraft/chem-core':
@@ -250,6 +259,9 @@ importers:
       fast-xml-parser:
         specifier: ^5.8.0
         version: 5.8.0
+      fflate:
+        specifier: ^0.8.3
+        version: 0.8.3
     devDependencies:
       '@chemdraft/fixtures':
         specifier: workspace:*

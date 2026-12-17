@@ -912,11 +912,16 @@ export class PluginWorkerBridge {
 /** An error crossing back from the worker boundary, carrying the stable code from its payload. */
 export class PluginWorkerBridgeError extends Error {
   readonly code: string;
+  /** API 0.1.27: the refusal reason the payload carried, kept so a typed refusal stays typed. */
+  declare readonly reason?: string;
+  declare readonly details?: PluginWorkerErrorPayload["details"];
 
   constructor(payload: PluginWorkerErrorPayload) {
     super(payload.message);
     this.name = "PluginWorkerBridgeError";
     this.code = payload.code;
+    if (payload.reason !== undefined) this.reason = payload.reason;
+    if (payload.details !== undefined) this.details = payload.details;
   }
 }
 

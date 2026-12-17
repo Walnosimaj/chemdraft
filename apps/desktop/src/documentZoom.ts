@@ -63,6 +63,31 @@ export function documentZoomClientCenter(
 }
 
 /**
+ * The client point a zoom about the visible centre keeps (toolbar buttons, the zoom menu and its
+ * typed values, View ▸ Zoom, the zoom keys): the visible centre, except on an axis where that
+ * centre is off the page. There it is the middle of the page's visible part, or of the page if none
+ * of it is visible on that axis. Otherwise the zoom anchored a pasteboard point: from 25%, whose
+ * page sits at the top of a taller view, typing 400% anchored a point below the page, and the
+ * keep-in-view rule then parked the page's bottom edge at the centre.
+ */
+export function documentZoomCenterAnchor(
+  visible: DocumentZoomClientRect,
+  page?: DocumentZoomClientRect
+): { x: number; y: number } {
+  const axis = (viewStart: number, viewSize: number, pageStart: number, pageSize: number) => {
+    const center = viewStart + viewSize / 2;
+    if (center >= pageStart && center <= pageStart + pageSize) return center;
+    const low = Math.max(viewStart, pageStart), high = Math.min(viewStart + viewSize, pageStart + pageSize);
+    return low <= high ? (low + high) / 2 : pageStart + pageSize / 2;
+  };
+  if (!page) return { x: visible.left + visible.width / 2, y: visible.top + visible.height / 2 };
+  return {
+    x: axis(visible.left, visible.width, page.left, page.width),
+    y: axis(visible.top, visible.height, page.top, page.height)
+  };
+}
+
+/**
  * How far to scroll the canvas after a zoom about the visible centre (toolbar buttons, the zoom
  * menu, View ▸ Zoom and the zoom keys), once the new scale is laid out. `page` is the page's client
  * rect at the new scale before this scroll, `focal` the client point the anchored page point now

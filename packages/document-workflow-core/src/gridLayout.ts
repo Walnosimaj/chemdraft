@@ -4,6 +4,7 @@ import {
   createEmptyDocument,
   DocumentTextStyle,
   type ChemDraftDocument,
+  type ElectronMarkObject,
   type MoleculeObject,
   type NativeTextStyle,
   type TextObject,
@@ -13,9 +14,12 @@ import type { FigureStyle } from "@chemdraft/layout-engine";
 import { nativeTextObjectSizeForText } from "./textObjects";
 import type { LayoutBounds } from "./reactionScheme";
 import { nextObjectId, phase4Timestamp } from "./shared";
+import { RadicalRepresentationError } from "./radicalRepresentation";
 
 export interface GridLayoutEntry {
   molecule: MoleculeObject;
+  /** Marks already placed in the source molecule's coordinate frame. */
+  marks?: readonly ElectronMarkObject[];
   bounds: LayoutBounds;
   label: string | null;
 }
@@ -35,6 +39,7 @@ export interface GridLayoutOptions {
 export interface GridLayout {
   document: ChemDraftDocument;
   molecules: MoleculeObject[];
+  marks: ElectronMarkObject[];
   labels: TextObject[];
   columns: number;
   rows: number;
@@ -74,8 +79,10 @@ export function layoutGrid(options: GridLayoutOptions): GridLayout {
     layout: { ...initialPage.layout, presetId: "custom" as const, widthPx: pageWidth, heightPx: pageHeight }
   } : initialPage;
   const molecules: MoleculeObject[] = [];
+  const marks: ElectronMarkObject[] = [];
   const labels: TextObject[] = [];
-  const objects: Array<MoleculeObject | TextObject> = [];
+  const objects: Array<MoleculeObject | ElectronMarkObject | TextObject> = [];
+  const usedIds = new Set<string>();
 
   options.entries.forEach((entry, index) => {
     const column = index % columns;
@@ -86,14 +93,25 @@ export function layoutGrid(options: GridLayoutOptions): GridLayout {
     const height = heights[index]!;
     const visualX = cellX + (cellWidth - width) / 2;
     const visualY = cellY + (moleculeHeight - height) / 2;
-    const molecule = translateMolecule(
-      entry.molecule,
-      `mol_grid_${String(index + 1).padStart(3, "0")}`,
-      visualX - entry.bounds.minX,
-      visualY - entry.bounds.minY
-    );
+    const dx = visualX - entry.bounds.minX;
+    const dy = visualY - entry.bounds.minY;
+    const molecule = translateMolecule(entry.molecule, `mol_grid_${String(index + 1).padStart(3, "0")}`, dx, dy);
     molecules.push(molecule);
     objects.push(molecule);
+    usedIds.add(molecule.id);
+    const sourcePrefix = `${entry.molecule.id}_`;
+    for (const mark of entry.marks ?? []) {
+      if (mark.anchor.kind !== "atom" || mark.anchor.objectId !== entry.molecule.id) {
+        throw new RadicalRepresentationError(`Grid entry ${index + 1}: electron mark "${mark.id}" is not anchored to its molecule.`);
+      }
+      const suffix = mark.id.startsWith(sourcePrefix) ? mark.id.slice(sourcePrefix.length) : mark.id;
+      let id = `${molecule.id}_${suffix}`;
+      while (usedIds.has(id)) id += "_";
+      usedIds.add(id);
+      const placed = { ...mark, id, x: mark.x + dx, y: mark.y + dy, anchor: { ...mark.anchor, objectId: molecule.id } };
+      marks.push(placed);
+      objects.push(placed);
+    }
     if (entry.label !== null) {
       const size = nativeTextObjectSizeForText(entry.label, textStyle);
       const label = createGridLabel(
@@ -106,6 +124,7 @@ export function layoutGrid(options: GridLayoutOptions): GridLayout {
       );
       labels.push(label);
       objects.push(label);
+      usedIds.add(label.id);
     }
   });
 
@@ -116,6 +135,7 @@ export function layoutGrid(options: GridLayoutOptions): GridLayout {
       selection: { objectIds: labels.length > 0 ? [labels[labels.length - 1]!.id] : [] }
     },
     molecules,
+    marks,
     labels,
     columns,
     rows

@@ -13,7 +13,7 @@ import { parseWithoutIdentityTransfers, retainObjectIdentity } from "./objectIde
 import { DefaultPageLayout, createPageLayout, pageMarginFromLayout } from "./page-layout";
 import { ignorableFieldsForNativeFeatures, minimumAppVersionForDocument, NativeDocumentBaselineAppVersion, NativeDocumentFormatVersion } from "./documentFeatures";
 import { compareNativeVersions, restoreNativeExtensions, type NativeDocumentWriteWarning } from "./nativeCompatibilityState";
-import { readNativeDocument, type NativeDocumentReadResult } from "./documentRead";
+import { assertWritableIgnorableFields, readNativeDocument, type NativeDocumentReadResult } from "./documentRead";
 
 export interface CreateEmptyDocumentOptions {
   id?: string;
@@ -110,6 +110,8 @@ export function prepareNativeDocumentForSerialization(validated: ChemDraftDocume
 }
 
 export function prepareNativeDocumentForSerializationWithWarnings(validated: ChemDraftDocument): { value: unknown; warnings: NativeDocumentWriteWarning[] } {
+  // Never write a header that declares known chemistry (or another known field) ignorable.
+  if (validated.ignorableFields?.length) assertWritableIgnorableFields(validated.ignorableFields);
   const minAppVersion = minimumAppVersionForDocument(validated);
   const extensions = validated.compatibility.nativeExtensions;
   const output = { ...validated, compatibility: { ...validated.compatibility } };
@@ -130,6 +132,8 @@ export function prepareNativeDocumentForSerializationWithWarnings(validated: Che
     const ignorableFields = ignorableFieldsForNativeFeatures(restored, undefined, validated.ignorableFields);
     if (ignorableFields.length) restored.ignorableFields = ignorableFields;
   }
+  // Check the header actually written too, after restoration, not only the in-memory one.
+  if (restored.ignorableFields?.length) assertWritableIgnorableFields(restored.ignorableFields);
   return { value: restored, warnings };
 }
 

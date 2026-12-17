@@ -58,10 +58,9 @@ checks `<JAVA_HOME>/bin/server/jvm.dll` and host-supplied jars before requiring 
 (`apps/desktop/src-tauri/resources/naming/orthonym_sidecar.py:96`–`164`). The host requests no copying
 or writing of the JVM. DLL loading from Program Files still needs a Windows pass.
 
-The 3D sidecar is found beside the executable using path joins
-(`apps/desktop/src-tauri/src/lib.rs:6394`–`6417`) and launched directly with piped stdio
-(`:6483`–`6489`). The reviewed native sidecar source uses the stdio protocol, with no application-state
-file write beside its executable.
+Interactive 3D installs nothing beside the executable: its engine is the WebAssembly module inside
+the app's web assets, run in a worker per session (`packages/avogadro3d-adapter`), with no process
+of its own and no file write.
 
 ## File association quoting: both installers
 

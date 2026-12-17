@@ -31,9 +31,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod assistant_binding;
 mod decisions;
 mod launch_race;
 mod parameters;
+mod real_companion;
 mod workspaces;
 
 // Companion tests share a process budget, including compilation of the stub executable.
@@ -1524,6 +1526,25 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
     (platform, app, tool)
 }
 
+/// A companion that a start could not check (here, one too large to read) fails the step as
+/// not usable, with that reason; only a companion found to differ reports the app changed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_companion_that_could_not_be_checked_fails_as_not_usable() {
+    use super::{endpoint::run_identity_code, runner::spawn_verify::TOO_LARGE};
+    let error = identity::Error::Unverifiable(TOO_LARGE);
+    assert_eq!(run_identity_code(error), RunCode::ToolMissing);
+    assert_eq!(error.message(), TOO_LARGE);
+    assert_eq!(
+        run_identity_code(identity::Error::Changed),
+        RunCode::AppChanged
+    );
+    assert_eq!(
+        run_identity_code(identity::Error::Signature("unsigned")),
+        RunCode::AppChanged
+    );
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn only_the_authorized_companion_is_available_at_spawn() {
@@ -1551,6 +1572,32 @@ fn only_the_authorized_companion_is_available_at_spawn() {
                 assert!(fs::OpenOptions::new().write(true).open(&tool).is_err());
                 assert!(current.tool_for_spawn().is_ok());
             }
+        })
+        .unwrap();
+}
+
+/// A companion that passed the launch's verification and then grew past the size a start reads
+/// whole reports the app changed, not a companion too large to check.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_companion_grown_too_large_after_verification_reports_the_app_changed() {
+    use super::{endpoint::run_identity_code, runner::spawn_verify::LARGEST};
+    let _guard = companion_test_guard();
+    let dir = TestDir::new();
+    let (platform, path, tool) = install_stub(&dir.0);
+    let pipeline = pipeline();
+    let target = App::read(platform, &path, Some(&pipeline)).unwrap();
+    target
+        .with_verified_launch(platform, Some(&pipeline), |current| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&tool)
+                .unwrap()
+                .set_len(LARGEST + 1)
+                .unwrap();
+            let error = current.tool_for_spawn().unwrap_err();
+            assert_eq!(error, identity::Error::Changed);
+            assert_eq!(run_identity_code(error), RunCode::AppChanged);
         })
         .unwrap();
 }

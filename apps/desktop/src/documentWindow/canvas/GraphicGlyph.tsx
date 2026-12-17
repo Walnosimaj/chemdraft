@@ -382,19 +382,35 @@ function reactSvgSketchEffectSourcePaths(plan: NativeArtVisualPlan, objectId: st
   ));
 }
 
-export const GraphicGlyph = memo(function GraphicGlyph({ object, definitionPrefix = "" }: { object: GraphicObject; definitionPrefix?: string }) {
+/**
+ * How a picture object is drawn on the canvas (`PageSvgSurface` decides, with chem-core's `planDocumentPictureDisplay`):
+ * - `shown`: its pixels;
+ * - `memory-limit`: a placeholder box at its frame, because the document's pictures together pass
+ *   the display memory limit (`PICTURE_DISPLAY_MEMORY_LIMIT_BYTES`);
+ * - `none`: nothing at all, for the invisible edit-chrome copy (`DocumentObjectView`), which is never
+ *   seen or hit and so never needs the picture's pixels.
+ * Display only: the object and its data are untouched, and saving and exports draw every picture.
+ */
+export type PictureDisplayMode = "shown" | "memory-limit" | "none";
+
+export const GraphicGlyph = memo(function GraphicGlyph({ object, definitionPrefix = "", pictureDisplay = "shown" }: {
+  object: GraphicObject; definitionPrefix?: string; pictureDisplay?: PictureDisplayMode;
+}) {
   const plan = markFrame("render art object", () => planNativeArtVisual(object, { coordinateSpace: "local" }));
   if (object.graphicKind === "image" && object.data.image) {
     const image = object.data.image;
     return (
       <svg className="graphic-glyph" viewBox={`0 0 ${object.width} ${object.height}`} preserveAspectRatio="none"
-        opacity={plan.opacity === 1 ? undefined : plan.opacity} aria-hidden="true">
-        <image
-          className="graphic-glyph-image"
-          href={`data:${image.mimeType};base64,${image.dataBase64}`}
-          x={0} y={0} width={object.width} height={object.height}
-          preserveAspectRatio="none" pointerEvents="all"
-        />
+        opacity={plan.opacity === 1 ? undefined : plan.opacity} aria-hidden="true"
+        data-picture-display={pictureDisplay === "shown" ? undefined : pictureDisplay}>
+        {pictureDisplay === "shown" ? (
+          <image
+            className="graphic-glyph-image"
+            href={`data:${image.mimeType};base64,${image.dataBase64}`}
+            x={0} y={0} width={object.width} height={object.height}
+            preserveAspectRatio="none" pointerEvents="all"
+          />
+        ) : pictureDisplay === "memory-limit" ? <PicturePlaceholderBox width={object.width} height={object.height} /> : null}
       </svg>
     );
   }
@@ -671,3 +687,26 @@ export const GraphicGlyph = memo(function GraphicGlyph({ object, definitionPrefi
     </svg>
   );
 });
+
+/**
+ * A picture over the display memory limit: the placeholder box drawn for objects that cannot be shown
+ * (layout-engine's `fallbackObjectFragment`: white, 4 px corners, a grey 1 px edge and an 11 px grey
+ * label), at the picture's own frame. The box and its label are only drawn: they take no pointer
+ * events, so its rounded corners and its edge (half a pixel outside the frame) change nothing. The
+ * picture's hits go to a transparent, unstroked rectangle exactly at the frame, which is where the
+ * picture itself would take them.
+ */
+function PicturePlaceholderBox({ width, height }: { width: number; height: number }) {
+  return (
+    <>
+      <rect className="graphic-glyph-picture-placeholder" x={0} y={0} width={width} height={height} rx={4}
+        fill="#ffffff" stroke="#69757d" strokeWidth={1} pointerEvents="none" />
+      {/* A nested SVG clips the label to the frame, so a small picture's label never spills out. */}
+      <svg x={0} y={0} width={width} height={height} overflow="hidden" pointerEvents="none">
+        <text x={8} y={20} fontFamily="Arial, sans-serif" fontSize={11} fill="#52616b">Picture not shown (memory limit)</text>
+      </svg>
+      <rect className="graphic-glyph-picture-placeholder-hit" x={0} y={0} width={width} height={height}
+        fill="transparent" stroke="none" strokeWidth={0} pointerEvents="fill" />
+    </>
+  );
+}

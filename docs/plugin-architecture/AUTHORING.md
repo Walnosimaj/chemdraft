@@ -141,7 +141,8 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.29`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.29`). An installed plugin whose `apiVersion` or handshake this ChemDraft cannot accept is not
+loaded and registers nothing; Plugin Manager lists it with the reason and an Uninstall button. API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -304,7 +305,12 @@ plugin success summary.
 
 Companion pipelines are declared in the manifest's `companions` array, including an ID, relative
 macOS and Windows tool paths inside the chosen app, tested versions, ordered steps with arguments and
-timeouts, and named `combinations` or [parameters](#shared-assistant-tools-and-companion-batches). The Windows tool must be an `.exe`. Start every pipeline with
+timeouts, and named `combinations` or [parameters](#shared-assistant-tools-and-companion-batches). The Windows tool must be an `.exe`. The macOS tool must
+be a Mach-O executable (thin or universal) with an embedded code signature, which may be ad hoc,
+and at most 512 MiB. ChemDraft starts it directly, so a script with an interpreter line (`#!`) is
+not accepted. Before each step ChemDraft reads the tool whole, checks it against the consented
+digest, starts its process suspended, and lets the process run only once it is confirmed to run
+those bytes. Start every pipeline with
 the `preflight` step and arguments `["capabilities", "--json"]`. Declare the XYZ inputs a companion
 step needs. When the pipeline declares combinations, the plugin supplies a declared combination
 ID. Host placeholders provide file paths and declared values. Each occupies a whole argument or
@@ -326,6 +332,8 @@ also require renewed consent. `sendFile` returns `sent`, `declined`, or
 `failed` with a code and message; `runCompanion` returns `done`, `declined`, or `failed`, with an
 optional bounded diagnostic. Handle cancellation and failure explicitly; failures include missing or
 changed apps, launch or write failures, and companion version, timeout, exit, or output errors.
+The code `tool-missing` is used when the companion is not installed and also when it could not be
+started or verified; read the message to tell these apart.
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
 
@@ -1396,6 +1404,24 @@ accepted deletions. Cleanup drops references to the glyphs and the command's del
 the same undo entry. The host checks again against the commit-time document after any
 canvas gesture wait. Writes are refused when no active document is available to validate the scope.
 
+A write never waits for an atom label the user is typing. While the atom-label editor is open,
+every document write from code the user is not typing into is refused: plugin writes (`applyPatch`,
+`insertTable`, `addConnectionPoints`), request-bound writes, accepted proposals, assistant writes
+and tool sessions. The refusal comes at once, before the host reads, plans or verifies anything
+(the label's half-typed draft is in the document), and again at the final check before a write
+commits, for a write admitted before the user began typing. Nothing is queued and nothing changes.
+
+The refusal has code `busy`, reason `atom_label_edit_open`, and the message "<plugin name>: finish
+or cancel the label you are typing, then try again." ("Assistant: ..." for an assistant write).
+That typed message reaches plugin commands, accepted proposals and the legacy assistant route; there
+a write admitted before the label edit began and then ended by a stale-document or verification
+failure while the label is still being typed is reported as the same refusal. Any other failure (a
+chemistry or permission refusal, a timeout, a cancellation, the plugin's own error) keeps its own
+message and code. On request-bound writes, the shared assistant route, plugin-defined MCP tools and
+some worker tool failures, the write is still refused, but the user may see a generic message
+instead. Retry the write after the user presses Enter or Escape; tell the refusal apart by its
+`reason`, never by its message.
+
 ### Refusal reasons and details
 
 Beside its code and message, a refused `applyPatch`, `insertTable` or request write may carry two
@@ -1404,6 +1430,9 @@ of what was refused. On `applyPatch` and `insertTable` they appear on the reject
 `PluginWorkerCapabilityError` (`error.reason`, `error.details`); on `applyRequestPatch` on the
 failure's `error` object, sent only to a plugin declaring `^0.1.27` or later. Handle a refusal that
 carries neither, since most do not.
+
+The host uses `atom_label_edit_open` (code `busy`) when the user is typing an atom label, as
+described above; it has no details.
 
 The host uses `hydrogen_count_unrepresentable` when a plugin write or proposal acceptance cannot
 preserve a stated hydrogen count. Request writes report this reason with code `invalid`.

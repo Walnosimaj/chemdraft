@@ -4,7 +4,7 @@ import { moleculeToMolfileV2000, type MoleculeObject } from "@chemdraft/chem-cor
 // module mocker the overlapping import resolved to the real module, not the test's mock. The browser
 // build loads this module too: `invoke` throws only when called, and every caller here handles that.
 import { invoke } from "@tauri-apps/api/core";
-import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
+import { nativeBondOrderResolution, nativeSingleHeavyElementLabelValence } from "@chemdraft/layout-engine";
 import {
   Engine3DProtocolVersion,
   createEngine3DBondSignature,
@@ -25,14 +25,14 @@ import {
   type Engine3DUpdateDragRequest
 } from "@chemdraft/engine3d-api";
 import { refineWorkspaceSeed } from "./conformerClient";
+// The module host only: it imports no adapter, loader, glue or wasm. Those are reached only from
+// the worker it starts (engine3dWasm/engine3dWorker.ts), so nothing heavy loads at startup.
+import { createEngine3dModuleTransport, createEngine3dModuleWorker } from "./engine3dWasm/engine3dModuleHost";
 
 export interface Engine3dSidecarStatus {
   available: boolean;
   protocolVersion: number;
-  source: "environment" | "bundled" | "missing" | string;
-  envVar: string;
-  envOverridePath?: string;
-  resolvedPath?: string;
+  source: "bundled" | "missing" | string;
   bundledBinaryName: string;
   targetTriple: string;
   /** The shell was started with CHEMDRAFT_ENGINE3D_LOG=1 (see `logEngine3dDiagnostic`). */
@@ -45,10 +45,62 @@ export interface Engine3dSidecarSessionOutput {
   stderr: string;
   exited: boolean;
   exitCode?: number;
+  /**
+   * The reply's number on its session handle, from 1 in the order its requests were dispatched. The
+   * reducer drops a reply whose number is not above the state's `lastSeq`, so the late reply to an
+   * earlier request never overwrites the reply to a newer one.
+   */
+  seq?: number;
+  /**
+   * The transport stopped waiting for the engine: a deadline passed, no reply came. The reducer
+   * closes the session; a start that gets it fails as one that never became ready.
+   */
+  timedOut?: boolean;
+}
+
+/** One running session on a transport. It travels in the state the caller owns, never in a module-level map. */
+export interface Engine3dSessionHandle {
+  readonly processSessionId: string;
+}
+
+/**
+ * How the session functions reach the 3D engine: the WebAssembly module's transport
+ * (`createDefaultEngine3dTransport`), one worker per session, unless a test installs its own. A
+ * session keeps the transport it started on for every later call
+ * (`Engine3dWorkspaceSessionState.transport`).
+ */
+export interface Engine3dTransport {
+  /**
+   * `signal`, when given, abandons the session: a transport that can end it before the start answers
+   * (the module's) does so as soon as the signal aborts, at any time until the session ends, and a
+   * start still out then resolves with the ended session.
+   */
+  start(lines: string[], options: { tabId?: string; signal?: AbortSignal }): Promise<{ handle: Engine3dSessionHandle; output: Engine3dSidecarSessionOutput }>;
+  send(handle: Engine3dSessionHandle, lines: string[]): Promise<Engine3dSidecarSessionOutput>;
+  poll(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
+  stop(handle: Engine3dSessionHandle): Promise<Engine3dSidecarSessionOutput>;
+  /**
+   * True while a request is unanswered or held by the transport. A transport that replaces a held
+   * updateDrag with a newer one changes the path the engine relaxes along, so the settled shape can
+   * differ; that may happen only when a reply takes over 250 ms, and each replacement must be
+   * counted in the diagnostic log.
+   */
+  busy(handle: Engine3dSessionHandle): boolean;
 }
 
 export interface Engine3dWorkspaceSessionState {
   processSessionId: string;
+  /** The transport's handle for this session; a state built by hand has none until its first call. */
+  handle?: Engine3dSessionHandle;
+  /**
+   * The transport the session started on. Every later poll, send and stop uses it, never a
+   * transport chosen anew; a state built by hand takes the current one at its first call and keeps it.
+   */
+  transport?: Engine3dTransport;
+  /** The document tab the session was opened for. */
+  tabId?: string;
+  /** The `seq` of the newest reply applied. */
+  lastSeq?: number;
   sessionId?: string;
   requestSerial: number;
   capabilities?: Engine3DReadyCapabilities;
@@ -65,12 +117,22 @@ export interface Engine3dWorkspaceSessionState {
   warnings: string[];
   errors: string[];
   stereo?: Engine3dSessionStereoGuard;
+  /**
+   * The atom of the drag this session has begun and not yet ended: set when a beginDrag is sent,
+   * whatever its reply, and cleared only when an endDrag is sent. A reseed's createSession does not
+   * clear it. While it is set, ending the gesture always sends endDrag (unless the session closed).
+   */
+  heldDragAtomId?: string;
 }
 
 export interface Engine3dWorkspaceStartOptions {
   input: Engine3DSessionInput;
   warnings?: readonly string[];
   checkStereo?: (coords: Readonly<Record<string, Engine3DCoordinate>>) => string | undefined;
+  /** The document tab the session is for; handed to the transport's start. */
+  tabId?: string;
+  /** Abandons the start: a start that has not answered yet is stopped as soon as it does. */
+  signal?: AbortSignal;
 }
 
 interface Engine3dSessionStereoGuard {
@@ -95,17 +157,53 @@ const Engine3dWorkspaceReadyTimeoutMs = 12_000;
 const Engine3dWorkspaceReadyPollMs = 80;
 const Engine3dWorkspaceSettleTimeoutMs = 2_000;
 const WorkspaceSeedRefinementWarning = "Could not refine the 3D starting shape. The structure may look bent.";
+const Engine3dSettleTimedOutReason = "the sidecar timed out settling the tug";
 
+// Shell-wide, not document state: whether the shell's diagnostic is on, and the engine switches set
+// in its environment, both from the last `engine3d_status` reply.
 let engine3dDiagnosticsEnabled = false;
+let engine3dShellSwitches: Record<string, string> = {};
 
+/** The engine switches the last status reply carried, verbatim: each new worker's `init` gets them. */
+function engine3dSwitchesFromShell(): Record<string, string> {
+  return { ...engine3dShellSwitches };
+}
+
+/**
+ * Interactive 3D's status, from the shell's `engine3d_status`: whether this build offers it (the
+ * shell holds the one rule, and its Structure menu reads the same answer), the build target and the
+ * diagnostic flag. The engine is the WebAssembly module built into the app. `undefined` without a
+ * desktop shell (the browser build) or a usable reply.
+ */
 export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus | undefined> {
+  let reply: unknown;
   try {
-    const status = await invoke<Engine3dSidecarStatus>("engine3d_sidecar_status");
-    engine3dDiagnosticsEnabled = status?.logEnabled === true;
-    return status;
+    reply = await invoke<unknown>("engine3d_status");
   } catch {
     return undefined;
   }
+  const shell = isRecord(reply) ? reply : undefined;
+  engine3dDiagnosticsEnabled = shell?.logEnabled === true;
+  engine3dShellSwitches = stringEntries(shell?.switches);
+  if (!shell) return undefined;
+  const targetTriple = typeof shell.targetTriple === "string" ? shell.targetTriple : "";
+  const available = shell.available === true;
+  return {
+    available,
+    protocolVersion: Engine3DProtocolVersion,
+    source: available ? "bundled" : "missing",
+    bundledBinaryName: "avogadro3d.wasm",
+    targetTriple,
+    logEnabled: shell.logEnabled === true
+  };
+}
+
+/** The string-valued entries of a reply's record, values unchanged; anything else is left out. */
+function stringEntries(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+  );
 }
 
 /**
@@ -118,22 +216,19 @@ export async function readEngine3dSidecarStatus(): Promise<Engine3dSidecarStatus
 export function logEngine3dDiagnostic(line: string): void {
   if (!engine3dDiagnosticsEnabled) return;
   void (async () => {
-    await invoke("engine3d_sidecar_status", { diagnostic: line });
+    await invoke("engine3d_status", { diagnostic: line });
   })().catch(() => undefined);
 }
 
 /**
  * Why Interactive 3D cannot start, or `undefined` when it can (or when there is no desktop shell to
- * ask). The shell reports `available: false` when the bundled sidecar is missing or is one of the
- * `binaries/` placeholders (the files carrying "avogadro3d-sidecar placeholder"), on every platform.
- * Toolbars and menus then leave Interactive 3D out (`sessionUnavailableCommandIds`); this reason is
- * the status line for a click that arrives before the status did.
+ * ask). `readEngine3dSidecarStatus` reports `available: false` only where the shell's rule leaves
+ * Interactive 3D out (aarch64 Linux). Toolbars and menus then leave it out
+ * (`sessionUnavailableCommandIds`); this reason is the status line for a click that arrives before
+ * the status did.
  */
 export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | undefined): string | undefined {
   if (!status || status.available) return undefined;
-  if (status.envOverridePath?.trim()) {
-    return `Interactive 3D isn't available: ${status.envVar} doesn't point to a runnable 3D engine`;
-  }
   const triple = status.targetTriple ?? "";
   const platform = triple.includes("linux") ? "Linux "
     : triple.includes("apple-darwin") ? "macOS "
@@ -142,23 +237,52 @@ export function engine3dSidecarDisabledReason(status: Engine3dSidecarStatus | un
   return `Interactive 3D isn't available in this ${platform}build yet`;
 }
 
-export async function startEngine3dSidecarSession(lines: string[] = []): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_start_session", { lines });
+/**
+ * The WebAssembly module's transport, the default: each session in a worker of its own running the
+ * vendored module, its `init` carrying the engine switches set in the shell's environment (from the
+ * last status read), logging through `logEngine3dDiagnostic` and stopping a session that does not
+ * answer within 12 s. The worker factory's default is the literal
+ * `new Worker(new URL("./engine3dWorker.ts", import.meta.url), { type: "module" })`
+ * (`createEngine3dModuleWorker`), the one form Vite bundles a worker from.
+ */
+export function createDefaultEngine3dTransport(workerFactory: () => Worker = createEngine3dModuleWorker): Engine3dTransport {
+  return createEngine3dModuleTransport({
+    workerFactory,
+    log: logEngine3dDiagnostic,
+    deadlineMs: Engine3dWorkspaceReadyTimeoutMs,
+    env: engine3dSwitchesFromShell
+  });
 }
 
-export async function sendEngine3dSidecarSession(
-  processSessionId: string,
-  lines: string[]
-): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_send_session", { processSessionId, lines });
+// Which transport a new session starts on. Each value holds a transport object, never a session:
+// sessions, their handles and the transport each started on live in the caller's state.
+let engine3dTestTransport: Engine3dTransport | undefined;
+let engine3dDefaultTransport: Engine3dTransport | undefined;
+
+/**
+ * Install a transport for tests; without an argument, drop it, and the default transport too, so
+ * the next session starts on a fresh module transport. A session already open keeps its own.
+ */
+export function setEngine3dTransportForTesting(transport?: Engine3dTransport): void {
+  engine3dTestTransport = transport;
+  if (!transport) engine3dDefaultTransport = undefined;
 }
 
-export async function pollEngine3dSidecarSession(processSessionId: string): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_poll_session", { processSessionId });
+/** The transport a new session starts on: a test's, else the module's. */
+function engine3dTransportForNewSession(): Engine3dTransport {
+  if (engine3dTestTransport) return engine3dTestTransport;
+  engine3dDefaultTransport ??= createDefaultEngine3dTransport();
+  return engine3dDefaultTransport;
 }
 
-export async function stopEngine3dSidecarSession(processSessionId: string): Promise<Engine3dSidecarSessionOutput> {
-  return await invoke<Engine3dSidecarSessionOutput>("engine3d_sidecar_stop_session", { processSessionId });
+/** The transport the session started on; a state built by hand takes the one a new session would. */
+function engine3dSessionTransport(state: Engine3dWorkspaceSessionState): Engine3dTransport {
+  return state.transport ?? engine3dTransportForNewSession();
+}
+
+/** The state's handle, or one for a state built by hand around its process session id. */
+function engine3dSessionHandle(state: Engine3dWorkspaceSessionState): Engine3dSessionHandle {
+  return state.handle ?? { processSessionId: state.processSessionId };
 }
 
 export function createEngine3dSessionInputFromMolecule(
@@ -174,13 +298,20 @@ export function createEngine3dSessionInputFromMolecule(
   }));
 
   return {
-    // Geometry spelling for the 3D engine: an abbreviated label goes as the dummy "*" it can
-    // place. CIP perception spells its own molfile (stereoPerceptionMolfile, R-groups) and never
-    // reads this one.
+    // Geometry spelling for the 3D engine. A condensed label naming one heavy element and its
+    // hydrogens ("OH", "NH2") is written as that heavy element (valence field set, as every other
+    // molfile reader here spells it), so the engine places it exactly as it places the same element
+    // drawn with the hotkey. The engine models heavy atoms only and adds no hydrogens for any atom.
+    // Spelling never adds an atom (the hydrogens stay implicit), so molfile index i is still
+    // molecule.atoms[i] and atomIdByMolfileIndex holds.
+    // Any other label (an abbreviation, an unknown word) goes as the dummy "*" the engine can
+    // place, with the writer's warning. CIP perception spells its own molfile
+    // (stereoPerceptionMolfile, R-groups) and never reads this one.
     molfile: moleculeToMolfileV2000(molecule, {
       unknownBondOrders: "refuse",
       fromDocFrame: true,
       warnings: options.warnings,
+      spellLabel: nativeSingleHeavyElementLabelValence,
       kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
     }).contents,
     format: "molfile-v2000",
@@ -199,22 +330,45 @@ export async function openEngine3dWorkspaceSession(
   options: Engine3dWorkspaceStartOptions
 ): Promise<Engine3dWorkspaceSessionState> {
   const warnings = [...(options.warnings ?? [])];
+  const { signal, tabId } = options;
+  if (signal?.aborted) throw engine3dWorkspaceStartAbandoned();
   const input = await prepareEngine3dWorkspaceInput(options, warnings);
+  if (signal?.aborted) throw engine3dWorkspaceStartAbandoned();
   const createRequest: Engine3DCreateSessionRequest = {
     protocolVersion: Engine3DProtocolVersion,
     type: "createSession",
     requestId: "engine3d-1",
     input
   };
-  const started = await startEngine3dSidecarSession([engine3dProtocolLine(createRequest)]);
+  const transport = engine3dTransportForNewSession();
+  // Until the start answers there is no handle to stop: the transport takes the signal and ends the
+  // session itself when it aborts (the module transport does, at once, here and during the polls
+  // below; one that cannot is stopped at the next check after it answers).
+  const { handle, output: started } = await transport.start(
+    [engine3dProtocolLine(createRequest)], { ...(tabId === undefined ? {} : { tabId }), ...(signal ? { signal } : {}) });
+  const abandon = async () => {
+    try {
+      await transport.stop(handle);
+    } catch {
+      // The session may already have exited.
+    }
+    return engine3dWorkspaceStartAbandoned();
+  };
+  if (signal?.aborted) throw await abandon();
   let state = reduceEngine3dSidecarOutput({
     ...createInitialEngine3dWorkspaceSessionState(started.processSessionId),
+    handle,
+    transport,
+    ...(tabId === undefined ? {} : { tabId }),
     warnings,
     stereo: options.checkStereo ? {
       input, check: options.checkStereo, rejected: 0, needsReseed: false,
       failedSeeds: []
     } : undefined
   }, started);
+  // The reducer runs the caller's stereo check, which may abort: an abort during it still stops the session.
+  if (signal?.aborted) throw await abandon();
+  if (started.timedOut) throw engine3dWorkspaceNotReady();
   if (engine3dWorkspaceSessionSettled(state)) {
     return finalizeEngine3dWorkspaceSession(state);
   }
@@ -222,18 +376,42 @@ export async function openEngine3dWorkspaceSession(
   const deadline = Date.now() + Engine3dWorkspaceReadyTimeoutMs;
   while (Date.now() < deadline) {
     await sleepEngine3dWorkspaceReadyPoll();
-    state = reduceEngine3dSidecarOutput(state, await pollEngine3dSidecarSession(state.processSessionId));
+    if (signal?.aborted) throw await abandon();
+    let polled: Engine3dSidecarSessionOutput;
+    try {
+      polled = await transport.poll(handle);
+    } catch (error) {
+      // An abort while the poll was out wins over the poll's own failure, and still stops the session.
+      if (signal?.aborted) throw await abandon();
+      throw error;
+    }
+    if (signal?.aborted) throw await abandon();
+    // A stale reply is dropped whole, its timeout included: it cannot end a start a newer reply kept alive.
+    const fresh = engine3dReplyIsFresh(state, polled);
+    state = reduceEngine3dSidecarOutput(state, polled);
+    // Checked again after the reducer, whose stereo check may abort: never resolve an abandoned start.
+    if (signal?.aborted) throw await abandon();
+    if (fresh && polled.timedOut) throw engine3dWorkspaceNotReady();
     if (engine3dWorkspaceSessionSettled(state)) {
       return finalizeEngine3dWorkspaceSession(state);
     }
   }
 
   try {
-    state = reduceEngine3dSidecarOutput(state, await stopEngine3dSidecarSession(state.processSessionId));
+    state = reduceEngine3dSidecarOutput(state, await transport.stop(handle));
   } catch {
     // The session may have exited while the renderer was waiting for startup output.
   }
-  throw new Error(`Interactive 3D sidecar did not become ready within ${Engine3dWorkspaceReadyTimeoutMs / 1000} seconds.`);
+  throw engine3dWorkspaceNotReady();
+}
+
+function engine3dWorkspaceNotReady(): Error {
+  return new Error(`Interactive 3D sidecar did not become ready within ${Engine3dWorkspaceReadyTimeoutMs / 1000} seconds.`);
+}
+
+/** An abandoned start fails as a session that closed before it sent coordinates. */
+function engine3dWorkspaceStartAbandoned(): Error {
+  return new Error("Interactive 3D sidecar failed to start: the sidecar session closed before sending coordinates");
 }
 
 async function prepareEngine3dWorkspaceInput(
@@ -266,7 +444,9 @@ export async function pollEngine3dWorkspaceSessionState(
   if (state.closed || state.exited) {
     return state;
   }
-  return reduceEngine3dSidecarOutput(state, await pollEngine3dSidecarSession(state.processSessionId));
+  const handle = engine3dSessionHandle(state);
+  const transport = engine3dSessionTransport(state);
+  return reduceEngine3dSidecarOutput({ ...state, handle, transport }, await transport.poll(handle));
 }
 
 export async function beginEngine3dWorkspaceDrag(
@@ -324,16 +504,46 @@ export async function endEngine3dWorkspaceDrag(
   atomId: string,
   cancelled = false
 ): Promise<Engine3dWorkspaceSessionState> {
-  if (!state.sessionId || state.closed || state.exited || engine3dDragStereoBlocked(state)) {
+  if (!state.sessionId || state.closed || state.exited) {
     return state;
   }
+  // A tug the guard blocked sent nothing more, but the engine still holds its drag and the reducer
+  // ignores its frames until the next beginDrag. The release ends the gesture, so its rejection
+  // budget ends too: the session restarts from the last valid frame, then ends the drag and settles.
+  if (engine3dDragStereoBlocked(state)) state = { ...state, stereo: { ...state.stereo!, rejected: 0, needsReseed: true } };
   state = await reseedEngine3dWorkspaceIfNeeded(state, atomId);
-  if (!state.sessionId || state.closed || state.exited || state.stereo?.needsReseed || engine3dDragStereoBlocked(state)) return state;
+  if (!state.sessionId || state.closed || state.exited) return state;
+  // The one rule for every path that reaches here: a drag the engine began always gets its endDrag,
+  // whatever the reseed did and whether its retried beginDrag came back rejected. The settle's frame
+  // still goes through the stereo guard, which keeps the last valid frame if it would flip the stereo.
+  // With no drag begun, a session that still needs a reseed has nothing valid to settle.
+  if (!state.heldDragAtomId && (state.stereo?.needsReseed || engine3dDragStereoBlocked(state))) return state;
+  return sendEngine3dEndDragAndSettle(state, atomId, cancelled);
+}
+
+/**
+ * Ends, as cancelled, a drag the session began and never ended: a pull replaced before its release
+ * ran. It sends endDrag as it stands, with no reseed (the next pull's beginDrag reseeds if it needs
+ * to); the settle's frame still goes through the stereo guard. A session holding no drag, or closed,
+ * is returned as it is.
+ */
+export async function endEngine3dWorkspaceHeldDrag(
+  state: Engine3dWorkspaceSessionState
+): Promise<Engine3dWorkspaceSessionState> {
+  if (!state.heldDragAtomId || !state.sessionId || state.closed || state.exited) return state;
+  return sendEngine3dEndDragAndSettle(state, state.heldDragAtomId, true);
+}
+
+async function sendEngine3dEndDragAndSettle(
+  state: Engine3dWorkspaceSessionState,
+  atomId: string,
+  cancelled: boolean
+): Promise<Engine3dWorkspaceSessionState> {
   const request: Engine3DEndDragRequest = {
     protocolVersion: Engine3DProtocolVersion,
     type: "endDrag",
     requestId: nextEngine3dRequestId(state),
-    sessionId: state.sessionId,
+    sessionId: state.sessionId!,
     atomId,
     cancelled
   };
@@ -352,7 +562,7 @@ export async function endEngine3dWorkspaceDrag(
     // Keep the validated frame at the deadline, even if shutdown delivers a late reply.
     const retired = await closeEngine3dWorkspaceSession(next);
     next = { ...next, closed: true, exited: retired.exited, errors: retired.errors, stereo: {
-      ...next.stereo!, warning: { reason: "the sidecar timed out settling the tug" }
+      ...next.stereo!, warning: { reason: Engine3dSettleTimedOutReason }
     } };
   }
   return next;
@@ -380,6 +590,8 @@ async function reseedEngine3dWorkspaceIfNeeded(
       continue;
     }
     next = await restartEngine3dWorkspace(next, seed);
+    // A timeout is terminal: keep the frame the reducer validated and its warning, not the pre-reseed shape.
+    if (engine3dSessionTimedOut(next)) return next;
     if (next.closed || next.exited || next.errors.length !== state.errors.length) break;
     if (!next.stereo?.needsReseed) {
       next = { ...next, stereo: { ...next.stereo!, rejected: state.stereo.rejected, warning: state.stereo.warning } };
@@ -419,10 +631,19 @@ async function restartEngine3dWorkspace(state: Engine3dWorkspaceSessionState, se
     await sleepEngine3dWorkspaceReadyPoll();
     next = await pollEngine3dWorkspaceSessionState(next);
   }
+  if (engine3dSessionTimedOut(next)) return next;
   if (waitingForEngine3dInitialRelax(next)) {
     return { ...next, stereo: { ...next.stereo!, needsReseed: true, warning: { reason: "initial relaxation did not finish" } } };
   }
   return next;
+}
+
+/**
+ * The session was closed by a timed-out reply (see reduceEngine3dSidecarOutput). Only a timeout sets
+ * this warning on a closed session, and the restart clears the warning before it sends.
+ */
+function engine3dSessionTimedOut(state: Engine3dWorkspaceSessionState): boolean {
+  return state.closed && state.stereo?.warning?.reason === Engine3dSettleTimedOutReason;
 }
 
 function waitingForEngine3dInitialRelax(state: Engine3dWorkspaceSessionState): boolean {
@@ -451,8 +672,11 @@ export function engine3dCoordsInAtomOrder(
 export async function closeEngine3dWorkspaceSession(
   state: Engine3dWorkspaceSessionState
 ): Promise<Engine3dWorkspaceSessionState> {
-  let nextState = state;
-  if (state.sessionId && !state.closed && !state.exited) {
+  const transport = engine3dSessionTransport(state);
+  const handle = engine3dSessionHandle(state);
+  let nextState = state.handle && state.transport ? state : { ...state, handle, transport };
+  // A busy transport is still working on (or holding) a request; stop alone ends the session.
+  if (state.sessionId && !state.closed && !state.exited && !transport.busy(handle)) {
     const request: Engine3DSessionRequest = {
       protocolVersion: Engine3DProtocolVersion,
       type: "dispose",
@@ -463,14 +687,14 @@ export async function closeEngine3dWorkspaceSession(
     try {
       nextState = reduceEngine3dSidecarOutput(
         nextState,
-        await sendEngine3dSidecarSession(state.processSessionId, [engine3dProtocolLine(request)])
+        await transport.send(handle, [engine3dProtocolLine(request)])
       );
     } catch (error) {
       nextState = appendEngine3dSessionError(nextState, String(error));
     }
   }
   try {
-    return reduceEngine3dSidecarOutput(nextState, await stopEngine3dSidecarSession(state.processSessionId));
+    return reduceEngine3dSidecarOutput(nextState, await transport.stop(handle));
   } catch (error) {
     return appendEngine3dSessionError({ ...nextState, closed: true }, String(error));
   }
@@ -480,6 +704,10 @@ export function reduceEngine3dSidecarOutput(
   state: Engine3dWorkspaceSessionState,
   output: Engine3dSidecarSessionOutput
 ): Engine3dWorkspaceSessionState {
+  // Replies are numbered per handle in dispatch order: one not above the newest applied is stale.
+  if (!engine3dReplyIsFresh(state, output)) {
+    return state;
+  }
   let nextState: Engine3dWorkspaceSessionState = {
     ...state,
     processSessionId: output.processSessionId,
@@ -497,7 +725,21 @@ export function reduceEngine3dSidecarOutput(
     nextState = reduceEngine3dMessage(nextState, parsed.message);
   }
 
+  const lastSeq = output.seq ?? state.lastSeq;
+  if (lastSeq !== undefined) nextState = { ...nextState, lastSeq };
+  if (output.timedOut) {
+    // The stereo guard has already kept the last valid frame in coords3dByAtomId.
+    nextState = {
+      ...nextState,
+      closed: true,
+      ...(nextState.stereo ? { stereo: { ...nextState.stereo, warning: { reason: Engine3dSettleTimedOutReason } } } : {})
+    };
+  }
   return nextState;
+}
+
+function engine3dReplyIsFresh(state: Engine3dWorkspaceSessionState, output: Engine3dSidecarSessionOutput): boolean {
+  return output.seq === undefined || state.lastSeq === undefined || output.seq > state.lastSeq;
 }
 
 export function describeEngine3dWorkspaceSession(state: Engine3dWorkspaceSessionState): string {
@@ -699,8 +941,12 @@ async function sendEngine3dWorkspaceRequest(
   state: Engine3dWorkspaceSessionState,
   request: Engine3DRequest
 ): Promise<Engine3dWorkspaceSessionState> {
-  const nextState = { ...state, requestSerial: state.requestSerial + 1 };
-  const output = await sendEngine3dSidecarSession(state.processSessionId, [engine3dProtocolLine(request)]);
+  const handle = engine3dSessionHandle(state);
+  const transport = engine3dSessionTransport(state);
+  const nextState = { ...state, handle, transport, requestSerial: state.requestSerial + 1 };
+  if (request.type === "beginDrag") nextState.heldDragAtomId = request.atomId;
+  if (request.type === "endDrag") delete nextState.heldDragAtomId;
+  const output = await transport.send(handle, [engine3dProtocolLine(request)]);
   return reduceEngine3dSidecarOutput(nextState, output);
 }
 

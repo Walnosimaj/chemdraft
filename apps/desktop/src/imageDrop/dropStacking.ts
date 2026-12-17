@@ -28,6 +28,14 @@ export function sameFrame(a: StackFrame, b: StackFrame): boolean {
  * edges cut `frame` into vertical strips no cover edge crosses, so within one strip each cover spans
  * the whole width or none of it; a strip is visible where the covers' vertical spans leave a gap.
  * A strip or gap must be wider than `STACK_TOLERANCE` to count.
+ *
+ * Cost: with c covers there are at most 2c + 1 strips, each sorting at most c spans, so one call does
+ * O(c^2 log c) work. `visiblePaintOrder` makes up to O(n^2) such checks for n pictures. A drop holds at
+ * most 50 pictures (`MAX_DROPPED_IMAGES`), and `SEPARATION_TRIES` in insertDroppedImages.ts bounds the
+ * `visiblePaintOrder` calls the search makes: at most 49 * 256 = 12,544 calls at that size, each up to
+ * O(50^2) `hasUncoveredArea` checks, so at most about 31 million of those (12,544 * 2,500) in all, each
+ * costing the O(c^2 log c) above.
+ * The test "bounds the search's work" counts the calls.
  */
 export function hasUncoveredArea(frame: StackFrame, covers: readonly StackFrame[]): boolean {
   const left = frame.x;

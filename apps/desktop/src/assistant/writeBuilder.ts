@@ -1,4 +1,4 @@
-import { objectAnchors, resolveScopedObject, type PageObjectLocation } from "@chemdraft/plugin-host";
+import { objectAnchors, RequestWriteError, resolveScopedObject, type PageObjectLocation } from "@chemdraft/plugin-host";
 import {
   applyPatch, DocumentObjectSchema, type Anchor, type ChemDraftDocument,
   type DocumentObject, type DocumentPatch, type MoleculeObject, type NativeTextStyle
@@ -45,7 +45,7 @@ export function captureWritePreconditions(document: ChemDraftDocument, objectIds
   const baseline = content(document);
   const check = (latest: ChemDraftDocument) => {
     if (content(latest) !== baseline) {
-      throw new Error("The document changed while the assistant prepared this write; read it again and retry.");
+      throw new RequestWriteError("stale", "The document changed while the assistant prepared this write; read it again and retry.");
     }
     if (anchoredAction) for (const id of objectIds) refuseAnchoredObjects(latest, id, anchoredAction);
   };
@@ -132,7 +132,7 @@ export async function applyAssistantWrite(context: AssistantToolContext, built: 
   const latest = requireDocument(context);
   built.checkPreconditions?.(latest);
   if (latest !== document && !assistantDocumentContentUnchanged(document, latest)) {
-    throw new Error("The document changed while the assistant prepared this write; read it again and retry.");
+    throw new RequestWriteError("stale", "The document changed while the assistant prepared this write; read it again and retry.");
   }
   const result = patch.patches.length ? await context.write(patch, context.signal, built.checkPreconditions, built.expectedSmiles) : { objectIds: [] };
   if (result.pageSpaceUnanswered) {
@@ -234,7 +234,7 @@ function insertionPlan(context: AssistantToolContext, document: ChemDraftDocumen
   return { ...write,
     checkPreconditions: requiredSize ? latest => {
       if (!assistantDocumentContentUnchanged(document, latest)) {
-        throw new Error("The document changed while the assistant prepared this write; read it again and retry.");
+        throw new RequestWriteError("stale", "The document changed while the assistant prepared this write; read it again and retry.");
       }
     } : undefined,
     ...(requiredSize ? { pageGrowth: { pageId, ...requiredSize, description, itemCount: nonFitting.length,

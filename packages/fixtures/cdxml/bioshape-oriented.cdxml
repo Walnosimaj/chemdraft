@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft Synthetic Fixture">
+  <page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="31" BioShapeType="Mitochondrion" Center3D="150 200 0" MajorAxisEnd3D="190 230 0" MinorAxisEnd3D="138 216 0" RotationAngle="37"/>
+    <bioshape id="32" BioShapeType="EndoplasmicReticulum" BoundingBox="260 150 360 250" Center3D="310 200 0" MajorAxisEnd3D="350 200 0" MinorAxisEnd3D="310 230 0"/>
+    <bioshape id="33" BioShapeType="Cloud" BoundingBox="400 160 470 210"/>
+  </page>
+</CDXML>

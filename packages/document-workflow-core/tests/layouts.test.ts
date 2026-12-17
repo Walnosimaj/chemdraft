@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DocumentTextStyle, nativeTextStyleFromObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
-import { moleculeInkBounds, reactionArrowHeadLengthPx,
+import { DocumentTextStyle, moleculeToMolfileV2000, nativeTextStyleFromObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
+import { electronMarkInkBounds, moleculeInkBounds, reactionArrowHeadLengthPx,
   reactionArrowInkBounds, reactionSchemeDrawingMetrics } from "@chemdraft/layout-engine";
 
 import { estimateNativeTextLineWidth, layoutGrid, layoutReactionScheme, layoutReactionSchemeAsync, nativeTextObjectSizeForText,
@@ -23,6 +23,97 @@ function overlaps(left: { x: number; y: number; width: number; height: number },
   return left.x < right.x + right.width && left.x + left.width > right.x &&
     left.y < right.y + right.height && left.y + left.height > right.y;
 }
+
+describe("reaction radical dots", () => {
+  const radical = (id: string, count: number) => {
+    const base = molecule(id);
+    return { ...base, atoms: [{ ...base.atoms[0]!, markRadicals: count }] };
+  };
+  const product = radical("p", 2);
+  const options = {
+    reactants: [{ molecule: radical("r", 1) }], products: [{ molecule: product }],
+    arrowKind: "forward" as const, anchor: { x: 24, y: 120 }, gutter: 24, bondLength: 22, pagePadding: 24,
+    radicalDots: true
+  };
+
+  function expectDots(layout: ReturnType<typeof layoutReactionScheme>, counts: number[]) {
+    const page = layout.document.pages[0]!;
+    expect(layout.radicalDots).toHaveLength(3);
+    expect(page.objects.slice(0, 6)).toEqual([...layout.molecules, ...layout.radicalDots, layout.arrow]);
+    layout.molecules.forEach((owner, index) => {
+      const atom = owner.atoms[0]!;
+      const dots = layout.radicalDots.filter(mark => mark.anchor.objectId === owner.id);
+      expect(owner.id).toBe(`mol_reaction_00${index + 1}`);
+      expect(dots).toHaveLength(counts[index]!);
+      dots.forEach((dot, dotIndex) => {
+        expect(dot.id).toBe(`${owner.id}_${atom.id}_radical_${dotIndex + 1}`);
+        expect(dot.anchor).toEqual({ kind: "atom", objectId: owner.id, atomId: atom.id });
+        expect(Math.hypot(dot.x + dot.width / 2 - atom.x, dot.y + dot.height / 2 - atom.y)).toBeLessThan(40);
+        expect(dot.x).toBeGreaterThanOrEqual(0);
+        expect(dot.y).toBeGreaterThanOrEqual(0);
+        expect(dot.x + dot.width).toBeLessThanOrEqual(page.width);
+        expect(dot.y + dot.height).toBeLessThanOrEqual(page.height);
+      });
+    });
+  }
+
+  it.each([
+    ["forward", [1, 2]], ["retrosynthesis", [2, 1]]
+  ] as const)("keeps dots with the %s components in visual order", (arrowKind, counts) => {
+    expectDots(layoutReactionScheme({ ...options, arrowKind }), [...counts]);
+  });
+
+  it("spaces components by the dots' drawn ink, not their 18 px frames", () => {
+    // A lone dot on the right of the reactant would push the arrow out by its whole frame.
+    const layout = layoutReactionScheme(options);
+    const reactant = layout.molecules[0]!;
+    const reactantDots = layout.radicalDots.filter(mark => mark.anchor.objectId === reactant.id);
+    const ink = moleculeInkBounds(reactant);
+    const inkRight = Math.max(ink.x + ink.width, ...reactantDots.map(mark => {
+      const bounds = electronMarkInkBounds(mark);
+      return bounds.x + bounds.width;
+    }));
+    const frameRight = Math.max(ink.x + ink.width, ...reactantDots.map(mark => mark.x + mark.width));
+    const start = layout.arrow.start.point!.x;
+    const arrowInk = reactionArrowInkBounds(layout.arrow.arrowKind, layout.arrow.end.point!.x - start,
+      layout.arrow.style.strokeWidth as number);
+    expect(frameRight).toBeGreaterThan(inkRight);
+    // Equal 1.25-bond-length ink gaps, measured from the dot's ink.
+    expect(start + arrowInk.x - inkRight).toBeCloseTo(1.25 * 22, 6);
+  });
+
+  it("shifts the dots along with the scheme to fit the page", () => {
+    const shifted = layoutReactionScheme({ ...options, anchor: { x: 0, y: 0 },
+      above: ["a b c d e f g h i j k l m n o p"] });
+    expect(shifted.arrow.start.point!.y).toBeGreaterThan(0);
+    expectDots(shifted, [1, 2]);
+  });
+
+  it("places the dots from the aligned product's atom coordinates", async () => {
+    let calls = 0;
+    const result = await layoutReactionSchemeAsync({
+      ...options,
+      alignProduct: () => {
+        calls++;
+        const shiftedProduct = { ...product, atoms: product.atoms.map(atom => ({ ...atom, x: atom.x + 40 })) };
+        const { contents: molfile } = moleculeToMolfileV2000(shiftedProduct, {
+          fromDocFrame: true, kekuleBondOrders: new Map()
+        });
+        return { molfile, matchedAtomCount: shiftedProduct.atoms.length };
+      }
+    });
+    expect(calls).toBe(1);
+    expect(result.alignmentWarnings).toEqual([]);
+    expectDots(result, [1, 2]);
+  });
+
+  it("omits radical dot objects by default", () => {
+    const { radicalDots: _radicalDots, ...defaultOptions } = options;
+    const layout = layoutReactionScheme(defaultOptions);
+    expect(layout.radicalDots).toEqual([]);
+    expect(layout.document.pages[0]!.objects.map(object => object.type)).toEqual(["molecule", "molecule", "reaction-arrow"]);
+  });
+});
 
 describe("shared reaction and grid layout", () => {
   it("preserves isotope, radical and nonstandard hydrogen annotations when choosing scheme labels", () => {

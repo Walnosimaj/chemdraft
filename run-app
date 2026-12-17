@@ -43,10 +43,6 @@ export CHEMDRAFT_WORKTREE_LABEL
 # signed the bundle. Empty in --dev mode, where the bundle is never (re)signed.
 RUN_APP_SIGN_IDENTITY=""
 RUN_APP_SIGN_IDENTITY_DESC=""
-LOCAL_ENGINE3D_SIDECAR="$ROOT_DIR/native/avogadro3d-sidecar/build/protocol-scout/avogadro3d-sidecar"
-if [ "$MACOS_BUILD_TARGET" = "x86_64-apple-darwin" ]; then
-  LOCAL_ENGINE3D_SIDECAR="$ROOT_DIR/native/avogadro3d-sidecar/build/protocol-scout-x86_64/avogadro3d-sidecar"
-fi
 TAURI_OUTPUT_BUNDLE="$RELEASE_TARGET_DIR/bundle/macos/ChemDraft.app"
 # /Applications/ChemDraft.app is the STABLE build from `main` and is never written, renamed, or
 # unregistered by this script. Dev builds share one bundle id, app-data folder, and single-instance
@@ -820,11 +816,6 @@ assert_stable_app_untouched
 stop_existing_dev_apps
 unregister_stale_chem_draft_bundles
 stop_stale_dev_servers_for_this_checkout
-
-if [ -z "${CHEMDRAFT_ENGINE3D_SIDECAR:-}" ] && [ -x "$LOCAL_ENGINE3D_SIDECAR" ]; then
-  export CHEMDRAFT_ENGINE3D_SIDECAR="$LOCAL_ENGINE3D_SIDECAR"
-  echo "Using local Engine 3D sidecar: $CHEMDRAFT_ENGINE3D_SIDECAR"
-fi
 
 if [ "$RUN_MODE" = "--dev" ]; then
   select_dev_port

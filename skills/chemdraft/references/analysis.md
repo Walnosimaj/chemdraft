@@ -26,10 +26,12 @@ the user asked for the full property report: without them every
 registered method runs and even ethanol returns more than 100 KB of JSON.
 For formula, masses and canonical identity, for example, ask for `'rdkit.composition,rdkit.monoisotopic-mass,rdkit.canonical-smiles,rdkit.inchikey'`.
 
-Radicals are a split: `render`, `document` and `export` refuse a radical
-SMILES such as `C[CH2]`, but `analyze` keeps the radical and reports its
-composition (C2H5) and masses. Report both outcomes; never drop the
-radical to make a drawing succeed.
+`render`, `document` and `export` accept a verified radical SMILES such
+as `C[CH2]` (one or two unpaired electrons on an atom, drawn as editable
+radical dots), and `analyze` reports its composition (C2H5) and masses as
+before. A radical those commands cannot represent exactly is refused, and
+`stereo` and `nmr` still refuse radicals; never drop the radical to make a
+command succeed.
 
 ```sh
 pnpm -s --config.shell-emulator=true --dir "$checkout" chemdraft analyze --smiles 'CC(=O)O' --format md --out "$scratch/acetic-acid.md"

@@ -17,6 +17,9 @@ import {
   nativeRelabelElementAndCharge,
   nativeSingleHeavyElementLabelValence,
   nativeStatedLabelCharge,
+  nativeTypedChargedLabel,
+  nativeTypedLabelIsAcylium,
+  nativeTypedLabelSetsCharge,
   parseCondensedLabelFormula
 } from "./index";
 import { nativeElementSymbols } from "./valence";
@@ -162,6 +165,81 @@ describe("an element symbol with a typed charge (nativeElementWithChargeLabel)",
   });
 });
 
+describe("a typed label with its own charge (nativeTypedChargedLabel)", () => {
+  const spelled = (element: string, hydrogens: number) => ({ kind: "spelled", element, hydrogens });
+  const element = (symbol: string) => ({ kind: "element", element: symbol });
+
+  it.each([
+    ["NH3+", "NH3", 1, 3, spelled("N", 3)],
+    ["NH4+", "NH4", 1, 3, spelled("N", 4)],
+    ["OH-", "OH", -1, 2, spelled("O", 1)],
+    ["OH\u2212", "OH", -1, 2, spelled("O", 1)],
+    ["OH\u207B", "OH", -1, 2, spelled("O", 1)],
+    ["NH3\u207A", "NH3", 1, 3, spelled("N", 3)],
+    ["H3N+", "H3N", 1, 3, spelled("N", 3)],
+    ["HO-", "HO", -1, 2, spelled("O", 1)],
+    ["OH2+", "OH2", 1, 3, spelled("O", 2)],
+    ["H3O+", "H3O", 1, 3, spelled("O", 3)],
+    ["NH2-", "NH2", -1, 3, spelled("N", 2)],
+    ["CH3+", "CH3", 1, 3, spelled("C", 3)],
+    ["Zn2+", "Zn", 2, 2, element("Zn")],
+    ["Zn+2", "Zn", 2, 2, element("Zn")],
+    ["Fe\u207A\u00B3", "Fe", 3, 2, element("Fe")],
+    ["Cl-", "Cl", -1, 2, element("Cl")],
+    ["N+", "N", 1, 1, element("N")],
+    ["O2-", "O", -2, 1, element("O")],
+    // A typed Ac+ is the acylium ion: the acetyl group read with its marker (owner, 2026-12-08).
+    ["Ac+", "Ac", 1, 2, nativeAtomLabelReading("Ac", { typed: true, labelAsGroup: true })],
+    ["Ac3+", "Ac", 3, 2, element("Ac")],
+    ["Ac-", "Ac", -1, 2, element("Ac")]
+  ] as const)("reads '%s' as the label %s with charge %d starting at %d", (text, label, charge, chargeStart, reading) => {
+    expect(nativeTypedChargedLabel(text)).toEqual({ label, charge, chargeStart, reading });
+  });
+
+  it.each([
+    "NH3", "OH", "Zn", "N",
+    "OMe-", "NMe3+", "COO-", "Ph-",
+    "nh3+", "NH3 +", " NH3+", "NH3++", "NH3+-", "+NH3", "N+H3", "NH\u2084\u207A", "NH3+0", "H2+", "XxH3+",
+    "C5+", "N6-", "Zn0+", "Zn10+", "NH9007199254740993+", "2+", "+", "-", ""
+  ])("refuses '%s'", text => {
+    expect(nativeTypedChargedLabel(text)).toBeUndefined();
+  });
+
+  it.each([
+    ["Zn2+", "Zn", 2], ["Zn+2", "Zn", 2], ["Fe3+", "Fe", 3], ["Fe+3", "Fe", 3], ["Cl-", "Cl", -1], ["Na+", "Na", 1],
+    ["O2-", "O", -2], ["O-2", "O", -2], ["S2-", "S", -2], ["Cu+", "Cu", 1], ["H+", "H", 1], ["H-", "H", -1],
+    ["Zn\u00B2\u207A", "Zn", 2], ["Cl\u207B", "Cl", -1], ["Cl\u2212", "Cl", -1], ["Fe\u207A\u00B3", "Fe", 3]
+  ] as const)("reads '%s' as an element with charge, as nativeElementWithChargeLabel does", (text, symbol, charge) => {
+    expect(nativeElementWithChargeLabel(text)).toEqual({ element: symbol, charge });
+    expect(nativeTypedChargedLabel(text)).toMatchObject({ charge, reading: { kind: "element", element: symbol } });
+  });
+});
+
+describe("a typed Ac+ is the acylium ion; any other Ac keeps its meaning", () => {
+  it("reads Ac+ as the acetyl group carrying +1, never an element with a charge", () => {
+    const typed = nativeTypedChargedLabel("Ac+");
+    expect(typed).toMatchObject({ label: "Ac", charge: 1, chargeStart: 2 });
+    expect(typed?.reading).toMatchObject({ kind: "group", group: { kind: "abbreviation", label: "Ac", definition: { name: "acetyl" } } });
+    expect(nativeTypedChargedLabel("Ac3+")?.reading).toEqual({ kind: "element", element: "Ac" });
+    expect(nativeTypedChargedLabel("Ac-")?.reading).toEqual({ kind: "element", element: "Ac" });
+  });
+
+  it("keeps Ac+ out of the element-with-charge reading, and Ac3+ in it", () => {
+    expect(nativeElementWithChargeLabel("Ac+")).toBeUndefined();
+    expect(nativeElementWithChargeLabel("Ac3+")).toEqual({ element: "Ac", charge: 3 });
+  });
+
+  it("relabels with Ac+ as Ac at exactly +1", () => {
+    expect(nativeRelabelElementAndCharge("Ac+", 0)).toEqual({ element: "Ac", formalCharge: 1 });
+  });
+
+  it.each([
+    ["Ac", 1, true], [" Ac", 1, true], ["Ac", 0, false], ["Ac", 3, false], ["Pr", 1, false]
+  ] as const)("says whether the typed label '%s' with own charge %d is the acylium: %s", (label, charge, acylium) => {
+    expect(nativeTypedLabelIsAcylium(label, charge)).toBe(acylium);
+  });
+});
+
 describe("the charge an atom label plainly states (nativeStatedLabelCharge)", () => {
   const sup = { plus: "\u207A", minus: "\u207B", two: "\u00B2", dash: "\u2212" };
   const plus = [
@@ -202,10 +280,42 @@ describe("what relabelling an atom with typed text sets (nativeRelabelElementAnd
 
   it.each([
     ["Zn", "Zn"], ["N", "N"], ["n", "N"], ["cl", "Cl"], ["Xx", "Xx"], ["Xx2+", "Xx2+"], ["OMe", "OMe"],
-    ["NH4+", "NH4+"], ["OH-", "OH-"], ["zn2+", "zn2+"], ["Zn++", "Zn++"], ["C5+", "C5+"], ["Zn2", "Zn2"]
+    ["zn2+", "zn2+"], ["Zn++", "Zn++"], ["C5+", "C5+"], ["Zn2", "Zn2"], ["OMe-", "OMe-"]
   ] as const)("keeps today's relabel for '%s' (%s) and the starting charge", (label, element) => {
     expect(nativeRelabelElementAndCharge(label, 0)).toEqual({ element, formalCharge: 0 });
     expect(nativeRelabelElementAndCharge(label, 1)).toEqual({ element, formalCharge: 1 });
+  });
+
+  it.each([
+    ["NH3+", "NH3", 1], ["NH4+", "NH4", 1], ["OH-", "OH", -1], ["OH\u2212", "OH", -1],
+    ["NH3\u207A", "NH3", 1], ["H3N+", "H3N", 1], [" NH3+ ", "NH3", 1]
+  ] as const)("relabels the spelled group '%s' as %s with exactly charge %d, whatever the atom had", (label, element, charge) => {
+    for (const start of [0, 1, -2]) {
+      for (const mark of [0, 2]) {
+        expect(nativeRelabelElementAndCharge(label, start, mark)).toEqual({ element, formalCharge: charge });
+      }
+    }
+  });
+
+  it.each([["OH", "OH"], ["NH3", "NH3"], [" OH ", "OH"], ["H3N", "H3N"], ["NH4", "NH4"]] as const)(
+    "relabels the uncharged spelled group '%s' as neutral, keeping only a charge mark's share", (label, element) => {
+      for (const start of [0, 1, -1, 2]) {
+        expect(nativeRelabelElementAndCharge(label, start)).toEqual({ element, formalCharge: 0 });
+        expect(nativeRelabelElementAndCharge(label, start, 2)).toEqual({ element, formalCharge: 2 });
+      }
+    });
+
+  it("keeps the starting charge for an element or a table group, whatever the mark's share", () => {
+    expect(nativeRelabelElementAndCharge("O", 1, 0)).toEqual({ element: "O", formalCharge: 1 });
+    expect(nativeRelabelElementAndCharge("OMe", -1, 0)).toEqual({ element: "OMe", formalCharge: -1 });
+    expect(nativeRelabelElementAndCharge("N", 2, 2)).toEqual({ element: "N", formalCharge: 2 });
+  });
+
+  it.each([
+    ["NH3+", true], [" OH", true], ["Zn2+", true], ["OH", true], ["NH3", true], ["OH-", true],
+    ["N", false], ["OMe", false], ["OMe-", false], ["", false], ["Xx2+", false], ["n", false]
+  ] as const)("says whether '%s' sets the atom's own charge (nativeTypedLabelSetsCharge): %s", (label, sets) => {
+    expect(nativeTypedLabelSetsCharge(label)).toBe(sets);
   });
 
   it("reads every charged label the free text box reads, to the same element and charge", () => {

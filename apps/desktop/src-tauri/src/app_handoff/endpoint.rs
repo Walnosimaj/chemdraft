@@ -1,6 +1,9 @@
 use super::{
-    arming::{self, ApprovedBuild, ApprovedRetry, MenuInvocation, ResultSession, Submission},
-    catalog::{self, Plugin},
+    super::assistant_mcp::session::{self, ToolCallClaim, ToolCallLife},
+    arming::{
+        self, ApprovedBuild, ApprovedRetry, AssistantArm, MenuInvocation, ResultSession, Submission,
+    },
+    catalog::{self, InstallRevision, Plugin},
     command_line::{Pipeline, Platform, Values},
     consent::{self, Authorization, Decision, Entry, ListedConsent, Row, Store},
     dialogs::{self, Action, NativeAnswer},
@@ -17,6 +20,7 @@ use super::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    any::Any,
     cell::Cell,
     collections::HashMap,
     ffi::OsString,
@@ -334,6 +338,9 @@ pub(crate) enum AssistantInvocationAction {
         request_id: String,
         invocation_id: String,
         timeout_ms: u64,
+        /// The native MCP session and request that carry the assistant's tool call.
+        mcp_session_id: String,
+        mcp_request_id: String,
     },
     Disarm {
         invocation: MenuInvocation,
@@ -357,39 +364,44 @@ pub(crate) fn app_handoff_assistant_invocation(
             request_id,
             invocation_id,
             timeout_ms,
+            mcp_session_id,
+            mcp_request_id,
         } => {
             Platform::current()?;
-            let tool = arming::assistant_tool_name(&invocation_id)
-                .ok_or("Invalid assistant handoff invocation.")?;
             let now = Instant::now();
             let timeout = Duration::from_millis(timeout_ms);
-            let invocation = state.arms.arm_assistant(
-                &plugin_id,
-                &request_id,
-                &invocation_id,
+            let (invocation, call) = arm_assistant_call(
+                &state,
+                &AssistantArm {
+                    plugin_id: &plugin_id,
+                    request_id: &request_id,
+                    invocation_id: &invocation_id,
+                    timeout,
+                },
                 now,
-                timeout,
-                || {
-                    if state.stopped.load(Ordering::Acquire) || crate::quit_committed() {
-                        return Err("ChemDraft is quitting.".into());
-                    }
-                    // Reading the installed plugin also enforces provenance and both handoff permissions.
-                    let plugin = Plugin::read(window.app_handle(), &plugin_id)?;
-                    if !plugin.declares_shared_assistant_tool(tool) {
-                        return Err(
-                            "Assistant app handoff requires a declared shared assistant tool."
-                                .into(),
-                        );
-                    }
-                    Ok(plugin.revision)
+                crate::quit_committed,
+                |id| Plugin::read(window.app_handle(), id),
+                |tool, revision| {
+                    session::claim_tool_call(
+                        &ToolCallClaim {
+                            session_id: &mcp_session_id,
+                            mcp_request_id: &mcp_request_id,
+                            assistant_request_id: &request_id,
+                            owner: &plugin_id,
+                            tool,
+                        },
+                        same_revision(revision),
+                    )
+                    .map_err(|error| error.message().to_owned())
                 },
             )?;
             let app = window.app_handle().clone();
             let expired = invocation.clone();
-            drop(tauri::async_runtime::spawn(async move {
-                tokio::time::sleep_until((now + timeout).into()).await;
-                app.state::<State>().arms.finish_assistant(&expired);
-            }));
+            drop(tauri::async_runtime::spawn(retire_assistant_arm(
+                call,
+                now + timeout,
+                move || app.state::<State>().arms.finish_assistant(&expired),
+            )));
             Ok(Some(invocation))
         }
         AssistantInvocationAction::Disarm { invocation } => {
@@ -397,10 +409,107 @@ pub(crate) fn app_handoff_assistant_invocation(
             Ok(None)
         }
         AssistantInvocationAction::EndRequest { request_id } => {
-            state.arms.end_assistant_request(&request_id);
+            // One operation: the request's recorded tool calls stop backing handoffs, under the
+            // arms lock arming claims them under, and then its armed clicks end.
+            state.arms.end_assistant_request_with(&request_id, || {
+                session::end_assistant_request(&request_id);
+            });
             Ok(None)
         }
     }
+}
+
+/// Retires an assistant click at its deadline or once its tool call has ended, whichever comes
+/// first: `retire` ends the click (`arming::State::finish_assistant`).
+pub(super) async fn retire_assistant_arm(
+    call: ToolCallLife,
+    deadline: Instant,
+    retire: impl FnOnce(),
+) {
+    tokio::select! {
+        () = tokio::time::sleep_until(deadline.into()) => {}
+        () = call.ended() => {}
+    }
+    retire();
+}
+
+/// Accepts a recorded call's owner revision only if it is exactly `revision`.
+pub(super) fn same_revision(
+    revision: &InstallRevision,
+) -> impl FnOnce(&(dyn Any + Send + Sync)) -> bool + '_ {
+    move |recorded| recorded.downcast_ref::<InstallRevision>() == Some(revision)
+}
+
+fn companion_ids() -> impl Iterator<Item = &'static str> {
+    catalog::OFFICIAL_COMPANION_PLUGINS
+        .iter()
+        .map(|(id, _)| *id)
+}
+
+/// The install revision of `owner` as the plugin whose shared assistant tool `tool` is: `owner`
+/// must declare it, and no other of `companions` may. `read` loads an installed companion plugin,
+/// which also enforces provenance and both handoff permissions.
+pub(super) fn shared_tool_revision<'a>(
+    owner: &str,
+    tool: &str,
+    companions: impl IntoIterator<Item = &'a str>,
+    read: impl Fn(&str) -> Result<Plugin, String>,
+) -> Result<InstallRevision, String> {
+    let plugin = read(owner)?;
+    if !plugin.declares_shared_assistant_tool(tool) {
+        return Err("Assistant app handoff requires a declared shared assistant tool.".into());
+    }
+    if companions.into_iter().any(|id| {
+        id != owner && read(id).is_ok_and(|other| other.declares_shared_assistant_tool(tool))
+    }) {
+        return Err(
+            "Assistant app handoff requires a shared assistant tool only one plugin declares."
+                .into(),
+        );
+    }
+    Ok(plugin.revision)
+}
+
+/// Lets the native MCP sessions confirm, as they record a `tools/call`, that the companion their
+/// catalog names alone shares the tool, and record its install revision with the call.
+pub(crate) fn register_shared_tool_dispatch(app: &AppHandle) {
+    let app = app.clone();
+    session::set_shared_tool_resolver(Arc::new(move |requester, owner, tool| {
+        if requester == owner {
+            return None;
+        }
+        shared_tool_revision(owner, tool, companion_ids(), |id| Plugin::read(&app, id))
+            .ok()
+            .map(|revision| Box::new(revision) as session::Revision)
+    }));
+}
+
+/// Arms an assistant handoff only for a tool call the native MCP session recorded (`claim`, which
+/// receives the tool's name and the plugin's install revision): an assistant handoff must match a
+/// call the assistant made through a native-held session, dispatched to this plugin's shared tool
+/// under this revision, so remembered decisions apply only to such calls. `read` loads an
+/// installed companion plugin; the one handing off must declare the tool, and no other may.
+pub(super) fn arm_assistant_call(
+    state: &State,
+    request: &AssistantArm,
+    now: Instant,
+    quit_committed: impl FnOnce() -> bool,
+    read: impl Fn(&str) -> Result<Plugin, String>,
+    claim: impl FnOnce(&str, &InstallRevision) -> Result<ToolCallLife, String>,
+) -> Result<(MenuInvocation, ToolCallLife), String> {
+    let tool = arming::assistant_tool_name(request.invocation_id)
+        .ok_or("Invalid assistant handoff invocation.")?;
+    state.arms.arm_assistant_call(
+        request,
+        now,
+        || {
+            if state.stopped.load(Ordering::Acquire) || quit_committed() {
+                return Err("ChemDraft is quitting.".into());
+            }
+            shared_tool_revision(request.plugin_id, tool, companion_ids(), &read)
+        },
+        claim,
+    )
 }
 
 pub(super) struct AuthorizedCall {
@@ -1998,7 +2107,7 @@ fn send_failed(code: SendCode, message: impl Into<String>) -> SendResult {
         message: message.into(),
     }
 }
-fn run_identity_code(error: IdentityError) -> RunCode {
+pub(super) fn run_identity_code(error: IdentityError) -> RunCode {
     match error {
         IdentityError::Missing => RunCode::AppMissing,
         IdentityError::Changed => RunCode::AppChanged,
@@ -2007,6 +2116,9 @@ fn run_identity_code(error: IdentityError) -> RunCode {
         #[cfg(windows)]
         IdentityError::WinTrust(_) => RunCode::AppChanged,
         IdentityError::ToolMissing => RunCode::ToolMissing,
+        // A launch-time check that could not run: nothing was found to have changed.
+        #[cfg(target_os = "macos")]
+        IdentityError::Unverifiable(_) => RunCode::ToolMissing,
     }
 }
 fn run_identity(error: IdentityError) -> RunResult {

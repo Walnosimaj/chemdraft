@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ChemDraftDocumentSchema as Released111DocumentSchema } from "./__fixtures__/v1.1.1/schemas";
 import { createEmptyDocument, parseDocument, readDocument, readSerializedDocument, serializeDocument } from "./document";
-import { minimumAppVersionForDocument, NativeDocumentFeatureVersions } from "./documentFeatures";
+import { minimumAppVersionForDocument, NativeDocumentFeatureVersions, NativeDocumentReaderVersion } from "./documentFeatures";
 import { NativeStylePresets, stylePresetToObjectStyle } from "./styles";
 
 const base = { id: "object", x: 0, y: 0, width: 30, height: 30, rotation: 0, style: {} };
@@ -71,6 +71,118 @@ describe("integrated 1.2 native document features", () => {
     expect(Released111DocumentSchema.safeParse(document).success).toBe(false);
     expect(() => readDocument({ ...saved, ignorableFields: ["pages.*.objects.*[type=molecule].atoms.*.schemeAbbreviation"] }))
       .toThrow(/known field .* cannot be declared ignorable/);
+  });
+
+  it("persists the typed acylium marker and requires a 1.2.5 reader", () => {
+    const atom = { id: "acylium", element: "Ac", formalCharge: 1, labelLiteral: true, labelAsGroup: true, x: 0, y: 0 };
+    const moleculeWith = (atoms: unknown[]) => ({ ...base, type: "molecule", structureFormat: "unknown", structure: "",
+      atoms, bonds: [], superatoms: [], rGroups: [] });
+    const document = documentWithObject(moleculeWith([atom]));
+    const saved = JSON.parse(serializeDocument(document));
+    expect(saved.minAppVersion).toBe("1.2.5");
+    expect(readDocument(saved).document.pages[0]!.objects[0]).toEqual(document.pages[0]!.objects[0]);
+    expect(Released111DocumentSchema.safeParse(document).success).toBe(false);
+    expect(NativeDocumentFeatureVersions["field:pages.*.objects.*[type=molecule].atoms.*.labelAsGroup"])
+      .toEqual({ introducedIn: "1.2.5", kind: "feature", ignorable: false });
+    expect(() => readDocument({ ...saved, ignorableFields: ["pages.*.objects.*[type=molecule].atoms.*.labelAsGroup"] }))
+      .toThrow(/known field .* cannot be declared ignorable/);
+    // The writer refuses the same contradiction before it writes anything, with or without the discriminator.
+    for (const pattern of ["pages.*.objects.*[type=molecule].atoms.*.labelAsGroup", "pages.*.objects.*.atoms.*.labelAsGroup"]) {
+      expect(() => serializeDocument({ ...document, ignorableFields: [pattern] }))
+        .toThrow(/known field pages\.\*\.objects\.\*\[type=molecule\]\.atoms\.\*\.labelAsGroup .*cannot be declared ignorable/);
+    }
+    expect(NativeDocumentReaderVersion).toBe("1.2.5");
+    // An older file's typed Ac at +1 carries no marker: it needs no newer reader and reads back as stored.
+    const { labelAsGroup: _marker, ...older } = atom;
+    const olderDocument = documentWithObject(moleculeWith([older]));
+    const olderSaved = JSON.parse(serializeDocument(olderDocument));
+    expect(olderSaved).not.toHaveProperty("minAppVersion");
+    const olderObject = readDocument(olderSaved).document.pages[0]!.objects[0];
+    const olderAtom = (olderObject as { atoms: Array<Record<string, unknown>> }).atoms[0]!;
+    expect(olderAtom).not.toHaveProperty("labelAsGroup");
+    expect(olderAtom).toMatchObject({ element: "Ac", formalCharge: 1, labelLiteral: true });
+    // The whole molecule reopens as the unflagged input: ids, coordinates, atoms and bonds.
+    expect(olderObject).toEqual(olderDocument.pages[0]!.objects[0]);
+  });
+
+  it("opens a marker-free 1.2.4-minimum file with a declared display-only field as the 1.2.4 reader did", () => {
+    const atomHalo = "pages.*.objects.*[type=molecule].atoms.*.labelHalo";
+    const raw = JSON.parse(JSON.stringify(createEmptyDocument({ now: "2026-11-09T00:00:00.000Z" })));
+    Object.assign(raw, { formatVersion: "1.2.0", minAppVersion: "1.2.4", ignorableFields: [atomHalo] });
+    raw.pages[0].objects.push({ ...base, id: "m", type: "molecule", structureFormat: "smiles", structure: "CO",
+      atoms: [{ id: "c", element: "C", x: 0, y: 0, formalCharge: 0, labelHalo: { color: "blue", radius: 3 } },
+        { id: "o", element: "O", x: 22, y: 0, formalCharge: 0 }],
+      bonds: [{ id: "b", fromAtomId: "c", toAtomId: "o", order: "single" }], superatoms: [], rGroups: [] });
+    const read = readDocument(raw);
+    expect(read).toMatchObject({ formatVersion: "1.2.0", minAppVersion: "1.2.4" });
+    expect(read.warnings).toEqual([expect.objectContaining({ code: "NATIVE_UNKNOWN_FIELD_PRESERVED",
+      path: ["pages", 0, "objects", 0, "atoms", 0, "labelHalo"], originalValue: { color: "blue", radius: 3 } })]);
+    const saved = JSON.parse(serializeDocument(read.document));
+    expect(saved.minAppVersion).toBe("1.2.4");
+    expect(saved).toEqual(raw);
+  });
+
+  it("never lets a preserved extension restore the version header, so a saved acylium reopens", () => {
+    const declaration = "pages.*.objects.*[type=molecule].atoms.*.labelAsGroup";
+    const atom = { id: "acylium", element: "Ac", formalCharge: 1, labelLiteral: true, labelAsGroup: true, x: 0, y: 0 };
+    const moleculeWith = (atoms: unknown[]) => ({ ...base, type: "molecule", structureFormat: "unknown", structure: "",
+      atoms, bonds: [], superatoms: [], rGroups: [] });
+    const withHeaderExtensions = (document: ReturnType<typeof documentWithObject>) => parseDocument({ ...document,
+      compatibility: { ...document.compatibility, nativeExtensions: [
+        { path: ["ignorableFields"], kind: "field", originalValue: [declaration] },
+        { path: ["minAppVersion"], kind: "field", originalValue: "9.9.9" },
+        { path: ["formatVersion"], kind: "field", originalValue: "9.9.9" }
+      ] } });
+    const document = documentWithObject(moleculeWith([atom]));
+    const saved = JSON.parse(serializeDocument(withHeaderExtensions(document)));
+    expect(saved).not.toHaveProperty("ignorableFields");
+    expect(saved).toMatchObject({ formatVersion: "1.2.0", minAppVersion: "1.2.5" });
+    expect(readDocument(saved).document.pages[0]!.objects[0]).toEqual(document.pages[0]!.objects[0]);
+    // A marker-free document saves exactly as it would without the discarded header extensions.
+    const { labelAsGroup: _marker, ...older } = atom;
+    const olderDocument = documentWithObject(moleculeWith([older]));
+    const olderWithExtensions = withHeaderExtensions(olderDocument);
+    const olderSaved = JSON.parse(serializeDocument(olderWithExtensions));
+    expect(olderSaved).toEqual(JSON.parse(serializeDocument(olderDocument)));
+    expect(olderSaved).not.toHaveProperty("ignorableFields");
+    expect(olderSaved).not.toHaveProperty("minAppVersion");
+    expect(olderSaved.minAppVersion).not.toBe("9.9.9");
+    expect(readDocument(olderSaved).document.pages[0]!.objects[0]).toEqual(olderDocument.pages[0]!.objects[0]);
+  });
+
+  it("drops an unused labelAsGroup declaration a 1.2.4 reader opened, and refuses it beside the marker", () => {
+    const declaration = "pages.*.objects.*[type=molecule].atoms.*.labelAsGroup";
+    const atomHalo = "pages.*.objects.*[type=molecule].atoms.*.labelHalo";
+    const fileWith = (atoms: unknown[], ignorableFields: string[]) => {
+      const raw = JSON.parse(JSON.stringify(createEmptyDocument({ now: "2026-11-09T00:00:00.000Z" })));
+      Object.assign(raw, { formatVersion: "1.2.0", minAppVersion: "1.2.4", ignorableFields });
+      raw.pages[0].objects.push({ ...base, id: "m", type: "molecule", structureFormat: "unknown", structure: "",
+        atoms, bonds: [], superatoms: [], rGroups: [] });
+      return raw;
+    };
+    const older = { id: "ac", element: "Ac", formalCharge: 1, labelLiteral: true, x: 0, y: 0 };
+    // No atom carries the marker: the file opens, as in the 1.2.4 reader, without the unused declaration.
+    const read = readDocument(fileWith([older], [declaration]));
+    expect(read).toMatchObject({ formatVersion: "1.2.0", minAppVersion: "1.2.4" });
+    expect(read.warnings).toEqual([]);
+    expect(read.document).not.toHaveProperty("ignorableFields");
+    const atoms = (read.document.pages[0]!.objects[0] as { atoms: Array<Record<string, unknown>> }).atoms;
+    expect(atoms).toEqual([expect.objectContaining(older)]);
+    expect(atoms[0]).not.toHaveProperty("labelAsGroup");
+    const saved = JSON.parse(serializeDocument(read.document));
+    expect(saved).not.toHaveProperty("ignorableFields");
+    expect(readDocument(saved).document.pages[0]!.objects[0]).toEqual(read.document.pages[0]!.objects[0]);
+    // Only the unused declaration goes: a declared display-only field beside it is kept and preserved.
+    const halo = { id: "c", element: "C", formalCharge: 0, x: 22, y: 0, labelHalo: { color: "blue", radius: 3 } };
+    const mixed = readDocument(fileWith([older, halo], [declaration, atomHalo]));
+    expect(mixed.document.ignorableFields).toEqual([atomHalo]);
+    expect(mixed.warnings).toEqual([expect.objectContaining({ code: "NATIVE_UNKNOWN_FIELD_PRESERVED",
+      path: ["pages", 0, "objects", 0, "atoms", 1, "labelHalo"] })]);
+    // An atom carries the marker: the declaration would drop chemistry, so the file is still refused.
+    for (const ignorableFields of [[declaration], [declaration, atomHalo]]) {
+      expect(() => readDocument(fileWith([{ ...older, labelAsGroup: true }], ignorableFields)))
+        .toThrow(/known field pages\.\*\.objects\.\*\[type=molecule\]\.atoms\.\*\.labelAsGroup .*cannot be declared ignorable/);
+    }
   });
 
   it.each([

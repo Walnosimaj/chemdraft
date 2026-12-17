@@ -4,7 +4,7 @@ import { resolveNativeAppendedExtensionPath, resolveNativeSavePanelPath, resolve
 import { listenTauriEvent } from "../../window-manager/tauriEvents";
 import type { ChemDraftDocument } from "@chemdraft/chem-core";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
-import type { ExportResult } from "@chemdraft/export-engine";
+import { assertDocumentSaveReopenable, type WritableExportResult } from "../../documentSaveSize";
 import type { openNativeDocument } from "../../documentWorkflow";
 import { isDesktopRuntime } from "../../window-manager";
 import type { DocumentContents } from "../../documentText";
@@ -29,6 +29,8 @@ export type OpenDocumentContentsOptions = {
    * or that the file was already open.
    */
   onStatus?: (status: string) => void;
+  /** The open found its file already open and switched to that tab; the status line it said so with. */
+  onAlreadyOpen?: (status: string) => void;
 };
 
 const nativeOpenDocumentEvent = "chemdraft://open-document";
@@ -56,7 +58,13 @@ export interface DocumentOpenRequest {
   path?: string;
 }
 
-export function downloadExportResult(filename: string, result: ExportResult): void {
+/**
+ * A document save (`createDocumentFileSave`) over the size File ▸ Open accepts, or marked too large
+ * to serialize (`reopenRefusal`), throws here before anything is written or downloaded; an ordinary
+ * export is never size-checked.
+ */
+export function downloadExportResult(filename: string, result: WritableExportResult): void {
+  assertDocumentSaveReopenable(result);
   if (result.kind === "text") {
     downloadText(filename, result.contents, result.mimeType);
     return;
@@ -65,8 +73,12 @@ export function downloadExportResult(filename: string, result: ExportResult): vo
   downloadBlob(filename, new Blob([arrayBufferFromBytes(result.bytes)], { type: result.mimeType }));
 }
 
-/** With `createNew`, fails instead of replacing a file already at `path`. */
-export async function writeNativeExportResult(path: string, result: ExportResult, createNew = false): Promise<void> {
+/**
+ * With `createNew`, fails instead of replacing a file already at `path`. A document save over the
+ * size File ▸ Open accepts rejects before the file is touched (see `downloadExportResult`).
+ */
+export async function writeNativeExportResult(path: string, result: WritableExportResult, createNew = false): Promise<void> {
+  assertDocumentSaveReopenable(result);
   if (result.kind === "text") {
     await writeNativeTextFile(path, result.contents, createNew);
     if (perfProbe) perfHook(() => perfProbe?.signal("export-written"));

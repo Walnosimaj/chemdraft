@@ -4,12 +4,14 @@ import { existsSync, readFileSync } from "node:fs";
 
 vi.mock("node:child_process", () => ({ spawnSync: vi.fn(() => ({ status: 0 })) }));
 vi.mock("node:fs", () => ({ existsSync: vi.fn(() => false), readFileSync: vi.fn(() => "  test-only-key\n") }));
+const identity = vi.hoisted(() => ({ branch: "release/test" }));
 vi.mock("./worktree-identity.mjs", async (importOriginal) => ({
   ...await importOriginal<typeof import("./worktree-identity.mjs")>(),
-  worktreeIdentity: () => ({ branch: "release/test", label: "checkout [release/test]", devBundleId: "org.chemdraft.desktop.dev" })
+  worktreeIdentity: () => ({ branch: identity.branch, label: `checkout [${identity.branch}]`, devBundleId: "org.chemdraft.desktop.dev" })
 }));
 
 afterEach(() => {
+  identity.branch = "release/test";
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
@@ -17,9 +19,14 @@ afterEach(() => {
 });
 
 async function build(platform = "win32", stable = true, hostArch?: string) {
+  return launch(["--package-build", "--bundles", "nsis"], platform, stable, hostArch);
+}
+
+// Runs the wrapper as `node desktop-tauri.mjs ...cli` and returns the Tauri CLI's args and env.
+async function launch(cli: string[], platform = "win32", stable = true, hostArch?: string) {
   vi.spyOn(process, "platform", "get").mockReturnValue(platform as NodeJS.Platform);
   if (hostArch) vi.spyOn(process, "arch", "get").mockReturnValue(hostArch as NodeJS.Architecture);
-  vi.spyOn(process, "argv", "get").mockReturnValue(["node", "desktop-tauri.mjs", "--package-build", "--bundles", "nsis"]);
+  vi.spyOn(process, "argv", "get").mockReturnValue(["node", "desktop-tauri.mjs", ...cli]);
   vi.spyOn(process, "exit").mockImplementation(() => { throw new Error("test exit"); });
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.stubEnv("CHEMDRAFT_STABLE_BUILD", stable ? "1" : undefined);
@@ -90,5 +97,86 @@ describe("branch build identity", () => {
     expect(config.identifier).toBe("org.chemdraft.desktop.dev");
     expect(config.productName).toBe("ChemDraft (dev)");
     expect(env.CHEMDRAFT_WORKTREE_LABEL).toBe("checkout [release/test]");
+  });
+});
+
+describe("Windows App Paths registration", () => {
+  it("is compiled into a stable Windows installer", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", undefined);
+    const { env } = await build("win32", true);
+    expect(env.CHEMDRAFT_REGISTER_APP_PATHS).toBe("1");
+  });
+
+  it("is compiled into a stable Windows installer built from main", async () => {
+    identity.branch = "main";
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", undefined);
+    const { env } = await build("win32", false);
+    expect(env.CHEMDRAFT_REGISTER_APP_PATHS).toBe("1");
+  });
+
+  // The names of the child env's App Paths variables, whatever their case.
+  const appPathsNames = (env: NodeJS.ProcessEnv) =>
+    Object.keys(env).filter((name) => name.toUpperCase() === "CHEMDRAFT_REGISTER_APP_PATHS");
+
+  it("is left out of a branch Windows installer, even when the variable is inherited", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await build("win32", false);
+    expect(env).not.toHaveProperty("CHEMDRAFT_REGISTER_APP_PATHS");
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
+  // Windows looks environment names up case-insensitively, so makensis would see any of these.
+  it.each(["chemdraft_register_app_paths", "ChemDraft_Register_App_Paths", "CHEMDRAFT_register_APP_PATHS"])(
+    "removes an inherited %s from a branch Windows build", async (name) => {
+      vi.stubEnv(name, "1");
+      const { env } = await build("win32", false);
+      expect(appPathsNames(env)).toEqual([]);
+    }
+  );
+
+  it("replaces an inherited lowercase copy with the one flag in a stable Windows build", async () => {
+    vi.stubEnv("chemdraft_register_app_paths", "0");
+    const { env } = await build("win32", true);
+    expect(appPathsNames(env)).toEqual(["CHEMDRAFT_REGISTER_APP_PATHS"]);
+    expect(env.CHEMDRAFT_REGISTER_APP_PATHS).toBe("1");
+  });
+
+  // Only a positively identified stable package build registers App Paths. A `bundle` of a branch
+  // `build --no-bundle` with the dev config, or any other command, is not one.
+  const devConfig = JSON.stringify({ identifier: "org.chemdraft.desktop.dev", productName: "ChemDraft (dev)" });
+  it.each([
+    ["bundle", ["bundle", "--bundles", "nsis", "--config", devConfig]],
+    ["dev", ["dev", "--config", devConfig]],
+    ["build --no-bundle", ["build", "--no-bundle", "--config", devConfig]],
+    ["no subcommand", []],
+  ])("is left out of `tauri %s` on a branch", async (_label, cli) => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    vi.stubEnv("chemdraft_register_app_paths", "1");
+    const { env } = await launch(cli, "win32", false);
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
+  it("is left out of a bare `tauri build --bundles nsis` on main (no --package-build)", async () => {
+    identity.branch = "main";
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await launch(["build", "--bundles", "nsis"], "win32", false);
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
+  it("is left out of a bare `tauri build --bundles nsis` on a branch with CHEMDRAFT_STABLE_BUILD=1", async () => {
+    vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+    const { env } = await launch(["build", "--bundles", "nsis"], "win32", true);
+    expect(appPathsNames(env)).toEqual([]);
+  });
+
+  it.each(["main", "release/test"])("is left out of `tauri bundle` on %s, with or without CHEMDRAFT_STABLE_BUILD=1", async (branch) => {
+    identity.branch = branch;
+    for (const stable of [false, true]) {
+      vi.mocked(spawnSync).mockClear();
+      vi.resetModules();
+      vi.stubEnv("CHEMDRAFT_REGISTER_APP_PATHS", "1");
+      const { env } = await launch(["bundle", "--bundles", "nsis", "--config", devConfig], "win32", stable);
+      expect(appPathsNames(env)).toEqual([]);
+    }
   });
 });

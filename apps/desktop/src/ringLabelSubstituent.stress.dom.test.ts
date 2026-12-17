@@ -148,25 +148,48 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     expect(inserted).toEqual(externalWrite.object);
     return inserted;
   }
+  const LABEL_EDIT_REFUSAL = "Label History Test: finish or cancel the label you are typing, then try again.";
+  /** The plugin's insertion, run while the atom-label editor is open: refused at once, nothing written. */
+  async function insertOtherMoleculeRefused() {
+    await expectRefusedWhileTyping(async () => {
+      const seed = insertNativeTemplateMolecule(createPhase4Document(), { x: 550, y: 400 }, "cyclohexane");
+      externalWrite.object = { ...seed.pages[0].objects[0] as MoleculeObject, id: "external_molecule" };
+      externalWrite.pageId = current().pages[0].id;
+      await act(async () => {
+        await Promise.resolve(window.__CHEMDRAFT_AGENT__!.command("plugin.labelHistory.insert")).catch(() => undefined);
+      });
+    });
+  }
+  /** Runs one of the plugin's proposal commands (move, moveMolecule, recolour) and accepts the proposal. */
+  async function acceptExternalProposal(commandId: string) {
+    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command(commandId); });
+    await act(async () => { window.dispatchEvent(new CustomEvent(ANALYSIS_WINDOW_ACTION_EVENT, {
+      detail: { kind: "acceptPluginProposal", proposalId: externalWrite.proposalId }
+    })); });
+  }
+  /** While the atom label is typed, another write is refused at once: the draft, its editor and history stay. */
+  async function expectRefusedWhileTyping(write: () => Promise<void>) {
+    const draft = current();
+    const label = editor()!.value;
+    const undoable = container.querySelector("[data-can-undo]")?.getAttribute("data-can-undo");
+    await write();
+    expect(status()).toBe(LABEL_EDIT_REFUSAL);
+    expect(current()).toEqual(draft);
+    expect(editor()?.value).toBe(label);
+    expect(container.querySelector("[data-can-undo]")?.getAttribute("data-can-undo")).toBe(undoable);
+  }
   async function command(commandId: string) {
     await act(async () => { window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })); });
   }
   async function moveOtherAtom() {
     const before = molecule().atoms[2]!;
-    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command("plugin.labelHistory.move"); });
-    await act(async () => { window.dispatchEvent(new CustomEvent(ANALYSIS_WINDOW_ACTION_EVENT, {
-      detail: { kind: "acceptPluginProposal", proposalId: externalWrite.proposalId }
-    })); });
+    await acceptExternalProposal("plugin.labelHistory.move");
     const moved = molecule().atoms[2]!;
     expect(moved).toMatchObject({ id: before.id, x: before.x + 120, y: before.y + 60 });
-    expect(editor()).not.toBeNull();
     return moved;
   }
   async function moveWholeMolecule() {
-    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command("plugin.labelHistory.moveMolecule"); });
-    await act(async () => { window.dispatchEvent(new CustomEvent(ANALYSIS_WINDOW_ACTION_EVENT, {
-      detail: { kind: "acceptPluginProposal", proposalId: externalWrite.proposalId }
-    })); });
+    await acceptExternalProposal("plugin.labelHistory.moveMolecule");
   }
   function expectFreshDerivedFields(object: MoleculeObject) {
     const smiles = tryNativeSingleBondGraphSmiles(object.atoms, object.bonds);
@@ -293,26 +316,31 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     await mount(); const before = molecule(); await edit(0, "OMe", "Escape");
     expect(molecule()).toEqual(before); check(6, 6); await history(); expect(molecule()).toEqual(before);
   });
-  it.each(["Escape", "Enter"])("%s preserves an external plugin insertion and never records the live draft", async finish => {
+  it.each(["Escape", "Enter"])("%s after a plugin insertion refused mid-draft; issued again, it lands and never records the live draft", async finish => {
     await mount(); const before = molecule();
     await pointer("pointerdown", before.atoms[0]!, container.querySelector(`[data-object-id="${before.id}"]`)!);
     for (const char of "OMe") await key(char);
-    const other = await insertOtherMolecule();
+    await insertOtherMoleculeRefused();
     expect(editor()?.value).toBe("OMe");
     await key(finish);
-    expect(current().pages[0].objects[1]).toEqual(other);
+    expect(editor()).toBeNull();
+    expect(current().pages[0].objects).toHaveLength(1);
+    if (finish === "Enter") expect(molecule().atoms[6]).toMatchObject({ element: "OMe" });
+    else expect(molecule()).toEqual(before);
+    const labelled = molecule();
+    const other = await insertOtherMolecule();
+    expect(molecule()).toEqual(labelled);
+    await history();
+    expect(current().pages[0].objects).toHaveLength(1);
+    expect(molecule()).toEqual(labelled);
     if (finish === "Enter") {
-      expect(molecule().atoms[6]).toMatchObject({ element: "OMe" });
       await history();
-      expect(current().pages[0].objects[1]).toEqual(other);
       expect(status()).toBe("Undid Add OMe substituent");
     }
     expect(molecule()).toEqual(before);
-    await history();
-    expect(current().pages[0].objects).toHaveLength(1);
-    expect(molecule()).toEqual(before);
+    if (finish === "Enter") { await history(true); expect(molecule()).toEqual(labelled); }
     await history(true);
-    expect(molecule()).toEqual(before); // Redo of the plugin entry contains no half-typed OMe.
+    expect(molecule()).toEqual(labelled); // Redo of the plugin entry contains no half-typed OMe.
     expect(current().pages[0].objects[1]).toEqual(other);
   });
   it.each(["Enter", "click"])("an empty draft closed by %s restores the exact atom and adds no entry", async finish => {
@@ -339,7 +367,7 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     await history(); expect(molecule()).toEqual(before); expect(status()).toBe("Undid Edit Atom Label");
     await history(true); expect(molecule()).toEqual(after);
   });
-  it.each(["Escape", "empty", "Enter"])("%s restores imported hydrogen hints, atom flags and molecule data while preserving another commit", async finish => {
+  it.each(["Escape", "empty", "Enter"])("%s restores imported hydrogen hints, atom flags and molecule data; another commit lands after", async finish => {
     const d = ring("benzene"), m = d.pages[0].objects[0] as MoleculeObject;
     const imported: MoleculeObject = {
       ...m, structureFormat: "molfile-v2000",
@@ -355,18 +383,25 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     for (const char of "OMe") await key(char);
     expect(molecule().atoms[0]!.hydrogenCount).toBeUndefined();
     expect(molecule().structureFormat).toBe("smiles");
-    const other = await insertOtherMolecule();
+    // Another commit is refused while the label is typed; it lands once the edit has ended.
+    await insertOtherMoleculeRefused();
     if (finish === "empty") await input(editor()!, "");
     await key(finish === "Escape" ? "Escape" : "Enter");
+    expect(editor()).toBeNull();
+    const other = await insertOtherMolecule();
     if (finish === "Enter") {
       expect(molecule().atoms[6]).toMatchObject({ element: "OMe" });
+      await history(); expect(current().pages[0].objects).toHaveLength(1);
       await history();
+    } else {
+      expect(molecule()).toEqual(before);
+      await history(); expect(current().pages[0].objects).toHaveLength(1);
     }
     expect(molecule()).toEqual(before);
-    expect(current().pages[0].objects[1]).toEqual(other);
-    await history(); expect(molecule()).toEqual(before);
-    expect(current().pages[0].objects).toHaveLength(1);
-    await history(true); expect(molecule()).toEqual(before);
+    expect(molecule().atoms[0]!.hydrogenCount).toBe(1);
+    await command("edit.undo"); expect(status()).toBe("Nothing to undo");
+    if (finish === "Enter") await history(true);
+    await history(true);
     expect(current().pages[0].objects[1]).toEqual(other);
   });
   it.each(["Escape", "empty", "same-label"])("%s restores the baseline; ordinary retyped C then commits as literal", async finish => {
@@ -397,86 +432,82 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     expect(molecule()).toEqual(before);
     await command("edit.undo"); expect(status()).toBe("Nothing to undo");
   });
-  it.each(["Escape", "Enter"])("%s keeps a mid-edit move on the same molecule with fresh derived data and clean history", async finish => {
+  it.each(["Escape", "Enter"])("%s after a move of the same molecule refused mid-draft; accepted after, it lands with fresh derived data and clean history", async finish => {
     await mount(); const before = molecule();
     await pointer("pointerdown", before.atoms[0]!, container.querySelector(`[data-object-id="${before.id}"]`)!);
     for (const char of "OMe") await key(char);
-    const moved = await moveOtherAtom();
-    // A further key must not claim the move as part of the preview's rollback.
+    await expectRefusedWhileTyping(() => acceptExternalProposal("plugin.labelHistory.move"));
     await input(editor()!, "OM"); await key("e");
     await key(finish);
     expect(editor()).toBeNull();
+    const labelled = molecule();
+    if (finish === "Enter") {
+      expect(labelled.atoms).toHaveLength(7); expect(labelled.bonds).toHaveLength(7);
+      expect(labelled.atoms[6]).toMatchObject({ element: "OMe", labelLiteral: true });
+    } else expect(labelled).toEqual(before);
+    // Proposed and accepted once the edit has ended, the move lands on the committed molecule.
+    const moved = await moveOtherAtom();
     const result = molecule();
-    expect(result.atoms[2]).toEqual(moved);
+    expect(result.atoms.filter((_, index) => index !== 2)).toEqual(labelled.atoms.filter((_, index) => index !== 2));
     expect(result.width).toBeGreaterThan(before.width);
     expectFreshDerivedFields(result);
-    if (finish === "Enter") {
-      expect(result.atoms).toHaveLength(7); expect(result.bonds).toHaveLength(7);
-      expect(result.atoms[6]).toMatchObject({ element: "OMe", labelLiteral: true });
-      await history();
-      expect(molecule().atoms[2]).toEqual(moved);
-      expect(molecule().atoms).toHaveLength(6);
-      expectFreshDerivedFields(molecule());
-    } else {
-      expect(result.atoms).toHaveLength(6); expect(result.bonds).toEqual(before.bonds);
-      expect(result.atoms[0]).toEqual(before.atoms[0]);
-    }
-    await history(); expect(molecule()).toEqual(before);
+    await history(); expect(molecule()).toEqual(labelled);
+    if (finish === "Enter") { await history(); expect(molecule()).toEqual(before); }
+    await command("edit.undo"); expect(status()).toBe("Nothing to undo");
+    if (finish === "Enter") { await history(true); expect(molecule()).toEqual(labelled); }
     await history(true);
     expect(molecule().atoms[2]).toEqual(moved);
-    expect(molecule().atoms[0]).toEqual(before.atoms[0]);
+    expect(molecule()).toEqual(result);
     expectFreshDerivedFields(molecule());
-    if (finish === "Enter") {
-      await history(true); expect(molecule()).toEqual(result);
-    }
   });
   it("Undo during a live draft and its Redo never revive the half-typed label", async () => {
     await mount(); const before = molecule();
+    // The entry Undo takes back is a plugin insertion made before the label editor opened: one made
+    // while it is open is refused.
+    const other = await insertOtherMolecule();
     await pointer("pointerdown", before.atoms[0]!, container.querySelector(`[data-object-id="${before.id}"]`)!);
     for (const char of "OMe") await key(char);
-    const other = await insertOtherMolecule();
+    await insertOtherMoleculeRefused();
     await command("edit.undo:forceDocumentHistory");
     expect(editor()).toBeNull(); expect(molecule()).toEqual(before);
     expect(current().pages[0].objects).toHaveLength(1);
     await history(true); expect(molecule()).toEqual(before);
     expect(current().pages[0].objects[1]).toEqual(other);
   });
-  it.each(["Escape", "Enter"])("%s keeps every atom at its mid-edit whole-molecule move", async finish => {
+  it.each(["Escape", "Enter"])("%s after a whole-molecule move refused mid-draft; accepted after, every atom moves", async finish => {
     await mount(); const before = molecule();
     await pointer("pointerdown", before.atoms[0]!, container.querySelector(`[data-object-id="${before.id}"]`)!);
     for (const char of "OMe") await key(char);
-    await moveWholeMolecule();
-    expect(editor()).not.toBeNull();
-    const moved = molecule();
-    for (const [i, atom] of before.atoms.entries()) {
-      expect(moved.atoms[i]).toMatchObject({
-        id: atom.id, x: atom.x + externalMoleculeMove.x, y: atom.y + externalMoleculeMove.y
-      });
-    }
+    await expectRefusedWhileTyping(() => moveWholeMolecule());
     await key(finish);
     expect(editor()).toBeNull();
-    const result = molecule();
-    for (const [i, atom] of before.atoms.entries()) {
-      expect(result.atoms[i]).toEqual({ ...atom, x: moved.atoms[i]!.x, y: moved.atoms[i]!.y });
-    }
-    expectFreshDerivedFields(result);
+    const labelled = molecule();
     if (finish === "Enter") {
       check(7, 7);
-      const substituent = result.atoms[6]!;
+      const substituent = labelled.atoms[6]!;
       expect(substituent).toMatchObject({ element: "OMe", labelLiteral: true });
-      expect(result.bonds[6]).toMatchObject({ fromAtomId: before.atoms[0]!.id, toAtomId: substituent.id });
-      expect(Math.hypot(substituent.x - moved.atoms[0]!.x, substituent.y - moved.atoms[0]!.y))
-        .toBeCloseTo(nativeDrawingStyleFromObjectStyle(result.style).bondLengthPx);
+      expect(labelled.bonds[6]).toMatchObject({ fromAtomId: before.atoms[0]!.id, toAtomId: substituent.id });
+      expect(Math.hypot(substituent.x - labelled.atoms[0]!.x, substituent.y - labelled.atoms[0]!.y))
+        .toBeCloseTo(nativeDrawingStyleFromObjectStyle(labelled.style).bondLengthPx);
+    } else { check(6, 6); expect(labelled).toEqual(before); }
+    // Proposed and accepted once the edit has ended, the move carries every atom, the substituent too.
+    await moveWholeMolecule();
+    const result = molecule();
+    for (const [i, atom] of labelled.atoms.entries()) {
+      expect(result.atoms[i]).toEqual({ ...atom, x: atom.x + externalMoleculeMove.x, y: atom.y + externalMoleculeMove.y });
+    }
+    expect(result.bonds).toEqual(labelled.bonds);
+    expectFreshDerivedFields(result);
+    await history(); expect(molecule()).toEqual(labelled);
+    if (finish === "Enter") {
       await history();
       expect(status()).toBe("Undid Add OMe substituent");
-      expect(molecule().atoms).toEqual(result.atoms.slice(0, 6));
+      expect(molecule()).toEqual(before);
       expectFreshDerivedFields(molecule());
-    } else check(6, 6);
-    await history(); expect(molecule()).toEqual(before);
-    await history(true);
-    expect(molecule().atoms).toEqual(result.atoms.slice(0, 6));
-    expectFreshDerivedFields(molecule());
-    if (finish === "Enter") { await history(true); expect(molecule()).toEqual(result); }
+    }
+    await command("edit.undo"); expect(status()).toBe("Nothing to undo");
+    if (finish === "Enter") { await history(true); expect(molecule()).toEqual(labelled); }
+    await history(true); expect(molecule()).toEqual(result);
   });
   it("previews the same attachment without adding draft atoms to history", async () => {
     await mount(); const source = molecule().atoms[0]!;
@@ -728,18 +759,16 @@ describe.each(["macos", "windows"] as const)("ring label commits (%s)", platform
     expect(molecule()).toEqual(split);
   });
 
-  it("Escape after another atom is recoloured keeps the recolour and clean Undo/Redo", async () => {
+  it("Escape after a recolour refused mid-draft; accepted after, the recolour lands with clean Undo/Redo", async () => {
     await mount(); const before = molecule();
     await pointer("pointerdown", before.atoms[0]!, container.querySelector(`[data-object-id="${before.id}"]`)!);
     for (const char of "OMe") await key(char);
-    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command("plugin.labelHistory.recolour"); });
-    await act(async () => { window.dispatchEvent(new CustomEvent(ANALYSIS_WINDOW_ACTION_EVENT, {
-      detail: { kind: "acceptPluginProposal", proposalId: externalWrite.proposalId }
-    })); });
-    expect(editor()).not.toBeNull();
+    await expectRefusedWhileTyping(() => acceptExternalProposal("plugin.labelHistory.recolour"));
     await input(editor()!, "OM"); await key("e");
     await key("Escape");
     expect(editor()).toBeNull();
+    expect(molecule()).toEqual(before);
+    await acceptExternalProposal("plugin.labelHistory.recolour");
     expect(molecule().atoms).toEqual(before.atoms); expect(molecule().bonds).toEqual(before.bonds);
     expect(molecule().style.atomLabelColors).toEqual({ [before.atoms[2]!.id]: "#b3261e" });
     expectFreshDerivedFields(molecule());

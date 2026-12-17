@@ -5,8 +5,8 @@
 import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createEmptyDocument, moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import { createSmilesMolecule, moleculeSmiles, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
+import { applyPatch, createEmptyDocument, moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { createSmilesMolecule, moleculeSmiles, normalizeNativeMoleculeGeometry, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
 import * as ocl from "@chemdraft/ocl-adapter";
 import { generateSmiles2DMolfile } from "@chemdraft/rdkit-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
@@ -17,6 +17,7 @@ import { CLEAN_UP_STEREO_LOAD_TIMEOUT_MS, cleanUpSkipStatus, loadCleanUpStereoRe
 import * as cleanupStereo from "./cleanUpStereoGuard";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { deferred } from "./testSupport/deferred";
+import { setNativePromptProvider } from "./nativePrompt";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
@@ -299,6 +300,141 @@ describe("Clean Up 2D stereo guard in the window", () => {
     } finally {
       vi.useRealTimers();
       await act(async () => { checker.resolve(ocl); await load; });
+    }
+  }, 20_000);
+
+  // RDKit held at the Clean Up's first wait, so each Clean Up below is still waiting when the next action lands.
+  function holdRdkitWait() {
+    const gate = deferred<void>();
+    const wait = cleanupStereo.waitForCleanUpStereoEngine;
+    const spy = vi.spyOn(cleanupStereo, "waitForCleanUpStereoEngine").mockImplementation((load, engine, timeoutMs) =>
+      engine === "RDKit" ? gate.promise.then(() => wait(load, engine, timeoutMs)) : wait(load, engine, timeoutMs));
+    return { release: () => gate.resolve(), rdkitWaits: () => spy.mock.calls.filter(([, engine]) => engine === "RDKit").length };
+  }
+  /** Every status-line text shown from now on. */
+  function recordStatuses() {
+    const seen: (string | null | undefined)[] = [status()];
+    const observer = new MutationObserver(() => { if (seen.at(-1) !== status()) seen.push(status()); });
+    observer.observe(container, { subtree: true, childList: true, characterData: true });
+    return { seen, stop: () => observer.disconnect() };
+  }
+
+  it("lets a second Clean Up started while the first waits for RDKit report its own status", async () => {
+    const document = createEmptyDocument();
+    const drawn = scuff(molecule(document, "CCO", 220));
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = current();
+    const held = holdRdkitWait();
+    const statuses = recordStatuses();
+    try {
+      await cleanUp();
+      await cleanUp();
+      expect(held.rdkitWaits()).toBe(2);
+      expect(status()).toBe("Cleaning up selected structure…");
+      expect(current()).toBe(before);
+      await act(async () => held.release());
+      await vi.waitFor(() => expect(status()).toBe("Cleaned up selected structure"), { timeout: 10_000 });
+      await act(async () => {});
+      expect(status()).toBe("Cleaned up selected structure");
+      expect(statuses.seen).not.toContain("Clean up canceled because the document changed");
+      expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
+      await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.undo" } })));
+      expect(current()).toEqual(before);
+      expect(canUndo()).toBe("false");
+    } finally {
+      statuses.stop();
+      held.release();
+    }
+  }, 20_000);
+
+  it("still reports canceled when the user edits the document while Clean Up waits for RDKit", async () => {
+    const document = createEmptyDocument();
+    const drawn = scuff(molecule(document, "CCO", 220));
+    const ordinary = ordinaryMolecule(document);
+    document.pages[0]!.objects.push(drawn, ordinary);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id, ordinary.id] };
+    await render(document);
+    const before = current();
+    const held = holdRdkitWait();
+    try {
+      await cleanUp();
+      expect(held.rdkitWaits()).toBe(1);
+      expect(status()).toBe("Cleaning up selected structures…");
+      await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "layout.alignTop" } })));
+      const edited = current();
+      expect(edited).not.toBe(before);
+      await act(async () => held.release());
+      await vi.waitFor(() => expect(status()).toBe("Clean up canceled because the document changed"), { timeout: 10_000 });
+      expect(current()).toBe(edited);
+    } finally {
+      held.release();
+    }
+  }, 20_000);
+
+  // A 20 px page and a shrunken ring: the cleaned ring needs the page enlarged, so Clean Up asks first.
+  function ringNeedingLargerPage() {
+    let document = workflow.insertNativeTemplateMolecule(workflow.setDocumentCustomPageSize(createEmptyDocument(),
+      { width: 20, height: 20, unit: "css-px" }), { x: 10, y: 10 }, "cyclohexane");
+    const ring = document.pages[0]!.objects[0] as MoleculeObject;
+    document = applyPatch(document, { op: "updateObject", objectId: ring.id, changes: normalizeNativeMoleculeGeometry({ ...ring,
+      atoms: ring.atoms.map(atom => ({ ...atom, x: 100 + atom.x * 0.2, y: 100 + atom.y * 0.2 })) }) });
+    return { ...document, selection: { pageId: document.pages[0]!.id, objectIds: [ring.id] } };
+  }
+
+  it("lets a Clean Up repeated while the page-size question is open say so, and the answer applies the first run", async () => {
+    const answer = deferred<string>();
+    const prompt = vi.fn(() => answer.promise);
+    const restorePrompt = setNativePromptProvider(prompt);
+    try {
+      await render(ringNeedingLargerPage());
+      const before = current();
+      await cleanUp();
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce(), { timeout: 10_000 });
+      expect(current()).toBe(before);
+      await cleanUp();
+      await act(async () => {});
+      expect(status()).toBe("Finish the page size question before editing.");
+      expect(prompt).toHaveBeenCalledOnce();
+      await act(async () => answer.resolve("enlarge"));
+      await vi.waitFor(() => expect(current()).not.toBe(before), { timeout: 10_000 });
+      expect(current().pages[0]!.width).toBeGreaterThan(20);
+      expect(objects()[0]!.atoms).not.toEqual((before.pages[0]!.objects[0] as MoleculeObject).atoms);
+      expect(canUndo()).toBe("true");
+    } finally {
+      answer.resolve("keep");
+      restorePrompt();
+    }
+  }, 20_000);
+
+  it("keeps a Clean Up superseded by a repeat with nothing selected silent and uncommitted", async () => {
+    const prompt = vi.fn(async () => "enlarge");
+    const restorePrompt = setNativePromptProvider(prompt);
+    const held = holdRdkitWait();
+    try {
+      await render(ringNeedingLargerPage());
+      await cleanUp();
+      expect(held.rdkitWaits()).toBe(1);
+      expect(status()).toBe("Cleaning up selected structure…");
+      await act(async () => getAssistantHistoryPort().select("initial", [], "Deselect"));
+      const deselected = current();
+      expect(deselected.selection.objectIds).toEqual([]);
+      await cleanUp();
+      expect(status()).toBe("No selected structure to clean up");
+      const statuses = recordStatuses();
+      try {
+        await act(async () => held.release());
+        await act(async () => {});
+        await act(async () => {});
+        expect(prompt).not.toHaveBeenCalled();
+        expect(current()).toBe(deselected);
+        expect(current().pages[0]!.width).toBe(20);
+        expect(statuses.seen).toEqual(["No selected structure to clean up"]);
+      } finally { statuses.stop(); }
+    } finally {
+      held.release();
+      restorePrompt();
     }
   }, 20_000);
 

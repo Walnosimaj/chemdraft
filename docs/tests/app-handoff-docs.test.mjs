@@ -6,7 +6,7 @@ const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), '
 
 test('release plan retains the release-tool heading and whole section', () => {
   const plan = read('docs/plans/PLANS.md');
-  const section = plan.match(/## ChemDraft 1\.2\.4 \(branch `release\/1\.2\.4`\)\n[\s\S]*?(?=\n# )/);
+  const section = plan.match(/## ChemDraft 1\.2\.5 \(branch `release\/1\.2\.5`\)\n[\s\S]*?(?=\n# )/);
   assert.ok(section);
   assert.match(section[0], /### What the moves must not change[\s\S]*manual-stress-checklist\.md/);
   const handoff = plan.indexOf('## App handoff / Crystal Builder');

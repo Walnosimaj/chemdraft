@@ -4,7 +4,7 @@ import {
   PluginApiVersion, type PluginCommandContext, type PluginPermission, type PluginRequestResult, type PluginToolCallResult,
   type PluginToolDefinition, type PluginToolHandler
 } from "@chemdraft/plugin-api";
-import { PluginHost } from "@chemdraft/plugin-host";
+import { LABEL_EDIT_WRITE_REFUSAL_REASON, PluginHost } from "@chemdraft/plugin-host";
 import { compatibilityTools } from "../../assistant/compatibilityToolCatalog";
 import { listAssistantTools } from "../../assistant/assistantTools";
 import { testContext } from "../../assistant/tools/testContext";
@@ -45,8 +45,11 @@ function fixture(confirmPageSpace?: (signal: AbortSignal) => Promise<"enlarge" |
   let active = "a";
   const docs = new Map(["a", "b"].map(key => [key, createEmptyDocument({ title: key })]));
   const verify = vi.fn(async (_before: ChemDraftDocument, draft: ChemDraftDocument) => draft);
+  /** The desktop's atom-label editor: open, every write is refused at once (`PluginHost.admitDocumentWrite`). */
+  const labelEdit = { open: false };
   const host = new PluginHost({
     toolSessions: controller,
+    atomLabelEditBlocksWrite: () => labelEdit.open,
     requestPageSpace: confirmPageSpace && { plan: planRequestPageFit, confirm: confirmPageSpace },
     getActiveDocumentKey: () => active, getActiveDocument: () => docs.get(active),
     captureRequestDocument: () => {
@@ -75,14 +78,41 @@ function fixture(confirmPageSpace?: (signal: AbortSignal) => Promise<"enlarge" |
     const { requestId } = unwrap(await ctx.requests!.begin({ label: "Test tools" }));
     const openSession = async (definitions: PluginToolDefinition[], hostTools?: string[]) => {
       const result = unwrap(await ctx.toolSessions!.open({ requestId, definitions, ...(hostTools && { hostTools }) }));
-      const owner = openings.mock.calls.find(([binding]) => binding.requestId === requestId)![0].owner;
-      return { ...result, owner, call: (name: string, input: unknown = {}) => controller.call(owner, result.sessionId, name, input) };
+      const binding = openings.mock.calls.find(([candidate]) => candidate.requestId === requestId)![0];
+      const owner = binding.owner;
+      return { ...result, owner, binding, call: (name: string, input: unknown = {}) => controller.call(owner, result.sessionId, name, input) };
     };
     return { ctx, requestId, openSession, end: () => ctx.requests!.end({ requestId }),
       finish: async () => { finish.resolve(); await invocation; } };
   }
-  return { controller, channels, close, open, start, host, docs, verify, mcp, switchTo: (id: string) => { active = id; } };
+  return { controller, channels, close, open, start, host, docs, verify, mcp, labelEdit, switchTo: (id: string) => { active = id; } };
 }
+
+describe("a writing host tool while the user types an atom label", () => {
+  it("is refused up front with the typed refusal, before it reads or plans; called again after the edit, it lands", async () => {
+    const f = fixture();
+    const request = await f.start("labeler");
+    try {
+      const session = await request.openSession([], ["insert_text"]);
+      const before = f.docs.get("a");
+      const invoke = vi.spyOn(session.binding, "invoke");
+      f.labelEdit.open = true;
+      const refused = await f.mcp(session.sessionId, "tools/call", { name: "insert_text", arguments: { text: "Note" } });
+      expect(refused).toEqual({ error: { code: -32000,
+        message: "labeler: finish or cancel the label you are typing, then try again.",
+        data: { code: "busy", reason: LABEL_EDIT_WRITE_REFUSAL_REASON } } });
+      // The tool never ran: nothing read the request document, planned or verified.
+      expect(invoke).not.toHaveBeenCalled();
+      expect(f.verify).not.toHaveBeenCalled();
+      expect(f.docs.get("a")).toBe(before);
+
+      f.labelEdit.open = false; // Enter or Escape
+      const landed = await f.mcp(session.sessionId, "tools/call", { name: "insert_text", arguments: { text: "Note" } });
+      expect("result" in landed && (landed.result as { isError?: boolean }).isError, JSON.stringify(landed)).not.toBe(true);
+      expect(f.docs.get("a")!.pages[0]!.objects).toHaveLength(1);
+    } finally { await request.finish(); }
+  });
+});
 
 describe("request tool sessions", () => {
   it("returns the legacy move_objects decline over MCP when the page question times out", async () => {

@@ -66,7 +66,16 @@ describe("classifyDroppedFile", () => {
     // Refusals describe a file by its extension, never by the program that writes it.
     expect(classifyDroppedFile("poster.ai")).toEqual({ kind: "refused",
       reason: ".ai files can't be placed as pictures; export it as PNG or SVG first." });
-    for (const name of ["a.cdxml", "a.chemdraft", "a.cdx", "a.mol", "a.sdf", "a.rxn", "a.smi", "noextension", ".png"]) {
+    for (const name of ["benzene.mol", "BENZENE.MOL", "C:\\data\\benzene.mol"]) {
+      expect(classifyDroppedFile(name), name).toEqual({ kind: "refused",
+        reason: "MOL files can't be opened yet; open it in a text editor, copy all of it, and paste it onto the page." });
+    }
+    for (const name of ["set.sdf", "set.sd", "SET.SDF"]) {
+      expect(classifyDroppedFile(name), name).toEqual({ kind: "refused",
+        reason: "SDF files can't be opened yet; open it in a text editor and paste one structure at a time onto the page." });
+    }
+    for (const name of ["drawing.cdxml", "drawing.chemdraft"]) expect(classifyDroppedFile(name), name).toEqual({ kind: "document" });
+    for (const name of ["a.cdxml", "a.chemdraft", "a.cdx", "a.rxn", "a.smi", "noextension", ".png"]) {
       expect(classifyDroppedFile(name).kind, name).toBe("document");
     }
   });
@@ -434,8 +443,8 @@ describe("handleDroppedFiles", () => {
 
   it("never leaves the drop tab on Reading, for a refusal at commit, a refusal at drop time or pictures only", async () => {
     for (const [insert, refusedNow, files] of [
-      ["refuse", undefined, ["one.png", "a.mol"]],
-      ["ok", "finish editing the text first.", ["one.png", "a.mol"]],
+      ["refuse", undefined, ["one.png", "a.cdxml"]],
+      ["ok", "finish editing the text first.", ["one.png", "a.cdxml"]],
       ["ok", undefined, ["one.png", "two.png"]]
     ] as const) {
       const dropTab: string[] = [];
@@ -452,22 +461,22 @@ describe("handleDroppedFiles", () => {
 
   it("reports a refused insertion and still opens the documents", async () => {
     const { calls, handler } = harness("refuse");
-    await handleDroppedFiles([file("one.png"), file("a.mol")], handler);
-    expect(calls.opened).toEqual([["a.mol"]]);
+    await handleDroppedFiles([file("one.png"), file("a.cdxml")], handler);
+    expect(calls.opened).toEqual([["a.cdxml"]]);
     expect(calls.status.at(-1)).toBe("\"one.png\" was not inserted: the document tab changed during the read; try the drop again; Opened 1 document");
   });
 
   it("names every picture a refused insertion leaves out, beside the documents of a mixed drop", async () => {
     const { calls, handler } = harness("refuse");
-    await handleDroppedFiles([file("a.mol"), file("/in/a.png"), file("b.png"), file("bad.bmp"), file("c.png"), file("b.cdxml")], handler);
-    expect(calls.opened).toEqual([["a.mol", "b.cdxml"]]);
+    await handleDroppedFiles([file("a.cdxml"), file("/in/a.png"), file("b.png"), file("bad.bmp"), file("c.png"), file("b.cdxml")], handler);
+    expect(calls.opened).toEqual([["a.cdxml", "b.cdxml"]]);
     expect(calls.status.at(-1)).toBe([
       "\"a.png\", \"b.png\" and \"c.png\" were not inserted: the document tab changed during the read; try the drop again",
       "Couldn't drop \"bad.bmp\": BMP and TIFF pictures can't be dropped yet; save it as PNG or JPEG first",
       "Opened 1 document"
     ].join("; "));
     const two = harness("refuse");
-    await handleDroppedFiles([file("a.png"), file("b.png"), file("d.mol")], two.handler);
+    await handleDroppedFiles([file("a.png"), file("b.png"), file("d.cdxml")], two.handler);
     expect(two.calls.status.at(-1)).toBe("\"a.png\" and \"b.png\" were not inserted: the document tab changed during the read; try the drop again; Opened 1 document");
   });
 
@@ -501,7 +510,7 @@ describe("handleDroppedFiles", () => {
   it("tells a guard refusal at drop time, before reading anything, and still opens the documents", async () => {
     const { calls, handler } = harness();
     const source = memorySource("one.png", pngBytes());
-    await handleDroppedFiles([file("one.png"), file("a.mol")], { ...handler, imageSource: () => source,
+    await handleDroppedFiles([file("one.png"), file("a.cdxml")], { ...handler, imageSource: () => source,
       insertRefusal: () => "finish editing the text first." });
     expect(source.reads).toBe(0);
     expect(calls.inserted).toEqual([]);
@@ -510,7 +519,7 @@ describe("handleDroppedFiles", () => {
 
   it("names the dropped picture files in a refusal at drop time, by their base names", async () => {
     const { calls, handler } = harness();
-    await handleDroppedFiles([file("C:\\in\\one.png"), file("a.mol"), file("/in/two.svg")], { ...handler,
+    await handleDroppedFiles([file("C:\\in\\one.png"), file("a.cdxml"), file("/in/two.svg")], { ...handler,
       insertRefusal: () => "finish editing the text first." });
     expect(calls.status.at(-1)).toBe("\"one.png\" and \"two.svg\" were not inserted: finish editing the text first; Opened 1 document");
   });
@@ -625,7 +634,8 @@ describe("formatImageDropStatus", () => {
 
 describe("splitDrop", () => {
   it("keeps drop order within each group", () => {
-    expect(splitDrop(["b.png", "a.cdx", "c.svg", "d.heic"], name => name))
-      .toEqual({ images: ["b.png", "c.svg"], documents: ["a.cdx"], refusals: [{ name: "d.heic", reason: "HEIC/HEIF pictures can't be dropped yet; save it as PNG or JPEG first." }] });
+    expect(splitDrop(["b.png", "a.cdx", "c.svg", "d.heic", "e.mol"], name => name))
+      .toEqual({ images: ["b.png", "c.svg"], documents: ["a.cdx"], refusals: [{ name: "d.heic", reason: "HEIC/HEIF pictures can't be dropped yet; save it as PNG or JPEG first." },
+        { name: "e.mol", reason: "MOL files can't be opened yet; open it in a text editor, copy all of it, and paste it onto the page." }] });
   });
 });
