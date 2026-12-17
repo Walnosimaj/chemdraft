@@ -175,12 +175,6 @@ to touch, and updates only from its own GitHub releases, checked against a SHA-2
   <br><sub>Predicted ¹H NMR from the optional NMR plugin: shift estimates with first-order multiplets, assigned to drawn atoms. Predicted, not measured.</sub>
 </p>
 
-**AI assistant.** ChemDraft 1.2.5 contains the host side of an in-app assistant: a plugin can run a
-local Claude Code or Codex session that reads your document and places results on the page through
-ChemDraft's own tools, with one undo step per request. The assistant plugin itself is developed and
-distributed separately; it is not part of this open-source repository and is not in the built-in
-plugin list.
-
 **Vibe code your own plugin.** **Plugins ▸ Vibe Code Your Own Plugin…** saves a starter brief you
 hand to a coding assistant. It explains the plugin interface and walks the assistant through
 building, packaging and testing. Install the result with **Plugins ▸ Add or Remove Plugins… ▸ Add
