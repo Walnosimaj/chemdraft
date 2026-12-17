@@ -3,6 +3,11 @@ export const findMacAsset = (assets, architecture) => {
   return assets.find(({ name }) => typeof name === "string" && /\.dmg$/i.test(name) && pattern.test(name));
 };
 
+export const findWindowsInstaller = (assets) => {
+  const setups = assets.filter(({ name }) => typeof name === "string" && name.endsWith("-setup.exe") && !/allusers/i.test(name));
+  return setups.find(({ name }) => name.includes("x64")) || setups[0];
+};
+
 export const findLinuxAppImage = (assets) => assets.find(({ name }) => typeof name === "string" && name.endsWith("_amd64.AppImage"));
 
 export const findLinuxDeb = (assets) => assets.find(({ name }) => typeof name === "string" && name.endsWith("_amd64.deb"));
@@ -31,10 +36,7 @@ if (typeof document !== "undefined") (() => {
     {
       link: document.querySelector("#download-windows"),
       meta: document.querySelector("#release-meta-windows"),
-      find: (assets) => {
-        const setups = assets.filter(({ name }) => typeof name === "string" && name.endsWith("-setup.exe"));
-        return setups.find(({ name }) => name.includes("x64")) || setups[0];
-      },
+      find: findWindowsInstaller,
     },
     {
       link: document.querySelector("#download-linux"),

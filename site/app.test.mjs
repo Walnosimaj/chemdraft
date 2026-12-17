@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findMacAsset, findLinuxAppImage, findLinuxDeb, appleGlyphFor } from "./app.js";
+import { findMacAsset, findWindowsInstaller, findLinuxAppImage, findLinuxDeb, appleGlyphFor } from "./app.js";
 
 test("Mac assets match only their architecture", () => {
   const arm = { name: "ChemDraft_1.0_AARCH64.dmg" };
@@ -134,4 +134,54 @@ test("Linux option shows both links, and hides when the release has no Linux fil
 test("Apple glyph falls back to the emoji off Apple platforms", () => {
   for (const p of ["MacIntel", "macOS", "iPhone", "iPad"]) assert.equal(appleGlyphFor(p), "\uF8FF");
   for (const p of ["Win32", "Windows", "Linux x86_64", "Android", ""]) assert.equal(appleGlyphFor(p), "\u{1F34E}");
+});
+
+const windowsNames = [
+  "ChemDraft_1.2.4_x64-allusers-offline-setup.exe",
+  "ChemDraft_1.2.4_x64-allusers-setup.exe",
+  "ChemDraft_1.2.4_x64-setup.exe",
+];
+const windowsAssets = windowsNames.flatMap((name, index) => [
+  { name, browser_download_url: `https://example.test/${name}`, size: [377000000, 79000000, 78643200][index] },
+  { name: `${name}.sig` },
+  { name: `${name}.build.json` },
+]);
+
+test("Windows installer selection excludes all-users files", () => {
+  assert.equal(findWindowsInstaller(windowsAssets)?.name, windowsNames[2]);
+  assert.equal(findWindowsInstaller([{ name: "app_x64-AllUsers-setup.exe" }]), undefined);
+  assert.equal(findWindowsInstaller([{ name: "app-arm-setup.exe" }])?.name, "app-arm-setup.exe");
+});
+
+async function runWindowsPage(assets, tag) {
+  class Element { hidden = false; textContent = ""; }
+  class Anchor extends Element { href = "fallback"; option = new Element(); closest() { return this.option; } }
+  globalThis.HTMLElement = Element;
+  globalThis.HTMLAnchorElement = Anchor;
+  const elements = { "#download-windows": new Anchor(), "#release-meta-windows": new Element() };
+  globalThis.document = { querySelector: (selector) => elements[selector] };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ tag_name: "v1.2.4", assets }) });
+  try {
+    await import(`./app.js?${tag}`);
+    await new Promise((resolve) => setImmediate(resolve));
+    return elements;
+  } finally {
+    delete globalThis.document;
+    delete globalThis.fetch;
+    delete globalThis.HTMLElement;
+    delete globalThis.HTMLAnchorElement;
+  }
+}
+
+test("Windows download uses the per-user installer and its size", async () => {
+  const elements = await runWindowsPage(windowsAssets, "windows-per-user");
+  assert.equal(elements["#download-windows"].href, `https://example.test/${windowsNames[2]}`);
+  assert.equal(elements["#release-meta-windows"].textContent, "v1.2.4 · 75 MB");
+});
+
+test("Windows download keeps its fallback when only all-users installers exist", async () => {
+  const elements = await runWindowsPage(windowsAssets.slice(0, 6), "windows-all-users-only");
+  assert.equal(elements["#download-windows"].href, "fallback");
+  assert.equal(elements["#download-windows"].option.hidden, false);
+  assert.equal(elements["#release-meta-windows"].textContent, "");
 });
