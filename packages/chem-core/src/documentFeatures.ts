@@ -1,11 +1,18 @@
 import { z } from "zod";
 import type { ChemDraftDocument } from "./schemas";
 import { nativeFieldPatternValues } from "./nativeFieldPatterns";
-import { compareNativeVersions, isNativeRecord, nativeExtensionTarget, ownNativeValue } from "./nativeCompatibilityState";
+import { compareNativeVersions, isNativeRecord, nativeExtensionTarget, NativeDocumentHeaderKeys, ownNativeValue } from "./nativeCompatibilityState";
 
 export const NativeDocumentBaselineAppVersion = "1.1.1";
 export const NativeDocumentFormatVersion = "1.2.0";
-export const NativeDocumentReaderVersion = "1.2.3";
+export const NativeDocumentReaderVersion = "1.2.5";
+/**
+ * The forward-read gate: a file whose minAppVersion is above this gets the forward reader
+ * (declared display-only fields preserved, future enum values degraded). It stays at the 1.2.4
+ * reader's threshold, independent of the advertised reader version, so every file the 1.2.4
+ * reader opened opens the same way.
+ */
+export const NativeDocumentForwardReadVersion = "1.2.3";
 
 export interface NativeDocumentFeatureVersion {
   introducedIn: string;
@@ -31,6 +38,8 @@ export interface NativeDocumentFeatureVersion {
 export const NativeDocumentFeatureVersions: Readonly<Record<string, NativeDocumentFeatureVersion>> = {
   "field:pages.*.objects.*[type=molecule].atoms.*.schemeAbbreviation": { introducedIn: "1.2.0", kind: "feature", ignorable: false },
   'value:pages.*.objects.*[type=molecule].atoms.*.schemeAbbreviation="NaOH"': { introducedIn: "1.2.0", kind: "feature", ignorable: false },
+  // A typed acylium; chemistry, never ignorable.
+  "field:pages.*.objects.*[type=molecule].atoms.*.labelAsGroup": { introducedIn: "1.2.5", kind: "feature", ignorable: false },
   "field:formatVersion": { introducedIn: "1.2.0", kind: "envelope", ignorable: false },
   "field:minAppVersion": { introducedIn: "1.2.0", kind: "envelope", ignorable: false },
   "field:ignorableFields": { introducedIn: "1.2.0", kind: "envelope", ignorable: false },
@@ -186,7 +195,13 @@ export function minimumAppVersionForDocument(document: ChemDraftDocument): strin
     const compatibility = { ...document.compatibility };
     delete compatibility.nativeExtensions;
     const activeModel = { ...document, compatibility };
-    if (extensions.some((extension) => nativeExtensionTarget(activeModel, extension))) {
+    // Root header entries are never restored (restoreNativeExtensions drops them), so they never
+    // raise the version either.
+    const restorable = extensions.filter((extension) => {
+      const [first] = extension.path;
+      return typeof first !== "string" || !NativeDocumentHeaderKeys.includes(first);
+    });
+    if (restorable.some((extension) => nativeExtensionTarget(activeModel, extension))) {
       const sourceMinimum = document.minAppVersion && compareNativeVersions(document.minAppVersion, NativeDocumentBaselineAppVersion) > 0
         ? document.minAppVersion : document.formatVersion ?? NativeDocumentFormatVersion;
       if (compareNativeVersions(sourceMinimum, minimum) > 0) minimum = sourceMinimum;

@@ -1,7 +1,7 @@
 /**
  * Which dropped files are pictures. The extension only decides which files are read as pictures;
  * what a picture actually is comes from its bytes (export-engine `svgSafety/imageSniff.ts`). Everything else keeps the
- * document-open path exactly as before, so a dropped .cdxml, .chemdraft, .cdx or .mol still opens.
+ * document-open path exactly as before, so a dropped .cdxml, .chemdraft or .cdx still opens. A .mol or .sdf is refused by name, because ChemDraft cannot open them yet.
  */
 
 /** Per file, checked from metadata before reading and again while reading. */
@@ -28,6 +28,9 @@ const REFUSED_EXTENSIONS: Readonly<Record<string, string>> = {
   dib: "BMP and TIFF pictures can't be dropped yet; save it as PNG or JPEG first.",
   tif: "BMP and TIFF pictures can't be dropped yet; save it as PNG or JPEG first.",
   tiff: "BMP and TIFF pictures can't be dropped yet; save it as PNG or JPEG first.",
+  mol: "MOL files can't be opened yet; open it in a text editor, copy all of it, and paste it onto the page.",
+  sdf: "SDF files can't be opened yet; open it in a text editor and paste one structure at a time onto the page.",
+  sd: "SDF files can't be opened yet; open it in a text editor and paste one structure at a time onto the page.",
   ico: "icon files can't be dropped as pictures; save it as PNG first.",
   cur: "cursor files can't be dropped as pictures; save it as PNG first.",
   heic: "HEIC/HEIF pictures can't be dropped yet; save it as PNG or JPEG first.",

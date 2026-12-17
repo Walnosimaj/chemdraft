@@ -21,7 +21,7 @@ export function feedForTarget(target) {
 }
 
 // Records contain bundle-relative POSIX paths and parsed slices; no filesystem needed by this gate.
-export function verifyInventory({ target, plist, records, commit, allowSidecarPlaceholder = false }) {
+export function verifyInventory({ target, plist, records, commit }) {
   if (commit !== undefined || plist.ChemDraftSourceCommit !== undefined) {
     verifySourceCommit(plist, commit);
   }
@@ -31,13 +31,11 @@ export function verifyInventory({ target, plist, records, commit, allowSidecarPl
   if (typeof plist.CFBundleExecutable !== "string" || !/^[^/\\]+$/.test(plist.CFBundleExecutable)) throw new Error("Missing or invalid CFBundleExecutable");
   const required = [
     `Contents/MacOS/${plist.CFBundleExecutable}`,
-    "Contents/MacOS/avogadro3d-sidecar",
     "Contents/Resources/resources/opsin/jre/bin/java",
     "Contents/Resources/resources/opsin/jre/lib/server/libjvm.dylib"
   ];
   for (const path of required) {
     const record = records.find((item) => item.path === path);
-    if (allowSidecarPlaceholder && path === required[1] && record?.placeholder) continue;
     if (!record?.slices?.length) throw new Error(`${path}: required Mach-O is missing or is a placeholder`);
   }
   for (const path of requiredLicensePaths) {
@@ -48,7 +46,7 @@ export function verifyInventory({ target, plist, records, commit, allowSidecarPl
     if (!slices) continue;
     count++;
     if (!slices.some((slice) => slice.architecture === expected)) throw new Error(`${path}: missing ${expected} slice`);
-    // Universal Sparkle dependencies are allowed. The app, sidecar, and Java image are thin.
+    // Universal Sparkle dependencies are allowed. The app and Java image are thin.
     if ((required.includes(path) || path.includes("/opsin/jre/")) && slices.length !== 1) throw new Error(`${path}: expected a thin ${expected} binary`);
     for (const slice of slices) {
       if (slice.minimum === undefined) throw new Error(`${path} (${slice.architecture}): no minimum macOS version command`);
@@ -76,7 +74,6 @@ export function inventoryApp(app) {
       const bundlePath = relative(root, path).split(sep).join("/");
       try {
         if (isMachO(buffer)) records.push({ path: bundlePath, slices: machOSlices(buffer) });
-        else if (bundlePath === "Contents/MacOS/avogadro3d-sidecar") records.push({ path: bundlePath, placeholder: buffer.includes(Buffer.from("avogadro3d-sidecar placeholder")) });
         else if (requiredLicensePaths.has(bundlePath)) records.push({ path: bundlePath });
       } catch (error) {
         throw new Error(`${bundlePath}: ${error.message}`);
@@ -105,8 +102,7 @@ export function verifyReleaseTrust(app, dmg, { run = spawnSync, teamId = process
   check("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", dmg]);
 }
 
-export function verifyApp(app, target, { run = spawnSync, inventory = inventoryApp, commit, allowSidecarPlaceholder = false, release = false, dmg, teamId, ...mountOptions } = {}) {
-  if (release && allowSidecarPlaceholder) throw new Error("Release verification cannot allow a sidecar placeholder");
+export function verifyApp(app, target, { run = spawnSync, inventory = inventoryApp, commit, release = false, dmg, teamId, ...mountOptions } = {}) {
   if (release && (!dmg || !dmg.endsWith(".dmg"))) throw new Error("Release verification requires --dmg <final.dmg> to check the shipped app");
   const checkApp = (payload) => {
     const plist = readAppPlist(payload, run);
@@ -117,7 +113,7 @@ export function verifyApp(app, target, { run = spawnSync, inventory = inventoryA
     if (commit === undefined && plist.ChemDraftSourceCommit !== undefined) {
       commit = gitOutput(fileURLToPath(new URL("../../", import.meta.url)), ["rev-parse", "HEAD"], run);
     }
-    const count = verifyInventory({ target, plist, records: inventory(payload), commit, allowSidecarPlaceholder });
+    const count = verifyInventory({ target, plist, records: inventory(payload), commit });
     if (release) verifyReleaseTrust(payload, dmg, { run, teamId });
     return count;
   };
@@ -125,13 +121,12 @@ export function verifyApp(app, target, { run = spawnSync, inventory = inventoryA
 }
 
 function main() {
-  const { values, positionals } = parseArgs({ options: { target: { type: "string" }, commit: { type: "string" }, release: { type: "boolean", default: false }, dmg: { type: "string" }, "team-id": { type: "string" }, "allow-sidecar-placeholder": { type: "boolean", default: false } }, allowPositionals: true });
+  const { values, positionals } = parseArgs({ options: { target: { type: "string" }, commit: { type: "string" }, release: { type: "boolean", default: false }, dmg: { type: "string" }, "team-id": { type: "string" } }, allowPositionals: true });
   if (values.release && !values.dmg) throw new Error("Release verification requires --dmg <final.dmg> to check the shipped app");
-  if (!values.target || (values.release ? positionals.length > 1 : positionals.length !== 1) || (positionals.length && !positionals[0].endsWith(".app"))) throw new Error("Usage: node tools/release/verify-macos-app.mjs [<built.app>] --target <triple> [--commit <full-sha>] [--release --dmg <final.dmg> --team-id <team-id>] [--allow-sidecar-placeholder (smoke CI only)]; <built.app> is required except with --release");
+  if (!values.target || (values.release ? positionals.length > 1 : positionals.length !== 1) || (positionals.length && !positionals[0].endsWith(".app"))) throw new Error("Usage: node tools/release/verify-macos-app.mjs [<built.app>] --target <triple> [--commit <full-sha>] [--release --dmg <final.dmg> --team-id <team-id>]; <built.app> is required except with --release");
   targetArchitecture(values.target);
   const app = positionals[0] && resolve(positionals[0]);
-  const count = verifyApp(app, values.target, { commit: values.commit, allowSidecarPlaceholder: values["allow-sidecar-placeholder"], release: values.release, dmg: values.dmg && resolve(values.dmg), teamId: values["team-id"] });
-  if (values["allow-sidecar-placeholder"]) console.warn("Smoke CI only: sidecar placeholder permitted; this is not release acceptance.");
+  const count = verifyApp(app, values.target, { commit: values.commit, release: values.release, dmg: values.dmg && resolve(values.dmg), teamId: values["team-id"] });
   console.log(`Verified ${count} Mach-O files: ${values.target}, minimum macOS, Sparkle feed and bundled licences (${values.release ? `apps inside ${resolve(values.dmg)}` : app})`);
 }
 

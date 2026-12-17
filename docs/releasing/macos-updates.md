@@ -7,7 +7,7 @@ silently install updates. A user can start the same visible check at any time fr
 
 - [ ] Run `node scripts/pin-external-tools.mjs --check` before a release; refresh pins if it differs.
 - [ ] For any pin bump, run that check on both macOS and Windows; each run checks only its host platform.
-- [ ] Inspect every Mach-O in the packaged bundle, including helpers, frameworks, sidecars and
+- [ ] Inspect every Mach-O in the packaged bundle, including helpers, frameworks and
   runtime libraries, with `otool -l`. Each architecture's `LC_BUILD_VERSION` minos or
   `LC_VERSION_MIN_MACOSX` version must be no greater than `bundle.macOS.minimumSystemVersion`
   in `apps/desktop/src-tauri/tauri.conf.json`.
@@ -256,30 +256,16 @@ instructions open. The owner installs Rosetta on Apple silicon. Install an arm64
 with deployment compatibility for the declared minimum macOS 11.0). Intel builds
 obtain the pinned JDK automatically unless `JAVA_HOME` explicitly supplies one.
 
-1. Build and validate the Intel sidecar from the pinned sources described in
-   `native/avogadro3d-sidecar/README.md`:
+1. Run the Interactive 3D module smokes. The 3D engine is the WebAssembly module committed in
+   `packages/avogadro3d-adapter` (the same bytes on every platform), so there is nothing native to
+   build for it:
 
    ```bash
-   cd native/avogadro3d-sidecar
-   cmake --preset protocol-scout-x86_64
-   cmake --build --preset protocol-scout-x86_64
-   cd ../..
-   file native/avogadro3d-sidecar/build/protocol-scout-x86_64/avogadro3d-sidecar
-   otool -L native/avogadro3d-sidecar/build/protocol-scout-x86_64/avogadro3d-sidecar
-   otool -l native/avogadro3d-sidecar/build/protocol-scout-x86_64/avogadro3d-sidecar
-   export CHEMDRAFT_ENGINE3D_SIDECAR="$PWD/native/avogadro3d-sidecar/build/protocol-scout-x86_64/avogadro3d-sidecar"
    pnpm smoke:engine3d-real-structure
    pnpm smoke:engine3d-hold-steady
    pnpm smoke:engine3d-anneal-energy
-   cp "$CHEMDRAFT_ENGINE3D_SIDECAR" apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-apple-darwin
-   unset CHEMDRAFT_ENGINE3D_SIDECAR
+   pnpm check:engine3d-module
    ```
-
-   Commit the real sidecar and update its placeholder assertion in
-   `apps/desktop/src-tauri/src/lib.rs` and binaries README before selecting the
-   final release commit. The real Intel sidecar is committed and required by the
-   strict smoke and release checks. Native Intel execution acceptance remains required after Rosetta
-   smokes pass. Verify both sidecars' minimum OS, not just the new one.
 
 2. Install the Rust targets for the toolchain pinned in `rust-toolchain.toml`:
 
@@ -351,10 +337,10 @@ the worktree label, and removes the production feed; it cannot prove update
 acceptance. The stable app is never replaced by that launcher.
 
 The release checker reads the built app's `LSMinimumSystemVersion`, requires
-the target's feed, app, sidecar and OPSIN launcher/JVM, and checks every loose
+the target's feed, app and OPSIN launcher/JVM, and checks every loose
 Mach-O, including all JRE libraries and Sparkle helpers. Each file must contain
 the target architecture. Universal frameworks/helpers are allowed, with every
-slice's minimum OS checked; app, sidecar and JRE must be thin. Parsing handles
+slice's minimum OS checked; app and JRE must be thin. Parsing handles
 `LC_BUILD_VERSION`, legacy `LC_VERSION_MIN_MACOSX`, and fat headers. Upstream
 architecture-specific libraries inside the OPSIN JAR remain packaged as-is.
 Production verification requires `--release --dmg <final.dmg>` and `--team-id <team-id>` or
@@ -401,9 +387,8 @@ before notarization/stapling has finalized the DMG bytes.
 `.github/workflows/macos-intel-smoke.yml` is an advisory, unsigned job on
 `macos-15-intel`, dispatched manually or for relevant PRs. It asserts x86_64,
 uses the pinned Rust toolchain and x64 Temurin 21, builds/smokes OPSIN, runs the
-three engine3d smokes only when the committed Intel sidecar is Mach-O, builds an
-app without a DMG, and runs the release gate. It fails closed unless the committed
-sidecar is a real x86_64 Mach-O binary, then always runs all three engine3d smokes.
+three Interactive 3D module smokes and the module handshake check, builds an app without a DMG,
+and runs the release gate.
 The job is not a required check;
 branch protection is managed separately. It has no signing/notarization secrets.
 Its runner availability and successful full build still need an actual CI run.
@@ -422,12 +407,12 @@ mandatory; Rosetta and unsigned hosted CI do not establish it:
       Windows hands-on checks as well.
 - [ ] Quarantined downloaded DMG passes Gatekeeper; notarization and staples
       validate, install, native launch, quit and reopen work.
-- [ ] Main app, sidecar, Sparkle helpers and signed JVM run without architecture
+- [ ] Main app, Sparkle helpers and signed JVM run without architecture
       or deployment-target errors; the strict final-app release gate passes.
 - [ ] WKWebView runs RDKit/IsoSpec WASM, drawing, properties, stereo and exports
       with the same chemistry preservation as arm64; check WASM exceptions.
 - [ ] All three engine3d smokes and interactive conformer/drag/settle behavior
-      pass with acceptable performance using the committed Intel binary.
+      pass with acceptable performance on the WebAssembly module.
 - [ ] Signed OPSIN converts benzene and exercises SMILES, CML and InChI output;
       JVM JIT works under the release entitlements.
 - [ ] Intel Sparkle checks only `appcast-intel.xml`; arm64 still checks only

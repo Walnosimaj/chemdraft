@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureRdkit, resetRdkitForTesting } from "../../rdkit-adapter/src/conformer";
 import { installRealRdkitModuleLoader } from "../../rdkit-adapter/src/testing";
 import { detectMolfileFormat, extractRxnMolfileBlocks, parseMolfileGraph, type ParsedMolfileGraph } from "./index";
+import { outsideReaderUnderTest, releaseReaderRun } from "./testSupport/readerUnderTest";
 
 // Failing tests for the clipboard MOL/RXN counts-line reader (findV2000CountsLineIndex takes the
 // FIRST counts-shaped line anywhere in the text; parseV2000CountsLine reads columns 1-6 first).
@@ -51,6 +52,7 @@ describe("(a) a counts-shaped header comment is never the counts line", () => {
   });
 
   it.each(zeroCountComments)("RXN paste reads past comment line %j in a $MOL block", (comment) => {
+    const { extractRxnMolfileBlocks } = outsideReaderUnderTest;
     const rxnfile = ["$RXN", "methanol to methanol", "  Other", "", "  1  1",
       "$MOL", "methanol", "  Other", comment, "  2  1  0  0  0  0  0  0  0  0999 V2000", ...methanol.atoms, ...methanol.bonds, "M  END",
       "$MOL", "methanol", "  Other", "", "  2  1  0  0  0  0  0  0  0  0999 V2000", ...methanol.atoms, ...methanol.bonds, "M  END"
@@ -96,6 +98,7 @@ describe("(c) an RXN $MOL block with a blank program line never takes a bond rec
   const shortCounts = ["  6  6", "  6  6  0  0"] as const;
 
   it.each(shortCounts)("reads a cyclohexane block with counts %j", (counts) => {
+    const { extractRxnMolfileBlocks } = outsideReaderUnderTest;
     const ring = carbonRing(6);
     const rxnfile = ["$RXN", "", "", "", "  1  1",
       "$MOL", "cyclohexane", "", "", counts, ...ring.atoms, ...ring.bonds, "M  END",
@@ -160,6 +163,17 @@ describe("headerless CTABs of 1, 2 and 3 atoms, tagged or not, with leading blan
       const molfile = ["", "  Other", "", fullCounts(2, 1, tagged), ...methanol.atoms, ...methanol.bonds, "M  END"].join("\n");
       expectGraph(parseMolfileGraph(molfile), ["C", "O"], 1);
     }
+  });
+});
+
+describe("a blank line inside the declared atom block", () => {
+  it("refuses instead of reading a shortened atom block", { fails: releaseReaderRun }, () => {
+    const { parseMolfileGraph } = outsideReaderUnderTest;
+    const text = ["methanol", "  Other", "", "  2  0  0  0  0  0  0  0  0  0999 V2000",
+      methanol.atoms[0]!, "", methanol.atoms[1]!, "M  END"].join("\n");
+    expect(() => parseMolfileGraph(text)).toThrow(
+      "MOL paste refused: the counts line declares 2 atoms but only 1 atom rows were read."
+    );
   });
 });
 

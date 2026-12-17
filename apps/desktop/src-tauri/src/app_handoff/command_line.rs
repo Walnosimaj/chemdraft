@@ -1,5 +1,5 @@
 use super::{
-    temp_files,
+    companion_path, temp_files,
     wire::{
         combination_value, id, input_name, optional, parameter_name, parameter_value, Candidate,
         Extension, NamedInputExtension, Parameters, MAX_NAMED_INPUTS, MAX_PARAMETERS,
@@ -770,6 +770,13 @@ impl Pipeline {
                 }
                 Arg::Placeholder(prefix, name) => (prefix, name),
             };
+            // File placeholders ({outputFile:ext}, {previousOutput}) reach the companion as
+            // `companion_path_text`; `rendered.output` keeps the path ChemDraft itself checks
+            // and reads. Directory placeholders ({inputDir}, {workspaceDir}) keep the path as
+            // given, so a verbatim (`\\?\`) folder stays verbatim: the companion builds longer
+            // paths beneath it, and MAX_PATH applies to those. A folder short enough for its
+            // ordinary form can still hold files past MAX_PATH, which Win32 refuses without
+            // long-path support; the verbatim form reaches them.
             let mut arg = OsString::from(prefix);
             match name {
                 "inputDir" if self.input_extension().is_some() || self.named_inputs().is_some() => {
@@ -794,11 +801,9 @@ impl Pipeline {
                     arg.push(value);
                 }
                 "previousOutput" => {
-                    arg.push(
-                        previous.ok_or(
-                            "The preceding companion step did not declare an output file.",
-                        )?,
-                    );
+                    let previous = previous
+                        .ok_or("The preceding companion step did not declare an output file.")?;
+                    arg.push(companion_path::companion_path_text(previous));
                     rendered.reads_previous = true;
                 }
                 _ if name.starts_with("outputFile:") => {
@@ -808,7 +813,7 @@ impl Pipeline {
                     if rendered.output.as_ref().is_some_and(|old| old != &path) {
                         return Err("A companion step can declare only one output file.".into());
                     }
-                    arg.push(&path);
+                    arg.push(companion_path::companion_path_text(&path));
                     rendered.output = Some(path);
                 }
                 _ if name.starts_with("combination.") => {
@@ -899,8 +904,13 @@ pub(super) fn open_command(
             ],
         ),
         // The verified executable receives the file in both cases. A running single-instance
-        // Windows app uses its own open-document forwarding for the second invocation.
-        Platform::Windows => (executable.to_owned(), vec![file.into()]),
+        // Windows app uses its own open-document forwarding for the second invocation. The app
+        // gets the ordinary form of a verbatim path when it names the same file, so its own file
+        // field reads `C:\a\x.cif`; nothing on ChemDraft's side uses this text.
+        Platform::Windows => (
+            executable.to_owned(),
+            vec![companion_path::companion_path_text(file)],
+        ),
     }
 }
 

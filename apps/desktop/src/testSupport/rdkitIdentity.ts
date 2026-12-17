@@ -1,16 +1,23 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
-import { setRdkitModuleLoader, type RdkitMinimalModule } from
-  "../../../../packages/rdkit-adapter/src/conformer";
+import { setRdkitModuleLoader } from "../../../../packages/rdkit-adapter/src/conformer";
+import { createLargeStackRdkitLoader, type RdkitGlueFactory } from
+  "../../../../packages/rdkit-adapter/src/engineStack";
 
-/** jsdom rewrites import.meta.url to HTTP; load the real vendored WASM by filesystem path. */
+/**
+ * jsdom rewrites import.meta.url to HTTP; load the real vendored WASM by filesystem path, through the
+ * same 8 MB-stack loader step the app uses.
+ */
 export function installDomRdkitLoader(setLoader = setRdkitModuleLoader): void {
-  const glue = resolve("packages/rdkit-adapter/vendor/RDKit_minimal.js");
-  const factory = new Function("require", "__dirname",
-    `${readFileSync(glue, "utf8")}\n;return initRDKitModule;`)(
-      createRequire(glue), resolve("packages/rdkit-adapter/vendor")
-    ) as (options: { wasmBinary: Uint8Array }) => Promise<RdkitMinimalModule>;
-  setLoader(() => factory({ wasmBinary: new Uint8Array(
-    readFileSync(resolve("packages/rdkit-adapter/vendor/RDKit_minimal.wasm"))) }));
+  const vendor = resolve("packages/rdkit-adapter/vendor");
+  const glue = resolve(vendor, "RDKit_minimal.js");
+  const glueSource = readFileSync(glue, "utf8");
+  setLoader(createLargeStackRdkitLoader({
+    glueSource,
+    createFactory: () => new Function("require", "__dirname", `${glueSource}\n;return initRDKitModule;`)(
+      createRequire(glue), vendor
+    ) as RdkitGlueFactory,
+    readWasm: () => new Uint8Array(readFileSync(resolve(vendor, "RDKit_minimal.wasm")))
+  }));
 }

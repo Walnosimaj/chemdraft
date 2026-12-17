@@ -2564,8 +2564,8 @@ describe("ChemDraft desktop shell", () => {
     // (commitChemistryGuard.ts) on every commit. owner ruling 2026-11-21: charge always follows, so
     // a part drag carries its marks, is labelled plain "Move" and preserves chemistry (1.2.2 named a
     // charge-aware label with chargeAssociationUndoLabel and declared CHEMISTRY_EDIT).
-    // prepareDocumentCommit, given the document an edit started from, first carries every mark of
-    // an atom the edit moved (carryElectronMarksWithMovedAtoms) before normalizing, unless the
+    // prepareDocumentCommit, given the document an edit started from, first carries marks of moved
+    // atoms, then clears marks on new bonds for structure edits, before normalizing, unless the
     // commit's policy rebuilt atoms under new ids (a structure-editor save, review fix P1).
     expect(mainWindowSource.match(/normalizeCommittedDocument\(/g)).toHaveLength(15);
     expect(mainWindowSource).toContain(
@@ -2576,7 +2576,10 @@ describe("ChemDraft desktop shell", () => {
       mainWindowSource.indexOf("const pageFitPendingRef =")
     );
     expect(prepareDocumentCommitSource).toMatch(
-      /const normalized = normalizeCommittedDocument\(before \? carryElectronMarksWithMovedAtoms\(before, nextDocument, chemistry\) : nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
+      /const normalized = normalizeCommittedDocument\(before \? committedMarksOfEdit\(before, nextDocument, chemistry\) : nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
+    );
+    expect(mainWindowSource).toContain(
+      "return clearElectronMarksOfNewBondsForCommit(before, carryElectronMarksWithMovedAtoms(before, next, chemistry), chemistry);"
     );
     expect(prepareDocumentCommitSource).toContain("return present;");
     // A structure-editor (Ketcher) save may change only the molecule it edited, and its marks are
@@ -2606,8 +2609,10 @@ describe("ChemDraft desktop shell", () => {
       mainWindowSource.indexOf("const assistantTransactions =")
     );
     expect(assistantHistorySource).toContain("const present = prepareDocumentCommit(document, label, assertFinalDocument);");
-    expect(assistantHistorySource).toContain("const present = labelled(after, label, assertFinalDocument);");
-    expect(assistantHistorySource.match(/const present = labelled\(after, label, assertFinalDocument\);/g)).toHaveLength(2);
+    expect(assistantHistorySource).toContain("const present = labelled(after, label, recheckedGuard(tabId, base, assertFinalDocument));");
+    expect(assistantHistorySource.match(/const present = labelled\(after, label, recheckedGuard\(tabId, base, assertFinalDocument\)\);/g)).toHaveLength(2);
+    expect(assistantHistorySource.match(/const present = labelled\(after, label, recheckedGuard\(tabId, base, guard\)\);/g)).toHaveLength(1);
+    expect(assistantHistorySource).not.toContain("labelled(after, label, assertFinalDocument)");
     expect(mainWindowSource).not.toContain("reconcileNativeChargeMarks(");
     // A cancelled label edit, or one that ends on its starting text, puts back the record it
     // started with, not the drawing's side: at the keystroke that brings it back, at the close,
@@ -2623,7 +2628,7 @@ describe("ChemDraft desktop shell", () => {
       mainWindowSource.indexOf("const lockCommittedQuit =")
     );
     expect(sessionFlushSource).toMatch(
-      /const flushed = committedDraft\?\.tabId === activeDocumentTabIdRef\.current\s*\? committedDraft\.document : documentForFlush\(\);/
+      /const flushed = committedDraft\?\.tabId === activeDocumentTabIdRef\.current\s*\? committedDraft\.document : documentForFlush\(reportAutosaveDroppedDraft\);/
     );
     expect(sessionFlushSource).toContain("const tabDocument = draft?.document ?? (tab.id === activeDocumentTabIdRef.current ? flushed : snapshot.history.present);");
     expect(sessionFlushSource).toContain("createDocumentSessionSource(tabDocument)");
@@ -5889,10 +5894,9 @@ describe("ChemDraft desktop shell", () => {
   });
 
   it("routes Delete through EVERY selected native molecule part before whole-object deletion", () => {
-    // Phase 7: Delete removes all selected parts across molecules, not just the primary slot,
-    // by folding the part-delete over every selected target.
-    expect(mainWindowSource).toContain("for (const deleteTarget of selectedDeleteTargets)");
-    expect(mainWindowSource).toContain("applyNativeMoleculePartDeleteTarget(nextDocument, deleteTarget)");
+    // Phase 7: Delete removes all selected parts across molecules, not just the primary slot, in one
+    // builder call over every selected target (which marks go is decided once, on the starting page).
+    expect(mainWindowSource).toContain("applyNativeMoleculePartDeleteTargets(currentDocument, selectedDeleteTargets)");
     // A lasso fragment or a genuine multi-molecule selection takes precedence over a hovered
     // atom/bond; a lone atom/bond part still defers to the hovered target.
     expect(mainWindowSource.indexOf("const selectionTakesPrecedence = selectedDeleteTargets.length > 1"))

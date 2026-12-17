@@ -21,12 +21,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { applyPatch, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { moleculeGeometryFromAtoms, nativeElectronMarkAssignments, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
+import { resetIsoSpecForTesting } from "@chemdraft/isospec-adapter";
 import {
   carriedMarkLabelDepth, electronMarkInkRadius, moleculeLayoutLabelBoxes, planMoleculeAtomLabels, planPageSvgRender,
   transformPointForObject
 } from "@chemdraft/layout-engine";
 import { depictSmiles2D, ensureOclResources, relayoutMolfile2D } from "@chemdraft/ocl-adapter";
-import { ensureRdkit, rdkitConformerGenerator } from "@chemdraft/rdkit-adapter";
+import { ensureRdkit, rdkitConformerGenerator, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 // Namespace import: a build without the shared placement still runs every other test here.
 import * as workflow from "./documentWorkflow";
@@ -42,6 +43,13 @@ import {
 } from "./interaction/rotation3d";
 import { initialViewQuaternion, orientedOverlayScale, overlayScale, projectSpin, type ScreenPlacement } from "./interaction/spinOverlay";
 import { Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { PRESERVE_CHEMISTRY } from "./commitChemistryGuard";
+import {
+  ELECTRON_MARK_ANGLES, editGuardRefusals, editOf, intrinsicCharges, literalLinkFailures, markKey, moleculeGraph, ownerTriples, refusalOfResult,
+  runElectronMarkProducer, sameDrawing, withSelection,
+  type ElectronMarkAngle, type ElectronMarkCallback, type ElectronMarkEditResult, type ElectronMarkMountedCallbacks,
+  type ElectronMarkMountedProducerId, type ElectronMarkPreviewResult, type ElectronMarkProducerResult, type ElectronMarkRefusalResult
+} from "./testSupport/electronMarkContracts";
 
 const aspirin = "CC(=O)Oc1ccccc1C(=O)O";
 
@@ -74,6 +82,11 @@ beforeAll(async () => {
   installRealRdkitModuleLoader();
   rdkit = await ensureRdkit();
   await ensureOclResources();
+});
+// installRealRdkitModuleLoader installs both process-wide engine loaders (RDKit and IsoSpec); reset both.
+afterAll(() => {
+  resetRdkitForTesting();
+  resetIsoSpecForTesting();
 });
 
 function moleculeOf(document: ChemDraftDocument): MoleculeObject {
@@ -723,5 +736,355 @@ describe("a mark keeps off the letters of the label its molecule is committed wi
     expect(committedMark.x).toBeCloseTo(live.placement.x, 6);
     expect(committedMark.y).toBeCloseTo(live.placement.y, 6);
     expect(chemistryOf(committed)).toEqual(chemistry);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The `spin` and `spin-preview` rows of the electron-mark producer contract (1.2.5 stage 1, package
+// M-01c2). This suite supplies only those two mounted callbacks (the DOM suite
+// electronMarkProducerContracts.dom.test.tsx supplies the package's other four) and runs them through
+// the shared registry in testSupport/electronMarkContracts.ts. Each callback closes over its own
+// starting session (the aspirin drawing, its seed 42 conformer, the placement Spin 3D opens it with and
+// the drag); the fixture it receives is that session's drawing.
+//
+// Spin commits as commitSpinFlatten does: flattenSpunMolecule must commit, attachSpin3dModelFromConformer
+// stores the model, the commit funnel carries the marks and normalizes, and assertSpin3dDocumentIdentity
+// runs on that exact normalized document, with the stereo reference taken from the molecule before
+// the spin, before the edit is accepted. Spin 3D reads its selection with singleMoleculeSelection: a
+// molecule selected with its own mark folds to the molecule; a mark of another molecule is not carried
+// and the command refuses by name.
+//
+// Spin preview records the frame SpinOverlay paints (projectSpin and spinOverlayCarriedMarkPlacements
+// on those projected atoms, unturned) and compares it with the accepted flatten in page coordinates.
+// At 180° the seed and placement have not been checked clear of the other atoms, so that case is left
+// out (listed as unsure in the package) rather than guessed.
+//
+// Stage 4 handoff (no production signature change now): spin-preview's independent path enters at the
+// overlay projection (spinOverlayCarriedMarkPlacements); spin's commit enters at commitSpinFlatten.
+// ---------------------------------------------------------------------------------------------
+
+const SPIN_ROW_IDS = ["spin", "spin-preview"] as const satisfies readonly ElectronMarkMountedProducerId[];
+const SPIN_PREVIEW_ANGLES: readonly ElectronMarkAngle[] = [0, 37, 90];
+/** Where the other molecule's O is drawn: clear of the aspirin and of every page edge. */
+const OTHER_OXYGEN = { x: 120, y: 130 } as const;
+const SPIN_ACTION = "Spin 3D: drag, then click outside to flatten";
+
+type SpinSelection = "the molecule" | "the molecule and its own mark" | "the molecule and the other molecule's mark";
+const SPIN_SELECTIONS: readonly SpinSelection[] = ["the molecule", "the molecule and its own mark", "the molecule and the other molecule's mark"];
+
+/** One row's starting state: the turned aspirin session, a second molecule with its own '-', and the selection. */
+interface SpinRow {
+  readonly session: Session;
+  readonly fixture: ChemDraftDocument;
+  readonly otherMoleculeId: string;
+  readonly otherMarkId: string;
+  readonly quat: Quaternion;
+}
+
+function moleculeWithId(document: ChemDraftDocument, id: string): MoleculeObject {
+  const found = document.pages[0].objects.find(object => object.type === "molecule" && object.id === id);
+  if (found?.type !== "molecule") throw new TypeError(`Missing molecule ${id}`);
+  return found;
+}
+
+function markWithId(document: ChemDraftDocument, id: string): ElectronMarkObject {
+  const found = document.pages[0].objects.find(object => object.type === "electron-mark" && object.id === id);
+  if (found?.type !== "electron-mark") throw new TypeError(`Missing electron mark ${id}`);
+  return found;
+}
+
+/** Aspirin with its '-' bound explicitly to the carboxylate O, turned `angle` on the page, a methoxide beside it, and `selection`. */
+async function spinRow(angle: ElectronMarkAngle, selection: SpinSelection): Promise<SpinRow> {
+  const session = turnedOnPage(await aspirinWithMark({ kind: "charge", charge: -1 }, dragRepro), angle);
+  const { document: withOther, second } = withSecondMolecule(session.document, "CO", 1, OTHER_OXYGEN);
+  const otherOxygen = second.atoms[1];
+  if (otherOxygen?.element !== "O") throw new TypeError("The second molecule's atom 1 is not its O");
+  const charged = normalizeCommittedDocument(applyChargeToolAtNativeAtom(withOther, { kind: "charge", charge: -1 },
+    { kind: "atom", objectId: second.id, atomId: otherOxygen.id, distanceToPointer: 0 }));
+  const otherMark = charged.pages[0].objects.find((object): object is ElectronMarkObject =>
+    object.type === "electron-mark" && object.id !== session.mark.id);
+  if (!otherMark) throw new TypeError("The other molecule's '-' was not placed");
+  const selected = selection === "the molecule" ? [session.molecule.id]
+    : selection === "the molecule and its own mark" ? [session.molecule.id, session.mark.id] : [session.molecule.id, otherMark.id];
+  return {
+    session, fixture: withSelection(charged, selected), otherMoleculeId: second.id, otherMarkId: otherMark.id,
+    quat: dragged(session, -90, -40)
+  };
+}
+
+/** The refusal Spin 3D gives a selection holding one mark of another molecule (literal; MainWindow's Spin command). */
+const SPIN_FOREIGN_MARK_REFUSAL =
+  "Spin 3D cannot keep the selected mark on an atom of this molecule. Deselect the mark, or move it onto one of the molecule's atoms.";
+
+/**
+ * An accepted Spin keeps the chemistry: the whole owner and link map, the literal link sums, every
+ * intrinsic charge, and the host's and the other molecule's graphs (atom and bond ids, orders, stereo,
+ * mark charges and radicals).
+ */
+function expectSpinKeepsGraph(edit: ElectronMarkEditResult, row: SpinRow) {
+  expect(ownerTriples(edit.after)).toStrictEqual(ownerTriples(edit.before));
+  expect(literalLinkFailures(edit.after)).toStrictEqual([]);
+  expect(intrinsicCharges(edit.after)).toStrictEqual(intrinsicCharges(edit.before));
+  for (const moleculeId of [row.session.molecule.id, row.otherMoleculeId]) {
+    expect(moleculeGraph(moleculeWithId(edit.after, moleculeId)), `${moleculeId}'s graph`)
+      .toStrictEqual(moleculeGraph(moleculeWithId(edit.before, moleculeId)));
+  }
+  expect(markWithId(edit.after, row.otherMarkId)).toStrictEqual(markWithId(edit.before, row.otherMarkId));
+}
+
+function spinRefusal(before: ChemDraftDocument, message: string): ElectronMarkRefusalResult {
+  return { kind: "refusal", harness: "mounted", action: SPIN_ACTION, before, after: before, message };
+}
+
+/** commitSpinFlatten on `fixture`: the selection read, the flatten, the model, carry then normalize, the identity check. */
+function acceptedSpinFlatten(row: SpinRow, fixture: ChemDraftDocument): ElectronMarkEditResult | ElectronMarkRefusalResult {
+  const selection = workflow.singleMoleculeSelection(fixture);
+  if (selection.uncarriedMarkIds.length > 0) {
+    return spinRefusal(fixture, workflow.uncarriedMarksRefusal("Spin 3D", selection.uncarriedMarkIds.length));
+  }
+  const [moleculeId] = selection.objectIds;
+  if (selection.objectIds.length !== 1 || moleculeId === undefined) {
+    throw new Error(`Spin 3D reads one molecule from this selection, got ${selection.objectIds.join(", ")}`);
+  }
+  const source = moleculeWithId(fixture, moleculeId);
+  // The reference is taken from the molecule before the spin and kept for the check after it.
+  const stereoReference = new Spin3dStereoReference(rdkit, source);
+  const outcome = flattenSpunMolecule(fixture, moleculeId, row.session.coords3d, quatToViewMatrix(row.quat),
+    { placement: row.session.placement, stereoReference });
+  if (outcome.status !== "committed") {
+    return spinRefusal(fixture, `Cannot flatten this view: ${outcome.refusalReasons[0] ?? "stereochemistry would change"}`);
+  }
+  const next = attachSpin3dModelFromConformer(outcome.document, moleculeId, {
+    coords3d: outcome.depictionCoords3d ?? row.session.coords3d, orientation: row.quat
+  });
+  const after = normalizeCommittedDocument(workflow.carryElectronMarksWithMovedAtoms(fixture, next, PRESERVE_CHEMISTRY));
+  try {
+    assertSpin3dDocumentIdentity(fixture, after, stereoReference);
+  } catch (error) {
+    return spinRefusal(fixture, `Cannot flatten this view: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { kind: "edit", harness: "mounted", action: SPIN_ACTION, before: fixture, next, after, policy: PRESERVE_CHEMISTRY,
+    undoLabel: "Flatten Spin 3D" };
+}
+
+/** The frame SpinOverlay paints for `fixture` at the row's orientation: projected atoms, unturned, and each carried mark. */
+function paintedSpinFrame(row: SpinRow, fixture: ChemDraftDocument): ChemDraftDocument {
+  const molecule = moleculeWithId(fixture, row.session.molecule.id);
+  const projection = projectSpin(row.session.coords3d, row.session.bondPairs, row.quat, row.session.placement);
+  const atoms = molecule.atoms.map((atom, index) => {
+    const projected = projection.atoms[index];
+    if (!projected) throw new TypeError(`No projected atom ${index}`);
+    return { ...atom, x: projected.sx, y: projected.sy };
+  });
+  const placements = workflow.spinOverlayCarriedMarkPlacements(fixture.pages[0], molecule, atoms);
+  if (!placements.has(row.session.mark.id)) throw new Error("The overlay does not carry the '-'");
+  let frame = applyPatch(fixture, { op: "updateObject", objectId: molecule.id, changes: { atoms, rotation: 0, ...moleculeGeometryFromAtoms(atoms) } });
+  for (const placed of placements.values()) {
+    frame = applyPatch(frame, { op: "updateObject", objectId: placed.mark.id, changes: { x: placed.x, y: placed.y, rotation: placed.rotation } });
+  }
+  return frame;
+}
+
+/** This suite's partial callback record: exactly its two mounted rows, closing over `row`. */
+function spinCallbacks(row: SpinRow): ElectronMarkMountedCallbacks {
+  const spin: ElectronMarkCallback = async ({ fixture }) => acceptedSpinFlatten(row, fixture);
+  const spinPreview: ElectronMarkCallback = async ({ fixture }) => {
+    const released = acceptedSpinFlatten(row, fixture);
+    if (released.kind !== "edit") throw new Error(`The live view's release was refused: ${released.message}`);
+    const preview: ElectronMarkPreviewResult = { kind: "preview", harness: "mounted", action: "Spin 3D live overlay",
+      frames: [paintedSpinFrame(row, fixture)], release: released.after };
+    return preview;
+  };
+  return { spin, "spin-preview": spinPreview };
+}
+
+interface SpinObservation {
+  readonly row: SpinRow;
+  readonly result: ElectronMarkProducerResult;
+}
+
+function previewOf(result: ElectronMarkProducerResult): ElectronMarkPreviewResult {
+  if (result.kind !== "preview") throw new TypeError(`${result.action}: expected a preview, got ${result.kind}`);
+  return result;
+}
+
+/** How far the row's '-' is drawn from its O on the fixture page itself (the page the row passes to Spin). */
+function fixtureDrawnDistance(row: SpinRow): number {
+  const molecule = moleculeWithId(row.fixture, row.session.molecule.id);
+  const oxygen = molecule.atoms.find(atom => atom.id === row.session.acidOxygen.id);
+  if (!oxygen) throw new TypeError("The fixture has no carboxylate O");
+  const drawn = transformPointForObject(molecule, oxygen), center = centerOf(markWithId(row.fixture, row.session.mark.id));
+  return Math.hypot(center.x - drawn.x, center.y - drawn.y);
+}
+
+/** The pre-edit chemistry agrees: the '-''s committed owner is the atom its stored link names. */
+function ownerRecord(document: ChemDraftDocument, markId: string) {
+  const record = ownerTriples(document).get(markKey(document.pages[0].id, markId));
+  if (!record) throw new TypeError(`No owner record for ${markId}`);
+  return record;
+}
+
+/** The marks whose stored placement the commit changed. */
+function movedMarkIds(before: ChemDraftDocument, after: ChemDraftDocument): string[] {
+  return before.pages[0].objects.flatMap(object => {
+    if (object.type !== "electron-mark") return [];
+    const next = markWithId(after, object.id);
+    return next.x !== object.x || next.y !== object.y || next.rotation !== object.rotation ? [object.id] : [];
+  });
+}
+
+describe("producer rows spin and spin-preview: the shared registry, real conformer fixtures", () => {
+  const spins = new Map<string, SpinObservation>();
+  const previews = new Map<ElectronMarkAngle, SpinObservation>();
+  const spinKey = (angle: ElectronMarkAngle, selection: SpinSelection) => `${angle}|${selection}`;
+  const spinAt = (angle: ElectronMarkAngle, selection: SpinSelection): SpinObservation => {
+    const observation = spins.get(spinKey(angle, selection));
+    if (!observation) throw new Error(`spin at ${angle}° (${selection}) did not run`);
+    return observation;
+  };
+  const previewAt = (angle: ElectronMarkAngle): SpinObservation & { preview: ElectronMarkPreviewResult } => {
+    const observation = previews.get(angle);
+    if (!observation) throw new Error(`spin-preview at ${angle}° did not run`);
+    return { ...observation, preview: previewOf(observation.result) };
+  };
+
+  beforeAll(async () => {
+    for (const angle of ELECTRON_MARK_ANGLES) {
+      for (const selection of SPIN_SELECTIONS) {
+        const row = await spinRow(angle, selection);
+        spins.set(spinKey(angle, selection), {
+          row, result: await runElectronMarkProducer("spin", { angle, fixture: row.fixture, mounted: spinCallbacks(row) })
+        });
+      }
+    }
+    for (const angle of SPIN_PREVIEW_ANGLES) {
+      const row = await spinRow(angle, "the molecule");
+      previews.set(angle, {
+        row, result: await runElectronMarkProducer("spin-preview", { angle, fixture: row.fixture, mounted: spinCallbacks(row) })
+      });
+    }
+  });
+
+  it("supplies callbacks for exactly its own two mounted rows", () => {
+    expect(Object.keys(spinCallbacks(spinAt(0, "the molecule").row)).sort()).toEqual([...SPIN_ROW_IDS].sort());
+  });
+
+  describe.each(ELECTRON_MARK_ANGLES)("spin at %d°", angle => {
+    it("the molecule selected: the normalized flatten is accepted, moves the atoms and passes the commit guard", () => {
+      const { row, result } = spinAt(angle, "the molecule");
+      const edit = editOf(result);
+      expect(sameDrawing(edit.after, edit.before), "the accepted edit changed the drawing").toBe(false);
+      const atomsBefore = moleculeWithId(edit.before, row.session.molecule.id).atoms.map(atom => [atom.x, atom.y]);
+      expect(moleculeWithId(edit.after, row.session.molecule.id).atoms.map(atom => [atom.x, atom.y])).not.toEqual(atomsBefore);
+      expect(edit.policy).toStrictEqual(PRESERVE_CHEMISTRY);
+      expect(editGuardRefusals(edit)).toEqual([]);
+      // The original reference, taken before the spin, accepts exactly the document the commit keeps.
+      expect(() => assertSpin3dDocumentIdentity(edit.before, edit.after,
+        new Spin3dStereoReference(rdkit, moleculeWithId(edit.before, row.session.molecule.id)))).not.toThrow();
+    });
+
+    it("the molecule selected: the '-' stays the carboxylate O's (owner, link and regenerated chemistry)", () => {
+      const { row, result } = spinAt(angle, "the molecule");
+      const edit = editOf(result);
+      const linked = ownerRecord(edit.before, row.session.mark.id);
+      expect(linked.owner, "the fixture's owner is the atom its link names").toBe(linked.link);
+      expect(linked.link).not.toBeNull();
+      expectChemistryKept(row.session, edit.after, `spin ${angle}°`);
+      expect(ownerTriples(edit.after)).toStrictEqual(ownerTriples(edit.before));
+      expectSpinKeepsGraph(edit, row);
+      expect(markWithId(edit.after, row.session.mark.id).anchor)
+        .toStrictEqual({ kind: "atom", objectId: row.session.molecule.id, atomId: row.session.acidOxygen.id });
+    });
+
+    it("the molecule selected: the '-' is beside its O where the page draws it, on a clear view", () => {
+      const { row, result } = spinAt(angle, "the molecule");
+      const edit = editOf(result);
+      const crowdedBefore = crowdedViews.length;
+      const molecule = moleculeWithId(edit.after, row.session.molecule.id);
+      expect(molecule.rotation, "the turn on the page is kept").toBe(angle);
+      expectBeside(pageAtoms(molecule), molecule.bonds, markWithId(edit.after, row.session.mark.id), row.session.acidOxygen.id,
+        fixtureDrawnDistance(row), `spin ${angle}°`);
+      expect(crowdedViews.slice(crowdedBefore)).toEqual([]);
+    });
+
+    it("the molecule selected: the other molecule and its '-' are untouched", () => {
+      const { row, result } = spinAt(angle, "the molecule");
+      const edit = editOf(result);
+      expect(moleculeWithId(edit.after, row.otherMoleculeId)).toStrictEqual(moleculeWithId(edit.before, row.otherMoleculeId));
+      expect(markWithId(edit.after, row.otherMarkId)).toStrictEqual(markWithId(edit.before, row.otherMarkId));
+    });
+
+    it("the molecule and its own mark: the selection folds to the molecule, and the mark it folded is the one carried", () => {
+      const { row, result } = spinAt(angle, "the molecule and its own mark");
+      expect(workflow.singleMoleculeSelection(row.fixture)).toStrictEqual({ objectIds: [row.session.molecule.id], uncarriedMarkIds: [] });
+      const edit = editOf(result);
+      const folded = row.fixture.selection.objectIds.filter(id => id !== row.session.molecule.id);
+      expect(movedMarkIds(edit.before, edit.after)).toEqual(folded);
+      expectChemistryKept(row.session, edit.after, `spin ${angle}° with its own mark`);
+      expectSpinKeepsGraph(edit, row);
+      expect(editGuardRefusals(edit)).toEqual([]);
+    });
+
+    it("the molecule and the other molecule's mark: that mark is not carried, and Spin 3D refuses by name", () => {
+      const { row, result } = spinAt(angle, "the molecule and the other molecule's mark");
+      expect(workflow.singleMoleculeSelection(row.fixture)).toStrictEqual({
+        objectIds: [row.session.molecule.id, row.otherMarkId], uncarriedMarkIds: [row.otherMarkId]
+      });
+      // The refusal the window itself shows is observed at its Spin command, with its history, in the DOM suite
+      // electronMarkProducerContracts.dom.test.tsx ("spin at …: Spin 3D on the molecule and the other molecule's mark").
+      const refusal = refusalOfResult(result);
+      expect(refusal.message).toBe(SPIN_FOREIGN_MARK_REFUSAL);
+    });
+  });
+
+  describe.each(SPIN_PREVIEW_ANGLES)("spin-preview at %d°", angle => {
+    it("the live frame paints the '-' beside its live O: distance and nearest owner, on a clear view", () => {
+      const { row, preview } = previewAt(angle);
+      const [frame] = preview.frames;
+      if (!frame) throw new Error("No painted frame");
+      const crowdedBefore = crowdedViews.length;
+      const molecule = moleculeWithId(frame, row.session.molecule.id);
+      expect(molecule.rotation, "the overlay draws the projection unturned").toBe(0);
+      expectBeside(molecule.atoms, molecule.bonds, markWithId(frame, row.session.mark.id), row.session.acidOxygen.id,
+        fixtureDrawnDistance(row), `spin-preview ${angle}° live`);
+      expect(crowdedViews.slice(crowdedBefore)).toEqual([]);
+    });
+
+    it("release keeps the '-' beside its O where the page draws it: distance and nearest owner, on a clear view", () => {
+      const { row, preview } = previewAt(angle);
+      if (!preview.release) throw new Error("No release");
+      const crowdedBefore = crowdedViews.length;
+      const molecule = moleculeWithId(preview.release, row.session.molecule.id);
+      expectBeside(pageAtoms(molecule), molecule.bonds, markWithId(preview.release, row.session.mark.id), row.session.acidOxygen.id,
+        fixtureDrawnDistance(row), `spin-preview ${angle}° release`);
+      expect(crowdedViews.slice(crowdedBefore)).toEqual([]);
+      expectChemistryKept(row.session, preview.release, `spin-preview ${angle}° release`);
+    });
+  });
+
+  /** The live mark center minus the accepted flatten's, both in page coordinates. */
+  const liveMinusAccepted = (angle: ElectronMarkAngle) => {
+    const { row, preview } = previewAt(angle);
+    const [frame] = preview.frames;
+    if (!frame || !preview.release) throw new Error("No frame or release");
+    const live = centerOf(markWithId(frame, row.session.mark.id)), accepted = centerOf(markWithId(preview.release, row.session.mark.id));
+    return { x: live.x - accepted.x, y: live.y - accepted.y };
+  };
+
+  it("spin-preview at 0°: the live mark center is the accepted flatten's in page space (within 0.000001 px per coordinate)", () => {
+    const difference = liveMinusAccepted(0);
+    expect(Math.abs(difference.x)).toBeLessThanOrEqual(1e-6);
+    expect(Math.abs(difference.y)).toBeLessThanOrEqual(1e-6);
+  });
+
+  describe.each([37, 90] as const)("spin-preview at %d°, where the off-pivot mark is turned on commit", angle => {
+    let worst = Number.NaN;
+    beforeAll(() => {
+      const difference = liveMinusAccepted(angle);
+      worst = Math.max(Math.abs(difference.x), Math.abs(difference.y));
+    });
+    it.fails(`marks-one-ownership-rule 1.3 spin-preview at ${angle}°: the live mark center is the accepted flatten's in page space (within 0.000001 px per coordinate)`, () => {
+      expect(worst).toBeLessThanOrEqual(1e-6);
+    });
   });
 });

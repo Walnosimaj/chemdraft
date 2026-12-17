@@ -476,7 +476,9 @@ describe.each(["macos", "windows"] as const)("numeric entry sessions (%s)", plat
       // Whatever might be typed must survive; the fix refuses the entry so nothing can be typed.
       if (container.querySelector(popover)) await type(field, entry === "rotation" ? "30" : "150");
       expect(container.querySelector(popover)).toBeNull();
-      expect(status()).toBe("Finish the current drag, then enter a value");
+      // Rotate Molecule is a menu command, refused while a drag is held (owner decision 2); the stretch entry
+      // opens by a double press on a handle, not a command, and keeps its own refusal.
+      expect(status()).toBe(entry === "rotation" ? "Finish or cancel the current drag first" : "Finish the current drag, then enter a value");
       await release(drag);
       expect(molecule()).toEqual(expected);
       await command("edit.undo");
@@ -487,21 +489,30 @@ describe.each(["macos", "windows"] as const)("numeric entry sessions (%s)", plat
       expect(canRedo()).toBe(false);
     });
 
-    // Any other write that records an undo step disarms the drag: its release must not replace it.
-    it("a menu command during the drag is not overwritten by the release", async () => {
+    // Owner decision 2 (2026-12-04, F-undo-write-mid-drag): a menu command that changes the drawing is
+    // refused while the drag is held and changes nothing; the release then records exactly the drag, as one
+    // undo step. (Before, the command ran on the preview and disarmed the drag.)
+    it("a menu command during the drag is refused, and the release is one undo step", async () => {
       await mount();
+      const before = molecule();
+      const expected = await dragged();
+      expect(molecule()).toEqual(before);
       const drag = await startDrag();
+      const preview = molecule();
+      const couldUndo = canUndo();
+      const couldRedo = canRedo();
       await command("layout.rotate90");
-      const turned = molecule();
-      expect(canUndo()).toBe(true);
+      expect(status()).toBe("Finish or cancel the current drag first");
+      expect(molecule()).toEqual(preview);
+      expect(canUndo()).toBe(couldUndo);
+      expect(canRedo()).toBe(couldRedo);
       await release(drag);
-      expect(molecule()).toEqual(turned);
-      await pointer(drag.page, "pointermove", { x: drag.end.x + 50, y: drag.end.y + 50 });
-      expect(molecule()).toEqual(turned);
+      expect(molecule()).toEqual(expected);
       await command("edit.undo");
-      expect(molecule()).not.toEqual(turned);
+      expect(molecule()).toEqual(before);
+      expect(canUndo()).toBe(false);
       await command("edit.redo");
-      expect(molecule()).toEqual(turned);
+      expect(molecule()).toEqual(expected);
       expect(canRedo()).toBe(false);
     });
   });

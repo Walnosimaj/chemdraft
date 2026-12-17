@@ -2,8 +2,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createEmptyDocument, deserializeDocument, serializeDocument, moleculeToMolfileV3000, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
-import { cleanUpMoleculeSelection2d, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, createSmilesMolecule,
-  type CleanupMoleculeSelection } from "@chemdraft/document-workflow-core";
+import { cleanUpMoleculeSelection2d, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, committedElectronMarkAssignments,
+  createSmilesMolecule, nativeElectronMarkAssignments, type CleanupMoleculeSelection } from "@chemdraft/document-workflow-core";
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
 import { assertConstrainedLayoutIdentity, depictSmiles2D, relayoutMolfile2D } from "@chemdraft/ocl-adapter";
 import { nativeBondOrderResolution, ringInteriorDoubleBondSides, transformPointForObject } from "@chemdraft/layout-engine";
@@ -317,6 +317,56 @@ describe("constrained 2D cleanup", () => {
     expect(afterMolecule.atoms).toEqual(expected.atoms);
     expect(after.pages[0]!.objects.find(object => object.type === "electron-mark"))
       .toEqual(marked.pages[0]!.objects.find(object => object.type === "electron-mark"));
+  });
+
+  describe("partial clean-up of a turned molecule keeps its literal atom-link rule", () => {
+    function turnedWithMark(id: string, anchorFor: (molecule: MoleculeObject) => ElectronMarkObject["anchor"], d: number) {
+      const { document, molecule } = fixture("c1ccccc1CCCO");
+      const turned = { ...distorted(molecule, [8, 9]), rotation: 37 };
+      const from = turned.atoms[8]!, to = turned.atoms[9]!;
+      const length = Math.hypot(to.x - from.x, to.y - from.y);
+      const center = { x: to.x + d * (to.x - from.x) / length, y: to.y + d * (to.y - from.y) / length };
+      const mark: ElectronMarkObject = { id, type: "electron-mark", markKind: "charge", charge: 1, anchor: anchorFor(turned),
+        x: center.x - 6, y: center.y - 6, width: 12, height: 12, rotation: 0, style: {} };
+      document.pages[0]!.objects = [turned, mark];
+      return { document, turned, mark };
+    }
+    const cleanUp = (document: ReturnType<typeof fixture>["document"], turned: MoleculeObject) =>
+      cleanUpMoleculeSelections2d(document, [{ objectId: turned.id, ...selected(turned, [8, 9]) }], engines);
+
+    it("refuses a plain link on a moved atom that the commit keeps on its stored atom at any distance", () => {
+      const { document, turned } = turnedWithMark("far",
+        molecule => ({ kind: "atom", objectId: molecule.id, atomId: molecule.atoms[9]!.id }), 60);
+      // rot-pin: stored link wins on turned molecules
+      expect(committedElectronMarkAssignments(document.pages[0]!).anchorByMarkId.get("far"))
+        .toEqual({ objectId: turned.id, atomId: turned.atoms[9]!.id });
+      const before = structuredClone(document);
+      expect(() => cleanUp(document, turned)).toThrow("Clean Up Selection: can't move atoms with electron marks in a " +
+        "rotated or transformed structure yet. Clean up the whole structure, or remove the transform first.");
+      expect(document).toEqual(before);
+    });
+
+    it.each([
+      { id: "pointMark", kind: "point", anchorFor: (): ElectronMarkObject["anchor"] => ({ kind: "point" }) },
+      { id: "bondMark", kind: "bond", anchorFor: (molecule: MoleculeObject): ElectronMarkObject["anchor"] => {
+        const [a, b] = [molecule.atoms[8]!.id, molecule.atoms[9]!.id];
+        const bond = molecule.bonds.find(candidate =>
+          (candidate.fromAtomId === a && candidate.toAtomId === b) || (candidate.fromAtomId === b && candidate.toAtomId === a))!;
+        return { kind: "bond", objectId: molecule.id, bondId: bond.id };
+      } }
+    ])("neither refuses nor moves a $kind mark whose raw owner is the moved atom", ({ id, kind, anchorFor }) => {
+      const { document, turned, mark } = turnedWithMark(id, anchorFor, 10);
+      expect(mark.anchor.kind).toBe(kind);
+      expect(mark.atomAssociation).toBeUndefined();
+      expect(nativeElectronMarkAssignments(document.pages[0]!).anchorByMarkId.get(id))
+        .toEqual({ objectId: turned.id, atomId: turned.atoms[9]!.id });
+      const after = cleanUp(document, turned);
+      const cleaned = after.pages[0]!.objects.find(object => object.id === turned.id) as MoleculeObject;
+      const moved = cleaned.atoms[9]!;
+      expect(moved.x !== turned.atoms[9]!.x || moved.y !== turned.atoms[9]!.y).toBe(true);
+      const carried = after.pages[0]!.objects.find(object => object.id === id) as ElectronMarkObject;
+      expect({ x: carried.x, y: carried.y }).toEqual({ x: mark.x, y: mark.y });
+    });
   });
 
   it("refuses incompatible fixed neighbours at a boundary carbon instead of distorting its angles", () => {

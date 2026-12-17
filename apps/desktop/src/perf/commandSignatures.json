@@ -48,6 +48,14 @@
     "returnType": "Result<(), String>"
   },
   {
+    "file": "app_update_install.rs",
+    "name": "check",
+    "async": true,
+    "generics": "<R: Runtime>",
+    "parameters": "webview: Webview<R>, headers: Option<Vec<(String, String)>>, timeout: Option<u64>, proxy: Option<String>, target: Option<String>,",
+    "returnType": "tauri_plugin_updater::Result<Option<UpdateMetadata>>"
+  },
+  {
     "file": "appimage_dialogs.rs",
     "name": "message",
     "async": true,
@@ -68,7 +76,7 @@
     "name": "save",
     "async": true,
     "generics": "<R: Runtime>",
-    "parameters": "window: Window<R>, options: Options,",
+    "parameters": "window: Window<R>, options: SaveOptions,",
     "returnType": "tauri_plugin_dialog::Result<Option<FilePath>>"
   },
   {
@@ -76,7 +84,7 @@
     "name": "assistant_mcp_session_open",
     "async": true,
     "generics": "",
-    "parameters": "plugin_id: String, plugin_name: String, catalog: protocol::SessionCatalog, on_request: Channel<McpBridgeRequest>,",
+    "parameters": "plugin_id: String, plugin_name: String, catalog: protocol::SessionCatalog, on_request: Channel<McpBridgeRequest>, assistant_request_id: Option<String>,",
     "returnType": "Result<SessionOpened, String>"
   },
   {
@@ -236,7 +244,7 @@
     "name": "external_tool_consent_set",
     "async": true,
     "generics": "<R: Runtime>",
-    "parameters": "app: tauri::AppHandle<R>, tool: ToolId, plugin_id: String, granted: bool,",
+    "parameters": "app: tauri::AppHandle<R>, tool: ToolId, plugin_id: String, install_id: String, granted: bool,",
     "returnType": "Result<(), String>"
   },
   {
@@ -676,7 +684,7 @@
     "name": "set_current_window_global_position",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, x: f64, y: f64,",
+    "parameters": "window: tauri::WebviewWindow, x: f64, y: f64, toolset_id: Option<String>,",
     "returnType": "Result<(), String>"
   },
   {
@@ -692,7 +700,7 @@
     "name": "resize_toolset_window",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>,",
+    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>, rescaled: Option<bool>,",
     "returnType": "Result<Option<tauri::PhysicalSize<u32>>, String>"
   },
   {
@@ -809,43 +817,11 @@
   },
   {
     "file": "lib.rs",
-    "name": "engine3d_sidecar_status",
+    "name": "engine3d_status",
     "async": false,
     "generics": "",
     "parameters": "diagnostic: Option<String>",
-    "returnType": "Engine3dSidecarStatus"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_start_session",
-    "async": false,
-    "generics": "",
-    "parameters": "lines: Vec<String>, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_send_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, lines: Vec<String>, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_poll_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
-  },
-  {
-    "file": "lib.rs",
-    "name": "engine3d_sidecar_stop_session",
-    "async": false,
-    "generics": "",
-    "parameters": "process_session_id: String, sessions: tauri::State<'_, Engine3dSidecarSessions>,",
-    "returnType": "Result<Engine3dSidecarSessionOutput, String>"
+    "returnType": "Engine3dStatus"
   },
   {
     "file": "lib.rs",
@@ -888,6 +864,14 @@
     "returnType": "Result<(), String>"
   },
   {
+    "file": "macos_version.rs",
+    "name": "macos_product_version",
+    "async": false,
+    "generics": "",
+    "parameters": "",
+    "returnType": "Option<MacosProductVersion>"
+  },
+  {
     "file": "monitor_query.rs",
     "name": "current_window_logical_work_area",
     "async": false,
@@ -900,7 +884,7 @@
     "name": "monitor_logical_bounds_at",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, x: f64, y: f64, window_space: Option<bool>,",
+    "parameters": "window: tauri::WebviewWindow, x: f64, y: f64, window_space: Option<bool>, toolset_id: Option<String>,",
     "returnType": "Option<MonitorLogicalArea>"
   },
   {

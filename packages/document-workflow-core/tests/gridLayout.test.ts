@@ -1,6 +1,6 @@
 import { measureNativeTextSpanLineWidth, nativeTextCharacterWidthFactor, nativeTextScriptFontScale } from "@chemdraft/layout-engine";
 import { describe, expect, it } from "vitest";
-import { createEmptyDocument, nativeTextStyleFromObjectStyle, type TextSpan, type MoleculeObject } from "@chemdraft/chem-core";
+import { createEmptyDocument, nativeTextStyleFromObjectStyle, type ElectronMarkObject, type TextSpan, type MoleculeObject } from "@chemdraft/chem-core";
 import { layoutGrid } from "../src/gridLayout";
 import { estimateNativeTextLineWidth, estimateNativeTextSpanLineWidth, nativeTextObjectSizeForSpanLines, nativeTextObjectSizeForText, insertNativeTextObject } from "../src/textObjects";
 
@@ -30,6 +30,59 @@ describe("grid object ids", () => {
     expect(ids).toEqual(allLabels
       ? ["mol_grid_001", "text_002", "mol_grid_002", "text_004", "mol_grid_003", "text_006"]
       : ["mol_grid_001", "text_002", "mol_grid_002", "mol_grid_003", "text_005"]);
+  });
+});
+
+describe("grid radical marks", () => {
+  const molecule: MoleculeObject = {
+    id: "source", type: "molecule", x: 0, y: 0, width: 40, height: 20,
+    rotation: 0, style: {}, structureFormat: "smiles", structure: "C",
+    atoms: [{ id: "a", element: "C", x: 0, y: 0, formalCharge: 0, markRadicals: 1 }],
+    bonds: [], superatoms: [], rGroups: []
+  };
+  const dot: ElectronMarkObject = {
+    id: "source_a_radical_1", type: "electron-mark", markKind: "radical-dot", x: 10, y: -20,
+    width: 18, height: 18, rotation: 0, style: { source: "chemdraft-native-charge" },
+    anchor: { kind: "atom", objectId: molecule.id, atomId: "a" }, atomAssociation: "explicit"
+  };
+  const options = { columns: 2, gutter: 32, anchor: { x: 24, y: 24 }, pageWidth: 800 };
+  const entries = ["A", "B"].map(label => ({
+    molecule, marks: [dot], label, bounds: { minX: 0, minY: 0, maxX: 40, maxY: 20 }
+  }));
+
+  it("places each entry's marks with its molecule even when source ids repeat", () => {
+    const layout = layoutGrid({ ...options, entries });
+    const [a, b] = layout.molecules;
+    const [labelA, labelB] = layout.labels;
+    expect(layout.document.pages[0]!.objects.map(object => object.type)).toEqual([
+      "molecule", "electron-mark", "text", "molecule", "electron-mark", "text"
+    ]);
+    expect(layout.document.pages[0]!.objects).toEqual([a, layout.marks[0], labelA, b, layout.marks[1], labelB]);
+    expect(layout.marks.map(mark => mark.id)).toEqual(["mol_grid_001_a_radical_1", "mol_grid_002_a_radical_1"]);
+    layout.marks.forEach((mark, index) => {
+      const owner = layout.molecules[index]!;
+      expect(mark.anchor).toEqual({ kind: "atom", objectId: owner.id, atomId: "a" });
+      expect(mark.x - owner.atoms[0]!.x).toBe(10);
+      expect(mark.y - owner.atoms[0]!.y).toBe(-20);
+    });
+    expect(layoutGrid({ ...options, entries: entries.map(entry => ({ ...entry, marks: undefined })) }).marks).toEqual([]);
+  });
+
+  it("refuses a mark anchored to another molecule", () => {
+    const wrong = { ...dot, anchor: { ...dot.anchor, objectId: "other" } };
+    expect(() => layoutGrid({ ...options, entries: [{ ...entries[0]!, marks: [wrong] }, entries[1]!] })).toThrow(
+      expect.objectContaining({
+        name: "RadicalRepresentationError", radicalRepresentationRefusal: true,
+        message: 'Grid entry 1: electron mark "source_a_radical_1" is not anchored to its molecule.'
+      })
+    );
+  });
+
+  it("prefixes custom mark ids and suffixes repeated ids", () => {
+    const first = { ...dot, id: "custom" };
+    const second = { ...dot, id: "source_custom" };
+    const layout = layoutGrid({ ...options, entries: [{ ...entries[0]!, marks: [first, second] }] });
+    expect(layout.marks.map(mark => mark.id)).toEqual(["mol_grid_001_custom", "mol_grid_001_custom_"]);
   });
 });
 

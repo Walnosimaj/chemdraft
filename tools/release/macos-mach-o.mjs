@@ -24,7 +24,7 @@ export function versionString(version) {
   return `${version >>> 16}.${(version >>> 8) & 0xff}.${version & 0xff}`;
 }
 
-// Load-command parsing follows apps/desktop/src/sidecarMinimumMacos.test.ts. Fat containers
+// Load-command parsing reads the Mach-O header and load commands directly. Fat containers
 // are also decoded because Sparkle ships universal frameworks and helper executables.
 export function machOSlices(buffer) {
   if (!isMachO(buffer)) throw new Error("Expected Mach-O, found a placeholder or non-native file");

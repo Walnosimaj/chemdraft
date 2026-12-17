@@ -14,9 +14,12 @@ import { isDrawingSettings, DRAWING_SETTINGS_STORAGE_KEY, loadDrawingSettings, t
 import { ELECTRON_MARK_EDITING_STORAGE_KEY, loadDirectElectronMarkEditing } from "../electronMarkEditingSettings";
 import { isKeybindingSettings, KEYBINDING_SCHEME, type KeybindingSettings } from "../keybindingSettings";
 import { migrateLegacyToolsetIds } from "../toolbars/legacyToolsetIds";
-import { listenCurrentWindowEvent, listenTauriEvent, safeTauriWindowListen } from "./tauriEvents";
+import { listenCurrentWindowEvent, listenTauriEvent, listenWindowEvent, safeTauriWindowListen } from "./tauriEvents";
 import type { ToolbarToolChoiceClaim } from "./toolbarToolChoice";
-import { contentPhysicalSize, type PopoverFrameInsets, type PopoverPlacementAnchor } from "./popoverPlacement";
+import { linuxDrawnContentScale, paletteFitPayload } from "./paletteDrawRatio";
+import {
+  contentPhysicalSize, type PopoverFrameInsets, type PopoverPlacementAnchor, type PopoverWorkArea
+} from "./popoverPlacement";
 import {
   compareToolsetPopoverOpenings, type AcceptedToolsetPopoverOpening, type ToolsetPopoverDismissPayload,
   type ToolsetPopoverOpening, type ToolsetFlyoutClosedNotice
@@ -24,10 +27,18 @@ import {
 
 export { compareToolsetPopoverOpenings } from "./flyoutOpeningRule";
 export {
-  contentPhysicalSize, placePopoverInWorkArea, placePopoverWindow, popoverAnchorProbe, popoverLogicalSize,
-  type PopoverFrameInsets, type PopoverPlacement, type PopoverPlacementAnchor
+  contentPhysicalSize, drawnWindowLogicalSize, linuxPopoverCssCap, placePopoverForOpening, placePopoverInWorkArea,
+  placePopoverWindow, popoverAnchorProbe, popoverLogicalSize, popoverScreenAnchor, POPOVER_NATIVE_MIN_LOGICAL_SIZE,
+  type PopoverFrameInsets, type PopoverPlacement, type PopoverPlacementAnchor, type PopoverWorkArea
 } from "./popoverPlacement";
 export type { AcceptedToolsetPopoverOpening, ToolsetPopoverDismissPayload, ToolsetPopoverOpening } from "./flyoutOpeningRule";
+export {
+  confirmedDrawRatio, drawRatioNeedsConfirmation, linuxDocumentContentScale, linuxDrawnContentScale, linuxPalettePixelRatio,
+  linuxReadingPixelRatio,
+  measurePaletteDrawRatio, paletteAvailableHeight, paletteFitPayload, sameDrawRatio, sameLinuxPixelRatio,
+  type DrawRatioReading,
+  type PaletteFitPayload
+} from "./paletteDrawRatio";
 
 import { isDocumentZoomState, type DocumentZoomState } from "../documentZoom";
 
@@ -545,8 +556,9 @@ export type ToolsetPopoverContent = ToolsetPopoverOpening & (
  *  at the bottom-left, so a content-fit height change after Rust's set_position shoved the
  *  first open down by exactly the height delta. Size first, then position, then show —
  *  the order the tooltip window has always used. `flipY` (and `flipX` for a side-opening
- *  popover) is where its far edge goes when it does not fit on the preferred side; the
- *  popover keeps itself inside its anchor monitor's work area (`placePopoverWindow`). */
+ *  popover) is where its far edge goes when it does not fit on the preferred side, and `rect`
+ *  is the control's own rectangle when the opener measured it; the popover keeps itself inside
+ *  its anchor monitor's work area (`placePopoverForOpening`). */
 export type ToolsetPopoverAnchor = PopoverPlacementAnchor;
 
 export type ToolsetPopoverContentPayload = { toolsetId: string; anchor?: ToolsetPopoverAnchor } & ToolsetPopoverContent;
@@ -1198,6 +1210,16 @@ const frameInsets = (value: unknown): PopoverFrameInsets | undefined => {
     : undefined;
 };
 
+/** A palette's CSS lengths in native logical lengths: on Linux, with the physical pixels per CSS
+ *  pixel its content fit measured (`linuxPixelRatio`, `linuxPalettePixelRatio`) over GTK's window
+ *  scale, so popovers and tooltips placed from the palette's coordinates land at its buttons at a
+ *  fractional KDE scale; otherwise `cssToNativeLogicalFactor`. */
+export function paletteCssToNativeFactor(
+  platform: ShortcutPlatform, pageRatio: number, nativeScale?: number, linuxPixelRatio?: number
+): number {
+  return linuxDrawnContentScale(platform, linuxPixelRatio, nativeScale) ?? cssToNativeLogicalFactor(platform, pageRatio, nativeScale);
+}
+
 /** Convert local CSS lengths to native logical lengths on Windows, where WebView2 may also apply Text size. */
 export function cssToNativeLogicalFactor(platform: ShortcutPlatform, pageRatio: number, nativeScale?: number): number {
   if (platform === "windows" && Number.isFinite(pageRatio) && pageRatio > 0 &&
@@ -1211,14 +1233,21 @@ export function cssToNativeLogicalFactor(platform: ShortcutPlatform, pageRatio: 
  *  `currentWindowLogicalPosition` and `monitorLogicalBoundsAt` report in). Converted natively with
  *  the scale of the monitor containing the point: `setPosition(new LogicalPosition(...))` converts
  *  with the moving window's own scale, which on mixed-DPI setups put popovers and tooltips on the
- *  wrong monitor. */
-export async function setCurrentWindowLogicalPosition(position: ToolsetWindowPosition): Promise<void> {
+ *  wrong monitor. A popover passes its `toolsetId`: its position was measured in its owner window,
+ *  whose scale picks the monitor where mixed-DPI monitors' logical bounds overlap, as in its
+ *  work-area query (`popoverWorkAreaAt`). The native side honors it only from that toolset's own
+ *  popover window. */
+export async function setCurrentWindowLogicalPosition(
+  position: ToolsetWindowPosition,
+  toolsetId?: string
+): Promise<void> {
   if (!isDesktopRuntime()) {
     return;
   }
 
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("set_current_window_global_position", { x: position.x, y: position.y });
+  const { x, y } = position;
+  await invoke("set_current_window_global_position", toolsetId === undefined ? { x, y } : { x, y, toolsetId });
 }
 
 export async function setCurrentWindowLogicalSize(size: ToolsetWindowSize): Promise<void> {
@@ -1276,6 +1305,14 @@ export async function listenForCurrentWindowWorkAreaChanges(
   };
 }
 
+/** The document window's native resizes, which include its restore from the taskbar (Windows sends
+ * Resized then; lib.rs relies on the same event to restore suspended utilities). A palette hidden
+ * with its minimized owner gets no move or resize of its own when it reappears. */
+export async function listenForDocumentWindowResize(handler: () => void): Promise<Unlisten> {
+  // The document window's label (DOCUMENT_WINDOW_LABEL in windowCommands.ts).
+  return listenWindowEvent("main", "tauri://resize", handler);
+}
+
 /** Ask native placement to constrain the inspector's current frame on its destination monitor. */
 export async function clampCurrentInspectorFrame(): Promise<void> {
   if (!isDesktopRuntime()) return;
@@ -1283,23 +1320,37 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
   await invoke("clamp_current_inspector_frame");
 }
 
-/** Request a fit and get the physical client size to verify, or null if the window is minimized. */
+/** Request a fit and get the physical client size to verify, or null if the window is minimized.
+ * Windows: `rescaled` marks a fit that follows a page-ratio change (a live Text size change).
+ * Native placement then moves a toolbar that grew past its work area back inside, unless it already
+ * ran past before it grew (resize_toolset_window). A display-scale change is not covered: Windows
+ * has already resized the window for its new DPI, so native judges the grown size as the old one. */
 export async function fitCurrentPaletteWindow(
-  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number }
+  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number; rescaled?: boolean },
+  linuxPixelRatio?: number
 ): Promise<ToolsetWindowSize | null> {
   if (!isDesktopRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<ToolsetWindowSize | null>("resize_toolset_window", windowsSizing ? {
-    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio)
-  } : {
-    width: size.width, height: Math.min(size.height, area.bottom - area.top)
-  });
+  return invoke<ToolsetWindowSize | null>("resize_toolset_window", paletteFitPayload(size, area, windowsSizing, linuxPixelRatio));
 }
 
 /** Read the live native client size in physical pixels. */
 export async function currentPaletteWindowSize(): Promise<ToolsetWindowSize> {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow().innerSize();
+}
+
+/** The calling window's native scale factor (on Linux GTK's whole-number scale, which tao reports),
+ *  or undefined when it cannot be read. */
+export async function currentWindowScaleFactor(): Promise<number | undefined> {
+  if (!isDesktopRuntime()) return undefined;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const scale: unknown = await getCurrentWindow().scaleFactor();
+    return typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? scale : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1769,6 +1820,9 @@ export interface PaletteTooltipPayload {
   anchorCenterX: number;
   belowY: number;
   aboveY: number;
+  /** Linux at a fractional KDE scale: native logical pixels per CSS pixel the tooltip's page is drawn
+   *  at (`linuxDrawnContentScale`); the tooltip sizes its window with it. Missing: CSS px = logical px. */
+  linuxContentScale?: number;
   /** The palette that asked. Rust refuses a reveal whose palette has since closed or hidden, and
    *  closing a palette hides only its own tooltip (show_toolset_tooltip_window). */
   sourceToolsetId?: string;
@@ -1810,30 +1864,36 @@ export async function monitorLogicalBoundsAt(
 
 /** The work area (Dock, menu bar and taskbar excluded) of the attached monitor containing the
  *  given global-logical point, or undefined when no monitor contains it (or outside the desktop
- *  runtime). The monitor is found by its whole bounds, so a point over the Dock still has one. */
+ *  runtime). The monitor is found by its whole bounds, so a point over the Dock still has one.
+ *  `toolsetId` names the palette the point was measured in (the tooltip's source palette), whose
+ *  scale picks the monitor where mixed-DPI monitors' logical bounds overlap, as in
+ *  `monitorPlacementAreaAt`. */
 export async function monitorLogicalWorkAreaAt(
   x: number,
-  y: number
+  y: number,
+  toolsetId?: string
 ): Promise<MonitorLogicalBounds | undefined> {
   if (!isDesktopRuntime()) {
     return undefined;
   }
-  return (await monitorPlacementAreaAt(x, y))?.workArea;
+  return (await monitorPlacementAreaAt(x, y, toolsetId))?.workArea;
 }
 
 /** The work area of the monitor under a global logical point, as `monitorLogicalWorkAreaAt`, with
  *  that monitor's own scale and the CALLING window's visible-frame insets (`PopoverFrameInsets`)
  *  when the native side reports them. Popovers place themselves with it (`placePopoverWindow`): a
  *  Windows window spans its device pixels over the scale of its monitor, and its position is its
- *  outer rectangle, invisible resize border included. */
+ *  outer rectangle, invisible resize border included. A popover passes its `toolsetId`
+ *  (`popoverWorkAreaAt`); every other caller leaves it out. */
 export async function monitorPlacementAreaAt(
   x: number,
-  y: number
+  y: number,
+  toolsetId?: string
 ): Promise<{ workArea: MonitorLogicalBounds; scale?: number; frame?: PopoverFrameInsets } | undefined> {
   if (!isDesktopRuntime()) {
     return undefined;
   }
-  const area = await monitorLogicalAreaAt(x, y);
+  const area = await monitorLogicalAreaAt(x, y, toolsetId);
   if (!area) return undefined;
   // An older native side reports only the whole monitor; that is still better than nothing.
   const workArea = isLogicalBounds(area.workArea) ? logicalBounds(area.workArea) : logicalBounds(area);
@@ -1869,6 +1929,35 @@ export async function monitorWorkAreaInWindowSpaceAt(
   };
 }
 
+/** The work area (taskbar, Dock and menu bar excluded) and scale of the monitor under the
+ *  global-logical point, for placing a popover that must stay fully visible, flat, with the
+ *  calling window's visible-frame insets (`frame`) when the native side reports them. `toolsetId`
+ *  is the popover's: the point was measured in the window that owns it (its palette, or the
+ *  document window), whose scale picks the right monitor where mixed-DPI monitors' logical bounds
+ *  overlap (monitor_query.rs). The work area is chosen as `monitorPlacementAreaAt` chooses it (the
+ *  whole monitor when the native side reports no work area). Falls back to the calling window's
+ *  own work area, with its page ratio as an `estimatedScale` only, when no monitor contains the
+ *  point, and is undefined when that fails too (or outside the desktop runtime). */
+export async function popoverWorkAreaAt(
+  x: number,
+  y: number,
+  toolsetId?: string
+): Promise<PopoverWorkArea | undefined> {
+  if (!isDesktopRuntime()) {
+    return undefined;
+  }
+  const area = await monitorPlacementAreaAt(x, y, toolsetId);
+  if (area) {
+    const { workArea, scale, frame } = area;
+    return { ...workArea, ...(scale !== undefined ? { scale } : {}), ...(frame ? { frame } : {}) };
+  }
+  // The calling window's own work area. Its page ratio only estimates the monitor's scale (Windows
+  // Text size enlarges it), so it is never reported as the measured `scale`, and there is no frame.
+  const { invoke } = await import("@tauri-apps/api/core");
+  const own = await invoke<MonitorLogicalBounds | null>("current_window_logical_work_area").catch(() => null);
+  return isLogicalBounds(own) ? { ...logicalBounds(own), estimatedScale: window.devicePixelRatio || 1 } : undefined;
+}
+
 /** What `monitor_logical_bounds_at` returns: the whole monitor, plus its work area. */
 type MonitorLogicalArea = MonitorLogicalBounds & {
   workArea?: MonitorLogicalBounds; unitsPerLogicalPixel?: number; scale?: number; windowFrame?: unknown;
@@ -1881,10 +1970,13 @@ const isLogicalBounds = (value: unknown): value is MonitorLogicalBounds =>
   typeof value === "object" && value !== null &&
   (["left", "top", "right", "bottom"] as const).every(key => typeof (value as Record<string, unknown>)[key] === "number");
 
-async function monitorLogicalAreaAt(x: number, y: number): Promise<MonitorLogicalArea | undefined> {
-  // Native command, not `availableMonitors()`: see currentWindowLogicalWorkArea.
+async function monitorLogicalAreaAt(x: number, y: number, toolsetId?: string): Promise<MonitorLogicalArea | undefined> {
+  // Native command, not `availableMonitors()`: see currentWindowLogicalWorkArea. A popover's
+  // `toolsetId` lets the native side pick the monitor by its owner window's scale.
   const { invoke } = await import("@tauri-apps/api/core");
-  const area = await invoke<MonitorLogicalArea | null>("monitor_logical_bounds_at", { x, y }).catch(() => null);
+  const area = await invoke<MonitorLogicalArea | null>(
+    "monitor_logical_bounds_at", toolsetId === undefined ? { x, y } : { x, y, toolsetId }
+  ).catch(() => null);
   return isLogicalBounds(area) ? area : undefined;
 }
 

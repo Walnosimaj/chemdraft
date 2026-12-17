@@ -122,16 +122,24 @@ export interface DropArrangement {
   stacked: number[][];
 }
 
-/** How many places a coincident picture tries before it stays stacked: a bound on a drop's work. */
-const SEPARATION_TRIES = 256;
+/**
+ * How many places a coincident picture tries before it stays stacked: a bound on a drop's work. A
+ * drop holds at most `MAX_DROPPED_IMAGES` (50) pictures, so at most 49 of them are coincident and
+ * the search makes at most 49 * 256 paint-order checks (`visiblePaintOrder`), whatever the page holds.
+ */
+export const SEPARATION_TRIES = 256;
+
+/** Counts the work of one arrangement, for tests: `trials` is the paint-order checks the search made. */
+export interface ArrangementWork { trials: number }
 
 /** Directions a coincident picture steps in, in order: down and right first, as the cascade does. */
 const SEPARATION_DIRECTIONS = [[1, 1], [1, 0], [0, 1], [-1, -1], [-1, 0], [0, -1], [1, -1], [-1, 1]] as const;
 
 /**
- * Places where `frame` could go instead, each within its own corner ranges. First a step of the
- * cascade's size in every direction, then of a half, a quarter and an eighth of it, so the edge it
- * shows is as wide as its room allows; then, nearest first, every other place that can change what
+ * Places where `frame` could go instead, each within its own corner ranges, in the order they are
+ * tried. First a step of the cascade's size in every direction, then of a half, a quarter and an
+ * eighth of it, so the edge it shows is as wide as its room allows; then, nearest first among
+ * themselves, every other place that can change what
  * shows: the ends of its ranges, each position where an edge of `frame` meets an edge of another
  * frame, and the middle of each stretch between two such positions.
  */
@@ -162,12 +170,16 @@ function separationCandidates(
 }
 
 /**
- * Moves each picture whose frame is the same as an earlier picture's to the nearest place in its room
- * where every picture still keeps visible area (the first of them stays where it was put). A picture
- * no place frees, such as a second copy of one that fills the margin box, stays stacked.
+ * Moves each picture whose frame is the same as an earlier picture's to the first place in its room
+ * where every picture still keeps visible area (the first of them stays where it was put). Places are
+ * tried in the order `separationCandidates` gives, at most `SEPARATION_TRIES` of them: whole cascade
+ * steps first, then smaller steps, then the other places nearest first. The first place that leaves
+ * every picture visible is taken, so a copy moves a full step when one works, not the least distance
+ * that passes the tolerance. A picture no place frees, such as a second copy of one that fills the
+ * margin box, stays stacked.
  */
 function separateCoincidentFrames(
-  placement: Placement, arrangement: Omit<DropArrangement, "stacked">, cascade: number
+  placement: Placement, arrangement: Omit<DropArrangement, "stacked">, cascade: number, work?: ArrangementWork
 ): DropArrangement {
   const frames = [...arrangement.frames];
   let paintOrder = arrangement.paintOrder;
@@ -180,6 +192,7 @@ function separateCoincidentFrames(
       const moved = { ...frame, x, y };
       if (others.some(other => sameFrame(other, moved))) continue;
       const trial = frames.map((other, at) => at === index ? moved : other);
+      if (work) work.trials++;
       const order = visiblePaintOrder(trial);
       if (!order) continue;
       frames[index] = moved;
@@ -217,13 +230,14 @@ export function arrangeDroppedImages(
   page: { width: number; height: number },
   point: PagePointLike,
   sizes: readonly { width: number; height: number }[],
-  cascade = DROP_CASCADE_OFFSET
+  cascade = DROP_CASCADE_OFFSET,
+  work?: ArrangementWork
 ): DropArrangement {
   const placement = placeWithRanges(page, point, sizes, cascade);
   const { frames } = placement;
   if (!frames.length) return { frames: [], paintOrder: [], stacked: [] };
   const paintOrder = visiblePaintOrder(frames);
-  if (paintOrder) return separateCoincidentFrames(placement, { frames, paintOrder }, cascade);
+  if (paintOrder) return separateCoincidentFrames(placement, { frames, paintOrder }, cascade, work);
   const common = (value: number, ranges: readonly CornerRange[]) => {
     const lo = Math.max(...ranges.map(range => range.lo));
     const hi = Math.max(lo, Math.min(...ranges.map(range => range.hi)));
@@ -234,7 +248,7 @@ export function arrangeDroppedImages(
   const shared = frames.map(frame => ({ ...frame, x, y }));
   const largestFirst = shared.map((_, index) => index)
     .sort((a, b) => shared[b]!.width * shared[b]!.height - shared[a]!.width * shared[a]!.height || a - b);
-  return separateCoincidentFrames(placement, { frames: shared, paintOrder: visiblePaintOrder(shared) ?? largestFirst }, cascade);
+  return separateCoincidentFrames(placement, { frames: shared, paintOrder: visiblePaintOrder(shared) ?? largestFirst }, cascade, work);
 }
 
 export interface InsertDroppedImagesResult {

@@ -1,0 +1,7 @@
+[engine3d-timing] phase=initial-relax ms=2.189 atoms=43
+[engine3d-timing] phase=updateDrag ms=0.283 atoms=43
+[engine3d-timing] phase=updateDrag ms=0.268 atoms=43
+[engine3d-timing] phase=updateDrag ms=0.205 atoms=43
+[engine3d-timing] phase=updateDrag ms=0.237 atoms=43
+[engine3d-timing] phase=updateDrag ms=0.202 atoms=43
+[engine3d-timing] phase=endDrag-settle ms=6.825 atoms=43

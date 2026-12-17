@@ -1,9 +1,10 @@
 // Portions adapted from Octet Draw (https://github.com/SamChemMan/Octet-Draw), Copyright 2026 Sam Ellis, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Modified for ChemDraft: adapted the binary codec to a local ordered element tree, warnings, and bounded ChemDraft import/export.
 
-import { CHARSETS, OBJECTS, PROPS } from "./cdxTags";
 import { atomicNumberForElementSymbol } from "@chemdraft/chem-core";
-import { bondedElementLabelMeaning } from "@chemdraft/template-library";
+import { CHARSETS, OBJECTS, PROPS } from "./cdxTags";
 import { sha256Hex } from "./sha256";
+import { cdxmlElementLabelIsAcylium, cdxmlElementReading, cdxmlNodeLabelRead, elementFromCdxmlAtom, cdxmlNodeOwnLabelText, cdxmlNodeTypeValue, isCdxmlConnectionPoint } from "./cdxmlNodeReading";
+import { cdataContent } from "./cdxmlText";
 export interface CdxElement {
   /** `#text` children hold character data interleaved with element children. */
   name: string;
@@ -173,8 +174,15 @@ function validProperty(p: Prop | undefined, b: Uint8Array, little: boolean, attr
   }
 }
 
+/** The text an element holds, its own and its descendants', as the CDXML import's textContent reads it. */
+const cdxText = (x: CdxElement): string => x.text + x.kids.map(cdxText).join("");
+
 // CDXML permits symbolic IDs and this package's textual Element labels. CDX needs numeric IDs
 // and an atomic number in Element; a label belongs on a nickname node, with its existing bonds.
+// NodeType and Element are read by `cdxmlNodeReading`, the same functions the CDXML import uses,
+// so the CDX agrees with the CDXML import on a node's NodeType and on whether its Element is an
+// element or a label. A numeric Element is written as the atomic number the import reads, or, where
+// the import reads no element ("+6", "6.0", "-6", "119"), not written at all (see below).
 function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): CdxElement {
   const ids = new Map<string, string>(), used = new Set<number>();
   let count = 0;
@@ -200,7 +208,7 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       ids.set(id, String(next)); used.add(next++);
     }
   });
-  const copy = (x: CdxElement): CdxElement => {
+  const copy = (x: CdxElement, insideNode = false): CdxElement => {
     const attrs = Object.fromEntries(Object.entries(x.attrs).map(([key, value]) => {
       const property = byName.get(key);
       // Reference semantics live beside the binary tags; <represent object> is a CDXML child
@@ -210,35 +218,136 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       return [key, key === "id" && objectTag.has(x.name) ? ids.get(value) ?? value
         : isReference ? value.split(/\s+/).map((id) => ids.get(id) ?? id).join(" ") : value];
     }));
-    const kids = x.kids.map(copy);
-    const label = x.name === "n" ? attrs.Element?.trim() : undefined;
-    // Numeric Element attributes already encode atomic numbers; leave validation to the codec.
-    // All other values need a symbol lookup, including labels beginning with digits or punctuation.
-    if (label && !NUMBER.test(label)) {
-      const number = atomicNumberForElementSymbol(label);
-      if (number !== undefined && bondedElementLabelMeaning(label) === undefined) {
-        attrs.Element = String(number);
-      } else if (label === "D" || label === "T") {
-        attrs.Element = "1";
-        attrs.Isotope = label === "D" ? "2" : "3";
-      } else {
-        delete attrs.Element;
-        const hasExpansion = kids.some((kid) => kid.name === "fragment");
-        attrs.NodeType = hasExpansion ? attrs.NodeType ?? "Nickname" : "GenericNickname";
-        if (!hasExpansion) attrs.GenericNickname = label;
-        if (!kids.some((kid) => kid.name === "t")) {
-          if (++count > MAX_OBJECTS) throw new Error(`CDX export failed: object count exceeds ${MAX_OBJECTS}`);
-          while (used.has(next)) next++;
-          const id = String(next);
-          used.add(next++);
-          kids.push({ name: "t", attrs: { id }, text: "", kids: [{ name: "s", attrs: {}, kids: [], text: label }] });
-        }
-        if (!hasExpansion) warn({
-          code: "cdx.atom_label_unexpanded",
-          message: `CDX export: label "${label}" on node ${attrs.id ?? "0"} was preserved as a generic nickname with its existing bonds; no expanded atom graph is encoded for this label.`,
-          sourceObjectId: attrs.id
-        });
+    const kids = x.kids.map((kid) => copy(kid, insideNode || x.name === "n"));
+    // The CDXML import reads this spelling ("012", " 12", "nickname", "65536") as no NodeType; the
+    // codec would parse it as a type number or name. Write the node as the import read it.
+    const unreadNodeType = x.name === "n" && attrs.NodeType !== undefined && cdxmlNodeTypeValue(attrs.NodeType) === undefined
+      ? attrs.NodeType : undefined;
+    if (unreadNodeType !== undefined) delete attrs.NodeType;
+    const reading = x.name === "n" ? cdxmlElementReading(attrs, insideNode) : undefined;
+    // A numeric Element is written as the import reads it (`elementFromCdxmlAtom`): an atomic number
+    // ("06" is carbon, written 6), or, for a spelling the import reads as no element ("+6", "6.0",
+    // "-6", "119"), no Element at all. The codec would otherwise read "+6" as carbon and drop "6.0"
+    // and "-6", which a reader then takes as carbon, where the import shows the unknown atom "*".
+    // D and T on a connection point stay as written. A connection point inside a node is never a
+    // label: the import reads it only for the atom it declares, so its Element is never turned into
+    // a nickname (an Element that names no element is left to the codec, which reports it as not
+    // written). Everything else is an element or a label.
+    const connectionPoint = insideNode && isCdxmlConnectionPoint(attrs);
+    const numberSymbol = reading?.kind === "number" ? elementFromCdxmlAtom(reading.text) : undefined;
+    const numberAtomicNumber = numberSymbol === undefined ? undefined : atomicNumberForElementSymbol(numberSymbol);
+    // The Element spelling the import reads as no element; written as the unknown atom "*" below.
+    const unreadNumber = reading?.kind === "number" && numberAtomicNumber === undefined ? reading.text : undefined;
+    if (reading?.kind === "element") {
+      attrs.Element = String(reading.atomicNumber);
+    } else if (numberAtomicNumber !== undefined) {
+      attrs.Element = String(numberAtomicNumber);
+    } else if (unreadNumber !== undefined && connectionPoint) {
+      // Never a nickname (above), and the codec would write "+6" as carbon: leave the Element out.
+      delete attrs.Element;
+      warn({
+        code: "cdx.element_spelling_not_written",
+        message: `CDX export: Element="${unreadNumber}" on connection point node ${attrs.id ?? "0"} names no element as the CDXML import reads it, ` +
+          `so it was not written; a CDX reader takes a connection point without an Element as carbon.`,
+        sourceObjectId: attrs.id
+      });
+    } else if (reading?.kind === "hydrogenIsotope" && !isCdxmlConnectionPoint(attrs)) {
+      attrs.Element = "1";
+      attrs.Isotope = String(reading.isotope);
+    } else if ((reading?.kind === "label" || reading?.kind === "number") && !connectionPoint) {
+      // A number reaches here only as `unreadNumber` (an atomic number was written above): the
+      // import reads it as no element, so the node is the unknown atom "*" unless its own label is read.
+      // The label the CDXML import reads: the node's own label where `cdxmlNodeLabelRead` says the
+      // import reads it, else the Element read as a label. The same rule decides the acylium warning.
+      const labelRun = kids.find((kid) => kid.name === "t");
+      const hasExpansion = kids.some((kid) => kid.name === "fragment");
+      const ownLabelRead = cdxmlNodeLabelRead(attrs, { text: labelRun ? cdxText(labelRun) : undefined, hasFragment: hasExpansion });
+      const ownText = cdxmlNodeOwnLabelText(attrs, labelRun ? cdxText(labelRun) : undefined);
+      // An Element the import reads as naming no element ("1x") is the unknown atom "*" there, never
+      // a label: a node holding a fragment ignores the label kind's "*" (`cdxmlNodeLabelRead`), so
+      // writing the Element text would reopen as a label the import never showed.
+      const elementNamesNothing = reading.kind === "number" || elementFromCdxmlAtom(reading.text) === undefined;
+      const elementLabel = elementNamesNothing ? "*" : reading.text;
+      const label = ownLabelRead ?? elementLabel;
+      // The Element spelling left out of the file: a number the import reads as no element, or text
+      // naming no element on a node that reads no label of its own (its own label otherwise says what was kept).
+      const unwrittenElement = unreadNumber ?? (elementNamesNothing && ownLabelRead === undefined ? reading.text : undefined);
+      const acyliumLost = ownLabelRead === undefined && cdxmlElementLabelIsAcylium(attrs, insideNode);
+      // The node carries text the import does not read (a plain node with Element="Ar" and the text
+      // "Ph" is aryl). Write the label the import reads in its place, or the CDX reopens as the text.
+      const unreadText = ownText !== undefined && ownText !== label ? ownText : undefined;
+      delete attrs.Element;
+      attrs.NodeType = hasExpansion ? attrs.NodeType ?? "Nickname" : "GenericNickname";
+      if (!hasExpansion && (unreadText !== undefined || !attrs.GenericNickname?.trim())) attrs.GenericNickname = label;
+      // An empty label object (<t/>, or runs holding only whitespace) would reopen from CDX with no
+      // label, which a reader takes as carbon: write the label chosen above into it, as for unread text.
+      if (labelRun && (unreadText !== undefined || !cdxText(labelRun).trim())) {
+        // Keep the label object and its first run's style; only the text changes.
+        const firstRun = labelRun.kids.find((kid) => kid.name === "s");
+        const index = kids.indexOf(labelRun);
+        kids[index] = { ...labelRun, text: "", kids: [{ name: "s", attrs: { ...firstRun?.attrs }, kids: [], text: label }] };
       }
+      if (!kids.some((kid) => kid.name === "t")) {
+        if (++count > MAX_OBJECTS) throw new Error(`CDX export failed: object count exceeds ${MAX_OBJECTS}`);
+        while (used.has(next)) next++;
+        const id = String(next);
+        used.add(next++);
+        kids.push({ name: "t", attrs: { id }, text: "", kids: [{ name: "s", attrs: {}, kids: [], text: label }] });
+      }
+      // What the import shows for such a node: the Element as its label, or, where the Element names
+      // no element ("1x"), the unknown atom "*" (`elementFromCdxmlAtom`, as the import reads it).
+      const readAs = unreadText !== undefined
+        ? ` Its own text "${unreadText}" is not read by ChemDraft, which ` + (elementFromCdxmlAtom(reading.text) === undefined
+          ? `imports the node as the unknown atom "*" because its Element "${reading.text}" names no element; "${label}" was written in place of the text.`
+          : `reads its Element "${reading.text}" as the label, so "${label}" was written in its place.`)
+        : ownLabelRead === undefined || label === (reading.kind === "label" ? reading.text : "*") ? ""
+          : ownText === undefined
+            ? ` Its Element "${reading.text}" is not read on this node kind, which carries no label text, so it was written as the unknown atom "${label}" it imports as.`
+            : ` Its Element "${reading.text}" ${reading.kind === "label" ? "is read as a label, not an element," : "names no element"} and was not written; the node's own label "${label}" was kept.`;
+      if (!hasExpansion || unreadText !== undefined) warn({
+        code: "cdx.atom_label_unexpanded",
+        message: `CDX export: label "${label}" on node ${attrs.id ?? "0"} was preserved as a generic nickname with its existing bonds; no expanded atom graph is encoded for this label.` + readAs,
+        sourceObjectId: attrs.id
+      });
+      // The codec would have written "+6" as carbon, and dropped "6.0" or "-6" (carbon to a reader):
+      // say that the spelling was left out and what was written in its place (AGENTS.md §7).
+      if (unwrittenElement !== undefined) warn({
+        code: "cdx.element_spelling_not_written",
+        message: `CDX export: Element="${unwrittenElement}" on node ${attrs.id ?? "0"} names no element as the CDXML import reads it, so it was not written; ` +
+          (ownLabelRead !== undefined
+            ? `the node's own label "${label}", which the import reads, was kept.`
+            // A node holding a fragment imports as "*" only where the fragment is kept unexpanded;
+            // an expanded one imports as its atoms with no label, and reopens from CDX labelled "*".
+            : hasExpansion
+              ? `the node holds a fragment and no label of its own, so it was written with the label "*": ChemDraft imports it as the unknown atom "*" ` +
+                `when the fragment is not expanded, and otherwise as the fragment's atoms with no label, which reopen from CDX as an abbreviation labelled "*".`
+              : `the node was written as the unknown atom "*" it imports as.`),
+        sourceObjectId: attrs.id
+      });
+      // Where it reads no label of the node's own, the CDXML import reads an Element "Ac" with
+      // charge +1 as the acylium ion (a group, not actinium). CDX holds only an atomic number in
+      // Element, so the visible CDX layer cannot hold that reading. Say so rather than change the
+      // chemistry quietly (AGENTS.md §7). A ChemDraft document embedded in the file still keeps it.
+      if (acyliumLost) warn({
+        code: "cdx.acylium_label_not_preserved",
+        message: `CDX export: node ${attrs.id ?? "0"} has Element "${reading.text}" with charge +1, which ChemDraft reads as the acylium ion. ` +
+          `CDX can hold only an atomic number in Element, so the visible CDX layer holds the nickname "${label}" with charge +1, without the acylium reading. ` +
+          `Where the file embeds the ChemDraft document, ChemDraft reopens the acylium ion intact; other readers receive only that nickname with charge +1 and no atomic number, ` +
+          `and ChemDraft opening the file without the embedded document reads a text label "${label}" that is not marked as a group. ` +
+          `A CDXML save keeps the acylium reading for ChemDraft without the embedded document.`,
+        sourceObjectId: attrs.id
+      });
+    }
+    if (unreadNodeType !== undefined) {
+      const written = attrs.NodeType === undefined
+        ? "the node was written without a NodeType, as the ordinary node it imports as"
+        : `the node was written with NodeType ${attrs.NodeType}, because its Element "${reading?.kind === "label" ? reading.text : ""}" is read as a label, not an element`;
+      warn({
+        code: "cdx.node_type_not_written",
+        message: `CDX export: NodeType="${unreadNodeType}" on node ${attrs.id ?? "0"} is not a node type spelling the CDXML import reads ` +
+          `(an exact type name, or a plain number from 0 to 65535 without leading zeros), so ${written}.`,
+        sourceObjectId: attrs.id
+      });
     }
     return { ...x, attrs, kids };
   };
@@ -255,8 +364,11 @@ export function cdxElementFromOrderedTree(nodes: Record<string, unknown>[]): Cdx
       attrs: Object.fromEntries(Object.entries((node[":@"] ?? {}) as Record<string, unknown>).map(([k, v]) => [k, String(v)])),
       kids: [], text: "" };
     for (const child of children) {
-      if (child["#text"] !== undefined) {
-        const text = String(child["#text"]);
+      // CDATA is character data too: the CDXML import reads it as text (cdxmlText.ts), so a label
+      // held in <![CDATA[...]]> must reach the writer, or the two pick different labels.
+      const cdata = cdataContent(child["#cdata"]);
+      if (child["#text"] !== undefined || cdata !== undefined) {
+        const text = cdata ?? String(child["#text"]);
         if (!result.kids.length) result.text += text;
         else result.kids.push({ name: "#text", attrs: {}, kids: [], text });
       } else result.kids.push(...elements([child]));

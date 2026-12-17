@@ -1,7 +1,10 @@
 import { isDrawingToolCommand } from "./drawingTools";
 import { installPopoverEscapeRouting } from "./window-manager/popoverEscape";
+import { watchOpenToolbarFlyouts, type OpenToolbarFlyouts } from "./window-manager/openToolbarFlyouts";
+import { matchesToolsetPopoverOpening } from "./window-manager/flyoutOpeningRule";
 import { isScrollOwnerPress } from "./window-manager/scrollOwnerPress";
 import { listenCurrentWindowEvent } from "./window-manager/tauriEvents";
+import { onScreenRowWidth } from "./window-manager/popoverPlacement";
 import type { ToolbarToolChoiceClaim } from "./window-manager/toolbarToolChoice";
 import type { AnalysisReport } from "@chemdraft/analysis-core";
 import type { DocumentZoomState } from "./documentZoom";
@@ -59,10 +62,19 @@ import {
   closeToolsetPopoverWindow,
   isToolsetPopoverWindowVisible,
   newToolsetPopoverOpening,
-  cssToNativeLogicalFactor,
+  confirmedDrawRatio,
+  drawRatioNeedsConfirmation,
+  linuxDrawnContentScale,
+  linuxReadingPixelRatio,
+  measurePaletteDrawRatio,
+  sameLinuxPixelRatio,
+  paletteAvailableHeight,
+  paletteCssToNativeFactor,
+  type DrawRatioReading,
   currentWindowLogicalPosition,
   currentWindowLogicalWorkArea,
   currentPaletteWindowSize,
+  currentWindowScaleFactor,
   clampCurrentInspectorFrame,
   isDesktopRuntime,
   fitCurrentPaletteWindow,
@@ -70,10 +82,12 @@ import {
   toolsetPopoverTimestamp,
   hidePaletteFloatingTooltip,
   openToolsetPopoverWindow,
+  popoverScreenAnchor,
   prewarmToolsetPopoverWindow,
   prewarmToolsetTooltipWindow,
   listenForPalettePointer,
   listenForCurrentWindowWorkAreaChanges,
+  listenForDocumentWindowResize,
   listenForPalettePointerLeave,
   listenForKeybindingSettings,
   listenForToolsetActiveTool,
@@ -146,66 +160,35 @@ function pendingPlaceholderToolset(toolsetId: string): DesktopToolsetDefinition 
   };
 }
 
-/** Rounding slack between the reported content width and the window's integer viewport width. */
-const LINUX_PALETTE_OVERFLOW_TOLERANCE_PX = 1;
-
-/**
- * Linux only (B3 follow-up). Rust caps a palette window's width at the monitor work area, but the
- * shell is width:max-content with a nowrap row, so on a narrow screen the right end of the Main
- * toolbar (natural 1311 px) was clipped and unreachable. Once the window we were given is narrower
- * than the natural width we reported, cap the content body at the viewport and let it scroll
- * sideways. Returns the size to report:
- * - width stays the NATURAL content width in both modes (the capped body's hidden part is added back
- *   from scrollWidth - clientWidth), so turning the scroller on or off never changes the width
- *   request and cannot change the window width that decides the mode;
- * - height gains the horizontal scrollbar's measured thickness (offsetHeight - clientHeight of the
- *   scroller; 0 for an overlay scrollbar), so the X11 min = max pin (B1) shows the row and the bar.
- * `fittedWidth` is the width Rust last accepted. The scroller turns on only after Rust has been given
- * this natural width (so a window that has not been fitted yet never flashes a scrollbar) and stays
- * on while the natural width still exceeds the viewport.
- * `gripWidth` is the window chrome beside the body (the grip rail), so a capped body plus the rail
- * fills the viewport exactly.
- */
-function fitLinuxPaletteHorizontalOverflow(
-  shell: HTMLElement,
-  body: HTMLElement,
-  measured: DOMRect,
-  fittedWidth: number | undefined,
-  viewportWidth: number,
-  gripWidth: number
-): { width: number; height: number } {
-  const wasOverflowing = body.dataset.paletteHorizontalOverflow === "true";
-  let width = Math.ceil(wasOverflowing ? measured.width + body.scrollWidth - body.clientWidth : measured.width);
-  // A capped body's scrollWidth is rounded to whole pixels; keep the accepted width across that
-  // rounding so the size key does not jitter by a pixel between the two modes.
-  if (wasOverflowing && fittedWidth !== undefined
-    && Math.abs(width - fittedWidth) <= LINUX_PALETTE_OVERFLOW_TOLERANCE_PX) {
-    width = fittedWidth;
-  }
-  const overflow = (wasOverflowing || width === fittedWidth)
-    && width - viewportWidth > LINUX_PALETTE_OVERFLOW_TOLERANCE_PX;
-  const maxWidth = overflow ? `${Math.max(0, Math.floor(viewportWidth - gripWidth))}px` : "";
-  let rect = measured;
-  if (overflow !== wasOverflowing || body.style.maxWidth !== maxWidth) {
-    if (overflow) body.dataset.paletteHorizontalOverflow = "true";
-    else delete body.dataset.paletteHorizontalOverflow;
-    body.style.overflowX = overflow ? "auto" : "";
-    body.style.maxWidth = maxWidth;
-    rect = shell.getBoundingClientRect();
-  }
-  if (!overflow) return { width, height: Math.ceil(rect.height) };
-  const scrollbar = Math.max(0, body.offsetHeight - body.clientHeight);
-  // Everything but the scroller's box, plus the scroller's full content and its scrollbar. Correct
-  // whether the engine adds the bar to the auto height or takes it out of the content area.
-  return { width, height: Math.ceil(rect.height - body.offsetHeight + body.scrollHeight + scrollbar) };
-}
-
 const PALETTE_FIT_ATTEMPTS = 3;
 const PALETTE_FIT_SETTLE_MS = 50;
+/** Linux: how many times, and how long apart, the fit measures again after a reading that asked for
+ *  a new ratio and could not be confirmed (a failed size read, or a frame still moving). */
+const PALETTE_RATIO_RETRIES = 3;
+const PALETTE_RATIO_RETRY_MS = 150;
 
 function readPalettePageRatio(): number {
   const ratio = window.devicePixelRatio;
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+}
+
+/**
+ * Linux: one reading of the physical pixels per CSS pixel this page is drawn at (paletteDrawRatio.ts):
+ * the native client size and GTK's window scale, read together, and the viewport after them.
+ */
+async function readPaletteDrawRatio(): Promise<DrawRatioReading> {
+  const [physical, nativeScale] = await Promise.all([
+    currentPaletteWindowSize().catch(() => undefined), currentWindowScaleFactor()
+  ]);
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  return { physical, nativeScale, viewport, ratio: measurePaletteDrawRatio(physical, viewport) };
+}
+
+/** CSS lengths of this page in native logical lengths, or 1 when the window's scale is unknown. */
+function paletteFactor(
+  platform: ShortcutPlatform, pageRatio: number, nativeScale: number | undefined, linuxPixelRatio: number | undefined
+): number {
+  return nativeScale === undefined ? 1 : paletteCssToNativeFactor(platform, pageRatio, nativeScale, linuxPixelRatio);
 }
 
 function paletteClientSizeMatches(
@@ -232,15 +215,73 @@ export function PaletteWindow({
   platform?: ShortcutPlatform;
 }) {
   useEffect(() => installNativeFlyoutKeyboard(platform), [platform]);
+  // Linux: a fixed-content palette always keeps its natural size and never scrolls (GitHub #304;
+  // owner rule for toolbars). If its window comes out narrower than the content, whether by a
+  // pixel of rounding at a fractional scale or because the window manager refused a frame wider
+  // than the screen, the document clips the overhang instead of showing a scrollbar that scrolls
+  // the tools out of view. Resizable inspectors, macOS and Windows are unchanged.
+  useEffect(() => {
+    if (platform !== "linux" || resizable) return;
+    const html = document.documentElement;
+    const page = document.body;
+    const previous = { html: html.style.overflow, page: page.style.overflow };
+    html.style.overflow = "hidden";
+    page.style.overflow = "hidden";
+    return () => {
+      html.style.overflow = previous.html;
+      page.style.overflow = previous.page;
+    };
+  }, [platform, resizable]);
   const dragRef = useRef<PaletteWindowDrag | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const gripRef = useRef<HTMLDivElement | null>(null);
   const settlingBeforeForwardRef = useRef(false);
   const lastLoggedSizeRef = useRef<string>("");
   const sizeAnimationFrameRef = useRef<number | undefined>(undefined);
-  // Linux: the verified natural content width, kept across size-effect reruns.
-  const fittedPaletteWidthRef = useRef<number | undefined>(undefined);
+  // Windows: the page ratio of the last fit native accepted. Kept outside the sizing effect, so an
+  // effect restart (a fallback size or the color picker) cannot lose a ratio change it had not
+  // fitted yet.
+  const fittedRatioRef = useRef<number | undefined>(undefined);
+  // Linux: physical pixels per CSS pixel, measured by the content fit where it is not 1 (a
+  // fractional KDE scale on XWayland: GTK's scale 1, WebKitGTK drawing 1.5x). Undefined is the CSS
+  // path, as before. Read by the fit and by popovers and tooltips placed from this page's
+  // coordinates (paletteCssToNativeFactor).
+  const linuxPixelRatioRef = useRef<number | undefined>(undefined);
+  // Linux: whether linuxPixelRatioRef holds a ratio the content fit has measured (undefined there
+  // is then the CSS path, not "not measured yet"), so popovers and tooltips can use it without a
+  // reading of their own.
+  const drawRatioSettledRef = useRef(false);
+  // Linux: a reading taken for a popover or tooltip opening while the fit had none (a press during
+  // the first fit, or a resizable palette, which never fits), kept until this window resizes.
+  const openingDrawRatioRef = useRef<{ ratio: number | undefined } | undefined>(undefined);
+  // Linux: the drawn ratio a popover or tooltip opening places and sizes with. The fit's settled
+  // ratio, or a reading kept from an earlier opening, costs nothing (a plain value: no IPC, no
+  // wait, at 100% too). Otherwise one reading, which the caller runs alongside its own position
+  // read. Undefined off Linux and outside the desktop runtime.
+  const openingLinuxPixelRatio = (): number | undefined | Promise<number | undefined> => {
+    if (platform !== "linux" || !isDesktopRuntime()) return undefined;
+    if (drawRatioSettledRef.current) return linuxPixelRatioRef.current;
+    if (openingDrawRatioRef.current) return openingDrawRatioRef.current.ratio;
+    return readPaletteDrawRatio().then(reading => {
+      if (drawRatioSettledRef.current) return linuxPixelRatioRef.current;
+      const ratio = linuxReadingPixelRatio(platform, reading);
+      if (reading.ratio !== undefined) openingDrawRatioRef.current = { ratio };
+      return ratio;
+    }, () => undefined);
+  };
+  useEffect(() => {
+    if (platform !== "linux") return;
+    const forget = () => { openingDrawRatioRef.current = undefined; };
+    // The scale can change while the palette is hidden, with no resize; a resizable palette never
+    // runs the fit, which measures again on show, so a kept reading is dropped on show too.
+    const forgetOnShow = () => { if (document.visibilityState === "visible") forget(); };
+    window.addEventListener("resize", forget);
+    document.addEventListener("visibilitychange", forgetOnShow);
+    return () => {
+      window.removeEventListener("resize", forget);
+      document.removeEventListener("visibilitychange", forgetOnShow);
+    };
+  }, [platform]);
   const compoundLayoutSettings = useCompoundLayoutSettings();
   const compoundLayoutsEnabled = compoundLayoutSettings.enabled;
   const [unfilteredToolsetRegistry, setToolsetRegistry] = useState(() => initialRegistry ?? desktopToolsetRegistry);
@@ -364,6 +405,46 @@ export function PaletteWindow({
   const customizeThisPalette = customizeActive && toolset.id === DEFAULT_TOOLSET_ID;
   const customizeThisPaletteRef = useRef(false);
   customizeThisPaletteRef.current = customizeThisPalette;
+  // The Main toolbar keeps its natural width even past the screen's edge (owner decision, 1.2.3),
+  // so while customizing, the Done / Restore Defaults row is capped at the part that is on screen.
+  const [customizeBarMaxWidth, setCustomizeBarMaxWidth] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!customizeThisPalette || !isDesktopRuntime()) {
+      setCustomizeBarMaxWidth(undefined);
+      return undefined;
+    }
+    let active = true;
+    let request = 0;
+    let stopListening: (() => void) | undefined;
+    const measure = () => {
+      request += 1;
+      const current = request;
+      void (async () => {
+        const [windowPosition, area] = await Promise.all([
+          currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined),
+          currentWindowLogicalWorkArea().catch(() => undefined)
+        ]);
+        const body = bodyRef.current;
+        if (!active || current !== request || !windowPosition || !area || !body) return;
+        const factor = paletteFactor(platform, window.devicePixelRatio, windowPosition.scale, linuxPixelRatioRef.current);
+        const onScreen = onScreenRowWidth(windowPosition.x, body.getBoundingClientRect().left, area, factor);
+        setCustomizeBarMaxWidth(onScreen !== undefined && onScreen < body.clientWidth ? onScreen : undefined);
+      })().catch(() => undefined);
+    };
+    measure();
+    // A taskbar or Dock change can shrink the work area with no window event: poll for it too.
+    const stopAreaPoll = pollWorkAreaChanges(measure, currentWindowLogicalWorkArea);
+    void listenForCurrentWindowWorkAreaChanges(measure, true).then((cleanup) => {
+      if (active) stopListening = cleanup;
+      else cleanup();
+    });
+    return () => {
+      active = false;
+      stopAreaPoll();
+      stopListening?.();
+    };
+  }, [customizeThisPalette, platform]);
 
   useEffect(() => {
     document.documentElement.classList.add("palette-window-html");
@@ -623,10 +704,56 @@ export function PaletteWindow({
     let disposed = false;
     let sizing = false;
     let pending = false;
-    let verifiedFit: { key: string; target: ToolsetWindowSize; viewportWidth: number } | undefined;
+    let verifiedFit: { key: string; target: ToolsetWindowSize } | undefined;
     let failedKey: string | undefined;
     let handledPlacementKey: string | undefined;
+    // Linux: a reading asked for another ratio and its confirmation was inconclusive (a size read
+    // failed, or the frame moved between the two readings). Nothing else may follow it: a scale
+    // change sends no resize while the frame stays put, and the second reading failing left a
+    // toolbar at its 100% size at 150% for good. So the fit measures again, a bounded number of
+    // times (ratioRetries), until a reading is conclusive.
+    let ratioInconclusive = false;
+    let ratioRetries = 0;
+    let ratioRetryTimer: number | undefined;
+    // Windows: a fit at another page ratio than the last accepted one (fittedRatioRef) follows a
+    // live Text size change, and says so (`rescaled`), so native placement can bring a toolbar that
+    // grew past its work area back inside it. A display-scale change moves the ratio too, but
+    // Windows has already resized the window for its new DPI by then, so native sees the grown size
+    // as the size before and does not move the toolbar.
     const readClientSize = () => currentPaletteWindowSize().catch(() => undefined);
+    // Linux: the physical pixels per CSS pixel this page is drawn at (paletteDrawRatio.ts). A
+    // changed ratio is taken only when a second reading from the same native frame agrees, so a
+    // frame read just before WebKit's viewport followed it is never fitted to. At 100% (and GTK
+    // scale 2 at 200%) a reading never asks for that second one and its wait: the page is drawn at
+    // GTK's scale, and a reading taken while the viewport lags a fit's new frame still has an axis
+    // exactly at GTK's scale (linuxReadingPixelRatio).
+    const settleLinuxPixelRatio = async (): Promise<number | undefined> => {
+      const accepted = linuxPixelRatioRef.current;
+      const first = await readPaletteDrawRatio();
+      if (disposed) return accepted;
+      if (!drawRatioNeedsConfirmation(platform, accepted, first)) {
+        if (first.ratio !== undefined) drawRatioSettledRef.current = true;
+        // A reading that measured nothing cannot say a ratio measured before still holds (after a
+        // scale change while hidden it is the only reading the show takes, and no resize follows):
+        // measure again. Where no reading has ever measured one, nothing changes.
+        else if (drawRatioSettledRef.current) ratioInconclusive = true;
+        return accepted;
+      }
+      await new Promise(resolve => window.setTimeout(resolve, PALETTE_FIT_SETTLE_MS));
+      if (disposed) return accepted;
+      const second = await readPaletteDrawRatio();
+      // A restarted effect has measured for itself by now: this older reading must not overwrite it.
+      if (disposed) return accepted;
+      const confirmed = confirmedDrawRatio(platform, accepted, first, second);
+      linuxPixelRatioRef.current = confirmed;
+      // Settled when the second reading itself gives the ratio kept. A refused change keeps the
+      // previous state, and is measured again (ratioInconclusive): a resize may never come.
+      const conclusive = second.ratio !== undefined
+        && sameLinuxPixelRatio(linuxReadingPixelRatio(platform, second), confirmed);
+      if (conclusive) drawRatioSettledRef.current = true;
+      ratioInconclusive = !conclusive;
+      return confirmed;
+    };
     const applySize = async () => {
       if (disposed) return;
       if (sizing) {
@@ -639,28 +766,25 @@ export function PaletteWindow({
         if (disposed) return;
         const pageRatio = platform === "windows" ? readPalettePageRatio() : undefined;
         if (pageRatio !== undefined) watchResolution(pageRatio);
+        // Linux: undefined at 100% and wherever GTK's scale already matches the page (the CSS path).
+        const linuxPixelRatio = platform === "linux" && isDesktopRuntime() ? await settleLinuxPixelRatio() : undefined;
+        if (disposed) return;
         // Cap the shared body, not individual inspector sections. The grip rail sits beside the body,
         // not above it, so the body may use the full work-area height. Measure only after applying
         // the monitor-based cap (never a vh feedback loop).
-        const availableHeight = Math.floor(pageRatio !== undefined && area.physicalHeight !== undefined
-          ? area.physicalHeight / pageRatio : area.bottom - area.top);
+        const availableHeight = paletteAvailableHeight(area, pageRatio ?? linuxPixelRatio);
         if (bodyRef.current) bodyRef.current.style.maxHeight = `${Math.max(0, availableHeight)}px`;
         // Fit the window to the palette's own content in BOTH dimensions. The shell is
         // width/height:max-content (see CSS), so its measured box is the natural content size:
         // the window shrinks when the manifest size is too big (blank gaps) and grows when
         // content is larger (crowded rows). colorPickerOpen reserves room for the open swatch.
+        // A fixed palette always reports its natural size, on every platform: it is never shrunk,
+        // scaled, wrapped or given a scrollbar, even when it is wider than the work area or the
+        // window's reported viewport (owner rule for toolbars). It may then run off the screen, and
+        // the user drags it.
         const rect = shell?.getBoundingClientRect();
-        let contentWidth = rect ? Math.ceil(rect.width) : 0;
-        let contentHeight = rect ? Math.ceil(rect.height) : 0;
-        // The window's live inner width: the overflow decision and the re-send check below both use it.
-        const viewportWidth = window.innerWidth;
-        // Linux: when the capped window is narrower than the content, scroll sideways (width stays
-        // natural; height gains the scrollbar). macOS and Windows never take this branch.
-        if (platform === "linux" && shell && bodyRef.current && rect && contentWidth > 0) {
-          ({ width: contentWidth, height: contentHeight } = fitLinuxPaletteHorizontalOverflow(
-            shell, bodyRef.current, rect, fittedPaletteWidthRef.current, viewportWidth,
-            gripRef.current?.getBoundingClientRect().width ?? 0));
-        }
+        const contentWidth = rect ? Math.ceil(rect.width) : 0;
+        const contentHeight = rect ? Math.ceil(rect.height) : 0;
         const width = contentWidth || fallbackWidth;
         const height = Math.min(availableHeight,
           Math.max(colorPickerOpen ? 292 : 0, contentHeight || fallbackHeight));
@@ -676,13 +800,16 @@ export function PaletteWindow({
         }
         const placementKey = workAreaPlacementKey(area, pageRatio);
         if (!isDesktopRuntime()) {
-          fittedPaletteWidthRef.current = width;
           handledPlacementKey = placementKey;
           return;
         }
         const sizeKey = `${width}x${height}`;
-        const placedKey = `${sizeKey}:${placementKey}`;
-        // A Linux cap depends on the monitor's work area and scale.
+        // Linux: a measured ratio (fractional scale) gives the same CSS size another physical frame.
+        const placedKey = `${sizeKey}:${placementKey}${linuxPixelRatio === undefined ? "" : `@${linuxPixelRatio}`}`;
+        // Linux: Rust places a palette against its monitor's work area (toolset_content_placement:
+        // the height is capped there and the frame rounded at the monitor's scale; the width is
+        // never capped), so one natural size can need a different frame on another monitor or scale.
+        // Windows: the physical target also depends on the page ratio.
         const key = platform === "linux" ? placedKey : pageRatio === undefined ? sizeKey : `${sizeKey}@${pageRatio}`;
         // An exhausted fit stops only for its own placement: a new monitor, scale or work area
         // gets fresh attempts on every platform.
@@ -694,14 +821,13 @@ export function PaletteWindow({
           return true;
         };
         if (verifiedFit?.key === key) {
-          const capChanged = platform === "linux"
-            && viewportWidth !== verifiedFit.viewportWidth && viewportWidth !== fittedPaletteWidthRef.current;
           // A later native resize can overwrite a verified fit without changing the measured shell.
-          if (!capChanged) {
-            const live = await readClientSize();
-            if (disposed || queueIfRatioChanged()) return;
-            if (paletteClientSizeMatches(live, verifiedFit.target, pageRatio !== undefined) && pageFits()) return;
-          }
+          // Only the native frame decides: a viewport narrower than the natural width (a window
+          // running off a narrow screen) is not a reason to re-send. Windows also needs the page to
+          // cover the content at its live ratio.
+          const live = await readClientSize();
+          if (disposed || queueIfRatioChanged()) return;
+          if (paletteClientSizeMatches(live, verifiedFit.target, pageRatio !== undefined) && pageFits()) return;
         }
         if (disposed) return;
         verifiedFit = undefined;
@@ -711,14 +837,25 @@ export function PaletteWindow({
         let live: ToolsetWindowSize | undefined;
         let nativeFits = false;
         let resizeError: string | undefined;
-        const windowsSizing = pageRatio === undefined ? undefined : { pixelRatio: pageRatio };
+        const fittedRatio = fittedRatioRef.current;
+        const rescaled = pageRatio !== undefined && fittedRatio !== undefined && pageRatio !== fittedRatio;
+        const windowsSizing = pageRatio === undefined ? undefined
+          : rescaled ? { pixelRatio: pageRatio, rescaled } : { pixelRatio: pageRatio };
         for (let attempt = 0; attempt < PALETTE_FIT_ATTEMPTS; attempt += 1) {
           try {
-            const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
-            if (!requested) return; // Minimized. A restore or work-area event can try again.
+            const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing, linuxPixelRatio);
+            // Minimized (Windows: or its document is). A work-area event can try again, and on
+            // Windows the document's restore refits a ratio that changed meanwhile (refitIfRatioChanged).
+            if (!requested) return;
             target = requested;
+            if (pageRatio !== undefined) fittedRatioRef.current = pageRatio;
             resizeError = undefined;
           } catch (error) {
+            // On Windows a failed attempt (also a failed WebView2 bounds refresh) drops an earlier
+            // attempt's target, so a frame that settles to it later is not verified as fitted
+            // (win-toolbar-fit-edge-cases). macOS and Linux keep it: an earlier resize that
+            // settles after a later failed request is still verified there.
+            if (platform === "windows") target = undefined;
             resizeError = String(error).replace(/\s+/g, " ");
           }
           if (disposed) return;
@@ -729,8 +866,7 @@ export function PaletteWindow({
           if (disposed || queueIfRatioChanged()) return;
           nativeFits = target !== undefined && paletteClientSizeMatches(live, target, pageRatio !== undefined);
           if (target && nativeFits && pageFits()) {
-            verifiedFit = { key, target, viewportWidth };
-            fittedPaletteWidthRef.current = width;
+            verifiedFit = { key, target };
             handledPlacementKey = placementKey;
             return;
           }
@@ -742,6 +878,13 @@ export function PaletteWindow({
         console.error(`[palette-size] ${toolset.id} failed to fit after ${PALETTE_FIT_ATTEMPTS} attempts (target ${targetSize}, live ${liveSize})${resizeError ? `: ${resizeError}` : ""}`);
       } finally {
         sizing = false;
+        if (!ratioInconclusive) ratioRetries = 0;
+        else if (!disposed && ratioRetries < PALETTE_RATIO_RETRIES) {
+          ratioRetries += 1;
+          window.clearTimeout(ratioRetryTimer);
+          ratioRetryTimer = window.setTimeout(scheduleSize, PALETTE_RATIO_RETRY_MS);
+        }
+        ratioInconclusive = false;
         if (pending && !disposed) {
           pending = false;
           void applySize().catch(() => undefined);
@@ -783,6 +926,36 @@ export function PaletteWindow({
       if (disposed) cleanup();
       else unlisten = cleanup;
     });
+    // Windows: a Text size change made while ChemDraft is minimized reaches this page while native
+    // reports its frame transient (toolset_frame_is_transient), so the fit is skipped and
+    // fittedRatioRef keeps the older ratio. The ratio watcher has already moved on to the new ratio,
+    // and restoring the document from the taskbar shows its hidden owned palettes with no move or
+    // resize of their own, so nothing tried again: every toolbar kept its old size while its content
+    // rendered at the new ratio, clipped (windows-toolbars-clipped-after-minimized-text-change). On
+    // the document's restore, or this page becoming visible, refit once if the page ratio differs
+    // from the last accepted fit, through applySize: a rescaled fit, like a live change.
+    const refitIfRatioChanged = () => {
+      if (!disposed && readPalettePageRatio() !== fittedRatioRef.current) scheduleSize();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      // Linux: the scale can change while a palette is hidden (KDE 100% -> 150%), with no resize, no
+      // devicePixelRatio change and no work-area change to tell it. Measure again on every show; a
+      // ratio that has not changed costs one reading and no resize.
+      if (platform === "linux") {
+        ratioRetries = 0;
+        scheduleSize();
+      } else refitIfRatioChanged();
+    };
+    let unlistenDocumentResize: (() => void) | undefined;
+    if (platform === "linux") document.addEventListener("visibilitychange", onVisibilityChange);
+    if (platform === "windows") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      void listenForDocumentWindowResize(refitIfRatioChanged).then((cleanup) => {
+        if (disposed) cleanup();
+        else unlistenDocumentResize = cleanup;
+      }).catch(() => undefined);
+    }
     // Linux work-area changes can arrive without window events or animation frames. Stop retrying
     // an exhausted fit for that placement, but let the poll refit when the work area changes again.
     const stopAreaPoll = platform === "linux"
@@ -791,8 +964,11 @@ export function PaletteWindow({
 
     return () => {
       disposed = true;
+      window.clearTimeout(ratioRetryTimer);
       observer?.disconnect();
       resolution?.removeEventListener("change", onResolutionChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unlistenDocumentResize?.();
       stopAreaPoll?.();
       unlisten?.();
       if (sizeAnimationFrameRef.current !== undefined) {
@@ -1009,11 +1185,16 @@ export function PaletteWindow({
       const request = tooltipRequest;
       const pageRatio = window.devicePixelRatio;
       void (async () => {
+        const drawRatio = openingLinuxPixelRatio();
         const windowPosition = await currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined);
+        const linuxPixelRatio = drawRatio instanceof Promise ? await drawRatio : drawRatio;
         if (!windowPosition || request !== tooltipRequest) {
           return;
         }
-        const factor = windowPosition.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, windowPosition.scale);
+        const factor = paletteFactor(platform, pageRatio, windowPosition.scale, linuxPixelRatio);
+        // Linux at a fractional KDE scale: the tooltip's page is drawn at this palette's ratio, and
+        // it sizes its window with it (paletteTooltipWindowSize). Absent everywhere else.
+        const linuxContentScale = linuxDrawnContentScale(platform, linuxPixelRatio, windowPosition.scale);
         await showPaletteFloatingTooltip({
           title: title ?? "",
           description,
@@ -1021,6 +1202,7 @@ export function PaletteWindow({
           anchorCenterX: windowPosition.x + ((anchor.left + anchor.right) / 2) * factor,
           belowY: windowPosition.y + (anchor.bottom + 6) * factor,
           aboveY: windowPosition.y + (anchor.top - 6) * factor,
+          ...(linuxContentScale === undefined ? {} : { linuxContentScale }),
           sourceToolsetId: toolset.id
         });
       })().catch(() => undefined);
@@ -1188,6 +1370,39 @@ export function PaletteWindow({
     void dismissToolsetPopovers(toolsetPopoverTimestamp()).catch(() => undefined);
   };
 
+  // Which of this palette's native flyouts is open, as far as the broadcasts and the OS confirm it.
+  const openFlyoutsRef = useRef<OpenToolbarFlyouts | undefined>(undefined);
+  useEffect(() => {
+    const watcher = watchOpenToolbarFlyouts(toolset.id);
+    openFlyoutsRef.current = watcher;
+    return () => {
+      watcher.dispose();
+      if (openFlyoutsRef.current === watcher) openFlyoutsRef.current = undefined;
+    };
+  }, [toolset.id]);
+  // The press this palette judged a closing press on a flyout's own button (see the pointer-down
+  // listener below). The button asks for it, so the press arms no hold and invokes nothing.
+  const flyoutClosingPressRef = useRef<{ press: Event; flyoutId: string } | undefined>(undefined);
+  const isFlyoutClosingPress = (flyoutId: string, press: Event) => {
+    const closing = flyoutClosingPressRef.current;
+    return closing !== undefined && closing.press === press && closing.flyoutId === flyoutId;
+  };
+  // A primary press on the button whose flyout this palette opened, and which is still on screen,
+  // closes that flyout. It goes through the same serialized close as any click-away, which also
+  // clears the mount replay, so a cold popover that mounts late cannot reopen it. When in doubt the
+  // press is not a closing press: the pointer-down listener below dismisses every open flyout, and
+  // the press behaves as a normal one.
+  const closeFlyoutForOwnerPress = (flyoutId: string) => {
+    const watcher = openFlyoutsRef.current;
+    const opening = watcher?.openFlyout(flyoutId);
+    const last = lastPopoverPayloadRef.current?.content;
+    if (!watcher || !opening || last?.kind !== "flyout" || last.flyout.flyoutId !== flyoutId ||
+        !matchesToolsetPopoverOpening(opening, last)) return false;
+    watcher.forget(opening);
+    dismissPaletteFlyouts();
+    return true;
+  };
+
   const openPopover = async (anchor: ToolbarPopoverAnchor, pageRatio: number, kind: string, content: ToolsetPopoverContent, request: number) => {
     const isCurrent = () => popoverRequestRef.current === request;
     if (!isCurrent()) return false;
@@ -1195,6 +1410,7 @@ export function PaletteWindow({
     // open to the anchor offset from (0,0) — inches from its button — while every
     // later open worked. Retry once, then abort; a popout that doesn't appear (and
     // works on the next press) beats one that appears in the wrong place.
+    const drawRatio = openingLinuxPixelRatio();
     let windowPosition = await currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined);
     if (!isCurrent()) return false;
     if (!windowPosition) {
@@ -1204,13 +1420,17 @@ export function PaletteWindow({
     if (!windowPosition) {
       return false;
     }
-    const factor = windowPosition.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, windowPosition.scale);
+    const linuxPixelRatio = drawRatio instanceof Promise ? await drawRatio : drawRatio;
+    if (!isCurrent()) return false;
+    const factor = paletteFactor(platform, pageRatio, windowPosition.scale, linuxPixelRatio);
+    // Linux at a fractional KDE scale: the popover's page is drawn at this palette's ratio, so it
+    // sizes its window, and is placed, with it (drawnWindowLogicalSize). Absent everywhere else.
+    const linuxContentScale = linuxDrawnContentScale(platform, linuxPixelRatio, windowPosition.scale);
     // Opens below the button; `flipY` is where its bottom edge goes when the popover flips above
-    // the button to stay inside the work area (placePopoverWindow).
-    const screenAnchor: ToolsetPopoverAnchor = {
-      x: windowPosition.x + anchor.left * factor, y: windowPosition.y + (anchor.bottom + 4) * factor,
-      ...(Number.isFinite(anchor.top) ? { flipY: windowPosition.y + (anchor.top - 4) * factor } : {})
-    };
+    // the button, and the button's own rect rides along, so the popover stays inside the work area,
+    // never under the taskbar or Dock (popoverScreenAnchor, placePopoverForOpening).
+    const placedAnchor = popoverScreenAnchor(windowPosition, anchor, factor);
+    const screenAnchor = linuxContentScale === undefined ? placedAnchor : { ...placedAnchor, linuxContentScale };
     // Armed only once the open is actually going through. Priming it before the abortable read
     // above meant a press that never opened anything still armed the replay, so the prewarmed
     // window's mount request got answered and revealed a popover nobody asked for at (0, 0).
@@ -1331,19 +1551,29 @@ export function PaletteWindow({
   }, [toolset.id]);
 
   // A pointer-down anywhere in this palette that isn't a direct popover toggle dismisses any open
-  // popover ("click elsewhere closes it"). The colour swatch and distribute mode buttons are excluded
-  // so clicking them toggles/swaps their popovers directly. Command flyout buttons are NOT excluded:
-  // a short click executes their primary command rather than toggling a popover, so clicking them
-  // must dismiss any open stale flyout. If a user long-holds, the new popover's later opening
-  // timestamp and fresh generation protect it from this dismissal. The popover lives in its own
-  // window, so its own clicks never reach this listener.
+  // popover ("click elsewhere closes it"). A primary press on the button that owns the open flyout
+  // (a command flyout button or a distribute mode button) is a closing press: it closes that flyout
+  // through the same dismissal and is recorded, so the button's own handler, which runs after this
+  // capture listener, arms no hold and invokes nothing. Only the colour swatch is excluded, so clicking
+  // it toggles/swaps its popover directly. Every flyout owner, distribute mode buttons included, is NOT
+  // excluded: a short click executes its primary command, so a press that is not a confirmed closing
+  // press must dismiss any open flyout, its own included, and never leave a chooser open. If a user
+  // long-holds, the new popover's later opening timestamp and fresh generation protect it from this
+  // dismissal. The popover lives in its own window, so its own clicks never reach this listener.
   useEffect(() => {
     const handlePointerDown = (event: globalThis.PointerEvent) => {
+      flyoutClosingPressRef.current = undefined;
       if (customizeThisPaletteRef.current) {
         return;
       }
       const target = event.target;
-      if (target instanceof Element && target.closest(".toolbar-color-trigger, .distribute-mode-button")) {
+      const owner = target instanceof Element ? target.closest<HTMLElement>("[data-toolbar-flyout-owner]") : null;
+      const flyoutId = owner?.dataset.toolbarFlyoutOwner;
+      if (event.button === 0 && flyoutId && closeFlyoutForOwnerPress(flyoutId)) {
+        flyoutClosingPressRef.current = { press: event, flyoutId };
+        return;
+      }
+      if (target instanceof Element && target.closest(".toolbar-color-trigger")) {
         return;
       }
       dismissPaletteFlyouts();
@@ -1481,6 +1711,7 @@ export function PaletteWindow({
         orientation={toolset.gridLayout?.orientation ?? "vertical"}
         title={toolset.title}
         onRequestFlyout={openFlyoutPopover}
+        isFlyoutClosingPress={isFlyoutClosingPress}
         onInvoke={invokeCommand}
         onInvokeToolChoice={invokeToolChoice}
         customize={customizeThisPalette ? { groupIds: renderGroups.map((group) => group.id) } : undefined}
@@ -1565,7 +1796,6 @@ export function PaletteWindow({
           dots below it; a press anywhere on the rail but the button drags the window. The name
           stays in the DOM, visually hidden, alongside the shell's aria-label. */}
       <div
-        ref={gripRef}
         className="palette-title"
         data-platform={platform}
         data-palette-title-drag-surface="true"
@@ -1615,6 +1845,7 @@ export function PaletteWindow({
               <>
                 {renderPalette(effectiveGroups)}
                 <CustomizeBar
+                  maxWidth={customizeBarMaxWidth}
                   onDone={() => void sendToolsetLayoutEdit({ toolsetId: toolset.id, edit: { kind: "exitCustomize" } }).catch(() => undefined)}
                   onRestoreDefaults={() => void sendToolsetLayoutEdit({ toolsetId: toolset.id, edit: { kind: "resetToolset" } }).catch(() => undefined)}
                 />

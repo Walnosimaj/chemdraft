@@ -1,7 +1,7 @@
 import type { ChemDraftDocument, DocumentHistory, DocumentObject, MoleculeObject } from "@chemdraft/chem-core";
 import { placementAimDegrees } from "@chemdraft/layout-engine";
 import { projectedPlaneTiltMaxRadians, wrapProjectedPlaneTiltVectorRadians } from "../../documentWorkflow";
-import { boundedHistoryPast } from "../../documentHistoryBudget";
+import { recordHistoryEntry } from "../../documentHistoryBudget";
 import { type Quaternion, type Vec3, quatFromAxisAngle, quatMultiply, quatNormalize } from "../../interaction/rotation3d";
 import { findDocumentObject, isNativeMoleculeGraph } from "../documentLookup";
 import type { ClientPoint } from "../types/canvasTypes";
@@ -153,11 +153,7 @@ export function projectedPlaneTiltCommitHistory(
   startDocument: ChemDraftDocument,
   nextDocument: ChemDraftDocument
 ): DocumentHistory {
-  return {
-    past: boundedHistoryPast([...currentHistory.past, startDocument], nextDocument),
-    present: nextDocument,
-    future: []
-  };
+  return recordHistoryEntry(currentHistory, startDocument, nextDocument);
 }
 
 export function rotationReadoutDegrees(angleDegrees: number): number {

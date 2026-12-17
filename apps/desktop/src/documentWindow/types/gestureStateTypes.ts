@@ -47,6 +47,8 @@ export type NativePlacementDragState = {
   pointerId: number;
   kind: "single-bond" | "template" | "arrow" | "chain" | "art-line" | "orbital" | "bracket" | "lone-pair";
   startDocument: ChemDraftDocument;
+  /** The press painted its placement (a bond, template or chain): its preview is in the document before any move. */
+  previewing?: boolean;
   placementDocument: ChemDraftDocument;
   objectId: string;
   startPoint: ClientPoint;
@@ -385,6 +387,8 @@ export type TextResizeState = {
   objectId: string;
   edge: TextResizeEdge;
   startDocument: ChemDraftDocument;
+  /** The first move installed its preview; a bare press shows nothing (the preview registry). */
+  previewing?: boolean;
   startPoint: ClientPoint;
   latestPoint: ClientPoint;
   startObjectX: number;

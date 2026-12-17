@@ -110,9 +110,10 @@ export async function runDocumentCommand(argv: readonly string[], io: CliIo = de
             ? ["Input atom mapping unavailable; inputAtomIndex is null for unmapped atoms."] : [])] });
       } catch (error) {
         allSucceeded = false;
+        const message = error instanceof Error ? error.message : String(error);
         writeJsonLine(io, { name: job.name, smiles: job.smiles, ok: false,
           ...figureStyleResult(figure),
-          error: error instanceof Error ? error.message : String(error) });
+          error: message.includes(`"${job.smiles}"`) ? message : `Unable to build a document from SMILES "${job.smiles}": ${message}` });
       }
     }
     return resultExitCode(allSucceeded);

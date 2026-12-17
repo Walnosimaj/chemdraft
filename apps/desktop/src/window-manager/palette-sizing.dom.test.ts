@@ -28,6 +28,12 @@ vi.mock("./tauriEvents", async original => ({
     // Only the handler still registered under this name: a re-run effect's late cleanup must not
     // drop the listener its successor installed.
     return () => { if (native.workAreaEvents.get(name) === handler) native.workAreaEvents.delete(name); };
+  },
+  // Another window's events, recorded as "<label>:<event>" (the document's restore: main:tauri://resize).
+  listenWindowEvent: async (label: string, name: string, handler: () => void) => {
+    const key = `${label}:${name}`;
+    native.workAreaEvents.set(key, handler);
+    return () => { if (native.workAreaEvents.get(key) === handler) native.workAreaEvents.delete(key); };
   }
 }));
 
@@ -164,23 +170,19 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const resize = nativeSource.split("fn resize_toolset_window(")[1]!.split("/// Pre-build")[0]!;
     expect(resize).toMatch(
-      /let area = monitor_logical_work_area\(&monitor\);[\s\S]*let position = window\.outer_position\(\)[^\n]*\n\s*let origin = \(position\.x, position\.y\);[\s\S]*?\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(source, \(width, height\), scale, area, physical_size\);/,
+      /let area = monitor_logical_work_area\(&monitor\);[\s\S]*let position = window\.outer_position\(\)[^\n]*\n\s*let origin = \(position\.x, position\.y\);[\s\S]*?plan_toolset_content_fit\(\s*origin,[\s\S]*?\(width, height\),\s*scale,\s*area,\s*physical_size,/,
+    );
+    // The placement itself is computed by plan_toolset_content_fit, from the live origin unless the
+    // fit memory gives another source.
+    const plan = resize.split("fn plan_toolset_content_fit(")[1] ?? "";
+    // Toolbars are judged by their visible frame on Windows, so the placement also gets
+    // palette.visible_edges() (rustfmt may put one argument per line).
+    expect(plan).toMatch(
+      /\.unwrap_or\(origin\);\s*let mut placement =\s*toolset_content_placement\(\s*source,\s*content,\s*scale,\s*area,\s*physical_size,\s*palette\.visible_edges\(\),?\s*\);/,
     );
     // A palette ChemDraft fitted to a smaller work area starts from its saved position (B9).
-    expect(resize).toMatch(/let source = fitted\s*\.then\(\|\| saved_toolset_state\(app, label\)\)/);
+    expect(resize).toMatch(/memory\s*\.fitted\s*\.then\(\|\| content_fit_saved_toolset_state\(app, label\)\)/);
     expect(resize.match(/let area = /g)).toHaveLength(1);
-    expect(resize).toContain("toolset_position_in_work_area(position, width, height, area)");
-    const recover = nativeSource.split("fn toolset_position_in_work_area(")[1]!.split("/// Pull a palette")[0]!;
-    // Palettes have no title row: recovery judges the 14 pt left grip rail, not a title strip.
-    expect(recover).toContain("area.contains_grip_rail(position.x, position.y)");
-    expect(recover).not.toContain("contains_title_strip");
-    // Inspectors (resizable) still recover by full-frame clamp into the work area.
-    const inspector = nativeSource.split("fn inspector_frame_in_work_area(")[1]!.split("fn clamp_toolset_frame<")[0]!;
-    // The slice must isolate just this function: a wrong end marker runs to end of file.
-    expect(inspector.length).toBeGreaterThan(0);
-    expect(inspector.length).toBeLessThan(4000);
-    expect(inspector).toContain("position.x.clamp(area.x, area.x + (area.width - width))");
-    expect(inspector).toContain("position.y.clamp(area.y, area.y + (area.height - height))");
     const reopen = nativeSource.split("fn clamp_toolset_frame<")[1]!.split("fn toolset_frame_in_work_area")[0]!;
     expect(reopen).toMatch(/toolset_work_area_for_origin\([\s\S]*toolset_frame_in_work_area\(/);
   });
@@ -196,7 +198,10 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const recover = nativeSource.split("#[cfg(windows)]\nfn recover_offscreen_toolset_window<")[1]
       ?.split("fn persisted_toolset_position<")[0] ?? "";
-    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*ToolsetFrameOrigin::Physical\([\s\S]*panel_full_size::apply\(&window, placement,/);
+    expect(recover).toMatch(/window\.outer_position\(\)[\s\S]*plan_windows_toolset_recovery\([\s\S]*position: physical,[\s\S]*panel_full_size::apply\(&window, placement,/);
+    const plan = nativeSource.split("fn plan_windows_toolset_recovery(")[1]
+      ?.split("fn recover_offscreen_toolset_window<")[0] ?? "";
+    expect(plan).toMatch(/ToolsetFrameOrigin::Physical\(physical, scale\)/);
   });
 
   it("samples the visible native palette instead of persisting queued move coordinates", () => {
@@ -211,7 +216,7 @@ describe("palette work-area sizing", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const open = nativeSource.split("fn ensure_toolset_window<")[1]!.split("fn install_toolset_input_focus<")[0]!;
     expect(open).toMatch(
-      /let moved_to = recover_offscreen_toolset_window\(app, &window, resizable, "reopen"\);(?:\s*\/\/[^\n]*)*\s*if !palette_first_paint::reopened\(&label\) \{(?:\s*\/\/[^\n]*)*\s*if hidden \{\s*pin_palette_for_map\(app, &window, resizable, moved_to, [^)]*\);\s*\}\s*window\.show\(/,
+      /let moved_to =\s*recover_offscreen_toolset_window\(app, &window, resizable, TOOLSET_REOPEN_PATH\);(?:\s*\/\/[^\n]*)*\s*if !palette_first_paint::reopened\(&label\) \{(?:\s*\/\/[^\n]*)*\s*if hidden \{\s*pin_palette_for_map\(app, &window, resizable, moved_to, [^)]*\);\s*\}\s*window\.show\(/,
     );
     expect(open).toMatch(/let \(position, width, height, adjusted\) =\s*clamp_toolset_frame\([\s\S]*?\.inner_size\(width, height\)/);
     // Windows: clamp, build hidden through palette_first_paint, place, then the reveal is armed.
@@ -233,21 +238,27 @@ describe("palette work-area sizing", () => {
     expect(native.invoke).toHaveBeenCalledExactlyOnceWith("resize_toolset_window", { width: 520, height: 600 });
   });
 
-  describe("Linux horizontal overflow of a capped palette (B3 follow-up)", () => {
-    // The Main toolbar's natural content is 1311 px wide; on a 1024x768 screen Rust caps the window
-    // at the work area. jsdom has no layout, so the shell and content body report a model of what
-    // WebKitGTK lays out: the body capped at its inline max-width once it scrolls sideways, with a
-    // 15 px classic horizontal scrollbar added to its auto height. The 14 px grip rail sits beside
-    // the body (no title row above it), so the shell is the rail plus the body, as tall as the body.
+  describe("Linux content fit of a palette wider than its window: natural size, never scrolled (#304)", () => {
+    // The Main toolbar's natural content is 1311 px wide. On a 1024x768 screen, or at 150% on a
+    // 1920 px screen (a 1280 CSS px work area), it is wider than the window's reported viewport.
+    // Owner rule for toolbars: a fixed palette keeps its natural size; it is never shrunk, scaled,
+    // wrapped or given a scrollbar, it may run off the screen, and the user drags it. jsdom has no
+    // layout, so the shell and content body report a model of what WebKitGTK lays out. A body capped
+    // the #469 way (overflow-x auto with a max-width) would report the capped width and add a 15 px
+    // classic horizontal scrollbar to its auto height, so the size requests below would show it.
+    // The 14 px grip rail sits beside the body (no title row above it), so the shell is the rail
+    // plus the body, as tall as the body.
     const NATURAL_WIDTH = 1311;
     const GRIP_WIDTH = 14;
     const BODY_WIDTH = NATURAL_WIDTH - GRIP_WIDTH;
     const ROW_HEIGHT = 58;
     const SCROLLBAR = 15;
+    const NATURAL_SIZE = { width: NATURAL_WIDTH, height: ROW_HEIGHT };
 
     const scrollerOf = (element: Element) =>
       (element.classList.contains("palette-window-content") ? element : element.querySelector(".palette-window-content")) as HTMLElement | null;
-    const scrolling = (scroller: HTMLElement | null) => scroller?.style.overflowX === "auto";
+    const scrolling = (scroller: HTMLElement | null) =>
+      scroller?.style.overflowX === "auto" || scroller?.style.overflowX === "scroll";
     const cappedWidth = (scroller: HTMLElement) => Math.min(BODY_WIDTH, Number.parseFloat(scroller.style.maxWidth) || BODY_WIDTH);
     const rect = (width: number, height: number) =>
       ({ x: 0, y: 0, left: 0, top: 0, width, height, right: width, bottom: height, toJSON: () => ({}) }) as DOMRect;
@@ -288,15 +299,21 @@ describe("palette work-area sizing", () => {
     const distinctSizes = () => resizeRequests().filter((size, index, all) =>
       index === 0 || size.width !== all[index - 1]!.width || size.height !== all[index - 1]!.height);
 
-    // Mount Main at the given platform and window width, then stand in for the native resize that
-    // follows the first fit (Rust capped the width, so the webview viewport keeps `windowWidth`).
-    // `scrollbar` is the horizontal scrollbar's thickness (0 for an overlay scrollbar).
+    // Mount Main at the given platform and reported viewport width, then stand in for the native
+    // resize that follows the first fit. Stub devicePixelRatio before calling this for a scaled case.
+    // Requests stay in CSS pixels; the native target and the readback are integer physical pixels of
+    // the requested (natural) size, whatever the work area: Rust no longer caps a palette's width
+    // (toolset_content_placement). A viewport narrower than the content stands in for a window that
+    // runs off a narrow screen. `scrollbar` is the horizontal scrollbar's thickness (0 for overlay).
     const mountMain = async (platform: "linux" | "macos" | "windows", windowWidth: number, scrollbar = SCROLLBAR) => {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
       if (platform !== "windows") vi.stubGlobal("innerWidth", windowWidth);
       vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0));
       vi.stubGlobal("cancelAnimationFrame", (handle: number) => window.clearTimeout(handle));
       native.workArea.mockResolvedValue({ left: 0, top: 0, right: windowWidth, bottom: 768 });
+      const physical = ({ width, height }: ToolsetWindowSize): ToolsetWindowSize => ({
+        width: Math.ceil(width * window.devicePixelRatio), height: Math.ceil(height * window.devicePixelRatio)
+      });
       let liveSize: ToolsetWindowSize;
       native.clientSize.mockImplementation(() => liveSize);
       if (platform === "windows") {
@@ -305,13 +322,9 @@ describe("palette work-area sizing", () => {
         vi.spyOn(window, "innerHeight", "get").mockImplementation(() =>
           liveSize ? Math.floor(liveSize.height / window.devicePixelRatio) : 768);
       }
-      native.resize.mockImplementation(async (size: ToolsetWindowSize & { physicalSize?: ToolsetWindowSize }) => {
+      native.resize.mockImplementation((size: ToolsetWindowSize & { physicalSize?: ToolsetWindowSize }) => {
         // Native readback sees the applied frame before the test delivers the webview resize.
-        const area = await native.workArea.mock.results.at(-1)!.value;
-        const width = platform === "linux" ? Math.min(size.width, area.right - area.left) : size.width;
-        const scale = window.devicePixelRatio;
-        liveSize = platform === "windows" && size.physicalSize
-          ? size.physicalSize : { width: width * scale, height: size.height * scale };
+        liveSize = platform === "windows" && size.physicalSize ? size.physicalSize : physical(size);
         return liveSize;
       });
       installLayoutModel(scrollbar);
@@ -327,18 +340,24 @@ describe("palette work-area sizing", () => {
         window.dispatchEvent(new Event("resize"));
         await settle();
       };
-      // The native window moves to a monitor with this work area; the viewport keeps its width until
-      // Rust resizes the window (a move alone never resizes it).
+      // The native window moves to a monitor with this work area; the viewport keeps its width (a
+      // move alone never resizes it).
       const moveToWorkArea = async (right: number, bottom: number) => {
         native.workArea.mockResolvedValue({ left: 0, top: 0, right, bottom });
         native.workAreaEvents.get("tauri://move")?.();
         await settle();
       };
-      // Rust applied a frame of this width; the webview reports the resize.
+      // The webview reports a resize to this width. On macOS and Windows the native client frame
+      // changed with it; on Linux only the reported viewport did (the native frame still matches the
+      // target), which is what a window running off a narrow screen reports.
       const nativeResizeTo = async (width: number) => {
-        if (platform !== "linux") liveSize = { ...liveSize, width: width * window.devicePixelRatio };
+        if (platform !== "linux") liveSize = { ...liveSize, width: Math.ceil(width * window.devicePixelRatio) };
         if (platform !== "windows") vi.stubGlobal("innerWidth", width);
         await nativeResize();
+      };
+      // Actual stale native geometry: something outside the fit overwrote the client frame.
+      const overwriteNativeFrame = (size: ToolsetWindowSize) => {
+        liveSize = physical(size);
       };
       await nativeResize();
       const shell = container.querySelector<HTMLElement>(".palette-window-shell")!;
@@ -347,42 +366,65 @@ describe("palette work-area sizing", () => {
         await act(async () => root.unmount());
         container.remove();
       };
-      return { shell, scroller, settle, nativeResize, moveToWorkArea, nativeResizeTo, unmount };
+      return {
+        shell, scroller, settle, nativeResize, moveToWorkArea, nativeResizeTo, overwriteNativeFrame, unmount,
+        liveSize: () => liveSize
+      };
     };
 
-    const expectNoOverflow = (scroller: HTMLElement) => {
+    // Never the #469 sideways scroller, and never shrunk or scaled: the body keeps its natural box.
+    const expectNaturalAndUnscrolled = (scroller: HTMLElement) => {
       expect(scroller.style.overflowX).toBe("");
       expect(scroller.style.maxWidth).toBe("");
-      expect(scroller.dataset.paletteHorizontalOverflow).toBeUndefined();
+      expect(scroller.style.width).toBe("");
+      expect(scroller.style.transform).toBe("");
+      expect(scroller.style.getPropertyValue("zoom")).toBe("");
+      expect(scroller.hasAttribute("data-palette-horizontal-overflow")).toBe(false);
     };
 
-    it("scrolls the Main toolbar sideways in a 1024 px Linux window and reports the scrollbar's height", async () => {
-      const { shell, scroller, nativeResize, unmount } = await mountMain("linux", 1024);
+    it.each([
+      ["a 1024 px viewport at 100%", 1024, 1, { width: 1311, height: 58 }],
+      // 1311 x 58 CSS px at 150% covers 1966.5 x 87 physical px: 1967 x 87 whole pixels.
+      ["a 1280 px viewport at 150%", 1280, 1.5, { width: 1967, height: 87 }]
+    ] as const)("keeps the fixed Linux Main toolbar at its natural size with no sideways scrollbar in %s", async (_case, windowWidth, scale, physicalSize) => {
+      vi.stubGlobal("devicePixelRatio", scale);
+      const html = document.documentElement;
+      const page = document.body;
+      // Distinct pre-mount values, so unmount must give each element back its own.
+      html.style.overflow = "auto";
+      page.style.overflow = "scroll";
       try {
-        expect(scroller.style.overflowX).toBe("auto");
-        // The window less the 14 px grip rail beside the scroller (was the full 1024px).
-        expect(scroller.style.maxWidth).toBe("1010px");
-        expect(scroller.dataset.paletteHorizontalOverflow).toBe("true");
-        // Every tool sits inside the scroller, and its scroll range reaches the natural right edge.
-        const tools = shell.querySelectorAll<HTMLElement>("[data-command-id]");
-        expect(tools.length).toBeGreaterThan(0);
-        for (const tool of Array.from(tools)) expect(scroller.contains(tool)).toBe(true);
-        // The scroller is the 1024 px window less the 14 px grip rail beside it (was the full 1024).
-        expect(scroller.clientWidth).toBe(1010);
-        expect(scroller.scrollWidth - scroller.clientWidth).toBe(NATURAL_WIDTH - 1024);
-        // Width stays the natural width; only the height gains the measured scrollbar.
-        expect(distinctSizes()).toEqual([
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT },
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }
-        ]);
-        // No resize loop: the resizes that follow the height fit ask for nothing new.
-        const settled = resizeRequests().length;
-        await nativeResize();
-        await nativeResize();
-        expect(resizeRequests()).toHaveLength(settled);
-        expect(scroller.style.overflowX).toBe("auto");
+        const { shell, scroller, nativeResize, liveSize, unmount } = await mountMain("linux", windowWidth);
+        try {
+          // After the resize event that follows the first fit.
+          expectNaturalAndUnscrolled(scroller);
+          // Every tool sits in the body at its natural place, none behind a scroll offset.
+          const tools = shell.querySelectorAll<HTMLElement>("[data-command-id]");
+          expect(tools.length).toBeGreaterThan(0);
+          for (const tool of Array.from(tools)) expect(scroller.contains(tool)).toBe(true);
+          expect(scroller.scrollLeft).toBe(0);
+          // The palette's document clips an overhang rather than scrolling it.
+          expect(html.style.overflow).toBe("hidden");
+          expect(page.style.overflow).toBe("hidden");
+          // Only the natural size is ever asked for: no capped width, no scrollbar height.
+          expect(distinctSizes()).toEqual([NATURAL_SIZE]);
+          expect(liveSize()).toEqual(physicalSize);
+          // No resize loop: later resizes ask for nothing new.
+          const settled = resizeRequests().length;
+          await nativeResize();
+          await nativeResize();
+          expect(resizeRequests()).toHaveLength(settled);
+          expect(distinctSizes()).toEqual([NATURAL_SIZE]);
+          expectNaturalAndUnscrolled(scroller);
+        } finally {
+          await unmount();
+        }
+        // Unmounting gives each document element back its own overflow.
+        expect(html.style.overflow).toBe("auto");
+        expect(page.style.overflow).toBe("scroll");
       } finally {
-        await unmount();
+        html.style.overflow = "";
+        page.style.overflow = "";
       }
     });
 
@@ -390,62 +432,77 @@ describe("palette work-area sizing", () => {
       const { scroller, nativeResize, unmount } = await mountMain(platform, 1024);
       try {
         await nativeResize();
-        expect(scroller.style.overflowX).toBe("");
-        expect(scroller.style.maxWidth).toBe("");
-        expect(scroller.dataset.paletteHorizontalOverflow).toBeUndefined();
-        const size = { width: NATURAL_WIDTH, height: ROW_HEIGHT };
-        expect(distinctSizes()).toEqual([platform === "windows" ? { ...size, physicalSize: size } : size]);
+        expectNaturalAndUnscrolled(scroller);
+        expect(document.documentElement.style.overflow).toBe("");
+        expect(document.body.style.overflow).toBe("");
+        expect(distinctSizes()).toEqual([platform === "windows" ? { ...NATURAL_SIZE, physicalSize: NATURAL_SIZE } : NATURAL_SIZE]);
       } finally {
         await unmount();
       }
     });
 
-    it("turns the scroller off when a capped Linux palette moves to a wider work area", async () => {
+    it("re-sends the natural size once when a Linux palette moves to a wider work area, and never scrolls", async () => {
       const { scroller, nativeResize, moveToWorkArea, nativeResizeTo, unmount } = await mountMain("linux", 1024);
       try {
-        expect(scroller.dataset.paletteHorizontalOverflow).toBe("true");
+        expectNaturalAndUnscrolled(scroller);
         const before = resizeRequests().length;
         await moveToWorkArea(1680, 1050);
         // The natural size did not change, but the monitor did: the size is re-sent once so Rust
-        // re-runs its placement against the new work area (no cap there).
-        expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }]);
-        // Rust gave the window its natural width: the scroller and the scrollbar's height go away.
+        // re-runs its placement against the new work area.
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
         await nativeResizeTo(NATURAL_WIDTH);
-        expectNoOverflow(scroller);
-        expect(resizeRequests().slice(before)).toEqual([
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR },
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT }
-        ]);
-        // Settled: the resize after the height fit, and further moves on the same monitor, send nothing.
+        expectNaturalAndUnscrolled(scroller);
+        // Settled: the resize after the fit, and further moves on the same monitor, send nothing.
         await nativeResize();
         await moveToWorkArea(1680, 1050);
-        expect(resizeRequests()).toHaveLength(before + 2);
-        expectNoOverflow(scroller);
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+        expectNaturalAndUnscrolled(scroller);
       } finally {
         await unmount();
       }
     });
 
-    it("caps and scrolls a Linux palette that moves to a narrower work area", async () => {
+    it("keeps the natural width when a Linux palette moves to a narrower work area", async () => {
       const { scroller, nativeResize, moveToWorkArea, nativeResizeTo, unmount } = await mountMain("linux", 1680);
       try {
-        expectNoOverflow(scroller);
+        expectNaturalAndUnscrolled(scroller);
         const before = resizeRequests().length;
         await moveToWorkArea(1024, 768);
-        // Re-sent even though the viewport still has the old width, so Rust caps the window.
-        expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+        // Re-sent for the new work area, still at the natural width.
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+        // The viewport now reports the narrow screen; the native frame still matches its target.
         await nativeResizeTo(1024);
-        expect(scroller.style.overflowX).toBe("auto");
-        // The window less the 14 px grip rail beside the scroller (was the full 1024px).
-        expect(scroller.style.maxWidth).toBe("1010px");
-        expect(scroller.dataset.paletteHorizontalOverflow).toBe("true");
-        expect(resizeRequests().slice(before)).toEqual([
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT },
-          { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }
-        ]);
         await nativeResize();
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+        expectNaturalAndUnscrolled(scroller);
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("re-sends a verified Linux fit only when the native frame itself goes stale, not for a viewport-only change", async () => {
+      const { scroller, nativeResize, nativeResizeTo, overwriteNativeFrame, liveSize, unmount } = await mountMain("linux", 1680);
+      try {
+        const before = resizeRequests().length;
+        // The reported viewport shrinks and grows while the native frame keeps its target.
+        await nativeResizeTo(1024);
+        await nativeResizeTo(1280);
+        await nativeResizeTo(1680);
+        expect(resizeRequests()).toHaveLength(before);
+        expectNaturalAndUnscrolled(scroller);
+        // The native frame itself was overwritten (in either dimension): the same natural size once.
+        overwriteNativeFrame({ width: 1024, height: ROW_HEIGHT });
         await nativeResize();
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+        expect(liveSize()).toEqual(NATURAL_SIZE);
+        overwriteNativeFrame({ width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR });
+        await nativeResize();
+        expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE, NATURAL_SIZE]);
+        // Settled again: nothing more.
+        await nativeResize();
+        await nativeResizeTo(1024);
         expect(resizeRequests()).toHaveLength(before + 2);
+        expectNaturalAndUnscrolled(scroller);
       } finally {
         await unmount();
       }
@@ -473,7 +530,7 @@ describe("palette work-area sizing", () => {
       await withWorkAreaPoll(async pollTick => {
         const { scroller, nativeResizeTo, unmount } = await mountMain("linux", 1024);
         try {
-          expect(scroller.dataset.paletteHorizontalOverflow).toBe("true");
+          expectNaturalAndUnscrolled(scroller);
           const before = resizeRequests().length;
           // Unchanged work area: the poll asks for nothing.
           await pollTick();
@@ -481,20 +538,18 @@ describe("palette work-area sizing", () => {
           // A panel went away: the work area widens, but the window neither moves nor resizes.
           native.workArea.mockResolvedValue({ left: 0, top: 0, right: 1680, bottom: 1050 });
           await pollTick();
-          expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }]);
+          expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
           await nativeResizeTo(NATURAL_WIDTH);
-          expectNoOverflow(scroller);
+          expectNaturalAndUnscrolled(scroller);
           // No loop: later polls of the same work area re-send nothing.
           await pollTick();
           await pollTick();
-          expect(resizeRequests().slice(before)).toEqual([
-            { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR },
-            { width: NATURAL_WIDTH, height: ROW_HEIGHT }
-          ]);
-          // A panel came back: the palette is capped again without being moved.
+          expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+          // A panel came back: re-fitted once more, still at the natural width, without being moved.
           native.workArea.mockResolvedValue({ left: 0, top: 0, right: 1024, bottom: 768 });
           await pollTick();
-          expect(resizeRequests().slice(before + 2)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+          expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE, NATURAL_SIZE]);
+          expectNaturalAndUnscrolled(scroller);
         } finally {
           await unmount();
         }
@@ -502,57 +557,47 @@ describe("palette work-area sizing", () => {
     });
 
     describe("a live resolution change that leaves the window where it is", () => {
-      // 1.2.2 VM retest (KDE Plasma, XWayland): Main at x = 0, 1311 px wide, with its width pinned by
-      // the min = max hints, so 1680 -> 1280 or 1024 neither moves nor resizes the window and fires
-      // no tauri://move, tauri://scale-change or webview resize. Main stayed 1311 px wide, its right
-      // end off-screen, for 20 s and more, until the pointer entered it.
+      // 1.2.2 VM retest (KDE Plasma, XWayland): Main at x = 0, 1311 px wide, and 1680 -> 1280 or
+      // 1024 neither moves nor resizes the window and fires no tauri://move, tauri://scale-change or
+      // webview resize. Nothing re-ran the fit for 20 s and more, until the pointer entered it.
       const changeResolution = async (settle: () => Promise<void>, right: number, bottom: number) => {
         native.workArea.mockResolvedValue({ left: 0, top: 0, right, bottom });
         // No native event: the work area is all that changed.
         await settle();
       };
 
-      it("refits a Linux Main toolbar within one poll, both ways, and then sends nothing more", async () => {
+      it("refits a Linux Main toolbar within one poll, both ways, at its natural size, and then sends nothing more", async () => {
         await withWorkAreaPoll(async pollTick => {
           const { scroller, settle, nativeResize, nativeResizeTo, unmount } = await mountMain("linux", 1680);
           try {
-            expectNoOverflow(scroller);
+            expectNaturalAndUnscrolled(scroller);
             const before = resizeRequests().length;
 
+            // Silent shrink.
             await changeResolution(settle, 1024, 768);
             // Nothing else would ever re-run the fit: this is the gap the poll closes.
             expect(resizeRequests()).toHaveLength(before);
             await pollTick();
-            // Re-sent with the viewport still 1680 wide, so Rust caps the window to the work area.
-            expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
             await nativeResizeTo(1024);
-            expect(scroller.style.overflowX).toBe("auto");
-            // The window less the 14 px grip rail beside the scroller (was the full 1024px).
-            expect(scroller.style.maxWidth).toBe("1010px");
-            expect(resizeRequests().slice(before)).toEqual([
-              { width: NATURAL_WIDTH, height: ROW_HEIGHT },
-              { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }
-            ]);
-            // Settled: further polls on the same work area and the resize after the height fit send nothing.
+            expectNaturalAndUnscrolled(scroller);
+            // Settled: further polls on the same work area and the resize after the fit send nothing.
             await nativeResize();
             await pollTick();
             await pollTick();
-            expect(resizeRequests()).toHaveLength(before + 2);
+            expect(resizeRequests()).toHaveLength(before + 1);
 
+            // Silent grow.
             await changeResolution(settle, 1680, 1050);
-            expect(resizeRequests()).toHaveLength(before + 2);
+            expect(resizeRequests()).toHaveLength(before + 1);
             await pollTick();
-            expect(resizeRequests().slice(before + 2)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE, NATURAL_SIZE]);
             await nativeResizeTo(NATURAL_WIDTH);
-            expectNoOverflow(scroller);
-            expect(resizeRequests().slice(before + 2)).toEqual([
-              { width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR },
-              { width: NATURAL_WIDTH, height: ROW_HEIGHT }
-            ]);
+            expectNaturalAndUnscrolled(scroller);
             await nativeResize();
             await pollTick();
             await pollTick();
-            expect(resizeRequests()).toHaveLength(before + 4);
+            expect(resizeRequests()).toHaveLength(before + 2);
           } finally {
             await unmount();
           }
@@ -569,7 +614,7 @@ describe("palette work-area sizing", () => {
             vi.stubGlobal("requestAnimationFrame", frames);
             await changeResolution(settle, 1024, 768);
             await pollTick();
-            expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
             expect(frames).not.toHaveBeenCalled();
             // Accepted: later polls on the same work area send nothing.
             await pollTick();
@@ -581,12 +626,13 @@ describe("palette work-area sizing", () => {
         });
       });
 
-      it("retries a refit the native side refused on the next poll, and records the area only once it is accepted", async () => {
+      it("retries a refit the native side skipped on the next poll, and records the area only once it is accepted", async () => {
         await withWorkAreaPoll(async pollTick => {
           const { settle, unmount } = await mountMain("linux", 1680);
           try {
             const before = resizeRequests().length;
-            // A transient frame (the document minimized mid-switch): resize_toolset_window says no once.
+            // A transient frame (the document minimized mid-switch): resize_toolset_window skips the
+            // resize once and returns no target.
             const answer = native.invoke.getMockImplementation()!;
             let refusals = 1;
             native.invoke.mockImplementation(async (command, payload) => {
@@ -600,8 +646,7 @@ describe("palette work-area sizing", () => {
             await pollTick();
             expect(refusals).toBe(0);
             await pollTick();
-            const refit = { width: NATURAL_WIDTH, height: ROW_HEIGHT };
-            expect(resizeRequests().slice(before)).toEqual([refit, refit]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE, NATURAL_SIZE]);
             // Accepted now: later polls on the same work area send nothing.
             await pollTick();
             await pollTick();
@@ -627,7 +672,7 @@ describe("palette work-area sizing", () => {
             expect(resizeRequests()).toHaveLength(afterMove);
             // The poll's earlier read was 1680, but the last accepted fit was for 1024: refit.
             await pollTick();
-            expect(resizeRequests().slice(afterMove)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT + SCROLLBAR }]);
+            expect(resizeRequests().slice(afterMove)).toEqual([NATURAL_SIZE]);
           } finally {
             await unmount();
           }
@@ -645,11 +690,10 @@ describe("palette work-area sizing", () => {
               .mockResolvedValueOnce({ left: 0, top: 0, right: 1024, bottom: 768 })
               .mockResolvedValueOnce({ left: 0, top: 0, right: 1280, bottom: 768 });
             await pollTick();
-            const refit = { width: NATURAL_WIDTH, height: ROW_HEIGHT };
-            expect(resizeRequests().slice(before)).toEqual([refit]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
             // That fit was for 1280, so the 1024 read on the next poll is still a change.
             await pollTick();
-            expect(resizeRequests().slice(before)).toEqual([refit, refit]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE, NATURAL_SIZE]);
             // Fitted to 1024 now: later polls send nothing.
             await pollTick();
             await pollTick();
@@ -662,7 +706,7 @@ describe("palette work-area sizing", () => {
 
       it("refits directly on a scale change alone when the window runs no animation frames", async () => {
         await withWorkAreaPoll(async pollTick => {
-          const { unmount } = await mountMain("linux", 1680);
+          const { liveSize, unmount } = await mountMain("linux", 1680);
           try {
             const before = resizeRequests().length;
             const frames = vi.fn(() => 0);
@@ -670,7 +714,8 @@ describe("palette work-area sizing", () => {
             // Same work area, new scale, and no tauri://scale-change reached the fit.
             vi.stubGlobal("devicePixelRatio", (window.devicePixelRatio || 1) * 2);
             await pollTick();
-            expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
+            expect(liveSize()).toEqual({ width: NATURAL_WIDTH * 2, height: ROW_HEIGHT * 2 });
             expect(frames).not.toHaveBeenCalled();
             await pollTick();
             await pollTick();
@@ -693,7 +738,7 @@ describe("palette work-area sizing", () => {
             expect(resizeRequests()).toHaveLength(before);
             hidden.mockReturnValue(false);
             await pollTick();
-            expect(resizeRequests().slice(before)).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+            expect(resizeRequests().slice(before)).toEqual([NATURAL_SIZE]);
           } finally {
             await unmount();
           }
@@ -718,16 +763,16 @@ describe("palette work-area sizing", () => {
       });
     });
 
-    it("adds no height for an overlay scrollbar, capped or not", async () => {
-      const { scroller, moveToWorkArea, nativeResizeTo, unmount } = await mountMain("linux", 1024, 0);
+    it("asks for no scrollbar height with an overlay scrollbar either, narrow or wide", async () => {
+      const { scroller, nativeResize, moveToWorkArea, nativeResizeTo, unmount } = await mountMain("linux", 1024, 0);
       try {
-        expect(scroller.style.overflowX).toBe("auto");
-        expect(scroller.dataset.paletteHorizontalOverflow).toBe("true");
-        expect(distinctSizes()).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+        await nativeResize();
+        expectNaturalAndUnscrolled(scroller);
+        expect(distinctSizes()).toEqual([NATURAL_SIZE]);
         await moveToWorkArea(1680, 1050);
         await nativeResizeTo(NATURAL_WIDTH);
-        expectNoOverflow(scroller);
-        expect(distinctSizes()).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+        expectNaturalAndUnscrolled(scroller);
+        expect(distinctSizes()).toEqual([NATURAL_SIZE]);
       } finally {
         await unmount();
       }
@@ -746,7 +791,7 @@ describe("palette work-area sizing", () => {
         await nativeResize();
         // The overwritten native client width no longer matches the verified fit.
         expect(resizeRequests()).toHaveLength(before + 1);
-        expectNoOverflow(scroller);
+        expectNaturalAndUnscrolled(scroller);
       } finally {
         await unmount();
       }
@@ -756,10 +801,8 @@ describe("palette work-area sizing", () => {
       const { scroller, nativeResize, unmount } = await mountMain("linux", 1400);
       try {
         await nativeResize();
-        expect(scroller.style.overflowX).toBe("");
-        expect(scroller.style.maxWidth).toBe("");
-        expect(scroller.dataset.paletteHorizontalOverflow).toBeUndefined();
-        expect(distinctSizes()).toEqual([{ width: NATURAL_WIDTH, height: ROW_HEIGHT }]);
+        expectNaturalAndUnscrolled(scroller);
+        expect(distinctSizes()).toEqual([NATURAL_SIZE]);
       } finally {
         await unmount();
       }
@@ -983,6 +1026,56 @@ describe("palette work-area sizing", () => {
       }
     });
 
+    it("never verifies an earlier Windows target after a later attempt's WebView2 refresh failed", async () => {
+      // win-toolbar-fit-edge-cases (Sol, round 2): the first attempt's frame has not settled when it
+      // is read back; the second attempt's frame change lands, but its WebView2 bounds refresh fails.
+      // The frame now matches the first attempt's target, which must not verify the fit: the page
+      // may still be clipped, so a third attempt runs.
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { live, settle, unmount } = await mountMain({
+        platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT,
+        measured: WINDOWS_MAIN_FIT, shouldApply: attempt => attempt > 1
+      });
+      const applyFrame = native.resize.getMockImplementation()!;
+      native.resize.mockImplementation((size: ToolsetWindowSize) => {
+        const target = applyFrame(size);
+        if (native.resize.mock.calls.length === 2) throw new Error("WebView2 bounds refresh failed");
+        return target;
+      });
+      try {
+        await settle();
+        expect(live()).toEqual({ width: 1633, height: 75 });
+        expect(native.resize).toHaveBeenCalledTimes(3);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        await unmount();
+      }
+    });
+
+    it.each(["macos", "linux"] as const)("still verifies an earlier target settling after a later failed request on %s", async platform => {
+      // win-toolbar-fit-edge-cases (round 3): the failed-attempt target reset is Windows-only (the
+      // WebView2 refresh failure). Elsewhere the first attempt's frame settles during the second,
+      // failed request and is verified as fitted, as before.
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { live, settle, unmount } = await mountMain({
+        platform, initial: { width: 200, height: 400 }, shouldApply: attempt => attempt > 1
+      });
+      const applyFrame = native.resize.getMockImplementation()!;
+      native.resize.mockImplementation((size: ToolsetWindowSize) => {
+        const target = applyFrame(size);
+        if (native.resize.mock.calls.length === 2) throw new Error("resize request failed");
+        return target;
+      });
+      try {
+        await settle();
+        expect(live()).toEqual({ width: 2600, height: 120 });
+        expect(native.resize).toHaveBeenCalledTimes(2);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        await unmount();
+      }
+    });
+
     it("refits an unchanged Windows shell after a page-only ratio change", async () => {
       const oldQuery = new EventTarget();
       const newQuery = new EventTarget();
@@ -1001,7 +1094,12 @@ describe("palette work-area sizing", () => {
         oldQuery.dispatchEvent(new Event("change"));
         await settle();
         expect(live()).toEqual(TEXT_SCALE_FIT);
-        expect(native.resize.mock.calls.slice(1)).toEqual([[{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]]);
+        // The first fit sends no rescale flag; the refit after the ratio change does, so native
+        // placement can bring a toolbar that grew past the work area back inside it.
+        expect(native.resize.mock.calls).toEqual([
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
+        ]);
         expect(matchMedia.mock.calls).toEqual([["(resolution: 1.25dppx)"], ["(resolution: 1.5625dppx)"]]);
         expect(removeOld).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
         oldQuery.dispatchEvent(new Event("change"));
@@ -1013,6 +1111,129 @@ describe("palette work-area sizing", () => {
         await unmount();
       }
       expect(removeNew).toHaveBeenCalledExactlyOnceWith("change", expect.any(Function));
+    });
+
+    it("flags only the Windows fit that follows a page-ratio change", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({
+        platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+      });
+      const flags = () => native.resize.mock.calls.map(([payload]) => (payload as { rescaled?: boolean }).rescaled);
+      try {
+        await settle();
+        // A native resize that overwrites the verified frame at the same ratio: no flag.
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined]);
+        // A live Text size change: the next fit carries the flag, once.
+        vi.stubGlobal("devicePixelRatio", 1.5625);
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true]);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(flags()).toEqual([undefined, undefined, true, undefined]);
+        expect(native.resize.mock.calls.map(([payload]) => "rescaled" in (payload as object)))
+          .toEqual([false, false, true, false]);
+      } finally {
+        await unmount();
+      }
+    });
+
+    describe("a Text size change made while ChemDraft is minimized", () => {
+      const RESCALED_FIT = [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }];
+      const restoreDocument = () => native.workAreaEvents.get("main:tauri://resize")?.();
+      const showPage = () => document.dispatchEvent(new Event("visibilitychange"));
+
+      beforeEach(() => {
+        vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      });
+
+      /** Mount Windows Main at page ratio 1.25 and fit it; then minimize (native skips every fit)
+       * and change the ratio to 1.5625. Returns how many fits were requested by then. */
+      async function changeRatioWhileMinimized() {
+        const mounted = await mountMain({
+          platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+        });
+        await mounted.settle();
+        expect(native.resize).toHaveBeenCalledTimes(1);
+        const applyFit = native.resize.getMockImplementation()!;
+        // toolset_frame_is_transient: a minimized document's palettes report no fit.
+        native.resize.mockImplementation(() => null);
+        vi.stubGlobal("devicePixelRatio", 1.5625);
+        window.dispatchEvent(new Event("resize"));
+        await mounted.settle();
+        expect(mounted.live()).toEqual({ width: 1633, height: 75 });
+        native.resize.mockImplementation(applyFit);
+        return { ...mounted, skipped: native.resize.mock.calls.length };
+      }
+
+      it.each([
+        ["the document's restore", restoreDocument],
+        ["the page becoming visible", showPage]
+      ])("refits a Windows toolbar once, rescaled, on %s", async (_trigger, restore) => {
+        const { live, settle, skipped, unmount } = await changeRatioWhileMinimized();
+        try {
+          // Restoring sends the hidden toolbar no move, resize or ratio change of its own.
+          await settle(1000);
+          expect(native.resize).toHaveBeenCalledTimes(skipped);
+          restore();
+          await settle();
+          expect(native.resize.mock.calls.slice(skipped)).toEqual([RESCALED_FIT]);
+          expect(live()).toEqual(TEXT_SCALE_FIT);
+          // Both signals again, at the fitted ratio: nothing more.
+          restoreDocument();
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(skipped + 1);
+        } finally {
+          await unmount();
+        }
+        expect(native.workAreaEvents.has("main:tauri://resize")).toBe(false);
+      });
+
+      it("sends no fit on restore when the page ratio did not change", async () => {
+        const { settle, unmount } = await mountMain({
+          platform: "windows", displayScale: 1.25, pageRatio: 1.25, initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT
+        });
+        try {
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+          restoreDocument();
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+        } finally {
+          await unmount();
+        }
+      });
+
+      it("adds no restore refit on macOS", async () => {
+        const { settle, unmount } = await mountMain({ initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT, pageRatio: 2 });
+        try {
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+          expect(native.workAreaEvents.has("main:tauri://resize")).toBe(false);
+          vi.stubGlobal("devicePixelRatio", 1);
+          showPage();
+          await settle();
+          expect(native.resize).toHaveBeenCalledTimes(1);
+        } finally {
+          await unmount();
+        }
+      });
+    });
+
+    it("never flags a macOS fit, whose page ratio follows the display", async () => {
+      const { overwriteFrame, settle, unmount } = await mountMain({ initial: SMALL_VIEWPORT, measured: WINDOWS_MAIN_FIT, pageRatio: 2 });
+      try {
+        await settle();
+        vi.stubGlobal("devicePixelRatio", 1);
+        overwriteFrame(SMALL_VIEWPORT);
+        await settle();
+        expect(native.resize.mock.calls).toEqual([[WINDOWS_MAIN_FIT], [WINDOWS_MAIN_FIT]]);
+      } finally {
+        await unmount();
+      }
     });
 
     it("starts a fresh Windows fit when the page ratio changes during readback", async () => {
@@ -1027,7 +1248,7 @@ describe("palette work-area sizing", () => {
         await settle();
         expect(native.resize.mock.calls).toEqual([
           [{ ...WINDOWS_MAIN_FIT, physicalSize: { width: 1633, height: 75 } }],
-          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT }]
+          [{ ...WINDOWS_MAIN_FIT, physicalSize: TEXT_SCALE_FIT, rescaled: true }]
         ]);
         expect(error).not.toHaveBeenCalled();
       } finally {
@@ -1174,6 +1395,192 @@ describe("palette work-area sizing", () => {
           await unmount();
         }
       });
+  });
+
+  // linux-hidpi-scale (1.2.5, Linux VM): KDE on XWayland at 150%, screen 1680 x 1050 physical. GTK's
+  // window scale is 1, WebKitGTK draws each CSS pixel 1.5 physical pixels wide and devicePixelRatio
+  // stays 1. Main's window stayed 1306 x 60 physical px, its 100% size, so only its top-left 870 x 40
+  // CSS px showed. The native side is modelled as content_fit_physical_size and
+  // toolset_content_placement: it takes the page's physical size where it disagrees with CSS x GTK
+  // scale by more than a pixel, else the CSS size at GTK's scale.
+  describe("Linux palette drawn at another ratio than GTK's scale (linux-hidpi-scale)", () => {
+    const MAIN_CSS = { width: 1306, height: 60 };
+    const mountScaledMain = async (drawRatio: number, gtkScale = 1, {
+      toolsetId = "core.main", css = MAIN_CSS, initial = { width: 1138, height: 128 }, rounding = Math.floor
+    }: { toolsetId?: string; css?: ToolsetWindowSize; initial?: ToolsetWindowSize; rounding?: (value: number) => number } = {}) => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      vi.stubGlobal("devicePixelRatio", gtkScale);
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0));
+      vi.stubGlobal("cancelAnimationFrame", (handle: number) => window.clearTimeout(handle));
+      native.workArea.mockResolvedValue({ left: 0, top: 0, right: 1680 / gtkScale, bottom: 981 / gtkScale, physicalHeight: 981 });
+      vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+        return this.matches(".palette-window-shell") ? new DOMRect(0, 0, css.width, css.height) : new DOMRect();
+      });
+      // The window as created, before any fit.
+      let live: ToolsetWindowSize = { ...initial };
+      // The viewport WebKit reports: the frame in whole CSS pixels at the ratio it draws at.
+      vi.spyOn(window, "innerWidth", "get").mockImplementation(() => rounding(live.width / drawRatio));
+      vi.spyOn(window, "innerHeight", "get").mockImplementation(() => rounding(live.height / drawRatio));
+      native.clientSize.mockImplementation(() => live);
+      const base = native.invoke.getMockImplementation()!;
+      native.invoke.mockImplementation(async (command: string, payload: unknown) =>
+        command === "plugin:window|scale_factor" ? gtkScale : base(command, payload));
+      native.resize.mockImplementation((size: ToolsetWindowSize & { physicalSize?: ToolsetWindowSize }) => {
+        const css = { width: Math.ceil(size.width * gtkScale), height: Math.ceil(size.height * gtkScale) };
+        const page = size.physicalSize;
+        const target = page && (Math.abs(page.width - css.width) > 1 || Math.abs(page.height - css.height) > 1) ? page : css;
+        live = { ...target };
+        window.dispatchEvent(new Event("resize"));
+        return target;
+      });
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      const settle = async () => {
+        for (let step = 0; step < 4; step += 1) {
+          await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 75)); });
+        }
+      };
+      await act(async () => root.render(createElement(PaletteWindow, { toolsetId, platform: "linux" })));
+      await settle();
+      return {
+        settle,
+        live: () => live,
+        requests: () => native.resize.mock.calls.map(([payload]) => payload as ToolsetWindowSize & { physicalSize?: ToolsetWindowSize }),
+        unmount: async () => {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      };
+    };
+
+    it.each([
+      [1, 1, { width: 1306, height: 60 }],
+      [1.25, 1, { width: 1633, height: 75 }],
+      [1.5, 1, { width: 1959, height: 90 }],
+      [2, 1, { width: 2612, height: 120 }],
+      [2, 2, { width: 2612, height: 120 }]
+    ] as const)("gives Main the frame its content is drawn at: draw ratio %s, GTK scale %s", async (drawRatio, gtkScale, frame) => {
+      const { settle, live, requests, unmount } = await mountScaledMain(drawRatio, gtkScale);
+      try {
+        expect(live()).toEqual(frame);
+        // Every CSS pixel of the content is in the viewport: every button is inside the window.
+        expect(window.innerWidth).toBeGreaterThanOrEqual(MAIN_CSS.width);
+        expect(window.innerHeight).toBeGreaterThanOrEqual(MAIN_CSS.height);
+        // Where GTK's scale is the page's (100%, and 200% at GTK scale 2) the request is the CSS size
+        // alone, exactly as before.
+        if (drawRatio === gtkScale) {
+          for (const request of requests()) expect(request).toEqual(MAIN_CSS);
+        } else {
+          expect(requests().at(-1)).toEqual({ ...MAIN_CSS, physicalSize: frame });
+        }
+        // No resize loop: the fit's own resize, and later ones, ask for nothing new.
+        const settled = requests().length;
+        window.dispatchEvent(new Event("resize"));
+        native.workAreaEvents.get("tauri://resize")?.();
+        await settle();
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(requests()).toHaveLength(settled);
+        expect(live()).toEqual(frame);
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("refits when the scale changes while the toolbar is open", async () => {
+      let drawRatio = 1.5;
+      const { settle, live, unmount } = await mountScaledMain(drawRatio);
+      try {
+        expect(live()).toEqual({ width: 1959, height: 90 });
+        // KDE 150% -> 125%: WebKit redraws at the new font DPI; the viewport grows, the frame does not.
+        drawRatio = 1.25;
+        vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live().width / drawRatio));
+        vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live().height / drawRatio));
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(live()).toEqual({ width: 1633, height: 75 });
+        // And back to 100%: the CSS path again.
+        drawRatio = 1;
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        expect(live()).toEqual({ width: 1306, height: 60 });
+        expect(native.resize.mock.calls.at(-1)?.[0]).toEqual(MAIN_CSS);
+      } finally {
+        await unmount();
+      }
+    });
+
+    // Review of 393957a7: at 125% Arrows (74 x 60 CSS px, created 60 x 60) resized nine times in
+    // 900 ms between 93 x 75 and 94 x 76, each frame's viewport measuring the other ratio.
+    it.each([Math.floor, Math.round])("fits Arrows at 125%% once from its 60 x 60 first frame (viewport %o)", async rounding => {
+      const { settle, live, requests, unmount } = await mountScaledMain(1.25, 1, {
+        toolsetId: "core.arrows", css: { width: 74, height: 60 }, initial: { width: 60, height: 60 }, rounding
+      });
+      try {
+        expect(live()).toEqual({ width: 93, height: 75 });
+        const settled = requests().length;
+        for (let event = 0; event < 3; event += 1) {
+          window.dispatchEvent(new Event("resize"));
+          native.workAreaEvents.get("tauri://resize")?.();
+          await settle();
+        }
+        expect(requests()).toHaveLength(settled);
+        expect(requests().filter(request => request.physicalSize)).toEqual([
+          { width: 74, height: 60, physicalSize: { width: 93, height: 75 } }
+        ]);
+      } finally {
+        await unmount();
+      }
+    });
+
+    // Review of 393957a7: Main hidden at 100%, KDE set to 150% (no devicePixelRatio, frame or
+    // work-area change), Main shown again: it stayed 1306 x 60 with 1959 x 90 px of content.
+    it("measures again when a hidden toolbar is shown after a scale change", async () => {
+      let visibility: DocumentVisibilityState = "visible";
+      vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+      vi.spyOn(document, "hidden", "get").mockImplementation(() => visibility === "hidden");
+      const { settle, live, unmount } = await mountScaledMain(1);
+      try {
+        expect(live()).toEqual({ width: 1306, height: 60 });
+        visibility = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live().width / 1.5));
+        vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live().height / 1.5));
+        await settle();
+        expect(live()).toEqual({ width: 1306, height: 60 });
+        visibility = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await settle();
+        expect(live()).toEqual({ width: 1959, height: 90 });
+      } finally {
+        await unmount();
+      }
+    });
+
+    it("measures again when the confirming reading of a live scale change fails", async () => {
+      const { settle, live, unmount } = await mountScaledMain(1.5);
+      try {
+        expect(live()).toEqual({ width: 1959, height: 90 });
+        // KDE 150% -> 125%: the viewport grows, the frame does not. The second size read fails.
+        vi.spyOn(window, "innerWidth", "get").mockImplementation(() => Math.floor(live().width / 1.25));
+        vi.spyOn(window, "innerHeight", "get").mockImplementation(() => Math.floor(live().height / 1.25));
+        const reads = native.clientSize.getMockImplementation()!;
+        let read = 0;
+        native.clientSize.mockImplementation(() => {
+          read += 1;
+          if (read === 2) throw new Error("inner_size failed");
+          return reads();
+        });
+        window.dispatchEvent(new Event("resize"));
+        await settle();
+        await settle();
+        expect(read).toBeGreaterThan(2);
+        expect(live()).toEqual({ width: 1633, height: 75 });
+      } finally {
+        await unmount();
+      }
+    });
   });
 
   it("reports a skipped native resize so the caller can retry the same measurement", async () => {

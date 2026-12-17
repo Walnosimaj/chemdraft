@@ -2,10 +2,13 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { applyPatch, applyPatches, resolveRepeatUnitAtomMembership, type ChemDraftDocument, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
+import { nativeSingleBondGraphSmiles } from "@chemdraft/document-workflow-core";
 import { planPageSvgRender, transformPointForObject } from "@chemdraft/layout-engine";
 import { depictSmiles2D, ensureOclResources, oclConformerGenerator, type Depiction2D } from "@chemdraft/ocl-adapter";
+import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
+import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 
-import { copyAsMolfile, createPhase4Document, flattenNativeMolecule3d, flattenSpunMolecule, normalizeCommittedDocument } from "./documentWorkflow";
+import { convertNativeTextObjectToAtomLabel, copyAsMolfile, createPhase4Document, flattenNativeMolecule3d, flattenSpunMolecule, insertNativeTextObject, normalizeCommittedDocument } from "./documentWorkflow";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
 import { bondDepthWeights, projectSpin, spinJoinedBondFragments, type ScreenPlacement } from "./interaction/spinOverlay";
 import { projectedDoubleBondSides } from "./interaction/projectedDoubleBondSides";
@@ -64,6 +67,7 @@ async function conformerFromSmiles(smiles: string, id: string) {
 }
 
 beforeAll(async () => {
+  installNodeRdkitModuleLoader();
   await ensureOclResources();
 });
 
@@ -122,6 +126,28 @@ describe("flattenSpunMolecule — commit mechanics", () => {
     expect(next.atoms.map((a) => `${a.x.toFixed(2)},${a.y.toFixed(2)}`)).not.toEqual(
       mol.atoms.map((a) => `${a.x.toFixed(2)},${a.y.toFixed(2)}`)
     );
+  });
+
+  it("keeps a typed NH3+ label and its chemistry, and reports its lossy stored structure", async () => {
+    const typed = insertNativeTextObject(createPhase4Document("Typed NH3+ spin"), { x: 300, y: 300 }, "NH3+");
+    const converted = convertNativeTextObjectToAtomLabel(typed, typed.selection.objectIds[0]!);
+    const objectId = converted.target!.objectId;
+    const before = moleculeOf(converted.document, objectId);
+    expect(before.atoms).toEqual([expect.objectContaining({ element: "NH3", formalCharge: 1, labelLiteral: true })]);
+    const canonical = async (mol: MoleculeObject) =>
+      (await computeStructureIdentifiers(nativeSingleBondGraphSmiles(mol.atoms, mol.bonds)))?.smiles;
+    const beforeSmiles = await canonical(before);
+    expect(beforeSmiles).toBe((await computeStructureIdentifiers("[NH3+]"))?.smiles);
+
+    const placement: ScreenPlacement = { centerX: 280, centerY: 220, scale: 32 };
+    const outcome = flattenSpunMolecule(converted.document, objectId, [0.2, -0.1, 0.3], IDENTITY, { placement });
+    expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+    const after = moleculeOf(outcome.document, objectId);
+    expect(after.atoms).toEqual([expect.objectContaining({ element: "NH3", formalCharge: 1, labelLiteral: true })]);
+    expect(after.atoms[0]!.x).toBeCloseTo(placement.centerX, 6);
+    expect(after.atoms[0]!.y).toBeCloseTo(placement.centerY, 6);
+    expect(await canonical(after)).toBe(beforeSmiles);
+    expect(outcome.warnings.filter(warning => warning.code === "stored-structure-lossy")).toHaveLength(1);
   });
 
   it("refuses without touching the document when the conformer length is wrong", () => {

@@ -64,7 +64,8 @@ describe("MainWindow assistant history port", () => {
   function write(tx: string, id: string) {
     const object: TextObject = { id, type: "text", x: 100, y: 100, width: 100, height: 20,
       rotation: 0, style: {}, text: id, spans: [] };
-    writeAssistantTransaction(tx, applyPatch(snapshotDocument(), { op: "addObject", pageId: snapshotDocument().pages[0].id, object }));
+    const base = getAssistantHistoryPort().writeBase?.("initial");
+    writeAssistantTransaction(tx, applyPatch(snapshotDocument(), { op: "addObject", pageId: snapshotDocument().pages[0].id, object }), undefined, base);
   }
   async function menu(commandId: string) {
     await act(async () => {

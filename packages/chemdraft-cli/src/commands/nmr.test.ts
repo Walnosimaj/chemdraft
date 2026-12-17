@@ -290,6 +290,18 @@ describe("chemdraft nmr with the CI fixture plugin", () => {
     expect(byFirstAtom[2]!.atomIndices).toEqual([2, 6]);
     expect(byFirstAtom[3]!.atomIndices).toEqual([3, 5]);
   });
+
+  it.each([
+    ["CC1(C)CCCC(C)(C)N1[O]", "Atom 11 carries 1 radical electron; this command does not accept radicals."],
+    ["[H]", "Atom 1 carries 1 radical electron; this command does not accept radicals."]
+  ])("refuses the radical %s before predicting", async (smiles, error) => {
+    const { code, lines } = await withPluginDir(fixturePluginDir, () => run(["--smiles", smiles, "--nuclei", "1H"]));
+    expect(code).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ ok: false, smiles });
+    expect(lines[0]!.error).toContain(error);
+    expect(lines[0]!.resonances).toBeUndefined();
+  });
 });
 
 describe.skipIf(!pluginPresent)("chemdraft nmr with the predictor plugin", () => {

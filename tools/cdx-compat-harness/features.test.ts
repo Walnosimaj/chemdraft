@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { describeDocument, describeStructure, rdkitReason, SummaryContext, nativeGraphHash } from "./chemistry";
 import { ensureRdkit, type RdkitMinimalModule, type RdkitJsMol } from "../../packages/rdkit-adapter/src/conformer";
 import { installNodeRdkitModuleLoader } from "../../packages/rdkit-adapter/src/node";
+import { RdkitEngineFailureError, rdkitEngineRawModuleForTesting } from "../../packages/rdkit-adapter/src/engineGuard";
+import { rdkitEngineStackForTesting } from "../../packages/rdkit-adapter/src/engineStack";
 import { rdkitError, stageError } from "./errors";
 import { compare, compareSurvival, warning, guardDifferences, chemistryFeatures, jsonEqual, type MoleculeSummary, type Summary } from "./model";
 import { sourceSurvival, nativeSurvival } from "./survival";
@@ -607,7 +609,9 @@ describe("synthetic format features", () => {
       return result;
     }) as typeof WebAssembly.instantiate);
     let real: RdkitMinimalModule;
-    try { installNodeRdkitModuleLoader(); real = await ensureRdkit(); }
+    // A fresh engine, so its instantiation (and its memory) is seen: installing the active loader again
+    // keeps the engine an earlier test loaded.
+    try { installNodeRdkitModuleLoader({ freshEngine: true }); real = await ensureRdkit(); }
     finally { spy.mockRestore(); }
     expect(memory).toBeInstanceOf(WebAssembly.Memory);
     let live = 0, created = 0, stereoCalls = 0;
@@ -728,6 +732,62 @@ describe("synthetic format features", () => {
       expect(result.molecules[0].recovery).toBe("fresh-molfile");
       expect(await ensureRdkit()).not.toBe(poisoned);
     } finally { spy.mockRestore(); }
+  });
+
+  it("recovers in a fresh instance after a real engine trap behind the stable front", async () => {
+    await describeStructure("C");
+    const front = await ensureRdkit();
+    const raw = rdkitEngineRawModuleForTesting(front);
+    const stack = raw && rdkitEngineStackForTesting(raw);
+    expect(stack).toBeDefined();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The engine's own stack pointer at the bottom of memory: its next call really traps.
+      stack!.pointer.value = 64;
+      const recovered = await describeStructure("CCO");
+      expect(recovered).toMatchObject({ smiles: "CCO", recovery: "fresh-molfile" });
+      expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("retired"), expect.any(WebAssembly.RuntimeError));
+      // The typed error still decodes to the harness's OOB category, so its retry policy is unchanged.
+      const decoded = rdkitError(new RdkitEngineFailureError(new WebAssembly.RuntimeError("memory access out of bounds"), "get_mol"));
+      expect(decoded).toMatchObject({ category: "rdkit.wasm_oob", message: "memory access out of bounds" });
+      // And the front a caller kept from before the trap now works on the replacement.
+      // The stable front may still be loading its replacement after the fresh slot recovers.
+      let mol: RdkitJsMol | null | undefined;
+      await vi.waitFor(() => {
+        try {
+          mol = front.get_mol("CCN");
+        } catch (error) {
+          if (error instanceof Error && error.name === "RdkitEngineRestartingError") {
+            expect(error).toBeUndefined();
+            return;
+          }
+          throw error;
+        }
+      }, { timeout: 10_000, interval: 50 });
+      expect(mol?.get_smiles?.()).toBe("CCN");
+      mol?.delete();
+    } finally { consoleError.mockRestore(); }
+  }, 15_000);
+
+  it("refuses an empty SMILES as a summary failure instead of storing or comparing it", async () => {
+    await describeStructure("C");
+    const real = await ensureRdkit();
+    const emptyWriter = Object.create(real) as RdkitMinimalModule;
+    emptyWriter.get_mol = (structure, options) => {
+      const mol = real.get_mol(structure, options);
+      return mol && new Proxy(mol, { get(target, key) {
+        if (key === "get_smiles") return () => "";
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      } });
+    };
+    // Two different molecules would otherwise share the identity "" and compare as the same.
+    for (const structure of ["CCO", "c1ccccc1"]) {
+      await expect(describeStructure(structure, undefined, new SummaryContext(async () => emptyWriter)))
+        .rejects.toThrow("Chemistry summary failed: RDKit returned an empty SMILES.");
+    }
+    // Only the identity is refused; the real writer still summarises.
+    expect(await describeStructure("CCO")).toMatchObject({ smiles: "CCO" });
   });
 
   it("retries with sanitize false after a fresh strict rejection, without extra RDKit calls", async () => {

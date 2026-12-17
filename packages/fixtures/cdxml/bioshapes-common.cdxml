@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft Synthetic Fixture">
+  <colortable>
+    <color r="1" g="1" b="1"/>
+    <color r="0" g="0" b="0"/>
+    <color r="0.8" g="0.2" b="0.2"/>
+    <color r="0.2" g="0.4" b="0.8"/>
+    <color r="0.6" g="0.8" b="0.4"/>
+  </colortable>
+  <page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="11" BioShapeType="Immunoglobin" BoundingBox="100 100 160 180" color="4" bgcolor="5" LineWidth="1.5" FadePercent="40" FillType="Solid" EnzymeReceptorSize="12" NeckWidth="6"/>
+    <bioshape id="12" BioShapeType="Receptor" BoundingBox="200 100 250 190" color="5" EnzymeReceptorSize="20" NeckWidth="8"/>
+    <bioshape id="13" BioShapeType="2SubstrateEnzyme" BoundingBox="300 100 360 150" color="6" bgcolor="4" EnzymeReceptorSize="15"/>
+    <bioshape id="14" BioShapeType="IonChannel" BoundingBox="100 220 150 300" CylinderWidth="10" CylinderHeight="60" CylinderDistance="4"/>
+    <bioshape id="15" BioShapeType="DNA" BoundingBox="200 230 360 270" DNAWaveLength="24" DNAWaveWidth="8" DNAWaveOffset="3" DNAWaveHeight="10" LineWidth="2"/>
+    <bioshape id="16" BioShapeType="GProteinAlpha" BoundingBox="400 100 440 150" bgcolor="6" GproteinUpperHeight="18"/>
+    <bioshape id="17" BioShapeType="MembraneLine" BoundingBox="100 330 400 350" Tail3D="100 340 0" Head3D="400 340 0" MembraneElementSize="10"/>
+    <bioshape id="18" BioShapeType="HelixProtein" BoundingBox="420 200 500 260" CylinderWidth="12" CylinderHeight="40" PipeWidth="5" HelixProteinExtra="6"/>
+  </page>
+</CDXML>

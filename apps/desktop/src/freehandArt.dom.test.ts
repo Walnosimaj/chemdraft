@@ -3,10 +3,11 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatch, moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { nativeBondOrderResolution } from "@chemdraft/document-workflow-core";
 import { Molecule } from "openchemlib";
 import { MainWindow } from "./MainWindow";
+import { commitUserEditForTests } from "./testing/userEditCommit";
 import {
   createPhase4Document,
   insertNativeSingleBondMolecule,
@@ -816,8 +817,9 @@ describe("freehand art and rotation interactions", () => {
     expect(message()).not.toBe("Finish or cancel the current drag first");
     expect(snapshotObjectCount()).toBe(0);
   });
-  // A document change that lands while a stroke is held (here an external install: Rotate 90° moves
-  // history and changes the drawing under the stroke) disarms the stroke in `installDocumentHistory`,
+  // A document change that lands while a stroke is held (here an edit committed from outside the stroke,
+  // which moves history and changes the drawing under it; a menu command such as Rotate 90° is refused during
+  // the hold, owner decision 2) disarms the stroke in `installDocumentHistory`,
   // a cleanup separate from Escape's. 1.2.3 review: that disarm used to drop only the drag, so the
   // stroke's preview path stayed painted and a pending preview frame painted it again.
   it("clears a stroke's preview and its pending frame when another document change stops the stroke", async () => {
@@ -837,10 +839,15 @@ describe("freehand art and rotation interactions", () => {
     const previewPath = container.querySelector<SVGPathElement>("[data-freehand-art-preview-path]");
     expect(previewPath?.getAttribute("data-active")).toBe("true");
     expect(previewPath?.getAttribute("d")).toBeTruthy();
-    // One more move queues a preview frame; the rotation installs a new document before it runs.
+    // One more move queues a preview frame; the outside edit installs a new document before it runs.
+    const stroke = drawn.pages[0]!.objects[0]!;
+    const moved = applyPatch(drawn, { op: "moveObject", objectId: stroke.id, x: stroke.x + 40, y: stroke.y + 20 });
     await act(async () => {
       dispatchPointer(page, "pointermove", { x: 360, y: 310 }, 42, 0.5);
+      // A menu command is refused while the stroke is held, and changes nothing.
       await window.__CHEMDRAFT_AGENT__?.command("layout.rotate90");
+      expect(document()).toBe(drawn);
+      expect(commitUserEditForTests(moved, "Move")).toBe(true);
     });
     const rotated = document();
     expect(rotated).not.toEqual(drawn);

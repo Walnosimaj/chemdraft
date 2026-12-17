@@ -1,4 +1,4 @@
-import { XMLParser, XMLValidator } from "fast-xml-parser";
+import { XMLParser } from "fast-xml-parser";
 import {
   ChemDraftDocumentSchema,
   DocumentSchemaVersion,
@@ -9,6 +9,7 @@ import {
   bracketUsageSemantics,
   importedBracketUsage,
   createEmptyDocument,
+  DefaultNativeTextStyle,
   readSerializedDocument,
   drawnLabelBondSide,
   isDativeBond,
@@ -51,7 +52,7 @@ import { importedRingDoubleBondPlacements, measureTextRun, offsetDoubleBondSideT
   textObjectSpansForRendering, transformPointForObject } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning, isGenericAtomLabel } from "@chemdraft/template-library";
 import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
-import { atomDerivedHydrogenCount, nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
+import { atomDerivedHydrogenCount, nativeBondOrderResolution, nativeElementFromAtomLabel, nativeTypedLabelIsAcylium } from "@chemdraft/layout-engine";
 import { sha256Hex, utf8Bytes, utf8String } from "./sha256";
 import { PROPS } from "./cdxTags";
 import { canonicalReactionStepAtomMap, reactionStepAtomMapAttributes, resolveReactionStepAtomMaps } from "./reactionAtomMaps";
@@ -61,7 +62,16 @@ export {
   type ReactionStepAtomMapResolution, type ReactionStepAtomRef
 } from "./reactionAtomMaps";
 import { cdxmlLimits } from "./cdxmlLimits";
+import {
+  EMBEDDED_PICTURE_DATA_MARKER, embeddedPictureCheckBudget, embeddedPictureSourceText, readEmbeddedPicture, type EmbeddedPicture,
+  type EmbeddedPictureCheckBudget, type EmbeddedPictureSource
+} from "./embeddedPictures";
+export {
+  EMBEDDED_PICTURE_CHECK_BUDGET_BYTES, EMBEDDED_PICTURE_DATA_MARKER, MAX_EMBEDDED_JPEG_PICTURE_CHARS, type EmbeddedPictureSource
+} from "./embeddedPictures";
 import { addImportedRadicalMarks } from "./importedRadicalMarks";
+import { atomObjectTagTextWarnings } from "./cdxmlAtomObjectTags";
+import { cdataContent, ChemDraftObjectTagPrefix, textContent } from "./cdxmlText";
 import { isStandardAtomRadicalMark, standardRadicalMarkPageIndex, type StandardRadicalMarkPageIndex } from "./standardRadicalMarks";
 import { equalPrintMargins, fitPageSetup, importPageSetup, pagePrintMargins, type VisiblePageSetup } from "./pageSetup";
 import {
@@ -75,9 +85,28 @@ import {
   writeCdx,
   type CdxElement
 } from "./cdxBinary";
-import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, elementFromCdxmlAtom, restoreCdxmlAbbreviations } from "./abbreviations";
+import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, cdxmlConnectionPointDeclaresAtom, cdxmlNodeIsIsotopicElement, restoreCdxmlAbbreviations } from "./abbreviations";
+import { cdxmlElementReading, cdxmlElementTextReading, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, cdxmlTextShowsElement, elementFromCdxmlAtom, isCdxmlConnectionPoint, type CdxmlImportedElementAtom } from "./cdxmlNodeReading";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
-import { countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont } from "./cdxmlFontIndex";
+import { BIOSHAPE_POSITION_PAIRS, BIOSHAPE_POSITION_TRIPLES, bioshapeChildrenForExport, bioshapeDrawingBudget, type BioshapeDrawingBudget, bioshapeDrawingFits, bioshapeDrawingLimitWarning, bioshapePaint, type BioshapePaint, bioshapeDrawnWarning, bioshapeFrame, bioshapeImportWarning, bioshapeNodesFollowFrame, bioshapeParameterWarning, bioshapePathNodes, bioshapePlacement, type BioshapePlacement, bioshapeType, bioshapeTypeFitsCdx, normalizeBioshapeColor, normalizeBioshapeRotation, shiftBioshapeAttributes, storedBioshapeFrame, storedBioshapeNodes } from "./bioshapes";
+import {
+  CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
+  countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
+} from "./cdxmlFontIndex";
+import { cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, type CdxmlDocumentStyle } from "./documentStyle";
+import {
+  childElements, elementView, parseCdxml, stripByteOrderMark, xmlRootElement,
+  type OrderedXmlNode, type OrderedXmlTree, type XmlElementView
+} from "./cdxmlXml";
+
+export {
+  cdxmlDocumentStyleFontNames,
+  cdxmlDocumentStyleHeader,
+  nativeDrawingStyleFromCdxmlStyle,
+  readCdxmlDocumentStyle,
+  type CdxmlDocumentStyle,
+  type CdxmlDocumentStyleReadResult
+} from "./documentStyle";
 
 export interface CompatibilityConversionWarning {
   code: string;
@@ -96,7 +125,18 @@ export interface CdxmlExportOptions {
   creationProgram?: string;
   /** CDXML saves embed by default; interchange CDX explicitly disables this. */
   embedNativePayload?: boolean;
+  /** The commit owner of each electron mark, one mark-id map per page in exported page order. The codec
+   * cannot run the commit rule (document-workflow-core depends on this package), so callers hand it in.
+   * A lone pair's explicit atom link is written for its owner only when the two agree; in every other
+   * case, and without a map, the link is written as stored. */
+  electronMarkOwners?: ReadonlyArray<ElectronMarkOwners>;
+  /** Document-level drawing settings to declare on the root element. They describe the drawing
+   *  for a reader; they do not restyle it, so the caller styles the molecules to match. */
+  documentStyle?: CdxmlDocumentStyle;
 }
+
+/** One page's commit owners by mark id; `undefined` means the mark has no owner. */
+export type ElectronMarkOwners = ReadonlyMap<string, { objectId: string; atomId: string } | undefined>;
 
 export interface CdxmlExportResult {
   contents: string;
@@ -245,7 +285,7 @@ const SupportedCdxmlEnvelopeCodecVersions: ReadonlySet<string> = new Set([
   CdxmlEnvelopeCodecVersionV1,
   CdxmlEnvelopeCodecVersion
 ]);
-export const ChemDraftObjectTagPrefix = "org.chemdraft/";
+export { ChemDraftObjectTagPrefix };
 export const ChemDraftObjectTags = {
   codecVersion: "org.chemdraft/codec-version",
   schemaVersion: "org.chemdraft/schema-version",
@@ -264,25 +304,6 @@ const EncodedVisibleHashVersion = "|x|32";
 // Page-local UTF-8 JSON [dx, dy], in CDXML points. Raw-property notation survives binary CDX
 // without a native envelope; other readers can ignore it and use the fitted visible page.
 const PageOffsetAttribute = "attrib4346";
-
-const xmlParser = new XMLParser({
-  preserveOrder: true,
-  ignoreAttributes: false,
-  attributeNamePrefix: "",
-  parseAttributeValue: false,
-  trimValues: false,
-  // Decode references once in text and attributes, without enabling named HTML entities.
-  // The custom decoder also leaves document-defined entities unexpanded.
-  entityDecoder: {
-    decode: decodeXmlReferences,
-    reset() {},
-    setExternalEntities() {},
-    addInputEntities() {},
-    setXmlVersion() {}
-  },
-  commentPropName: "#comment",
-  cdataPropName: "#cdata"
-});
 
 // Frozen parser options from the released origin/main hash path. In particular its default
 // decoder leaves numeric references literal. Do not substitute the current XML decoder here.
@@ -323,15 +344,6 @@ const standardCdxmlColorTable = [
   "#ff00ff"
 ] as const;
 
-type OrderedXmlNode = Record<string, unknown>;
-type OrderedXmlTree = OrderedXmlNode[];
-
-interface XmlElementView {
-  name: string;
-  children: OrderedXmlTree;
-  attributes: Record<string, string>;
-}
-
 interface IdAllocator {
   next(): string;
   sourceId(value: string): string;
@@ -360,6 +372,8 @@ interface VisibleExportContext {
   radicalMarks?: StandardRadicalMarkPageIndex;
   /** Atom ids of each molecule, built on a molecule's first lone-pair check (moleculeHasAtom). */
   atomIdSets?: Map<MoleculeObject, Set<string>>;
+  /** This page's commit owners, when the caller supplied them (CdxmlExportOptions.electronMarkOwners). */
+  electronMarkOwners?: ElectronMarkOwners;
 }
 
 interface UnknownObjectExportDiagnostics {
@@ -377,20 +391,6 @@ interface CdxmlColorTable {
   copies?: { entries: number; shared?: Readonly<Record<string, string>>; partial?: boolean };
 }
 
-/**
- * Import cap on one font entry. Every caption keeps the fonts its runs name (and its own style
- * names its font again), so an unbounded font name was copied into every caption's saved state:
- * a 331 KB crafted file of 4,000 captions over one long name saved ~48.7 MB of native JSON
- * (Codex security finding). Real font names are short (a Windows face name fits in 32 characters,
- * LF_FACESIZE), so 256 characters is far above any real font yet keeps each caption's copy small.
- * The whole entry (id, charset, name and any other attribute, keys included) is capped too, since
- * the entry is what each caption stores. A font over either cap is
- * not used: text set in it keeps the default font, with one warning naming the font ids. A name is
- * never truncated, which would silently set the text in a different font.
- */
-const CDXML_FONT_NAME_LIMIT = 256;
-const CDXML_FONT_ENTRY_LIMIT = 512;
-
 /** The imported font table, indexed by id (the first entry wins, as a linear search did). */
 interface CdxmlImportFonts {
   table: readonly CdxmlFont[];
@@ -401,17 +401,6 @@ interface CdxmlImportFonts {
   tableChars: number;
   /** Ids of fonts left out for being over the per-font caps (a text naming one is marked). */
   omittedIds: ReadonlySet<string>;
-}
-
-function cdxmlFontEntryChars(font: Readonly<Record<string, unknown>>): number {
-  let chars = 0;
-  for (const [key, value] of Object.entries(font)) chars += key.length + String(value).length;
-  return chars;
-}
-
-/** Over either per-font cap (CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT): the font is not used. */
-function cdxmlFontEntryTooLong(font: Readonly<Record<string, unknown>>, chars = cdxmlFontEntryChars(font)): boolean {
-  return String(font.name ?? "").length > CDXML_FONT_NAME_LIMIT || chars > CDXML_FONT_ENTRY_LIMIT;
 }
 
 /** A font id as a warning names it: an oversized entry's id may itself be long, so only a short number is quoted. */
@@ -569,6 +558,12 @@ interface CdxmlExportFonts {
   unwritableIds: ReadonlySet<string>;
   /** Set once the export has reported an unwritable id (one warning per document). */
   unwritableIdWarned: boolean;
+  /**
+   * The listed font a table whose own font could not be added is written in: the default text
+   * font, or, when the table was too full to add that too, the first font it lists. Undefined only
+   * when every table's font is listed, so a table never names an id the font table does not hold.
+   */
+  tableFallbackFontId?: string;
 }
 
 interface CdxmlCrossingImportHint {
@@ -594,6 +589,8 @@ interface ImportPageContext {
   atomAnchorsBySourceId: Map<string, Anchor | undefined>;
   /** How many <n> elements on the whole page carry each id (nested and skipped fragments included). */
   nodeCountBySourceId: Map<string, number>;
+  /** The outline nodes this whole import has drawn for bioshapes, on every page (`BIOSHAPE_OUTLINE_NODE_BUDGET`). */
+  bioshapeBudget: BioshapeDrawingBudget;
 }
 
 type DoubleBondSide = NonNullable<MoleculeBond["display"]>["doubleBondSide"];
@@ -647,7 +644,8 @@ function exportCdxml(
   }
   const nativeJson = JSON.stringify(nativeSave.value);
   const nativePayloadHash = sha256Utf8Hex(nativeJson);
-  const fonts = exportCdxmlFonts(parsedDocument, warnings);
+  const styleFontNames = options.documentStyle === undefined ? [] : cdxmlDocumentStyleFontNames(options.documentStyle);
+  const fonts = exportCdxmlFonts(parsedDocument, warnings, styleFontNames);
   // Source compatibility graphics retain their color indices as well as their other attributes.
   const colors: ExportColorTable = [...standardCdxmlColorTable];
   const sourceColors = new Map<number, string>();
@@ -735,7 +733,8 @@ function exportCdxml(
     const pageBackgroundColor = normalizeRectangleColor(page.compatibility?.unknown.backgroundColor) ?? documentBackgroundColor;
     const fitted = fitVisiblePage(page,
       buildVisiblePageChildren(page, pageBackgroundColor, warnings, fonts, colors,
-        preserveReferenceIds ? reactionAllocator : createIdAllocator(pageIndex), unknownObjects), warnings,
+        preserveReferenceIds ? reactionAllocator : createIdAllocator(pageIndex), unknownObjects,
+        options.electronMarkOwners?.[pageIndex]), warnings,
       parsedDocument.pages.length === 1, sharedPrintMargins);
     // Retain an equivalent source root spelling, and use its exact numbers for later grids.
     if (pageIndex === 0 && equalPrintMargins(fitted.setup.rootAttributes.PrintMargins, sharedPrintMargins)) {
@@ -779,8 +778,18 @@ function exportCdxml(
       message: `Page ${fitted.page.id} has different print margins from page ${parsedDocument.pages[0].id}; CDXML's shared root PrintMargins and every page grid use page ${parsedDocument.pages[0].id}'s margins.`
     });
   }
+  // A document style's settings join the page setup on the one root element. The two sets of names
+  // are disjoint (pageSetup.ts keeps only page attributes on the root), so neither overrides the other.
+  const styleFontId = (name: string) => lookupCdxmlFont(fonts.byName, name)?.id;
+  const styleRoot = options.documentStyle === undefined ? {}
+    : cdxmlDocumentStyleHeader(options.documentStyle, styleFontId).attributes;
+  const unlistedStyleFonts = styleFontNames.filter(name => styleFontId(name) === undefined);
+  if (unlistedStyleFonts.length) warnings.push(warning("cdxml.document_style_font_not_written",
+    `${format.toUpperCase()} export: the document style's ${unlistedStyleFonts.map(name => `"${name}"`).join(" and ")} font ` +
+    "could not be added to the font table, so the root element does not name it; readers use their own label font."));
+  const rootAttributes = { ...styleRoot, ...rootPageSetup };
   const visiblePages = fittedPages.map(({ page, children, setup }) => buildPageXml(page, children, setup));
-  const visibleEnvelope = buildCdxmlEnvelope(creationProgram, visiblePages, fonts.table, colors, embedded, rootPageSetup);
+  const visibleEnvelope = buildCdxmlEnvelope(creationProgram, visiblePages, fonts.table, colors, embedded, rootAttributes);
   const visibleCdxmlHash = visibleHashForCdxml(visibleEnvelope);
   const metadata = buildMetadataObjectTags({
     codecVersion: CdxmlEnvelopeCodecVersion,
@@ -792,7 +801,7 @@ function exportCdxml(
   const envelopePages = fittedPages.map(({ page, children, setup }, pageIndex) =>
     buildPageXml(page, `${children}${pageIndex === 0 ? metadata : ""}`, setup)
   );
-  const contents = buildCdxmlEnvelope(creationProgram, envelopePages, fonts.table, colors, embedded, rootPageSetup);
+  const contents = buildCdxmlEnvelope(creationProgram, envelopePages, fonts.table, colors, embedded, rootAttributes);
   // No runtime self-check that the metadata leaves the visible hash alone. The one this replaced
   // re-parsed and re-hashed the whole finished envelope, payload included — a full XML parse of
   // megabytes on every save — and a textual stand-in could never fire, since `contents` is the
@@ -860,7 +869,7 @@ export function openChemDraftPayload(contents: string, sourceFormat: "CDXML" | "
 
   let tree: OrderedXmlTree;
   try {
-    tree = parseCdxml(contents, xmlParser, sourceFormat);
+    tree = parseCdxml(contents, undefined, sourceFormat);
   } catch (error) {
     return {
       source: "external-cdxml",
@@ -870,7 +879,7 @@ export function openChemDraftPayload(contents: string, sourceFormat: "CDXML" | "
 
   // XML that is not CDXML at all — `.cdxml` is also PowerShell's cmdlet-definition extension, and
   // those files are XML too. Name what the file is instead of reporting "no page elements".
-  const rootName = xmlRootElementName(tree);
+  const rootName = xmlRootElement(tree)?.name;
   if (rootName !== undefined && rootName.toLowerCase() !== "cdxml") {
     return {
       source: "external-cdxml",
@@ -1131,7 +1140,8 @@ function unsupportedSchemaWarningFromJson(contents: string): CompatibilityConver
 // The font table is built once per export and indexed by name, so registering each restored
 // caption run's font is a lookup, not a scan of the table (Codex security finding: autosave runs
 // this right after a file opens, and a crafted 1.5 MB file cost ~400 million comparisons).
-function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityConversionWarning[]): CdxmlExportFonts {
+function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityConversionWarning[],
+  styleFontNames: readonly string[] = []): CdxmlExportFonts {
   const fonts = new Map<string, CdxmlFont>();
   // A stored font over the per-font caps (a native payload's table is not checked by import) is not
   // written, and its id stays reserved so that no new font takes it. An unchanged source text that
@@ -1172,7 +1182,8 @@ function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityCo
   }
   const byName = indexCdxmlFonts<string | undefined>(fonts.values(), font => font.name);
   const plainCaptionIds = new Set<string>();
-  let nextId = 1, captionRuns = 0, captionRunLimitReached = false, tableFullWarned = false;
+  let nextId = 1, captionRuns = 0, captionRunLimitReached = false, tableFullWarned = false, tableFontMissing = false;
+  let firstFallbackTableId: string | undefined;
   for (const page of document.pages) for (const object of page.objects) {
     let names: unknown[] = [];
     if (object.type === "table") names = [nativeTextStyleFromObjectStyle(object.style).fontFamily];
@@ -1195,6 +1206,7 @@ function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityCo
       if (typeof name !== "string" || !name || lookupCdxmlFont(byName, name)) continue;
       // Not registered: a caption set in it is written as plain styled text, a table in the default font.
       if (name.length > CDXML_FONT_NAME_LIMIT) {
+        if (object.type === "table") { tableFontMissing = true; firstFallbackTableId ??= object.id; }
         if (!nameTooLong) {
           nameTooLong = true;
           tooLong.push({ label: `the font of ${object.type} ${object.id}`, kind: object.type === "table" ? "table" : "caption" });
@@ -1212,6 +1224,7 @@ function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityCo
             message: `CDXML export: the font table is full (font ids below ${cdxmlLimits.fontId}); from ${object.type} ${object.id} on, ` +
               "fonts not already in it were not written, and text set in them was written without its caption frame and run fonts, or in the default font." });
         }
+        if (object.type === "table") { tableFontMissing = true; firstFallbackTableId ??= object.id; }
         continue;
       }
       const id = String(nextId++);
@@ -1220,16 +1233,55 @@ function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityCo
       byName.set(name, font);
     }
   }
+  // A table whose font could not be added is written in the default text font, registered here
+  // through the same index so its id is one this table lists (never an assumed id 1, which may be
+  // absent or, with a style reference, the reference's label font). When the table is too full for
+  // that as well, the first listed font stands in: it is non-empty, since only a full table refuses.
+  let tableFallbackFontId: string | undefined;
+  if (tableFontMissing) {
+    const fallbackName = DefaultNativeTextStyle.fontFamily;
+    if (!lookupCdxmlFont(byName, fallbackName)) {
+      while (nextId < cdxmlLimits.fontId && (fonts.has(String(nextId)) || tooLongIds.has(String(nextId)))) nextId++;
+      if (nextId < cdxmlLimits.fontId && fonts.size < cdxmlLimits.fontTable) {
+        const id = String(nextId++);
+        const font = { id, charset: "iso-8859-1", name: fallbackName };
+        fonts.set(id, font);
+        byName.set(fallbackName, font);
+      }
+    }
+    const defaultFont = lookupCdxmlFont(byName, fallbackName);
+    const fallbackFont = defaultFont ?? fonts.values().next().value;
+    tableFallbackFontId = fallbackFont?.id;
+    if (fallbackFont) {
+      warnings.push({ code: "cdxml.table_font_fallback", ...(firstFallbackTableId ? { sourceObjectId: firstFallbackTableId } : {}),
+        message: `CDXML export: from table ${firstFallbackTableId ?? "?"} on, a table whose font could not be added to the font table was written in ` +
+          (defaultFont ? `the default font "${fallbackFont.name}"` : `the first listed font "${fallbackFont.name}" (the default font is not listed and cannot be added)`) + "." });
+    }
+  }
+  // A document style's label and caption fonts (a CDXML style reference) join this same table after
+  // the document's own fonts, so the root's LabelFont and CaptionFont ids agree with every font= in
+  // the file. A name already listed keeps its id; one that finds no free id is left out, and the
+  // caller leaves its root attribute out with a warning.
+  for (const name of styleFontNames) {
+    if (!name || name.length > CDXML_FONT_NAME_LIMIT || lookupCdxmlFont(byName, name)) continue;
+    while (nextId < cdxmlLimits.fontId && (fonts.has(String(nextId)) || tooLongIds.has(String(nextId)))) nextId++;
+    if (nextId >= cdxmlLimits.fontId || fonts.size >= cdxmlLimits.fontTable) break;
+    const id = String(nextId++);
+    const font = { id, charset: "iso-8859-1", name };
+    fonts.set(id, font);
+    byName.set(name, font);
+  }
   if (tooLong.length) warnings.push(exportFontEntryTooLongWarning(tooLong));
   return { table: trackCdxmlFontTable([...fonts.values()]), byName, plainCaptionIds, captionRunLimitWarned: false, notWrittenIds: tooLongIds,
-    unwritableIds, unwritableIdWarned: false };
+    unwritableIds, unwritableIdWarned: false, tableFallbackFontId };
 }
 
-function buildCdxmlEnvelope(creationProgram: string, pages: readonly string[], fonts: readonly CdxmlFont[], colors: ExportColorTable, embedded = true, pageSetup: Record<string, string> = {}): string {
+// `rootAttributes` is the page setup plus any document style: every root attribute but the two above.
+function buildCdxmlEnvelope(creationProgram: string, pages: readonly string[], fonts: readonly CdxmlFont[], colors: ExportColorTable, embedded = true, rootAttributes: Record<string, string> = {}): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">',
-    `<CDXML CreationProgram="${escapeXmlAttribute(creationProgram)}"${embedded ? ` ${VisibleHashVersionAttribute}="${EncodedVisibleHashVersion}"` : ""}${Object.keys(pageSetup).length ? ` ${xmlAttributes(pageSetup)}` : ""}>`,
+    `<CDXML CreationProgram="${escapeXmlAttribute(creationProgram)}"${embedded ? ` ${VisibleHashVersionAttribute}="${EncodedVisibleHashVersion}"` : ""}${Object.keys(rootAttributes).length ? ` ${xmlAttributes(rootAttributes)}` : ""}>`,
     buildStandardColorTableXml(colors),
     ...(fonts.length ? ["  <fonttable>", ...fonts.map(font =>
       `    <font ${xmlAttributes(font)}/>`), "  </fonttable>"] : []),
@@ -1267,9 +1319,9 @@ function visitVisibleCoordinates(tree: OrderedXmlTree, visit: (x: number, y: num
     const element = elementView(node);
     if (!element) continue;
     for (const [name, text] of Object.entries(element.attributes)) {
-      const stride = visibleCoordinatePairs.has(name) ? 2 : visibleCoordinateTriples.has(name) ? 3 : 0;
-      if (!stride) continue;
       const values = text.trim().split(/\s+/).map(Number);
+      const stride = visibleCoordinateStride(name, values.length);
+      if (!stride) continue;
       if (!values.length || values.length % stride || values.some(value => !Number.isFinite(value))) continue;
       let changed = false;
       for (let index = 0; index < values.length; index += stride) {
@@ -1285,7 +1337,22 @@ function visitVisibleCoordinates(tree: OrderedXmlTree, visit: (x: number, y: num
 }
 
 const visibleCoordinatePairs = new Set(["p", "BoundingBox", "Start", "End", "CurvePoints", "TextFrame", "GroupFrame"]);
-const visibleCoordinateTriples = new Set(["xyz", "Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D", "CurvePoints3D"]);
+const visibleCoordinateTriples = new Set(["xyz", "CurvePoints3D"]);
+/** One 3D point each, "x y z" or "x y". An atom's xyz is not among them: its import requires all three. */
+const visibleSinglePoints3D = new Set(["Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"]);
+
+/**
+ * How many numbers make one point of a coordinate attribute holding `count` numbers; 0 for an
+ * attribute that is not a coordinate. A single 3D point written as "x y" is read as one by every
+ * importer (parseCdxmlXyPoint, the bioshape reader), so it is measured, fitted and restored as one,
+ * in CDXML and CDX alike (binary CDX writes it with z = 0); any other count is a triple.
+ */
+function visibleCoordinateStride(name: string, count: number): number {
+  if (visibleCoordinatePairs.has(name)) return 2;
+  if (visibleCoordinateTriples.has(name)) return 3;
+  if (visibleSinglePoints3D.has(name)) return count === 2 ? 2 : 3;
+  return 0;
+}
 
 // Preserve text-only whitespace and mixed-content ordering when translating a visible page.
 function serializeVisibleTree(tree: OrderedXmlTree): string {
@@ -1337,8 +1404,8 @@ function restorePageOffset(page: XmlElementView, warnings: CompatibilityConversi
   }
 }
 
-function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics): string {
-  const context = createVisibleExportContext(page, pageBackgroundColor, colors, unknownObjects.format === "cdx" ? "CDX" : "CDXML", unknownObjects.embedNativePayload);
+function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners): string {
+  const context = createVisibleExportContext(page, pageBackgroundColor, colors, unknownObjects.format === "cdx" ? "CDX" : "CDXML", unknownObjects.embedNativePayload, electronMarkOwners);
   const objectsById = new Map(page.objects.map((object) => [object.id, object]));
   const preserveSourceIds = page.objects.some(needsSourceGraphicIds);
   for (const object of page.objects) {
@@ -1739,7 +1806,12 @@ function exportLonePair(
       (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
   let attachment = "";
   if (mark.anchor.kind === "atom") {
-    const { objectId, atomId } = mark.anchor;
+    // An explicit link is written for its commit owner when the caller's owner confirms it. Every other
+    // case (no map, no owner, a different atom) keeps the stored link: today the commit owner of an
+    // explicit link to a live atom is that atom, so the bytes are the same either way.
+    const owner = mark.atomAssociation === "explicit" ? context.electronMarkOwners?.get(mark.id) : undefined;
+    const confirmed = owner && owner.objectId === mark.anchor.objectId && owner.atomId === mark.anchor.atomId;
+    const { objectId, atomId } = confirmed ? owner : mark.anchor;
     const molecule = objectId && objects.get(objectId);
     if (!atomId || !molecule || molecule.type !== "molecule" || !moleculeHasAtom(molecule, atomId, context)) return undefined;
     const nodeId = idFor(atomIdsForMolecule(molecule, context, allocator), atomId, allocator);
@@ -1765,6 +1837,13 @@ function exportVisibleObject(
   fonts: CdxmlExportFonts,
   unknownObjects: UnknownObjectExportDiagnostics
 ): string {
+  if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "bioshape" && isRecord(object.raw) && isRecord(object.raw.attributes)) {
+    return exportBioshape(object, object.raw as BioshapeSource, context, allocator, warnings, unknownObjects);
+  }
+  const drawnBioshape = object.type === "graphic" ? drawnBioshapeSource(object) : undefined;
+  if (object.type === "graphic" && drawnBioshape) {
+    return exportBioshape(object, drawnBioshape, context, allocator, warnings, unknownObjects);
+  }
   if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "curve") {
     const sourceAttributes = object.compatibility?.unknown.cdxmlCurveAttributes;
     if (isRecord(sourceAttributes)) {
@@ -1891,6 +1970,157 @@ function exportVisibleObject(
     unknownObjects.hasDroppedNativeObjects = true;
   }
   return "";
+}
+
+type BioshapeSource = { attributes: Record<string, unknown>; children?: unknown };
+
+/** The kept `<bioshape>` element of a drawn bioshape (`importDrawnBioshape`); undefined for any other graphic. */
+function drawnBioshapeSource(object: GraphicObject): BioshapeSource | undefined {
+  const kept = object.compatibility?.unknown.cdxmlBioshape;
+  return isRecord(kept) && isRecord(kept.attributes) ? kept as BioshapeSource : undefined;
+}
+
+/**
+ * Write an imported `<bioshape>` back from its kept source element, on every visible CDXML and CDX
+ * export (ChemDraft data embedded or not), so a figure never loses it: a placeholder's element is in
+ * `raw`, a drawn bioshape's in `compatibility.unknown.cdxmlBioshape`. The id is a new one by the
+ * writer's rules. A move shifts BoundingBox and every position point by the frame's offset; a color
+ * set in ChemDraft replaces color (stroke) and bgcolor (fill) through the export color table; No Fill
+ * is written as FillType None (and a fill on a shape the file left unfilled as FillType Solid); a
+ * changed stroke width of a drawn bioshape is written as LineWidth. Every other attribute, the
+ * per-type shape parameters included, is written as the source had it. Only object tags are kept
+ * among its children; anything else is reported. A resize, a rotation, an X/Y tilt, no outline, a
+ * gradient or other non-color paint, or (for a drawn bioshape) an edit of the outline's own nodes is
+ * not written: the reader draws the type from the source's own size, parameters and colors, and each
+ * is reported.
+ */
+function exportBioshape(
+  object: UnknownCompatibilityObject | GraphicObject,
+  raw: BioshapeSource,
+  context: VisibleExportContext,
+  allocator: IdAllocator,
+  warnings: CompatibilityConversionWarning[],
+  unknownObjects: UnknownObjectExportDiagnostics
+): string {
+  const source = preservedCurveAttributes(raw.attributes);
+  const sourceId = source.id ?? object.compatibility?.originalId ?? object.id;
+  const formatName = unknownObjects.format === "cdx" ? "CDX" : "CDXML";
+  const attributes: Record<string, string> = { ...source, id: idFor(context.ids, object.id, allocator) };
+  const unknown = object.compatibility?.unknown ?? {};
+
+  // The frame the import placed it at against the object's: centers, so a resize from any handle keeps
+  // the shape centered where it was. Without a recorded frame (embedded data from an older ChemDraft,
+  // whose import placed it elsewhere) no move or resize can be measured: its points are written as they were.
+  const frame = storedBioshapeFrame(unknown.cdxmlBioshapeFrame);
+  const offset = frame ? { x: object.x + object.width / 2 - (frame.x + frame.width / 2), y: object.y + object.height / 2 - (frame.y + frame.height / 2) } : { x: 0, y: 0 };
+  if (Math.abs(offset.x) > 1e-9 || Math.abs(offset.y) > 1e-9) {
+    const unmoved = shiftBioshapeAttributes(attributes, { x: cssPxToCdxml(offset.x), y: cssPxToCdxml(offset.y) });
+    if (unmoved.length) warnings.push({ code: "cdxml.bioshape_position_not_moved", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was moved, but its ${unmoved.join(", ")} ${unmoved.length === 1 ? "is" : "are"} malformed and ${unmoved.length === 1 ? "is" : "are"} written unmoved.` });
+    else if (![...BIOSHAPE_POSITION_PAIRS, ...BIOSHAPE_POSITION_TRIPLES].some(name => attributes[name] !== undefined)) warnings.push({
+      code: "cdxml.bioshape_position_not_moved", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was moved, but it has no position of its own to move; it is written where the file had it.` });
+  }
+  // A drawn bioshape was placed turned by the file's own rotation: only a turn away from it is ChemDraft's.
+  const importedRotation = typeof unknown.cdxmlBioshapeRotation === "number" ? unknown.cdxmlBioshapeRotation : 0;
+  const rotated = Math.abs(normalizeBioshapeRotation(object.rotation - importedRotation)) > 1e-6;
+  if ((frame && (Math.abs(object.width - frame.width) > 1e-6 || Math.abs(object.height - frame.height) > 1e-6)) || rotated) {
+    warnings.push({ code: "cdxml.bioshape_transform_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} was resized or rotated in ChemDraft; it is written at its original size and orientation, ${frame ? "centered where it now stands" : "where the file had it"}.` });
+  }
+  if (object.type === "graphic") {
+    const importedNodes = storedBioshapeNodes(unknown.cdxmlBioshapeNodes);
+    const reshaped = !frame || !importedNodes || object.data.artPathKind !== "bezier" || object.data.pathClosed !== true
+      || !bioshapeNodesFollowFrame(object.data.pathNodes, importedNodes, frame, object);
+    if (reshaped) warnings.push({ code: "cdxml.bioshape_outline_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: the outline of bioshape ${sourceId} was edited in ChemDraft; it is written as the bioshape type it was, which other programs draw with their own outline.` });
+  }
+
+  const style = object.style as Record<string, unknown>;
+  // An X/Y tilt is drawn in ChemDraft only: a bioshape has no attribute for it.
+  const tilted = [style.tiltXDegrees, style.tiltYDegrees].some(degrees => typeof degrees === "number" && Number.isFinite(degrees) && Math.abs(degrees) > 1e-6);
+  if (tilted) warnings.push({ code: "cdxml.bioshape_tilt_not_written", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} was tilted in ChemDraft, which a bioshape cannot store; it is written untilted.` });
+  // A drawn bioshape's stroke width: a change from the width it was drawn at is written as LineWidth.
+  if (object.type === "graphic" && typeof style.strokeWidth === "number" && Number.isFinite(style.strokeWidth) && style.strokeWidth > 0) {
+    const sourceWidth = parseNumber(source.LineWidth);
+    const importedWidth = cdxmlToCssPx(sourceWidth !== undefined && sourceWidth > 0 ? sourceWidth : defaultBioshapeLineWidthPoints);
+    if (Math.abs(style.strokeWidth - importedWidth) > 1e-6) attributes.LineWidth = formatNumber(cssPxToCdxml(style.strokeWidth));
+  }
+
+  const storedColors = isRecord(unknown.cdxmlBioshapeColors) ? unknown.cdxmlBioshapeColors as Record<string, unknown> : {};
+  // What the shape is painted with, as the renderer reads it (`bioshapePaint`). A drawn bioshape is
+  // drawn in paints of its own from the start (`cdxmlBioshapeStyle`): only a change from them is ChemDraft's.
+  const drawnStyle = object.type === "graphic" && isRecord(unknown.cdxmlBioshapeStyle) ? unknown.cdxmlBioshapeStyle : undefined;
+  const changed = (paint: BioshapePaint | undefined, drawn: unknown): BioshapePaint | undefined => {
+    if (!paint || !drawnStyle) return paint;
+    const was = bioshapePaint(undefined, drawn);
+    const same = was?.kind === paint.kind && (paint.kind !== "color" || (was.kind === "color" && was.color === paint.color));
+    return same ? undefined : paint;
+  };
+  const stroke = changed(bioshapePaint(style.strokePaint, style.strokeColor) ?? bioshapePaint(undefined, style.color), drawnStyle?.strokeColor);
+  const fill = changed(bioshapePaint(style.fillPaint, style.fillColor), drawnStyle?.fillColor);
+  // No fill is FillType None; a fill on a shape the file left unfilled is FillType Solid, in bgcolor.
+  if (fill?.kind === "none" && !bioshapeUnfilled(attributes)) attributes.FillType = "None";
+  if (fill?.kind === "color" && bioshapeUnfilled(attributes)) attributes.FillType = "Solid";
+  // A bioshape always has an outline, in one color, and is filled with one color: anything else is
+  // written as the file had it, and said so.
+  const unwritten: [chosen: string, kept: string][] = [
+    ...(stroke?.kind === "none" ? [["no outline", "outline"]] as [string, string][] : []),
+    ...(stroke?.kind === "other" ? [["an outline paint other than a plain color", "outline color"]] as [string, string][] : []),
+    ...(fill?.kind === "other" ? [["a fill other than a plain color", "fill"]] as [string, string][] : [])
+  ];
+  if (unwritten.length) warnings.push({ code: "cdxml.bioshape_paint_not_written", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} has ${unwritten.map(([chosen]) => chosen).join(" and ")} in ChemDraft, which a bioshape cannot store; it is written with its original ${unwritten.map(([, kept]) => kept).join(" and ")}.` });
+  const strokeColor = stroke?.kind === "color" ? stroke.color : undefined;
+  const fillColor = fill?.kind === "color" ? fill.color : undefined;
+  for (const [attribute, chosen] of [["color", strokeColor], ["bgcolor", fillColor]] as const) {
+    const sourceColor = normalizeBioshapeColor(storedColors[attribute]);
+    const color = chosen ?? sourceColor;
+    // Absent, or an index the import could not resolve and nothing replaced: written as it was.
+    if (!color) continue;
+    const index = parseInteger(attributes[attribute]?.trim());
+    const sameIndex = color === sourceColor && index !== undefined && (index === 0 ? color === "#000000"
+      : index === 1 ? color === "#ffffff" : context.colors[index - 2] === color);
+    if (sameIndex) continue;
+    const placed = cdxmlColorIndexForHex(color, context.colors);
+    if (placed === undefined) delete attributes[attribute];
+    else attributes[attribute] = String(placed);
+  }
+
+  if (unknownObjects.format === "cdx" && !bioshapeTypeFitsCdx(attributes.BioShapeType)) {
+    warnings.push({ code: "cdxml.bioshape_type_not_written", sourceObjectId: object.id,
+      message: `CDX export: bioshape ${sourceId} has ${bioshapeType(attributes.BioShapeType).description}, which binary CDX cannot store; the bioshape is written without its type${unknownObjects.embedNativePayload ? " (the embedded ChemDraft data keeps it)" : ""}.` });
+  }
+
+  const sourceChildren: readonly unknown[] = Array.isArray(raw.children) ? raw.children : [];
+  const { kept, dropped, malformed } = bioshapeChildrenForExport(sourceChildren);
+  if (malformed) warnings.push({ code: "cdxml.bioshape_children_malformed", sourceObjectId: object.id,
+    message: `${formatName} export: bioshape ${sourceId} keeps ${malformed === 1 ? "a malformed child node" : `${malformed} malformed child nodes`} (not an XML element, text or comment) from its source; ${malformed === 1 ? "it is" : "they are"} skipped, and the rest of the bioshape is written.` });
+  if (dropped.length) {
+    const names = [...new Set(dropped)];
+    warnings.push({ code: "cdxml.bioshape_children_not_written", sourceObjectId: object.id,
+      message: `${formatName} export: bioshape ${sourceId} contains ${names.join(", ")} that a bioshape cannot hold; ${dropped.length === 1 ? "it is" : "they are"} not written to the visible file${unknownObjects.embedNativePayload
+        ? " (the embedded ChemDraft data keeps them)."
+        : " and not saved: this file has no embedded ChemDraft data."}` });
+  }
+  // Kept object tags get new ids too (and so do any objects inside them), and move with the shape.
+  const children = structuredClone(kept);
+  const renumber = (tree: OrderedXmlTree) => {
+    for (const node of tree) {
+      const element = elementView(node);
+      if (!element) continue;
+      const nodeAttributes = node[":@"];
+      if (isRecord(nodeAttributes) && nodeAttributes.id !== undefined) nodeAttributes.id = allocator.next();
+      renumber(element.children);
+    }
+  };
+  renumber(children);
+  if (Math.abs(offset.x) > 1e-9 || Math.abs(offset.y) > 1e-9) {
+    visitVisibleCoordinates(children, (x, y) => ({ x: x + cssPxToCdxml(offset.x), y: y + cssPxToCdxml(offset.y) }));
+  }
+  const childXml = serializeVisibleTree(children);
+  return `<bioshape ${xmlAttributes(attributes)}${childXml ? `>${childXml}</bioshape>` : "/>"}`;
 }
 
 function canExportBracketGlyph(object: BracketObject): boolean {
@@ -2237,7 +2467,7 @@ function exportBracketPairs(page: DocumentPage, context: VisibleExportContext, a
   return groups;
 }
 
-function createVisibleExportContext(page: DocumentPage, pageBackgroundColor: string, colors: ExportColorTable, format: VisibleExportContext["format"], embedNativePayload: boolean): VisibleExportContext {
+function createVisibleExportContext(page: DocumentPage, pageBackgroundColor: string, colors: ExportColorTable, format: VisibleExportContext["format"], embedNativePayload: boolean, electronMarkOwners?: ElectronMarkOwners): VisibleExportContext {
   const crossingPartnerKeysByRefKey = new Map<string, Set<string>>();
   const crossingFrontKeysByRefKey = new Map<string, { front: number; back: number }>();
 
@@ -2263,7 +2493,8 @@ function createVisibleExportContext(page: DocumentPage, pageBackgroundColor: str
     atomIdsByObjectId: new Map(),
     sourceIds: new Map(),
     crossingPartnerKeysByRefKey,
-    crossingFrontKeysByRefKey
+    crossingFrontKeysByRefKey,
+    ...(electronMarkOwners ? { electronMarkOwners } : {})
   };
 }
 
@@ -2314,13 +2545,20 @@ function exportMoleculeObject(
     const sourceAtomId = sourceAtomIds[atom.id];
     if (sourceAtomId) context.sourceIds.set(sourceAtomId, nodeId);
     // An element symbol chemists write on bonds — "Ar" (aryl), "Ac", "Pr", "Ts" — typed as a label is
-    // not that element on a bonded atom. Writing its atomic number would hand every CDXML reader
-    // argon or tennessine, so it goes out as its label, the same way any other non-element label
-    // does, with a warning. An element that came from a structure (no `labelLiteral`) stays the
-    // element and keeps its atomic number: a real Ac–Cl bond is actinium.
-    const bondedMeaning = bondedAtomIds.has(atom.id) && atom.labelLiteral === true
+    // not that element on a bonded atom, nor an unbonded one carrying the stored group marker.
+    // Writing its atomic number would hand every CDXML reader argon or tennessine, so it goes out as
+    // its label, the same way any other non-element label does, with a warning. An element that came
+    // from a structure (no `labelLiteral`) stays the element and keeps its atomic number: a real
+    // Ac–Cl bond is actinium.
+    const typedGroupLabel = !bondedAtomIds.has(atom.id) && atom.labelLiteral === true && atom.labelAsGroup === true &&
+      bondedElementLabelMeaning(atom.element) !== undefined;
+    const bondedMeaning = (bondedAtomIds.has(atom.id) || typedGroupLabel) && atom.labelLiteral === true
       ? bondedElementLabelMeaning(atom.element)
       : undefined;
+    const typedGroupMeaning = typedGroupLabel &&
+      (nativeTypedLabelIsAcylium(atom.element, atom.formalCharge - (atom.markCharge ?? 0)) ? "the acylium ion" : bondedMeaning);
+    const typedGroupVisibleReadsActinium = typedGroupLabel && atom.element === "Ac" &&
+      !nativeTypedLabelIsAcylium(atom.element, atom.formalCharge);
     const heavyHydrogen = atom.element === "D" || atom.element === "T";
     const rGroupLabel = atom.element.startsWith("R") && isGenericAtomLabel(atom.element);
     const isotope = atom.element === "D" ? 2 : atom.element === "T" ? 3 : atom.isotope;
@@ -2353,11 +2591,19 @@ function exportMoleculeObject(
             message: `Atom element "${atom.element}" was exported as a CDXML element label because no atomic number mapping exists.`,
             sourceObjectId: molecule.id, atomIds: [atom.id]
           }
-        : {
-            code: "cdxml.bonded_element_label_exported",
-            message: `Atom "${atom.element}" on a bond is ${bondedMeaning}, not the element ${atom.element}; it was exported as the label "${atom.element}" rather than an atomic number.`,
-            sourceObjectId: molecule.id, atomIds: [atom.id]
-          });
+        : typedGroupLabel
+          ? {
+              code: "cdxml.typed_group_label_exported",
+              message: typedGroupVisibleReadsActinium
+                ? `Atom "${atom.element}" with charge ${atom.formalCharge > 0 ? "+" : ""}${atom.formalCharge} is ${typedGroupMeaning}, not the element ${atom.element}; a reader without the embedded payload reads the exported label "${atom.element}" with total charge ${atom.formalCharge > 0 ? "+" : ""}${atom.formalCharge} as actinium.`
+                : `Atom "${atom.element}" with charge ${atom.formalCharge > 0 ? "+" : ""}${atom.formalCharge} is ${typedGroupMeaning}, not the element ${atom.element}; it was exported as the label "${atom.element}" rather than an atomic number.`,
+              sourceObjectId: molecule.id, atomIds: [atom.id]
+            }
+          : {
+              code: "cdxml.bonded_element_label_exported",
+              message: `Atom "${atom.element}" on a bond is ${bondedMeaning}, not the element ${atom.element}; it was exported as the label "${atom.element}" rather than an atomic number.`,
+              sourceObjectId: molecule.id, atomIds: [atom.id]
+            });
     }
     // A side-dependent label ("SCN") has its recorded reading from the side its bond came from
     // (`labelBondSide`). The visible CDXML has only the drawing, so a reader without ChemDraft's
@@ -2560,7 +2806,10 @@ function exportTableObject(
 ): string {
   const layout = planTableLayout(table);
   const style = nativeTextStyleFromObjectStyle(table.style);
-  const font = lookupCdxmlFont(fonts.byName, style.fontFamily)?.id ?? "1";
+  // Every font= names an entry of the one font table: the table's own font, else the fallback
+  // exportCdxmlFonts registered for it. With neither (no font listed at all), runs name no font.
+  const font = lookupCdxmlFont(fonts.byName, style.fontFamily)?.id ?? fonts.tableFallbackFontId;
+  const fontAttribute = font === undefined ? "" : ` font="${font}"`;
   const texts: string[] = [];
   const writeLines = (lines: typeof layout.cells[number]["lines"], fontSizePx: number) => {
     for (const line of lines) {
@@ -2580,7 +2829,7 @@ function exportTableObject(
         const face = (weight >= 600 ? 1 : 0) + (italic === "italic" ? 2 : 0) +
           (run.script === "subscript" ? 32 : run.script === "superscript" ? 64 : 0);
         const size = run.script === "normal" && typeof run.style.fontSizePx === "number" ? run.style.fontSizePx : fontSizePx;
-        return `<s font="${font}" size="${formatNumber(cssPxToCdxml(size))}" face="${face}"${cdxmlColorAttribute(run.style.color ?? style.color, colors).map(attribute => ` ${attribute}`).join("")}>${escapeXmlText(run.text)}</s>`;
+        return `<s${fontAttribute} size="${formatNumber(cssPxToCdxml(size))}" face="${face}"${cdxmlColorAttribute(run.style.color ?? style.color, colors).map(attribute => ` ${attribute}`).join("")}>${escapeXmlText(run.text)}</s>`;
       }).join("");
       texts.push(`<t id="${allocator.next()}" p="${formatPoint({ x: first.x + afterWidth, y: line.baselineY })}" Justification="${justification}">${runXml}</t>`);
     }
@@ -4057,12 +4306,16 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   let importedPages: DocumentPage[];
   // One budget for the root page setup every page stores (cdxmlLimits.rootPageAttributeCopyChars).
   const rootPageBudget = { chars: 0 };
+  // One budget for the work of checking every embedded picture of this import, on every page.
+  const pictureBudget = embeddedPictureCheckBudget();
+  // One drawing limit for the outlines of every bioshape of this import, on every page.
+  const bioshapeBudget = bioshapeDrawingBudget();
   try {
     importedPages = pageElements.map((pageElement, pageIndex) => {
       const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
-        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource),
+        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
         importTransform
       );
       // Preserve page-local tags on their owning page; document-level tags use the first page.
@@ -4087,6 +4340,16 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
       warnings: [warning("cdxml.values_out_of_range", `${sourceFormat} import failed: ${errorMessage(error)}`)]
     };
   }
+  if (pictureBudget.skipped) {
+    const many = pictureBudget.skipped > 1;
+    warnings.push({ code: "cdxml.embedded_pictures_over_check_budget",
+      message: `${pictureBudget.skipped} picture${many ? "s are" : " is"} kept but not shown: `
+        + `together ${many ? "they are" : "with this document's other pictures, it is"} too large to check when opening this document.` });
+  }
+  // One warning for every bioshape past the drawing limit, in place of one for each.
+  if (bioshapeBudget.placeholders) {
+    warnings.push({ code: "cdxml.bioshape_drawing_limit", message: bioshapeDrawingLimitWarning(sourceFormat, bioshapeBudget.placeholders) });
+  }
   attachDocumentColorTable(importedPages, colorTable);
   const objectCount = importedPages.reduce((count, page) => count + page.objects.length, 0);
   if (objectCount === 0) {
@@ -4103,7 +4366,9 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
     pages: importedPages,
     selection: { objectIds: [] },
     compatibility: {
-      warnings: warnings.map((item) => ({
+      // What this import says about embedded pictures it did not show goes to the user, but not into the
+      // document: a placeholder box saves exactly as release saves it.
+      warnings: warnings.filter((item) => !EMBEDDED_PICTURE_DIAGNOSTIC_CODES.has(item.code)).map((item) => ({
         code: item.code,
         message: item.message,
         objectId: item.sourceObjectId
@@ -4124,6 +4389,14 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   }
   return { document: withBracketChemistryWarnings(parsed.data), warnings };
 }
+
+/**
+ * The warnings an import gives about embedded pictures it keeps as placeholder boxes (each one's reason,
+ * an unusual data layout among them, and the check budget's count). They are in the open result's
+ * warnings, which the user sees, and not stored in the document's compatibility warnings, so the
+ * document a placeholder is saved in is byte for byte the one release saves.
+ */
+const EMBEDDED_PICTURE_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set(["cdxml.embedded_picture_not_shown", "cdxml.embedded_pictures_over_check_budget"]);
 
 // Symbol endpoints are directional, unlike the normalized corners used for ordinary graphics.
 function importLonePair(
@@ -4157,7 +4430,9 @@ function importPageObjects(
   fonts: CdxmlImportFonts,
   curveLineDefaults: Record<string, string>,
   sourceFormat: "CDXML" | "CDX",
-  isChemDraftSource: boolean
+  isChemDraftSource: boolean,
+  pictureBudget: EmbeddedPictureCheckBudget,
+  bioshapeBudget: BioshapeDrawingBudget
 ): { objects: DocumentObject[]; crossings: CrossingOverride[] } {
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
@@ -4175,7 +4450,8 @@ function importPageObjects(
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
     preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
     atomAnchorsBySourceId: new Map(),
-    nodeCountBySourceId: new Map()
+    nodeCountBySourceId: new Map(),
+    bioshapeBudget
   };
   const schemes: XmlElementView[] = [];
   // A step need not have a scheme wrapper. Collect these even inside containers whose
@@ -4236,7 +4512,7 @@ function importPageObjects(
           if (!child) return [node];
           if (child.name === "t") {
             if (container.name !== "fragment") return [node];
-          } else if (!["group", "graphic", "arrow", "curve"].includes(child.name)) {
+          } else if (!["group", "graphic", "arrow", "curve", "bioshape"].includes(child.name)) {
             return [{ ...node, [child.name]: separateDisplayChildren(child).children }];
           }
           displayChildren.push(child);
@@ -4301,11 +4577,23 @@ function importPageObjects(
     if (element.name === "objecttag") {
       return { objects: [], rootIds: [] };
     }
+    if (element.name === "bioshape") {
+      return single(importBioshape(element, pageIndex, objectIndex, context));
+    }
+    const embedded = element.name === "embeddedobject" ? readEmbeddedPicture(element.attributes, pictureBudget) : undefined;
+    if (embedded && "picture" in embedded) {
+      return single(importEmbeddedPicture(element, embedded.picture, pageIndex, objectIndex));
+    }
     warnings.push({
       code: "cdxml.object_import_unsupported",
       message: `Imported unsupported ${sourceFormat} object "${element.name}" as an unknown compatibility object.`
     });
-    return single(importUnknownCompatibilityObject(element, pageIndex, objectIndex, sourceFormat));
+    const unknown = importUnknownCompatibilityObject(element, pageIndex, objectIndex, sourceFormat);
+    if (embedded) {
+      warnings.push({ code: "cdxml.embedded_picture_not_shown", sourceObjectId: unknown.id,
+        message: `${sourceFormat} embedded object ${element.attributes.id ?? "(no id)"} is kept as a placeholder box: ${embedded.reason}.` });
+    }
+    return single(unknown);
   };
 
   const importGroup = (groupElement: XmlElementView): { objects: DocumentObject[]; rootIds: string[] } => {
@@ -4666,6 +4954,11 @@ interface ExpandedCdxmlNodes {
   aliases: { aliasCdxmlId: string; attachmentCdxmlId?: string }[];
   /** Node -> the label it keeps as a literal one. Keyed by the node itself, never by its id. */
   literalLabelByNode: Map<XmlElementView, string>;
+  /**
+   * Top-level nodes that read no label of their own and keep no source, whose own text, if any, is
+   * checked against the atom each imports as (`cdxmlUnreadTextWarning`) once the atoms are built.
+   */
+  unreadTextNodes: XmlElementView[];
   abbreviations: {
     source: XmlElementView;
     /** The expanded nodes this abbreviation stands for, by element: membership never resolves an id. */
@@ -4687,22 +4980,47 @@ function expandCdxmlAbbreviationNodes(
   const expandedBonds: XmlElementView[] = [...bondElements];
   const aliases: ExpandedCdxmlNodes["aliases"] = [];
   const literalLabelByNode = new Map<XmlElementView, string>();
+  const unreadTextNodes: XmlElementView[] = [];
   const abbreviations: ExpandedCdxmlNodes["abbreviations"] = [];
 
   for (const atomElement of atomElements) {
     const nested = childElements(atomElement, "fragment")[0];
     const nodeId = atomElement.attributes.id ?? "";
+    // Every node passes here before any label or abbreviation handling. One that states an Element
+    // and an Isotope is that element (`cdxmlNodeIsIsotopicElement`): no literal label, never expanded.
+    if (cdxmlNodeIsIsotopicElement(atomElement.attributes)) {
+      expandedAtoms.push(atomElement);
+      if (depth > 0) abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
+      if (nested || cdxmlNodeTypeIsLabel(atomElement.attributes)) {
+        const label = cdxmlAtomLabelText(atomElement);
+        const element = elementFromCdxmlAtom(atomElement.attributes.Element);
+        warnings.push({
+          code: "cdxml.isotopic_node_read_as_element",
+          sourceObjectId: nodeId,
+          message: `Node ${nodeId}${label ? ` ("${label}")` : ""} states the element ${element} with isotope ` +
+            `${atomElement.attributes.Isotope}, so it was imported as that element` +
+            (nested ? "; the group drawn inside it was not expanded." : ", not as a label or an abbreviation.")
+        });
+      } else if (depth === 0) {
+        // A plain isotopic node: its text ("nPr" on praseodymium-141) is not read either. The warning
+        // above already names the label of a label kind or an abbreviation.
+        unreadTextNodes.push(atomElement);
+      }
+      continue;
+    }
     if (!nested) {
       expandedAtoms.push(atomElement);
       // A standard nickname/formula node need not carry an expansion. Its text belongs to this
       // atom, not to another carbon or a standalone text object. Never infer an element from the
-      // absent Element attribute (whose default would otherwise be carbon).
-      const statedElement = atomElement.attributes.Element === undefined ? undefined : elementFromCdxmlAtom(atomElement.attributes.Element);
-      const unspecifiedLabel = ["Unspecified", "0"].includes(atomElement.attributes.NodeType) &&
-        (statedElement === undefined || atomicNumberForElementSymbol(statedElement) === undefined) && cdxmlAtomLabelText(atomElement);
-      if (["Nickname", "Fragment", "Formula", "GenericNickname", "Monomer", "4", "5", "6", "7", "14"].includes(atomElement.attributes.NodeType) || unspecifiedLabel) {
+      // absent Element attribute (whose default would otherwise be carbon). Whether the node's own
+      // label is read is the one rule the CDX writer also uses (`cdxmlNodeLabelRead`), so an
+      // Unspecified node with Element="Ar" keeps its text label, and a plain node with Element="Ar"
+      // stays aryl, through a CDX save.
+      const literalLabel = cdxmlNodeLabelRead(atomElement.attributes,
+        { text: cdxmlAtomOwnText(atomElement), hasFragment: false });
+      if (literalLabel !== undefined) {
         const label = cdxmlAtomLabelText(atomElement);
-        literalLabelByNode.set(atomElement, label ?? "*");
+        literalLabelByNode.set(atomElement, literalLabel);
         // Keep the source kind, charge, annotations and label runs for visible interchange.
         abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
         warnings.push({
@@ -4715,18 +5033,25 @@ function expandCdxmlAbbreviationNodes(
       } else if (depth > 0) {
         // Live atoms inside rebuilt superatoms need the same attribute merge as literal nodes.
         abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
+      } else {
+        // `cdxmlNodeLabelRead` reads no label of the node's own, so any text of its own that says
+        // more than the node imports as ("Ph" on Element="Ar", "8" or "+6") is not imported. Say so
+        // rather than drop it quietly (AGENTS.md §7). A node nested in an expanded abbreviation
+        // (the branch above) is not warned about: its text is not read either, but the abbreviation's
+        // stored source keeps it, and a CDXML save writes it back unchanged. Whether the text says
+        // more is decided against the imported atom, once the fragment's atoms are built.
+        unreadTextNodes.push(atomElement);
       }
       continue;
     }
 
-    const label = cdxmlAtomLabelText(atomElement);
+    const label = cdxmlNodeLabelRead(atomElement.attributes,
+      { text: cdxmlAtomOwnText(atomElement), hasFragment: true });
     const nestedAtoms = childElements(nested, "n");
     const nestedBonds = childElements(nested, "b");
-    const connectionPointIds = new Set(nestedAtoms
-      .filter((nestedAtom) => ["ExternalConnectionPoint", "12"].includes(nestedAtom.attributes.NodeType))
-      .map((nestedAtom) => nestedAtom.attributes.id ?? ""));
-    const bodyAtoms = nestedAtoms.filter((nestedAtom) =>
-      !["ExternalConnectionPoint", "12"].includes(nestedAtom.attributes.NodeType));
+    const connectionPoints = nestedAtoms.filter((nestedAtom) => isCdxmlConnectionPoint(nestedAtom.attributes));
+    const connectionPointIds = new Set(connectionPoints.map((nestedAtom) => nestedAtom.attributes.id ?? ""));
+    const bodyAtoms = nestedAtoms.filter((nestedAtom) => !isCdxmlConnectionPoint(nestedAtom.attributes));
     const touchesConnectionPoint = (bondElement: XmlElementView) =>
       connectionPointIds.has(bondElement.attributes.B ?? "") ||
       connectionPointIds.has(bondElement.attributes.E ?? "");
@@ -4755,6 +5080,22 @@ function expandCdxmlAbbreviationNodes(
         literalLabelByNode.set(atomElement, label);
       }
       continue;
+    }
+
+    for (const connectionPoint of connectionPoints) {
+      if (!cdxmlConnectionPointDeclaresAtom(connectionPoint.attributes)) continue;
+      const attributes = connectionPoint.attributes;
+      const charge = Number(attributes.Charge);
+      const chargeDeclaration = Number.isFinite(charge) && charge !== 0 ? ` and Charge="${attributes.Charge}"` : "";
+      const radicalDeclaration = attributes.Radical !== undefined && !["None", "0"].includes(attributes.Radical)
+        ? ` and Radical="${attributes.Radical}"` : "";
+      warnings.push({
+        code: "cdxml.connection_point_atom_not_drawn",
+        sourceObjectId: attributes.id,
+        message: `Connection point node ${attributes.id ?? "<unnamed>"} declares Element="${attributes.Element ?? "<unset>"}" ` +
+          `and Isotope="${attributes.Isotope ?? "<unset>"}"${chargeDeclaration}${radicalDeclaration}; ` +
+          "the declared atom was not drawn because the node is a connection point."
+      });
     }
 
     // The nested fragment may itself hold an abbreviation.
@@ -4786,15 +5127,74 @@ function expandCdxmlAbbreviationNodes(
     bondElements: expandedBonds,
     aliases,
     literalLabelByNode,
+    unreadTextNodes,
     abbreviations
   };
 }
 
+/**
+ * The `cdxml.atom_label_text_not_read` warning for a node the import reads no label of its own on
+ * (`cdxmlNodeLabelRead` is undefined) and keeps no source of, or undefined when its own text (its
+ * <t> text, else its GenericNickname) loses nothing: it is absent, it is the label the Element reads
+ * as ("Ar"), it is "*" on a node that imports as the unknown atom, or it only draws the element
+ * the node imports as (`cdxmlTextShowsElement`: "OH" on an oxygen with one hydrogen, "141Pr" on
+ * praseodymium-141). `importedAtom` is the atom the node was imported as, with the hydrogen count
+ * the import gives it; text that disagrees with it ("13CH3" on an ordinary carbon, "Na+" on a
+ * neutral sodium) is named. The message names `sourceFormat`, the format the node was read from.
+ */
+function cdxmlUnreadTextWarning(atomElement: XmlElementView, importedAtom: CdxmlImportedElementAtom,
+  sourceFormat: "CDXML" | "CDX"): CompatibilityConversionWarning | undefined {
+  const attributes = atomElement.attributes;
+  const nodeId = attributes.id ?? "";
+  const ownText = cdxmlAtomLabelText(atomElement);
+  if (ownText === undefined) return undefined;
+  const reading = cdxmlElementReading(attributes);
+  let importedAs: string;
+  if (reading.kind === "label") {
+    if (ownText === reading.text) return undefined;
+    importedAs = elementFromCdxmlAtom(reading.text) === undefined
+      ? `its Element "${reading.text}" names no element, so the node was imported as the unknown atom (*).`
+      : `the node was imported with its Element "${reading.text}" as the label.`;
+  } else {
+    const symbol = elementFromCdxmlAtom(attributes.Element);
+    if (symbol === undefined) {
+      if (ownText === "*") return undefined;
+      importedAs = `its Element "${attributes.Element}" names no element, so the node was imported as the unknown atom (*).`;
+    } else {
+      if (cdxmlTextShowsElement(ownText, importedAtom)) return undefined;
+      importedAs = cdxmlElementTextReading(ownText, importedAtom.element) !== undefined
+        ? `it draws the element, but not the atom the node was imported as: ${describeImportedElementAtom(importedAtom)}.`
+        : attributes.Element === undefined
+        ? `the node states no Element, so it was imported as carbon (C).`
+        : cdxmlNodeIsIsotopicElement(attributes)
+          ? `the node was imported as ${symbol} with isotope ${attributes.Isotope}, as its Element "${attributes.Element}" and Isotope state.`
+          : `the node was imported as ${symbol}, the element its Element "${attributes.Element}" names.`;
+    }
+  }
+  return {
+    code: "cdxml.atom_label_text_not_read",
+    sourceObjectId: nodeId,
+    message: `${sourceFormat} node ${nodeId}'s own text "${ownText}" was not imported: ${importedAs}`
+  };
+}
+
+/** The imported atom as a warning names it: "C with 3 hydrogens and charge 0", with any isotope. */
+function describeImportedElementAtom(atom: CdxmlImportedElementAtom): string {
+  const isotope = atom.isotope === undefined ? "" : `, isotope ${atom.isotope}`;
+  const radical = atom.markRadicals ? `, ${atom.markRadicals === 1 ? "a radical" : "a diradical"}` : "";
+  return `${atom.element}${isotope}, charge ${atom.formalCharge}, ` +
+    `${atom.hydrogens} hydrogen${atom.hydrogens === 1 ? "" : "s"}${radical}`;
+}
+
 /** The text ChemDraw draws in place of a node: "SO3", "OH", "Ph". */
 function cdxmlAtomLabelText(atomElement: XmlElementView): string | undefined {
+  return cdxmlNodeOwnLabelText(atomElement.attributes, cdxmlAtomOwnText(atomElement));
+}
+
+/** A node's <t> text, untrimmed; undefined when it has no <t>. */
+function cdxmlAtomOwnText(atomElement: XmlElementView): string | undefined {
   const labelElement = childElements(atomElement, "t")[0];
-  const text = labelElement ? textContent(labelElement.children).trim() : "";
-  return text || atomElement.attributes.GenericNickname?.trim() || undefined;
+  return labelElement ? textContent(labelElement.children) : undefined;
 }
 
 /**
@@ -4989,6 +5389,15 @@ function importFragment(
       ...(labelPoint ? { labelOffset: { x: labelPoint.x - point.x, y: labelPoint.y - point.y } } : {})
     };
   });
+  // A node whose source element is kept (an abbreviation record) stays in the ChemDraft document,
+  // so its object-tag text is kept but not shown; any other atom's object-tag text is dropped.
+  // An expanded abbreviation's own <n> is checked too.
+  const keptSources = new Set(expansion.abbreviations.map((item) => item.source));
+  warnings.push(...atomObjectTagTextWarnings([
+    ...atomElements.map((element, atomIndex) => ({ element, cdxmlId: nodeSourceIds[atomIndex], atomIds: [atomIdAt(atomIndex)], kept: keptSources.has(element), stereoImported: true })),
+    ...expansion.abbreviations.filter((item) => item.expanded).map((item) => ({ element: item.source, cdxmlId: item.source.attributes.id ?? "(no id)",
+      atomIds: item.atomNodes.map((node) => atomIdAt(atomElements.indexOf(node))), kept: true, stereoImported: false }))
+  ], objectId, context.sourceFormat));
   // How warnings name an atom: its own source id, or the abbreviation id that stands for it.
   const cdxmlIdByAtomId = new Map(atoms.map((atom, atomIndex) => [atom.id, nodeSourceIds[atomIndex]]));
   // A bond drawn to an expanded abbreviation lands on the atom its connection point marked: the
@@ -5191,6 +5600,21 @@ function importFragment(
   warnings.push(...keepStatedHydrogens(ordinaryStatedAtoms, atoms, normalizedBonds,
     statedHydrogensByAtomId, cdxmlIdByAtomId, context.sourceFormat, objectId));
   warnings.push(...notCountedStatedHydrogens(atoms, normalizedBonds, cdxmlIdByAtomId, context.sourceFormat, objectId));
+  // A node's own unread text is named unless it draws the atom the node was imported as, hydrogens
+  // as the import counts them (the kept NumHydrogens, else the derived count) included.
+  if (expansion.unreadTextNodes.length > 0) {
+    const resolution = nativeBondOrderResolution(atoms, normalizedBonds);
+    for (const node of expansion.unreadTextNodes) {
+      const atom = atoms[atomElements.indexOf(node)];
+      if (!atom) continue;
+      const hydrogens = atom.hydrogenCount ??
+        (nativeElementFromAtomLabel(atom.element) ? atomDerivedHydrogenCount(atom, normalizedBonds, atoms, resolution) : undefined) ?? 0;
+      const unread = cdxmlUnreadTextWarning(node, { element: atom.element, isotope: atom.isotope,
+        formalCharge: atom.formalCharge ?? 0, hydrogens, markRadicals: atom.markRadicals },
+        context.sourceFormat);
+      if (unread) warnings.push(unread);
+    }
+  }
   const atomStereochemistry = Object.entries(cdxmlAtomStereochemistryByAtomId).map(
     ([atomId, stereo]) => `${atomId}:${stereo.assignment}`
   );
@@ -6567,6 +6991,190 @@ function unknownCompatibilityObjectFrame(element: XmlElementView): { x: number; 
   return point ? { ...point, width: 1, height: 1 } : { x: 0, y: 0, width: 1, height: 1 };
 }
 
+/**
+ * A ChemDraft picture for an embedded object whose PNG or JPEG `readEmbeddedPicture` accepted, at the
+ * frame the object's placeholder box would have had. The source element is kept in
+ * `compatibility.unknown.cdxmlEmbeddedObject`, the element a placeholder keeps in `raw`, with one
+ * change: its picture text (the PNG or JPEG attribute) is `EMBEDDED_PICTURE_DATA_MARKER`, because the
+ * picture's bytes are already the picture's own data, and `cdxmlEmbeddedPictureSource` holds what
+ * rebuilds that text exactly from them (`embeddedObjectSourceElement`). So the picture's bytes are
+ * stored once, and ChemDraft data still holds everything the file had (its other picture formats,
+ * attributes and children); an object whose text would not rebuild exactly is never shown
+ * (`readEmbeddedPicture` gives a reason) and stays release's placeholder. Export writes nothing new for
+ * a shown picture: it is a picture like any other, kept in ChemDraft data only (`exportGraphicObject`),
+ * with the same source id the placeholder had.
+ */
+function importEmbeddedPicture(
+  element: XmlElementView,
+  picture: EmbeddedPicture,
+  pageIndex: number,
+  objectIndex: number
+): GraphicObject {
+  return {
+    id: `cdxml_picture_${pageIndex + 1}_${objectIndex}`,
+    type: "graphic",
+    graphicKind: "image",
+    ...unknownCompatibilityObjectFrame(element),
+    rotation: 0,
+    style: {},
+    data: { image: picture.image },
+    compatibility: {
+      sourceFormat: "cdxml",
+      originalId: element.attributes.id,
+      warnings: [],
+      unknown: {
+        cdxmlEmbeddedObject: { ...element, attributes: { ...element.attributes, [picture.source.attribute]: EMBEDDED_PICTURE_DATA_MARKER } },
+        cdxmlEmbeddedPictureSource: picture.source
+      }
+    }
+  };
+}
+
+/**
+ * The source element of a picture opened from a CDX or CDXML embedded object, exactly as the file
+ * held it (the element release keeps in a placeholder's `raw`): the kept element with its picture
+ * text rebuilt from the picture's bytes and checked against the recorded length and SHA-256
+ * (`embeddedPictureSourceText`). Undefined for any other object, and for a picture whose data is no
+ * longer the bytes the file held (replaced since) or whose kept record is damaged. Never throws.
+ */
+export function embeddedObjectSourceElement(object: DocumentObject): XmlElementView | undefined {
+  if (object.type !== "graphic" || object.graphicKind !== "image" || !object.data.image) return undefined;
+  const kept = object.compatibility?.unknown.cdxmlEmbeddedObject;
+  const source = object.compatibility?.unknown.cdxmlEmbeddedPictureSource;
+  if (!isRecord(kept) || typeof kept.name !== "string" || !Array.isArray(kept.children) || !isRecord(kept.attributes)) return undefined;
+  if (!isRecord(source) || (source.attribute !== "PNG" && source.attribute !== "JPEG")) return undefined;
+  const attributes = kept.attributes as Record<string, unknown>;
+  if (attributes[source.attribute] !== EMBEDDED_PICTURE_DATA_MARKER) return undefined;
+  const text = embeddedPictureSourceText(object.data.image, source as unknown as EmbeddedPictureSource);
+  if (text === undefined) return undefined;
+  return {
+    name: kept.name,
+    children: kept.children as OrderedXmlTree,
+    attributes: { ...(attributes as Record<string, string>), [source.attribute]: text }
+  };
+}
+
+/**
+ * A `<bioshape>` of a type ChemDraft draws (`DRAWN_BIOSHAPE_TYPES`), placed by a box or oriented
+ * axes, becomes a native closed Bezier path (`importDrawnBioshape`). Any other stays a placeholder
+ * box at the frame its BoundingBox or oriented axes give, with a warning naming its type; its
+ * element is kept in `raw`. Either way the frame the import placed it at is recorded
+ * (`cdxmlBioshapeFrame`), so export measures a move from it, and visible CDXML and CDX export write
+ * the bioshape back from the kept element (`exportBioshape`). Its colors are kept as the colors they
+ * name (`cdxmlBioshapeColors`), with the source color table they index (`cdxmlGraphicColorTable`), so
+ * a save keeps both the color and, where it can, the index.
+ * Its coordinates are x-first, as every graphic's are: the codec-v1 transpose leaves it alone.
+ *
+ * A drawn type is drawn only while the import's drawing limit (`bioshapeDrawingFits`) allows it,
+ * checked before its outline is built. Past the limit it is a placeholder like an undrawn type, and is
+ * counted (`BioshapeDrawingBudget.placeholders`) for the import's one warning, in place of its own.
+ */
+function importBioshape(element: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): DocumentObject {
+  const colors: Record<string, string> = {};
+  for (const attribute of ["color", "bgcolor"] as const) {
+    const color = colorForCdxmlIndex(element.attributes[attribute], context.colorTable);
+    if (color !== undefined) colors[attribute] = color;
+  }
+  const colorRecord = Object.keys(colors).length ? { cdxmlBioshapeColors: colors, cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable) } : {};
+  const placement = bioshapePlacement(element.attributes);
+  const overLimit = placement !== undefined && !bioshapeDrawingFits(context.bioshapeBudget);
+  if (placement && !overLimit) return importDrawnBioshape(element, placement, pageIndex, objectIndex, context, colors, colorRecord);
+
+  const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
+  const message = bioshapeImportWarning(context.sourceFormat, element.attributes.id, element.attributes, overLimit);
+  if (overLimit) context.bioshapeBudget.placeholders += 1;
+  else context.warnings.push({ code: "cdxml.bioshape_not_drawn", sourceObjectId: object.id, message });
+  const frame = bioshapeFrame(element.attributes);
+  return {
+    ...object,
+    ...frame,
+    warning: message,
+    compatibility: {
+      ...object.compatibility!,
+      unknown: {
+        ...object.compatibility!.unknown,
+        // Where this import placed it: export measures a move or resize from here (`storedBioshapeFrame`).
+        cdxmlBioshapeFrame: { ...frame },
+        ...colorRecord
+      }
+    }
+  };
+}
+
+/** Whether a bioshape's FillType says it has no fill ("None", or its binary code 1). */
+function bioshapeUnfilled(attributes: Readonly<Record<string, string>>): boolean {
+  return ["none", "1"].includes(normalizedCdxmlToken(attributes.FillType));
+}
+
+/** Default bioshape line width: one CDXML point. */
+const defaultBioshapeLineWidthPoints = 1;
+
+/**
+ * A drawn bioshape: a native `graphic` path (closed Bezier nodes in page space, in the unrotated
+ * frame `bioshapePlacement` gives, turned by `rotation`), stroked in `color` and filled with `bgcolor`
+ * (white when the file names none, so the shape reads as solid; no fill at all when its FillType is
+ * None), at its LineWidth. It draws, selects, moves, resizes, recolors and groups as any native path
+ * does, on the canvas and in SVG and PDF alike.
+ *
+ * What export needs to write the `<bioshape>` back is kept in `compatibility.unknown`: the source
+ * element (`cdxmlBioshape`), the frame and rotation it was placed at (`cdxmlBioshapeFrame`,
+ * `cdxmlBioshapeRotation`), the colors it was drawn in (`cdxmlBioshapeStyle`), from which a recolor
+ * is told apart, and the nodes as imported (`cdxmlBioshapeNodes`), from which an edit of the outline
+ * itself is told apart from a move or resize. Its nodes are counted against the import's drawing
+ * limit (`context.bioshapeBudget`), which the caller has checked.
+ */
+function importDrawnBioshape(
+  element: XmlElementView,
+  placement: BioshapePlacement,
+  pageIndex: number,
+  objectIndex: number,
+  context: ImportPageContext,
+  colors: Readonly<Record<string, string>>,
+  colorRecord: Record<string, unknown>
+): GraphicObject {
+  const id = `cdxml_bioshape_${pageIndex + 1}_${objectIndex}`;
+  const message = bioshapeDrawnWarning(context.sourceFormat, element.attributes.id, element.attributes);
+  context.warnings.push({ code: "cdxml.bioshape_drawn_approximation", sourceObjectId: id, message });
+  const nodes = bioshapePathNodes(placement, element.attributes);
+  context.bioshapeBudget.nodes += nodes.length;
+  const adjusted = bioshapeParameterWarning(context.sourceFormat, element.attributes.id, placement, element.attributes);
+  if (adjusted) context.warnings.push({ code: "cdxml.bioshape_parameters_adjusted", sourceObjectId: id, message: adjusted });
+  const lineWidth = parseNumber(element.attributes.LineWidth);
+  const style = {
+    strokeColor: colors.color ?? defaultCdxmlStrokeColor,
+    // FillType None: drawn as an outline only; any other fill type is filled with bgcolor.
+    fillColor: bioshapeUnfilled(element.attributes) ? "none" : colors.bgcolor ?? "#ffffff"
+  };
+  return {
+    id,
+    type: "graphic",
+    ...placement.frame,
+    rotation: placement.rotation,
+    graphicKind: "path",
+    style: {
+      source: "cdxml-bioshape",
+      ...style,
+      strokeWidth: cdxmlToCssPx(lineWidth !== undefined && lineWidth > 0 ? lineWidth : defaultBioshapeLineWidthPoints)
+    },
+    data: { artPathKind: "bezier", pathNodes: nodes, pathClosed: true },
+    compatibility: {
+      sourceFormat: "cdxml",
+      originalId: element.attributes.id,
+      warnings: [{ code: "cdxml.bioshape_drawn_approximation", message, objectId: id },
+        ...(adjusted ? [{ code: "cdxml.bioshape_parameters_adjusted", message: adjusted, objectId: id }] : [])],
+      unknown: {
+        cdxmlCoordinateSpace: "xy",
+        cdxmlBioshape: { name: element.name, attributes: { ...element.attributes }, children: element.children },
+        cdxmlBioshapeFrame: { ...placement.frame },
+        cdxmlBioshapeRotation: placement.rotation,
+        cdxmlBioshapeStyle: style,
+        cdxmlBioshapeNodes: nodes,
+        ...colorRecord
+      }
+    }
+  };
+}
+
 function importUnknownCompatibilityObject(
   element: XmlElementView,
   pageIndex: number,
@@ -6591,83 +7199,6 @@ function importUnknownCompatibilityObject(
       unknown: coordinateSpace ? { cdxmlCoordinateSpace: coordinateSpace } : {}
     }
   };
-}
-
-/**
- * fast-xml-parser's validator matches attribute values with `(([\s\S])*?)`, a group repeated once per
- * character, which V8 runs recursively: a value of a few hundred thousand characters overflows the
- * stack. The embedded ChemDraft payload is exactly such a value — base64 of the whole document — so
- * every large drawing failed to save (the export re-parses its own output for the visible hash) and a
- * large saved file could not be reopened. Validation only checks structure, so it runs on a copy with
- * long values shortened; the parser, whose attribute pattern is flat, reads the real text.
- */
-const VALIDATION_ATTRIBUTE_VALUE_LIMIT = 4096;
-
-// A linear scan, not a regular expression: even `"[^"<]{4096,}"` keeps backtracking state per
-// character in V8 and overflows on a multi-megabyte match. It reads quotes only inside markup —
-// never in text, comments, or CDATA. Text may hold a raw quote (the writer escapes only `&`, `<`
-// and `>` there), and a scan keyed on every `=` took `pH = "7` in a caption for an attribute: the
-// quote paired with a later one, the payload after it went unshortened, and the app refused to
-// reopen its own file.
-function withLongAttributeValuesShortened(xml: string): string {
-  let result = "";
-  let copiedUpTo = 0;
-  let cursor = 0;
-  for (;;) {
-    const open = xml.indexOf("<", cursor);
-    if (open === -1) {
-      break;
-    }
-    const skipTo = xml.startsWith("<!--", open)
-      ? xml.indexOf("-->", open + 4)
-      : xml.startsWith("<![CDATA[", open)
-        ? xml.indexOf("]]>", open + 9)
-        : undefined;
-    if (skipTo !== undefined) {
-      if (skipTo === -1) {
-        break;
-      }
-      cursor = skipTo + 3;
-      continue;
-    }
-    // A tag (or `<?…?>`, `<!DOCTYPE …>`): quoted values until the `>` outside them.
-    let index = open + 1;
-    for (; index < xml.length; index += 1) {
-      const character = xml[index];
-      if (character === ">") {
-        break;
-      }
-      if (character !== '"' && character !== "'") {
-        continue;
-      }
-      const close = xml.indexOf(character, index + 1);
-      if (close === -1) {
-        // Unterminated: nothing to shorten, and the validator reports the real error.
-        return copiedUpTo === 0 ? xml : result + xml.slice(copiedUpTo);
-      }
-      const lessThan = xml.indexOf("<", index + 1);
-      if (close - index - 1 >= VALIDATION_ATTRIBUTE_VALUE_LIMIT && (lessThan === -1 || lessThan > close)) {
-        result += `${xml.slice(copiedUpTo, index + 1)}…`;
-        copiedUpTo = close;
-      }
-      index = close;
-    }
-    cursor = index + 1;
-  }
-  return copiedUpTo === 0 ? xml : result + xml.slice(copiedUpTo);
-}
-
-function parseCdxml(contents: string, parser = xmlParser, sourceFormat: "CDXML" | "CDX" = "CDXML"): OrderedXmlTree {
-  const xml = stripByteOrderMark(contents);
-  const validation = XMLValidator.validate(withLongAttributeValuesShortened(xml));
-  if (validation !== true) {
-    throw new Error(validation.err.msg);
-  }
-  const parsed = parser.parse(xml) as unknown;
-  if (!Array.isArray(parsed)) {
-    throw new Error(`${sourceFormat} parser returned an unexpected document shape.`);
-  }
-  return parsed as OrderedXmlTree;
 }
 
 function visibleHashForParsedTree(tree: OrderedXmlTree): string {
@@ -6748,17 +7279,6 @@ function findChemDraftObjectTags(tree: OrderedXmlTree): Record<string, string> {
   return tags;
 }
 
-/** The document element's name, skipping the XML declaration and other processing instructions. */
-function xmlRootElementName(tree: OrderedXmlTree): string | undefined {
-  for (const node of tree) {
-    const element = elementView(node);
-    if (element && !element.name.startsWith("?") && !element.name.startsWith("!")) {
-      return element.name;
-    }
-  }
-  return undefined;
-}
-
 function findElements(tree: OrderedXmlTree, name: string): XmlElementView[] {
   const matches: XmlElementView[] = [];
   for (const node of tree) {
@@ -6774,66 +7294,8 @@ function findElements(tree: OrderedXmlTree, name: string): XmlElementView[] {
   return matches;
 }
 
-function childElements(parent: XmlElementView, name: string): XmlElementView[] {
-  return parent.children.flatMap((node) => {
-    const element = elementView(node);
-    return element?.name === name ? [element] : [];
-  });
-}
-
-function elementView(node: OrderedXmlNode): XmlElementView | undefined {
-  const name = Object.keys(node).find((key) => key !== ":@");
-  if (!name || name === "#text" || name === "#comment" || name === "#cdata") {
-    return undefined;
-  }
-  const rawChildren = node[name];
-  const children = Array.isArray(rawChildren) ? rawChildren as OrderedXmlTree : [];
-  const attributes = attributesFromNode(node);
-  return { name, children, attributes };
-}
-
-function attributesFromNode(node: OrderedXmlNode): Record<string, string> {
-  const raw = node[":@"];
-  if (!isRecord(raw)) {
-    return {};
-  }
-  return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, String(value)]));
-}
-
 function isChemDraftObjectTag(element: XmlElementView): boolean {
   return element.name === "objecttag" && element.attributes.Name?.startsWith(ChemDraftObjectTagPrefix) === true;
-}
-
-function textContent(children: OrderedXmlTree): string {
-  return children.map((child) => {
-    const text = child["#text"];
-    // The XML parser coerces standalone numeric/boolean runs. Subscripts such as the 3 in
-    // SO3 are still text, both in atom labels and in the standalone importText path.
-    if (typeof text === "string" || typeof text === "number" || typeof text === "boolean") {
-      return String(text);
-    }
-    const cdata = cdataContent(child["#cdata"]);
-    if (cdata !== undefined) {
-      return cdata;
-    }
-    const element = elementView(child);
-    return element ? textContent(element.children) : "";
-  }).join("");
-}
-
-function cdataContent(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => {
-      if (isRecord(item) && typeof item["#text"] === "string") {
-        return item["#text"];
-      }
-      return "";
-    }).join("");
-  }
-  return undefined;
 }
 
 // The native payload is megabytes of base64url on a large drawing, so both directions work on
@@ -7412,9 +7874,9 @@ function hasMalformedCaptionCoordinates(tree: OrderedXmlTree): boolean {
     return Object.entries(element.attributes).some(([name, text]) => {
       if (element.name === "t" && name === "p") return !parseCaptionPoint(text);
       if (element.name === "t" && name === "BoundingBox") return !parseCaptionBoundingBox(text);
-      const stride = visibleCoordinatePairs.has(name) ? 2 : visibleCoordinateTriples.has(name) ? 3 : 0;
-      if (!stride) return false;
       const values = text.trim().split(/\s+/).map(Number);
+      const stride = visibleCoordinateStride(name, values.length);
+      if (!stride) return false;
       return values.length % stride !== 0 || values.some(value => !Number.isFinite(value));
     }) || hasMalformedCaptionCoordinates(element.children);
   });
@@ -7605,22 +8067,6 @@ function parseNumber(value: string | undefined): number | undefined {
 const XML_TEXT_SPECIAL = /[&<>\r]/;
 const XML_ATTRIBUTE_SPECIAL = /[&<>"'\r\n\t]/;
 
-function decodeXmlReferences(value: string): string {
-  const xmlEntities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-  // A single replace never scans its replacement text: &amp;#10; stays literal &#10;.
-  return value.replace(/&(amp|lt|gt|quot|apos|#(?:[0-9]+|x[0-9a-fA-F]+));/g, (reference, entity: string) => {
-    if (entity[0] !== "#") return xmlEntities[entity];
-    const codePoint = entity[1] === "x" ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
-    if (!(codePoint === 9 || codePoint === 10 || codePoint === 13
-      || (codePoint >= 0x20 && codePoint <= 0xd7ff)
-      || (codePoint >= 0xe000 && codePoint <= 0xfffd)
-      || (codePoint >= 0x10000 && codePoint <= 0x10ffff))) {
-      throw new Error(`Invalid XML character reference "${reference}".`);
-    }
-    return String.fromCodePoint(codePoint);
-  });
-}
-
 function escapeXmlText(value: string): string {
   if (!XML_TEXT_SPECIAL.test(value)) {
     return value;
@@ -7651,10 +8097,6 @@ function indent(value: string, spaces: number): string {
 
 function warning(code: string, message: string): CompatibilityConversionWarning {
   return { code, message };
-}
-
-function stripByteOrderMark(value: string): string {
-  return value.charCodeAt(0) === 0xfeff ? value.slice(1) : value;
 }
 
 function errorMessage(error: unknown): string {

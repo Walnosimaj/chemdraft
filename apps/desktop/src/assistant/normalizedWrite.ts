@@ -1,5 +1,5 @@
 import type { ChemDraftDocument, DocumentObject, MoleculeObject } from "@chemdraft/chem-core";
-import { duplicateIdRefusalMessage, objectInWriteScope, pinnedObjectMissingMessage, resolvePinnedObject, resolvePinnedPages,
+import { duplicateIdRefusalMessage, objectInWriteScope, pinnedObjectMissingMessage, RequestWriteError, resolvePinnedObject, resolvePinnedPages,
   type PinnedObjectPages, type PluginWriteScopePages } from "@chemdraft/plugin-host";
 import { normalizeCommittedDocument } from "../documentWorkflow";
 import type { AssistantToolContext } from "./AssistantToolContext";
@@ -138,7 +138,7 @@ export function recheckNormalizedAssistantWrite(before: ChemDraftDocument, patch
   for (const [key, entry] of objectsById(normalized)) {
     if (entry.object.type === "molecule" && !equalEntry(previous.get(key), entry) &&
       (!equalEntry(inspected.get(key), entry) || !equalEntry(previous.get(key), baseline.get(key)))) {
-      throw new Error(`refused: the document changed while verifying molecule ${entry.object.id}; read it again and choose another position.`);
+      throw new RequestWriteError("stale", `refused: the document changed while verifying molecule ${entry.object.id}; read it again and choose another position.`);
     }
   }
   return normalized;

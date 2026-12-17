@@ -5,7 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { ensureRdkit, setRdkitModuleLoader, type RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
+import { createLargeStackRdkitLoader, ensureRdkit, setRdkitModuleLoader, type RdkitGlueFactory, type RdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { runChemistry3dJob, type Chemistry3dJob } from "./protocol";
 import { closestHeavyContactPair, modelMolblock } from "./model";
 import type { Plugin3DModel } from "@chemdraft/plugin-api";
@@ -14,16 +14,24 @@ recordWorkerEntryEvaluation("chemistry3d-perf-node", import.meta.url);
 
 const assets = workerData.assets as string;
 let loads = 0;
+let largeStackLoader: RdkitModuleLoader | undefined;
 setRdkitModuleLoader(async () => {
   loads++;
   let start = performance.now();
-  const glue = readFileSync(join(assets, "RDKit_minimal.js"), "utf8");
-  const wasmBinary = new Uint8Array(readFileSync(join(assets, "RDKit_minimal.wasm")));
-  parentPort!.postMessage({ timing: { stage: "cold.asset-read", ms: performance.now() - start } });
+  if (!largeStackLoader) {
+    const glue = readFileSync(join(assets, "RDKit_minimal.js"), "utf8");
+    const wasmBinary = new Uint8Array(readFileSync(join(assets, "RDKit_minimal.wasm")));
+    parentPort!.postMessage({ timing: { stage: "cold.asset-read", ms: performance.now() - start } });
+    // The same 8 MB-stack loader step the app uses; it compiles once and reuses that for replacements.
+    largeStackLoader = createLargeStackRdkitLoader({
+      glueSource: glue,
+      createFactory: () => new Function("require", "__dirname", `${glue}\n;return initRDKitModule;`)(
+        createRequire(import.meta.url), dirname(assets)) as RdkitGlueFactory,
+      readWasm: () => wasmBinary
+    });
+  }
   start = performance.now();
-  const factory = new Function("require", "__dirname", `${glue}\n;return initRDKitModule;`)(
-    createRequire(import.meta.url), dirname(assets)) as (options: { wasmBinary: Uint8Array }) => Promise<RdkitMinimalModule>;
-  const module = await factory({ wasmBinary });
+  const module = await largeStackLoader();
   parentPort!.postMessage({ timing: { stage: "cold.glue+compile+init", ms: performance.now() - start } });
   return module;
 });

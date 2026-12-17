@@ -9,12 +9,13 @@ export type DepictionReply<T> =
   | { id: number; stage: "ready" }
   | { id: number; stage: "standard"; result: T }
   | { id: number; stage: "result"; result: T }
-  | { id: number; stage: "error"; message: string; name?: string; smilesChemistryRefusal?: boolean; notSmiles?: boolean };
+  | { id: number; stage: "error"; message: string; name?: string; smilesChemistryRefusal?: boolean; notSmiles?: boolean;
+      radicalRepresentationRefusal?: boolean };
 
 export interface DepictionWorkerPort<T> {
   /** Readiness means at least one engine loaded and both initialization attempts settled. */
   initializing?: boolean;
-  postMessage(request: { id: number; smiles: string; standardOnly?: boolean }): void;
+  postMessage(request: { id: number; smiles: string; standardOnly?: boolean; radicals?: "verified" }): void;
   terminate(): void;
   ref?(): void;
   unref?(): void;
@@ -27,6 +28,11 @@ export interface DepictionRequestOptions {
   signal?: AbortSignal;
   /** Interactive paste can pass queued list entries, without interrupting another layout. */
   priority?: "interactive" | "background";
+  /**
+   * Admit the radicals a worker can carry exactly; without it a worker that reads radicals refuses
+   * them. Sent with every layout attempt, retries included. Workers that do not read radicals ignore it.
+   */
+  radicals?: "verified";
 }
 
 interface WarnableDepiction { warnings?: string[] }
@@ -110,7 +116,8 @@ export function createDepictionWorkerClient<T extends WarnableDepiction>(
             Object.assign(new Error(`2D depiction exceeded its ${deadlineMs} ms layout deadline before a standard layout was available.`),
               { retryStandard: true }), true);
         }, deadlineMs);
-        worker!.postMessage({ id, smiles, ...(standardOnly ? { standardOnly: true } : {}) });
+        worker!.postMessage({ id, smiles, ...(standardOnly ? { standardOnly: true } : {}),
+          ...(options.radicals === "verified" ? { radicals: "verified" as const } : {}) });
       };
       cancelActive = () => finish(undefined, abortError(), true);
       try {
@@ -126,7 +133,9 @@ export function createDepictionWorkerClient<T extends WarnableDepiction>(
           if (data.stage === "result") { finish(data.result); return; }
           finish(undefined, Object.assign(new Error(data.message || "The 2D depiction engine failed."), {
             name: data.name ?? "Error", smilesChemistryRefusal: data.smilesChemistryRefusal === true,
-            notSmiles: data.notSmiles === true
+            notSmiles: data.notSmiles === true,
+            // A refusal to represent a radical keeps its flag across the thread boundary.
+            ...(data.radicalRepresentationRefusal === true ? { radicalRepresentationRefusal: true } : {})
           }));
         };
         worker.onerror = ({ message }) => {

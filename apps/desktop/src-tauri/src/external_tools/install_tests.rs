@@ -1192,7 +1192,7 @@ fn check_stale_managed_replacement(loopback: bool) {
             assert_eq!(status.detail.as_deref(), Some(expected_detail));
             // Exercise the public status policy too, with discovery confined to fake paths.
             if super::current_platform().is_some() {
-                let state = super::ExternalToolsState::default();
+                let state = super::ExternalToolsState::for_tests();
                 let status =
                     super::status_impl(&base, &state, ToolId::Codex, true, None, &parent).unwrap();
                 assert!(matches!(status.state, ToolState::Broken));

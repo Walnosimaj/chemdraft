@@ -12,7 +12,9 @@ pub(crate) fn start(window: &tauri::WebviewWindow, grab_x: f64, grab_y: f64) -> 
         0,
     );
     compensate_before_drag(window, grab_x, grab_y)?;
-    // Every move from here on is the user's, even right after a dialog re-showed the palette.
+    // Every move from here on is the user's, even right after a dialog re-showed the palette: the
+    // pin ends before the native drag starts, so nothing moves the palette back to its pre-hide
+    // position.
     super::palette_map_pin::with_pins(|pins| pins.forget(window.label()));
     window.start_dragging().map_err(|error| error.to_string())
 }

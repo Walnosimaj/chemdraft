@@ -29,6 +29,12 @@ import {
   type Generate3DConformerResult,
   type ProgressiveConformerResult
 } from "@chemdraft/chemistry-adapter";
+import {
+  ensureRdkitEngine,
+  resetRdkitEngineForTesting,
+  setRdkitEngineLoader,
+  throwIfRdkitEngineError
+} from "./engineGuard";
 import { withOpenUnspecifiedDoubleBonds } from "./openDoubleBonds";
 
 // --- injectable RDKit module ------------------------------------------------
@@ -71,41 +77,45 @@ export interface RdkitGenerate3DConformerOptions extends Generate3DConformerOpti
   ignoreInterfragInteractions?: boolean;
 }
 
-/** Raised when a caller reaches RDKit before its platform loader has been installed. */
-export class RdkitNotConfiguredError extends Error {
-  constructor() {
-    super("RDKit module loader not set (call setRdkitModuleLoader)");
-    this.name = "RdkitNotConfiguredError";
-  }
-}
+export {
+  RdkitNotConfiguredError,
+  RdkitEngineError,
+  RdkitEngineFailureError,
+  RdkitEngineRetiredError,
+  RdkitEngineRestartingError,
+  RdkitEngineUnavailableError,
+  RdkitStructureTooLargeError,
+  RDKIT_CHAIN_ATOM_LIMIT,
+  RDKIT_ENGINE_FAILURE_MESSAGE,
+  RDKIT_ENGINE_RESTARTING_MESSAGE,
+  RDKIT_ENGINE_RETIRED_MESSAGE,
+  RDKIT_ENGINE_UNAVAILABLE_MESSAGE,
+  isRdkitEngineError,
+  rdkitEngineInstanceKey,
+  throwIfRdkitEngineError
+} from "./engineGuard";
+export type { RdkitEngineErrorKind } from "./engineGuard";
 
-let moduleLoader: RdkitModuleLoader | undefined;
-let modulePromise: Promise<RdkitMinimalModule> | undefined;
-
-/** Register how to load the RDKit WASM module (set once at app/worker boot, or in tests). */
+/**
+ * Register how to load the RDKit WASM module (set once at app/worker boot, or in tests). Real loaders
+ * come from `createLargeStackRdkitLoader` (engineStack.ts); a plain module or a mock works too.
+ */
 export function setRdkitModuleLoader(loader: RdkitModuleLoader): void {
-  moduleLoader = loader;
-  modulePromise = undefined;
+  setRdkitEngineLoader(loader);
 }
 
-/** Resolve the RDKit module singleton (idempotent; retries after a failed load). */
+/**
+ * Resolve the guarded RDKit engine (idempotent; retries after a failed load). The object it resolves to
+ * is a stable front: it forwards to the current engine instance, which is replaced after a fatal engine
+ * error (engineGuard.ts), so a reference kept from an earlier call stays usable.
+ */
 export function ensureRdkit(): Promise<RdkitMinimalModule> {
-  if (!moduleLoader) {
-    return Promise.reject(new RdkitNotConfiguredError());
-  }
-  if (!modulePromise) {
-    modulePromise = moduleLoader().catch((error) => {
-      modulePromise = undefined; // allow a later retry
-      throw error;
-    });
-  }
-  return modulePromise;
+  return ensureRdkitEngine();
 }
 
 /** Test-only: drop the cached module + loader. */
 export function resetRdkitForTesting(): void {
-  moduleLoader = undefined;
-  modulePromise = undefined;
+  resetRdkitEngineForTesting();
 }
 
 interface DepictionCandidateMetrics {
@@ -261,7 +271,8 @@ function canonicalIsomericIdentity(
   try {
     molecule = preserveExplicitHydrogens
       ? rdkit.get_mol(structure, JSON.stringify({ removeHs: false })) : rdkit.get_mol(structure);
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error); // an engine failure is never an ordinary "no identity"
     return null;
   }
   if (!molecule) return null;
@@ -269,7 +280,8 @@ function canonicalIsomericIdentity(
     if (!molecule.get_smiles) return undefined;
     const identity = molecule.get_smiles();
     return typeof identity === "string" && identity.length > 0 ? identity : null;
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error);
     return null;
   } finally {
     molecule.delete();
@@ -453,7 +465,8 @@ export function coordGenWithinSizeGuard(molecule: Pick<RdkitJsMol, "get_json">):
       ((extension.atomRings ?? []).every((ring) => ring.length <= MAX_COORDGEN_RING_ATOMS) &&
         (extension.atomRings ?? []).reduce((n, ring) => n + ring.length, 0) <= MAX_COORDGEN_RING_MEMBERSHIPS)
     ) !== false);
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error);
     return false; // Unreadable ring information cannot authorize the expensive candidate.
   }
 }
@@ -498,7 +511,10 @@ export async function generateSmiles2DMolfile(smiles: string, options: Smiles2DO
       ? coordGenMolfile
       : standardMolfile;
     return identityCheckedHorizontalOrientation(rdkit, sourceIdentity, selectedMolfile, options.openUnspecifiedDoubleBonds);
-  } catch {
+  } catch (error) {
+    // An engine failure is not a failed candidate: the instance behind it was retired, so nothing
+    // computed on it (the standard depiction included) may be returned.
+    throwIfRdkitEngineError(error);
     // The standard depiction is already valid. CoordGen is a readability candidate, not a
     // prerequisite, so a missing/failed optional candidate must not reject the SMILES paste.
     return identityCheckedHorizontalOrientation(rdkit, sourceIdentity, standardMolfile, options.openUnspecifiedDoubleBonds);
@@ -702,6 +718,7 @@ export async function generate3DConformerProgressive(
       );
       return { kind: "payload", payload: JSON.parse(json) as EmbedPayload };
     } catch (error) {
+      throwIfRdkitEngineError(error); // an engine failure is not a failed embed to fall back from
       return { kind: "error", message: error instanceof Error ? error.message : String(error) };
     } finally {
       mol.delete(); // plain-data payload captured; never hold a WASM handle across calls
@@ -726,7 +743,8 @@ export async function generate3DConformerProgressive(
       if (!isValidOptimizePayload(parsed, candidate.coords3dByEngineAtom.length)) return undefined;
       const energy = parsed.forceField?.energy;
       return typeof energy === "number" && Number.isFinite(energy) ? energy : undefined;
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     } finally {
       work.delete();
@@ -878,7 +896,8 @@ export async function generate3DConformerProgressive(
               ignoreInterfragInteractions: options.ignoreInterfragInteractions
             }))
           );
-        } catch {
+        } catch (error) {
+          throwIfRdkitEngineError(error); // a retired engine's earlier passes are not kept either
           break; // retain the last valid pass; no valid pass falls back to the embed below
         }
 

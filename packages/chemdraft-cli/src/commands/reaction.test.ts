@@ -9,7 +9,7 @@ import { moleculeInkBounds, planPageSvgRender, planReactionArrowGeometry, reacti
   reactionSchemeDrawingMetrics, representativeMoleculeBondLength, atomLabelHaloWidthPx, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
 import { ensureRdkit, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
 import * as rdkitAdapter from "@chemdraft/rdkit-adapter";
-import { chemicalIdentityMolfile, planReactionLabels, reactionLabelWrapWidthInBonds, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { chemicalIdentityMolfile, planReactionLabels, reactionLabelWrapWidthInBonds, stereoPerceptionMolfile, verifyRadicalMarks } from "@chemdraft/document-workflow-core";
 import { buildSmilesDocument, canonicalSmiles } from "../document";
 
 import {
@@ -393,15 +393,25 @@ describe("chemdraft reaction", () => {
   });
 
   it("fails invalid and radical agents by naming the agent SMILES", async () => {
-    for (const agent of ["not-a-smiles", "[CH3]"]) {
+    const tempo = "CC1(C)CCCC(C)(C)N1[O]";
+    const outputs: Record<string, string> = { "not-a-smiles": "bad-agent.svg", "[CH3]": "radical-agent.svg", [tempo]: "tempo-agent.svg" };
+    for (const agent of ["not-a-smiles", "[CH3]", tempo]) {
+      const out = join(outputDirectory, outputs[agent]!);
       const stdout: string[] = [];
       const code = await runReactionCommand(
-        ["--reactant", "CCO", "--agent", agent, "--product", "CC=O", "--out", join(outputDirectory, `${agent === "[CH3]" ? "radical" : "bad"}-agent.svg`)],
+        ["--reactant", "CCO", "--agent", agent, "--product", "CC=O", "--out", out],
         { stdout: (line) => stdout.push(line), stderr: () => undefined }
       );
       expect(code).toBe(1);
       expect(stdout).toHaveLength(1);
-      expect(JSON.parse(stdout[0]!).error).toContain(agent);
+      const line = JSON.parse(stdout[0]!);
+      expect(line.ok).toBe(false);
+      if (agent === "not-a-smiles") expect(line.error).toContain(agent);
+      else {
+        expect(line.error).toBe(`Reaction agent "${agent}" is a radical. ChemDraft cannot yet show a radical above the reaction arrow; ` +
+          "give it as a reactant or product, or name it in the conditions text.");
+      }
+      if (agent === tempo) await expect(readFile(out)).rejects.toMatchObject({ code: "ENOENT" });
     }
   });
 
@@ -484,16 +494,49 @@ describe("chemdraft reaction", () => {
 
   it("fails a radical component without a stack trace and names its SMILES", async () => {
     const stdout: string[] = [];
+    const out = join(outputDirectory, "radical.svg");
     const code = await runReactionCommand(
-      ["--rxn", "[CH3]>>C", "--out", join(outputDirectory, "radical.svg")],
+      ["--rxn", "[CH]>>C", "--out", out],
       { stdout: (line) => stdout.push(line), stderr: () => undefined }
     );
 
     expect(code).toBe(1);
     expect(stdout).toHaveLength(1);
-    expect(JSON.parse(stdout[0]!)).toMatchObject({ ok: false });
-    expect(JSON.parse(stdout[0]!).error).toContain('[CH3]');
-    expect(JSON.parse(stdout[0]!).error).not.toContain("\n    at ");
+    expect(JSON.parse(stdout[0]!)).toMatchObject({
+      ok: false,
+      error: 'Unable to render reaction component SMILES "[CH]": Atom 1 carries 3 radical electrons; ChemDraft can draw at most two unpaired electrons on one atom.'
+    });
+    await expect(readFile(out)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["forward", "retrosynthesis"] as const)("keeps TEMPO and benzyl dots with their %s components", async arrow => {
+    const reactants = ["CC1(C)CCCC(C)(C)N1[O]", "Cc1ccccc1"];
+    const products = ["CC1(C)CCCC(C)(C)N1O", "[CH2]c1ccccc1"];
+    const result = await renderReactionScheme(`${reactants.join(".")}>>${products.join(".")}`, { arrow });
+    const { objects } = result.document.pages[0]!;
+    const molecules = objects.filter(object => object.type === "molecule");
+    const dots = objects.flatMap(object => object.type === "electron-mark" && object.markKind === "radical-dot" ? [object] : []);
+    const inputs = arrow === "forward" ? [...reactants, ...products] : [...products, ...reactants];
+    expect(molecules.map(molecule => molecule.id)).toEqual([
+      "mol_reaction_001", "mol_reaction_002", "mol_reaction_003", "mol_reaction_004"
+    ]);
+    expect(dots).toHaveLength(2);
+    expect(result.svg.match(/data-mark-kind="radical-dot"/g)).toHaveLength(2);
+    for (const [index, molecule] of molecules.entries()) {
+      const smiles = inputs[index]!;
+      expect(await canonicalSmiles(chemicalIdentityMolfile(molecule), "drawn"))
+        .toBe(await canonicalSmiles(smiles, "input"));
+      verifyRadicalMarks(molecule, objects);
+      if (smiles === reactants[0] || smiles === products[1]) {
+        const atom = molecule.atoms.find(atom => atom.markRadicals === 1)!;
+        expect(atom.element).toBe(smiles === reactants[0] ? "O" : "C");
+        expect(dots.find(dot => dot.anchor.objectId === molecule.id)).toMatchObject({
+          id: `${molecule.id}_${atom.id}_radical_1`,
+          anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id },
+          atomAssociation: "explicit"
+        });
+      }
+    }
   });
 
   it("places a plus text object between multiple products", async () => {

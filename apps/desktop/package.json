@@ -1,6 +1,6 @@
 {
   "name": "@chemdraft/desktop",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,6 +17,7 @@
   "dependencies": {
     "@chemdraft/analysis-core": "workspace:*",
     "@chemdraft/art-engine": "workspace:*",
+    "@chemdraft/avogadro3d-adapter": "workspace:*",
     "@chemdraft/cdx-compat": "workspace:*",
     "@chemdraft/chem-core": "workspace:*",
     "@chemdraft/chemistry-adapter": "workspace:*",

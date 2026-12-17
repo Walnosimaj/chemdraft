@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { currentWindowLogicalPosition, monitorPlacementAreaAt, placePopoverWindow } from "./index";
+import {
+  currentWindowLogicalPosition, monitorLogicalWorkAreaAt, monitorPlacementAreaAt, placePopoverWindow,
+  setCurrentWindowLogicalPosition
+} from "./index";
 
 // The native side's measurement of a popover at 200%: 11 px of invisible border before the visible
 // frame, which runs 4 px past the content (top 1, bottom 4), over the window's scale.
@@ -50,4 +53,24 @@ it("reports the tooltip's frame with its outer position and scale only", async (
     .toEqual({ x: 10, y: 20, scale: 2, frame: windowFrame });
   expect(await currentWindowLogicalPosition("outer")).toEqual({ x: 10, y: 20 });
   expect(await currentWindowLogicalPosition("inner", { includeScale: true })).toEqual({ x: 10, y: 20, scale: 2 });
+});
+
+function argsOf(command: string): unknown[] {
+  return invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
+}
+
+it("sends a popover's toolset id with its move, so its owner's scale picks the monitor", async () => {
+  await setCurrentWindowLogicalPosition({ x: 10, y: 20 }, "core.art");
+  await setCurrentWindowLogicalPosition({ x: 10, y: 20 });
+  const moves = argsOf("set_current_window_global_position");
+  expect(moves).toHaveLength(2);
+  expect(moves[0]).toStrictEqual({ x: 10, y: 20, toolsetId: "core.art" });
+  // Without an id the arguments stay as they were: the native side uses the window's own scale.
+  expect(moves[1]).toStrictEqual({ x: 10, y: 20 });
+});
+
+it("sends the toolset id with a work-area query, as the move does", async () => {
+  invoke.mockImplementation(command => command === "monitor_logical_bounds_at" ? area : undefined);
+  expect(await monitorLogicalWorkAreaAt(200, 80, "core.art")).toEqual(area.workArea);
+  expect(argsOf("monitor_logical_bounds_at")).toStrictEqual([{ x: 200, y: 80, toolsetId: "core.art" }]);
 });

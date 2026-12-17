@@ -56,8 +56,10 @@ export async function gatePasteDepiction(
     if (hardPasteDefects(nativeMoleculeLayoutQuality(after, false)) === 0) {
       const indices = new Map(after.atoms.map((atom, i) => [atom.id, i]));
       return { ...result, depiction: {
+        // The repaired layout keeps every radical the depiction carried (marks survive relayout atom by atom).
         atoms: after.atoms.map(atom => ({ element: atom.element, charge: atom.formalCharge,
-          ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }), x: atom.x, y: -atom.y })),
+          ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }),
+          ...((atom.markRadicals ?? 0) > 0 ? { markRadicals: atom.markRadicals } : {}), x: atom.x, y: -atom.y })),
         bonds: after.bonds.map(bond => ({ from: indices.get(bond.fromAtomId)!, to: indices.get(bond.toAtomId)!,
           order: bond.order, ...(bond.stereo === "either" ? { stereo: "either" as const } : {}),
           wedge: bond.display?.bondStyle === "wedge" ? "wedge" : bond.display?.bondStyle === "hashed" ? "hashed"

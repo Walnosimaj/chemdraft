@@ -10,7 +10,8 @@ import {
   createPhase4Document,
   getSelectedMolecule,
   insertNativeMolfileMolecule,
-  insertNativeTemplateMolecule
+  insertNativeTemplateMolecule,
+  nativeRingHotkeyFuseAtBondTarget
 } from "./documentWorkflow";
 
 const openMolfile = readFileSync(new URL(
@@ -78,22 +79,30 @@ describe("desktop bond order changes with E/Z-unspecified stereo", () => {
     expect(ChemDraftDocumentSchema.safeParse(changed).success).toBe(true);
   });
 
-  it("clears stereo when aromatic ring fusion reassigns a shared double bond to single", () => {
+  it("keeps a stereo-marked shared double bond frozen through benzene fusion", () => {
+    // Job pk-b-02, master ruling: a stereo-marked bond is frozen during benzene fusion — it keeps
+    // its order and its marker. Closing the new ring through that double still gives a benzene
+    // (Kekulé naphthalene), so the fusion is performed and shows no status line.
     const seed = insertNativeTemplateMolecule(createPhase4Document(), { x: 300, y: 300 }, "benzene");
     const original = getSelectedMolecule(seed)!;
     const bond = original.bonds.find(candidate => candidate.order === "double")!;
     const document = applyPatches(seed, [{ op: "updateObject", objectId: original.id, changes: {
       bonds: original.bonds.map(candidate => candidate.id === bond.id ? { ...candidate, stereo: "either" as const } : candidate)
     } }]);
-    const changed = applyNativeRingFuseAtBondTarget(document, {
-      objectId: original.id, kind: "bond", bondId: bond.id,
+    const target = {
+      objectId: original.id, kind: "bond" as const, bondId: bond.id,
       fromAtomId: bond.fromAtomId, toAtomId: bond.toAtomId, distanceToPointer: 0
-    }, "benzene");
+    };
+    const result = nativeRingHotkeyFuseAtBondTarget(document, target, "benzene");
+    expect(result.refusal).toBeUndefined();
+    expect(result.fusionWarning).toBeUndefined();
+    const changed = applyNativeRingFuseAtBondTarget(document, target, "benzene");
+    expect(changed).toEqual(result.document);
     const molecule = getSelectedMolecule(changed)!;
     expect(molecule.atoms).toHaveLength(10);
     const shared = molecule.bonds.find(candidate => candidate.id === bond.id)!;
-    expect(shared.order).toBe("single");
-    expect(shared).not.toHaveProperty("stereo");
+    expect(shared.order).toBe("double");
+    expect(shared.stereo).toBe("either");
     expect(ChemDraftDocumentSchema.safeParse(changed).success).toBe(true);
   });
 });

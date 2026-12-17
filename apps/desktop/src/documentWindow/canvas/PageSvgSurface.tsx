@@ -1,8 +1,9 @@
 import { electronMarkInteractionFrames } from "../../electronMarkInteraction";
 import type { ActiveTableCell } from "../../tableCommands";
 import { tableCellElementId } from "@chemdraft/layout-engine";
-import { Fragment, memo, useMemo } from "react";
-import type { DocumentObject, DocumentPage } from "@chemdraft/chem-core";
+import { type CSSProperties, Fragment, memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { type DocumentObject, type DocumentPage, isPictureShown, pictureDisplayLimitNotice } from "@chemdraft/chem-core";
 import {
   type PageSvgElementFragment, type PageSvgRenderPlan, electronMarkHitCatcherAttributes, planTableLayout,
   projectedPlaneSvgTransformForObject
@@ -13,6 +14,7 @@ import type { ObjectMouseEvent, ObjectPointerEvent } from "../types/canvasTypes"
 import type { ObjectTransformPreviewState } from "../types/gestureStateTypes";
 import { GraphicGlyph } from "./GraphicGlyph";
 import { ArtTransformDragPreviewProxy } from "./artTransformDragPreview";
+import { useCanvasPictureDisplay } from "./pictureDisplayLimit";
 import { renderPageSvgFragment, renderStaticPageSvgFragment } from "./pageSvgFragments";
 
 // Object paint does not change on hover. Its handlers use the same stable wrappers as the views.
@@ -26,6 +28,7 @@ function PageSvgSurfaceContent({
   pageWidth,
   plan,
   page,
+  documentPages,
   objectOverlayFragments,
   objectTransformPreview,
   spinningObjectId,
@@ -41,6 +44,12 @@ function PageSvgSurfaceContent({
   pageWidth: number;
   plan: PageSvgRenderPlan;
   page: DocumentPage;
+  /**
+   * Every page of the document, for the display memory limit's count of pictures not shown, which
+   * covers the whole document. `page` stands in for the document page with its id. Without it only
+   * `page` is counted.
+   */
+  documentPages?: readonly DocumentPage[];
   objectOverlayFragments: ReadonlyMap<string, readonly PageSvgElementFragment[]>;
   objectTransformPreview?: ObjectTransformPreviewState;
   /** The id of the molecule being spun in 3D; its drawn structure fades to a faint ghost. */
@@ -76,6 +85,14 @@ function PageSvgSurfaceContent({
     return layers;
   }, [page, objectOverlayFragments]);
   const previewIds = useMemo(() => new Set(objectTransformPreview?.objectIds ?? []), [objectTransformPreview?.objectIds]);
+  // The display memory limit (chem-core's pictureDisplayBudget.ts): pictures are shown in document
+  // order (page order, then drawing order) while their decoded surfaces fit in 1.5 GiB; the rest are
+  // drawn as placeholder boxes. Pictures are known by page id and object id, as object ids are unique
+  // on a page only. Display only: the document, selection, hits, undo, saving and exports never see this.
+  const pictureDisplay = useCanvasPictureDisplay(page, documentPages);
+  const pictureNotice = pictureDisplayLimitNotice(pictureDisplay.skippedCount);
+  const noticeAnchorRef = useRef<HTMLSpanElement>(null);
+  const noticeHost = usePinnedNoticeHost(noticeAnchorRef, pictureNotice !== undefined);
 
   return (
     <>
@@ -129,7 +146,8 @@ function PageSvgSurfaceContent({
                       <g transform={`rotate(${object.rotation} ${object.width / 2} ${object.height / 2})`}>
                         {preview?.artPreviewProxies?.[object.id]
                           ? <ArtTransformDragPreviewProxy proxy={preview.artPreviewProxies[object.id]!} asSvg />
-                          : <GraphicGlyph object={object} definitionPrefix="canvas-" />}
+                          : <GraphicGlyph object={object} definitionPrefix="canvas-"
+                            pictureDisplay={object.graphicKind === "image" && !isPictureShown(pictureDisplay, page.id, object.id) ? "memory-limit" : "shown"} />}
                       </g>
                     </svg>
                   ) : (
@@ -170,9 +188,52 @@ function PageSvgSurfaceContent({
           })}
         </svg>
       ))}
+      {pictureNotice ? (
+        <>
+          {/* Marks where this surface sits in the window, so the notice can be pinned to the canvas viewport. */}
+          <span ref={noticeAnchorRef} hidden data-picture-display-limit-anchor="" />
+          {noticeHost ? createPortal(
+            // One status notice for the document, pinned to the canvas viewport (outside the scrolled and
+            // zoomed page), so it stays in view and at one size while zooming and panning. It takes no
+            // pointer events, so the drawing under it stays reachable.
+            <div className="picture-display-limit-notice" role="status" aria-live="polite"
+              data-picture-display-limit-notice={pictureDisplay.skippedCount} style={PICTURE_NOTICE_STYLE}>
+              {pictureNotice}
+            </div>,
+            noticeHost
+          ) : null}
+        </>
+      ) : null}
     </>
   );
 }
+
+/**
+ * Where the display memory limit's notice goes: the element holding the canvas viewport (the scrolling
+ * `.canvas-region`), so the notice sits over the viewport and does not move with the page; the
+ * surface's own parent when it is drawn outside a canvas (no viewport to pin to).
+ */
+function usePinnedNoticeHost(anchorRef: { readonly current: HTMLElement | null }, active: boolean): HTMLElement | null {
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    if (!active || !anchor) {
+      setHost(null);
+      return;
+    }
+    setHost(anchor.closest<HTMLElement>(".canvas-region")?.parentElement ?? anchor.parentElement);
+  }, [anchorRef, active]);
+  return host;
+}
+
+const PICTURE_NOTICE_STYLE: CSSProperties = {
+  // Over the viewport's bottom right corner, clear of the rulers (top and left), the scroll bars and
+  // the status row along the bottom; with the status row (App.css .status-row), below plugin overlays.
+  position: "absolute", right: 24, bottom: 40, maxWidth: "min(480px, calc(100% - 48px))", boxSizing: "border-box",
+  zIndex: 1000, padding: "6px 10px", border: "1px solid #69757d", borderRadius: 4,
+  background: "rgb(255 255 255 / 94%)", color: "#52616b", font: "12px/1.35 -apple-system, BlinkMacSystemFont, sans-serif",
+  pointerEvents: "none", userSelect: "none"
+};
 
 function objectTransformPreviewSvgTransform(preview: ObjectTransformPreviewState): string {
   const { origin, translateX, translateY, rotationDegrees, scaleX, scaleY } = preview;

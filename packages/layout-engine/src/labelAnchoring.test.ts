@@ -504,6 +504,45 @@ describe("a terminal NH3+ draws N on its atom with its plus clear of the bond", 
     }
   );
 
+  // Review follow-ups on PR #540. The label's halo knocks the bond out half its stroke width beyond the
+  // glyph, so the plus keeps that much more than the bare gap from every stroke's ink.
+  it.each(forms.flatMap(([name, form]) => ([4, 6] as const).map((width) => [name, width, form] as const)))(
+    "%s keeps its plus half a halo width clear of a horizontal %s px bond's ink, not only the bare gap",
+    (_name, width, form) => {
+      const { plan, bondInk } = rendered(ammonium(form, 0, { style: { bondStrokeWidthPx: width } }));
+      const plus = glyphBox(plan, plan.layout.runs[plan.layout.runs.length - 1]!);
+      expect(bondInk).toHaveLength(1);
+      const halo = plan.drawingStyle.atomLabelFontSizePx * 0.3;
+      expect(inkDistance(bondInk[0]!, plus)).toBeGreaterThanOrEqual(halo / 2 - 1e-6);
+    }
+  );
+
+  // A wedge widening toward the ammonium is far wider there than the default bold band the sign cleared.
+  // The molecule's own wedge width is used: a 120 px bond outside a preset draws a 24%-of-bond base.
+  it.each(forms.map(([name, form]) => [name, form] as const))(
+    "%s keeps its plus clear of a wedge widening toward it at the wedge's drawn width",
+    (_name, form) => {
+      const long = 120;
+      const base = ammonium(form, 0, { style: { stylePresetId: "custom-wedge-test", bondLengthPx: long } });
+      const molecule: MoleculeObject = {
+        ...base,
+        atoms: [base.atoms[0]!, { ...base.atoms[1]!, x: 300 + long }],
+        // From the carbon to the ammonium: the narrow end at the carbon, the wide end at the label.
+        bonds: [{ id: "b1", fromAtomId: "c1", toAtomId: "L", order: "single", display: { bondStyle: "wedge" } }]
+      };
+      const fragments = planPageSvgRender({ ...createEmptyDocument({ now: "2026-12-10T00:00:00.000Z" }).pages[0]!, objects: [molecule] })
+        .fragments.flatMap(elementFragments);
+      const wedge = fragments.find((fragment) => fragment.tag === "polygon" && fragment.attrs["data-bond-id"] === "b1")!;
+      const plan = planMoleculeAtomLabels(molecule).find((candidate) => candidate.atom.id === "L")!;
+      expect(plan.label).toBe("H3N+");
+      const plus = glyphBox(plan, plan.layout.runs[plan.layout.runs.length - 1]!);
+      // Sanity: the wedge really is wide at the label, far past the default 4.8 px clearance.
+      const ys = String(wedge.attrs.points).trim().split(/\s+/).map((pair) => Number(pair.split(",")[1]));
+      expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(20);
+      expect(inkDistance(wedge, plus), "plus to wedge ink").toBeGreaterThanOrEqual(0.5);
+    }
+  );
+
   it.each(forms.flatMap(([name, form]) => ([["horizontal", 180], ["upper left", 150]] as const).map(([bondName, degrees]) => [name, bondName, form, degrees] as const)))(
     "%s on the right end of a %s bond keeps NH3+ with N on the atom and H3 outside",
     (_name, _bondName, form, degrees) => {
@@ -512,6 +551,8 @@ describe("a terminal NH3+ draws N on its atom with its plus clear of the bond", 
       const { plan, bondInk } = rendered(molecule);
       expect(plan.label).toBe("NH3+");
       expect(plan.labelAnchor).toEqual({ side: "start", length: 1 });
+      // One ordinary single bond draws exactly one ink segment: a dropped bond must fail, not skip the loop.
+      expect(bondInk).toHaveLength(1);
       expect(plan.layout.runs.map((run) => run.text)).toEqual(["NH", "3", "+"]);
       // N leads its run ("NH"), drawn from the atom outward: glyph by glyph, N, H and 3 read left to right.
       const [nitrogenGlyph, hydrogenGlyph, countGlyph, plusGlyph] = atomLabelGlyphBoxes(plan.layout.runs, plan.drawingStyle);

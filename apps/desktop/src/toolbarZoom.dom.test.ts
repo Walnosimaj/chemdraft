@@ -8,6 +8,8 @@ import { PaletteWindow } from "./PaletteWindow";
 import { createPhase4Document } from "./documentWorkflow";
 import { DocumentZoomControls } from "./toolbars/DocumentZoomControls";
 import { ToolbarWidgetStateContext } from "./toolbars/toolbarWidgets";
+import { PALETTE_TOOLTIP_DOM_EVENT, PaletteControlTooltipContext, TOOLTIP_DELAY_MS, usePaletteTooltipState,
+  type PaletteTooltipDomDetail } from "./toolbars/toolbarTooltip";
 import { DOM_COMMAND_EVENT, TOOLSET_ZOOM_EVENT, broadcastToolsetZoom, listenForToolsetZoom,
   listenForToolsetZoomRequests, requestToolsetZoom } from "./window-manager";
 
@@ -138,6 +140,48 @@ describe("document zoom toolbar", () => {
     expect(invoke.mock.calls).toEqual([["view.zoomIn"], ["view.zoomOut"], ["view.zoomPercent.25"]]);
     await render(0.25); expect(button("Zoom Out").disabled).toBe(true);
     await render(8.5); expect(button("Zoom In").disabled).toBe(true);
+  });
+
+  // #304: the zoom buttons and menu showed the web view's built-in tooltip, in the system style, beside
+  // tools that show ChemDraft's own. Each part now shows ChemDraft's tooltip and relays it to the
+  // floating tooltip window of a native palette, and none has a native title tooltip.
+  it("shows ChemDraft's own tooltip on each part and never a native title tooltip", async () => {
+    vi.useFakeTimers();
+    const relayed: PaletteTooltipDomDetail[] = [];
+    const relay = (event: Event) => relayed.push((event as CustomEvent<PaletteTooltipDomDetail>).detail);
+    window.addEventListener(PALETTE_TOOLTIP_DOM_EVENT, relay);
+    document.body.classList.add("palette-window-body");
+    try {
+      function Harness() {
+        return createElement(PaletteControlTooltipContext.Provider, { value: usePaletteTooltipState() },
+          createElement(ToolbarWidgetStateContext.Provider,
+            { value: { currentZoom: { scale: 1, minZoom: 0.25, maxZoom: 8.5 }, onInvoke: vi.fn() } },
+            createElement(DocumentZoomControls)));
+      }
+      await act(async () => root.render(createElement(Harness)));
+      const controls = container.querySelector<HTMLElement>(".document-zoom-controls")!;
+      expect(controls.querySelectorAll("[title]")).toHaveLength(0);
+      const parts = Array.from(controls.children) as HTMLElement[];
+      const expected: [HTMLElement, HTMLElement, string][] = [
+        [parts[0], button("Zoom Out"), "Zoom Out"],
+        [parts[1], select(), "Document zoom percentage"],
+        [parts[2], button("Zoom In"), "Zoom In"]
+      ];
+      for (const [owner, control, text] of expected) {
+        await act(async () => control.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: document.body })));
+        await act(async () => vi.advanceTimersByTime(TOOLTIP_DELAY_MS));
+        expect(owner.dataset.tooltipVisible).toBe("true");
+        expect(owner.querySelector(".tool-tooltip")?.textContent).toBe(text);
+        expect(relayed.at(-1)).toMatchObject({ visible: true, title: text });
+        await act(async () => control.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body })));
+        expect(owner.dataset.tooltipVisible).toBeUndefined();
+        expect(relayed.at(-1)).toMatchObject({ visible: false });
+      }
+    } finally {
+      window.removeEventListener(PALETTE_TOOLTIP_DOM_EVENT, relay);
+      document.body.classList.remove("palette-window-body");
+      vi.useRealTimers();
+    }
   });
 
   it("zooms Main through all presets without changing the document or undo history", async () => {

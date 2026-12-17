@@ -1,0 +1,4 @@
+{"protocolVersion":2,"requestId":"check-create","sessionId":"sidecar-check","type":"createSession","input":{"molfile":"ethanol\n  ChemDraft\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.5200    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.0300    1.3500    0.1000 O   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  1  0  0  0  0\n  2  3  1  0  0  0  0\nM  END\n","format":"molfile-v2000","atomIdByMolfileIndex":["a1","a2","a3"],"graphSignature":"check","bondSignature":"check"}}
+{"protocolVersion":2,"requestId":"check-ping","sessionId":"sidecar-check","type":"ping"}
+{"protocolVersion":2,"requestId":"check-commit","sessionId":"sidecar-check","type":"commit"}
+{"protocolVersion":2,"requestId":"check-dispose","sessionId":"sidecar-check","type":"dispose"}

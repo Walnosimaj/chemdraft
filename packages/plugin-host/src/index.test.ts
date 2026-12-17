@@ -954,6 +954,8 @@ describe("PluginHost", () => {
       // Pins travel even when there are none, so the embedder's scope checks never grant by bare id.
       writeScopePages: new Map(),
       onCommitted: expect.any(Function),
+      // The host's write admission, for the embedder to check again where it commits.
+      admit: expect.any(Function),
       repeatUnitCleanup: { commandStartDocument, authoredRemovals: new Map() },
       plugin: { id: "org.test.direct-write", name: "Direct Writer", version: "0.0.1" },
       command: { id: "plugin.directWrite.insert", title: "Insert Structure" },
@@ -966,6 +968,27 @@ describe("PluginHost", () => {
       undoLabel: "Direct Writer: Insert Structure"
     });
     expect(host.listProposedPatches()).toHaveLength(0);
+  });
+
+  it("names the plugin once in a direct write's undo label when the command title already carries it", async () => {
+    const applyDocumentPatch = vi.fn(async () => ({ applied: true as const, objectIds: ["mol_001"] }));
+    const host = new PluginHost({ applyDocumentPatch, getActiveDocument: () => createEmptyDocument({ now: timestamp }) });
+    host.registerPlugin({
+      id: "org.test.direct-write", name: "Direct Writer", version: "0.0.1", apiVersion: "^0.1.4",
+      entry: "dist/plugin.js", permissions: ["document.write"],
+      contributes: { commands: [{ id: "plugin.directWrite.insert", title: "Direct Writer: Insert Structure",
+        requiredPermissions: ["document.write"] }] }
+    }, {
+      commandHandlers: {
+        "plugin.directWrite.insert": context => context.documents.applyPatch!({
+          reason: "user supplied chemical name",
+          patch: { op: "addObject", pageId: "page_001", object: moleculeObject() }
+        })
+      }
+    });
+
+    await host.invokeCommand("plugin.directWrite.insert");
+    expect(applyDocumentPatch).toHaveBeenCalledWith(expect.objectContaining({ undoLabel: "Direct Writer: Insert Structure" }));
   });
 
   it("lets a ^0.1.26 command edit its own insertion when the embedder returns the committed document asynchronously and omits onCommitted", async () => {

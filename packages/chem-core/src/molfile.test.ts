@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ensureRdkit, resetRdkitForTesting } from "../../rdkit-adapter/src/conformer";
 import { installRealRdkitModuleLoader } from "../../rdkit-adapter/src/testing";
 import { isDativeBond, isMetalSymbol, UnknownBondOrderError } from "./index";
-import { moleculeToMolfileV2000, moleculeToMolfileV3000 } from "./molfile";
+import { molfileWritableBonds, moleculeToMolfileV2000, moleculeToMolfileV3000 } from "./molfile";
 import type { MoleculeAtom, MoleculeBond, MoleculeObject } from "./schemas";
 import { nativeBondOrderResolution } from "../../layout-engine/src/index";
 import { testMoleculeFromSmiles } from "../../layout-engine/src/testing";
@@ -122,6 +122,31 @@ describe.each([moleculeToMolfileV2000, moleculeToMolfileV3000])("MDL radical cou
       else if (contents.includes("V3000")) expect(contents).toContain(` RAD=${code}`);
       else expect(contents).toContain(`M  RAD  1   1   ${code}`);
     }
+  });
+});
+
+describe("molfileWritableBonds", () => {
+  const atoms: AtomSpec[] = [
+    { id: "a", element: "C", x: 0, y: 0 },
+    { id: "b", element: "C", x: 1, y: 0 },
+  ];
+
+  it("keeps bonds whose two endpoints are in the atom list and drops dangling ones", () => {
+    const mol = molecule(atoms, [
+      { id: "ab", from: "a", to: "b" },
+      { id: "ax", from: "a", to: "gone" },
+      { id: "xb", from: "gone", to: "b" },
+    ]);
+    expect(molfileWritableBonds(mol).map((bond) => bond.id)).toEqual(["ab"]);
+  });
+
+  it("matches the bond count the V2000 writer declares", () => {
+    const mol = molecule(atoms, [
+      { id: "ab", from: "a", to: "b" },
+      { id: "ax", from: "a", to: "gone" },
+    ]);
+    const lines = moleculeToMolfileV2000(mol, { kekuleBondOrders: new Map() }).contents.split("\n");
+    expect(Number(lines[3]!.slice(3, 6))).toBe(molfileWritableBonds(mol).length);
   });
 });
 

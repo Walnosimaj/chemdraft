@@ -34,10 +34,10 @@ describe("document open status", () => {
     expect(formatDocumentOpenDropOutcome([{ displayName: "a.cdxml", status: "Opened a.cdxml as external CDXML subset with 2 warnings" }]))
       .toBe("Opened a.cdxml as external CDXML subset with 2 warnings");
     expect(formatDocumentOpenDropOutcome([
-      { displayName: "/drawings/a.chemdraft", status: "a.chemdraft was already open" },
+      { displayName: "/drawings/a.chemdraft", status: "a.chemdraft is already open" },
       { displayName: "notes.txt", error: "it is not JSON." },
       { displayName: "C:\\Drawings\\c.cdxml" }
-    ])).toBe("a.chemdraft was already open; Opened c.cdxml; Opened 2 of 3 files. Could not open notes.txt: it is not JSON.");
+    ])).toBe("a.chemdraft is already open; Opened c.cdxml; Opened 2 of 3 files. Could not open notes.txt: it is not JSON.");
     expect(formatDocumentOpenDropOutcome([{ displayName: "notes.txt", error: "it is not JSON." }]))
       .toBe("Could not open notes.txt: it is not JSON.");
   });

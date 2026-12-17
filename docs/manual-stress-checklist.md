@@ -414,15 +414,15 @@ through a label expansion, both geometry choices refuse rather than discarding t
 
 ## Interactive 3D availability (macOS, Windows and Linux)
 
-- In a build whose 3D sidecar is a placeholder (a Linux package built without the engine, or a
-  dev build with the `binaries/` placeholder): Interactive 3D Workspace is absent from the
-  Structure menu, from every toolbar (Main and Structure), from Customize Toolbars and the Main
-  toolbar's Customize gallery, and from the palette flyouts. There is no greyed-out copy anywhere,
-  and no empty separator at the end of the Structure menu. Spin 3D is still on its toolbar and works.
-  A saved toolbar layout that holds Interactive 3D keeps it: in a build with a real sidecar the
-  button is back in the same spot.
-- In a build with a real sidecar, Interactive 3D shows in the Structure menu and on its toolbar,
-  enabled, and opens on a selected molecule.
+- In an aarch64 Linux build (the one target that leaves Interactive 3D out): Interactive 3D
+  Workspace is absent from the Structure menu, from every toolbar (Main and Structure), from
+  Customize Toolbars and the Main toolbar's Customize gallery, and from the palette flyouts. There
+  is no greyed-out copy anywhere, and no empty separator at the end of the Structure menu. Spin 3D
+  is still on its toolbar and works. A saved toolbar layout that holds Interactive 3D keeps it: in
+  any other build the button is back in the same spot.
+- In every other build (macOS, Windows, x86_64 Linux), Interactive 3D runs on the built-in
+  WebAssembly module: it shows in the Structure menu and on its toolbar, enabled, and opens on a
+  selected molecule.
 
 ## Spin 3D (macOS and Windows)
 
@@ -505,6 +505,8 @@ manual Check works. Re-enable it and verify the daily limit. Repeat offline: aut
 produce logs without alerts or status errors, do not advance the successful-check timestamp, and a
 manual Check still reports failures. Also launch without official plugins and use the web preview:
 neither makes an automatic request. Include a long-running session across the daily interval.
+
+- **Plugin Manager, plugin that cannot load (macOS and Windows):** launch with an installed plugin that cannot load (for example one that needs a newer plugin API): Plugin Manager lists it with **Could not load:** and the reason, and no toggle; **Uninstall** removes it, a bundled plugin with the same id stays enabled, and the same id then installs again.
 
 ## Plugin 3D chemistry (macOS and Windows)
 
@@ -1002,7 +1004,8 @@ and macOS glyphs versus Windows key names (check all of these on both platforms)
 hashed, dashed, and wedge bonds showing no line through the hashes.
 
 On macOS and Windows, type OMe on all six atoms of benzene/cyclohexane, exercise nickname hotkeys and text conversion, then Enter/Tab/click-away/tool-change/Escape and Undo/Redo: check restored ring carbons, preview/commit placement, new-atom selection, valence guards, and specific status messages.
-Save with an OMe draft open (the saved file has the attachment; the editor stays open), retype a ring SCN to its starting text (no split or Undo entry), place Text during an open OMe edit (Undo removes text, then the attachment), and Escape after another atom was recoloured (the recolour remains).
+Save with an OMe draft open (the saved file has the attachment; the editor stays open), retype a ring SCN to its starting text (no split or Undo entry), place Text during an open OMe edit (Undo removes text, then the attachment), and accept a plugin proposal recolouring another atom during an open OMe edit (refused: the status reads "<plugin name>: finish or cancel the label you are typing, then try again.", the drawing is unchanged and the proposal stays pending; press Escape and accept it again: the recolour lands as one Undo step).
+Escape after another atom was recolored during an open OMe edit: the recolor remains.
 
 Cold launch on Windows: launch and quit ChemDraft ten times in a row, with its palettes open (on a busy
 machine as well as an idle one); no "ChemDraft ran into an error" dialog appears at launch, and tool
@@ -2051,9 +2054,18 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
 - 1280-wide screen: set the display to 1280x800 and relaunch. The Main toolbar keeps its natural
   width (two rows of tools, about 1400 px with the zoom widget), stays where it was saved and runs
   off the right edge of the screen. It is not shrunk, does not wrap and shows no scrollbar. Drag it
-  left by its grip column until the last tool is on screen: it stays where it was dropped, and is still
-  there after Shift+Ctrl+S then Esc and after quitting and relaunching. At 1680x1050 the Main
-  toolbar also keeps its full width and saved position.
+  left, from a blank spot between its tools (its grip column cannot pass the screen's left edge with
+  the pointer), until the last tool is on screen and its grip column is off the left edge: it stays
+  where it was dropped, and is still there after Shift+Ctrl+S then Esc, after Ctrl+O then Esc,
+  after closing and reopening it from View ▸ Toolbars, and after quitting and relaunching (at
+  launch it may show at the left edge for a moment before its content fit puts it back). Its last
+  tools are clickable there. At 1680x1050 the Main toolbar also keeps its full width and saved
+  position.
+- Toolbar wider than the screen, lost (Linux): with Main wider than the screen as above, drag it
+  left from a blank spot near its right end until only a sliver of it is left on screen (less than
+  about 256 px; 512 px at 200%), or so that its top edge is above the screen, then press
+  Shift+Ctrl+S and Esc. It comes back on screen at the work area's left edge. Left with a wider
+  stretch on screen, it stays, and that stretch always has a blank spot to drag it from.
 - 1024-wide screen and 150% scale: set the display to 1024x768, relaunch, and repeat at
   1920x1080 with 150% scaling (and on a 1366x768 laptop at 100%). Each time the Main toolbar
   shows both rows at full width with no horizontal or vertical scrollbar and runs off the right
@@ -2078,10 +2090,11 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
   before (toolbar-state.json still holds that frame throughout). Repeat, but this time drag it a
   little while at 1024x768: back at 1680x1050 it stays where you dropped it. The same holds for
   the Main toolbar on Linux: at 1024 it keeps its natural width and stays at its saved spot while
-  at least 48 px of its top edge is still on the screen; only a Main saved farther right than that is
-  moved, to the work area's left edge (running off the right edge). Back at 1680 it returns to its
-  saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open at their 1680
-  positions, not the squeezed ones.
+  its grip column is on the screen or, being wider than the screen, while at least about 256 px of
+  it (512 px at 200%) are on the screen with its top row inside the work area; only a Main saved
+  farther off than that is moved, to the work area's left edge (running off the right edge). Back at
+  1680 it returns to its saved position. Quit at 1024x768 and relaunch at 1680x1050: palettes open
+  at their 1680 positions, not the squeezed ones.
 - Document menu bar stays clickable (Linux and Windows; macOS has the global menu bar and is
   unchanged): start from a fresh profile (delete toolbar-state.json) so every palette takes its
   first-ever position. With the document window unmaximized at its default size, the Main toolbar
@@ -2094,7 +2107,7 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
 ## Linux Interactive 3D (1.2.2)
 
 Run under KDE Plasma (Wayland session, so the app uses XWayland) from a terminal, with
-`CHEMDRAFT_ENGINE3D_LOG=1` set, using the x86_64 package that bundles the real sidecar.
+`CHEMDRAFT_ENGINE3D_LOG=1` set, using the x86_64 package.
 
 - Paste `CCO` (ethanol), select it and open Interactive 3D from the Main toolbar's 3D button and
   again from Structure ▸ Interactive 3D Workspace…. The status line reads "Drag empty space to
@@ -2109,7 +2122,7 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) from a terminal
   reached the 3D view; `rotate ended after 0 moves` means no pointer moves arrived during the drag.
 - Drag an atom: while dragging, the status reads "Pulling the atom · release to let the structure
   settle" and the atom follows the cursor; after release it reads the instructions again. stderr
-  shows `press … pull atom …`, then the sidecar lines `-> beginDrag`, `-> updateDrag`,
+  shows `press … pull atom …`, then the engine lines `-> beginDrag`, `-> updateDrag`,
   `<- event coordinatesChanged reason=drag`, `-> endDrag` and
   `<- event coordinatesChanged reason=settle`, each answered by `<- response ok`.
 - Arrow keys and typing a number (for example "90" then Enter) with the canvas focused do not
@@ -2204,7 +2217,7 @@ lossy and a lossless WebP, an SVG with gradients and `<use href="#id">`, a BMP, 
 - Mixed sizes: drop a page-sized picture together with two small ones. The large one shrinks into
   the margin box, keeping its margin on every side, and the small ones sit at their own cascaded
   positions above it, starting from its top-left corner. Then, on an 800 × 600 page, drop three
-  pictures 160 × 960, 320 × 960 and 1200 × 960 together near the right edge: they shrink to 80, 160
+  pictures 160 × 960, 320 × 960 and 1200 × 960 together at (660, 300), near the right edge: they shrink to 80, 160
   and 600 wide, 480 high, and each can be clicked on its own (the 600 wide one is painted at the
   back, the 160 above it, the 80 on top). Drop the same three near the bottom-right corner: each
   can still be clicked on its own. After every drop all the pictures are selected, in the order
@@ -2369,6 +2382,37 @@ back to the window's left margin with no gap. Shrink the window to its narrowest
 in an ellipsis inside the window, still right of the ruler and never over the top ruler. With no
 status, no empty chip shows. Check on Windows and both macOS builds, at 100% and 150% display scale.
 
+Long status (macOS and Windows, 1.2.5): a long plugin refusal in the status bar (Mark Connection Points on a carboxylic-acid carbon; Crystal Builder's allene stereo refusal) is readable in full up to three lines, wrapping upward without moving the canvas, then ends in an ellipsis with the full text in its tooltip; a short status is still one line.
+With a long refusal showing, at inner widths 1187, 1387 and 1652 px, the warnings button stays still on hover and on press and opens the list above the whole message; then move the pointer off the button, and the message stays fully visible below the open list.
+
+Long status with a panel open (macOS and Windows, 1.2.5): with that long status showing, open the warnings list (open a file with warnings, click the count): in the web build the status stays one line, ending in an ellipsis, and nothing overlaps — the list does not cover the status, and the warnings count, the modifier hint and the build stamp stay in the row, not under the list. On desktop the list is its own window above the message. The same with the proposals badge, an analyzer notice or the recognition progress card showing. Close the list: in the web build the status wraps again. In a wide window a medium status that fits the row is one line, and the 3D workspace status is one line.
+
+## Large structures and the chemistry engine (macOS and Windows, 1.2.5)
+
+Run these in one session, in this order, without relaunching: the point is that one large structure
+never breaks the next one. Time each step. Throughout, no status, window or warning may contain
+"WebAssembly", "call_indirect", "out of bounds", "table index" or "[object"; an engine problem reads
+as a plain sentence such as "The chemistry engine stopped working on this structure and was
+restarted. Nothing was changed."
+
+1. Note how long the first Validate (step 2) takes to start: that is the engine load time.
+2. Draw or open the 13 × 10 fused saturated carbon sheet (306 carbons) and choose Validate Selected
+   Structure. It returns within a few seconds and the Validation Result shows Valid, C306H354 and its
+   masses; it never says "Invalid".
+3. The same with the 14 × 10 sheet (328 carbons): it returns within a few seconds, with no freeze.
+4. Select toluene and Validate: the window shows toluene (C7H8), not the sheet's formula or masses.
+5. Paste the SMILES of a 3,001-carbon chain (`C` typed 3,001 times), then select benzene and
+   Validate: benzene validates (C6H6).
+6. With the 306-carbon sheet selected, Edit > Copy As > SMILES, then InChI, then InChI Key: each
+   copies, or says in one plain sentence why it cannot.
+7. Open the Molecular Inspector on the sheet, then select caffeine: the Inspector shows caffeine
+   (C8H10N4O2).
+8. Select caffeine, open Interactive 3D, tug an atom and click outside to flatten: it accepts. Then
+   Clean Up a drawn chiral molecule (L-alanine with its wedge): the wedge and its stereocenter stay.
+9. If a Validate does fail with an engine message, the Validation Result window says "Not checked"
+   with that sentence, shows no formula or masses, the tab is not marked changed, and Edit > Undo has
+   no new step. The next Validate on another structure works.
+
 ## Typed element symbols become atoms (macOS and Windows, 1.2.3)
 
 Beside a drawn ligand, take the Text tool, click empty canvas, type `Zn`, click away: it becomes a
@@ -2382,6 +2426,16 @@ finished with Esc stays text. Open a saved document holding a text `Zn`, paste a
 import a CDXML with a `Zn` caption: none of them turns into an atom, even after opening it for
 editing and clicking away unchanged. Check on Windows and both macOS builds.
 
+Take the Text tool, click empty canvas, type `OH-`, click away: an OH− ion appears, selected, and the
+status reads "Made OH- ion; Undo restores the text". One Undo ("Undid Convert Text to Ion") brings
+back the text box `OH-` in the same place and size; Redo makes the ion again. Repeat with `NH4+`,
+then with the 4 made subscript and the + superscript from the Text toolbar: an NH4+ ion each time.
+`OH- ion`, `OH NH4+`, `OH` and `Me` stay text, and `Zn2+` still becomes a naked atom that one Undo
+removes entirely. Paste the text `OH-` and open a saved document holding a text `OH-`: both stay
+text. Check on Windows and both macOS builds.
+
+Known limitation: an ion typed in a box made with a non-default Text tool style stays text.
+
 ## Relabelling an atom with an element and its charge (macOS and Windows, 1.2.3)
 
 Draw a short chain. With the Text tool, click its end carbon and type `Zn2+` key by key, then
@@ -2392,11 +2446,17 @@ carbon with no charge; Redo brings the zinc back. Repeat with `Zn+2`, `Fe3+`, `C
 text gives typed in empty canvas. Relabel an N to `N+`: nitrogen with charge +1. Type `Zn2+` on a
 carbon and press Esc: the carbon and its zero charge come back, with nothing to undo. Type `Zn2+`,
 delete back to `Zn`, Enter: zinc with no charge. On an N+ (from `C[N+](C)(C)C`), type `O`: O keeps
-the +1, as before. `NH4+`, `OH-`, `Xx2+` and lower-case `zn2+` behave as they did before this change.
+the +1, as before. `Xx2+` and lower-case `zn2+` behave as they did before this change.
 Finish a Text-tool box reading `Zn2+` on an existing atom: that atom becomes Zn2+, and the box goes.
 A document saved before this change with an atom whose element reads `Zn2+` opens unchanged, and
 clicking that atom with the Text tool, then Esc or Enter with nothing typed, leaves it unchanged;
 typing `Zn2+` there makes it zinc with charge +2. Check on Windows and both macOS builds.
+
+On an O− (paste `CC[O-]` as SMILES), type `NH3+` with the Text tool and press Enter: the label reads
+`NH3+` (`H3N+` when the bond comes from the right, N on the atom, the + clear of the bond), with no −
+and no badge; one Undo gives the O− back. Type `NH4+` and `OH-` on a chain end: that group with that
+charge. Type `OH` on the O−: a neutral OH, and the status line reads "Relabeled OH: charge -1
+removed". `OMe-` stays text with its badge. Check on Windows and both macOS builds.
 
 ## Held gestures and previews (macOS, Windows and Linux, 1.2.4)
 
@@ -2546,9 +2606,11 @@ exactly once.
 A write that arrives while an editing gesture is held (the gestures the steps below use: a move,
 resize, rotate, a bond or freehand stroke being drawn), or while a typed rotate or stretch box is
 open, waits until it ends and then lands as its own Undo step on top. A held marquee or lasso does
-not block writes: the write may land before the release. Inline text and atom-label editors do not
-make it wait. If a provider replies before the gesture starts, retry the timing. If a required
-plugin or account is unavailable, record the affected steps as not run and give the reason.
+not block writes: the write may land before the release. An inline text editor does not make it
+wait. An open atom-label editor neither makes it wait nor lets it land: the write is refused at once
+and changes nothing (see the atom-label step below). If a provider replies before the gesture
+starts, retry the timing. If a required plugin or account is unavailable, record the affected steps
+as not run and give the reason.
 
 - ChemDraft Assistant (set up as in "ChemDraft Assistant tools" above): send "draw aspirin" and,
   before the reply draws, press on another molecule and hold the drag until the request has had
@@ -2563,10 +2625,18 @@ plugin or account is unavailable, record the affected steps as not run and give 
 - Typed entry: send the assistant request, then open Rotate molecule on another molecule and type
   30 before the reply draws. The drawing waits. Press Enter: the rotation is one Undo step and the
   drawing a second one on top. Repeat ending with Escape: only the drawing is in Undo.
-- Inline editor, **Record**: send the request, then double-click a text box and type three letters
-  (or type half an atom label) before the reply draws. Whatever the result, the typed letters are
-  never lost or doubled, the insertion is exactly one Undo step, and the editor either stays open
-  with its text or is committed once.
+- Inline text editor, **Record**: send the request, then double-click a text box and type three
+  letters before the reply draws. Whatever the result, the typed letters are never lost or doubled,
+  the insertion is exactly one Undo step, and the editor either stays open with its text or is
+  committed once.
+- Atom-label editor, **Record**: send the request, then click an atom with the Text tool and type
+  half a label (NH3 on the way to NH3+) before the reply draws. The write does not wait for the
+  label: it is refused, and the status line reads "Assistant: finish or cancel the label you are
+  typing, then try again." (for a plugin, its name in place of "Assistant"). The drawing, Undo and
+  the selection do not change, and the label editor stays open with its text. Also when the reply
+  had begun to draw before you clicked the atom: the same message, never "The drawing changed" or
+  a verification error, and no question about enlarging the page. Finish with Enter or Escape and
+  send the request again: it lands as one Undo step on top of the label.
 - Tab switch while a write waits, **Record**: send the request, hold a drag in tab A and press
   Ctrl+Tab before the reply. The held gesture ends as in "Tab switch during a held gesture". The
   drawing lands only in A, the tab the request started in, or nowhere; B never changes.

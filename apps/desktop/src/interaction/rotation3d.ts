@@ -1,5 +1,5 @@
 /**
- * Phase 3 — pure trackball rotation math for the 3D spin tool.
+ * Phase 3 — pure rotation math for the 3D spin tool.
  *
  * Sibling to `camera.ts`: pure, dependency-free (no DOM, no React, no document),
  * fully unit-tested. It is the math the Phase 4 in-canvas spin will drive — turning
@@ -157,6 +157,45 @@ export function projectPoint(m: ViewMatrix, p: Vec3): Vec3 {
   const rw = m[12] * x + m[13] * y + m[14] * z + m[15];
   const w = Math.abs(rw) < EPS ? 1 : rw;
   return [rx / w, ry / w, rz / w];
+}
+
+// ---------------------------------------------------------------------------
+// Pointer drags
+// ---------------------------------------------------------------------------
+
+export const SPIN_DRAG_RADIANS_PER_CSS_PX = Math.PI / 2 / 300;
+export const SPIN_ROLL_CENTER_DEADZONE_CSS_PX = 4;
+
+/** Rotate about the screen-plane axis perpendicular to the pointer delta. */
+export function applyGainDrag(current: Quaternion, from: ScreenPoint, to: ScreenPoint): Quaternion {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance < EPS) return quatNormalize(current);
+  const drag = quatFromAxisAngle([dy, dx, 0], distance * SPIN_DRAG_RADIANS_PER_CSS_PX);
+  return quatNormalize(quatMultiply(drag, current));
+}
+
+/** The screen-plane roll through the pointer's swept angle around `center`. */
+export function rollRotation(from: ScreenPoint, to: ScreenPoint, center: ScreenPoint): Quaternion {
+  const fromX = from.x - center.x;
+  const fromY = from.y - center.y;
+  const toX = to.x - center.x;
+  const toY = to.y - center.y;
+  if (Math.hypot(fromX, fromY) < SPIN_ROLL_CENTER_DEADZONE_CSS_PX ||
+      Math.hypot(toX, toY) < SPIN_ROLL_CENTER_DEADZONE_CSS_PX) return quatIdentity();
+  const swept = Math.atan2(toY, toX) - Math.atan2(fromY, fromX);
+  const wrapped = Math.atan2(Math.sin(swept), Math.cos(swept));
+  return quatFromAxisAngle([0, 0, 1], -wrapped);
+}
+
+export function applyRollDrag(
+  current: Quaternion,
+  from: ScreenPoint,
+  to: ScreenPoint,
+  center: ScreenPoint
+): Quaternion {
+  return quatNormalize(quatMultiply(rollRotation(from, to, center), current));
 }
 
 // ---------------------------------------------------------------------------

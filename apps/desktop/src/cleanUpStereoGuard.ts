@@ -1,8 +1,9 @@
-import type { MoleculeObject } from "@chemdraft/chem-core";
+import { molfileWritableBonds, type MoleculeObject } from "@chemdraft/chem-core";
 import {
   expandNativeMoleculeLabelGroups, moleculeSmiles, nativeMoleculeUnspellableLabels, nativeSingleBondGraphMetadata,
   type ComputeStructureIdentifiers
 } from "@chemdraft/document-workflow-core";
+import { errorStatusText, isTransientEngineFailure, withoutRawEngineWording } from "./engineFailureStatus";
 
 /**
  * Clean Up's stereo guard (AGENTS.md section 7: Clean Up moves coordinates only).
@@ -52,9 +53,15 @@ export interface CleanUpStereoReading {
   molblock: string;
 }
 
-export type CleanUpStereoReadResult = { ok: true; reading: CleanUpStereoReading } | { ok: false; detail: string };
+export type CleanUpStereoReadResult = { ok: true; reading: CleanUpStereoReading } |
+  { ok: false; detail: string; /** The engine failed during the read; the reading says nothing about the structure. */
+    engineFailure?: true };
 /** Reads one structure's stereo as Copy As SMILES exports it. Never throws. */
 export type CleanUpStereoReader = (molecule: MoleculeObject) => Promise<CleanUpStereoReadResult>;
+
+/** The status detail for a structure whose reading failed because the chemistry engine failed. */
+export const CLEAN_UP_STEREO_ENGINE_FAILED =
+  "the chemistry engine stopped while checking it and was restarted; run Clean Up again";
 
 /** The status detail for a structure whose stereo reader could not be loaded at all. */
 export const CLEAN_UP_STEREO_READER_UNAVAILABLE =
@@ -88,7 +95,8 @@ interface RdkitStereoJson {
 /**
  * The reader for `compute` (RDKit's `computeStructureIdentifiers`, what Copy As SMILES uses) and
  * `parse` (RDKit's JSON for the very molblock the export handed it, parsed the same way: explicit
- * hydrogens kept). Results are cached per molecule object.
+ * hydrogens kept). Results are cached per molecule object, except a reading that failed because the
+ * engine failed: the engine replaces itself, so the next Clean Up reads the molecule again.
  */
 export function createCleanUpStereoReader(
   compute: ComputeStructureIdentifiers, parse: (molblock: string) => string | undefined
@@ -97,8 +105,12 @@ export function createCleanUpStereoReader(
   return molecule => {
     let result = cache.get(molecule);
     if (!result) {
-      result = readCleanUpStereo(molecule, compute, parse);
-      cache.set(molecule, result);
+      const reading = readCleanUpStereo(molecule, compute, parse);
+      result = reading;
+      cache.set(molecule, reading);
+      void reading.then(read => {
+        if (!read.ok && read.engineFailure && cache.get(molecule) === reading) cache.delete(molecule);
+      });
     }
     return result;
   };
@@ -109,8 +121,12 @@ async function readCleanUpStereo(
 ): Promise<CleanUpStereoReadResult> {
   const warnings: Parameters<typeof moleculeSmiles>[2] = [];
   let readError: string | undefined;
+  // An engine failure anywhere in the read, even one the export caught and fell back from.
+  let engineFailed = false;
+  const noteEngineFailure = (error: unknown) => { if (isTransientEngineFailure(error)) engineFailed = true; };
+  const engineFailure: CleanUpStereoReadResult = { ok: false, detail: CLEAN_UP_STEREO_ENGINE_FAILED, engineFailure: true };
   const unreadable = (reason = readError ?? warnings.find(warning => warning.code === "export.invalid_structure")?.message
-    ?? "RDKit returned no usable structure"): CleanUpStereoReadResult => {
+    ?? "RDKit returned no usable structure", overflow?: string): CleanUpStereoReadResult => {
     const bond = molecule.bonds.find(bond => bond.order === "unknown");
     if (bond) {
       const name = (id: string) => {
@@ -119,7 +135,9 @@ async function readCleanUpStereo(
       };
       reason = `unknown-order bond ${name(bond.fromAtomId)}-${name(bond.toAtomId)}`;
     }
-    return { ok: false, detail: `the structure checker couldn't read this molecule (${reason.replace(/\.$/, "")})` };
+    if (engineFailed) return engineFailure;
+    if (overflow && !bond) return { ok: false, detail: overflow };
+    return { ok: false, detail: `the structure checker couldn't read this molecule (${withoutRawEngineWording(reason).replace(/\.$/, "")})` };
   };
   try {
     // The export records the molblock it handed RDKit and the SMILES RDKit wrote for it. Only that
@@ -127,7 +145,8 @@ async function readCleanUpStereo(
     let molblock: string | undefined, engineSmiles: string | undefined;
     const recorded: ComputeStructureIdentifiers = async (input, options) => {
       const identifiers = await compute(input, options).catch(error => {
-        readError = error instanceof Error ? error.message : String(error);
+        noteEngineFailure(error);
+        readError = errorStatusText(error);
         throw error;
       });
       molblock = input;
@@ -139,8 +158,14 @@ async function readCleanUpStereo(
       // The SMILES fallback may hide a V2000 writer failure before RDKit receives a molblock.
       if (!molblock && !readError) {
         const expanded = expandNativeMoleculeLabelGroups(molecule).molecule;
-        if (expanded.atoms.length > 999) return unreadable("more than 999 atoms in the V2000 export");
-        if (expanded.bonds.length > 999) return unreadable("more than 999 bonds in the V2000 export");
+        // The bonds the V2000 writer counts: the writer's own rule, shared through chem-core.
+        const writableBonds = (m: MoleculeObject) => molfileWritableBonds(m).length;
+        const over = (what: "atoms" | "bonds", count: number, drawnCount: number) =>
+          `the structure checker reads at most 999 ${what}, and this molecule has ${count.toLocaleString("en-US")}` +
+          (count !== drawnCount ? " with its abbreviations expanded" : "");
+        const bondCount = writableBonds(expanded);
+        if (expanded.atoms.length > 999) return unreadable(undefined, over("atoms", expanded.atoms.length, molecule.atoms.length));
+        if (bondCount > 999) return unreadable(undefined, over("bonds", bondCount, writableBonds(molecule)));
       }
       return unreadable();
     }
@@ -164,7 +189,8 @@ async function readCleanUpStereo(
     }
     return { ok: true, reading: { smiles, centers, doubleBonds, atomNames: exportAtomNames(molecule, graph.atoms.length), molblock } };
   } catch (error) {
-    return unreadable(error instanceof Error ? error.message : String(error));
+    noteEngineFailure(error);
+    return unreadable(errorStatusText(error));
   }
 }
 
@@ -252,7 +278,7 @@ export function cleanUpNativeIdentityRefusal(before: MoleculeObject, after: Mole
     if (atom.id !== next.id || atom.element !== next.element || atom.formalCharge !== next.formalCharge ||
       atom.isotope !== next.isotope || (atom.markRadicals ?? 0) !== (next.markRadicals ?? 0) ||
       atom.hydrogenCount !== next.hydrogenCount || atom.labelLiteral !== next.labelLiteral ||
-      atom.schemeAbbreviation !== next.schemeAbbreviation || atom.labelBondSide?.side !== next.labelBondSide?.side ||
+      (atom.labelAsGroup ?? false) !== (next.labelAsGroup ?? false) || atom.schemeAbbreviation !== next.schemeAbbreviation || atom.labelBondSide?.side !== next.labelBondSide?.side ||
       atom.labelBondSide?.atomId !== next.labelBondSide?.atomId) {
       return `it would change atom ${atom.element}${i + 1} (${atom.id}) in the unreadable drawing`;
     }
@@ -395,7 +421,9 @@ export function cleanUpSkipStatus(skipped: readonly CleanUpSkip[], molecules: re
   if (unique.length === 0) return undefined;
   const loadFailure = loadError ? `the structure checker couldn't load (${loadError})` : CLEAN_UP_STEREO_READER_UNAVAILABLE;
   if (unique.every(entry => entry.detail === CLEAN_UP_STEREO_READER_UNAVAILABLE)) {
-    return `Clean Up skipped the selected structures: ${loadFailure}.`;
+    return unique.length === 1
+      ? `Clean Up skipped this structure: ${loadFailure}.`
+      : `Clean Up skipped ${unique.length} structures: ${loadFailure}.`;
   }
   const names = cleanUpStructureNames(molecules);
   const sentences = unique.slice(0, CLEAN_UP_SKIPS_NAMED)
@@ -434,7 +462,7 @@ export async function loadCleanUpStereoReader(onLoadError?: (message: string) =>
       }
     });
   } catch (error) {
-    onLoadError?.(error instanceof Error ? error.message : String(error));
+    onLoadError?.(errorStatusText(error));
     return undefined;
   }
 }

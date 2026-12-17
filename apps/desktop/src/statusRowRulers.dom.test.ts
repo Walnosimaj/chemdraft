@@ -131,10 +131,12 @@ describe("status row and the rulers", () => {
     const row = await render({ rulers: true, platform, width: 360 });
     const verticalRuler = container!.querySelector<HTMLElement>(".ruler-left");
     expect(statusLeftEdge(row)).toBeGreaterThanOrEqual(px(verticalRuler!.style.width));
-    // The row ends inside the window and its text shrinks to an ellipsis rather than running on.
+    // The row ends inside the window and its text shrinks rather than running on: the hint to an
+    // ellipsis, the status by wrapping to at most three lines, then an ellipsis.
     expect(cssRule(".status-row")).toMatch(/right: 8px;/);
     expect(cssRule(".status-row-main")).toMatch(/min-width: 0;/);
     expect(cssRule(".status-message,\n.status-modifier-hint")).toMatch(/min-width: 0;.*overflow: hidden;.*text-overflow: ellipsis;.*white-space: nowrap;/);
+    expect(cssRule(".status-message")).toMatch(/-webkit-line-clamp: 3;.*white-space: normal;/);
   });
 
   it("gives every status text a background of the window chrome, so it reads over the page", () => {

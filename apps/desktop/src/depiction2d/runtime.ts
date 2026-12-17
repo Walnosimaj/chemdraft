@@ -3,7 +3,7 @@ import { loadDepictionEngines, type DepictionEngineAvailability } from "@chemdra
 import { registerRdkitWasmLoader } from "../rdkitWasmLoader";
 import { depictInWorker, type PasteDepiction } from "./depict";
 
-type DepictionRequest = { id: number; smiles: string; standardOnly?: boolean };
+type DepictionRequest = { id: number; smiles: string; standardOnly?: boolean; radicals?: "verified" };
 
 /** Install the listener during entry evaluation, before any asynchronous engine loading. */
 export function startDepictionWorker(): void {
@@ -21,10 +21,10 @@ export function startDepictionWorker(): void {
     try {
       let request: DepictionRequest | undefined;
       while ((request = queue.shift())) {
-        const { id, smiles, standardOnly } = request;
+        const { id, smiles, standardOnly, radicals } = request;
         try {
           const result = await depictInWorker(smiles, generateSmiles2DMolfile,
-            (standard) => scope.postMessage({ id, stage: "standard", result: standard }), { standardOnly, ...engines });
+            (standard) => scope.postMessage({ id, stage: "standard", result: standard }), { standardOnly, ...(radicals === "verified" ? { radicals } : {}), ...engines });
           scope.postMessage({ id, stage: "result", result });
         } catch (error) {
           scope.postMessage({ id, stage: "error", message: error instanceof Error ? error.message : String(error),

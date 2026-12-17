@@ -19,7 +19,8 @@ import { runAnalyzeCommand } from "../../chemdraft-cli/src/commands/analyze";
 import { runDocumentCommand } from "../../chemdraft-cli/src/commands/document";
 import { runRenderDocumentCommand } from "../../chemdraft-cli/src/commands/renderDocument";
 import { MAX_DOCUMENT_BYTES } from "../../chemdraft-cli/src/documentInput";
-import { runExportCommand } from "../../chemdraft-cli/src/commands/export";
+import { runExportCommand, type ExportCommandOptions } from "../../chemdraft-cli/src/commands/export";
+import { loadStyleReference, resolveStyleReference, type LoadedStyleReference } from "../../chemdraft-cli/src/styleReference";
 import { runGridCommand } from "../../chemdraft-cli/src/commands/grid";
 import { runNameCommand } from "../../chemdraft-cli/src/commands/name";
 import { runNmrCommand } from "../../chemdraft-cli/src/commands/nmr";
@@ -31,6 +32,7 @@ import type { CliExitCode, CliIo, JsonLineResult } from "../../chemdraft-cli/src
 import { FigureStyles } from "../../chemdraft-cli/src/figureStyle";
 
 export type CliCommand = (argv: readonly string[], io: CliIo) => Promise<CliExitCode>;
+export type ExportCliCommand = (argv: readonly string[], io: CliIo, options?: ExportCommandOptions) => Promise<CliExitCode>;
 type OutputFileKind = "image" | "text" | "resource";
 type OutputFile = { path: string; kind: OutputFileKind };
 
@@ -55,6 +57,8 @@ export interface ChemDraftMcpDependencies {
   writeFile?: typeof writeFile;
   now?: () => number;
   tempDirectory?: () => string;
+  /** The server's environment, read for CHEMDRAFT_CDXML_STYLE_REFERENCE; process.env by default. */
+  env?: NodeJS.ProcessEnv;
   commands?: Partial<ChemDraftMcpCommands>;
 }
 
@@ -62,7 +66,7 @@ export interface ChemDraftMcpCommands {
   document: CliCommand;
   renderDocument: CliCommand;
   analyze: CliCommand;
-  export: CliCommand;
+  export: ExportCliCommand;
   grid: CliCommand;
   name: CliCommand;
   nmr: CliCommand;
@@ -96,6 +100,7 @@ const defaultDependencies: Omit<Required<ChemDraftMcpDependencies>, "commands"> 
   writeFile,
   now: Date.now,
   tempDirectory: tmpdir,
+  env: process.env,
   commands: {
     document: runDocumentCommand,
     renderDocument: runRenderDocumentCommand,
@@ -339,8 +344,13 @@ function exportFiles(result: Record<string, unknown>, format: string): OutputFil
   return [{ path, kind: format === "pdf" ? "resource" : "text" }];
 }
 
-const chemistryHonesty = "Radicals are refused rather than silently changed; " +
-  "isotope labels and their positions are preserved.";
+/** Without RDKit's reading nothing can check a radical, so any '[' or '|' in the SMILES is refused. */
+const rdkitOutageRule = "When RDKit has not read a SMILES (it is unavailable, failed to load, or cannot parse it), any '[' or '|' anywhere in the SMILES is refused, naming the first one and its character position, because its radicals cannot be checked; only SMILES with neither may then use the OpenChemLib fallback.";
+const chemistryHonesty = `Radicals with one or two unpaired electrons on an atom are drawn with editable radical dots and exported only when their identity is verified; any other radical is refused rather than silently changed. ${rdkitOutageRule} Isotope labels and their positions are preserved.`;
+/** check_stereo still refuses every radical. */
+const stereoChemistryHonesty = `Radicals are refused rather than silently changed, naming the atom that carries one. ${rdkitOutageRule} Isotope labels and their positions are preserved.`;
+/** predict_nmr refuses every radical too: its predictor has no radical model. */
+const nmrRadicalRefusal = `A radical SMILES is refused, naming the atom that carries it, rather than silently changed. ${rdkitOutageRule}`;
 
 /** Create the reusable server instance used by stdio and in-memory MCP clients. */
 export function createChemDraftMcpServer(
@@ -365,7 +375,7 @@ export function createChemDraftMcpServer(
   server.registerTool("build_document", {
     description: "Build editable ChemDraft native JSON from SMILES, with atom/bond ids and ring keys, " +
       "sizes and centers. Use render_document after styling it. " +
-      "Isotope labels are preserved; radicals are refused. " +
+      `${chemistryHonesty} ` +
       "Exact canonical isomeric SMILES matches use built-in template layouts at default bond length " +
       "and report layout provenance.",
     inputSchema: {
@@ -496,7 +506,7 @@ export function createChemDraftMcpServer(
   }));
 
   server.registerTool("render_reaction", {
-    description: `Render a reaction as a PNG or SVG scheme. Exact canonical isomeric SMILES matches use built-in template layouts at default bond length and report layout provenance. reactionSmiles splits roles on '.', while component arrays preserve each entry—including a salt containing '.'—as one molecule object. Agent labels report the formula or the recorded SMILES fallback. ${chemistryHonesty}`,
+    description: `Render a reaction as a PNG or SVG scheme. Exact canonical isomeric SMILES matches use built-in template layouts at default bond length and report layout provenance. reactionSmiles splits roles on '.', while component arrays preserve each entry—including a salt containing '.'—as one molecule object. Agent labels are formulas; a radical agent is refused, so give a radical as a reactant or product or name it in the conditions. ${chemistryHonesty}`,
     inputSchema: {
       dpi: z.number().positive().optional(),
       style: z.enum(FigureStyles).optional(),
@@ -602,7 +612,7 @@ export function createChemDraftMcpServer(
   }));
 
   server.registerTool("check_stereo", {
-    description: `Inspect specified and unspecified tetrahedral stereocenters and E/Z double bonds. Atom and bond indices are 0-based. ${chemistryHonesty}`,
+    description: `Inspect specified and unspecified tetrahedral stereocenters and E/Z double bonds. Atom and bond indices are 0-based. ${stereoChemistryHonesty}`,
     inputSchema: { smiles: z.string().min(1) }
   }, async ({ smiles }) => runTool(async () => {
     await outputDirectory(runtime, undefined);
@@ -610,7 +620,7 @@ export function createChemDraftMcpServer(
   }));
 
   server.registerTool("predict_nmr", {
-    description: "Predict 1H/13C NMR shifts. J values and multiplicities are estimates, not measured values; unmatched environments remain warnings rather than invented values.",
+    description: `Predict 1H/13C NMR shifts. J values and multiplicities are estimates, not measured values; unmatched environments remain warnings rather than invented values. ${nmrRadicalRefusal}`,
     inputSchema: {
       smiles: z.string().min(1),
       nuclei: z.array(z.enum(["1H", "13C"])).min(1).optional(),
@@ -637,18 +647,35 @@ export function createChemDraftMcpServer(
   }));
 
   server.registerTool("export_structure", {
-    description: `Export a SMILES structure without changing its chemistry. Exact canonical isomeric SMILES matches use built-in template layouts at default bond length and report layout provenance. ${chemistryHonesty}`,
+    description: `Export a SMILES structure without changing its chemistry. Exact canonical isomeric SMILES matches use built-in template layouts and report layout provenance. ${chemistryHonesty} ` +
+      "CDXML only: styleReference names an existing .cdxml file (or a Windows 8.3 short name ending in .CDX whose content is CDXML; not a symbolic link; Windows network (UNC) and device-namespace paths, and a relative path whose working directory is a network share, are refused; mapped network drive letters are not, so copy a file on a share to a local folder) whose bond length, line widths and label font the export copies; " +
+      "the structure, template layouts included, is scaled so its typical bond matches that bond length. " +
+      "without it the server's CHEMDRAFT_CDXML_STYLE_REFERENCE, if set, is used, and otherwise no style file. " +
+      "A CDXML result reports the reference used as styleReference {path, source}.",
     inputSchema: {
       smiles: z.string().min(1),
       format: z.enum(["cdxml", "pdf", "sdf", "mol", "smi"]),
-      outDir: z.string().min(1).optional()
+      outDir: z.string().min(1).optional(),
+      styleReference: z.string().min(1).optional()
     }
-  }, async ({ smiles, format, outDir }) => runTool(async () => {
+  }, async ({ smiles, format, outDir, styleReference }) => runTool(async () => {
+    if (styleReference !== undefined && format !== "cdxml") {
+      return errorResult(`styleReference applies only to CDXML exports, not format ${format}.`);
+    }
+    // Resolve and fully check the reference before any output directory or file exists, so a bad
+    // reference fails the call with its reason and leaves nothing behind. The argument wins over
+    // the server's environment variable; nothing else is ever consulted.
+    let loaded: LoadedStyleReference | undefined;
+    if (format === "cdxml") {
+      const resolved = resolveStyleReference({ argument: styleReference, env: runtime.dependencies.env });
+      if (resolved !== undefined) loaded = await loadStyleReference(resolved);
+    }
     const directory = await outputDirectory(runtime, outDir);
     const output = join(directory, `${slug(smiles)}.${format}`);
     const outcome = await runCommand(
-      runtime.dependencies.commands.export,
-      ["--smiles", smiles, "--format", format, "--out", output]
+      (argv, io) => runtime.dependencies.commands.export(argv, io, { resolvedStyleReference: { loaded } }),
+      ["--smiles", smiles, "--format", format, "--out", output],
+      loaded !== undefined
     );
     return response(runtime, outcome, succeeded(outcome) ? exportFiles(outcome.result, format) : []);
   }));

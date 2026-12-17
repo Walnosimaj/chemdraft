@@ -592,6 +592,16 @@ function mdlRadicalCode(markRadicals: number | undefined, atomId: string, option
 }
 
 /**
+ * The bonds the V2000 writer emits and counts: those whose two endpoints are both in the atom
+ * list. A bond with a missing endpoint is dropped, so the declared bond count matches the bond
+ * lines written.
+ */
+export function molfileWritableBonds(mol: Pick<MoleculeObject, "atoms" | "bonds">): MoleculeBond[] {
+  const atomIds = new Set(mol.atoms.map((atom) => atom.id));
+  return mol.bonds.filter((bond) => atomIds.has(bond.fromAtomId) && atomIds.has(bond.toAtomId));
+}
+
+/**
  * Serialize `mol` to a V2000 molblock. Atoms are written in `mol.atoms` order with
  * 1-based bond indices; wedge/hash become bond stereo flags (1/6) at the narrow end
  * (`fromAtomId`); nonzero formal charges become `M  CHG` lines.
@@ -608,16 +618,13 @@ export function moleculeToMolfileV2000(mol: MoleculeObject, options: MolfileWrit
     throw new Error("MOL coordinate scale must be finite and positive.");
   }
   const atoms = mol.atoms;
-  const bonds = mol.bonds;
 
   const atomIndex = new Map(atoms.map((atom, index) => [atom.id, index + 1] as const)); // 1-based
 
   // Drop dangling bonds (endpoint not in the atom list) BEFORE writing the counts line, so
   // the declared bond count matches the number of bond lines actually emitted — otherwise a
   // fixed-width parser reads atom/property lines as phantom bonds.
-  const writableBonds = bonds.filter(
-    (bond) => atomIndex.has(bond.fromAtomId) && atomIndex.has(bond.toAtomId)
-  );
+  const writableBonds = molfileWritableBonds(mol);
 
   // V2000 atom/bond counts live in 3-char columns: values >999 cannot be represented and
   // would corrupt the whole molblock. Refuse rather than emit a silently-broken file.

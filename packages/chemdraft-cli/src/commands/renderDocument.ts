@@ -1,8 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname } from "node:path";
 import { exportDocumentToCdxml } from "@chemdraft/cdx-compat";
-import { NativeDocumentBaselineAppVersion, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import { assertMolfileHasKnownBondOrders, nativeMoleculeExportWarnings, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { isEngineDocument, NativeDocumentBaselineAppVersion, parseDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { assertMolfileHasKnownBondOrders, committedElectronMarkAssignments, nativeMoleculeExportWarnings,
+  stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { ensureSvgFontsLoaded, exportDocumentToSvg, type ExportWarning } from "@chemdraft/export-engine";
 import { DocumentStyleScale } from "@chemdraft/layout-engine";
 import { perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
@@ -82,7 +83,15 @@ async function moleculeResults(document: ChemDraftDocument, warnings: ExportWarn
   return results;
 }
 
-export async function runRenderDocumentCommand(argv: readonly string[], io: CliIo = defaultCliIo) {
+export interface RenderDocumentDependencies {
+  /** The commit rule for electron-mark owners; tests pass a spy. Defaults to the package function. */
+  committedOwners?: typeof committedElectronMarkAssignments;
+}
+
+export async function runRenderDocumentCommand(
+  argv: readonly string[], io: CliIo = defaultCliIo, dependencies: RenderDocumentDependencies = {}
+) {
+  const committedOwners = dependencies.committedOwners ?? committedElectronMarkAssignments;
   try {
     if (argv.includes("--help")) { io.stdout(renderDocumentHelp); return cliExitCode.ok; }
     const parsed = parseOptions(argv, renderDocumentOptions);
@@ -138,7 +147,11 @@ export async function runRenderDocumentCommand(argv: readonly string[], io: CliI
         await writeFile(path, contents); files.push(path);
       };
       if (format === "chemdraft") {
-        const saved = exportDocumentToCdxml(document);
+        // The commit owner of every mark, one map per page in page order, read from the same parsed pages
+        // the exporter walks (it parses the same way), so the page index always lines up.
+        const parsedDocument = isEngineDocument(document) ? document : parseDocument(document);
+        const saved = exportDocumentToCdxml(parsedDocument,
+          { electronMarkOwners: parsedDocument.pages.map(page => committedOwners(page).anchorByMarkId) });
         warnings.push(...saved.warnings.map((warning) => ({ ...warning,
           objectId: warning.sourceObjectId, severity: "warning" as const })));
         await save(extension === format ? out : `${out}.${format}`, saved.contents);

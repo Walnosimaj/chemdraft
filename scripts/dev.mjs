@@ -4,9 +4,9 @@
 // macOS keeps using `run-app --dev` unchanged: it also owns LaunchServices cleanup, stale-process
 // reaping, and Sparkle staging, none of which exist elsewhere. Every other platform gets the parts of
 // run-app that are not macOS-specific — the worktree label, the shared dev identifier (one dev
-// app_data_dir and lock, separate from stable), a free dev-server port, and
-// the local Engine 3D sidecar override — and then launches the Tauri CLI directly. pnpm runs package
-// scripts through cmd.exe on Windows, which cannot execute the bash launcher or `${VAR:-default}`.
+// app_data_dir and lock, separate from stable), and a free dev-server port — and then launches the
+// Tauri CLI directly. pnpm runs package scripts through cmd.exe on Windows, which cannot execute the
+// bash launcher or `${VAR:-default}`.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -115,19 +115,6 @@ env.CHEMDRAFT_WORKTREE_LABEL = identity.label;
 env.CHEMDRAFT_DEV_BUNDLE_ID = identity.devBundleId;
 const port = await selectDevPort(Number(env.CHEMDRAFT_DEV_PORT ?? 5173));
 env.CHEMDRAFT_DEV_PORT = String(port);
-
-const localSidecar = join(
-  ROOT_DIR,
-  "native",
-  "avogadro3d-sidecar",
-  "build",
-  process.platform === "win32" ? join("windows-msvc", "Release") : "protocol-scout",
-  `avogadro3d-sidecar${exe}`
-);
-if (!env.CHEMDRAFT_ENGINE3D_SIDECAR && existsSync(localSidecar)) {
-  env.CHEMDRAFT_ENGINE3D_SIDECAR = localSidecar;
-  console.log(`Using local Engine 3D sidecar: ${localSidecar}`);
-}
 
 console.log("");
 console.log("============================================================");

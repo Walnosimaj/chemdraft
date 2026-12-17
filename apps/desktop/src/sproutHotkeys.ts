@@ -5,7 +5,7 @@ import {
   tryNativeSingleBondGraphSmiles, withNativeLabelBondSides
 } from "@chemdraft/document-workflow-core";
 import {
-  nativeAtomSproutHotkeyTarget, nativeCarbonylHotkeyAtAtomTarget, nativeRingHotkeyAttachAtAtomTarget,
+  newNeighborMarkPatches, nativeAtomSproutHotkeyTarget, nativeCarbonylHotkeyAtAtomTarget, nativeRingHotkeyAttachAtAtomTarget,
   nativeRingHotkeyFuseAtBondTarget, nativeSingleBondHotkeyAtAtomTarget, previewNativeMoleculeBondGrowth,
   type NativeAtomSproutHotkeyResult, type NativeBondGrowthPlan, type NativeMoleculeDeleteTarget
 } from "./documentWorkflow";
@@ -32,8 +32,13 @@ function commitGraph(document: ChemDraftDocument, before: MoleculeObject, atoms:
   const stored = tryNativeSingleBondGraphSmiles(atoms, bonds);
   const next = normalizeNativeMoleculeGeometry({ ...before, atoms, bonds, structureFormat: "smiles",
     structure: "smiles" in stored ? stored.smiles : "", chemistry: nativeSingleBondGraphMetadata(atoms, bonds) });
+  const oldBondIds = new Set(before.bonds.map(bond => bond.id));
+  const source = next.bonds.find(bond => !oldBondIds.has(bond.id) &&
+    (before.atoms.some(atom => atom.id === bond.fromAtomId) || before.atoms.some(atom => atom.id === bond.toAtomId)));
+  const sourceId = source && (before.atoms.some(atom => atom.id === source.fromAtomId) ? source.fromAtomId : source.toAtomId);
   return { document: applyPatches(document, [
     { op: "updateObject", objectId: before.id, changes: next },
+    ...(sourceId ? newNeighborMarkPatches(document.pages[0], before, next, sourceId) : []),
     { op: "setSelection", pageId: document.pages[0].id, objectIds: [before.id] }
   ], { now: phase4Timestamp }) };
 }

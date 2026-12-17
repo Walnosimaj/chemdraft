@@ -20,6 +20,15 @@ The save must come first, because on Windows the updater ends the process itself
 skips the normal quit path. If the save fails, the update stops and the app stays open. See
 `apps/desktop/src/appUpdates.ts`.
 
+If the installer never starts (its UAC prompt is cancelled, or Windows refuses to run it), ChemDraft
+reports that the update could not be installed and keeps running with its window and document as they
+were. The next check, File > Check for Updates… or the next daily one, offers the update again. The
+plugin's own `check` installs a hook that hides every window and drops every native handle *before*
+it launches the installer, which left ChemDraft running with no window when the launch failed
+(1.2.3 to 1.2.4, all-users, UAC cancelled: os error 1223). ChemDraft therefore answers `check`
+itself with a hook that does nothing before the launch (`apps/desktop/src-tauri/src/app_update_install.rs`),
+and the webview also shows and focuses its window after any failed install.
+
 ## Which builds update
 
 - **Only the released app.** It is built from `main`, or with `CHEMDRAFT_STABLE_BUILD=1`, and has
@@ -50,6 +59,8 @@ for installation, uninstallation, and **every update**, including updates accept
 On a normal unelevated launch it requests UAC elevation; a standard user sees an **admin-credentials
 UAC prompt** and needs an administrator to supply credentials. Passive mode does not suppress UAC.
 If credentials are unavailable, choose Later and ask the machine administrator to deploy the update.
+Cancelling the UAC prompt is safe too: ChemDraft reports `The operation was canceled by the user.
+(os error 1223)`, stays open with the document, and offers the update again at the next check.
 
 For silent deployment, run this from an **elevated prompt**:
 
@@ -75,6 +86,17 @@ there on the next launch, as on macOS.
 
 The shared NSIS installer hook quotes both the executable path and `.chemdraft` document argument
 for both installation scopes, so paths containing spaces remain openable.
+
+A stable installer also registers the executable under App Paths, so Win+R and other programs find
+it by name: `Software\Microsoft\Windows\CurrentVersion\App Paths\chemdraft.exe` in HKCU (per-user)
+or HKLM (all-users), with the full path to `chemdraft.exe` as its default value and the install
+folder as `Path`. Its uninstaller deletes that key only while its default still names this install's
+`chemdraft.exe`. Branch (dev) builds also install `chemdraft.exe` but never write or delete the key,
+so other programs only ever find stable. `scripts/desktop-tauri.mjs` sets
+`CHEMDRAFT_REGISTER_APP_PATHS=1` only for a stable package build (`build` from `main` or with
+`CHEMDRAFT_STABLE_BUILD=1`) and otherwise removes it, in any letter case, for a branch build or any
+other Tauri command (`bundle` included); makensis reads it at compile time, so a branch installer
+contains no App Paths code.
 
 - **Crate:** `tauri-plugin-updater` 2.12.0, `cfg(windows)` only (Apache-2.0 OR MIT).
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
@@ -204,56 +226,98 @@ CI builds; submitting a VM-built installer through the workflow is not supported
 
 ## Verification
 
-An end-to-end test needs two signed stable CI builds with increasing versions and a local feed.
-Run it separately for each installer scope; do not install both copies at once.
+Test only with the installers the `windows-release` workflow built on a GitHub-hosted runner
+(owner rule, 2026-10-22; [`windows-release.yml`](../../.github/workflows/windows-release.yml)).
+Never build an installer on a local machine or in a VM for a test. Never build a test branch with a
+changed endpoint or version. The workflow takes no such options, and a test installer is not a
+release installer.
 
-**How the test installers are produced.** Installers are built only by CI, never on a local machine
-or in a VM. The `windows-release` workflow's dispatch inputs (`ref`, `upload_to_release`,
-`allow_unsigned_upload`, `notes_file`) cannot add a `--config` or change the version, and the
-workflow has no other way to take them. So each test installer is a CI build of a throwaway test
-branch whose checked-in configuration already carries the test settings: commit them on the branch,
-dispatch `windows-release` from that branch with `ref` set to its full commit SHA (the workflow
-requires the two to match), leave `upload_to_release` empty, and download the installers from the
-run's `windows-release` artifact. Never merge such a branch or attach its installers to a release.
+Download the `windows-release` artifact of the run. Use the installers and `.exe.sig` files in it.
 
-1. For the older build, the test branch sets `dangerousInsecureTransportProtocol: true` and points
-   `plugins.updater.endpoints` at `http://127.0.0.1:<port>/latest.json` in `tauri.windows.conf.json`.
-   For the all-users installer it also points the endpoint in `tauri.allusers.conf.json`, which
-   replaces the Windows one, at `http://127.0.0.1:<port>/latest-allusers.json`. Test builds only.
-2. For the newer build, a second commit on the test branch also raises `version` in
-   `apps/desktop/src-tauri/tauri.conf.json`; dispatch the workflow again with that commit's SHA.
-3. Serve the newer installer, plus a feed generated from it as in step 3 of the release steps above
-   (`pnpm release:windows-manifest`, which only writes the feed and builds nothing), whose URL points
-   at the local server.
-4. Install the older build and launch it. Success means:
-   - the automatic check (or the menu item) offers the newer version;
-   - accepting it downloads, saves the session, shows the passive installer, and reopens ChemDraft
-     on the newer version;
-   - a drawing made before the update is still there after the relaunch.
-5. Uninstall the test build. The NSIS installer remembers the folder it last installed to, so a
-   silent install (`/S`) without `/D=<folder>` reuses that remembered folder instead of the default
-   location. After installing a test build into a separate folder with `/D=...`, pass the scope's
-   default folder explicitly when reinstalling the stable release (or it lands in the test folder):
-   - per-user: `ChemDraft_<ver>_x64-setup.exe /S /D=%LOCALAPPDATA%\ChemDraft`;
-   - all-users, from an **elevated** prompt:
-     `ChemDraft_<ver>_x64-allusers-setup.exe /S /D=C:\Program Files\ChemDraft`.
+### Before the feed is live: offline checks
 
-   `/D` must be the last argument and must not be quoted, even when the path contains spaces.
+These need no installed app and no network feed.
 
-For all-users verification, retain the all-users overlay on both CI builds and override its endpoint
-with the local `latest-allusers.json` feed. Check Program Files and the all-users Start Menu shortcut,
-then run ChemDraft as a standard user. Verify the quoted HKLM `.chemdraft` command with spaces in the
-document path, and use OPSIN, the naming engine, installed plugins and the 3D sidecar without writes
-to Program Files. Accept an update with administrator credentials and confirm it replaces the machine
-copy, restores the drawing in the original account, and creates no `%LOCALAPPDATA%\ChemDraft` copy.
-Also check an administrator's UAC consent, cancellation, silent deployment from an elevated prompt,
-and uninstall. These all-users runtime checks remain unverified; the historical run below covered
-only the per-user updater.
+1. Check each updater signature against the checked-in public key (`tools/release/verify-windows-updater.ts`):
+
+   ```text
+   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-setup.exe
+   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-allusers-setup.exe
+   ```
+
+2. Open `latest.json` and `latest-allusers.json` from the artifact. Each `version` must be the
+   release version, and each `url` must name that scope's own installer. The all-users feed must
+   never name the per-user installer or the offline installer.
+3. To rebuild a feed from an installer and its `.sig`, use the generator's real options
+   (`tools/release/windows-update-manifest.ts`). Notes are optional and come from any file you name
+   with `--notes`; `--out` picks the output file. Write it outside the checkout (here, `../latest.check.json`, a sibling of the repo folder): pnpm runs the script from the repository root, and `latest.json` there is the live per-user feed, so it must not be overwritten:
+
+   ```text
+   pnpm release:windows-manifest --version X.Y.Z --installer path/to/ChemDraft_X.Y.Z_x64-setup.exe --out ../latest.check.json
+   ```
+
+   The `url` in a generated feed always points at the GitHub release `vX.Y.Z`. The generator has no
+   option for a local address.
+
+### The update itself
+
+A released app reads only the feed address checked in to its config: `latest.json` for the per-user
+installer, `latest-allusers.json` for the all-users installer, both on `main`
+(`tauri.windows.conf.json`, `tauri.allusers.conf.json`). The app has no setting to read another
+feed. So there is no local feed for these installers, and the update can be tried only once both
+feeds are live on `main`, after both installer URLs download.
+
+You need two CI-built releases: an older one already published, and the newer one whose feed is live.
+
+Run one scope at a time. Never keep both copies installed. Uninstall one scope before testing the
+other.
+
+1. Install the older release's installer for the scope under test: `ChemDraft_<ver>_x64-setup.exe`
+   (per-user) or `ChemDraft_<ver>_x64-allusers-setup.exe` (all-users; it asks for administrator rights).
+2. Launch it and draw something. Leave the document open.
+3. Wait for the automatic check, or choose File > Check for Updates…. Check that the offer names
+   the newer version and shows its notes. Then cancel the offer (Cancel button) and confirm the
+   window stays usable. These cancel checks need the older app, so do them before the uninstall.
+4. For the all-users scope only: open the offer again, choose "Install and Restart", and cancel the
+   administrator prompt. The ChemDraft window must stay open and usable, with the drawing intact.
+   The updater that runs here belongs to the older, installed release, not to the newer installer,
+   so this step tests the older release's code. Count it as a check of the cancel behaviour only
+   when the older release already contains it (1.2.5 or later, for example 1.2.5-RC1 updating to
+   RC2, or a CI pre-release with a higher version). An update from the release before the fix shows
+   that earlier release's behaviour; to test the fix in its first release, install that release and
+   offer it a higher version.
+5. Open the offer again and run the real update. Check these:
+   - choosing "Install and Restart" downloads the update, saves the session, and shows the passive
+     installer;
+   - ChemDraft reopens on the newer version;
+   - the drawing made before the update is restored.
+6. Uninstall that scope before testing the other.
+
+For the all-users scope, also check these (they have not been verified; the historical run below
+covered only the per-user updater):
+
+- Program Files holds the app, and the all-users Start Menu shortcut exists.
+- As a standard user, ChemDraft starts. The quoted HKLM `.chemdraft` command opens a document whose
+  path has spaces. Win+R `chemdraft` starts it too (the HKLM App Paths entry). OPSIN, the naming
+  engine, installed plugins and Interactive 3D work, with no writes to Program Files.
+- Accepting an update asks for administrator credentials. With them, the machine copy is replaced,
+  the drawing is restored in the original account, and no `%LOCALAPPDATA%\ChemDraft` copy appears.
+- Silent deployment works from an elevated prompt (`ChemDraft_<ver>_x64-allusers-setup.exe /S`), and
+  so does uninstall.
+
+The NSIS installer remembers the folder it last installed to. A silent install (`/S`) without
+`/D=<folder>` reuses that folder. To be sure of the default folder, pass it explicitly:
+
+- per-user: `ChemDraft_<ver>_x64-setup.exe /S /D=%LOCALAPPDATA%\ChemDraft`;
+- all-users, from an **elevated** prompt:
+  `ChemDraft_<ver>_x64-allusers-setup.exe /S /D=C:\Program Files\ChemDraft`.
+
+`/D` must be the last argument and must not be quoted, even when the path contains spaces.
 
 To drive the prompt from a script: it is a Windows task dialog, and on Windows 11 its buttons are
 exposed to UI Automation as bare panes with no Invoke pattern. Find the window instead
 (`FindWindow("#32770", "ChemDraft Update")`) and send it `TDM_CLICK_BUTTON` (`0x466`) with `IDOK`
-(1) for "Install and Restart" or `IDCANCEL` (2) for "Later".
+(1) for "Install and Restart" or `IDCANCEL` (2) for "Cancel".
 
 This was run on 2026-09-25 with signed 0.3.5 → 0.3.6 builds. The 0.3.5 app fetched the feed,
 prompted with both versions and the notes, and downloaded and verified the installer. It then saved

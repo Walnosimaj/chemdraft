@@ -101,6 +101,36 @@ export const cdxmlFixtureDescriptors: FixtureDescriptor[] = [
     format: "cdxml",
     description: "Synthetic O–X–N fragment whose middle atom has Element=\"119\", a number that names no element.",
     path: "packages/fixtures/cdxml/invalid-element.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-common",
+    format: "cdxml",
+    description: "Synthetic bioshapes of eight common types with per-type parameters, line widths and colors from the file's color table.",
+    path: "packages/fixtures/cdxml/bioshapes-common.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-undrawn",
+    format: "cdxml",
+    description: "Synthetic Golgi and RibosomeA bioshapes and one whose BioShapeType names no defined type.",
+    path: "packages/fixtures/cdxml/bioshapes-undrawn.cdxml"
+  },
+  {
+    id: "cdxml.bioshape-oriented",
+    format: "cdxml",
+    description: "Synthetic bioshapes placed by oriented axis points alone, by axis points plus a BoundingBox, and by a BoundingBox alone.",
+    path: "packages/fixtures/cdxml/bioshape-oriented.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-drawn",
+    format: "cdxml",
+    description: "Synthetic bioshapes of eight of the eleven types ChemDraft draws (the antibody, receptor, enzymes, G protein subunits and cloud; the ion channel, membrane and DNA are in bioshapes-membrane.cdxml), placed by BoundingBox (one with a RotationAngle, which a box alone does not apply) and by oriented axes (one turned, one reversed, one with its minor axis on the mirrored side).",
+    path: "packages/fixtures/cdxml/bioshapes-drawn.cdxml"
+  },
+  {
+    id: "cdxml.bioshapes-membrane",
+    format: "cdxml",
+    description: "Synthetic ion channel in a membrane, a membrane and DNA placed by oriented axes (the DNA turned upright, mirrored and unfilled), DNA in a BoundingBox with its wave parameters, and an undrawn helix protein.",
+    path: "packages/fixtures/cdxml/bioshapes-membrane.cdxml"
   }
 ];
 

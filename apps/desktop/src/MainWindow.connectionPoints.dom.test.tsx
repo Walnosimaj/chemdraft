@@ -327,7 +327,7 @@ it.each([
         menus: [{ id: "menu.crystalBuilder.sendMolecule", commandId: handoffCommand, title: "Send" }] } },
     { execution: "worker", commandHandlers: { [handoffCommand]: async context => {
       expect((await context.selection!.getSelection()).molecules[0]?.selectedAtomIds).toEqual(["a"]);
-      await context.apps!.sendFile({ appId: "chosen", fileName: "model", extension: "cif", text: "data" });
+      await context.apps!.sendFile({ appId: "chosen", fileName: "model", extension: "mol", text: "data" });
       return { ok: true, data: { status: "File opened." } };
     } } });
     await click();
@@ -342,6 +342,33 @@ it.each([
   expect(lines[2]).toContain(expected);
   expect(lines[2]).not.toMatch(/[\p{Cc}\p{Cf}\u2028\u2029]/u);
   expect([...lines[2]!.slice("Selection warning: ".length)].length).toBeLessThanOrEqual(501);
+});
+
+it("shows no molfile selection warning when the handoff sends a cif", async () => {
+  const handoffCommand = "plugin.crystalBuilder.sendMolecule";
+  const invocation = { pluginId: handoffRecord.id, commandId: handoffCommand, nonce: "2".repeat(32) };
+  let click!: () => Promise<void>;
+  await render({ ...source, structure: "", atoms: [{ ...source.atoms[0]!, element: "FakeAbbr" }], bonds: [] },
+    dispatch => { click = () => dispatch(invocation); return () => {}; });
+  await selectAtom("a");
+  host.transport.mockResolvedValue({ status: "sent" });
+  await act(async () => {
+    captured.runtime!.registerPlugin({ id: handoffRecord.id, version: handoffRecord.version,
+      name: "Crystal Builder Plugin", apiVersion: PluginApiVersion,
+      entry: "test.js", permissions: ["apps.handoff", "native.execute", "selection.read"],
+      contributes: { commands: [{ id: handoffCommand, title: "Send" }],
+        menus: [{ id: "menu.crystalBuilder.sendMolecule", commandId: handoffCommand, title: "Send" }] } },
+    { execution: "worker", commandHandlers: { [handoffCommand]: async context => {
+      expect((await context.selection!.getSelection()).molecules[0]?.selectedAtomIds).toEqual(["a"]);
+      await context.apps!.sendFile({ appId: "chosen", fileName: "model", extension: "cif", text: "data" });
+      return { ok: true, data: { status: "File opened." } };
+    } } });
+    await click();
+  });
+  expect(host.transport).toHaveBeenCalledOnce();
+  const lines = [...container.querySelectorAll("[data-status-message] .status-message-line")].map(el => el.textContent);
+  expect(lines).toEqual(["Sent the handoff file to the chosen app.", "Plugin (Crystal Builder Plugin): File opened."]);
+  expect(lines.join("\n")).not.toContain("Selection warning");
 });
 
 it("refuses an RDKit valence failure in a batch without changing the drawing or selection", async () => {

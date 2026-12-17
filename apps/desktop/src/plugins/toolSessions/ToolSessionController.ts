@@ -2,7 +2,7 @@ import {
   PluginMcpToolResultSchema, PluginOpenToolSessionSchema, PluginRequestLimits, PluginToolCallResultSchema, PluginToolCallSchema, requestValidationCode,
   type PluginMcpToolResult, type PluginRequestArguments, type PluginRequestJsonObject, type PluginToolCall
 } from "@chemdraft/plugin-api";
-import { RequestWriteError, type PluginHostToolSessions, type RequestToolExecution, type ToolSessionBinding } from "@chemdraft/plugin-host";
+import { isLabelEditWriteRefusal, LABEL_EDIT_WRITE_REFUSAL_FIELDS, RequestWriteError, type PluginHostToolSessions, type RequestToolExecution, type ToolSessionBinding } from "@chemdraft/plugin-host";
 import { validateMcpPng } from "../../assistant/mcpPng";
 import { toolDeadline } from "./deadlines";
 import { validateToolArguments } from "./toolArguments";
@@ -175,8 +175,10 @@ export class ToolSessionController implements PluginHostToolSessions {
         response = { result: await this.call(owner, sessionId, params.name, Object.hasOwn(params, "arguments") ? params.arguments : {}, requestId) };
       } else throw new RequestWriteError("invalid", "Unsupported MCP method.");
     } catch (error) {
+      // A label refusal keeps its typed fields in `data`, so the caller branches on them, never on text.
       response = { error: { code: error instanceof RequestWriteError && error.code === "invalid" ? -32602 : -32000,
-        message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) } };
+        message: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
+        ...(isLabelEditWriteRefusal(error) ? { data: { ...LABEL_EDIT_WRITE_REFUSAL_FIELDS } } : {}) } };
     }
     try { await this.transport.respond(sessionId, requestId, response); } catch { /* The caller disconnected or closed the session. */ }
   }

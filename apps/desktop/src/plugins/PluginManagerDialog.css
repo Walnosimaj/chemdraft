@@ -1,0 +1,6 @@
+/* Why an installed plugin could not load: the same small danger text as a failed update check. Scoped to
+   the row details so it outranks `.plugin-manager-details p` in App.css, as `.is-error` does. */
+.plugin-manager-details .plugin-manager-load-error {
+  font-size: 11px;
+  color: var(--cd-danger-strong);
+}

@@ -105,6 +105,34 @@ export interface AppHandoffMenuFeedback {
   pending: number;
   confirmed?: string;
   problems: Map<Parameters<PluginAppHandoffTransport>[1], Exclude<AppHandoffTransportStatus, { kind: "success" | "confirmed" }>>;
+  /**
+   * The file formats (handoff extensions) this command asked the host to hand off, through
+   * `apps.sendFile` or the input of `apps.runCompanion`. Absent until the first such call.
+   */
+  sentExtensions?: Set<string>;
+}
+
+/**
+ * Handoff formats that carry a molfile connection table. The selection snapshot hands plugins its
+ * structure as a V2000 molfile, and every warning the snapshot collects describes that molfile (an X
+ * written as an R-group placeholder, a label that is not an element). They are true of a handoff
+ * only when it sends a molfile: a plugin that builds a CIF or XYZ from the 3D route never sent the
+ * molfile, so its warnings would describe a file the target app did not receive.
+ */
+const molfileHandoffExtensions: ReadonlySet<string> = new Set(["mol", "sdf"]);
+
+/** Whether the selection's molfile warnings describe what this handoff command sent. */
+export function appHandoffSentMolfile(feedback: AppHandoffMenuFeedback): boolean {
+  return [...feedback.sentExtensions ?? []].some(extension => molfileHandoffExtensions.has(extension));
+}
+
+/** The extension a handoff request names, read defensively: the request is the plugin's, unvalidated. */
+function appHandoffRequestExtension(method: Parameters<PluginAppHandoffTransport>[1], request: unknown): string | undefined {
+  if (request === null || typeof request !== "object") return undefined;
+  const source = method === "sendFile" ? request as { extension?: unknown }
+    : method === "runCompanion" ? (request as { input?: { extension?: unknown } | null }).input : undefined;
+  const extension = source !== null && typeof source === "object" ? source.extension : undefined;
+  return typeof extension === "string" ? extension : undefined;
 }
 
 export function appHandoffFeedbackMessages(feedback: AppHandoffMenuFeedback): string[] {
@@ -145,6 +173,11 @@ export interface DesktopPluginRuntimeOptions {
    * pushing onto it. Without one, the runtime falls back to {@link documentIdentityKey}.
    */
   getActiveDocumentKey?: () => string | undefined;
+  /** True while the user types an atom label in this window: every plugin, request, assistant and
+   *  proposal write is refused at once (`PluginHostOptions.atomLabelEditBlocksWrite`). */
+  atomLabelEditBlocksWrite?: PluginHostOptions["atomLabelEditBlocksWrite"];
+  /** Shows such a refusal on the status line. */
+  onWriteRefused?: PluginHostOptions["onWriteRefused"];
   captureRequestDocument?: PluginHostOptions["captureRequestDocument"];
   openRequestHistory?: PluginHostOptions["openRequestHistory"];
   requestPageSpace?: PluginHostOptions["requestPageSpace"];
@@ -561,6 +594,8 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       const feedback = handoffFeedback.get(invocation);
       const previousProblem = feedback?.problems.get(method);
       if (feedback) feedback.pending++;
+      const extension = feedback && appHandoffRequestExtension(method, request);
+      if (feedback && extension) (feedback.sentExtensions ??= new Set()).add(extension);
       const report = (status?: AppHandoffTransportStatus) => {
         if (feedback) feedback.pending--;
         if (handoffFeedback.get(invocation) !== feedback) return;
@@ -670,6 +705,8 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       ? options.getDocumentForTab?.(proposingTabId) : options.getActiveDocument(),
     getActiveDocumentKey:
       options.getActiveDocumentKey ?? (() => documentIdentityKey(options.getActiveDocument())),
+    atomLabelEditBlocksWrite: options.atomLabelEditBlocksWrite,
+    onWriteRefused: options.onWriteRefused,
     toolSessions,
     requestDepiction: { ...createStructureInspection(), measure, renderRegion: createRenderRegion(), ...createFigurePlanProviders() },
     captureRequestDocument: options.captureRequestDocument,

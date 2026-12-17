@@ -158,6 +158,7 @@ function groupAttachmentAtom(atom: MoleculeAtom, attachment: NativeLabelGroupAtt
   const {
     schemeAbbreviation: _schemeAbbreviation,
     labelLiteral: _labelLiteral,
+    labelAsGroup: _labelAsGroup,
     labelVisible: _labelVisible,
     hydrogenCount: _hydrogenCount,
     warningSuppressed: _warningSuppressed,

@@ -393,6 +393,12 @@ export const MoleculeAtomSchema = z
      */
     labelLiteral: z.boolean().optional(),
     /**
+     * A typed label that is one of the table's bonded spellings (`Ac`) reads as its table group even
+     * with no bond. Set when a typed `Ac` is given its own charge +1, the acylium ion (from 1.2.5); an
+     * atom without it, as in every older file, is read as before: a lone typed `Ac` is actinium.
+     */
+    labelAsGroup: z.boolean().optional(),
+    /**
      * The hydrogen count the source file stated for this atom (CDXML `NumHydrogens`). On an atom of
      * an aromatic ring it settles whether a ring N is pyridine-type (no H) or pyrrole-type (N–H)
      * when the bonds are resolved into a Kekulé pattern. On any other atom it is kept only where it
@@ -423,11 +429,13 @@ export const MoleculeAtomSchema = z
   .strict()
   .superRefine((atom, context) => {
     if (atom.isotope === undefined) return;
-    const message = atom.element === "D" || atom.element === "T"
-      ? "D and T must not carry an isotope field."
-      : atomicNumberForElementSymbol(atom.element) === undefined
-        ? `Isotope mass number requires an element symbol; "${atom.element}" is a label.`
-        : undefined;
+    const message = atom.labelAsGroup === true
+      ? "A group label cannot carry an isotope mass number."
+      : atom.element === "D" || atom.element === "T"
+        ? "D and T must not carry an isotope field."
+        : atomicNumberForElementSymbol(atom.element) === undefined
+          ? `Isotope mass number requires an element symbol; "${atom.element}" is a label.`
+          : undefined;
     if (message) {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ["isotope"], message });
     }

@@ -122,3 +122,35 @@ it("on Linux sizes each tooltip in the show command, shrinking after a larger on
     ["show_toolset_tooltip_window", { x: 148, y: 100, width: 105, height: 22 }]
   ]);
 });
+
+it("asks for the work area of its palette's monitor, naming the palette", async () => {
+  // Where mixed-DPI monitors overlap, the palette's scale picks the monitor, as it does for the move.
+  await act(async () => native.show!({ ...payload("A"), sourceToolsetId: "core.art" }));
+  expect(native.bounds).toHaveBeenCalledExactlyOnceWith(200, 80, "core.art");
+});
+
+// Review of 393957a7: the tooltip's Linux size at a fractional scale was tested only through the pure
+// size helper, so restoring the old component (CSS px as logical px) left every test green. This
+// drives the real show command: KDE on XWayland at 150%, GTK's scale 1, the palette's drawn scale
+// 1.5 sent with the tooltip.
+it.each([
+  [1.5, { x: 125, y: 100, width: 150, height: 39 }],
+  [1.25, { x: 138, y: 100, width: 125, height: 33 }],
+  [undefined, { x: 150, y: 100, width: 100, height: 26 }]
+] as const)("shows a Linux tooltip at drawn scale %s with the size it is drawn at", async (linuxContentScale, args) => {
+  await act(async () => root.render(createElement(PaletteTooltipWindow, { platform: "linux" })));
+  native.invoke.mockClear();
+  await act(async () => native.show!({ ...payload("Benzene"), ...(linuxContentScale === undefined ? {} : { linuxContentScale }),
+    sourceToolsetId: "core.main" }));
+  expect(native.invoke).toHaveBeenCalledExactlyOnceWith("show_toolset_tooltip_window", { ...args, sourceToolsetId: "core.main" });
+  expect(native.setSize).not.toHaveBeenCalled();
+});
+
+it("keeps a Linux tooltip at 150% inside the work area with its drawn size", async () => {
+  native.bounds.mockResolvedValue({ left: 0, top: 0, right: 260, bottom: 1080 });
+  await act(async () => root.render(createElement(PaletteTooltipWindow, { platform: "linux" })));
+  native.invoke.mockClear();
+  await act(async () => native.show!({ ...payload("Benzene"), linuxContentScale: 1.5 }));
+  // 150 px wide drawn: its right edge 4 px inside the 260 px work area, not the 100 px CSS width's.
+  expect(native.invoke).toHaveBeenCalledExactlyOnceWith("show_toolset_tooltip_window", { x: 106, y: 100, width: 150, height: 39 });
+});

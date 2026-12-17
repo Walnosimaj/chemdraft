@@ -56,7 +56,7 @@ details](../chemdraft-cli/README.md#fixed-scale-document-figures).
   are inline text, and PDFs are embedded resources. Inline input and files have a 5 MB input
   limit; the CLI's object/atom limits also apply.
 - `render_grid` — render named SMILES structures in a PNG or SVG grid.
-- `render_reaction` — render reaction SMILES, or role arrays that keep dot-joined salts together, as a PNG or SVG scheme; agent display text is recorded. Optional `above` and `below` string arrays place lines around the arrow, and `caption` adds a note under the scheme. `conditions` remains supported.
+- `render_reaction` — render reaction SMILES, or role arrays that keep dot-joined salts together, as a PNG or SVG scheme; agent display text is recorded. Optional `above` and `below` string arrays place lines around the arrow, and `caption` adds a note under the scheme. `conditions` remains supported. Agent labels are formulas; a radical agent is refused, so give a radical as a reactant or product or name it in the conditions.
 - `analyze_structure` — run the property and prediction suite with status-bearing summary values.
 - `name_to_structure` — check ChemDraft built-in structure templates before OPSIN, optionally rendering it (no Java needed for template names).
 - `check_stereo` — inspect tetrahedral R/S centres and E/Z double bonds with 0-based indices.
@@ -65,7 +65,23 @@ details](../chemdraft-cli/README.md#fixed-scale-document-figures).
   checkout. If its manifest declares `model.load`, bundled files go through the shared CLI loader's
   path, file identity, and 256 MiB size checks. It refuses remote URLs and `model.download`.
   See the [CLI trust-file rules](../chemdraft-cli/README.md#plugin-trust-file).
-- `export_structure` — write CDXML, PDF, SDF, MOL, or SMILES.
+- `export_structure` — write CDXML, PDF, SDF, MOL, or SMILES. For CDXML, the optional
+  `styleReference` argument names a file on the server that supplies drawing settings. It takes
+  precedence over the server's `CHEMDRAFT_CDXML_STYLE_REFERENCE` environment variable. If neither
+  names a file, the export uses ChemDraft's built-in style and omits the `styleReference` result
+  field. When a reference is used, the result includes `styleReference` with its `path` and
+  `source` (`"argument"` or `"environment"`). The argument must name an existing regular `.cdxml`
+  file (any case; a Windows 8.3 short name ending `.CDX` is accepted when the file is CDXML) up to
+  5 MB, with no `..` segment. Its final path component must not be a symbolic link; on Windows, an
+  agent-supplied path is checked part by part before the file is opened and refused if any part is a
+  link. Network (UNC) and device-namespace paths are refused
+  on Windows, for the environment variable too, as is a relative path whose
+  working directory is a network share; mapped network drive letters are not refused by this rule (to use a file on
+  a share, copy it to a local folder). Output
+  filename rules do not apply to it. References are parsed with CDXML import limits. An invalid
+  reference fails the call before any output is created.
+  Other formats ignore the environment variable and reject the argument.
+  [CDXML drawing settings](../chemdraft-cli/README.md#cdxml-style-reference)
 
 Exported MOL/SDF use a 1.5 Angstrom median bond length per CTAB/record. In the desktop,
 MOL pasted (including RXN MOL blocks) or recognized from an image is scaled by its median bond
@@ -73,7 +89,10 @@ to the document's bond length. SMILES depictions, name-to-structure and template
 
 Reaction labels allow at most 6 `above` and 6 `below` entries, a non-empty `caption` of at most 300 characters, and 2000 characters combined across above, below, caption and legacy `conditions`.
 
-Radicals are refused rather than silently changed. Isotope labels and their positions are preserved.
+Radicals with one or two unpaired electrons on an atom are drawn with editable radical dots and exported only when their identity is verified; any other radical is refused rather than silently changed.
+When RDKit has not read a SMILES (it is unavailable, failed to load, or cannot parse it), any '[' or '|' anywhere in the SMILES is refused, naming the first one and its character position, because its radicals cannot be checked; only SMILES with neither may then use the OpenChemLib fallback.
+Isotope labels and their positions are preserved. check_stereo and predict_nmr still refuse radicals:
+a radical SMILES is refused, naming the atom that carries it, rather than silently changed.
 Analysis values retain their method contracts and reported pKa intervals; NMR J values and
 multiplicities are estimates.
 
@@ -104,7 +123,8 @@ Use template names such as `beta-cyclodextrin`, `β-CD`, `cucurbit[7]uril` or
 Name results report `source` and, for templates, `templateId` and `templateName`.
 SMILES drawing tools inherit exact canonical isomeric template matching from the CLI
 and report `layout: "template:<id>"` (per cell/component for grids/reactions).
-Stereo and charge must match; template drawings use the default document bond length.
+Stereo and charge must match; template drawings use the default document bond length, except
+that a CDXML `export_structure` with a style reference rescales them to its bond length.
 `render_document` preserves the coordinates in its native JSON input.
 
 Name-to-structure preserves built-in template lookup, then tries local OPSIN, then the offline

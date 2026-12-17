@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft Synthetic Fixture">
+  <colortable>
+    <color r="1" g="1" b="1"/>
+    <color r="0" g="0" b="0"/>
+    <color r="0.8" g="0.2" b="0.2"/>
+    <color r="0.2" g="0.4" b="0.8"/>
+    <color r="0.6" g="0.8" b="0.4"/>
+  </colortable>
+  <page id="1" BoundingBox="0 0 612 792">
+    <bioshape id="91" BioShapeType="MembraneLine" BoundingBox="40 100 340 130" bgcolor="6" MembraneElementSize="12"/>
+    <bioshape id="92" BioShapeType="IonChannel" BoundingBox="170 88 210 142" color="4" bgcolor="5" LineWidth="1.5" CylinderWidth="14" CylinderHeight="50" CylinderDistance="6"/>
+    <bioshape id="93" BioShapeType="MembraneLine" Center3D="200 250 0" MajorAxisEnd3D="320 250 0" MinorAxisEnd3D="200 262 0" MembraneElementSize="10"/>
+    <bioshape id="94" BioShapeType="DNA" BoundingBox="40 320 340 360" DNAWaveLength="40" DNAWaveOffset="8" DNAWaveWidth="6" DNAWaveHeight="18" LineWidth="1.5"/>
+    <bioshape id="95" BioShapeType="DNA" Center3D="450 300 0" MajorAxisEnd3D="450 180 0" MinorAxisEnd3D="430 300 0" color="5" FillType="None"/>
+    <bioshape id="96" BioShapeType="HelixProtein" BoundingBox="400 400 460 460" CylinderWidth="12" CylinderHeight="40" PipeWidth="5"/>
+  </page>
+</CDXML>

@@ -1,4 +1,4 @@
-import type { ChemDraftDocument } from "@chemdraft/chem-core";
+import type { ChemDraftDocument, DocumentHistory } from "@chemdraft/chem-core";
 
 /**
  * Undo history keeps whole-document snapshots. The patch engine shares unchanged objects between
@@ -91,4 +91,18 @@ export function boundedHistoryPast(
     keep += 1;
   }
   return recent.slice(recent.length - keep);
+}
+
+/**
+ * Records one undo step: `entry` is the document Undo returns to, `present` the document now
+ * showing. Redo is dropped; the past is bounded by `boundedHistoryPast`, weighing the new entry
+ * against `present`. Pure: the caller passes the history it records into (the showing tab's or a
+ * parked tab's snapshot); nothing module-level is read.
+ */
+export function recordHistoryEntry(
+  history: DocumentHistory,
+  entry: ChemDraftDocument,
+  present: ChemDraftDocument
+): DocumentHistory {
+  return { past: boundedHistoryPast([...history.past, entry], present), present, future: [] };
 }

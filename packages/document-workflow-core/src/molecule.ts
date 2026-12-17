@@ -28,6 +28,8 @@ import {
 
 import { documentDrawingDefaults, type DocumentDrawingDefaults } from "./drawingDefaults";
 import { pageConstrainedShift } from "./pageConstraint";
+import { placeRadicalDotsForMolecule, promoteImpliedHydrogenRadicals, RadicalRepresentationError } from "./radicalRepresentation";
+import { elementDrawsRadicals } from "./radicalRepresentationRule";
 
 export type NativeDoubleBondSide = NonNullable<MoleculeBond["display"]>["doubleBondSide"];
 
@@ -52,7 +54,7 @@ const nativeMoleculePadding = 8;
  *  adapter's `depictSmiles2D`. Kept structural so this module never imports the
  *  engine (which stays behind a dynamic import to keep it out of the static graph). */
 export interface PastedStructureDepiction {
-  atoms: ReadonlyArray<{ element: string; isotope?: number; x: number; y: number; charge: number }>;
+  atoms: ReadonlyArray<{ element: string; isotope?: number; x: number; y: number; charge: number; markRadicals?: number }>;
   bonds: ReadonlyArray<{ from: number; to: number; order: MoleculeBond["order"]; stereo?: "either"; wedge: "wedge" | "hashed" | "wavy" | null }>;
 }
 
@@ -60,14 +62,25 @@ export interface PastedStructureDepiction {
  * Read a generated 2D molfile into the structural depiction consumed by SMILES paste. Keeping
  * this conversion beside `insertSmilesMolecule` means RDKit and the OpenChemLib fallback share
  * the app's existing molfile parser, including its fixed-column and wedge-direction handling.
+ * `closedShellMetals` (desktop single SMILES paste only) keeps no radical on a metal, whatever the
+ * molfile states (`elementDrawsRadicals`).
  */
-export function pastedStructureDepictionFromMolfile(molfile: string): PastedStructureDepiction {
+export function pastedStructureDepictionFromMolfile(
+  molfile: string,
+  options: { radicals?: boolean; closedShellMetals?: boolean } = {}
+): PastedStructureDepiction {
   const graph = parseMolfileGraph(molfile);
+  if (options.radicals) {
+    const singlet = graph.warnings.find(warning => warning.code === "clipboard.radical_singlet_unsupported");
+    if (singlet) throw new RadicalRepresentationError(`Cannot carry the radicals of this structure: ${singlet.message}`);
+  }
   const atomIndexById = new Map(graph.atoms.map((atom, index) => [atom.id, index]));
   return {
     atoms: graph.atoms.map((atom) => ({
       element: atom.element,
       ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }),
+      ...(options.radicals && atom.markRadicals !== undefined &&
+        (options.closedShellMetals !== true || elementDrawsRadicals(atom.element)) ? { markRadicals: atom.markRadicals } : {}),
       x: atom.x,
       y: atom.y,
       charge: atom.formalCharge
@@ -139,6 +152,22 @@ export interface SmilesMoleculeOptions {
   constrainToPage?: boolean;
   /** Retain perceived, unassigned E/Z from the depiction. Desktop SMILES input enables this. */
   openUnspecifiedDoubleBonds?: boolean;
+  /**
+   * The depiction carries its radicals (`pastedStructureDepictionFromMolfile(..., { radicals: true })`).
+   * A lone, neutral H, D or T then carries its implied unpaired electron as an explicit radical mark
+   * too (`promoteImpliedHydrogenRadicals`), so every radical becomes an editable dot.
+   */
+  radicals?: boolean;
+  /**
+   * `insertSmilesMolecule` only: leave the radical dots out, for a caller that resizes the molecule
+   * first and then places them once with `placeRadicalDotsForMolecule`.
+   */
+  deferRadicalDots?: boolean;
+  /**
+   * `insertSmilesMolecule` only, desktop single SMILES paste: place a labelled atom's radical dot just
+   * outside its label (`radicalDotMarksForMolecule`'s `besideLabels`).
+   */
+  radicalDotsBesideLabels?: boolean;
 }
 
 /**
@@ -176,6 +205,7 @@ export function createSmilesMolecule(
       id: `a${index}`,
       element: atom.element,
       ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }),
+      ...((atom.markRadicals ?? 0) > 0 ? { markRadicals: atom.markRadicals } : {}),
       x: atom.x,
       y: atom.y,
       formalCharge: atom.charge
@@ -190,7 +220,7 @@ export function createSmilesMolecule(
     warnings: []
   };
 
-  const atoms: MoleculeAtom[] = scaleParsedMolfileAtoms(
+  const scaledAtoms: MoleculeAtom[] = scaleParsedMolfileAtoms(
     pseudoGraph,
     point,
     page,
@@ -200,11 +230,12 @@ export function createSmilesMolecule(
     id: atom.id,
     element: atom.element,
     ...(atom.isotope === undefined ? {} : { isotope: atom.isotope }),
+    ...((atom.markRadicals ?? 0) > 0 ? { markRadicals: atom.markRadicals } : {}),
     x: atom.x,
     y: atom.y,
     formalCharge: atom.formalCharge
   }));
-  const atomIds = new Set(atoms.map((atom) => atom.id));
+  const atomIds = new Set(scaledAtoms.map((atom) => atom.id));
   const baseBonds: MoleculeBond[] = depiction.bonds
     .map((bond, index): MoleculeBond => {
       const base: MoleculeBond = {
@@ -217,6 +248,8 @@ export function createSmilesMolecule(
       return bond.wedge ? { ...base, display: { bondStyle: bond.wedge } } : base;
     })
     .filter((bond) => atomIds.has(bond.fromAtomId) && atomIds.has(bond.toAtomId));
+  // Before anything reads the atoms (stored structure, cached chemistry), so both see the final marks.
+  const atoms = options.radicals ? promoteImpliedHydrogenRadicals(scaledAtoms, baseBonds) : scaledAtoms;
 
   // Recompute each double bond's drawn side from the placed 2D geometry.
   const geometry = moleculeGeometryFromAtoms(atoms);
@@ -299,7 +332,7 @@ export function insertSmilesMolecule(
   const object = createSmilesMolecule(document, point, depiction, smilesText, SMILES_PASTE_SOURCE, options);
   const page = firstPage(document);
 
-  return applyPatches(
+  const inserted = applyPatches(
     document,
     [
       { op: "addObject", pageId: page.id, object },
@@ -307,6 +340,8 @@ export function insertSmilesMolecule(
     ],
     { now: phase4Timestamp }
   );
+  return options.deferRadicalDots ? inserted : placeRadicalDotsForMolecule(inserted, object.id,
+    options.radicalDotsBesideLabels === true ? { besideLabels: true } : undefined).document;
 }
 
 export function applyMoleculeTargetBondLength(

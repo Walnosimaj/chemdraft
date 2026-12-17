@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
+import { engineLine, resolveEngine, runModule } from "./engine3d-smoke-lib.mjs";
 
 const protocolVersion = 2;
 const commitRequestId = "req_commit";
@@ -9,24 +8,18 @@ const defaultSmiles = String.raw`CCN1/C(=C\C=C\C=C\C=C\C2=[N+](C3=C(C2)C=C(C=C3)
 const desktopRequire = createRequire(new URL("../apps/desktop/package.json", import.meta.url));
 const OCL = desktopRequire("openchemlib");
 
-const sidecarPath = argValue("--sidecar", process.env.CHEMDRAFT_ENGINE3D_SIDECAR);
+resolveEngine();
+console.log(engineLine());
 const smiles = argValue("--smiles", defaultSmiles);
 const selectedAtomNumber = Number(argValue("--selected-atom", process.env.CHEMDRAFT_ENGINE3D_SELECTED_ATOM ?? "2"));
 const targetScale = Number(argValue("--target-scale", process.env.CHEMDRAFT_ENGINE3D_TARGET_SCALE ?? "1.7"));
 const targetZ = Number(argValue("--target-z", process.env.CHEMDRAFT_ENGINE3D_TARGET_Z ?? "0.85"));
 
-if (!sidecarPath) {
-  fail("Missing sidecar path. Pass --sidecar /path/to/avogadro3d-sidecar or set CHEMDRAFT_ENGINE3D_SIDECAR.");
-}
-if (!existsSync(sidecarPath)) {
-  fail(`Sidecar binary does not exist: ${sidecarPath}`);
-}
-
 const fixture = createFixtureFromSmiles(smiles, selectedAtomNumber);
 const transcript = createTranscript(fixture, { targetScale, targetZ });
-const { stdout, stderr, code, signal } = await runSidecar(sidecarPath, transcript);
+const { stdout, stderr, code, signal } = await runModule(transcript);
 if (code !== 0) {
-  fail(`Sidecar exited with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
+  fail(`The engine failed with ${signal ?? code}.\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`);
 }
 
 const messages = parseProtocolLines(stdout);
@@ -54,7 +47,7 @@ console.log(`Bulk frame: centroid drift ${bulk.centroidDrift.toFixed(4)}, orient
 console.log(`Max selected-bond length after tug: ${maxSelectedBondLength.toFixed(3)}.`);
 console.log(`Events: ${messages.filter((message) => message.type === "event").map((message) => `${message.eventType}${message.reason ? `:${message.reason}` : ""}`).join(", ")}.`);
 
-// Print native phase timings when the sidecar emitted them (CHEMDRAFT_ENGINE3D_TIMING=1).
+// Print native phase timings when the engine emitted them (CHEMDRAFT_ENGINE3D_TIMING=1).
 const timingLines = stderr.split("\n").filter((line) => line.includes("[engine3d-timing]"));
 if (timingLines.length > 0) {
   console.log("Native phase timings:");
@@ -182,36 +175,6 @@ function createTranscript(fixture) {
     { protocolVersion, type: "commit", requestId: commitRequestId, sessionId },
     { protocolVersion, type: "dispose", requestId: "req_dispose", sessionId }
   ];
-}
-
-async function runSidecar(binaryPath, messages) {
-  const child = spawn(binaryPath, ["--stdio"], {
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-
-  for (const message of messages) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-  child.stdin.end();
-
-  const result = await new Promise((resolve) => {
-    child.on("close", (exitCode, signal) => {
-      resolve({ code: exitCode, signal });
-    });
-  });
-
-  return { stdout, stderr, ...result };
 }
 
 function parseProtocolLines(stdout) {

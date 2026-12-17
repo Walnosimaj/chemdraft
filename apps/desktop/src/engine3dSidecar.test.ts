@@ -18,17 +18,21 @@ import * as conformerClient from "./conformerClient";
 import type { ConformerWorkRequest, ConformerWorkResponse } from "./conformerWorkerShared";
 import { Spin3dStereoReference } from "./interaction/spin3dStereo";
 import {
+  createDefaultEngine3dTransport,
   createEngine3dSessionInputFromMolecule,
   describeEngine3dWorkspaceSession,
   engine3dCoordsInAtomOrder,
   engine3dSidecarDisabledReason,
   initialEngine3dCoordsFromMolecule2d,
   openEngine3dWorkspaceSession,
+  readEngine3dSidecarStatus,
   reduceEngine3dSidecarOutput,
+  setEngine3dTransportForTesting,
   type Engine3dSidecarSessionOutput,
   type Engine3dSidecarStatus,
   type Engine3dWorkspaceSessionState
 } from "./engine3dSidecar";
+import { createEngine3dTestTransport, type Engine3dTestTransport } from "./engine3dTestTransport";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
@@ -310,8 +314,7 @@ describe("engine3d sidecar disabled reason", () => {
     available: false,
     protocolVersion: 2,
     source: "missing",
-    envVar: "CHEMDRAFT_ENGINE3D_SIDECAR",
-    bundledBinaryName: "avogadro3d-sidecar",
+    bundledBinaryName: "avogadro3d.wasm",
     targetTriple,
     ...patch
   });
@@ -331,14 +334,129 @@ describe("engine3d sidecar disabled reason", () => {
       .toBe("Interactive 3D isn't available in this build yet");
   });
 
-  it("blames an override that does not run", () => {
-    expect(engine3dSidecarDisabledReason(status("x86_64-unknown-linux-gnu", { envOverridePath: "/tmp/nope" })))
-      .toBe("Interactive 3D isn't available: CHEMDRAFT_ENGINE3D_SIDECAR doesn't point to a runnable 3D engine");
-  });
-
   it("has no reason when the sidecar runs or there is no desktop shell", () => {
     expect(engine3dSidecarDisabledReason(status("x86_64-unknown-linux-gnu", { available: true, source: "bundled" }))).toBeUndefined();
     expect(engine3dSidecarDisabledReason(undefined)).toBeUndefined();
+  });
+});
+
+describe("Interactive 3D status from engine3d_status", () => {
+  const shellReply = (targetTriple: string, patch: Record<string, unknown> = {}) => ({
+    available: true,
+    protocolVersion: 2,
+    targetTriple,
+    logEnabled: false,
+    switches: {},
+    ...patch
+  });
+  const statusFor = async (reply: unknown) => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async name => {
+      if (name === "engine3d_status") return reply;
+      throw new Error(`${name} is not a status command`);
+    });
+    try {
+      const status = await readEngine3dSidecarStatus();
+      expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(["engine3d_status"]);
+      return status;
+    } finally {
+      vi.mocked(invoke).mockReset();
+    }
+  };
+
+  it("takes availability from the shell: not offered in this Linux build", async () => {
+    const status = await statusFor(shellReply("aarch64-unknown-linux-gnu", { available: false }));
+    expect(status).toEqual({
+      available: false,
+      protocolVersion: 2,
+      source: "missing",
+      bundledBinaryName: "avogadro3d.wasm",
+      targetTriple: "aarch64-unknown-linux-gnu",
+      logEnabled: false
+    });
+    expect(engine3dSidecarDisabledReason(status)).toBe("Interactive 3D isn't available in this Linux build yet");
+  });
+
+  it("takes availability from the shell: the built-in module", async () => {
+    expect(await statusFor(shellReply("x86_64-pc-windows-msvc", { logEnabled: true }))).toEqual({
+      available: true,
+      protocolVersion: 2,
+      source: "bundled",
+      bundledBinaryName: "avogadro3d.wasm",
+      targetTriple: "x86_64-pc-windows-msvc",
+      logEnabled: true
+    });
+  });
+
+  it("is undefined without a shell answer", async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockRejectedValue(new Error("no desktop shell"));
+    try {
+      expect(await readEngine3dSidecarStatus()).toBeUndefined();
+    } finally {
+      vi.mocked(invoke).mockReset();
+    }
+    expect(await statusFor(undefined)).toBeUndefined();
+  });
+
+  it.each([
+    [{ CHEMDRAFT_ENGINE3D_TIMING: "1" }],
+    [{}]
+  ])("hands the shell's switches %j to each new worker's init, verbatim", async switches => {
+    await statusFor(shellReply("x86_64-apple-darwin", { switches }));
+    vi.useFakeTimers();
+    const posted: unknown[] = [];
+    const workerFactory = vi.fn(() => Object.assign(new EventTarget(), {
+      postMessage: (message: unknown) => posted.push(message),
+      terminate: vi.fn()
+    }) as unknown as Worker);
+    try {
+      const transport = createDefaultEngine3dTransport(workerFactory);
+      const starting = transport.start(
+        [JSON.stringify({ protocolVersion: Engine3DProtocolVersion, type: "createSession", requestId: "r1" })],
+        {}
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      const { handle } = await starting;
+      expect(workerFactory).toHaveBeenCalledOnce();
+      const init = posted[0] as { kind: string; env: unknown };
+      expect(init.kind).toBe("init");
+      expect(init.env).toStrictEqual(switches);
+      await transport.stop(handle);
+    } finally {
+      vi.useRealTimers();
+      await statusFor(shellReply("x86_64-apple-darwin"));
+    }
+  });
+});
+
+describe("The module transport", () => {
+  it("runs each session in a worker from the factory with the 12 s deadline", async () => {
+    vi.useFakeTimers();
+    const posted: unknown[] = [];
+    const worker = Object.assign(new EventTarget(), {
+      postMessage: (message: unknown) => posted.push(message),
+      terminate: vi.fn()
+    });
+    const workerFactory = vi.fn(() => worker as unknown as Worker);
+    try {
+      const transport = createDefaultEngine3dTransport(workerFactory);
+      expect(workerFactory).not.toHaveBeenCalled();
+      const starting = transport.start([JSON.stringify({ protocolVersion: Engine3DProtocolVersion, type: "createSession", requestId: "r1" })], {});
+      await vi.advanceTimersByTimeAsync(250);
+      const { handle, output } = await starting;
+      expect(workerFactory).toHaveBeenCalledOnce();
+      expect(posted[0]).toEqual({ kind: "init", env: {} });
+      expect(output.timedOut).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect((await transport.poll(handle)).timedOut).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const late = await transport.poll(handle);
+      expect(late.timedOut).toBe(true);
+      expect(late.stderr).toContain("no answer within 12 seconds");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -351,7 +469,7 @@ describe("3D Workspace seeding", () => {
       Object.assign(workerPort, { postMessage }) as unknown as Worker
     )!;
     const refineSeed = vi.spyOn(conformerClient, "refineWorkspaceSeed").mockImplementation(worker.refineWorkspaceSeed);
-    const received = mockWorkspaceSeedEcho();
+    const { received, transport } = mockWorkspaceSeedEcho();
     try {
       const input = createEngine3dSessionInputFromMolecule({
         ...molecule,
@@ -366,6 +484,7 @@ describe("3D Workspace seeding", () => {
       expect(request.kind).toBe("refine-workspace-seed");
       if (failure === "timeout") {
         await vi.advanceTimersByTimeAsync(2_999);
+        expect(transport.calls).toEqual([]);
         expect(invoke).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(1);
         expect(postMessage).toHaveBeenLastCalledWith({ kind: "cancel", id: request.id });
@@ -385,6 +504,7 @@ describe("3D Workspace seeding", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       refineSeed.mockRestore();
+      setEngine3dTransportForTesting();
       vi.mocked(invoke).mockReset();
       vi.useRealTimers();
     }
@@ -424,7 +544,7 @@ describe("3D Workspace seeding", () => {
         });
       });
 
-      const received = mockWorkspaceSeedEcho();
+      const { received } = mockWorkspaceSeedEcho();
       const open = (coords: Float64Array) => openEngine3dWorkspaceSession({
         input: createEngine3dSessionInputFromMolecule(molecule, {
           coords3dByAtomId: Object.fromEntries(ids.map((id, i) => [id, {
@@ -449,6 +569,7 @@ describe("3D Workspace seeding", () => {
     } finally {
       vi.unstubAllGlobals();
       refineSeed.mockRestore();
+      setEngine3dTransportForTesting();
       vi.mocked(invoke).mockReset();
       resetRdkitForTesting();
     }
@@ -456,11 +577,11 @@ describe("3D Workspace seeding", () => {
 });
 
 /** Echo the startup request through the protocol without a platform-specific binary. */
-function mockWorkspaceSeedEcho(): Engine3DSessionInput[] {
+function mockWorkspaceSeedEcho(): { received: Engine3DSessionInput[]; transport: Engine3dTestTransport } {
   const received: Engine3DSessionInput[] = [];
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
-    expect(command).toBe("engine3d_sidecar_start_session");
-    const request = JSON.parse((args as { lines: string[] }).lines[0]) as Engine3DCreateSessionRequest;
+  const transport = createEngine3dTestTransport((createSession, call) => {
+    expect(call.kind).toBe("start");
+    const request = createSession as Engine3DCreateSessionRequest;
     received.push(request.input);
     const frame: Engine3DEvent = {
       protocolVersion: Engine3DProtocolVersion,
@@ -471,9 +592,10 @@ function mockWorkspaceSeedEcho(): Engine3DSessionInput[] {
       reason: "initial-relax",
       coords3dByAtomId: request.input.coords3dByAtomId
     };
-    return output([formatEngine3DMessage(frame)]);
-  });
-  return received;
+    return [formatEngine3DMessage(frame)];
+  }, { processSessionId: () => "process_1" });
+  setEngine3dTransportForTesting(transport);
+  return { received, transport };
 }
 
 const PORPHINE = "C1=CC2=NC1=CC3=CC=C(N3)C=C4C=CC(=N4)C=C5C=CC(=C2)N5";

@@ -5,7 +5,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { MainWindow } from "./MainWindow";
-import { createPhase4Document, insertNativeSingleBondMolecule, selectDocumentObjects } from "./documentWorkflow";
+import { applySingleBondToolAtNativeAtom, createPhase4Document, insertNativeSingleBondMolecule, rotateSelectedDocumentObjects90,
+  selectDocumentObjects } from "./documentWorkflow";
+import { commitUserEditForTests } from "./testing/userEditCommit";
 import { saveKeybindingSettings } from "./keybindingSettings";
 import { coreDrawingToolDefinitions } from "./drawingTools";
 import { canonicalCommandId } from "./renamedCommands";
@@ -90,7 +92,8 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
   }
 
   async function pointerAs(
-    type: string, point: { x: number; y: number }, { pointerId, buttons }: { pointerId: number; buttons: number },
+    type: string, point: { x: number; y: number },
+    { pointerId, buttons, shiftKey = false }: { pointerId: number; buttons: number; shiftKey?: boolean },
     target: EventTarget = container.querySelector(".page")!
   ) {
     if (target instanceof Element) {
@@ -98,7 +101,7 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
       target.releasePointerCapture = () => {};
       target.hasPointerCapture = () => false;
     }
-    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, buttons, clientX: point.x, clientY: point.y });
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, buttons, clientX: point.x, clientY: point.y, shiftKey });
     Object.defineProperties(event, { pointerId: { value: pointerId }, pointerType: { value: "touch" }, isPrimary: { value: pointerId === 7 } });
     await act(async () => { target.dispatchEvent(event); });
   }
@@ -326,6 +329,20 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
   const command = async (commandId: string) => {
     await act(async () => { await window.__CHEMDRAFT_AGENT__!.command(commandId); });
   };
+  // A foreign history write during a hold. Owner decision 2 (F-undo-write-mid-drag) refuses a menu command
+  // while a gesture is held, so the write is Rotate 90° of `objectIds` (every object by default), computed
+  // from the live document as a write that read it would be, and committed from outside the gesture through
+  // the commit funnel. The refused menu Rotate 90° comes first and changes nothing.
+  const rotateFromOutside = async (objectIds?: string[]) => {
+    const live = snapshot().document;
+    await command("layout.rotate90");
+    expect(status()).toBe(BLOCKED);
+    expect(snapshot().document).toBe(live);
+    const page = live.pages[0]!;
+    const written = rotateSelectedDocumentObjects90(selectDocumentObjects(live, page.id, objectIds ?? page.objects.map(object => object.id)));
+    expect(written).not.toBe(live);
+    await act(async () => { expect(commitUserEditForTests(written, "Rotate 90° Clockwise")).toBe(true); });
+  };
   const bondMidpoint = (bondId: string) => {
     const current = molecule();
     const bond = current.bonds.find(candidate => candidate.id === bondId)!;
@@ -411,25 +428,51 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
     expect(snapshot().hoveredNativeTarget).toMatchObject({ kind: "bond", objectId: molecule().id, bondId: bond.id });
   });
 
-  // Starts a Bond-tool drag on empty canvas with pointer 7 after the "2" key made the bond double.
-  // Undo during the hold is blocked (C-00); a foreign history write (Rotate 90°) then disarms the
-  // drag, leaving pointer 7's button down. History afterwards: [..., "2", rotate]. The returned
-  // midpoint is the rotated bond's; the rotation moves the bond off the last hover position. The
-  // Bond tool's press previews a new bond at (500, 400), which the rotation records along with the
-  // turn (as before C-00 for any non-undo write), so hover checks name the original molecule.
+  // Holds a part move of the hovered bond with pointer 7 after the "2" key made it double (Select tool, on a
+  // three-carbon chain, so the bond is a part and not the whole molecule): the bond, selected as a part, is
+  // pressed at its midpoint and dragged, so it follows the pointer and its preview is in the document. Undo
+  // during the hold is blocked (C-00) and so is the menu's Rotate 90° (decision 2); a foreign history write
+  // (Rotate 90° of everything, committed from outside the gesture) then stops the drag, leaving pointer 7's
+  // button down. A placement press is no longer used here: a write that reaches one is refused whole
+  // (decision 3b by refusal), so it cannot stop it. The move is kept as its own Undo step under the write
+  // (decision 3): history afterwards is [..., "2", move, rotate], and `unrotated` is the moved chain, which
+  // one Undo returns to. The last hover position is the held pointer's, over the moved bond's midpoint. The
+  // returned midpoint is the rotated bond's; the rotation moves the bond off that position.
   async function disarmHeldGesture() {
-    await mount();
+    const ethane = insertNativeSingleBondMolecule(createPhase4Document("Hover re-hit"), { x: 300, y: 300 });
+    const start = ethane.pages[0].objects[0] as MoleculeObject;
+    await mount(applySingleBondToolAtNativeAtom(ethane, { objectId: start.id, kind: "atom", atomId: start.atoms[1]!.id, distanceToPointer: 0 }),
+      "tool.select");
+    expect(molecule().atoms).toHaveLength(3);
     const bond = await hoverBond();
     await press("2");
+    expect(molecule().bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");
+    // Queried at each press: selecting a part renders the molecule's element anew.
+    const moleculeElement = () => container.querySelector(`[data-object-id="${molecule().id}"]`)!;
+    const original = molecule();
+    const pressPoint = bondMidpoint(bond.id);
+    await pointerAs("pointerdown", pressPoint, { pointerId: 7, buttons: 1, shiftKey: true }, moleculeElement());
+    await pointerAs("pointerup", pressPoint, { pointerId: 7, buttons: 0, shiftKey: true });
+    expect(snapshot().selectedNativeMoleculePart).toMatchObject({ objectId: original.id, kind: "bond", bondId: bond.id });
+    // Ten seconds later, so the drag's press is not the second press of a double press.
+    const realNow = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + 10_000);
+    await pointerAs("pointerdown", pressPoint, { pointerId: 7, buttons: 1 }, moleculeElement());
+    for (const step of [1, 2, 3]) {
+      await pointerAs("pointermove", { x: pressPoint.x - 4 * step, y: pressPoint.y + 8 * step }, { pointerId: 7, buttons: 1 });
+    }
+    // The bond followed the pointer: the move's preview is in the document.
     const unrotated = molecule();
-    await pointer("pointerdown", { x: 500, y: 400 });
+    expect(unrotated.atoms).not.toEqual(original.atoms);
+    expect(bondMidpoint(bond.id).x).toBeCloseTo(pressPoint.x - 12, 0);
+    expect(bondMidpoint(bond.id).y).toBeCloseTo(pressPoint.y + 24, 0);
     await expectHistoryBlocked([{ shift: false }]);
     expect(molecule()).toEqual(unrotated);
     expect(molecule().bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");
     expect(snapshot().hoveredNativeTarget).toBeUndefined();
-    // The press cleared the selection; Rotate 90° needs one.
-    await command("edit.selectAll");
-    await command("layout.rotate90");
+    await rotateFromOutside();
+    expect(status()).toBe("Drag stopped by another edit. Undo steps back through it");
+    expect(snapshot().document.pages[0].objects).toHaveLength(1);
     const rotated = molecule();
     expect(rotated.atoms).not.toEqual(unrotated.atoms);
     expect(rotated.bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");
@@ -514,7 +557,8 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
 
   // 1.2.3 review: a foreign history write that stops a molecule MOVE drag holds that pointer's hover
   // off until its release, as for every other drag it stops. C-00: Undo itself is blocked while the
-  // move is held, so Rotate 90° stops it here.
+  // move is held, and so is the menu's Rotate 90° (decision 2), so a Rotate 90° committed from outside
+  // the gesture stops it here.
   it("holds hover off for the pointer of a molecule move that an undo stopped", async () => {
     await mount();
     const bond = await hoverBond();
@@ -531,7 +575,7 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
     await expectHistoryBlocked([{ shift: false }, { shift: true }]);
     expect(molecule().bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");
     expect(molecule().atoms).toEqual(atomsBefore);
-    await command("layout.rotate90");
+    await rotateFromOutside([molecule().id]);
     const rotated = molecule();
     expect(rotated.atoms).not.toEqual(atomsBefore);
     expect(rotated.bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");

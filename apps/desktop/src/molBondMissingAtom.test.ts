@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { inspectClipboardPayload, type ParsedMolfileGraph } from "@chemdraft/clipboard-adapter";
-import { applyClipboardPastePayload, createNativeMolfileMolecule, createPhase4Document } from "./documentWorkflow";
+import { createNativeMolfileMolecule, createPhase4Document } from "./documentWorkflow";
+import { applyClipboardPastePayload, releaseReaderRun } from "./testSupport/molPasteUnderTest";
 
 // 1.2.4 C-00 Part C row C5: pasting a V2000 MOL whose bond names a missing atom was reported as a
 // clean paste while the bond was dropped (ethanol became CC.O). The paste must be refused whole.
@@ -187,5 +188,89 @@ describe("MOL paste of quoted fields and base equivalence, round 4 (C-00 C5)", (
     const [molecule] = molecules(result);
     expect(molecule!.atoms).toHaveLength(100);
     expect(molecule!.bonds).toHaveLength(1);
+  });
+});
+
+// Round 7: a blank line inside BEGIN ATOM / BEGIN BOND is not a skipped record, so it cannot stand
+// in for a declared atom or bond; and a short flat V3000 atom row pastes as base 0b0a70dfd pasted it.
+function v3000Declared(counts: string, atomLines: string[], bondLines: string[]): string {
+  return [
+    "blank", "  ChemDraft", "",
+    "  0  0  0     0  0            999 V3000",
+    "M  V30 BEGIN CTAB",
+    `M  V30 COUNTS ${counts} 0 0 0`,
+    "M  V30 BEGIN ATOM", ...atomLines, "M  V30 END ATOM",
+    "M  V30 BEGIN BOND", ...bondLines, "M  V30 END BOND",
+    "M  V30 END CTAB", "M  END", ""
+  ].join("\n");
+}
+
+describe("MOL paste, round 7: blank V3000 lines and short flat rows", () => {
+  it("refuses a declared atom replaced by a blank line instead of counting it as a skipped atom", { fails: releaseReaderRun }, () => {
+    for (const blank of ["", "M  V30 ", "M  V30"]) {
+      const { document, result } = paste(v3000Declared("2 0", ["M  V30 1 C 0 0 0 0", blank], []));
+      expect(result.document).toBe(document);
+      expect(molecules(result)).toHaveLength(0);
+      expect(result.status).toContain("The V3000 counts line declares 2 atoms and 0 bonds, but the paste produced 1 atom and 0 bonds.");
+      expect(result.status).not.toContain("Skipped unsupported V3000 atom line");
+    }
+  });
+
+  it("refuses a declared bond replaced by a blank line", { fails: releaseReaderRun }, () => {
+    const { document, result } = paste(v3000Declared("2 2", ["M  V30 1 C 0 0 0 0", "M  V30 2 C 1 0 0 0"], ["M  V30 1 1 1 2", ""]));
+    expect(result.document).toBe(document);
+    expect(result.status).toContain("The V3000 counts line declares 2 atoms and 2 bonds, but the paste produced 2 atoms and 1 bond.");
+    expect(result.status).not.toContain("Skipped unsupported V3000 bond line");
+  });
+
+  const blankLineTable = () =>
+    paste(v3000Declared("2 1", ["M  V30 1 C 0 0 0 0", "", "M  V30 2 O 1 0 0 0"], ["", "M  V30 1 1 1 2"]));
+
+  it("pastes a table whose counts match, ignoring a blank line without a skipped-line warning", () => {
+    const { result } = blankLineTable();
+    const [molecule] = molecules(result);
+    expect(elementBonds(molecule!)).toEqual([["C", "O", "single"]]);
+  });
+
+  it("pastes a table whose counts match, ignoring a blank line without a skipped-line warning (release reader gap): no skipped-line warning", { fails: releaseReaderRun }, () => {
+    const { result } = blankLineTable();
+    expect(result.status).toBe("Pasted editable MOL V3000 structure");
+    expect(result.warnings.map((warning) => warning.code)).not.toContain("clipboard.v3000_atom_skipped");
+    expect(result.warnings.map((warning) => warning.code)).not.toContain("clipboard.v3000_bond_skipped");
+  });
+
+  it("pastes short flat rows without an aamap field as unmapped atoms, as base did", () => {
+    for (const row of ["M  V30 1 O 0 0 0", "M  V30 1 O 0 0"]) {
+      const { result } = paste(v3000Declared("1 0", [row], []));
+      expect(result.status).toBe("Pasted editable MOL V3000 structure");
+      const [molecule] = molecules(result);
+      expect(molecule!.atoms.map((atom) => [atom.element, atom.formalCharge])).toEqual([["O", 0]]);
+    }
+  });
+
+  // The release reader reads the charge from the first two rows but not from the two with spaced equals signs.
+  const shortRows = ["M  V30 1 O 0 0 0 CHG=-1", "M  V30 1 O 0 0 CHG=-1", "M  V30 1 O 0 0 CHG = -1", "M  V30 1 O 0 0 0 CHG =-1"];
+  const spacedEqualsRows = shortRows.slice(2);
+  const chargeOf = (result: ReturnType<typeof paste>["result"]) => {
+    const [molecule] = molecules(result);
+    return molecule!.atoms.map((atom) => [atom.element, atom.formalCharge]);
+  };
+
+  it("reads properties that start before the aamap field of a short row, as base did", () => {
+    for (const row of shortRows) {
+      const { result } = paste(v3000Declared("1 0", [row], []));
+      expect(result.status).toBe("Pasted editable MOL V3000 structure");
+      if (!spacedEqualsRows.includes(row)) expect(chargeOf(result)).toEqual([["O", -1]]);
+    }
+    const { result } = paste(v3000Declared("1 0", ["M  V30 1 O 0 0 0 AAMAP=4"], []));
+    expect(result.status).toContain("Pasted editable MOL V3000 structure; atom-map numbers are not kept yet");
+  });
+
+  it.each(spacedEqualsRows)("reads properties that start before the aamap field of a short row, as base did (release reader gap): %j", { fails: releaseReaderRun }, (row) => {
+    expect(chargeOf(paste(v3000Declared("1 0", [row], [])).result)).toEqual([["O", -1]]);
+  });
+
+  it("still refuses a positional aamap that is not an integer", { fails: releaseReaderRun }, () => {
+    expectRefused(v3000Declared("1 0", ["M  V30 1 O 0 0 0 x"], []), "V3000 atom 1 has an invalid atom-map number.");
   });
 });

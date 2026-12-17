@@ -1,5 +1,19 @@
 # Shipped slices
 
+## MainWindow split, stages 0 and 1 (2026-12-07)
+
+The first part of taking `apps/desktop/src/MainWindow.tsx` apart by ownership. Stage 0 (PR #534)
+gave the build stamp declaration its own file, `apps/desktop/src/buildStamp.ts`. Stage 1 moved the
+top-level code of `MainWindow.tsx`, everything outside `MainWindow()` except a short stay list
+(`scripts/split/stay.json`), into `apps/desktop/src/documentWindow/`, leaf first. A generator
+(`scripts/split/move-toplevel.mjs`) made each step and a verifier
+(`scripts/split/verify-toplevel-move.mjs`) checked the text of every moved declaration, apart from
+the import and export adjustments a move needs.
+`MainWindow.tsx` keeps exporting every name it exported before, so tests kept their imports; no
+behavior changed. Left for later: a stamp derived at build time; pruning imports, deleting dead
+code and re-pointing test imports. Stages 2 to 5 continue in 1.2.5 (`docs/plans/PLANS.md`). Shipped
+in 1.2.4.
+
 ## Image drag and drop (2026-11-24)
 
 PR #491 lets PNG, JPEG, GIF, WebP and SVG files be dropped on the canvas as native picture objects,

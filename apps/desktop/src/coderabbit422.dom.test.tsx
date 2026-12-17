@@ -296,7 +296,11 @@ describe("S: Spin 3D live overlay carries a charge mark with its atom", () => {
     installDomRdkitLoader();
     installDomRdkitLoader(setRdkitModuleLoader);
     await ensureRdkit();
-  });
+    // The in-page Spin 3D path loads these on demand (MainWindow.tsx); preload so no test pays for it.
+    const ocl = await import("@chemdraft/ocl-adapter");
+    const { oclResourcesUrl } = await import("./oclResources");
+    ocl.setOclResourcesUrl(oclResourcesUrl);
+  }, 60_000);
   afterAll(() => resetRdkitForTesting());
   beforeEach(() => {
     vi.stubGlobal("localStorage", new MemoryStorage());
@@ -331,7 +335,7 @@ describe("S: Spin 3D live overlay carries a charge mark with its atom", () => {
     const before = window.__CHEMDRAFT_AGENT__!.snapshot().document;
     await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "structure.spin3d" } })));
     const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
-    await vi.waitFor(() => expect(overlay()).toBeTruthy());
+    await vi.waitFor(() => expect(overlay()).toBeTruthy(), { timeout: 10_000 });
     // The live overlay paints the + translated with N; the stationary page copy is hidden.
     const live = overlay()!.querySelector(`[data-spin3d-electron-mark="${mark.id}"]`);
     expect(live).not.toBeNull();
@@ -356,7 +360,7 @@ describe("S: Spin 3D live overlay carries a charge mark with its atom", () => {
     // A spin never changes chemistry.
     expect(dropMolecule(after).atoms.find(atom => atom.id === nitrogen.id)).toMatchObject({ formalCharge: 1 });
     expect(container.querySelector(`[data-page-svg-object-visual="${mark.id}"]`)?.getAttribute("visibility")).not.toBe("hidden");
-  });
+  }, 20_000);
 
   // 1.2.3 stress run: a marquee around a charged molecule selects [molecule, charge], and Spin 3D
   // refused that as "Select a single molecule to spin in 3D". The molecule's own marks fold into it.
@@ -406,7 +410,7 @@ describe("S: Spin 3D live overlay carries a charge mark with its atom", () => {
     expect(selected.selectedNativeMoleculePart).toBeUndefined();
     const before = selected.document;
     await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "structure.spin3d" } })));
-    await vi.waitFor(() => expect(spinOverlay()).toBeTruthy());
+    await vi.waitFor(() => expect(spinOverlay()).toBeTruthy(), { timeout: 10_000 });
     expect(spinStatus()).not.toBe("Select a single molecule to spin in 3D");
     // The + rides with N in the live overlay, and flatten commits it exactly there.
     const live = spinOverlay()!.querySelector(`[data-spin3d-electron-mark="${mark.id}"]`);
@@ -427,7 +431,7 @@ describe("S: Spin 3D live overlay carries a charge mark with its atom", () => {
     expect(flattened.x - mark.x).toBeCloseTo(dx, 6);
     expect(flattened.y - mark.y).toBeCloseTo(dy, 6);
     expect(dropMolecule(after).atoms.find(atom => atom.id === nitrogen.id)).toMatchObject({ formalCharge: 1 });
-  });
+  }, 20_000);
 
   it.each(["macos", "windows"] as const)("S3: Spin 3D names a selected mark the molecule cannot carry instead of dropping it (%s)", async platform => {
     const { document: fixture } = electronMarkDropFixture();

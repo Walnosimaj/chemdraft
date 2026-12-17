@@ -17,9 +17,10 @@
 //! menu could be clicked. A palette's first-ever position stays clear of the document's title and
 //! menu bars ([`position_clear_of_document_chrome`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
+use super::panel_window_frame::InsideRule;
 use super::{ScreenRect, ToolsetWindowPosition};
 
 /// A fit ChemDraft applied, in physical pixels: the live frame it replaced and the one it set.
@@ -46,9 +47,26 @@ pub(crate) enum FitEventDecision {
 
 /// Fitted palettes by window label, until the user moves or resizes them or ChemDraft restores
 /// their saved frame.
-#[derive(Debug, Default)]
+/// A palette ChemDraft moved because a UI scale change grew it past its work area, or because it
+/// opened partly past it, in physical pixels ([`ToolsetFitMemory::set_rescaled_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RescaledFrom {
+    /// The rule that moved it: a rescale, with its client size before the rescale grew it, or its
+    /// opening.
+    pub rule: InsideRule,
+    /// The outer position the move started from: the user's saved position, or for a palette with
+    /// none saved (never dragged), where it was before ChemDraft moved it.
+    pub position: (i32, i32),
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ToolsetFitMemory {
     frames: HashMap<String, FittedFrame>,
+    /// Fitted palettes ChemDraft moved for a UI scale change or as they opened
+    /// ([`Self::set_rescaled_from`]).
+    rescaled_from: HashMap<String, RescaledFrom>,
+    /// Palettes just created, whose first content fit has not run yet ([`Self::mark_opening`]).
+    opening: HashSet<String>,
 }
 
 impl ToolsetFitMemory {
@@ -59,10 +77,43 @@ impl ToolsetFitMemory {
 
     pub fn forget(&mut self, label: &str) {
         self.frames.remove(label);
+        self.rescaled_from.remove(label);
+        self.opening.remove(label);
+    }
+
+    /// Mark a palette just created (Windows, also after a restart). Its creation frame uses the
+    /// size its registry suggests; the first content fit gives it its real size, so that fit applies
+    /// the opening rule ([`InsideRule::Opening`]) too ([`Self::take_opening`]).
+    #[cfg(any(windows, test))]
+    pub fn mark_opening(&mut self, label: &str) {
+        self.opening.insert(label.to_string());
+    }
+
+    /// Whether this is the first content fit since the palette was created, clearing the mark.
+    pub fn take_opening(&mut self, label: &str) -> bool {
+        self.opening.remove(label)
     }
 
     pub fn is_fitted(&self, label: &str) -> bool {
         self.frames.contains_key(label)
+    }
+
+    /// Remember the size a fitted palette had at the user's position before a UI scale change
+    /// grew it, and that position, so later fits and recoveries (content fit, dialog restore,
+    /// reopen) start from there and judge it at that size: it stays moved while the grown frame
+    /// does not fit there, and goes back once it does. Ignored for a palette that is not fitted,
+    /// and kept until the palette is forgotten or the user moves or resizes it.
+    pub fn set_rescaled_from(&mut self, label: &str, rescaled: RescaledFrom) {
+        if self.is_fitted(label) {
+            self.rescaled_from.insert(label.to_string(), rescaled);
+        }
+    }
+
+    pub fn rescaled_from(&self, label: &str) -> Option<RescaledFrom> {
+        self.frames
+            .contains_key(label)
+            .then(|| self.rescaled_from.get(label).copied())
+            .flatten()
     }
 
     pub fn moved(&mut self, label: &str, position: (i32, i32)) -> FitEventDecision {
@@ -76,7 +127,7 @@ impl ToolsetFitMemory {
         if near(frame.to) || near(frame.from) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 
@@ -91,7 +142,7 @@ impl ToolsetFitMemory {
         if near(frame.to_size) || near(frame.from_size) {
             return FitEventDecision::Skip;
         }
-        self.frames.remove(label);
+        self.forget(label);
         FitEventDecision::PersistFrame
     }
 }
@@ -103,6 +154,84 @@ pub(crate) fn with_memory<T>(f: impl FnOnce(&mut ToolsetFitMemory) -> T) -> T {
     f(&mut FIT_MEMORY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// A palette position queued on the layout writer and not yet on disk: logical, with the scale the
+/// file records beside it (Windows only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QueuedPosition {
+    pub x: f64,
+    pub y: f64,
+    pub scale: Option<f64>,
+}
+
+/// Palette positions queued on the layout writer, by toolset id, until the writer has run them.
+///
+/// win-toolbar-fit-edge-cases (CodeRabbit on #684): a content fit reads the user's saved position
+/// as its return target, but a drag the serial writer had not saved yet was not in the file, so the
+/// fit used the older position and the palette jumped there briefly. Reading the queued position
+/// gives the file as it will be once the writer drains, without making the UI thread wait on disk.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QueuedPositions {
+    next: u64,
+    entries: HashMap<String, (u64, QueuedPosition)>,
+}
+
+impl QueuedPositions {
+    /// Record a position about to be queued; the token marks this write ([`Self::written`]).
+    pub fn queue(&mut self, toolset_id: &str, position: QueuedPosition) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.entries
+            .insert(toolset_id.to_string(), (self.next, position));
+        self.next
+    }
+
+    /// The writer has run the write `token` marks. A later queued position stays.
+    pub fn written(&mut self, toolset_id: &str, token: u64) {
+        if self
+            .entries
+            .get(toolset_id)
+            .is_some_and(|(queued, _)| *queued == token)
+        {
+            self.entries.remove(toolset_id);
+        }
+    }
+
+    pub fn get(&self, toolset_id: &str) -> Option<QueuedPosition> {
+        self.entries.get(toolset_id).map(|(_, position)| *position)
+    }
+}
+
+static QUEUED_POSITIONS: LazyLock<Mutex<QueuedPositions>> =
+    LazyLock::new(|| Mutex::new(QueuedPositions::default()));
+
+pub(crate) fn with_queued_positions<T>(f: impl FnOnce(&mut QueuedPositions) -> T) -> T {
+    f(&mut QUEUED_POSITIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// A content fit's result (resize_toolset_window): the size it set, once both the native frame
+/// change and the WebView2 bounds refresh after it succeeded. A failed refresh fails the fit, so the
+/// renderer's retry runs instead of verifying a frame whose painted content is still clipped
+/// (win-toolbar-fit-edge-cases).
+pub(crate) fn content_fit_result<T>(
+    frame: Result<(), String>,
+    refresh: impl FnOnce() -> Result<(), String>,
+    target: T,
+) -> Result<Option<T>, String> {
+    frame?;
+    refresh()?;
+    Ok(Some(target))
+}
+
+/// The WebView2 bounds refresh's result from what its UI-thread closure reported. The command runs
+/// on the UI thread, where `with_webview` runs the closure before returning; a closure that did not
+/// report (`None`) was queued behind the UI thread instead, applies the parent's client rect when it
+/// runs, and is not a failure.
+#[cfg(any(windows, test))]
+pub(crate) fn webview_refresh_outcome(reported: Option<Result<(), String>>) -> Result<(), String> {
+    reported.unwrap_or(Ok(()))
 }
 
 /// Two physical pixels, or one logical pixel rounded up at the window's scale, whichever is larger
@@ -368,6 +497,87 @@ mod tests {
         assert!(!memory.is_fitted("toolset-a"));
     }
 
+    const RESCALED: RescaledFrom = RescaledFrom {
+        rule: InsideRule::Rescaled((1069, 224)),
+        position: (400, 1800),
+    };
+
+    #[test]
+    fn the_size_before_a_rescale_is_kept_only_while_the_palette_is_fitted() {
+        let mut memory = ToolsetFitMemory::default();
+        // Not fitted: nothing to remember.
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        // Text 125% -> 150% moved the toolbar up from 400,1800 to 400,1796.
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
+        // A later fit recording a new frame keeps it.
+        memory.record(
+            "toolset-a",
+            frame((400, 1796), (400, 1700), (1282, 268), (1282, 364)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(RESCALED));
+        // The user's own drag makes the frame theirs: forget it.
+        assert_eq!(
+            memory.moved("toolset-a", (100, 100)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        assert_eq!(
+            memory.resized("toolset-a", (900, 268)),
+            FitEventDecision::PersistFrame
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", RESCALED);
+        memory.forget("toolset-a");
+        memory.record(
+            "toolset-a",
+            frame((400, 1800), (400, 1796), (1069, 224), (1282, 268)),
+        );
+        assert_eq!(memory.rescaled_from("toolset-a"), None);
+    }
+
+    #[test]
+    fn the_opening_mark_lasts_until_the_first_content_fit_or_until_the_palette_is_forgotten() {
+        let mut memory = ToolsetFitMemory::default();
+        assert!(!memory.take_opening("toolset-a"));
+        memory.mark_opening("toolset-a");
+        assert!(!memory.take_opening("toolset-b"));
+        assert!(memory.take_opening("toolset-a"));
+        assert!(!memory.take_opening("toolset-a"));
+        // A creation that fails forgets the palette, mark included.
+        memory.mark_opening("toolset-a");
+        memory.forget("toolset-a");
+        assert!(!memory.take_opening("toolset-a"));
+        // An opening move is remembered like a rescale move, while the palette is fitted.
+        let opened = RescaledFrom {
+            rule: InsideRule::Opening,
+            position: (400, 1900),
+        };
+        memory.record(
+            "toolset-a",
+            frame((400, 1900), (400, 1796), (1282, 268), (1282, 268)),
+        );
+        memory.set_rescaled_from("toolset-a", opened);
+        assert_eq!(memory.rescaled_from("toolset-a"), Some(opened));
+    }
+
     #[test]
     fn tolerance_scales_with_the_display() {
         assert_eq!(tolerance(1.0), 2);
@@ -427,6 +637,62 @@ mod tests {
     fn unpack(result: (ToolsetWindowPosition, f64, f64, bool)) -> (f64, f64, f64, f64, bool) {
         let (position, width, height, changed) = result;
         (position.x, position.y, width, height, changed)
+    }
+
+    #[test]
+    fn a_queued_position_is_read_until_the_writer_has_run_it() {
+        let mut queued = QueuedPositions::default();
+        let first = QueuedPosition {
+            x: 120.0,
+            y: 300.0,
+            scale: Some(2.0),
+        };
+        let second = QueuedPosition {
+            x: 140.0,
+            y: 320.0,
+            scale: Some(2.0),
+        };
+        assert_eq!(queued.get("core.main"), None);
+        let first_token = queued.queue("core.main", first);
+        assert_eq!(queued.get("core.main"), Some(first));
+        // A second drag queued before the first write ran: the newest position wins, and the first
+        // write finishing does not drop it.
+        let second_token = queued.queue("core.main", second);
+        queued.written("core.main", first_token);
+        assert_eq!(queued.get("core.main"), Some(second));
+        assert_eq!(queued.get("core.text"), None);
+        queued.written("core.main", second_token);
+        assert_eq!(queued.get("core.main"), None);
+    }
+
+    #[test]
+    fn a_content_fit_succeeds_only_when_its_frame_and_webview_refresh_both_do() {
+        assert_eq!(content_fit_result(Ok(()), || Ok(()), 7), Ok(Some(7)));
+        // A failed refresh goes to the renderer's retry instead of a verified fit.
+        assert_eq!(
+            content_fit_result(Ok(()), || Err("SetBounds failed".into()), 7),
+            Err("SetBounds failed".to_string())
+        );
+        // A failed frame change never tries the refresh.
+        let mut refreshed = false;
+        assert_eq!(
+            content_fit_result(
+                Err("set_size failed".into()),
+                || {
+                    refreshed = true;
+                    Ok(())
+                },
+                7
+            ),
+            Err("set_size failed".to_string())
+        );
+        assert!(!refreshed);
+        assert_eq!(webview_refresh_outcome(Some(Ok(()))), Ok(()));
+        assert_eq!(
+            webview_refresh_outcome(Some(Err("NotifyParentWindowPositionChanged failed".into()))),
+            Err("NotifyParentWindowPositionChanged failed".to_string())
+        );
+        assert_eq!(webview_refresh_outcome(None), Ok(()));
     }
 
     #[test]

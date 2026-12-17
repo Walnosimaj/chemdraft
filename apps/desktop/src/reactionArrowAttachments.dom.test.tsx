@@ -8,6 +8,7 @@ import { CommandRegistry } from "@chemdraft/plugin-host";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { setReactionArrowConditions } from "@chemdraft/document-workflow-core";
 import { MainWindow } from "./MainWindow";
+import { commitUserEditForTests } from "./testing/userEditCommit";
 import { saveCompoundLayoutSettings } from "./compoundLayoutSettings";
 import { broadcastCompoundLayoutSettings, DOM_COMMAND_EVENT } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
@@ -131,8 +132,9 @@ it("keeps existing conditions painted and attached with browser authoring remove
   } finally { calls.mockRestore(); }
   const port = getAssistantHistoryPort();
   const { moveDocumentObjects, normalizeCommittedDocument } = await import("./documentWorkflow");
-  await act(async () => port.push("initial", port.read("initial")!, normalizeCommittedDocument(
-    moveDocumentObjects(port.read("initial")!, [id], 20, 30)), "Move arrow"));
+  // The user moves the arrow: their own edit, through the window's user-edit commit.
+  await act(async () => { expect(commitUserEditForTests(normalizeCommittedDocument(
+    moveDocumentObjects(port.read("initial")!, [id], 20, 30)), "Move arrow")).toBe(true); });
   const after = snapshot().pages[0].objects.find(object => object.id === label.id)!;
   expect(after.x).toBeCloseTo(label.x + 20);
   expect(after.y).toBeCloseTo(label.y + 30);

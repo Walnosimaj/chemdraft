@@ -104,8 +104,9 @@ whole. MCP `render_reaction` has equivalent `reactants`, `agents`,
 pnpm -s --config.shell-emulator=true --dir "$checkout" chemdraft reaction --reactant '[Na+].[O-]C(=O)C' --agent 'Cl' --product 'CC(=O)O' --conditions 'aqueous acid workup' --out "$scratch/salt.svg"
 ```
 
-Agents are validated and shown as composition formulas above the arrow;
-`--conditions` appends text. Carbon-free formulas use conventional order
+Agents are validated and shown above the arrow. Agent labels are
+formulas; a radical agent is refused, so give a radical as a reactant or
+product or name it in the conditions. `--conditions` appends text. Carbon-free formulas use conventional order
 (such as HCl); ionic charges are superscripts, and hydroxide displays OH⁻.
 `agentTexts[].hillFormula` retains the exact Hill formula (carbon, hydrogen,
 then other elements alphabetically). Current source **fails** an agent

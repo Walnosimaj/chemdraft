@@ -5,6 +5,7 @@
  * one-interpretation-engine rule in AGENTS.md §8 Analysis and prediction claims.
  */
 import { ensureRdkit, type RdkitMinimalModule } from "./conformer";
+import { throwIfRdkitEngineError } from "./engineGuard";
 import { elementSymbol, rdkitHasIndeterminateBonds, type RdkitJson } from "./composition";
 
 export interface StructureIdentifiers {
@@ -18,6 +19,7 @@ export interface StructureIdentifiers {
 }
 
 interface IdentifierCapableMol {
+  get_num_atoms?(): number;
   get_smiles?(): string;
   get_inchi?(): string;
   get_json?(): string;
@@ -47,6 +49,9 @@ export async function computeStructureIdentifiers(
   }
 
   try {
+    // No atoms means nothing to identify. Asked first because the engine's JSON writer throws a C++
+    // exception for an empty molecule, and an exception escaping the engine retires the instance.
+    if (isEmptyMolecule(molecule)) return undefined;
     if (typeof molecule.get_json === "function" && rdkitHasIndeterminateBonds(JSON.parse(molecule.get_json()) as RdkitJson)) {
       return undefined;
     }
@@ -70,7 +75,9 @@ export async function computeStructureIdentifiers(
               identifiers.smilesAtomStates = states;
               identifiers.smilesAtomOrder = order as number[];
             }
-          } catch {
+          } catch (error) {
+            // An engine failure escapes: the SMILES above came from the same retired instance.
+            throwIfRdkitEngineError(error);
             // Keep the SMILES, but leave explicit evidence that its atom states are unverified.
           }
         }
@@ -94,6 +101,10 @@ export async function computeStructureIdentifiers(
   }
 }
 
+function isEmptyMolecule(molecule: IdentifierCapableMol): boolean {
+  return typeof molecule.get_num_atoms === "function" && molecule.get_num_atoms() === 0;
+}
+
 /** RDKit's sanitized state; hydrogenCount includes bracket/implicit H and bonded H atoms. */
 export interface SmilesAtomState {
   element: string;
@@ -113,7 +124,7 @@ export async function computeSmilesAtomStates(smiles: string): Promise<SmilesAto
   const molecule = module.get_mol(smiles, JSON.stringify({ removeHs: false })) as IdentifierCapableMol | null;
   if (!molecule) return undefined;
   try {
-    if (typeof molecule.get_json !== "function") return undefined;
+    if (isEmptyMolecule(molecule) || typeof molecule.get_json !== "function") return undefined;
     const value = molecule.get_json();
     if (!value) return undefined;
     const json = JSON.parse(value) as RdkitJson;

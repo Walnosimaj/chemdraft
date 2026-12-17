@@ -1,5 +1,5 @@
 import type { MoleculeAtom, MoleculeObject } from "@chemdraft/chem-core";
-import { nativeAtomLabelReading, nativeAtomMaxValence, nativeElementFromAtomLabel, nativeStatedLabelCharge } from "@chemdraft/layout-engine";
+import { nativeAtomLabelReading, nativeAtomMaxValence, nativeElementFromAtomLabel, nativeStatedLabelCharge, nativeTypedLabelIsAcylium } from "@chemdraft/layout-engine";
 import { nativeAtomValidationState, type NativeAtomValidationState } from "./atoms";
 
 export type AtomProblemAction = "hydrogens" | "charge" | "ignore" | "restore";
@@ -33,8 +33,9 @@ export function atomProblem(molecule: MoleculeObject, atomId: string) {
     return result.valid || result.statedHydrogens !== undefined;
   };
   const fixes: AtomProblemFix[] = [];
-  const reading = nativeAtomLabelReading(atom.element, { bonded: molecule.bonds.some(b => b.fromAtomId === atomId || b.toAtomId === atomId),
-    typed: atom.labelLiteral === true, schemeAbbreviation: atom.schemeAbbreviation });
+  const bonded = molecule.bonds.some(b => b.fromAtomId === atomId || b.toAtomId === atomId);
+  const reading = nativeAtomLabelReading(atom.element, { bonded,
+    typed: atom.labelLiteral === true, labelAsGroup: atom.labelAsGroup === true, schemeAbbreviation: atom.schemeAbbreviation });
   const composite = reading.kind === "group" && reading.group.kind === "composite" ? reading.group : undefined;
   const element = reading.kind === "element" || reading.kind === "spelled" ? reading.element
     : composite ? nativeElementFromAtomLabel(composite.head) : undefined;
@@ -63,6 +64,9 @@ export function atomProblem(molecule: MoleculeObject, atomId: string) {
   }
   if (rawState.expectedFormalCharge !== undefined && rawState.expectedFormalCharge !== atom.formalCharge) {
     const candidate = { ...atom, formalCharge: rawState.expectedFormalCharge };
+    if (bonded && !nativeTypedLabelIsAcylium(candidate.element, candidate.formalCharge - (candidate.markCharge ?? 0))) {
+      delete candidate.labelAsGroup;
+    }
     if (settled(candidate)) fixes.push({ action: "charge", label: `Set formal charge to ${candidate.formalCharge > 0 ? "+" : ""}${candidate.formalCharge}`, atom: candidate });
   }
   const { warningSuppressed: _suppressed, ...rest } = atom;

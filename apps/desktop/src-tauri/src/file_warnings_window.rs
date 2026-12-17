@@ -301,6 +301,7 @@ fn place<R: Runtime>(
         (anchor.y - height)
             .min(area.y + area.height - height)
             .max(area.y),
+        None,
     )
 }
 

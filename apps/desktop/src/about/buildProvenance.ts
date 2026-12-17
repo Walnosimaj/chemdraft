@@ -170,14 +170,26 @@ const noticeAliases: ReadonlyArray<readonly [RegExp, string]> = [
   [/^zlib 1\.3\.2 /, "zlib 1.3.2 (inside the RDKit MinimalLib WASM)"],
   [/^Telex Regular /, "Telex Regular (font embedded in the RDKit MinimalLib WASM)"],
   [/^Bundled Java runtime/, "OpenJDK runtime (jlink)"],
-  [/^Avogadro libraries/, "avogadrolibs (Avogadro Core + Calc)"],
-  [/^Eigen 3\.4\.0/, "Eigen 3.4.0"],
+  // The Avogadro 3D WebAssembly module, built into every bundle's engine3d worker.
+  [/^Avogadro 3D module: avogadrolibs Core \+ Calc$/, "avogadrolibs Core + Calc (Avogadro 3D module)"],
+  [/^Avogadro 3D module: CppNumericalSolvers \(cppoptlib\)$/, "CppNumericalSolvers cppoptlib (Avogadro 3D module)"],
+  [/^Avogadro 3D module: Eigen 5\.0\.1$/, "Eigen 5.0.1 (Avogadro 3D module)"],
+  [/^Avogadro 3D module: Emscripten runtime and JavaScript glue$/, "Emscripten 4.0.7 runtime and JavaScript glue (Avogadro 3D module)"],
+  [/^Avogadro 3D module: musl libc$/, "musl libc (Avogadro 3D module)"],
+  [/^Avogadro 3D module: libc\+\+$/, "libc++ (Avogadro 3D module)"],
+  [/^Avogadro 3D module: libc\+\+abi$/, "libc++abi (Avogadro 3D module)"],
+  [/^Avogadro 3D module: compiler-rt$/, "compiler-rt (Avogadro 3D module)"],
+  [/^Avogadro 3D module: libunwind$/, "libunwind (Avogadro 3D module)"],
+  [/^Avogadro 3D module: dlmalloc$/, "dlmalloc 2.8.6 (Avogadro 3D module)"],
   [/^Wikidata chemical names/, "Wikidata chemical dictionary (2026-10-27)"],
   [/^MSV msv-core and xsdlib/, "MSV msv-core and xsdlib (2022.7)"]
 ];
 
+// Header-only build dependencies whose code is compiled into something the app ships: About lists them.
+const shippedBuildDependencies: readonly string[] = ["Eigen 5.0.1 (Avogadro 3D module)"];
+
 function inventoryExclusion(row: InventoryRow): string | undefined {
-  if (/development|build dependency/i.test(row.scope) && !/runtime/i.test(row.scope) && row.name !== "Eigen 3.4.0") return "Development or build tooling";
+  if (/development|build dependency/i.test(row.scope) && !/runtime/i.test(row.scope) && !shippedBuildDependencies.includes(row.name)) return "Development or build tooling";
   if (/not bundled|not core|user-installed|host-managed|optional runtime|optional installer|optional model/i.test(row.scope)) return "Distributed separately";
   return undefined;
 }
@@ -251,6 +263,11 @@ export function buildAboutProvenance(): AboutProvenance & {
     }
     if (heading.startsWith("IUPAC Dissociation-Constants")) {
       noticeCoverage.set(heading, "Unused by the shipped model");
+      continue;
+    }
+    if (heading === "Avogadro 3D module: Docker seccomp profile (build-time only)") {
+      // Used only by the CI containers that build the module; nothing from it is in any build.
+      noticeCoverage.set(heading, "Build tooling, not shipped");
       continue;
     }
     const trainingSet = body.match(/^(https:\/\/\S+) -- (.+)$/);

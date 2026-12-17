@@ -1,13 +1,16 @@
-import { RequestWriteError } from "@chemdraft/plugin-host";
+import { pluginUndoLabel, RequestWriteError, type DocumentWriteBase } from "@chemdraft/plugin-host";
 import { adoptDerivedDocument, isEngineDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
-import { getAssistantHistoryPort, type AssistantHistoryPort } from "./historyPort";
+import { getAssistantHistoryPort, guardWithWriteBase, type AssistantHistoryPort } from "./historyPort";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { PageEnlargementConsent } from "../pageEnlargement";
+
+/** Every legacy assistant transaction is labelled with this name, once. */
+export const ASSISTANT_UNDO_NAME = "ChemDraft Assistant";
 
 export interface BeginAssistantTransaction {
   pluginId: string;
   runId: string;
-  /** The user's request, before the host adds its label prefix. */
+  /** The user's request. The host adds its label prefix unless the request already starts with it. */
   label: string;
   tabId: string;
   sendSelection: { objectIds: readonly string[]; pageId?: string };
@@ -72,7 +75,7 @@ export class AssistantTransactions {
     const txId = crypto.randomUUID();
     this.transactions.set(txId, {
       ...input, sendSelection: structuredClone(input.sendSelection), snapshot,
-      label: `ChemDraft Assistant: ${input.label.slice(0, 60)}`,
+      label: pluginUndoLabel(ASSISTANT_UNDO_NAME, input.label, 60),
       touched: new Set(), openEntry: false, writes: 0, split: false, ended: false, interrupted: false
     });
     this.watchEdits();
@@ -129,8 +132,9 @@ export class AssistantTransactions {
     const current = this.document(tx.tabId);
     for (const id of touchedIds) tx.touched.add(id);
     const selected = withTouchedSelection(current, tx.touched).selection.objectIds;
-    // A user's edit after our last write owns the current entry and selection.
-    if (tx.openEntry) {
+    // A user's edit after our last write owns the current entry and selection. So does an atom label being
+    // typed: its editor owns the selection, and this write would land in the label's draft.
+    if (tx.openEntry && !this.port.atomLabelEditOpen?.()) {
       this.port.select(tx.tabId, selected, tx.label);
       tx.after = new WeakRef(this.document(tx.tabId));
     }
@@ -179,8 +183,12 @@ export function getAssistantTransactions(port = getAssistantHistoryPort()): Assi
 
 export const beginAssistantTransaction = (input: BeginAssistantTransaction): string =>
   getAssistantTransactions().beginAssistantTransaction(input);
-export const writeAssistantTransaction = (txId: string, after: ChemDraftDocument, touchedIds?: readonly string[]): void =>
-  getAssistantTransactions().writeAssistantTransaction(txId, after, touchedIds);
+/** Test-only direct write. `base` is the tab's write base (`AssistantHistoryPort.writeBase`) taken when the write
+ *  started; the document window refuses a write that carries none. */
+export const writeAssistantTransaction = (txId: string, after: ChemDraftDocument, touchedIds?: readonly string[],
+  base?: DocumentWriteBase): void =>
+  getAssistantTransactions().writeAssistantTransaction(txId, after, touchedIds, after,
+    base ? guardWithWriteBase(base) : undefined);
 export const endAssistantTransaction = (txId: string, result: { touchedIds: readonly string[] }): AssistantTransactionResult =>
   getAssistantTransactions().endAssistantTransaction(txId, result);
 export const undoOwnTransaction = (txId: string): boolean => getAssistantTransactions().undoOwnTransaction(txId);

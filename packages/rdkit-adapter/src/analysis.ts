@@ -41,6 +41,7 @@ import {
 
 import { compositionFromRdkitJson, elementSymbol, rdkitHasIndeterminateBonds, type DerivedComposition, type RdkitJson } from "./composition";
 import { ensureRdkit, type RdkitJsMol, type RdkitMinimalModule } from "./conformer";
+import { RdkitStructureTooLargeError, rdkitEngineInstanceKey, throwIfRdkitEngineError } from "./engineGuard";
 import {
   deriveInterpretation,
   describeInterpretation,
@@ -196,6 +197,24 @@ interface AnalysisModule extends RdkitMinimalModule {
   get_inchikey_for_inchi(inchi: string): string;
 }
 
+/**
+ * The structure's V2000 molblock, or undefined when V2000 cannot hold it (more than 999 atoms or bonds).
+ *
+ * RDKit's V2000 writer throws a C++ exception past that size. An exception escaping the engine retires
+ * the instance (engineGuard.ts) and rejects the whole analysis, so the two derivations that read this
+ * text ask first and decline, as they do for any structure they cannot build. On 1.2.4 the same
+ * exception surfaced as the pKa method's "[object WebAssembly.Exception]" failure and made a valid
+ * 1,000-atom chain read as invalid.
+ */
+const V2000_MAX_ATOMS_OR_BONDS = 999;
+function exceedsV2000(mol: AnalysisMol): boolean {
+  return mol.get_num_atoms() > V2000_MAX_ATOMS_OR_BONDS || mol.get_num_bonds() > V2000_MAX_ATOMS_OR_BONDS;
+}
+function v2000Molblock(mol: AnalysisMol): string | undefined {
+  if (exceedsV2000(mol)) return undefined;
+  return mol.get_v2Kmolblock();
+}
+
 const REQUIRED_MOL_METHODS = [
   "get_descriptors",
   "get_json",
@@ -262,11 +281,15 @@ function probeCanonicalTautomer(module: AnalysisModule): boolean {
     try {
       const before = probe.get_smiles?.();
       const after = rebuilt.get_smiles?.();
-      return typeof before === "string" && typeof after === "string" && before !== after;
+      // Two identities, both non-empty: an empty string is a writer that failed, not a structure, and
+      // two failures must never compare as a difference (or as the same molecule).
+      return typeof before === "string" && typeof after === "string" && before !== "" && after !== "" &&
+        before !== after;
     } finally {
       rebuilt.delete();
     }
-  } catch {
+  } catch (error) {
+    throwIfRdkitEngineError(error); // an engine failure is not "this build lacks the patch"
     return false;
   } finally {
     probe.delete();
@@ -274,7 +297,10 @@ function probeCanonicalTautomer(module: AnalysisModule): boolean {
 }
 
 export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCapabilities {
-  const cached = CAPABILITY_CACHE.get(module);
+  // Per engine INSTANCE, not per module object: the object callers hold is a front that outlives the
+  // instances behind it (engineGuard.ts).
+  const instanceKey = rdkitEngineInstanceKey(module);
+  const cached = CAPABILITY_CACHE.get(instanceKey);
   if (cached) return cached;
 
   let capabilities = UNPATCHED_CAPABILITIES;
@@ -290,7 +316,8 @@ export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCap
           withFlag.tpsa !== withoutFlag.tpsa,
         canonicalTautomer: probeCanonicalTautomer(module)
       };
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       // A binding that rejects the argument outright is simply unpatched.
       capabilities = UNPATCHED_CAPABILITIES;
     } finally {
@@ -298,7 +325,7 @@ export function detectEngineCapabilities(module: AnalysisModule): RdkitEngineCap
     }
   }
 
-  CAPABILITY_CACHE.set(module, capabilities);
+  CAPABILITY_CACHE.set(instanceKey, capabilities);
   return capabilities;
 }
 
@@ -340,7 +367,8 @@ export function rdkitAnalysisContracts(
 const ION_MASS_CACHE = new WeakMap<object, Map<string, number>>();
 
 export function resolveIonComponentMasses(module: AnalysisModule): ReadonlyMap<string, number> {
-  const cached = ION_MASS_CACHE.get(module);
+  const instanceKey = rdkitEngineInstanceKey(module);
+  const cached = ION_MASS_CACHE.get(instanceKey);
   if (cached) return cached;
 
   const masses = new Map<string, number>();
@@ -356,7 +384,7 @@ export function resolveIonComponentMasses(module: AnalysisModule): ReadonlyMap<s
     }
   }
 
-  ION_MASS_CACHE.set(module, masses);
+  ION_MASS_CACHE.set(instanceKey, masses);
   return masses;
 }
 
@@ -513,6 +541,60 @@ function declineForComponents(context: ResultContext, componentCount: number): A
       unsupportedFeatures: ["multi-component structure"]
     },
     warnings: [warning("ionization.multi_component", message, "warning", [base.id])],
+    sites: [],
+    unassessed: []
+  };
+}
+
+/**
+ * The warning code of a method refused before the engine ran because the structure is larger than the
+ * measured limit for one of its engine calls (`RdkitStructureTooLargeError`, engineGuard.ts). A decline
+ * with the refusal's plain sentence, never a failure; the legacy adapter reads the code to report the
+ * structure as not checked rather than as checked.
+ */
+export const ENGINE_SIZE_REFUSAL_CODE = "engine.structure_too_large";
+
+function declineForSize(
+  context: ResultContext,
+  error: RdkitStructureTooLargeError,
+  identifierType: "inchi" | "inchikey" | "canonical-smiles" | "smiles" = "smiles"
+): AnalysisResult {
+  const base = resultBase(context);
+  const shared = {
+    ...base,
+    status: "unsupported" as const,
+    applicability: {
+      status: "out-of-domain" as const,
+      reasons: [error.message],
+      unsupportedFeatures: [`structure too large for ${error.operation}`]
+    },
+    warnings: [warning(ENGINE_SIZE_REFUSAL_CODE, error.message, "warning", [base.id])]
+  };
+  if (context.contract.resultKind === "identifier") return { ...shared, kind: "identifier", identifierType, value: null };
+  if (context.contract.resultKind === "ionization") return { ...shared, kind: "ionization", sites: [], unassessed: [] };
+  return { ...shared, kind: "scalar", value: null, unit: context.contract.unit ?? "dimensionless" };
+}
+
+/**
+ * The pKa method's canonical form (reference protomer or tautomer) could not be built for this
+ * structure, so the method declines. Unavailable is not unchanged: answering about the form as drawn
+ * would publish a pKa for a tautomer the method was designed never to read (AGENTS.md section 8).
+ */
+export const CANONICAL_FORM_UNAVAILABLE_CODE = "ionization.canonical_form_unavailable";
+
+function declineForUnavailableCanonicalForm(context: ResultContext, largeForV2000: boolean): AnalysisResult {
+  const message = largeForV2000
+    ? "The pKa prediction reads this structure's standard tautomer and protonation state, which this " +
+      `version of ChemDraft cannot build for more than ${V2000_MAX_ATOMS_OR_BONDS} atoms or bonds, so no pKa is given.`
+    : "The pKa prediction reads this structure's standard tautomer and protonation state, which could " +
+      "not be built for this structure, so no pKa is given.";
+  const base = resultBase(context);
+  return {
+    ...base,
+    kind: "ionization",
+    status: "unsupported",
+    applicability: { status: "out-of-domain", reasons: [message], unsupportedFeatures: ["standard form unavailable"] },
+    warnings: [warning(CANONICAL_FORM_UNAVAILABLE_CODE, message, "warning", [base.id])],
     sites: [],
     unassessed: []
   };
@@ -790,8 +872,11 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
     const sourceContext: DerivedContext = { interpretation, mol, composition, descriptors };
     const ionMasses = resolveIonComponentMasses(module);
 
+    // Derivations that were needed and could not be built (as opposed to ones with nothing to change).
+    const unavailableDerivations = new Set<DerivedInterpretationId>();
     const derive = (id: DerivedInterpretationId): DerivedContext | undefined =>
-      resolveDerivedContext(id, module, sourceContext, sourceJson, derivedInterpretations, descriptorDetails);
+      resolveDerivedContext(id, module, sourceContext, sourceJson, derivedInterpretations, descriptorDetails,
+        unavailableDerivations);
 
     const wanted = request.methodIds ? new Set(request.methodIds) : undefined;
     const selected = contracts.filter((contract) => !wanted || wanted.has(contract.id));
@@ -856,7 +941,14 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
       try {
         runOneMethod(contract);
       } catch (error) {
-        results.push(failedMethod(contract, primary, error));
+        // Except an engine failure: the instance behind every handle in this run was retired, so no
+        // result of this run can be trusted. It rejects the whole analysis instead of becoming one
+        // method's "failed".
+        throwIfRdkitEngineError(error);
+        // A call refused for size is a decline with its plain sentence, not a method that went wrong.
+        results.push(error instanceof RdkitStructureTooLargeError
+          ? declineForSize({ contract, interpretation: primary.interpretation, composition: primary.composition }, error)
+          : failedMethod(contract, primary, error));
       }
     }
 
@@ -901,6 +993,15 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
         const canonical = request.interpretationOverride
           ? undefined
           : derive("reference-tautomer") ?? derive("reference-protomer");
+        // A canonical form that could not be BUILT is not one with nothing to change: decline rather
+        // than answer about the drawn form. A build without the tautomer patch keeps the protomer route.
+        if (!request.interpretationOverride && (unavailableDerivations.has("reference-protomer") ||
+            (capabilities.canonicalTautomer && unavailableDerivations.has("reference-tautomer")))) {
+          return declineForUnavailableCanonicalForm(
+            { contract, interpretation: context.interpretation, composition: context.composition },
+            exceedsV2000(context.mol)
+          );
+        }
         if (!canonical || canonical === context) return ionizationResultFor(contract, context, module, request.includeDepiction !== false);
         registry.assertRunnable(contract.id, canonical.interpretation);
         // The SUBMITTED structure is passed alongside the canonical one, and only for the unsupported
@@ -1279,7 +1380,8 @@ function ionizationResultFor(
       if (!target || target.charge !== graph.atoms[atomIndex]!.charge + 1) return undefined;
       if (target.hydrogens !== graph.atoms[atomIndex]!.hydrogens + 1) return undefined;
       return built;
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     } finally {
       protonated.delete();
@@ -1351,7 +1453,8 @@ function ionizationResultFor(
         if (out.atoms[i]!.element !== graph.atoms[i]!.element) return undefined;
       }
       return out;
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
       return undefined;
     } finally {
       built.delete();
@@ -1558,7 +1661,8 @@ function resolveDerivedContext(
   source: DerivedContext,
   sourceJson: RdkitJson,
   cache: Map<DerivedInterpretationId, DerivedContext>,
-  descriptorDetails: string | undefined
+  descriptorDetails: string | undefined,
+  unavailable: Set<DerivedInterpretationId> = new Set()
 ): DerivedContext | undefined {
   const cached = cache.get(id);
   if (cached) return cached;
@@ -1587,9 +1691,14 @@ function resolveDerivedContext(
     // Stacks on the fragment for the same reason neutralisation does: a drawn salt should reach its
     // canonical protomer in one step.
     const start =
-      resolveDerivedContext("largest-organic-fragment", module, source, sourceJson, cache, descriptorDetails) ??
+      resolveDerivedContext("largest-organic-fragment", module, source, sourceJson, cache, descriptorDetails, unavailable) ??
       source;
-    const built = referenceProtomerMolblock(start.mol.get_v2Kmolblock(), (candidate) => {
+    const startMolblock = v2000Molblock(start.mol);
+    if (startMolblock === undefined) {
+      unavailable.add(id);
+      return undefined;
+    }
+    const built = referenceProtomerMolblock(startMolblock, (candidate) => {
       const trial = module.get_mol(candidate) as AnalysisMol | null;
       if (!trial) return false;
       trial.delete();
@@ -1637,20 +1746,47 @@ function resolveDerivedContext(
     // described a species that is barely in the flask. Phenol, formally an enol, keeps its 9.94 because
     // its aromatic form is the stable tautomer and canonicalisation leaves it alone.
     const start =
-      resolveDerivedContext("reference-protomer", module, source, sourceJson, cache, descriptorDetails) ??
+      resolveDerivedContext("reference-protomer", module, source, sourceJson, cache, descriptorDetails, unavailable) ??
       source;
     if (typeof start.mol.get_canonical_tautomer_molblock !== "function") return undefined;
+    // Every way this step can fail to produce a form is recorded as UNAVAILABLE, never as "nothing
+    // moved": the writer refusing (a size limit, the V2000 writer past 999 atoms returns ""), a molblock
+    // the reader cannot take back, or an identity that came back empty.
     let molblock: string;
     try {
       molblock = start.mol.get_canonical_tautomer_molblock();
-    } catch {
+    } catch (error) {
+      throwIfRdkitEngineError(error);
+      unavailable.add(id);
       return undefined;
     }
-    if (!molblock) return undefined;
+    if (!molblock) {
+      unavailable.add(id);
+      return undefined;
+    }
     const tautomerMol = module.get_mol(molblock) as AnalysisMol | null;
-    if (!tautomerMol) return undefined;
+    if (!tautomerMol) {
+      unavailable.add(id);
+      return undefined;
+    }
+    let tautomerIdentity: string | undefined;
+    let startIdentity: string | undefined;
+    try {
+      tautomerIdentity = tautomerMol.get_smiles?.();
+      startIdentity = start.mol.get_smiles?.();
+    } catch (error) {
+      tautomerMol.delete();
+      throwIfRdkitEngineError(error);
+      unavailable.add(id);
+      return undefined;
+    }
+    if (!tautomerIdentity || !startIdentity) {
+      tautomerMol.delete();
+      unavailable.add(id);
+      return undefined;
+    }
     // Nothing moved: report no derivation rather than an identity step the ledger would have to explain.
-    if (tautomerMol.get_smiles?.() === start.mol.get_smiles?.()) {
+    if (tautomerIdentity === startIdentity) {
       tautomerMol.delete();
       return undefined;
     }
@@ -1675,12 +1811,17 @@ function resolveDerivedContext(
   // Neutralisation stacks on the fragment when there is one, so the interpretation §7 actually names —
   // "a neutralized largest organic fragment" — is reachable in one step from a salt.
   const base =
-    resolveDerivedContext("largest-organic-fragment", module, source, sourceJson, cache, descriptorDetails) ??
+    resolveDerivedContext("largest-organic-fragment", module, source, sourceJson, cache, descriptorDetails, unavailable) ??
     source;
 
   // The molblock is the single source of truth for "is there a charge to remove": it also catches the
   // zwitterion, whose net charge is zero while two of its atoms are charged.
-  const stripped = stripMolblockCharges(base.mol.get_v2Kmolblock());
+  const baseMolblock = v2000Molblock(base.mol);
+  if (baseMolblock === undefined) {
+    unavailable.add(id);
+    return undefined;
+  }
+  const stripped = stripMolblockCharges(baseMolblock);
   if (stripped.chargedAtomCount === 0) return undefined;
 
   // `null` here is RDKit refusing to make a neutral molecule — a quaternary ammonium or a nitro group
@@ -1839,6 +1980,7 @@ function computeResult(
       try {
         inchi = mol.get_inchi();
       } catch (error) {
+        throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchi", error instanceof Error ? error.message : String(error));
       }
       if (!inchi.startsWith("InChI=")) {
@@ -1869,6 +2011,7 @@ function computeResult(
         const inchi = mol.get_inchi();
         key = inchi.startsWith("InChI=") ? module.get_inchikey_for_inchi(inchi) : "";
       } catch (error) {
+        throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchikey", error instanceof Error ? error.message : String(error));
       }
       if (!key) {
@@ -1892,7 +2035,14 @@ function computeResult(
     }
 
     case "rdkit.canonical-smiles": {
-      const smiles = mol.get_smiles?.() ?? "";
+      let smiles: string;
+      try {
+        smiles = mol.get_smiles?.() ?? "";
+      } catch (error) {
+        // A measured size limit is a decline with its plain sentence, not a failure (engineGuard.ts).
+        if (error instanceof RdkitStructureTooLargeError) return declineForSize(context, error, "canonical-smiles");
+        throw error;
+      }
       if (!smiles) {
         return failedIdentifier(context, "canonical-smiles", "RDKit returned an empty canonical SMILES.");
       }

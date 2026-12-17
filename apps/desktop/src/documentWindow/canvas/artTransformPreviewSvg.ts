@@ -1,31 +1,60 @@
-import type { ChemDraftDocument, GraphicObject } from "@chemdraft/chem-core";
+import {
+  type ChemDraftDocument, type DocumentObject, type GraphicObject, type PictureDisplayPlan, isPictureShown, planDocumentPictureDisplay
+} from "@chemdraft/chem-core";
 import { type NativeArtPaintPlan, type NativeArtVisualPlan, planNativeArtVisual } from "@chemdraft/layout-engine";
 import { formatSvgNumber } from "../canvasPrimitives";
-import { findDocumentObject, graphicObjectIsFreehandPath } from "../documentLookup";
+import { graphicObjectIsFreehandPath } from "../documentLookup";
 import type { ArtTransformDragPreviewProxy } from "./artTransformDragPreview";
 import { svgEffectFilterRegionForPlan } from "./svgEffectRegion";
 
 const ART_TRANSFORM_DRAG_PREVIEW_BOUNDS_ONLY = false;
 
+/**
+ * Drag previews for `objectIds`, the objects on page `pageId` (object ids are unique on a page, not in
+ * the document); without `pageId`, each object on the first page that holds its id, as
+ * `findDocumentObject` finds it (the editor's page comes first).
+ */
 export function createArtTransformDragPreviewProxies(
   document: ChemDraftDocument,
   objectIds: readonly string[],
-  viewportScale: number
+  viewportScale: number,
+  pageId?: string
 ): Record<string, ArtTransformDragPreviewProxy> | undefined {
   if (objectIds.length === 0) {
     return undefined;
   }
 
   const proxies: Record<string, ArtTransformDragPreviewProxy> = {};
+  let pictureDisplay: PictureDisplayPlan | undefined;
   for (const objectId of objectIds) {
-    const object = findDocumentObject(document, objectId);
-    if (object?.type !== "graphic") {
+    const found = findPageObject(document, objectId, pageId);
+    if (!found || found.object.type !== "graphic") {
       return undefined;
+    }
+    const object = found.object;
+    if (object.graphicKind === "image" && object.data.image) {
+      // A picture the display memory limit draws as a placeholder box drags as its bounds: the drag
+      // must not decode the pixels the canvas turned away.
+      pictureDisplay ??= planDocumentPictureDisplay(document.pages);
+      if (!isPictureShown(pictureDisplay, found.pageId, object.id)) {
+        proxies[objectId] = { kind: "bounds", width: Math.max(1, object.width), height: Math.max(1, object.height), rasterScale: Math.max(0.25, viewportScale) };
+        continue;
+      }
     }
     proxies[objectId] = createGraphicArtTransformDragPreviewProxy(object, viewportScale);
   }
 
   return proxies;
+}
+
+/** The object `objectId` on page `pageId`, or on the first page holding that id when no page is given, with its page's id. */
+function findPageObject(document: ChemDraftDocument, objectId: string, pageId: string | undefined): { pageId: string; object: DocumentObject } | undefined {
+  for (const page of document.pages) {
+    if (pageId !== undefined && page.id !== pageId) continue;
+    const object = page.objects.find(candidate => candidate.id === objectId);
+    if (object) return { pageId: page.id, object };
+  }
+  return undefined;
 }
 
 function createGraphicArtTransformDragPreviewProxy(

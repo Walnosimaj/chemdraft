@@ -22,6 +22,16 @@ describe("assistant MCP native wire", () => {
     await engine.status();
     expect(call).toHaveBeenLastCalledWith("assistant_mcp_status");
   });
+  it("binds an assistant session to its request and names shared tool owners", async () => {
+    const call = vi.fn(async () => ({ sessionId: "session", serverName: "chemdraft" }));
+    const channel = { onmessage: (_request: McpBridgeRequest) => {} } as Channel<McpBridgeRequest>;
+    const engine = new TauriAssistantMcpEngine(call as typeof invoke, () => channel);
+    const catalog = { legacy: true, tools: [{ name: "build_framework", deadline: "requestWrite" as const, sharedBy: "plugin.owner" }] };
+    await engine.open({ id: "plugin", name: "Plugin" }, vi.fn(), catalog, { requestId: "request-one" });
+    expect(call).toHaveBeenLastCalledWith("assistant_mcp_session_open", {
+      pluginId: "plugin", pluginName: "Plugin", onRequest: channel, catalog, assistantRequestId: "request-one"
+    });
+  });
   it("fails closed outside desktop without opening a listener", async () => {
     const engine = new UnsupportedAssistantMcpEngine();
     await expect(engine.open()).rejects.toThrow("desktop app");

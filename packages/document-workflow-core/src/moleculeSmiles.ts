@@ -20,6 +20,25 @@ import { nativeMoleculeUnspellableLabels, nativeSingleBondGraphSmiles, nativeSmi
 
 export type ComputeStructureIdentifiers = typeof import("@chemdraft/rdkit-adapter/identifiers").computeStructureIdentifiers;
 
+/**
+ * The rdkit-adapter engine guard's cross-bundle brand on its typed engine-state errors (the engine
+ * failed and was restarted, is restarting, or is paused). Read by brand because this package imports the
+ * adapter for types only.
+ */
+const RDKIT_ENGINE_ERROR_BRAND = Symbol.for("chemdraft.rdkit-engine-error");
+
+/**
+ * A typed engine failure escapes the export instead of becoming a fallback. The fallback can copy the
+ * molecule's STORED string, which may be out of date and so a different molecule, with nothing to say
+ * why; the caller reports the engine's own plain sentence instead. An ordinary refusal (a parse
+ * failure, a missing capability, a size limit) still falls back as before.
+ */
+function rethrowEngineFailure(error: unknown): void {
+  if (typeof error === "object" && error !== null && (error as Record<symbol, unknown>)[RDKIT_ENGINE_ERROR_BRAND] === true) {
+    throw error;
+  }
+}
+
 /** SMILES infers radicals from valence; compare that count with the drawn dots using the
  * same element, charge and hydrogen rules as the native labels and writer.
  */
@@ -202,7 +221,8 @@ async function writeMoleculeSmiles(
         return identifiers.smiles;
       }
       engineUnavailable = true;
-    } catch {
+    } catch (error) {
+      rethrowEngineFailure(error);
       engineUnavailable = true;
       // A failed engine load or parse falls back per molecule, without dropping its record.
     }
@@ -260,7 +280,8 @@ async function writeMoleculeSmiles(
         }, evidence));
         return smiles;
       }
-    } catch {
+    } catch (error) {
+      rethrowEngineFailure(error);
       // Without a usable engine the native predictor remains the only available warning.
     }
   }

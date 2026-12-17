@@ -129,6 +129,42 @@ describe("a preserving commit refuses every AGENTS.md section 7 invariant change
     expect(exact(before, after)).toEqual([`${prefix}its atom "c4" would become a literal label (no implicit hydrogens).`]);
   });
 
+  const GROUP_MARKER = expect.arrayContaining([expect.stringContaining("label as a group")]);
+  const acylium = (marker?: boolean) => editAtom(fixture(), "c4", (atom) => ({
+    ...atom, element: "Ac", formalCharge: 1, labelLiteral: true, ...(marker === undefined ? {} : { labelAsGroup: marker })
+  }));
+
+  it("refuses gaining the group-label marker", () => {
+    const before = fixture();
+    const after = editAtom(before, "c4", (atom) => ({ ...atom, labelAsGroup: true }));
+    expect(exact(before, after)).toEqual([`${prefix}its atom "c4" would read its label as a group (the acylium ion).`]);
+    expect(funnel(before, after)).toEqual(GROUP_MARKER);
+  });
+
+  it("refuses losing the group-label marker", () => {
+    const marked = editAtom(fixture(), "c4", (atom) => ({ ...atom, labelAsGroup: true }));
+    expect(exact(marked, fixture())).toEqual([`${prefix}its atom "c4" would stop reading its label as a group (an acylium would become actinium).`]);
+    expect(funnel(marked, fixture())).toEqual(GROUP_MARKER);
+  });
+
+  it("refuses an Ac+ becoming the acylium ion", () => {
+    const before = acylium();
+    const after = acylium(true);
+    expect(exact(before, after)).toEqual([`${prefix}its atom "c4" would read its label as a group (the acylium ion).`]);
+    expect(funnel(before, after)).toEqual(GROUP_MARKER);
+  });
+
+  it("refuses an acylium ion becoming actinium", () => {
+    const before = acylium(true);
+    const after = acylium();
+    expect(exact(before, after)).toEqual([`${prefix}its atom "c4" would stop reading its label as a group (an acylium would become actinium).`]);
+    expect(funnel(before, after)).toEqual(GROUP_MARKER);
+  });
+
+  it("treats a missing group-label marker and false as the same", () => {
+    expect(exact(fixture(), editAtom(fixture(), "c4", (atom) => ({ ...atom, labelAsGroup: false })))).toEqual([]);
+  });
+
   it("refuses a radical", () => {
     const before = fixture();
     const after = editAtom(before, "c4", (atom) => ({ ...atom, markRadicals: 1 }));
@@ -279,6 +315,34 @@ describe("a preserving commit refuses a change of the side a side-dependent labe
   it("the fixture's label is read with its bond on the left, as drawn", () => {
     expect(sideOf(labelDocument())).toBe("left");
     expect(sideOf(labelDocument((drawn) => ({ side: drawn, atomId: "lc" })))).toBe("left");
+  });
+
+  it("reads a label with 500 bonds from all of them: it has no side, so a mirror or a recorded side changes nothing", () => {
+    const label: MoleculeAtom = { id: "ls", element: "SCN", x: 1000, y: 100, formalCharge: 0 };
+    const carbons: MoleculeAtom[] = Array.from({ length: 500 }, (_, i) =>
+      ({ id: `lc${i}`, element: "C", x: 978 - i, y: 100 + i, formalCharge: 0 }));
+    const bonds: MoleculeBond[] = Array.from({ length: 500 }, (_, i) =>
+      ({ id: `lb${i}`, fromAtomId: `lc${i}`, toAtomId: "ls", order: "single" }));
+    const atoms = [label, ...carbons];
+    const molecule = { id: L, type: "molecule", x: 100, y: 100, width: 22, height: 0, rotation: 0, style: {},
+      atoms, bonds, structureFormat: "smiles", structure: "", superatoms: [], rGroups: [] } as MoleculeObject;
+    const empty = createEmptyDocument();
+    const before = applyPatch(empty, { op: "addObject", pageId: empty.pages[0].id, object: molecule }, { now: phase4Timestamp });
+    expect(nativeLabelBondSide(label, bonds, atoms)).toBeUndefined();
+    expect(moleculeById(before, L).atoms).toHaveLength(501);
+    expect(moleculeById(before, L).bonds).toHaveLength(500);
+
+    const mirrored = editMolecule(before, L, (current) => ({ atoms: current.atoms.map((atom) => ({ ...atom, x: 2000 - atom.x })) }));
+    const mirroredMolecule = moleculeById(mirrored, L);
+    expect(nativeLabelBondSide(mirroredMolecule.atoms.find((atom) => atom.id === "ls")!, mirroredMolecule.bonds,
+      mirroredMolecule.atoms)).toBeUndefined();
+    expect(exact(before, mirrored)).toEqual([]);
+    expect(mirroredMolecule.atoms.find((atom) => atom.id === "lc0")!.x).toBe(1022);
+    expect(mirroredMolecule.atoms.find((atom) => atom.id === "ls")!.x).toBe(1000);
+
+    const recorded = editAtom(before, "ls", (atom) => ({ ...atom, labelBondSide: { side: "right", atomId: "lc0" } }), L);
+    expect(exact(before, recorded)).toEqual([]);
+    expect(moleculeById(recorded, L).atoms.find((atom) => atom.id === "ls")!.labelBondSide).toEqual({ side: "right", atomId: "lc0" });
   });
 
   it("refuses a flipped record", () => {

@@ -71,7 +71,9 @@ export {
   type NativeAtomLabelReading,
   nativeAtomValence,
   nativeLabelReadingDependsOnBondSide,
-  nativeSingleHeavyElementLabelValence
+  nativeSingleHeavyElementLabelValence,
+  nativeTypedChargedLabel,
+  type NativeTypedChargedLabel
 } from "@chemdraft/layout-engine";
 
 
@@ -464,15 +466,17 @@ function nativeAtomDiagnostic(
   }
 
   // An element symbol chemists write on bonds ("Ac", "Pr", "Ts"), typed as a label, is that group on
-  // a bonded atom, so it is checked as one: a "Ts" with two bonds is a tosyl with one too many, not
-  // tennessine. An element from a structure file (no `labelLiteral`) stays the element.
-  // Read without a bond side, safely: no side-dependent spelling ("CN") is an element symbol —
-  // case folding keeps "CN" as typed (layout-engine's `nativeFormulaTwoLetterLabels`, valence.ts)
-  // — so an element label never reaches the cyano reading this side would decide.
-  if (element && atom.labelLiteral === true && (resolution.bondsByAtom.get(atom.id)?.length ?? 0) > 0) {
-    const bondedReading = nativeAtomLabelReading(atom.element, { bonded: true, typed: true });
-    if (bondedReading.kind === "group") {
-      return nativeLabelGroupValidationState(atom, atom.element.trim(), bondedReading.group, valenceUsed, effectiveFormalCharge);
+  // a bonded atom or with the stored group marker, so it is checked as one: a "Ts" with two bonds is
+  // a tosyl with one too many, not tennessine. An element from a structure file (no `labelLiteral`)
+  // stays the element. Read without a bond side, safely: no side-dependent spelling ("CN") is an
+  // element symbol — case folding keeps "CN" as typed (layout-engine's `nativeFormulaTwoLetterLabels`,
+  // valence.ts) — so an element label never reaches the cyano reading this side would decide.
+  const bonded = (resolution.bondsByAtom.get(atom.id)?.length ?? 0) > 0;
+  const labelAsGroup = atom.labelAsGroup === true;
+  if (element && atom.labelLiteral === true && (bonded || labelAsGroup)) {
+    const groupReading = nativeAtomLabelReading(atom.element, { bonded, typed: true, labelAsGroup });
+    if (groupReading.kind === "group") {
+      return nativeLabelGroupValidationState(atom, atom.element.trim(), groupReading.group, valenceUsed, effectiveFormalCharge);
     }
   }
 
@@ -687,6 +691,7 @@ export function nativeAtomLabelContext(
     bonded,
     typed: atom.labelLiteral === true,
     schemeAbbreviation: atom.schemeAbbreviation,
+    ...(atom.labelAsGroup === true ? { labelAsGroup: true } : {}),
     ...(bondSide ? { bondSide } : {})
   };
 }
@@ -908,8 +913,9 @@ export function nativeExpandableLabelGroups(
 ): Map<string, NativeLabelGroup> {
   const groups = new Map<string, NativeLabelGroup>();
   for (const atom of atoms) {
-    // Bonded and typed, "Ac", "Pr" and "Ts" are groups too (`nativeAtomLabelReading`); a cyano label
-    // with its bond on the right is not one, so it is never written out as the wrong isomer.
+    // Bonded and typed, or carrying the stored group marker, "Ac", "Pr" and "Ts" are groups too
+    // (`nativeAtomLabelReading`); a cyano label with its bond on the right is not one, so it is never
+    // written out as the wrong isomer.
     const atomBonds = resolution.bondsByAtom.get(atom.id) ?? [];
     const reading = nativeAtomLabelReading(
       atom.element,
@@ -1026,12 +1032,13 @@ export function expandNativeMoleculeLabelGroups(molecule: MoleculeObject): {
 }
 
 /**
- * Atoms whose label is an element symbol but which stand for something else on a bond and cannot be
- * written out as atoms, with the reason. A bonded "Ar" is aryl, a placeholder with no structure; a
- * bonded "Ac", "Pr" or "Ts" whose bonds don't fit its group is a flagged group. Counting or exporting
- * either as argon, actinium, praseodymium or tennessine would invent chemistry, so these count
- * nothing and export as warned placeholders, like any other placeholder label. A bonded "Ts" whose
- * bonds do fit is not listed: it is expanded into tosyl like any group.
+ * Atoms whose label is an element symbol but which stand for something else and cannot be written
+ * out as atoms, with the reason. A bonded "Ar" is aryl, a placeholder with no structure; a bonded
+ * "Ac", "Pr" or "Ts" whose bonds don't fit its group is a flagged group. An unbonded typed label
+ * with the stored group marker is listed too when its group cannot expand. Counting or exporting
+ * any of these as argon, actinium, praseodymium or tennessine would invent chemistry, so they count
+ * nothing and export as warned placeholders, like any other placeholder label. A group whose bonds
+ * and charge fit is not listed: it expands like any other group.
  */
 export function nativeElementLabelPlaceholders(
   atoms: readonly MoleculeAtom[],
@@ -1042,12 +1049,17 @@ export function nativeElementLabelPlaceholders(
   const placeholders = new Map<string, string>();
   for (const atom of atoms) {
     const label = atom.element.trim();
-    // Only a typed label carries the bonded meaning; an element from a structure file stays one.
+    // Only a typed label carries the group meaning; an element from a structure file stays one.
     const meaning = atom.labelLiteral === true ? bondedElementLabelMeaning(label) : undefined;
-    if (!bonded.has(atom.id) || meaning === undefined || nativeElementFromAtomLabel(label) === undefined) continue;
+    const isBonded = bonded.has(atom.id);
+    const storedGroup = !isBonded && atom.labelAsGroup === true;
+    if ((!isBonded && !storedGroup) || meaning === undefined || nativeElementFromAtomLabel(label) === undefined) continue;
+    if (storedGroup && nativeAtomLabelReading(label, { bonded: false, typed: true, labelAsGroup: true }).kind !== "group") continue;
     expandable ??= nativeExpandableLabelGroups(atoms, bonds);
     if (!expandable.has(atom.id)) {
-      placeholders.set(atom.id, `a bonded "${label}" is ${meaning}, not the element ${label}`);
+      placeholders.set(atom.id, isBonded
+        ? `a bonded "${label}" is ${meaning}, not the element ${label}`
+        : `"${label}" stored as a group label is ${meaning}, not the element ${label}`);
     }
   }
   return placeholders;

@@ -38,7 +38,25 @@ jobs:
       # vitest does not — and it has already caught an invalid option in a test that ran green.
       - run: pnpm lint
 
+      - run: pnpm audit:engine3d-module
+
       - run: pnpm vitest run
+
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
+
+      # The vendored WebAssembly module against all three release natives' goldens, every transcript:
+      # exact fields, each engine's own engine values, coordinates and energies within bounds.json's
+      # module entry, and the energy label where the natives agree (docs/benchmarks/engine3d-module.md).
+      # Any difference fails the job; it blocks the switch to the module, never the other way round.
+      - name: Interactive 3D module parity gate
+        run: pnpm contract:engine3d --engine module
 
       - name: Release and build tooling tests
         env:
@@ -71,6 +89,8 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - run: pnpm audit:engine3d-module
 
       # build.rs -> tauri_build::try_build validates the configured frontendDist (`../dist`), which
       # is gitignored, so cargo cannot even compile without this.
@@ -124,7 +144,18 @@ jobs:
 
       - run: pnpm lint
 
+      - run: pnpm audit:engine3d-module
+
       - run: pnpm vitest run
+
+      - name: Interactive 3D module smokes and handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm smoke:engine3d-real-structure --engine module
+          pnpm smoke:engine3d-hold-steady --engine module
+          pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm check:engine3d-module
 
       - name: Release and build tooling tests
         env:
@@ -195,12 +226,7 @@ jobs:
       # Remove a --skip when its feature gains a Linux platform. (ocsr_engine passes since 1.2.)
       - run: >-
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --
-          --skip external_tools:: --skip naming_engine:: --skip engine3d_sidecar_
-
-      # The 3D sidecar tests write a fake executable and then spawn it. On Linux a fork from a
-      # parallel test can still hold that file open for writing, and exec fails with ETXTBSY
-      # ("Text file busy"). One thread removes the race.
-      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml engine3d_sidecar_ -- --test-threads=1
+          --skip external_tools:: --skip naming_engine::
 
   build-stamp:
     name: Build stamp bumped

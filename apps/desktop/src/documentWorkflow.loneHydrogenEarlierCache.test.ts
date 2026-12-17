@@ -785,6 +785,23 @@ describe("the open report names a kept lone-H cache after Restore Embedded and b
     expect(workflow.openedDocumentWarnings(plain, plain.document!)).toBe(plain.warnings);
   });
 
+  it("keeps only the installed candidate's typed-Ac interpretation warning", () => {
+    const embedded = admitParsedDocument(documentOf([ethane("embedded")]));
+    const visible = admitParsedDocument(documentOf([ethane("visible")]));
+    const warning = (source: string, atomId: string) => ({
+      code: "document.typed_ac_read_as_actinium",
+      message: `${source}: atom ${atomId} (Ac+, no bond) is read as actinium(+1), as the file stores it; if it is the acylium ion, type Ac+ on it again.`,
+      sourceObjectId: atomId === "embedded-ac" ? "embedded" : "visible", atomIds: [atomId]
+    });
+    const embeddedWarning = warning("Embedded ChemDraft document", "embedded-ac");
+    const visibleWarning = warning("Edited visible CDXML subset", "visible-ac");
+    const other = { code: "cdxml.table_approximated", message: "Table written as text and lines." };
+    const opened = { source: "native-payload", warnings: [other, embeddedWarning, visibleWarning],
+      conflict: { embeddedDocument: embedded, visibleDocument: visible } } as unknown as ReturnType<typeof workflow.openNativeDocument>;
+    expect(workflow.openedDocumentWarnings(opened, embedded)).toEqual([other, embeddedWarning]);
+    expect(workflow.openedDocumentWarnings(opened, visible)).toEqual([other, visibleWarning]);
+  });
+
   it("keeps the restore's lone-H warning when the session saved a save report and no open report", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const stored = kept();

@@ -254,8 +254,9 @@ pnpm -s chemdraft reaction \
 Reaction SMILES must contain exactly two > separators. Each side is split on ., so a dot-joined
 salt is drawn as two species. Repeated --reactant/--agent/--product flags preserve each value as one
 molecule object, including dot-joined salts. Agents are validated and shown above the arrow as
-composition formulas, falling back to SMILES only when composition fails; --conditions appends text
-there. Agent formulas carry net ionic charge as a superscript; hydroxide is written OH⁻. Carbon-free
+composition formulas; an agent whose composition cannot be computed fails the job, and so does a
+radical agent: give a radical as a reactant or product, or name it in --conditions. --conditions
+appends text there. Agent formulas carry net ionic charge as a superscript; hydroxide is written OH⁻. Carbon-free
 formulas use conventional written order rather than strict Hill order (H2SO4, HCl, NH3); each
 exact Hill formula is kept in agentTexts[].hillFormula. Species, plus signs, and the arrow use
 equal gaps of 1.25 bond lengths, measured between drawn ink bounds.
@@ -454,7 +455,50 @@ every structure succeeds, 1 when any export fails, and 2 for bad arguments.
 
 Isotope labels and their positions are preserved in native documents, rendering, reaction schemes,
 and MOL V2000/V3000, SDF, SMILES and CDXML exports. D/T represent hydrogen-2/3; other isotope
-masses are stored per atom. Radical inputs remain refused by drawing and export commands.
+masses are stored per atom. Radicals with one or two unpaired electrons on an atom are drawn with
+editable radical dots and exported only when their identity is verified; any other radical is
+refused rather than silently changed. The stereo and nmr commands still refuse radical SMILES,
+naming the atom that carries the radical. When RDKit has not read a SMILES (it is unavailable, failed
+to load, or cannot parse it), any '[' or '|' anywhere in the SMILES is refused, naming the first one
+and its character position, because its radicals cannot be checked; only SMILES with neither may then
+use the OpenChemLib fallback.
+
+### CDXML style reference
+
+`--style-reference <file.cdxml>` gives CDXML exports the drawing settings of an existing CDXML
+file, such as one saved with a journal's document style:
+
+~~~bash
+pnpm -s chemdraft export --smiles 'CC(=O)Oc1ccccc1C(=O)O' --out aspirin.cdxml --style-reference house-style.cdxml
+~~~
+
+The reference's root `<CDXML>` element supplies `BondLength`, `LineWidth`, `BoldWidth`,
+`HashSpacing`, `MarginWidth`, `BondSpacing`, `ChainAngle`, `LabelSize`, `LabelFace` and `LabelFont`
+(resolved through its `<fonttable>`); caption settings are carried when present. The molecule is
+scaled so its typical bond is `BondLength` points long (individual bonds keep their proportions,
+so a stretched bond stays longer), styled to match, and the written file declares the same settings
+on its own root element, so a reader draws labels and lines at the reference's sizes. A built-in
+template layout is rescaled to the reference's bond length too. Only geometry and display change;
+the CDXML identity check still runs.
+
+ChemDraft uses a style file only when you name one. `--style-reference` takes precedence over
+`CHEMDRAFT_CDXML_STYLE_REFERENCE`. In the environment variable, a leading `~/` expands to your home
+directory. If neither names a file, CDXML exports use ChemDraft's built-in style. ChemDraft searches
+no configuration directory for style files. On Windows, network (UNC) and device-namespace paths
+(`\\host\share\...`, `\\.\...`, `\\?\...`) are refused from every source before the path is opened,
+and so is a relative path whose working directory is a network share. On Windows, every path from
+every source is checked before any filesystem call, and each resolved part is refused if it is a
+reserved device name, contains one of `: * ? " < > |` or a control character, or ends in a dot or space.
+Mapped network drive letters
+(`Z:\...`) are not refused by this rule; to use a file on a share, copy it to a local folder.
+
+Each CDXML JSON Lines result reports the selected reference as
+`"styleReference": {"path": "house-style.cdxml", "source": "flag"}`. The source is `"flag"` or
+`"environment"`. The field is omitted when no reference is used. A structure setting the reference
+leaves unset keeps ChemDraft's value and is named in the job's warnings. An unreadable reference,
+one larger than 5 MB, or one with an unusable value such as `BondLength="0"` fails the run with exit
+2 and the reason before any file is written. Other formats ignore the environment variable and
+reject `--style-reference`.
 
 ## Built-in structure template layouts
 
@@ -468,7 +512,8 @@ Coordinate-less SMILES input to `render`, `document`, `grid`, `reaction`, and
 `export` uses the authored layout only when canonical **isomeric** SMILES matches
 exactly, including stereo and charge. Results report `layout: "template:<id>"`
 (on grid cells and reaction `layouts` entries for multi-molecule figures).
-Templates use the default document bond length; ordinary SMILES sizing is unchanged.
+Templates use the default document bond length, except that a CDXML export with a style
+reference rescales them to the reference's `BondLength`; ordinary SMILES sizing is unchanged.
 Stereo-free or different stereoisomers do not substitute. Native documents supplied to
 `render-document`, MOL/molfile, CDXML and drawn coordinates retain their layouts; a
 native document built from SMILES inherits the layout chosen by `document`.

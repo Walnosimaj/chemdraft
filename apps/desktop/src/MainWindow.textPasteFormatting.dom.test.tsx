@@ -289,6 +289,16 @@ describe.each(["macos", "windows"] as const)("text paste formatting (%s)", platf
     expect(status()).toBe("Pasted editable text");
   });
 
+  it("pastes plain OH- as editable text without converting it to an ion", async () => {
+    await mount(nativeClipboard("OH-"));
+    expect((await paste({ "text/plain": "OH-" })).defaultPrevented).toBe(true);
+    expect(nativeReads()).toHaveLength(1);
+    expect(objects()).toHaveLength(1);
+    expect(objects()[0]).toMatchObject({ type: "text", text: "OH-" });
+    expect(objects().filter(object => object.type === "molecule")).toHaveLength(0);
+    expect(status()).toBe("Pasted editable text");
+  });
+
   it.each([
     ["event", "shortcut"], ["event", "menu"], ["menu", "shortcut"], ["menu", "menu"]
   ] as const)("undoes plain text pasted into a new empty document once (paste: %s, undo: %s), then redoes", async (route, undoRoute) => {

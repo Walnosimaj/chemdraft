@@ -145,6 +145,8 @@ export interface NativeAtomLabelContext {
    * atom pass its `labelLiteral`; omitted, it counts as typed (a label someone is typing now).
    */
   typed?: boolean;
+  /** A stored atom's `labelAsGroup`: a typed bonded spelling so marked is its table group even with no bond. */
+  labelAsGroup?: boolean;
   /**
    * The side of the label its bonds reach: "right" when every bonded neighbour lies to the label's
    * right, the same test that draws a hydroxyl as "HO". A cyano label reads from its left end, so
@@ -166,18 +168,26 @@ export function nativeLabelReadingDependsOnBondSide(label: string): boolean {
     nativeAtomLabelReading(label, { bondSide: "right" }).kind !== "group";
 }
 
+export const TypedAcyliumLabel = "Ac";
+
+/** Whether a typed label's own charge makes it the acylium ion whose atom stores `labelAsGroup`. */
+export function nativeTypedLabelIsAcylium(label: string, ownCharge: number): boolean {
+  return label.trim() === TypedAcyliumLabel && ownCharge === 1;
+}
+
 /**
- * What an atom label means to the chemistry. Elements win over everything (so "Ac" is actinium,
- * never acetyl); then the abbreviation table, then one heavy element with its hydrogens, then an
- * element carrying abbreviations, then deliberate placeholders, then a bare condensed formula.
- * Abbreviation matching is case-sensitive (owner decision, 2026-10-10): "OMe" is methoxy, "Ome"
- * is unrecognized text — the suggestion names "OMe" so the message can say so.
+ * What an atom label means to the chemistry. Elements win over everything (so an unmarked "Ac" is
+ * actinium, never acetyl); then the abbreviation table, then one heavy element with its hydrogens,
+ * then an element carrying abbreviations, then deliberate placeholders, then a bare condensed
+ * formula. Abbreviation matching is case-sensitive (owner decision, 2026-10-10): "OMe" is methoxy,
+ * "Ome" is unrecognized text — the suggestion names "OMe" so the message can say so.
  *
  * The exceptions to "elements first" are labels chemists write on bonds that are also element
  * symbols. Typed on an atom with bonds, "Ar" is aryl (a generic placeholder), and "Ac", "Pr" and
- * "Ts" are acetyl, n-propyl and tosyl (the table's `bondedSpellings`). An unbonded one, or one that
- * came from a structure rather than typed text (`context.typed: false`), is the element: argon,
- * actinium, praseodymium, tennessine. Exact case only.
+ * "Ts" are acetyl, n-propyl and tosyl (the table's `bondedSpellings`). A stored `labelAsGroup`
+ * keeps that group reading with no bond. Otherwise an unbonded one, or one that came from a
+ * structure rather than typed text (`context.typed: false`), is the element: argon, actinium,
+ * praseodymium, tennessine. Exact case only.
  */
 export function nativeAtomLabelReading(label: string, context: NativeAtomLabelContext = {}): NativeAtomLabelReading {
   const trimmed = label.trim();
@@ -189,10 +199,16 @@ export function nativeAtomLabelReading(label: string, context: NativeAtomLabelCo
       return { kind: "generic" };
     }
     // "Ac", "Pr", "Ts" on a bond are acetyl, n-propyl and tosyl, never actinium, praseodymium or
-    // tennessine; unbonded, they fall through to their elements below.
+    // tennessine; without a bond or stored group marker, they fall through to their elements below.
     const bondedGroup = abbreviationForBondedElementLabel(trimmed);
     if (bondedGroup) {
       return { kind: "group", group: { kind: "abbreviation", label: trimmed, definition: bondedGroup } };
+    }
+  }
+  if (context.labelAsGroup === true && context.typed !== false) {
+    const storedGroup = abbreviationForBondedElementLabel(trimmed);
+    if (storedGroup) {
+      return { kind: "group", group: { kind: "abbreviation", label: trimmed, definition: storedGroup } };
     }
   }
   const element = nativeElementFromAtomLabel(trimmed);
@@ -242,47 +258,132 @@ const plainChargeCharacters: Readonly<Record<string, string>> = {
  *
  * The element part is the same exact-case test a finished text box has always passed to become an
  * atom (`nativeElementFromAtomLabel(label) === label`), so a lone "Zn" reads the same with or
- * without this. As in the drawn label's charge split, a digit after "H" is a hydrogen count, never
- * a charge, so "H2+" is not hydrogen with charge 2+.
+ * without this. The charge is split by `nativeTypedChargedLabel`, so a digit after "H" is a
+ * hydrogen count, never a charge: "H2+" is not hydrogen with charge 2+. A typed "Ac+" is the
+ * acylium ion, a group, not actinium(+1), so it is undefined here; "Ac3+" is actinium.
  */
 export function nativeElementWithChargeLabel(
   label: string
 ): { element: NativeElementSymbol; charge: number } | undefined {
   if (label.length === 0 || /\s/.test(label)) return undefined;
+  const element = nativeElementFromAtomLabel(label);
+  if (element && element === label) return { element, charge: 0 };
+  const typed = nativeTypedChargedLabel(label);
+  return typed?.reading.kind === "element" ? { element: typed.reading.element, charge: typed.charge } : undefined;
+}
+
+/** Typed label text split into the label an atom stores and the formal charge written after it. */
+export interface NativeTypedChargedLabel {
+  /** The text the atom stores: the element symbol ("Zn") or the spelled label ("NH3"). */
+  label: string;
+  /** The atom's own formal charge; never 0. */
+  charge: number;
+  /** The index in the text read where the charge begins: the index text-box runs use. */
+  chargeStart: number;
+  /** How `label` reads. "group" only for the acylium ion, a typed "Ac+" (`nativeTypedLabelIsAcylium`). */
+  reading: Extract<NativeAtomLabelReading, { kind: "element" | "spelled" | "group" }>;
+}
+
+/**
+ * Typed atom-label text that writes its own nonzero formal charge after the label, or undefined.
+ * The label is one element symbol in its exact case ("Zn2+", "Zn+2", "Cl-", "N+") or one heavy
+ * atom spelled with at least one hydrogen ("NH3+", "NH4+", "OH-", "H3N+", "H3O+"); superscript
+ * digits and signs and the minus sign read as the plain characters they show ("NH3⁺", "OH−").
+ * The charge is a sign with at most one digit, 1 to 9, on either side of it; a missing digit
+ * means 1. A digit straight after "H" or after another digit is a count that belongs to the label,
+ * so "NH3+" is NH3 with charge +1 and "OH2+" is OH2 with +1, never NH with +3. One element symbol
+ * reads as a group: "Ac+" is the acylium ion, the acetyl group with its own +1, as the atom's stored
+ * `labelAsGroup` marker reads it (`nativeTypedLabelIsAcylium`); "Ac3+" and "Ac-" stay actinium. Everything else is
+ * refused: whitespace anywhere, groups ("OMe-", "NMe3+": the owner keeps the OMe- badge), lower
+ * case ("nh3+"), a doubled or zero charge, and a charge the element's octet cannot hold ("C5+";
+ * `nativeAtomChargeIsExpressible`). The charge is the atom's own formal charge, never a charge mark.
+ *
+ * For 1.3: typed group shortcuts and the valence badge call this to split a typed charge.
+ */
+export function nativeTypedChargedLabel(label: string): NativeTypedChargedLabel | undefined {
+  if (label.length === 0 || /\s/.test(label)) return undefined;
+  // Each character maps to exactly one, so an index in `plain` is the same index in `label`.
   const plain = Array.from(label, character => plainChargeCharacters[character] ?? character).join("");
-  const charge = /^(.*?)(?:([1-9])([+-])|([+-])([1-9])?)$/.exec(plain);
-  let body = plain;
-  let formalCharge = 0;
-  if (charge) {
-    const digitFirst = charge[2] !== undefined;
-    const sign = (digitFirst ? charge[3] : charge[4]) === "-" ? -1 : 1;
-    formalCharge = sign * Number((digitFirst ? charge[2] : charge[5]) ?? 1);
-    body = charge[1]!;
-    if (digitFirst && body.endsWith("H")) return undefined;
+  const suffix = /(?:([1-9])([+-])|([+-])([1-9])?)$/.exec(plain);
+  if (!suffix) return undefined;
+  let chargeStart = suffix.index;
+  let charge: number;
+  if (suffix[1] !== undefined) {
+    const sign = suffix[2] === "-" ? -1 : 1;
+    const before = plain[chargeStart - 1];
+    if (before !== undefined && /[H0-9]/.test(before)) {
+      // "NH3+", "OH2+": the digit counts hydrogens, so the charge is the bare sign.
+      chargeStart += 1;
+      charge = sign;
+    } else {
+      charge = sign * Number(suffix[1]);
+    }
+  } else {
+    charge = (suffix[3] === "-" ? -1 : 1) * Number(suffix[4] ?? 1);
   }
-  const element = nativeElementFromAtomLabel(body);
-  if (!element || element !== body) return undefined;
-  return nativeAtomChargeIsExpressible(element, formalCharge) ? { element, charge: formalCharge } : undefined;
+  const stored = label.slice(0, chargeStart);
+  const reading = typedChargedLabelReading(stored);
+  if (!reading || !nativeAtomChargeIsExpressible(reading.element, charge)) return undefined;
+  if (reading.kind === "element") {
+    // A typed "Ac+" is the acylium ion: the acetyl group carrying its own +1 (owner, 2026-12-08).
+    const group = nativeAtomLabelReading(stored, { typed: true, labelAsGroup: nativeTypedLabelIsAcylium(stored, charge) });
+    if (group.kind === "group") return { label: stored, charge, chargeStart, reading: group };
+  }
+  return { label: stored, charge, chargeStart, reading };
+}
+
+/** An element symbol in its exact case, or one heavy atom spelled with at least one hydrogen. */
+function typedChargedLabelReading(
+  label: string
+): Extract<NativeAtomLabelReading, { kind: "element" | "spelled" }> | undefined {
+  const element = nativeElementFromAtomLabel(label);
+  if (element && element === label) return { kind: "element", element };
+  const spelled = nativeSingleHeavyElementLabelValence(label);
+  return spelled && spelled.hydrogens > 0 && Number.isSafeInteger(spelled.hydrogens)
+    ? { kind: "spelled", ...spelled }
+    : undefined;
 }
 
 /**
  * What relabelling an existing atom with typed label text sets: its element text and formal charge.
- * Text that is one element symbol with a nonzero charge (`nativeElementWithChargeLabel`: "Zn2+",
- * "Zn+2", "Fe3+", "Cl-", "Na+", "N+", plain or superscript) sets that element and exactly that charge,
- * so the atom is the one the same text makes as a free text box. Any other text keeps today's relabel:
- * the label normalized as before (`normalizeNativeAtomElementLabel`: "n" is N, "Xx" and "OMe" stay as
- * typed) and the charge the atom had when the edit began (`startCharge`), so "O" typed over an N+
- * gives O+ as it always has, and a label draft that drops its charge again ("Zn2+" back to "Zn")
- * returns to that starting charge rather than keep a charge no longer in the text.
+ * 1. Text with a charge of its own (`nativeTypedChargedLabel`: "Zn2+", "Zn+2", "Fe3+", "Cl-", "Na+",
+ *    "N+", "NH3+", "NH4+", "OH-", "H3N+", plain or superscript) sets that label and exactly that
+ *    charge, whatever the atom had: the typed charge wins (owner, 2026-11-28). For an element symbol
+ *    that is the atom the same text makes as a free text box.
+ * 2. One heavy atom spelled with at least one hydrogen and no charge ("OH", "NH3") states the whole
+ *    group, so its own charge is 0: it takes `markCharge`, the share of the atom's charge its charge
+ *    marks hold, which stays with the marks (owner, 2026-12-08: OH typed over O- is neutral).
+ * 3. Any other text keeps today's relabel: the label normalized as before
+ *    (`normalizeNativeAtomElementLabel`: "n" is N, "Xx" and "OMe" stay as typed) and the charge the
+ *    atom had when the edit began (`startCharge`), so "O" typed over an N+ gives O+ as it always has,
+ *    and a label draft that drops its charge again ("Zn2+" back to "Zn") returns to that starting
+ *    charge rather than keep a charge no longer in the text.
  */
 export function nativeRelabelElementAndCharge(
   label: string,
-  startCharge: number
+  startCharge: number,
+  markCharge = 0
 ): { element: string; formalCharge: number } {
-  const charged = nativeElementWithChargeLabel(label.trim());
-  return charged && charged.charge !== 0
-    ? { element: charged.element, formalCharge: charged.charge }
-    : { element: normalizeNativeAtomElementLabel(label), formalCharge: startCharge };
+  const charged = nativeTypedChargedLabel(label.trim());
+  if (charged) return { element: charged.label, formalCharge: charged.charge };
+  const element = normalizeNativeAtomElementLabel(label);
+  return { element, formalCharge: spelledUnchargedLabel(element) ? markCharge : startCharge };
+}
+
+/**
+ * Whether relabeling with this text sets the atom's own charge rather than keeping it: text with a
+ * typed charge, or a spelled group with no charge (rules 1 and 2 of `nativeRelabelElementAndCharge`).
+ * `label` is trimmed first, so an untrimmed draft reads the same.
+ */
+export function nativeTypedLabelSetsCharge(label: string): boolean {
+  const trimmed = label.trim();
+  return nativeTypedChargedLabel(trimmed) !== undefined ||
+    spelledUnchargedLabel(normalizeNativeAtomElementLabel(trimmed));
+}
+
+/** A normalized label that is one heavy atom spelled with at least one hydrogen ("OH", "NH3"). */
+function spelledUnchargedLabel(label: string): boolean {
+  return label.length > 0 && typedChargedLabelReading(label)?.kind === "spelled";
 }
 
 /** One-letter halogens, never split off a two-letter symbol to head a composite. */

@@ -9,6 +9,11 @@ import { nativePrompt } from "./nativePrompt";
  * the part that matters most — saving the open document before the installer takes over, because on
  * Windows `install()` ends the process with `exit(0)` and never reaches the normal quit flush.
  *
+ * When the installer never starts (the all-users installer's UAC prompt cancelled, os error 1223),
+ * `install()` rejects and ChemDraft keeps running. Native code keeps the window up in that case
+ * (src-tauri/src/app_update_install.rs); this flow also shows and focuses the window it runs in if it
+ * is hidden, before reporting the error, so a failed install never leaves ChemDraft without a window.
+ *
  * Behaviour matches the macOS updater: at most one automatic check a day, never a silent install,
  * and File ▸ Check for Updates… for a check on demand.
  */
@@ -104,6 +109,9 @@ export interface UpdateFlowDeps {
   setStatus(text: string): void;
   /** Write the document session to disk now. Rejects if it could not be saved. */
   flushSession(): Promise<void>;
+  /** Show and focus the document window if it is hidden. Called after a failed install, before the
+   *  error is reported; a rejection is logged and never stops the report. */
+  showDocumentWindow(): Promise<void>;
 }
 
 export type UpdateFlowOutcome = "up-to-date" | "declined" | "installing" | "check-failed" | "install-failed";
@@ -176,6 +184,11 @@ export async function runUpdateFlow(mode: "manual" | "automatic", deps: UpdateFl
     await update.install();
     return "installing";
   } catch (error) {
+    // The installer did not take over, so this process carries on: make sure its window is there to
+    // carry on in before saying why (a native hook used to hide every window before the launch).
+    await deps.showDocumentWindow().catch((showError: unknown) => {
+      console.warn("Could not show the document window after the failed update:", showError);
+    });
     deps.setStatus(`ChemDraft ${update.version} was not installed`);
     await deps.message(`ChemDraft ${update.version} could not be installed: ${errorText(error)}`, {
       title: DIALOG_TITLE,
@@ -184,6 +197,22 @@ export async function runUpdateFlow(mode: "manual" | "automatic", deps: UpdateFl
     await update.close().catch(() => undefined);
     return "install-failed";
   }
+}
+
+/** The slice of a Tauri window `showWindowIfHidden` uses. */
+export interface ShowableWindow {
+  isVisible(): Promise<boolean>;
+  show(): Promise<void>;
+  setFocus(): Promise<void>;
+}
+
+/** Shows and focuses `appWindow` when it is hidden; leaves a visible window alone. */
+export async function showWindowIfHidden(appWindow: ShowableWindow): Promise<void> {
+  if (await appWindow.isVisible()) {
+    return;
+  }
+  await appWindow.show();
+  await appWindow.setFocus();
 }
 
 /** Per-machine convenience state, so it lives in localStorage (and may be lost, which only means an
@@ -229,10 +258,15 @@ export async function currentUpdateBuildInfo(isDesktop: boolean, platform: strin
   return { isDesktop, platform, identifier, isDevServer: import.meta.env.DEV };
 }
 
-/** The real dependencies: the updater plugin, the dialog plugin, and the app's own status/session. */
+/** The real dependencies: the updater plugin, the dialog plugin, the window this flow runs in (the
+ *  document window), and the app's own status/session. */
 export function tauriUpdateFlowDeps(app: Pick<UpdateFlowDeps, "setStatus" | "flushSession">): UpdateFlowDeps {
   return {
     ...app,
+    showDocumentWindow: async () => {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await showWindowIfHidden(getCurrentWindow());
+    },
     check: async () => {
       const { check } = await import("@tauri-apps/plugin-updater");
       return check();

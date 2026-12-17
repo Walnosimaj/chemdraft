@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 
-import { openChemDraftPayload } from "@chemdraft/cdx-compat";
+import { canonicalVisibleCdxml, openChemDraftPayload, type CdxmlDocumentStyle } from "@chemdraft/cdx-compat";
 import {
   moleculeToMolfileV2000,
   moleculeToMolfileV3000,
@@ -10,7 +10,7 @@ import {
 import { exportDocumentToCdxml, repeatUnitExportWarnings, type ExportWarning } from "@chemdraft/export-engine";
 import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
-import { moleculeSmiles } from "@chemdraft/document-workflow-core";
+import { moleculeSmiles, verifyRadicalMarks } from "@chemdraft/document-workflow-core";
 
 import { parseOptions, stringOption } from "../args";
 import {
@@ -21,6 +21,14 @@ import {
   type BuiltSmilesDocument
 } from "../document";
 import { installNodeEngines } from "../engine";
+import {
+  loadStyleReference,
+  resolveStyleReference,
+  styleReferenceReport,
+  styleReferenceWarnings,
+  CDXML_STYLE_REFERENCE_ENV,
+  type LoadedStyleReference
+} from "../styleReference";
 import { installPdfTextMetrics } from "../pdfTextMetrics";
 import {
   CliUsageError,
@@ -59,6 +67,19 @@ interface ParsedArguments {
   outDir?: string;
   smiles?: string;
   format: ExportFormat;
+  styleReference?: string;
+}
+
+/** How a caller other than the command line runs the export. */
+export interface ExportCommandOptions {
+  /** The environment the style-reference resolver reads; process.env by default. */
+  env?: NodeJS.ProcessEnv;
+  /** The path rules for the style reference (Windows or POSIX); the host's by default. A test seam. */
+  platform?: NodeJS.Platform;
+  /** A style reference the caller already resolved and loaded (the MCP server validates its
+   *  `styleReference` argument before it creates any output). When given, the command reads
+   *  neither --style-reference nor the environment: `loaded` undefined means no reference. */
+  resolvedStyleReference?: { loaded: LoadedStyleReference | undefined };
 }
 
 export const exportHelp = `ChemDraft headless document exporter
@@ -75,7 +96,15 @@ Every other format writes one file per structure into --out-dir, named <job name
 
 Options:
   --format cdxml|pdf|sdf|mol|smi   Output format (single mode normally infers it from --out)
+  --style-reference <file.cdxml>    CDXML only: take bond length, line widths, hash spacing, bond spacing,
+                                    chain angle and label font, size and face from this CDXML file
   --help                            Print this help
+
+Environment:
+  ${CDXML_STYLE_REFERENCE_ENV}    CDXML file to use when --style-reference is absent. CDXML exports
+                                    keep ChemDraft's own style if neither names a reference. When a
+                                    reference is used, results report its path and source ("flag" or
+                                    "environment") in styleReference.
 
 Output:
   One JSON line per structure is written to stdout. Progress is written to stderr.
@@ -87,6 +116,7 @@ const exportOptions = {
   "--out": { kind: "value" },
   "--out-dir": { kind: "value" },
   "--format": { kind: "value" },
+  "--style-reference": { kind: "value" },
   "--help": { kind: "boolean" }
 } as const;
 
@@ -110,6 +140,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | { help: true
   const outDir = stringOption(parsed, "--out-dir");
   const requestedFormat = stringOption(parsed, "--format");
   const format = requestedFormat === undefined ? undefined : parseFormat(requestedFormat);
+  const styleReference = stringOption(parsed, "--style-reference");
 
   if ((smiles ? 1 : 0) + (jobsFile ? 1 : 0) !== 1) {
     throw new CliUsageError("Provide exactly one of --smiles or --batch.");
@@ -128,18 +159,35 @@ function parseArguments(argv: readonly string[]): ParsedArguments | { help: true
     if (format && inferred && format !== inferred) {
       throw new CliUsageError(`--format ${format} conflicts with the --out extension "${extension}".`);
     }
-    return { mode: "single", smiles, out, format: format ?? inferred! };
+    return withStyleReference({ mode: "single", smiles, out, format: format ?? inferred! }, styleReference);
   }
 
   if (!format) throw new CliUsageError("Batch mode requires --format.");
   if (COMBINED_FORMATS.includes(format)) {
     if (!out) throw new CliUsageError(`--format ${format} with --batch requires --out.`);
     if (outDir) throw new CliUsageError(`--out-dir is not valid with --format ${format}; use --out.`);
-    return { mode: "batch", jobsFile, out, format };
+    return withStyleReference({ mode: "batch", jobsFile, out, format }, styleReference);
   }
   if (!outDir) throw new CliUsageError(`--format ${format} with --batch requires --out-dir.`);
   if (out) throw new CliUsageError(`--out is not valid with --format ${format}; use --out-dir.`);
-  return { mode: "batch", jobsFile, outDir, format };
+  return withStyleReference({ mode: "batch", jobsFile, outDir, format }, styleReference);
+}
+
+function withStyleReference(parsed: ParsedArguments, styleReference: string | undefined): ParsedArguments {
+  if (styleReference === undefined) return parsed;
+  if (parsed.format !== "cdxml") {
+    throw new CliUsageError(`--style-reference applies only to CDXML exports, not --format ${parsed.format}.`);
+  }
+  return { ...parsed, styleReference };
+}
+
+/** The loaded reference this export uses, or undefined. Only CDXML takes one: --style-reference
+ *  with another format is already a usage error, and the environment variable is ignored for it. */
+async function exportStyleReference(parsed: ParsedArguments, options: ExportCommandOptions): Promise<LoadedStyleReference | undefined> {
+  if (parsed.format !== "cdxml") return undefined;
+  if (options.resolvedStyleReference !== undefined) return options.resolvedStyleReference.loaded;
+  const resolved = resolveStyleReference({ flag: parsed.styleReference, env: options.env ?? process.env }, options.platform);
+  return resolved === undefined ? undefined : loadStyleReference(resolved, { platform: options.platform });
 }
 
 async function readJobs(path: string): Promise<ExportJob[]> {
@@ -301,6 +349,21 @@ async function assertCdxmlRoundTripIdentity(
     ? moleculeToMolfileV3000(molecule, { fromDocFrame: true, kekuleBondOrders, warnings }).contents
     : moleculeToMolfileV2000(molecule, { fromDocFrame: true, kekuleBondOrders, warnings }).contents;
   await assertCanonicalIdentity(sourceCanonicalSmiles, molfile);
+  if (built.molecule.atoms.some(atom => (atom.markRadicals ?? 0) > 0)) {
+    try {
+      const visible = openChemDraftPayload(canonicalVisibleCdxml(contents));
+      const visibleMolecules = visible.document?.pages.flatMap(page => page.objects
+        .filter(object => object.type === "molecule").map(molecule => ({ page, molecule }))) ?? [];
+      if (visibleMolecules.length !== 1) {
+        throw new Error(`reopening the visible layer produced ${visibleMolecules.length} molecule objects.`);
+      }
+      const { page, molecule: visibleMolecule } = visibleMolecules[0]!;
+      verifyRadicalMarks(visibleMolecule, page.objects);
+      await assertCanonicalIdentity(sourceCanonicalSmiles, (await currentMoleculeIdentityMolfile(visibleMolecule)).contents);
+    } catch (error) {
+      throw new Error(`Unable to verify CDXML identity: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   return warnings;
 }
 
@@ -315,14 +378,15 @@ async function assertFinalMolfileIdentity(sourceCanonicalSmiles: string, molfile
 
 export async function exportPerJobFormat(
   format: "cdxml" | "pdf" | "mol",
-  built: BuiltSmilesDocument
+  built: BuiltSmilesDocument,
+  documentStyle?: CdxmlDocumentStyle
 ): Promise<PerJobExportResult> {
   // Identity verification already supplies problem-accounted invalid-structure warnings.
   const identityWarnings: string[] = [];
   const writerWarnings: string[] = [];
   const sourceCanonicalSmiles = await verifiedSourceCanonicalSmiles(built, identityWarnings, writerWarnings);
   if (format === "cdxml") {
-    const result = exportDocumentToCdxml(built.document);
+    const result = exportDocumentToCdxml(built.document, { documentStyle });
     const warnings = await assertCdxmlRoundTripIdentity(result.contents, built, sourceCanonicalSmiles);
     return { contents: result.contents, warnings: [...identityWarnings, ...result.warnings.map((warning) => warning.message), ...warnings] };
   }
@@ -348,15 +412,16 @@ async function runPerJobExport(
   jobs: readonly ExportJob[],
   format: "cdxml" | "pdf" | "mol",
   outFor: (job: ExportJob) => string,
-  io: CliIo
+  io: CliIo,
+  styleReference?: LoadedStyleReference
 ): Promise<boolean> {
   let allSucceeded = true;
   for (const job of jobs) {
     writeProgress(io, `Exporting ${job.name}…`);
     const out = outFor(job);
     try {
-      const built = await buildSmilesDocument(job.smiles, { name: job.name });
-      const exported = await exportPerJobFormat(format, built);
+      const built = await buildSmilesDocument(job.smiles, { name: job.name, drawingStyle: styleReference?.drawingStyle });
+      const exported = await exportPerJobFormat(format, built, styleReference?.style);
       await mkdir(dirname(out), { recursive: true });
       await writeFile(out, exported.contents);
       const bytes = typeof exported.contents === "string"
@@ -369,12 +434,14 @@ async function runPerJobExport(
         out,
         format,
         bytes,
-        layout: built.layout, warnings: [...built.warnings, ...exported.warnings]
+        ...styleReferenceReport(styleReference),
+        layout: built.layout,
+        warnings: [...styleReferenceWarnings(styleReference), ...built.warnings, ...exported.warnings]
       });
       writeProgress(io, `Wrote ${out}`);
     } catch (error) {
       const message = jobErrorMessage(error, job);
-      writeJsonLine(io, { name: job.name, smiles: job.smiles, ok: false, error: message });
+      writeJsonLine(io, { name: job.name, smiles: job.smiles, ok: false, error: message, ...styleReferenceReport(styleReference) });
       writeProgress(io, `Failed ${job.name}: ${message}`);
       allSucceeded = false;
     }
@@ -510,7 +577,8 @@ async function runCombinedExport(
 /** Run the `chemdraft export` subcommand. */
 export async function runExportCommand(
   argv: readonly string[],
-  io: CliIo = defaultCliIo
+  io: CliIo = defaultCliIo,
+  options: ExportCommandOptions = {}
 ): Promise<CliExitCode> {
   try {
     const parsed = parseArguments(argv);
@@ -518,6 +586,8 @@ export async function runExportCommand(
       io.stdout(exportHelp);
       return cliExitCode.ok;
     }
+
+    const styleReference = await exportStyleReference(parsed, options);
 
     installNodeEngines();
 
@@ -535,7 +605,7 @@ export async function runExportCommand(
         ? () => parsed.out!
         : (job: ExportJob) => join(parsed.outDir!, `${job.name}.${format}`);
       if (parsed.mode === "batch") await mkdir(parsed.outDir!, { recursive: true });
-      allSucceeded = await runPerJobExport(jobs, format, outFor, io);
+      allSucceeded = await runPerJobExport(jobs, format, outFor, io, styleReference);
     }
     return resultExitCode(allSucceeded);
   } catch (error) {

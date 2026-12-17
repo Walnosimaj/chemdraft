@@ -5,8 +5,10 @@ import { preventPaletteCommandPointerFocus } from "./paletteCommandPointerFocus"
 import { waveSettingRanges, type WaveSetting } from "@chemdraft/art-engine";
 import { isBlockedByModalDialog } from "@chemdraft/shortcut-engine";
 import {
+  createContext,
   Fragment,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useId,
@@ -192,6 +194,14 @@ const GRADIENT_STOP_DIRECT_DRAG_GAP = 0.01;
 /** A deliberate hold opens a toolbar flyout; a normal click always selects its primary tool. */
 export const TOOLBAR_FLYOUT_HOLD_MS = 200;
 
+/**
+ * Whether the native toolbar window judged `press` a closing press on the button that owns the open
+ * flyout `flyoutId`, and closed that flyout (PaletteWindow, before the button's own handler runs).
+ * Absent outside a native toolbar window, where flyouts are inline.
+ */
+type FlyoutClosingPressCheck = (flyoutId: string, press: Event) => boolean;
+const ToolbarFlyoutClosingPressContext = createContext<FlyoutClosingPressCheck | undefined>(undefined);
+
 const ART_SHAPE_COMMAND_IDS = [
   "tool.art.rect",
   "tool.art.roundedRect",
@@ -247,6 +257,7 @@ export function ToolPalette({
   title = "Drawing tools",
   currentDistributeMode = "centers",
   onRequestFlyout,
+  isFlyoutClosingPress,
   onInvoke,
   onInvokeToolChoice,
   widgetState,
@@ -264,6 +275,9 @@ export function ToolPalette({
   title?: string;
   currentDistributeMode?: ToolPaletteDistributeMode;
   onRequestFlyout?: (request: ToolbarFlyoutRequest) => void;
+  /** With `onRequestFlyout`: whether a press on a flyout's own button closed that open flyout (a
+   *  toggle). The window owning the native flyouts decides and closes; the button then does nothing. */
+  isFlyoutClosingPress?: FlyoutClosingPressCheck;
   onInvoke: (commandId: string) => void;
   /** Invoke a drawing tool chosen through one of this palette's controls, with the claim saying which
    *  control. A native palette window sends the claim with the command, so Rust can tell the toolbars
@@ -498,6 +512,7 @@ export function ToolPalette({
 
   return (
     <PaletteControlTooltipContext.Provider value={tooltipState}><ToolbarWidgetStateContext.Provider value={effectiveWidgetState}>
+    <ToolbarFlyoutClosingPressContext.Provider value={onRequestFlyout ? isFlyoutClosingPress : undefined}>
       <aside
         className={[
           "tool-palette",
@@ -549,6 +564,7 @@ export function ToolPalette({
           </div>
         ) : null}
       </aside>
+    </ToolbarFlyoutClosingPressContext.Provider>
     </ToolbarWidgetStateContext.Provider></PaletteControlTooltipContext.Provider>
   );
 }
@@ -4214,6 +4230,9 @@ function ToolbarPaletteItem({
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const holdOpenedRef = useRef(false);
   const pointerInvokedRef = useRef(false);
+  // This press closed the button's own open flyout: its release and click do nothing more.
+  const closingPressRef = useRef(false);
+  const isFlyoutClosingPress = useContext(ToolbarFlyoutClosingPressContext);
   const submenu = item.submenu;
   const submenuCommands = submenu?.items ?? [];
   const hasSubmenu = submenu !== null && submenuCommands.length > 0;
@@ -4292,6 +4311,16 @@ function ToolbarPaletteItem({
     holdOpenedRef.current = true;
     setMenuOpen(true);
   }, [activeTool, hasSubmenu, item.label, onRequestFlyout, onTooltipLeave, submenu]);
+
+  // A press on the button whose flyout is open closes that flyout (a toggle), native or inline.
+  // Returns whether it did. A native flyout was already closed by its window for this very press.
+  const closeOwnFlyout = (press: Event) => {
+    if (!hasSubmenu || !submenu) return false;
+    if (usesNativeFlyout) return isFlyoutClosingPress?.(submenu.id, press) ?? false;
+    if (!menuOpen) return false;
+    setMenuOpen(false);
+    return true;
+  };
 
   const invokePrimary = useCallback(() => {
     if (!primaryCommand || primaryCommand.enabled === false) {
@@ -4512,6 +4541,7 @@ function ToolbarPaletteItem({
         disabled={buttonDisabled}
         data-active={activeState ? "true" : undefined}
         data-command-flyout-button={hasSubmenu ? submenu?.id : undefined}
+        data-toolbar-flyout-owner={usesNativeFlyout ? submenu?.id : undefined}
         data-command-flyout-ids={hasSubmenu ? submenuCommands.map((command) => command.id).join(" ") : undefined}
         data-command-id={primaryCommand?.id}
         data-native-noactivate-command={allowNativeNoActivateCommands && !primaryDisabled && primaryCommand && isDrawingToolCommand(primaryCommand.id) ? "true" : undefined}
@@ -4527,9 +4557,16 @@ function ToolbarPaletteItem({
           }
           holdOpenedRef.current = false;
           pointerInvokedRef.current = false;
+          clearHoldTimer();
+          // Pressing the owner of the open flyout closes it. No hold is armed under that press, so a
+          // release that arrives late cannot reopen what the press just closed.
+          closingPressRef.current = closeOwnFlyout(event.nativeEvent);
+          if (closingPressRef.current) {
+            onTooltipLeave?.();
+            return;
+          }
           if (hasSubmenu) {
             event.currentTarget.setPointerCapture?.(event.pointerId);
-            clearHoldTimer();
             holdTimerRef.current = setTimeout(openMenu, TOOLBAR_FLYOUT_HOLD_MS);
           }
         }}
@@ -4537,7 +4574,7 @@ function ToolbarPaletteItem({
           event.stopPropagation();
           clearHoldTimer();
           event.currentTarget.releasePointerCapture?.(event.pointerId);
-          if (holdOpenedRef.current || menuOpen) {
+          if (closingPressRef.current || holdOpenedRef.current || menuOpen) {
             return;
           }
           if (!primaryDisabled) {
@@ -4548,7 +4585,15 @@ function ToolbarPaletteItem({
         onPointerCancel={(event) => {
           event.stopPropagation();
           clearHoldTimer();
+          closingPressRef.current = false;
           event.currentTarget.releasePointerCapture?.(event.pointerId);
+        }}
+        onPointerLeave={(event) => {
+          // A closing press is not captured. Once it leaves the button its release and click land
+          // elsewhere, so nothing would consume the mark and it must not swallow a later click.
+          if (closingPressRef.current && !event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+            closingPressRef.current = false;
+          }
         }}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => {
@@ -4556,6 +4601,10 @@ function ToolbarPaletteItem({
           event.stopPropagation();
           if (pointerInvokedRef.current) {
             pointerInvokedRef.current = false;
+            return;
+          }
+          if (closingPressRef.current) {
+            closingPressRef.current = false;
             return;
           }
           if (holdOpenedRef.current || menuOpen) {
@@ -4989,6 +5038,10 @@ function DistributeCommandIconButton({
   useNativeFloatingTooltip(shellRef, Boolean(tooltipVisible) && !menuOpen);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const holdOpenedRef = useRef(false);
+  // This press closed the button's own open mode chooser: its release invokes nothing.
+  const closingPressRef = useRef(false);
+  const isFlyoutClosingPress = useContext(ToolbarFlyoutClosingPressContext);
+  const flyoutId = `distribute.${command.id}`;
   const activeState = active && !disabled;
   const visibleShortcutLabel = commandShortcutDisplay(command) ?? "No shortcut";
   const modeLabel = distributeMode === "spacing" ? "equal gaps" : "centers";
@@ -5019,7 +5072,7 @@ function DistributeCommandIconButton({
       onRequestFlyout({
         anchor: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
         flyout: {
-          flyoutId: `distribute.${command.id}`,
+          flyoutId,
           title: command.title,
           variant: "distribute",
           commands: [
@@ -5042,7 +5095,16 @@ function DistributeCommandIconButton({
     }
     holdOpenedRef.current = true;
     setMenuOpen(true);
-  }, [onRequestFlyout, onTooltipLeave, command.id, command.title, distributeMode]);
+  }, [onRequestFlyout, onTooltipLeave, flyoutId, command.title, distributeMode]);
+
+  // A press on this button while its mode chooser is open closes the chooser (a toggle). A native
+  // chooser was already closed by its window for this very press.
+  const closeOwnFlyout = (press: Event) => {
+    if (onRequestFlyout) return isFlyoutClosingPress?.(flyoutId, press) ?? false;
+    if (!menuOpen) return false;
+    setMenuOpen(false);
+    return true;
+  };
 
   const chooseMode = useCallback((commandId: string) => {
     onInvoke(commandId);
@@ -5105,6 +5167,7 @@ function DistributeCommandIconButton({
       <button
         type="button"
         className={["icon-button", "distribute-mode-button", activeState ? "active" : ""].filter(Boolean).join(" ")}
+        data-toolbar-flyout-owner={onRequestFlyout ? flyoutId : undefined}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         aria-label={tooltipText}
@@ -5122,14 +5185,25 @@ function DistributeCommandIconButton({
             return;
           }
           holdOpenedRef.current = false;
-          event.currentTarget.setPointerCapture?.(event.pointerId);
           clearHoldTimer();
+          closingPressRef.current = closeOwnFlyout(event.nativeEvent);
+          if (closingPressRef.current) {
+            onTooltipLeave?.();
+            return;
+          }
+          event.currentTarget.setPointerCapture?.(event.pointerId);
           holdTimerRef.current = setTimeout(openMenu, TOOLBAR_FLYOUT_HOLD_MS);
         }}
         onPointerUp={(event) => {
           event.stopPropagation();
           clearHoldTimer();
           event.currentTarget.releasePointerCapture?.(event.pointerId);
+          // The release ends a closing press: this button's click invokes nothing, so nothing later
+          // would consume the mark.
+          if (closingPressRef.current) {
+            closingPressRef.current = false;
+            return;
+          }
           if (disabled || holdOpenedRef.current || menuOpen) {
             return;
           }
@@ -5138,7 +5212,15 @@ function DistributeCommandIconButton({
         onPointerCancel={(event) => {
           event.stopPropagation();
           clearHoldTimer();
+          closingPressRef.current = false;
           event.currentTarget.releasePointerCapture?.(event.pointerId);
+        }}
+        onPointerLeave={(event) => {
+          // A closing press is not captured. Once it leaves the button its release and click land
+          // elsewhere, so nothing would consume the mark and it must not swallow a later click.
+          if (closingPressRef.current && !event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+            closingPressRef.current = false;
+          }
         }}
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => {

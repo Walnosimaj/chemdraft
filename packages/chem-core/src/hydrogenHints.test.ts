@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyPatches, applyPatchWithHistory, atomStatedHydrogenCount, createDocumentHistory, createEmptyDocument, dropOrphanedHydrogenHints,
+import { applyPatches, applyPatchWithHistory, atomStatedHydrogenCount, clearChangedAtomHydrogenHints, createDocumentHistory, createEmptyDocument, dropOrphanedHydrogenHints,
   atomIgnoresStatedHydrogenCount, atomWithIgnoredHydrogenCount, ignoredHydrogenCountAtomKind, isTableAbbreviationLabel,
   statedHydrogenCountNotCountedReason, statedHydrogenCountNotCountedText, redo, serializeDocument, deserializeDocument, undo, type MoleculeObject } from "./index";
 
@@ -570,6 +570,26 @@ describe("a hydrogen count stated on an abbreviation (OMe, Ph): read from the ab
     }
     // A plain filter still reads the one-argument form: the index it passes is not taken for bonds.
     expect([atom("Ac", 2, true), atom("OMe", 2)].filter(atomIgnoresStatedHydrogenCount).map((subject) => subject.element)).toEqual(["OMe"]);
+  });
+
+  /**
+   * A typed "Ac" given its own charge +1 from 1.2.5 on carries `labelAsGroup`: the acylium ion, the
+   * acetyl group with no bond. Its stated count is the group's, as on a bonded "Ac". Without the
+   * marker (every older file's lone typed "Ac+") it is actinium(+1), as before.
+   */
+  it("reads a typed Ac carrying the group marker as the abbreviation with no bond, and as its element without it", () => {
+    const acylium = { ...atom("Ac", 2, true), formalCharge: 1, labelAsGroup: true };
+    expect(atomIgnoresStatedHydrogenCount(acylium, [])).toBe(true);
+    expect(ignoredHydrogenCountAtomKind(acylium, [])).toBe("an abbreviation");
+    expect(statedHydrogenCountNotCountedReason(acylium, []))
+      .toBe("Ac states 2 H, which is not counted: an abbreviation's hydrogens come from what it stands for.");
+    const { labelAsGroup: _marker, ...plain } = acylium;
+    expect(atomIgnoresStatedHydrogenCount(plain, [])).toBe(false);
+    // Setting or clearing the marker drops a stated count, as any other change of the atom does.
+    expect(clearChangedAtomHydrogenHints({ atoms: [acylium], bonds: [] }, [plain], [])[0]!.hydrogenCount).toBeUndefined();
+    expect(clearChangedAtomHydrogenHints({ atoms: [acylium], bonds: [] }, [acylium], [])[0]!.hydrogenCount).toBe(2);
+    // The reverse transition: setting the marker on an unflagged atom drops its stated count too.
+    expect(clearChangedAtomHydrogenHints({ atoms: [plain], bonds: [] }, [acylium], [])[0]!.hydrogenCount).toBeUndefined();
   });
 
   it("words it as an abbreviation's hydrogens coming from what it stands for, alone, together and beside other kinds", () => {
