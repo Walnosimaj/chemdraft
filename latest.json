@@ -1,11 +1,11 @@
 {
-  "version": "1.2.4",
-  "notes": "# ChemDraft 1.2.4\n\nChemDraft 1.2.4 fixes floating toolbars at larger Windows Text sizes, keeps stereochemistry in pasted 3D MOL structures, and refuses edits that would quietly change a molecule's chemistry.\n\n- Floating toolbars, flyouts and tooltips now fit when Windows Text size or display scale is above 100%, except toolbars after a live Text size change.\n- Pasting a 3D MOL keeps its wedges and E/Z where the file encodes them, and refuses what it cannot verify.\n- Move, rotate, Clean Up and similar commands refuse to change an element, charge, bond or stereocenter.\n- Pasted MOL text keeps radicals and stated hydrogen counts.\n- Fusing a benzene onto a bond leaves unrelated rings elsewhere in the molecule unchanged.\n- Undo and Redo name the right action on the status line, and wait while a drag is held.\n\nFull release notes: https://github.com/jgassens/ChemDraft/releases/tag/v1.2.4",
-  "pub_date": "2026-12-07T16:48:48.501Z",
+  "version": "1.2.5",
+  "notes": "# ChemDraft 1.2.5\n\nChemDraft 1.2.5 is a maintenance release. Typed ions become charged atoms, a pasted SMILES can show its radical dots, and many biological shapes and pictures in CDX and CDXML files open as drawings instead of gray boxes.\n\n- Typing a label such as NH3+, NH4+, OH- or H3O+ gives the atom exactly that charge.\n- Pasting a single SMILES with unpaired electrons, such as TEMPO, can draw one or two radical dots on each atom that needs them.\n- Deleting an atom deletes its charge and radical marks too, so they can no longer jump to a neighbor.\n- Text boxes: the caret takes the style of the letter to its left, and a new box wraps at the page margin.\n- After a Windows Text size change, floating toolbars move back onto the screen when they fit.\n- From 1.2.5 on, canceling the permission prompt for an update no longer leaves ChemDraft without a window.\n\nFull release notes: https://github.com/jgassens/ChemDraft/releases/tag/v1.2.5",
+  "pub_date": "2026-12-17T18:40:49.623Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSM0I4K2pYUVl1V1pyVlR5SlMyR2xrdlp0UWw1cHg1Mk9PQ3BaR3plaFdXNkhhdThObng1bnQ2VnFqMDJzUjVwYitpaitZNVhlSmprWllPdEI3NkhXZnFqRVZ6dVZNcmdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjYyMTI2CWZpbGU6Q2hlbURyYWZ0XzEuMi40X3g2NC1zZXR1cC5leGUKM3ZVNU1RK1ZtV0pVbjRqTFNOMjFQc1dsMlZhUlhXNFlCU0YzVm4vd0cxMDV3VjZSWUYzZmp1emdmSnhjdmtndmt6ZEE3bDJyZEhoL3hZZXhKZVF2REE9PQo=",
-      "url": "https://github.com/jgassens/ChemDraft/releases/download/v1.2.4/ChemDraft_1.2.4_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSM0I4K2pYUVl1V1EvejRMOUw0ZC90TUx5MUtNVW54dHJJVHRzQy9VZmh1TzV4WEMyc2VWSytGNUZGamVIYTluS3hYZjFPYWpQbTNDMFpkVFNoalJhK3VDVmUrK1VKMXdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTE2MzIzCWZpbGU6Q2hlbURyYWZ0XzEuMi41X3g2NC1zZXR1cC5leGUKbCt6MkRmRUJrSzcybjhrTW5wbXZHNEUzZGl5VHE2emUzbWIxSXUrSW56bjBEVThVZThPeEN1TjNzcDZmMm90TDBYd2ZKTHd6YlVjNmNWeWhBNDYyREE9PQo=",
+      "url": "https://github.com/jgassens/ChemDraft/releases/download/v1.2.5/ChemDraft_1.2.5_x64-setup.exe"
     }
   }
 }
