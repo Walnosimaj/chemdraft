@@ -160,6 +160,17 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     patch[key] = roundStyleNumber(value) as NativeDrawingStyleImportPatch[TKey];
     decodedFields.push(key);
   };
+  // A zero (or zero-rounding) bond spacing is not a usable setting and must not
+  // select a spacing mode, so it counts as not decoded.
+  const setPositiveNumber = <TKey extends keyof NativeDrawingStyleImportPatch>(
+    key: TKey,
+    value: number | undefined
+  ) => {
+    if (value === undefined || !Number.isFinite(value) || roundStyleNumber(value) <= 0) {
+      return;
+    }
+    setNumber(key, value);
+  };
 
   setNumber(
     "chainAngleDegrees",
@@ -177,7 +188,7 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     "bondBoldWidthPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondSpacingPercent",
     scaleValue(uint16Property(properties, cdxStylePropertyTags.bondSpacingPercentTenths), 0.1)
   );
@@ -186,7 +197,7 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     patch.bondSpacingMode = "percent";
     decodedFields.push("bondSpacingMode");
   }
-  setNumber(
+  setPositiveNumber(
     "multipleBondGapPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.multipleBondGapPoints))
   );

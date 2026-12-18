@@ -180,6 +180,76 @@ describe("ChemDraw .cds style-sheet import", () => {
     });
   });
 
+  it("ignores a zero absolute gap instead of selecting absolute spacing with no gap", () => {
+    const baseline = importChemDrawStyleSheet(syntheticCdsFixture(["Zero Gap.cds"]));
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Zero Gap.cds"]),
+      ...fixed16Property(0x0822, 0)
+    ]));
+
+    expect(result.source.decodedFields).toEqual([]);
+    expect(result.preset.drawing.bondSpacingMode).toBe(baseline.preset.drawing.bondSpacingMode);
+    expect(result.preset.drawing.multipleBondGapPx).toBe(baseline.preset.drawing.multipleBondGapPx);
+    expect(result.warnings).toContainEqual({
+      code: "style.cds.partial_binary_decode",
+      message: "Imported .cds style-sheet identity/font metadata and applied ChemDraft-supported drawing defaults; other settings in the file were not read."
+    });
+  });
+
+  it("imports the real absolute gap beside a zero percent spacing", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Zero Percent.cds"]),
+      ...uint16Property(0x0804, 0),
+      ...fixed16Property(0x0822, 2.592)
+    ]));
+
+    expect(result.preset.drawing.bondSpacingMode).toBe("absolute");
+    expect(result.preset.drawing.multipleBondGapPx).toBe(3.456);
+    expect(result.source.decodedFields).toEqual(["multipleBondGapPx", "bondSpacingMode"]);
+    expect(result.warnings).toContainEqual({
+      code: "style.cds.binary_subset_decode",
+      message: "Imported bond spacing; other settings in the file were not read."
+    });
+  });
+
+  it("ignores a negative absolute gap on its own", () => {
+    const baseline = importChemDrawStyleSheet(syntheticCdsFixture(["Negative Gap.cds"]));
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Negative Gap.cds"]),
+      ...fixed16Property(0x0822, -2.592)
+    ]));
+
+    expect(result.source.decodedFields).toEqual([]);
+    expect(result.preset.drawing.bondSpacingMode).toBe(baseline.preset.drawing.bondSpacingMode);
+    expect(result.preset.drawing.multipleBondGapPx).toBe(baseline.preset.drawing.multipleBondGapPx);
+  });
+
+  it("keeps percent spacing when the absolute gap record is malformed", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Malformed Gap.cds"]),
+      ...uint16Property(0x0804, 180),
+      ...cdxProperty(0x0822, [0xb4, 0])
+    ]));
+
+    expect(result.preset.drawing.bondSpacingMode).toBe("percent");
+    expect(result.preset.drawing.bondSpacingPercent).toBe(18);
+    expect(result.source.decodedFields).toEqual(["bondSpacingPercent", "bondSpacingMode"]);
+    expect(result.warnings).toContainEqual({
+      code: "style.cds.binary_subset_decode",
+      message: "Imported bond spacing; other settings in the file were not read."
+    });
+  });
+
+  it("still accepts a zero margin", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Zero Margin.cds"]),
+      ...fixed16Property(0x0808, 0)
+    ]));
+
+    expect(result.preset.drawing.bondMarginWidthPx).toBe(0);
+    expect(result.source.decodedFields).toEqual(["bondMarginWidthPx"]);
+  });
+
   it("ignores HeaderPosition instead of decoding it as a multiple-bond gap", () => {
     const result = importChemDrawStyleSheet(new Uint8Array([
       ...syntheticCdsFixture(["Header Only.cds"]),
