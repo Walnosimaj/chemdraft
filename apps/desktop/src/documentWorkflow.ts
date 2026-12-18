@@ -11898,11 +11898,18 @@ export function clearSelectedAtomIsotopes(
       const { isotope: _isotope, ...rest } = atom;
       return rest;
     });
-    return [{
-      op: "updateObject" as const,
-      objectId: object.id,
-      changes: refreshNativeSingleBondGraph(object, atoms, object.bonds)
-    }];
+    // Compare against the molecule with the isotopes already removed: the refresh treats any
+    // isotope difference as a chemistry edit and drops the atom's imported hydrogenCount, but
+    // clearing an isotope must keep every stated hydrogen count (and an aromatic [15nH] position).
+    const refreshed = refreshNativeSingleBondGraph({ ...object, atoms }, atoms, object.bonds);
+    const updates = [{ op: "updateObject" as const, objectId: object.id, changes: refreshed }];
+    // The patch layer diffs an update against the STORED atoms, which still carry the isotope, so
+    // it drops the count of every cleared atom again. Put those counts back in the same patch set
+    // (still one undo step): the atoms are unchanged but for the isotope, so the count stays true.
+    if (refreshed.atoms.some(atom => ids.has(atom.id) && atom.hydrogenCount !== undefined)) {
+      updates.push({ op: "updateObject" as const, objectId: object.id, changes: { atoms: refreshed.atoms } as typeof refreshed });
+    }
+    return updates;
   }));
   return applyPatches(document, patches, { now: phase4Timestamp });
 }

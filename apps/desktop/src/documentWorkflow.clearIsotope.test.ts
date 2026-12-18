@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as chemCore from "@chemdraft/chem-core";
+import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import {
   applyPatches, createEmptyDocument, type ChemDraftDocument, type MoleculeAtom, type MoleculeObject
 } from "@chemdraft/chem-core";
 import {
-  createSmilesMolecule, nativeSingleBondGraphSmiles, refreshNativeSingleBondGraph
+  createSmilesMolecule, moleculeSmiles, nativeSingleBondGraphMetadata, nativeSingleBondGraphSmiles, refreshNativeSingleBondGraph
 } from "@chemdraft/document-workflow-core";
 // Keep the oracle and its Node loader on this worktree's single RDKit instance.
 import { resetRdkitForTesting } from "../../../packages/rdkit-adapter/src/conformer";
@@ -183,5 +184,89 @@ describe("Clear Isotope", () => {
   it("names what it cleared", () => {
     const { document, molecule } = loneIsotopeAtom("Pr", 141, "[141Pr]");
     expect(clearSelectedAtomIsotopesStatus(selectDocumentObject(document, molecule.id))).toBe("Cleared isotope 141 from Pr");
+  });
+});
+
+/** A CDXML fragment opened as an import does, so its NumHydrogens become stated hydrogen counts. */
+function importedCdxml(fragment: string): MoleculeObject {
+  const opened = openChemDraftPayload(`<CDXML><page id="1"><fragment id="2">${fragment}</fragment></page></CDXML>`).document!;
+  return opened.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+}
+
+const isotopeNode = (id: string, attributes: string) => `<n id="${id}" ${attributes}/>`;
+/** The five-ring of pyrrole (N first) or imidazole (N, C, N, C, C); bonds are aromatic. */
+const ring = (nodes: readonly string[]) => nodes.join("") + ["n1", "n2", "n3", "n4", "n5"].map((from, index, all) =>
+  `<b id="b${index + 1}" B="${from}" E="${all[(index + 1) % all.length]}" Order="1.5"/>`).join("");
+
+/** Clears the isotope of the atom at `index` and returns the molecule before and after. */
+function clearIsotopeAt(molecule: MoleculeObject, index: number) {
+  const document = createEmptyDocument();
+  const added = applyPatches(document, [{ op: "addObject", pageId: document.pages[0]!.id, object: molecule }]);
+  const cleared = clearSelectedAtomIsotopes(selectDocumentObject(added, molecule.id), [
+    { objectId: molecule.id, atomIds: [molecule.atoms[index]!.id], bondIds: [] } as never
+  ]);
+  return { before: molecule, after: molecules(cleared)[0]! };
+}
+
+/** The cleared molecule's chemistry is what the same atoms, minus the isotope, derive: nothing else moved. */
+function expectChemistryOfStrippedMolecule(before: MoleculeObject, after: MoleculeObject) {
+  const expected = nativeSingleBondGraphMetadata(before.atoms.map(withoutIsotope), before.bonds);
+  expect(after.chemistry?.formula).toBe(expected.formula);
+  expect(after.chemistry?.exactMass).toBe(expected.exactMass);
+  expect(after.chemistry?.isotopeLabels ?? []).toEqual([]);
+  expect(after.chemistry?.warnings ?? []).toEqual(expected.warnings ?? []);
+}
+
+const smilesOf = async (molecule: MoleculeObject) =>
+  canonical(await moleculeSmiles(molecule, 0, [], computeStructureIdentifiers));
+
+describe("Clear Isotope keeps an imported hydrogen count", () => {
+  it("keeps the stated count of 13CH (no aromatic bond), so hydrogens, formula and SMILES only lose the isotope", async () => {
+    // C-[13CH]-O: the file states one hydrogen on the middle carbon, which derives two.
+    const molecule = importedCdxml(`${isotopeNode("n1", 'p="0 0"')}${isotopeNode("n2", 'p="14 8" Isotope="13" NumHydrogens="1"')}` +
+      `${isotopeNode("n3", 'p="28 0" Element="8"')}<b id="b1" B="n1" E="n2"/><b id="b2" B="n2" E="n3"/>`);
+    expect(molecule.atoms[1]).toMatchObject({ isotope: 13, hydrogenCount: 1 });
+    expect(molecule.bonds.some(bond => bond.order === "aromatic")).toBe(false);
+    const { before, after } = clearIsotopeAt(molecule, 1);
+    expect(after.atoms[1]).not.toHaveProperty("isotope");
+    expect(after.atoms[1]!.hydrogenCount).toBe(1);
+    expect(after.atoms.map(atom => atom.hydrogenCount)).toEqual(before.atoms.map(atom => atom.hydrogenCount));
+    expect(after.atoms).toEqual(before.atoms.map(withoutIsotope));
+    expect(after.chemistry?.formula).toBe("C2H5O");
+    expectChemistryOfStrippedMolecule(before, after);
+    expect(await smilesOf(before)).toBe(await canonical("C[13CH]O"));
+    expect(await smilesOf(after)).toBe(await canonical("C[CH]O"));
+  });
+
+  it("keeps the ring N-H of [15nH] in pyrrole, so formula, tautomer and SMILES only lose the isotope", async () => {
+    const molecule = importedCdxml(ring([
+      isotopeNode("n1", 'p="100 100" Element="7" Isotope="15" NumHydrogens="1"'), isotopeNode("n2", 'p="120 100"'),
+      isotopeNode("n3", 'p="125 120"'), isotopeNode("n4", 'p="110 130"'), isotopeNode("n5", 'p="95 120"')]));
+    expect(molecule.atoms[0]).toMatchObject({ element: "N", isotope: 15, hydrogenCount: 1 });
+    expect(molecule.bonds.every(bond => bond.order === "aromatic")).toBe(true);
+    const { before, after } = clearIsotopeAt(molecule, 0);
+    expect(after.atoms[0]).not.toHaveProperty("isotope");
+    expect(after.atoms[0]!.hydrogenCount).toBe(1);
+    expect(after.atoms.map(atom => atom.hydrogenCount)).toEqual(before.atoms.map(atom => atom.hydrogenCount));
+    expect(after.atoms).toEqual(before.atoms.map(withoutIsotope));
+    expect(after.chemistry?.formula).toBe("C4H5N");
+    expectChemistryOfStrippedMolecule(before, after);
+    expect(await smilesOf(before)).toBe(await canonical("c1cc[15nH]c1"));
+    expect(await smilesOf(after)).toBe(await canonical("c1cc[nH]c1"));
+  });
+
+  it("keeps the [15nH] position in imidazole, so the tautomer does not move", async () => {
+    // The file puts the H, and the 15N, on the first ring nitrogen; the other ring N states nothing.
+    const molecule = importedCdxml(ring([
+      isotopeNode("n1", 'p="100 100" Element="7" Isotope="15" NumHydrogens="1"'), isotopeNode("n2", 'p="120 100"'),
+      isotopeNode("n3", 'p="125 120" Element="7"'), isotopeNode("n4", 'p="110 130"'), isotopeNode("n5", 'p="95 120"')]));
+    expect(molecule.atoms[0]).toMatchObject({ isotope: 15, hydrogenCount: 1 });
+    const { before, after } = clearIsotopeAt(molecule, 0);
+    expect(after.atoms.map(atom => atom.hydrogenCount)).toEqual(before.atoms.map(atom => atom.hydrogenCount));
+    expect(after.atoms).toEqual(before.atoms.map(withoutIsotope));
+    expect(after.chemistry?.formula).toBe("C3H4N2");
+    expectChemistryOfStrippedMolecule(before, after);
+    expect(await smilesOf(before)).toBe(await canonical("c1c[15nH]cn1"));
+    expect(await smilesOf(after)).toBe(await canonical("c1c[nH]cn1"));
   });
 });

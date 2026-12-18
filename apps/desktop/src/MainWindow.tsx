@@ -5810,8 +5810,18 @@ export function MainWindow({
     // Otherwise the workflow selects the mark it placed, bumped or converted; the selection policy
     // decides whether that replaces the selection or joins a whole-selected owner molecule (a mark
     // follows its atom).
-    const placedMarkIds = removedMark ? [] : placedDocument.selection.objectIds.filter(id =>
-      findDocumentObject(placedDocument, id)?.type === "electron-mark");
+    // Only a mark the press put there counts: a new one, or one whose charge, kind or radical the
+    // press bumped or converted. A mark that was already selected and is unchanged (Select All, then a
+    // press on an atom's own charge, which keeps the selection) is not a placement.
+    const marksBeforePress = new Map(currentDocument.pages.flatMap(candidate => candidate.objects)
+      .filter((object): object is ElectronMarkObject => object.type === "electron-mark").map(object => [object.id, object]));
+    const placedMarkIds = removedMark ? [] : placedDocument.selection.objectIds.filter(id => {
+      const mark = findDocumentObject(placedDocument, id);
+      if (mark?.type !== "electron-mark") return false;
+      const before = marksBeforePress.get(id);
+      return !before || before.markKind !== mark.markKind || before.charge !== mark.charge ||
+        before.radical !== mark.radical || before.chargeStyle !== mark.chargeStyle;
+    });
     const placedSelection = placedDocument !== currentDocument && placedMarkIds.length > 0
       ? fromSelectionItems(selectionAfterElectronMarkPlacement(
           toSelectionItemsMulti(currentDocument.selection.objectIds, selectedNativeMoleculePartsRef.current),
@@ -14278,9 +14288,10 @@ export function MainWindow({
       const disabledReason = clearSelectedAtomIsotopesDisabledReason(current, fragments);
       if (disabledReason) { setStatus(disabledReason); return; }
       const cleared = clearSelectedAtomIsotopes(current, fragments);
-      commitDocumentChange(cleared, "Clear Isotope", false, undefined,
+      // A refused commit has already set its own status: keep it rather than claim the isotope went.
+      if (!commitDocumentChange(cleared, "Clear Isotope", false, undefined,
         chemistryEditOf(current.pages.flatMap(page => page.objects).filter(object => object.type === "molecule" &&
-          findDocumentObject(cleared, object.id) !== object).map(object => object.id), "clear an isotope"));
+          findDocumentObject(cleared, object.id) !== object).map(object => object.id), "clear an isotope"))) return;
       setStatus(clearSelectedAtomIsotopesStatus(current, fragments));
     });
 

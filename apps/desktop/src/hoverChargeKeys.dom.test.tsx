@@ -16,6 +16,7 @@ import * as workflow from "./documentWorkflow";
 import { KEYBINDING_STORAGE_KEY } from "./keybindingSettings";
 import { dropMolecule } from "./testSupport/electronMarkDropFixture";
 import { MemoryStorage } from "./testSupport/memoryStorage";
+import { DOM_COMMAND_EVENT } from "./window-manager";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 
@@ -191,6 +192,28 @@ describe.each([
     expect(charge()).toBe(0);
     expect(marks()).toHaveLength(0);
     expect(status()).toBe("Charge set to 0");
+  });
+
+  it("pressing - over an N+ after Select All (an electron mark already selected) still says the charge was set", async () => {
+    // The ring has an N+ at atom_001 and a separate charge mark on atom_003.
+    const inserted = workflow.insertNativeTemplateMolecule(workflow.createPhase4Document("Own charge"), { x: 300, y: 300 }, "cyclohexane");
+    const ring = inserted.pages[0].objects.find(object => object.type === "molecule") as ReturnType<typeof dropMolecule>;
+    const atoms = ring.atoms.map(atom => atom.id === "atom_001" ? { ...atom, element: "N", formalCharge: 1, labelVisible: true } : atom);
+    const charged = applyPatches(inserted, [{ op: "updateObject", objectId: ring.id,
+      changes: refreshNativeSingleBondGraph(ring, atoms, ring.bonds) }]);
+    const marked = workflow.applyChargeToolAtNativeAtom(charged, { kind: "charge", charge: 1 },
+      { objectId: ring.id, kind: "atom", atomId: "atom_003", distanceToPointer: 0 });
+    await mount(marked);
+    expect(marks()).toHaveLength(1);
+    await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.selectAll" } })));
+    expect(snapshot().selection.objectIds).toContain(marks()[0]!.id);
+    await hoverAtom(ring.id);
+    await press(MINUS);
+    expect(charge()).toBe(0);
+    expect(marks()).toHaveLength(1);
+    expect(status()).toBe("Charge set to 0");
+    // The press kept the selection as it was: the mark is still selected, and nothing was re-selected.
+    expect(snapshot().selection.objectIds).toContain(marks()[0]!.id);
   });
 
   it("pressing + over an N+ edits its own charge to +2 and says so", async () => {
