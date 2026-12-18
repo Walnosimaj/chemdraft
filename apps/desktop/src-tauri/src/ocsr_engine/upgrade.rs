@@ -5,7 +5,8 @@
 //! checked against the CURRENT pins without downloading anything, and only if every check passes is
 //! its receipt rewritten in the current format:
 //!
-//! 1. the old receipt's recorded pins (uv, Python, MolScribe commit, model) equal today's;
+//! 1. the old receipt's recorded pins (uv, Python, MolScribe commit) equal today's, and its model
+//!    fields name one accepted model ([`pins::ACCEPTED_MODELS`]) as a whole;
 //! 2. the bundled requirements file is the reviewed lock;
 //! 3. the installed uv reports the pinned version;
 //! 4. the venv's Python is the pinned minor version and imports `cv2, molscribe, numpy, torch,
@@ -13,7 +14,10 @@
 //! 5. the venv's packages equal the lock exactly by `name==version` — every package the lock
 //!    requires on this platform is present, and nothing else is, except MolScribe itself;
 //! 6. MolScribe was installed from the pinned commit;
-//! 7. the model's size and SHA-256 equal the pin (hashed last; it is the slow step).
+//! 7. that model's file has its size and SHA-256 (hashed last; it is the slow step).
+//!
+//! The new receipt records the model the engine actually holds: an engine with the float32 model
+//! keeps it, and is never made to download the float16 one.
 //!
 //! Step 5 is sufficient for packages because PyPI never lets a file be replaced: the same name and
 //! version on the same platform is the same wheel the lock's hashes describe.
@@ -33,7 +37,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use super::install::{ProbeIo, RECEIPT_FILE};
-use super::pins;
+use super::pins::{self, ModelArtifact};
 use super::platform::EnginePlatform;
 use super::receipt::{
     write_receipt, InPlaceUpgrade, InstallReceipt, LegacyReceiptV1, LEGACY_RECEIPT_VERSION,
@@ -64,21 +68,32 @@ import cv2, molscribe, numpy, torch, torchvision
 print(json.dumps(env))
 ";
 
-/// The model file the engine must hold. Production uses [`ModelPin::pinned`]; tests substitute a
-/// small file, since hashing a real-size stand-in would take most of a test run.
+/// How the model file is checked. The file is always the one the old receipt's model names
+/// ([`pins::ModelArtifact::filename`]); production checks it against that artifact's own size and
+/// SHA-256 ([`ModelPin::pinned`]). Tests substitute a small file's size and hash, since hashing a
+/// real-size stand-in would take most of a test run.
 #[derive(Debug, Clone)]
 pub struct ModelPin {
-    pub filename: &'static str,
-    pub bytes: u64,
-    pub sha256: String,
+    stand_in: Option<(u64, String)>,
 }
 
 impl ModelPin {
     pub fn pinned() -> Self {
+        Self { stand_in: None }
+    }
+
+    #[cfg(test)]
+    pub fn stand_in(bytes: u64, sha256: String) -> Self {
         Self {
-            filename: pins::MODEL_FILENAME,
-            bytes: pins::MODEL_BYTES,
-            sha256: pins::MODEL_SHA256.to_string(),
+            stand_in: Some((bytes, sha256)),
+        }
+    }
+
+    /// The size and SHA-256 the file of `artifact` must have.
+    fn expected<'a>(&'a self, artifact: &'static ModelArtifact) -> (u64, &'a str) {
+        match &self.stand_in {
+            Some((bytes, sha256)) => (*bytes, sha256),
+            None => (artifact.bytes, artifact.sha256),
         }
     }
 }
@@ -115,22 +130,24 @@ pub fn upgrade_legacy_receipt(
     io: &dyn ProbeIo,
     cancel: &AtomicBool,
 ) -> Result<InstallReceipt, UpgradeError> {
-    verify_legacy_engine(root, platform, legacy, requirements, model, io, cancel)?;
+    let artifact = verify_legacy_engine(root, platform, legacy, requirements, model, io, cancel)?;
     check_cancel(cancel)?;
+    // The model the engine holds, verified above; never `pins::MODEL` unless that is it.
     let receipt = InstallReceipt {
         installed_at: legacy.installed_at.clone(),
         upgraded_in_place: Some(InPlaceUpgrade {
             from_receipt_version: LEGACY_RECEIPT_VERSION,
             upgraded_at: Utc::now().to_rfc3339(),
         }),
-        ..InstallReceipt::pinned(platform, legacy.disk_bytes)
+        ..InstallReceipt::recording(platform, legacy.disk_bytes, artifact)
     };
     write_receipt(&root.join(RECEIPT_FILE), &receipt)
         .map_err(|error| mismatch(format!("could not rewrite the receipt: {}", error.message)))?;
     Ok(receipt)
 }
 
-/// The checks alone; runs uv and Python. On Windows this also refreshes the venv launchers.
+/// The checks alone; runs uv and Python. On Windows this also refreshes the venv launchers. Returns
+/// the accepted model the engine holds.
 pub fn verify_legacy_engine(
     root: &Path,
     platform: &dyn EnginePlatform,
@@ -139,7 +156,7 @@ pub fn verify_legacy_engine(
     model: &ModelPin,
     io: &dyn ProbeIo,
     cancel: &AtomicBool,
-) -> Result<(), UpgradeError> {
+) -> Result<&'static ModelArtifact, UpgradeError> {
     let stale = legacy.pin_mismatches(platform);
     if !stale.is_empty() {
         return Err(mismatch(format!(
@@ -147,6 +164,10 @@ pub fn verify_legacy_engine(
             stale.join(", ")
         )));
     }
+    let artifact = legacy
+        .model_artifact()
+        .ok_or_else(|| mismatch("the old receipt names no accepted model"))?;
+    let (model_bytes, model_sha256) = model.expected(artifact);
     let lock_sha256 = pins::text_sha256(requirements);
     let profile = RequirementsProfile::for_target(platform.target());
     if lock_sha256 != profile.sha256 {
@@ -159,7 +180,7 @@ pub fn verify_legacy_engine(
 
     let uv = platform.uv_executable(root);
     let python = platform.venv_python(root);
-    let model_path = root.join(model.filename);
+    let model_path = root.join(artifact.filename);
     for (label, path) in [("uv", &uv), ("Python", &python), ("model", &model_path)] {
         if !path.is_file() {
             return Err(mismatch(format!(
@@ -171,10 +192,9 @@ pub fn verify_legacy_engine(
     let model_size = fs::metadata(&model_path)
         .map_err(|error| mismatch(format!("could not read the model: {error}")))?
         .len();
-    if model_size != model.bytes {
+    if model_size != model_bytes {
         return Err(mismatch(format!(
-            "the model is {model_size} bytes, not {}",
-            model.bytes
+            "the model is {model_size} bytes, not {model_bytes}"
         )));
     }
 
@@ -235,9 +255,9 @@ pub fn verify_legacy_engine(
 
     check_cancel(cancel)?;
     let (size, sha256) = hash_file(&model_path, cancel)?;
-    pins::verify_digest(size, &sha256, Some(model.bytes), &model.sha256)
+    pins::verify_digest(size, &sha256, Some(model_bytes), model_sha256)
         .map_err(|detail| mismatch(format!("the model does not verify: {detail}")))?;
-    Ok(())
+    Ok(artifact)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), UpgradeError> {
@@ -886,11 +906,7 @@ pub(crate) mod tests {
 
     pub(crate) fn fake_model_pin() -> ModelPin {
         let digest = Sha256::digest(FAKE_MODEL);
-        ModelPin {
-            filename: pins::MODEL_FILENAME,
-            bytes: FAKE_MODEL.len() as u64,
-            sha256: format!("{digest:x}"),
-        }
+        ModelPin::stand_in(FAKE_MODEL.len() as u64, format!("{digest:x}"))
     }
 
     fn write_dist_info(site_packages: &Path, name: &str, version: &str) -> PathBuf {
@@ -915,7 +931,8 @@ pub(crate) mod tests {
         fs::create_dir_all(python.parent().expect("venv bin")).expect("venv bin");
         fs::write(&python, b"interpreter").expect("python");
         fs::write(platform.uv_executable(&engine), b"uv").expect("uv");
-        fs::write(engine.join(pins::MODEL_FILENAME), FAKE_MODEL).expect("model");
+        // The owner's receipt records the float32 model, so that is the file the engine holds.
+        fs::write(engine.join(pins::LEGACY_FP32_MODEL.filename), FAKE_MODEL).expect("model");
         fs::write(engine.join(RECEIPT_FILE), OWNER_LEGACY_RECEIPT).expect("receipt");
         let site_packages = engine.join("venv/lib/python3.10/site-packages");
         let environment = mac_arm64_environment();
@@ -1054,9 +1071,114 @@ pub(crate) mod tests {
             Some(1)
         );
         assert!(receipt.matches_pins(&MacPlatform::new(MacArchitecture::Aarch64)));
+        // It keeps the float32 model it holds: recorded as that model, and nothing downloaded.
+        assert_eq!(receipt.model_artifact(), Some(&pins::LEGACY_FP32_MODEL));
+        assert_eq!(receipt.model_sha256, pins::LEGACY_FP32_MODEL.sha256);
+        assert_eq!(receipt.model_bytes, pins::LEGACY_FP32_MODEL.bytes);
+        assert!(!engine.join(pins::MODEL.filename).exists());
         assert_eq!(
             read_receipt(&engine.join(RECEIPT_FILE)).expect("rewritten receipt"),
             ReceiptRead::Current(receipt)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn production_checks_the_named_models_own_size_and_hash() {
+        for artifact in pins::ACCEPTED_MODELS {
+            assert_eq!(
+                ModelPin::pinned().expected(artifact),
+                (artifact.bytes, artifact.sha256)
+            );
+        }
+        let stand_in = fake_model_pin();
+        let (bytes, _) = stand_in.expected(&pins::MODEL);
+        assert_eq!(bytes, FAKE_MODEL.len() as u64);
+    }
+
+    /// The owner's version-1 receipt with its model fields set from `fields`.
+    fn legacy_receipt_with(fields: &[(&str, serde_json::Value)]) -> LegacyReceiptV1 {
+        let mut value: serde_json::Value =
+            serde_json::from_str(OWNER_LEGACY_RECEIPT).expect("legacy JSON");
+        for (field, field_value) in fields {
+            value[*field] = field_value.clone();
+        }
+        match parse_receipt(&value.to_string()).expect("legacy receipt") {
+            ReceiptRead::Legacy(legacy) => legacy,
+            ReceiptRead::Current(_) => panic!("version 1"),
+        }
+    }
+
+    fn upgrade_with(
+        engine: &Path,
+        legacy: &LegacyReceiptV1,
+        probe: &FakeProbe,
+    ) -> Result<InstallReceipt, UpgradeError> {
+        upgrade_legacy_receipt(
+            engine,
+            &MacPlatform::new(MacArchitecture::Aarch64),
+            legacy,
+            BUNDLED_REQUIREMENTS.as_bytes(),
+            &fake_model_pin(),
+            probe,
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn the_upgrade_checks_the_file_of_the_model_the_old_receipt_names() {
+        // The float32 receipt, but only a float16 file: the named model's file is missing.
+        let root = temp_root("named-file");
+        let engine = fake_legacy_engine(&root);
+        fs::rename(
+            engine.join(pins::LEGACY_FP32_MODEL.filename),
+            engine.join(pins::MODEL.filename),
+        )
+        .expect("rename model");
+        assert_refused(&engine, &FakeProbe::matching(), "the model file is missing");
+        let _ = fs::remove_dir_all(root);
+
+        // A version-1 receipt that names the float16 model upgrades to a receipt recording it.
+        let root = temp_root("named-float16");
+        let engine = fake_legacy_engine(&root);
+        fs::rename(
+            engine.join(pins::LEGACY_FP32_MODEL.filename),
+            engine.join(pins::MODEL.filename),
+        )
+        .expect("rename model");
+        let legacy = legacy_receipt_with(&[
+            ("modelUrl", pins::MODEL.url.into()),
+            ("modelSha256", pins::MODEL.sha256.into()),
+            ("modelBytes", pins::MODEL.bytes.into()),
+        ]);
+        let receipt =
+            upgrade_with(&engine, &legacy, &FakeProbe::matching()).expect("float16 upgrades");
+        assert_eq!(receipt.model_artifact(), Some(&pins::MODEL));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_old_receipt_mixing_the_two_models_is_refused_before_probing() {
+        let root = temp_root("mixed");
+        let engine = fake_legacy_engine(&root);
+        for fields in [
+            vec![("modelBytes", pins::MODEL.bytes.into())],
+            vec![("modelSha256", pins::MODEL.sha256.into())],
+            vec![("modelUrl", pins::MODEL.url.into())],
+        ] {
+            let legacy = legacy_receipt_with(&fields);
+            let probe = FakeProbe::matching();
+            match upgrade_with(&engine, &legacy, &probe) {
+                Err(UpgradeError::Mismatch(detail)) => {
+                    assert!(detail.contains("model"), "{detail}")
+                }
+                other => panic!("expected a mismatch, got {other:?}"),
+            }
+            assert_eq!(probe.call_count(), 0);
+        }
+        assert_eq!(
+            fs::read_to_string(engine.join(RECEIPT_FILE)).expect("receipt"),
+            OWNER_LEGACY_RECEIPT
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -1143,7 +1265,7 @@ pub(crate) mod tests {
         let engine = fake_legacy_engine(&root);
         let mut tampered = FAKE_MODEL.to_vec();
         tampered[0] ^= 1;
-        fs::write(engine.join(pins::MODEL_FILENAME), tampered).expect("tampered model");
+        fs::write(engine.join(pins::LEGACY_FP32_MODEL.filename), tampered).expect("tampered model");
         assert_refused(&engine, &FakeProbe::matching(), "SHA-256");
         let _ = fs::remove_dir_all(root);
     }

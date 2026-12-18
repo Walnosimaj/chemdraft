@@ -8,7 +8,8 @@ import type {
  * one overall bar across the whole install, and a bar or an estimate for the current step.
  *
  * The overall bar weights each step by roughly how much it moves: uv ≈ 20 MB, Python ≈ 40 MB,
- * packages ≈ 1.2 GB, the model 1.13 GB, the final check a little. Weights are for the bar only and
+ * packages ≈ 1.2 GB, the model 0.19 GB (the float16 file; engines installed before it hold a 1.13 GB
+ * float32 one, which is never downloaded again), the final check a little. Weights are for the bar only and
  * are approximate; the per-step byte counts come from the host.
  */
 
@@ -33,7 +34,7 @@ const PHASES: Record<Exclude<StructureRecognitionInstallPhase, "done">, PhaseInf
   downloadingModel: {
     step: 4,
     name: "Downloading the recognition model",
-    weightBytes: 1.13e9,
+    weightBytes: 0.19e9,
     typicalSeconds: 180
   },
   verifying: { step: 5, name: "Checking the installation", weightBytes: 10e6, typicalSeconds: 45 }
