@@ -245,6 +245,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
     }
 
     /// [`SidecarProtocol::loaded_artifact`] for the running process, if one is running.
+    #[cfg(test)]
     pub fn loaded_artifact(&self) -> Option<&str> {
         self.process.as_ref().and(self.loaded.as_deref())
     }
