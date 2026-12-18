@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { checkReleaseAssets } from "./check-release-assets.mjs";
 import { artifactDigest } from "./record-build.mjs";
-import { expectedReleaseCommit } from "./release-assets.mjs";
+import { expectedReleaseCommit, verifyLinuxUpdateAssets } from "./release-assets.mjs";
 import { loadUpdaterPublicKey } from "./windows-updater.mjs";
 import { processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
 import { allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
@@ -196,6 +196,27 @@ for (const { installer: name, feed: feedName } of windowsUpdates) {
     writeFileSync(file, JSON.stringify(feed));
     assert.throws(() => check(args), (error) => error.message.includes(`${name}.sig: Updater signature verification failed`));
   });
+
+  // The app has requireSignedVersion on: a .sig must carry the feed's version, even when the feed
+  // repeats that very .sig.
+  for (const [label, signedVersion, expected] of [
+    ["no signed version", null, "Updater signature has no signed version"],
+    ["an older signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+    ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
+  ]) {
+    test(`Windows updater gate rejects ${label} in ${name}.sig, even when ${feedName} matches it`, (t) => {
+      const args = releaseFixture(t);
+      const signature = updaterSignature(readFileSync(join(args.assets, name)), name, signedVersion);
+      writeFileSync(join(args.assets, `${name}.sig`), signature);
+      const file = join(args.assets, feedName);
+      const feed = JSON.parse(readFileSync(file, "utf8"));
+      feed.platforms[windowsPlatformKey].signature = signature;
+      writeFileSync(file, JSON.stringify(feed));
+      assert.throws(() => check(args), (error) => error.message.includes(`${name}.sig: ${expected}`));
+      // Incomplete mode checks the Windows feeds too.
+      assert.throws(() => check({ ...args, allowIncomplete: true }), (error) => error.message.includes(`${name}.sig: ${expected}`));
+    });
+  }
 
   for (const missing of [`${name}.sig`, feedName]) {
     test(`Windows updater gate requires ${missing}, including incomplete mode`, (t) => {
@@ -505,10 +526,10 @@ test("CI runs on pull requests and on main and release/** pushes, and only other
 });
 
 // The Linux updater set the signed build uploads: a .sig per package and latest-linux.json.
-function addLinuxUpdater(assets, { skip = [], feed = (value) => value } = {}) {
+function addLinuxUpdater(assets, { skip = [], feed = (value) => value, signedVersion = version } = {}) {
   const platforms = {};
   for (const [name, platform] of [[deb, "linux-x86_64-deb"], [appImage, "linux-x86_64-appimage"]]) {
-    const signature = updaterSignature(readFileSync(join(assets, name)), name);
+    const signature = updaterSignature(readFileSync(join(assets, name)), name, name === appImage ? signedVersion : version);
     if (!skip.includes(`${name}.sig`)) writeFileSync(join(assets, `${name}.sig`), `${signature}\n`);
     platforms[platform] = { url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/${name}`, signature };
   }
@@ -546,6 +567,22 @@ test("Linux updater signatures without the Linux packages are refused", (t) => {
   writeReleaseChecksums(args.assets);
   assert.throws(() => check({ ...args, allowIncomplete: true }), /amd64\.deb: missing release file/);
 });
+
+for (const [label, signedVersion, expected] of [
+  ["no signed version", null, "Updater signature has no signed version"],
+  ["an older signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+  ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
+]) {
+  test(`a Linux .sig with ${label} is refused in both modes, though latest-linux.json repeats it`, (t) => {
+    const args = releaseFixture(t);
+    addLinuxUpdater(args.assets, { signedVersion });
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, allowIncomplete }), (error) => error.message.includes(`${appImage}.sig: ${expected}`));
+    }
+    assert.throws(() => verifyLinuxUpdateAssets({ assets: args.assets, version }, { updaterPublicKey }),
+      (error) => error.message.includes(`${appImage}.sig: ${expected}`));
+  });
+}
 
 test("a Linux .sig that does not verify over the package bytes is refused", (t) => {
   const args = releaseFixture(t);

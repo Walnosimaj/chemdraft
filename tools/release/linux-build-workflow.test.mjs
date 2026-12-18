@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { signedVersionOf, verifyUpdaterSignature, verifyUpdaterSignatureVersion } from "./updater-signature.mjs";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 
@@ -90,7 +92,8 @@ test("each package is signed after its last change, and every signature is verif
   const verify = stepOf(build, "Verify updater signatures over the bytes being uploaded");
   assert.equal(build.indexOf("\n      - ", at("- name: Verify updater signatures over the bytes being uploaded") + 1),
     build.indexOf("      - name: Upload release artifacts") - 1);
-  assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux "\$\{packages\[@\]\}"/);
+  assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux --version "\$VERSION" "\$\{packages\[@\]\}"/);
+  assert.match(verify, /VERSION: \$\{\{ steps\.bundle\.outputs\.version \}\}/);
   assert.match(verify, /linux-update-manifest\.ts check --version "\$VERSION" \\\n\s+--feed release-assets\/latest-linux\.json --assets release-assets/);
   assert.match(verify, /echo 'signed=true' >> "\$GITHUB_OUTPUT"/);
   assert.match(build, /updater_signed: \$\{\{ steps\.verify-updater\.outputs\.signed \|\| 'false' \}\}/);
@@ -103,7 +106,9 @@ test("each package is signed after its last change, and every signature is verif
     assert.ok(step.includes(`PACKAGE: \${{ steps.bundle.outputs.${variable} }}`));
     assert.match(step, /export TAURI_SIGNING_PRIVATE_KEY=\$\{key%"\$\{key##\*\[!\[:space:\]\]\}"\}/);
     assert.match(step, /\[ ! -e "\$PACKAGE\.sig" \] \|\| \{ echo "::error::/);
-    assert.match(step, /node apps\/desktop\/node_modules\/@tauri-apps\/cli\/tauri\.js signer sign "\$PACKAGE"/);
+    // Bound to the version being built: the app has requireSignedVersion on.
+    assert.ok(step.includes("VERSION: ${{ steps.bundle.outputs.version }}"));
+    assert.match(step, /node apps\/desktop\/node_modules\/@tauri-apps\/cli\/tauri\.js signer sign --app-version "\$VERSION" "\$PACKAGE"/);
   }
   const latest = stepOf(build, "Write latest-linux.json from the signed packages");
   assert.match(latest, /if: steps\.signing\.outputs\.updater == 'true' && steps\.test-feed\.outputs\.config == ''/);
@@ -333,7 +338,8 @@ test("the Linux release passes the signing key by name and gates the upload on v
   assert.match(gate, /UPDATER_SIGNED: \$\{\{ needs\.build\.outputs\.updater_signed \}\}/);
   assert.match(gate, /ALLOW_UNSIGNED_UPLOAD: \$\{\{ inputs\.allow_unsigned_upload \}\}/);
   const verify = releaseStepOf("Verify updater signatures over the bytes being uploaded");
-  assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux "release-assets\/\$DEB" "release-assets\/\$APPIMAGE"/);
+  assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux --version "\$VERSION" "release-assets\/\$DEB" "release-assets\/\$APPIMAGE"/);
+  assert.match(verify, /VERSION: \$\{\{ needs\.build\.outputs\.version \}\}/);
   assert.match(verify, /verifyLinuxUpdateAssets\(\{ assets: 'release-assets', version: process\.env\.VERSION \}\)/);
 });
 
@@ -389,4 +395,70 @@ test("the release re-verification refuses missing or stray signatures before any
   result = spawnSync("bash", ["-c", feedCheck], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, VERSION: "1.2.6" } });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /latest-linux\.json is missing\./);
+});
+
+test("every updater signing command in every workflow binds the app version, never through ${{ }} in its script", () => {
+  const workflows = readdirSync(new URL("../../.github/workflows/", import.meta.url)).filter((name) => /\.ya?ml$/.test(name));
+  let signers = 0;
+  for (const name of workflows) {
+    const text = read(`.github/workflows/${name}`);
+    for (const line of text.split("\n").filter((candidate) => /\bsigner sign\b/.test(candidate))) {
+      signers += 1;
+      assert.match(line, /--app-version (?:"\$VERSION"|\$env:VERSION)(?:\s|$)/, `${name}: ${line.trim()}`);
+      assert.doesNotMatch(line, /\$\{\{/, `${name}: ${line.trim()}`);
+    }
+  }
+  // linux-build.yml signs the .deb and the AppImage, windows-release.yml the two updater installers.
+  assert.equal(signers, 3);
+});
+
+function tauriCli(t) {
+  try {
+    return createRequire(new URL("../../apps/desktop/package.json", import.meta.url)).resolve("@tauri-apps/cli/tauri.js");
+  } catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+    t.skip("Tauri CLI is not installed/resolvable from the desktop package.");
+    return undefined;
+  }
+}
+
+test("the workflow's own signing script writes a signature bound to the build's version", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const cli = tauriCli(t);
+  if (!cli) return;
+  const build = read(".github/workflows/linux-build.yml");
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-sign-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const key = join(root, "test.key");
+  // An ephemeral, empty-password key, as the production key has. Its output stays captured.
+  assert.equal(spawnSync(process.execPath, [cli, "signer", "generate", "--ci", "--password", "", "--write-keys", key]).status, 0);
+  const pubkey = readFileSync(`${key}.pub`, "utf8");
+  // The step runs from the checkout root and names the CLI by its path there; link the resolved CLI.
+  const checkout = join(root, "checkout");
+  mkdirSync(join(checkout, "apps/desktop/node_modules/@tauri-apps"), { recursive: true });
+  symlinkSync(dirname(cli), join(checkout, "apps/desktop/node_modules/@tauri-apps/cli"), "dir");
+  for (const name of ["Sign the .deb for the Tauri updater", "Sign the repacked AppImage for the Tauri updater"]) {
+    const script = scriptOf(stepOf(build, name));
+    const pkg = join(root, name.includes(".deb") ? "ChemDraft_1.2.6_amd64.deb" : "ChemDraft_1.2.6_amd64.AppImage");
+    writeFileSync(pkg, `${name} bytes`);
+    const run = (version) => spawnSync("bash", ["-c", script], {
+      cwd: checkout,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, PACKAGE: pkg, VERSION: version, TAURI_SIGNING_PRIVATE_KEY: `\n${readFileSync(key, "utf8").trim()}\n`, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }
+    });
+    // No version, or not a plain x.y.z: refused before anything is signed.
+    for (const version of ["", "v1.2.6", "1.2"]) {
+      const result = run(version);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stdout, /::error::No release version to sign/);
+      assert.equal(existsSync(`${pkg}.sig`), false);
+    }
+    const result = run("1.2.6");
+    assert.equal(result.status, 0, result.stderr);
+    const signature = readFileSync(`${pkg}.sig`, "utf8");
+    assert.equal(signedVersionOf(verifyUpdaterSignature(readFileSync(pkg), signature, pubkey)), "1.2.6");
+    assert.equal(verifyUpdaterSignatureVersion(readFileSync(pkg), signature, pubkey, "1.2.6"), "1.2.6");
+    assert.throws(() => verifyUpdaterSignatureVersion(readFileSync(pkg), signature, pubkey, "1.2.7"), /for version 1\.2\.6, not 1\.2\.7/);
+    // A second run refuses to overwrite the signature.
+    assert.notEqual(run("1.2.6").status, 0);
+  }
 });

@@ -184,8 +184,9 @@ jobs:
         with:
           node-version: 24
           token: ''
-      # Over the downloaded bytes, against the checked-in public key: each .sig, then latest-linux.json
-      # (version, the two platform keys, the release URLs, and each signature equal to its .sig file).
+      # Over the downloaded bytes, against the checked-in public key: each .sig, signed for this version,
+      # then latest-linux.json (version, the two platform keys, the release URLs, and each signature
+      # equal to its .sig file and signed for the feed's version).
       - name: Verify updater signatures over the bytes being uploaded
         env:
           UPDATER_SIGNED: ${{ needs.build.outputs.updater_signed }}
@@ -203,7 +204,7 @@ jobs:
           fi
           [ "${#sigs[@]}" = 2 ] && [ -f "release-assets/$DEB.sig" ] && [ -f "release-assets/$APPIMAGE.sig" ] \
             || { echo "::error::release-assets must hold exactly $DEB.sig and $APPIMAGE.sig: ${sigs[*]-}"; exit 1; }
-          node tools/release/updater-signature.mjs --platform linux "release-assets/$DEB" "release-assets/$APPIMAGE"
+          node tools/release/updater-signature.mjs --platform linux --version "$VERSION" "release-assets/$DEB" "release-assets/$APPIMAGE"
           node --input-type=module -e "import { verifyLinuxUpdateAssets } from './tools/release/release-assets.mjs'; if (!verifyLinuxUpdateAssets({ assets: 'release-assets', version: process.env.VERSION })) throw new Error('latest-linux.json is missing.');"
       - name: Upload only to an existing draft release
         env:

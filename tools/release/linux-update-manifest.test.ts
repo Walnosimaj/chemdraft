@@ -20,8 +20,9 @@ function minisignKey() {
   const id = randomBytes(8);
   const key = Buffer.concat([Buffer.from("Ed"), id, publicKey.export({ format: "der", type: "spki" }).subarray(-32)]);
   const pubkey = Buffer.from(`untrusted comment: test key\n${key.toString("base64")}\n`).toString("base64");
-  const signFile = (bytes: Buffer) => {
-    const comment = "timestamp:1792540800\tfile:test";
+  /** Signs as `tauri signer sign --app-version <signedVersion>`; `null` leaves the version out. */
+  const signFile = (bytes: Buffer, signedVersion: string | null = "1.2.6") => {
+    const comment = `timestamp:1792540800\tfile:test${signedVersion === null ? "" : `\tversion:${signedVersion}`}`;
     const signature = sign(null, createHash("blake2b512").update(bytes).digest(), privateKey);
     const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey).toString("base64");
     const packet = Buffer.concat([Buffer.from("ED"), id, signature]).toString("base64");
@@ -88,9 +89,9 @@ describe("buildLinuxUpdateManifest", () => {
     const { input, packages } = fixture();
     const withDeb = (deb: Partial<LinuxPackageInput>) => ({ ...input, packages: { ...packages, deb: { ...packages.deb, ...deb } } });
     expect(() => buildLinuxUpdateManifest(withDeb({ signature: " \n" }))).toThrow(`The .sig file for "${debName}" is empty.`);
-    expect(() => buildLinuxUpdateManifest(withDeb({ signature: "not base64!" }))).toThrow(/does not verify[\s\S]*base64/);
+    expect(() => buildLinuxUpdateManifest(withDeb({ signature: "not base64!" }))).toThrow(/was refused[\s\S]*base64/);
     expect(() => buildLinuxUpdateManifest(withDeb({ signature: Buffer.from("untrusted comment: x\nshort\n").toString("base64") })))
-      .toThrow(/does not verify[\s\S]*structure/);
+      .toThrow(/was refused[\s\S]*structure/);
   });
 
   it("refuses a signature that does not verify over the given bytes or against the key", () => {
@@ -98,8 +99,23 @@ describe("buildLinuxUpdateManifest", () => {
     // Signed before the repack: the published bytes differ.
     const stale = { ...packages.appimage, bytes: Buffer.from("AppImage bytes after repack") };
     expect(() => buildLinuxUpdateManifest({ ...input, packages: { ...packages, appimage: stale } }))
-      .toThrow(new RegExp(`updater signature for "${appImageName.replace(/\./g, "\\.")}" does not verify[\\s\\S]*verification failed`));
+      .toThrow(new RegExp(`updater signature for "${appImageName.replace(/\./g, "\\.")}" was refused[\\s\\S]*verification failed`));
     expect(() => buildLinuxUpdateManifest({ ...input, publicKey: minisignKey().pubkey })).toThrow(/key ID mismatch/);
+  });
+
+  it("refuses a signature without a signed version, or signed for another version", () => {
+    const { input, packages, key } = fixture();
+    const signedFor = (signedVersion: string | null) => ({
+      ...input,
+      packages: { ...packages, appimage: { ...packages.appimage, signature: key.signFile(packages.appimage.bytes, signedVersion) } }
+    });
+    const refused = (detail: string) =>
+      new RegExp(`updater signature for "${appImageName.replace(/\./g, "\\.")}" was refused: ${detail}`);
+    expect(() => buildLinuxUpdateManifest(signedFor(null))).toThrow(refused("Updater signature has no signed version"));
+    expect(() => buildLinuxUpdateManifest(signedFor("1.2.5"))).toThrow(refused("Updater signature is for version 1\\.2\\.5, not 1\\.2\\.6\\."));
+    expect(() => buildLinuxUpdateManifest(signedFor("1.2.7"))).toThrow(refused("Updater signature is for version 1\\.2\\.7, not 1\\.2\\.6\\."));
+    expect(() => buildLinuxUpdateManifest(signedFor("v1.2.6"))).toThrow(/for version v1\.2\.6, not 1\.2\.6/);
+    expect(buildLinuxUpdateManifest(signedFor("1.2.6")).version).toBe("1.2.6");
   });
 
   it("refuses file names that do not match the version, beta names and RPM packages", () => {
@@ -161,7 +177,23 @@ describe("verifyLinuxUpdateManifest", () => {
     const swapped = { ...manifest, platforms: { ...manifest.platforms, "linux-x86_64-deb": { ...deb, signature: manifest.platforms["linux-x86_64-appimage"].signature } } };
     expect(() => verifyLinuxUpdateManifest(swapped, options)).toThrow(/not the one in its \.sig file/);
     files[appImageName] = { ...packages.appimage, bytes: Buffer.from("changed after signing") };
-    expect(() => verifyLinuxUpdateManifest(manifest, options)).toThrow(/does not verify/);
+    expect(() => verifyLinuxUpdateManifest(manifest, options)).toThrow(/was refused/);
+  });
+
+  it("refuses packages whose .sig carries no signed version or another version, even when the feed repeats it", () => {
+    const { input, packages, key } = fixture();
+    for (const [signedVersion, message] of [
+      [null, /was refused: Updater signature has no signed version/],
+      ["1.2.5", /was refused: Updater signature is for version 1\.2\.5, not 1\.2\.6/]
+    ] as const) {
+      const deb = { ...packages.deb, signature: key.signFile(packages.deb.bytes, signedVersion) };
+      // A feed built around the generator's check, carrying that very signature.
+      const manifest = buildLinuxUpdateManifest(input);
+      manifest.platforms["linux-x86_64-deb"].signature = deb.signature;
+      const files: Record<string, { bytes: Buffer; signature: string }> = { [debName]: deb, [appImageName]: packages.appimage };
+      expect(() => verifyLinuxUpdateManifest(manifest, { version, publicKey: key.pubkey, readPackage: (name: string) => files[name] }))
+        .toThrow(message);
+    }
   });
 });
 
@@ -198,7 +230,7 @@ describe("the CLI", () => {
       writeFileSync(join(root, packages[kind].fileName), packages[kind].bytes);
       writeFileSync(join(root, `${packages[kind].fileName}.sig`), packages[kind].signature);
     }
-    return { key, root, deps: { publicKey: () => key.pubkey, now: () => publishedAt } };
+    return { key, root, deps: { key, publicKey: () => key.pubkey, now: () => publishedAt } };
   }
 
   it("writes latest-linux.json from the staged packages, then checks it against them", () => {
@@ -210,7 +242,7 @@ describe("the CLI", () => {
     expect(written.platforms["linux-x86_64-appimage"].url).toBe(`${base}${appImageName}`);
     main(["check", "--version", version, "--feed", out, "--assets", root], deps);
     writeFileSync(join(root, appImageName), "replaced after the feed was written");
-    expect(() => main(["check", "--version", version, "--feed", out, "--assets", root], deps)).toThrow(/does not verify/);
+    expect(() => main(["check", "--version", version, "--feed", out, "--assets", root], deps)).toThrow(/was refused/);
   });
 
   it("writes nothing when a signature is missing or wrong", () => {
@@ -222,6 +254,10 @@ describe("the CLI", () => {
     writeFileSync(join(root, `${debName}.sig`), minisignKey().signFile(Buffer.from("deb bytes")));
     expect(() => main(["--version", version, "--deb", join(root, debName), "--appimage", join(root, appImageName), "--out", out], deps))
       .toThrow(/key ID mismatch/);
+    // Signed with the right key but without --app-version.
+    writeFileSync(join(root, `${debName}.sig`), deps.key.signFile(Buffer.from("deb bytes"), null));
+    expect(() => main(["--version", version, "--deb", join(root, debName), "--appimage", join(root, appImageName), "--out", out], deps))
+      .toThrow(/no signed version/);
     expect(() => readFileSync(out)).toThrow();
     expect(() => main(["--version", version, "--deb", join(root, debName), "--appimage", join(root, appImageName)], deps)).toThrow(/Usage/);
     expect(() => main(["--version", version, "--deb", join(root, debName), "--appimage", join(root, appImageName), "--rpm", "x", "--out", out], deps))

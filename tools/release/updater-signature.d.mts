@@ -6,6 +6,10 @@ export const LINUX_UPDATER_CONFIG: URL;
 
 export function loadUpdaterPublicKey(config?: PathOrFileDescriptor, label?: string): string;
 export function loadLinuxUpdaterPublicKey(options?: { windowsConfig?: PathOrFileDescriptor; linuxConfig?: string | URL }): string;
-export function verifyUpdaterSignature(installer: Buffer, encodedSignature: string, encodedPublicKey: string): void;
-export function verifyUpdaterFiles(files: readonly string[], publicKey: string): readonly string[];
+/** Returns the verified trusted comment. */
+export function verifyUpdaterSignature(installer: Buffer, encodedSignature: string, encodedPublicKey: string): string;
+export function signedVersionOf(trustedComment: string): string | undefined;
+/** Returns the signed version, which is always `version`. */
+export function verifyUpdaterSignatureVersion(installer: Buffer, encodedSignature: string, encodedPublicKey: string, version: string): string;
+export function verifyUpdaterFiles(files: readonly string[], publicKey: string, version: string): readonly string[];
 export function main(args: readonly string[], options?: { log?: (message: string) => void }): void;

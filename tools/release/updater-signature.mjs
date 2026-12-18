@@ -5,9 +5,16 @@
 // `signer verify` command; this uses Node's Ed25519 and BLAKE2b-512 primitives and checks both the
 // file signature and Minisign's authenticated comment, including the key ID.
 //
-//   node tools/release/updater-signature.mjs [--platform windows|linux] <file>...
+// Every updater signature must also carry the version it was released as: a `version:<v>` field in
+// its trusted comment (Tauri CLI 2.11.5 writes it: `tauri build` itself, and `tauri signer sign
+// --app-version <v>`). The app has `plugins.updater.requireSignedVersion` on, so it accepts an update
+// only when that field equals the feed's `version`; these tools require the same before a feed is
+// written or uploaded.
 //
-// Verifies each `<file>.sig` over the bytes of `<file>` and exits non-zero on the first failure.
+//   node tools/release/updater-signature.mjs [--platform windows|linux] --version <x.y.z> <file>...
+//
+// Verifies each `<file>.sig` over the bytes of `<file>`, requires its signed version to be <x.y.z>, and
+// exits non-zero on the first failure.
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
@@ -46,7 +53,11 @@ function decode(value) {
   return bytes;
 }
 
-/** @param {Buffer} installer @param {string} encodedSignature @param {string} encodedPublicKey */
+/**
+ * Verifies the signature over `installer` and its trusted comment, and returns that comment.
+ * @param {Buffer} installer @param {string} encodedSignature @param {string} encodedPublicKey
+ * @returns {string}
+ */
 export function verifyUpdaterSignature(installer, encodedSignature, encodedPublicKey) {
   const publicLines = decode(encodedPublicKey).toString("utf8").trim().split(/\r?\n/);
   const signatureLines = decode(encodedSignature).toString("utf8").trim().split(/\r?\n/);
@@ -79,16 +90,47 @@ export function verifyUpdaterSignature(installer, encodedSignature, encodedPubli
       !verify(null, Buffer.concat([fileSignature, comment]), publicKey, globalSignature)) {
     throw new Error("Updater signature verification failed: installer or authenticated comment changed.");
   }
+  return comment.toString("utf8");
 }
 
-/** Verify `<file>.sig` over each file's bytes. Returns the files verified. */
-export function verifyUpdaterFiles(files, publicKey) {
+/**
+ * The `version` field of a trusted comment, by tauri-plugin-updater 2.12.0's own rule
+ * (`signed_version`): tab-separated `key:value` fields, the first that starts with `version:`.
+ * Only meaningful for a comment returned by `verifyUpdaterSignature`.
+ * @param {string} trustedComment @returns {string | undefined}
+ */
+export function signedVersionOf(trustedComment) {
+  for (const field of trustedComment.split("\t")) {
+    if (field.startsWith("version:")) return field.slice("version:".length);
+  }
+  return undefined;
+}
+
+/**
+ * Verifies the signature (as `verifyUpdaterSignature`) and requires its signed version to be exactly
+ * `version`, the version the feed announces. Returns the signed version.
+ * @param {Buffer} installer @param {string} encodedSignature @param {string} encodedPublicKey @param {string} version
+ */
+export function verifyUpdaterSignatureVersion(installer, encodedSignature, encodedPublicKey, version) {
+  if (typeof version !== "string" || !version) throw new Error("No version to check the updater signature against.");
+  const signed = signedVersionOf(verifyUpdaterSignature(installer, encodedSignature, encodedPublicKey));
+  if (signed === undefined) {
+    throw new Error(`Updater signature has no signed version; sign it with "tauri signer sign --app-version ${version}".`);
+  }
+  if (signed !== version) throw new Error(`Updater signature is for version ${signed}, not ${version}.`);
+  return signed;
+}
+
+/** Verify `<file>.sig` over each file's bytes and require each signed version to be `version`.
+ *  Returns the files verified. */
+export function verifyUpdaterFiles(files, publicKey, version) {
   if (!files.length) throw new Error("No files to verify.");
+  if (typeof version !== "string" || !version) throw new Error("No version to check the updater signatures against.");
   for (const file of files) {
     const signaturePath = `${file}.sig`;
     if (!existsSync(signaturePath)) throw new Error(`${file}: no updater signature at ${signaturePath}`);
     try {
-      verifyUpdaterSignature(readFileSync(file), readFileSync(signaturePath, "utf8"), publicKey);
+      verifyUpdaterSignatureVersion(readFileSync(file), readFileSync(signaturePath, "utf8"), publicKey, version);
     } catch (error) {
       throw new Error(`${file}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -98,15 +140,18 @@ export function verifyUpdaterFiles(files, publicKey) {
 
 export function main(args, { log = console.log } = {}) {
   let platform = "windows";
+  let version;
   const files = [];
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === "--platform") platform = args[++index];
+    else if (args[index] === "--version") version = args[++index];
     else files.push(resolve(args[index]));
   }
   if (platform !== "windows" && platform !== "linux") throw new Error(`Unknown platform "${platform}": use windows or linux.`);
-  if (!files.length) throw new Error("Usage: updater-signature.mjs [--platform windows|linux] <file>...");
+  if (!files.length || !version) throw new Error("Usage: updater-signature.mjs [--platform windows|linux] --version <x.y.z> <file>...");
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`"${version}" is not a version like 1.2.6 (no leading "v").`);
   const key = platform === "linux" ? loadLinuxUpdaterPublicKey() : loadUpdaterPublicKey();
-  for (const file of verifyUpdaterFiles(files, key)) log(`Updater signature verified: ${file}`);
+  for (const file of verifyUpdaterFiles(files, key, version)) log(`Updater signature verified for ${version}: ${file}`);
 }
 
 // Compare real paths: run through a symlinked path, a plain comparison would skip main() and exit 0

@@ -9,6 +9,7 @@ import {
   LAST_AUTO_CHECK_STORAGE_KEY,
   LINUX_RELEASES_PAGE_URL,
   LINUX_UNSUPPORTED_UPDATE_MESSAGE,
+  SIGNED_VERSION_MESSAGE,
   STABLE_APP_IDENTIFIER,
   UPDATE_CANCELED_MESSAGE,
   appUpdateChannelNotice,
@@ -21,6 +22,8 @@ import {
   runPlannedUpdateCheck,
   runUpdateFlow,
   showWindowIfHidden,
+  signedVersionFailure,
+  updateFailureText,
   updatePromptText,
   writeLastAutoCheck,
   type AvailableUpdate,
@@ -371,6 +374,72 @@ describe("which Linux builds check for updates", () => {
     const nativeSource = readFileSync(new URL("../src-tauri/src/app_update_install.rs", import.meta.url), "utf8");
     expect(nativeSource.match(/const UNSUPPORTED_RUN_MESSAGE: &str = "([^"]+)";/)?.[1]).toBe(LINUX_UNSUPPORTED_UPDATE_MESSAGE);
     expect(nativeSource.match(/const UPDATE_CANCELED_MESSAGE: &str = "([^"]+)";/)?.[1]).toBe(UPDATE_CANCELED_MESSAGE);
+    expect(nativeSource.match(/const SIGNED_VERSION_MESSAGE: &str =\s+"([^"]+)";/)?.[1]).toBe(SIGNED_VERSION_MESSAGE);
+    expect(nativeSource.match(/const STABLE_APP_IDENTIFIER: &str = "([^"]+)";/)?.[1]).toBe(STABLE_APP_IDENTIFIER);
+  });
+});
+
+// How tauri-plugin-updater 2.12.0's MissingSignedVersion and SignedVersionMismatch read when its Windows
+// download rejects (error.rs; their first sentences). A Rust test checks the starts against the plugin.
+const PLUGIN_MISSING_SIGNED_VERSION =
+  "The update signature does not specify the version it was signed for, which `requireSignedVersion` requires.";
+const pluginSignedVersionMismatch = (signed: string, announced: string) =>
+  `The update was signed for version ${signed} but the update endpoint announced version ${announced}.`;
+
+describe("a signature without the feed's version", () => {
+  it("is recognized from the plugin's two errors and nothing else", () => {
+    expect(SIGNED_VERSION_MESSAGE).toBe("This update's signature doesn't match its version. Nothing was installed.");
+    for (const error of [
+      PLUGIN_MISSING_SIGNED_VERSION,
+      pluginSignedVersionMismatch("1.2.5", "1.2.6"),
+      pluginSignedVersionMismatch("1.2.7", "1.2.6"),
+      new Error(pluginSignedVersionMismatch("1.2.5", "1.2.6"))
+    ]) {
+      expect(signedVersionFailure(error), String(error)).toBe(true);
+    }
+    for (const error of ["signature verification failed", "Download request failed with status: 404 Not Found", "", undefined, new Error("os error 1223")]) {
+      expect(signedVersionFailure(error), String(error)).toBe(false);
+    }
+  });
+
+  it("reads one plain message on Windows and Linux, from the download or the install", () => {
+    for (const target of [{ platform: "windows" }, { platform: "linux" }] as const) {
+      for (const step of ["download", "install"] as const) {
+        expect(updateFailureText(PLUGIN_MISSING_SIGNED_VERSION, step, "1.2.6", target)).toBe(SIGNED_VERSION_MESSAGE);
+        expect(updateFailureText(pluginSignedVersionMismatch("1.2.5", "1.2.6"), step, "1.2.6", target)).toBe(SIGNED_VERSION_MESSAGE);
+      }
+    }
+    // Linux's native download already words it so; shown as it comes.
+    expect(updateFailureText(SIGNED_VERSION_MESSAGE, "download", "1.2.6", { platform: "linux" })).toBe(SIGNED_VERSION_MESSAGE);
+  });
+
+  it("leaves every other failure worded as before", () => {
+    expect(updateFailureText(new Error("installer missing"), "install", "0.3.6")).toBe("ChemDraft 0.3.6 could not be installed: installer missing");
+    expect(updateFailureText("signature verification failed", "download", "0.3.6", { platform: "windows" }))
+      .toBe("ChemDraft 0.3.6 could not be installed: signature verification failed");
+    expect(updateFailureText("Couldn't download ChemDraft 0.3.6: offline. Nothing was installed.", "download", "0.3.6", { platform: "linux" }))
+      .toBe("Couldn't download ChemDraft 0.3.6: offline. Nothing was installed.");
+    expect(updateFailureText(new Error("disk full"), "save", "0.3.6", { platform: "linux" })).toBe("ChemDraft 0.3.6 could not be installed: disk full");
+  });
+
+  it("on Windows, shows the plain message for the plugin's refusal, installs nothing and keeps ChemDraft running", async () => {
+    const update = fakeUpdate({ download: vi.fn(() => Promise.reject(pluginSignedVersionMismatch("0.3.5", "0.3.6"))) });
+    const flow = deps({ check: vi.fn(async () => update) });
+    expect(await runUpdateFlow("manual", flow)).toBe("install-failed");
+    expect(flow.message).toHaveBeenCalledWith(SIGNED_VERSION_MESSAGE, expect.objectContaining({ kind: "error" }));
+    expect(flow.flushSession).not.toHaveBeenCalled();
+    expect(update.install).not.toHaveBeenCalled();
+    expect(update.close).toHaveBeenCalled();
+    expect(flow.setStatus).toHaveBeenLastCalledWith("ChemDraft 0.3.6 was not installed");
+  });
+
+  it("on Linux, shows the native message as an error, installs nothing and keeps ChemDraft running", async () => {
+    const update = fakeUpdate({ download: vi.fn(() => Promise.reject(SIGNED_VERSION_MESSAGE)) });
+    const flow = deps({ check: vi.fn(async () => update) });
+    expect(await runUpdateFlow("automatic", flow, { platform: "linux" })).toBe("install-failed");
+    expect(flow.message).toHaveBeenCalledWith(SIGNED_VERSION_MESSAGE, expect.objectContaining({ kind: "error" }));
+    expect(flow.restart).not.toHaveBeenCalled();
+    expect(update.install).not.toHaveBeenCalled();
   });
 });
 

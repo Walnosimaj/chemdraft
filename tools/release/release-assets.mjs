@@ -4,11 +4,13 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { artifactDigest, BUILD_TARGETS, buildFileName, COMMIT_PATTERN, LINUX_BUILD_TARGET } from "./record-build.mjs";
 import { loadLinuxUpdaterPublicKey } from "./updater-signature.mjs";
-import { loadUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignature, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
+import { loadUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignatureVersion, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
 
 export { writeReleaseChecksums } from "./release-checksums.mjs";
 
-// Each updater-capable Windows installer has its own .sig and feed. Offline media has neither.
+// Each updater-capable Windows installer has its own .sig and feed. Offline media has neither. Every
+// updater signature must verify over its file and carry the feed's version as its signed version
+// (`version:` in the trusted comment): the app has `requireSignedVersion` on.
 export const WINDOWS_UPDATE_FEEDS = [
   { suffix: "x64-setup.exe", feed: "latest.json" },
   { suffix: "x64-allusers-setup.exe", feed: "latest-allusers.json" }
@@ -48,7 +50,7 @@ export function verifyWindowsUpdateAssets({ assets, version, allowIncomplete = f
       throw new Error(`${feedName}: platforms.${WINDOWS_PLATFORM_KEY}.signature: expected ${JSON.stringify(signature)} from ${signatureName}, found ${JSON.stringify(entry?.signature)}`);
     }
     const bytes = read(installer);
-    try { verifyUpdaterSignature(bytes, signature, updaterPublicKey ?? loadUpdaterPublicKey()); }
+    try { verifyUpdaterSignatureVersion(bytes, signature, updaterPublicKey ?? loadUpdaterPublicKey(), version); }
     catch (error) { throw new Error(`${signatureName}: ${error.message}`); }
   }
 }
@@ -66,7 +68,8 @@ export function linuxUpdateFiles(version) {
 
 /**
  * Linux stays optional, but its updater set is all or nothing: both .sig files and latest-linux.json,
- * each signature valid over its package and equal to the feed's. Returns whether the set is present.
+ * each signature valid over its package, signed for this version, and equal to the feed's. Returns
+ * whether the set is present.
  */
 export function verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey } = {}) {
   const present = new Set(readdirSync(assets));
@@ -98,7 +101,7 @@ export function verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey 
     if (entry?.signature !== signature) {
       throw new Error(`${LINUX_UPDATE_FEED}: platforms.${platform}.signature: expected ${JSON.stringify(signature)} from ${signatureName}, found ${JSON.stringify(entry?.signature)}`);
     }
-    try { verifyUpdaterSignature(read(name), signature, publicKey); }
+    try { verifyUpdaterSignatureVersion(read(name), signature, publicKey, version); }
     catch (error) { throw new Error(`${signatureName}: ${error.message}`); }
   }
   return true;

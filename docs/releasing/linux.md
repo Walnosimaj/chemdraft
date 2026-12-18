@@ -273,6 +273,16 @@ and each `signature` is the minisign signature of the exact published file, made
 as Windows (`TAURI_SIGNING_PRIVATE_KEY`; the public key in `tauri.linux.conf.json` equals the one in
 `tauri.windows.conf.json`, which a Rust test checks).
 
+**Signed version.** `plugins.updater.requireSignedVersion` is `true` in `tauri.linux.conf.json`, as
+on Windows. Each `.sig` must carry the version it is released as, `version:<version>` in its trusted
+comment, which the signature covers; the app installs a package only when that version equals the
+feed's `version`. `linux-build.yml` signs each final package with
+`tauri signer sign --app-version "$VERSION"` (Tauri CLI 2.11.5, pinned in `apps/desktop/package.json`;
+`$VERSION` is the `tauri.conf.json` version the packages were built with). `updater-signature.mjs
+--version`, `linux-update-manifest.ts` and the release asset checker refuse a signature whose signed
+version is missing or differs from the feed's. Every Linux release signed this way is accepted by
+every ChemDraft that updates on Linux, since the setting ships with the first Linux updater.
+
 **Which package updates.** Tauri's bundler writes the package type into the binary, and ChemDraft
 reads it natively (`linux_update_package` in `apps/desktop/src-tauri/src/app_update_install.rs`). On
 Linux ChemDraft answers all four of the updater plugin's commands itself (`download_and_install`
@@ -360,6 +370,7 @@ version, and "the releases page" links to `…/releases/tag/v<version>`.
 | password prompt cancelled (pkexec exit 126) | "Update canceled." Nothing ran as root; ChemDraft keeps running |
 | no `pkexec`, no polkit agent, not authorized (pkexec exit 127) | "ChemDraft couldn't ask for the administrator password on this desktop, so ChemDraft <version> wasn't installed. Install the .deb by hand from the releases page: …" |
 | signature check failed, on download or as root (exit 67) | "ChemDraft <version> wasn't installed: the download failed its signature check, so it may be damaged or not from ChemDraft. Nothing was installed." |
+| the signature carries no version, or another version than the feed's (`requireSignedVersion`) | "This update's signature doesn't match its version. Nothing was installed." |
 | signed, but not this build's Debian package (`chem-draft`, or `chem-draft-dev` for a branch build), or its control member is not `control.tar.gz`/`control.tar` within 1 MiB (exit 68) | "ChemDraft <version> wasn't installed: the download isn't ChemDraft's Debian package. Nothing was installed." |
 | not newer than the installed version, or dpkg skipped it because the same or a newer version was installed meanwhile (exit 69) | "ChemDraft <version> wasn't installed: it isn't newer than the ChemDraft already installed. Nothing was installed." |
 | installed version unreadable (exit 72) | "ChemDraft <version> wasn't installed: dpkg couldn't say which version of ChemDraft is installed. Install the .deb by hand from the releases page: …" |
@@ -399,9 +410,9 @@ Ubuntu), so a `.deb` rebuilt without `-Zgzip` could make every update to it fail
 final `.deb`. The packages are renamed, repacked and (for the `.deb`)
 rebuilt after Tauri bundles them, so a `.sig` from the bundler would not match the published bytes.
 Sign the final `.deb` and AppImage after the last step that changes them, as the Windows job does
-after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --password ''
-<file>` with `TAURI_SIGNING_PRIVATE_KEY` set, then write `latest-linux.json` from those `.sig` files
-and the final download URLs.
+after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version
+"$VERSION" <file>` with `TAURI_SIGNING_PRIVATE_KEY` set, then write `latest-linux.json` from those
+`.sig` files and the final download URLs.
 
 ## Platform notes
 

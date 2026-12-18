@@ -2278,12 +2278,14 @@ fn setup_primary_app(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-// Must match appUpdateChannelNotice in apps/desktop/src/appUpdates.ts.
+// Must match appUpdateChannelNotice in apps/desktop/src/appUpdates.ts. Also the native refusal of
+// every updater command on such a build (app_update_install::route).
 const DEVELOPMENT_UPDATES_MESSAGE: &str =
     "Updates are off in development builds. Install the released ChemDraft to get updates.";
 
 fn update_channel_available(identifier: &str, feed_url: Option<&str>) -> bool {
-    identifier == "org.chemdraft.desktop" && feed_url.is_some_and(|url| !url.trim().is_empty())
+    app_update_install::is_stable_build(identifier)
+        && feed_url.is_some_and(|url| !url.trim().is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -15777,6 +15779,63 @@ mod tests {
         assert_routes(
             "tauri.linux.conf.json",
             linux_updater["endpoints"][0].as_str().unwrap(),
+        );
+
+        // Every updater signature must carry its release version, and Windows and Linux accept an
+        // update only when it equals the feed's: requireSignedVersion, read here through the plugin's
+        // own config type. The all-users build merges tauri.allusers.conf.json over the Windows file
+        // (a JSON merge patch), so the merged block is the one checked for it.
+        fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+            match (target, patch) {
+                (serde_json::Value::Object(target), serde_json::Value::Object(patch)) => {
+                    for (key, value) in patch {
+                        if value.is_null() {
+                            target.remove(key);
+                        } else {
+                            merge_patch(
+                                target.entry(key.clone()).or_insert(serde_json::Value::Null),
+                                value,
+                            );
+                        }
+                    }
+                }
+                (target, patch) => *target = patch.clone(),
+            }
+        }
+        let allusers_config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join("tauri.allusers.conf.json"))
+                .expect("read tauri.allusers.conf.json"),
+        )
+        .expect("parse tauri.allusers.conf.json");
+        let mut allusers_merged = windows_config.clone();
+        merge_patch(&mut allusers_merged, &allusers_config);
+        for (file, config) in [
+            ("tauri.windows.conf.json", &windows_config),
+            ("tauri.linux.conf.json", &linux_config),
+            (
+                "tauri.allusers.conf.json over tauri.windows.conf.json",
+                &allusers_merged,
+            ),
+        ] {
+            assert_eq!(
+                config["plugins"]["updater"]["requireSignedVersion"],
+                serde_json::json!(true),
+                "{file} must turn on plugins.updater.requireSignedVersion"
+            );
+            let updater: tauri_plugin_updater::Config =
+                serde_json::from_value(config["plugins"]["updater"].clone())
+                    .unwrap_or_else(|error| panic!("{file}: plugins.updater: {error}"));
+            assert!(
+                updater.require_signed_version,
+                "{file}: the updater plugin must read requireSignedVersion as on"
+            );
+            assert_eq!(updater.pubkey, windows_pubkey, "{file}: one updater key");
+        }
+        assert_eq!(
+            allusers_merged["plugins"]["updater"]["endpoints"],
+            serde_json::json!([
+                "https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-allusers.json"
+            ])
         );
     }
 

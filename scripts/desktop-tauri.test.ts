@@ -222,3 +222,18 @@ describe("Windows App Paths registration", () => {
     }
   });
 });
+
+describe("the Tauri CLI that signs updates", () => {
+  it("is pinned to an exact version that writes the app version into updater signatures (2.11.5 or later)", async () => {
+    // node:fs is mocked above; read the real manifest.
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    const desktop = JSON.parse(fs.readFileSync(new URL("../apps/desktop/package.json", import.meta.url), "utf8")) as {
+      devDependencies?: Record<string, string>;
+    };
+    const pin = desktop.devDependencies?.["@tauri-apps/cli"] ?? "";
+    const exact = /^(\d+)\.(\d+)\.(\d+)$/.exec(pin);
+    expect(exact, `@tauri-apps/cli must be an exact version, not "${pin}"`).not.toBeNull();
+    const [major, minor, patch] = exact!.slice(1).map(Number);
+    expect(major * 1_000_000 + minor * 1_000 + patch).toBeGreaterThanOrEqual(2_011_005);
+  });
+});

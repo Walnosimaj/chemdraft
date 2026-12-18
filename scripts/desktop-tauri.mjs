@@ -166,6 +166,8 @@ function main() {
   // Branch builds never sign — they must not be publishable as an update to the released app.
   // CI defers updater signing until AFTER Authenticode, which changes the installer bytes. The
   // explicit opt-out also overrides createUpdaterArtifacts in a checked-in config; VM defaults stay.
+  // The bundler's signature carries the app version in its trusted comment (Tauri CLI 2.11.5, pinned
+  // in apps/desktop/package.json), as requireSignedVersion in tauri.windows.conf.json requires.
   if (args[0] === "build" && !isBranchBuild && process.platform === "win32") {
     const keyPath = env.CHEMDRAFT_UPDATER_KEY_PATH ?? join(homedir(), ".tauri", "chemdraft-updater.key");
     if (env.CHEMDRAFT_SKIP_UPDATER_SIGNING === "1") {

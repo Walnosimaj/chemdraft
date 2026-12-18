@@ -265,13 +265,17 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           INSTALLERS: ${{ steps.bundle.outputs.installers }}
+          VERSION: ${{ steps.bundle.outputs.version }}
         run: |
           $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
+          # Each signature carries the version it is released as (`version:` in its trusted comment): the
+          # app has requireSignedVersion on and accepts it only for a feed announcing that version.
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "No release version to sign the installers for: '$($env:VERSION)'." }
           foreach ($artifact in ($env:INSTALLERS | ConvertFrom-Json)) {
             if (-not $artifact.Feed) { continue } # Offline media has no updater signature.
             $installer = Join-Path release-assets $artifact.Installer
             # Call Node directly so cmd.exe/pnpm.cmd cannot discard the empty password argument.
-            node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --password '' $installer
+            node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --password '' $installer --app-version $env:VERSION
             if ($LASTEXITCODE -ne 0) { throw "Tauri updater signing failed for $installer." }
           }
 
@@ -286,7 +290,7 @@ jobs:
           foreach ($artifact in ($env:INSTALLERS | ConvertFrom-Json)) {
             if (-not $artifact.Feed) { continue } # Offline media has no updater feed.
             $installer = Join-Path release-assets $artifact.Installer
-            pnpm exec tsx tools/release/verify-windows-updater.ts $installer
+            pnpm exec tsx tools/release/verify-windows-updater.ts $installer --version $env:VERSION
             if ($LASTEXITCODE -ne 0) { throw "Updater signature verification failed for $installer." }
             # A variant without a feed still gets signed and uploaded.
             if ($artifact.Feed) {

@@ -354,6 +354,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           PACKAGE: ${{ steps.bundle.outputs.deb }}
+          VERSION: ${{ steps.bundle.outputs.version }}
         run: |
           set -euo pipefail
           # Trimmed, as in windows-release.yml: a key restored through an editor gains a trailing newline.
@@ -361,8 +362,11 @@ jobs:
           key=${key#"${key%%[![:space:]]*}"}
           export TAURI_SIGNING_PRIVATE_KEY=${key%"${key##*[![:space:]]}"}
           [ ! -e "$PACKAGE.sig" ] || { echo "::error::$PACKAGE.sig exists before signing."; exit 1; }
+          # The signature carries the version it is released as (`version:` in its trusted comment): the
+          # app has requireSignedVersion on and accepts it only for a feed announcing that version.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::No release version to sign $PACKAGE for: '$VERSION'."; exit 1; }
           # Key and password (empty when the secret is unset) reach the CLI only through the environment.
-          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign "$PACKAGE"
+          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$VERSION" "$PACKAGE"
           [ -s "$PACKAGE.sig" ] || { echo "::error::Tauri updater signing wrote no signature for $PACKAGE."; exit 1; }
 
       - name: Repack AppImage with host runtimes, Mesa dependencies and GTK backend selection
@@ -470,6 +474,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           PACKAGE: ${{ steps.bundle.outputs.appimage }}
+          VERSION: ${{ steps.bundle.outputs.version }}
         run: |
           set -euo pipefail
           # Trimmed, as in windows-release.yml: a key restored through an editor gains a trailing newline.
@@ -477,8 +482,11 @@ jobs:
           key=${key#"${key%%[![:space:]]*}"}
           export TAURI_SIGNING_PRIVATE_KEY=${key%"${key##*[![:space:]]}"}
           [ ! -e "$PACKAGE.sig" ] || { echo "::error::$PACKAGE.sig exists before signing; it would predate the repack."; exit 1; }
+          # The signature carries the version it is released as (`version:` in its trusted comment): the
+          # app has requireSignedVersion on and accepts it only for a feed announcing that version.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::No release version to sign $PACKAGE for: '$VERSION'."; exit 1; }
           # Key and password (empty when the secret is unset) reach the CLI only through the environment.
-          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign "$PACKAGE"
+          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$VERSION" "$PACKAGE"
           [ -s "$PACKAGE.sig" ] || { echo "::error::Tauri updater signing wrote no signature for $PACKAGE."; exit 1; }
 
       - name: Record and stage the final packages
@@ -515,8 +523,8 @@ jobs:
           sha256sum -- *.deb *.AppImage | tee SHA256SUMS-linux.txt
 
       # Immediately before upload: every .sig must verify over the exact bytes being uploaded, against
-      # the checked-in public key (tauri.windows.conf.json; Linux uses the same key), and the feed must
-      # name exactly those files and signatures. Nothing may touch release-assets after this step.
+      # the checked-in public key (tauri.windows.conf.json; Linux uses the same key), with this build's
+      # version as its signed version, and the feed must name exactly those files and signatures. Nothing may touch release-assets after this step.
       - name: Verify updater signatures over the bytes being uploaded
         id: verify-updater
         env:
@@ -542,7 +550,7 @@ jobs:
           fi
           [ "${#sigs[@]}" = 2 ] && [ -f "release-assets/$DEB_NAME.sig" ] && [ -f "release-assets/$APPIMAGE_NAME.sig" ] \
             || { echo "::error::release-assets must hold exactly $DEB_NAME.sig and $APPIMAGE_NAME.sig: ${sigs[*]-}"; exit 1; }
-          node tools/release/updater-signature.mjs --platform linux "${packages[@]}"
+          node tools/release/updater-signature.mjs --platform linux --version "$VERSION" "${packages[@]}"
           if [ -n "$TEST_FEED_CONFIG" ]; then
             [ ! -e release-assets/latest-linux.json ] || { echo '::error::A test-feed build must not stage latest-linux.json.'; exit 1; }
             echo '::warning::TEST BUILD: signed, but not publishable as an update.'

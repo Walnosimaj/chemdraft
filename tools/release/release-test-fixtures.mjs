@@ -41,9 +41,11 @@ export const updaterPublicKey = Buffer.from(`untrusted comment: ephemeral test k
 export const windowsPlatformKey = "windows-x86_64-nsis";
 export const installerUrl = `https://github.com/jgassens/ChemDraft/releases/download/v${version}/${installer}`;
 
-export function updaterSignature(bytes, file = installer) {
+/** A Tauri updater signature as `tauri signer sign --app-version <signedVersion>` writes it; `null`
+ *  leaves the version out, as the CLI does without `--app-version`. */
+export function updaterSignature(bytes, file = installer, signedVersion = version) {
   const signature = sign(null, createHash("blake2b512").update(bytes).digest(), privateKey);
-  const comment = `timestamp:1792540800\tfile:${file}`;
+  const comment = `timestamp:1792540800\tfile:${file}${signedVersion === null ? "" : `\tversion:${signedVersion}`}`;
   const packet = Buffer.concat([Buffer.from("ED"), keyId, signature]);
   const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey);
   return Buffer.from(`untrusted comment: ephemeral test signature\n${packet.toString("base64")}\ntrusted comment: ${comment}\n${global.toString("base64")}\n`).toString("base64");

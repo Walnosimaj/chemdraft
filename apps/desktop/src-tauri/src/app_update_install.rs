@@ -58,6 +58,19 @@
 //! On success the Linux install returns (it does not end the process as Windows does); the webview
 //! then saves the document session and restarts ChemDraft through `relaunch_app`. See
 //! docs/releasing/linux.md.
+//!
+//! ## Both: stable builds only, and signatures bound to their version
+//!
+//! Only the released app (identifier [`STABLE_APP_IDENTIFIER`]) updates itself. The webview never
+//! starts a check on any other build, and the wrapper refuses every updater command natively there
+//! too ([`route`]), so a branch build cannot check, download or install whatever the webview asks.
+//!
+//! `plugins.updater.requireSignedVersion` is on (tauri.windows.conf.json, tauri.linux.conf.json):
+//! the plugin's download accepts a package only when its signature's trusted comment carries
+//! `version:<v>` equal to the feed's `version`. A refusal (`MissingSignedVersion`,
+//! `SignedVersionMismatch`) reads [`SIGNED_VERSION_MESSAGE`] on both platforms: natively on Linux
+//! ([`classify_download_error`]), in the webview on Windows, where the download is the plugin's
+//! own (`signedVersionFailure` in apps/desktop/src/appUpdates.ts).
 
 use std::path::{Path, PathBuf};
 
@@ -78,6 +91,15 @@ pub(crate) const WINDOWS_OVERRIDDEN_COMMANDS: &[&str] = &["check"];
 pub(crate) const LINUX_OVERRIDDEN_COMMANDS: &[&str] =
     &["check", "download", "install", "download_and_install"];
 
+/// The released app's bundle identifier; a branch build ("ChemDraft (dev)") and `pnpm dev` have
+/// another. Must match `STABLE_APP_IDENTIFIER` in apps/desktop/src/appUpdates.ts.
+pub(crate) const STABLE_APP_IDENTIFIER: &str = "org.chemdraft.desktop";
+
+/// Whether a build with this identifier is the released app, the only build that updates itself.
+pub(crate) fn is_stable_build(identifier: &str) -> bool {
+    identifier == STABLE_APP_IDENTIFIER
+}
+
 /// Who answers an IPC command addressed to the wrapped plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -86,13 +108,18 @@ pub(crate) enum Route {
     Override,
     /// The wrapped plugin's `extend_api`, with the invoke unchanged.
     Plugin,
+    /// Refused with `DEVELOPMENT_UPDATES_MESSAGE`: this build is not the released app.
+    Refuse,
 }
 
-/// The routing decision [`CommandOverride::extend_api`] acts on: only an exact overridden command
-/// name goes to the override.
+/// The routing decision [`CommandOverride::extend_api`] acts on: on a build that is not the
+/// released app every command is refused; otherwise only an exact overridden command name goes to
+/// the override.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-pub(crate) fn route(command: &str, overridden: &[&str]) -> Route {
-    if overridden.contains(&command) {
+pub(crate) fn route(command: &str, overridden: &[&str], stable: bool) -> Route {
+    if !stable {
+        Route::Refuse
+    } else if overridden.contains(&command) {
         Route::Override
     } else {
         Route::Plugin
@@ -114,6 +141,9 @@ pub(crate) struct CommandOverride<P, H> {
     inner: P,
     commands: &'static [&'static str],
     handler: H,
+    /// Set from the app's identifier when the plugin is initialized, before any command can
+    /// arrive; until then every command is refused.
+    stable: bool,
 }
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -130,7 +160,13 @@ impl<P, H> CommandOverride<P, H> {
             inner,
             commands,
             handler,
+            stable: false,
         }
+    }
+
+    /// Records whether this build is the released app (see [`route`]).
+    pub(crate) fn set_identifier(&mut self, identifier: &str) {
+        self.stable = is_stable_build(identifier);
     }
 }
 
@@ -149,6 +185,7 @@ where
         app: &AppHandle<R>,
         config: serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.set_identifier(&app.config().identifier);
         self.inner.initialize(app, config)
     }
 
@@ -179,7 +216,11 @@ where
     }
 
     fn extend_api(&mut self, invoke: Invoke<R>) -> bool {
-        match route(invoke.message.command(), self.commands) {
+        match route(invoke.message.command(), self.commands, self.stable) {
+            Route::Refuse => {
+                invoke.resolver.reject(crate::DEVELOPMENT_UPDATES_MESSAGE);
+                true
+            }
             Route::Override => (self.handler)(invoke),
             Route::Plugin => self.inner.extend_api(invoke),
         }
@@ -325,6 +366,12 @@ pub(crate) const UNSUPPORTED_RUN_MESSAGE: &str = "This copy of ChemDraft can't u
 /// The cancelled password prompt. Must match `UPDATE_CANCELED_MESSAGE` in
 /// apps/desktop/src/appUpdates.ts, which shows it as information, not as an error.
 pub(crate) const UPDATE_CANCELED_MESSAGE: &str = "Update canceled.";
+
+/// The download's signature carries no version, or another version than the feed announced
+/// (`requireSignedVersion`). Must match `SIGNED_VERSION_MESSAGE` in apps/desktop/src/appUpdates.ts,
+/// which shows the same text for the plugin's Windows download.
+pub(crate) const SIGNED_VERSION_MESSAGE: &str =
+    "This update's signature doesn't match its version. Nothing was installed.";
 
 use crate::app_update_root::{RootRefusal, DPKG_QUERY, PACKAGED_BINARY};
 
@@ -473,6 +520,8 @@ pub(crate) enum UpdateFailure {
     DownloadFailed(String),
     /// The downloaded package failed minisign verification against the built-in public key.
     SignatureRejected,
+    /// The signature verified but carries no version, or another version than the feed's.
+    SignedVersionRejected,
     /// The administrator password prompt was cancelled (`pkexec` exit 126).
     Canceled,
     /// ChemDraft's administrator side refused the package or could not install it
@@ -520,6 +569,7 @@ pub(crate) fn failure_message(failure: &UpdateFailure, version: Option<&str>) ->
             "{named} wasn't installed: the download failed its signature check, so it may be \
              damaged or not from ChemDraft. Nothing was installed."
         ),
+        UpdateFailure::SignedVersionRejected => SIGNED_VERSION_MESSAGE.to_owned(),
         UpdateFailure::Canceled => UPDATE_CANCELED_MESSAGE.to_owned(),
         UpdateFailure::Refused(refusal) => refusal_message(*refusal, version),
         UpdateFailure::NoAdminPrompt => format!(
@@ -804,16 +854,17 @@ pub(crate) fn classify_check_error(error: &tauri_plugin_updater::Error) -> Updat
 }
 
 /// Why a Linux download failed, from the plugin's own error (its download also verifies the
-/// signature).
+/// signature, then, with `requireSignedVersion`, the signed version against the feed's).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn classify_download_error(error: &tauri_plugin_updater::Error) -> UpdateFailure {
     use tauri_plugin_updater::Error;
     match error {
-        Error::Minisign(_)
-        | Error::Base64(_)
-        | Error::SignatureUtf8(_)
-        | Error::SignedVersionMismatch { .. }
-        | Error::MissingSignedVersion => UpdateFailure::SignatureRejected,
+        Error::Minisign(_) | Error::Base64(_) | Error::SignatureUtf8(_) => {
+            UpdateFailure::SignatureRejected
+        }
+        Error::SignedVersionMismatch { .. } | Error::MissingSignedVersion => {
+            UpdateFailure::SignedVersionRejected
+        }
         Error::Network(status) => UpdateFailure::DownloadFailed(status.clone()),
         Error::Reqwest(error) => UpdateFailure::DownloadFailed(network_reason!(error)),
         other => UpdateFailure::DownloadFailed(other.to_string()),
@@ -1112,7 +1163,10 @@ mod tests {
     #[test]
     fn the_windows_wrapper_answers_only_check_itself() {
         assert_eq!(WINDOWS_OVERRIDDEN_COMMANDS, ["check"]);
-        assert_eq!(route("check", WINDOWS_OVERRIDDEN_COMMANDS), Route::Override);
+        assert_eq!(
+            route("check", WINDOWS_OVERRIDDEN_COMMANDS, true),
+            Route::Override
+        );
     }
 
     #[test]
@@ -1131,7 +1185,7 @@ mod tests {
             "plugin:updater|check",
         ] {
             assert_eq!(
-                route(command, WINDOWS_OVERRIDDEN_COMMANDS),
+                route(command, WINDOWS_OVERRIDDEN_COMMANDS, true),
                 Route::Plugin,
                 "{command:?} must reach the plugin itself"
             );
@@ -1140,9 +1194,9 @@ mod tests {
 
     #[test]
     fn routing_follows_the_commands_the_wrapper_was_built_with() {
-        assert_eq!(route("download", &["download"]), Route::Override);
-        assert_eq!(route("check", &["download"]), Route::Plugin);
-        assert_eq!(route("check", &[]), Route::Plugin);
+        assert_eq!(route("download", &["download"], true), Route::Override);
+        assert_eq!(route("check", &["download"], true), Route::Plugin);
+        assert_eq!(route("check", &[], true), Route::Plugin);
     }
 
     #[test]
@@ -1151,14 +1205,76 @@ mod tests {
         // .deb install with its zenity/kdialog password box and sudo fallbacks.
         for command in ["check", "download", "install", "download_and_install"] {
             assert_eq!(
-                route(command, LINUX_OVERRIDDEN_COMMANDS),
+                route(command, LINUX_OVERRIDDEN_COMMANDS, true),
                 Route::Override,
                 "{command:?} must be answered by ChemDraft on Linux"
             );
         }
         for command in ["", "Check", "close", "plugin:updater|install"] {
-            assert_eq!(route(command, LINUX_OVERRIDDEN_COMMANDS), Route::Plugin);
+            assert_eq!(
+                route(command, LINUX_OVERRIDDEN_COMMANDS, true),
+                Route::Plugin
+            );
         }
+    }
+
+    #[test]
+    fn a_build_that_is_not_the_released_app_has_every_updater_command_refused_natively() {
+        // Every command tauri-plugin-updater 2.12.0 has, plus near misses, on both platforms: a
+        // branch build never checks, downloads or installs, whatever the webview asks.
+        for overridden in [WINDOWS_OVERRIDDEN_COMMANDS, LINUX_OVERRIDDEN_COMMANDS] {
+            for command in [
+                "check",
+                "download",
+                "install",
+                "download_and_install",
+                "close",
+                "",
+                "Check",
+            ] {
+                assert_eq!(
+                    route(command, overridden, false),
+                    Route::Refuse,
+                    "{command:?} must be refused on a development build"
+                );
+            }
+        }
+        assert_eq!(
+            crate::DEVELOPMENT_UPDATES_MESSAGE,
+            "Updates are off in development builds. Install the released ChemDraft to get updates."
+        );
+    }
+
+    #[test]
+    fn only_the_release_identifier_is_a_stable_build() {
+        assert!(is_stable_build("org.chemdraft.desktop"));
+        for identifier in [
+            "org.chemdraft.desktop.dev",
+            "org.chemdraft.desktop ",
+            "Org.chemdraft.desktop",
+            "org.chemdraft",
+            "",
+        ] {
+            assert!(!is_stable_build(identifier), "{identifier:?}");
+        }
+        // The webview's gate reads the same identifier.
+        let typescript = include_str!("../../src/appUpdates.ts");
+        assert!(typescript.contains(&format!(
+            "export const STABLE_APP_IDENTIFIER = \"{STABLE_APP_IDENTIFIER}\";"
+        )));
+    }
+
+    #[test]
+    fn the_wrapper_refuses_everything_until_it_knows_this_is_the_released_app() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut wrapper = wrapped(&calls);
+        assert!(!wrapper.stable, "refused before initialize");
+        wrapper.set_identifier("org.chemdraft.desktop.dev");
+        assert!(!wrapper.stable);
+        wrapper.set_identifier("org.chemdraft.desktop");
+        assert!(wrapper.stable);
+        wrapper.set_identifier("org.chemdraft.desktop.dev");
+        assert!(!wrapper.stable);
     }
 
     /// A stand-in for the wrapped plugin that records which of its hooks were called and returns
@@ -1621,6 +1737,31 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_without_the_feeds_version_says_so_and_that_nothing_was_installed() {
+        use tauri_plugin_updater::Error;
+        for error in [
+            Error::MissingSignedVersion,
+            Error::SignedVersionMismatch {
+                signed: "1.2.5".into(),
+                announced: "1.2.6".into(),
+            },
+            Error::SignedVersionMismatch {
+                signed: "1.2.7".into(),
+                announced: "1.2.6".into(),
+            },
+        ] {
+            let failure = classify_download_error(&error);
+            assert_eq!(failure, UpdateFailure::SignedVersionRejected, "{error:?}");
+            for version in [Some("1.2.6"), None] {
+                assert_eq!(
+                    failure_message(&failure, version),
+                    "This update's signature doesn't match its version. Nothing was installed."
+                );
+            }
+        }
+    }
+
+    #[test]
     fn network_and_feed_failures_say_couldnt_check_with_the_reason() {
         assert_eq!(
             failure_message(
@@ -1854,11 +1995,6 @@ mod tests {
             Error::Minisign(minisign),
             Error::Base64(base64),
             Error::SignatureUtf8("x".into()),
-            Error::SignedVersionMismatch {
-                signed: "1.2.5".into(),
-                announced: "1.2.6".into(),
-            },
-            Error::MissingSignedVersion,
         ] {
             assert_eq!(
                 classify_download_error(&error),
@@ -2034,5 +2170,157 @@ mod tests {
         assert!(typescript.contains(&format!(
             "UPDATE_CANCELED_MESSAGE = \"{UPDATE_CANCELED_MESSAGE}\""
         )));
+        assert!(typescript.contains(&format!(
+            "SIGNED_VERSION_MESSAGE =\n  \"{SIGNED_VERSION_MESSAGE}\""
+        )));
+    }
+
+    #[test]
+    fn the_webview_recognizes_the_plugins_signed_version_errors_on_windows() {
+        // On Windows the download is the plugin's own, so these errors reach the webview as their
+        // Display text; appUpdates.ts lists the start of each and shows SIGNED_VERSION_MESSAGE.
+        use tauri_plugin_updater::Error;
+        let typescript = include_str!("../../src/appUpdates.ts");
+        for (error, start) in [
+            (
+                Error::MissingSignedVersion,
+                "The update signature does not specify the version it was signed for",
+            ),
+            (
+                Error::SignedVersionMismatch {
+                    signed: "1.2.5".into(),
+                    announced: "1.2.6".into(),
+                },
+                "The update was signed for version ",
+            ),
+        ] {
+            let text = error.to_string();
+            assert!(
+                text.starts_with(start),
+                "{text:?} must start with {start:?}"
+            );
+            assert!(
+                typescript.contains(&format!("\"{start}\"")),
+                "appUpdates.ts must list {start:?}"
+            );
+        }
+    }
+
+    // ---- Signatures bound to their version -------------------------------------------------
+    //
+    // tests/fixtures/updater-signature was made by the real Tauri CLI 2.11.5 with a throwaway key
+    // (only its public key is kept): `tauri signer sign --app-version 1.2.3 package.bin`, then the
+    // same without `--app-version`. Checked here with minisign-verify 0.2.5, as the plugin checks,
+    // and the plugin's own trusted-comment rule.
+
+    /// tauri-plugin-updater 2.12.0's `signed_version` (updater.rs), line for line.
+    fn signed_version(trusted_comment: &str) -> Option<&str> {
+        trusted_comment
+            .split('\t')
+            .find_map(|field| field.strip_prefix("version:"))
+    }
+
+    /// tauri-plugin-updater 2.12.0's `verify_signed_version` with `requireSignedVersion` on.
+    fn verify_signed_version(
+        trusted_comment: &str,
+        announced: &str,
+    ) -> Result<(), tauri_plugin_updater::Error> {
+        use tauri_plugin_updater::Error;
+        let Some(signed) = signed_version(trusted_comment) else {
+            return Err(Error::MissingSignedVersion);
+        };
+        let matches = match (
+            semver::Version::parse(signed.trim_start_matches('v')),
+            semver::Version::parse(announced.trim_start_matches('v')),
+        ) {
+            (Ok(signed), Ok(announced)) => signed == announced,
+            _ => signed == announced,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(Error::SignedVersionMismatch {
+                signed: signed.into(),
+                announced: announced.into(),
+            })
+        }
+    }
+
+    fn fixture_signature(text: &str) -> minisign_verify::Signature {
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .expect("the fixture is Tauri's base64 envelope");
+        minisign_verify::Signature::decode(&String::from_utf8(decoded).unwrap())
+            .expect("a minisign signature")
+    }
+
+    #[test]
+    fn a_real_cli_signature_carries_its_version_by_the_plugins_rule() {
+        use base64::Engine;
+        let package = include_bytes!("../tests/fixtures/updater-signature/package.bin");
+        let public_key = minisign_verify::PublicKey::decode(
+            &String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(
+                        include_str!("../tests/fixtures/updater-signature/throwaway-key.pub")
+                            .trim(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .expect("the throwaway public key");
+
+        let versioned = fixture_signature(include_str!(
+            "../tests/fixtures/updater-signature/package.bin.versioned.sig"
+        ));
+        public_key
+            .verify(package, &versioned, true)
+            .expect("the CLI's signature verifies");
+        assert_eq!(signed_version(versioned.trusted_comment()), Some("1.2.3"));
+        assert!(versioned.trusted_comment().ends_with("\tversion:1.2.3"));
+        assert!(verify_signed_version(versioned.trusted_comment(), "1.2.3").is_ok());
+        for other in ["1.2.2", "1.2.4", "1.3.0"] {
+            let error = verify_signed_version(versioned.trusted_comment(), other).unwrap_err();
+            assert_eq!(
+                classify_download_error(&error),
+                UpdateFailure::SignedVersionRejected,
+                "{other}"
+            );
+        }
+        // The version is inside the signed comment: other bytes, or another key, fail first.
+        assert!(public_key.verify(b"other bytes", &versioned, true).is_err());
+
+        let unversioned = fixture_signature(include_str!(
+            "../tests/fixtures/updater-signature/package.bin.unversioned.sig"
+        ));
+        public_key
+            .verify(package, &unversioned, true)
+            .expect("the CLI's signature verifies");
+        assert_eq!(signed_version(unversioned.trusted_comment()), None);
+        let error = verify_signed_version(unversioned.trusted_comment(), "1.2.3").unwrap_err();
+        assert!(matches!(
+            error,
+            tauri_plugin_updater::Error::MissingSignedVersion
+        ));
+        assert_eq!(
+            failure_message(&classify_download_error(&error), Some("1.2.3")),
+            SIGNED_VERSION_MESSAGE
+        );
+    }
+
+    #[test]
+    fn the_signed_version_is_the_first_version_field_and_nothing_else() {
+        assert_eq!(
+            signed_version("timestamp:1\tfile:a.deb\tversion:1.2.6"),
+            Some("1.2.6")
+        );
+        assert_eq!(signed_version("timestamp:1\tfile:a.deb"), None);
+        assert_eq!(signed_version("timestamp:1\tfile:app-version:2.deb"), None);
+        assert_eq!(
+            signed_version("version:1.2.6\tversion:9.9.9"),
+            Some("1.2.6")
+        );
     }
 }

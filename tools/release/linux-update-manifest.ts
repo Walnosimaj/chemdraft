@@ -18,14 +18,16 @@
  *     --ref <test tag> --workflow-ref <github.ref> [--release-tag <tag>] --out <file>
  *
  * Each package must have the `.sig` file CI wrote beside it after its last modification. Every
- * signature is verified over the package bytes before anything is written. The URLs point at the
+ * signature is verified over the package bytes before anything is written, and its signed version
+ * (`version:` in the trusted comment, from `tauri signer sign --app-version`) must be the feed's
+ * version: the app has `requireSignedVersion` on. The URLs point at the
  * GitHub release `v<version>`, so upload those exact files there before committing the feed to main.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { loadLinuxUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignature } from "./updater-signature.mjs";
+import { loadLinuxUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignatureVersion } from "./updater-signature.mjs";
 import type { UpdateManifest } from "./windows-update-manifest";
 
 export type { UpdateManifest } from "./windows-update-manifest";
@@ -74,14 +76,14 @@ export interface LinuxPackageInput {
   url?: string;
 }
 
-function checkSignature(fileName: string, bytes: Buffer, signature: string, publicKey: string): string {
+function checkSignature(version: string, fileName: string, bytes: Buffer, signature: string, publicKey: string): string {
   const trimmed = signature.trim();
   if (!trimmed) throw new Error(`The .sig file for "${fileName}" is empty.`);
   try {
-    verifyUpdaterSignature(bytes, trimmed, publicKey);
+    verifyUpdaterSignatureVersion(bytes, trimmed, publicKey, version);
   } catch (error) {
     throw new Error(
-      `The updater signature for "${fileName}" does not verify against the public key: ${error instanceof Error ? error.message : String(error)}`
+      `The updater signature for "${fileName}" was refused: ${error instanceof Error ? error.message : String(error)}`
     );
   }
   return trimmed;
@@ -117,7 +119,7 @@ export function buildLinuxUpdateManifest(input: {
     const { fileName, bytes, signature, url = `${linuxReleaseDownloadBase(version)}${encodeURIComponent(fileName)}` } = packages[kind];
     checkLinuxPackageFileName(version, kind, fileName);
     checkUrl(version, fileName, url);
-    platforms[LINUX_PLATFORM_KEYS[kind]] = { signature: checkSignature(fileName, bytes, signature, publicKey), url };
+    platforms[LINUX_PLATFORM_KEYS[kind]] = { signature: checkSignature(version, fileName, bytes, signature, publicKey), url };
   }
   const trimmedNotes = notes?.trim();
   return {
@@ -130,7 +132,8 @@ export function buildLinuxUpdateManifest(input: {
 
 /**
  * Re-checks a written feed against the files about to be uploaded: exactly the two Linux keys, the
- * release URLs, and each signature equal to the package's `.sig` and valid over the package bytes.
+ * release URLs, and each signature equal to the package's `.sig`, valid over the package bytes and
+ * signed for this version.
  */
 export function verifyLinuxUpdateManifest(
   manifest: UpdateManifest,
@@ -148,7 +151,7 @@ export function verifyLinuxUpdateManifest(
     const fileName = linuxPackageFileName(version, kind);
     checkUrl(version, fileName, entry.url);
     const { bytes, signature } = readPackage(fileName);
-    const expected = checkSignature(fileName, bytes, signature, publicKey);
+    const expected = checkSignature(version, fileName, bytes, signature, publicKey);
     if (entry.signature !== expected) throw new Error(`The feed's signature for "${fileName}" is not the one in its .sig file.`);
   }
 }

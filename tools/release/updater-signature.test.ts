@@ -12,8 +12,10 @@ import {
   loadLinuxUpdaterPublicKey,
   loadUpdaterPublicKey,
   main,
+  signedVersionOf,
   verifyUpdaterFiles,
-  verifyUpdaterSignature
+  verifyUpdaterSignature,
+  verifyUpdaterSignatureVersion
 } from "./updater-signature.mjs";
 
 // Ephemeral test keys only. No project private key is read, stored, or needed.
@@ -22,7 +24,7 @@ function minisignKey() {
   const id = randomBytes(8);
   const key = Buffer.concat([Buffer.from("Ed"), id, publicKey.export({ format: "der", type: "spki" }).subarray(-32)]);
   const pubkey = Buffer.from(`untrusted comment: test key\n${key.toString("base64")}\n`).toString("base64");
-  const signFile = (bytes: Buffer, comment = "timestamp:1792540800\tfile:test") => {
+  const signFile = (bytes: Buffer, comment = "timestamp:1792540800\tfile:test\tversion:1.2.6") => {
     const signature = sign(null, createHash("blake2b512").update(bytes).digest(), privateKey);
     const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey).toString("base64");
     const packet = Buffer.concat([Buffer.from("ED"), id, signature]).toString("base64");
@@ -44,6 +46,8 @@ function tempRoot() {
 describe("shared updater signature verifier", () => {
   it("is the very function the Windows module exports, so Windows behaviour cannot drift", () => {
     expect(windows.verifyUpdaterSignature).toBe(shared.verifyUpdaterSignature);
+    expect(windows.verifyUpdaterSignatureVersion).toBe(shared.verifyUpdaterSignatureVersion);
+    expect(windows.signedVersionOf).toBe(shared.signedVersionOf);
     expect(windows.loadUpdaterPublicKey).toBe(shared.loadUpdaterPublicKey);
     expect(windows.RELEASE_DOWNLOAD_BASE).toBe("https://github.com/jgassens/ChemDraft/releases/download");
     expect(windows.WINDOWS_PLATFORM_KEY).toBe("windows-x86_64-nsis");
@@ -83,14 +87,18 @@ describe("shared updater signature verifier", () => {
     writeFileSync(`${deb}.sig`, signFile(Buffer.from("deb bytes")));
     writeFileSync(appImage, "appimage bytes before repack");
     writeFileSync(`${appImage}.sig`, signFile(Buffer.from("appimage bytes before repack")));
-    expect(verifyUpdaterFiles([deb, appImage], pubkey)).toEqual([deb, appImage]);
+    expect(verifyUpdaterFiles([deb, appImage], pubkey, "1.2.6")).toEqual([deb, appImage]);
+    // Signed for 1.2.6: any other version is refused, and so is no version at all.
+    expect(() => verifyUpdaterFiles([deb, appImage], pubkey, "1.2.7")).toThrow(/: Updater signature is for version 1\.2\.6, not 1\.2\.7\./);
+    expect(() => verifyUpdaterFiles([deb], pubkey, "")).toThrow(/No version/);
+    expect(() => verifyUpdaterFiles([deb], pubkey, undefined as unknown as string)).toThrow(/No version/);
     // A repack after signing changes the bytes: the stale signature is refused.
     writeFileSync(appImage, "appimage bytes after repack");
-    expect(() => verifyUpdaterFiles([deb, appImage], pubkey)).toThrow(new RegExp(`${appImage.replace(/[.\\]/g, "\\$&")}: Updater signature verification failed`));
+    expect(() => verifyUpdaterFiles([deb, appImage], pubkey, "1.2.6")).toThrow(new RegExp(`${appImage.replace(/[.\\]/g, "\\$&")}: Updater signature verification failed`));
     rmSync(`${deb}.sig`);
-    expect(() => verifyUpdaterFiles([deb], pubkey)).toThrow(/no updater signature/);
-    expect(() => verifyUpdaterFiles([], pubkey)).toThrow(/No files/);
-    expect(() => verifyUpdaterFiles([appImage], minisignKey().pubkey)).toThrow(/key ID mismatch/);
+    expect(() => verifyUpdaterFiles([deb], pubkey, "1.2.6")).toThrow(/no updater signature/);
+    expect(() => verifyUpdaterFiles([], pubkey, "1.2.6")).toThrow(/No files/);
+    expect(() => verifyUpdaterFiles([appImage], minisignKey().pubkey, "1.2.6")).toThrow(/key ID mismatch/);
   });
 
   it("checks files against the checked-in key from the command line", () => {
@@ -99,9 +107,12 @@ describe("shared updater signature verifier", () => {
     writeFileSync(file, "bytes");
     writeFileSync(`${file}.sig`, minisignKey().signFile(Buffer.from("bytes")));
     // An ephemeral key never matches the project key.
-    expect(() => main(["--platform", "linux", file], { log: () => {} })).toThrow(/key ID mismatch/);
-    expect(() => main(["--platform", "mac", file])).toThrow(/Unknown platform/);
-    expect(() => main(["--platform", "linux"])).toThrow(/Usage/);
+    expect(() => main(["--platform", "linux", "--version", "1.2.6", file], { log: () => {} })).toThrow(/key ID mismatch/);
+    expect(() => main(["--platform", "mac", "--version", "1.2.6", file])).toThrow(/Unknown platform/);
+    expect(() => main(["--platform", "linux", "--version", "1.2.6"])).toThrow(/Usage/);
+    // The version is required, and is a plain x.y.z.
+    expect(() => main(["--platform", "linux", file])).toThrow(/Usage: .*--version <x\.y\.z>/);
+    expect(() => main(["--platform", "linux", "--version", "v1.2.6", file])).toThrow(/not a version/);
   });
 
   it("verifies from the command line when run through a symlinked path, never exiting 0 unchecked", () => {
@@ -111,9 +122,45 @@ describe("shared updater signature verifier", () => {
     const file = join(root, "ChemDraft_1.2.6_amd64.deb");
     writeFileSync(file, "bytes");
     writeFileSync(`${file}.sig`, minisignKey().signFile(Buffer.from("bytes")));
-    const result = spawnSync(process.execPath, [join(linked, "updater-signature.mjs"), "--platform", "linux", file], { encoding: "utf8" });
+    const result = spawnSync(process.execPath, [join(linked, "updater-signature.mjs"), "--platform", "linux", "--version", "1.2.6", file], { encoding: "utf8" });
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/updater-signature: .*key ID mismatch/);
+  });
+
+  it("reads the signed version by the plugin's rule, and only from a verified comment", () => {
+    expect(signedVersionOf("timestamp:1\tfile:a.deb\tversion:1.2.6")).toBe("1.2.6");
+    expect(signedVersionOf("timestamp:1\tfile:a.deb")).toBeUndefined();
+    expect(signedVersionOf("timestamp:1\tfile:app-version:2.deb")).toBeUndefined();
+    expect(signedVersionOf("version:1.2.6\tversion:9.9.9")).toBe("1.2.6");
+    const { pubkey, signFile } = minisignKey();
+    const bytes = Buffer.from("package");
+    expect(verifyUpdaterSignature(bytes, signFile(bytes), pubkey)).toBe("timestamp:1792540800\tfile:test\tversion:1.2.6");
+    // Same, older, newer, missing.
+    expect(verifyUpdaterSignatureVersion(bytes, signFile(bytes), pubkey, "1.2.6")).toBe("1.2.6");
+    expect(() => verifyUpdaterSignatureVersion(bytes, signFile(bytes), pubkey, "1.2.5")).toThrow("Updater signature is for version 1.2.6, not 1.2.5.");
+    expect(() => verifyUpdaterSignatureVersion(bytes, signFile(bytes, "timestamp:1\tfile:x\tversion:1.2.5"), pubkey, "1.2.6"))
+      .toThrow("Updater signature is for version 1.2.5, not 1.2.6.");
+    expect(() => verifyUpdaterSignatureVersion(bytes, signFile(bytes, "timestamp:1\tfile:x"), pubkey, "1.2.6"))
+      .toThrow('Updater signature has no signed version; sign it with "tauri signer sign --app-version 1.2.6".');
+    // The version is covered by the signature: editing it in the .sig fails verification.
+    const raw = Buffer.from(signFile(bytes), "base64").toString("utf8").replace("version:1.2.6", "version:1.2.7");
+    expect(() => verifyUpdaterSignatureVersion(bytes, Buffer.from(raw).toString("base64"), pubkey, "1.2.7")).toThrow(/verification failed/);
+  });
+
+  it("verifies the committed real-CLI fixture: one signature bound to 1.2.3, one with no version", () => {
+    // Made by Tauri CLI 2.11.5 with a throwaway key; the Rust tests check the same files with the
+    // plugin's rule (apps/desktop/src-tauri/tests/fixtures/updater-signature/README.md).
+    const fixture = (name: string) => readFileSync(new URL(`../../apps/desktop/src-tauri/tests/fixtures/updater-signature/${name}`, import.meta.url));
+    const bytes = fixture("package.bin");
+    const pubkey = fixture("throwaway-key.pub").toString("utf8");
+    expect(pubkey).not.toBe(loadUpdaterPublicKey());
+    const versioned = fixture("package.bin.versioned.sig").toString("utf8");
+    const unversioned = fixture("package.bin.unversioned.sig").toString("utf8");
+    expect(verifyUpdaterSignatureVersion(bytes, versioned, pubkey, "1.2.3")).toBe("1.2.3");
+    expect(() => verifyUpdaterSignatureVersion(bytes, versioned, pubkey, "1.2.4")).toThrow(/for version 1\.2\.3, not 1\.2\.4/);
+    expect(() => verifyUpdaterSignatureVersion(bytes, versioned, pubkey, "1.2.2")).toThrow(/for version 1\.2\.3, not 1\.2\.2/);
+    expect(signedVersionOf(verifyUpdaterSignature(bytes, unversioned, pubkey))).toBeUndefined();
+    expect(() => verifyUpdaterSignatureVersion(bytes, unversioned, pubkey, "1.2.3")).toThrow(/no signed version/);
   });
 
   function tauriCli(context: { skip: (note?: string) => void }): string | undefined {
@@ -127,7 +174,7 @@ describe("shared updater signature verifier", () => {
     }
   }
 
-  it("accepts an actual Tauri CLI signature made with an empty-password ephemeral key, as in production", (context) => {
+  it("accepts an actual Tauri CLI signature made with an empty-password ephemeral key and --app-version, as in production", (context) => {
     const cli = tauriCli(context);
     if (!cli) return;
     const root = tempRoot();
@@ -138,12 +185,22 @@ describe("shared updater signature verifier", () => {
     expect(generated.status).toBe(0);
     writeFileSync(deb, "deb bytes");
     // As linux-build.yml signs: the password secret is unset, so the environment carries an empty string.
-    const signed = spawnSync(process.execPath, [cli, "signer", "sign", deb], {
+    const signed = spawnSync(process.execPath, [cli, "signer", "sign", "--app-version", "1.2.6", deb], {
       env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, "utf8").trim(), TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }
     });
     expect(signed.status).toBe(0);
-    expect(() => verifyUpdaterSignature(readFileSync(deb), readFileSync(`${deb}.sig`, "utf8"),
-      readFileSync(`${key}.pub`, "utf8"))).not.toThrow();
+    const pubkey = readFileSync(`${key}.pub`, "utf8");
+    expect(verifyUpdaterSignatureVersion(readFileSync(deb), readFileSync(`${deb}.sig`, "utf8"), pubkey, "1.2.6")).toBe("1.2.6");
+    expect(verifyUpdaterFiles([deb], pubkey, "1.2.6")).toEqual([deb]);
+    expect(() => verifyUpdaterFiles([deb], pubkey, "1.2.5")).toThrow(/for version 1\.2\.6, not 1\.2\.5/);
+    // The same CLI without --app-version writes no version: refused.
+    rmSync(`${deb}.sig`);
+    const unversioned = spawnSync(process.execPath, [cli, "signer", "sign", deb], {
+      env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, "utf8").trim(), TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }
+    });
+    expect(unversioned.status).toBe(0);
+    expect(() => verifyUpdaterSignature(readFileSync(deb), readFileSync(`${deb}.sig`, "utf8"), pubkey)).not.toThrow();
+    expect(() => verifyUpdaterFiles([deb], pubkey, "1.2.6")).toThrow(/no signed version/);
   });
 
   it("accepts an actual Tauri CLI signature made with a password-protected ephemeral key", (context) => {
@@ -157,11 +214,11 @@ describe("shared updater signature verifier", () => {
     expect(generated.status).toBe(0);
     writeFileSync(appImage, "repacked AppImage bytes");
     // As linux-build.yml signs when the password secret is set: key and password from the environment.
-    const signed = spawnSync(process.execPath, [cli, "signer", "sign", appImage], {
+    const signed = spawnSync(process.execPath, [cli, "signer", "sign", "--app-version", "1.2.6", appImage], {
       env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: `\n${readFileSync(key, "utf8").trim()}\n`.trim(), TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "test-only" }
     });
     expect(signed.status).toBe(0);
-    expect(() => verifyUpdaterSignature(readFileSync(appImage), readFileSync(`${appImage}.sig`, "utf8"),
-      readFileSync(`${key}.pub`, "utf8"))).not.toThrow();
+    expect(verifyUpdaterSignatureVersion(readFileSync(appImage), readFileSync(`${appImage}.sig`, "utf8"),
+      readFileSync(`${key}.pub`, "utf8"), "1.2.6")).toBe("1.2.6");
   });
 });

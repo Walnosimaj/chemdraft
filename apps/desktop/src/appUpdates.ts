@@ -26,6 +26,12 @@ import { nativePrompt } from "./nativePrompt";
  * and restarts ChemDraft (`relaunch_app`). Native code words every Linux failure, so those messages
  * are shown as they come.
  *
+ * Every updater signature carries the version it was released as, and `requireSignedVersion` is on
+ * for both platforms: the plugin's download refuses a package whose signed version is missing or
+ * differs from the feed's. That refusal reads `SIGNED_VERSION_MESSAGE` on both: Linux words it
+ * natively; on Windows, where the download is the plugin's own, `signedVersionFailure` recognizes
+ * the plugin's error here.
+ *
  * Behaviour matches the macOS updater: at most one automatic check a day, never a silent install,
  * and File ▸ Check for Updates… for a check on demand.
  */
@@ -33,7 +39,9 @@ import { nativePrompt } from "./nativePrompt";
 import { updateNotesPlainText } from "./updateNotesText";
 
 /** Only the released app updates itself. A branch build ("ChemDraft (dev)", its own identifier) or a
- *  `pnpm dev` session must never replace itself with a release. */
+ *  `pnpm dev` session must never replace itself with a release. The native updater commands refuse
+ *  such a build too (Rust's STABLE_APP_IDENTIFIER in src-tauri/src/app_update_install.rs, which a
+ *  Rust test checks against this line). */
 export const STABLE_APP_IDENTIFIER = "org.chemdraft.desktop";
 /** The native File-menu item's id; macOS answers it with Sparkle, Windows and Linux route it here. */
 export const APP_CHECK_FOR_UPDATES_COMMAND_ID = "app.checkForUpdates";
@@ -51,6 +59,22 @@ export const LINUX_UNSUPPORTED_UPDATE_MESSAGE =
 /** The Linux install's answer when the administrator password prompt was cancelled: information,
  *  not an error. */
 export const UPDATE_CANCELED_MESSAGE = "Update canceled.";
+// This text and Rust's SIGNED_VERSION_MESSAGE in src-tauri/src/app_update_install.rs must match.
+/** A download whose signature carries no version, or another version than the feed's. */
+export const SIGNED_VERSION_MESSAGE =
+  "This update's signature doesn't match its version. Nothing was installed.";
+/** How tauri-plugin-updater 2.12.0's `MissingSignedVersion` and `SignedVersionMismatch` errors begin
+ *  when they reach the webview (a Rust test checks both against the plugin's own text). */
+const PLUGIN_SIGNED_VERSION_ERRORS = [
+  "The update signature does not specify the version it was signed for",
+  "The update was signed for version "
+];
+
+/** Whether an updater error is the plugin refusing a download for its signed version. */
+export function signedVersionFailure(error: unknown): boolean {
+  const text = errorText(error);
+  return PLUGIN_SIGNED_VERSION_ERRORS.some((start) => text.includes(start));
+}
 
 export interface UpdateBuildInfo {
   isDesktop: boolean;
@@ -196,6 +220,24 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** What the user reads when an update stopped at `step`. On Linux the native download and install
+ *  word their own failures, so they are shown as they come; a refused signed version reads
+ *  `SIGNED_VERSION_MESSAGE` on both platforms. */
+export function updateFailureText(
+  error: unknown,
+  step: "download" | "save" | "install",
+  version: string,
+  target: UpdateTarget = WINDOWS_TARGET
+): string {
+  if (step !== "save" && signedVersionFailure(error)) {
+    return SIGNED_VERSION_MESSAGE;
+  }
+  if (target.platform === "linux" && step !== "save") {
+    return errorText(error);
+  }
+  return `ChemDraft ${version} could not be installed: ${errorText(error)}`;
+}
+
 /**
  * One update check. `manual` (the menu) reports every result; `automatic` (the daily launch check)
  * speaks up only when there is an update, so an offline launch stays quiet. `target` is where it
@@ -281,9 +323,8 @@ export async function runUpdateFlow(
     await deps.showDocumentWindow().catch((showError: unknown) => {
       console.warn("Could not show the document window after the failed update:", showError);
     });
-    const nativeWording = linux && step !== "save";
-    const text = nativeWording ? errorText(error) : `ChemDraft ${update.version} could not be installed: ${errorText(error)}`;
-    const canceled = nativeWording && text === UPDATE_CANCELED_MESSAGE;
+    const text = updateFailureText(error, step, update.version, target);
+    const canceled = linux && step !== "save" && text === UPDATE_CANCELED_MESSAGE;
     deps.setStatus(canceled ? "Update canceled" : `ChemDraft ${update.version} was not installed`);
     await deps.message(text, { title: DIALOG_TITLE, kind: canceled ? "info" : "error" });
     await update.close().catch(() => undefined);
