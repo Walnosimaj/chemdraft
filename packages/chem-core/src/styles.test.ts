@@ -59,31 +59,30 @@ describe("native style presets", () => {
     expect(nativeDrawingStyleFromObjectStyle(drawing)).toEqual(preset.drawing);
   });
 
-  it("converts every ACS physical dimension with 22 units per 14.4 points", () => {
+  it("converts every ACS physical dimension to page units at 0.75 points each", () => {
     const drawing = Acs1996StylePreset.drawing;
     expect(DOCUMENT_STYLE_UNITS_PER_PT).toBe(22 / 14.4);
-    expect(drawing.bondLengthPx).toBe(22);
+    expect(drawing.bondLengthPx).toBe(19.2);
     for (const [field, points] of Object.entries({ bondLengthPx: 14.4, bondStrokeWidthPx: 0.6,
       bondBoldWidthPx: 2, bondHashSpacingPx: 2.5, bondMarginWidthPx: 1.6, atomLabelFontSizePx: 10 })) {
-      expect(drawing[field as keyof typeof drawing]).toBe(points * 22 / 14.4);
+      expect(drawing[field as keyof typeof drawing]).toBe(points * 4 / 3);
     }
     expect(drawing.bondSpacingMode).toBe("percent");
     expect(drawing.bondSpacingPercent).toBe(18);
-    expect(drawing.multipleBondGapPx).toBe(22 * 0.18);
+    expect(drawing.multipleBondGapPx).toBe(19.2 * 0.18);
     expect(drawing.atomLabelFontFamily).toBe("Arial, Helvetica, sans-serif");
     expect(drawing.atomLabelFontWeight).toBe(400);
     expect(drawing.doubleBondInsetPx).toBe(DocumentStylePreset.drawing.doubleBondInsetPx);
   });
 
-  it("uses the sourced RSC dimensions and retains the unspecified document margin", () => {
+  it("uses the sourced RSC dimensions and expresses the Document margin in page units", () => {
     const drawing = RscJournalStylePreset.drawing;
     for (const [field, points] of Object.entries({ bondLengthPx: 12.2, bondStrokeWidthPx: 0.5,
-      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, atomLabelFontSizePx: 7 })) {
-      expect(drawing[field as keyof typeof drawing]).toBe(points * 22 / 14.4);
+      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, bondMarginWidthPx: 1.6, atomLabelFontSizePx: 7 })) {
+      expect(drawing[field as keyof typeof drawing]).toBe(points * 4 / 3);
     }
     expect(drawing.bondSpacingMode).toBe("percent");
     expect(drawing.bondSpacingPercent).toBe(20);
-    expect(drawing.bondMarginWidthPx).toBe(DocumentStylePreset.drawing.bondMarginWidthPx);
     expect(drawing.atomLabelFontFamily).toBe("Arial, Helvetica, sans-serif");
     expect(drawing.atomLabelFontWeight).toBe(400);
   });
