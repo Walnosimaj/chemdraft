@@ -96,11 +96,13 @@ function modelBondLength(document: ChemDraftDocument, bondId: string): number {
 function svgBond(svg: Document) {
   const line = svg.querySelector('line[data-bond-id="ethane"][data-bond-segment="primary"]');
   if (!line) throw new Error("Missing exported ethane line");
+  const x1 = Number(line.getAttribute("x1"));
+  const y1 = Number(line.getAttribute("y1"));
+  const x2 = Number(line.getAttribute("x2"));
+  const y2 = Number(line.getAttribute("y2"));
   return {
-    length: Math.hypot(
-      Number(line.getAttribute("x2")) - Number(line.getAttribute("x1")),
-      Number(line.getAttribute("y2")) - Number(line.getAttribute("y1"))
-    ),
+    x1, y1, x2, y2,
+    length: Math.hypot(x2 - x1, y2 - y1),
     strokeWidth: Number(line.getAttribute("stroke-width"))
   };
 }
@@ -113,6 +115,83 @@ function svgPointsPerUnit(svg: Document): number {
 
 function expectPoints(actual: number, expected: number, context: string) {
   expect(Math.abs(actual - expected), `${context}: ${actual} pt`).toBeLessThanOrEqual(0.01);
+}
+
+type PdfMatrix = readonly [number, number, number, number, number, number];
+const identityPdfMatrix: PdfMatrix = [1, 0, 0, 1, 0, 0];
+const pdfNumber = String.raw`[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?`;
+
+function concatenatePdfMatrix(left: PdfMatrix, right: PdfMatrix): PdfMatrix {
+  return [
+    left[0] * right[0] + left[2] * right[1],
+    left[1] * right[0] + left[3] * right[1],
+    left[0] * right[2] + left[2] * right[3],
+    left[1] * right[2] + left[3] * right[3],
+    left[0] * right[4] + left[2] * right[5] + left[4],
+    left[1] * right[4] + left[3] * right[5] + left[5]
+  ];
+}
+
+function pdfBondLengthInPoints(pdf: string, bond: ReturnType<typeof svgBond>): number {
+  const operator = (name: string, count: number) => new RegExp(
+    `^(${Array.from({ length: count }, () => pdfNumber).join(") (")}) ${name}$`
+  );
+  const matrixOperator = operator("cm", 6);
+  const moveOperator = operator("m", 2);
+  const lineOperator = operator("l", 2);
+  const strokes: { from: readonly [number, number]; to: readonly [number, number]; matrix: PdfMatrix }[] = [];
+  for (const stream of pdf.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    let matrix = identityPdfMatrix;
+    const stack: PdfMatrix[] = [];
+    let move: readonly [number, number] | undefined;
+    let pending: (typeof strokes)[number] | undefined;
+    for (const text of stream[1]!.split(/\r?\n/)) {
+      const line = text.trim();
+      if (line === "q") {
+        stack.push(matrix);
+        continue;
+      }
+      if (line === "Q") {
+        matrix = stack.pop() ?? identityPdfMatrix;
+        continue;
+      }
+      const cm = line.match(matrixOperator);
+      if (cm) {
+        matrix = concatenatePdfMatrix(matrix, cm.slice(1).map(Number) as unknown as PdfMatrix);
+        continue;
+      }
+      const moveMatch = line.match(moveOperator);
+      if (moveMatch) {
+        move = [Number(moveMatch[1]), Number(moveMatch[2])];
+        pending = undefined;
+        continue;
+      }
+      const lineMatch = line.match(lineOperator);
+      if (lineMatch && move) {
+        pending = { from: move, to: [Number(lineMatch[1]), Number(lineMatch[2])], matrix };
+        continue;
+      }
+      if (line === "S" && pending) {
+        strokes.push(pending);
+        pending = undefined;
+        move = undefined;
+      }
+    }
+  }
+  const close = (left: number, right: number) => Math.abs(left - right) < 0.001;
+  const stroke = strokes.find(candidate =>
+    (close(candidate.from[0], bond.x1) && close(candidate.from[1], bond.y1)
+      && close(candidate.to[0], bond.x2) && close(candidate.to[1], bond.y2))
+    || (close(candidate.from[0], bond.x2) && close(candidate.from[1], bond.y2)
+      && close(candidate.to[0], bond.x1) && close(candidate.to[1], bond.y1)));
+  if (!stroke) throw new Error(`Missing ethane stroke among ${strokes.length} PDF strokes`);
+  const transform = (point: readonly [number, number]) => ({
+    x: stroke.matrix[0] * point[0] + stroke.matrix[2] * point[1] + stroke.matrix[4],
+    y: stroke.matrix[1] * point[0] + stroke.matrix[3] * point[1] + stroke.matrix[5]
+  });
+  const from = transform(stroke.from);
+  const to = transform(stroke.to);
+  return Math.hypot(to.x - from.x, to.y - from.y);
 }
 
 describe("publisher preset physical export size", () => {
@@ -142,12 +221,7 @@ describe("publisher preset physical export size", () => {
     try {
       const result = await exportDocumentToPdf(document, { compress: false });
       const pdf = Buffer.from(result.bytes).toString("latin1");
-      const mediaBox = pdf.match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/);
-      expect(mediaBox).not.toBeNull();
-      const pdfPointsPerUnit = Number(mediaBox![1]) / page.width;
-      const strokes = [...pdf.matchAll(/([-\d.]+) ([-\d.]+) m\n([-\d.]+) ([-\d.]+) l\nS/g)]
-        .map(match => Math.hypot(Number(match[3]) - Number(match[1]), Number(match[4]) - Number(match[2])) * pdfPointsPerUnit);
-      expect(strokes.some(length => Math.abs(length - 14.4) <= 0.01), `PDF stroke lengths: ${strokes.join(", ")}`).toBe(true);
+      expectPoints(pdfBondLengthInPoints(pdf, bond), 14.4, "PDF bond through graphics-state transforms");
     } finally {
       context.mockRestore();
       if (bbox) Object.defineProperty(SVGElement.prototype, "getBBox", bbox);

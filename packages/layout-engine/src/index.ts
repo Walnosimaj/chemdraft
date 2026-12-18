@@ -1408,9 +1408,8 @@ interface BondCrossingGap {
   clearancePx: number;
 }
 
-/** Shortest secondary line for presets that use the fixed double-bond inset. Exported
- *  because the Spin-3D overlay applies the same inset and had its own copy of the number. */
-export const doubleBondMinimumVisibleSegmentPx = 13;
+/** Shortest secondary line for presets that use the fixed double-bond inset. */
+const doubleBondMinimumVisibleSegmentPx = 13;
 const crossingIntersectionEpsilon = 0.000001;
 const crossingEndpointEpsilon = 0.0001;
 const crossingHitRadiusPx = 10;
@@ -7035,6 +7034,7 @@ function geometricDoubleBondEndInset(
   const bondDx = otherAtom.x - atom.x;
   const bondDy = otherAtom.y - atom.y;
   const bondLength = Math.hypot(bondDx, bondDy);
+  const bondUnit = { x: bondDx / bondLength, y: bondDy / bondLength };
   let smallestAngle: number | undefined;
   for (const candidate of object.bonds) {
     if (candidate.id === bond.id) continue;
@@ -7046,11 +7046,16 @@ function geometricDoubleBondEndInset(
     const dy = neighbor.y - atom.y;
     const length = Math.hypot(dx, dy);
     if (length === 0 || dx * secondaryNormal.x + dy * secondaryNormal.y <= 0) continue;
-    const cosine = (dx * bondDx + dy * bondDy) / (length * bondLength);
-    const angle = Math.acos(clamp(cosine, -1, 1));
+    const neighborUnit = { x: dx / length, y: dy / length };
+    const cross = Math.abs(bondUnit.x * neighborUnit.y - bondUnit.y * neighborUnit.x);
+    const dot = bondUnit.x * neighborUnit.x + bondUnit.y * neighborUnit.y;
+    const angle = Math.atan2(cross, dot);
+    if (angle <= 1e-6) continue;
     smallestAngle = smallestAngle === undefined ? angle : Math.min(smallestAngle, angle);
   }
-  return smallestAngle === undefined ? 0 : gap / Math.tan(smallestAngle / 2);
+  if (smallestAngle === undefined) return 0;
+  const inset = gap / Math.tan(smallestAngle / 2);
+  return Number.isFinite(inset) ? inset : 0;
 }
 
 /** @internal The lines a bond is drawn with, clipped against its atoms' labels; the renderer's own step. */
@@ -7164,11 +7169,11 @@ export function bondLineSegments(
       secondaryToInset = flushEnds.to || clearance.to > 0 ? 0 : explicitInset ?? geometricDoubleBondEndInset(
         toAtom, fromAtom, object, bond, gap, secondaryNormal
       );
-      const minimumSecondaryLength = Math.min(drawingStyle.bondLengthPx * 0.25, trimmedLength);
+      const minimumSecondaryLength = Math.min(length * 0.25, trimmedLength);
       const availableInset = Math.max(0, trimmedLength - minimumSecondaryLength);
       const totalInset = secondaryFromInset + secondaryToInset;
       if (totalInset > availableInset) {
-        const scale = totalInset === 0 ? 0 : availableInset / totalInset;
+        const scale = availableInset / totalInset;
         secondaryFromInset *= scale;
         secondaryToInset *= scale;
       }
@@ -10679,6 +10684,10 @@ function nativeMoleculeBondColor(
 }
 
 const drawingBondIndices = new WeakMap<readonly CoreMoleculeBond[], ReadonlyMap<string, CoreMoleculeBond>>();
+const legacyPublisherStyleDimensions: Readonly<Record<string, { boldWidth: number; strokeWidth: number }>> = {
+  [Acs1996StylePreset.id]: { boldWidth: 2 * 22 / 14.4, strokeWidth: 0.6 * 22 / 14.4 },
+  [RscJournalStylePreset.id]: { boldWidth: 1.6 * 22 / 14.4, strokeWidth: 0.5 * 22 / 14.4 }
+};
 
 export function nativeMoleculeBondDrawingStyle(
   object: MoleculeObject,
@@ -10704,8 +10713,14 @@ export function nativeMoleculeBondDrawingStyle(
     // A custom molecule width or a per-bond width remains authoritative.
     const presetWidth = preset.bondBoldWidthPx;
     const scaledPresetWidth = presetWidth * drawingStyle.bondStrokeWidthPx / preset.bondStrokeWidthPx;
+    const legacy = legacyPublisherStyleDimensions[drawingStyle.stylePresetId];
+    const legacyScaledWidth = legacy
+      ? legacy.boldWidth * drawingStyle.bondStrokeWidthPx / legacy.strokeWidth
+      : undefined;
     if (object.style.bondBoldWidthPx === undefined || Math.abs(boldWidth - presetWidth) < 1e-6
-      || Math.abs(boldWidth - scaledPresetWidth) < 1e-6) boldWidth = boldBondWidth(strokeWidth, bondLength);
+      || Math.abs(boldWidth - scaledPresetWidth) < 1e-6
+      || (legacy !== undefined && (Math.abs(boldWidth - legacy.boldWidth) < 1e-6
+        || Math.abs(boldWidth - legacyScaledWidth!) < 1e-6))) boldWidth = boldBondWidth(strokeWidth, bondLength);
   }
   return {
     ...drawingStyle,

@@ -119,8 +119,43 @@ describe("publisher-preset ring inner lines", () => {
     ));
   });
 
-  it("scales both geometric insets proportionally to retain 25% of the bond", () => {
+  it("ignores a nearly collinear neighbor instead of producing non-finite insets", () => {
+    const bondLength = Acs1996StylePreset.drawing.bondLengthPx;
+    const molecule: MoleculeObject = {
+      id: "nearly-collinear",
+      type: "molecule",
+      x: 50,
+      y: 100,
+      width: 100,
+      height: 100,
+      rotation: 0,
+      style: stylePresetToObjectStyle(Acs1996StylePreset),
+      structureFormat: "smiles",
+      structure: "CC=C",
+      atoms: [
+        { id: "a", element: "C", x: 100, y: 200, formalCharge: 0 },
+        { id: "b", element: "C", x: 100 + bondLength, y: 200, formalCharge: 0 },
+        { id: "n", element: "C", x: 109.6, y: 200 + 1e-8, formalCharge: 0 }
+      ],
+      bonds: [
+        { id: "ab", fromAtomId: "a", toAtomId: "b", order: "double", display: { doubleBondSide: "left" } },
+        { id: "an", fromAtomId: "a", toAtomId: "n", order: "single" }
+      ],
+      superatoms: [],
+      rGroups: []
+    };
+    const lines = renderedBond(molecule, "ab");
+
+    for (const coordinate of Object.values(lines.primary).concat(Object.values(lines.secondary))) {
+      expect(Number.isFinite(coordinate)).toBe(true);
+    }
+    expect(lines.fromInset).toBeCloseTo(0, 6);
+    expect(lines.secondaryLength).toBeCloseTo(bondLength, 6);
+  });
+
+  it("scales both geometric insets proportionally to retain 25% of the actual long bond", () => {
     const style = Acs1996StylePreset.drawing;
+    const bondLength = 40;
     const angle = 10 * Math.PI / 180;
     const molecule: MoleculeObject = {
       id: "acute",
@@ -135,9 +170,9 @@ describe("publisher-preset ring inner lines", () => {
       structure: "CC=CC",
       atoms: [
         { id: "a", element: "C", x: 100, y: 200, formalCharge: 0 },
-        { id: "b", element: "C", x: 100 + style.bondLengthPx, y: 200, formalCharge: 0 },
-        { id: "an", element: "C", x: 100 + style.bondLengthPx * Math.cos(angle), y: 200 + style.bondLengthPx * Math.sin(angle), formalCharge: 0 },
-        { id: "bn", element: "C", x: 100 + style.bondLengthPx * (1 - Math.cos(angle)), y: 200 + style.bondLengthPx * Math.sin(angle), formalCharge: 0 }
+        { id: "b", element: "C", x: 100 + bondLength, y: 200, formalCharge: 0 },
+        { id: "an", element: "C", x: 100 + bondLength * Math.cos(angle), y: 200 + bondLength * Math.sin(angle), formalCharge: 0 },
+        { id: "bn", element: "C", x: 100 + bondLength * (1 - Math.cos(angle)), y: 200 + bondLength * Math.sin(angle), formalCharge: 0 }
       ],
       bonds: [
         { id: "ab", fromAtomId: "a", toAtomId: "b", order: "double", display: { doubleBondSide: "left" } },
@@ -149,9 +184,9 @@ describe("publisher-preset ring inner lines", () => {
     };
     const lines = renderedBond(molecule, "ab");
 
-    expect(lines.secondaryLength).toBeCloseTo(style.bondLengthPx * 0.25, 3);
+    expect(lines.secondaryLength).toBeCloseTo(bondLength * 0.25, 3);
     expect(lines.fromInset).toBeCloseTo(lines.toInset, 3);
-    expect(lines.fromInset + lines.toInset).toBeCloseTo(style.bondLengthPx * 0.75, 3);
+    expect(lines.fromInset + lines.toInset).toBeCloseTo(bondLength * 0.75, 3);
   });
 
   it("keeps an explicit per-bond inset ahead of the geometric value", () => {

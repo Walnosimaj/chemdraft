@@ -1,9 +1,6 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { DocumentMoleculeSizeStyle } from "@chemdraft/chem-core";
-import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import { buildSmilesDocument } from "./document";
-
-beforeAll(() => installRealRdkitModuleLoader());
 
 // Explicit pre-insertion-defaults values: CLI figures must retain their existing style.
 const legacyStyle = {
