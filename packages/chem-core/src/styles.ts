@@ -118,8 +118,9 @@ export const DOCUMENT_STYLE_UNITS_PER_PT = 22 / 14.4;
 
 // Preserve the native values established before this preset moved from layout-engine.
 const documentStyleUnits = (points: number) => points / (1 / DOCUMENT_STYLE_UNITS_PER_PT);
-// Multiply before dividing so transcribed dimensions reproduce the stated pt * 22 / 14.4 values.
-const publisherStyleUnits = (points: number) => points * 22 / 14.4;
+// Page, SVG, PDF and CDXML exports map one page unit to 0.75 pt. Multiply before
+// dividing so transcribed dimensions reproduce exact values such as 14.4 pt = 19.2 units.
+const pagePointUnits = (points: number) => points * 4 / 3;
 
 /** Fixed physical-document drawing data, expressed in native drawing units. */
 export const DocumentStylePreset = {
@@ -160,16 +161,16 @@ export const Acs1996StylePreset = {
   drawing: {
     ...DocumentStylePreset.drawing,
     stylePresetId: "chemdraft.acs1996",
-    bondLengthPx: publisherStyleUnits(14.4),
-    bondStrokeWidthPx: publisherStyleUnits(0.6),
-    bondBoldWidthPx: publisherStyleUnits(2.0),
+    bondLengthPx: pagePointUnits(14.4),
+    bondStrokeWidthPx: pagePointUnits(0.6),
+    bondBoldWidthPx: pagePointUnits(2.0),
     bondSpacingMode: "percent",
     bondSpacingPercent: 18,
-    multipleBondGapPx: publisherStyleUnits(14.4) * 0.18,
-    bondHashSpacingPx: publisherStyleUnits(2.5),
-    bondMarginWidthPx: publisherStyleUnits(1.6),
+    multipleBondGapPx: pagePointUnits(14.4) * 0.18,
+    bondHashSpacingPx: pagePointUnits(2.5),
+    bondMarginWidthPx: pagePointUnits(1.6),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
-    atomLabelFontSizePx: publisherStyleUnits(10),
+    atomLabelFontSizePx: pagePointUnits(10),
     atomLabelFontWeight: 400
   }
 } as const satisfies ChemDraftStylePreset;
@@ -191,15 +192,15 @@ export const RscJournalStylePreset = {
   drawing: {
     ...DocumentStylePreset.drawing,
     stylePresetId: "chemdraft.rscjournal",
-    bondLengthPx: publisherStyleUnits(12.2),
-    bondStrokeWidthPx: publisherStyleUnits(0.5),
-    bondBoldWidthPx: publisherStyleUnits(1.6),
+    bondLengthPx: pagePointUnits(12.2),
+    bondStrokeWidthPx: pagePointUnits(0.5),
+    bondBoldWidthPx: pagePointUnits(1.6),
     bondSpacingMode: "percent",
     bondSpacingPercent: 20,
-    multipleBondGapPx: publisherStyleUnits(12.2) * 0.20,
-    bondHashSpacingPx: publisherStyleUnits(1.8),
+    multipleBondGapPx: pagePointUnits(12.2) * 0.20,
+    bondHashSpacingPx: pagePointUnits(1.8),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
-    atomLabelFontSizePx: publisherStyleUnits(7)
+    atomLabelFontSizePx: pagePointUnits(7)
   }
 } as const satisfies ChemDraftStylePreset;
 

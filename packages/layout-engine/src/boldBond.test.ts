@@ -124,11 +124,11 @@ describe("bold band geometry", () => {
     }
   }
 
-  it("reports the default and ACS-like width ratios", () => {
+  it("reports the default and ACS page-unit width ratios", () => {
     expect(boldBondWidth(2, 22)).toBeCloseTo(3.6);
     expect(boldBondWidth(2, 22) / 22).toBeCloseTo(0.16363636);
-    expect(boldBondWidth(0.6 * 22 / 14.4, 22)).toBeCloseTo(2.97);
-    expect(boldBondWidth(0.6 * 22 / 14.4, 22) / 22).toBeCloseTo(0.135);
+    expect(boldBondWidth(0.8, 19.2)).toBeCloseTo(2.592);
+    expect(boldBondWidth(0.8, 19.2) / 19.2).toBeCloseTo(0.135);
   });
 
   it.each([0, 0.37, 1.8])("keeps the ibuprofen band convex, uniformly wide, and mitered to ring edges at rotation %s", angle => {

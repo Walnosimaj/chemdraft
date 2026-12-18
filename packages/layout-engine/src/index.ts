@@ -1408,7 +1408,7 @@ interface BondCrossingGap {
   clearancePx: number;
 }
 
-/** Shortest secondary line a double bond may draw before the inset stops shrinking it. Exported
+/** Shortest secondary line for presets that use the fixed double-bond inset. Exported
  *  because the Spin-3D overlay applies the same inset and had its own copy of the number. */
 export const doubleBondMinimumVisibleSegmentPx = 13;
 const crossingIntersectionEpsilon = 0.000001;
@@ -7023,6 +7023,36 @@ function textFragment(key: string, text: string): PageSvgTextFragment {
   return { kind: "text", key, text };
 }
 
+function geometricDoubleBondEndInset(
+  atom: MoleculeAtom,
+  otherAtom: MoleculeAtom,
+  object: MoleculeObject,
+  bond: CoreMoleculeBond,
+  gap: number,
+  secondaryNormal: LayoutPoint
+): number {
+  const atoms = new Map(object.atoms.map(candidate => [candidate.id, candidate]));
+  const bondDx = otherAtom.x - atom.x;
+  const bondDy = otherAtom.y - atom.y;
+  const bondLength = Math.hypot(bondDx, bondDy);
+  let smallestAngle: number | undefined;
+  for (const candidate of object.bonds) {
+    if (candidate.id === bond.id) continue;
+    const neighborId = candidate.fromAtomId === atom.id ? candidate.toAtomId
+      : candidate.toAtomId === atom.id ? candidate.fromAtomId : undefined;
+    const neighbor = neighborId === undefined ? undefined : atoms.get(neighborId);
+    if (!neighbor) continue;
+    const dx = neighbor.x - atom.x;
+    const dy = neighbor.y - atom.y;
+    const length = Math.hypot(dx, dy);
+    if (length === 0 || dx * secondaryNormal.x + dy * secondaryNormal.y <= 0) continue;
+    const cosine = (dx * bondDx + dy * bondDy) / (length * bondLength);
+    const angle = Math.acos(clamp(cosine, -1, 1));
+    smallestAngle = smallestAngle === undefined ? angle : Math.min(smallestAngle, angle);
+  }
+  return smallestAngle === undefined ? 0 : gap / Math.tan(smallestAngle / 2);
+}
+
 /** @internal The lines a bond is drawn with, clipped against its atoms' labels; the renderer's own step. */
 export function bondLineSegments(
   fromAtom: MoleculeAtom,
@@ -7122,14 +7152,35 @@ export function bondLineSegments(
       "left";
 
     const offset = doubleBondSide === "left" ? gap : -gap;
-    const minimumSecondaryLength = Math.min(doubleBondMinimumVisibleSegmentPx, trimmedLength);
-    const inset = Math.min(
-      drawingStyle.doubleBondInsetPx,
-      Math.max(0, (trimmedLength - minimumSecondaryLength) / 2)
-    );
     const flushEnds = doubleBondSecondaryFlushEnds(fromAtom, toAtom, object, bond);
-    const secondaryFromInset = flushEnds.from ? 0 : inset;
-    const secondaryToInset = flushEnds.to ? 0 : inset;
+    let secondaryFromInset: number;
+    let secondaryToInset: number;
+    if (drawingStyle.stylePresetId === Acs1996StylePreset.id || drawingStyle.stylePresetId === RscJournalStylePreset.id) {
+      const secondaryNormal = { x: Math.sign(offset) * normal.x, y: Math.sign(offset) * normal.y };
+      const explicitInset = styleNumberMapValue(object.style.bondDoubleBondInsets, bond.id);
+      secondaryFromInset = flushEnds.from || clearance.from > 0 ? 0 : explicitInset ?? geometricDoubleBondEndInset(
+        fromAtom, toAtom, object, bond, gap, secondaryNormal
+      );
+      secondaryToInset = flushEnds.to || clearance.to > 0 ? 0 : explicitInset ?? geometricDoubleBondEndInset(
+        toAtom, fromAtom, object, bond, gap, secondaryNormal
+      );
+      const minimumSecondaryLength = Math.min(drawingStyle.bondLengthPx * 0.25, trimmedLength);
+      const availableInset = Math.max(0, trimmedLength - minimumSecondaryLength);
+      const totalInset = secondaryFromInset + secondaryToInset;
+      if (totalInset > availableInset) {
+        const scale = totalInset === 0 ? 0 : availableInset / totalInset;
+        secondaryFromInset *= scale;
+        secondaryToInset *= scale;
+      }
+    } else {
+      const minimumSecondaryLength = Math.min(doubleBondMinimumVisibleSegmentPx, trimmedLength);
+      const inset = Math.min(
+        drawingStyle.doubleBondInsetPx,
+        Math.max(0, (trimmedLength - minimumSecondaryLength) / 2)
+      );
+      secondaryFromInset = flushEnds.from ? 0 : inset;
+      secondaryToInset = flushEnds.to ? 0 : inset;
+    }
     return [
       { x1, y1, x2, y2, segment: "primary", doubleBondSide,
         ...(bold ? { boldSide: doubleBondSide === "left" ? "left" as const : "right" as const } : {}) },
