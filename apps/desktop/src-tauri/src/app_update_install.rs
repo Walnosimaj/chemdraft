@@ -30,16 +30,26 @@
 //! On Linux the wrapper answers `check`, `download`, `install` and `download_and_install` itself
 //! (see `linux`), for three reasons found in the plugin's source:
 //!
-//! - Which package is running decides everything: a `.deb` installs with `pkexec dpkg -i`, an
-//!   AppImage replaces the file at `$APPIMAGE`. Any other run (`cargo run`, a binary copied out of a
+//! - Which package is running decides everything: the `.deb` (exactly `/usr/bin/chemdraft`, owned
+//!   by the `chem-draft` package as `dpkg-query -S` reports) installs through pkexec, an AppImage
+//!   replaces the file at `$APPIMAGE`. Any other run (`cargo run`, a binary copied out of a
 //!   package, an RPM, a distro repack) cannot update itself, so every command refuses it before the
 //!   network is touched ([`linux_update_package`]).
 //! - The plugin's `.deb` install (`try_install_with_privileges`, updater.rs:1183) treats every
 //!   `pkexec` failure alike: a cancelled password prompt (exit 126) falls through to a zenity or
 //!   kdialog password box whose text it pipes to `sudo -S`, then to a bare `sudo` that would wait on
-//!   the terminal ChemDraft was started from, and ends in the one error `PackageInstallFailed`.
-//!   ChemDraft runs `pkexec` once, with its terminal agent disabled, and maps its exit status
-//!   ([`pkexec_outcome`]): cancelled is "Update canceled." and nothing else happens.
+//!   the terminal ChemDraft was started from, and ends in the one error `PackageInstallFailed`. It
+//!   also hands root a path in the user's own temp folder, which any process of that user could
+//!   swap while the password prompt is up. ChemDraft runs `pkexec` once, with its terminal agent
+//!   disabled, on its OWN packaged binary ([`crate::app_update_root::pkexec_command`]); that
+//!   administrator side re-reads the package once, re-verifies its signature over its own copy,
+//!   checks it is ChemDraft's package and newer, and installs a root-owned copy
+//!   (`app_update_root.rs`). The exit status maps to one message ([`pkexec_outcome`]): cancelled
+//!   is "Update canceled." and nothing else happens.
+//! - The plugin's AppImage install renames the running image aside and then writes the new one: a
+//!   crash in between leaves no app, and a symlinked `$APPIMAGE` becomes a plain file. ChemDraft
+//!   writes a temporary file beside the real image and renames it over it in one step
+//!   ([`replace_file_atomically`]).
 //! - Every failure reaches the user as one short, specific sentence ([`failure_message`]): the
 //!   plugin's errors are classified natively, where their variants are visible, not by matching
 //!   text in the webview.
@@ -315,18 +325,13 @@ pub(crate) const UNSUPPORTED_RUN_MESSAGE: &str = "This copy of ChemDraft can't u
 /// apps/desktop/src/appUpdates.ts, which shows it as information, not as an error.
 pub(crate) const UPDATE_CANCELED_MESSAGE: &str = "Update canceled.";
 
-/// `pkexec` and `dpkg` by absolute path: `pkexec` resets `PATH` for its program anyway, and a
-/// relative name would let any directory early on the user's `PATH` stand in for the prompt.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const PKEXEC: &str = "/usr/bin/pkexec";
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const DPKG: &str = "/usr/bin/dpkg";
+use crate::app_update_root::{RootRefusal, DEB_PACKAGE_NAME, DPKG_QUERY, PACKAGED_BINARY};
 
 /// Which package the running Linux app is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum UpdatePackage {
-    /// Installed from ChemDraft's `.deb`: updates with `pkexec dpkg -i`.
+    /// Installed from ChemDraft's `.deb`: updates through pkexec and `app_update_root`.
     Deb,
     /// Started from ChemDraft's AppImage: updates by replacing the file at `$APPIMAGE`.
     AppImage,
@@ -337,11 +342,13 @@ pub(crate) enum UpdatePackage {
 }
 
 /// Which package this run is, from the bundle type Tauri's bundler wrote into the binary
-/// (`tauri::utils::platform::bundle_type`), the `APPIMAGE` variable the AppImage runtime sets, and
-/// the running executable.
+/// (`tauri::utils::platform::bundle_type`), the `APPIMAGE` variable the AppImage runtime sets, the
+/// running executable, and the package `dpkg-query -S` says owns it ([`dpkg_owner`]; `None` when
+/// the query failed or was not run).
 ///
-/// - `.deb`: only the binary the package installed (`/usr/bin/<name>`). The same bytes copied out
-///   of the package still say "deb", and must not run `dpkg` over a system install.
+/// - `.deb`: only the binary the package installed, exactly [`PACKAGED_BINARY`], and only while
+///   dpkg says [`DEB_PACKAGE_NAME`] owns it. The same bytes copied elsewhere, renamed, or repacked
+///   into another package still say "deb", and must not install ChemDraft's package over them.
 /// - AppImage: only with an absolute `$APPIMAGE`, the file the plugin replaces. A binary extracted
 ///   from the image still says "AppImage", but without `$APPIMAGE` the plugin would overwrite the
 ///   extracted executable itself.
@@ -352,9 +359,13 @@ pub(crate) fn linux_update_package(
     bundle: Option<BundleType>,
     appimage: Option<&Path>,
     executable: Option<&Path>,
+    deb_owner: Option<&str>,
 ) -> UpdatePackage {
     match bundle {
-        Some(BundleType::Deb) if executable.is_some_and(is_deb_install_location) => {
+        Some(BundleType::Deb)
+            if executable == Some(Path::new(PACKAGED_BINARY))
+                && deb_owner == Some(DEB_PACKAGE_NAME) =>
+        {
             UpdatePackage::Deb
         }
         // `has_root`, not `is_absolute`: the decision is tested on Windows too, where a Unix path
@@ -368,8 +379,34 @@ pub(crate) fn linux_update_package(
     }
 }
 
-fn is_deb_install_location(executable: &Path) -> bool {
-    executable.parent() == Some(Path::new("/usr/bin"))
+/// Whether the `.deb` check needs to ask dpkg who owns the executable at all.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn needs_deb_owner(bundle: Option<&BundleType>, executable: Option<&Path>) -> bool {
+    matches!(bundle, Some(BundleType::Deb)) && executable == Some(Path::new(PACKAGED_BINARY))
+}
+
+/// `dpkg-query -S /usr/bin/chemdraft`, unprivileged, by absolute path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn dpkg_owner_query() -> (&'static str, [&'static str; 2]) {
+    (DPKG_QUERY, ["-S", PACKAGED_BINARY])
+}
+
+/// The one package `dpkg-query -S <path>` names as the owner of `path` (`chem-draft:
+/// /usr/bin/chemdraft`, or with an architecture, `chem-draft:amd64: …`). Several owners, a
+/// diversion line only, or no line for `path` is no answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn dpkg_owner(output: &str, path: &str) -> Option<String> {
+    let suffix = format!(": {path}");
+    let mut owners = output
+        .lines()
+        .filter(|line| !line.starts_with("diversion by "))
+        .filter_map(|line| line.strip_suffix(&suffix));
+    let owner = owners.next()?;
+    if owners.next().is_some() || owner.contains(',') {
+        return None;
+    }
+    let name = owner.split(':').next()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// The updater's name for an architecture (tauri-plugin-updater's `updater_arch`, updater.rs:1414),
@@ -433,6 +470,9 @@ pub(crate) enum UpdateFailure {
     SignatureRejected,
     /// The administrator password prompt was cancelled (`pkexec` exit 126).
     Canceled,
+    /// ChemDraft's administrator side refused the package or could not install it
+    /// (`app_update_root.rs`, one exit code each).
+    Refused(RootRefusal),
     /// No administrator password prompt is possible here: `pkexec` is missing, not executable,
     /// has no polkit agent to ask through, or the user is not authorized (exit 127).
     NoAdminPrompt,
@@ -476,6 +516,7 @@ pub(crate) fn failure_message(failure: &UpdateFailure, version: Option<&str>) ->
              damaged or not from ChemDraft. Nothing was installed."
         ),
         UpdateFailure::Canceled => UPDATE_CANCELED_MESSAGE.to_owned(),
+        UpdateFailure::Refused(refusal) => refusal_message(*refusal, version),
         UpdateFailure::NoAdminPrompt => format!(
             "ChemDraft couldn't ask for the administrator password on this desktop, so {named} \
              wasn't installed. Install the .deb by hand from the releases page: {release}"
@@ -503,10 +544,58 @@ pub(crate) fn failure_message(failure: &UpdateFailure, version: Option<&str>) ->
     }
 }
 
-/// The outcome of `pkexec --disable-internal-agent dpkg -i <package>`: its exit code (`None` when a
-/// signal ended it), or the error from starting it. pkexec(1): 126 means the user dismissed the
+/// The message for a refusal of ChemDraft's administrator side. ([`pkexec_outcome`] already turns
+/// a bad signature and dpkg's own failures into their ordinary failures; they read the same here.)
+fn refusal_message(refusal: RootRefusal, version: Option<&str>) -> String {
+    let named = version.map_or_else(
+        || "the update".to_owned(),
+        |version| format!("ChemDraft {version}"),
+    );
+    let release = release_page_url(version);
+    match refusal {
+        RootRefusal::BadSignature => failure_message(&UpdateFailure::SignatureRejected, version),
+        RootRefusal::NotChemDraftPackage => format!(
+            "{named} wasn't installed: the download isn't ChemDraft's Debian package. Nothing was \
+             installed."
+        ),
+        RootRefusal::NotNewer => format!(
+            "{named} wasn't installed: it isn't newer than the ChemDraft already installed. \
+             Nothing was installed."
+        ),
+        RootRefusal::InstalledVersionUnknown => format!(
+            "{named} wasn't installed: dpkg couldn't say which version of ChemDraft is installed. \
+             Install the .deb by hand from the releases page: {release}"
+        ),
+        RootRefusal::Usage => format!(
+            "{named} couldn't be installed: ChemDraft's installer was started with the wrong \
+             arguments. Nothing was installed."
+        ),
+        RootRefusal::NotAuthorized => format!(
+            "{named} couldn't be installed: ChemDraft's installer runs only as administrator, \
+             through pkexec. Nothing was installed."
+        ),
+        RootRefusal::Unreadable => format!(
+            "{named} couldn't be installed: ChemDraft's installer couldn't read the downloaded \
+             package. Nothing was installed."
+        ),
+        RootRefusal::StagingFailed => format!(
+            "{named} couldn't be installed: ChemDraft's installer couldn't copy the package to \
+             /var/cache. Nothing was installed."
+        ),
+        RootRefusal::DpkgStopped => {
+            failure_message(&UpdateFailure::PackageInstallFailed(None), version)
+        }
+        RootRefusal::DpkgFailed(code) => {
+            failure_message(&UpdateFailure::PackageInstallFailed(Some(code)), version)
+        }
+    }
+}
+
+/// The outcome of [`crate::app_update_root::pkexec_command`]: its exit code (`None` when a signal
+/// ended it), or the error from starting pkexec. pkexec(1): 126 means the user dismissed the
 /// authentication dialog and 127 that authorization could not be obtained (no polkit agent, not
-/// authorized, or an error); otherwise the code is `dpkg`'s own.
+/// authorized, or an error). Otherwise the code is ChemDraft's administrator side's
+/// ([`RootRefusal::from_exit_code`]): its own refusals (64-72), or dpkg's code passed through.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn pkexec_outcome(
     status: Result<Option<i32>, &std::io::Error>,
@@ -515,7 +604,14 @@ pub(crate) fn pkexec_outcome(
         Ok(Some(0)) => Ok(()),
         Ok(Some(126)) => Err(UpdateFailure::Canceled),
         Ok(Some(127)) => Err(UpdateFailure::NoAdminPrompt),
-        Ok(code) => Err(UpdateFailure::PackageInstallFailed(code)),
+        Ok(Some(code)) => Err(match RootRefusal::from_exit_code(code) {
+            Some(RootRefusal::BadSignature) => UpdateFailure::SignatureRejected,
+            Some(RootRefusal::DpkgFailed(code)) => UpdateFailure::PackageInstallFailed(Some(code)),
+            Some(RootRefusal::DpkgStopped) => UpdateFailure::PackageInstallFailed(None),
+            Some(refusal) => UpdateFailure::Refused(refusal),
+            None => UpdateFailure::PackageInstallFailed(Some(code)),
+        }),
+        Ok(None) => Err(UpdateFailure::PackageInstallFailed(None)),
         Err(error)
             if matches!(
                 error.kind(),
@@ -540,6 +636,91 @@ pub(crate) fn appimage_io_failure(error: &std::io::Error, appimage: &Path) -> Up
         }
         _ => UpdateFailure::InstallFailed(error.to_string()),
     }
+}
+
+/// Replaces the AppImage at `appimage` with `bytes` so that, whatever happens, the file is either
+/// the old image or the whole new one:
+///
+/// 1. resolve `appimage` (`$APPIMAGE` may be a symlink: the real file is replaced and the symlink
+///    keeps pointing at it);
+/// 2. write the new bytes to a new file with a random name in the SAME folder (`create_new`, no
+///    symlink followed), give it the old file's permission bits (the executable bit included), and
+///    fsync it;
+/// 3. rename it over the real file, which is atomic within a folder, and fsync the folder.
+///
+/// On any failure before the rename, the temporary file is removed and the original is untouched.
+/// A folder that refuses the write is [`UpdateFailure::FolderNotWritable`]. The running image is
+/// unaffected: it keeps the old file open (the AppImage runtime mounted it), and the next launch
+/// starts the new one. Unix, not Linux only, so its tests run on macOS too.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn replace_file_atomically(appimage: &Path, bytes: &[u8]) -> Result<(), UpdateFailure> {
+    replace_file_with(appimage, bytes, |file, bytes| {
+        std::io::Write::write_all(file, bytes)
+    })
+}
+
+/// [`replace_file_atomically`] with the write step injected, so a test can fail it half way.
+#[cfg(unix)]
+fn replace_file_with(
+    appimage: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), UpdateFailure> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let real = std::fs::canonicalize(appimage).map_err(|error| {
+        UpdateFailure::InstallFailed(format!("couldn't find {} ({error})", appimage.display()))
+    })?;
+    let metadata = std::fs::metadata(&real)
+        .map_err(|error| UpdateFailure::InstallFailed(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(UpdateFailure::InstallFailed(format!(
+            "{} isn't a file",
+            real.display()
+        )));
+    }
+    // The permission bits only: never carry a set-user-ID or set-group-ID bit over.
+    let mode = metadata.permissions().mode() & 0o777;
+    let (Some(folder), Some(name)) = (real.parent(), real.file_name()) else {
+        return Err(UpdateFailure::InstallFailed(format!(
+            "{} has no folder",
+            real.display()
+        )));
+    };
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|error| UpdateFailure::InstallFailed(error.to_string()))?;
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = folder.join(format!(
+        ".{}.chemdraft-update-{suffix}",
+        name.to_string_lossy()
+    ));
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)
+        .map_err(|error| appimage_io_failure(&error, &real))?;
+    let written = (|| {
+        write(&mut file, bytes)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, &real)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(appimage_io_failure(&error, &real));
+    }
+    // The rename is done; making it durable is best effort (some file systems refuse a folder
+    // fsync), and failing here would wrongly report an installed update as not installed.
+    if let Ok(folder) = std::fs::File::open(folder) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
 }
 
 /// A network failure as a phrase: a timeout, a refused or failed connection, an error status, or
@@ -586,6 +767,59 @@ pub(crate) enum DownloadEvent {
     Finished,
 }
 
+// The plugin's reqwest (0.13) is not the app's (0.12), so the error is read here, by its own
+// methods, and the phrase chosen by the shared `network_reason`.
+#[cfg(any(test, target_os = "linux"))]
+macro_rules! network_reason {
+    ($error:expr) => {{
+        let error = $error;
+        network_reason(
+            error.is_timeout(),
+            error.is_connect(),
+            error.status().map(|status| status.to_string()),
+            error.to_string(),
+        )
+    }};
+}
+
+/// Why a Linux check failed, from the plugin's own error. Compiled for tests on every host (the
+/// plugin is a dev-dependency there), so they exercise exactly this code.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn classify_check_error(error: &tauri_plugin_updater::Error) -> UpdateFailure {
+    use tauri_plugin_updater::Error;
+    match error {
+        Error::Reqwest(error) => UpdateFailure::FeedUnreachable(network_reason!(error)),
+        Error::ReleaseNotFound => UpdateFailure::FeedNotFound,
+        Error::Serialization(error) => UpdateFailure::FeedUnreadable(error.to_string()),
+        Error::Semver(error) => UpdateFailure::FeedUnreadable(error.to_string()),
+        Error::TargetNotFound(key) => UpdateFailure::FeedHasNoPackage(vec![key.clone()]),
+        Error::TargetsNotFound(keys) => UpdateFailure::FeedHasNoPackage(keys.clone()),
+        other => UpdateFailure::CheckFailed(other.to_string()),
+    }
+}
+
+/// Why a Linux download failed, from the plugin's own error (its download also verifies the
+/// signature).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn classify_download_error(error: &tauri_plugin_updater::Error) -> UpdateFailure {
+    use tauri_plugin_updater::Error;
+    match error {
+        Error::Minisign(_)
+        | Error::Base64(_)
+        | Error::SignatureUtf8(_)
+        | Error::SignedVersionMismatch { .. }
+        | Error::MissingSignedVersion => UpdateFailure::SignatureRejected,
+        Error::Network(status) => UpdateFailure::DownloadFailed(status.clone()),
+        Error::Reqwest(error) => UpdateFailure::DownloadFailed(network_reason!(error)),
+        other => UpdateFailure::DownloadFailed(other.to_string()),
+    }
+}
+
+/// The two-step refusal `download_and_install` gives a supported run.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const TWO_STEP_MESSAGE: &str =
+    "ChemDraft installs updates in two steps; download first, then install.";
+
 /// The Linux commands. Each refuses an unsupported run before doing anything else, so the native
 /// side never downloads or installs for one, whatever the webview asks.
 #[cfg(target_os = "linux")]
@@ -596,21 +830,45 @@ mod linux {
     };
 
     use tauri::{ipc::Channel, AppHandle, Manager, Resource, ResourceId, Runtime, Webview};
-    use tauri_plugin_updater::{Error, Update};
+    use tauri_plugin_updater::Update;
 
     use super::{
-        check_update, failure_message, linux_feed_key, linux_update_package, pkexec_outcome,
-        UpdateFailure, UpdateMetadata, UpdatePackage, DPKG, PKEXEC,
+        check_update, classify_check_error, classify_download_error, dpkg_owner, dpkg_owner_query,
+        failure_message, linux_feed_key, linux_update_package, needs_deb_owner, pkexec_outcome,
+        replace_file_atomically, UpdateFailure, UpdateMetadata, UpdatePackage, TWO_STEP_MESSAGE,
     };
+    use crate::app_update_root::{pkexec_command, PACKAGED_BINARY, ROOT_PATH};
 
     fn current_package<R: Runtime>(app: &AppHandle<R>) -> UpdatePackage {
+        let bundle = tauri::utils::platform::bundle_type();
         let executable = tauri::utils::platform::current_exe().ok();
         let appimage = app.env().appimage.map(PathBuf::from);
+        let owner = needs_deb_owner(bundle.as_ref(), executable.as_deref())
+            .then(query_deb_owner)
+            .flatten();
         linux_update_package(
-            tauri::utils::platform::bundle_type(),
+            bundle,
             appimage.as_deref(),
             executable.as_deref(),
+            owner.as_deref(),
         )
+    }
+
+    /// Who dpkg says owns `/usr/bin/chemdraft`, asked unprivileged; `None` on any failure.
+    fn query_deb_owner() -> Option<String> {
+        let (program, args) = dpkg_owner_query();
+        let output = Command::new(program)
+            .args(args)
+            .env_clear()
+            .env("PATH", ROOT_PATH)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        dpkg_owner(&String::from_utf8_lossy(&output.stdout), PACKAGED_BINARY)
     }
 
     fn supported_package<R: Runtime>(app: &AppHandle<R>) -> Result<UpdatePackage, String> {
@@ -707,6 +965,10 @@ mod linux {
     /// The plugin's `install`, for verified bytes from [`download`]. Runs off the async runtime: the
     /// password prompt can stay up for as long as the user leaves it. Returns when the install is
     /// done; the webview then saves the session and restarts ChemDraft.
+    ///
+    /// Like the plugin's own `install`, it closes the downloaded bytes only on success. On failure
+    /// they stay in the table for the webview's `Update.close()`, which closes them and then the
+    /// update; closing them here as well would make that close reject and leak the update.
     #[tauri::command]
     pub(crate) async fn install<R: Runtime>(
         webview: Webview<R>,
@@ -734,11 +996,12 @@ mod linux {
                 Some(&version),
             ));
         }
+        let signature = update.signature.clone();
         let appimage = webview.app_handle().env().appimage.map(PathBuf::from);
         let outcome = tauri::async_runtime::spawn_blocking(move || match (package, appimage) {
-            (UpdatePackage::Deb, _) => install_deb(&verified.bytes),
+            (UpdatePackage::Deb, _) => install_deb(&verified.bytes, &signature),
             (UpdatePackage::AppImage, Some(appimage)) => {
-                install_appimage(&update, &verified.bytes, &appimage)
+                replace_file_atomically(&appimage, &verified.bytes)
             }
             _ => Err(UpdateFailure::UnsupportedRun),
         })
@@ -748,63 +1011,33 @@ mod linux {
                 "the install stopped unexpectedly ({error})"
             )))
         });
-        // Free the package (tens of megabytes) whatever happened: a retry starts with a new check.
-        let _ = webview.resources_table().close(bytes_rid);
-        if let Err(failure) = &outcome {
-            eprintln!("ChemDraft {version} install failed: {failure:?}");
+        match outcome {
+            Ok(()) => {
+                // Free the package (tens of megabytes) now that it is installed.
+                let _ = webview.resources_table().close(bytes_rid);
+                Ok(())
+            }
+            Err(failure) => {
+                eprintln!("ChemDraft {version} install failed: {failure:?}");
+                Err(failure_message(&failure, Some(&version)))
+            }
         }
-        outcome.map_err(|failure| failure_message(&failure, Some(&version)))
     }
 
     /// Refused: ChemDraft downloads and installs in two steps, so the session is saved between them
-    /// and the install is always [`install`]'s.
+    /// and the install is always [`install`]'s. An unsupported run gets its own message first, as
+    /// from every other command.
     #[tauri::command]
-    pub(crate) fn download_and_install() -> Result<(), String> {
-        Err("ChemDraft installs updates in two steps; download first, then install.".into())
+    pub(crate) fn download_and_install<R: Runtime>(webview: Webview<R>) -> Result<(), String> {
+        supported_package(webview.app_handle())?;
+        Err(TWO_STEP_MESSAGE.into())
     }
 
-    // The plugin's reqwest (0.13) is not the app's (0.12), so the error is read here, by its own
-    // methods, and the phrase chosen by the shared `network_reason`.
-    macro_rules! network_reason {
-        ($error:expr) => {{
-            let error = $error;
-            super::network_reason(
-                error.is_timeout(),
-                error.is_connect(),
-                error.status().map(|status| status.to_string()),
-                error.to_string(),
-            )
-        }};
-    }
-
-    fn classify_check_error(error: &Error) -> UpdateFailure {
-        match error {
-            Error::Reqwest(error) => UpdateFailure::FeedUnreachable(network_reason!(error)),
-            Error::ReleaseNotFound => UpdateFailure::FeedNotFound,
-            Error::Serialization(error) => UpdateFailure::FeedUnreadable(error.to_string()),
-            Error::Semver(error) => UpdateFailure::FeedUnreadable(error.to_string()),
-            Error::TargetNotFound(key) => UpdateFailure::FeedHasNoPackage(vec![key.clone()]),
-            Error::TargetsNotFound(keys) => UpdateFailure::FeedHasNoPackage(keys.clone()),
-            other => UpdateFailure::CheckFailed(other.to_string()),
-        }
-    }
-
-    fn classify_download_error(error: &Error) -> UpdateFailure {
-        match error {
-            Error::Minisign(_)
-            | Error::Base64(_)
-            | Error::SignatureUtf8(_)
-            | Error::SignedVersionMismatch { .. }
-            | Error::MissingSignedVersion => UpdateFailure::SignatureRejected,
-            Error::Network(status) => UpdateFailure::DownloadFailed(status.clone()),
-            Error::Reqwest(error) => UpdateFailure::DownloadFailed(network_reason!(error)),
-            other => UpdateFailure::DownloadFailed(other.to_string()),
-        }
-    }
-
-    /// `pkexec --disable-internal-agent dpkg -i <package>`, once. No password box of ChemDraft's
-    /// own, no `sudo`, and no terminal prompt: without a polkit agent pkexec exits 127 at once.
-    fn install_deb(bytes: &[u8]) -> Result<(), UpdateFailure> {
+    /// Stage the verified `.deb` in a private folder of the user's, then run ChemDraft's own
+    /// administrator side on it through pkexec, once: no password box of ChemDraft's own, no
+    /// `sudo`, no terminal prompt (without a polkit agent pkexec exits 127 at once). The
+    /// administrator side re-verifies everything itself; this copy is only how the bytes travel.
+    fn install_deb(bytes: &[u8], signature: &str) -> Result<(), UpdateFailure> {
         if !super::is_deb_package(bytes) {
             return Err(UpdateFailure::NotADebPackage);
         }
@@ -815,41 +1048,13 @@ mod linux {
         write_new_file(&package, bytes).map_err(|error| {
             UpdateFailure::InstallFailed(format!("couldn't save the downloaded package ({error})"))
         })?;
-        let status = Command::new(PKEXEC)
-            .arg("--disable-internal-agent")
-            .arg(DPKG)
-            .arg("-i")
-            .arg(&package)
-            // dpkg must never wait on a terminal: a conffile question reads end-of-file and fails.
+        let (program, args) = pkexec_command(&package, signature);
+        let status = Command::new(program)
+            .args(args)
+            // Nothing may wait on a terminal: a dpkg question reads end-of-file and fails.
             .stdin(Stdio::null())
             .status();
         pkexec_outcome(status.as_ref().map(std::process::ExitStatus::code))
-    }
-
-    /// The plugin's AppImage install (rename the running image aside, write the new one, restore the
-    /// old one on failure), after checking that the folder can be written at all.
-    fn install_appimage(
-        update: &Update,
-        bytes: &[u8],
-        appimage: &Path,
-    ) -> Result<(), UpdateFailure> {
-        let folder = appimage.parent().unwrap_or_else(|| Path::new("/"));
-        if !folder_writable(folder) {
-            return Err(UpdateFailure::FolderNotWritable(appimage.to_path_buf()));
-        }
-        update.install(bytes).map_err(|error| match &error {
-            Error::Io(io) => super::appimage_io_failure(io, appimage),
-            other => UpdateFailure::InstallFailed(other.to_string()),
-        })
-    }
-
-    fn folder_writable(folder: &Path) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
-        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
     }
 
     /// A fresh directory only this user can enter, removed with everything in it when dropped.
@@ -1055,12 +1260,27 @@ mod tests {
     const APPIMAGE: &str = "/home/ada/Applications/ChemDraft_1.2.6_amd64.AppImage";
     const MOUNTED_BINARY: &str = "/tmp/.mount_ChemDrXXXXXX/usr/bin/chemdraft";
 
+    /// The decision as `current_package` makes it: dpkg is asked only when `needs_deb_owner`
+    /// says so, and answers `owner`.
+    fn package_owned_by(
+        bundle: Option<BundleType>,
+        appimage: Option<&str>,
+        executable: Option<&str>,
+        owner: Option<&str>,
+    ) -> UpdatePackage {
+        let executable = executable.map(Path::new);
+        let asked = needs_deb_owner(bundle.as_ref(), executable)
+            .then_some(owner)
+            .flatten();
+        linux_update_package(bundle, appimage.map(Path::new), executable, asked)
+    }
+
     fn package(
         bundle: Option<BundleType>,
         appimage: Option<&str>,
         executable: Option<&str>,
     ) -> UpdatePackage {
-        linux_update_package(bundle, appimage.map(Path::new), executable.map(Path::new))
+        package_owned_by(bundle, appimage, executable, Some(DEB_PACKAGE_NAME))
     }
 
     #[test]
@@ -1069,6 +1289,7 @@ mod tests {
             package(Some(BundleType::Deb), None, Some(DEB_BINARY)),
             UpdatePackage::Deb
         );
+        assert_eq!(DEB_BINARY, PACKAGED_BINARY);
         assert_eq!(
             package(
                 Some(BundleType::AppImage),
@@ -1108,6 +1329,14 @@ mod tests {
                 Some("/usr/local/bin/chemdraft"),
             ),
             (Some(BundleType::Deb), None, None),
+            // Another binary in /usr/bin (a renamed copy, or another package's program).
+            (Some(BundleType::Deb), None, Some("/usr/bin/chemdraft-old")),
+            (Some(BundleType::Deb), None, Some("/usr/bin/python3")),
+            (
+                Some(BundleType::Deb),
+                None,
+                Some("/usr/bin/../bin/chemdraft"),
+            ),
             // An AppImage's binary run without $APPIMAGE (extracted by hand), or with a bad one.
             (Some(BundleType::AppImage), None, Some(MOUNTED_BINARY)),
             (
@@ -1126,6 +1355,68 @@ mod tests {
                 package(bundle.clone(), appimage, executable),
                 UpdatePackage::Unsupported,
                 "{bundle:?} {appimage:?} {executable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_deb_must_be_owned_by_chemdrafts_package() {
+        // A repack owned by another package, no owner (copied in by hand), or a failed query.
+        for owner in [
+            Some("chemdraft-repack"),
+            Some("chem-draft-git"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(
+                package_owned_by(Some(BundleType::Deb), None, Some(DEB_BINARY), owner),
+                UpdatePackage::Unsupported,
+                "{owner:?}"
+            );
+        }
+        // dpkg is asked only about the exact packaged binary of a .deb build.
+        assert!(needs_deb_owner(
+            Some(&BundleType::Deb),
+            Some(Path::new(DEB_BINARY))
+        ));
+        assert!(!needs_deb_owner(
+            Some(&BundleType::Deb),
+            Some(Path::new("/opt/chemdraft"))
+        ));
+        assert!(!needs_deb_owner(
+            Some(&BundleType::AppImage),
+            Some(Path::new(DEB_BINARY))
+        ));
+        assert!(!needs_deb_owner(None, Some(Path::new(DEB_BINARY))));
+        assert_eq!(
+            dpkg_owner_query(),
+            ("/usr/bin/dpkg-query", ["-S", "/usr/bin/chemdraft"])
+        );
+    }
+
+    #[test]
+    fn dpkg_ownership_is_read_from_its_query_output() {
+        for (output, owner) in [
+            ("chem-draft: /usr/bin/chemdraft\n", Some("chem-draft")),
+            ("chem-draft:amd64: /usr/bin/chemdraft\n", Some("chem-draft")),
+            (
+                "diversion by other from: /usr/bin/chemdraft\nchem-draft: /usr/bin/chemdraft\n",
+                Some("chem-draft"),
+            ),
+            ("other-app: /usr/bin/chemdraft\n", Some("other-app")),
+            // Two owners, another path only, nothing at all: no answer.
+            ("chem-draft, other-app: /usr/bin/chemdraft\n", None),
+            ("chem-draft: /usr/bin/chemdraft-old\n", None),
+            (
+                "dpkg-query: no path found matching pattern /usr/bin/chemdraft\n",
+                None,
+            ),
+            ("", None),
+        ] {
+            assert_eq!(
+                dpkg_owner(output, PACKAGED_BINARY).as_deref(),
+                owner,
+                "{output:?}"
             );
         }
     }
@@ -1372,6 +1663,308 @@ mod tests {
             serde_json::to_value(DownloadEvent::Finished).unwrap(),
             serde_json::json!({ "event": "Finished" })
         );
+    }
+
+    #[test]
+    fn each_refusal_of_the_administrator_side_has_its_own_message() {
+        let failure = |code| pkexec_outcome(Ok(Some(code))).unwrap_err();
+        let message = |code| failure_message(&failure(code), Some("1.2.6"));
+        assert_eq!(failure(67), UpdateFailure::SignatureRejected);
+        assert_eq!(
+            message(67),
+            "ChemDraft 1.2.6 wasn't installed: the download failed its signature check, so it may \
+             be damaged or not from ChemDraft. Nothing was installed."
+        );
+        assert_eq!(
+            message(68),
+            "ChemDraft 1.2.6 wasn't installed: the download isn't ChemDraft's Debian package. \
+             Nothing was installed."
+        );
+        assert_eq!(
+            message(69),
+            "ChemDraft 1.2.6 wasn't installed: it isn't newer than the ChemDraft already \
+             installed. Nothing was installed."
+        );
+        assert_eq!(
+            message(72),
+            "ChemDraft 1.2.6 wasn't installed: dpkg couldn't say which version of ChemDraft is \
+             installed. Install the .deb by hand from the releases page: \
+             https://github.com/jgassens/ChemDraft/releases/tag/v1.2.6"
+        );
+        assert_eq!(
+            message(64),
+            "ChemDraft 1.2.6 couldn't be installed: ChemDraft's installer was started with the \
+             wrong arguments. Nothing was installed."
+        );
+        assert_eq!(
+            message(65),
+            "ChemDraft 1.2.6 couldn't be installed: ChemDraft's installer runs only as \
+             administrator, through pkexec. Nothing was installed."
+        );
+        assert_eq!(
+            message(66),
+            "ChemDraft 1.2.6 couldn't be installed: ChemDraft's installer couldn't read the \
+             downloaded package. Nothing was installed."
+        );
+        assert_eq!(
+            message(70),
+            "ChemDraft 1.2.6 couldn't be installed: ChemDraft's installer couldn't copy the \
+             package to /var/cache. Nothing was installed."
+        );
+        // dpkg's own failures, and a dpkg that did not finish, read as dpkg failures.
+        assert_eq!(failure(2), UpdateFailure::PackageInstallFailed(Some(2)));
+        assert_eq!(failure(71), UpdateFailure::PackageInstallFailed(None));
+        assert_eq!(
+            message(71),
+            "dpkg couldn't install ChemDraft 1.2.6 (it was stopped). Install the .deb by hand \
+             from the releases page: https://github.com/jgassens/ChemDraft/releases/tag/v1.2.6"
+        );
+        // An unknown code is reported as is.
+        assert_eq!(failure(200), UpdateFailure::PackageInstallFailed(Some(200)));
+        // Every refusal reads the same whichever way it arrives.
+        for code in 64..=72 {
+            let refusal = RootRefusal::from_exit_code(code).unwrap();
+            assert_eq!(
+                failure_message(&UpdateFailure::Refused(refusal), Some("1.2.6")),
+                message(code),
+                "{code}"
+            );
+        }
+    }
+
+    // ---- The shipped classifiers, with the plugin's real `Error` values ------------------------
+
+    #[test]
+    fn check_errors_are_classified_from_the_plugins_own_variants() {
+        use tauri_plugin_updater::Error;
+        let json = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let json_text = json.to_string();
+        let semver = "one.two".parse::<semver::Version>().unwrap_err();
+        let semver_text = semver.to_string();
+        assert_eq!(
+            classify_check_error(&Error::ReleaseNotFound),
+            UpdateFailure::FeedNotFound
+        );
+        assert_eq!(
+            classify_check_error(&Error::Serialization(json)),
+            UpdateFailure::FeedUnreadable(json_text)
+        );
+        assert_eq!(
+            classify_check_error(&Error::Semver(semver)),
+            UpdateFailure::FeedUnreadable(semver_text)
+        );
+        assert_eq!(
+            classify_check_error(&Error::TargetNotFound("linux-x86_64-deb".into())),
+            UpdateFailure::FeedHasNoPackage(vec!["linux-x86_64-deb".into()])
+        );
+        assert_eq!(
+            classify_check_error(&Error::TargetsNotFound(vec![
+                "linux-x86_64-appimage".into(),
+                "linux-x86_64".into()
+            ])),
+            UpdateFailure::FeedHasNoPackage(vec![
+                "linux-x86_64-appimage".into(),
+                "linux-x86_64".into()
+            ])
+        );
+        assert_eq!(
+            classify_check_error(&Error::InsecureTransportProtocol),
+            UpdateFailure::CheckFailed(Error::InsecureTransportProtocol.to_string())
+        );
+        assert_eq!(
+            failure_message(
+                &classify_check_error(&Error::TargetNotFound("linux-x86_64-deb".into())),
+                None
+            ),
+            "Couldn't check for updates: the update feed has no download for this package \
+             (linux-x86_64-deb)."
+        );
+    }
+
+    #[test]
+    fn download_errors_are_classified_from_the_plugins_own_variants() {
+        use tauri_plugin_updater::Error;
+        let minisign = minisign_verify::Signature::decode("not a signature")
+            .err()
+            .unwrap();
+        let base64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode("!!!")
+                .unwrap_err()
+        };
+        for error in [
+            Error::Minisign(minisign),
+            Error::Base64(base64),
+            Error::SignatureUtf8("x".into()),
+            Error::SignedVersionMismatch {
+                signed: "1.2.5".into(),
+                announced: "1.2.6".into(),
+            },
+            Error::MissingSignedVersion,
+        ] {
+            assert_eq!(
+                classify_download_error(&error),
+                UpdateFailure::SignatureRejected,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            classify_download_error(&Error::Network(
+                "Download request failed with status: 404 Not Found".into()
+            )),
+            UpdateFailure::DownloadFailed(
+                "Download request failed with status: 404 Not Found".into()
+            )
+        );
+        let io = Error::Io(std::io::Error::other("disk full"));
+        assert_eq!(
+            classify_download_error(&io),
+            UpdateFailure::DownloadFailed("disk full".into())
+        );
+    }
+
+    #[test]
+    fn download_and_install_is_refused_in_two_steps() {
+        assert_eq!(
+            TWO_STEP_MESSAGE,
+            "ChemDraft installs updates in two steps; download first, then install."
+        );
+    }
+
+    // ---- The AppImage replacement ----------------------------------------------------------
+
+    #[cfg(unix)]
+    fn appimage_folder(name: &str) -> PathBuf {
+        let mut random = [0_u8; 6];
+        getrandom::fill(&mut random).unwrap();
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let folder = std::env::temp_dir().join(format!("chemdraft-appimage-test-{name}-{suffix}"));
+        std::fs::create_dir(&folder).unwrap();
+        // Canonical, so paths compare equal to what the replacement resolves (macOS's /var is a
+        // symlink to /private/var).
+        std::fs::canonicalize(folder).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn entries(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_appimage_is_replaced_whole_and_keeps_its_mode() {
+        let folder = appimage_folder("replace");
+        let appimage = folder.join("ChemDraft.AppImage");
+        std::fs::write(&appimage, b"old image").unwrap();
+        set_mode(&appimage, 0o750);
+        assert_eq!(replace_file_atomically(&appimage, b"new image"), Ok(()));
+        assert_eq!(std::fs::read(&appimage).unwrap(), b"new image");
+        assert_eq!(mode(&appimage), 0o750);
+        // No temporary file is left beside it.
+        assert_eq!(entries(&folder), ["ChemDraft.AppImage"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_appimage_keeps_its_symlink_and_the_target_is_replaced() {
+        let folder = appimage_folder("symlink");
+        let real = folder.join("ChemDraft_1.2.5_amd64.AppImage");
+        let link = folder.join("ChemDraft.AppImage");
+        std::fs::write(&real, b"old image").unwrap();
+        set_mode(&real, 0o755);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(replace_file_atomically(&link, b"new image"), Ok(()));
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        assert_eq!(std::fs::read(&real).unwrap(), b"new image");
+        assert_eq!(mode(&real), 0o755);
+        assert_eq!(
+            entries(&folder),
+            ["ChemDraft.AppImage", "ChemDraft_1.2.5_amd64.AppImage"]
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_says_so_and_leaves_the_appimage_alone() {
+        let folder = appimage_folder("read-only");
+        let appimage = folder.join("ChemDraft.AppImage");
+        std::fs::write(&appimage, b"old image").unwrap();
+        set_mode(&folder, 0o555);
+        let outcome = replace_file_atomically(&appimage, b"new image");
+        set_mode(&folder, 0o755);
+        // Root ignores folder permissions; the check only means something for a user.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                outcome,
+                Err(UpdateFailure::FolderNotWritable(appimage.clone()))
+            );
+            assert_eq!(std::fs::read(&appimage).unwrap(), b"old image");
+            assert_eq!(entries(&folder), ["ChemDraft.AppImage"]);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_half_way_leaves_the_original_byte_for_byte() {
+        let folder = appimage_folder("half-way");
+        let appimage = folder.join("ChemDraft.AppImage");
+        let original: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        std::fs::write(&appimage, &original).unwrap();
+        set_mode(&appimage, 0o755);
+        let outcome = replace_file_with(&appimage, b"new image bytes", |file, bytes| {
+            std::io::Write::write_all(file, &bytes[..4])?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert_eq!(
+            outcome,
+            Err(UpdateFailure::InstallFailed("disk full".into()))
+        );
+        assert_eq!(std::fs::read(&appimage).unwrap(), original);
+        assert_eq!(mode(&appimage), 0o755);
+        assert_eq!(entries(&folder), ["ChemDraft.AppImage"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_appimage_or_a_folder_is_not_replaced() {
+        let folder = appimage_folder("missing");
+        assert!(matches!(
+            replace_file_atomically(&folder.join("gone.AppImage"), b"new"),
+            Err(UpdateFailure::InstallFailed(_))
+        ));
+        assert!(matches!(
+            replace_file_atomically(&folder, b"new"),
+            Err(UpdateFailure::InstallFailed(_))
+        ));
+        assert!(entries(&folder).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

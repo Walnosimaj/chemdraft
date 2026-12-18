@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // These tests exercise update policy and injected flow dependencies without loading native UI.
 vi.mock("./nativePrompt", () => ({ nativePrompt: vi.fn() }));
@@ -543,5 +543,117 @@ describe("runUpdateFlow on Linux", () => {
     expect(await runUpdateFlow("automatic", automatic, LINUX)).toBe("check-failed");
     expect(automatic.message).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+// The plugin's real JS `Update` (@tauri-apps/plugin-updater 2.12.0) over a mocked IPC: `close()`
+// closes the downloaded bytes first, then the update, and stops at the first rejection. So the
+// native side must leave the bytes in its table after a failed install (as the plugin's own install
+// does, and app_update_install.rs's Linux install now does) for the flow's cleanup to free both.
+describe("Linux update resources with the plugin's real Update", () => {
+  type NativeArgs = { rid?: number; bytesRid?: number; updateRid?: number };
+
+  /** The webview's resource table as the native updater keeps it. `install` fails with `failure`
+   *  (or succeeds when it is undefined); `closeBytesOnFailure` is the old native behaviour. */
+  function nativeUpdater(options: { failure?: string; closeBytesOnFailure?: boolean }) {
+    const table = new Map<number, "update" | "bytes">();
+    let next = 1;
+    const handler = (cmd: string, args: unknown) => {
+      const { rid, bytesRid } = (args ?? {}) as NativeArgs;
+      switch (cmd) {
+        case "plugin:updater|check": {
+          const id = next++;
+          table.set(id, "update");
+          return { rid: id, currentVersion: "1.2.5", version: "1.2.6", body: "" };
+        }
+        case "plugin:updater|download": {
+          if (table.get(rid!) !== "update") throw new Error(`no update ${rid}`);
+          const id = next++;
+          table.set(id, "bytes");
+          return id;
+        }
+        case "plugin:updater|install": {
+          if (table.get(bytesRid!) !== "bytes") throw new Error(`no bytes ${bytesRid}`);
+          if (options.failure === undefined) {
+            table.delete(bytesRid!); // closed natively on success only
+            return null;
+          }
+          if (options.closeBytesOnFailure) table.delete(bytesRid!);
+          throw options.failure;
+        }
+        case "plugin:resources|close": {
+          if (!table.delete(rid!)) throw new Error(`resource id ${rid} is invalid`);
+          return null;
+        }
+        default:
+          throw new Error(`unexpected command ${cmd}`);
+      }
+    };
+    return { table, handler };
+  }
+
+  const globals = globalThis as unknown as { window?: unknown };
+
+  beforeEach(() => {
+    globals.window = globalThis;
+  });
+
+  afterEach(async () => {
+    const { clearMocks } = await import("@tauri-apps/api/mocks");
+    clearMocks();
+    delete globals.window;
+  });
+
+  /** One Linux flow with the real `check()`, recording every rejection of `Update.close()`. */
+  async function runWithRealUpdate(native: ReturnType<typeof nativeUpdater>) {
+    const { mockIPC } = await import("@tauri-apps/api/mocks");
+    const { check } = await import("@tauri-apps/plugin-updater");
+    mockIPC(native.handler);
+    const closeRejections: unknown[] = [];
+    const flow = deps({
+      check: vi.fn(async () => {
+        const update = await check();
+        if (!update) return null;
+        const close = update.close.bind(update);
+        update.close = async () => {
+          try {
+            await close();
+          } catch (error) {
+            closeRejections.push(error);
+            throw error;
+          }
+        };
+        return update as unknown as AvailableUpdate;
+      })
+    });
+    const outcome = await runUpdateFlow("manual", flow, LINUX);
+    return { outcome, closeRejections, flow };
+  }
+
+  it("frees the update and its download after every failed install, attempt after attempt", async () => {
+    const native = nativeUpdater({ failure: UPDATE_CANCELED_MESSAGE });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const { outcome, closeRejections, flow } = await runWithRealUpdate(native);
+      expect(outcome).toBe("install-failed");
+      expect(flow.message).toHaveBeenCalledWith(UPDATE_CANCELED_MESSAGE, expect.objectContaining({ kind: "info" }));
+      expect(closeRejections).toEqual([]);
+      expect([...native.table.keys()]).toEqual([]);
+    }
+  });
+
+  it("frees the update after a successful install, whose download the native side already closed", async () => {
+    const native = nativeUpdater({});
+    const { outcome, closeRejections } = await runWithRealUpdate(native);
+    expect(outcome).toBe("restarting");
+    expect(closeRejections).toEqual([]);
+    expect([...native.table.keys()]).toEqual([]);
+  });
+
+  it("would leak the update if the native side closed the download after a failure (the old behaviour)", async () => {
+    const native = nativeUpdater({ failure: UPDATE_CANCELED_MESSAGE, closeBytesOnFailure: true });
+    const { outcome, closeRejections } = await runWithRealUpdate(native);
+    expect(outcome).toBe("install-failed");
+    expect(closeRejections).toHaveLength(1);
+    expect([...native.table.values()]).toEqual(["update"]);
   });
 });

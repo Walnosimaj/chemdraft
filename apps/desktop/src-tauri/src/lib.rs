@@ -1,5 +1,7 @@
 mod app_handoff;
 mod app_update_install;
+/// The administrator side of the Linux `.deb` update; `main.rs` calls it before the app starts.
+pub mod app_update_root;
 #[cfg(target_os = "linux")]
 mod appimage_dialogs;
 #[cfg(target_os = "linux")]

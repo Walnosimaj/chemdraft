@@ -83,8 +83,8 @@
     "file": "app_update_install.rs",
     "name": "download_and_install",
     "async": false,
-    "generics": "",
-    "parameters": "",
+    "generics": "<R: Runtime>",
+    "parameters": "webview: Webview<R>",
     "returnType": "Result<(), String>"
   },
   {

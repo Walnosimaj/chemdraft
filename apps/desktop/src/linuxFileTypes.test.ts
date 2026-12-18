@@ -36,6 +36,7 @@ function config(filename: string): TauriConfig {
 const linux = config("tauri.linux.conf.json");
 const debFiles = linux.bundle?.linux?.deb?.files ?? {};
 const MIME_PACKAGE_DESTINATION = "/usr/share/mime/packages/chemdraft.xml";
+const POLKIT_POLICY_DESTINATION = "/usr/share/polkit-1/actions/org.chemdraft.update.policy";
 
 function mimePackage(): Document {
   const source = debFiles[MIME_PACKAGE_DESTINATION];
@@ -65,10 +66,33 @@ describe("Linux file types", () => {
     ]);
   });
 
-  it("installs the shared-mime-info package with the .deb, from a file in the repo", () => {
-    expect(Object.keys(debFiles)).toEqual([MIME_PACKAGE_DESTINATION]);
-    const source = resolve(SRC_TAURI, debFiles[MIME_PACKAGE_DESTINATION]!);
-    expect(existsSync(source)).toBe(true);
+  it("installs the shared-mime-info package and the update's polkit action with the .deb, from files in the repo", () => {
+    expect(Object.keys(debFiles)).toEqual([MIME_PACKAGE_DESTINATION, POLKIT_POLICY_DESTINATION]);
+    for (const destination of [MIME_PACKAGE_DESTINATION, POLKIT_POLICY_DESTINATION]) {
+      expect(existsSync(resolve(SRC_TAURI, debFiles[destination]!))).toBe(true);
+    }
+  });
+
+  it("asks for the password to update with ChemDraft's own polkit action, for its packaged binary only", () => {
+    const source = debFiles[POLKIT_POLICY_DESTINATION];
+    if (!source) throw new Error(`tauri.linux.conf.json does not install ${POLKIT_POLICY_DESTINATION}`);
+    const doc = new DOMParser().parseFromString(readFileSync(resolve(SRC_TAURI, source), "utf8"), "application/xml");
+    expect(doc.getElementsByTagName("parsererror")).toHaveLength(0);
+    expect(doc.documentElement.localName).toBe("policyconfig");
+    const actions = Array.from(doc.getElementsByTagName("action"));
+    expect(actions.map(action => action.getAttribute("id"))).toEqual(["org.chemdraft.update"]);
+    const action = actions[0]!;
+    const text = (name: string) => action.getElementsByTagName(name)[0]?.textContent?.trim();
+    expect(text("message")).toBe("ChemDraft needs your password to install the update.");
+    // An administrator's password every time, never a cached or implicit yes.
+    expect([text("allow_any"), text("allow_inactive"), text("allow_active")]).toEqual(["auth_admin", "auth_admin", "auth_admin"]);
+    const annotations = Object.fromEntries(
+      Array.from(action.getElementsByTagName("annotate")).map(annotate => [annotate.getAttribute("key"), annotate.textContent?.trim()])
+    );
+    expect(annotations).toEqual({
+      "org.freedesktop.policykit.exec.path": "/usr/bin/chemdraft",
+      "org.freedesktop.policykit.exec.argv1": "--chemdraft-install-update"
+    });
   });
 
   it("defines a glob for every extension and every type the .desktop file lists", () => {

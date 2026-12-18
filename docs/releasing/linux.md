@@ -275,35 +275,105 @@ as Windows (`TAURI_SIGNING_PRIVATE_KEY`; the public key in `tauri.linux.conf.jso
 
 **Which package updates.** Tauri's bundler writes the package type into the binary, and ChemDraft
 reads it natively (`linux_update_package` in `apps/desktop/src-tauri/src/app_update_install.rs`). On
-Linux ChemDraft answers all four of the updater plugin's commands itself, and each refuses a run that
-is neither package before doing anything else:
+Linux ChemDraft answers all four of the updater plugin's commands itself (`download_and_install`
+included), and each refuses a run that is neither package before doing anything else:
 
 | Run | Update |
 | --- | --- |
-| `.deb` (binary at `/usr/bin/`) | reads `linux-x86_64-deb`, downloads and verifies it, then runs `pkexec dpkg -i` on it; the system asks for the administrator password |
-| AppImage (`$APPIMAGE` set) | reads `linux-x86_64-appimage`, downloads and verifies it, then replaces the file at `$APPIMAGE` (the old one is restored if writing fails) |
-| anything else: `cargo run`, `./run-app --dev`, a binary copied out of a package, an RPM or distro repack | File > Check for Updates… says to get new versions from the releases page (`https://github.com/jgassens/ChemDraft/releases`); nothing is ever checked or downloaded, and the native side refuses too |
+| `.deb`: the running binary is exactly `/usr/bin/chemdraft` **and** `dpkg-query -S /usr/bin/chemdraft` (run unprivileged, by absolute path) names the package `chem-draft` | reads `linux-x86_64-deb`, downloads and verifies it, then installs it through pkexec and ChemDraft's own administrator side (below); the system asks for the administrator password |
+| AppImage (`$APPIMAGE` set to an absolute path) | reads `linux-x86_64-appimage`, downloads and verifies it, then replaces the file at `$APPIMAGE` in one atomic rename (below) |
+| anything else: `cargo run`, `./run-app --dev`, a binary copied or renamed out of a package, a repack owned by another package, an RPM, a failed `dpkg-query` | File > Check for Updates… says to get new versions from the releases page (`https://github.com/jgassens/ChemDraft/releases`); nothing is ever checked or downloaded, and the native side refuses too |
+
+`chem-draft` is the `.deb`'s control `Package:` name: Tauri's deb bundler writes the product name
+in kebab case (`DEB_PACKAGE_NAME` in `apps/desktop/src-tauri/src/app_update_root.rs`).
+
+**The `.deb` install, and why root re-verifies.** The plugin's download checks the signature, but
+the package then sits in a folder the user owns, and any process running as that user could swap
+it while the password prompt is open, or start the same privileged command with a package of its
+own. So root never trusts the path. The app stages the verified bytes in a private folder under
+`$TMPDIR` and runs, once:
+
+```text
+/usr/bin/pkexec --disable-internal-agent /usr/bin/chemdraft --chemdraft-install-update <staged .deb> <base64 minisign signature from the feed>
+```
+
+`main.rs` hands that argument to `app_update_root.rs` before any Tauri, GTK or webview code runs
+(on Linux only; elsewhere the flag means nothing). As root, that side:
+
+1. refuses unless the arguments are exactly the flag, an absolute path and a base64 signature, and
+   unless it is root started by pkexec (effective uid 0, `PKEXEC_UID` set);
+2. opens the staged file without following a final symlink (and non-blocking, so a planted FIFO
+   cannot hang it), requires a regular file of at most 1 GiB, and reads it into memory once;
+3. verifies the minisign signature over **those in-memory bytes** against the updater public key
+   compiled into the binary (`UPDATER_PUBLIC_KEY`, kept equal to `tauri.linux.conf.json` and
+   `tauri.windows.conf.json` by a Rust test);
+4. reads the control file from the same bytes and requires `Package: chem-draft`, and a `Version:`
+   strictly newer than the installed one (`/usr/bin/dpkg-query -W -f='${Version}' chem-draft`,
+   compared with `/usr/bin/dpkg --compare-versions <new> gt <installed>`): an older signed release is
+   never installed, and the same version never reinstalled;
+5. writes the bytes into a fresh root-owned 0700 folder (`mkdtemp` of
+   `/var/cache/chemdraft-update-XXXXXX`) and runs `/usr/bin/dpkg -i` on that copy, with stdin closed
+   and only `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
+   `DEBIAN_FRONTEND=noninteractive` in its environment; the folder is removed afterwards.
+
+The password prompt is the `org.chemdraft.update` polkit action
+(`apps/desktop/src-tauri/linux/org.chemdraft.update.policy`, installed by the `.deb` as
+`/usr/share/polkit-1/actions/org.chemdraft.update.policy`): "ChemDraft needs your password to
+install the update.", `auth_admin` for every session kind, for `/usr/bin/chemdraft` with first
+argument `--chemdraft-install-update`. ChemDraft never falls back to a password box of its own, to
+`sudo` or to a terminal.
+
+**The AppImage install.** `$APPIMAGE` is resolved first, so when it is a symlink the real file is
+replaced and the symlink keeps pointing at it. The new bytes go to a new file with a random name in
+the same folder (created exclusively, no symlink followed), which gets the old file's permission
+bits (the executable bit included), is fsynced, and is renamed over the real file in one step; the
+folder is then fsynced. On any failure before the rename the temporary file is removed and the
+original is left byte for byte as it was, so a crash never leaves the app missing or half written.
+The running copy keeps the old image open; the restart starts the new one.
 
 After a successful install the app does not exit by itself (unlike Windows): ChemDraft saves the
 document session again and restarts into the new version (`relaunch_app`). If the save fails it does
-not restart, and says to save, quit and reopen.
+not restart, and says to save, quit and reopen. After a failed install the downloaded package stays
+in memory until the webview releases the update, which frees both.
 
-**Failure messages.** Each is one sentence; the detail goes to the log.
+**Failure messages.** Each is one sentence; the detail goes to the log. `<version>` is the update's
+version, and "the releases page" links to `…/releases/tag/v<version>`.
 
 | Failure | Message |
 | --- | --- |
-| password prompt cancelled (pkexec exit 126) | "Update canceled." `dpkg` never ran; ChemDraft keeps running |
-| no `pkexec`, no polkit agent, not authorized (exit 127) | ChemDraft couldn't ask for the administrator password on this desktop; install the `.deb` by hand from the release page |
-| `dpkg` failed | dpkg couldn't install the version (with its exit code); install the `.deb` by hand |
-| AppImage folder not writable (no permission, read-only file system) | "ChemDraft couldn't replace <path>: the folder isn't writable. Download <version> from the releases page: …/releases/tag/v<version>" |
-| signature check failed | the download failed its signature check; nothing was installed |
+| password prompt cancelled (pkexec exit 126) | "Update canceled." Nothing ran as root; ChemDraft keeps running |
+| no `pkexec`, no polkit agent, not authorized (pkexec exit 127) | "ChemDraft couldn't ask for the administrator password on this desktop, so ChemDraft <version> wasn't installed. Install the .deb by hand from the releases page: …" |
+| signature check failed, on download or as root (exit 67) | "ChemDraft <version> wasn't installed: the download failed its signature check, so it may be damaged or not from ChemDraft. Nothing was installed." |
+| signed, but not the `chem-draft` Debian package (exit 68) | "ChemDraft <version> wasn't installed: the download isn't ChemDraft's Debian package. Nothing was installed." |
+| not newer than the installed version (exit 69) | "ChemDraft <version> wasn't installed: it isn't newer than the ChemDraft already installed. Nothing was installed." |
+| installed version unreadable (exit 72) | "ChemDraft <version> wasn't installed: dpkg couldn't say which version of ChemDraft is installed. Install the .deb by hand from the releases page: …" |
+| wrong arguments (exit 64) | "ChemDraft <version> couldn't be installed: ChemDraft's installer was started with the wrong arguments. Nothing was installed." |
+| not root through pkexec (exit 65) | "ChemDraft <version> couldn't be installed: ChemDraft's installer runs only as administrator, through pkexec. Nothing was installed." |
+| staged package missing, not a regular file, a symlink or over 1 GiB (exit 66) | "ChemDraft <version> couldn't be installed: ChemDraft's installer couldn't read the downloaded package. Nothing was installed." |
+| root-owned copy failed (exit 70) | "ChemDraft <version> couldn't be installed: ChemDraft's installer couldn't copy the package to /var/cache. Nothing was installed." |
+| `dpkg -i` failed (its own exit code, 1-63, passed through) or did not finish (exit 71) | "dpkg couldn't install ChemDraft <version> (it exited with code N / it was stopped). Install the .deb by hand from the releases page: …" |
+| the download is not a Debian package (checked before pkexec) | "ChemDraft <version> wasn't installed: the download isn't a Debian package." |
+| AppImage folder not writable (no permission, read-only file system) | "ChemDraft couldn't replace <path>: the folder isn't writable. Download <version> from the releases page: …" (`<path>` is the real file, after any symlink) |
 | no network, timeout, 404 on the feed, malformed feed, no key for this package | "Couldn't check for updates: <reason>." |
+| download failed | "Couldn't download ChemDraft <version>: <reason>. Nothing was installed." |
+| `download_and_install` called on a supported run | "ChemDraft installs updates in two steps; download first, then install." |
+
+The exit codes 64-72 are the administrator side's own (`RootRefusal` in `app_update_root.rs`);
+none is 0 or one of pkexec's.
 
 **Not supported:** RPM packages, distro repacks, ARM builds (their key is not in the feed, so the
 check says the feed has no download for this package), delta updates, and any AppImage update
-mechanism other than replacing the file (`.zsync`, AppImageUpdate). ChemDraft never falls back to a
-password box of its own or to `sudo`: the plugin's own `.deb` install does both, so ChemDraft
-installs the `.deb` itself with one `pkexec` call, with pkexec's terminal agent disabled.
+mechanism other than replacing the file (`.zsync`, AppImageUpdate).
+
+**Checked only on Linux.** The unit tests run every decision on macOS and Windows too (argument
+parsing, the signature, control and version checks over real signed fixture packages, the exit
+codes and messages, the pkexec and dpkg command lines, the AppImage replacement in temporary
+folders). What needs an Ubuntu machine with the `.deb` installed: that the polkit prompt shows the
+ChemDraft message; cancel gives "Update canceled."; a real update installs and restarts; a
+`pkexec /usr/bin/chemdraft --chemdraft-install-update` with a tampered, unsigned, older or
+same-version package is refused with the matching message and exit code; `dpkg-query -S
+/usr/bin/chemdraft` names `chem-draft`; and an AppImage updates in place, through a symlink and
+not in a read-only folder.
 
 **What the release job must provide.** The packages are renamed, repacked and (for the `.deb`)
 rebuilt after Tauri bundles them, so a `.sig` from the bundler would not match the published bytes.

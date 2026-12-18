@@ -16,7 +16,8 @@ import { nativePrompt } from "./nativePrompt";
  * is hidden, before reporting the error, so a failed install never leaves ChemDraft without a window.
  *
  * Linux reads `latest-linux.json` and updates only the two packages it can replace: the `.deb`
- * (`pkexec dpkg -i`, after the administrator password) and the AppImage (the file at `$APPIMAGE`).
+ * (after the administrator password, ChemDraft's own binary re-verifies the package as root and runs
+ * `dpkg -i`) and the AppImage (the file at `$APPIMAGE`, replaced in one atomic rename).
  * Which package is running is known only natively (src-tauri/src/app_update_install.rs). Any other
  * run (`cargo run`, a copied binary, an RPM) is refused by the native `check` itself, before the
  * updater is built or the network touched, with `LINUX_UNSUPPORTED_UPDATE_MESSAGE`; this flow shows

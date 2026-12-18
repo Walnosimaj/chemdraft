@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- The password prompt for ChemDraft's .deb update: pkexec runs ChemDraft's own binary as the
+     administrator-side installer (src/app_update_root.rs), which verifies the package itself. -->
+<policyconfig>
+  <vendor>ChemDraft</vendor>
+  <vendor_url>https://github.com/jgassens/ChemDraft</vendor_url>
+  <action id="org.chemdraft.update">
+    <description>Install a ChemDraft update</description>
+    <message>ChemDraft needs your password to install the update.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/chemdraft</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--chemdraft-install-update</annotate>
+  </action>
+</policyconfig>

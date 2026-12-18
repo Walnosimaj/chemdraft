@@ -27,7 +27,8 @@
     "linux": {
       "deb": {
         "files": {
-          "/usr/share/mime/packages/chemdraft.xml": "linux/chemdraft-mime.xml"
+          "/usr/share/mime/packages/chemdraft.xml": "linux/chemdraft-mime.xml",
+          "/usr/share/polkit-1/actions/org.chemdraft.update.policy": "linux/org.chemdraft.update.policy"
         }
       }
     }
