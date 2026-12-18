@@ -1,9 +1,10 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import * as shared from "./updater-signature.mjs";
 import * as windows from "./windows-updater.mjs";
@@ -103,16 +104,51 @@ describe("shared updater signature verifier", () => {
     expect(() => main(["--platform", "linux"])).toThrow(/Usage/);
   });
 
-  it("accepts an actual Tauri CLI signature made with a password-protected ephemeral key", (context) => {
+  it("verifies from the command line when run through a symlinked path, never exiting 0 unchecked", () => {
+    const root = tempRoot();
+    const linked = join(root, "linked-release");
+    symlinkSync(fileURLToPath(new URL(".", import.meta.url)), linked, "dir");
+    const file = join(root, "ChemDraft_1.2.6_amd64.deb");
+    writeFileSync(file, "bytes");
+    writeFileSync(`${file}.sig`, minisignKey().signFile(Buffer.from("bytes")));
+    const result = spawnSync(process.execPath, [join(linked, "updater-signature.mjs"), "--platform", "linux", file], { encoding: "utf8" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/updater-signature: .*key ID mismatch/);
+  });
+
+  function tauriCli(context: { skip: (note?: string) => void }): string | undefined {
     const desktopRequire = createRequire(new URL("../../apps/desktop/package.json", import.meta.url));
-    let cli: string;
     try {
-      cli = desktopRequire.resolve("@tauri-apps/cli/tauri.js");
+      return desktopRequire.resolve("@tauri-apps/cli/tauri.js");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
       context.skip("Tauri CLI is not installed/resolvable from the desktop package.");
-      return;
+      return undefined;
     }
+  }
+
+  it("accepts an actual Tauri CLI signature made with an empty-password ephemeral key, as in production", (context) => {
+    const cli = tauriCli(context);
+    if (!cli) return;
+    const root = tempRoot();
+    const key = join(root, "test.key");
+    const deb = join(root, "ChemDraft_1.2.6_amd64.deb");
+    // The production key has an empty password; --ci with no --password writes one like it.
+    const generated = spawnSync(process.execPath, [cli, "signer", "generate", "--ci", "--write-keys", key]);
+    expect(generated.status).toBe(0);
+    writeFileSync(deb, "deb bytes");
+    // As linux-build.yml signs: the password secret is unset, so the environment carries an empty string.
+    const signed = spawnSync(process.execPath, [cli, "signer", "sign", deb], {
+      env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, "utf8").trim(), TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }
+    });
+    expect(signed.status).toBe(0);
+    expect(() => verifyUpdaterSignature(readFileSync(deb), readFileSync(`${deb}.sig`, "utf8"),
+      readFileSync(`${key}.pub`, "utf8"))).not.toThrow();
+  });
+
+  it("accepts an actual Tauri CLI signature made with a password-protected ephemeral key", (context) => {
+    const cli = tauriCli(context);
+    if (!cli) return;
     const root = tempRoot();
     const key = join(root, "test.key");
     const appImage = join(root, "ChemDraft_1.2.6_amd64.AppImage");

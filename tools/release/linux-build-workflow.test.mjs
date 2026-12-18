@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
@@ -67,9 +68,11 @@ test("each package is signed after its last change, and every signature is verif
   const build = read(".github/workflows/linux-build.yml");
   const at = indexer(build, "linux-build.yml");
   const order = [
+    at("- name: Refuse or prepare the updater test feed"),
+    // Before the long build, so a test-feed build that cannot be signed fails early.
+    at("- name: Check updater signing availability"),
     at("pnpm --filter @chemdraft/desktop build --bundles deb,appimage"),
     at("- name: Verify stable bundle identity"),
-    at("- name: Check updater signing availability"),
     at("- name: Sign the .deb for the Tauri updater"),
     at("- name: Repack AppImage"),
     at('mv ../repacked.AppImage "$image"'),
@@ -117,7 +120,8 @@ test("the signing key reaches only the steps that check or use it, and a missing
   assert.match(build, /secrets:\n\s+TAURI_SIGNING_PRIVATE_KEY:\n\s+required: false\n\s+TAURI_SIGNING_PRIVATE_KEY_PASSWORD:\n\s+required: false/);
   const check = stepOf(build, "Check updater signing availability");
   assert.match(check, /echo 'updater=true' >> "\$GITHUB_OUTPUT"/);
-  assert.match(check, /::warning::TAURI_SIGNING_PRIVATE_KEY is missing\. Skipping updater \.sig files and latest-linux\.json; neither package can be published as an update\./);
+  assert.match(check, /reason='TAURI_SIGNING_PRIVATE_KEY is missing\.'/);
+  assert.match(check, /echo "::warning::\$reason Skipping updater \.sig files and latest-linux\.json; neither package can be published as an update\."/);
   assert.match(stepOf(build, "Record and stage the final packages"), /if \[ "\$UPDATER" = true \]; then cp "\$DEB\.sig" "\$APPIMAGE\.sig" release-assets\/; fi/);
 });
 
@@ -125,7 +129,8 @@ test("no signature made before the repack can be uploaded", () => {
   const build = read(".github/workflows/linux-build.yml");
   const desktop = read("scripts/desktop-tauri.mjs");
   const bundleBuild = stepOf(build, "Build stable .deb and AppImage");
-  assert.match(bundleBuild, /CHEMDRAFT_SKIP_UPDATER_SIGNING: '1'/);
+  // desktop-tauri.mjs reads CHEMDRAFT_SKIP_UPDATER_SIGNING only on Windows; on Linux it would be dead.
+  assert.doesNotMatch(build, /CHEMDRAFT_SKIP_UPDATER_SIGNING/);
   assert.doesNotMatch(bundleBuild, /TAURI_SIGNING|secrets\./);
   // The wrapper turns bundle-time updater artifacts off for every Linux build (tested in desktop-tauri.test.ts).
   assert.match(desktop, /linuxUpdaterArtifactsArgs\(process\.platform, args\[0\]\)/);
@@ -195,4 +200,193 @@ test("an unsigned build stages no .sig or feed, and the pre-upload check refuses
   result = run();
   assert.notEqual(result.status, 0);
   assert.match(result.stdout, /::error::release-assets must hold exactly/);
+});
+
+// Runs the "Check updater signing availability" script; returns its exit status, output and GITHUB_OUTPUT.
+function runSigningCheck(t, env) {
+  const script = scriptOf(stepOf(read(".github/workflows/linux-build.yml"), "Check updater signing availability"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-signing-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "out");
+  writeFileSync(output, "");
+  const result = spawnSync("bash", ["-c", script], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, TAURI_SIGNING_PRIVATE_KEY: "key", WORKFLOW_REF: "refs/tags/v1.2.6", BUILD_REF: "v1.2.6", TEST_FEED_URL: "", GITHUB_OUTPUT: output, ...env }
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, output: readFileSync(output, "utf8") };
+}
+
+test("the signing check takes the key, both refs and the test feed, and nothing else secret", () => {
+  const check = stepOf(read(".github/workflows/linux-build.yml"), "Check updater signing availability");
+  assert.match(check, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY \}\}/);
+  assert.match(check, /WORKFLOW_REF: \$\{\{ github\.ref \}\}/);
+  assert.match(check, /BUILD_REF: \$\{\{ inputs\.ref \}\}/);
+  assert.match(check, /TEST_FEED_URL: \$\{\{ inputs\.updater_test_feed_url \}\}/);
+  assert.doesNotMatch(check, /PRIVATE_KEY_PASSWORD/);
+});
+
+test("the production key signs only a build dispatched from a tag that builds a tag", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  // A release tag, a test tag, and the refs/tags/ form of the build ref all sign.
+  for (const env of [{}, { WORKFLOW_REF: "refs/tags/linux-test-1", BUILD_REF: "linux-test-1" }, { BUILD_REF: "refs/tags/v1.2.6" }]) {
+    const result = runSigningCheck(t, env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.output, "updater=true\n");
+  }
+  // A branch or pull-request dispatch never signs, whatever it builds.
+  for (const ref of ["refs/heads/main", "refs/heads/feature", "refs/pull/12/merge"]) {
+    const result = runSigningCheck(t, { WORKFLOW_REF: ref });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.output, "");
+    assert.ok(result.stdout.includes(`::warning::The workflow ref ${ref} is not a tag, and the production key signs only builds dispatched from a tag. Skipping updater .sig files`));
+  }
+  // A commit build never signs, even from a tag.
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  let result = runSigningCheck(t, { BUILD_REF: sha });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.output, "");
+  assert.ok(result.stdout.includes(`::warning::The build ref ${sha} is a commit, not a tag, and the production key signs only tagged source.`));
+  // No key (or only whitespace): a warning, no signing.
+  for (const key of ["", " \n\t"]) {
+    result = runSigningCheck(t, { TAURI_SIGNING_PRIVATE_KEY: key });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.output, "");
+    assert.match(result.stdout, /::warning::TAURI_SIGNING_PRIVATE_KEY is missing\. Skipping updater \.sig files and latest-linux\.json; neither package can be published as an update\./);
+  }
+});
+
+test("a test-feed build that cannot be signed fails instead of passing unsigned", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const feed = { TEST_FEED_URL: "https://example.test/latest-linux.json", WORKFLOW_REF: "refs/tags/linux-test-1", BUILD_REF: "linux-test-1" };
+  let result = runSigningCheck(t, feed);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.output, "updater=true\n");
+  for (const env of [{ TAURI_SIGNING_PRIVATE_KEY: "" }, { WORKFLOW_REF: "refs/heads/feature" }, { BUILD_REF: "0123456789abcdef0123456789abcdef01234567" }]) {
+    result = runSigningCheck(t, { ...feed, ...env });
+    assert.notEqual(result.status, 0);
+    assert.equal(result.output, "");
+    assert.match(result.stdout, /::error::A test-feed build must be signed, and this one cannot be: /);
+  }
+  // The pre-upload check refuses an unsigned test build too.
+  const verify = scriptOf(stepOf(read(".github/workflows/linux-build.yml"), "Verify updater signatures over the bytes being uploaded"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-verify-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "release-assets"));
+  const deb = "ChemDraft_1.2.6_amd64.deb";
+  const appImage = "ChemDraft_1.2.6_amd64.AppImage";
+  for (const name of [deb, appImage]) writeFileSync(join(root, "release-assets", name), name);
+  result = spawnSync("bash", ["-c", verify], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, UPDATER: "", TEST_FEED_CONFIG: "/tmp/feed.json", VERSION: "1.2.6", DEB_NAME: deb, APPIMAGE_NAME: appImage, GITHUB_OUTPUT: join(root, "out") }
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /::error::A test-feed build must be signed\./);
+});
+
+test("a test-feed build uploads under its own artifact name, never linux-release-<arch>", () => {
+  const build = read(".github/workflows/linux-build.yml");
+  const upload = build.slice(build.indexOf("      - name: Upload release artifacts\n"));
+  assert.match(upload, /\n {10}name: \$\{\{ inputs\.updater_test_feed_url != '' && 'linux-test-feed' \|\| 'linux-release' \}\}-\$\{\{ matrix\.arch \}\}\n/);
+  assert.equal(build.match(/upload-artifact@/g).length, 1);
+});
+
+test("no workflow but linux-build.yml passes or mentions updater_test_feed_url", () => {
+  const dir = new URL("../../.github/workflows/", import.meta.url);
+  const files = [];
+  const walk = (url) => {
+    for (const entry of readdirSync(url, { withFileTypes: true })) {
+      if (entry.isDirectory()) walk(new URL(`${entry.name}/`, url));
+      else if (/\.ya?ml$/.test(entry.name)) files.push(new URL(entry.name, url));
+    }
+  };
+  walk(dir);
+  assert.ok(files.some((url) => url.pathname.endsWith("/linux-release.yml")));
+  assert.ok(files.some((url) => url.pathname.endsWith("/linux-container-smoke.yml")));
+  for (const url of files) {
+    if (url.pathname.endsWith("/.github/workflows/linux-build.yml")) continue;
+    assert.doesNotMatch(readFileSync(url, "utf8"), /updater_test_feed_url|test.feed/i, `${url.pathname} must not pass a test feed`);
+  }
+});
+
+const releaseStepOf = (name) => stepOf(read(".github/workflows/linux-release.yml"), name);
+
+test("the Linux release passes the signing key by name and gates the upload on verified signatures", () => {
+  const release = read(".github/workflows/linux-release.yml");
+  assert.doesNotMatch(release, /secrets: inherit/);
+  const build = release.split("\n  build:\n")[1].split(/\n {2}\S/)[0];
+  assert.match(build, /uses: \.\/\.github\/workflows\/linux-build\.yml\n/);
+  assert.match(build, /\n {4}secrets:\n {6}TAURI_SIGNING_PRIVATE_KEY: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY \}\}\n {6}TAURI_SIGNING_PRIVATE_KEY_PASSWORD: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD \}\}\n/);
+  // The override is a named, opt-in dispatch input, as in windows-release.yml.
+  const dispatch = release.split("\n  workflow_dispatch:\n")[1].split("\npermissions:")[0];
+  assert.match(dispatch, /\n {6}allow_unsigned_upload:\n {8}description: [^\n]*dry runs only[^\n]*\n {8}required: false\n {8}type: boolean\n {8}default: false\n/);
+  const upload = release.split("\n  upload:\n")[1];
+  const at = indexer(upload, "linux-release.yml upload job");
+  const order = [
+    at("- name: Require verified updater signatures before release upload"),
+    at("uses: actions/download-artifact@"),
+    at("- name: Verify updater signatures over the bytes being uploaded"),
+    at("- name: Upload only to an existing draft release"),
+    at('gh release upload "$RELEASE_TAG" release-assets/*')
+  ];
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.match(upload, /pattern: linux-release-\*\n/);
+  const gate = releaseStepOf("Require verified updater signatures before release upload");
+  assert.match(gate, /UPDATER_SIGNED: \$\{\{ needs\.build\.outputs\.updater_signed \}\}/);
+  assert.match(gate, /ALLOW_UNSIGNED_UPLOAD: \$\{\{ inputs\.allow_unsigned_upload \}\}/);
+  const verify = releaseStepOf("Verify updater signatures over the bytes being uploaded");
+  assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux "release-assets\/\$DEB" "release-assets\/\$APPIMAGE"/);
+  assert.match(verify, /verifyLinuxUpdateAssets\(\{ assets: 'release-assets', version: process\.env\.VERSION \}\)/);
+});
+
+test("the release upload gate refuses unsigned packages unless the override is set", { skip: process.platform === "win32" && "needs bash" }, () => {
+  const gate = scriptOf(releaseStepOf("Require verified updater signatures before release upload"));
+  const run = (env) => spawnSync("bash", ["-c", gate], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  let result = run({ UPDATER_SIGNED: "true", ALLOW_UNSIGNED_UPLOAD: "false" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  for (const signed of ["false", ""]) {
+    result = run({ UPDATER_SIGNED: signed, ALLOW_UNSIGNED_UPLOAD: "false" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /::error::Refusing release upload: the Linux updater signatures were not verified\./);
+    result = run({ UPDATER_SIGNED: signed, ALLOW_UNSIGNED_UPLOAD: "true" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /::warning::UNSIGNED RELEASE UPLOAD OVERRIDE/);
+  }
+});
+
+test("the release re-verification refuses missing or stray signatures before any key check", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const verify = scriptOf(releaseStepOf("Verify updater signatures over the bytes being uploaded"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-release-verify-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const assets = join(root, "release-assets");
+  mkdirSync(assets);
+  // The step runs from the checkout root: give it the real tools/release scripts.
+  symlinkSync(fileURLToPath(new URL("../../tools", import.meta.url)), join(root, "tools"), "dir");
+  const deb = "ChemDraft_1.2.6_amd64.deb";
+  const appImage = "ChemDraft_1.2.6_amd64.AppImage";
+  for (const name of [deb, appImage]) writeFileSync(join(assets, name), name);
+  const run = (signed) => spawnSync("bash", ["-c", verify], {
+    cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, UPDATER_SIGNED: signed, VERSION: "1.2.6", DEB: deb, APPIMAGE: appImage }
+  });
+  // Unsigned override: nothing to verify, and nothing may claim to be signed.
+  assert.equal(run("false").status, 0);
+  writeFileSync(join(assets, `${deb}.sig`), "stray");
+  let result = run("false");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /::error::An unsigned build carries updater signatures or a feed\./);
+  // Signed: both .sig files must be there before the key check runs.
+  result = run("true");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /::error::release-assets must hold exactly/);
+  // Both present but not real signatures: updater-signature.mjs refuses them.
+  writeFileSync(join(assets, `${appImage}.sig`), "stray");
+  result = run("true");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /updater-signature: [^\n]*amd64\.deb: Invalid Minisign base64 encoding\./);
+  // The feed check resolves release-assets.mjs from the checkout root and fails closed without a feed.
+  const feedCheck = verify.split("\n").find((line) => line.startsWith("node --input-type=module -e "));
+  rmSync(join(assets, `${deb}.sig`));
+  rmSync(join(assets, `${appImage}.sig`));
+  result = spawnSync("bash", ["-c", feedCheck], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, VERSION: "1.2.6" } });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /latest-linux\.json is missing\./);
 });

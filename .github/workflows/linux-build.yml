@@ -10,7 +10,12 @@ name: Linux package build
 #   gh workflow run linux-build.yml --ref <test-tag> -f ref=<test-tag> -f updater_test_feed_url=https://…
 #
 # The job refuses the test feed for a release tag v<version>, for main, for a bare commit, and for any
-# build that uploads to a release, so a shipped build only ever reads latest-linux.json on main.
+# build that uploads to a release, so a shipped build only ever reads latest-linux.json on main. A test
+# feed build must be signed, so it fails without the signing key, and its artifact is linux-test-feed-<arch>,
+# never linux-release-<arch>.
+#
+# The production signing key signs only a build whose workflow ref (--ref) and source ref (-f ref=) are
+# both tags. A branch or commit dispatch builds unsigned packages, with a warning.
 
 on:
   workflow_call:
@@ -147,6 +152,35 @@ jobs:
           echo "::warning::TEST BUILD: the updater reads $TEST_FEED_URL. Never publish these packages."
           echo "config=$config" >> "$GITHUB_OUTPUT"
 
+      # Signing secrets are step-scoped: no setup, cache, build or artifact step receives them. This step
+      # signs nothing; it decides before the long build whether signing happens, so a test-feed build that
+      # cannot be signed fails early. The production key signs only when the workflow ref and the source ref are both tags: a
+      # branch or commit dispatch runs workflow code and source that no tag fixes.
+      - name: Check updater signing availability
+        id: signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          WORKFLOW_REF: ${{ github.ref }}
+          BUILD_REF: ${{ inputs.ref }}
+          TEST_FEED_URL: ${{ inputs.updater_test_feed_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY//[[:space:]]/}" ]; then
+            reason='TAURI_SIGNING_PRIVATE_KEY is missing.'
+          elif [[ "$WORKFLOW_REF" != refs/tags/* ]]; then
+            reason="The workflow ref $WORKFLOW_REF is not a tag, and the production key signs only builds dispatched from a tag."
+          elif [[ "$BUILD_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            reason="The build ref $BUILD_REF is a commit, not a tag, and the production key signs only tagged source."
+          else
+            echo 'updater=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$TEST_FEED_URL" ]; then
+            echo "::error::A test-feed build must be signed, and this one cannot be: $reason Dispatch it with --ref <test-tag> -f ref=<test-tag> while TAURI_SIGNING_PRIVATE_KEY is set."
+            exit 1
+          fi
+          echo "::warning::$reason Skipping updater .sig files and latest-linux.json; neither package can be published as an update."
+
       # rust-toolchain.toml is the single source of truth, as in the CI jobs.
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -239,8 +273,7 @@ jobs:
         env:
           CHEMDRAFT_STABLE_BUILD: '1'
           # No updater signing at bundle time: the AppImage changes after this (repack). scripts/desktop-tauri.mjs
-          # turns createUpdaterArtifacts off for every Linux build; the signing key is not in this step.
-          CHEMDRAFT_SKIP_UPDATER_SIGNING: '1'
+          # turns createUpdaterArtifacts off for every Linux build, and the signing key is not in this step.
           TEST_FEED_CONFIG: ${{ steps.test-feed.outputs.config }}
           # GitHub runners have no FUSE; linuxdeploy (itself an AppImage) must extract to run.
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -313,19 +346,6 @@ jobs:
           echo "appimage=$appimage" >> "$GITHUB_OUTPUT"
           echo "deb-name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
           echo "appimage-name=$(basename "$appimage")" >> "$GITHUB_OUTPUT"
-
-      # Signing secrets are step-scoped: no setup, cache, build or artifact step receives them.
-      - name: Check updater signing availability
-        id: signing
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -n "${TAURI_SIGNING_PRIVATE_KEY//[[:space:]]/}" ]; then
-            echo 'updater=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::TAURI_SIGNING_PRIVATE_KEY is missing. Skipping updater .sig files and latest-linux.json; neither package can be published as an update.'
-          fi
 
       # The .deb is final as Tauri wrote it. Sign it now; nothing may change it after this point.
       - name: Sign the .deb for the Tauri updater
@@ -513,6 +533,8 @@ jobs:
           [ "${packages[*]-}" = "release-assets/$DEB_NAME release-assets/$APPIMAGE_NAME" ] \
             || { echo "::error::release-assets must hold exactly $DEB_NAME and $APPIMAGE_NAME: ${packages[*]-}"; exit 1; }
           if [ "$UPDATER" != true ]; then
+            # Defense in depth: the signing check already fails a test-feed build it cannot sign.
+            [ -z "$TEST_FEED_CONFIG" ] || { echo '::error::A test-feed build must be signed.'; exit 1; }
             [ "${#sigs[@]}" = 0 ] && [ ! -e release-assets/latest-linux.json ] \
               || { echo '::error::Unsigned build staged updater signatures or a feed.'; exit 1; }
             echo '::warning::No updater signatures: these packages cannot be published as an update.'
@@ -530,9 +552,10 @@ jobs:
             --feed release-assets/latest-linux.json --assets release-assets
           echo 'signed=true' >> "$GITHUB_OUTPUT"
 
+      # A test-feed build gets its own artifact name, so no release or smoke job can pick it up as a release.
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linux-release-${{ matrix.arch }}
+          name: ${{ inputs.updater_test_feed_url != '' && 'linux-test-feed' || 'linux-release' }}-${{ matrix.arch }}
           path: release-assets/*
           if-no-files-found: error

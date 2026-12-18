@@ -73,7 +73,8 @@ for (const extra of ["ChemDraft_1.2.2_aarch64.dmg", "ChemDraft_1.2.3_x64.dmg", "
 }
 
 for (const extra of ["other.deb", "OTHER.APPIMAGE", "ChemDraft_1.2.2_amd64.deb", "ChemDraft_1.2.2_amd64.AppImage.build.json",
-  "ChemDraft_1.2.2-beta_amd64.deb", "ChemDraft_1.2.3_amd64.deb", "ChemDraft_1.2.3_amd64.AppImage", "ChemDraft_1.2.3_amd64.deb.build.json"]) {
+  "ChemDraft_1.2.2-beta_amd64.deb", "ChemDraft_1.2.3-beta_amd64.deb", "ChemDraft_1.2.3-beta_amd64.AppImage", "ChemDraft_1.2.3-beta_amd64.deb.build.json",
+  "ChemDraft_1.2.3-beta_amd64.deb.sig", "ChemDraft_1.2.3-beta_amd64.AppImage.sig", "ChemDraft_1.2.3_x86_64.rpm", "ChemDraft-1.2.3-1.x86_64.rpm"]) {
   test(`unexpected Linux file ${extra} is refused with or without the beta packages`, (t) => {
     for (const withLinux of [false, true]) {
       const args = releaseFixture(t, { withLinux });
@@ -429,7 +430,8 @@ test("Linux records the smoke-tested packages before staging and checks the dest
     assert.ok(packageBuild.includes(`"$${variable}.build.json"`));
   }
   const jobs = [...workflow.matchAll(/^  ([\w-]+):\n([\s\S]*?)(?=^  [\w-]+:\n|$(?![\s\S]))/gm)];
-  assert.match(packageBuild, /uses: actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name: linux-release-\$\{\{ matrix\.arch \}\}\n\s+path: release-assets\/\*/);
+  // A release build's artifact is linux-release-<arch>; a test-feed build's has its own name.
+  assert.match(packageBuild, /uses: actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name: \$\{\{ inputs\.updater_test_feed_url != '' && 'linux-test-feed' \|\| 'linux-release' \}\}-\$\{\{ matrix\.arch \}\}\n\s+path: release-assets\/\*/);
   assert.match(packageBuild, /arch: amd64/);
   const smokeJobs = jobs.filter(([, , body]) => body.includes("uses: ./.github/workflows/linux-package-smoke"));
   assert.ok(smokeJobs.length > 0);
@@ -501,3 +503,72 @@ test("CI runs on pull requests and on main and release/** pushes, and only other
   assert.equal(evaluate(cancel[1], "refs/heads/release/1.2.4"), false);
   assert.equal(evaluate(cancel[1], "refs/heads/feature/x"), true);
 });
+
+// The Linux updater set the signed build uploads: a .sig per package and latest-linux.json.
+function addLinuxUpdater(assets, { skip = [], feed = (value) => value } = {}) {
+  const platforms = {};
+  for (const [name, platform] of [[deb, "linux-x86_64-deb"], [appImage, "linux-x86_64-appimage"]]) {
+    const signature = updaterSignature(readFileSync(join(assets, name)), name);
+    if (!skip.includes(`${name}.sig`)) writeFileSync(join(assets, `${name}.sig`), `${signature}\n`);
+    platforms[platform] = { url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/${name}`, signature };
+  }
+  if (!skip.includes("latest-linux.json")) {
+    writeFileSync(join(assets, "latest-linux.json"), JSON.stringify(feed({ version, pub_date: "2026-12-18T00:00:00.000Z", platforms })));
+  }
+  writeReleaseChecksums(assets);
+}
+
+test("the signed Linux updater set (.sig files and latest-linux.json) is accepted in both modes", (t) => {
+  const args = releaseFixture(t);
+  addLinuxUpdater(args.assets);
+  assert.deepEqual(check(args), { complete: true, commit, builds: buildNames });
+  assert.deepEqual(check({ ...args, allowIncomplete: true }), { complete: true, commit, builds: buildNames });
+});
+
+for (const name of [`${deb}.sig`, `${appImage}.sig`, "latest-linux.json"]) {
+  test(`a Linux updater set without ${name} is refused in both modes`, (t) => {
+    const args = releaseFixture(t);
+    addLinuxUpdater(args.assets, { skip: [name] });
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, allowIncomplete }), ({ message }) =>
+        message.includes("Linux updater files are incomplete") && message.includes(`missing ${name}`));
+    }
+  });
+}
+
+test("Linux updater signatures without the Linux packages are refused", (t) => {
+  const args = releaseFixture(t);
+  addLinuxUpdater(args.assets);
+  for (const name of [deb, appImage]) {
+    unlinkSync(join(args.assets, name));
+    unlinkSync(join(args.assets, `${name}.build.json`));
+  }
+  writeReleaseChecksums(args.assets);
+  assert.throws(() => check({ ...args, allowIncomplete: true }), /amd64\.deb: missing release file/);
+});
+
+test("a Linux .sig that does not verify over the package bytes is refused", (t) => {
+  const args = releaseFixture(t);
+  addLinuxUpdater(args.assets);
+  const other = updaterSignature(Buffer.from("other bytes"), deb);
+  writeFileSync(join(args.assets, `${deb}.sig`), `${other}\n`);
+  const feed = JSON.parse(readFileSync(join(args.assets, "latest-linux.json"), "utf8"));
+  feed.platforms["linux-x86_64-deb"].signature = other;
+  writeFileSync(join(args.assets, "latest-linux.json"), JSON.stringify(feed));
+  writeReleaseChecksums(args.assets);
+  assert.throws(() => check(args), new RegExp(`${deb.replaceAll(".", "\\.")}\\.sig: Updater signature verification failed`));
+});
+
+for (const [label, edit, pattern] of [
+  ["a wrong version", (feed) => ({ ...feed, version: "1.2.2" }), /latest-linux\.json: version: expected 1\.2\.3, found 1\.2\.2/],
+  ["an RPM platform", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-rpm": feed.platforms["linux-x86_64-deb"] } }), /latest-linux\.json: platforms: expected linux-x86_64-appimage, linux-x86_64-deb, found /],
+  ["a missing AppImage platform", (feed) => ({ ...feed, platforms: { "linux-x86_64-deb": feed.platforms["linux-x86_64-deb"] } }), /latest-linux\.json: platforms: expected/],
+  ["a beta URL", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-deb": { ...feed.platforms["linux-x86_64-deb"], url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/ChemDraft_${version}-beta_amd64.deb` } } }), /platforms\.linux-x86_64-deb\.url: expected/],
+  ["a signature that is not the .sig file's", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-appimage": { ...feed.platforms["linux-x86_64-appimage"], signature: feed.platforms["linux-x86_64-deb"].signature } } }), /platforms\.linux-x86_64-appimage\.signature: expected/]
+]) {
+  test(`latest-linux.json with ${label} is refused`, (t) => {
+    const args = releaseFixture(t);
+    addLinuxUpdater(args.assets, { feed: edit });
+    for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, allowIncomplete }), pattern);
+  });
+}

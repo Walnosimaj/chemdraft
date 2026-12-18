@@ -9,7 +9,7 @@
 //
 // Verifies each `<file>.sig` over the bytes of `<file>` and exits non-zero on the first failure.
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -109,7 +109,15 @@ export function main(args, { log = console.log } = {}) {
   for (const file of verifyUpdaterFiles(files, key)) log(`Updater signature verified: ${file}`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Compare real paths: run through a symlinked path, a plain comparison would skip main() and exit 0
+// without verifying anything.
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+
+if (isMainModule()) {
   try {
     main(process.argv.slice(2));
   } catch (error) {

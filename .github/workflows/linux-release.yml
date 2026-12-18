@@ -2,12 +2,14 @@ name: Linux release
 
 # Builds the Linux packages for a release from the same tag as the macOS DMG and the Windows
 # installer: a .deb (Ubuntu, Linux Mint, Debian, Pop!_OS, elementary OS, …) and an AppImage.
-# The Linux build is the beta of that version, "<version>β": ChemDraft_<version>-beta_amd64.deb
-# (package Version <version>~beta) and ChemDraft_<version>-beta_amd64.AppImage. The release tag
-# stays v<version>, shared with macOS and Windows.
-# Dispatch it with the same inputs as windows-release.yml:
+# The files are Tauri's own, ChemDraft_<version>_amd64.deb and ChemDraft_<version>_amd64.AppImage, each
+# with an updater .sig, plus latest-linux.json. The release tag is v<version>, shared with macOS and
+# Windows. Dispatch it from the release tag with the same inputs as windows-release.yml:
 #
 #   gh workflow run linux-release.yml --ref v1.2.0 -f ref=v1.2.0 -f upload_to_release=v1.2.0
+#
+# The upload refuses packages without verified updater signatures unless allow_unsigned_upload is set,
+# which is for dry runs only.
 #
 # Built on Ubuntu 22.04 on purpose: a binary links against the glibc and WebKitGTK of the host it is
 # built on, so the oldest supported base sets the floor. 22.04 covers Ubuntu 22.04+, Linux Mint 21+
@@ -30,6 +32,11 @@ on:
         description: Optional existing DRAFT release tag (v<app version>)
         required: false
         type: string
+      allow_unsigned_upload:
+        description: Allow uploading packages without verified updater signatures (dry runs only)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -46,6 +53,11 @@ jobs:
     with:
       ref: ${{ inputs.ref }}
       upload_to_release: ${{ inputs.upload_to_release }}
+    # Only the updater signing key, by name. linux-build.yml signs only when the workflow ref and the
+    # build ref are both tags.
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
   smoke:
     needs: build
@@ -150,11 +162,49 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Require verified updater signatures before release upload
+        env:
+          UPDATER_SIGNED: ${{ needs.build.outputs.updater_signed }}
+          ALLOW_UNSIGNED_UPLOAD: ${{ inputs.allow_unsigned_upload }}
+        run: |
+          set -euo pipefail
+          if [ "$UPDATER_SIGNED" != true ]; then
+            if [ "$ALLOW_UNSIGNED_UPLOAD" != true ]; then
+              echo '::error::Refusing release upload: the Linux updater signatures were not verified. Use allow_unsigned_upload only for an explicit unsigned dry run.'
+              exit 1
+            fi
+            echo '::warning::UNSIGNED RELEASE UPLOAD OVERRIDE: the Linux packages have no verified updater signatures. They must not be published as an update.'
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: linux-release-*
           merge-multiple: true
           path: release-assets
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          token: ''
+      # Over the downloaded bytes, against the checked-in public key: each .sig, then latest-linux.json
+      # (version, the two platform keys, the release URLs, and each signature equal to its .sig file).
+      - name: Verify updater signatures over the bytes being uploaded
+        env:
+          UPDATER_SIGNED: ${{ needs.build.outputs.updater_signed }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DEB: ${{ needs.build.outputs.deb }}
+          APPIMAGE: ${{ needs.build.outputs.appimage }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sigs=(release-assets/*.sig)
+          if [ "$UPDATER_SIGNED" != true ]; then
+            [ "${#sigs[@]}" = 0 ] && [ ! -e release-assets/latest-linux.json ] \
+              || { echo '::error::An unsigned build carries updater signatures or a feed.'; exit 1; }
+            exit 0
+          fi
+          [ "${#sigs[@]}" = 2 ] && [ -f "release-assets/$DEB.sig" ] && [ -f "release-assets/$APPIMAGE.sig" ] \
+            || { echo "::error::release-assets must hold exactly $DEB.sig and $APPIMAGE.sig: ${sigs[*]-}"; exit 1; }
+          node tools/release/updater-signature.mjs --platform linux "release-assets/$DEB" "release-assets/$APPIMAGE"
+          node --input-type=module -e "import { verifyLinuxUpdateAssets } from './tools/release/release-assets.mjs'; if (!verifyLinuxUpdateAssets({ assets: 'release-assets', version: process.env.VERSION })) throw new Error('latest-linux.json is missing.');"
       - name: Upload only to an existing draft release
         env:
           GH_TOKEN: ${{ github.token }}

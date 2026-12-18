@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { artifactDigest, BUILD_TARGETS, buildFileName, COMMIT_PATTERN, LINUX_BUILD_TARGET } from "./record-build.mjs";
+import { loadLinuxUpdaterPublicKey } from "./updater-signature.mjs";
 import { loadUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignature, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
 
 export { writeReleaseChecksums } from "./release-checksums.mjs";
@@ -52,6 +53,57 @@ export function verifyWindowsUpdateAssets({ assets, version, allowIncomplete = f
   }
 }
 
+// The Linux updater set: a .sig per package and one feed with exactly these two platform keys.
+export const LINUX_UPDATE_FEED = "latest-linux.json";
+const LINUX_PLATFORM_KEYS = [["amd64.deb", "linux-x86_64-deb"], ["amd64.AppImage", "linux-x86_64-appimage"]];
+
+export function linuxUpdateFiles(version) {
+  return LINUX_PLATFORM_KEYS.map(([suffix, platform]) => {
+    const name = buildFileName(version, LINUX_BUILD_TARGET, suffix);
+    return { package: name, signature: `${name}.sig`, platform };
+  });
+}
+
+/**
+ * Linux stays optional, but its updater set is all or nothing: both .sig files and latest-linux.json,
+ * each signature valid over its package and equal to the feed's. Returns whether the set is present.
+ */
+export function verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey } = {}) {
+  const present = new Set(readdirSync(assets));
+  const files = linuxUpdateFiles(version);
+  const names = [...files.map(({ signature }) => signature), LINUX_UPDATE_FEED];
+  if (!names.some((name) => present.has(name))) return false;
+  const missing = names.filter((name) => !present.has(name));
+  if (missing.length) throw new Error(`Linux updater files are incomplete: missing ${missing.join(", ")}. Upload both .sig files and ${LINUX_UPDATE_FEED} together, or none of them.`);
+  const read = (name, encoding) => {
+    try { return readFileSync(join(assets, name), encoding); }
+    catch (error) { throw new Error(`${name}: ${error.code === "ENOENT" ? "missing release file" : error.message}`); }
+  };
+  let feed;
+  try { feed = JSON.parse(read(LINUX_UPDATE_FEED, "utf8")); }
+  catch (error) { throw new Error(error.message.startsWith(`${LINUX_UPDATE_FEED}:`) ? error.message : `${LINUX_UPDATE_FEED}: ${error.message}`); }
+  if (feed?.version !== version) throw new Error(`${LINUX_UPDATE_FEED}: version: expected ${version}, found ${feed?.version}`);
+  const platforms = feed.platforms;
+  const keys = platforms && typeof platforms === "object" && !Array.isArray(platforms) ? Object.keys(platforms).sort() : [];
+  const expectedKeys = files.map(({ platform }) => platform).sort();
+  if (JSON.stringify(keys) !== JSON.stringify(expectedKeys)) {
+    throw new Error(`${LINUX_UPDATE_FEED}: platforms: expected ${expectedKeys.join(", ")}, found ${keys.join(", ") || JSON.stringify(platforms)}`);
+  }
+  const publicKey = updaterPublicKey ?? loadLinuxUpdaterPublicKey();
+  for (const { package: name, signature: signatureName, platform } of files) {
+    const signature = read(signatureName, "utf8").trim();
+    const entry = platforms[platform];
+    const expectedUrl = `${RELEASE_DOWNLOAD_BASE}/v${version}/${encodeURIComponent(name)}`;
+    if (entry?.url !== expectedUrl) throw new Error(`${LINUX_UPDATE_FEED}: platforms.${platform}.url: expected ${expectedUrl}, found ${JSON.stringify(entry?.url)}`);
+    if (entry?.signature !== signature) {
+      throw new Error(`${LINUX_UPDATE_FEED}: platforms.${platform}.signature: expected ${JSON.stringify(signature)} from ${signatureName}, found ${JSON.stringify(entry?.signature)}`);
+    }
+    try { verifyUpdaterSignature(read(name), signature, publicKey); }
+    catch (error) { throw new Error(`${signatureName}: ${error.message}`); }
+  }
+  return true;
+}
+
 export function expectedReleaseCommit({ commit, tag, rootDir }, { run = spawnSync } = {}) {
   if (commit !== undefined && !COMMIT_PATTERN.test(commit)) throw new Error("Expected --commit to be a full 40-character SHA");
   if (!tag && !commit) throw new Error("Expected --commit or a release --tag; an expected commit is mandatory");
@@ -93,20 +145,22 @@ export function verifyBuildAssets({ assets, version, expectedCommit, allowIncomp
     allowed.add(signature);
     allowed.add(feed);
   }
+  for (const { signature } of linuxUpdateFiles(version)) allowed.add(signature);
+  allowed.add(LINUX_UPDATE_FEED);
   const errors = [];
-  // Feeds, checksums and notes are allowed; unexpected packages/signatures/records are not.
+  // Feeds, checksums and notes are allowed; unexpected packages/signatures/records are not (an RPM never is).
   const present = new Set(readdirSync(assets));
   const isPresent = ({ name }) => present.has(name) || present.has(`${name}.build.json`);
   const hasLinuxAssets = builds.some((build) => build.target === LINUX_BUILD_TARGET && isPresent(build));
   for (const name of present) {
-    if (/\.(?:dmg|exe|deb|appimage|build\.json|sig|msi|zip|pkg|tar\.gz)$/i.test(name) && !allowed.has(name)) errors.push(`Unexpected release build: ${name}`);
+    if (/\.(?:dmg|exe|deb|appimage|build\.json|sig|msi|zip|pkg|rpm|tar\.gz)$/i.test(name) && !allowed.has(name)) errors.push(`Unexpected release build: ${name}`);
   }
   let commonCommit;
   let commonBuild;
   const checked = [];
   for (const build of builds) {
     const { target, name } = build;
-    // The optional Linux beta set must be complete once any package or record appears.
+    // The optional Linux set must be complete once any package or record appears.
     if (target === LINUX_BUILD_TARGET ? !hasLinuxAssets : allowIncomplete && !isPresent(build)) continue;
     const file = join(assets, name);
     const recordName = `${name}.build.json`;
@@ -133,6 +187,8 @@ export function verifyBuildAssets({ assets, version, expectedCommit, allowIncomp
     } catch (error) { errors.push(`${name}: ${error.code === "ENOENT" ? "missing release file" : error.message}`); }
   }
   if (errors.length) throw new Error(errors.join("\n"));
+  // In both modes: a partial or unverified Linux updater set fails closed.
+  verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey });
   if (!allowIncomplete) verifyWindowsUpdateAssets({ assets, version }, { updaterPublicKey });
   return checked;
 }
