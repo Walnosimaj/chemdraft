@@ -361,3 +361,11 @@ and the final download URLs.
   `LD_LIBRARY_PATH=$PWD/apps/desktop/src-tauri/resources/opsin/jre/lib/server APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true pnpm --filter @chemdraft/desktop build --bundles deb,appimage`.
   The `LD_LIBRARY_PATH` lets linuxdeploy find `libjvm.so` for the bundled OPSIN runtime. Apply the
   repack step in `linux-build.yml` before launching the AppImage.
+
+## File types
+
+The `.deb` registers `.chemdraft` (`application/x-chemdraft`), `.cdxml` (`chemical/x-cdxml`) and
+`.cdx` (`chemical/x-cdx`): it installs `apps/desktop/src-tauri/linux/chemdraft-mime.xml` as
+`/usr/share/mime/packages/chemdraft.xml`, and dpkg's shared-mime-info trigger updates the MIME
+database on install and removal. The AppImage registers nothing by itself; its file types appear
+only through an integration tool such as AppImageLauncher or appimaged.

@@ -1,5 +1,37 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": ["chemdraft"],
+        "name": "ChemDraft Document",
+        "description": "ChemDraft CDXML document",
+        "mimeType": "application/x-chemdraft",
+        "role": "Editor"
+      },
+      {
+        "ext": ["cdxml"],
+        "name": "CDXML Document",
+        "description": "Chemical Markup Language document",
+        "mimeType": "chemical/x-cdxml",
+        "role": "Editor"
+      },
+      {
+        "ext": ["cdx"],
+        "name": "CDX Document",
+        "description": "Binary chemical drawing document",
+        "mimeType": "chemical/x-cdx",
+        "role": "Editor"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/chemdraft.xml": "linux/chemdraft-mime.xml"
+        }
+      }
+    }
+  },
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU5MkUwNjVEQTNDRjA3NzcKUldSM0I4K2pYUVl1V1g1MjJGa1NNTmZMUWFrTDRaMkM3STZyREZvN1ZCbWR2ZkQ4VGVPbEZCN1QK",
