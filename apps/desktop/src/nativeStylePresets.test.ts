@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Acs1996StylePreset, NativeStylePresets, createEmptyDocument, applyPatches,
+import { Acs1996StylePreset, ChemDraftSyntheticStylePreset, NativeStylePresets, RscJournalStylePreset,
+  createDocumentHistory, createEmptyDocument, applyPatches, stylePresetToObjectStyle, undo,
   type CompatibilityWarning, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule } from "@chemdraft/document-workflow-core";
 import { moleculeLayoutLabelBoxes } from "@chemdraft/layout-engine";
@@ -9,7 +10,8 @@ import { pluginItemsForNativeMenu } from "./plugins/nativePluginMenu";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { buildGallerySections } from "./toolbars/CustomizeMainToolbar/galleryModel";
 import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
-import { normalizeCommittedDocument } from "./documentWorkflow";
+import { applyMoleculeBaseStylePatch, normalizeCommittedDocument } from "./documentWorkflow";
+import { recordHistoryEntry } from "./documentHistoryBudget";
 
 function markedPresetFixture() {
   const document = createEmptyDocument();
@@ -118,6 +120,38 @@ describe("native style presets through commit normalization", () => {
     }]);
     expect(normalizeCommittedDocument(applyPatches(before, patch.patches))).toEqual(before);
   });
+});
+
+describe("whole-molecule double-bond inset workflow", () => {
+  it.each([Acs1996StylePreset, RscJournalStylePreset, ChemDraftSyntheticStylePreset])(
+    "writes the molecule-level inset for $id in one undo entry",
+    preset => {
+      const document = createEmptyDocument();
+      const molecule = createSmilesMolecule(document, { x: 200, y: 100 }, {
+        atoms: [
+          { element: "C", x: 0, y: 0, charge: 0 },
+          { element: "C", x: 1, y: 0, charge: 0 },
+          { element: "C", x: 2, y: 0, charge: 0 }
+        ],
+        bonds: [
+          { from: 0, to: 1, order: "double", wedge: null },
+          { from: 1, to: 2, order: "single", wedge: null }
+        ]
+      }, "CC=C");
+      molecule.style = stylePresetToObjectStyle(preset);
+      document.pages[0]!.objects = [molecule];
+      const before = structuredClone(document);
+
+      const changed = applyMoleculeBaseStylePatch(document, [molecule.id], { doubleBondInsetPx: 3.25 });
+      const updated = changed.pages[0]!.objects[0] as MoleculeObject;
+      expect(updated.style.doubleBondInsetPx).toBe(3.25);
+      expect(updated.style.bondDoubleBondInsets).toBeUndefined();
+
+      const history = recordHistoryEntry(createDocumentHistory(before), before, changed);
+      expect(history.past).toHaveLength(1);
+      expect(undo(history).present).toEqual(before);
+    }
+  );
 });
 
 describe("native style preset command and menu wiring", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NativeStylePresets, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
+import { Acs1996StylePreset, NativeStylePresets, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
 import { BoldBondStyle, nativeMoleculeBondDrawingStyle, planMoleculeAtomLabels, planPageSvgRender } from "./index";
 import { elementFragments } from "./testing";
 import { boldBondFixture } from "./boldBond.fixture";
@@ -124,11 +124,11 @@ describe("bold band geometry", () => {
     }
   }
 
-  it("reports the default and ACS-like width ratios", () => {
+  it("reports the default and ACS page-unit width ratios", () => {
     expect(boldBondWidth(2, 22)).toBeCloseTo(3.6);
     expect(boldBondWidth(2, 22) / 22).toBeCloseTo(0.16363636);
-    expect(boldBondWidth(0.6 * 22 / 14.4, 22)).toBeCloseTo(2.97);
-    expect(boldBondWidth(0.6 * 22 / 14.4, 22) / 22).toBeCloseTo(0.135);
+    expect(boldBondWidth(0.8, 19.2)).toBeCloseTo(2.592);
+    expect(boldBondWidth(0.8, 19.2) / 19.2).toBeCloseTo(0.135);
   });
 
   it.each([0, 0.37, 1.8])("keeps the ibuprofen band convex, uniformly wide, and mitered to ring edges at rotation %s", angle => {
@@ -385,6 +385,25 @@ describe("bold band geometry", () => {
     const bold = object.bonds.find(b => b.id === "b0")!;
     [bold.fromAtomId, bold.toAtomId] = [bold.toAtomId, bold.fromAtomId];
     expect(signature(object)).toEqual(original);
+  });
+
+  it("derives bold ink from a saved legacy ACS default width and keeps explicit bond overrides", () => {
+    const object = terminal();
+    const legacyBoldWidth = 2 * 22 / 14.4;
+    object.style = {
+      ...stylePresetToObjectStyle(Acs1996StylePreset),
+      bondLengthPx: 22,
+      bondStrokeWidthPx: 2,
+      bondBoldWidthPx: legacyBoldWidth,
+      multipleBondGapPx: 22 * 0.18,
+      bondHashSpacingPx: 2.5 * 22 / 14.4,
+      bondMarginWidthPx: 1.6 * 22 / 14.4,
+      atomLabelFontSizePx: 10 * 22 / 14.4
+    };
+
+    expect(nativeMoleculeBondDrawingStyle(object, "b1").bondBoldWidthPx).toBeCloseTo(3.6, 6);
+    object.style.bondBoldWidths = { b1: legacyBoldWidth };
+    expect(nativeMoleculeBondDrawingStyle(object, "b1").bondBoldWidthPx).toBeCloseTo(legacyBoldWidth, 6);
   });
 
   it("honors custom widths, normal per-bond width and uniformly scaled presets", () => {
