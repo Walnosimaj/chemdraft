@@ -129,7 +129,8 @@ regex 1.12.3
   Source: https://github.com/rust-lang/regex/tree/1.12.3
 
 minisign-verify 0.2.5
-  MIT. Copyright (c) 2019-2025 Frank Denis.
+  MIT. Copyright (c) 2019-2025 Frank Denis; Copyright (c) 2006-2009 Graydon Hoare;
+  Copyright (c) 2009-2013 Mozilla Foundation.
   Source: https://github.com/jedisct1/rust-minisign-verify
 
 heck 0.5.0
