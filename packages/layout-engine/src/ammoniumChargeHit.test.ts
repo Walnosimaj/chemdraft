@@ -131,17 +131,30 @@ describe("the + of an ammonium label is a hit box of its atom, wherever the labe
     expect(box).toBeDefined();
     expect(Math.max(Math.abs(box.x), Math.abs(box.x + box.width), Math.abs(box.y), Math.abs(box.y + box.height))).toBeLessThan(nativeAtomHitRadiusPx / 2);
     const molecule: MoleculeObject = { ...ammonium({ element: "N", formalCharge: 1 }, 180), style: { ...style, atomLabelFontSizePx: 4 } };
-    for (const box of nativeAtomLabelChargeHitBoxes(molecule)) {
-      expect(contains(box, { x: 300, y: 300 })).toBe(false);
-    }
+    expect(nativeAtomLabelChargeHitBoxes(molecule)).toEqual([]);
   });
 
   it("does not change a layout's runs, bounds or body bounds: only the hit box is new", () => {
-    for (const label of ["NH3+", "H3N+", "OH-", "Cl-", "Fe2+"]) {
+    const run = (text: string, script: string, x: number, y: number, textAnchor: string) => ({ text, script, x, y, textAnchor });
+    const signY = -7.199999999999999;
+    // The layouts as drawn before `chargeHitBounds` existed (fixed values, so a layout change fails here).
+    const expected: Record<string, unknown> = {
+      "NH3+": { bounds: { x: -11.3, y: -16.064, width: 35.650000000000006, height: 28.78 },
+        runs: [run("NH", "normal", 0, 0, "middle"), run("3", "subscript", 9.9, 5.1000000000000005, "start"), run("+", "superscript", 15.75, signY, "start")] },
+      "H3N+": { bounds: { x: -24.2498, y: -16.064, width: 39.4648, height: 28.78 },
+        runs: [run("H", "normal", -11.4198, 0, "end"), run("3", "subscript", -5.415, 5.1000000000000005, "end"),
+          run("N", "normal", 0, 0, "middle"), run("+", "superscript", 6.615, signY, "start")] },
+      "OH-": { bounds: { x: -11.3, y: -16.064, width: 30.400000000000002, height: 26.164 },
+        runs: [run("OH", "normal", 0, 0, "middle"), run("-", "superscript", 10.5, signY, "start")] },
+      "Cl-": { bounds: { x: -11.3, y: -16.064, width: 30.400000000000002, height: 26.164 },
+        runs: [run("Cl", "normal", 0, 0, "middle"), run("-", "superscript", 10.5, signY, "start")] },
+      "Fe2+": { bounds: { x: -11.3, y: -16.064, width: 37, height: 26.164 },
+        runs: [run("Fe", "normal", 0, 0, "middle"), run("2+", "superscript", 10.5, signY, "start")] }
+    };
+    for (const label of Object.keys(expected)) {
       const { chargeHitBounds, ...rest } = atomLabelLayout(label, drawingStyle);
       expect(chargeHitBounds).toBeDefined();
-      expect(rest.chargeBounds).toBeUndefined();
-      expect(rest.bodyBounds).toBeUndefined();
+      expect(JSON.parse(JSON.stringify(rest))).toEqual(expected[label]);
     }
     const { chargeHitBounds, ...neutral } = atomLabelLayout("NH3", drawingStyle);
     expect(chargeHitBounds).toBeUndefined();

@@ -119,6 +119,70 @@ describe("a click on an ammonium's + picks its nitrogen", () => {
     expect(["NH3+", "H3N+"]).toContain(plan.label);
   }, 60_000);
 
+  /** A molecule pasted from SMILES through the real kernel. */
+  async function pasteSmiles(smiles: string): Promise<MoleculeObject> {
+    const pasted = await depictSmilesForPaste(smiles);
+    expect(pasted).toBeDefined();
+    const document = insertSmilesMolecule(createEmptyDocument(), { x: 400, y: 400 }, pasted!.depiction, smiles,
+      SMILES_PASTE_RADICAL_OPTIONS);
+    return document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+  }
+
+  /** The centre of the ink of the last run of `atomId`'s label (its sign), on the page. */
+  function paintedSign(molecule: MoleculeObject, atomId: string, sign: string): Point {
+    const plan = planMoleculeAtomLabels(molecule).find((candidate) => candidate.atom.id === atomId)!;
+    const run = plan.layout.runs.find((candidate) => candidate.text === sign)!;
+    expect(run).toBeDefined();
+    const ink = atomLabelGlyphBounds({ ...plan, layout: { ...plan.layout, runs: [run] } });
+    return transformPointForObject(molecule, {
+      x: plan.anchor.x + ink.x + ink.width / 2, y: plan.anchor.y + ink.y + ink.height / 2
+    });
+  }
+
+  function expectAtomHit(molecule: MoleculeObject, point: Point, atomId: string): void {
+    const hit = findNativeMoleculeDeleteHit(molecule, point);
+    expect(hit?.kind).toBe("atom");
+    expect(hit && hit.kind === "atom" ? hit.atomId : undefined).toBe(atomId);
+  }
+
+  it("pasted carboxylate C(=O)[O-]: a point on the drawn - picks that oxygen", async () => {
+    const molecule = await pasteSmiles("C(=O)[O-]");
+    const oxide = molecule.atoms.find((atom) => atom.element === "O" && atom.formalCharge === -1)!;
+    expect(oxide).toBeDefined();
+    const minus = paintedSign(molecule, oxide.id, "-");
+    const centre = transformPointForObject(molecule, oxide);
+    expect(Math.hypot(minus.x - centre.x, minus.y - centre.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
+    for (const atom of molecule.atoms) {
+      expect(Math.hypot(minus.x - atom.x, minus.y - atom.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
+    }
+    expectAtomHit(molecule, minus, oxide.id);
+  }, 60_000);
+
+  it("pasted pyridinium: a point on the ring N+'s sign picks the N, and a ring bond's middle still picks the bond", async () => {
+    const molecule = await pasteSmiles("c1cc[nH+]cc1");
+    const nitrogen = molecule.atoms.find((atom) => atom.element === "N")!;
+    expect(nitrogen.formalCharge).toBe(1);
+    const plus = paintedSign(molecule, nitrogen.id, "+");
+    const centre = transformPointForObject(molecule, nitrogen);
+    expect(Math.hypot(plus.x - centre.x, plus.y - centre.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
+    for (const atom of molecule.atoms) {
+      expect(Math.hypot(plus.x - atom.x, plus.y - atom.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
+    }
+    expectAtomHit(molecule, plus, nitrogen.id);
+    const atomById = new Map(molecule.atoms.map((atom) => [atom.id, atom]));
+    const neighbours = molecule.bonds.filter((bond) => bond.fromAtomId === nitrogen.id || bond.toAtomId === nitrogen.id);
+    expect(neighbours.length).toBe(2);
+    // Every bond of the ring, the two on the nitrogen included: its middle picks that bond.
+    for (const bond of molecule.bonds) {
+      const from = atomById.get(bond.fromAtomId)!;
+      const to = atomById.get(bond.toAtomId)!;
+      const middle = transformPointForObject(molecule, { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 });
+      const hit = findNativeMoleculeDeleteHit(molecule, middle);
+      expect(hit?.kind, `bond ${bond.id}`).toBe("bond");
+      expect(hit && hit.kind === "bond" ? hit.bondId : undefined).toBe(bond.id);
+    }
+  }, 60_000);
+
   it("misses a point beside the sign, and a molecule with no charged label has no sign target", () => {
     const molecule = typed({ x: -22, y: 0 });
     const { plus } = paintedPlus(molecule);

@@ -11051,9 +11051,9 @@ export function findNativeMoleculeDeleteHit(
 }
 
 /**
- * A terminal ammonium's sign drawn clear of its bond (H3N+ on a left end) can lie outside its atom's hit
- * circle. It is still that atom's label, so a point on it picks the atom, before any bond: the same box the
- * canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
+ * The sign of any charged atom label (H3N+, NH3+, O-, a ring N+ and the like), when drawn outside its atom's
+ * hit circle, has no atom circle under it. It is still that atom's label, so a point on it picks the atom,
+ * before any bond: the same box the canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
  * the pointer's to the atom itself, so a nearer part of another molecule still wins the cross-molecule sort.
  * The boxes are measured in the label font the canvas paints (`nativeMoleculeAsPainted`).
  */
