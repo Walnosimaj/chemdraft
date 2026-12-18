@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Acs1996StylePreset, RscJournalStylePreset, SketchStylePreset, createEmptyDocument } from "@chemdraft/chem-core";
-import { createSmilesMolecule, createNativeTextObject } from "@chemdraft/document-workflow-core";
+import { createSmilesMolecule, createNativeTextObject, nativeChargeAssociationRadiusPx } from "@chemdraft/document-workflow-core";
 import { MainWindow } from "./MainWindow";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { nativeStylePresetCommandId } from "./commands";
@@ -56,13 +56,18 @@ describe.each(["macos", "windows"] as const)("MainWindow native style presets (%
     const patch = nativeStylePresetPatchForSelection(initial, Acs1996StylePreset.id, []);
     const committed = normalizeCommittedDocument(applyPatches(initial, patch.patches));
     const styled = committed.pages[0]!.objects[0] as MoleculeObject;
-    expect(styled.atoms[0]).toMatchObject({ x: 145, y: 100, formalCharge: -1, markCharge: -1 });
-    // CodeRabbit #422 follow-up O: the scaled mark (x 128) would sit on the wide H₂C label, so it is
+    // The chain scales about its centre (x 200): 40-unit bonds become the preset's bond length.
+    const scale = Acs1996StylePreset.drawing.bondLengthPx / 40;
+    const a0x = 200 - 100 * scale;
+    expect(styled.atoms[0]).toMatchObject({ x: a0x, y: 100, formalCharge: -1, markCharge: -1 });
+    // CodeRabbit #422 follow-up O: the scaled mark (x 74 scaled about the centre) would sit on the wide H₂C label, so it is
     // pushed out along its direction, but never past 0.95 of the association radius, where this
     // legacy (non-explicit) mark would stop counting for a0 and the style would change chemistry.
     const mark = committed.pages[0]!.objects[1]!;
     expect(mark).toMatchObject({ y: 94, anchor: { kind: "atom", objectId: "chain", atomId: "a0" } });
-    expect(mark.x).toBeCloseTo(145 - 0.95 * 22 * 1.15 - 6, 9);
+    // The radius never drops below the fixed association radius, which the shorter ACS bond no longer exceeds.
+    const radius = Math.max(nativeChargeAssociationRadiusPx, Acs1996StylePreset.drawing.bondLengthPx * 1.15);
+    expect(mark.x).toBeCloseTo(a0x - 0.95 * radius - 6, 9);
   });
 
   it("shows the chemistry refusal and leaves the molecule and mark unchanged", async () => {
