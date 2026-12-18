@@ -286,7 +286,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
     /// [`Self::recognize_with`], with the answer paired with the
     /// [`SidecarProtocol::loaded_artifact`] of the process that gave it, captured the moment it
     /// answered. A stop that lands after the answer (app quit, reinstall) still lets the answer
-    /// stand but clears [`Self::loaded_artifact`], so a caller that must know which model answered
+    /// stand but clears the manager's record of the loaded model, so a caller that must know which model answered
     /// reads it from here, never from the manager afterwards.
     pub fn recognize_reporting_loaded(
         &mut self,

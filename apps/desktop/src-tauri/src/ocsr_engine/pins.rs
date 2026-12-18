@@ -36,8 +36,8 @@ pub const REQUIREMENTS_LOCK_SHA256_MACOS_X86_64: &str =
 /// The yujieq/MolScribe Hugging Face revision every accepted model file comes from.
 pub const MODEL_REVISION: &str = "a0189776b7415b82795c7ee81eed311bf5c8724b";
 
-/// Where the float16 model is hosted. PROVISIONAL: the hosting choice is pending with the owner;
-/// this one constant is all that changes when it is settled.
+/// Where the float16 model is hosted: release `fp16-v1` of the public repository
+/// `jgassens/ChemDraft-MolScribe-Weights` (README and MIT LICENSE there).
 pub const MODEL_FP16_URL: &str = "https://github.com/jgassens/ChemDraft-MolScribe-Weights/releases/download/fp16-v1/swin_base_char_aux_1m.fp16.pth";
 
 /// One model checkpoint file, as a receipt records it. A receipt names an artifact only when all

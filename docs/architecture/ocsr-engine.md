@@ -255,7 +255,7 @@ versions. Both generated locks and their reviewed SHA-256 pins are present.
 | Python packages, Apple silicon and Windows | Unchanged `resources/ocsr/requirements.txt`: 109 exact pins with SHA-256 hashes (torch 2.14.0, torchvision 0.29.0, NumPy 1.26.4, RDKit 2026.3.6, both OpenCV packages 4.11.0.86); `REQUIREMENTS_LOCK_SHA256` stays unchanged |
 | Python packages, Intel Mac | `resources/ocsr/requirements-macos-x86_64.txt`, generated from its own `.in`: 88 exact pins with SHA-256 hashes, including torch 2.2.2, torchvision 0.17.2, RDKit 2023.9.6, both OpenCV packages 4.9.0.80; NumPy remains 1.26.4 and all other pins stay unchanged; separate `REQUIREMENTS_LOCK_SHA256_MACOS_X86_64` |
 | MolScribe | `thomas0809/MolScribe` archive at `7296a30413eb55436702011efdff78131f66d162`, 5,727,892 bytes, SHA-256 `8e323f47…e2d6` |
-| Model (installs download) | float16 conversion of `yujieq/MolScribe` revision `a0189776…`: `swin_base_char_aux_1m.fp16.pth`, 194,273,060 bytes, SHA-256 `62fc3d92…dfcb1`, from `MODEL_FP16_URL` (`github.com/jgassens/ChemDraft-MolScribe-Weights`, release `fp16-v1`; provisional) |
+| Model (installs download) | float16 conversion of `yujieq/MolScribe` revision `a0189776…`: `swin_base_char_aux_1m.fp16.pth`, 194,273,060 bytes, SHA-256 `62fc3d92…dfcb1`, from `MODEL_FP16_URL` (`github.com/jgassens/ChemDraft-MolScribe-Weights`, release `fp16-v1`) |
 | Model (still accepted, never downloaded) | `yujieq/MolScribe` revision `a0189776…`, `swin_base_char_aux_1m.pth`, 1,134,940,406 bytes, SHA-256 `6f0df56f…ea1d` |
 | Free disk | 3.0 GB |
 
