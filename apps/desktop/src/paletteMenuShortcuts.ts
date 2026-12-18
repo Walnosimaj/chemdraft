@@ -48,6 +48,7 @@ export const NATIVE_MENU_COMMAND_IDS: ReadonlySet<string> = new Set([
   "view.togglePreferences",
   "structure.cleanup2d",
   "text.convertToAtomLabel",
+  "atom.clearIsotope",
   "analyze.molecularProperties",
   "chemistry.validateSelection",
   "structure.openInteractive3d",
