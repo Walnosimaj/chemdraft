@@ -11828,6 +11828,85 @@ export function applyNativeAtomWarningSuppression(
   );
 }
 
+/** The command that clears an atom's isotope; the relabel refusal names its menu path. */
+export const clearIsotopeCommandId = "atom.clearIsotope";
+
+interface SelectedIsotopeAtom { objectId: string; atom: MoleculeAtom }
+
+/**
+ * The atoms Clear Isotope acts on, with an isotope each. A molecule with atoms selected in it
+ * (`fragments`: its selected atom parts) contributes only those atoms; a molecule selected as a
+ * whole object contributes all of its atoms. A selection with no isotope atom yields none.
+ */
+function selectedIsotopeAtoms(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[]
+): SelectedIsotopeAtom[] {
+  const selectedObjectIds = new Set(document.selection.objectIds);
+  return document.pages.flatMap(page => page.objects.flatMap(object => {
+    if (object.type !== "molecule" || !isEditableNativeMoleculeGraph(object)) return [];
+    const parts = fragments.filter(fragment => fragment.objectId === object.id);
+    if (parts.length === 0 && !selectedObjectIds.has(object.id)) return [];
+    const partAtomIds = new Set(parts.flatMap(fragment => fragment.atomIds));
+    return object.atoms
+      .filter(atom => atom.isotope !== undefined && (parts.length === 0 || partAtomIds.has(atom.id)))
+      .map(atom => ({ objectId: object.id, atom }));
+  }));
+}
+
+/** Why Clear Isotope cannot run on the current selection; undefined when it can. */
+export function clearSelectedAtomIsotopesDisabledReason(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string | undefined {
+  return selectedIsotopeAtoms(document, fragments).length > 0 ? undefined : "Select an atom with an isotope";
+}
+
+/** What Clear Isotope did, for the status line: "Cleared isotope 141 from Pr". */
+export function clearSelectedAtomIsotopesStatus(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string {
+  const atoms = selectedIsotopeAtoms(document, fragments).map(entry => entry.atom);
+  if (atoms.length === 0) return clearSelectedAtomIsotopesDisabledReason(document, fragments)!;
+  if (atoms.length === 1) return `Cleared isotope ${atoms[0]!.isotope} from ${atoms[0]!.element}`;
+  return `Cleared isotopes from ${atoms.length} atoms`;
+}
+
+/**
+ * Removes the isotope from every selected atom that has one, in one patch set (one undo step), and
+ * changes nothing else: the graph refresh re-derives only what the isotope feeds (labels, formula,
+ * masses, SMILES). The label is drawn from element + isotope, so no label text is stored to edit.
+ * Returns the same document when nothing would change.
+ */
+export function clearSelectedAtomIsotopes(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): ChemDraftDocument {
+  const clearedByObject = new Map<string, Set<string>>();
+  for (const { objectId, atom } of selectedIsotopeAtoms(document, fragments)) {
+    const ids = clearedByObject.get(objectId) ?? new Set<string>();
+    ids.add(atom.id);
+    clearedByObject.set(objectId, ids);
+  }
+  if (clearedByObject.size === 0) return document;
+  const patches = document.pages.flatMap(page => page.objects.flatMap(object => {
+    const ids = clearedByObject.get(object.id);
+    if (object.type !== "molecule" || !ids) return [];
+    const atoms = object.atoms.map(atom => {
+      if (!ids.has(atom.id)) return atom;
+      const { isotope: _isotope, ...rest } = atom;
+      return rest;
+    });
+    return [{
+      op: "updateObject" as const,
+      objectId: object.id,
+      changes: refreshNativeSingleBondGraph(object, atoms, object.bonds)
+    }];
+  }));
+  return applyPatches(document, patches, { now: phase4Timestamp });
+}
+
 export function applyNativeAtomLabelClearTarget(
   document: ChemDraftDocument,
   target: NativeMoleculeDeleteTarget
@@ -25647,7 +25726,7 @@ function atomLabelIsotopeRefusal(
     bonded, typed: literal, labelAsGroup: literal && nativeTypedLabelIsAcylium(label, ownCharge)
   });
   if (reading.kind === "element" || reading.kind === "heavy-hydrogen") return undefined;
-  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; clear the isotope first to relabel`;
+  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; use Structure > Clear Isotope first to relabel`;
 }
 
 function nativeAtomWithElement(

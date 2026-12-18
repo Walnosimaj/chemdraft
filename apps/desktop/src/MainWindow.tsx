@@ -707,6 +707,11 @@ import {
   nativeBondOrderTargetRefusal,
   nativeChargeMarkMaxMagnitude,
   nativeChargeStackRefusal,
+  nativeOwnChargePressRefusal,
+  clearIsotopeCommandId,
+  clearSelectedAtomIsotopes,
+  clearSelectedAtomIsotopesDisabledReason,
+  clearSelectedAtomIsotopesStatus,
   stereoPerceptionMolfile,
   specifiedDoubleBondIdsForFlatten,
   nativeElementFromKeyboardKey,
@@ -5822,11 +5827,12 @@ export function MainWindow({
       // what stopped the press — the ±9 representation cap — instead
       // of claiming the charge could not be placed.
       const refusal = nativeChargeStackRefusal(currentDocument, markSpec, target);
-      setStatus(refusal === "cap"
+      // A press on an atom's own charge that was refused names its own reason (the ±9 limit, the acylium ion).
+      setStatus(nativeOwnChargePressRefusal(currentDocument, markSpec, target) ?? (refusal === "cap"
         ? `Charge is already at the ±${nativeChargeMarkMaxMagnitude} limit`
         : markSpec.kind === "lone-pair"
           ? "Cannot place a lone pair on this atom: there is no room inside the page."
-          : `Cannot place ${noun} on hovered atom`);
+          : `Cannot place ${noun} on hovered atom`));
       return;
     }
 
@@ -5846,6 +5852,15 @@ export function MainWindow({
       const removedCharge = typeof removedMark.charge === "number" ? removedMark.charge : markSpec.kind === "charge" ? -markSpec.charge : 1;
       setStatus(`Removed ${electronMarkSpecStatusNoun({ kind: "charge", charge: removedCharge > 0 ? 1 : -1,
         radical: removedMark.radical, chargeStyle: removedMark.chargeStyle }, removedCharge)} from hovered atom`);
+      return;
+    }
+    // A press that moved the atom's own charge placed no mark: say what the charge is now.
+    const ownChargeBefore = findDocumentObject(currentDocument, target.objectId);
+    const ownChargeAfter = findDocumentObject(nextDocument, target.objectId);
+    const chargeBefore = ownChargeBefore?.type === "molecule" ? ownChargeBefore.atoms.find(candidate => candidate.id === target.atomId)?.formalCharge : undefined;
+    const chargeAfter = ownChargeAfter?.type === "molecule" ? ownChargeAfter.atoms.find(candidate => candidate.id === target.atomId)?.formalCharge : undefined;
+    if (placedMarkIds.length === 0 && chargeBefore !== undefined && chargeAfter !== undefined && chargeBefore !== chargeAfter) {
+      setStatus(`Charge set to ${chargeAfter > 0 ? "+" : ""}${chargeAfter}`);
       return;
     }
     // Both placement paths select the mark they placed/bumped, so the committed document names
@@ -14245,6 +14260,28 @@ export function MainWindow({
       openWarningsRef,
       setStatus,
       setOpenWarningsListOpen
+    });
+
+    // Structure > Clear Isotope: the same registry command the menu and the relabel refusal name.
+    const isotopeFragments = nativeMoleculeFragmentSelections(selectedNativeMoleculeParts);
+    const clearIsotopeDisabledReason = clearSelectedAtomIsotopesDisabledReason(document, isotopeFragments);
+    register({
+      id: clearIsotopeCommandId,
+      title: "Clear Isotope",
+      icon: "atom",
+      source: "core",
+      enabled: clearIsotopeDisabledReason === undefined,
+      disabledReason: clearIsotopeDisabledReason
+    }, () => {
+      const current = documentRef.current;
+      const fragments = nativeMoleculeFragmentSelections(selectedNativeMoleculePartsRef.current);
+      const disabledReason = clearSelectedAtomIsotopesDisabledReason(current, fragments);
+      if (disabledReason) { setStatus(disabledReason); return; }
+      const cleared = clearSelectedAtomIsotopes(current, fragments);
+      commitDocumentChange(cleared, "Clear Isotope", false, undefined,
+        chemistryEditOf(current.pages.flatMap(page => page.objects).filter(object => object.type === "molecule" &&
+          findDocumentObject(cleared, object.id) !== object).map(object => object.id), "clear an isotope"));
+      setStatus(clearSelectedAtomIsotopesStatus(current, fragments));
     });
 
     return bindings;
@@ -24740,6 +24777,7 @@ export function MainWindow({
         structureSearchEnabled,
         hasSearchableStructure,
         canConvertTextToAtomLabel: quickActions.find((action) => action.id === convertTextToAtomLabelCommandId)?.enabled === true,
+        canClearIsotope: clearSelectedAtomIsotopesDisabledReason(document, nativeMoleculeFragmentSelections(selectedNativeMoleculeParts)) === undefined,
         toolbars: getToolbarsMenuModel(visibleToolsetIds, toolsetRegistry),
         pluginMenuItems: [...bracketMenuItems, ...pluginRuntime.pluginMenuItems],
         availablePluginUpdateCount,
@@ -24752,6 +24790,8 @@ export function MainWindow({
       crosshairsVisible,
       canUndo,
       canRedo,
+      document,
+      selectedNativeMoleculeParts,
       document.selection.objectIds.length,
       quickActions,
       shortcutOverrides,

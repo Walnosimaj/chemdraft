@@ -7,7 +7,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ChemDraftDocument } from "@chemdraft/chem-core";
+import { applyPatches, type ChemDraftDocument } from "@chemdraft/chem-core";
+import { refreshNativeSingleBondGraph } from "@chemdraft/document-workflow-core";
 import { transformPointForObject } from "@chemdraft/layout-engine";
 import { ensureOclResources } from "@chemdraft/ocl-adapter";
 import { MainWindow } from "./MainWindow";
@@ -171,6 +172,40 @@ describe.each([
     expect(agent().activeToolCommandId).toBe("tool.select");
     // Same selection result for + and -: the ring plus its new mark.
     expect([...snapshot().selection.objectIds].sort()).toEqual([moleculeId, marks()[0]!.id].sort());
+  });
+
+  /** A ring whose atom_001 is an N with its own formal charge (no mark), as a drawn or imported N+ is. */
+  async function ownChargeRing(formalCharge: number) {
+    const inserted = workflow.insertNativeTemplateMolecule(workflow.createPhase4Document("Own charge"), { x: 300, y: 300 }, "cyclohexane");
+    const ring = inserted.pages[0].objects.find(object => object.type === "molecule") as ReturnType<typeof dropMolecule>;
+    const atoms = ring.atoms.map(atom => atom.id === "atom_001" ? { ...atom, element: "N", formalCharge, labelVisible: true } : atom);
+    const document = applyPatches(inserted, [{ op: "updateObject", objectId: ring.id,
+      changes: refreshNativeSingleBondGraph(ring, atoms, ring.bonds) }]);
+    await mount(document);
+    return ring.id;
+  }
+
+  it("pressing - over an N+ edits its own charge to 0 and says so, not that a mark was placed", async () => {
+    await hoverAtom(await ownChargeRing(1));
+    await press(MINUS);
+    expect(charge()).toBe(0);
+    expect(marks()).toHaveLength(0);
+    expect(status()).toBe("Charge set to 0");
+  });
+
+  it("pressing + over an N+ edits its own charge to +2 and says so", async () => {
+    await hoverAtom(await ownChargeRing(1));
+    await press(PLUS);
+    expect(charge()).toBe(2);
+    expect(marks()).toHaveLength(0);
+    expect(status()).toBe("Charge set to +2");
+  });
+
+  it("pressing + over a plain carbon still places a mark and keeps today's message", async () => {
+    await hoverAtom(await benzene());
+    await press(PLUS);
+    expect(marks()).toHaveLength(1);
+    expect(status()).toBe("Placed positive charge on hovered atom");
   });
 
   it.each([
