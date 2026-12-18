@@ -29,6 +29,7 @@ const EMPTY_CONTEXT: AppMenuContext = {
   hasSelection: false,
   hasSelectedMolecule: false,
   canConvertTextToAtomLabel: true,
+  canClearIsotope: true,
   platform: "macos",
   toolbars: []
 };
