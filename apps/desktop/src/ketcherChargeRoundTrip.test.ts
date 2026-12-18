@@ -304,7 +304,7 @@ describe("unchanged Ketcher save of a marked molecule is refused and keeps charg
     }).toEqual({ formalCharge: 0, markCharge: 0, markRadicals: 1, marks: 1 });
   });
 
-  it("(e) N with a plain +1 and a + mark on top stays 2+, one + of it from the one mark", () => {
+  it("(e) N with a plain +1 pressed + becomes an own +2 with no mark, and survives the save", () => {
     const { document: plain, nitrogenId } = methylamine();
     const molecule = moleculeOf(plain);
     const atoms = molecule.atoms.map(atom => atom.id === nitrogenId ? { ...atom, formalCharge: 1 } : atom);
@@ -315,13 +315,13 @@ describe("unchanged Ketcher save of a marked molecule is refused and keeps charg
         chemistry: nativeSingleBondGraphMetadata(atoms, molecule.bonds)
       } }));
     const charged = chargedByTool(intrinsic, nitrogenId, [1]);
-    expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 1, marks: 1 });
+    // presses on an own-charge atom edit the own charge so that + and - undo each other
+    expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 0, marks: 0 });
 
     const { v3000, refusal, committed } = unchangedKetcherSave(charged);
-    expect(refusal).toBe(EDITOR_SAVE_MARKED_MOLECULE_REFUSAL);
+    expect(refusal).toBeUndefined();
     expect(nitrogenLine(v3000)).toContain("CHG=2");
-    expect(chargeState(committed, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 1, marks: 1 });
-    expect(marksOf(committed)[0]).toMatchObject({ markKind: "charge", charge: 1 });
+    expect(chargeState(committed, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 0, marks: 0 });
   });
 
   it("(f) C- whose charge comes from a minus mark stays -1 with its one mark", () => {

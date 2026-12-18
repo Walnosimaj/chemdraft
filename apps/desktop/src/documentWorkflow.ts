@@ -9482,31 +9482,25 @@ export function applyChargeToolAtNativeAtom(
   }
 
   // An atom whose charge is its OWN (drawn or imported: a typed "N+", a group label "Ar" with a
-  // charge, a charged element) shows that charge in its label and carries no charge mark. A press
-  // of the OPPOSITE sign must not place a mark on top: a minus on an imported +1 label stored 0
-  // while drawing both the label's "+" and a circled minus. That press moves the atom's own charge
-  // by the pressed amount (decrement: - on +1 gives 0, + on -1 gives 0, - on +2 gives +1) within
-  // the ±9 limit, and adds no mark. A press of the SAME sign still places a mark that adds to the
-  // label's charge (a mark of its own share, as before), and a radical-ion variant keeps its mark.
-  if (normalized.kind === "charge" && !normalized.radical) {
-    const atom = molecule.atoms.find((candidate) => candidate.id === target.atomId);
-    if (
-      atom && atom.formalCharge !== 0 && Math.sign(atom.formalCharge) === -Math.sign(normalized.charge) &&
-      (atom.markCharge ?? 0) === 0 &&
-      !atomOwnsChargeMark(page, molecule.id, atom.id)
-    ) {
-      const next = atom.formalCharge + normalized.charge;
-      if (Math.abs(next) > nativeChargeMarkMaxMagnitude) {
-        return document;
-      }
-      const atoms = molecule.atoms.map((candidate) =>
-        candidate.id === atom.id ? { ...candidate, formalCharge: next } : candidate);
-      return applyPatch(
-        document,
-        { op: "updateObject", objectId: molecule.id, changes: refreshNativeSingleBondGraph(molecule, atoms, molecule.bonds) },
-        { now: phase4Timestamp }
-      );
+  // charge, a charged element) shows that charge in its label and carries no charge mark. For the +
+  // and - key and the charge-tool click, a press of EITHER sign on such an atom moves that own
+  // charge by the pressed amount within the ±9 limit and adds no mark, so + and - undo each other
+  // (- on +1 gives 0 and + then gives +1 again; + on +1 gives +2). Palette drops of a charge mark
+  // and the radical-ion variants are not covered: they still add a mark over an own charge, by
+  // design. An atom with no own charge and no marks, or one that already carries a mark, is
+  // handled by the mark paths above and below, unchanged.
+  const ownChargePlan = nativeOwnChargePressPlan(page, molecule, target.atomId, normalized);
+  if (ownChargePlan) {
+    if (ownChargePlan.refusal) {
+      return document;
     }
+    const atoms = molecule.atoms.map((candidate) =>
+      candidate.id === target.atomId ? { ...candidate, formalCharge: ownChargePlan.next } : candidate);
+    return applyPatch(
+      document,
+      { op: "updateObject", objectId: molecule.id, changes: refreshNativeSingleBondGraph(molecule, atoms, molecule.bonds) },
+      { now: phase4Timestamp }
+    );
   }
 
   const placement = normalized.kind === "lone-pair"
@@ -9524,6 +9518,65 @@ export function applyChargeToolAtNativeAtom(
         explicit: molecule.rotation !== 0
       }, placement?.rotation)
     : document;
+}
+
+/**
+ * What a + or - key / charge-tool click does to an atom whose charge is its own (nonzero formal
+ * charge, no mark share, no owned mark): the own charge moves by the pressed amount. Undefined for
+ * every other press (radical-ion variants, lone pairs and radical dots, a neutral atom, an atom
+ * with a mark). A refusal carries the message naming what actually stopped the press:
+ * - the result would pass the ±9 limit (`nativeChargeMarkMaxMagnitude`);
+ * - the atom is the typed acylium ion "Ac+" (`labelAsGroup`): at any other charge the label editor
+ *   reads "Ac" as actinium, a different species, so a press cannot move its charge (AGENTS.md §7).
+ */
+function nativeOwnChargePressPlan(
+  page: DocumentPage,
+  molecule: MoleculeObject,
+  atomId: string,
+  spec: NativeElectronMarkSpec
+): { next: number; refusal?: string } | undefined {
+  if (spec.kind !== "charge" || spec.radical) {
+    return undefined;
+  }
+  const atom = molecule.atoms.find((candidate) => candidate.id === atomId);
+  if (!atom || atom.formalCharge === 0 || (atom.markCharge ?? 0) !== 0 || atomOwnsChargeMark(page, molecule.id, atom.id)) {
+    return undefined;
+  }
+  const next = atom.formalCharge + spec.charge;
+  if (atom.labelAsGroup === true) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}${atom.formalCharge > 0 ? "+" : "-"}: ` +
+      "it is the acylium ion, and any other charge would read as actinium; retype the label instead" };
+  }
+  if (Math.abs(next) > nativeChargeMarkMaxMagnitude) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}: it would go beyond ±${nativeChargeMarkMaxMagnitude}` };
+  }
+  return { next };
+}
+
+/**
+ * Why a charge press on an atom with its own charge was refused (`nativeOwnChargePressPlan`), as a
+ * message ready for the status line; undefined when the press is not refused on that ground.
+ */
+export function nativeOwnChargePressRefusal(
+  document: ChemDraftDocument,
+  spec: NativeElectronMarkSpec | NativeChargeValue,
+  target: NativeMoleculeDeleteTarget
+): string | undefined {
+  if (target.kind !== "atom") {
+    return undefined;
+  }
+  const page = firstPage(document);
+  const molecule = page.objects.find((object): object is MoleculeObject =>
+    object.id === target.objectId && object.type === "molecule" && isEditableNativeMoleculeGraph(object)
+  );
+  if (!molecule) {
+    return undefined;
+  }
+  const normalized = normalizeElectronMarkSpec(spec);
+  if (nativeChargeStackPlan(page, molecule, target.atomId, normalized)) {
+    return undefined;
+  }
+  return nativeOwnChargePressPlan(page, molecule, target.atomId, normalized)?.refusal;
 }
 
 /**
