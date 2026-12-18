@@ -115,7 +115,7 @@ describe("Molecule Inspector templates", () => {
     });
     expect(parsed.warnings).toContainEqual({
       code: "style.cds.binary_subset_decode",
-      message: expect.stringContaining("unsupported binary .cds settings were ignored")
+      message: "Imported chain angle, bond length, margin, hash spacing, and bond spacing; other settings in the file were not read."
     });
   });
 
