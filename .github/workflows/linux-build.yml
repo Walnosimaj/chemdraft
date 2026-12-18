@@ -1,5 +1,17 @@
 name: Linux package build
 
+# Builds Tauri's own ChemDraft_<version>_amd64.deb and ChemDraft_<version>_amd64.AppImage, repacks the
+# AppImage with host runtimes, signs each package for the in-app updater AFTER its last change, writes
+# latest-linux.json, and verifies every signature over the exact bytes uploaded. Committing
+# latest-linux.json to main is a separate, later step.
+#
+# A hands-on updater test needs a build that reads a test feed. Dispatch it from a TEST tag only:
+#
+#   gh workflow run linux-build.yml --ref <test-tag> -f ref=<test-tag> -f updater_test_feed_url=https://…
+#
+# The job refuses the test feed for a release tag v<version>, for main, for a bare commit, and for any
+# build that uploads to a release, so a shipped build only ever reads latest-linux.json on main.
+
 on:
   workflow_call:
     inputs:
@@ -9,6 +21,15 @@ on:
       upload_to_release:
         required: false
         type: string
+      updater_test_feed_url:
+        description: TEST TAGS ONLY. Build reads this https feed instead of latest-linux.json on main
+        required: false
+        type: string
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
     outputs:
       commit:
         value: ${{ jobs.build.outputs.commit }}
@@ -18,6 +39,19 @@ on:
         value: ${{ jobs.build.outputs.deb }}
       appimage:
         value: ${{ jobs.build.outputs.appimage }}
+      updater_signed:
+        description: true only when both .sig files and latest-linux.json were verified (publishable as an update)
+        value: ${{ jobs.build.outputs.updater_signed }}
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Repository tag or full commit SHA to build (a test tag for a test feed)
+        required: true
+        type: string
+      updater_test_feed_url:
+        description: TEST TAGS ONLY. Build reads this https feed instead of latest-linux.json on main
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -43,6 +77,7 @@ jobs:
       version: ${{ steps.bundle.outputs.version }}
       deb: ${{ steps.bundle.outputs.deb-name }}
       appimage: ${{ steps.bundle.outputs.appimage-name }}
+      updater_signed: ${{ steps.verify-updater.outputs.signed || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -89,6 +124,29 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+
+      # A shipped build reads its feed only from main. The test feed is for test tags: refused for a
+      # release tag v<version>, main, a bare commit or a release upload (linux-update-manifest.ts).
+      # The --config file goes outside the checkout, which must stay clean.
+      - name: Refuse or prepare the updater test feed
+        id: test-feed
+        env:
+          TEST_FEED_URL: ${{ inputs.updater_test_feed_url }}
+          BUILD_REF: ${{ inputs.ref }}
+          WORKFLOW_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ inputs.upload_to_release }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TEST_FEED_URL" ]; then
+            echo 'Release feed: the updater reads latest-linux.json on main.'
+            exit 0
+          fi
+          config="$RUNNER_TEMP/updater-test-feed.conf.json"
+          pnpm exec tsx tools/release/linux-update-manifest.ts test-feed-config --url "$TEST_FEED_URL" \
+            --ref "$BUILD_REF" --workflow-ref "$WORKFLOW_REF" --release-tag "$RELEASE_TAG" --out "$config"
+          echo "::warning::TEST BUILD: the updater reads $TEST_FEED_URL. Never publish these packages."
+          echo "config=$config" >> "$GITHUB_OUTPUT"
+
       # rust-toolchain.toml is the single source of truth, as in the CI jobs.
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -180,6 +238,10 @@ jobs:
       - name: Build stable .deb and AppImage
         env:
           CHEMDRAFT_STABLE_BUILD: '1'
+          # No updater signing at bundle time: the AppImage changes after this (repack). scripts/desktop-tauri.mjs
+          # turns createUpdaterArtifacts off for every Linux build; the signing key is not in this step.
+          CHEMDRAFT_SKIP_UPDATER_SIGNING: '1'
+          TEST_FEED_CONFIG: ${{ steps.test-feed.outputs.config }}
           # GitHub runners have no FUSE; linuxdeploy (itself an AppImage) must extract to run.
           APPIMAGE_EXTRACT_AND_RUN: '1'
           # linuxdeploy's bundled strip predates the .relr.dyn sections newer toolchains emit.
@@ -190,8 +252,13 @@ jobs:
         # JRE included. Its libraries need libjvm.so from the JRE's lib/server, which they find at
         # run time through their own RUNPATH but linuxdeploy does not search: show it the folder.
         run: |
+          set -euo pipefail
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/apps/desktop/src-tauri/resources/opsin/jre/lib/server"
-          pnpm --filter @chemdraft/desktop build --bundles deb,appimage
+          if [ -z "$TEST_FEED_CONFIG" ]; then
+            pnpm --filter @chemdraft/desktop build --bundles deb,appimage
+          else
+            pnpm --filter @chemdraft/desktop build --bundles deb,appimage --config "$TEST_FEED_CONFIG"
+          fi
 
       # The release record refuses a dirty tree; the bundle build must not have written to it.
       - name: Check the source tree is still clean after the bundle build
@@ -217,28 +284,17 @@ jobs:
           output=$(ls -t apps/desktop/src-tauri/target/release/build/chemdraft-*/output | head -n1)
           grep -qx 'cargo:rustc-env=CHEMDRAFT_WORKTREE_LABEL=' "$output" || { echo '::error::Native build has a worktree label.'; exit 1; }
           bundle=apps/desktop/src-tauri/target/release/bundle
-          tauri_deb="$bundle/deb/ChemDraft_${version}_${ARCH}.deb"
-          tauri_appimage="$bundle/appimage/ChemDraft_${version}_${ARCH}.AppImage"
-          [ -f "$tauri_deb" ] || { echo "::error::Missing $tauri_deb"; exit 1; }
-          [ -f "$tauri_appimage" ] || { echo "::error::Missing $tauri_appimage"; exit 1; }
-          # A Linux build is a beta of its parent version, "<version>β". The files are named
-          # ChemDraft_<version>-beta_<arch>.deb / .AppImage, and the .deb's control Version is
-          # <version>~beta: Debian sorts "~" before the plain release, so the later <version> final
-          # upgrades it. Tauri has no setting for the .deb Version short of changing the shared app
-          # version, so rebuild the .deb from its own extracted tree with only that one control line
-          # changed (files, modes and maintainer scripts as Tauri wrote them, owned by root), then
-          # check the result below like any other .deb.
-          deb="$bundle/deb/ChemDraft_${version}-beta_${ARCH}.deb"
-          appimage="$bundle/appimage/ChemDraft_${version}-beta_${ARCH}.AppImage"
-          deb_version="${version}~beta"
-          repack=$(mktemp -d)
-          dpkg-deb -R "$tauri_deb" "$repack/root"
-          [ "$(grep -c '^Version: ' "$repack/root/DEBIAN/control")" = 1 ] || { echo "::error::$tauri_deb control lacks exactly one Version field."; exit 1; }
-          sed -i -E "s/^Version: .*/Version: ${deb_version}/" "$repack/root/DEBIAN/control"
-          dpkg-deb --root-owner-group -b "$repack/root" "$deb"
-          rm -rf -- "$repack" "$tauri_deb"
-          [ "$(dpkg-deb -f "$deb" Version)" = "$deb_version" ] || { echo "::error::$deb does not have Version $deb_version."; exit 1; }
-          mv -- "$tauri_appimage" "$appimage"
+          # The published files are Tauri's own, unrenamed and unrebuilt, so the updater signatures
+          # made below cover exactly the bytes Tauri wrote (the AppImage after the repack).
+          deb="$bundle/deb/ChemDraft_${version}_${ARCH}.deb"
+          appimage="$bundle/appimage/ChemDraft_${version}_${ARCH}.AppImage"
+          [ -f "$deb" ] || { echo "::error::Missing $deb"; exit 1; }
+          [ -f "$appimage" ] || { echo "::error::Missing $appimage"; exit 1; }
+          [ "$(dpkg-deb -f "$deb" Version)" = "$version" ] || { echo "::error::$deb does not have Version $version."; exit 1; }
+          # Updater signatures are made only after each package's last change. A .sig from the bundler
+          # would predate the AppImage repack, so any .sig here fails the build.
+          stale=$(find "$bundle" -name '*.sig' -print)
+          [ -z "$stale" ] || { printf '::error::The bundler wrote updater signatures before the final packages existed:\n%s\n' "$stale"; exit 1; }
           # The .deb must carry the OPSIN runtime and the bundled licences, as the other platforms do.
           # "mode path" per archive entry. dpkg-deb -c may or may not prefix paths with "./" (the
           # Tauri .deb does not), so strip it; a symlink or hard link line ends in "-> target" or
@@ -257,6 +313,37 @@ jobs:
           echo "appimage=$appimage" >> "$GITHUB_OUTPUT"
           echo "deb-name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
           echo "appimage-name=$(basename "$appimage")" >> "$GITHUB_OUTPUT"
+
+      # Signing secrets are step-scoped: no setup, cache, build or artifact step receives them.
+      - name: Check updater signing availability
+        id: signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY//[[:space:]]/}" ]; then
+            echo 'updater=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::TAURI_SIGNING_PRIVATE_KEY is missing. Skipping updater .sig files and latest-linux.json; neither package can be published as an update.'
+          fi
+
+      # The .deb is final as Tauri wrote it. Sign it now; nothing may change it after this point.
+      - name: Sign the .deb for the Tauri updater
+        if: steps.signing.outputs.updater == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          PACKAGE: ${{ steps.bundle.outputs.deb }}
+        run: |
+          set -euo pipefail
+          # Trimmed, as in windows-release.yml: a key restored through an editor gains a trailing newline.
+          key=$TAURI_SIGNING_PRIVATE_KEY
+          key=${key#"${key%%[![:space:]]*}"}
+          export TAURI_SIGNING_PRIVATE_KEY=${key%"${key##*[![:space:]]}"}
+          [ ! -e "$PACKAGE.sig" ] || { echo "::error::$PACKAGE.sig exists before signing."; exit 1; }
+          # Key and password (empty when the secret is unset) reach the CLI only through the environment.
+          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign "$PACKAGE"
+          [ -s "$PACKAGE.sig" ] || { echo "::error::Tauri updater signing wrote no signature for $PACKAGE."; exit 1; }
 
       - name: Repack AppImage with host runtimes, Mesa dependencies and GTK backend selection
         env:
@@ -356,16 +443,49 @@ jobs:
           fi
           mv ../repacked.AppImage "$image"
 
+      # No operation may change the AppImage after this point. The signature covers the REPACKED file.
+      - name: Sign the repacked AppImage for the Tauri updater
+        if: steps.signing.outputs.updater == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          PACKAGE: ${{ steps.bundle.outputs.appimage }}
+        run: |
+          set -euo pipefail
+          # Trimmed, as in windows-release.yml: a key restored through an editor gains a trailing newline.
+          key=$TAURI_SIGNING_PRIVATE_KEY
+          key=${key#"${key%%[![:space:]]*}"}
+          export TAURI_SIGNING_PRIVATE_KEY=${key%"${key##*[![:space:]]}"}
+          [ ! -e "$PACKAGE.sig" ] || { echo "::error::$PACKAGE.sig exists before signing; it would predate the repack."; exit 1; }
+          # Key and password (empty when the secret is unset) reach the CLI only through the environment.
+          node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign "$PACKAGE"
+          [ -s "$PACKAGE.sig" ] || { echo "::error::Tauri updater signing wrote no signature for $PACKAGE."; exit 1; }
+
       - name: Record and stage the final packages
         env:
           DEB: ${{ steps.bundle.outputs.deb }}
           APPIMAGE: ${{ steps.bundle.outputs.appimage }}
+          UPDATER: ${{ steps.signing.outputs.updater }}
         run: |
           set -euo pipefail
           node tools/release/record-build.mjs --artifact "$DEB" --target x86_64-unknown-linux-gnu
           node tools/release/record-build.mjs --artifact "$APPIMAGE" --target x86_64-unknown-linux-gnu
           mkdir -p release-assets
           cp "$DEB" "$DEB.build.json" "$APPIMAGE" "$APPIMAGE.build.json" release-assets/
+          if [ "$UPDATER" = true ]; then cp "$DEB.sig" "$APPIMAGE.sig" release-assets/; fi
+
+      # Verifies both signatures over the staged bytes and the checked-in public key before writing.
+      # A test-feed build gets no feed: it must never be published as an update.
+      - name: Write latest-linux.json from the signed packages
+        if: steps.signing.outputs.updater == 'true' && steps.test-feed.outputs.config == ''
+        env:
+          VERSION: ${{ steps.bundle.outputs.version }}
+          DEB_NAME: ${{ steps.bundle.outputs.deb-name }}
+          APPIMAGE_NAME: ${{ steps.bundle.outputs.appimage-name }}
+        run: |
+          set -euo pipefail
+          pnpm exec tsx tools/release/linux-update-manifest.ts --version "$VERSION" \
+            --deb "release-assets/$DEB_NAME" --appimage "release-assets/$APPIMAGE_NAME" --out release-assets/latest-linux.json
 
       - name: Print SHA-256 and sizes and write checksums
         run: |
@@ -373,6 +493,42 @@ jobs:
           cd release-assets
           ls -l
           sha256sum -- *.deb *.AppImage | tee SHA256SUMS-linux.txt
+
+      # Immediately before upload: every .sig must verify over the exact bytes being uploaded, against
+      # the checked-in public key (tauri.windows.conf.json; Linux uses the same key), and the feed must
+      # name exactly those files and signatures. Nothing may touch release-assets after this step.
+      - name: Verify updater signatures over the bytes being uploaded
+        id: verify-updater
+        env:
+          UPDATER: ${{ steps.signing.outputs.updater }}
+          TEST_FEED_CONFIG: ${{ steps.test-feed.outputs.config }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+          DEB_NAME: ${{ steps.bundle.outputs.deb-name }}
+          APPIMAGE_NAME: ${{ steps.bundle.outputs.appimage-name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(release-assets/*.deb release-assets/*.AppImage)
+          sigs=(release-assets/*.sig)
+          [ "${packages[*]-}" = "release-assets/$DEB_NAME release-assets/$APPIMAGE_NAME" ] \
+            || { echo "::error::release-assets must hold exactly $DEB_NAME and $APPIMAGE_NAME: ${packages[*]-}"; exit 1; }
+          if [ "$UPDATER" != true ]; then
+            [ "${#sigs[@]}" = 0 ] && [ ! -e release-assets/latest-linux.json ] \
+              || { echo '::error::Unsigned build staged updater signatures or a feed.'; exit 1; }
+            echo '::warning::No updater signatures: these packages cannot be published as an update.'
+            exit 0
+          fi
+          [ "${#sigs[@]}" = 2 ] && [ -f "release-assets/$DEB_NAME.sig" ] && [ -f "release-assets/$APPIMAGE_NAME.sig" ] \
+            || { echo "::error::release-assets must hold exactly $DEB_NAME.sig and $APPIMAGE_NAME.sig: ${sigs[*]-}"; exit 1; }
+          node tools/release/updater-signature.mjs --platform linux "${packages[@]}"
+          if [ -n "$TEST_FEED_CONFIG" ]; then
+            [ ! -e release-assets/latest-linux.json ] || { echo '::error::A test-feed build must not stage latest-linux.json.'; exit 1; }
+            echo '::warning::TEST BUILD: signed, but not publishable as an update.'
+            exit 0
+          fi
+          pnpm exec tsx tools/release/linux-update-manifest.ts check --version "$VERSION" \
+            --feed release-assets/latest-linux.json --assets release-assets
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

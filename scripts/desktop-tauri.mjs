@@ -42,6 +42,17 @@ function windowsFileAssociations() {
   return read("tauri.windows.conf.json").bundle?.fileAssociations ?? read("tauri.conf.json").bundle?.fileAssociations ?? [];
 }
 
+// Linux never asks Tauri for updater artifacts at bundle time. CI (linux-build.yml) changes the AppImage
+// after Tauri writes it (the host-runtime repack), so a signature Tauri made would not match the
+// published bytes; CI signs each package itself after its last change. Forcing the setting off here,
+// for every Linux `build`, also overrides any createUpdaterArtifacts a checked-in config sets, so no
+// stale `.sig` can sit beside a package. Other platforms and commands get nothing.
+export function linuxUpdaterArtifactsArgs(platform, command) {
+  return platform === "linux" && command === "build"
+    ? ["--config", JSON.stringify({ bundle: { createUpdaterArtifacts: false } })]
+    : [];
+}
+
 export function buildMacosDesktop(args, { env, stable, isPackageBuild }, {
   run = spawnSync, preflight = preflightReleaseOpsinRuntime, preparePlist = macosReleasePlist, warn = console.warn
 } = {}) {
@@ -103,6 +114,12 @@ function main() {
   const cargoBin = join(homedir(), ".cargo", "bin");
   if (existsSync(join(cargoBin, `cargo${exe}`))) {
     prependToPath(env, cargoBin);
+  }
+
+  const linuxUpdaterArgs = linuxUpdaterArtifactsArgs(process.platform, args[0]);
+  if (linuxUpdaterArgs.length) {
+    args.splice(1, 0, ...linuxUpdaterArgs);
+    console.log("Linux build: no updater artifacts at bundle time; CI signs each package after its last change.");
   }
 
   // A release build from any branch but main is a different application (AGENTS.md §15.2): the shared
