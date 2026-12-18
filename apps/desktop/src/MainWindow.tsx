@@ -1017,13 +1017,11 @@ import { useSessionUnavailableCommandIds } from "./sessionUnavailableCommands";
 import {
   APP_CHECK_FOR_UPDATES_COMMAND_ID,
   AUTO_CHECK_DELAY_MS,
-  appUpdateChannelNotice,
-  appUpdateChecksAllowed,
   appUpdatesSupported,
   autoCheckDue,
   currentUpdateBuildInfo,
   readLastAutoCheck,
-  runUpdateFlow,
+  runPlannedUpdateCheck,
   safeLocalStorage,
   tauriUpdateFlowDeps,
   writeLastAutoCheck
@@ -12463,8 +12461,8 @@ export function MainWindow({
     });
   }, [closeTabPrompt, quitAfterCloseReady]);
 
-  // Windows app updates (appUpdates.ts). One flow at a time: a menu click during the launch check, or
-  // a double click, must not raise a second prompt or start a second download.
+  // Windows and Linux app updates (appUpdates.ts). One flow at a time: a menu click during the launch
+  // check, or a double click, must not raise a second prompt or start a second download.
   const appUpdateFlowRunningRef = useRef(false);
   const runAppUpdateCheck = useCallback(async (mode: "manual" | "automatic") => {
     if (appUpdateFlowRunningRef.current) {
@@ -12476,18 +12474,15 @@ export function MainWindow({
     appUpdateFlowRunningRef.current = true;
     try {
       const info = await currentUpdateBuildInfo(isDesktopRuntime(), detectDesktopShortcutPlatform());
-      if (!appUpdateChecksAllowed(info)) {
-        const notice = appUpdateChannelNotice(info);
-        if (mode === "manual" && notice) {
-          setStatus(notice);
-        }
-        return;
-      }
-      const outcome = await runUpdateFlow(
+      // A dev or branch build shows the development notice and never checks. On Linux a run that is
+      // neither the .deb nor the AppImage is refused by the native check, before any network access,
+      // and gets the releases-page message.
+      const outcome = await runPlannedUpdateCheck(
         mode,
+        info,
         tauriUpdateFlowDeps({ setStatus, flushSession: () => writeDocumentSessionNow({ strict: true }) })
       );
-      if (outcome !== "check-failed") {
+      if (outcome !== "check-failed" && outcome !== "skipped" && outcome !== "unsupported") {
         writeLastAutoCheck(safeLocalStorage(), Date.now());
       }
     } finally {
@@ -13495,8 +13490,8 @@ export function MainWindow({
       () => sendProblemReportRef.current("bug", "describe the problem in a few words")
     );
 
-    // File ▸ Check for Updates… on Windows. macOS answers the same menu id natively (Sparkle), and
-    // other builds have no update channel, so the command exists only where it can work.
+    // File ▸ Check for Updates… on Windows and Linux. macOS answers the same menu id natively
+    // (Sparkle), and the web build has no update channel, so the command exists only on those desktops.
     if (appUpdatesSupported({ isDesktop: isDesktopRuntime(), platform: detectDesktopShortcutPlatform() })) {
       register(
         {

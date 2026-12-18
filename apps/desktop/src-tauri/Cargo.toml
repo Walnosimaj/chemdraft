@@ -114,9 +114,9 @@ futures-lite = "2"
 # Match Tauri's locked platform webview type for the web-process-terminated signal.
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
 
-# App updates on Windows (macOS keeps Sparkle; Linux has no release yet): signed manifest +
-# NSIS installer, see docs/releasing/windows-updates.md.
-[target.'cfg(windows)'.dependencies.tauri-plugin-updater]
+# App updates on Windows and Linux (macOS keeps Sparkle): a signed manifest on main and a signed
+# NSIS installer, .deb or AppImage. See docs/releasing/windows-updates.md and docs/releasing/linux.md.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies.tauri-plugin-updater]
 version = "2.12.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]

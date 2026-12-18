@@ -258,9 +258,59 @@ applies.
 
 ## Updates
 
-Linux has no in-app updater yet: the `.deb` and AppImage are updated by downloading the new
-release. Options for later, in order of effort: an AppImage `.zsync` update file, a signed APT
-repository on GitHub Pages, or a Flathub listing.
+ChemDraft on Linux updates itself with the same Tauri updater as Windows
+([`windows-updates.md`](windows-updates.md)), and behaves the same way: a released build checks at
+most once a day, 15 seconds after launch; it asks before installing and never installs silently;
+**File > Check for Updates…** checks on demand and reports every result. A branch build or a
+`pnpm dev` session never checks.
+
+**Feed and key.** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-linux.json`, on
+`main` next to `latest.json` and `latest-allusers.json`, set in
+`apps/desktop/src-tauri/tauri.linux.conf.json` (Tauri merges it on Linux only). A stable build reads
+its feed only from `main`; a test feed is set only through a test-workflow input, never in shipped
+config. The feed has exactly two keys, `linux-x86_64-deb` and `linux-x86_64-appimage` (no RPM, ever),
+and each `signature` is the minisign signature of the exact published file, made with the same key
+as Windows (`TAURI_SIGNING_PRIVATE_KEY`; the public key in `tauri.linux.conf.json` equals the one in
+`tauri.windows.conf.json`, which a Rust test checks).
+
+**Which package updates.** Tauri's bundler writes the package type into the binary, and ChemDraft
+reads it natively (`linux_update_package` in `apps/desktop/src-tauri/src/app_update_install.rs`). On
+Linux ChemDraft answers all four of the updater plugin's commands itself, and each refuses a run that
+is neither package before doing anything else:
+
+| Run | Update |
+| --- | --- |
+| `.deb` (binary at `/usr/bin/`) | reads `linux-x86_64-deb`, downloads and verifies it, then runs `pkexec dpkg -i` on it; the system asks for the administrator password |
+| AppImage (`$APPIMAGE` set) | reads `linux-x86_64-appimage`, downloads and verifies it, then replaces the file at `$APPIMAGE` (the old one is restored if writing fails) |
+| anything else: `cargo run`, `./run-app --dev`, a binary copied out of a package, an RPM or distro repack | File > Check for Updates… says to get new versions from the releases page (`https://github.com/jgassens/ChemDraft/releases`); nothing is ever checked or downloaded, and the native side refuses too |
+
+After a successful install the app does not exit by itself (unlike Windows): ChemDraft saves the
+document session again and restarts into the new version (`relaunch_app`). If the save fails it does
+not restart, and says to save, quit and reopen.
+
+**Failure messages.** Each is one sentence; the detail goes to the log.
+
+| Failure | Message |
+| --- | --- |
+| password prompt cancelled (pkexec exit 126) | "Update canceled." `dpkg` never ran; ChemDraft keeps running |
+| no `pkexec`, no polkit agent, not authorized (exit 127) | ChemDraft couldn't ask for the administrator password on this desktop; install the `.deb` by hand from the release page |
+| `dpkg` failed | dpkg couldn't install the version (with its exit code); install the `.deb` by hand |
+| AppImage folder not writable (no permission, read-only file system) | "ChemDraft couldn't replace <path>: the folder isn't writable. Download <version> from the releases page: …/releases/tag/v<version>" |
+| signature check failed | the download failed its signature check; nothing was installed |
+| no network, timeout, 404 on the feed, malformed feed, no key for this package | "Couldn't check for updates: <reason>." |
+
+**Not supported:** RPM packages, distro repacks, ARM builds (their key is not in the feed, so the
+check says the feed has no download for this package), delta updates, and any AppImage update
+mechanism other than replacing the file (`.zsync`, AppImageUpdate). ChemDraft never falls back to a
+password box of its own or to `sudo`: the plugin's own `.deb` install does both, so ChemDraft
+installs the `.deb` itself with one `pkexec` call, with pkexec's terminal agent disabled.
+
+**What the release job must provide.** The packages are renamed, repacked and (for the `.deb`)
+rebuilt after Tauri bundles them, so a `.sig` from the bundler would not match the published bytes.
+Sign the final `.deb` and AppImage after the last step that changes them, as the Windows job does
+after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --password ''
+<file>` with `TAURI_SIGNING_PRIVATE_KEY` set, then write `latest-linux.json` from those `.sig` files
+and the final download URLs.
 
 ## Platform notes
 

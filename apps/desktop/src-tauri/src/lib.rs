@@ -1503,10 +1503,12 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(webview_recovery::plugin());
 
-    // Windows app updates: a signed manifest on main (`plugins.updater` in tauri.windows.conf.json)
-    // and a signed NSIS installer. The webview drives the flow, and only a stable build ever checks;
-    // see docs/releasing/windows-updates.md. Wrapped so a cancelled UAC prompt leaves the window.
-    #[cfg(windows)]
+    // Windows and Linux app updates: a signed manifest on main (`plugins.updater` in
+    // tauri.windows.conf.json / tauri.linux.conf.json) and a signed NSIS installer, .deb or AppImage.
+    // The webview drives the flow, and only a stable build ever checks; see
+    // docs/releasing/windows-updates.md and docs/releasing/linux.md. Wrapped so a cancelled UAC
+    // prompt leaves the window, and so Linux installs only its own package, with specific errors.
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.plugin(app_update_install::updater_plugin());
 
     // Only macOS has an app-wide menu bar. Elsewhere an app-wide Tauri menu is attached to EVERY
@@ -2360,7 +2362,7 @@ fn check_for_updates<R: Runtime>(app: &tauri::AppHandle<R>) {
             eprintln!("Could not check for a ChemDraft update: {error}");
         }
     }
-    // Windows keeps the existing webview flow, including saving before the installer takes over.
+    // Windows and Linux run the webview flow, including saving before the installer takes over.
     #[cfg(not(target_os = "macos"))]
     if let Err(error) = emit_command_to_main(app, CHECK_FOR_UPDATES_COMMAND_ID) {
         eprintln!("Could not route the update check: {error}");
@@ -11495,9 +11497,9 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                     &preferences_menu_item(app)?,
                     #[cfg(not(target_os = "macos"))]
                     &PredefinedMenuItem::separator(app)?,
-                    // macOS: Sparkle's check. Windows: the Tauri updater flow in the webview
-                    // (appUpdates.ts). Linux has no update channel yet, so no item there.
-                    #[cfg(any(target_os = "macos", windows))]
+                    // macOS: Sparkle's check. Windows and Linux: the Tauri updater flow in the
+                    // webview (appUpdates.ts), which on Linux also tells a run that cannot update
+                    // itself (no .deb or AppImage) to use the releases page.
                     &MenuItem::with_id(
                         app,
                         CHECK_FOR_UPDATES_COMMAND_ID,
@@ -11505,7 +11507,6 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                         true,
                         None::<&str>,
                     )?,
-                    #[cfg(any(target_os = "macos", windows))]
                     &PredefinedMenuItem::separator(app)?,
                     #[cfg(target_os = "macos")]
                     &close_window_menu_item(
@@ -15746,6 +15747,35 @@ mod tests {
             .find(|url| !url.trim().is_empty())
             .expect("tauri.windows.conf.json must contain a non-empty updater endpoint");
         assert_routes("tauri.windows.conf.json", feed);
+
+        // Linux reads its own feed, only from main (test feeds come only through a test-workflow
+        // input, never from shipped config), verified with the same key as Windows.
+        let linux_config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join("tauri.linux.conf.json"))
+                .expect("read tauri.linux.conf.json"),
+        )
+        .expect("parse tauri.linux.conf.json");
+        let linux_updater = &linux_config["plugins"]["updater"];
+        assert_eq!(
+            linux_updater["endpoints"],
+            serde_json::json!([
+                "https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-linux.json"
+            ]),
+            "tauri.linux.conf.json must read exactly main's latest-linux.json"
+        );
+        let windows_pubkey = windows_config["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("tauri.windows.conf.json must carry the updater pubkey");
+        assert!(!windows_pubkey.trim().is_empty());
+        assert_eq!(
+            linux_updater["pubkey"].as_str(),
+            Some(windows_pubkey),
+            "Linux and Windows updates are signed with one key"
+        );
+        assert_routes(
+            "tauri.linux.conf.json",
+            linux_updater["endpoints"][0].as_str().unwrap(),
+        );
     }
 
     #[test]

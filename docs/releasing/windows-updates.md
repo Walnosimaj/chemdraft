@@ -98,7 +98,9 @@ so other programs only ever find stable. `scripts/desktop-tauri.mjs` sets
 other Tauri command (`bundle` included); makensis reads it at compile time, so a branch installer
 contains no App Paths code.
 
-- **Crate:** `tauri-plugin-updater` 2.12.0, `cfg(windows)` only (Apache-2.0 OR MIT).
+- **Crate:** `tauri-plugin-updater` 2.12.0, Windows and Linux only (`cfg(any(windows,
+  target_os = "linux"))`; Apache-2.0 OR MIT). Linux uses it with its own feed and the same key; see
+  [Linux release](linux.md#updates).
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
 - **Per-user feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest.json`.
 - **All-users feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-allusers.json`.
@@ -117,9 +119,10 @@ contains no App Paths code.
   - CI uses the repository secret `TAURI_SIGNING_PRIVATE_KEY`, populated by the owner from this
     same key. See [Windows installer signing](windows-signing.md) for SignPath setup and secret handling.
 - **Permission:** the document window alone gets `updater:default`, from
-  `capabilities/app-updates.json`. That capability is marked `"platforms": ["windows"]`: the
-  updater plugin exists only in Windows builds, and Tauri skips a capability for another platform
-  before it resolves any permission name, so macOS builds never look `updater:default` up.
+  `capabilities/app-updates.json`. That capability is marked `"platforms": ["windows", "linux"]`:
+  the updater plugin exists only in Windows and Linux builds, and Tauri skips a capability for
+  another platform before it resolves any permission name, so macOS builds never look
+  `updater:default` up.
 
 **Back up the private key.** Put the key file in your password manager, or another store you trust.
 Without it, installed copies can never be updated again, and every user would have to download the
