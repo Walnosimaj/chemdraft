@@ -11,6 +11,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     stage_sparkle_framework_for_cargo_executables();
     ensure_opsin_runtime_dir();
+    emit_product_name();
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "window_first_paint",
@@ -178,6 +179,48 @@ fn stage_sparkle_framework_for_cargo_executables() {
     }
 
     println!("cargo:rerun-if-changed={}", source.display());
+}
+
+/// Hand the crate this build's effective product name as `CHEMDRAFT_PRODUCT_NAME`, for the Linux
+/// updater's administrator side, which installs only this build's own `.deb`: Tauri's deb bundler
+/// names the package after the product name (app_update_root::deb_package_name), and a branch build
+/// is "ChemDraft (dev)" through the CLI's `--config` overlay (scripts/desktop-tauri.mjs).
+///
+/// Read the way tauri-build reads the config: the config files for the target, then the CLI's
+/// `--config` overlays, which it passes to the build as the JSON merge patch in `TAURI_CONFIG`. The
+/// variable is always emitted, empty when the name cannot be read, so the crate never sees a value
+/// inherited from the shell; an empty name makes the updater refuse every `.deb` (fails closed).
+fn emit_product_name() {
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    let product_name = effective_product_name().unwrap_or_else(|error| {
+        println!(
+            "cargo:warning=no product name for the Linux updater ({error}); this build refuses every .deb update"
+        );
+        String::new()
+    });
+    println!("cargo:rustc-env=CHEMDRAFT_PRODUCT_NAME={product_name}");
+}
+
+fn effective_product_name() -> Result<String, String> {
+    let triple = std::env::var("TARGET").map_err(|error| format!("TARGET: {error}"))?;
+    let target = tauri_utils::platform::Target::from_triple(&triple);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (mut config, _) = tauri_utils::config::parse::read_from(target, dir)
+        .map_err(|error| format!("config: {error}"))?;
+    if let Ok(overlay) = std::env::var("TAURI_CONFIG") {
+        let overlay: serde_json::Value =
+            serde_json::from_str(&overlay).map_err(|error| format!("TAURI_CONFIG: {error}"))?;
+        json_patch::merge(&mut config, &overlay);
+    }
+    match config.get("productName") {
+        // A control character could end the `cargo:` line and start another directive.
+        Some(serde_json::Value::String(name))
+            if !name.trim().is_empty() && !name.chars().any(char::is_control) =>
+        {
+            Ok(name.clone())
+        }
+        _ => Err("productName is missing or not a plain name".into()),
+    }
 }
 
 /// Make the OPSIN Java runtime path exist so `tauri_build` can resolve it, even when the runtime has

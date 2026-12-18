@@ -280,12 +280,19 @@ included), and each refuses a run that is neither package before doing anything 
 
 | Run | Update |
 | --- | --- |
-| `.deb`: the running binary is exactly `/usr/bin/chemdraft` **and** `dpkg-query -S /usr/bin/chemdraft` (run unprivileged, by absolute path) names the package `chem-draft` | reads `linux-x86_64-deb`, downloads and verifies it, then installs it through pkexec and ChemDraft's own administrator side (below); the system asks for the administrator password |
+| `.deb`: the running binary is exactly `/usr/bin/chemdraft` **and** `dpkg-query -S /usr/bin/chemdraft` (run unprivileged, by absolute path) names this build's own package (`chem-draft`; `chem-draft-dev` for a branch build) | reads `linux-x86_64-deb`, downloads and verifies it, then installs it through pkexec and ChemDraft's own administrator side (below); the system asks for the administrator password |
 | AppImage (`$APPIMAGE` set to an absolute path) | reads `linux-x86_64-appimage`, downloads and verifies it, then replaces the file at `$APPIMAGE` in one atomic rename (below) |
 | anything else: `cargo run`, `./run-app --dev`, a binary copied or renamed out of a package, a repack owned by another package, an RPM, a failed `dpkg-query` | File > Check for Updates… says to get new versions from the releases page (`https://github.com/jgassens/ChemDraft/releases`); nothing is ever checked or downloaded, and the native side refuses too |
 
 `chem-draft` is the `.deb`'s control `Package:` name: Tauri's deb bundler writes the product name
-in kebab case (`DEB_PACKAGE_NAME` in `apps/desktop/src-tauri/src/app_update_root.rs`).
+in kebab case. A branch build is "ChemDraft (dev)" (`scripts/desktop-tauri.mjs` overlays it with
+`--config` unless `CHEMDRAFT_STABLE_BUILD=1`), so its package is `chem-draft-dev`. Each build
+expects its own name and no other: `build.rs` reads the effective product name the way tauri-build
+does (the config files, then the CLI's `--config` overlays from `TAURI_CONFIG`) and compiles it in,
+and `expected_deb_package_name` in `apps/desktop/src-tauri/src/app_update_root.rs` takes its kebab
+case. A dev build never installs or detects the stable package, nor the other way round; a build
+with no product name compiled in refuses every `.deb` update. The release and test-tag builds of
+`linux-build.yml` set `CHEMDRAFT_STABLE_BUILD=1`, so they are stable builds (`chem-draft`).
 
 **The `.deb` install, and why root re-verifies.** The plugin's download checks the signature, but
 the package then sits in a folder the user owns, and any process running as that user could swap
@@ -307,14 +314,23 @@ own. So root never trusts the path. The app stages the verified bytes in a priva
 3. verifies the minisign signature over **those in-memory bytes** against the updater public key
    compiled into the binary (`UPDATER_PUBLIC_KEY`, kept equal to `tauri.linux.conf.json` and
    `tauri.windows.conf.json` by a Rust test);
-4. reads the control file from the same bytes and requires `Package: chem-draft`, and a `Version:`
-   strictly newer than the installed one (`/usr/bin/dpkg-query -W -f='${Version}' chem-draft`,
-   compared with `/usr/bin/dpkg --compare-versions <new> gt <installed>`): an older signed release is
-   never installed, and the same version never reinstalled;
+4. reads the control file from the same bytes and requires `Package:` to be this build's own name
+   (`chem-draft`, or `chem-draft-dev` for a branch build), and a `Version:` strictly newer than the
+   installed one (`/usr/bin/dpkg-query -W -f='${Version}' chem-draft`, compared with
+   `/usr/bin/dpkg --compare-versions <new> gt <installed>`): an older signed release is never
+   installed, and the same version never reinstalled. The control member must be `control.tar.gz`
+   (what Tauri's deb bundler writes) or an uncompressed `control.tar`, at most 1 MiB both packed
+   and unpacked; `control.tar.xz` and `control.tar.zst` are refused, since the administrator side
+   carries no decompressor but gzip;
 5. writes the bytes into a fresh root-owned 0700 folder (`mkdtemp` of
-   `/var/cache/chemdraft-update-XXXXXX`) and runs `/usr/bin/dpkg -i` on that copy, with stdin closed
-   and only `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
-   `DEBIAN_FRONTEND=noninteractive` in its environment; the folder is removed afterwards.
+   `/var/cache/chemdraft-update-XXXXXX`) and runs
+   `/usr/bin/dpkg --refuse-downgrade --skip-same-version -i` on that copy, with stdin closed and only
+   `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
+   `DEBIAN_FRONTEND=noninteractive` in its environment; the folder is removed afterwards. dpkg
+   checks the version again under its own lock, so when two prompts were approved at once the later
+   install can neither downgrade nor reinstall. dpkg skips such a package and still exits 0, so the
+   installed version is read again and must equal the package's (`dpkg --compare-versions
+   <installed> eq <new>`); otherwise the update reads as "not newer" (exit 69).
 
 The password prompt is the `org.chemdraft.update` polkit action
 (`apps/desktop/src-tauri/linux/org.chemdraft.update.policy`, installed by the `.deb` as
@@ -344,8 +360,8 @@ version, and "the releases page" links to `…/releases/tag/v<version>`.
 | password prompt cancelled (pkexec exit 126) | "Update canceled." Nothing ran as root; ChemDraft keeps running |
 | no `pkexec`, no polkit agent, not authorized (pkexec exit 127) | "ChemDraft couldn't ask for the administrator password on this desktop, so ChemDraft <version> wasn't installed. Install the .deb by hand from the releases page: …" |
 | signature check failed, on download or as root (exit 67) | "ChemDraft <version> wasn't installed: the download failed its signature check, so it may be damaged or not from ChemDraft. Nothing was installed." |
-| signed, but not the `chem-draft` Debian package (exit 68) | "ChemDraft <version> wasn't installed: the download isn't ChemDraft's Debian package. Nothing was installed." |
-| not newer than the installed version (exit 69) | "ChemDraft <version> wasn't installed: it isn't newer than the ChemDraft already installed. Nothing was installed." |
+| signed, but not this build's Debian package (`chem-draft`, or `chem-draft-dev` for a branch build), or its control member is not `control.tar.gz`/`control.tar` within 1 MiB (exit 68) | "ChemDraft <version> wasn't installed: the download isn't ChemDraft's Debian package. Nothing was installed." |
+| not newer than the installed version, or dpkg skipped it because the same or a newer version was installed meanwhile (exit 69) | "ChemDraft <version> wasn't installed: it isn't newer than the ChemDraft already installed. Nothing was installed." |
 | installed version unreadable (exit 72) | "ChemDraft <version> wasn't installed: dpkg couldn't say which version of ChemDraft is installed. Install the .deb by hand from the releases page: …" |
 | wrong arguments (exit 64) | "ChemDraft <version> couldn't be installed: ChemDraft's installer was started with the wrong arguments. Nothing was installed." |
 | not root through pkexec (exit 65) | "ChemDraft <version> couldn't be installed: ChemDraft's installer runs only as administrator, through pkexec. Nothing was installed." |
@@ -372,10 +388,15 @@ folders). What needs an Ubuntu machine with the `.deb` installed: that the polki
 ChemDraft message; cancel gives "Update canceled."; a real update installs and restarts; a
 `pkexec /usr/bin/chemdraft --chemdraft-install-update` with a tampered, unsigned, older or
 same-version package is refused with the matching message and exit code; `dpkg-query -S
-/usr/bin/chemdraft` names `chem-draft`; and an AppImage updates in place, through a symlink and
+/usr/bin/chemdraft` names `chem-draft` (`chem-draft-dev` for a branch build); two updates approved
+at once install only once; and an AppImage updates in place, through a symlink and
 not in a read-only folder.
 
-**What the release job must provide.** The packages are renamed, repacked and (for the `.deb`)
+**What the release job must provide.** The published `.deb` must keep the control member Tauri's
+deb bundler writes, `control.tar.gz`: the administrator side refuses `control.tar.xz` and
+`control.tar.zst`, which `dpkg-deb --build` can write (its default compressor is xz, and zstd on
+Ubuntu), so a `.deb` rebuilt without `-Zgzip` could make every update to it fail. A release-gate job is to assert this on the
+final `.deb`. The packages are renamed, repacked and (for the `.deb`)
 rebuilt after Tauri bundles them, so a `.sig` from the bundler would not match the published bytes.
 Sign the final `.deb` and AppImage after the last step that changes them, as the Windows job does
 after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --password ''

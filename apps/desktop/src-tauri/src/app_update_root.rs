@@ -17,12 +17,17 @@
 //! 3. verifies the minisign signature over **those in-memory bytes** against
 //!    [`UPDATER_PUBLIC_KEY`], compiled into this binary (equal to `plugins.updater.pubkey` in
 //!    tauri.linux.conf.json and tauri.windows.conf.json, which a test checks);
-//! 4. reads the package's control file from the same bytes and requires `Package:` to be
-//!    [`DEB_PACKAGE_NAME`] and `Version:` to be strictly newer than the installed version (asked of
-//!    `dpkg-query` and compared by `dpkg --compare-versions`), so an older signed release can never
-//!    be installed and the same one never reinstalled;
+//! 4. reads the package's control file from the same bytes and requires `Package:` to be this
+//!    build's own package name ([`expected_deb_package_name`]: `chem-draft` for a stable build,
+//!    `chem-draft-dev` for a branch build) and `Version:` to be strictly newer than the installed
+//!    version (asked of `dpkg-query` and compared by `dpkg --compare-versions`), so an older signed
+//!    release can never be installed and the same one never reinstalled;
 //! 5. writes the verified bytes into a fresh root-owned 0700 folder under `/var/cache` and runs
-//!    `/usr/bin/dpkg -i` on that copy, with stdin closed and a minimal environment, then removes it.
+//!    `/usr/bin/dpkg --refuse-downgrade --skip-same-version -i` on that copy, with stdin closed and
+//!    a minimal environment, then removes it. dpkg repeats the version check under its own lock, so
+//!    of two helpers approved at once the later one cannot downgrade or reinstall; dpkg skips such a
+//!    package and still exits 0, so the installed version is read again afterwards and must be the
+//!    package's ([`NotNewer`](RootRefusal::NotNewer) otherwise).
 //!
 //! Each refusal exits with its own code ([`RootRefusal::exit_code`]) so the app can say exactly what
 //! went wrong. `main.rs` hands the process here before any Tauri, GTK or webview code runs.
@@ -41,9 +46,26 @@ pub const INSTALL_UPDATE_FLAG: &str = "--chemdraft-install-update";
 /// `chemdraft`, at `/usr/bin/<name>`), and the path the polkit action names.
 pub const PACKAGED_BINARY: &str = "/usr/bin/chemdraft";
 
-/// The `.deb`'s control `Package:` name. Tauri's deb bundler writes the product name in kebab case
-/// (`ChemDraft` becomes `chem-draft`; README.md's `sudo apt remove chem-draft`).
-pub const DEB_PACKAGE_NAME: &str = "chem-draft";
+/// This build's effective product name, the CLI's `--config` overlays included, as build.rs read
+/// it; empty when it could not.
+const BUILD_PRODUCT_NAME: &str = env!("CHEMDRAFT_PRODUCT_NAME");
+
+/// The `.deb` control `Package:` Tauri's deb bundler writes for `product_name`: its kebab case
+/// (`heck::AsKebabCase(product_name)`). So "ChemDraft" is `chem-draft` (README.md's `sudo apt
+/// remove chem-draft`) and a branch build's "ChemDraft (dev)" is `chem-draft-dev`. `None` when the
+/// result is not a valid Debian package name (an empty product name included).
+pub fn deb_package_name(product_name: &str) -> Option<String> {
+    let name = heck::AsKebabCase(product_name).to_string();
+    is_debian_package_name(&name).then_some(name)
+}
+
+/// The only package this build installs or updates from: [`deb_package_name`] of its own product
+/// name. `None` (no product name compiled in) fails closed: every `.deb` is refused.
+pub fn expected_deb_package_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| deb_package_name(BUILD_PRODUCT_NAME))
+        .as_deref()
+}
 
 /// The polkit action for the password prompt (apps/desktop/src-tauri/linux/org.chemdraft.update.policy).
 pub const POLKIT_ACTION_ID: &str = "org.chemdraft.update";
@@ -86,15 +108,17 @@ pub enum RootRefusal {
     Unreadable,
     /// The bytes read fail minisign verification against [`UPDATER_PUBLIC_KEY`].
     BadSignature,
-    /// Signed, but not a Debian package named [`DEB_PACKAGE_NAME`] with a valid version.
+    /// Signed, but not a Debian package named [`expected_deb_package_name`] with a valid version,
+    /// or this build has no package name.
     NotChemDraftPackage,
-    /// Not strictly newer than the installed version.
+    /// Not strictly newer than the installed version, or dpkg skipped it because by then the same
+    /// or a newer version was installed.
     NotNewer,
     /// The root-owned copy could not be made.
     StagingFailed,
     /// `dpkg -i` was ended by a signal, could not start, or exited with a code outside 1..=63.
     DpkgStopped,
-    /// `dpkg-query` could not say which version of [`DEB_PACKAGE_NAME`] is installed.
+    /// `dpkg-query` could not say which version of the package is installed.
     InstalledVersionUnknown,
     /// `dpkg -i` failed with its own exit code (1..=63), passed through unchanged.
     DpkgFailed(i32),
@@ -236,9 +260,32 @@ pub struct DebControl {
     pub version: String,
 }
 
+/// How a package's control archive member is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlMember {
+    /// `control.tar.gz`: what Tauri's deb bundler writes (the release must keep it; see
+    /// docs/releasing/linux.md).
+    Gzip,
+    /// `control.tar`: uncompressed, which dpkg-deb also reads.
+    Plain,
+    /// `control.tar.xz`, `control.tar.zst` or anything else: refused. The administrator side
+    /// carries no decompressor beyond gzip, and ChemDraft's own packages never use them.
+    Refused,
+}
+
+fn control_member(name: &str) -> ControlMember {
+    match name {
+        "control.tar.gz" => ControlMember::Gzip,
+        "control.tar" => ControlMember::Plain,
+        _ => ControlMember::Refused,
+    }
+}
+
 /// The control fields of the `.deb` in `bytes`: an `ar` archive whose first member is
 /// `debian-binary` (format 2.x) and whose `control.tar.gz` (or `control.tar`) holds `./control`.
-/// Any other shape is `NotChemDraftPackage`: ChemDraft's own packages are always this shape.
+/// Any other shape is `NotChemDraftPackage`: ChemDraft's own packages are always this shape. The
+/// control member is bounded by [`MAX_CONTROL_BYTES`] before it is copied or decompressed, and its
+/// unpacked size after.
 pub fn read_deb_control(bytes: &[u8]) -> Result<DebControl, RootRefusal> {
     let refuse = RootRefusal::NotChemDraftPackage;
     let members = ar_members(bytes).ok_or(refuse)?;
@@ -248,11 +295,15 @@ pub fn read_deb_control(bytes: &[u8]) -> Result<DebControl, RootRefusal> {
     if *first != "debian-binary" || !version.starts_with(b"2.") {
         return Err(refuse);
     }
-    let control_tar = match members
+    let (name, data) = members
         .iter()
         .find(|(name, _)| name.starts_with("control.tar"))
-    {
-        Some((name, data)) if *name == "control.tar.gz" => {
+        .ok_or(refuse)?;
+    if data.len() as u64 > MAX_CONTROL_BYTES {
+        return Err(refuse);
+    }
+    let control_tar = match control_member(name) {
+        ControlMember::Gzip => {
             let mut unpacked = Vec::new();
             flate2::read::GzDecoder::new(*data)
                 .take(MAX_CONTROL_BYTES + 1)
@@ -263,8 +314,8 @@ pub fn read_deb_control(bytes: &[u8]) -> Result<DebControl, RootRefusal> {
             }
             unpacked
         }
-        Some((name, data)) if *name == "control.tar" => data.to_vec(),
-        _ => return Err(refuse),
+        ControlMember::Plain => data.to_vec(),
+        ControlMember::Refused => return Err(refuse),
     };
     let control = tar_file(&control_tar, &["./control", "control"]).ok_or(refuse)?;
     let control = std::str::from_utf8(control).map_err(|_| refuse)?;
@@ -376,18 +427,30 @@ pub fn is_debian_version(version: &str) -> bool {
 }
 
 /// The verified package's control, or why it is refused: signature first (over exactly these
-/// bytes), then the package name.
+/// bytes), then the package name, which must be `expected_package` (this build's own,
+/// [`expected_deb_package_name`]; `None` refuses every package).
 pub fn verify_package(
     bytes: &[u8],
     signature_base64: &str,
     public_key_base64: &str,
+    expected_package: Option<&str>,
 ) -> Result<DebControl, RootRefusal> {
     verify_signature(bytes, signature_base64, public_key_base64)?;
     let control = read_deb_control(bytes)?;
-    if control.package != DEB_PACKAGE_NAME {
-        return Err(RootRefusal::NotChemDraftPackage);
-    }
+    package_is_expected(&control, expected_package)?;
     Ok(control)
+}
+
+/// The control names exactly `expected_package`; `None` matches nothing.
+fn package_is_expected(
+    control: &DebControl,
+    expected_package: Option<&str>,
+) -> Result<(), RootRefusal> {
+    if expected_package == Some(control.package.as_str()) {
+        Ok(())
+    } else {
+        Err(RootRefusal::NotChemDraftPackage)
+    }
 }
 
 /// A command line for a system tool: program, arguments and the whole environment it gets.
@@ -402,11 +465,12 @@ fn root_env() -> Vec<(&'static str, &'static str)> {
     vec![("PATH", ROOT_PATH), ("DEBIAN_FRONTEND", "noninteractive")]
 }
 
-/// `dpkg-query -W -f=${Version} chem-draft`.
-pub fn installed_version_command() -> CommandLine {
+/// `dpkg-query -W -f=${Version} <package>`; `package` is a checked package name (the verified
+/// control's, equal to [`expected_deb_package_name`]), so never an option.
+pub fn installed_version_command(package: &str) -> CommandLine {
     CommandLine {
         program: DPKG_QUERY,
-        args: vec!["-W".into(), "-f=${Version}".into(), DEB_PACKAGE_NAME.into()],
+        args: vec!["-W".into(), "-f=${Version}".into(), package.into()],
         env: root_env(),
     }
 }
@@ -447,11 +511,43 @@ pub fn newer_outcome(code: Option<i32>) -> Result<(), RootRefusal> {
     }
 }
 
-/// `dpkg -i <root-owned copy>`.
+/// `dpkg --compare-versions <installed> eq <candidate>`, after `dpkg -i`: whether the package's
+/// version is the one now installed.
+pub fn installed_is_candidate_command(installed: &str, candidate: &str) -> CommandLine {
+    CommandLine {
+        program: DPKG,
+        args: vec![
+            "--compare-versions".into(),
+            installed.into(),
+            "eq".into(),
+            candidate.into(),
+        ],
+        env: root_env(),
+    }
+}
+
+/// After `dpkg -i` exited 0: the package's version is installed (exit 0), or dpkg skipped it
+/// because the same or a newer version was installed by then (exit 1, [`RootRefusal::NotNewer`]).
+pub fn installed_after_outcome(code: Option<i32>) -> Result<(), RootRefusal> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1) => Err(RootRefusal::NotNewer),
+        _ => Err(RootRefusal::InstalledVersionUnknown),
+    }
+}
+
+/// `dpkg --refuse-downgrade --skip-same-version -i <root-owned copy>`: dpkg checks the version again
+/// under its own lock, so a second helper approved at the same time cannot downgrade or reinstall.
+/// dpkg skips such a package with a notice and exit 0 ([`installed_after_outcome`] tells).
 pub fn dpkg_install_command(package: &Path) -> CommandLine {
     CommandLine {
         program: DPKG,
-        args: vec!["-i".into(), package.as_os_str().to_owned()],
+        args: vec![
+            "--refuse-downgrade".into(),
+            "--skip-same-version".into(),
+            "-i".into(),
+            package.as_os_str().to_owned(),
+        ],
         env: root_env(),
     }
 }
@@ -602,10 +698,11 @@ mod linux {
     use std::process::{Command, Stdio};
 
     use super::{
-        authorize, compare_versions_command, dpkg_install_command, dpkg_outcome, installed_version,
-        installed_version_command, newer_outcome, parse_helper_args, read_staged_package,
-        verify_package, CommandLine, RootRefusal, RootStaging, MAX_PACKAGE_BYTES,
-        ROOT_STAGING_PARENT, UPDATER_PUBLIC_KEY,
+        authorize, compare_versions_command, dpkg_install_command, dpkg_outcome,
+        expected_deb_package_name, installed_after_outcome, installed_is_candidate_command,
+        installed_version, installed_version_command, newer_outcome, parse_helper_args,
+        read_staged_package, verify_package, CommandLine, RootRefusal, RootStaging,
+        MAX_PACKAGE_BYTES, ROOT_STAGING_PARENT, UPDATER_PUBLIC_KEY,
     };
 
     fn command(line: &CommandLine) -> Command {
@@ -625,13 +722,14 @@ mod linux {
         let euid = unsafe { libc::geteuid() };
         authorize(euid, std::env::var_os("PKEXEC_UID").as_deref())?;
         let bytes = read_staged_package(&request.package, MAX_PACKAGE_BYTES)?;
-        let control = verify_package(&bytes, &request.signature, UPDATER_PUBLIC_KEY)?;
+        let control = verify_package(
+            &bytes,
+            &request.signature,
+            UPDATER_PUBLIC_KEY,
+            expected_deb_package_name(),
+        )?;
 
-        let query = command(&installed_version_command())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| RootRefusal::InstalledVersionUnknown)?;
-        let installed = installed_version(query.status.code(), &query.stdout)?;
+        let installed = query_installed_version(&control.package)?;
         let compared = command(&compare_versions_command(&control.version, &installed))
             .status()
             .map_err(|_| RootRefusal::InstalledVersionUnknown)?;
@@ -646,7 +744,25 @@ mod linux {
             Err(_) => Err(RootRefusal::DpkgStopped),
         };
         drop(staging);
-        outcome
+        outcome?;
+
+        // dpkg exits 0 when it skips a package it will not downgrade or reinstall.
+        let installed = query_installed_version(&control.package)?;
+        let same = command(&installed_is_candidate_command(
+            &installed,
+            &control.version,
+        ))
+        .status()
+        .map_err(|_| RootRefusal::InstalledVersionUnknown)?;
+        installed_after_outcome(same.code())
+    }
+
+    fn query_installed_version(package: &str) -> Result<String, RootRefusal> {
+        let query = command(&installed_version_command(package))
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| RootRefusal::InstalledVersionUnknown)?;
+        installed_version(query.status.code(), &query.stdout)
     }
 }
 
@@ -787,12 +903,114 @@ mod tests {
     #[test]
     fn a_signed_chemdraft_package_passes() {
         assert_eq!(
-            verify_package(&bytes(GOOD_DEB), GOOD_DEB_SIGNATURE, TEST_PUBLIC_KEY),
+            verify_package(
+                &bytes(GOOD_DEB),
+                GOOD_DEB_SIGNATURE,
+                TEST_PUBLIC_KEY,
+                Some(STABLE)
+            ),
             Ok(DebControl {
-                package: DEB_PACKAGE_NAME.into(),
+                package: STABLE.into(),
                 version: "1.2.6".into()
             })
         );
+    }
+
+    const STABLE: &str = "chem-draft";
+    const DEV: &str = "chem-draft-dev";
+
+    #[test]
+    fn the_package_name_is_the_kebab_case_of_the_product_name() {
+        assert_eq!(deb_package_name("ChemDraft").as_deref(), Some(STABLE));
+        assert_eq!(deb_package_name("ChemDraft (dev)").as_deref(), Some(DEV));
+        // Nothing to name a package after: fails closed.
+        for product in ["", "   ", "()", "Ü"] {
+            assert_eq!(deb_package_name(product), None, "{product:?}");
+        }
+        // scripts/worktree-identity.mjs's branch-build product name is the one tested above.
+        let identity = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/worktree-identity.mjs"),
+        )
+        .unwrap();
+        assert!(identity.contains(r#"export const DEV_PRODUCT_NAME = "ChemDraft (dev)";"#));
+        // tauri.conf.json's own product name is the stable one.
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["productName"]
+                .as_str()
+                .and_then(deb_package_name)
+                .as_deref(),
+            Some(STABLE)
+        );
+    }
+
+    #[test]
+    fn this_build_has_its_own_package_name() {
+        // build.rs compiles in the effective product name: a plain cargo build is stable, a
+        // branch build through scripts/desktop-tauri.mjs is dev. Either way never empty.
+        assert_eq!(
+            expected_deb_package_name().map(str::to_owned),
+            deb_package_name(BUILD_PRODUCT_NAME)
+        );
+        assert!(
+            matches!(expected_deb_package_name(), Some(STABLE | DEV)),
+            "{BUILD_PRODUCT_NAME:?}"
+        );
+    }
+
+    #[test]
+    fn a_build_accepts_only_its_own_package() {
+        // The signed stable package: a stable build takes it, a dev build and a build with no
+        // package name refuse it.
+        assert!(verify_package(
+            &bytes(GOOD_DEB),
+            GOOD_DEB_SIGNATURE,
+            TEST_PUBLIC_KEY,
+            Some(STABLE)
+        )
+        .is_ok());
+        for expected in [Some(DEV), None] {
+            assert_eq!(
+                verify_package(
+                    &bytes(GOOD_DEB),
+                    GOOD_DEB_SIGNATURE,
+                    TEST_PUBLIC_KEY,
+                    expected
+                ),
+                Err(RootRefusal::NotChemDraftPackage),
+                "{expected:?}"
+            );
+        }
+        // A dev package (unsigned, so read and checked by the step verify_package runs after the
+        // signature): a dev build takes it, a stable build or one with no name refuses it.
+        let dev_deb = deb(
+            "control.tar.gz",
+            &gzip(&tar(&[(
+                "./control",
+                control_file(DEV, "1.2.6").as_bytes(),
+            )])),
+        );
+        let dev_control = read_deb_control(&dev_deb).unwrap();
+        assert_eq!(dev_control.package, DEV);
+        assert_eq!(package_is_expected(&dev_control, Some(DEV)), Ok(()));
+        let stable_control = read_deb_control(&bytes(GOOD_DEB)).unwrap();
+        assert_eq!(package_is_expected(&stable_control, Some(STABLE)), Ok(()));
+        for (control, expected) in [
+            (&dev_control, Some(STABLE)),
+            (&dev_control, None),
+            (&stable_control, Some(DEV)),
+            (&stable_control, None),
+        ] {
+            assert_eq!(
+                package_is_expected(control, expected),
+                Err(RootRefusal::NotChemDraftPackage),
+                "{control:?} {expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -801,21 +1019,31 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            verify_package(&tampered, GOOD_DEB_SIGNATURE, TEST_PUBLIC_KEY),
+            verify_package(&tampered, GOOD_DEB_SIGNATURE, TEST_PUBLIC_KEY, Some(STABLE)),
             Err(RootRefusal::BadSignature)
         );
         // Another file's valid signature, the real key, and garbage are all refused.
         assert_eq!(
-            verify_package(&bytes(GOOD_DEB), OTHER_DEB_SIGNATURE, TEST_PUBLIC_KEY),
+            verify_package(
+                &bytes(GOOD_DEB),
+                OTHER_DEB_SIGNATURE,
+                TEST_PUBLIC_KEY,
+                Some(STABLE)
+            ),
             Err(RootRefusal::BadSignature)
         );
         assert_eq!(
-            verify_package(&bytes(GOOD_DEB), GOOD_DEB_SIGNATURE, UPDATER_PUBLIC_KEY),
+            verify_package(
+                &bytes(GOOD_DEB),
+                GOOD_DEB_SIGNATURE,
+                UPDATER_PUBLIC_KEY,
+                Some(STABLE)
+            ),
             Err(RootRefusal::BadSignature)
         );
         for signature in ["", "c2ln", "!!!!"] {
             assert_eq!(
-                verify_package(&bytes(GOOD_DEB), signature, TEST_PUBLIC_KEY),
+                verify_package(&bytes(GOOD_DEB), signature, TEST_PUBLIC_KEY, Some(STABLE)),
                 Err(RootRefusal::BadSignature)
             );
         }
@@ -831,7 +1059,12 @@ mod tests {
             })
         );
         assert_eq!(
-            verify_package(&bytes(OTHER_DEB), OTHER_DEB_SIGNATURE, TEST_PUBLIC_KEY),
+            verify_package(
+                &bytes(OTHER_DEB),
+                OTHER_DEB_SIGNATURE,
+                TEST_PUBLIC_KEY,
+                Some(STABLE)
+            ),
             Err(RootRefusal::NotChemDraftPackage)
         );
     }
@@ -921,7 +1154,7 @@ mod tests {
             ("DEBIAN_FRONTEND", "noninteractive"),
         ];
         assert_eq!(
-            installed_version_command(),
+            installed_version_command("chem-draft"),
             CommandLine {
                 program: "/usr/bin/dpkg-query",
                 args: args(&["-W", "-f=${Version}", "chem-draft"]),
@@ -937,12 +1170,46 @@ mod tests {
             }
         );
         assert_eq!(
+            installed_version_command("chem-draft-dev").args,
+            args(&["-W", "-f=${Version}", "chem-draft-dev"])
+        );
+        assert_eq!(
+            installed_is_candidate_command("1.2.6", "1.2.6"),
+            CommandLine {
+                program: "/usr/bin/dpkg",
+                args: args(&["--compare-versions", "1.2.6", "eq", "1.2.6"]),
+                env: env.clone()
+            }
+        );
+        assert_eq!(
             dpkg_install_command(Path::new("/var/cache/chemdraft-update-abc123/update.deb")),
             CommandLine {
                 program: "/usr/bin/dpkg",
-                args: args(&["-i", "/var/cache/chemdraft-update-abc123/update.deb"]),
+                args: args(&[
+                    "--refuse-downgrade",
+                    "--skip-same-version",
+                    "-i",
+                    "/var/cache/chemdraft-update-abc123/update.deb"
+                ]),
                 env
             }
+        );
+    }
+
+    #[test]
+    fn a_package_dpkg_skipped_reads_as_not_newer() {
+        // dpkg exits 0 when --refuse-downgrade or --skip-same-version skips the package; only the
+        // installed version read afterwards tells. Equal: installed. Not equal: by then the same
+        // or a newer version was installed (another helper approved at the same time).
+        assert_eq!(installed_after_outcome(Some(0)), Ok(()));
+        assert_eq!(installed_after_outcome(Some(1)), Err(RootRefusal::NotNewer));
+        assert_eq!(
+            installed_after_outcome(Some(2)),
+            Err(RootRefusal::InstalledVersionUnknown)
+        );
+        assert_eq!(
+            installed_after_outcome(None),
+            Err(RootRefusal::InstalledVersionUnknown)
         );
     }
 
@@ -1006,6 +1273,195 @@ mod tests {
         // Success and pkexec's own codes are never refusals.
         for code in [0, 126, 127, 73, 255, -1] {
             assert_eq!(RootRefusal::from_exit_code(code), None, "{code}");
+        }
+    }
+
+    // ---- Building packages for the control-archive tests (unsigned; read_deb_control only) ----
+
+    fn control_file(package: &str, version: &str) -> String {
+        format!("Package: {package}\nVersion: {version}\nArchitecture: amd64\n")
+    }
+
+    /// A ustar archive of regular files.
+    fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        for (name, data) in files {
+            let mut header = [0_u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..107].copy_from_slice(b"0000644");
+            let size = format!("{:011o}", data.len());
+            header[124..135].copy_from_slice(size.as_bytes());
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            archive.extend_from_slice(&header);
+            archive.extend_from_slice(data);
+            archive.resize(archive.len().div_ceil(512) * 512, 0);
+        }
+        archive.extend_from_slice(&[0_u8; 1024]);
+        archive
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn ar(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            archive.extend_from_slice(
+                format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    name,
+                    0,
+                    0,
+                    0,
+                    100644,
+                    data.len()
+                )
+                .as_bytes(),
+            );
+            archive.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        }
+        archive
+    }
+
+    /// A `.deb` shaped as Tauri's deb bundler writes it, with `control` as the control member.
+    fn deb(control_name: &str, control: &[u8]) -> Vec<u8> {
+        ar(&[
+            ("debian-binary", b"2.0\n"),
+            (control_name, control),
+            ("data.tar.gz", &gzip(&tar(&[]))),
+        ])
+    }
+
+    fn good_control_tar(padding: usize) -> Vec<u8> {
+        tar(&[
+            ("./control", control_file(STABLE, "1.2.6").as_bytes()),
+            ("./padding", &vec![0_u8; padding]),
+        ])
+    }
+
+    #[test]
+    fn the_bundlers_shape_is_what_is_accepted() {
+        // The signed fixture has the pinned bundler's members: debian-binary, control.tar.gz and
+        // data.tar.gz (tauri-bundler writes gzip; the release keeps it, docs/releasing/linux.md).
+        let names: Vec<String> = ar_members(&bytes(GOOD_DEB))
+            .unwrap()
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(names, ["debian-binary", "control.tar.gz", "data.tar.gz"]);
+        assert!(read_deb_control(&bytes(GOOD_DEB)).is_ok());
+        let expected = Ok(DebControl {
+            package: STABLE.into(),
+            version: "1.2.6".into(),
+        });
+        assert_eq!(
+            read_deb_control(&deb("control.tar.gz", &gzip(&good_control_tar(0)))),
+            expected
+        );
+        assert_eq!(
+            read_deb_control(&deb("control.tar", &good_control_tar(0))),
+            expected
+        );
+        assert_eq!(control_member("control.tar.gz"), ControlMember::Gzip);
+        assert_eq!(control_member("control.tar"), ControlMember::Plain);
+    }
+
+    #[test]
+    fn xz_and_zstd_control_members_are_refused() {
+        for name in [
+            "control.tar.xz",
+            "control.tar.zst",
+            "control.tar.bz2",
+            "control.tar.lzma",
+        ] {
+            assert_eq!(control_member(name), ControlMember::Refused, "{name}");
+            // Refused before any attempt to read it: even a readable plain tar under that name.
+            assert_eq!(
+                read_deb_control(&deb(name, &good_control_tar(0))),
+                Err(RootRefusal::NotChemDraftPackage),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_control_size_bound_holds_on_every_branch() {
+        let limit = MAX_CONTROL_BYTES as usize;
+        // Just under the bound passes, plain and gzip.
+        let fits = limit - 6 * 512;
+        assert!(good_control_tar(fits).len() <= limit);
+        assert!(read_deb_control(&deb("control.tar", &good_control_tar(fits))).is_ok());
+        assert!(read_deb_control(&deb("control.tar.gz", &gzip(&good_control_tar(fits)))).is_ok());
+        // Over it: an oversized plain member is refused before it is copied, and a small gzip
+        // member that unpacks past the bound is refused while unpacking.
+        let over = good_control_tar(limit);
+        assert!(over.len() > limit);
+        assert_eq!(
+            read_deb_control(&deb("control.tar", &over)),
+            Err(RootRefusal::NotChemDraftPackage)
+        );
+        let small = gzip(&over);
+        assert!(small.len() < limit);
+        assert_eq!(
+            read_deb_control(&deb("control.tar.gz", &small)),
+            Err(RootRefusal::NotChemDraftPackage)
+        );
+        // A gzip member itself larger than the bound is refused before it is decompressed.
+        let mut large = gzip(&good_control_tar(0));
+        large.resize(limit + 1, 0);
+        assert_eq!(
+            read_deb_control(&deb("control.tar.gz", &large)),
+            Err(RootRefusal::NotChemDraftPackage)
+        );
+    }
+
+    #[test]
+    fn malformed_archives_are_refused() {
+        let control = good_control_tar(0);
+        let good = deb("control.tar", &control);
+        assert!(read_deb_control(&good).is_ok());
+
+        // ar: a size that is not a number, a size past the end, a bad header terminator, and a
+        // truncated header.
+        let header = 8 + 60 + 4; // the magic, debian-binary's header and data
+        let mut bad_size = good.clone();
+        bad_size[header + 48..header + 58].copy_from_slice(b"12x4      ");
+        let mut past_end = good.clone();
+        past_end[header + 48..header + 58].copy_from_slice(b"99999999  ");
+        let mut bad_terminator = good.clone();
+        bad_terminator[header + 58] = b'!';
+        let truncated = good[..header + 30].to_vec();
+
+        // tar: a size that is not octal, a size past the end, a truncated header, and an
+        // archive with no control file.
+        let mut not_octal = control.clone();
+        not_octal[124..135].copy_from_slice(b"0000000009x");
+        let mut too_long = control.clone();
+        too_long[124..135].copy_from_slice(b"77777777777");
+        let short_tar = control[..300].to_vec();
+        let no_control = tar(&[("./md5sums", b"")]);
+
+        let mut refused = vec![bad_size, past_end, bad_terminator, truncated];
+        for archive in [not_octal, too_long, short_tar, no_control] {
+            refused.push(deb("control.tar", &archive));
+            refused.push(deb("control.tar.gz", &gzip(&archive)));
+        }
+        // Gzip that is not gzip.
+        refused.push(deb("control.tar.gz", &control));
+        for (index, package) in refused.iter().enumerate() {
+            assert_eq!(
+                read_deb_control(package),
+                Err(RootRefusal::NotChemDraftPackage),
+                "case {index}"
+            );
         }
     }
 

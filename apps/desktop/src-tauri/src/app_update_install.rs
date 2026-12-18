@@ -31,7 +31,8 @@
 //! (see `linux`), for three reasons found in the plugin's source:
 //!
 //! - Which package is running decides everything: the `.deb` (exactly `/usr/bin/chemdraft`, owned
-//!   by the `chem-draft` package as `dpkg-query -S` reports) installs through pkexec, an AppImage
+//!   by this build's own package as `dpkg-query -S` reports: `chem-draft`, or `chem-draft-dev` for
+//!   a branch build, [`crate::app_update_root::expected_deb_package_name`]) installs through pkexec, an AppImage
 //!   replaces the file at `$APPIMAGE`. Any other run (`cargo run`, a binary copied out of a
 //!   package, an RPM, a distro repack) cannot update itself, so every command refuses it before the
 //!   network is touched ([`linux_update_package`]).
@@ -325,7 +326,7 @@ pub(crate) const UNSUPPORTED_RUN_MESSAGE: &str = "This copy of ChemDraft can't u
 /// apps/desktop/src/appUpdates.ts, which shows it as information, not as an error.
 pub(crate) const UPDATE_CANCELED_MESSAGE: &str = "Update canceled.";
 
-use crate::app_update_root::{RootRefusal, DEB_PACKAGE_NAME, DPKG_QUERY, PACKAGED_BINARY};
+use crate::app_update_root::{RootRefusal, DPKG_QUERY, PACKAGED_BINARY};
 
 /// Which package the running Linux app is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,11 +344,13 @@ pub(crate) enum UpdatePackage {
 
 /// Which package this run is, from the bundle type Tauri's bundler wrote into the binary
 /// (`tauri::utils::platform::bundle_type`), the `APPIMAGE` variable the AppImage runtime sets, the
-/// running executable, and the package `dpkg-query -S` says owns it ([`dpkg_owner`]; `None` when
-/// the query failed or was not run).
+/// running executable, the package `dpkg-query -S` says owns it ([`dpkg_owner`]; `None` when
+/// the query failed or was not run), and this build's own package name (`expected_deb`,
+/// [`crate::app_update_root::expected_deb_package_name`]; `None` fails closed).
 ///
 /// - `.deb`: only the binary the package installed, exactly [`PACKAGED_BINARY`], and only while
-///   dpkg says [`DEB_PACKAGE_NAME`] owns it. The same bytes copied elsewhere, renamed, or repacked
+///   dpkg says this build's own package owns it (a branch build's `chem-draft-dev`, never the
+///   stable `chem-draft`, and the other way round). The same bytes copied elsewhere, renamed, or repacked
 ///   into another package still say "deb", and must not install ChemDraft's package over them.
 /// - AppImage: only with an absolute `$APPIMAGE`, the file the plugin replaces. A binary extracted
 ///   from the image still says "AppImage", but without `$APPIMAGE` the plugin would overwrite the
@@ -360,11 +363,13 @@ pub(crate) fn linux_update_package(
     appimage: Option<&Path>,
     executable: Option<&Path>,
     deb_owner: Option<&str>,
+    expected_deb: Option<&str>,
 ) -> UpdatePackage {
     match bundle {
         Some(BundleType::Deb)
             if executable == Some(Path::new(PACKAGED_BINARY))
-                && deb_owner == Some(DEB_PACKAGE_NAME) =>
+                && deb_owner.is_some()
+                && deb_owner == expected_deb =>
         {
             UpdatePackage::Deb
         }
@@ -851,6 +856,7 @@ mod linux {
             appimage.as_deref(),
             executable.as_deref(),
             owner.as_deref(),
+            crate::app_update_root::expected_deb_package_name(),
         )
     }
 
@@ -1260,19 +1266,30 @@ mod tests {
     const APPIMAGE: &str = "/home/ada/Applications/ChemDraft_1.2.6_amd64.AppImage";
     const MOUNTED_BINARY: &str = "/tmp/.mount_ChemDrXXXXXX/usr/bin/chemdraft";
 
-    /// The decision as `current_package` makes it: dpkg is asked only when `needs_deb_owner`
-    /// says so, and answers `owner`.
+    /// The decision as `current_package` makes it for a stable build (package `chem-draft`): dpkg
+    /// is asked only when `needs_deb_owner` says so, and answers `owner`.
     fn package_owned_by(
         bundle: Option<BundleType>,
         appimage: Option<&str>,
         executable: Option<&str>,
         owner: Option<&str>,
     ) -> UpdatePackage {
+        package_for_build(bundle, appimage, executable, owner, Some("chem-draft"))
+    }
+
+    /// The same, for a build whose own package is `expected` (`None`: no name compiled in).
+    fn package_for_build(
+        bundle: Option<BundleType>,
+        appimage: Option<&str>,
+        executable: Option<&str>,
+        owner: Option<&str>,
+        expected: Option<&str>,
+    ) -> UpdatePackage {
         let executable = executable.map(Path::new);
         let asked = needs_deb_owner(bundle.as_ref(), executable)
             .then_some(owner)
             .flatten();
-        linux_update_package(bundle, appimage.map(Path::new), executable, asked)
+        linux_update_package(bundle, appimage.map(Path::new), executable, asked, expected)
     }
 
     fn package(
@@ -1280,7 +1297,7 @@ mod tests {
         appimage: Option<&str>,
         executable: Option<&str>,
     ) -> UpdatePackage {
-        package_owned_by(bundle, appimage, executable, Some(DEB_PACKAGE_NAME))
+        package_owned_by(bundle, appimage, executable, Some("chem-draft"))
     }
 
     #[test]
@@ -1392,6 +1409,46 @@ mod tests {
             dpkg_owner_query(),
             ("/usr/bin/dpkg-query", ["-S", "/usr/bin/chemdraft"])
         );
+    }
+
+    #[test]
+    fn a_deb_updates_only_when_owned_by_this_builds_own_package() {
+        let deb = |owner, expected| {
+            package_for_build(
+                Some(BundleType::Deb),
+                None,
+                Some(DEB_BINARY),
+                owner,
+                expected,
+            )
+        };
+        assert_eq!(
+            deb(Some("chem-draft"), Some("chem-draft")),
+            UpdatePackage::Deb
+        );
+        assert_eq!(
+            deb(Some("chem-draft-dev"), Some("chem-draft-dev")),
+            UpdatePackage::Deb
+        );
+        // A dev build on the stable package, a stable build on the dev package, and a build with
+        // no package name compiled in (fails closed) are not updatable .deb installs.
+        for (owner, expected) in [
+            (Some("chem-draft"), Some("chem-draft-dev")),
+            (Some("chem-draft-dev"), Some("chem-draft")),
+            (Some("chem-draft"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                deb(owner, expected),
+                UpdatePackage::Unsupported,
+                "{owner:?} {expected:?}"
+            );
+        }
+        // This build's own name is what current_package passes.
+        assert!(matches!(
+            crate::app_update_root::expected_deb_package_name(),
+            Some("chem-draft" | "chem-draft-dev")
+        ));
     }
 
     #[test]
