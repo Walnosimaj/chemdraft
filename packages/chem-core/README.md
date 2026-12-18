@@ -10,20 +10,22 @@ This package must not import UI, Tauri, Ketcher, RDKit, plugin loading, or files
 ## Native drawing presets
 
 The four presets other than Sketch use Arial, Helvetica, sans-serif labels at regular weight 400.
-Sketch uses `'Patrick Hand', Arial, Helvetica, sans-serif` labels and the sketch effect at roughness 1.25. Physical point
-values use **22 native units per 14.4 pt**, independently of image pixel density.
+Sketch uses `'Patrick Hand', Arial, Helvetica, sans-serif` labels and the sketch effect at roughness 1.25. Document style
+uses **22 native units per 14.4 pt**. Publisher presets use page units, **4/3 unit per point** (0.75 pt per unit),
+independently of image pixel density.
 
 | Name | ID | Bond length | Line / bold width | Double-bond gap | Hash spacing | Label margin | Label size | Source |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ChemDraft Synthetic | `chemdraft.synthetic` | 22 units | 2 / 4.8 units | 4.8 units (absolute) | 9 units | 6 units | 15 units | Original native hand-drawing defaults in `src/styles.ts` |
 | Document style | `chemdraft.document` | 14.4 pt (22 units) | 1.134 / 2.268 pt | 18% of bond length | 2.5 pt | 1.6 pt | 10 pt | Native fixed physical-document contract in `src/styles.ts` and layout-engine's `documentStyle.ts` |
-| ACS 1996-style | `chemdraft.acs1996` | 14.4 pt (0.2 in; 22 units) | 0.6 / 2.0 pt | 18% of bond length | 2.5 pt | 1.6 pt | 10 pt | [ACS Chemical Reviews author guidelines](https://researcher-resources.acs.org/publish/author_guidelines?coden=chreay), ACS journals' published structure-drawing settings |
-| RSC journal-style | `chemdraft.rscjournal` | 12.2 pt | 0.5 / 1.6 pt | 20% of bond length | 1.8 pt | 1.6 pt (Document style fallback) | 7 pt | [RSC Advances author guidelines](https://www.rsc.org/publishing/publish-with-us/publish-a-journal-article/rsc-advances), Chemical structures; values also published for Analytical Methods |
+| ACS 1996-style | `chemdraft.acs1996` | 14.4 pt (0.2 in; 19.2 units) | 0.6 / 2.0 pt (0.8 / 2.6667 units) | 18% of bond length | 2.5 pt | 1.6 pt | 10 pt | [ACS Chemical Reviews author guidelines](https://researcher-resources.acs.org/publish/author_guidelines?coden=chreay), ACS journals' published structure-drawing settings |
+| RSC journal-style | `chemdraft.rscjournal` | 12.2 pt (16.2667 units) | 0.5 / 1.6 pt (0.6667 / 2.1333 units) | 20% of bond length | 1.8 pt | 1.6 pt (Document style value; 2.1333 units) | 7 pt | [RSC Advances author guidelines](https://www.rsc.org/publishing/publish-with-us/publish-a-journal-article/rsc-advances), Chemical structures; values also published for Analytical Methods |
 | Sketch | `chemdraft.sketch` | 22 units | 2 / 4.8 units | 4.8 units (absolute) | 9 units | 6 units | 15 units | Original native hand-drawing defaults with Patrick Hand labels and sketch effect (roughness 1.25) in `src/styles.ts` |
 
 For the two publisher-based presets, values transcribed from the publisher's public author
 guidelines; not an endorsement or compliance certificate. Unspecified settings retain Document
-style values; RSC does not specify a margin in the values transcribed by PR #191.
+style values. RSC does not specify a margin in the values transcribed by PR #191, so it uses
+Document style's 1.6 pt margin, converted to page units like the other publisher dimensions.
 The public sources and units are recorded beside each preset in `src/styles.ts`.
 
 `NativeStylePresets` is the shared list. `applyNativeStylePreset` in document-workflow-core plans

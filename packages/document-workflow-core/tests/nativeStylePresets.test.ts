@@ -158,7 +158,9 @@ describe("applyNativeStylePreset", () => {
     document.pages[0]!.objects.push(floating);
     const result = commitPreset(document, Acs1996StylePreset.id);
     expect(atomChemistry(chain(result))).toEqual(atomChemistry(chain(document)));
-    expect(electronMark(result).x + electronMark(result).width / 2).toBe(134);
+    // ACS now scales 40-unit bonds to 19.2 page units: centre 200 maps atom 100 to 152,
+    // and the mark's -20-unit offset scales to -9.6.
+    expect(electronMark(result).x + electronMark(result).width / 2).toBe(142.4);
     expect(electronMark(result).anchor).toEqual({ kind: "atom", objectId: "chain", atomId: "a0" });
     expect(electronMark(result, floating.id)).toEqual(floating);
   });

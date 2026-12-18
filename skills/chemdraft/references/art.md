@@ -157,8 +157,9 @@ fields. Sketch also sets text `fontStyle: "normal"`.
 
 ACS uses 14.4 pt bonds, 0.6 pt lines, 2 pt bold bonds, 18% double-bond spacing
 and 10 pt Arial labels. RSC uses 12.2 pt bonds, 0.5 pt lines, 1.6 pt bold bonds,
-20% spacing and 7 pt Arial labels. Their stored dimensions use native units
-(points × 22 / 14.4), not literal point values. These are drawing conventions,
+20% spacing and 7 pt Arial labels. Their stored dimensions use page units
+(points × 4/3), not literal point values. Document style separately keeps
+22 units = 14.4 pt. These are drawing conventions,
 not a publication compliance guarantee. Render in `fit` mode to retain them;
 `document` replaces their size fields and label font with Document style values.
 

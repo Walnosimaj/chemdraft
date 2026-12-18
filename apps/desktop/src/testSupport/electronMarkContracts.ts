@@ -989,7 +989,8 @@ export const MOVE_DELTA = { x: 13, y: 7 } as const;
 export const TRANSFORM_PIVOT = { x: 130, y: 140 } as const;
 export const ROTATE_DEGREES = 31;
 export const RESIZE_SCALE = 1.5;
-export const STYLE_TARGET_BOND_LENGTH = 12.2 * 22 / 14.4;
+// Publisher presets use page units: 12.2 pt at 0.75 pt per unit.
+export const STYLE_TARGET_BOND_LENGTH = 12.2 * 4 / 3;
 export const DROP_FREE_DISTANCE = 13.2;
 export const DROP_BOUND_DISTANCE = 8;
 export const SPACING_FACTOR = 1.1;
