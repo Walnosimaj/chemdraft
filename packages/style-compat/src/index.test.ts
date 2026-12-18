@@ -18,9 +18,9 @@ function syntheticCdsStyleFixture(strings: readonly string[]): Uint8Array {
     ...fixed16Property(0x0803, 120),
     ...uint16Property(0x0804, 180),
     ...fixed16Property(0x0805, 14.4),
-    ...fixed16Property(0x0806, 2.2677154541015625),
-    ...fixed16Property(0x0807, 1.13385009765625),
-    ...fixed16Property(0x0808, 1.5999908447265625),
+    ...fixed16Property(0x0806, 2),
+    ...fixed16Property(0x0807, 0.6),
+    ...fixed16Property(0x0808, 1.6),
     ...fixed16Property(0x0809, 2.5),
     ...fixed16Property(0x0816, 35.99998474121094)
   ]);
@@ -83,14 +83,15 @@ describe("ChemDraw .cds style-sheet import", () => {
       drawing: {
         stylePresetId: "imported.chemdraw-cds.synthetic-style",
         chainAngleDegrees: 120,
-        bondLengthPx: 22,
-        bondStrokeWidthPx: 2,
-        bondBoldWidthPx: 4.8,
+        bondLengthPx: 19.2,
+        bondStrokeWidthPx: 0.8,
+        bondBoldWidthPx: 2.667,
         bondSpacingPercent: 18,
         bondSpacingMode: "percent",
+        // 0x0816 retains its legacy scale because it is HeaderPosition, not BondSpacingAbs.
         multipleBondGapPx: 4.8,
-        bondMarginWidthPx: 6,
-        bondHashSpacingPx: 9,
+        bondMarginWidthPx: 2.133,
+        bondHashSpacingPx: 3.333,
         atomLabelFontFamily: "Arial, Helvetica, sans-serif"
       }
     });
@@ -98,6 +99,15 @@ describe("ChemDraw .cds style-sheet import", () => {
       code: "style.cds.binary_subset_decode",
       message: expect.stringContaining("unsupported binary .cds settings were ignored")
     });
+  });
+
+  it("converts a 30 pt bond length to 40 native page units", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Long Bonds.cds"]),
+      ...fixed16Property(0x0805, 30)
+    ]));
+
+    expect(result.preset.drawing.bondLengthPx).toBe(40);
   });
 
   it("keeps the metadata-only fallback for .cds files without supported drawing records", () => {

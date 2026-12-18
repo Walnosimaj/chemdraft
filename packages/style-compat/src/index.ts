@@ -108,8 +108,8 @@ const cdxStylePropertyTags = {
   chainAngleDegrees: 0x0803,
   bondSpacingPercentTenths: 0x0804,
   bondLengthPoints: 0x0805,
-  bondBoldWidthInternal: 0x0806,
-  bondStrokeWidthInternal: 0x0807,
+  bondBoldWidthPoints: 0x0806,
+  bondStrokeWidthPoints: 0x0807,
   bondMarginWidthPoints: 0x0808,
   bondHashSpacingPoints: 0x0809,
   multipleBondGapTenths: 0x0816
@@ -119,8 +119,8 @@ const supportedCdxStyleLengths = new Map<number, readonly number[]>([
   [cdxStylePropertyTags.chainAngleDegrees, [4]],
   [cdxStylePropertyTags.bondSpacingPercentTenths, [2]],
   [cdxStylePropertyTags.bondLengthPoints, [4]],
-  [cdxStylePropertyTags.bondBoldWidthInternal, [4]],
-  [cdxStylePropertyTags.bondStrokeWidthInternal, [4]],
+  [cdxStylePropertyTags.bondBoldWidthPoints, [4]],
+  [cdxStylePropertyTags.bondStrokeWidthPoints, [4]],
   [cdxStylePropertyTags.bondMarginWidthPoints, [4]],
   [cdxStylePropertyTags.bondHashSpacingPoints, [4]],
   [cdxStylePropertyTags.multipleBondGapTenths, [4]]
@@ -128,18 +128,13 @@ const supportedCdxStyleLengths = new Map<number, readonly number[]>([
 
 const drawingDefaults = ChemDraftSyntheticStylePreset.drawing;
 
-// ChemDraw 10 .cds stores several drawing values in fixed-point point-like
-// units. The ChemDraft model stores CSS-pixel drawing values, so imported
-// values are scaled against the default ChemDraw style sheet values that
-// ChemDraft's synthetic preset mirrors.
-const chemDrawStyleScales = {
-  bondLengthPx: drawingDefaults.bondLengthPx / 14.4,
-  bondStrokeWidthPx: drawingDefaults.bondStrokeWidthPx / 1.13385009765625,
-  bondBoldWidthPx: drawingDefaults.bondBoldWidthPx / 2.2677154541015625,
-  multipleBondGapPx: drawingDefaults.multipleBondGapPx / 35.99998474121094,
-  bondMarginWidthPx: drawingDefaults.bondMarginWidthPx / 1.5999908447265625,
-  bondHashSpacingPx: drawingDefaults.bondHashSpacingPx / 2.5
-} as const;
+// The .cds coordinate fields are 16.16 fixed-point values in points. One native
+// page unit is 0.75 pt; this matches pagePointUnits in chem-core/src/styles.ts.
+const pagePointUnits = (points: number | undefined) => points === undefined ? undefined : points * 4 / 3;
+
+// CDX tag tables identify 0x0816 as HeaderPosition, not BondSpacingAbs (0x0822),
+// so its unit as a multiple-bond gap is not established. Retain the legacy scale.
+const legacyMultipleBondGapScale = drawingDefaults.multipleBondGapPx / 35.99998474121094;
 
 function decodeChemDrawStyleProperties(bytes: Uint8Array): {
   patch: NativeDrawingStyleImportPatch;
@@ -166,21 +161,15 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
   );
   setNumber(
     "bondLengthPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondLengthPoints), chemDrawStyleScales.bondLengthPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondLengthPoints))
   );
   setNumber(
     "bondStrokeWidthPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.bondStrokeWidthInternal),
-      chemDrawStyleScales.bondStrokeWidthPx
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondStrokeWidthPoints))
   );
   setNumber(
     "bondBoldWidthPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthInternal),
-      chemDrawStyleScales.bondBoldWidthPx
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthPoints))
   );
   setNumber(
     "bondSpacingPercent",
@@ -197,16 +186,16 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     "multipleBondGapPx",
     scaleValue(
       fixed16Property(properties, cdxStylePropertyTags.multipleBondGapTenths),
-      chemDrawStyleScales.multipleBondGapPx
+      legacyMultipleBondGapScale
     )
   );
   setNumber(
     "bondMarginWidthPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondMarginWidthPoints), chemDrawStyleScales.bondMarginWidthPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondMarginWidthPoints))
   );
   setNumber(
     "bondHashSpacingPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondHashSpacingPoints), chemDrawStyleScales.bondHashSpacingPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondHashSpacingPoints))
   );
 
   return {
