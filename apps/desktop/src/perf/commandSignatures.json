@@ -56,6 +56,38 @@
     "returnType": "tauri_plugin_updater::Result<Option<UpdateMetadata>>"
   },
   {
+    "file": "app_update_install.rs",
+    "name": "check",
+    "async": true,
+    "generics": "<R: Runtime>",
+    "parameters": "webview: Webview<R>, headers: Option<Vec<(String, String)>>, timeout: Option<u64>, proxy: Option<String>,",
+    "returnType": "Result<Option<UpdateMetadata>, String>"
+  },
+  {
+    "file": "app_update_install.rs",
+    "name": "download",
+    "async": true,
+    "generics": "<R: Runtime>",
+    "parameters": "webview: Webview<R>, rid: ResourceId, on_event: Channel<super::DownloadEvent>, timeout: Option<u64>,",
+    "returnType": "Result<ResourceId, String>"
+  },
+  {
+    "file": "app_update_install.rs",
+    "name": "install",
+    "async": true,
+    "generics": "<R: Runtime>",
+    "parameters": "webview: Webview<R>, update_rid: ResourceId, bytes_rid: ResourceId,",
+    "returnType": "Result<(), String>"
+  },
+  {
+    "file": "app_update_install.rs",
+    "name": "download_and_install",
+    "async": false,
+    "generics": "",
+    "parameters": "",
+    "returnType": "Result<(), String>"
+  },
+  {
     "file": "appimage_dialogs.rs",
     "name": "message",
     "async": true,

@@ -1116,15 +1116,16 @@ const DESKTOP_INSERTIONS: Record<Platform, Insertion[]> = {
   macos: [ARROW_CONDITIONS, INTERACTIVE_3D],
   windows: [
     ARROW_CONDITIONS, INTERACTIVE_3D,
-    // Check for Updates exists on a Windows desktop only: MainWindow.tsx (`appUpdatesSupported(...)` before
-    // `register(... app.checkForUpdates`, ~line 13417) and appUpdates.ts `appUpdatesSupported`.
+    // Check for Updates exists on Windows and Linux desktops only: MainWindow.tsx (`appUpdatesSupported(...)` before
+    // `register(... app.checkForUpdates`, ~line 13495) and appUpdates.ts `appUpdatesSupported`.
     { after: "help.reportBug", ids: ["app.checkForUpdates"] }
   ],
   linux: [
     ARROW_CONDITIONS, INTERACTIVE_3D,
-    // The three window commands exist on a Linux desktop only: MainWindow.tsx (`for (const command of
-    // windowCommands(...))`, ~line 13433) and windowCommands.ts.
-    { after: "help.reportBug", ids: ["window.minimize", "window.toggleMaximize", "window.close"] }
+    // Check for Updates exists on a Linux desktop too (appUpdates.ts `appUpdatesSupported`), registered right
+    // after Report a Bug. The three window commands follow it and exist on a Linux desktop only: MainWindow.tsx
+    // (`for (const command of windowCommands(...))`, ~line 13510) and windowCommands.ts.
+    { after: "help.reportBug", ids: ["app.checkForUpdates", "window.minimize", "window.toggleMaximize", "window.close"] }
   ]
 };
 
