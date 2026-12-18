@@ -579,7 +579,7 @@ pub fn pkexec_command(
 }
 
 /// Reads the staged package once: no final symlink, a regular file (the same one that was
-/// checked), at most `limit` bytes. Opened non-blocking so a FIFO planted there cannot hang root.
+/// checked), at most `limit` bytes. Opened non-blocking, and only a regular file is read.
 #[cfg(unix)]
 pub fn read_staged_package(path: &Path, limit: u64) -> Result<Vec<u8>, RootRefusal> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

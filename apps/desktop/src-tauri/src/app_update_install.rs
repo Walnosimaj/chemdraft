@@ -1126,7 +1126,7 @@ mod linux {
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
             let path = parent.join(format!("chemdraft-update-{suffix}"));
-            // `create`, not `create_all`: an existing path (or a planted symlink) is an error.
+            // `create`, not `create_all`: the directory must not exist yet; an existing path, symlinks included, is an error.
             std::fs::DirBuilder::new().mode(0o700).create(&path)?;
             Ok(Self { path })
         }
