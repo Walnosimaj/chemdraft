@@ -105,10 +105,11 @@ describe("Molecule Inspector templates", () => {
       sourceName: "Tot Syn Style.cds",
       drawing: {
         chainAngleDegrees: 120,
-        bondLengthPx: 22,
+        // .cds point values convert to native page units at 4/3.
+        bondLengthPx: 19.2,
         bondSpacingPercent: 18,
-        bondMarginWidthPx: 6,
-        bondHashSpacingPx: 9,
+        bondMarginWidthPx: 2.133,
+        bondHashSpacingPx: 3.333,
         atomLabelFontFamily: "Arial, Helvetica, sans-serif"
       }
     });

@@ -22,7 +22,7 @@ function syntheticCdsStyleFixture(strings: readonly string[]): Uint8Array {
     ...fixed16Property(0x0807, 0.6),
     ...fixed16Property(0x0808, 1.6),
     ...fixed16Property(0x0809, 2.5),
-    ...fixed16Property(0x0816, 35.99998474121094)
+    ...fixed16Property(0x0822, 2.592)
   ]);
 }
 
@@ -88,13 +88,13 @@ describe("ChemDraw .cds style-sheet import", () => {
         bondBoldWidthPx: 2.667,
         bondSpacingPercent: 18,
         bondSpacingMode: "percent",
-        // 0x0816 retains its legacy scale because it is HeaderPosition, not BondSpacingAbs.
-        multipleBondGapPx: 4.8,
+        multipleBondGapPx: 3.456,
         bondMarginWidthPx: 2.133,
         bondHashSpacingPx: 3.333,
         atomLabelFontFamily: "Arial, Helvetica, sans-serif"
       }
     });
+    expect(result.preset.drawing.atomLabelFontSizePx).toBeCloseTo(13.333, 3);
     expect(result.warnings).toContainEqual({
       code: "style.cds.binary_subset_decode",
       message: expect.stringContaining("unsupported binary .cds settings were ignored")
@@ -108,6 +108,26 @@ describe("ChemDraw .cds style-sheet import", () => {
     ]));
 
     expect(result.preset.drawing.bondLengthPx).toBe(40);
+  });
+
+  it("ignores HeaderPosition instead of decoding it as a multiple-bond gap", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Header Only.cds"]),
+      ...fixed16Property(0x0816, 36)
+    ]));
+
+    expect(result.source.decodedFields).not.toContain("multipleBondGapPx");
+    expect(result.preset.drawing.multipleBondGapPx).toBeCloseTo(3.456, 3);
+  });
+
+  it("ignores a negative bond length instead of reading its 16.16 value as unsigned", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Negative Bonds.cds"]),
+      ...fixed16Property(0x0805, -14.4)
+    ]));
+
+    expect(result.source.decodedFields).not.toContain("bondLengthPx");
+    expect(result.preset.drawing.bondLengthPx).toBe(19.2);
   });
 
   it("keeps the metadata-only fallback for .cds files without supported drawing records", () => {

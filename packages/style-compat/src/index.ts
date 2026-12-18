@@ -1,4 +1,5 @@
 import {
+  Acs1996StylePreset,
   ChemDraftSyntheticStylePreset,
   type ChemDraftStylePreset,
   type CompatibilityWarning,
@@ -37,7 +38,7 @@ export function importChemDrawStyleSheet(input: Uint8Array | ArrayBuffer | strin
   );
   const decoded = decodeChemDrawStyleProperties(bytes);
   const drawing = {
-    ...ChemDraftSyntheticStylePreset.drawing,
+    ...Acs1996StylePreset.drawing,
     ...decoded.patch,
     atomLabelFontFamily: fontStackFromStyleSheet(fontFamily)
   };
@@ -112,7 +113,7 @@ const cdxStylePropertyTags = {
   bondStrokeWidthPoints: 0x0807,
   bondMarginWidthPoints: 0x0808,
   bondHashSpacingPoints: 0x0809,
-  multipleBondGapTenths: 0x0816
+  multipleBondGapPoints: 0x0822
 } as const;
 
 const supportedCdxStyleLengths = new Map<number, readonly number[]>([
@@ -123,18 +124,12 @@ const supportedCdxStyleLengths = new Map<number, readonly number[]>([
   [cdxStylePropertyTags.bondStrokeWidthPoints, [4]],
   [cdxStylePropertyTags.bondMarginWidthPoints, [4]],
   [cdxStylePropertyTags.bondHashSpacingPoints, [4]],
-  [cdxStylePropertyTags.multipleBondGapTenths, [4]]
+  [cdxStylePropertyTags.multipleBondGapPoints, [4]]
 ]);
-
-const drawingDefaults = ChemDraftSyntheticStylePreset.drawing;
 
 // The .cds coordinate fields are 16.16 fixed-point values in points. One native
 // page unit is 0.75 pt; this matches pagePointUnits in chem-core/src/styles.ts.
 const pagePointUnits = (points: number | undefined) => points === undefined ? undefined : points * 4 / 3;
-
-// CDX tag tables identify 0x0816 as HeaderPosition, not BondSpacingAbs (0x0822),
-// so its unit as a multiple-bond gap is not established. Retain the legacy scale.
-const legacyMultipleBondGapScale = drawingDefaults.multipleBondGapPx / 35.99998474121094;
 
 function decodeChemDrawStyleProperties(bytes: Uint8Array): {
   patch: NativeDrawingStyleImportPatch;
@@ -184,10 +179,7 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
   }
   setNumber(
     "multipleBondGapPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.multipleBondGapTenths),
-      legacyMultipleBondGapScale
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.multipleBondGapPoints))
   );
   setNumber(
     "bondMarginWidthPx",
@@ -230,7 +222,7 @@ function fixed16Property(properties: readonly CdxProperty[], tag: number): numbe
   if (!property) {
     return undefined;
   }
-  return uint32At(property.data, 0) / 65536;
+  return int32At(property.data, 0) / 65536;
 }
 
 function uint16Property(properties: readonly CdxProperty[], tag: number): number | undefined {
@@ -250,13 +242,13 @@ function uint16At(bytes: Uint8Array, offset: number): number {
   return bytes[offset] | ((bytes[offset + 1] ?? 0) << 8);
 }
 
-function uint32At(bytes: Uint8Array, offset: number): number {
+function int32At(bytes: Uint8Array, offset: number): number {
   return (
     (bytes[offset] ?? 0) |
     ((bytes[offset + 1] ?? 0) << 8) |
     ((bytes[offset + 2] ?? 0) << 16) |
     ((bytes[offset + 3] ?? 0) << 24)
-  ) >>> 0;
+  );
 }
 
 function chemDrawStyleSheetWarnings(decodedFields: readonly string[]): CompatibilityWarning[] {
