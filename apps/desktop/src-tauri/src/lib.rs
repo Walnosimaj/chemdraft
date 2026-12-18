@@ -2789,24 +2789,10 @@ fn focus_native_document_window<R: Runtime>(
     Ok(())
 }
 
-/// Owner rule: a Linux beta is named after its parent version plus β ("1.2.3β"). macOS and
-/// Windows show the version unchanged. Mirrors `versionLabel` in src/appVersionLabel.ts.
-#[cfg(target_os = "linux")]
-const LINUX_BETA_BUILD: bool = true;
-#[cfg(not(target_os = "linux"))]
-const LINUX_BETA_BUILD: bool = false;
-
-/// The running build's version as the About box and the window title show it.
+/// The running build's plain version as the About box and the window title show it.
+/// Mirrors `versionLabel` in src/appVersionLabel.ts.
 pub(crate) fn display_version(version: &str) -> String {
-    version_label_for(version, LINUX_BETA_BUILD)
-}
-
-fn version_label_for(version: &str, linux: bool) -> String {
-    if linux {
-        format!("{version}β")
-    } else {
-        version.to_string()
-    }
+    version.to_string()
 }
 
 /// The main window title, suffixed with the worktree label baked in at build time by `run-app` or
@@ -2814,11 +2800,11 @@ fn version_label_for(version: &str, linux: bool) -> String {
 /// several ChemDraft worktrees building an identically-named app, this is what tells the running
 /// windows apart in the title bar, Mission Control, and cmd-tab. A stable package build bakes in an
 /// empty label and gets plain "ChemDraft"; there is no git fallback here. See AGENTS.md §21.1.
-/// The Linux build also names its version ("ChemDraft 1.2.3β"), as the document title does.
+/// The Linux build also names its version ("ChemDraft 1.2.3"), as the document title does.
 fn main_window_title() -> String {
     window_title_for(
         option_env!("CHEMDRAFT_WORKTREE_LABEL"),
-        LINUX_BETA_BUILD.then(|| display_version(env!("CARGO_PKG_VERSION"))),
+        cfg!(target_os = "linux").then(|| display_version(env!("CARGO_PKG_VERSION"))),
     )
 }
 
@@ -2848,8 +2834,7 @@ fn window_title_for(label: Option<&str>, version: Option<String>) -> String {
 #[cfg(test)]
 mod window_title_tests {
     use super::{
-        display_version, main_window_title, needs_initial_main_window_title, version_label_for,
-        window_title_for,
+        display_version, main_window_title, needs_initial_main_window_title, window_title_for,
     };
 
     #[test]
@@ -2869,29 +2854,32 @@ mod window_title_tests {
     }
 
     #[test]
-    fn linux_names_its_beta_after_the_parent_version_plus_beta() {
-        assert_eq!(version_label_for("1.2.3", true), "1.2.3β");
-        assert_eq!(version_label_for("1.2.3", false), "1.2.3");
+    fn linux_titles_name_the_plain_version() {
+        assert_eq!(display_version("1.2.3"), "1.2.3");
         assert_eq!(
-            window_title_for(None, Some(version_label_for("1.2.3", true))),
-            "ChemDraft 1.2.3β"
+            window_title_for(None, Some(display_version("1.2.3"))),
+            "ChemDraft 1.2.3"
         );
         assert_eq!(
-            window_title_for(Some(" a [b] "), Some(version_label_for("1.2.3", true))),
-            "ChemDraft 1.2.3β — a [b]"
+            window_title_for(Some(" a [b] "), Some(display_version("1.2.3"))),
+            "ChemDraft 1.2.3 — a [b]"
         );
     }
 
     #[test]
-    fn only_the_linux_build_shows_the_beta_mark() {
+    fn only_the_linux_build_names_the_plain_version_in_its_title() {
         let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(display_version(version), version);
         let plain = window_title_for(option_env!("CHEMDRAFT_WORKTREE_LABEL"), None);
         if cfg!(target_os = "linux") {
-            assert_eq!(display_version(version), format!("{version}β"));
+            let with_version = window_title_for(
+                option_env!("CHEMDRAFT_WORKTREE_LABEL"),
+                Some(version.to_string()),
+            );
+            assert_eq!(main_window_title(), with_version);
             assert_ne!(main_window_title(), plain);
-            assert!(main_window_title().starts_with(&format!("ChemDraft {version}β")));
+            assert!(main_window_title().starts_with(&format!("ChemDraft {version}")));
         } else {
-            assert_eq!(display_version(version), version);
             assert_eq!(main_window_title(), plain);
         }
     }

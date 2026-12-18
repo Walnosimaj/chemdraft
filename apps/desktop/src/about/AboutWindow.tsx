@@ -22,9 +22,9 @@ interface AboutWindowProps {
   version: string;
   buildStamp: string;
   error?: string;
-  /** Whose components to list and how to label the version (Linux: "1.2.3β"). Defaults to the running platform; tests pass each one. */
+  /** Whose components to list. Defaults to the running platform; tests pass each one. */
   platform?: AboutPlatform;
-  /** The browser build, which is never a Linux beta: its version is always shown plain, whatever the user agent. */
+  /** The browser build shows the plain version whatever the user agent. */
   web?: boolean;
   onReady?: () => void;
   onCopy: () => Promise<void>;
@@ -131,8 +131,8 @@ export function BrowserAboutWindow() {
   const version = packageInfo.version;
   const buildStamp = new URLSearchParams(window.location.search).get("buildStamp")?.slice(0, 128) || __BUILD_STAMP__;
   useEffect(() => { document.title = "About ChemDraft"; }, []);
-  // Only the Linux desktop (Tauri) build is a beta; the browser About and its copied text keep the plain version
-  // on every user agent, including Linux and iPhone, which platform detection would report as Linux.
+  // The browser About and its copied text keep the plain version on every user agent, including
+  // Linux and iPhone, which platform detection would report as Linux.
   return <AboutWindow version={version} buildStamp={buildStamp} web
     onCopy={() => navigator.clipboard.writeText("ChemDraft " + version + " (build " + buildStamp + ")")} />;
 }
