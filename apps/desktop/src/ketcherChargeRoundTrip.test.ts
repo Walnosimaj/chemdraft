@@ -324,6 +324,34 @@ describe("unchanged Ketcher save of a marked molecule is refused and keeps charg
     expect(chargeState(committed, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 0, marks: 0 });
   });
 
+  it("(e2) N with an own +1 and a same-sign + mark on top is refused on an unchanged save and stays 2+, one + of it from the mark", () => {
+    const { document: plain, nitrogenId } = methylamine();
+    const molecule = moleculeOf(plain);
+    const atoms = molecule.atoms.map(atom => atom.id === nitrogenId ? { ...atom, formalCharge: 1 } : atom);
+    const intrinsic = normalizeCommittedDocument(applyPatch(plain, { op: "updateObject", objectId,
+      changes: {
+        atoms,
+        structure: nativeSingleBondGraphSmiles(atoms, molecule.bonds),
+        chemistry: nativeSingleBondGraphMetadata(atoms, molecule.bonds)
+      } }));
+    // A + press on an own +1 now edits that charge, so it cannot build this state; it is still
+    // reachable by a palette drop or a file. Add the +1 mark the tool draws on a plain N.
+    const mark = marksOf(chargedByTool(plain, nitrogenId, [1]))[0]!;
+    expect(mark).toMatchObject({ markKind: "charge", charge: 1, anchor: { kind: "atom", atomId: nitrogenId } });
+    const charged = normalizeCommittedDocument(applyPatch(intrinsic,
+      { op: "addObject", pageId: intrinsic.pages[0].id, object: mark }));
+    // Precondition: own +1, exactly one + mark, total 2.
+    expect(nitrogenOf(intrinsic, nitrogenId).formalCharge).toBe(1);
+    expect(marksOf(charged)).toHaveLength(1);
+    expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 1, marks: 1 });
+
+    const { v3000, refusal, committed } = unchangedKetcherSave(charged);
+    expect(refusal).toBe(EDITOR_SAVE_MARKED_MOLECULE_REFUSAL);
+    expect(nitrogenLine(v3000)).toContain("CHG=2");
+    expect(chargeState(committed, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 1, marks: 1 });
+    expect(marksOf(committed)[0]).toMatchObject({ markKind: "charge", charge: 1 });
+  });
+
   it("(f) C- whose charge comes from a minus mark stays -1 with its one mark", () => {
     const { document: plain } = methylamine();
     const carbonId = moleculeOf(plain).atoms.find(atom => atom.element === "C")!.id;

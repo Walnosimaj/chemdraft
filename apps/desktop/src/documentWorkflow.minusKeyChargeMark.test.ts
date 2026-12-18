@@ -182,6 +182,18 @@ describe("the hovered - and + keys keep the drawn charge mark equal to the store
       "Cannot change the charge of O: it would go beyond ±9");
   });
 
+  it("an imported own charge already beyond ±9 may move toward zero but not further out", () => {
+    for (const [charge, towardZero, away] of [[12, -1, 1], [-12, 1, -1]] as const) {
+      const { document, target } = drawnEthane("N", charge);
+      expect(nativeOwnChargePressRefusal(document, away, target)).toBe("Cannot change the charge of N: it would go beyond ±9");
+      expect(press(document, away, target)).toEqual(document);
+      expect(nativeOwnChargePressRefusal(document, towardZero, target)).toBeUndefined();
+      const pressed = press(document, towardZero, target);
+      expect(atomOf(pressed, target).formalCharge).toBe(charge + towardZero);
+      expect(marksOnAtom(pressed, target)).toEqual([]);
+    }
+  });
+
   it("a radical-ion press still adds a mark over an own charge, by design", () => {
     const { document, target } = drawnEthane("N", 1);
     const pressed = pressSpec(document, { kind: "charge", charge: -1, radical: true }, target);

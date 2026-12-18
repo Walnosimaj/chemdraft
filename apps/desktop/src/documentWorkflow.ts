@@ -9547,7 +9547,8 @@ function nativeOwnChargePressPlan(
     return { next, refusal: `Cannot change the charge of ${atom.element}${atom.formalCharge > 0 ? "+" : "-"}: ` +
       "it is the acylium ion, and any other charge would read as actinium; retype the label instead" };
   }
-  if (Math.abs(next) > nativeChargeMarkMaxMagnitude) {
+  // A charge already past the limit (imported) may still move toward zero; only a press that goes further out is refused.
+  if (Math.abs(next) > nativeChargeMarkMaxMagnitude && Math.abs(next) > Math.abs(atom.formalCharge)) {
     return { next, refusal: `Cannot change the charge of ${atom.element}: it would go beyond ±${nativeChargeMarkMaxMagnitude}` };
   }
   return { next };
