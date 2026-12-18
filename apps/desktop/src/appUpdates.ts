@@ -3,7 +3,7 @@ import { nativePrompt } from "./nativePrompt";
  * Windows and Linux app updates (macOS uses Sparkle; see docs/releasing/windows-updates.md and
  * docs/releasing/linux.md).
  *
- * The native half is `tauri-plugin-updater`: it fetches the signed manifest committed on `main`
+ * The native half is `tauri-plugin-updater`: it fetches the update manifest committed on `main`
  * (`latest.json`, the counterpart of the macOS `appcast.xml`), verifies the installer against the
  * public key in `tauri.windows.conf.json`, and runs the NSIS installer in passive mode, which
  * relaunches ChemDraft when it finishes. This module is the rest: when to check, what to ask, and —

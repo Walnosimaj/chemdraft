@@ -6,7 +6,7 @@
 ChemDraft on Windows updates itself with Tauri's updater (`tauri-plugin-updater`). It behaves like
 the macOS Sparkle updater ([`macos-updates.md`](macos-updates.md)):
 
-- A released app checks the signed update feed **at most once a day**, 15 seconds after launch.
+- A released app checks the update feed **at most once a day**, 15 seconds after launch.
 - It **asks before installing**. It never installs silently.
 - **File > Check for Updates…** starts the same check at any time, and reports "up to date" or any
   failure.

@@ -1505,7 +1505,7 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(webview_recovery::plugin());
 
-    // Windows and Linux app updates: a signed manifest on main (`plugins.updater` in
+    // Windows and Linux app updates: an update manifest on main (`plugins.updater` in
     // tauri.windows.conf.json / tauri.linux.conf.json) and a signed NSIS installer, .deb or AppImage.
     // The webview drives the flow, and only a stable build ever checks; see
     // docs/releasing/windows-updates.md and docs/releasing/linux.md. Wrapped so a cancelled UAC
