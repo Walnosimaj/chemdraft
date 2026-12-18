@@ -94,7 +94,7 @@ describe("the CLI", () => {
 
   it.each([
     ["no signed version", undefined, /no signed version/],
-    ["an older signed version", "0.3.5", /for version 0\.3\.5, not 0\.3\.6/],
+    ["a different signed version", "0.3.5", /for version 0\.3\.5, not 0\.3\.6/],
     ["a newer signed version", "0.3.7", /for version 0\.3\.7, not 0\.3\.6/],
     ["a v-prefixed signed version", "v0.3.6", /for version v0\.3\.6, not 0\.3\.6/]
   ])("writes nothing for a signature with %s", (_label, signedVersion, message) => {

@@ -201,7 +201,7 @@ for (const { installer: name, feed: feedName } of windowsUpdates) {
   // repeats that very .sig.
   for (const [label, signedVersion, expected] of [
     ["no signed version", null, "Updater signature has no signed version"],
-    ["an older signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+    ["a different signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
     ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
   ]) {
     test(`Windows updater gate rejects ${label} in ${name}.sig, even when ${feedName} matches it`, (t) => {
@@ -570,7 +570,7 @@ test("Linux updater signatures without the Linux packages are refused", (t) => {
 
 for (const [label, signedVersion, expected] of [
   ["no signed version", null, "Updater signature has no signed version"],
-  ["an older signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+  ["a different signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
   ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
 ]) {
   test(`a Linux .sig with ${label} is refused in both modes, though latest-linux.json repeats it`, (t) => {

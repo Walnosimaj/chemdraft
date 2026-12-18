@@ -174,8 +174,8 @@ describe("verifyLinuxUpdateManifest", () => {
     expect(() => verifyLinuxUpdateManifest(extra, options)).toThrow(/"linux-x86_64-rpm"/);
     const { "linux-x86_64-deb": deb, ...rest } = manifest.platforms;
     expect(() => verifyLinuxUpdateManifest({ ...manifest, platforms: { ...rest, deb } }, options)).toThrow(/"deb"/);
-    const swapped = { ...manifest, platforms: { ...manifest.platforms, "linux-x86_64-deb": { ...deb, signature: manifest.platforms["linux-x86_64-appimage"].signature } } };
-    expect(() => verifyLinuxUpdateManifest(swapped, options)).toThrow(/not the one in its \.sig file/);
+    const mismatched = { ...manifest, platforms: { ...manifest.platforms, "linux-x86_64-deb": { ...deb, signature: manifest.platforms["linux-x86_64-appimage"].signature } } };
+    expect(() => verifyLinuxUpdateManifest(mismatched, options)).toThrow(/not the one in its \.sig file/);
     files[appImageName] = { ...packages.appimage, bytes: Buffer.from("changed after signing") };
     expect(() => verifyLinuxUpdateManifest(manifest, options)).toThrow(/was refused/);
   });

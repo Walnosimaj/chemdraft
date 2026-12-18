@@ -305,9 +305,8 @@ with no product name compiled in refuses every `.deb` update. The release and te
 `linux-build.yml` set `CHEMDRAFT_STABLE_BUILD=1`, so they are stable builds (`chem-draft`).
 
 **The `.deb` install, and why root re-verifies.** The plugin's download checks the signature, but
-the package then sits in a folder the user owns, and any process running as that user could swap
-it while the password prompt is open, or start the same privileged command with a package of its
-own. So root never trusts the path. The app stages the verified bytes in a private folder under
+the package then sits in a folder the user owns. The root step reads the package once into memory,
+checks its signature and version there, and installs a copy in a root-owned folder. The app stages the verified bytes in a private folder under
 `$TMPDIR` and runs, once:
 
 ```text
@@ -319,16 +318,15 @@ own. So root never trusts the path. The app stages the verified bytes in a priva
 
 1. refuses unless the arguments are exactly the flag, an absolute path and a base64 signature, and
    unless it is root started by pkexec (effective uid 0, `PKEXEC_UID` set);
-2. opens the staged file without following a final symlink (and non-blocking, so a planted FIFO
-   cannot hang it), requires a regular file of at most 1 GiB, and reads it into memory once;
+2. opens the staged file without following a final symlink (and non-blocking, for a FIFO), requires a regular file of at most 1 GiB, and reads it into memory once;
 3. verifies the minisign signature over **those in-memory bytes** against the updater public key
    compiled into the binary (`UPDATER_PUBLIC_KEY`, kept equal to `tauri.linux.conf.json` and
    `tauri.windows.conf.json` by a Rust test);
 4. reads the control file from the same bytes and requires `Package:` to be this build's own name
    (`chem-draft`, or `chem-draft-dev` for a branch build), and a `Version:` strictly newer than the
    installed one (`/usr/bin/dpkg-query -W -f='${Version}' chem-draft`, compared with
-   `/usr/bin/dpkg --compare-versions <new> gt <installed>`): an older signed release is never
-   installed, and the same version never reinstalled. The control member must be `control.tar.gz`
+   `/usr/bin/dpkg --compare-versions <new> gt <installed>`): only a version newer than the
+   installed one is installed. The control member must be `control.tar.gz`
    (what Tauri's deb bundler writes) or an uncompressed `control.tar`, at most 1 MiB both packed
    and unpacked; `control.tar.xz` and `control.tar.zst` are refused, since the administrator side
    carries no decompressor but gzip;
@@ -337,8 +335,7 @@ own. So root never trusts the path. The app stages the verified bytes in a priva
    `/usr/bin/dpkg --refuse-downgrade --skip-same-version -i` on that copy, with stdin closed and only
    `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
    `DEBIAN_FRONTEND=noninteractive` in its environment; the folder is removed afterwards. dpkg
-   checks the version again under its own lock, so when two prompts were approved at once the later
-   install can neither downgrade nor reinstall. dpkg skips such a package and still exits 0, so the
+   also checks the version itself, with those flags. dpkg skips a package that is not newer and still exits 0, so the
    installed version is read again and must equal the package's (`dpkg --compare-versions
    <installed> eq <new>`); otherwise the update reads as "not newer" (exit 69).
 
@@ -397,7 +394,7 @@ parsing, the signature, control and version checks over real signed fixture pack
 codes and messages, the pkexec and dpkg command lines, the AppImage replacement in temporary
 folders). What needs an Ubuntu machine with the `.deb` installed: that the polkit prompt shows the
 ChemDraft message; cancel gives "Update canceled."; a real update installs and restarts; a
-`pkexec /usr/bin/chemdraft --chemdraft-install-update` with a tampered, unsigned, older or
+`pkexec /usr/bin/chemdraft --chemdraft-install-update` with an altered, unsigned, older or
 same-version package is refused with the matching message and exit code; `dpkg-query -S
 /usr/bin/chemdraft` names `chem-draft` (`chem-draft-dev` for a branch build); two updates approved
 at once install only once; and an AppImage updates in place, through a symlink and

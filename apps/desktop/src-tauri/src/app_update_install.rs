@@ -40,9 +40,8 @@
 //!   `pkexec` failure alike: a cancelled password prompt (exit 126) falls through to a zenity or
 //!   kdialog password box whose text it pipes to `sudo -S`, then to a bare `sudo` that would wait on
 //!   the terminal ChemDraft was started from, and ends in the one error `PackageInstallFailed`. It
-//!   also hands root a path in the user's own temp folder, which any process of that user could
-//!   swap while the password prompt is up. ChemDraft runs `pkexec` once, with its terminal agent
-//!   disabled, on its OWN packaged binary ([`crate::app_update_root::pkexec_command`]); that
+//!   also hands root a path in the user's own temp folder. ChemDraft runs `pkexec` once, with its
+//!   terminal agent disabled, on its OWN packaged binary ([`crate::app_update_root::pkexec_command`]); that
 //!   administrator side re-reads the package once, re-verifies its signature over its own copy,
 //!   checks it is ChemDraft's package and newer, and installs a root-owned copy
 //!   (`app_update_root.rs`). The exit status maps to one message ([`pkexec_outcome`]): cancelled

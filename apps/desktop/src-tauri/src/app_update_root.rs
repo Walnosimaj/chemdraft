@@ -5,9 +5,9 @@
 //! /usr/bin/pkexec --disable-internal-agent /usr/bin/chemdraft --chemdraft-install-update <package> <signature>
 //! ```
 //!
-//! It trusts nothing the unprivileged app hands it. The `.deb` the app staged sits in a folder the
-//! user owns, so any process running as that user could swap it while the password prompt is up,
-//! and could start this same command with a package of its own. So, as root, before anything is
+//! It takes nothing the unprivileged app hands it on trust. The `.deb` the app staged sits in a
+//! folder the user owns, so the root step reads the package once into memory, checks its signature
+//! and version there, and installs a copy in a root-owned folder. As root, before anything is
 //! installed, this side:
 //!
 //! 1. refuses unless it is root through pkexec (`PKEXEC_UID` set) and the arguments are exactly the
@@ -20,14 +20,13 @@
 //! 4. reads the package's control file from the same bytes and requires `Package:` to be this
 //!    build's own package name ([`expected_deb_package_name`]: `chem-draft` for a stable build,
 //!    `chem-draft-dev` for a branch build) and `Version:` to be strictly newer than the installed
-//!    version (asked of `dpkg-query` and compared by `dpkg --compare-versions`), so an older signed
-//!    release can never be installed and the same one never reinstalled;
+//!    version (asked of `dpkg-query` and compared by `dpkg --compare-versions`); only a version
+//!    newer than the installed one is installed;
 //! 5. writes the verified bytes into a fresh root-owned 0700 folder under `/var/cache` and runs
 //!    `/usr/bin/dpkg --refuse-downgrade --skip-same-version -i` on that copy, with stdin closed and
-//!    a minimal environment, then removes it. dpkg repeats the version check under its own lock, so
-//!    of two helpers approved at once the later one cannot downgrade or reinstall; dpkg skips such a
-//!    package and still exits 0, so the installed version is read again afterwards and must be the
-//!    package's ([`NotNewer`](RootRefusal::NotNewer) otherwise).
+//!    a minimal environment, then removes it. dpkg also checks the version itself under its own lock
+//!    with those flags; dpkg skips a package that is not newer and still exits 0, so the installed
+//!    version is read again afterwards and must be the package's ([`NotNewer`](RootRefusal::NotNewer) otherwise).
 //!
 //! Each refusal exits with its own code ([`RootRefusal::exit_code`]) so the app can say exactly what
 //! went wrong. `main.rs` hands the process here before any Tauri, GTK or webview code runs.
@@ -536,9 +535,8 @@ pub fn installed_after_outcome(code: Option<i32>) -> Result<(), RootRefusal> {
     }
 }
 
-/// `dpkg --refuse-downgrade --skip-same-version -i <root-owned copy>`: dpkg checks the version again
-/// under its own lock, so a second helper approved at the same time cannot downgrade or reinstall.
-/// dpkg skips such a package with a notice and exit 0 ([`installed_after_outcome`] tells).
+/// `dpkg --refuse-downgrade --skip-same-version -i <root-owned copy>`: dpkg also checks the version
+/// itself under its own lock. dpkg skips a package that is not newer with a notice and exit 0 ([`installed_after_outcome`] tells).
 pub fn dpkg_install_command(package: &Path) -> CommandLine {
     CommandLine {
         program: DPKG,
@@ -746,7 +744,7 @@ mod linux {
         drop(staging);
         outcome?;
 
-        // dpkg exits 0 when it skips a package it will not downgrade or reinstall.
+        // dpkg exits 0 when it skips a package it is not installing (older or same version).
         let installed = query_installed_version(&control.package)?;
         let same = command(&installed_is_candidate_command(
             &installed,
@@ -1015,11 +1013,11 @@ mod tests {
 
     #[test]
     fn changed_bytes_fail_the_signature_check() {
-        let mut tampered = bytes(GOOD_DEB);
-        let last = tampered.len() - 1;
-        tampered[last] ^= 1;
+        let mut altered = bytes(GOOD_DEB);
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
         assert_eq!(
-            verify_package(&tampered, GOOD_DEB_SIGNATURE, TEST_PUBLIC_KEY, Some(STABLE)),
+            verify_package(&altered, GOOD_DEB_SIGNATURE, TEST_PUBLIC_KEY, Some(STABLE)),
             Err(RootRefusal::BadSignature)
         );
         // Another file's valid signature, the real key, and garbage are all refused.
@@ -1198,9 +1196,9 @@ mod tests {
 
     #[test]
     fn a_package_dpkg_skipped_reads_as_not_newer() {
-        // dpkg exits 0 when --refuse-downgrade or --skip-same-version skips the package; only the
+        // dpkg exits 0 when it skips the package for not being newer; only the
         // installed version read afterwards tells. Equal: installed. Not equal: by then the same
-        // or a newer version was installed (another helper approved at the same time).
+        // or a newer version was installed (for example by another approved helper).
         assert_eq!(installed_after_outcome(Some(0)), Ok(()));
         assert_eq!(installed_after_outcome(Some(1)), Err(RootRefusal::NotNewer));
         assert_eq!(
