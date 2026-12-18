@@ -13,8 +13,7 @@ import { electronMarkCentreClearOfAtomLabel, moleculeAnchorForArrangement, molec
   moleculeVisualBoundsForArrangement, transformPointForObject } from "@chemdraft/layout-engine";
 import { ensureOclResources, perceiveDoubleBondStereoFromMolfile } from "@chemdraft/ocl-adapter";
 import { ensureRdkit, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
-import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
-import { installRealRdkitModuleLoader as installWorktreeRdkitModuleLoader } from "../../../packages/rdkit-adapter/src/testing";
+import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 import { electronMarkDrawing, storedMarkView } from "../../../packages/document-workflow-core/test/electronMarkContractFixtures";
 import {
   CHEMISTRY_EDIT,
@@ -131,8 +130,7 @@ const results = new Map<string, ElectronMarkProducerResult>();
 const resultKey = (id: ElectronMarkModelProducerId, angle: ElectronMarkAngle) => `${id}|${angle}`;
 
 beforeAll(async () => {
-  installRealRdkitModuleLoader();
-  installWorktreeRdkitModuleLoader();
+  installNodeRdkitModuleLoader();
   rdkit = await ensureRdkit();
   await ensureOclResources();
   for (const id of ELECTRON_MARK_MODEL_IDS) {
