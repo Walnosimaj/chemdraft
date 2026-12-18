@@ -46,8 +46,9 @@ weights steps by size: uv ≈ 20 MB, Python ≈ 40 MB, packages ≈ 1.2 GB, mode
 test checks by replaying a scripted install through the same weights. That is why the ~5.7 MB
 MolScribe source download, which runs inside the packages step, reports its progress as text only
 ("Downloaded 2.1 of 5.7 MB.") with no byte counts: the UI reads bytes in a step as that step's
-fraction, so a finished 5.7 MB download would put the bar at ~52% before the 1.2 GB package estimate
-pulled it back to ~3%.
+fraction, so a finished 5.7 MB download would put the bar at ~86% before the 1.2 GB package estimate
+pulled it back to ~4% (weights total about 1.46 GB, of which the 60 MB before the packages step is
+~4%).
 
 uv prints no byte counts when not attached to a terminal, so the two uv steps are **estimated** in Rust
 (`src/local_engine/progress.rs`): while `uv python install` runs, the growth of `python/` and the uv cache is measured
@@ -117,8 +118,8 @@ waits for the sweep: all three take one staging lock before touching these direc
 6. **Model.** The float16 model (`pins::MODEL`, about 194 MB; see [Model precision](#model-precision))
    is streamed to disk with throttled progress (about one event per MB); the byte count and SHA-256
    must both match the pin, and a response that runs past the pinned size is cut off.
-7. **Receipt.** The download cache, temporary directory and uv archive are removed, the layout is
-   checked, and `install.json` is written with the measured size.
+7. **Clean up and measure.** The download cache, temporary directory and uv archive are removed, the
+   layout is checked, and the tree's size is measured for the receipt. The receipt is not written yet.
 8. **Swap and relocate.** An existing `ocsr-engine/` is renamed to `ocsr-engine.previous/`, and the
    staging tree is renamed to `ocsr-engine/`. uv writes the interpreter's location as an absolute path
    — the venv's `python` link, `pyvenv.cfg`'s `home`, and the managed Python's minor-version link —
@@ -127,10 +128,15 @@ waits for the sweep: all three take one staging lock before touching these direc
    onto the final prefix (both the path as given and its canonical spelling). On Windows it then
    re-runs the installed uv's `venv --allow-existing` against the final tree to regenerate the
    absolute interpreter paths embedded in `python.exe` and `pythonw.exe` (see Adding Windows).
-9. **Prove it.** `python -c "import cv2, molscribe, numpy, torch, torchvision"` runs from the final
-   location. This is the only check that the relocation worked, so it runs after the swap, not before.
-   If the launcher rewrite or probe fails or is canceled, the new tree is deleted and `ocsr-engine.previous/` is renamed back —
-   a failed reinstall never costs the user a working engine. On success the previous tree is removed.
+9. **Prove it, then write the receipt.** The layout is checked again and
+   `python -c "import cv2, molscribe, numpy, torch, torchvision"` runs from the final location. This
+   is the only check that the relocation worked, so it runs after the swap, not before. Only then is
+   `install.json` written into `ocsr-engine/`, as the very last step (`commit_staged_tree` in
+   `src/local_engine/install.rs`): an `ocsr-engine/` holding a current receipt is a complete, verified
+   engine, and one without is an interrupted install that status never reports as installed.
+   If the relocation, launcher rewrite, layout check, probe or receipt write fails or is canceled, the
+   new tree is set aside and deleted and `ocsr-engine.previous/` is renamed back — a failed reinstall
+   never costs the user a working engine. On success the previous tree is removed.
 
 Every child process runs with inherited `UV_*`, `PIP_*`, `PYTHON*`, `VIRTUAL_ENV*` and `CONDA*`
 variables removed and `UV_NO_CONFIG=1`, so ambient configuration cannot redirect the reviewed install
@@ -219,8 +225,11 @@ the same way with its own message; a restart checks again.
 
 The first real engine checked this way, a macOS arm64 install from 2026-09-24 with the owner's version-1
 receipt, passed every step (89 distributions: the 88 lock entries that apply on that platform, plus
-MolScribe) in 56 s in a debug build, most of it the model hash. To repeat that check read-only against
-any installed engine:
+MolScribe) in 56 s in a debug build, most of it the model hash. To repeat that check read-only
+against an installed engine that still has a version-1 receipt (the ignored test
+`real_engine_passes_the_upgrade_verification_read_only`, built on macOS only, checks the engine as an
+Apple-silicon Mac's and fails on an engine whose receipt is already current; it runs steps 1-7 and
+asserts `install.json` is left byte for byte as it was, without writing the new receipt):
 
 ```bash
 cd apps/desktop/src-tauri

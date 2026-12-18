@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Opt-in real-engine OCSR accuracy check (`pnpm test:ocsr-real`). Not part of `pnpm test`: it needs
-// an installed MolScribe engine and its model (about 1.1 GB as float32, about 0.2 GB as float16), which CI does not have.
+// an installed MolScribe engine and its model (194 MB as float16, or 1.1 GB for an older engine that
+// holds the float32 file), which CI does not have.
 //
 // Finds an installed engine, then runs real_engine_check.py with that engine's own venv interpreter
 // against the sidecar in this checkout. Set CHEMDRAFT_OCSR_ENGINE_DIR to an `ocsr-engine` directory
@@ -8,20 +9,15 @@
 // searched and the most recently installed engine is used.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { modelFile } from "./engine-model.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../..");
 const sidecar = join(repoRoot, "apps/desktop/src-tauri/resources/ocsr/molscribe_sidecar.py");
-// The two checkpoints an engine may hold (pins.rs ACCEPTED_MODELS), by the SHA-256 its install.json records.
-const MODEL_FILES_BY_SHA256 = {
-  "62fc3d9282b10904c2ed60f67aed599ef967d490a39e1ac72595be299dfdcfb1": "swin_base_char_aux_1m.fp16.pth",
-  "6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d": "swin_base_char_aux_1m.pth",
-};
-const MODEL_FILENAMES = Object.values(MODEL_FILES_BY_SHA256);
 const STABLE_ID = "org.chemdraft.desktop";
 
 function venvPython(engineDir) {
@@ -37,28 +33,9 @@ function appDataRoots() {
   return [process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share")];
 }
 
-/** The model file the engine holds: named by its install.json receipt, else whichever known file exists. */
-function modelFile(engineDir) {
-  const receipt = join(engineDir, "install.json");
-  if (existsSync(receipt)) {
-    let sha;
-    try {
-      sha = JSON.parse(readFileSync(receipt, "utf8")).modelSha256;
-    } catch (error) {
-      return { error: `${receipt} is unreadable: ${error.message}` };
-    }
-    const filename = MODEL_FILES_BY_SHA256[sha];
-    if (!filename) {
-      return { error: `${receipt} records an unknown model hash ${JSON.stringify(sha)}; expected one of ${Object.keys(MODEL_FILES_BY_SHA256).join(", ")}` };
-    }
-    return existsSync(join(engineDir, filename)) ? { filename } : { error: `${receipt} names ${filename}, which is missing` };
-  }
-  const filename = MODEL_FILENAMES.find((name) => existsSync(join(engineDir, name)));
-  return filename ? { filename } : { error: `no model file (${MODEL_FILENAMES.join(" or ")})` };
-}
-
+/** Quick check for discovery: a venv interpreter and a model file of the right kind and size. */
 function isUsable(engineDir) {
-  return existsSync(venvPython(engineDir)) && modelFile(engineDir).filename !== undefined;
+  return existsSync(venvPython(engineDir)) && modelFile(engineDir, { hash: false }).path !== undefined;
 }
 
 function discoverEngines() {
@@ -82,11 +59,13 @@ function discoverEngines() {
   return found.sort((a, b) => b.installedAt - a.installedAt).map((entry) => entry.engineDir);
 }
 
-let engineDir = process.env.CHEMDRAFT_OCSR_ENGINE_DIR;
+// Absolute before anything uses it: the sidecar runs with the engine as its working directory and
+// would resolve a relative checkpoint path against it again.
+let engineDir = process.env.CHEMDRAFT_OCSR_ENGINE_DIR ? resolve(process.env.CHEMDRAFT_OCSR_ENGINE_DIR) : undefined;
 if (engineDir) {
   if (!isUsable(engineDir)) {
     console.error(
-      `CHEMDRAFT_OCSR_ENGINE_DIR=${engineDir} has no venv interpreter (${venvPython(engineDir)}) or no usable model: ${modelFile(engineDir).error ?? "unknown"}.`
+      `CHEMDRAFT_OCSR_ENGINE_DIR=${engineDir} has no venv interpreter (${venvPython(engineDir)}) or no usable model: ${modelFile(engineDir, { hash: false }).error ?? "unknown"}.`
     );
     process.exit(2);
   }
@@ -102,6 +81,14 @@ if (engineDir) {
   if (engines.length > 1) console.log(`found ${engines.length} engines; using the newest:\n  ${engines.join("\n  ")}`);
   engineDir = engines[0];
 }
+
+// The full check, SHA-256 included, of the one engine that will run.
+const model = modelFile(engineDir);
+if (model.error) {
+  console.error(`The model in ${engineDir} cannot be used: ${model.error}`);
+  process.exit(2);
+}
+console.log(`model    ${model.path} (verified ${model.artifact.bytes} bytes, SHA-256 ${model.artifact.sha256})`);
 
 const result = spawnSync(
   venvPython(engineDir),

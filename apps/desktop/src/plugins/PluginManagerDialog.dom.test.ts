@@ -2542,7 +2542,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-action="confirm-install-package"]')!.click();
     });
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 194_273_060 });
 
     await fake.fail({ code: "network", message: "Download interrupted for https://huggingface.co/…" });
 
@@ -2618,7 +2618,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     expect(document.querySelector('[data-action="cancel-recognition-engine-install"]')).not.toBeNull();
     expect(fake.engine.install).toHaveBeenCalledOnce();
 
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 500e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 100e6, bytesTotal: 194_273_060 });
     expect(stepText()).toBe("Step 4 of 5: Downloading the recognition model");
   });
 

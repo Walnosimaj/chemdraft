@@ -65,6 +65,14 @@ pub trait SidecarProtocol: Send + Sync + 'static {
         Self: Sized;
     fn shutdown_line() -> Result<String, Self::Error>;
     fn messages() -> ProcessMessages;
+    /// What a process started from `paths` loads (for example its checkpoint's path and SHA-256),
+    /// recorded at spawn. A warm process is reused only for a request whose launch reports the same
+    /// value; otherwise it is stopped and a new one started, so an engine that was reinstalled with
+    /// a different model never answers from the old one. `None` (the default) reuses any warm
+    /// process.
+    fn loaded_artifact(_paths: &Self::LaunchPaths) -> Option<String> {
+        None
+    }
 }
 
 /// Exact adapter-owned diagnostic text, including punctuation and the space before a detail.
@@ -211,6 +219,8 @@ pub struct ProcessManager<P: SidecarProtocol> {
     spawner: Arc<P::Spawner>,
     pub(crate) process: Option<Box<P::Process>>,
     pub(crate) last_used: Option<Instant>,
+    /// [`SidecarProtocol::loaded_artifact`] for the launch `process` was started from.
+    loaded: Option<String>,
     kill_switch: KillSwitch,
 }
 
@@ -224,6 +234,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
             spawner,
             process: None,
             last_used: None,
+            loaded: None,
             kill_switch: KillSwitch::default(),
         }
     }
@@ -231,6 +242,11 @@ impl<P: SidecarProtocol> ProcessManager<P> {
     /// A handle that kills this manager's child without taking the manager's lock.
     pub fn kill_switch(&self) -> KillSwitch {
         self.kill_switch.clone()
+    }
+
+    /// [`SidecarProtocol::loaded_artifact`] for the running process, if one is running.
+    pub fn loaded_artifact(&self) -> Option<&str> {
+        self.process.as_ref().and(self.loaded.as_deref())
     }
 
     /// [`Self::recognize_with`] without progress or a cancel check.
@@ -285,6 +301,12 @@ impl<P: SidecarProtocol> ProcessManager<P> {
         timeout: Duration,
         progress: &dyn Fn(P::Progress),
     ) -> Result<P::Response, P::Error> {
+        let wanted = P::loaded_artifact(paths);
+        if self.process.is_some() && self.loaded != wanted {
+            // The warm process loaded something else (the engine was reinstalled with another
+            // model since it started): it must not answer for the launch asked for now.
+            self.stop();
+        }
         let mut deadlines = RequestDeadlines::new(timeout, P::START_TIMEOUT);
         let request_id = format!(
             "{}{}",
@@ -310,6 +332,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
                     Ok(process) => {
                         deadlines.spawned(spawning.elapsed());
                         self.process = Some(process);
+                        self.loaded = wanted.clone();
                     }
                     Err(error) => {
                         self.kill_switch.disarm();
@@ -381,6 +404,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
             P::shutdown(process.as_mut());
         }
         self.last_used = None;
+        self.loaded = None;
     }
 }
 

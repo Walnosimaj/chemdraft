@@ -424,7 +424,18 @@ mod tests {
         runs: Mutex<Vec<(&'static str, Vec<OsString>)>>,
         /// Each download's step name and pinned SHA-256/size, in order.
         downloads: Mutex<Vec<(&'static str, String, Option<u64>)>>,
+        /// Each download request as the installer made it, in order.
+        requests: Mutex<Vec<DownloadRequest>>,
         fail_at: Option<(&'static str, InstallErrorCode)>,
+    }
+
+    /// One call to `InstallIo::download`: where from, where to, and the pinned size and digest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DownloadRequest {
+        url: String,
+        destination: PathBuf,
+        size: Option<u64>,
+        sha256: String,
     }
 
     impl FakeIo {
@@ -433,6 +444,7 @@ mod tests {
                 steps: Mutex::new(Vec::new()),
                 runs: Mutex::new(Vec::new()),
                 downloads: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
                 fail_at,
             }
         }
@@ -490,6 +502,15 @@ mod tests {
                 spec.sha256.to_string(),
                 spec.size,
             ));
+            self.requests
+                .lock()
+                .expect("requests")
+                .push(DownloadRequest {
+                    url: spec.url.to_string(),
+                    destination: destination.to_path_buf(),
+                    size: spec.size,
+                    sha256: spec.sha256.to_string(),
+                });
             let file = File::create(destination).expect("fake download");
             crate::ocsr_engine::set_sparse_len(&file, spec.size.unwrap_or(8))
                 .expect("fake download size");
@@ -687,6 +708,36 @@ mod tests {
                 pins::MODEL.sha256.to_string(),
                 Some(pins::MODEL.bytes)
             )]
+        );
+        // The model request itself: the float16 URL, into the staging tree under the float16
+        // file name, at the pinned size and digest.
+        let model_requests: Vec<_> = io
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|request| {
+                request.destination.file_name() == Some(pins::MODEL.filename.as_ref())
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            model_requests,
+            [DownloadRequest {
+                url: pins::MODEL.url.to_string(),
+                destination: paths.partial_dir().join(pins::MODEL.filename),
+                size: Some(pins::MODEL.bytes),
+                sha256: pins::MODEL.sha256.to_string(),
+            }]
+        );
+        assert!(
+            !io.requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .any(|request| request.url == pins::LEGACY_FP32_MODEL.url
+                    || request.sha256 == pins::LEGACY_FP32_MODEL.sha256),
+            "nothing requests the float32 model"
         );
         assert_eq!(
             fs::metadata(paths.final_dir().join(pins::MODEL.filename))

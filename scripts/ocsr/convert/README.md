@@ -4,16 +4,19 @@
 
 ## What the file is
 
-`swin_base_char_aux_1m.pth` is the MolScribe model the app downloads
+`swin_base_char_aux_1m.pth` is MolScribe's original float32 model
 (Hugging Face `yujieq/MolScribe`, revision `a0189776b7415b82795c7ee81eed311bf5c8724b`,
-1,134,940,406 bytes, SHA-256 `6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d`;
-the pins live in `apps/desktop/src-tauri/src/ocsr_engine/pins.rs`).
-It holds three things the app uses (`args`, `encoder`, `decoder`) and training state it never
-uses (the optimizer and so on).
+1,134,940,406 bytes, SHA-256 `6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d`).
+In `apps/desktop/src-tauri/src/ocsr_engine/pins.rs` it is `LEGACY_FP32_MODEL`: engines installed
+before the float16 model still hold it and keep working, but nothing downloads it any more. New
+installs download this converter's output instead, `swin_base_char_aux_1m.fp16.pth`, pinned there as
+`MODEL` (194,273,060 bytes).
+The original holds three things the app uses (`args`, `encoder`, `decoder`) and training state it
+never uses (the optimizer and so on).
 
 ## Why float16
 
-- The download drops from about 1,135 MB to about 188 MB.
+- The download drops from about 1,135 MB to about 194 MB (194,273,060 bytes).
 - The training state is dropped.
 - MolScribe loads the weights with `load_state_dict`, which copies them into its float32
   parameters. The model still runs in float32; its weights are just rounded to float16 first.
@@ -35,6 +38,9 @@ python -I convert_molscribe_fp16.py self-test
 ```
 
 `convert` and `verify` accept only the pinned input (size and SHA-256 are checked first).
+`convert` refuses an output that is the input file under another name (the same path, a case
+variant on a case-insensitive file system such as the macOS and Windows defaults, a symbolic link
+or a hard link), so it can never write over its source.
 `self-test` needs no download.
 
 ## Check with `verify`, not with the hash

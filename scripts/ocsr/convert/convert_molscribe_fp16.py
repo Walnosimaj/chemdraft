@@ -31,9 +31,10 @@ try:
 except ImportError:  # pragma: no cover - depends on the machine
     sys.exit("error: this script needs torch (use the OCSR engine's Python, see README.md)")
 
-# The checkpoint this script is allowed to read. These must equal MODEL_BYTES and MODEL_SHA256 in
-# apps/desktop/src-tauri/src/ocsr_engine/pins.rs (Hugging Face yujieq/MolScribe, revision
-# a0189776b7415b82795c7ee81eed311bf5c8724b, file swin_base_char_aux_1m.pth).
+# The checkpoint this script is allowed to read: the float32 original, LEGACY_FP32_MODEL in
+# apps/desktop/src-tauri/src/ocsr_engine/pins.rs (its `bytes` and `sha256`; Hugging Face
+# yujieq/MolScribe, revision a0189776b7415b82795c7ee81eed311bf5c8724b, file
+# swin_base_char_aux_1m.pth). Its output is what pins.rs MODEL pins (194,273,060 bytes).
 PINNED_INPUT_BYTES = 1_134_940_406
 PINNED_INPUT_SHA256 = "6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d"
 
@@ -96,6 +97,27 @@ def tensors_of(section: str, mapping) -> "OrderedDict[str, torch.Tensor]":
     return mapping
 
 
+def is_same_file(src: Path, dst: Path) -> bool:
+    """True when writing ``dst`` would replace ``src``.
+
+    Comparing path strings, or even resolved paths, is not enough: on a case-insensitive file
+    system (the macOS and Windows default) ``fake.pth`` and ``FAKE.pth`` are one file, and a hard
+    link is another name for the same file. So an existing destination is also compared by
+    identity (device and inode, through ``os.path.samefile``).
+    """
+    try:
+        if src.resolve() == dst.resolve():
+            return True
+    except OSError:
+        pass
+    if not dst.exists():
+        return False
+    try:
+        return os.path.samefile(src, dst)
+    except OSError as error:
+        raise ConvertError(f"could not tell whether {dst} is the input file: {error}") from error
+
+
 def describe(path: Path) -> tuple[int, str]:
     return path.stat().st_size, sha256_file(path)
 
@@ -133,8 +155,8 @@ def run_convert(src: Path, dst: Path, *, _check_pins: bool = True) -> dict:
         require_pinned_input(src)
     elif not src.is_file():
         raise ConvertError(f"input is not a file: {src}")
-    if dst.exists() and src.resolve() == dst.resolve():
-        raise ConvertError("output must not be the input file")
+    if is_same_file(src, dst):
+        raise ConvertError(f"output must not be the input file (it is the same file): {dst}")
 
     source = load_source(src)
     dropped = [key for key in source if key not in KEPT_KEYS]
@@ -376,6 +398,32 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         torch.save(wrong, wrong_path)
         diffs, _ = run_verify(src, wrong_path, _check_pins=False)
         expect(any("top-level keys" in line for line in diffs), f"extra key not caught: {diffs}")
+
+        # An output that is the input under another name is refused before anything is written:
+        # the same path, a case variant on a case-insensitive file system, and a hard link.
+        src_identity = describe(src)
+        aliases = [src, root / "." / "fake.pth"]
+        case_variant = root / "FAKE.pth"
+        if case_variant.exists():  # only on a case-insensitive file system
+            aliases.append(case_variant)
+        hard_link = root / "linked.pth"
+        try:
+            os.link(src, hard_link)
+        except OSError as error:  # a file system without hard links
+            print(f"self-test: hard links not available here, skipped that alias ({error})")
+        else:
+            aliases.append(hard_link)
+        for alias in aliases:
+            try:
+                run_convert(src, alias, _check_pins=False)
+            except ConvertError as error:
+                expect("same file" in str(error), f"alias refusal message: {error}")
+            else:
+                raise AssertionError(f"wrote over the input through {alias}")
+            expect(describe(src) == src_identity, f"the input changed through {alias}")
+        expect(not [p for p in root.iterdir() if p.name.endswith(".tmp")], "temp file left behind after alias")
+        if hard_link.exists():
+            hard_link.unlink()
 
         # An overflow in float16 fails the conversion and writes nothing.
         big_src, big_dst = root / "big.pth", root / "big_fp16.pth"

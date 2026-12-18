@@ -49,7 +49,8 @@ def compare(manifest, ref, cand, chem=None):
         return dict(N=0, identical=0, answer_changed=0, raw_answer_changed=0,
                     confidence_changed=0, vote_changed=0, errors_either=0,
                     errors_ref=0, errors_cand=0, exact_right_ref=0, exact_right_cand=0,
-                    truth_unscorable=0, canonical_unavailable=0)
+                    truth_unscorable=0, canonical_unavailable=0,
+                    comparable=0, gained=0, lost=0)
 
     groups = {"overall": fresh()}
     changed = []
@@ -83,10 +84,17 @@ def compare(manifest, ref, cand, chem=None):
             counts["errors_ref"] += left_error
             counts["errors_cand"] += right_error
             counts["canonical_unavailable"] += canonical_missing
+            # Both sides answered (a result each), so their answers can be compared.
+            counts["comparable"] += both_results
             if chem is not None:
+                right_ref = truth is not None and ca == truth and not left_error
+                right_cand = truth is not None and cb == truth and not right_error
                 counts["truth_unscorable"] += truth is None
-                counts["exact_right_ref"] += truth is not None and ca == truth and not left_error
-                counts["exact_right_cand"] += truth is not None and cb == truth and not right_error
+                counts["exact_right_ref"] += right_ref
+                counts["exact_right_cand"] += right_cand
+                # An error or a wrong answer is not right; only scorable truth counts.
+                counts["gained"] += right_cand and not right_ref
+                counts["lost"] += right_ref and not right_cand
         if not identical:
             changed.append({"id": item_id, "ref": a, "cand": b})
     return {"comparison": "RDKit canonical SMILES (raw fallback if unparsable)" if chem else "sidecar SMILES text (RDKit unavailable)",
@@ -100,11 +108,13 @@ def display(report):
         print(f"  identical={counts['identical']}  answer changed={counts['answer_changed']}  raw answer changed={counts['raw_answer_changed']}")
         print(f"  confidence/tier/warnings changed={counts['confidence_changed']}  agreement/runs changed={counts['vote_changed']}")
         print(f"  errors either={counts['errors_either']}  ref={counts['errors_ref']}  cand={counts['errors_cand']}")
+        print(f"  comparable pairs (both answered)={counts['comparable']}")
         if report["rdkit_available"]:
             print(f"  exact right vs truth: ref={counts['exact_right_ref']}  cand={counts['exact_right_cand']}  unscorable truth={counts['truth_unscorable']}")
+            print(f"  answers gained (cand right, ref not)={counts['gained']}  answers lost (ref right, cand not)={counts['lost']}")
             print(f"  canonical comparison unavailable (raw fallback)={counts['canonical_unavailable']}")
         else:
-            print("  exact right vs truth: skipped (RDKit unavailable)")
+            print("  exact right vs truth, answers gained and lost: skipped (RDKit unavailable)")
     print("\nChanged ids (whole response excluding timing and paths):")
     for row in report["changed"]:
         def short(value):

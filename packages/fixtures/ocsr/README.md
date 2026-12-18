@@ -14,9 +14,13 @@ Without `CHEMDRAFT_OCSR_ENGINE_DIR`, `run-real-engine-check.mjs` searches the ap
 stable app (`org.chemdraft.desktop`), the shared dev app (`org.chemdraft.desktop.dev`), and legacy
 worktree dev builds (`org.chemdraft.desktop.dev.*`), then uses the most recently installed engine. It
 starts `real_engine_check.py` with that engine's own venv interpreter, which runs this checkout's
-sidecar exactly as the app does. The check only reads the engine folder. It uses the model file the engine's `install.json` receipt
-names: the float16 `swin_base_char_aux_1m.fp16.pth` of new installs or the float32
-`swin_base_char_aux_1m.pth` of older ones.
+sidecar exactly as the app does. The check only reads the engine folder, which it makes absolute
+first (the sidecar runs inside it). It uses the model file the engine's `install.json` receipt
+names: the float16 `swin_base_char_aux_1m.fp16.pth` of new installs (194,273,060 bytes) or the float32
+`swin_base_char_aux_1m.pth` of older ones. The hash and size the receipt records must together be one
+of those two models, and before anything runs the file must be a regular file (not a directory or a
+symbolic link) of that model's size and SHA-256. An engine with no receipt uses the first of the two
+files present, after the same check.
 
 Each fixture is tried in three variants, and `expected.json` says what each must produce:
 
@@ -44,6 +48,8 @@ the agreement, the tier cap and the time taken.
 | `expected.json` | Expected structure per fixture and the variants to try |
 | `run-real-engine-check.mjs` | Finds an installed engine and starts the check (`pnpm test:ocsr-real`) |
 | `real_engine_check.py` | The check itself; needs Pillow and RDKit, so it runs in the engine venv |
+| `engine_model.py`, `engine-model.mjs` | Choose and verify the engine's model file (Python and Node sides, same rules) |
+| `engineModel.test.ts` | Tests both against small stand-in models (runs in `pnpm test`) |
 
 **Source and licence.** Wikimedia Commons, [File:Brevetoxin_A.svg](https://commons.wikimedia.org/wiki/File:Brevetoxin_A.svg),
 author Minutemen. Licence: **Public domain**. The PNG is Wikimedia's own rendering of that file.
