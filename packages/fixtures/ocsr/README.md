@@ -14,7 +14,9 @@ Without `CHEMDRAFT_OCSR_ENGINE_DIR`, `run-real-engine-check.mjs` searches the ap
 stable app (`org.chemdraft.desktop`), the shared dev app (`org.chemdraft.desktop.dev`), and legacy
 worktree dev builds (`org.chemdraft.desktop.dev.*`), then uses the most recently installed engine. It
 starts `real_engine_check.py` with that engine's own venv interpreter, which runs this checkout's
-sidecar exactly as the app does. The check only reads the engine folder.
+sidecar exactly as the app does. The check only reads the engine folder. It uses the model file the engine's `install.json` receipt
+names: the float16 `swin_base_char_aux_1m.fp16.pth` of new installs or the float32
+`swin_base_char_aux_1m.pth` of older ones.
 
 Each fixture is tried in three variants, and `expected.json` says what each must produce:
 

@@ -38,10 +38,36 @@ from rdkit import Chem, RDLogger
 RDLogger.DisableLog("rdApp.*")
 
 PROTOCOL_VERSION = 2
-MODEL_FILENAME = "swin_base_char_aux_1m.pth"
+# The two checkpoints an engine may hold (apps/desktop/src-tauri/src/ocsr_engine/pins.rs
+# ACCEPTED_MODELS), by the SHA-256 its install.json receipt records.
+MODEL_FILES_BY_SHA256 = {
+    "62fc3d9282b10904c2ed60f67aed599ef967d490a39e1ac72595be299dfdcfb1": "swin_base_char_aux_1m.fp16.pth",
+    "6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d": "swin_base_char_aux_1m.pth",
+}
 REQUEST_TIMEOUT_S = 300  # the app's own per-request timeout (process.rs REQUEST_TIMEOUT)
 EXPECTATIONS = ("majority", "exactLowOrFailed")
 DISPLAY_LONG_SIDE_PT = 700  # how large the simulated screenshots show the drawing, in screen points
+
+
+def find_model(engine):
+    """The model file the engine holds: named by its install.json receipt, else whichever known file exists."""
+    receipt = os.path.join(engine, "install.json")
+    if os.path.exists(receipt):
+        with open(receipt, encoding="utf-8") as handle:
+            sha = json.load(handle).get("modelSha256")
+        filename = MODEL_FILES_BY_SHA256.get(sha)
+        if filename is None:
+            raise SystemExit("install.json records an unknown model hash {!r}; expected one of {}".format(
+                sha, ", ".join(MODEL_FILES_BY_SHA256)))
+        path = os.path.join(engine, filename)
+        if not os.path.exists(path):
+            raise SystemExit("install.json names {} but {} does not exist".format(filename, path))
+        return path
+    for filename in MODEL_FILES_BY_SHA256.values():
+        path = os.path.join(engine, filename)
+        if os.path.exists(path):
+            return path
+    raise SystemExit("no model file in {} (looked for {})".format(engine, ", ".join(MODEL_FILES_BY_SHA256.values())))
 
 
 def on_white(image):
@@ -122,7 +148,7 @@ class Sidecar:
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         self.log = open(log_path, "w", encoding="utf-8")
         self.process = subprocess.Popen(
-            [sys.executable, "-I", sidecar, "--checkpoint", os.path.join(engine, MODEL_FILENAME)],
+            [sys.executable, "-I", sidecar, "--checkpoint", find_model(engine)],
             cwd=engine,
             env=env,
             stdin=subprocess.PIPE,
