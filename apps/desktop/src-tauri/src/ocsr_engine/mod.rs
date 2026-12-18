@@ -629,23 +629,29 @@ fn run_recognition(
         Ok(launch) => launch,
         Err(response) => return *response,
     };
-    let result = process.recognize_with(
+    let result = match process.recognize_reporting_loaded(
         platform,
         &launch.paths,
         image,
         process::REQUEST_TIMEOUT,
         report,
         &cancelled,
-    );
-    // The manager records what the answering process loaded; an answer is labelled only with that.
-    let loaded = launch.paths.loaded_artifact();
-    if result.is_ok() && process.loaded_artifact() != Some(loaded.as_str()) {
-        process.stop();
-        return failed(
-            RecognitionErrorCode::EngineCrashed,
-            "The MolScribe engine that answered was not started from the installed model.",
-        );
-    }
+    ) {
+        // The manager reports what the answering process loaded, taken when it answered (a stop
+        // racing the answer clears the manager's own record but not this); an answer is labelled
+        // only with that.
+        Ok((payload, answered_by)) => {
+            if !answered_by_launch(answered_by.as_deref(), &launch.paths) {
+                process.stop();
+                return failed(
+                    RecognitionErrorCode::EngineCrashed,
+                    "The MolScribe engine that answered was not started from the installed model.",
+                );
+            }
+            Ok(payload)
+        }
+        Err(error) => Err(error),
+    };
     match result {
         Ok(payload) => RecognitionResponse::Recognized {
             smiles: payload.smiles,
@@ -676,6 +682,12 @@ fn run_recognition(
                  engine is being reinstalled or removed.",
         ),
     }
+}
+
+/// Whether a process that reported `answered_by` (its `LaunchPaths::loaded_artifact`, as recorded
+/// when it answered) was started from the launch `paths` selected.
+fn answered_by_launch(answered_by: Option<&str>, paths: &LaunchPaths) -> bool {
+    answered_by == Some(paths.loaded_artifact().as_str())
 }
 
 fn status_impl<R: Runtime>(app: &tauri::AppHandle<R>, state: &OcsrEngineState) -> OcsrEngineStatus {
@@ -1689,6 +1701,117 @@ mod tests {
         ));
         assert_eq!(lock_ignoring_poison(&spawner.spawned).len(), 2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Answers every request, but a stop (app quit, reinstall: `KillSwitch::kill_now`, which is how
+    /// `shutdown` and `stop_sidecar_blocking` reach a sidecar whose manager is busy) lands after the
+    /// answer was read and before the recognition looks at it.
+    struct StoppedAfterAnswerSpawner;
+
+    struct StoppedAfterAnswerProcess {
+        kill_switch: KillSwitch,
+        inner: LoadedModelProcess,
+    }
+
+    impl EngineProcess for StoppedAfterAnswerProcess {
+        fn recognize(
+            &mut self,
+            request_id: &str,
+            image_path: &Path,
+            timeout: Duration,
+            progress: &dyn Fn(RecognitionProgress),
+        ) -> Result<RecognitionPayload, ProcessError> {
+            let answer = self
+                .inner
+                .recognize(request_id, image_path, timeout, progress);
+            self.kill_switch.kill_now();
+            answer
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    impl ProcessSpawner for StoppedAfterAnswerSpawner {
+        fn spawn(
+            &self,
+            _platform: &dyn EnginePlatform,
+            paths: &LaunchPaths,
+            _timeout: Duration,
+            kill_switch: &KillSwitch,
+        ) -> Result<Box<dyn EngineProcess>, ProcessError> {
+            Ok(Box::new(StoppedAfterAnswerProcess {
+                kill_switch: kill_switch.clone(),
+                inner: LoadedModelProcess {
+                    model: paths.model.clone(),
+                    shutdowns: Arc::new(AtomicU64::new(0)),
+                },
+            }))
+        }
+    }
+
+    #[test]
+    fn a_good_answer_that_races_a_stop_is_returned_not_an_engine_failure() {
+        let state = OcsrEngineState::with_process_manager(ProcessManager::new(Arc::new(
+            StoppedAfterAnswerSpawner,
+        )));
+        let launch = || {
+            Ok(EngineLaunch {
+                paths: test_launch().paths.with_model_sha256(pins::MODEL.sha256),
+                model: &pins::MODEL,
+            })
+        };
+        let response = run_recognition(
+            &state.process,
+            &MacPlatform::new(MacArchitecture::Aarch64),
+            &launch,
+            Path::new("image.png"),
+            &state.recognition_cancels,
+            state.recognition_cancels.load(Ordering::SeqCst),
+            &|_| {},
+        );
+        match response {
+            RecognitionResponse::Recognized { smiles, engine, .. } => {
+                assert_eq!(smiles, "model.pth");
+                assert_eq!(engine.model_sha256, pins::MODEL.sha256);
+            }
+            other => panic!("expected the answer, got {other:?}"),
+        }
+        // The stop still took effect: the sidecar is gone and its record with it.
+        let manager = lock_ignoring_poison(&state.process);
+        assert!(manager.process.is_none());
+        assert_eq!(manager.loaded_artifact(), None);
+    }
+
+    #[test]
+    fn an_answer_is_accepted_only_from_the_model_selected() {
+        let float16 = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::MODEL.filename),
+        )
+        .with_model_sha256(pins::MODEL.sha256);
+        let float32 = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::LEGACY_FP32_MODEL.filename),
+        )
+        .with_model_sha256(pins::LEGACY_FP32_MODEL.sha256);
+        let same_path_other_hash = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::MODEL.filename),
+        )
+        .with_model_sha256(pins::LEGACY_FP32_MODEL.sha256);
+        let float16_loaded = float16.loaded_artifact();
+        assert!(answered_by_launch(Some(&float16_loaded), &float16));
+        assert!(!answered_by_launch(Some(&float16_loaded), &float32));
+        assert!(!answered_by_launch(
+            Some(&float16_loaded),
+            &same_path_other_hash
+        ));
+        assert!(!answered_by_launch(None, &float16));
     }
 
     #[test]

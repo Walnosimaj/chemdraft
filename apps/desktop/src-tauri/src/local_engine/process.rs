@@ -278,6 +278,24 @@ impl<P: SidecarProtocol> ProcessManager<P> {
         progress: &dyn Fn(P::Progress),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<P::Response, P::Error> {
+        self.recognize_reporting_loaded(platform, paths, image_path, timeout, progress, cancelled)
+            .map(|(response, _loaded)| response)
+    }
+
+    /// [`Self::recognize_with`], with the answer paired with the
+    /// [`SidecarProtocol::loaded_artifact`] of the process that gave it, captured the moment it
+    /// answered. A stop that lands after the answer (app quit, reinstall) still lets the answer
+    /// stand but clears [`Self::loaded_artifact`], so a caller that must know which model answered
+    /// reads it from here, never from the manager afterwards.
+    pub fn recognize_reporting_loaded(
+        &mut self,
+        platform: &dyn EnginePlatform,
+        paths: &P::LaunchPaths,
+        image_path: &P::Input,
+        timeout: Duration,
+        progress: &dyn Fn(P::Progress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(P::Response, Option<String>), P::Error> {
         self.kill_switch.begin();
         let result = if cancelled() {
             Err(P::Error::cancelled())
@@ -300,7 +318,7 @@ impl<P: SidecarProtocol> ProcessManager<P> {
         image_path: &P::Input,
         timeout: Duration,
         progress: &dyn Fn(P::Progress),
-    ) -> Result<P::Response, P::Error> {
+    ) -> Result<(P::Response, Option<String>), P::Error> {
         let wanted = P::loaded_artifact(paths);
         if self.process.is_some() && self.loaded != wanted {
             // The warm process loaded something else (the engine was reinstalled with another
@@ -355,7 +373,9 @@ impl<P: SidecarProtocol> ProcessManager<P> {
                 image_path,
                 remaining,
                 progress,
-            );
+            )
+            // Who answered, recorded before any stop below can clear it.
+            .map(|response| (response, self.loaded.clone()));
             self.last_used = Some(Instant::now());
             if self.kill_switch.requested() {
                 // The child is dead or dying; an answer that arrived first still stands.
