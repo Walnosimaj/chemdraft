@@ -119,9 +119,7 @@ import {
   resolveRepeatUnitAtomMembership,
   applyPatch,
   applyPatches,
-  Acs1996StylePreset,
   ChemDraftSyntheticStylePreset,
-  RscJournalStylePreset,
   createEmptyDocument,
   createImageGraphicObject,
   createPageLayout,
@@ -7571,28 +7569,17 @@ export function applyMoleculeBaseStylePatch(
       if (object.type !== "molecule" || !targetIds.has(object.id)) {
         return [];
       }
-      const doubleBondInset = patch.doubleBondInsetPx;
-      const perBondInset = doubleBondInset !== undefined
-        && (object.style.stylePresetId === Acs1996StylePreset.id || object.style.stylePresetId === RscJournalStylePreset.id);
-      const baseEntries = perBondInset
-        ? patchEntries.filter(([key]) => key !== "doubleBondInsetPx")
-        : patchEntries;
-      const nextStyle = { ...object.style, ...Object.fromEntries(baseEntries) };
-      if (perBondInset) {
-        const insets = stylePrimitiveMap(nextStyle.bondDoubleBondInsets, bondStyleMapValueIsValid("doubleBondInsetPx"));
-        for (const bond of object.bonds) {
-          if (bond.order === "double") insets[bond.id] = doubleBondInset;
-        }
-        nextStyle.bondDoubleBondInsets = insets;
-      }
-      const changed = baseEntries.some(
+      // Patch values are top-level primitives, so a shallow compare against the
+      // current values is equivalent to the old whole-style JSON.stringify diff and
+      // skips building nextStyle (and serializing twice) on a no-op.
+      const changed = patchEntries.some(
         ([key, value]) => (object.style as Record<string, unknown>)[key] !== value
-      ) || (perBondInset && moleculeStyleChangedAtKeys(object.style, nextStyle, new Set(["bondDoubleBondInsets"])));
+      );
       return changed
         ? [{
             op: "updateObject" as const,
             objectId: object.id,
-            changes: { style: nextStyle }
+            changes: { style: { ...object.style, ...Object.fromEntries(patchEntries) } }
           }]
         : [];
     })

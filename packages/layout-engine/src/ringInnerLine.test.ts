@@ -189,13 +189,33 @@ describe("publisher-preset ring inner lines", () => {
     expect(lines.fromInset + lines.toInset).toBeCloseTo(bondLength * 0.75, 3);
   });
 
-  it("keeps an explicit per-bond inset ahead of the geometric value", () => {
+  it("applies a custom molecule-level inset at both ends of an ACS benzene double bond", () => {
     const molecule = regularRing(Acs1996StylePreset, 6);
+    molecule.style.doubleBondInsetPx = 2;
+    const lines = renderedBond(molecule);
+
+    expect(lines.fromInset).toBeCloseTo(2, 6);
+    expect(lines.toInset).toBeCloseTo(2, 6);
+  });
+
+  it("keeps the geometric inset when a molecule stores the preset's own value", () => {
+    const molecule = regularRing(Acs1996StylePreset, 6);
+    molecule.style.doubleBondInsetPx = Acs1996StylePreset.drawing.doubleBondInsetPx;
+    const lines = renderedBond(molecule);
+    const expectedInset = nativeMultipleBondGapPx(Acs1996StylePreset.drawing) / Math.tan(120 * Math.PI / 360);
+
+    expect(lines.fromInset).toBeCloseTo(expectedInset, 6);
+    expect(lines.toInset).toBeCloseTo(expectedInset, 6);
+  });
+
+  it("keeps an explicit per-bond inset ahead of the molecule-level value", () => {
+    const molecule = regularRing(Acs1996StylePreset, 6);
+    molecule.style.doubleBondInsetPx = 2;
     molecule.style.bondDoubleBondInsets = { b0: 1.25 };
     const lines = renderedBond(molecule);
 
-    expect(lines.fromInset).toBeCloseTo(1.25, 3);
-    expect(lines.toInset).toBeCloseTo(1.25, 3);
+    expect(lines.fromInset).toBeCloseTo(1.25, 6);
+    expect(lines.toInset).toBeCloseTo(1.25, 6);
   });
 
   it.each([ChemDraftSyntheticStylePreset, DocumentStylePreset])("keeps $name's fixed 4.5-unit inset and 13-unit minimum", preset => {

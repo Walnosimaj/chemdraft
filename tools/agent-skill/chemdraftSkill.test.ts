@@ -3,7 +3,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { installRealRdkitModuleLoader } from "../../packages/chemdraft-cli/node_modules/@chemdraft/rdkit-adapter/src/testing";
 import {
   BracketObjectSchema, MoleculeBondSchema, MoleculeObjectSchema, NativeStylePresets,
   SketchStylePreset, bracketPairs, createEmptyDocument, moleculeToMolfileV2000,
@@ -16,6 +17,7 @@ import { createChemDraftMcpServer } from "../../packages/chemdraft-mcp/src/serve
 import { depictSmiles, depictSmilesInWorker } from "../../packages/chemdraft-cli/src/document";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+beforeAll(() => installRealRdkitModuleLoader());
 /** The radical refusal every surface states for input RDKit did not read. */
 const rdkitOutageRule = "When RDKit has not read a SMILES (it is unavailable, failed to load, or cannot parse it), any '[' or '|' " +
   "anywhere in the SMILES is refused, naming the first one and its character position, because its radicals cannot be " +

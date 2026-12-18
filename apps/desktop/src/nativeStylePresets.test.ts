@@ -123,47 +123,35 @@ describe("native style presets through commit normalization", () => {
 });
 
 describe("whole-molecule double-bond inset workflow", () => {
-  it.each([Acs1996StylePreset, RscJournalStylePreset])("writes per-bond overrides for $id in one undo entry", preset => {
-    const document = createEmptyDocument();
-    const molecule = createSmilesMolecule(document, { x: 200, y: 100 }, {
-      atoms: [
-        { element: "C", x: 0, y: 0, charge: 0 },
-        { element: "C", x: 1, y: 0, charge: 0 },
-        { element: "C", x: 2, y: 0, charge: 0 }
-      ],
-      bonds: [
-        { from: 0, to: 1, order: "double", wedge: null },
-        { from: 1, to: 2, order: "single", wedge: null }
-      ]
-    }, "CC=C");
-    molecule.style = stylePresetToObjectStyle(preset);
-    document.pages[0]!.objects = [molecule];
-    const before = structuredClone(document);
+  it.each([Acs1996StylePreset, RscJournalStylePreset, ChemDraftSyntheticStylePreset])(
+    "writes the molecule-level inset for $id in one undo entry",
+    preset => {
+      const document = createEmptyDocument();
+      const molecule = createSmilesMolecule(document, { x: 200, y: 100 }, {
+        atoms: [
+          { element: "C", x: 0, y: 0, charge: 0 },
+          { element: "C", x: 1, y: 0, charge: 0 },
+          { element: "C", x: 2, y: 0, charge: 0 }
+        ],
+        bonds: [
+          { from: 0, to: 1, order: "double", wedge: null },
+          { from: 1, to: 2, order: "single", wedge: null }
+        ]
+      }, "CC=C");
+      molecule.style = stylePresetToObjectStyle(preset);
+      document.pages[0]!.objects = [molecule];
+      const before = structuredClone(document);
 
-    const changed = applyMoleculeBaseStylePatch(document, [molecule.id], { doubleBondInsetPx: 3.25 });
-    const updated = changed.pages[0]!.objects[0] as MoleculeObject;
-    expect(updated.style.doubleBondInsetPx).toBe(preset.drawing.doubleBondInsetPx);
-    expect(updated.style.bondDoubleBondInsets).toEqual({ [molecule.bonds[0]!.id]: 3.25 });
+      const changed = applyMoleculeBaseStylePatch(document, [molecule.id], { doubleBondInsetPx: 3.25 });
+      const updated = changed.pages[0]!.objects[0] as MoleculeObject;
+      expect(updated.style.doubleBondInsetPx).toBe(3.25);
+      expect(updated.style.bondDoubleBondInsets).toBeUndefined();
 
-    const history = recordHistoryEntry(createDocumentHistory(before), before, changed);
-    expect(history.past).toHaveLength(1);
-    expect(undo(history).present).toEqual(before);
-  });
-
-  it("keeps the molecule-level field for other presets", () => {
-    const document = createEmptyDocument();
-    const molecule = createSmilesMolecule(document, { x: 200, y: 100 }, {
-      atoms: [{ element: "C", x: 0, y: 0, charge: 0 }, { element: "C", x: 1, y: 0, charge: 0 }],
-      bonds: [{ from: 0, to: 1, order: "double", wedge: null }]
-    }, "C=C");
-    molecule.style = stylePresetToObjectStyle(ChemDraftSyntheticStylePreset);
-    document.pages[0]!.objects = [molecule];
-
-    const changed = applyMoleculeBaseStylePatch(document, [molecule.id], { doubleBondInsetPx: 3.25 });
-    const updated = changed.pages[0]!.objects[0] as MoleculeObject;
-    expect(updated.style.doubleBondInsetPx).toBe(3.25);
-    expect(updated.style.bondDoubleBondInsets).toBeUndefined();
-  });
+      const history = recordHistoryEntry(createDocumentHistory(before), before, changed);
+      expect(history.past).toHaveLength(1);
+      expect(undo(history).present).toEqual(before);
+    }
+  );
 });
 
 describe("native style preset command and menu wiring", () => {

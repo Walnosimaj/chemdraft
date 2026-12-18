@@ -7162,7 +7162,12 @@ export function bondLineSegments(
     let secondaryToInset: number;
     if (drawingStyle.stylePresetId === Acs1996StylePreset.id || drawingStyle.stylePresetId === RscJournalStylePreset.id) {
       const secondaryNormal = { x: Math.sign(offset) * normal.x, y: Math.sign(offset) * normal.y };
-      const explicitInset = styleNumberMapValue(object.style.bondDoubleBondInsets, bond.id);
+      const presetInset = NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing.doubleBondInsetPx;
+      const moleculeInset = object.style.doubleBondInsetPx;
+      const explicitInset = styleNumberMapValue(object.style.bondDoubleBondInsets, bond.id)
+        ?? (typeof moleculeInset === "number" && presetInset !== undefined && Math.abs(moleculeInset - presetInset) > 1e-6
+          ? moleculeInset
+          : undefined);
       secondaryFromInset = flushEnds.from || clearance.from > 0 ? 0 : explicitInset ?? geometricDoubleBondEndInset(
         fromAtom, toAtom, object, bond, gap, secondaryNormal
       );
@@ -10684,9 +10689,9 @@ function nativeMoleculeBondColor(
 }
 
 const drawingBondIndices = new WeakMap<readonly CoreMoleculeBond[], ReadonlyMap<string, CoreMoleculeBond>>();
-const legacyPublisherStyleDimensions: Readonly<Record<string, { boldWidth: number; strokeWidth: number }>> = {
-  [Acs1996StylePreset.id]: { boldWidth: 2 * 22 / 14.4, strokeWidth: 0.6 * 22 / 14.4 },
-  [RscJournalStylePreset.id]: { boldWidth: 1.6 * 22 / 14.4, strokeWidth: 0.5 * 22 / 14.4 }
+const legacyPublisherStyleDimensions: Readonly<Record<string, { boldWidth: number }>> = {
+  [Acs1996StylePreset.id]: { boldWidth: 2 * 22 / 14.4 },
+  [RscJournalStylePreset.id]: { boldWidth: 1.6 * 22 / 14.4 }
 };
 
 export function nativeMoleculeBondDrawingStyle(
@@ -10714,13 +10719,11 @@ export function nativeMoleculeBondDrawingStyle(
     const presetWidth = preset.bondBoldWidthPx;
     const scaledPresetWidth = presetWidth * drawingStyle.bondStrokeWidthPx / preset.bondStrokeWidthPx;
     const legacy = legacyPublisherStyleDimensions[drawingStyle.stylePresetId];
-    const legacyScaledWidth = legacy
-      ? legacy.boldWidth * drawingStyle.bondStrokeWidthPx / legacy.strokeWidth
-      : undefined;
     if (object.style.bondBoldWidthPx === undefined || Math.abs(boldWidth - presetWidth) < 1e-6
       || Math.abs(boldWidth - scaledPresetWidth) < 1e-6
-      || (legacy !== undefined && (Math.abs(boldWidth - legacy.boldWidth) < 1e-6
-        || Math.abs(boldWidth - legacyScaledWidth!) < 1e-6))) boldWidth = boldBondWidth(strokeWidth, bondLength);
+      || (legacy !== undefined && Math.abs(boldWidth - legacy.boldWidth) < 1e-6)) {
+      boldWidth = boldBondWidth(strokeWidth, bondLength);
+    }
   }
   return {
     ...drawingStyle,

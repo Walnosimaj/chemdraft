@@ -180,9 +180,9 @@ export const Acs1996StylePreset = {
  * Chemical structures: Arial/Helvetica (sans-serif fallback) labels 7 pt, bond length 12.2 pt,
  * line width 0.5 pt, bold width 1.6 pt, hash spacing 1.8 pt, double-bond spacing 20%.
  * The public values transcribed in PR #191 agree for Analytical Methods and RSC Advances.
- * All unspecified fields retain Document style values, including label margin (1.6 pt),
- * regular weight (400), chain angle, colours, line cap, inset, overlap clearance,
- * label padding/placement and indicator toggles.
+ * Label margin uses Document style's 1.6 pt, expressed in page units. All other unspecified
+ * fields retain Document style values, including regular weight (400), chain angle, colours,
+ * line cap, inset, overlap clearance, label padding/placement and indicator toggles.
  * values transcribed from the publisher's public author guidelines; not an endorsement or compliance certificate
  */
 export const RscJournalStylePreset = {
@@ -199,6 +199,7 @@ export const RscJournalStylePreset = {
     bondSpacingPercent: 20,
     multipleBondGapPx: pagePointUnits(12.2) * 0.20,
     bondHashSpacingPx: pagePointUnits(1.8),
+    bondMarginWidthPx: pagePointUnits(1.6),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
     atomLabelFontSizePx: pagePointUnits(7)
   }

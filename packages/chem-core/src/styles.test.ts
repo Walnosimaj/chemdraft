@@ -75,15 +75,14 @@ describe("native style presets", () => {
     expect(drawing.doubleBondInsetPx).toBe(DocumentStylePreset.drawing.doubleBondInsetPx);
   });
 
-  it("uses the sourced RSC dimensions and retains the unspecified document margin", () => {
+  it("uses the sourced RSC dimensions and expresses the Document margin in page units", () => {
     const drawing = RscJournalStylePreset.drawing;
     for (const [field, points] of Object.entries({ bondLengthPx: 12.2, bondStrokeWidthPx: 0.5,
-      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, atomLabelFontSizePx: 7 })) {
+      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, bondMarginWidthPx: 1.6, atomLabelFontSizePx: 7 })) {
       expect(drawing[field as keyof typeof drawing]).toBe(points * 4 / 3);
     }
     expect(drawing.bondSpacingMode).toBe("percent");
     expect(drawing.bondSpacingPercent).toBe(20);
-    expect(drawing.bondMarginWidthPx).toBe(DocumentStylePreset.drawing.bondMarginWidthPx);
     expect(drawing.atomLabelFontFamily).toBe("Arial, Helvetica, sans-serif");
     expect(drawing.atomLabelFontWeight).toBe(400);
   });
