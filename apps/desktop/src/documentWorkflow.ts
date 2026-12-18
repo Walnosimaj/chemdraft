@@ -9481,6 +9481,34 @@ export function applyChargeToolAtNativeAtom(
     );
   }
 
+  // An atom whose charge is its OWN (drawn or imported: a typed "N+", a group label "Ar" with a
+  // charge, a charged element) shows that charge in its label and carries no charge mark. A press
+  // of the OPPOSITE sign must not place a mark on top: a minus on an imported +1 label stored 0
+  // while drawing both the label's "+" and a circled minus. That press moves the atom's own charge
+  // by the pressed amount (decrement: - on +1 gives 0, + on -1 gives 0, - on +2 gives +1) within
+  // the ±9 limit, and adds no mark. A press of the SAME sign still places a mark that adds to the
+  // label's charge (a mark of its own share, as before), and a radical-ion variant keeps its mark.
+  if (normalized.kind === "charge" && !normalized.radical) {
+    const atom = molecule.atoms.find((candidate) => candidate.id === target.atomId);
+    if (
+      atom && atom.formalCharge !== 0 && Math.sign(atom.formalCharge) === -Math.sign(normalized.charge) &&
+      (atom.markCharge ?? 0) === 0 &&
+      !atomOwnsChargeMark(page, molecule.id, atom.id)
+    ) {
+      const next = atom.formalCharge + normalized.charge;
+      if (Math.abs(next) > nativeChargeMarkMaxMagnitude) {
+        return document;
+      }
+      const atoms = molecule.atoms.map((candidate) =>
+        candidate.id === atom.id ? { ...candidate, formalCharge: next } : candidate);
+      return applyPatch(
+        document,
+        { op: "updateObject", objectId: molecule.id, changes: refreshNativeSingleBondGraph(molecule, atoms, molecule.bonds) },
+        { now: phase4Timestamp }
+      );
+    }
+  }
+
   const placement = normalized.kind === "lone-pair"
     ? lonePairPlacementPlanForAtom(molecule, target.atomId, page.objects, page.width, page.height, directionRadians)
     : undefined;
