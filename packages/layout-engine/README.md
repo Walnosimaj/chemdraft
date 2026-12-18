@@ -135,7 +135,7 @@ not resolve the order or change the stored chemistry.
 Bold bonds use filled bands from `src/boldBonds.ts`, shared by the canvas, SVG/PDF and clipboard
 images. `BoldBondStyle` sizes a band as `max(1.8 * lineWidth, min(3.4 * lineWidth,
 0.135 * bondLength))`: 3.6/22 units (16.36% of bond length) for the default Synthetic preset,
-2.97/22 (13.5%) for ACS 1996-style. Ring bands grow inward. Each end is one straight miter cut
+2.592/19.2 (13.5%) for ACS 1996-style. Ring bands grow inward. Each end is one straight miter cut
 between the inner/inner and outer/outer edge intersections with the same-ring neighbor; an
 exocyclic substituent never clips the band. Neighbor strokes reach the outer miter corner so
 their butt ends cannot leave a notch. Chain bands are centered and join one neighbor per end.
@@ -151,8 +151,9 @@ those historical defaults (also after uniform scaling). Custom molecule widths a
 `bondBoldWidths` overrides remain authoritative. No document or chemical fields are rewritten.
 
 `DocumentStylePreset` and `DocumentTextStyle` are native style data in `@chemdraft/chem-core`.
-`DocumentStyleScale` and point conversion stay here in `src/documentStyle.ts`. Native coordinates
-use 22 units per bond; the physical scale is 14.4/22 pt per unit. Canvas plans and exporters use those same dimensions,
+`DocumentStyleScale` and point conversion stay here in `src/documentStyle.ts`. Document-style coordinates
+use 22 units per bond; the physical scale is 14.4/22 pt per unit. ACS 1996 and RSC publisher presets instead use
+page units at 4/3 unit per point (ACS bonds are 19.2 units = 14.4 pt). Canvas plans and exporters use those same dimensions,
 including the explicit bold/wedge width; export-engine wraps cropped SVG content in one scale
 transform and writes its root dimensions and viewBox in points. CLI fitting remains the default. Labels and text use the Arial, Helvetica, sans-serif font stack.
 `scalePageGeometry` scales every object frame, atom, arrow endpoint/control point, graphic geometry,

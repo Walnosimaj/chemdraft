@@ -899,8 +899,8 @@ function styleExpectation(result: ElectronMarkEditResult) {
 
 /**
  * Angles whose current label-clearance radius cannot be established: there the correct radius
- * (24.035 px from the 18.64 px bond) and the competing one (43.7 px from the 40 px bond) both exceed
- * the label exit, so the helper's cap never binds and both place m alike.
+ * (the 24.035 px cap) and the competing one (43.7 px from the 40 px bond) both exceed the label
+ * exit, so the helper's cap never binds and both place m alike.
  */
 const STYLE_RADIUS_UNSURE: readonly ElectronMarkAngle[] = [0, 37, 90, 180];
 
@@ -920,7 +920,7 @@ describe("marks-one-ownership-rule 1.3: style-preset", () => {
       return observation;
     };
 
-    it(`style-preset | ${angle}° | the RSC journal-style preset sets A's bonds to 12.2 × 22 / 14.4 px and moves m`, () => {
+    it(`style-preset | ${angle}° | the RSC journal-style preset sets A's bonds to 12.2 × 4 / 3 page units and moves m`, () => {
       const result = editAt("style-preset", angle);
       expectClose(seen().measuredBefore, 40, "measured C–O before");
       expectClose(seen().newBondLength, STYLE_TARGET_BOND_LENGTH, "drawn C–O after", 1e-9);
