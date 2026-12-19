@@ -146,9 +146,10 @@ it.each(["export", "render-document"])("centres sodium benzoate labels and prese
   const args = command === "export" ? ["--smiles", smiles, "--out", pdf] : ["--document", input, "--out", pdf];
   expect(await (command === "export" ? runExportCommand : runRenderDocumentCommand)(args, io)).toBe(0);
   const positions = await checkPositions(pdf, svg, built.document.pages[0]!.height);
-  // Atom glyphs are exported twice (background stroke, then fill); check both copies.
-  expect(positions.filter((run) => run.anchor === "middle").map((run) => run.text)).toEqual(["Na", "Na", "O", "O", "O", "O"]);
-  expect(positions.filter((run) => run.anchor === "start").map((run) => run.text)).toEqual(["+", "+", "-", "-"]);
+  // Atom glyphs are exported once: bonds end a margin short of the ink, so no background stroke copy
+  // is drawn under the fill unless the user set a label background.
+  expect(positions.filter((run) => run.anchor === "middle").map((run) => run.text)).toEqual(["Na", "O", "O"]);
+  expect(positions.filter((run) => run.anchor === "start").map((run) => run.text)).toEqual(["+", "-"]);
 }, 60_000);
 
 it.each([

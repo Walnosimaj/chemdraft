@@ -1,0 +1,342 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="8.5in" height="11in" viewBox="0 0 816 1056" role="img" aria-label="pyridinium">
+  <rect width="816" height="1056" fill="#ffffff" />
+  <path data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-molecule-fill="true" data-molecule-fill-ring="true" data-ring-key="b1|b2|b3|b4|b5|b6" d="M 394 528 L 408 552.248 L 436 552.248 L 450.001 528 L 436 503.752 L 408 503.752 Z" fill="#1e88e5" stroke="none" pointer-events="none" />
+
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b0">
+    <line data-bond-id="b0" data-bond-order="single" data-bond-segment="primary" x1="365.999" y1="528" x2="387" y2="528" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b1">
+    <line data-bond-id="b1" data-bond-order="double" data-bond-segment="primary" data-double-bond-side="right" x1="399.831" y1="538.1" x2="408" y2="552.248" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b1" data-bond-order="double" data-bond-segment="secondary" data-double-bond-side="right" x1="404.822" y1="537.145" x2="411.323" y2="548.403" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b2">
+    <line data-bond-id="b2" data-bond-order="single" data-bond-segment="primary" x1="408" y1="552.248" x2="436" y2="552.248" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b3">
+    <line data-bond-id="b3" data-bond-order="double" data-bond-segment="primary" data-double-bond-side="right" x1="436" y1="552.248" x2="450.001" y2="528" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b3" data-bond-order="double" data-bond-segment="secondary" data-double-bond-side="right" x1="434.094" y1="545.951" x2="443.594" y2="529.497" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b4">
+    <line data-bond-id="b4" data-bond-order="single" data-bond-segment="primary" x1="450.001" y1="528" x2="436" y2="503.752" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b5">
+    <line data-bond-id="b5" data-bond-order="double" data-bond-segment="primary" data-double-bond-side="right" x1="436" y1="503.752" x2="408" y2="503.752" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b5" data-bond-order="double" data-bond-segment="secondary" data-double-bond-side="right" x1="431.5" y1="508.552" x2="412.5" y2="508.552" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b6">
+    <line data-bond-id="b6" data-bond-order="single" data-bond-segment="primary" x1="408" y1="503.752" x2="401.7" y2="514.663" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+  </g>
+  <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-atom-id="a2" cx="408" cy="552.248" r="1.16" fill="#000000" stroke="none" pointer-events="none" />
+  <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-atom-id="a3" cx="436" cy="552.248" r="1.16" fill="#000000" stroke="none" pointer-events="none" />
+  <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-atom-id="a4" cx="450.001" cy="528" r="1.16" fill="#000000" stroke="none" pointer-events="none" />
+  <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-atom-id="a5" cx="436" cy="503.752" r="1.16" fill="#000000" stroke="none" pointer-events="none" />
+  <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" data-atom-id="a6" cx="408" cy="503.752" r="1.16" fill="#000000" stroke="none" pointer-events="none" />
+  <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-structure="
+  ChemDraft
+
+  7  7  0  0  0  0  0  0  0  0999 V2000
+  365.9995 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  393.9998 -528.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -552.2483    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  450.0005 -528.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  436.0004 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  408.0000 -503.7517    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  2  0  0  0  0
+  3  4  1  0  0  0  0
+  4  5  2  0  0  0  0
+  5  6  1  0  0  0  0
+  6  7  2  0  0  0  0
+  7  2  1  0  0  0  0
+M  CHG  1   2   1
+M  END
+" data-atom-count="7" data-bond-count="7" data-style-preset-id="chemdraft.synthetic" transform="translate(394 528)" data-atom-label="N+" fill="#000000" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" font-style="normal">
+    <defs>
+      <clipPath id="label-halo-mol_clipboard_001-a1-clip-0" clipPathUnits="userSpaceOnUse">
+        <path d="M 394 528 L 408 552.248 L 436 552.248 L 450.001 528 L 436 503.752 L 408 503.752 Z" />
+      </clipPath>
+      <pattern id="label-halo-mol_clipboard_001-a1" patternUnits="userSpaceOnUse" patternContentUnits="userSpaceOnUse" x="-9.9" y="-25.248" width="66.901" height="50.497" viewBox="-9.899999999999977 -25.24830483918555 66.90070401659472 50.496609678371044">
+        <rect x="-9.9" y="-25.248" width="66.901" height="50.497" fill="#ffffff" />
+        <g transform="scale(1) translate(-393.99982399585133 -528)">
+          <g data-label-halo-ring="b1|b2|b3|b4|b5|b6" clip-path="url(#label-halo-mol_clipboard_001-a1-clip-0)">
+            <path d="M 394 528 L 408 552.248 L 436 552.248 L 450.001 528 L 436 503.752 L 408 503.752 Z" stroke="none" fill="#1e88e5" />
+          </g>
+        </g>
+      </pattern>
+    </defs>
+    <g data-label-halo-paint="label-halo-mol_clipboard_001-a1">
+      <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="none" stroke="url(#label-halo-mol_clipboard_001-a1)" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true" fill-opacity="1" stroke-opacity="1">N</text>
+      <text x="5.85" y="-7.2" dy="0.35em" text-anchor="start" font-size="13.2" fill="none" stroke="url(#label-halo-mol_clipboard_001-a1)" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true" fill-opacity="1" stroke-opacity="1">+</text>
+    </g>
+    <text data-atom-label-run="normal" x="0" y="0" dy="0.35em" text-anchor="middle">N</text>
+    <text data-atom-label-run="charge" x="5.85" y="-7.2" dy="0.35em" text-anchor="start" font-size="13.2">+</text>
+  </g>
+
+
+
+
+
+
+
+</svg>

@@ -2173,10 +2173,8 @@ describe("layout-engine page SVG planner", () => {
 
     expect(visiblePrimitiveSignature(planPageSvgRender(page).fragments)).toMatchInlineSnapshot(`
       [
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|157|160",
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|152.5|164.8",
-        "text|mol_snapshot|molecule|native-atom-label-halo|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-halo|5.8500000000000005|-7.199999999999999|start",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|152.165|160",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|147.665|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
         "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-7.199999999999999|start",
         "text|text_snapshot|text|220|178|start",
@@ -3870,7 +3868,17 @@ describe("layout-engine page SVG planner", () => {
         centers[1]!.x - centers[0]!.x,
         centers[1]!.y - centers[0]!.y
       ) - 2;
-    expect(axialWhiteGap).toBeGreaterThanOrEqual(2);
+    // The bond stops one margin (6 px in this style) past N's ink, so the hashed wedge shows 7.74 px of
+    // itself and the planner's two bars split it evenly: white between them, a little under one stroke.
+    const hashedLine = fragments.find((fragment) =>
+      fragment.attrs.class === "native-bond-hit-target" && fragment.attrs["data-bond-id"] === "bond_hash"
+    )!;
+    const visibleLength = Math.hypot(
+      Number(hashedLine.attrs.x2) - Number(hashedLine.attrs.x1),
+      Number(hashedLine.attrs.y2) - Number(hashedLine.attrs.y1)
+    );
+    expect(axialWhiteGap).toBeCloseTo(visibleLength / 2 - 2, 6);
+    expect(axialWhiteGap).toBeGreaterThan(0);
     expect(widths[1]).toBeGreaterThan(widths[0]!);
     expect(widths[1]).toBeCloseTo(5.28, 2);
   });

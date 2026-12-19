@@ -10,6 +10,7 @@ import {
   type UnknownCompatibilityObject
 } from "@chemdraft/chem-core";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { JSDOM } from "jsdom";
@@ -714,9 +715,11 @@ describe("exportDocumentToPdf", () => {
     expect(new TextDecoder().decode(result.bytes.slice(0, 5))).toBe("%PDF-");
   });
 
+  // Bonds end a margin short of each label's ink, so a label on a ring fill draws no knockout: its glyphs
+  // sit directly on the fill, with no paper or composited halo around them.
   for (const name of ["pyridinium", "blue-box", "oxathiazinane"] as const) {
     for (const style of ["light", "solid", "vivid"] as const) {
-      it(`${name} ${style}: PDF uses the SVG polygons and clipped halo strokes`, async () => {
+      it(`${name} ${style}: PDF uses the SVG polygons and draws no label halo over the fill`, async () => {
         const { document, object } = ringHaloDocument(name, style);
         const rings = nativeMoleculeRings(object);
         const svg = exportDocumentToSvg(document).contents;
@@ -727,31 +730,16 @@ describe("exportDocumentToPdf", () => {
             const fills = [...parsed.querySelectorAll("[data-molecule-fill-ring]")];
             expect(fills.map((f) => f.getAttribute("d"))).toEqual(rings.map((r) => r.pathD));
             expect(fills.every((f) => !f.hasAttribute("fill-rule"))).toBe(true);
-            const halos = [...parsed.querySelectorAll("[data-label-halo-ring]")];
-            expect(halos.length).toBeGreaterThan(0);
-            for (const halo of halos) {
-              const fill = fills.find((f) => f.getAttribute("data-ring-key") === halo.getAttribute("data-label-halo-ring"))!;
-              expect(halo.getAttribute("clip-path")).toMatch(/^url/);
-              expect(halo.querySelector("path")!.getAttribute("fill")).toBe(fill.getAttribute("fill"));
-            }
+            // A halo was a stroked, aria-hidden copy of the label's text under its fill.
+            expect(parsed.querySelectorAll("[data-label-halo-ring], [data-label-halo-paint], text[aria-hidden]")).toHaveLength(0);
+            expect(parsed.querySelectorAll("text[data-atom-label-run]").length).toBeGreaterThan(0);
             return parsed;
           } } as DOMParser, compress: false
         }));
         const pdf = new TextDecoder("latin1").decode(result.bytes);
-        // Actual PDF polygon fills, clipping operators and stroked glyphs, not only input SVG.
-        expect((pdf.match(/\nW\n/g) ?? []).length).toBeGreaterThanOrEqual(rings.length);
-        expect(pdf).toContain("1 Tr");
-        expect(pdf).toContain("/SMask << /S /Luminosity");
-        const masks = [...pdf.matchAll(/\/Group << \/S \/Transparency \/CS \/DeviceGray >>\n\/Resources [^\n]+\n\/Length (\d+) >>\nstream\n/g)];
-        expect(masks.length).toBeGreaterThan(0);
-        for (const mask of masks) {
-          const start = mask.index! + mask[0].length;
-          const content = pdf.slice(start, start + Number(mask[1]));
-          expect(pdf.slice(start + Number(mask[1]))).toMatch(/^\nendstream/);
-          expect(content).toContain("1 G\n3.375 w"); // 4.5 px halo at 0.75 pt/px.
-          expect(content.match(/\bq\b/g)?.length).toBe(content.match(/\bQ\b/g)?.length);
-          expect(content).toContain("1 Tr");
-        }
+        // Actual PDF polygon fills, and no stroked glyphs or halo masks, not only input SVG.
+        expect(pdf).not.toContain("1 Tr");
+        expect(pdf).not.toContain("/SMask << /S /Luminosity");
         const paths = [...pdf.matchAll(/((?:[-\d.]+ [-\d.]+ [ml]\n|h\n)+)f(?:\n|$)/g)].map((m) => m[1]!);
         for (const ring of rings) {
           const found = paths.some((path) => {
@@ -765,7 +753,67 @@ describe("exportDocumentToPdf", () => {
     }
   }
 
-  it.each(["linear-gradient", "radial-gradient"] as const)("paints %s halo strokes with a PDF pattern in the same coordinate space", async (kind) => {
+  // SVG written by ChemDraft before labels stopped drawing a default knockout composited each ring-fill
+  // label's halo through a paint server (`data-label-halo-paint`). `exportSvgToPdf` still accepts such
+  // markup, so it still turns those halos into PDF patterns. These fixtures are that writer's output
+  // for the pyridinium ring-fill document (`ringHaloDocument`), unchanged.
+  const legacyHaloSvg = (name: string) =>
+    readFileSync(new URL(`./fixtures/legacyLabelHalo.pyridinium-${name}.svg`, import.meta.url), "utf8");
+  const legacyHaloPage = ringHaloDocument("pyridinium", "solid").document.pages[0]!;
+
+  it("converts an earlier ChemDraft SVG's clipped ring-fill halo strokes into PDF pattern paint", async () => {
+    const { object } = ringHaloDocument("pyridinium", "solid");
+    const rings = nativeMoleculeRings(object);
+    const svg = legacyHaloSvg("solid");
+    expect(svg).toContain("data-label-halo-paint");
+    const result = await withPdfDom((domParser) => exportSvgToPdf(svg, {
+      outputWidth: legacyHaloPage.width, outputHeight: legacyHaloPage.height, compress: false,
+      domParser: { parseFromString(source: string, mime: DOMParserSupportedType) {
+        const parsed = domParser.parseFromString(source, mime);
+        const fills = [...parsed.querySelectorAll("[data-molecule-fill-ring]")];
+        const halos = [...parsed.querySelectorAll("[data-label-halo-ring]")];
+        expect(halos.length).toBeGreaterThan(0);
+        for (const halo of halos) {
+          const fill = fills.find((f) => f.getAttribute("data-ring-key") === halo.getAttribute("data-label-halo-ring"))!;
+          expect(halo.getAttribute("clip-path")).toMatch(/^url/);
+          expect(halo.querySelector("path")!.getAttribute("fill")).toBe(fill.getAttribute("fill"));
+        }
+        return parsed;
+      } } as DOMParser
+    }));
+    const pdf = new TextDecoder("latin1").decode(result.bytes);
+    // Actual PDF clipping operators and stroked glyphs, not only input SVG.
+    expect((pdf.match(/\nW\n/g) ?? []).length).toBeGreaterThanOrEqual(rings.length);
+    expect(pdf).toContain("1 Tr");
+    expect(pdf).toContain("/SMask << /S /Luminosity");
+    const masks = [...pdf.matchAll(/\/Group << \/S \/Transparency \/CS \/DeviceGray >>\n\/Resources [^\n]+\n\/Length (\d+) >>\nstream\n/g)];
+    expect(masks.length).toBeGreaterThan(0);
+    for (const mask of masks) {
+      const start = mask.index! + mask[0].length;
+      const content = pdf.slice(start, start + Number(mask[1]));
+      expect(pdf.slice(start + Number(mask[1]))).toMatch(/^\nendstream/);
+      expect(content).toContain("1 G\n3.375 w"); // 4.5 px halo at 0.75 pt/px.
+      expect(content.match(/\bq\b/g)?.length).toBe(content.match(/\bQ\b/g)?.length);
+      expect(content).toContain("1 Tr");
+    }
+  });
+
+  it.each(["linear-gradient", "radial-gradient"] as const)("paints an earlier ChemDraft SVG's %s halo strokes with a PDF pattern in the same coordinate space", async (kind) => {
+    // The fixture's molecule is turned 27 degrees, its ring filled with the gradient at 25% opacity.
+    const svg = legacyHaloSvg(kind);
+    expect(svg).toContain("data-label-halo-paint");
+    const result = await withPdfDom((domParser) => exportSvgToPdf(svg, {
+      outputWidth: legacyHaloPage.width, outputHeight: legacyHaloPage.height, domParser, compress: false
+    }));
+    const pdf = new TextDecoder("latin1").decode(result.bytes);
+    expect(pdf).toContain("/PatternType 1");
+    expect(pdf).toContain("/SMask << /S /Luminosity");
+    expect(pdf).toMatch(/\/Pattern cs\n\/P\d+ scn/);
+    expect(pdf).toContain(kind === "linear-gradient" ? "/ShadingType 2" : "/ShadingType 3");
+    expect(pdf).toContain("1 Tr");
+  });
+
+  it.each(["linear-gradient", "radial-gradient"] as const)("draws a %s ring fill with no label halo in a document's PDF", async (kind) => {
     const { document, object } = ringHaloDocument("pyridinium", "solid");
     const ring = nativeMoleculeRings(object)[0]!;
     object.rotation = 27;
@@ -775,11 +823,9 @@ describe("exportDocumentToPdf", () => {
     } } };
     const result = await withPdfDom((domParser) => exportDocumentToPdf(document, { domParser, compress: false }));
     const pdf = new TextDecoder("latin1").decode(result.bytes);
-    expect(pdf).toContain("/PatternType 1");
-    expect(pdf).toContain("/SMask << /S /Luminosity");
-    expect(pdf).toMatch(/\/Pattern cs\n\/P\d+ scn/);
     expect(pdf).toContain(kind === "linear-gradient" ? "/ShadingType 2" : "/ShadingType 3");
-    expect(pdf).toContain("1 Tr");
+    expect(pdf).not.toContain("/SMask << /S /Luminosity");
+    expect(pdf).not.toContain("1 Tr");
   });
 
   it("uses the ChemDraft page dimensions for the PDF media box", async () => {

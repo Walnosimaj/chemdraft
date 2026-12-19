@@ -18,6 +18,7 @@ import {
 import {
   atomDisplayLabelPlacement,
   atomLabelGlyphBounds,
+  atomLabelInkBoxes,
   atomLabelLayout,
   bondLineSegments,
   nativeGroupLabelDisplay,
@@ -241,12 +242,6 @@ describe("label anchoring stress: OMe, CO2Me, NHBoc, Ph and TMS at four bond dir
     expect(plan.atom).toBe(molecule.atoms[0]);
     expect(plan.atom.element).toBe(label);
 
-    const box = {
-      x: plan.anchorOffset.x + plan.layout.bounds.x,
-      y: plan.anchorOffset.y + plan.layout.bounds.y,
-      width: plan.layout.bounds.width,
-      height: plan.layout.bounds.height
-    };
     const bondLine = planPageSvgRender({ ...createEmptyDocument({ now: "2026-10-10T00:00:00.000Z" }).pages[0]!, objects: [molecule] })
       .fragments.flatMap(elementFragments)
       .find((fragment) => String(fragment.attrs.class).includes("native-bond-line") && fragment.attrs["data-bond-id"] === "b1")!;
@@ -255,9 +250,23 @@ describe("label anchoring stress: OMe, CO2Me, NHBoc, Ph and TMS at four bond dir
       { x: Number(bondLine.attrs.x2), y: Number(bondLine.attrs.y2) }
     ];
     const bondEnd = Math.min(...ends.map((end) => Math.hypot(end.x - 300, end.y - 300)));
-    const reach = boxReach(box, direction);
-    // The bond stops at or past the label's edge: never drawn into the text.
-    expect(bondEnd).toBeGreaterThanOrEqual(reach - 0.001);
+    // The bond stops one margin past the ink of the glyph it leaves from (`atomLabelInkBoxes`: each drawn
+    // run), not at the padded label box, and never runs into any glyph's ink.
+    const inkBoxes = atomLabelInkBoxes(plan).map((ink) => ({ ...ink, x: plan.anchorOffset.x + ink.x, y: plan.anchorOffset.y + ink.y }));
+    const anchorRunIndex = plan.labelAnchor?.side === "end"
+      ? plan.layout.runs.map((run) => run.script).lastIndexOf("normal")
+      : 0;
+    const anchorInkReach = boxReach(inkBoxes[anchorRunIndex]!, direction);
+    expect(bondEnd).toBeCloseTo(anchorInkReach + drawingStyle.bondMarginWidthPx, 3);
+    const halfStroke = drawingStyle.bondStrokeWidthPx / 2;
+    for (const ink of inkBoxes) {
+      // Distance from the drawn centre line (the atom's ray past bondEnd) to the box, less the half stroke.
+      const nearest = Array.from({ length: 201 }, (_, step) => bondEnd + (step / 200) * (bondLength - bondEnd)).map((t) => {
+        const point = { x: direction.x * t, y: direction.y * t };
+        return Math.hypot(Math.max(ink.x - point.x, 0, point.x - ink.x - ink.width), Math.max(ink.y - point.y, 0, point.y - ink.y - ink.height));
+      });
+      expect(Math.min(...nearest) - halfStroke).toBeGreaterThan(0);
+    }
 
     // The character on the atom spans x = 0: the O of OMe, the C of CO2Me, the N of NHBoc, and the
     // bond-end letter of Ph and TMS. (The centred layout put the middle of the whole label there.)
@@ -272,12 +281,11 @@ describe("label anchoring stress: OMe, CO2Me, NHBoc, Ph and TMS at four bond dir
     expect(glyphLeft).toBeLessThanOrEqual(0);
     expect(glyphLeft + glyph).toBeGreaterThanOrEqual(0);
 
-    // And the bond reaches the label at least as far as the centred label let it: much farther along
-    // a horizontal bond (36.4 px → 7.4 px for CO2Me with its bond on the right), the same up or down.
+    // And the bond reaches the label at least as far as the centred label would let it, both kept a
+    // margin from their ink: much farther along a horizontal bond (CO2Me with its bond on the right),
+    // no less far up or down. (The centred layout's padded box is at least as far out as its ink.)
     const centredReach = boxReach(atomLabelLayout(label, drawingStyle).bounds, direction);
-    expect(bondEnd).toBeLessThanOrEqual(
-      Math.max(centredReach, drawingStyle.atomLabelBondClearancePx, drawingStyle.bondMarginWidthPx) + 0.001
-    );
+    expect(bondEnd).toBeLessThanOrEqual(centredReach + drawingStyle.bondMarginWidthPx + 0.001);
   });
 });
 
@@ -504,16 +512,28 @@ describe("a terminal NH3+ draws N on its atom with its plus clear of the bond", 
     }
   );
 
-  // Review follow-ups on PR #540. The label's halo knocks the bond out half its stroke width beyond the
-  // glyph, so the plus keeps that much more than the bare gap from every stroke's ink.
+  // Review follow-ups on PR #540. A label with a background the user set draws a halo that knocks the
+  // bond out half its stroke width beyond the glyph, so its plus keeps that much more than the bare gap
+  // from every stroke's ink. A label without one (the default) draws no halo, and its plus keeps only
+  // the bare gap (0.06 em), sitting closer to the bond than a halo would have pushed it.
   it.each(forms.flatMap(([name, form]) => ([4, 6] as const).map((width) => [name, width, form] as const)))(
-    "%s keeps its plus half a halo width clear of a horizontal %s px bond's ink, not only the bare gap",
+    "%s keeps its plus half a halo width clear of a horizontal %s px bond's ink only when it draws a halo",
     (_name, width, form) => {
-      const { plan, bondInk } = rendered(ammonium(form, 0, { style: { bondStrokeWidthPx: width } }));
+      const bare = rendered(ammonium(form, 0, { style: { bondStrokeWidthPx: width } }));
+      const bareGap = inkDistance(bare.bondInk[0]!, glyphBox(bare.plan, bare.plan.layout.runs.at(-1)!));
+      expect(bare.bondInk).toHaveLength(1);
+      expect(bare.plan.backgroundVisible).toBe(false);
+      expect(bareGap).toBeGreaterThanOrEqual(bare.plan.drawingStyle.atomLabelFontSizePx * 0.06 - 1e-6);
+
+      const { plan, bondInk } = rendered(ammonium(form, 0, {
+        style: { bondStrokeWidthPx: width, atomLabelBackgroundColors: { L: "#fff0c2" } }
+      }));
       const plus = glyphBox(plan, plan.layout.runs[plan.layout.runs.length - 1]!);
       expect(bondInk).toHaveLength(1);
+      expect(plan.backgroundVisible).toBe(true);
       const halo = plan.drawingStyle.atomLabelFontSizePx * 0.3;
       expect(inkDistance(bondInk[0]!, plus)).toBeGreaterThanOrEqual(halo / 2 - 1e-6);
+      expect(bareGap).toBeLessThan(halo / 2);
     }
   );
 
@@ -641,12 +661,14 @@ describe("a terminal NH3+ draws N on its atom with its plus clear of the bond", 
       const projected = { x: 412.375, y: 207.625 };
       const neighbour = { x: projected.x + bondLength * Math.cos(radians), y: projected.y - bondLength * Math.sin(radians) };
       const stored: MoleculeAtom = { id: "L", element: form.element, x: 10, y: 10, formalCharge: form.formalCharge, labelLiteral: true };
-      const placement = nonElementAtomLabelPlacement({ ...stored, ...projected }, [neighbour], drawingStyle)!;
-      const layout = atomLabelLayout(placement.label, drawingStyle, placement.anchor);
       const flat = ammonium(form, degrees);
       flat.atoms[0] = { ...flat.atoms[0]!, ...projected };
       flat.atoms[1] = { ...flat.atoms[1]!, ...neighbour };
       const plan = planMoleculeAtomLabels(flat).find((candidate) => candidate.atom.id === "L")!;
+      // The overlay lays each label out in the label style its plan resolved (`atomLabelStyles`), which
+      // carries whether the label draws a halo, and so how far its sign keeps from the bond.
+      const placement = nonElementAtomLabelPlacement({ ...stored, ...projected }, [neighbour], plan.drawingStyle)!;
+      const layout = atomLabelLayout(placement.label, plan.drawingStyle, placement.anchor);
       expect(placement.label).toBe("H3N+");
       expect(placement.label).toBe(plan.label);
       expect(placement.anchor).toEqual(plan.labelAnchor);

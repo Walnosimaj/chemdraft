@@ -1,0 +1,298 @@
+// Bonds end a margin short of a label's drawn ink (GitHub #655), not at its box, and no label draws an
+// outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, 1.6 pt = 2.133-unit
+// margin) a bond between two labels may get short, but never shorter than max(2 strokes, 15%).
+
+import {
+  Acs1996StylePreset,
+  createEmptyDocument,
+  stylePresetToObjectStyle,
+  type MoleculeAtom,
+  type MoleculeBond,
+  type MoleculeObject
+} from "@chemdraft/chem-core";
+import { describe, expect, it } from "vitest";
+import {
+  atomLabelBondDirections,
+  atomLabelBondMinimumVisibleLength,
+  atomLabelInkBoxes,
+  atomLabelLayout,
+  bandReachIntoBox,
+  planMoleculeAtomLabels,
+  planPageSvgRender,
+  type AtomLabelPlan,
+  type PageSvgElementFragment
+} from "./index";
+import { elementFragments } from "./testing";
+
+type Point = { x: number; y: number };
+type Box = { x: number; y: number; width: number; height: number };
+
+const acs = Acs1996StylePreset.drawing;
+const bondLength = acs.bondLengthPx;
+const margin = acs.bondMarginWidthPx;
+
+function molecule(atoms: MoleculeAtom[], bonds: MoleculeBond[], style: MoleculeObject["style"] = {}): MoleculeObject {
+  return {
+    id: "m", type: "molecule", x: 0, y: 0, width: 400, height: 400, rotation: 0,
+    structureFormat: "smiles", structure: "", superatoms: [], rGroups: [],
+    style: { ...stylePresetToObjectStyle(Acs1996StylePreset), ...style }, atoms, bonds
+  };
+}
+
+function rendered(object: MoleculeObject): PageSvgElementFragment[] {
+  return planPageSvgRender({ ...createEmptyDocument({ now: "2026-12-18T00:00:00.000Z" }).pages[0]!, objects: [object] })
+    .fragments.flatMap(elementFragments);
+}
+
+const bondLines = (fragments: readonly PageSvgElementFragment[], bondId: string) => fragments.filter((fragment) =>
+  fragment.tag === "line" && String(fragment.attrs.class).includes("native-bond-line") && fragment.attrs["data-bond-id"] === bondId);
+const ends = (line: PageSvgElementFragment): [Point, Point] => [
+  { x: Number(line.attrs.x1), y: Number(line.attrs.y1) },
+  { x: Number(line.attrs.x2), y: Number(line.attrs.y2) }
+];
+const lineLength = (line: PageSvgElementFragment) => {
+  const [a, b] = ends(line);
+  return Math.hypot(b.x - a.x, b.y - a.y);
+};
+
+/** Each drawn run's ink box on the page (`atomLabelInkBoxes`). */
+const pageInk = (plan: AtomLabelPlan): Box[] =>
+  atomLabelInkBoxes(plan).map((box) => ({ ...box, x: plan.anchor.x + box.x, y: plan.anchor.y + box.y }));
+
+const pointBoxDistance = (point: Point, box: Box) => Math.hypot(
+  Math.max(box.x - point.x, 0, point.x - box.x - box.width),
+  Math.max(box.y - point.y, 0, point.y - box.y - box.height)
+);
+/** The distance from segment a-b to a box: zero where they meet (sampled finely enough for these sizes). */
+const segmentBoxDistance = (a: Point, b: Point, box: Box) => Math.min(...Array.from({ length: 401 }, (_, step) =>
+  pointBoxDistance({ x: a.x + (b.x - a.x) * step / 400, y: a.y + (b.y - a.y) * step / 400 }, box)));
+const boxesOverlap = (a: Box, b: Box) =>
+  a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+describe("bond ends against label ink at the ACS 1996 preset", () => {
+  const atom = (id: string, element: string, x: number, y: number, formalCharge = 0): MoleculeAtom =>
+    ({ id, element, x, y, formalCharge });
+
+  it.each([0, 30, 90, 150])("a bond between two N labels at %d degrees ends a margin from each glyph and keeps the floor, not 45%%", (degrees) => {
+    const radians = (degrees * Math.PI) / 180;
+    const object = molecule([
+      atom("n1", "N", 200, 200),
+      // Two-coordinate N labels with their hydrogens stated away (N=N is drawn bare).
+      atom("n2", "N", 200 + bondLength * Math.cos(radians), 200 - bondLength * Math.sin(radians))
+    ], [{ id: "b", fromAtomId: "n1", toAtomId: "n2", order: "single" }]);
+    object.atoms = object.atoms.map((candidate) => ({ ...candidate, hydrogenCount: 0 }));
+    const plans = planMoleculeAtomLabels(object);
+    expect(plans.map((plan) => plan.label)).toEqual(["N", "N"]);
+    const [line] = bondLines(rendered(object), "b");
+    const [start, end] = ends(line!);
+    const visible = lineLength(line!);
+    const floor = Math.max(2 * acs.bondStrokeWidthPx, bondLength * 0.15);
+    expect(visible).toBeGreaterThanOrEqual(floor - 1e-6);
+    expect(visible).toBeLessThan(bondLength * 0.45);
+    for (const plan of plans) {
+      for (const box of pageInk(plan)) {
+        // Each end a full margin from every glyph; the stroke never meets one.
+        expect(Math.min(pointBoxDistance(start, box), pointBoxDistance(end, box))).toBeGreaterThanOrEqual(margin - 1e-6);
+        expect(segmentBoxDistance(start, end, box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
+      }
+    }
+    expect(atomLabelBondMinimumVisibleLength(bondLength, acs)).toBeCloseTo(floor, 9);
+  });
+
+  it("ends a C-N bond one margin past the N's ink, not at its label box, and not at the old 7-unit floor", () => {
+    const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200)],
+      [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }]);
+    object.atoms[1] = { ...object.atoms[1]!, hydrogenCount: 0 };
+    const [plan] = planMoleculeAtomLabels(object);
+    expect(plan!.label).toBe("N");
+    const [ink] = pageInk(plan!);
+    const [line] = bondLines(rendered(object), "b");
+    const [, end] = ends(line!);
+    expect(end.y).toBeCloseTo(200, 9);
+    // One margin short of N's left ink edge.
+    expect(ink!.x - end.x).toBeCloseTo(margin, 6);
+    // Not at the padded layout box, and not held at the preset's fixed 7-unit floor.
+    const boxLeft = plan!.anchor.x + plan!.layout.bounds.x;
+    expect(Math.abs(end.x - boxLeft)).toBeGreaterThan(0.5);
+    expect(200 + bondLength - end.x).toBeLessThan(acs.atomLabelBondClearancePx);
+  });
+
+  it("keeps an explicit per-atom bond clearance, which the preset's molecule-wide value does not set", () => {
+    const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200, 0)],
+      [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }], { atomLabelBondClearances: { n: 9 } });
+    object.atoms[1] = { ...object.atoms[1]!, hydrogenCount: 0 };
+    const [line] = bondLines(rendered(object), "b");
+    expect(200 + bondLength - ends(line!)[1].x).toBeCloseTo(9, 6);
+  });
+
+  it("lets the margins give way before the ink on a crowded bond, and never lets a bond vanish", () => {
+    // Two "O-" labels on a bond of 13 units: ink and margins do not fit with the floor.
+    const short = 13;
+    const object = molecule([atom("a", "O", 200, 200, -1), atom("b", "O", 200 + short, 200, -1)],
+      [{ id: "b", fromAtomId: "a", toAtomId: "b", order: "single" }]);
+    const plans = planMoleculeAtomLabels(object);
+    const [line] = bondLines(rendered(object), "b");
+    const [start, end] = ends(line!);
+    expect(lineLength(line!)).toBeCloseTo(atomLabelBondMinimumVisibleLength(short, acs), 6);
+    for (const plan of plans) {
+      for (const box of pageInk(plan)) expect(segmentBoxDistance(start, end, box)).toBeGreaterThan(0);
+    }
+    // Shorter than the two glyphs' own ink: the bond still keeps its floor.
+    const tiny = molecule([atom("a", "N", 200, 200), atom("b", "N", 206, 200)],
+      [{ id: "b", fromAtomId: "a", toAtomId: "b", order: "single" }]);
+    const [tinyLine] = bondLines(rendered(tiny), "b");
+    expect(lineLength(tinyLine!)).toBeCloseTo(atomLabelBondMinimumVisibleLength(6, acs), 6);
+    expect(lineLength(tinyLine!)).toBeGreaterThan(0);
+  });
+
+  it("ends every line of a double or triple bond on one plane, clear of the label's ink", () => {
+    for (const order of ["double", "triple"] as const) {
+      const object = molecule([atom("c", "C", 200, 200), atom("x", order === "double" ? "O" : "N", 200 + bondLength * 0.6, 200 + bondLength * 0.8)],
+        [{ id: "b", fromAtomId: "c", toAtomId: "x", order }]);
+      const [plan] = planMoleculeAtomLabels(object);
+      const lines = bondLines(rendered(object), "b");
+      expect(lines).toHaveLength(order === "double" ? 2 : 3);
+      const unit = { x: 0.6, y: 0.8 };
+      const reach = lines.map((line) => {
+        const [, end] = ends(line);
+        return (end.x - 200) * unit.x + (end.y - 200) * unit.y;
+      });
+      for (const value of reach) expect(value).toBeCloseTo(reach[0]!, 6);
+      for (const line of lines) {
+        for (const box of pageInk(plan!)) expect(segmentBoxDistance(...ends(line), box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("draws hit targets on the drawn bond lines, so picking follows the new ends", () => {
+    const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200)],
+      [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }]);
+    const fragments = rendered(object);
+    const [line] = bondLines(fragments, "b");
+    const hit = fragments.find((fragment) => fragment.attrs.class === "native-bond-hit-target" && fragment.attrs["data-bond-id"] === "b")!;
+    expect(ends(hit)).toEqual(ends(line!));
+  });
+});
+
+describe("label outlines", () => {
+  const nitrogen = (style: MoleculeObject["style"] = {}) => molecule([
+    { id: "c", element: "C", x: 200, y: 200, formalCharge: 0 },
+    { id: "n", element: "N", x: 200 + bondLength, y: 200, formalCharge: 0 }
+  ], [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }], style);
+  const halos = (fragments: readonly PageSvgElementFragment[]) =>
+    fragments.filter((fragment) => fragment.attrs.class === "native-atom-label-halo");
+
+  it("draws no outline by default, on the preset's stored paper-white background", () => {
+    const object = nitrogen();
+    expect(object.style.atomLabelBackgroundColor).toBe("#ffffff");
+    const [plan] = planMoleculeAtomLabels(object);
+    expect(plan!.backgroundVisible).toBe(false);
+    expect(halos(rendered(object))).toHaveLength(0);
+  });
+
+  it.each([
+    ["a molecule-wide colour", { atomLabelBackgroundColor: "#fff0c2" }, "#fff0c2"],
+    ["a per-atom colour", { atomLabelBackgroundColors: { n: "#ccddee" } }, "#ccddee"],
+    ["a per-atom paper white", { atomLabelBackgroundColors: { n: "#ffffff" } }, "#ffffff"]
+  ] as const)("keeps the outline for %s the user set", (_name, style, color) => {
+    const object = nitrogen(style);
+    const [plan] = planMoleculeAtomLabels(object);
+    expect(plan!.backgroundVisible).toBe(true);
+    const outline = halos(rendered(object));
+    expect(outline).toHaveLength(plan!.layout.runs.length);
+    expect(outline.every((fragment) => fragment.attrs.stroke === color)).toBe(true);
+  });
+});
+
+/** Nitrobenzene at the ACS preset, turned `degrees` about (200, 200): N+ with O- and =O. */
+function nitrobenzene(degrees: number): MoleculeObject {
+  const points: MoleculeAtom[] = Array.from({ length: 6 }, (_, index) => {
+    const angle = Math.PI + (Math.PI / 3) * index;
+    return { id: `c${index}`, element: "C", x: bondLength * Math.cos(angle), y: bondLength * Math.sin(angle), formalCharge: 0 };
+  });
+  points.push(
+    { id: "n", element: "N", x: 2 * bondLength, y: 0, formalCharge: 1 },
+    { id: "o1", element: "O", x: 2.5 * bondLength, y: -bondLength * Math.sqrt(3) / 2, formalCharge: -1 },
+    { id: "o2", element: "O", x: 2.5 * bondLength, y: bondLength * Math.sqrt(3) / 2, formalCharge: 0 }
+  );
+  const radians = (degrees * Math.PI) / 180;
+  const atoms = points.map((point) => ({
+    ...point,
+    x: 200 + point.x * Math.cos(radians) - point.y * Math.sin(radians),
+    y: 200 + point.x * Math.sin(radians) + point.y * Math.cos(radians)
+  }));
+  const bonds: MoleculeBond[] = [
+    ...Array.from({ length: 6 }, (_, index): MoleculeBond => ({
+      id: `r${index}`, fromAtomId: `c${index}`, toAtomId: `c${(index + 1) % 6}`, order: index % 2 ? "double" : "single"
+    })),
+    { id: "cn", fromAtomId: "c3", toAtomId: "n", order: "single" },
+    { id: "no1", fromAtomId: "n", toAtomId: "o1", order: "single" },
+    { id: "no2", fromAtomId: "n", toAtomId: "o2", order: "double" }
+  ];
+  return molecule(atoms, bonds);
+}
+
+describe("nitrobenzene at the ACS preset, turned", () => {
+  it.each([0, 45, 90, 135, 180, 225, 270, 315])("at %d degrees keeps every N-O and C-N bond and covers no charge sign", (degrees) => {
+    const object = nitrobenzene(degrees);
+    const before = structuredClone(object);
+    const fragments = rendered(object);
+    const plans = planMoleculeAtomLabels(object);
+    expect(plans.map((plan) => plan.label).sort()).toEqual(["N+", "O", "O-"]);
+    for (const bondId of ["cn", "no1", "no2"]) {
+      const lines = bondLines(fragments, bondId);
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines) expect(lineLength(line)).toBeGreaterThan(0);
+    }
+    const allLines = fragments.filter((fragment) => fragment.tag === "line" && String(fragment.attrs.class).includes("native-bond-line"));
+    const glyphs = plans.flatMap((plan) => pageInk(plan).map((box, index) => ({ plan, box, run: plan.layout.runs[index]! })));
+    const signs = glyphs.filter((glyph) => glyph.run.script === "superscript");
+    expect(signs.map((sign) => sign.run.text).sort()).toEqual(["+", "-"]);
+    for (const sign of signs) {
+      for (const line of allLines) {
+        expect(segmentBoxDistance(...ends(line), sign.box) - Number(line.attrs["stroke-width"]) / 2, `${sign.plan.label} by ${String(line.attrs["data-bond-id"])}`)
+          .toBeGreaterThan(0);
+      }
+      for (const other of glyphs.filter((glyph) => glyph.plan !== sign.plan)) {
+        expect(boxesOverlap(sign.box, other.box), `${sign.plan.label} under ${other.plan.label}`).toBe(false);
+      }
+    }
+    // No outline anywhere, so no label paints over another, a bond or a sign.
+    expect(fragments.some((fragment) => fragment.attrs.class === "native-atom-label-halo")).toBe(false);
+    // Display only.
+    expect(object).toEqual(before);
+  });
+
+  it.each([0, 45, 90, 135, 180, 225, 270, 315])("at %d degrees lays its charged labels out as the Spin 3D overlay does", (degrees) => {
+    const object = nitrobenzene(degrees);
+    const atomById = new Map(object.atoms.map((candidate) => [candidate.id, candidate]));
+    for (const plan of planMoleculeAtomLabels(object)) {
+      // The overlay's own call: the label style its plan resolved, and the projected bonds.
+      const layout = atomLabelLayout(plan.label, plan.drawingStyle, plan.labelAnchor,
+        atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle));
+      expect(layout).toEqual(plan.layout);
+    }
+  });
+
+  it("moves N's sign off the N-O bond that runs through its usual place, keeping it raised on the other side", () => {
+    // Turned 45 degrees, the N-O single bond leaves N at 15 degrees above the right: through the "+".
+    const plan = planMoleculeAtomLabels(nitrobenzene(45)).find((candidate) => candidate.atom.id === "n")!;
+    const ordinary = atomLabelLayout(plan.label, plan.drawingStyle);
+    expect(ordinary.runs.at(-1)).toMatchObject({ text: "+", textAnchor: "start" });
+    expect(plan.layout.runs.at(-1)).not.toEqual(ordinary.runs.at(-1));
+    expect(plan.layout.runs.slice(0, -1)).toEqual(ordinary.runs.slice(0, -1));
+  });
+});
+
+describe("bandReachIntoBox", () => {
+  const box = { x: 2, y: -1, width: 4, height: 2 };
+  it("measures how far a band along a direction reaches into a box, and its margin-grown copy", () => {
+    expect(bandReachIntoBox(box, { x: 1, y: 0 }, -0.5, 0.5)).toBeCloseTo(6, 9);
+    expect(bandReachIntoBox(box, { x: 1, y: 0 }, -0.5, 0.5, 1)).toBeCloseTo(7, 9);
+    expect(bandReachIntoBox(box, { x: 1, y: 0 }, 2, 3)).toBe(Number.NEGATIVE_INFINITY);
+    // Beside the box, within the margin: the rounded corner's reach.
+    expect(bandReachIntoBox(box, { x: 1, y: 0 }, 1.5, 2, 1)).toBeCloseTo(6 + Math.sqrt(1 - 0.25), 9);
+    // Behind the origin.
+    expect(bandReachIntoBox(box, { x: -1, y: 0 }, -0.5, 0.5)).toBeCloseTo(-2, 9);
+  });
+});

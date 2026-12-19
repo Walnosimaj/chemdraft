@@ -3,7 +3,7 @@ import { useCanvasHandwritingFont } from "../../canvasHandwritingFont";
 import { type PointerEvent, useMemo } from "react";
 import type { MoleculeAtom, MoleculeObject, NativeDrawingStyle } from "@chemdraft/chem-core";
 import {
-  type PageSvgElementFragment, atomLabelAnchorOffset, atomLabelHaloWidthPx, atomLabelLayout, atomLabelRunFontSize,
+  type PageSvgElementFragment, atomLabelAnchorOffset, atomLabelBondDirections, atomLabelHaloWidthPx, atomLabelLayout, atomLabelRunFontSize,
   averageDefinedDepthWeights, depthCuedLabelColor, depthCuedLabelScale, nativeElementFromAtomLabel, nonElementAtomLabelPlacement,
   recordedLabelBondSide
 } from "@chemdraft/layout-engine";
@@ -111,9 +111,9 @@ export function SpinOverlay({
     atomIncidentWeights[to]?.push(weight);
   });
   // Labeled atoms painted far → near so a nearer heteroatom's glyph sits over a farther one where
-  // the projection stacks them; halo and fill passes share this order. Each label resolves its
-  // per-atom Inspector style (font, color, halo color/width, anchor placement) exactly as the
-  // committed 2D render does, so styled labels look identical live and on flatten.
+  // the projection stacks them; a set background's halo shares this order. Each label resolves its
+  // per-atom Inspector style (font, color, set background and its halo width, anchor placement)
+  // exactly as the committed 2D render does, so styled labels look identical live and on flatten.
   // A group label ("OMe") is drawn the way round its bond reads, with the atom it bonds to on the
   // atom, as the flat drawing does (layout-engine's nonElementAtomLabelPlacement). Its bonds turn as
   // the molecule spins, so it is placed from the projected heavy neighbours each frame.
@@ -122,6 +122,12 @@ export function SpinOverlay({
     const projected = projectedByIndex.get(index);
     return projected ? { ...atom, x: projected.sx, y: projected.sy } : atom;
   })) : undefined;
+  // Where each atom is drawn, by id: a charged element's sign keeps clear of its projected bonds
+  // (`atomLabelBondDirections`), as the drawing the overlay flattens to places it.
+  const projectedAtomById = new Map(state.atoms.flatMap((source, index) => {
+    const projected = projectedByIndex.get(index);
+    return projected ? [[source.id, { x: projected.sx, y: projected.sy }] as const] : [];
+  }));
   const heavyNeighbourIndices: number[][] = state.atoms.map(() => []);
   state.bondPairs.forEach(([from, to]) => {
     if (nativeElementFromAtomLabel(state.atoms[to]?.element ?? "") !== "H") heavyNeighbourIndices[from]?.push(to);
@@ -145,7 +151,10 @@ export function SpinOverlay({
           )
         : undefined;
       const label = placement?.label ?? drawnLabel;
-      const layout = atomLabelLayout(label, labelStyle, placement?.anchor);
+      const bondDirections = groupAtom
+        ? atomLabelBondDirections({ id: groupAtom.id, x: atom.sx, y: atom.sy }, state.sourceMolecule.bonds, projectedAtomById, labelStyle)
+        : undefined;
+      const layout = atomLabelLayout(label, labelStyle, placement?.anchor, bondDirections);
       const sourceAtom = state.atoms[atom.index];
       const anchorOffset = sourceAtom
         ? atomLabelAnchorOffset(sourceAtom, label, labelStyle, layout)
@@ -184,12 +193,11 @@ export function SpinOverlay({
       <rect x={0} y={0} width={pageWidth} height={pageHeight} fill="transparent" />
       {spinJoinedBondFragments(state.sourceMolecule, projection, depthWeights).map(renderStaticPageSvgFragment)}
       {/* Labels, painted far → near, depth-cued to match the bonds: far labels fade lighter and
-          shrink slightly, near labels stay dark and full-size. The knockout is a glyph-hugging
-          halo (paint-order stroke, painted UNDER the fill) instead of an opaque box, so bonds
-          behind a label vanish right at the letters; a nearer label's halo also clears a farther
-          one it overlaps. Per-atom Inspector styles feed the SAME halo: the per-atom background
-          color IS the halo stroke ("transparent" opts out), and the anchor honors per-atom
-          placement/offsets so the live overlay matches the flatten commit exactly. */}
+          shrink slightly, near labels stay dark and full-size. Bonds already end a margin short of
+          each label's ink (the layout engine's clipping), so a label draws no knockout unless the
+          user set a background: then that colour is a glyph-hugging halo (paint-order stroke,
+          painted UNDER the fill), as on the page. The anchor honors per-atom placement/offsets so
+          the live overlay matches the flatten commit exactly. */}
       {spinLabels.map(({ atom, label, labelStyle, anchorOffset, weight, scale, runs, haloColor, haloWidth }) => (
         <g
           key={`label-${atom.index}`}

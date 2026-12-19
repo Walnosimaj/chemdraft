@@ -5358,9 +5358,10 @@ describe("ChemDraft desktop shell", () => {
     );
 
     expect(markup).toContain('data-structure="CO"');
-    // Heteroatom labels carry a glyph-hugging paper knockout: a stroked halo text copy painted
-    // under the fill copy (paint-order is ignored by Illustrator-class SVG consumers).
-    expect(markup).toContain('class="native-atom-label-halo"');
+    // Bonds end a margin short of a label's ink, so a heteroatom label draws no paper knockout of its
+    // own: no stroked halo copy under the fill copy unless the user set a label background.
+    expect(markup).not.toContain('class="native-atom-label-halo"');
+    expect(markup).toContain('class="native-atom-label-run"');
     expect(markup).toContain('font-family="Arial, Helvetica, sans-serif"');
     expect(markup).toContain('data-atom-label="OH"');
     expect(markup).toContain('data-atom-label-run="normal"');
