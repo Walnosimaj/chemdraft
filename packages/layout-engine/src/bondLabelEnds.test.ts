@@ -10,7 +10,8 @@ import {
   stylePresetToObjectStyle,
   type MoleculeAtom,
   type MoleculeBond,
-  type MoleculeObject
+  type MoleculeObject,
+  type NativeDrawingStyle
 } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import {
@@ -455,7 +456,7 @@ describe("bandReachIntoEllipse", () => {
 
 describe("round glyphs clip bonds as ellipses", () => {
   const synthetic = ChemDraftSyntheticStylePreset.drawing;
-  const shapesOf = (label: string, style = synthetic) => atomLabelRunClipShapes(atomLabelLayout(label, style).runs, style)!;
+  const shapesOf = (label: string, style: NativeDrawingStyle = synthetic) => atomLabelRunClipShapes(atomLabelLayout(label, style).runs, style)!;
 
   it("gives O, S, C and e, o, s, c and their round digits ellipses, and straight letters boxes", () => {
     expect(shapesOf("O").map((shape) => shape.round)).toEqual([true]);
