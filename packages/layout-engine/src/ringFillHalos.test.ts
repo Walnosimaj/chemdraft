@@ -133,6 +133,6 @@ describe("ring fills and label backgrounds", () => {
     const plan = planPageSvgRender({ ...createEmptyDocument({ now: "2026-01-01T00:00:00.000Z" }).pages[0]!,
       objects: [sketchRegressionMolecule(false)] });
     expect(createHash("sha256").update(JSON.stringify(plan)).digest("hex"))
-      .toBe("c194a25d1af1c2fde15b885ec48ea45372aaa1225deed51ca9a2066a8218c6b9");
+      .toBe("390a532e023c5f7f3dc6e0834511cd6e4076544ac6c345931a566cb80b0edd8b");
   });
 });

@@ -2173,8 +2173,8 @@ describe("layout-engine page SVG planner", () => {
 
     expect(visiblePrimitiveSignature(planPageSvgRender(page).fragments)).toMatchInlineSnapshot(`
       [
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|152.165|160",
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|147.665|164.8",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.165|160",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|150.665|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
         "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-7.199999999999999|start",
         "text|text_snapshot|text|220|178|start",
@@ -4303,7 +4303,18 @@ describe("layout-engine page SVG planner", () => {
         fragment.attrs["data-bond-id"] === "bond_margin"
       );
 
-    expect(Number(highLine?.attrs.x2)).toBeLessThan(Number(lowLine?.attrs.x2) - 10);
+    const smallMargin = { ...lowMargin, id: "mol_margin_small", style: { ...lowMargin.style, bondMarginWidthPx: 2 } };
+    const smallLine = planPageSvgRender(pageWithObjects([smallMargin])).fragments
+      .flatMap(elementFragments)
+      .find((fragment) =>
+        String(fragment.attrs.class).includes("native-bond-line") &&
+        fragment.attrs["data-bond-id"] === "bond_margin"
+      );
+
+    // A margin under 0.2 em of the label is kept as set; a wider one clips at 0.2 em (3 units at 15-unit
+    // labels), so a large margin no longer cuts the bond back by its whole width.
+    expect(Number(smallLine?.attrs.x2)).toBeCloseTo(Number(lowLine?.attrs.x2) - 2, 6);
+    expect(Number(highLine?.attrs.x2)).toBeCloseTo(Number(lowLine?.attrs.x2) - 0.2 * ChemDraftSyntheticStylePreset.drawing.atomLabelFontSizePx, 6);
   });
 
   it("renders molecule structure indicators from native and compatibility metadata", () => {

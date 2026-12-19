@@ -3,7 +3,8 @@ import { useCanvasHandwritingFont } from "../../canvasHandwritingFont";
 import { type PointerEvent, useMemo } from "react";
 import type { MoleculeAtom, MoleculeObject, NativeDrawingStyle } from "@chemdraft/chem-core";
 import {
-  type PageSvgElementFragment, atomLabelAnchorOffset, atomLabelBondDirections, atomLabelHaloWidthPx, atomLabelLayout, atomLabelRunFontSize,
+  type PageSvgElementFragment, atomLabelAnchorOffset, atomLabelBondDirections, atomLabelHaloWidthPx, atomLabelLayout,
+  atomLabelLayoutsClearOfNeighbourLabels, atomLabelRunFontSize,
   averageDefinedDepthWeights, depthCuedLabelColor, depthCuedLabelScale, nativeElementFromAtomLabel, nonElementAtomLabelPlacement,
   recordedLabelBondSide
 } from "@chemdraft/layout-engine";
@@ -133,7 +134,7 @@ export function SpinOverlay({
     if (nativeElementFromAtomLabel(state.atoms[to]?.element ?? "") !== "H") heavyNeighbourIndices[from]?.push(to);
     if (nativeElementFromAtomLabel(state.atoms[from]?.element ?? "") !== "H") heavyNeighbourIndices[to]?.push(from);
   });
-  const spinLabels = projection.atoms
+  const laidOutLabels = projection.atoms
     .flatMap((atom) => {
       const drawnLabel = state.atomLabels[atom.index];
       if (!drawnLabel) return [];
@@ -159,18 +160,32 @@ export function SpinOverlay({
       const anchorOffset = sourceAtom
         ? atomLabelAnchorOffset(sourceAtom, label, labelStyle, layout)
         : { x: 0, y: 0 };
+      return [{ atom, label, labelStyle, labelAnchor: placement?.anchor, bondDirections, layout, anchorOffset }];
+    });
+  // A charged element's sign also keeps clear of the other labels' ink, as on the page
+  // (`planMoleculeAtomLabels`), so the flatten commit places it where the overlay showed it.
+  const clearLayouts = atomLabelLayoutsClearOfNeighbourLabels(laidOutLabels.map((entry) => ({
+    anchor: { x: entry.atom.sx + entry.anchorOffset.x, y: entry.atom.sy + entry.anchorOffset.y },
+    label: entry.label,
+    drawingStyle: entry.labelStyle,
+    labelAnchor: entry.labelAnchor,
+    bondDirections: entry.bondDirections,
+    layout: entry.layout
+  })));
+  const spinLabels = laidOutLabels
+    .map(({ atom, label, labelStyle, anchorOffset }, index) => {
       const weight = averageDefinedDepthWeights(atomIncidentWeights[atom.index] ?? []);
-      return [{
+      return {
         atom,
         label,
         labelStyle,
         anchorOffset,
         weight,
         scale: depthCuedLabelScale(weight),
-        runs: layout.runs,
+        runs: clearLayouts[index]!.runs,
         haloColor: labelStyle.atomLabelBackgroundColor !== "transparent" ? labelStyle.atomLabelBackgroundColor : undefined,
         haloWidth: atomLabelHaloWidthPx(labelStyle)
-      }];
+      };
     })
     .sort((a, b) => (a.weight ?? 0.5) - (b.weight ?? 0.5));
   return (

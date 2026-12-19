@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Acs1996StylePreset, NativeStylePresets, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
-import { BoldBondStyle, nativeMoleculeBondDrawingStyle, planMoleculeAtomLabels, planPageSvgRender } from "./index";
+import { BoldBondStyle, atomLabelInkBoxes, nativeMoleculeBondDrawingStyle, planMoleculeAtomLabels, planPageSvgRender } from "./index";
 import { elementFragments } from "./testing";
 import { boldBondFixture } from "./boldBond.fixture";
 import { boldBondWidth } from "./boldBonds";
@@ -275,9 +275,10 @@ describe("bold band geometry", () => {
     expect(projection(points[2]!)).toBeCloseTo(projection(points[3]!), 2);
     const labels = planMoleculeAtomLabels(object);
     for (const [i, label] of labels.entries()) {
-      const box = label.layout.bounds;
-      const corners = [box.x, box.x + box.width].flatMap(x => [box.y, box.y + box.height]
-        .map(y => projection({ x: label.atom.x + x, y: label.atom.y + y })));
+      // Bonds end a margin (at most 0.2 em) past each label's drawn ink, not outside its padded layout
+      // box: the square end lies wholly beyond every corner of the ink.
+      const corners = atomLabelInkBoxes(label).flatMap(box => [box.x, box.x + box.width].flatMap(x => [box.y, box.y + box.height]
+        .map(y => projection({ x: label.anchor.x + x, y: label.anchor.y + y }))));
       if (i === 0) expect(projection(points[0]!)).toBeGreaterThanOrEqual(Math.max(...corners) - 0.002);
       else expect(projection(points[2]!)).toBeLessThanOrEqual(Math.min(...corners) + 0.002);
     }

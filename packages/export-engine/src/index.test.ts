@@ -638,12 +638,13 @@ describe("exportDocumentToSvg", () => {
     expect(carbonylLineMarkups).toHaveLength(2);
     expect(primaryLineMarkup).not.toBe("");
     expect(secondaryLineMarkup).not.toBe("");
-    // The bond stops one margin (6 px in this style) past O's ink, leaving the primary 10.165 px of its
-    // 22: shorter than the 13 px a secondary keeps before it is inset, so the secondary is not shortened.
-    expect(svgLineLength(primaryLineMarkup)).toBeCloseTo(10.165, 3);
-    expect(svgLineLength(primaryLineMarkup)).toBeGreaterThanOrEqual(svgLineLength(secondaryLineMarkup));
-    expect(svgLineNumberAttribute(primaryLineMarkup, "x1")).toBeLessThanOrEqual(svgLineNumberAttribute(secondaryLineMarkup, "x1"));
-    expect(svgLineNumberAttribute(primaryLineMarkup, "x2")).toBeGreaterThanOrEqual(svgLineNumberAttribute(secondaryLineMarkup, "x2"));
+    // The bond stops 0.2 em (3 px; the style's 6 px margin is capped there) past O's ink, leaving the
+    // primary 13.165 px of its 22: past the 13 px a secondary keeps before it is inset, so the secondary is
+    // shorter and inset at both ends.
+    expect(svgLineLength(primaryLineMarkup)).toBeCloseTo(13.165, 3);
+    expect(svgLineLength(primaryLineMarkup)).toBeGreaterThan(svgLineLength(secondaryLineMarkup));
+    expect(svgLineNumberAttribute(primaryLineMarkup, "x1")).toBeLessThan(svgLineNumberAttribute(secondaryLineMarkup, "x1"));
+    expect(svgLineNumberAttribute(primaryLineMarkup, "x2")).toBeGreaterThan(svgLineNumberAttribute(secondaryLineMarkup, "x2"));
     expect(Math.abs(svgLineNumberAttribute(primaryLineMarkup, "y1") - svgLineNumberAttribute(secondaryLineMarkup, "y1"))).toBeGreaterThan(0);
   });
 

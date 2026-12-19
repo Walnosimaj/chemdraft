@@ -17,6 +17,7 @@ import {
 
 import {
   atomDisplayLabelPlacement,
+  atomLabelBondMarginPx,
   atomLabelGlyphBounds,
   atomLabelInkBoxes,
   atomLabelLayout,
@@ -251,13 +252,15 @@ describe("label anchoring stress: OMe, CO2Me, NHBoc, Ph and TMS at four bond dir
     ];
     const bondEnd = Math.min(...ends.map((end) => Math.hypot(end.x - 300, end.y - 300)));
     // The bond stops one margin past the ink of the glyph it leaves from (`atomLabelInkBoxes`: each drawn
-    // run), not at the padded label box, and never runs into any glyph's ink.
+    // run), not at the padded label box, and never runs into any glyph's ink. The margin is at most 0.2 em
+    // of the label (`atomLabelBondMarginPx`): 3 units here, not the default style's 6.
     const inkBoxes = atomLabelInkBoxes(plan).map((ink) => ({ ...ink, x: plan.anchorOffset.x + ink.x, y: plan.anchorOffset.y + ink.y }));
     const anchorRunIndex = plan.labelAnchor?.side === "end"
       ? plan.layout.runs.map((run) => run.script).lastIndexOf("normal")
       : 0;
     const anchorInkReach = boxReach(inkBoxes[anchorRunIndex]!, direction);
-    expect(bondEnd).toBeCloseTo(anchorInkReach + drawingStyle.bondMarginWidthPx, 3);
+    expect(atomLabelBondMarginPx(drawingStyle, plan.drawingStyle)).toBeCloseTo(0.2 * drawingStyle.atomLabelFontSizePx, 9);
+    expect(bondEnd).toBeCloseTo(anchorInkReach + atomLabelBondMarginPx(drawingStyle, plan.drawingStyle), 3);
     const halfStroke = drawingStyle.bondStrokeWidthPx / 2;
     for (const ink of inkBoxes) {
       // Distance from the drawn centre line (the atom's ray past bondEnd) to the box, less the half stroke.
