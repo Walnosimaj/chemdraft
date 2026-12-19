@@ -4,7 +4,7 @@ import type { CompatibilityConversionWarning } from "./index";
 import { cdxElementFromOrderedTree, type CdxElement } from "./cdxBinary";
 import { abbreviationExpansionIssue } from "./abbreviationExpansion";
 import { formatPoint } from "./coordinates";
-import { CdxmlNodeType, cdxmlConnectionPointElementNamesAtom, cdxmlConnectionPointElementReading, cdxmlElementLabelIsAcylium, cdxmlElementReading, cdxmlElementReadingIsElement, cdxmlElementTextReading, cdxmlNodeIsIsotopicElement, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIs, cdxmlNodeTypeIsLabel, elementFromCdxmlAtom, isCdxmlConnectionPoint } from "./cdxmlNodeReading";
+import { cdxmlConnectionPointElementNamesAtom, cdxmlConnectionPointElementReading, cdxmlElementLabelIsAcylium, cdxmlElementReading, cdxmlElementReadingIsElement, cdxmlElementTextReading, cdxmlNodeIsIsotopicElement, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIsLabel, elementFromCdxmlAtom, isCdxmlConnectionPoint } from "./cdxmlNodeReading";
 
 export { abbreviationExpansionIssue, cdxmlNodeIsIsotopicElement };
 
@@ -183,12 +183,12 @@ const nativeIsotope = (state: { element: string; isotope?: number | null }): num
   state.element === "D" ? 2 : state.element === "T" ? 3 : state.isotope ?? undefined;
 
 function abbreviationInnerIsotopeEdited(source: SourceAbbreviation | undefined, group: MoleculeObject["superatoms"][number],
-  molecule: MoleculeObject, sources: readonly SourceAbbreviation[]): boolean {
-  if (!source) return false;
+  molecule: MoleculeObject, sources: readonly SourceAbbreviation[], atomsById: ReadonlyMap<string, MoleculeAtom>): boolean {
+  if (!source || abbreviationLabel(source.source) !== group.label) return false;
   const members = new Set(group.atomIds);
   return sources.some(record => {
     if (record === source || record.expanded || record.atomIds.length !== 1 || !members.has(record.atomIds[0])) return false;
-    const atom = molecule.atoms.find(candidate => candidate.id === record.atomIds[0]);
+    const atom = atomsById.get(record.atomIds[0]);
     if (!atom) return false;
     const original = record.nativeState ?? legacyNativeState(record.source, atom, molecule);
     return nativeIsotope(atom) !== nativeIsotope(original);
@@ -401,6 +401,7 @@ export function restoreCdxmlAbbreviations(
     (b.source?.depth ?? 0) - (a.source?.depth ?? 0) ||
     // Source records are in preorder, including in older payloads without an explicit depth.
     b.sourceIndex - a.sourceIndex);
+  const atomsById = new Map(molecule.atoms.map(atom => [atom.id, atom]));
   for (const { group, source } of groups) {
     const members = new Set(group.atomIds);
     const anchors = group.attachmentPoints.filter(anchor => anchor.kind === "atom" &&
@@ -417,6 +418,9 @@ export function restoreCdxmlAbbreviations(
     const nodes = [...nodeMembers].filter(([, ids]) => [...ids].some(id => members.has(id)));
     if (nodes.some(([, ids]) => [...ids].some(id => !members.has(id)))) {
       warn(group.label, "it overlaps another abbreviation without containing it."); continue;
+    }
+    if (abbreviationInnerIsotopeEdited(source, group, molecule, sources, atomsById)) {
+      warn(group.label, "an inner atom's isotope changed while its label still shows the imported source label."); continue;
     }
     const ids = new Set(nodes.map(([node]) => node.attrs.id));
     const bodyBonds = fragment.kids.filter(node => node.name === "b" && ids.has(node.attrs.B) && ids.has(node.attrs.E));
@@ -448,12 +452,7 @@ export function restoreCdxmlAbbreviations(
     wrapper.kids = sourceCopy
       ? sourceCopy.kids.map(child => child.name === "fragment" ? body : child)
       : [body];
-    const staleIsotopeLabel = abbreviationInnerIsotopeEdited(source, group, molecule, sources);
-    if (staleIsotopeLabel) {
-      delete wrapper.attrs.GenericNickname;
-      wrapper.kids = wrapper.kids.filter(child => child.name !== "t");
-    }
-    if (!staleIsotopeLabel && abbreviationLabel(wrapper) !== group.label) mergeLabel(wrapper, group.label, reason => warnings.push({
+    if (abbreviationLabel(wrapper) !== group.label) mergeLabel(wrapper, group.label, reason => warnings.push({
       code: "cdxml.atom_snapshot_attribute_not_written", sourceObjectId: source?.source.attrs.id,
       message: `Source atom node ${source?.source.attrs.id ?? wrapperId}: ${reason}`
     }));

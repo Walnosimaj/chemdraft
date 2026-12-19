@@ -213,7 +213,12 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
   const measureExpansions = (x: CdxElement, outerBonds: readonly Record<string, string>[] = [], depth = 0): void => {
     if (x.name === "n") expansionContext.set(x, { outerBonds, depth });
     const nestedDepth = depth + (x.name === "n" && x.kids.some(kid => kid.name === "fragment") ? 1 : 0);
-    const nestedBonds = x.name === "fragment" ? x.kids.filter(kid => kid.name === "b").map(kid => kid.attrs) : outerBonds;
+    const connectionPointIds = new Set(x.name === "fragment"
+      ? x.kids.filter(kid => kid.name === "n" && isCdxmlConnectionPoint(kid.attrs)).map(kid => kid.attrs.id ?? "")
+      : []);
+    const nestedBonds = x.name === "fragment"
+      ? x.kids.filter(kid => kid.name === "b" && !connectionPointIds.has(kid.attrs.B ?? "") && !connectionPointIds.has(kid.attrs.E ?? "")).map(kid => kid.attrs)
+      : outerBonds;
     for (const kid of x.kids) measureExpansions(kid, nestedBonds, nestedDepth);
   };
   measureExpansions(root);
@@ -287,7 +292,7 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       // The Element spelling left out of the file: a number the import reads as no element, or text
       // naming no element on a node that reads no label of its own (its own label otherwise says what was kept).
       const unwrittenElement = unreadNumber ?? (elementNamesNothing && ownLabelRead === undefined ? reading.text : undefined);
-      const acyliumLost = !expandsWithoutLabel && ownLabelRead === undefined && cdxmlElementLabelIsAcylium(attrs, insideNode);
+      const acyliumLost = ownLabelRead === undefined && cdxmlElementLabelIsAcylium(attrs, insideNode);
       // The node carries text the import does not read (a plain node with Element="Ar" and the text
       // "Ph" is aryl). Write the label the import reads in its place, or the CDX reopens as the text.
       const unreadText = ownText !== undefined && ownText !== label ? ownText : undefined;

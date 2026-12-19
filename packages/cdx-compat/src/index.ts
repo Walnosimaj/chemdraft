@@ -6851,11 +6851,6 @@ function graphicStyleFromCdxmlShape(
       style.fillColor = rectangleType.includes("shadow") ? "#ffffff" : defaultCdxmlFillColor;
     }
   }
-  const width = lineType === "bold"
-    ? parseNumber(element.attributes.BoldWidth) ?? parseNumber(element.attributes.LineWidth)
-    : parseNumber(element.attributes.LineWidth);
-  if (width !== undefined && width > 0) style.strokeWidth = cdxmlToCssPx(width);
-
   return style;
 }
 

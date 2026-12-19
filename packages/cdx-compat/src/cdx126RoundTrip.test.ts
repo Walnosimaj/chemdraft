@@ -82,6 +82,22 @@ function abbreviationSource(label?: string, nodeType = "Nickname", element = "1x
     <n id="3" p="30 0" Element="17"/><b id="4" B="8" E="3" Order="1"/>`);
 }
 
+function nestedAbbreviationSource(outerLabel: string, innerLabel?: string): string {
+  return page(`
+    <n id="30" p="0 0" NodeType="Nickname" Element="1x"><t><s>${outerLabel}</s></t><fragment id="39">
+      <n id="20" p="0 0" NodeType="Nickname" Element="1x">${innerLabel === undefined ? "" : `<t><s>${innerLabel}</s></t>`}<fragment id="29">
+        <n id="21" p="0 0" Element="8"/><n id="22" p="10 0" Element="6"/><b id="23" B="21" E="22" Order="1"/>
+      </fragment></n>
+      <n id="31" p="-10 0" NodeType="ExternalConnectionPoint"/><b id="32" B="31" E="20" Order="1"/>
+    </fragment></n>
+    <n id="3" p="30 0" Element="17"/><b id="4" B="30" E="3" Order="1"/>`);
+}
+
+function expectFlatAbbreviation(root: CdxElement): void {
+  expect(nodes(root).filter(node => node.kids.some(kid => kid.name === "fragment"))).toEqual([]);
+  expect(nodes(root).filter(node => node.attrs.NodeType === "Nickname" && ownLabel(node) === undefined)).toEqual([]);
+}
+
 function roundTrip(document: ChemDraftDocument) {
   const xml = exportDocumentToCdxml(document, plain);
   const xmlReopened = openChemDraftPayload(xml.contents);
@@ -90,6 +106,37 @@ function roundTrip(document: ChemDraftDocument) {
   const binaryReopened = openChemDraftPayload(cdxElementToCdxml(decoded));
   return { xml, xmlReopened, binary, decoded, binaryReopened };
 }
+
+const unchangedOch3Cdxml = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">',
+  '<CDXML CreationProgram="ChemDraft" PrintMargins="54 54 54 54">',
+  "  <colortable>",
+  '    <color r="1" g="1" b="1"/>',
+  '    <color r="0" g="0" b="0"/>',
+  '    <color r="1" g="0" b="0"/>',
+  '    <color r="1" g="1" b="0"/>',
+  '    <color r="0" g="1" b="0"/>',
+  '    <color r="0" g="1" b="1"/>',
+  '    <color r="0" g="0" b="1"/>',
+  '    <color r="1" g="0" b="1"/>',
+  "  </colortable>",
+  '  <page id="page_001" BoundingBox="0 0 504 684" WidthPages="1" HeightPages="1" attrib4346="|x|5B32342C32345D">',
+  '    <fragment id="1" BoundingBox="18 18 60 30">',
+  "  ",
+  "  ",
+  '  <n id="4" p="54 24" Element="17"/>',
+  '  <b id="5" B="7" E="4" Order="1"/>',
+  "  ",
+  '<n id="7" p="24 24" NodeType="Nickname" Element="1x"><t><s>OCH3</s></t><fragment id="14"><n id="2" p="24 24" Element="8"/><n id="3" p="34 24" Element="6"/><b id="6" B="2" E="3" Order="1"/>',
+  "      ",
+  "      ",
+  '    <n id="15" NodeType="ExternalConnectionPoint"/><b id="16" B="15" E="2" Order="1"/></fragment></n></fragment>',
+  "  </page>",
+  "</CDXML>",
+  ""
+].join("\n");
+const unchangedOch3CdxBase64 = "VmpDRDAxMDAEAwIBAAAAAAAAAAAAAACAAAAAAAMACwAAAENoZW1EcmFmdAIIEAAAADYAAAA2AAAANgAAADYAR0MDAHh5egADMgAIAP///////wAAAAAAAP//AAAAAP////8AAAAA//8AAAAA/////wAAAAD/////AAD//wGACAAAAAQCEAAAAAAAAAAAAAAArAIAAPgBDwgCAAEAEAgCAAEARkMHAFsyNCwyNF0DgAEAAAAEAhAAAAASAAAAEgAAAB4AAAA8AASABAAAAAACCAAAABgAAAA2AAIEAgARAAAABYAFAAAABAYEAAcAAAAFBgQABAAAAAAGAgABAAAABIAHAAAAAAIIAAAAGAAAABgAAAQCAAQABoAAAAAAAAcQAAEAAAD//wAAAAADAE9DSDMJBxAAAQAAAP//AAAAAAMAT0NIMwAAA4AOAAAABIACAAAAAAIIAAAAGAAAABgAAgQCAAgAAAAEgAMAAAAAAggAAAAYAAAAIgACBAIABgAAAAWABgAAAAQGBAACAAAABQYEAAMAAAAABgIAAQAAAASADwAAAAAEAgAMAAAABYAQAAAABAYEAA8AAAAFBgQAAgAAAAAGAgABAAAAAAAAAAAAAAAAAA==";
 
 describe("CDX unlabelled expandable nodes", () => {
   it.each([
@@ -123,6 +170,17 @@ describe("CDX unlabelled expandable nodes", () => {
     expect(await chemistry(binaryReopened)).toEqual(expected);
   });
 
+  it("leaves an untouched OCH3 abbreviation byte-for-byte unchanged in CDXML and CDX", async () => {
+    const imported = openChemDraftPayload(abbreviationSource("OCH3"));
+    const expected = await chemistry(imported);
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(imported.document!);
+    expect(xml.contents).toBe(unchangedOch3Cdxml);
+    expect(Buffer.from(binary.bytes).toString("base64")).toBe(unchangedOch3CdxBase64);
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe("OCH3");
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
   it("preserves a formal charge inside an abbreviation through both formats", async () => {
     const document = structuredClone(openChemDraftPayload(abbreviationSource("OCH3")).document!);
     moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.formalCharge = -1;
@@ -135,27 +193,94 @@ describe("CDX unlabelled expandable nodes", () => {
 });
 
 describe("abbreviation labels after an inner isotope edit", () => {
-  it("drops the stale OCH3 wrapper label so CDXML and CDX readers use the carbon-13 expansion", async () => {
+  it("writes a stale OCH3 group flat with its carbon-13 graph and a warning in CDXML and CDX", async () => {
     const document = structuredClone(openChemDraftPayload(abbreviationSource("OCH3")).document!);
     moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.isotope = 13;
     const expected = { ...await chemistry({ document }), superatoms: [] };
     expect(expected.atoms).toContainEqual({ element: "C", isotope: 13, formalCharge: 0, labelLiteral: false });
 
-    const { xml, xmlReopened, decoded, binaryReopened } = roundTrip(document);
-    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBeUndefined();
-    expect(ownLabel(abbreviationWrapper(decoded))).toBeUndefined();
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({ code: "cdxml.superatom_not_collapsed" }));
+    }
     expect(await chemistry(xmlReopened)).toEqual(expected);
     expect(await chemistry(binaryReopened)).toEqual(expected);
-    expect((await chemistry(xmlReopened)).superatoms).toEqual([]);
-    expect((await chemistry(binaryReopened)).superatoms).toEqual([]);
   });
 
-  it("leaves an untouched OCH3 abbreviation label and expansion unchanged", async () => {
-    const imported = openChemDraftPayload(abbreviationSource("OCH3"));
+  it("keeps a user-relabelled O13CH3 group labelled in CDXML and CDX", async () => {
+    const document = structuredClone(openChemDraftPayload(abbreviationSource("OCH3")).document!);
+    const molecule = moleculeOf({ document });
+    molecule.atoms.find(atom => atom.element === "C")!.isotope = 13;
+    molecule.superatoms[0]!.label = "O13CH3";
+    const expected = await chemistry({ document });
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe("O13CH3");
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe("O13CH3");
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed")).toBe(false);
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it("writes an OH group flat after its inner hydrogen becomes deuterium", async () => {
+    const source = page(`
+      <n id="8" p="0 0" NodeType="Nickname"><t><s>OH</s></t><fragment id="18">
+        <n id="10" p="0 0" Element="8"/>
+        <n id="11" p="-10 0" NodeType="ExternalConnectionPoint"/><b id="12" B="11" E="10" Order="1"/>
+        <n id="9" p="10 0" Element="1"/><b id="13" B="10" E="9" Order="1"/>
+      </fragment></n>
+      <n id="3" p="30 0" Element="17"/><b id="4" B="8" E="3" Order="1"/>`);
+    const document = structuredClone(openChemDraftPayload(source).document!);
+    const hydrogen = moleculeOf({ document }).atoms.find(atom => atom.element === "H")!;
+    hydrogen.element = "D";
+    delete hydrogen.isotope;
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+    expect(expected.atoms).toContainEqual({ element: "D", isotope: null, formalCharge: 0, labelLiteral: false });
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({ code: "cdxml.superatom_not_collapsed" }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it("writes nested groups flat after an inner carbon-13 edit", async () => {
+    const document = structuredClone(openChemDraftPayload(nestedAbbreviationSource("G", "OCH3")).document!);
+    expect(moleculeOf({ document }).superatoms.map(group => group.label).sort()).toEqual(["G", "OCH3"]);
+    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.isotope = 13;
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({ code: "cdxml.superatom_not_collapsed" }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+});
+
+describe("nested unlabelled CDX expansions", () => {
+  it("excludes the outer connection bond from the inner expansion decision", async () => {
+    const source = nestedAbbreviationSource("OR");
+    const imported = openChemDraftPayload(source);
     const expected = await chemistry(imported);
-    const { xml, xmlReopened, decoded, binaryReopened } = roundTrip(imported.document!);
-    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe("OCH3");
-    expect(ownLabel(abbreviationWrapper(decoded))).toBe("OCH3");
+    expect(expected.superatoms).toEqual(["OR"]);
+
+    const directTree = readCdx(writeCdx(tree(source)));
+    expect(nodes(directTree).filter(node => ownLabel(node) === "*")).toEqual([]);
+    const directReopened = openChemDraftPayload(cdxElementToCdxml(directTree));
+    expect(await chemistry(directReopened)).toEqual(expected);
+
+    const { xmlReopened, binaryReopened } = roundTrip(imported.document!);
     expect(await chemistry(xmlReopened)).toEqual(expected);
     expect(await chemistry(binaryReopened)).toEqual(expected);
   });
@@ -168,14 +293,16 @@ describe("rectangle line widths", () => {
       id, type: "graphic", graphicKind: "rect", x, y: 80, width: 120, height: 80, rotation: 0,
       style: { strokeColor: "#000000", fillColor: "none", strokeWidth }, data: {}
     });
-    const widths = [1.5, 3.2];
+    const widths = [0.8, 3.2];
     document.pages[0]!.objects = widths.map((width, index) => rectangle(`rectangle-${index}`, 40 + index * 180, width));
 
     const { xml, xmlReopened, decoded, binaryReopened } = roundTrip(document);
     for (const [root, precision] of [[tree(xml.contents), 6], [decoded, 4]] as const) {
       const lines = graphics(root).filter(graphic => graphic.attrs.GraphicType === "Rectangle");
-      expect(lines.map(line => Number(line.attrs.LineWidth))).toHaveLength(2);
-      lines.forEach((line, index) => expect(Number(line.attrs.LineWidth)).toBeCloseTo(widths[index]! * 0.75, precision));
+      const writtenWidths = lines.map(line => Number(line.attrs.LineWidth));
+      expect(writtenWidths.every(Number.isFinite)).toBe(true);
+      expect(writtenWidths).toHaveLength(widths.length);
+      writtenWidths.forEach((width, index) => expect(width).toBeCloseTo(widths[index]! * 0.75, precision));
     }
     for (const [reopened, precision] of [[xmlReopened, 6], [binaryReopened, 4]] as const) {
       const rectangles = reopened.document!.pages[0]!.objects.filter((object): object is GraphicObject => object.type === "graphic");
