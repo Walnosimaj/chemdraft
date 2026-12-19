@@ -23,7 +23,7 @@
  *
  * Only Node built-ins. No bash, no zip tool, no Zip64: every size stays below 4 GiB. Paths use `node:path`
  * only. All writes are positional (never rely on the file offset), so behaviour is the same on macOS,
- * Linux and Windows. The weights are streamed in 1 MiB chunks, so at most one chunk is ever in memory.
+ * Linux and Windows. The weights are streamed in 1 MiB chunks (`chunkBytes`, injectable for tests), so at most one chunk is ever in memory.
  *
  * Manifest note: `manifest.json` carries no file list or hashes (see `PackagedPluginProvenanceSchema` in
  * `packages/plugin-api/src/packageManifest.ts`), and `inspectPluginPackage` accepts any extra path inside
@@ -40,6 +40,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   writeFileSync,
   writeSync
 } from "node:fs";
@@ -56,7 +57,8 @@ const CENTRAL_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 const UINT32_MAX = 0xffffffff;
-const CHUNK_BYTES = 1024 * 1024;
+/** Default streaming chunk. Tests pass a smaller `chunkBytes` so a small scale still spans several chunks. */
+export const DEFAULT_CHUNK_BYTES = 1024 * 1024;
 const FLAG_DATA_DESCRIPTOR = 0x0008;
 const FLAG_ENCRYPTED = 0x0001;
 const FLAG_STRONG_ENCRYPTION = 0x0040;
@@ -201,9 +203,10 @@ function centralRecord(entry, localOffset) {
 /**
  * Stream one new entry (`size` uncompressed bytes from `fill`) at `position`, then patch its local header
  * with the CRC and sizes. Returns the finished entry descriptor and the position after its data.
+ * `spec.write(fd, buffer, position)` replaces the positional writer (tests inject failures).
  */
-async function writeStreamedEntry(fd, position, spec) {
-  const { name, size, method, level, fill } = spec;
+export async function writeStreamedEntry(fd, position, spec) {
+  const { name, size, method, level, fill, chunkBytes = DEFAULT_CHUNK_BYTES, write = writeAt } = spec;
   const nameBytes = Buffer.from(name, "utf8");
   const entry = {
     name: nameBytes,
@@ -225,29 +228,53 @@ async function writeStreamedEntry(fd, position, spec) {
   const dataStart = position + header.length;
   let written = 0;
   const sink = (chunk) => {
-    writeAt(fd, chunk, dataStart + written);
+    write(fd, chunk, dataStart + written);
     written += chunk.length;
   };
 
   const deflater = method === 8 ? zlib.createDeflateRaw({ level }) : undefined;
   let finished;
+  let failure;
   if (deflater) {
-    deflater.on("data", sink);
     finished = new Promise((resolveDone, rejectDone) => {
+      const fail = (error) => {
+        failure ??= error;
+        deflater.destroy();
+        rejectDone(error);
+      };
+      // A write error (disk full, bad descriptor) inside the data handler would otherwise be thrown
+      // from an event emitter and escape the promise chain; fail the entry cleanly instead.
+      deflater.on("data", (chunk) => {
+        if (failure) return;
+        try {
+          sink(chunk);
+        } catch (error) {
+          fail(error);
+        }
+      });
       deflater.on("end", resolveDone);
-      deflater.on("error", rejectDone);
+      deflater.on("error", fail);
     });
+    finished.catch(() => {}); // observed below; avoids an unhandled rejection while the loop is still writing
   }
 
-  const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, Math.max(size, 1)));
+  // One buffer is reused for every chunk. zlib may hold a written Buffer by reference until it has
+  // processed it, so the buffer is refilled only after the write callback says zlib is finished with it
+  // (this also paces the loop, so no separate "drain" wait is needed).
+  const chunk = Buffer.alloc(Math.min(chunkBytes, Math.max(size, 1)));
   let crc = 0;
   for (let done = 0, index = 0; done < size; index++) {
+    if (failure) throw failure;
     const view = chunk.subarray(0, Math.min(chunk.length, size - done));
     fill(view, index);
     crc = crc32Update(crc, view);
     if (deflater) {
-      // The deflater copies what it is given, so the chunk can be refilled straight away.
-      if (!deflater.write(view)) await new Promise((resolveDrain) => deflater.once("drain", resolveDrain));
+      // Wait until zlib has consumed this chunk (callback) before the buffer is refilled.
+      await new Promise((resolveWrite, rejectWrite) => {
+        deflater.write(view, (error) => (error ? rejectWrite(error) : resolveWrite()));
+      }).catch((error) => {
+        throw failure ?? error;
+      });
     } else {
       sink(view);
     }
@@ -277,7 +304,7 @@ function sha256File(path) {
   const fd = openSync(path, "r");
   try {
     const hash = createHash("sha256");
-    const chunk = Buffer.alloc(CHUNK_BYTES);
+    const chunk = Buffer.alloc(DEFAULT_CHUNK_BYTES);
     for (;;) {
       const read = readSync(fd, chunk, 0, chunk.length, null);
       if (read === 0) break;
@@ -337,11 +364,12 @@ const zeroFill = (buffer) => void buffer.fill(0);
 /**
  * Build all five packages. Returns one record per package and writes the sidecars and SHA256SUMS.
  *
- * @param {{ base: string, out?: string, scale?: number, log?: (line: string) => void }} options
+ * @param {{ base: string, out?: string, scale?: number, chunkBytes?: number, log?: (line: string) => void }} options
  */
 export async function makeLargePluginPackages(options) {
-  const { base, out, scale = DEFAULT_SCALE, log = () => {} } = options;
+  const { base, out, scale = DEFAULT_SCALE, chunkBytes = DEFAULT_CHUNK_BYTES, log = () => {} } = options;
   if (!Number.isSafeInteger(scale) || scale < 1) throw new Error("--scale must be a positive integer.");
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1) throw new Error("chunkBytes must be a positive integer.");
   if (!base) throw new Error("--base is required.");
   const basePath = resolve(base);
   if (!existsSync(basePath)) throw new Error(`Base package not found: ${basePath}`);
@@ -382,7 +410,8 @@ export async function makeLargePluginPackages(options) {
       size: plan.size,
       method: plan.method,
       level: plan.level,
-      fill: plan.fill
+      fill: plan.fill,
+      chunkBytes
     });
     if (plan.expectBytes !== undefined && bytes !== plan.expectBytes) {
       throw new Error(`${fileName} is ${bytes} bytes, expected exactly ${plan.expectBytes}.`);
@@ -420,33 +449,54 @@ export async function makeLargePluginPackages(options) {
 const USAGE =
   "Usage: node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>]";
 
+/** Bad command-line arguments: exit 2. Everything else that fails at run time exits 1. */
+class UsageError extends Error {}
+
 function parseArgs(argv) {
   const parsed = {};
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
     if (flag === "--base" || flag === "--out" || flag === "--scale") {
       const value = argv[++index];
-      if (value === undefined) throw new Error(`${flag} needs a value.`);
+      if (value === undefined) throw new UsageError(`${flag} needs a value.`);
       parsed[flag.slice(2)] = value;
     } else {
-      throw new Error(`Unknown argument "${flag}".`);
+      throw new UsageError(`Unknown argument "${flag}".`);
     }
   }
   if (parsed.scale !== undefined) {
-    if (!/^[1-9][0-9]*$/.test(parsed.scale)) throw new Error("--scale must be a positive integer.");
+    if (!/^[1-9][0-9]*$/.test(parsed.scale)) throw new UsageError("--scale must be a positive integer.");
     parsed.scale = Number(parsed.scale);
   }
+  if (parsed.base === undefined) throw new UsageError("--base is required.");
   return parsed;
 }
 
-const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+/** True when this file is the script node was started with, also through a symlinked path. */
+export function isMainModule(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  if (argv1 === undefined) return false;
   try {
-    const args = parseArgs(process.argv.slice(2));
-    await makeLargePluginPackages({ ...args, log: (line) => console.log(line) });
+    return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
   } catch (error) {
     console.error(`${basename(process.argv[1])}: ${error instanceof Error ? error.message : String(error)}`);
     console.error(USAGE);
     process.exitCode = 2;
+  }
+  if (args) {
+    try {
+      await makeLargePluginPackages({ ...args, log: (line) => console.log(line) });
+    } catch (error) {
+      console.error(`${basename(process.argv[1])}: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
   }
 }

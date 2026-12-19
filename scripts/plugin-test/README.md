@@ -10,9 +10,21 @@ folder given by `--out`. Without `--out` it creates a new folder under `os.tmpdi
 ## Make the packages
 
 ```bash
-pnpm plugin:package            # builds a small valid package .zip; note its path
-node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>]
+# 1. Build a small valid base package. The plugin folder is a positional argument; the zip lands in
+#    dist/plugin-packages/ at the repository root (override with --out).
+pnpm plugin:package -- examples/plugins/mass-fragment-demo
+#    -> dist/plugin-packages/mass-fragment-demo-0.0.0.zip (+ .zip.sha256)
+
+# 2. Build the large packages from it.
+node scripts/plugin-test/make-large-plugin-packages.mjs --base dist/plugin-packages/mass-fragment-demo-0.0.0.zip [--out <dir>] [--scale <bytes per MiB>]
 ```
+
+`plugin:package` refuses a plugin folder with uncommitted or untracked files (it checks only that folder, via
+`git status`), so commit or clean `examples/plugins/mass-fragment-demo` first. The zip's name is the folder name
+plus the version in its `package.json`.
+
+Exit codes: 0 all packages written, 1 a run-time failure (missing or unreadable base, disk error), 2 bad
+arguments.
 
 The base package's entries are copied unchanged and one extra entry is added:
 
@@ -23,6 +35,12 @@ The base package's entries are copied unchanged and one extra entry is added:
 | `big-limit.zip` | stored, sized so the whole zip is exactly 500 MiB (524,288,000 bytes) | accepted |
 | `big-501.zip` | 501 MiB random, stored | refused: over the package limit |
 | `bomb.zip` | 64 MiB of zeros, deflated | refused: over the 200:1 compression ratio |
+
+Where each refusal shows up: the 200:1 refusal (`bomb.zip`) comes from the TypeScript inspector
+(`inspectPluginPackage`). The desktop app reads the file through its native reader first, so an oversized package
+(`big-501.zip`) is refused there with that reader's message, `Plugin package exceeds the 524288000-byte limit.`,
+not the TypeScript "compressed bytes, exceeding ChemDraft's 524288000-byte package limit" one. Expect the native
+text in the app; the TypeScript text appears only in the tests below.
 
 Each zip gets a `<name>.zip.sha256` sidecar, and `SHA256SUMS` lists them all. The full-size run writes about
 2 GiB; make sure the output folder has room.

@@ -4,9 +4,24 @@
  * messages. Limits are the production limits divided by the same scale (the limits parameter can only
  * tighten the defaults, which is exactly what a smaller scale does).
  */
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomFillSync } from "node:crypto";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { inspectPluginPackage } from "../../apps/desktop/src/plugins/installPluginPackage";
@@ -17,9 +32,18 @@ import {
   type PluginPackageArchiveLimits
 } from "../../apps/desktop/src/plugins/pluginPackageArchive";
 import { createZipFixture } from "../../apps/desktop/src/testSupport/zipFixture";
-import { makeLargePluginPackages, type LargePluginPackageResult } from "./make-large-plugin-packages.mjs";
+import {
+  crc32Update,
+  isMainModule,
+  makeLargePluginPackages,
+  writeStreamedEntry,
+  type LargePluginPackageResult
+} from "./make-large-plugin-packages.mjs";
 
 const SCALE = 1024;
+/** Small enough that every 480 KiB-scale entry spans many chunks (and the 64 KiB bomb several). */
+const CHUNK_BYTES = 16 * 1024;
+const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "make-large-plugin-packages.mjs");
 const MIB = 1024 * 1024;
 /** Production limits with every "MiB" worth `SCALE` bytes instead of 1048576. */
 const SCALED_LIMITS: PluginPackageArchiveLimits = {
@@ -79,7 +103,7 @@ describe("make-large-plugin-packages", () => {
     ]);
     const base = join(dir, "base.zip");
     writeFileSync(base, baseBytes);
-    const built = await makeLargePluginPackages({ base, out: join(dir, "out"), scale: SCALE });
+    const built = await makeLargePluginPackages({ base, out: join(dir, "out"), scale: SCALE, chunkBytes: CHUNK_BYTES });
     results = new Map(built.map((result) => [result.name, result]));
   });
 
@@ -170,6 +194,149 @@ describe("make-large-plugin-packages", () => {
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }
+  });
+
+  it("streams the stored and the deflated weights across several chunks, and inspectPluginPackage reads them back", async () => {
+    for (const name of ["big-480.zip", "big-480-deflate.zip", "bomb.zip"]) {
+      expect(results.get(name)!.entryBytes).toBeGreaterThan(CHUNK_BYTES * 3);
+    }
+    // A deflated, multi-chunk entry whose compressed form also spans more than one chunk.
+    expect(results.get("big-480-deflate.zip")!.entryCompressedBytes).toBeGreaterThan(CHUNK_BYTES * 3);
+    for (const name of ["big-480.zip", "big-480-deflate.zip"]) {
+      const inspection = await inspect(name);
+      const weights = inspection.entries.find((entry) => entry.path === "models/weights.bin")!;
+      expect(weights.bytes.byteLength).toBe(480 * SCALE);
+      // Random data: a zero-filled or repeated-chunk bug would show up as a repeat of the first chunk.
+      const first = Buffer.from(weights.bytes.subarray(0, 64));
+      const second = Buffer.from(weights.bytes.subarray(CHUNK_BYTES, CHUNK_BYTES + 64));
+      expect(first.equals(second)).toBe(false);
+    }
+    // The deflated entry round-trips through its own CRC: inspectPluginPackage verified it; check the record too.
+    const inspection = await inspect("big-480-deflate.zip");
+    expect(inspection.entries.find((entry) => entry.path === "models/weights.bin")?.bytes.byteLength).toBe(480 * SCALE);
+  });
+
+  it("writes local headers that match their central-directory records (name, method, sizes, CRC-32)", () => {
+    for (const result of results.values()) {
+      const zip = new Uint8Array(readFileSync(result.path));
+      const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+      const eocd = zip.byteLength - 22;
+      expect(view.getUint32(eocd, true)).toBe(0x06054b50);
+      const count = view.getUint16(eocd + 10, true);
+      let cursor = view.getUint32(eocd + 16, true);
+      expect(count).toBe(5);
+      for (let index = 0; index < count; index++) {
+        expect(view.getUint32(cursor, true)).toBe(0x02014b50);
+        const method = view.getUint16(cursor + 10, true);
+        const crc = view.getUint32(cursor + 16, true);
+        const compressedSize = view.getUint32(cursor + 20, true);
+        const uncompressedSize = view.getUint32(cursor + 24, true);
+        const nameLength = view.getUint16(cursor + 28, true);
+        const extraLength = view.getUint16(cursor + 30, true);
+        const commentLength = view.getUint16(cursor + 32, true);
+        const name = Buffer.from(zip.subarray(cursor + 46, cursor + 46 + nameLength)).toString("utf8");
+        const local = view.getUint32(cursor + 42, true);
+
+        expect(view.getUint32(local, true), `${result.name} ${name}`).toBe(0x04034b50);
+        expect(view.getUint16(local + 6, true) & 0x0008, "no data descriptor").toBe(0);
+        expect(view.getUint16(local + 8, true), `${name} method`).toBe(method);
+        expect(view.getUint32(local + 14, true) >>> 0, `${name} crc`).toBe(crc);
+        expect(view.getUint32(local + 18, true), `${name} compressed size`).toBe(compressedSize);
+        expect(view.getUint32(local + 22, true), `${name} uncompressed size`).toBe(uncompressedSize);
+        expect(view.getUint16(local + 26, true)).toBe(nameLength);
+        expect(Buffer.from(zip.subarray(local + 30, local + 30 + nameLength)).toString("utf8")).toBe(name);
+
+        // The recorded CRC and sizes are the real ones for the stored data, not just consistent with each other.
+        const dataStart = local + 30 + nameLength + view.getUint16(local + 28, true);
+        const raw = zip.subarray(dataStart, dataStart + compressedSize);
+        const plain = method === 8 ? zlib.inflateRawSync(raw) : raw;
+        expect(plain.byteLength, `${name} real size`).toBe(uncompressedSize);
+        expect(crc32Update(0, plain), `${name} real crc`).toBe(crc);
+        cursor += 46 + nameLength + extraLength + commentLength;
+      }
+    }
+  });
+
+  it("fails an entry cleanly when a write throws inside the deflate data handler", async () => {
+    const path = join(dir, "failing-write.bin");
+    const fd = openSync(path, "w+");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let calls = 0;
+      const boom = new Error("disk full (injected)");
+      const failing = writeStreamedEntry(fd, 0, {
+        name: "models/weights.bin",
+        size: 256 * 1024,
+        method: 8,
+        level: 1,
+        chunkBytes: 8 * 1024,
+        fill: (buffer) => void randomFillSync(buffer),
+        write: () => {
+          calls++;
+          throw boom;
+        }
+      });
+      await expect(failing).rejects.toBe(boom);
+      expect(calls).toBe(1); // no further writes after the first failure
+      await new Promise((done) => setTimeout(done, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      closeSync(fd);
+    }
+  });
+
+  describe("command line", () => {
+    const run = (args: string[], script = SCRIPT) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+
+    it("exits 2 for bad arguments", () => {
+      expect(run([]).status).toBe(2);
+      expect(run(["--bogus"]).status).toBe(2);
+      expect(run(["--base"]).status).toBe(2);
+      expect(run(["--base", join(dir, "base.zip"), "--scale", "0"]).status).toBe(2);
+    });
+
+    it("exits 1 for run-time failures", () => {
+      const missing = run(["--base", join(dir, "does-not-exist.zip"), "--out", join(dir, "cli-missing")]);
+      expect(missing.status).toBe(1);
+      expect(missing.stderr).toMatch(/Base package not found/);
+      const notZip = join(dir, "not-a-zip.zip");
+      writeFileSync(notZip, "this is not a zip file at all, just text");
+      expect(run(["--base", notZip, "--out", join(dir, "cli-notzip")]).status).toBe(1);
+    });
+
+    it("exits 0 and writes the packages", () => {
+      const out = join(dir, "cli-ok");
+      const ok = run(["--base", join(dir, "base.zip"), "--out", out, "--scale", "1024"]);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(readFileSync(join(out, "SHA256SUMS"), "utf8").split("\n").filter(Boolean)).toHaveLength(5);
+    });
+
+    it("runs when started through a symlinked path", () => {
+      const link = join(dir, "linked-make-large.mjs");
+      try {
+        symlinkSync(SCRIPT, link);
+      } catch (error) {
+        // Windows without the symlink privilege (AGENTS.md section 1): nothing to check on this host.
+        if ((error as NodeJS.ErrnoException).code === "EPERM") return;
+        throw error;
+      }
+      const out = join(dir, "cli-linked");
+      const result = run(["--base", join(dir, "base.zip"), "--out", out, "--scale", "1024"], link);
+      expect(result.status, result.stderr).toBe(0);
+      expect(readdirSync(out)).toContain("SHA256SUMS");
+      expect(run(["--bogus"], link).status).toBe(2);
+    });
+
+    it("isMainModule compares real paths", () => {
+      const url = pathToFileURL(SCRIPT).href;
+      expect(isMainModule(SCRIPT, url)).toBe(true);
+      expect(isMainModule(join(dir, "base.zip"), url)).toBe(false);
+      expect(isMainModule(undefined, url)).toBe(false);
+      expect(isMainModule(join(dir, "missing.mjs"), url)).toBe(false);
+    });
   });
 
   // Opt-in:LARGE_PACKAGES_FULL_DIR=<dir made with the default --scale>. Uses the production limits (no injection).
