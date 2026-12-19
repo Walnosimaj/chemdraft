@@ -1384,7 +1384,7 @@ function fitVisiblePage(page: DocumentPage, children: string, warnings: Compatib
     return { page, children, setup };
   }
   if (setup.marginsExceedPage) warnings.push({ code: "cdxml.page_margins_exceed_page", sourceObjectId: page.id,
-    message: `Page ${page.id}: its print margins are larger than the page; the written page was enlarged to hold the content on one page.` });
+    message: `Page ${page.id}: its print margins are larger than the page; it was written as a single page at least as large as its content.` });
   const offset = setup.offset;
   if (offset) visitVisibleCoordinates(content, (x, y) => ({ x: x + offset.x, y: y + offset.y }));
   return {

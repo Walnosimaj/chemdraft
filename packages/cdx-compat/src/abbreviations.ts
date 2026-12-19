@@ -1,5 +1,6 @@
 import { atomicNumberForElementSymbol, ChemDraftSyntheticStylePreset, normalizeAtomIsotope, type MoleculeAtom, type MoleculeObject } from "@chemdraft/chem-core";
-import { schemeSodiumHydroxideAbbreviation } from "@chemdraft/template-library";
+import { nativeAtomLabelReading, nativeStatedLabelCharge, nativeTypedChargedLabel, type NativeAtomLabelReading } from "@chemdraft/layout-engine";
+import { schemeSodiumHydroxideAbbreviation, type AbbreviationDefinition } from "@chemdraft/template-library";
 import type { CompatibilityConversionWarning } from "./index";
 import { cdxElementFromOrderedTree, type CdxElement } from "./cdxBinary";
 import { abbreviationExpansionIssue } from "./abbreviationExpansion";
@@ -182,51 +183,131 @@ function warnNestedFragmentNotWritten(record: SourceAbbreviation, atom: Molecule
 const nativeIsotope = (state: { element: string; isotope?: number | null }): number | undefined =>
   state.element === "D" ? 2 : state.element === "T" ? 3 : state.isotope ?? undefined;
 
-const superscriptNumber = (value: number) => [...String(value)].map(digit => SUPERSCRIPT_DIGITS[Number(digit)]).join("");
+type Superatom = MoleculeObject["superatoms"][number];
 
-function labelShowsIsotope(label: string, atom: MoleculeAtom): boolean {
-  const isotope = nativeIsotope(atom);
-  if (isotope === undefined) return true;
-  const hydrogen = atom.element === "D" || atom.element === "T" || atom.element === "H";
-  const symbol = hydrogen ? "H" : atom.element;
-  if (label.includes(`${isotope}${symbol}`) || label.includes(`${superscriptNumber(isotope)}${symbol}`)) return true;
-  return hydrogen && ((isotope === 2 && label.includes("D")) || (isotope === 3 && label.includes("T")));
+/** An isotope as a comparable key: hydrogen's D and T are hydrogen of mass 2 and 3. */
+const isotopeKey = (element: string, mass: number) => `${["D", "T"].includes(element) ? "H" : element}:${mass}`;
+const isHydrogen = (element: string) => element === "H" || element === "D" || element === "T";
+
+/** What a group label says, read by layout-engine's label grammar alone. */
+interface LabelReading {
+  /** Heavy atoms the label spells, by element; hydrogen and its isotopes are not counted. */
+  heavy: Map<string, number>;
+  /** Isotopes the label shows (`isotopeKey`). The grammar shows only D and T, never a mass number. */
+  isotopes: Set<string>;
+  /** The charge the label states; 0 when it writes none. */
+  charge: number;
 }
 
-function labelCharge(label: string): number | undefined {
-  const characters = Array.from(label.trim());
-  const plain = characters.map(character => ({
-    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
-    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
-    "⁺": "+", "⁻": "-", "−": "-"
-  } as Record<string, string>)[character] ?? character).join("");
-  const signFirst = /([+-])(\d+)$/.exec(plain);
-  if (signFirst) return (signFirst[1] === "-" ? -1 : 1) * Number(signFirst[2]);
-  if (!/[+-]$/.test(plain)) return 0;
-  if (/[+-]{2}$/.test(plain)) return undefined;
-  const digitFirst = /(\d+)([+-])$/.exec(plain);
-  if (!digitFirst) return plain.endsWith("-") ? -1 : 1;
-  const sign = digitFirst[2] === "-" ? -1 : 1;
-  const magnitude = Number(digitFirst[1]);
-  const originalDigits = characters.slice(-digitFirst[1].length - 1, -1);
-  if (originalDigits.every(character => SUPERSCRIPT_DIGITS.includes(character))) return sign * magnitude;
-  const body = plain.slice(0, digitFirst.index);
-  // A count after a multi-atom label is not a charge magnitude: CO2- and NH4+ show only the sign.
-  // Consecutive counts are different: SO42- has four oxygens and charge -2. A lone element has no count.
-  const loneElement = /^(?:\d+)?(?:[A-Z][a-z]?|D|T)$/.test(body);
-  if (loneElement) return sign * magnitude;
-  return sign * (digitFirst[1].length > 1 ? Number(digitFirst[1].at(-1)) : 1);
+function readingComposition(reading: NativeAtomLabelReading): Pick<LabelReading, "heavy" | "isotopes"> | undefined {
+  const heavy = new Map<string, number>();
+  const add = (element: string, count = 1) => {
+    if (!isHydrogen(element)) heavy.set(element, (heavy.get(element) ?? 0) + count);
+  };
+  const addGroup = (definition: AbbreviationDefinition) => definition.atoms.forEach(atom => add(atom.element));
+  switch (reading.kind) {
+    case "element":
+    case "spelled":
+      add(reading.element);
+      return { heavy, isotopes: new Set() };
+    case "heavy-hydrogen":
+      return { heavy, isotopes: new Set([isotopeKey(reading.element, reading.element === "D" ? 2 : 3)]) };
+    case "group":
+      if (reading.group.kind === "abbreviation") addGroup(reading.group.definition);
+      else {
+        add(reading.group.head);
+        reading.group.substituents.forEach(addGroup);
+      }
+      return { heavy, isotopes: new Set() };
+    case "formula":
+      reading.counts.forEach((count, element) => add(element, count));
+      return { heavy, isotopes: new Set() };
+    default:
+      return undefined;
+  }
 }
 
-function abbreviationLabelIssue(group: MoleculeObject["superatoms"][number],
-  atomsById: ReadonlyMap<string, MoleculeAtom>): "isotope" | "charge" | undefined {
-  const atoms = group.atomIds?.flatMap(id => {
+/**
+ * A group label as the grammar reads it, or undefined when the grammar cannot read it. Text with
+ * a charge is split by the grammar's own readers: `nativeTypedChargedLabel` ("NH3+", "Zn2+"), then
+ * `nativeStatedLabelCharge`, which states a lone sign that ends the label ("OMe-", "Me⁻"), so the
+ * text before that last character is what is read.
+ */
+function readGroupLabel(label: string): LabelReading | undefined {
+  const context = { bonded: true } as const;
+  const plain = readingComposition(nativeAtomLabelReading(label, context));
+  if (plain) return { ...plain, charge: 0 };
+  const typed = nativeTypedChargedLabel(label.trim());
+  const typedComposition = typed && readingComposition(typed.reading);
+  if (typed && typedComposition) return { ...typedComposition, charge: typed.charge };
+  const stated = nativeStatedLabelCharge(label);
+  if (stated === undefined) return undefined;
+  const body = readingComposition(nativeAtomLabelReading(label.trim().slice(0, -1), context));
+  return body && { ...body, charge: stated };
+}
+
+function groupAtoms(group: Superatom, atomsById: ReadonlyMap<string, MoleculeAtom>): MoleculeAtom[] {
+  return group.atomIds?.flatMap(id => {
     const atom = atomsById.get(id);
     return atom ? [atom] : [];
   }) ?? [];
-  if (atoms.some(atom => !labelShowsIsotope(group.label, atom))) return "isotope";
+}
+
+/**
+ * What a readable label can't carry about its group's live atoms (rules 2 and 3), or undefined.
+ * `readable` is false when the grammar cannot read the label, or reads atoms the group does not
+ * hold ("O13CH3" reads as thirteen oxygens): such a label is kept as written, never judged.
+ */
+function readableLabelIssue(group: Superatom, atoms: readonly MoleculeAtom[]):
+  { readable: false } | { readable: true; issue?: "isotope" | "charge" } {
+  const reading = readGroupLabel(group.label);
+  if (!reading) return { readable: false };
+  const heavy = new Map<string, number>();
+  for (const atom of atoms) if (!isHydrogen(atom.element)) heavy.set(atom.element, (heavy.get(atom.element) ?? 0) + 1);
+  if (heavy.size !== reading.heavy.size || [...heavy].some(([element, count]) => reading.heavy.get(element) !== count)) {
+    return { readable: false };
+  }
+  const inner = new Set(atoms.flatMap(atom => {
+    const mass = nativeIsotope(atom);
+    return mass === undefined ? [] : [isotopeKey(atom.element, mass)];
+  }));
+  if ([...inner].some(key => !reading.isotopes.has(key)) || [...reading.isotopes].some(key => !inner.has(key))) {
+    return { readable: true, issue: "isotope" };
+  }
   const netCharge = atoms.reduce((sum, atom) => sum + atom.formalCharge, 0);
-  return labelCharge(group.label) === netCharge ? undefined : "charge";
+  return { readable: true, issue: netCharge === reading.charge ? undefined : "charge" };
+}
+
+/**
+ * Rule 4: an imported group still showing its imported label, whose inner isotopes or net charge
+ * were edited since import. Its label described the source atoms, not the live ones.
+ */
+function sourceEditIssue(source: SourceAbbreviation | undefined, group: Superatom, molecule: MoleculeObject,
+  sources: readonly SourceAbbreviation[], atomsById: ReadonlyMap<string, MoleculeAtom>): "isotope" | "charge" | undefined {
+  if (!source || abbreviationLabel(source.source) !== group.label) return undefined;
+  const members = new Set(group.atomIds);
+  let chargeChange = 0;
+  let isotopeChanged = false;
+  for (const record of sources) {
+    if (record === source || record.expanded || record.atomIds.length !== 1 || !members.has(record.atomIds[0])) continue;
+    const atom = atomsById.get(record.atomIds[0]);
+    if (!atom) continue;
+    const original = record.nativeState ?? legacyNativeState(record.source, atom, molecule);
+    if (nativeIsotope(atom) !== nativeIsotope(original)) isotopeChanged = true;
+    chargeChange += atom.formalCharge - original.formalCharge;
+  }
+  return isotopeChanged ? "isotope" : chargeChange !== 0 ? "charge" : undefined;
+}
+
+/**
+ * Why a group must be written as its live atoms because its label can't carry them, or undefined.
+ * A label the grammar reads is judged against the live atoms; one it cannot read is kept as
+ * written, unless it is the imported label over imported atoms that were edited since.
+ */
+function abbreviationLabelIssue(group: Superatom, source: SourceAbbreviation | undefined, molecule: MoleculeObject,
+  sources: readonly SourceAbbreviation[], atomsById: ReadonlyMap<string, MoleculeAtom>): "isotope" | "charge" | undefined {
+  const judged = readableLabelIssue(group, groupAtoms(group, atomsById));
+  return judged.readable ? judged.issue : sourceEditIssue(source, group, molecule, sources, atomsById);
 }
 
 function mergeSourceAtom(copy: CdxElement, generated: CdxElement, atom: MoleculeAtom,
@@ -453,7 +534,7 @@ export function restoreCdxmlAbbreviations(
     if (nodes.some(([, ids]) => [...ids].some(id => !members.has(id)))) {
       warn(group.label, "it overlaps another abbreviation without containing it."); continue;
     }
-    const labelIssue = abbreviationLabelIssue(group, atomsById);
+    const labelIssue = abbreviationLabelIssue(group, source, molecule, sources, atomsById);
     if (labelIssue) {
       warn(group.label, `its label can't carry the ${labelIssue}.`); continue;
     }

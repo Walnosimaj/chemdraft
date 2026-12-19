@@ -247,7 +247,9 @@ describe("native abbreviation label chemistry", () => {
     expect(await chemistry(binaryReopened)).toEqual(expected);
   });
 
-  it.each(["O13CH3", "O¹³CH3"])("keeps a native %s label that shows its inner carbon-13", async label => {
+  // The grammar reports no mass numbers: "O13CH3" reads as thirteen oxygens, which the group does not
+  // hold, so the label is kept as written and never judged.
+  it.each(["O13CH3", "O¹³CH3"])("keeps a native %s label the grammar cannot match to its atoms, unflagged", async label => {
     const document = nativeAbbreviationDocument(label);
     moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.isotope = 13;
     const expected = await chemistry({ document });
@@ -281,10 +283,10 @@ describe("native abbreviation label chemistry", () => {
   });
 
   it.each([
-    ["OCH3+", 1], ["OCH3+2", 2], ["OCH32+", 2], ["OCH3²⁺", 2]
-  ])("keeps a native %s label that shows the group's net charge", async (label, charge) => {
+    ["OCH3+", "C", 1], ["OMe-", "O", -1]
+  ])("keeps a native %s label that states the group's net charge", async (label, element, charge) => {
     const document = nativeAbbreviationDocument(label);
-    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.formalCharge = charge;
+    moleculeOf({ document }).atoms.find(atom => atom.element === element)!.formalCharge = charge;
     const { xml, binary, decoded } = roundTrip(document);
     expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe(label);
     expect(ownLabel(abbreviationWrapper(decoded))).toBe(label);
@@ -413,6 +415,124 @@ describe("abbreviation labels after an inner isotope edit", () => {
   });
 });
 
+function importedGroupSource(runs: string, inner: string): string {
+  return page(`
+    <n id="8" p="0 0" NodeType="Nickname" Element="1x"><t>${runs}</t><fragment id="18">
+      ${inner}
+      <n id="11" p="-10 0" NodeType="ExternalConnectionPoint"/><b id="12" B="11" E="10" Order="1"/>
+    </fragment></n>
+    <n id="3" p="30 0" Element="17"/><b id="4" B="8" E="3" Order="1"/>`);
+}
+
+function withoutIds(node: CdxElement): CdxElement {
+  const { id: _id, ...attrs } = node.attrs;
+  return { ...node, attrs, kids: node.kids.map(withoutIds) };
+}
+
+const labelRuns = (node: CdxElement) => withoutIds(node.kids.find(kid => kid.name === "t")!);
+const hasNoCollapseWarning = (exported: { warnings: readonly { code: string }[] }) =>
+  !exported.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed");
+
+const carbon13Methoxy = '<n id="10" p="0 0" Element="8"/><n id="9" p="10 0" Element="6" Isotope="13"/><b id="13" B="10" E="9" Order="1"/>';
+const trideuteriomethoxy = `<n id="10" p="0 0" Element="8"/><n id="9" p="10 0" Element="6"/><b id="13" B="10" E="9" Order="1"/>
+  ${[20, 21, 22].map((id, index) => `<n id="${id}" p="${15 + index} 5" Element="1" Isotope="2"/><b id="${id + 10}" B="9" E="${id}" Order="1"/>`).join("")}`;
+
+describe("abbreviation labels the grammar cannot read, or reads as their atoms", () => {
+  const untouched: Record<string, { runs: string; inner: string }> = {
+    // Diazonium: the label "N2+" is N, a subscript count and a raised sign over N+≡N, net +1. The
+    // grammar reads "N2+" as one N with +2, which the group's two nitrogens do not match.
+    diazonium: {
+      runs: '<s>N</s><s face="32">2</s><s face="64">+</s>',
+      inner: '<n id="10" p="0 0" Element="7" Charge="1"/><n id="9" p="10 0" Element="7"/><b id="13" B="10" E="9" Order="3"/>'
+    },
+    "PEG-2": {
+      runs: "<s>PEG-2</s>",
+      inner: '<n id="10" p="0 0" Element="8"/><n id="9" p="10 0" Element="6"/><n id="19" p="20 0" Element="6"/><b id="13" B="10" E="9" Order="1"/><b id="14" B="9" E="19" Order="1"/>'
+    },
+    "CO2 with an en dash": {
+      runs: "<s>CO2–</s>",
+      inner: '<n id="10" p="0 0" Element="6"/><n id="9" p="10 0" Element="8"/><n id="19" p="10 10" Element="8" Charge="-1"/><b id="13" B="10" E="9" Order="2"/><b id="14" B="10" E="19" Order="1"/>'
+    },
+    TMS: {
+      runs: "<s>TMS</s>",
+      inner: '<n id="10" p="0 0" Element="14"/><n id="9" p="10 0" Element="6"/><n id="19" p="0 10" Element="6"/><n id="29" p="0 -10" Element="6"/><b id="13" B="10" E="9" Order="1"/><b id="14" B="10" E="19" Order="1"/><b id="15" B="10" E="29" Order="1"/>'
+    },
+    C2H5: {
+      runs: "<s>C2H5</s>",
+      inner: '<n id="10" p="0 0" Element="6"/><n id="9" p="10 0" Element="6"/><b id="13" B="10" E="9" Order="1"/>'
+    },
+    O13CH3: { runs: "<s>O13CH3</s>", inner: carbon13Methoxy },
+    OCD3: { runs: "<s>OCD3</s>", inner: trideuteriomethoxy }
+  };
+
+  it.each(Object.keys(untouched))("keeps an untouched imported %s label and its runs exactly, unflagged, in CDXML and CDX", async name => {
+    const { runs, inner } = untouched[name]!;
+    const source = importedGroupSource(runs, inner);
+    const sourceWrapper = abbreviationWrapper(tree(source));
+    const imported = openChemDraftPayload(source);
+    const expected = await chemistry(imported);
+    expect(expected.superatoms).toHaveLength(1);
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(imported.document!);
+    for (const exported of [xml, binary]) expect(hasNoCollapseWarning(exported)).toBe(true);
+    const written = abbreviationWrapper(tree(xml.contents));
+    expect(labelRuns(written)).toEqual(labelRuns(sourceWrapper));
+    expect(written.attrs.NodeType).toBe("Nickname");
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe(ownLabel(sourceWrapper));
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it.each([
+    ["O13CH3", carbon13Methoxy, (molecule: MoleculeObject) => {
+      const carbon = molecule.atoms.find(atom => atom.element === "C")!;
+      expect(carbon.isotope).toBe(13);
+      delete carbon.isotope;
+    }],
+    ["OCD3", trideuteriomethoxy, (molecule: MoleculeObject) => {
+      const deuterium = molecule.atoms.filter(atom => atom.element === "D" || (atom.element === "H" && atom.isotope === 2));
+      expect(deuterium).toHaveLength(3);
+      for (const atom of deuterium) {
+        atom.element = "H";
+        delete atom.isotope;
+      }
+    }]
+  ] as const)("writes an imported %s group flat once its isotopes are cleared, though the grammar cannot read the label", async (label, inner, edit) => {
+    const document = structuredClone(openChemDraftPayload(importedGroupSource(`<s>${label}</s>`, inner)).document!);
+    edit(moleculeOf({ document }));
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+    expect(expected.atoms.every(atom => atom.isotope === null && atom.element !== "D")).toBe(true);
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining(`Abbreviation "${label}" is written as its live expanded atoms: its label can't carry the isotope.`)
+      }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it("writes a native D group flat when its atom is ordinary hydrogen, which the label does not show", async () => {
+    const document = nativeAbbreviationDocument("D", { atoms: [["H", 0]], bonds: [] });
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining('Abbreviation "D" is written as its live expanded atoms: its label can\'t carry the isotope.')
+      }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+});
+
 describe("nested unlabelled CDX expansions", () => {
   it("excludes the outer connection bond from the inner expansion decision", async () => {
     const source = nestedAbbreviationSource("OR");
@@ -486,7 +606,7 @@ describe("margin-clipped page fitting", () => {
     expect(box[3]).toBeGreaterThanOrEqual(bounds.bottom);
   });
 
-  it("warns and enlarges an ordinary page whose print margins exceed its size", () => {
+  it("warns and writes one page at least as large as its content when its print margins exceed its size", () => {
     const fitted = fitPageSetup(page, bounds, false);
     expect(fitted.unrepresentable).toBeUndefined();
     expect(fitted.marginsExceedPage).toBe(true);
@@ -498,7 +618,7 @@ describe("margin-clipped page fitting", () => {
     expect(exported.warnings).toContainEqual(expect.objectContaining({
       code: "cdxml.page_margins_exceed_page",
       sourceObjectId: page.id,
-      message: expect.stringContaining(`Page ${page.id}: its print margins are larger than the page`)
+      message: `Page ${page.id}: its print margins are larger than the page; it was written as a single page at least as large as its content.`
     }));
     expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_fit_unrepresentable");
     const writtenPage = tree(exported.contents).kids.find(kid => kid.name === "page")!;
