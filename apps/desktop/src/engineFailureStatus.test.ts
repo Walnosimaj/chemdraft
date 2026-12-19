@@ -6,6 +6,7 @@ import {
   RdkitEngineRestartingError,
   RdkitEngineRetiredError,
   RdkitEngineUnavailableError,
+  RdkitStackOverflowRefusedError,
   RdkitStructureTooLargeError,
   isRdkitEngineError
 } from "@chemdraft/rdkit-adapter";
@@ -58,6 +59,16 @@ describe("engineFailureSentence", () => {
     expect(engineFailureSentence(refusal)).toBe(refusal.message);
     expect(isEngineFailure(refusal)).toBe(true);
     expect(isTransientEngineFailure(refusal)).toBe(false);
+  });
+
+  it("shows a remembered stack-overflow refusal's own plain sentence, which claims no restart and is not transient", () => {
+    // The only stack-overflow error an analysis rejects with apart from the guard's own failure (the
+    // skipped-call refusal stays inside the adapter's run).
+    const refused = new RdkitStackOverflowRefusedError();
+    expect(errorStatusText(refused)).toBe(refused.message);
+    expect(refused.message).not.toMatch(/restart/i);
+    expect(isEngineStateError(refused)).toBe(false);
+    expect(isTransientEngineFailure(refused)).toBe(false);
   });
 
   it("never passes raw engine wording through", () => {
