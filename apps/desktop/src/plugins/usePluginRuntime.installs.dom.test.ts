@@ -856,7 +856,8 @@ describe("usePluginRuntime installed catalog readiness", () => {
         actual.installPluginPackage({ ...options, origin, createWorker: () => fakeWorker(workerApiVersion) }));
       hookMocks.uninstallPlugin.mockImplementation(actual.uninstallPlugin);
 
-      const replacement = await packageInspection("^0.1.0");
+      // Package buffers are released after each install or refusal, so every pick gets a fresh inspection.
+      let nextPick: Awaited<ReturnType<typeof packageInspection>> | undefined;
       let view: PluginRuntimeView | undefined;
       function Probe() {
         view = usePluginRuntime({
@@ -868,7 +869,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
           bundledPlugins: view.bundledPlugins,
           installedPlugins: view.installedPlugins,
           installedPluginCatalogReady: view.installedPluginCatalogReady,
-          onPickPackage: async () => ({ inspection: replacement, sourcePath: "newer-api-3.0.0.zip", checksumVerified: true }),
+          onPickPackage: async () => ({ inspection: nextPick!, sourcePath: "newer-api-3.0.0.zip", checksumVerified: true }),
           onInstallPackage: view.installPackage,
           onUninstallPlugin: view.uninstallInstalledPlugin,
           onClose: () => {}
@@ -904,6 +905,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       // Installing the same id is still refused while the record exists, and says where to go.
       workerApiVersion = "^0.1.0";
       const button = (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+      nextPick = await packageInspection("^0.1.0");
       await act(async () => button("add-plugin-package")!.click());
       await act(async () => button("confirm-install-package")!.click());
       expect(document.querySelector(".plugin-manager-error")?.textContent).toContain(
@@ -921,6 +923,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       expect([...fs.files.keys()].some((key) => key.includes("installed-plugins/packages/"))).toBe(false);
       expect(document.querySelector(".plugin-manager-error")).toBeNull();
 
+      nextPick = await packageInspection("^0.1.0");
       if (!button("confirm-install-package")) await act(async () => button("add-plugin-package")!.click());
       await act(async () => button("confirm-install-package")!.click());
       expect(document.querySelector(".plugin-manager-error")).toBeNull();
