@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Build large plugin-package test fixtures for hands-on testing of the 500 MiB package limits.
+ * Build large plugin-package test fixtures for hands-on testing of the package size limit (200 MiB by default).
  *
- *   node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>]
+ *   node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>] [--limit-mib <MiB>]
  *
  * Writes only into `--out`. When `--out` is omitted a new folder is created under `os.tmpdir()` and its
  * path is printed. Never imported by the app or any bundle.
@@ -10,16 +10,18 @@
  * `--base` is a package built by `pnpm plugin:package`. Its entries are copied unchanged (same
  * compression method, same compressed bytes) into each output, and one extra entry is added:
  *
- *   big-480.zip          models/weights.bin  480 MiB random, stored
- *   big-480-deflate.zip  models/weights.bin  480 MiB random, deflated (level 1)
- *   big-limit.zip        models/weights.bin  stored, sized so the whole .zip is exactly 500 MiB (524,288,000 bytes)
- *   big-501.zip          models/weights.bin  501 MiB random, stored (zip is over the package limit)
- *   bomb.zip             models/zeros.bin    64 MiB of zeros, deflated (level 9), far over 200:1
+ * Every size derives from one limit, `--limit-mib` (default 200, the package limit ChemDraft enforces):
+ *
+ *   big-near.zip          models/weights.bin  (limit - 10) MiB random, stored
+ *   big-near-deflate.zip  models/weights.bin  (limit - 10) MiB random, deflated (level 1)
+ *   big-limit.zip         models/weights.bin  stored, sized so the whole .zip is exactly the limit (200 MiB = 209,715,200 bytes)
+ *   big-over.zip          models/weights.bin  (limit + 1) MiB random, stored (zip is over the package limit)
+ *   bomb.zip              models/zeros.bin    64 MiB of zeros, deflated (level 9), far over 200:1
  *
  * Each zip gets `<name>.zip.sha256` (`<lowercase hex>  <name>.zip\n`) and a `SHA256SUMS` lists them all.
  *
  * `--scale` is the number of bytes in a "MiB" (default 1048576). `--scale 1024` shrinks every size 1024x
- * (and big-limit's 500 MiB target the same way) so a run takes seconds.
+ * (the limit the same way) so a run takes seconds. `--limit-mib` changes the one limit everything derives from.
  *
  * Only Node built-ins. No bash, no zip tool, no Zip64: every size stays below 4 GiB. Paths use `node:path`
  * only. All writes are positional (never rely on the file offset), so behaviour is the same on macOS,
@@ -50,7 +52,12 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 export const DEFAULT_SCALE = 1024 * 1024;
-export const PACKAGE_LIMIT_MIB = 500;
+/** The package limit ChemDraft enforces (`maxCompressedBytes`), in MiB. Every package size derives from it. */
+export const DEFAULT_LIMIT_MIB = 200;
+/** big-near is this many MiB of weights under the limit. */
+export const NEAR_MARGIN_MIB = 10;
+/** big-over is this many MiB of weights over the limit. */
+export const OVER_MARGIN_MIB = 1;
 
 const LOCAL_SIG = 0x04034b50;
 const CENTRAL_SIG = 0x02014b50;
@@ -364,11 +371,21 @@ const zeroFill = (buffer) => void buffer.fill(0);
 /**
  * Build all five packages. Returns one record per package and writes the sidecars and SHA256SUMS.
  *
- * @param {{ base: string, out?: string, scale?: number, chunkBytes?: number, log?: (line: string) => void }} options
+ * @param {{ base: string, out?: string, scale?: number, limitMib?: number, chunkBytes?: number, log?: (line: string) => void }} options
  */
 export async function makeLargePluginPackages(options) {
-  const { base, out, scale = DEFAULT_SCALE, chunkBytes = DEFAULT_CHUNK_BYTES, log = () => {} } = options;
+  const {
+    base,
+    out,
+    scale = DEFAULT_SCALE,
+    limitMib = DEFAULT_LIMIT_MIB,
+    chunkBytes = DEFAULT_CHUNK_BYTES,
+    log = () => {}
+  } = options;
   if (!Number.isSafeInteger(scale) || scale < 1) throw new Error("--scale must be a positive integer.");
+  if (!Number.isSafeInteger(limitMib) || limitMib <= NEAR_MARGIN_MIB) {
+    throw new Error(`--limit-mib must be a whole number above ${NEAR_MARGIN_MIB}.`);
+  }
   if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1) throw new Error("chunkBytes must be a positive integer.");
   if (!base) throw new Error("--base is required.");
   const basePath = resolve(base);
@@ -387,16 +404,23 @@ export async function makeLargePluginPackages(options) {
   }
 
   const mib = (count) => count * scale;
-  const limitTarget = mib(PACKAGE_LIMIT_MIB);
+  const limitTarget = mib(limitMib);
   const limitWeights = limitTarget - archiveSize(baseEntries, "models/weights.bin", 0);
   if (limitWeights <= 0) {
     throw new Error(`The base package is too large for --scale ${scale}: it alone exceeds ${limitTarget} bytes.`);
   }
   const plans = [
-    { name: "big-480", entry: "models/weights.bin", size: mib(480), method: 0, fill: randomFill, expectBytes: undefined },
-    { name: "big-480-deflate", entry: "models/weights.bin", size: mib(480), method: 8, level: 1, fill: randomFill },
+    { name: "big-near", entry: "models/weights.bin", size: mib(limitMib - NEAR_MARGIN_MIB), method: 0, fill: randomFill },
+    {
+      name: "big-near-deflate",
+      entry: "models/weights.bin",
+      size: mib(limitMib - NEAR_MARGIN_MIB),
+      method: 8,
+      level: 1,
+      fill: randomFill
+    },
     { name: "big-limit", entry: "models/weights.bin", size: limitWeights, method: 0, fill: randomFill, expectBytes: limitTarget },
-    { name: "big-501", entry: "models/weights.bin", size: mib(501), method: 0, fill: randomFill },
+    { name: "big-over", entry: "models/weights.bin", size: mib(limitMib + OVER_MARGIN_MIB), method: 0, fill: randomFill },
     { name: "bomb", entry: "models/zeros.bin", size: mib(64), method: 8, level: 9, fill: zeroFill }
   ];
 
@@ -438,7 +462,7 @@ export async function makeLargePluginPackages(options) {
   }
   writeFileSync(join(outDir, "SHA256SUMS"), sums.join(""));
   log(`Wrote ${results.length} packages, their .zip.sha256 sidecars and SHA256SUMS to ${outDir}`);
-  log(`Limit for this scale: ${limitTarget} bytes per package (${PACKAGE_LIMIT_MIB} x ${scale}).`);
+  log(`Limit for this run: ${limitTarget} bytes per package (${limitMib} x ${scale}).`);
   return results;
 }
 
@@ -447,7 +471,7 @@ export async function makeLargePluginPackages(options) {
 // ---------------------------------------------------------------------------------------------
 
 const USAGE =
-  "Usage: node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>]";
+  "Usage: node scripts/plugin-test/make-large-plugin-packages.mjs --base <package.zip from pnpm plugin:package> [--out <dir>] [--scale <bytes per MiB>] [--limit-mib <MiB>]";
 
 /** Bad command-line arguments: exit 2. Everything else that fails at run time exits 1. */
 class UsageError extends Error {}
@@ -456,10 +480,10 @@ function parseArgs(argv) {
   const parsed = {};
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
-    if (flag === "--base" || flag === "--out" || flag === "--scale") {
+    if (flag === "--base" || flag === "--out" || flag === "--scale" || flag === "--limit-mib") {
       const value = argv[++index];
       if (value === undefined) throw new UsageError(`${flag} needs a value.`);
-      parsed[flag.slice(2)] = value;
+      parsed[flag === "--limit-mib" ? "limitMib" : flag.slice(2)] = value;
     } else {
       throw new UsageError(`Unknown argument "${flag}".`);
     }
@@ -467,6 +491,12 @@ function parseArgs(argv) {
   if (parsed.scale !== undefined) {
     if (!/^[1-9][0-9]*$/.test(parsed.scale)) throw new UsageError("--scale must be a positive integer.");
     parsed.scale = Number(parsed.scale);
+  }
+  if (parsed.limitMib !== undefined) {
+    if (!/^[1-9][0-9]*$/.test(parsed.limitMib) || Number(parsed.limitMib) <= NEAR_MARGIN_MIB) {
+      throw new UsageError(`--limit-mib must be a whole number above ${NEAR_MARGIN_MIB}.`);
+    }
+    parsed.limitMib = Number(parsed.limitMib);
   }
   if (parsed.base === undefined) throw new UsageError("--base is required.");
   return parsed;

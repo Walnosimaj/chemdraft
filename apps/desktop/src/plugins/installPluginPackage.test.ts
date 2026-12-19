@@ -40,6 +40,7 @@ import {
   MAX_PLUGIN_MANIFEST_BYTES,
   PluginInstallError,
   PluginInstallErrorCodes,
+  discardPluginPackageInspection,
   inspectPluginPackage,
   installPluginPackage,
   isCommittedUninstallError,
@@ -2262,5 +2263,150 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
     expect(raw).toBeDefined();
     expect(raw).not.toContain("disabled");
     expect(JSON.parse(raw!).plugins[0]).toMatchObject({ id: PLUGIN_ID, version: "2.0.1" });
+  });
+});
+
+describe("releasing a package's buffers", () => {
+  const hasTransfer = typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
+  const originalTransfer = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer");
+
+  afterEach(() => {
+    if (originalTransfer) Object.defineProperty(ArrayBuffer.prototype, "transfer", originalTransfer);
+    else delete (ArrayBuffer.prototype as { transfer?: unknown }).transfer;
+    vi.restoreAllMocks();
+  });
+
+  async function inspected(zip?: Uint8Array) {
+    const bytes = zip ?? (await createPackage());
+    return inspectPluginPackage({ zipBytes: bytes, sidecar: await sidecarFor(bytes) });
+  }
+
+  const totalBytes = (inspection: Awaited<ReturnType<typeof inspected>>): number =>
+    inspection.entries.reduce((sum, entry) => sum + entry.bytes.byteLength, 0);
+
+  it.skipIf(!hasTransfer)("empties every unpacked file once an install succeeds, after staging them intact", async () => {
+    const fs = new MemoryStagingFs();
+    const inspection = await inspected();
+    expect(totalBytes(inspection)).toBeGreaterThan(0);
+    await installPluginPackage({
+      runtime: createRuntime(),
+      fs,
+      inspection,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    expect(totalBytes(inspection)).toBe(0);
+    expect(inspection.entries.every((entry) => entry.bytes.buffer.byteLength === 0)).toBe(true);
+    // What was staged is what was in the package, not the emptied buffers.
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/entry.js`)).toBe("export const entry = true;");
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/LICENSE`)).toBe("Not finalized.");
+    // The number shown in the review survives.
+    expect(inspection.unpackedBytes).toBeGreaterThan(0);
+  });
+
+  it.skipIf(!hasTransfer)("empties the files when the install is refused or fails", async () => {
+    const fs = new MemoryStagingFs();
+    const runtime = createRuntime();
+    await installFixture({ fs, runtime });
+
+    const duplicate = await inspected();
+    await expect(
+      installPluginPackage({ runtime, fs, inspection: duplicate, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.DuplicateId });
+    expect(totalBytes(duplicate)).toBe(0);
+
+    const failing = await inspected();
+    const otherRuntime = createRuntime();
+    await expect(
+      installPluginPackage({
+        runtime: otherRuntime,
+        fs: new MemoryStagingFs(),
+        inspection: failing,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker({ protocolVersion: 99 }).handle
+      })
+    ).rejects.toThrow(/protocol/i);
+    expect(totalBytes(failing)).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("refuses to install a package whose files were already released, and stages nothing", async () => {
+    const fs = new MemoryStagingFs();
+    const inspection = await inspected();
+    discardPluginPackageInspection(inspection);
+    discardPluginPackageInspection(inspection); // idempotent
+    discardPluginPackageInspection(undefined);
+    await expect(
+      installPluginPackage({ runtime: createRuntime(), fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.Unsupported, message: expect.stringContaining("Choose the package again") });
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+  });
+
+  it.skipIf(!hasTransfer)("empties the unpacked files when the review refuses the package", async () => {
+    const transfer = vi.spyOn(ArrayBuffer.prototype as unknown as { transfer: () => ArrayBuffer }, "transfer");
+    // No manifest.json: refused after every other file was unpacked (entry.js, worker.js, LICENSE).
+    const zip = await createPackage({ omitManifest: true });
+    await expect(inspected(zip)).rejects.toMatchObject({ code: PluginInstallErrorCodes.ManifestMissing });
+    expect(transfer).toHaveBeenCalledTimes(3);
+    transfer.mockClear();
+
+    const incompatible = await createPackage({ manifest: manifestDocument({ apiVersion: "^9.0.0" }) });
+    await expect(inspectPluginPackage({ zipBytes: incompatible, hostApiVersion: PluginApiVersion })).rejects.toMatchObject({
+      code: PluginInstallErrorCodes.IncompatibleApiVersion
+    });
+    expect(transfer).toHaveBeenCalledTimes(4);
+  });
+
+  it.skipIf(!hasTransfer)("empties the files of an update, whether it commits or is refused", async () => {
+    const { fs, runtime, result: installed } = await installFixture();
+    const refused = await updateInspection("2.0.0");
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection: refused,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker().handle
+      })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.UpdateVersionNotNewer });
+    expect(totalBytes(refused)).toBe(0);
+
+    const committed = await updateInspection("2.1.0");
+    await updateInstalledPluginPackage({
+      runtime,
+      fs,
+      current: installedCatalogEntry(installed),
+      inspection: committed,
+      disabled: false,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    expect(totalBytes(committed)).toBe(0);
+    expect(await fs.readTextFile(`installed-plugins/packages/${committed.sourceChecksum}/entry.js`)).toBe(
+      "export const entry = true;"
+    );
+  });
+
+  it("installs, and still refuses a used package, where ArrayBuffer.prototype.transfer is missing", async () => {
+    Object.defineProperty(ArrayBuffer.prototype, "transfer", { value: undefined, configurable: true, writable: true });
+    const fs = new MemoryStagingFs();
+    const runtime = createRuntime();
+    const inspection = await inspected();
+    const before = totalBytes(inspection);
+    await installPluginPackage({
+      runtime,
+      fs,
+      inspection,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    // Nothing could be emptied early, nothing broke, and the staged files are the package's.
+    expect(totalBytes(inspection)).toBe(before);
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/entry.js`)).toBe("export const entry = true;");
+    // A package that was used is used on every engine, so the answer does not depend on the webview.
+    await expect(
+      installPluginPackage({ runtime, fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.Unsupported });
   });
 });

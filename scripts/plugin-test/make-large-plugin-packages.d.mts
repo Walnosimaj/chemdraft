@@ -1,5 +1,8 @@
 export declare const DEFAULT_SCALE: number;
-export declare const PACKAGE_LIMIT_MIB: number;
+/** The package limit ChemDraft enforces, in MiB; every package size derives from it. */
+export declare const DEFAULT_LIMIT_MIB: number;
+export declare const NEAR_MARGIN_MIB: number;
+export declare const OVER_MARGIN_MIB: number;
 export declare const DEFAULT_CHUNK_BYTES: number;
 
 export interface LargePluginPackageResult {
@@ -24,6 +27,8 @@ export interface MakeLargePluginPackagesOptions {
   out?: string;
   /** Bytes per "MiB" (default 1048576). */
   scale?: number;
+  /** The one package limit, in MiB, that every size derives from (default 200; must be above 10). */
+  limitMib?: number;
   /** Streaming chunk size in bytes (default 1 MiB). Smaller values make a small scale span several chunks. */
   chunkBytes?: number;
   log?: (line: string) => void;

@@ -13,7 +13,7 @@ use tauri_plugin_fs::FsExt;
 // Match the archive reader's compressed-byte limit (`maxCompressedBytes` in
 // `pluginPackageArchive.ts`; `pluginPackageLimits.test.ts` fails if the two differ). A checksum
 // should be one short text line.
-const MAX_ZIP_BYTES: u64 = 500 * 1024 * 1024;
+const MAX_ZIP_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 4096;
 // Room kept in front of the ZIP for the response header: u32 length plus the longest checksum.
 const FRAME_RESERVE: usize = 4 + MAX_CHECKSUM_BYTES as usize;

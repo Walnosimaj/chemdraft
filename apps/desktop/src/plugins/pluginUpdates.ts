@@ -12,6 +12,7 @@ import { isPluginApiVersionCompatible, PluginApiVersion } from "@chemdraft/plugi
 import type { PluginAppHandoffProvenance } from "@chemdraft/plugin-host";
 
 import {
+  discardPluginPackageInspection,
   inspectPluginPackage,
   type InstalledPluginCatalogEntry,
   type PluginPackageInspection
@@ -30,6 +31,7 @@ import {
   isPluginPrereleaseVersion,
   pluginVersionFromReleaseTag
 } from "./pluginVersion";
+import { releaseBytes } from "./releasePackageBuffers";
 
 export interface OfficialPluginCatalogEntry {
   pluginId: string;
@@ -372,6 +374,8 @@ export async function preparePluginUpdate(
     tightenPluginPackageLimits(options.limits)
   );
   if (comparePluginVersions(inspection.manifest.version, offer.installedVersion) <= 0) {
+    // Refused: the package has no further use, so its unpacked files go back now.
+    discardPluginPackageInspection(inspection);
     throw new Error(
       `The downloaded plugin version ${inspection.manifest.version} is not newer than installed version ` +
         `${offer.installedVersion}.`
@@ -677,15 +681,24 @@ async function prepareTrustedReleasePackage(
 
   // The release's own published `.sha256` must agree with GitHub's recorded asset digest. Both are
   // integrity metadata, not a publisher signature.
-  const sidecar = await fetchReleaseSidecar(offer, fetch);
-  const inspection = await inspectPluginPackage({ zipBytes, sidecar, limits });
+  let inspection: PluginPackageInspection;
+  try {
+    const sidecar = await fetchReleaseSidecar(offer, fetch);
+    inspection = await inspectPluginPackage({ zipBytes, sidecar, limits });
+  } finally {
+    // Reviewed or refused, the download was only needed to unpack it: the inspection holds its own copy
+    // of every file. A sidecar failure, which never reached the review, comes through here too.
+    releaseBytes(zipBytes);
+  }
   if (inspection.manifest.id !== source.pluginId) {
+    discardPluginPackageInspection(inspection);
     throw new Error(
       `The package declares plugin id "${inspection.manifest.id}", but the trusted offer is for ` +
         `"${source.pluginId}". Refusing the package.`
     );
   }
   if (inspection.manifest.version !== offer.version) {
+    discardPluginPackageInspection(inspection);
     throw new Error(
       `The package declares version "${inspection.manifest.version}", but the trusted release offered ` +
         `"${offer.version}". Refusing the package.`
@@ -997,6 +1010,8 @@ async function readBoundedResponseBytes(
     } catch {
       // The original read/limit failure is the useful error.
     }
+    // A download that failed, was canceled or timed out must not leave up to a package of bytes behind.
+    releaseBytes(preallocated);
     throw cause;
   } finally {
     reader.releaseLock();
@@ -1005,13 +1020,18 @@ async function readBoundedResponseBytes(
   if (preallocated && overflowBytes === 0) {
     // The common case: exactly the declared bytes. A short body (fewer than declared) is trimmed so
     // the result is exactly what arrived.
-    return filled === preallocated.byteLength ? preallocated : preallocated.slice(0, filled);
+    if (filled === preallocated.byteLength) return preallocated;
+    const trimmed = preallocated.slice(0, filled);
+    releaseBytes(preallocated);
+    return trimmed;
   }
   const bytes = new Uint8Array(total);
   let offset = 0;
   if (preallocated) {
     bytes.set(preallocated.subarray(0, filled), 0);
     offset = filled;
+    // Copied out: the preallocation is no longer needed.
+    releaseBytes(preallocated);
   }
   for (const chunk of overflow) {
     bytes.set(chunk, offset);

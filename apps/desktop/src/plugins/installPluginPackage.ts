@@ -71,6 +71,7 @@ import {
 } from "./pluginPackageArchive";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { comparePluginVersions } from "./pluginVersion";
+import { releaseBytes } from "./releasePackageBuffers";
 import { deletePersistentPluginStorage } from "./pluginStorage";
 import { runInstalledPluginSetup } from "./pluginSetup";
 
@@ -140,6 +141,35 @@ export interface PluginPackageInspection {
   unpackedBytes: number;
 }
 
+const discardedInspections = new WeakSet<PluginPackageInspection>();
+
+/**
+ * Give back the memory a package inspection holds: every unpacked file, emptied at once where the
+ * engine can (`releasePackageBuffers.ts`), and the inspection marked used up. Idempotent and never
+ * throws. Call it on every way a review can end: Cancel, a replaced or closed dialog, a refusal, a
+ * failure and a finished install. Install and update call it themselves when they return or throw, so
+ * a caller that handed a package to one of them need not.
+ *
+ * A discarded inspection can no longer be installed: its files are gone, and writing the emptied
+ * buffers would stage empty files, so install refuses it by name instead. Where the engine cannot
+ * empty buffers the inspection is still marked used, so the behavior does not depend on the webview.
+ */
+export function discardPluginPackageInspection(inspection: PluginPackageInspection | null | undefined): void {
+  if (!inspection) return;
+  discardedInspections.add(inspection);
+  for (const entry of inspection.entries) releaseBytes(entry.bytes);
+}
+
+function assertInspectionUsable(inspection: PluginPackageInspection): void {
+  if (discardedInspections.has(inspection)) {
+    throw new PluginInstallError(
+      PluginInstallErrorCodes.Unsupported,
+      `The package for "${inspection.manifest.id}" was already used or closed, so its files are no longer held. ` +
+        "Choose the package again."
+    );
+  }
+}
+
 export const PACKAGE_MANIFEST_FILE = "manifest.json";
 
 /**
@@ -175,7 +205,21 @@ export async function inspectPluginPackage(options: {
     assertDigestMatchesChecksum(sourceChecksum, expectedChecksum);
   }
   const entries = await readPluginPackageArchive(zipBytes, limits);
+  try {
+    return reviewUnpackedPackage(entries, sourceChecksum, hostApiVersion);
+  } catch (error: unknown) {
+    // Refused after unpacking (no manifest, bad manifest, missing entry, incompatible API): nothing
+    // will ever stage these files, so give them back now.
+    for (const entry of entries) releaseBytes(entry.bytes);
+    throw error;
+  }
+}
 
+function reviewUnpackedPackage(
+  entries: readonly PluginPackageEntry[],
+  sourceChecksum: string,
+  hostApiVersion: string
+): PluginPackageInspection {
   // 2. The manifest, held to exactly the schema a bundled plugin faces.
   const manifestEntry = entries.find((entry) => entry.path === PACKAGE_MANIFEST_FILE);
   if (!manifestEntry) {
@@ -276,6 +320,16 @@ export interface UpdateInstalledPluginPackageOptions {
  * happened.
  */
 export async function installPluginPackage(options: InstallPluginPackageOptions): Promise<InstalledPlugin> {
+  assertInspectionUsable(options.inspection);
+  try {
+    return await installInspectedPackage(options);
+  } finally {
+    // Installed, refused or failed, the package's files are not needed again: a retry picks it again.
+    discardPluginPackageInspection(options.inspection);
+  }
+}
+
+async function installInspectedPackage(options: InstallPluginPackageOptions): Promise<InstalledPlugin> {
   const { runtime, fs, inspection, hostApiVersion = PluginApiVersion, createWorker, installedAt } = options;
   const pluginId = inspection.manifest.id;
 
@@ -352,6 +406,15 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
 export async function updateInstalledPluginPackage(
   options: UpdateInstalledPluginPackageOptions
 ): Promise<InstalledPlugin> {
+  assertInspectionUsable(options.inspection);
+  try {
+    return await updateInspectedPackage(options);
+  } finally {
+    discardPluginPackageInspection(options.inspection);
+  }
+}
+
+async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptions): Promise<InstalledPlugin> {
   const {
     runtime,
     fs,

@@ -61,6 +61,33 @@ describe("readPluginPackageArchive", () => {
     await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
   });
 
+  it.skipIf(typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer !== "function")(
+    "empties the entries it had unpacked, and the buffer it was filling, when a later entry is refused",
+    async () => {
+      const sizes: number[] = [];
+      const proto = ArrayBuffer.prototype as unknown as { transfer: (this: ArrayBuffer, length?: number) => ArrayBuffer };
+      const real = proto.transfer;
+      const spy = vi.spyOn(proto, "transfer").mockImplementation(function (this: ArrayBuffer, length?: number) {
+        sizes.push(this.byteLength);
+        return real.call(this, length);
+      });
+      try {
+        const zip = await createZipFixture([
+          { path: "a.bin", content: "A".repeat(1000) },
+          { path: "b.bin", content: "B".repeat(2000), deflate: true },
+          { path: "c.bin", content: "C".repeat(3000), crcOverride: 0x12345678 }
+        ]);
+        await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
+        // The two good entries and the refused one (3000 bytes unpacked before its CRC failed).
+        expect(sizes.sort((x, y) => x - y)).toEqual([1000, 2000, 3000]);
+        // The archive the caller passed in is the caller's to release, not the reader's.
+        expect(zip.byteLength).toBeGreaterThan(0);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  );
+
   it("stops a deflate stream that expands beyond its declared size", async () => {
     const zip = await createZipFixture([
       { path: "entry.js", content: "A".repeat(100_000), deflate: true, sizeOverride: 1 }
@@ -141,7 +168,7 @@ describe("readPluginPackageArchive", () => {
     const zip = await createZipFixture([{ path: "entry.js", content: "abc" }]);
     const loose = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxEntryUncompressedBytes: Infinity,
       maxCompressionRatio: Number.MAX_VALUE, maxCompressedBytes: Infinity };
-    // Declared 600 MiB is over the 500 MiB per-entry default, whatever the caller claims to allow.
+    // Declared 600 MiB is over the 200 MiB per-entry default, whatever the caller claims to allow.
     const oversized = await createZipFixture([{ path: "entry.js", content: "abc", sizeOverride: 600 * 1024 * 1024 }]);
     await expectPackageError(readPluginPackageArchive(oversized, loose), PluginPackageErrorCodes.ResourceLimitExceeded);
     // And a tighter limit still applies.
@@ -194,10 +221,10 @@ describe("readPluginPackageArchive", () => {
   it("ships the documented default limits", () => {
     const mebibyte = 1024 * 1024;
     expect(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS).toEqual({
-      maxCompressedBytes: 500 * mebibyte,
+      maxCompressedBytes: 200 * mebibyte,
       maxEntryCount: 1024,
-      maxEntryUncompressedBytes: 500 * mebibyte,
-      maxTotalUncompressedBytes: 640 * mebibyte,
+      maxEntryUncompressedBytes: 200 * mebibyte,
+      maxTotalUncompressedBytes: 256 * mebibyte,
       maxCompressionRatio: 200
     });
   });

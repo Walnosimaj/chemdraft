@@ -1784,23 +1784,30 @@ update alike:
 
 | Limit | Value |
 | --- | --- |
-| Package (`.zip`) size | 500 MiB |
-| Size of one file, unpacked | 500 MiB |
-| Total unpacked size | 640 MiB |
+| Package (`.zip`) size | 200 MiB |
+| Size of one file, unpacked | 200 MiB |
+| Total unpacked size | 256 MiB |
 | Files in the archive | 1024 |
 | Compression ratio of one file | 200:1 |
 
-Anything larger than these (for example a model above 500 MiB) must be downloaded separately and
-cannot ride in the package. A package over 500 MiB is refused with a message naming the limit,
+Anything larger than these (for example a model above 200 MiB) must be downloaded separately and
+cannot ride in the package. A package over 200 MiB is refused with a message naming the limit,
 before any of it is unpacked. Check the size of your `dist/plugin-packages/` output before
 publishing.
 
-A large package is read into memory whole. Measured with a 480 MiB package of incompressible files (Node,
-so an estimate for the app's webview), installing one holds about 2 times its size in buffers (the
-package plus its unpacked files) and peaks at about 3.0 to 3.3 times its size in process memory,
-whether the large file is stored or deflated. Plan for that much free memory when you publish a
-package near the 500 MiB limit. ChemDraft saves the user's open documents before it installs or updates
-to a package of 100 MiB or more, and refuses the install if that save fails.
+A large package is read into memory whole. Measured with a 480 MiB package of incompressible files, under
+the earlier 500 MiB limit (Node, so an estimate for the app's webview), installing one holds about 2 times
+its size in buffers (the package plus its unpacked files) and peaks at about 3.0 to 3.3 times its size in
+process memory, whether the large file is stored or deflated. That measurement has not been repeated at
+the 200 MiB limit, or with the buffer release described next. Plan for that much free memory when you
+publish a package near the 200 MiB limit. ChemDraft saves the user's open documents before it installs or
+updates to a package of 100 MiB or more, and refuses the install if that save fails.
+
+ChemDraft empties the package's buffers as soon as it no longer needs them (the downloaded or read ZIP once
+its files are unpacked; the unpacked files once the install finishes, fails, is refused or is cancelled), so a
+large package does not stay in the webview's memory after the install. This uses
+`ArrayBuffer.prototype.transfer`; on a webview without it nothing is emptied early and the memory is
+returned at a later garbage collection, but the install works the same.
 
 An update download is not cut off by a fixed total time. It fails only when no data arrives for 60
 seconds, or when it has taken longer than 2 hours in all, so a slow but steady connection can finish

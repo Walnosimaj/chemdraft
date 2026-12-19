@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { PluginManifest } from "@chemdraft/plugin-api";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createZipFixture, tamperByte } from "../testSupport/zipFixture";
 import { MemoryStorage } from "../testSupport/memoryStorage";
@@ -1007,7 +1007,7 @@ describe("package size limits on the update path (small injected limits)", () =>
   });
 
   it("caps the body preallocation at the published asset size as well as the limit", () => {
-    const limit = 500 * 1024 * 1024;
+    const limit = 200 * 1024 * 1024;
     expect(preallocationBytes(1_000, limit, 5_000)).toBe(1_000);
     expect(preallocationBytes(limit, limit, 5_000)).toBe(5_000);
     expect(preallocationBytes(limit, limit, undefined)).toBe(limit);
@@ -1074,6 +1074,137 @@ describe("package size limits on the update path (small injected limits)", () =>
     ] as const) {
       await expect(preparePluginUpdate(offer, { limits, fetch: serve(zip) })).rejects.toThrow(message);
     }
+  });
+});
+
+describe("releasing the downloaded package's buffers", () => {
+  const hasTransfer = typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
+  const originalTransfer = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer");
+
+  afterEach(() => {
+    if (originalTransfer) Object.defineProperty(ArrayBuffer.prototype, "transfer", originalTransfer);
+    else delete (ArrayBuffer.prototype as { transfer?: unknown }).transfer;
+    vi.restoreAllMocks();
+  });
+
+  /** Sizes (in bytes, before they were emptied) of every ArrayBuffer emptied from here on. */
+  function recordReleases(): number[] {
+    const sizes: number[] = [];
+    const proto = ArrayBuffer.prototype as unknown as { transfer: (this: ArrayBuffer, length?: number) => ArrayBuffer };
+    const real = proto.transfer;
+    vi.spyOn(proto, "transfer").mockImplementation(function (this: ArrayBuffer, length?: number) {
+      sizes.push(this.byteLength);
+      return real.call(this, length);
+    });
+    return sizes;
+  }
+
+  async function offerFor(zip: Uint8Array): Promise<PluginUpdateOffer> {
+    const checked = await checkForPluginUpdates([installedEntry("0.0.9")], {
+      fetch: async () => jsonResponse(await releaseDocument("0.1.0", zip))
+    });
+    if (checked[0]?.status !== "available") throw new Error(`no offer: ${JSON.stringify(checked[0])}`);
+    return checked[0].offer;
+  }
+
+  const sidecarFor = async (zip: Uint8Array) => new Response(`${await sha256Hex(zip)}  nmr-predictor-0.1.0.zip\n`);
+
+  it.skipIf(!hasTransfer)("empties the download once it is reviewed, and keeps the reviewed files", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const sizes = recordReleases();
+    const prepared = await preparePluginUpdate(offer, {
+      fetch: async (url: string) => url.endsWith(".sha256")
+        ? sidecarFor(zip)
+        : new Response(zip.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } })
+    });
+    expect(sizes).toEqual([zip.byteLength]);
+    expect(prepared.inspection.entries.map((entry) => entry.bytes.byteLength).every((length) => length > 0)).toBe(true);
+    expect(new TextDecoder().decode(prepared.inspection.entries[1]!.bytes)).toBe("export const ready = true;");
+  });
+
+  it.skipIf(!hasTransfer)("empties the download and the reviewed files when the update is refused", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const sizes = recordReleases();
+    // Not newer than what is installed: refused after review.
+    await expect(preparePluginUpdate({ ...offer, installedVersion: "0.1.0" }, {
+      fetch: async (url: string) => url.endsWith(".sha256")
+        ? sidecarFor(zip)
+        : new Response(zip.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } })
+    })).rejects.toThrow(/not newer/);
+    // The download plus the three unpacked files.
+    expect(sizes).toHaveLength(4);
+    expect(sizes[0]).toBe(zip.byteLength);
+  });
+
+  it.skipIf(!hasTransfer)("empties the download when the checksum sidecar fails or disagrees", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const sizes = recordReleases();
+    await expect(preparePluginUpdate(offer, {
+      fetch: async (url: string) => {
+        if (url.endsWith(".sha256")) throw new Error("sidecar unavailable");
+        return new Response(zip.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } });
+      }
+    })).rejects.toThrow();
+    expect(sizes).toEqual([zip.byteLength]);
+
+    sizes.length = 0;
+    await expect(preparePluginUpdate(offer, {
+      fetch: async (url: string) => url.endsWith(".sha256")
+        ? new Response(`${"c".repeat(64)}  nmr-predictor-0.1.0.zip\n`)
+        : new Response(zip.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } })
+    })).rejects.toThrow(/checksum does not match/i);
+    expect(sizes).toEqual([zip.byteLength]);
+  });
+
+  it.skipIf(!hasTransfer)("empties what a download that fails part-way had preallocated", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const sizes = recordReleases();
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(zip.slice(0, 20));
+        controller.error(new Error("connection reset"));
+      }
+    });
+    await expect(preparePluginUpdate(offer, {
+      fetch: async () => new Response(broken, { status: 200, headers: { "content-length": String(zip.byteLength) } })
+    })).rejects.toThrow(/interrupted|reach/i);
+    expect(sizes).toEqual([zip.byteLength]);
+  });
+
+  it.skipIf(!hasTransfer)("empties the preallocation, and then the trimmed copy, when the body is short", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const short = zip.slice(0, zip.byteLength - 10);
+    const sizes = recordReleases();
+    await expect(preparePluginUpdate(offer, {
+      fetch: async (url: string) => url.endsWith(".sha256")
+        ? sidecarFor(zip)
+        : new Response(short.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } })
+    })).rejects.toThrow(/does not match/);
+    expect(sizes).toEqual([zip.byteLength, zip.byteLength - 10]);
+  });
+
+  it("downloads and reviews the same package where ArrayBuffer.prototype.transfer is missing", async () => {
+    Object.defineProperty(ArrayBuffer.prototype, "transfer", { value: undefined, configurable: true, writable: true });
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const fetch = async (url: string) => url.endsWith(".sha256")
+      ? sidecarFor(zip)
+      : new Response(zip.slice().buffer, { status: 200, headers: { "content-length": String(zip.byteLength) } });
+    const prepared = await preparePluginUpdate(offer, { fetch });
+    expect(prepared.inspection.manifest.version).toBe("0.1.0");
+    expect(prepared.inspection.entries.every((entry) => entry.bytes.byteLength > 0)).toBe(true);
+    // The refusals are the same too.
+    await expect(preparePluginUpdate({ ...offer, installedVersion: "0.1.0" }, { fetch })).rejects.toThrow(/not newer/);
+    await expect(preparePluginUpdate(offer, {
+      fetch: async (url: string) => url.endsWith(".sha256")
+        ? new Response(`${"c".repeat(64)}  nmr-predictor-0.1.0.zip\n`)
+        : new Response(zip.slice().buffer, { status: 200 })
+    })).rejects.toThrow(/checksum does not match/i);
   });
 });
 
@@ -1405,7 +1536,7 @@ describe("saving open documents before a large official package is downloaded", 
     ["official install", (flush: () => Promise<void>, fetch: never) =>
       prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
   ])("%s: downloads nothing and says nothing was installed when the session write fails", async (_name, run) => {
-    const { offer, fetch, requests } = await scenario(300 * 1024 * 1024);
+    const { offer, fetch, requests } = await scenario(150 * 1024 * 1024);
     const flush = vi.fn().mockRejectedValue(new Error("the session file is locked"));
     await expect(run(flush, fetch as never, offer)).rejects.toThrow(
       "Could not save your open documents before installing NMR Shift Predictor: the session file is locked. Nothing was installed."
@@ -1420,7 +1551,7 @@ describe("saving open documents before a large official package is downloaded", 
     ["official install", (flush: () => Promise<void>, fetch: never) =>
       prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
   ])("%s: words the real strict-write refusal for a plugin install, without updater advice", async (_name, run) => {
-    const { offer, fetch } = await scenario(300 * 1024 * 1024);
+    const { offer, fetch } = await scenario(150 * 1024 * 1024);
     for (const [hydrated, tail] of [
       [true, `${AUTOSAVE_OFF}. Nothing was installed.`],
       [false, "the last session is still loading. Try again in a moment. Nothing was installed."]
@@ -1432,7 +1563,7 @@ describe("saving open documents before a large official package is downloaded", 
   });
 
   it("proceeds without a hook", async () => {
-    const { offer, fetch, requests } = await scenario(300 * 1024 * 1024);
+    const { offer, fetch, requests } = await scenario(150 * 1024 * 1024);
     await expect(preparePluginUpdate(offer, { fetch: fetch as never })).rejects.toThrow();
     expect(requests).toContain(PACKAGE_URL);
   });

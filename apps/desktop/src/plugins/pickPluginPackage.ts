@@ -16,11 +16,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { stat } from "@tauri-apps/plugin-fs";
 
 import { inspectPluginPackage, type PluginPackageInspection } from "./installPluginPackage";
+import { releaseArrayBuffer } from "./releasePackageBuffers";
 
 /**
  * A package this size or larger takes about three times its size in the webview while it is read and
- * unpacked, and a webview that runs out of memory loses every open drawing. Before one is read or
- * downloaded the app writes the document session, the way the app updater does.
+ * unpacked (the ZIP, then each unpacked file), and a webview that runs out of memory loses every open
+ * drawing. Before one is read or downloaded the app writes the document session, the way the app
+ * updater does.
  */
 export const LARGE_PLUGIN_PACKAGE_BYTES = 100 * 1024 * 1024;
 
@@ -109,23 +111,30 @@ export async function pickPluginPackage(
   }
 
   const response = await invoke<ArrayBuffer>("read_plugin_package", { zipPath: selection });
-  // Native framing: u32 little-endian UTF-8 checksum length (zero = absent), checksum, ZIP.
-  if (!(response instanceof ArrayBuffer) || response.byteLength < 4) {
-    throw new Error("Plugin package binary response is missing its checksum header.");
-  }
-  const checksumLength = new DataView(response).getUint32(0, true);
-  if (checksumLength > 4096 || checksumLength > response.byteLength - 4) {
-    throw new Error("Plugin package binary response has an invalid checksum length.");
-  }
-  const sidecar = checksumLength === 0 ? undefined : new TextDecoder("utf-8", { fatal: true })
-    .decode(new Uint8Array(response, 4, checksumLength));
-  const zipBytes = new Uint8Array(response, 4 + checksumLength);
+  try {
+    // Native framing: u32 little-endian UTF-8 checksum length (zero = absent), checksum, ZIP.
+    if (!(response instanceof ArrayBuffer) || response.byteLength < 4) {
+      throw new Error("Plugin package binary response is missing its checksum header.");
+    }
+    const checksumLength = new DataView(response).getUint32(0, true);
+    if (checksumLength > 4096 || checksumLength > response.byteLength - 4) {
+      throw new Error("Plugin package binary response has an invalid checksum length.");
+    }
+    const sidecar = checksumLength === 0 ? undefined : new TextDecoder("utf-8", { fatal: true })
+      .decode(new Uint8Array(response, 4, checksumLength));
+    const zipBytes = new Uint8Array(response, 4 + checksumLength);
 
-  const inspection = await inspectPluginPackage({
-    zipBytes,
-    sidecar,
-    hostApiVersion: options.hostApiVersion
-  });
+    const inspection = await inspectPluginPackage({
+      zipBytes,
+      sidecar,
+      hostApiVersion: options.hostApiVersion
+    });
 
-  return { inspection, sourcePath: selection, checksumVerified: sidecar !== undefined };
+    return { inspection, sourcePath: selection, checksumVerified: sidecar !== undefined };
+  } finally {
+    // Whatever happened (reviewed, refused, malformed), the ZIP was only needed to unpack it: the
+    // inspection holds its own copy of every file and the checksum is already a string. The response
+    // is the whole buffer (checksum header and ZIP), so it is safe to empty as one.
+    releaseArrayBuffer(response as ArrayBufferLike | undefined);
+  }
 }

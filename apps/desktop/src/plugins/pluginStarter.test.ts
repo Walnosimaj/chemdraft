@@ -140,7 +140,7 @@ describe("plugin starter Markdown", () => {
     expect(markdown).toContain("Add plugin from package…");
     expect(markdown).toContain("The installed-plugins folder is created when the first plugin is installed; its absence before then is normal.");
     expect(markdown).toContain("Installation errors appear in **Add or Remove Plugins**");
-    expect(markdown).toContain("Packages over 500 MiB are refused");
+    expect(markdown).toContain("Packages over 200 MiB are refused");
     expect(markdown).not.toContain("npm install @chemdraft");
     expect(markdown).not.toContain("ChemDraw");
   });

@@ -26,6 +26,7 @@
  */
 
 import { crc32 } from "../crc32";
+import { releaseBytes } from "./releasePackageBuffers";
 export { crc32 } from "../crc32";
 
 /** Stable, programmatic codes. Human-readable text rides on the error's `message` (AGENTS.md). */
@@ -59,7 +60,7 @@ export interface PluginPackageEntry {
 
 /**
  * Hard limits applied to untrusted zip metadata before any entry is decompressed. They are large
- * enough for a plugin that ships model files (500 MiB package, 500 MiB per file, 640 MiB unpacked) and
+ * enough for a plugin that ships model files (200 MiB package, 200 MiB per file, 256 MiB unpacked) and
  * still bound memory use during package inspection. The compressed-size cap must equal
  * `MAX_ZIP_BYTES` in `src-tauri/src/plugin_package.rs`; `pluginPackageLimits.test.ts` fails if they differ.
  */
@@ -73,10 +74,10 @@ export interface PluginPackageArchiveLimits {
 
 const MEBIBYTE = 1024 * 1024;
 export const DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS: Readonly<PluginPackageArchiveLimits> = Object.freeze({
-  maxCompressedBytes: 500 * MEBIBYTE,
+  maxCompressedBytes: 200 * MEBIBYTE,
   maxEntryCount: 1024,
-  maxEntryUncompressedBytes: 500 * MEBIBYTE,
-  maxTotalUncompressedBytes: 640 * MEBIBYTE,
+  maxEntryUncompressedBytes: 200 * MEBIBYTE,
+  maxTotalUncompressedBytes: 256 * MEBIBYTE,
   maxCompressionRatio: 200
 });
 
@@ -280,8 +281,15 @@ export async function readPluginPackageArchive(
   // a decompressor to see any bytes. Keep inflation sequential so peak memory remains bounded by the
   // accumulated result plus one declared entry.
   const entries: PluginPackageEntry[] = [];
-  for (const location of locations) {
-    entries.push({ path: location.path, bytes: await readEntryData(zipBytes, view, location) });
+  try {
+    for (const location of locations) {
+      entries.push({ path: location.path, bytes: await readEntryData(zipBytes, view, location) });
+    }
+  } catch (error: unknown) {
+    // A refusal part-way through hands the caller nothing, so the entries already unpacked (each its
+    // own buffer, never a view onto `zipBytes`) would be unreachable: give their memory back now.
+    for (const entry of entries) releaseBytes(entry.bytes);
+    throw error;
   }
   return entries;
 }
@@ -321,6 +329,7 @@ async function readEntryData(
     : await inflateRaw(raw, entry.path, entry.uncompressedSize);
 
   if (bytes.byteLength !== entry.uncompressedSize) {
+    releaseBytes(bytes);
     throw corrupt(
       `This plugin package's entry "${entry.path}" unpacked to ${bytes.byteLength} bytes but declares ` +
         `${entry.uncompressedSize}, so the package is corrupted.`
@@ -328,6 +337,7 @@ async function readEntryData(
   }
   const crc32Actual = crc32(bytes);
   if (crc32Actual !== entry.crc32Expected) {
+    releaseBytes(bytes);
     throw corrupt(
       `This plugin package's entry "${entry.path}" fails its CRC-32 integrity check, so the package is ` +
         "corrupted or was modified after packaging."
@@ -359,6 +369,7 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
   }
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let writer: WritableStreamDefaultWriter<BufferSource> | undefined;
+  let output: Uint8Array | undefined;
   try {
     const stream = new DecompressionStream("deflate-raw");
     writer = stream.writable.getWriter();
@@ -367,7 +378,8 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
     const feeding = feedSlices(writer, raw);
     // If the read loop fails first, a later write failure is the same incident, not a second error.
     feeding.catch(() => undefined);
-    const output = new Uint8Array(expectedBytes);
+    const target = new Uint8Array(expectedBytes);
+    output = target;
     let offset = 0;
     while (true) {
       const { done, value } = await reader.read();
@@ -379,12 +391,17 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
             "so the package is corrupted or attempts excessive decompression."
         );
       }
-      output.set(value, offset);
+      target.set(value, offset);
       offset += value.byteLength;
     }
     await feeding;
-    return offset === expectedBytes ? output : output.slice(0, offset);
+    if (offset === expectedBytes) return target;
+    const trimmed = target.slice(0, offset);
+    releaseBytes(target);
+    return trimmed;
   } catch (cause: unknown) {
+    // The output buffer was sized from the declared length and is never returned on a failure.
+    releaseBytes(output);
     if (cause instanceof PluginPackageError) throw cause;
     // A deflate stream that will not inflate is corruption, not an unsupported feature.
     throw corrupt(

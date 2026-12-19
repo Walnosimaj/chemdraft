@@ -26,7 +26,7 @@ describe("plugin package size limits", () => {
     expect(parseRustByteConstant("MAX_ZIP_BYTES")).toBe(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes);
   });
 
-  it("is 500 MiB", () => {
-    expect(parseRustByteConstant("MAX_ZIP_BYTES")).toBe(500 * 1024 * 1024);
+  it("is 200 MiB", () => {
+    expect(parseRustByteConstant("MAX_ZIP_BYTES")).toBe(200 * 1024 * 1024);
   });
 });

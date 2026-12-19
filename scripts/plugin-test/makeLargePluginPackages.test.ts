@@ -1,7 +1,8 @@
 /**
- * Proves the large plugin package helper: at a small --scale, the three accepted packages pass
- * `inspectPluginPackage` and the two hostile ones are refused with the package-size and compression-ratio
- * messages. Limits are the production limits divided by the same scale (the limits parameter can only
+ * Proves the large plugin package helper: at a small --scale, the three accepted packages (big-near stored,
+ * big-near-deflate, big-limit) pass `inspectPluginPackage` and the two hostile ones (big-over, bomb) are
+ * refused with the package-size and compression-ratio messages. Every size derives from one limit (200 MiB,
+ * or `limitMib`). Limits are the production limits divided by the same scale (the limits parameter can only
  * tighten the defaults, which is exactly what a smaller scale does).
  */
 import { spawnSync } from "node:child_process";
@@ -33,6 +34,9 @@ import {
 } from "../../apps/desktop/src/plugins/pluginPackageArchive";
 import { createZipFixture } from "../../apps/desktop/src/testSupport/zipFixture";
 import {
+  DEFAULT_LIMIT_MIB,
+  NEAR_MARGIN_MIB,
+  OVER_MARGIN_MIB,
   crc32Update,
   isMainModule,
   makeLargePluginPackages,
@@ -41,7 +45,7 @@ import {
 } from "./make-large-plugin-packages.mjs";
 
 const SCALE = 1024;
-/** Small enough that every 480 KiB-scale entry spans many chunks (and the 64 KiB bomb several). */
+/** Small enough that every 190 KiB-scale entry spans many chunks (and the 64 KiB bomb several). */
 const CHUNK_BYTES = 16 * 1024;
 const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "make-large-plugin-packages.mjs");
 const MIB = 1024 * 1024;
@@ -118,7 +122,13 @@ describe("make-large-plugin-packages", () => {
   }
 
   it("writes the five packages, sidecars and SHA256SUMS in the documented format", () => {
-    expect([...results.keys()]).toEqual(["big-480.zip", "big-480-deflate.zip", "big-limit.zip", "big-501.zip", "bomb.zip"]);
+    expect([...results.keys()]).toEqual([
+      "big-near.zip",
+      "big-near-deflate.zip",
+      "big-limit.zip",
+      "big-over.zip",
+      "bomb.zip"
+    ]);
     const sums = readFileSync(join(dir, "out", "SHA256SUMS"), "utf8");
     expect(sums.split("\n").slice(0, -1)).toEqual([...results.values()].map((r) => `${r.sha256}  ${r.name}`));
     for (const result of results.values()) {
@@ -128,19 +138,26 @@ describe("make-large-plugin-packages", () => {
     }
   });
 
-  it("sizes the packages as specified", () => {
-    expect(results.get("big-480.zip")!.entryBytes).toBe(480 * SCALE);
-    expect(results.get("big-480-deflate.zip")!.entryBytes).toBe(480 * SCALE);
-    expect(results.get("big-limit.zip")!.bytes).toBe(500 * SCALE);
-    expect(results.get("big-501.zip")!.entryBytes).toBe(501 * SCALE);
-    expect(results.get("big-501.zip")!.bytes).toBeGreaterThan(500 * SCALE);
+  it("sizes every package from the one limit: 200 MiB by default", () => {
+    expect(DEFAULT_LIMIT_MIB).toBe(200);
+    expect(DEFAULT_LIMIT_MIB * MIB).toBe(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes);
+    const near = (DEFAULT_LIMIT_MIB - NEAR_MARGIN_MIB) * SCALE;
+    expect(NEAR_MARGIN_MIB).toBe(10);
+    expect(OVER_MARGIN_MIB).toBe(1);
+    expect(results.get("big-near.zip")!.entryBytes).toBe(near);
+    expect(results.get("big-near-deflate.zip")!.entryBytes).toBe(near);
+    expect(results.get("big-near.zip")!.bytes).toBeLessThan(DEFAULT_LIMIT_MIB * SCALE);
+    expect(results.get("big-near-deflate.zip")!.bytes).toBeLessThan(DEFAULT_LIMIT_MIB * SCALE);
+    expect(results.get("big-limit.zip")!.bytes).toBe(DEFAULT_LIMIT_MIB * SCALE);
+    expect(results.get("big-over.zip")!.entryBytes).toBe((DEFAULT_LIMIT_MIB + OVER_MARGIN_MIB) * SCALE);
+    expect(results.get("big-over.zip")!.bytes).toBeGreaterThan(DEFAULT_LIMIT_MIB * SCALE);
     expect(results.get("bomb.zip")!.entryBytes).toBe(64 * SCALE);
     expect(results.get("bomb.zip")!.ratio).toBeGreaterThan(200);
-    expect(results.get("big-480-deflate.zip")!.entryCompressedBytes).toBeGreaterThan(480 * SCALE);
+    expect(results.get("big-near-deflate.zip")!.entryCompressedBytes).toBeGreaterThan(near);
   });
 
-  it("accepts big-480, big-480-deflate and big-limit, keeping the base entries unchanged", async () => {
-    for (const name of ["big-480.zip", "big-480-deflate.zip", "big-limit.zip"]) {
+  it("accepts big-near, big-near-deflate and big-limit, keeping the base entries unchanged", async () => {
+    for (const name of ["big-near.zip", "big-near-deflate.zip", "big-limit.zip"]) {
       const inspection = await inspect(name);
       expect(inspection.manifest.id).toBe("org.chemdraft.test.large-packages");
       const weights = inspection.entries.find((entry) => entry.path === "models/weights.bin");
@@ -155,8 +172,8 @@ describe("make-large-plugin-packages", () => {
     }
   });
 
-  it("refuses big-501 with the package-size message", async () => {
-    const error = await inspect("big-501.zip").catch((cause: unknown) => cause);
+  it("refuses big-over with the package-size message", async () => {
+    const error = await inspect("big-over.zip").catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(PluginPackageError);
     expect((error as PluginPackageError).code).toBe(PluginPackageErrorCodes.ResourceLimitExceeded);
     expect((error as Error).message).toMatch(/compressed bytes, exceeding ChemDraft's \d+-byte package limit/);
@@ -175,11 +192,44 @@ describe("make-large-plugin-packages", () => {
     await expect(inspect("big-limit.zip", tighter)).rejects.toThrow(/package limit/);
   });
 
-  it("computes the real big-limit size, 524,288,000 bytes, at the default scale", async () => {
-    // Same arithmetic as the default-scale run, without writing 500 MiB: scale 1048576 maps to 500 MiB.
-    expect(500 * 1048576).toBe(524_288_000);
+  it("computes the real big-limit size, 209,715,200 bytes, at the default scale", async () => {
+    // Same arithmetic as the default-scale run, without writing 200 MiB: scale 1048576 maps to 200 MiB.
+    expect(200 * 1048576).toBe(209_715_200);
     const small = await makeLargePluginPackages({ base: join(dir, "base.zip"), out: join(dir, "out2"), scale: 4096 });
-    expect(small.find((r) => r.name === "big-limit.zip")!.bytes).toBe(500 * 4096);
+    expect(small.find((r) => r.name === "big-limit.zip")!.bytes).toBe(200 * 4096);
+  });
+
+  it("derives all sizes from a different limit when asked", async () => {
+    const made = await makeLargePluginPackages({
+      base: join(dir, "base.zip"),
+      out: join(dir, "out-limit"),
+      scale: 1024,
+      limitMib: 20,
+      chunkBytes: CHUNK_BYTES
+    });
+    const by = new Map(made.map((result) => [result.name, result]));
+    expect(by.get("big-near.zip")!.entryBytes).toBe(10 * 1024);
+    expect(by.get("big-near-deflate.zip")!.entryBytes).toBe(10 * 1024);
+    expect(by.get("big-limit.zip")!.bytes).toBe(20 * 1024);
+    expect(by.get("big-over.zip")!.entryBytes).toBe(21 * 1024);
+    expect(by.get("bomb.zip")!.entryBytes).toBe(64 * 1024);
+    const tight = { ...SCALED_LIMITS, maxCompressedBytes: 20 * 1024 };
+    for (const name of ["big-near.zip", "big-near-deflate.zip", "big-limit.zip"]) {
+      const result = by.get(name)!;
+      await expect(
+        inspectPluginPackage({
+          zipBytes: new Uint8Array(readFileSync(result.path)),
+          sidecar: readFileSync(`${result.path}.sha256`, "utf8"),
+          limits: tight
+        })
+      ).resolves.toBeDefined();
+    }
+    await expect(
+      inspectPluginPackage({ zipBytes: new Uint8Array(readFileSync(by.get("big-over.zip")!.path)), limits: tight })
+    ).rejects.toThrow(/package limit/);
+    await expect(
+      makeLargePluginPackages({ base: join(dir, "base.zip"), out: join(dir, "out-bad"), scale: 1024, limitMib: 10 })
+    ).rejects.toThrow(/--limit-mib must be a whole number above 10/);
   });
 
   it("without --out, writes into a new folder under the OS temp directory and nowhere else", async () => {
@@ -197,23 +247,25 @@ describe("make-large-plugin-packages", () => {
   });
 
   it("streams the stored and the deflated weights across several chunks, and inspectPluginPackage reads them back", async () => {
-    for (const name of ["big-480.zip", "big-480-deflate.zip", "bomb.zip"]) {
+    for (const name of ["big-near.zip", "big-near-deflate.zip", "bomb.zip"]) {
       expect(results.get(name)!.entryBytes).toBeGreaterThan(CHUNK_BYTES * 3);
     }
     // A deflated, multi-chunk entry whose compressed form also spans more than one chunk.
-    expect(results.get("big-480-deflate.zip")!.entryCompressedBytes).toBeGreaterThan(CHUNK_BYTES * 3);
-    for (const name of ["big-480.zip", "big-480-deflate.zip"]) {
+    expect(results.get("big-near-deflate.zip")!.entryCompressedBytes).toBeGreaterThan(CHUNK_BYTES * 3);
+    for (const name of ["big-near.zip", "big-near-deflate.zip"]) {
       const inspection = await inspect(name);
       const weights = inspection.entries.find((entry) => entry.path === "models/weights.bin")!;
-      expect(weights.bytes.byteLength).toBe(480 * SCALE);
+      expect(weights.bytes.byteLength).toBe((DEFAULT_LIMIT_MIB - NEAR_MARGIN_MIB) * SCALE);
       // Random data: a zero-filled or repeated-chunk bug would show up as a repeat of the first chunk.
       const first = Buffer.from(weights.bytes.subarray(0, 64));
       const second = Buffer.from(weights.bytes.subarray(CHUNK_BYTES, CHUNK_BYTES + 64));
       expect(first.equals(second)).toBe(false);
     }
     // The deflated entry round-trips through its own CRC: inspectPluginPackage verified it; check the record too.
-    const inspection = await inspect("big-480-deflate.zip");
-    expect(inspection.entries.find((entry) => entry.path === "models/weights.bin")?.bytes.byteLength).toBe(480 * SCALE);
+    const inspection = await inspect("big-near-deflate.zip");
+    expect(inspection.entries.find((entry) => entry.path === "models/weights.bin")?.bytes.byteLength).toBe(
+      (DEFAULT_LIMIT_MIB - NEAR_MARGIN_MIB) * SCALE
+    );
   });
 
   it("writes local headers that match their central-directory records (name, method, sizes, CRC-32)", () => {
@@ -296,6 +348,8 @@ describe("make-large-plugin-packages", () => {
       expect(run(["--bogus"]).status).toBe(2);
       expect(run(["--base"]).status).toBe(2);
       expect(run(["--base", join(dir, "base.zip"), "--scale", "0"]).status).toBe(2);
+      expect(run(["--base", join(dir, "base.zip"), "--limit-mib", "10"]).status).toBe(2);
+      expect(run(["--base", join(dir, "base.zip"), "--limit-mib", "abc"]).status).toBe(2);
     });
 
     it("exits 1 for run-time failures", () => {
@@ -346,15 +400,15 @@ describe("make-large-plugin-packages", () => {
       sidecar: readFileSync(join(process.env.LARGE_PACKAGES_FULL_DIR!, `${name}.sha256`), "utf8")
     });
 
-    for (const name of ["big-480.zip", "big-480-deflate.zip", "big-limit.zip"]) {
+    for (const name of ["big-near.zip", "big-near-deflate.zip", "big-limit.zip"]) {
       it(`accepts ${name}`, async () => {
         const inspection = await inspectPluginPackage(read(name));
         expect(inspection.entries.some((entry) => entry.path === "models/weights.bin")).toBe(true);
       }, 600_000);
     }
 
-    it("refuses big-501.zip (package size)", async () => {
-      await expect(inspectPluginPackage(read("big-501.zip"))).rejects.toThrow(/compressed bytes, exceeding ChemDraft's 524288000-byte package limit/);
+    it("refuses big-over.zip (package size)", async () => {
+      await expect(inspectPluginPackage(read("big-over.zip"))).rejects.toThrow(/compressed bytes, exceeding ChemDraft's 209715200-byte package limit/);
     }, 600_000);
 
     it("refuses bomb.zip (compression ratio)", async () => {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginApiVersion } from "@chemdraft/plugin-api";
 
 import { createZipFixture, sidecarFor } from "../testSupport/zipFixture";
@@ -136,6 +136,62 @@ describe("pickPluginPackage native sibling checksum flow", () => {
     const zip = await packageBytes();
     mocks.invoke.mockResolvedValue(binaryResponse(zip, await sidecarFor(zip)));
     await expect(pickPluginPackage({ hostApiVersion: "0.2.0" })).rejects.toThrow(/requires ChemDraft plugin API/);
+  });
+});
+
+describe("pickPluginPackage releases the response buffer on every exit", () => {
+  const hasTransfer = typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
+  const originalTransfer = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer");
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.open.mockResolvedValue("/chosen/plugin.zip");
+  });
+  afterEach(() => {
+    if (originalTransfer) Object.defineProperty(ArrayBuffer.prototype, "transfer", originalTransfer);
+    else delete (ArrayBuffer.prototype as { transfer?: unknown }).transfer;
+  });
+
+  it.skipIf(!hasTransfer)("empties the response after a reviewed package, which keeps its own files", async () => {
+    const response = binaryResponse(await packageBytes());
+    mocks.invoke.mockResolvedValue(response);
+    const picked = await pickPluginPackage();
+    expect(response.byteLength).toBe(0);
+    expect(picked?.inspection.manifest.name).toBe("Mass Fragment Demo");
+    expect(picked?.inspection.entries.map((entry) => entry.path)).toEqual(["manifest.json", "entry.js"]);
+    expect(new TextDecoder().decode(picked!.inspection.entries[1]!.bytes)).toBe("export const plugin = {};");
+  });
+
+  it.skipIf(!hasTransfer)("empties the response when the review refuses the package", async () => {
+    const mismatched = binaryResponse(await packageBytes(), "0".repeat(64));
+    mocks.invoke.mockResolvedValue(mismatched);
+    await expect(pickPluginPackage()).rejects.toThrow(/does not match its .sha256 checksum/);
+    expect(mismatched.byteLength).toBe(0);
+
+    const zip = await packageBytes();
+    const incompatible = binaryResponse(zip, await sidecarFor(zip));
+    mocks.invoke.mockResolvedValue(incompatible);
+    await expect(pickPluginPackage({ hostApiVersion: "0.2.0" })).rejects.toThrow(/requires ChemDraft plugin API/);
+    expect(incompatible.byteLength).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("empties a response with a bad header", async () => {
+    const bad = new Uint8Array([1, 16, 0, 0]).buffer;
+    mocks.invoke.mockResolvedValue(bad);
+    await expect(pickPluginPackage()).rejects.toThrow(/binary response/);
+    expect(bad.byteLength).toBe(0);
+  });
+
+  it("still works, and reports the same refusals, where ArrayBuffer.prototype.transfer is missing", async () => {
+    Object.defineProperty(ArrayBuffer.prototype, "transfer", { value: undefined, configurable: true, writable: true });
+    const response = binaryResponse(await packageBytes());
+    mocks.invoke.mockResolvedValue(response);
+    const picked = await pickPluginPackage();
+    expect(picked?.inspection.manifest.name).toBe("Mass Fragment Demo");
+    expect(response.byteLength).toBeGreaterThan(0);
+
+    mocks.invoke.mockResolvedValue(binaryResponse(await packageBytes(), "0".repeat(64)));
+    await expect(pickPluginPackage()).rejects.toThrow(/does not match its .sha256 checksum/);
   });
 });
 
