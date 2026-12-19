@@ -105,16 +105,17 @@ describe("Molecule Inspector templates", () => {
       sourceName: "Tot Syn Style.cds",
       drawing: {
         chainAngleDegrees: 120,
-        bondLengthPx: 22,
+        // .cds point values convert to native page units at 4/3.
+        bondLengthPx: 19.2,
         bondSpacingPercent: 18,
-        bondMarginWidthPx: 6,
-        bondHashSpacingPx: 9,
+        bondMarginWidthPx: 2.133,
+        bondHashSpacingPx: 3.333,
         atomLabelFontFamily: "Arial, Helvetica, sans-serif"
       }
     });
     expect(parsed.warnings).toContainEqual({
       code: "style.cds.binary_subset_decode",
-      message: expect.stringContaining("unsupported binary .cds settings were ignored")
+      message: "Imported chain angle, bond length, margin, hash spacing, and bond spacing; other settings in the file were not read."
     });
   });
 

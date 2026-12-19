@@ -81,7 +81,7 @@ describe("a typed node whose Element is text naming no element", () => {
     });
   });
 
-  it("says an expanded abbreviation with no label imports as its atoms with no label, not as \"*\"", () => {
+  it("keeps an expanded abbreviation with no label unlabelled through CDX", () => {
     const source = page(`
       <n id="3" p="0 0" NodeType="Nickname" Element="1x"><fragment id="19">
         <n id="20" p="0 0" Element="8"/><n id="21" p="10 0"/><n id="22" p="20 0" NodeType="ExternalConnectionPoint"/>
@@ -95,11 +95,11 @@ describe("a typed node whose Element is text naming no element", () => {
     const bytes = writeCdx(tree(source), warnings);
     const reopened = importCdx(bytes);
     expect(elements(reopened)).toEqual(["C", "Cl", "O"]);
-    expect(moleculeOf(reopened).superatoms?.map((superatom) => superatom.label)).toEqual(["*"]);
+    expect(moleculeOf(reopened).superatoms ?? []).toEqual([]);
+    expect(labels(readCdx(bytes))).toEqual([]);
     expect(warnings.filter((warning) => warning.code === "cdx.element_spelling_not_written").map((warning) => warning.message)).toEqual([
       'CDX export: Element="1x" on node 3 names no element as the CDXML import reads it, so it was not written; ' +
-        'the node holds a fragment and no label of its own, so it was written with the label "*": ChemDraft imports it as the unknown atom "*" ' +
-        'when the fragment is not expanded, and otherwise as the fragment\'s atoms with no label, which reopen from CDX as an abbreviation labelled "*".'
+        'the node holds an expandable fragment and no label of its own, so no replacement label was written; it reopens as the same unlabelled expansion.'
     ]);
   });
 

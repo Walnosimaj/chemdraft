@@ -99,7 +99,7 @@ manager opens or when a recognition starts — never at app startup.
 1. A plugin command calls `recognition.recognizeStructure(image)` with an image from this invocation.
 2. The controller reads `status()`. If the engine is installed it goes straight to recognition.
 3. Otherwise the install dialog opens, naming the plugin, what is installed (a private Python,
-   PyTorch and a 1.1 GB model), the space needed and free, and that images never leave the computer.
+   PyTorch and a 190 MB model), the space needed and free, and that images never leave the computer.
    An `unsupported` computer gets an explanation and no Install button.
 4. **Install** streams phase text and, for byte phases, a progress bar; **Cancel** calls
    `cancelInstall()`. An install error keeps the dialog open with a plain explanation per code.

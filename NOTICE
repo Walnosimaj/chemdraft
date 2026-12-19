@@ -389,9 +389,12 @@ MolScribe source code
   commit 7296a30413eb55436702011efdff78131f66d162 (archive SHA-256
   8e323f473b96c80ff88112f2653a064a443fcfd918654a0d7e0f7866bd5ee2d6).
 
-MolScribe model weights (swin_base_char_aux_1m.pth)
-  MIT, as stated by the yujieq/MolScribe Hugging Face model card.
-  Source revision: a0189776b7415b82795c7ee81eed311bf5c8724b.
+MolScribe model weights (swin_base_char_aux_1m.fp16.pth)
+  MIT, Copyright (c) 2022 Yujie Qian, as stated by the yujieq/MolScribe Hugging Face
+  model card. Source revision: a0189776b7415b82795c7ee81eed311bf5c8724b
+  (swin_base_char_aux_1m.pth). Converted to float16 by the ChemDraft project;
+  MIT, Copyright (c) 2022 Yujie Qian. Engines installed before the conversion keep
+  the original float32 file, which is still accepted and is not downloaded again.
 
 uv
   MIT OR Apache-2.0. Source: https://github.com/astral-sh/uv,

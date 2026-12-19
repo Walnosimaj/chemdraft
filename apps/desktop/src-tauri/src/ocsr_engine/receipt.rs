@@ -17,7 +17,7 @@ use std::path::Path;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use super::pins;
+use super::pins::{self, ModelArtifact};
 use super::platform::{EnginePlatform, EngineTarget};
 use super::requirements::RequirementsProfile;
 use super::InstallError;
@@ -73,7 +73,17 @@ pub struct InPlaceUpgrade {
 }
 
 impl InstallReceipt {
+    /// The receipt a fresh install writes: today's pins and the model installs download.
     pub fn pinned(platform: &dyn EnginePlatform, disk_bytes: u64) -> Self {
+        Self::recording(platform, disk_bytes, &pins::MODEL)
+    }
+
+    /// Today's pins with `model`, the accepted artifact the engine actually holds.
+    pub fn recording(
+        platform: &dyn EnginePlatform,
+        disk_bytes: u64,
+        model: &'static ModelArtifact,
+    ) -> Self {
         let profile = RequirementsProfile::for_target(platform.target());
         let intel = platform.target() == EngineTarget::MacosX86_64;
         Self {
@@ -93,10 +103,10 @@ impl InstallReceipt {
             molscribe_commit: pins::MOLSCRIBE_COMMIT.to_string(),
             molscribe_source_url: pins::MOLSCRIBE_SOURCE_URL.to_string(),
             molscribe_source_sha256: pins::MOLSCRIBE_SOURCE_SHA256.to_string(),
-            model_revision: pins::MODEL_REVISION.to_string(),
-            model_url: pins::MODEL_URL.to_string(),
-            model_sha256: pins::MODEL_SHA256.to_string(),
-            model_bytes: pins::MODEL_BYTES,
+            model_revision: model.revision.to_string(),
+            model_url: model.url.to_string(),
+            model_sha256: model.sha256.to_string(),
+            model_bytes: model.bytes,
             installed_at: Utc::now().to_rfc3339(),
             disk_bytes,
             upgraded_in_place: None,
@@ -122,10 +132,18 @@ impl InstallReceipt {
             && self.molscribe_commit == pins::MOLSCRIBE_COMMIT
             && self.molscribe_source_url == pins::MOLSCRIBE_SOURCE_URL
             && self.molscribe_source_sha256 == pins::MOLSCRIBE_SOURCE_SHA256
-            && self.model_revision == pins::MODEL_REVISION
-            && self.model_url == pins::MODEL_URL
-            && self.model_sha256 == pins::MODEL_SHA256
-            && self.model_bytes == pins::MODEL_BYTES
+            && self.model_artifact().is_some()
+    }
+
+    /// The accepted model this receipt names, if its four model fields are exactly one accepted
+    /// artifact's. Paths and sizes come from the returned artifact, never from the receipt.
+    pub fn model_artifact(&self) -> Option<&'static ModelArtifact> {
+        pins::accepted_model(
+            &self.model_revision,
+            &self.model_url,
+            &self.model_sha256,
+            self.model_bytes,
+        )
     }
 }
 
@@ -152,8 +170,9 @@ pub struct LegacyReceiptV1 {
 }
 
 impl LegacyReceiptV1 {
-    /// Every recorded pin that the current pins still name identically. The constraints are not
-    /// compared: the upgrade checks the exact versions actually installed instead.
+    /// Every recorded pin that the current pins do not name identically. The constraints are not
+    /// compared: the upgrade checks the exact versions actually installed instead. The model fields
+    /// are reported as one key, `model`, when they do not name one accepted artifact as a whole.
     pub fn pin_mismatches(&self, platform: &dyn EnginePlatform) -> Vec<&'static str> {
         [
             ("uvVersion", self.uv_version == pins::UV_VERSION),
@@ -168,14 +187,22 @@ impl LegacyReceiptV1 {
                 "molscribeSourceUrl",
                 self.molscribe_source_url == pins::MOLSCRIBE_SOURCE_URL,
             ),
-            ("modelRevision", self.model_revision == pins::MODEL_REVISION),
-            ("modelUrl", self.model_url == pins::MODEL_URL),
-            ("modelSha256", self.model_sha256 == pins::MODEL_SHA256),
-            ("modelBytes", self.model_bytes == pins::MODEL_BYTES),
+            // The model fields are one group: together they must name one accepted artifact.
+            ("model", self.model_artifact().is_some()),
         ]
         .into_iter()
         .filter_map(|(key, matches)| (!matches).then_some(key))
         .collect()
+    }
+
+    /// The accepted model this receipt names (see [`InstallReceipt::model_artifact`]).
+    pub fn model_artifact(&self) -> Option<&'static ModelArtifact> {
+        pins::accepted_model(
+            &self.model_revision,
+            &self.model_url,
+            &self.model_sha256,
+            self.model_bytes,
+        )
     }
 }
 
@@ -347,6 +374,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// `fixture` with its four model fields naming the float16 model, as literals: the expected
+    /// bytes stay independent of the pin constants.
+    fn fp16_fixture(fixture: &str) -> String {
+        let replaced = fixture
+            .replace(
+                r#""modelUrl": "https://huggingface.co/yujieq/MolScribe/resolve/a0189776b7415b82795c7ee81eed311bf5c8724b/swin_base_char_aux_1m.pth""#,
+                r#""modelUrl": "https://github.com/jgassens/ChemDraft-MolScribe-Weights/releases/download/fp16-v1/swin_base_char_aux_1m.fp16.pth""#,
+            )
+            .replace(
+                "6f0df56fa32b5ffc21f8c7f311ef333da522f590bf5622e966c6bcb1f2d9ea1d",
+                "62fc3d9282b10904c2ed60f67aed599ef967d490a39e1ac72595be299dfdcfb1",
+            )
+            .replace(r#""modelBytes": 1134940406"#, r#""modelBytes": 194273060"#);
+        assert_ne!(replaced, fixture);
+        replaced
+    }
+
     fn temp_file(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "chemdraft-ocsr-receipt-{label}-{}-{}",
@@ -364,11 +408,26 @@ pub(crate) mod tests {
         for target in [EngineTarget::MacosAarch64, EngineTarget::WindowsX86_64] {
             let platform = for_target(target).expect("platform");
             let fixture = original_receipt_fixture(target);
-            let mut receipt = InstallReceipt::pinned(platform.as_ref(), 2_414_387_108);
-            receipt.installed_at = "2026-09-24T21:32:08.676809+00:00".to_string();
             let path = temp_file("original-bytes");
-            write_receipt(&path, &receipt).expect("write fresh receipt");
-            assert_eq!(fs::read(&path).expect("fresh bytes"), fixture.as_bytes());
+
+            // A fresh install records the float16 model in the same four fields, in the same place.
+            let mut fresh = InstallReceipt::pinned(platform.as_ref(), 2_414_387_108);
+            fresh.installed_at = "2026-09-24T21:32:08.676809+00:00".to_string();
+            write_receipt(&path, &fresh).expect("write fresh receipt");
+            assert_eq!(
+                fs::read(&path).expect("fresh bytes"),
+                fp16_fixture(fixture).as_bytes()
+            );
+
+            // An engine that holds the float32 model keeps the receipt it was written with.
+            let mut receipt = InstallReceipt::recording(
+                platform.as_ref(),
+                2_414_387_108,
+                &pins::LEGACY_FP32_MODEL,
+            );
+            receipt.installed_at = "2026-09-24T21:32:08.676809+00:00".to_string();
+            write_receipt(&path, &receipt).expect("write float32 receipt");
+            assert_eq!(fs::read(&path).expect("float32 bytes"), fixture.as_bytes());
 
             receipt.upgraded_in_place = Some(InPlaceUpgrade {
                 from_receipt_version: 1,
@@ -407,7 +466,70 @@ pub(crate) mod tests {
         let Ok(ReceiptRead::Legacy(stale)) = parse_receipt(&other_model) else {
             panic!("still version 1");
         };
-        assert_eq!(stale.pin_mismatches(&platform), ["modelSha256"]);
+        assert_eq!(stale.pin_mismatches(&platform), ["model"]);
+        assert_eq!(legacy.model_artifact(), Some(&pins::LEGACY_FP32_MODEL));
+    }
+
+    /// The four model fields of `artifact`, as a receipt's JSON names them.
+    fn model_fields(artifact: &pins::ModelArtifact) -> [(&'static str, serde_json::Value); 4] {
+        [
+            ("modelRevision", artifact.revision.into()),
+            ("modelUrl", artifact.url.into()),
+            ("modelSha256", artifact.sha256.into()),
+            ("modelBytes", artifact.bytes.into()),
+        ]
+    }
+
+    #[test]
+    fn receipts_name_an_accepted_model_only_with_all_four_fields_from_it() {
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        let fresh = InstallReceipt::pinned(&platform, 42);
+        assert_eq!(fresh.model_artifact(), Some(&pins::MODEL));
+        assert!(fresh.matches_pins(&platform));
+        let float32 = InstallReceipt::recording(&platform, 42, &pins::LEGACY_FP32_MODEL);
+        assert_eq!(float32.model_artifact(), Some(&pins::LEGACY_FP32_MODEL));
+        assert!(float32.matches_pins(&platform));
+
+        // Any one field taken from the other artifact names neither, in either receipt version.
+        for (base, other) in [
+            (&pins::MODEL, &pins::LEGACY_FP32_MODEL),
+            (&pins::LEGACY_FP32_MODEL, &pins::MODEL),
+        ] {
+            let current = serde_json::to_value(InstallReceipt::recording(&platform, 42, base))
+                .expect("receipt JSON");
+            let mut legacy: serde_json::Value =
+                serde_json::from_str(OWNER_LEGACY_RECEIPT).expect("legacy JSON");
+            for (field, value) in model_fields(base) {
+                legacy[field] = value;
+            }
+            for (field, value) in model_fields(other) {
+                if field == "modelRevision" {
+                    continue; // both artifacts come from the same revision
+                }
+                let mut mixed = current.clone();
+                mixed[field] = value.clone();
+                let ReceiptRead::Current(mixed) = parse_receipt(&mixed.to_string()).expect("v2")
+                else {
+                    panic!("version 2 receipt");
+                };
+                assert_eq!(mixed.model_artifact(), None, "{field}");
+                assert!(!mixed.matches_pins(&platform), "{field}");
+
+                let mut mixed = legacy.clone();
+                mixed[field] = value;
+                let ReceiptRead::Legacy(mixed) = parse_receipt(&mixed.to_string()).expect("v1")
+                else {
+                    panic!("version 1 receipt");
+                };
+                assert_eq!(mixed.model_artifact(), None, "{field}");
+                assert_eq!(mixed.pin_mismatches(&platform), ["model"], "{field}");
+            }
+            let ReceiptRead::Legacy(whole) = parse_receipt(&legacy.to_string()).expect("v1") else {
+                panic!("version 1 receipt");
+            };
+            assert_eq!(whole.model_artifact(), Some(base));
+            assert!(whole.pin_mismatches(&platform).is_empty());
+        }
     }
 
     #[test]
