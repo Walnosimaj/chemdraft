@@ -7,6 +7,7 @@ import { MemoryStorage } from "../testSupport/memoryStorage";
 import type { InstalledPluginCatalogEntry } from "./installPluginPackage";
 import { createPluginUpdateChecker } from "./pluginUpdateAutoCheck";
 import { DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, sha256Hex } from "./pluginPackageArchive";
+import { LARGE_PLUGIN_PACKAGE_BYTES } from "./pickPluginPackage";
 import {
   checkForPluginUpdates,
   GITHUB_RELEASE_ASSET_HOST,
@@ -1207,11 +1208,12 @@ describe("package download progress timeout", () => {
         const half = Math.floor(zip.byteLength / 2);
         body!.controller().enqueue(zip.slice(0, half));
         await vi.advanceTimersByTimeAsync(0); // the first chunk is read and re-arms the timer
-        await vi.advanceTimersByTimeAsync(silenceMs - 1);
+        // Exactly `silenceMs` of silence since the first chunk re-armed the timer (59,999, then 60,000).
+        await vi.advanceTimersByTimeAsync(silenceMs === 59_999 ? silenceMs : silenceMs - 1);
         if (silenceMs === 59_999) {
           body!.controller().enqueue(zip.slice(half));
           body!.controller().close();
-          await vi.advanceTimersByTimeAsync(1);
+          await vi.advanceTimersByTimeAsync(0);
           expect(await settled).toMatchObject({ value: { inspection: { sourceChecksum: offer.sourceChecksum } } });
         } else {
           await vi.advanceTimersByTimeAsync(1);
@@ -1320,5 +1322,80 @@ describe("isOfficialPluginExperimental", () => {
   it("matches the flag recorded on the catalog entry itself", () => {
     const molscribe = OFFICIAL_PLUGIN_CATALOG.find((entry) => entry.pluginId === "org.chemdraft.ocsr.molscribe");
     expect(molscribe?.experimental).toBe(true);
+  });
+});
+
+describe("saving open documents before a large official package is downloaded", () => {
+  const PACKAGE_URL =
+    "https://github.com/jgassens/ChemDraft-NMR-Plugin/releases/download/v0.1.0/nmr-predictor-0.1.0.zip";
+
+  /** A release document whose package asset publishes `bytes`, and a fetch that records every request. */
+  async function scenario(bytes: number) {
+    const zip = await pluginPackage("0.1.0");
+    const release = await releaseDocument("0.1.0", zip);
+    (release.assets as { size: number }[])[0]!.size = bytes;
+    const requests: string[] = [];
+    const fetch = vi.fn(async (url: string) => {
+      requests.push(url);
+      if (url === API_URL) return jsonResponse(release);
+      // Stop at the first byte of the package: a large preallocation is not what these tests are about.
+      throw new Error("download reached");
+    });
+    const [checked] = await checkForPluginUpdates([installedEntry("0.0.9")], { fetch });
+    if (checked?.status !== "available") throw new Error("no offer");
+    requests.length = 0;
+    fetch.mockClear();
+    return { offer: checked.offer, fetch, requests };
+  }
+
+  it("publishes the threshold as 100 MiB", () => {
+    expect(LARGE_PLUGIN_PACKAGE_BYTES).toBe(104_857_600);
+  });
+
+  it.each([
+    ["update", (flush: () => Promise<void>, fetch: never, offer: PluginUpdateOffer) =>
+      preparePluginUpdate(offer, { fetch, flushSessionBeforeLargePackage: flush })],
+    ["official install", (flush: () => Promise<void>, fetch: never) =>
+      prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
+  ])("%s: writes the session before the package request when the published size is 100 MiB", async (_name, run) => {
+    const { offer, fetch, requests } = await scenario(LARGE_PLUGIN_PACKAGE_BYTES);
+    const flush = vi.fn(async () => { expect(requests.filter((url) => url === PACKAGE_URL)).toEqual([]); });
+    await expect(run(flush, fetch as never, offer)).rejects.toThrow();
+    expect(flush).toHaveBeenCalledOnce();
+    expect(requests).toContain(PACKAGE_URL);
+  });
+
+  it.each([
+    ["update", (flush: () => Promise<void>, fetch: never, offer: PluginUpdateOffer) =>
+      preparePluginUpdate(offer, { fetch, flushSessionBeforeLargePackage: flush })],
+    ["official install", (flush: () => Promise<void>, fetch: never) =>
+      prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
+  ])("%s: does not write the session for a package one byte under 100 MiB", async (_name, run) => {
+    const { offer, fetch, requests } = await scenario(LARGE_PLUGIN_PACKAGE_BYTES - 1);
+    const flush = vi.fn(async () => undefined);
+    await expect(run(flush, fetch as never, offer)).rejects.toThrow();
+    expect(flush).not.toHaveBeenCalled();
+    expect(requests).toContain(PACKAGE_URL);
+  });
+
+  it.each([
+    ["update", (flush: () => Promise<void>, fetch: never, offer: PluginUpdateOffer) =>
+      preparePluginUpdate(offer, { fetch, flushSessionBeforeLargePackage: flush })],
+    ["official install", (flush: () => Promise<void>, fetch: never) =>
+      prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
+  ])("%s: downloads nothing and says nothing was installed when the session write fails", async (_name, run) => {
+    const { offer, fetch, requests } = await scenario(300 * 1024 * 1024);
+    const flush = vi.fn().mockRejectedValue(new Error("the session file is locked"));
+    await expect(run(flush, fetch as never, offer)).rejects.toThrow(
+      "Could not save your open documents before installing NMR Shift Predictor (the session file is locked). Nothing was installed."
+    );
+    expect(requests.filter((url) => url === PACKAGE_URL || url.endsWith(".sha256"))).toEqual([]);
+    expect(fetch.mock.calls.every(([url]) => url === API_URL || url.includes("api.github.com"))).toBe(true);
+  });
+
+  it("proceeds without a hook", async () => {
+    const { offer, fetch, requests } = await scenario(300 * 1024 * 1024);
+    await expect(preparePluginUpdate(offer, { fetch: fetch as never })).rejects.toThrow();
+    expect(requests).toContain(PACKAGE_URL);
   });
 });

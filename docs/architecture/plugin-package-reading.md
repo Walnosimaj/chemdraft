@@ -54,7 +54,7 @@ stored and once deflated), the JavaScript buffers peak at about 2.0 times the pa
 stored, 2.04x deflated): the ZIP plus one unpacked copy of each file. Process memory (RSS) peaks higher,
 at about 3.0 times (stored) to 3.3 times (deflated); the extra is outside the JavaScript buffers and is
 probably the transient copy Web Crypto makes of its input while hashing (not isolated by the test). A deflated entry is inflated straight from a view onto the ZIP
-in 1 MiB slices into one buffer sized from the entry's declared length, so inflation adds no
+in 64 KiB slices into one buffer sized from the entry's declared length, so inflation adds no
 package-sized copy of the compressed data. These figures are from Node; the webview engines on macOS
 and Windows were not measured. The package is hashed once, and that digest is both compared with the
 sidecar and recorded.
@@ -63,6 +63,13 @@ Update downloads are read into one buffer sized from `Content-Length`, but never
 size the release publishes for the asset; bytes sent beyond that are still bounded by the cap and then
 fail the checksum. An empty chunk is not progress. The optional `limits` parameters of the inspection
 and download functions can only tighten the defaults.
+
+ChemDraft writes the open-document session (the same strict write the app updater uses) before it reads a
+picked package of 100 MiB or more, before it downloads an official install or update whose published size is
+100 MiB or more, and whenever the picked file's size cannot be read, because a large install can exhaust the
+webview's memory. If that write fails, the install is refused with a message that nothing was installed, and
+nothing is read, downloaded or staged. `LARGE_PLUGIN_PACKAGE_BYTES` (`pickPluginPackage.ts`) holds the threshold.
+Where the host passes no hook (web build, tests) there is no write.
 
 The update download's timeout is a no-progress timeout (60 seconds without response headers or body
 bytes) with a 2 hour ceiling, not a fixed total.

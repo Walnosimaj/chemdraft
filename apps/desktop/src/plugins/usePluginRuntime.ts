@@ -34,7 +34,7 @@ import {
   type InstalledPluginListEntry,
   type PluginPackageInspection
 } from "./installPluginPackage";
-import { pickPluginPackage, type PickedPluginPackage } from "./pickPluginPackage";
+import { pickPluginPackage, type FlushSessionBeforeLargePackage, type PickedPluginPackage } from "./pickPluginPackage";
 import { buildPluginMenuItems } from "./pluginMenuModel";
 import { buildOfficialPluginMenuItems } from "./officialPluginMenus";
 import { loadDisabledPluginIds, saveDisabledPluginIds } from "./pluginPreferences";
@@ -112,6 +112,10 @@ export interface PluginRuntimeProviders {
   /** Names the source of a successful name conversion in the document status line. */
   onNameResolutionStatus?: (text: string | undefined) => void;
   onPluginUpdateStatus?: (text: string) => void;
+  /** Writes the open-document session strictly (rejects on failure). Called before a package of 100 MiB
+   *  or more is read from disk or downloaded, because a large install can exhaust the webview's memory.
+   *  When it rejects the install is refused and nothing is read, downloaded or staged. Absent: no write. */
+  flushSessionBeforeLargePackage?: FlushSessionBeforeLargePackage;
   /** Native relay results and menu refusals use the document window status line. */
   onAppHandoffStatus?: DesktopPluginRuntimeOptions["onAppHandoffStatus"];
   /** Fired whenever the proposed-patch queue changes (new, accepted, rejected). */
@@ -431,7 +435,9 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
     };
   }, [bundledPlugins, runtime, stagingFs]);
 
-  const pickPackage = useCallback(() => pickPluginPackage(), []);
+  const pickPackage = useCallback(() => pickPluginPackage({
+    flushSessionBeforeLargePackage: providersRef.current.flushSessionBeforeLargePackage
+  }), []);
 
   const installPackage = useCallback(
     async (inspection: PluginPackageInspection): Promise<void> => {
@@ -575,12 +581,16 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
   );
 
   const prepareInstalledPluginUpdate = useCallback(
-    (offer: PluginUpdateOffer): Promise<PreparedPluginUpdate> => preparePluginUpdate(offer),
+    (offer: PluginUpdateOffer): Promise<PreparedPluginUpdate> => preparePluginUpdate(offer, {
+      flushSessionBeforeLargePackage: providersRef.current.flushSessionBeforeLargePackage
+    }),
     []
   );
 
   const prepareCatalogPluginInstall = useCallback(
-    (pluginId: string): Promise<PreparedOfficialPluginInstall> => prepareOfficialPluginInstall(pluginId),
+    (pluginId: string): Promise<PreparedOfficialPluginInstall> => prepareOfficialPluginInstall(pluginId, {
+      flushSessionBeforeLargePackage: providersRef.current.flushSessionBeforeLargePackage
+    }),
     []
   );
 

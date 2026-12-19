@@ -17,6 +17,11 @@ import {
   type PluginPackageInspection
 } from "./installPluginPackage";
 import {
+  LARGE_PLUGIN_PACKAGE_BYTES,
+  saveSessionBeforeLargePackage,
+  type FlushSessionBeforeLargePackage
+} from "./pickPluginPackage";
+import {
   tightenPluginPackageLimits,
   type PluginPackageArchiveLimits
 } from "./pluginPackageArchive";
@@ -129,6 +134,19 @@ interface DownloadOptions {
   invoke?: DiagnosisInvoke;
   /** Tests only: small injected package limits. They can only tighten the defaults, never loosen them. */
   limits?: Readonly<PluginPackageArchiveLimits>;
+  /** Writes the open-document session; called before downloading a package of
+   *  `LARGE_PLUGIN_PACKAGE_BYTES` or more. Absent (web build, tests): no write. */
+  flushSessionBeforeLargePackage?: FlushSessionBeforeLargePackage;
+}
+
+/** Save the open documents before a large download; a failure stops the download. */
+async function saveSessionBeforeLargeDownload(
+  offer: Pick<PluginUpdateOffer, "pluginName" | "compressedBytes">,
+  options: DownloadOptions
+): Promise<void> {
+  if (offer.compressedBytes >= LARGE_PLUGIN_PACKAGE_BYTES) {
+    await saveSessionBeforeLargePackage(options.flushSessionBeforeLargePackage, offer.pluginName);
+  }
 }
 
 /** Keep only the public address, never credentials or a signed URL's temporary tokens. */
@@ -346,6 +364,7 @@ export async function preparePluginUpdate(
   offer: PluginUpdateOffer,
   options: DownloadOptions = {}
 ): Promise<PreparedPluginUpdate> {
+  await saveSessionBeforeLargeDownload(offer, options);
   const fetch = diagnosedFetch(options);
   const inspection = await prepareTrustedReleasePackage(
     offer,
@@ -404,6 +423,7 @@ export async function prepareOfficialPluginInstall(
     if (selected.metadataUnavailable) selectionMessage = PLUGIN_INSTALL_METADATA_UNAVAILABLE_MESSAGE;
   }
   const offer = selected?.offer ?? releaseOfferFromMetadata(source, release, limits);
+  await saveSessionBeforeLargeDownload(offer, options);
   const inspection = await prepareTrustedReleasePackage(offer, fetch, limits);
   return {
     pluginId,

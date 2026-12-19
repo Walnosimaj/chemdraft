@@ -13,8 +13,53 @@
 
 import { open } from "../nativeFileDialog";
 import { invoke } from "@tauri-apps/api/core";
+import { stat } from "@tauri-apps/plugin-fs";
 
 import { inspectPluginPackage, type PluginPackageInspection } from "./installPluginPackage";
+
+/**
+ * A package this size or larger takes about three times its size in the webview while it is read and
+ * unpacked, and a webview that runs out of memory loses every open drawing. Before one is read or
+ * downloaded the app writes the document session, the way the app updater does.
+ */
+export const LARGE_PLUGIN_PACKAGE_BYTES = 100 * 1024 * 1024;
+
+/** Writes the open-document session. Rejecting means the session could not be saved. */
+export type FlushSessionBeforeLargePackage = () => void | Promise<void>;
+
+/**
+ * Write the session through `flush`, or do nothing when there is no hook (web build, tests). A failure
+ * throws the refusal the user sees, so callers stop before reading, downloading or staging anything.
+ */
+export async function saveSessionBeforeLargePackage(
+  flush: FlushSessionBeforeLargePackage | undefined,
+  packageLabel: string
+): Promise<void> {
+  if (!flush) return;
+  try {
+    await flush();
+  } catch (cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(
+      `Could not save your open documents before installing ${packageLabel} (${reason}). Nothing was installed.`
+    );
+  }
+}
+
+/** The picked file's size, or `undefined` when it cannot be read (for example, outside the stat scope). */
+async function pickedFileBytes(path: string): Promise<number | undefined> {
+  try {
+    const { size } = await stat(path);
+    return Number.isFinite(size) && size >= 0 ? size : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The file name of a path with either separator, for messages. */
+function fileNameOf(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
 
 /** A package the user picked, described and ready to install. */
 export interface PickedPluginPackage {
@@ -30,7 +75,9 @@ export interface PickedPluginPackage {
  *
  * @returns `undefined` when the user cancelled — which is not an error and must not be reported as one.
  */
-export async function pickPluginPackage(options: { hostApiVersion?: string } = {}): Promise<PickedPluginPackage | undefined> {
+export async function pickPluginPackage(
+  options: { hostApiVersion?: string; flushSessionBeforeLargePackage?: FlushSessionBeforeLargePackage } = {}
+): Promise<PickedPluginPackage | undefined> {
   const selection = await open({
     multiple: false,
     directory: false,
@@ -39,6 +86,12 @@ export async function pickPluginPackage(options: { hostApiVersion?: string } = {
   });
   if (typeof selection !== "string") {
     return undefined;
+  }
+
+  // The size is unknown when stat is refused (a path outside its scope): save the session then too.
+  const bytes = options.flushSessionBeforeLargePackage ? await pickedFileBytes(selection) : undefined;
+  if (options.flushSessionBeforeLargePackage && (bytes === undefined || bytes >= LARGE_PLUGIN_PACKAGE_BYTES)) {
+    await saveSessionBeforeLargePackage(options.flushSessionBeforeLargePackage, fileNameOf(selection));
   }
 
   const response = await invoke<ArrayBuffer>("read_plugin_package", { zipPath: selection });

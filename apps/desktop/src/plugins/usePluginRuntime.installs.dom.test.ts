@@ -27,7 +27,20 @@ const hookMocks = vi.hoisted(() => ({
   loadInstalledPlugins: vi.fn(),
   installPluginPackage: vi.fn(),
   uninstallPlugin: vi.fn(),
-  updateInstalledPluginPackage: vi.fn()
+  updateInstalledPluginPackage: vi.fn(),
+  pickPluginPackage: vi.fn(),
+  prepareOfficialPluginInstall: vi.fn(),
+  httpFetch: vi.fn()
+}));
+// The update path runs for real so a refused session write is proven to stop it before any request.
+vi.mock("@tauri-apps/plugin-http", () => ({ fetch: hookMocks.httpFetch }));
+vi.mock("./pickPluginPackage", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./pickPluginPackage")>(),
+  pickPluginPackage: hookMocks.pickPluginPackage
+}));
+vi.mock("./pluginUpdates", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./pluginUpdates")>(),
+  prepareOfficialPluginInstall: hookMocks.prepareOfficialPluginInstall
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: hookMocks.getVersion }));
 
@@ -63,6 +76,7 @@ import { loadInstalledPluginRecords } from "./installedPluginStore";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { PluginManagerDialog } from "./PluginManagerDialog";
 import { loadDisabledPluginIds, saveDisabledPluginIds } from "./pluginPreferences";
+import { LARGE_PLUGIN_PACKAGE_BYTES } from "./pickPluginPackage";
 import type { PreparedPluginUpdate } from "./pluginUpdates";
 import { usePluginRuntime, type PluginRuntimeView } from "./usePluginRuntime";
 
@@ -159,6 +173,9 @@ beforeEach(() => {
   hookMocks.installPluginPackage.mockReset();
   hookMocks.uninstallPlugin.mockReset();
   hookMocks.updateInstalledPluginPackage.mockReset();
+  hookMocks.pickPluginPackage.mockReset();
+  hookMocks.prepareOfficialPluginInstall.mockReset();
+  hookMocks.httpFetch.mockReset().mockRejectedValue(new Error("network is not available in this test"));
   vi.stubGlobal("localStorage", new MemoryStorage());
 });
 
@@ -912,5 +929,91 @@ describe("usePluginRuntime installed catalog readiness", () => {
       expect(view!.runtime.host.commands.has(commandId)).toBe(true);
       expect((await loadInstalledPluginRecords(fs)).map((record) => record.id)).toEqual([failedId]);
     });
+  });
+});
+
+describe("usePluginRuntime saves open documents before a large package", () => {
+  async function mountHook(flushSessionBeforeLargePackage?: () => Promise<void>): Promise<() => PluginRuntimeView> {
+    hookMocks.loadInstalledPlugins.mockResolvedValue({ installed: [catalogEntry("1.0.0", "a".repeat(64))], failures: [] });
+    let view: PluginRuntimeView | undefined;
+    function Probe() {
+      view = usePluginRuntime({
+        getActiveDocument: () => undefined,
+        getSelection: () => ({ objectIds: [], molecules: [] }),
+        flushSessionBeforeLargePackage
+      });
+      return null;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(Probe));
+      await Promise.resolve();
+    });
+    return () => view!;
+  }
+
+  /** An offer the trusted-catalog check accepts, so a download that is allowed really starts. */
+  function offerOf(compressedBytes: number) {
+    return {
+      ...preparedUpdate().offer,
+      pluginId: "org.chemdraft.nmr.predictor",
+      pluginName: "NMR Shift Predictor",
+      installedVersion: "0.0.9",
+      version: "0.1.0",
+      packageName: "nmr-predictor-0.1.0.zip",
+      packageUrl: "https://github.com/jgassens/ChemDraft-NMR-Plugin/releases/download/v0.1.0/nmr-predictor-0.1.0.zip",
+      compressedBytes
+    };
+  }
+
+  it("hands the hook to the file picker", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    hookMocks.pickPluginPackage.mockResolvedValue(undefined);
+    await view().pickPackage!();
+    expect(hookMocks.pickPluginPackage).toHaveBeenCalledExactlyOnceWith({ flushSessionBeforeLargePackage: flush });
+  });
+
+  it("hands the hook to an official install", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    hookMocks.prepareOfficialPluginInstall.mockResolvedValue(undefined);
+    await view().prepareOfficialPluginInstall!("org.chemdraft.nmr.predictor");
+    expect(hookMocks.prepareOfficialPluginInstall).toHaveBeenCalledExactlyOnceWith(
+      "org.chemdraft.nmr.predictor", { flushSessionBeforeLargePackage: flush });
+  });
+
+  it("writes the session before downloading an update of 100 MiB or more", async () => {
+    const flush = vi.fn(async () => { expect(hookMocks.httpFetch).not.toHaveBeenCalled(); });
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(LARGE_PLUGIN_PACKAGE_BYTES))).rejects.toThrow();
+    expect(flush).toHaveBeenCalledOnce();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
+  });
+
+  it("does not write the session before downloading a small update", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(LARGE_PLUGIN_PACKAGE_BYTES - 1))).rejects.toThrow();
+    expect(flush).not.toHaveBeenCalled();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
+  });
+
+  it("refuses a large update without any request when the session cannot be written", async () => {
+    const flush = vi.fn().mockRejectedValue(new Error("disk is full"));
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow(
+      "Could not save your open documents before installing NMR Shift Predictor (disk is full). Nothing was installed."
+    );
+    expect(hookMocks.httpFetch).not.toHaveBeenCalled();
+    expect(hookMocks.updateInstalledPluginPackage).not.toHaveBeenCalled();
+  });
+
+  it("downloads a large update when no hook is provided", async () => {
+    const view = await mountHook(undefined);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
   });
 });

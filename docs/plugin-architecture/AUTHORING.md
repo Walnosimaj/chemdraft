@@ -1799,7 +1799,8 @@ A large package is read into memory whole. Measured with a 480 MiB package of in
 so an estimate for the app's webview), installing one holds about 2 times its size in buffers (the
 package plus its unpacked files) and peaks at about 3.0 to 3.3 times its size in process memory,
 whether the large file is stored or deflated. Plan for that much free memory when you publish a
-package near the 500 MiB limit.
+package near the 500 MiB limit. ChemDraft saves the user's open documents before it installs or updates
+to a package of 100 MiB or more, and refuses the install if that save fails.
 
 An update download is not cut off by a fixed total time. It fails only when no data arrives for 60
 seconds, or when it has taken longer than 2 hours in all, so a slow but steady connection can finish

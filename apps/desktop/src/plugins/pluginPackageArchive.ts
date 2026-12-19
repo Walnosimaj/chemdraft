@@ -81,8 +81,9 @@ export const DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS: Readonly<PluginPackageArchiv
 });
 
 /**
- * Limits a caller may supply, clamped so they can only tighten the defaults. A missing, non-finite or
- * looser value falls back to the default for that field; the defaults are the ceiling in production.
+ * Limits a caller may supply, clamped so they can only tighten the defaults. A missing or NaN field
+ * falls back to the default, and a looser value (including Infinity) is cut to the default, so the
+ * defaults are the ceiling in production. A tighter finite value is kept as given, even zero or negative.
  */
 export function tightenPluginPackageLimits(
   given?: Readonly<PluginPackageArchiveLimits>
@@ -184,8 +185,10 @@ export function parseChecksumSidecar(sidecar: string): string {
  */
 export async function readPluginPackageArchive(
   zipBytes: Uint8Array,
-  limits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+  givenLimits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
 ): Promise<readonly PluginPackageEntry[]> {
+  // Every caller's limits are clamped here, so none can loosen the defaults by passing larger ones.
+  const limits = tightenPluginPackageLimits(givenLimits);
   if (zipBytes.byteLength > limits.maxCompressedBytes) {
     throw resourceLimit(
       `This plugin package is ${zipBytes.byteLength} compressed bytes, exceeding ChemDraft's ` +
@@ -333,8 +336,12 @@ async function readEntryData(
   return bytes;
 }
 
-/** Compressed bytes handed to the decompressor per write, so no whole-entry copy is ever made. */
-const INFLATE_WRITE_SLICE_BYTES = 1024 * 1024;
+/**
+ * Compressed bytes handed to the decompressor per write, so no whole-entry copy is ever made. Small
+ * on purpose: the output is checked against the declared size only as it is read, so one write can
+ * expand to at most a bounded amount past that size before the check runs.
+ */
+const INFLATE_WRITE_SLICE_BYTES = 64 * 1024;
 
 /**
  * Inflate one deflated entry straight from a view onto the archive.
