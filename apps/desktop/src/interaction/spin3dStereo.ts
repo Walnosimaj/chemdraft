@@ -1,8 +1,7 @@
 import { moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
-import {
-  expandNativeMoleculeLabelGroups, nativeElementLabelPlaceholders, nativeSingleHeavyElementLabelValence
-} from "@chemdraft/document-workflow-core";
+import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
 import { nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
+import { bondedElementLabelMeaning } from "@chemdraft/template-library";
 import type { RdkitJsMol, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
 import { parity, stereoGraph, stereoNeighbors } from "../chemistry3d/stereo";
 import { projectPoint, type Vec3 } from "./rotation3d";
@@ -43,40 +42,46 @@ export function hasSpin3dStereoCandidates(molecule: MoleculeObject): boolean {
 /**
  * The stereo-check spelling: every label that is not an element symbol is the dummy "*", typed
  * "OH" and "CH3" included. Spin3dStereoReference writes BOTH sides of its "unchanged" comparison
- * with this, from the atoms and bonds, and never reads `MoleculeObject.structure`: spelling one
- * side differently (a typed "CH3" as C beside a "Me" still "*") makes equivalent ligands distinct
- * and refuses a flatten that changed nothing. What a flatten stores is
- * `serializeSpin3dStoredMolfile`, written once the checks have passed.
+ * with this, from the atoms and bonds; no stereo snapshot is read from `MoleculeObject.structure`
+ * (only `checkStoredCopy` reads it, to confirm it is the storage spelling of the graph just
+ * verified). Spelling one side differently (a typed "CH3" as C beside a "Me" still "*") makes
+ * equivalent ligands distinct and refuses a flatten that changed nothing. What a flatten stores
+ * is `serializeSpin3dStoredMolfile`, written once the checks have passed.
  */
-export function serializeSpin3dMolfile(molecule: MoleculeObject, warnings?: string[], abbreviations?: "rgroup"): string {
+export function serializeSpin3dMolfile(molecule: MoleculeObject): string {
   const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
   return write(molecule, {
     fromDocFrame: true,
-    warnings,
-    abbreviations,
     kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
   }).contents;
 }
 
 /**
  * The storage spelling: the molfile a committed flatten keeps in `MoleculeObject.structure` and
- * the .chemdraft file. A label naming one heavy element and its hydrogens ("OH", "NH2", "CH3")
- * is written as that element with an explicit valence, as the hotkey atom is read, so the stored
- * copy and the live atoms describe the same molecule. Any other label ("Ph", "OMe", an unknown
- * "Xyz"), a spelled label carrying radical electrons, and an element-symbol label that stands for
- * a group here stay the dummy "*", and the writer says so in `warnings`. One molfile atom per
- * drawn atom, in order. Never used for a stereo comparison (see `serializeSpin3dMolfile`).
+ * the .chemdraft file. A label naming one heavy element and its hydrogens ("OH", "NH2", "CH3",
+ * a radical "CH2") is written as that element with an explicit valence, as the hotkey atom is
+ * read, its isotope, charge and radical record kept, so the stored copy and the live atoms
+ * describe the same molecule. Every atom the live reading expands into a group
+ * (`expandNativeMoleculeLabelGroups`) stays the dummy "*": a bonded typed "Ac", "Pr" or "Ts" is
+ * acetyl, propyl or tosyl there, never actinium, praseodymium or tennessine. So do the
+ * element-symbol labels that reading marks as placeholders, and any label the writer cannot
+ * spell ("Ph", "OMe", an unknown "Xyz"). The writer says so in `warnings` for each. One molfile
+ * atom per drawn atom, in order. Never used for a stereo comparison (see `serializeSpin3dMolfile`).
  */
 export function serializeSpin3dStoredMolfile(molecule: MoleculeObject, warnings?: string[]): string {
   const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
-  const placeholderAtoms = nativeElementLabelPlaceholders(molecule.atoms, molecule.bonds);
-  for (const atom of molecule.atoms) {
-    const spelled = (atom.markRadicals ?? 0) > 0 ? nativeSingleHeavyElementLabelValence(atom.element) : undefined;
-    if (spelled && spelled.element !== atom.element) {
-      placeholderAtoms.set(atom.id, "it carries radical electrons, so its stated hydrogen count cannot be preserved");
-    }
+  const { expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+  const atomsById = new Map(molecule.atoms.map(atom => [atom.id, atom]));
+  for (const { atomId } of expansions) {
+    const label = atomsById.get(atomId)?.element.trim();
+    // A label the writer cannot spell is already a "*" with its own warning; one it would write as an
+    // element (an element symbol, or one heavy element with its hydrogens) would name the wrong atom.
+    if (label === undefined || placeholderAtoms.has(atomId) ||
+        (nativeElementFromAtomLabel(label) === undefined && !nativeSingleHeavyElementLabelValence(label))) continue;
+    const meaning = bondedElementLabelMeaning(label);
+    placeholderAtoms.set(atomId, `the live structure reads it as the ${meaning ?? `"${label}"`} group, not the element ${label}`);
   }
   return write(molecule, {
     fromDocFrame: true,

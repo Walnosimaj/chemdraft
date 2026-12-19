@@ -3,9 +3,11 @@
 // hydrogens, exactly as the hotkey atom is, so the stored copy and the live atoms name the same
 // molecule. The stereo checks keep their own spelling (every label "*"), written from the atoms on
 // both sides, so the storage spelling can never refuse an unchanged molecule. Group and unknown
-// labels still store "*" and say so; the CIP perception's R-group spelling is never reported as a
-// stored-structure loss; and a file saved by 1.2.4 (a "*" molfile for a typed label) still spins and
-// flattens.
+// labels still store "*" and say so, and so does an element-symbol label the live atoms read as a
+// group (a bonded typed "Ac" is acetyl, never actinium), while a lone one read as the element stores
+// it; isotopes, a spelled radical and a V3000 copy store what the live atoms read; the CIP
+// perception's R-group spelling is never reported as a stored-structure loss; and a file saved by
+// 1.2.4 (a "*" molfile for a typed label) still spins and flattens.
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   applyPatches, parseDocument, serializeDocument, type ChemDraftDocument, type MoleculeAtom, type MoleculeBond,
@@ -15,8 +17,8 @@ import { perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile }
 import { ensureRdkit } from "@chemdraft/rdkit-adapter";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 import {
-  analysisFacingStructure, assertSpin3dDocumentIdentity, createPhase4Document, flattenSpunMolecule,
-  normalizeCommittedDocument, type FlattenSpunOutcome
+  analysisFacingStructure, applyChargeToolAtNativeAtom, assertSpin3dDocumentIdentity, createPhase4Document,
+  flattenSpunMolecule, normalizeCommittedDocument, type FlattenSpunOutcome
 } from "./documentWorkflow";
 import { quatFromAxisAngle, quatIdentity, quatToViewMatrix } from "./interaction/rotation3d";
 import { serializeSpin3dMolfile, serializeSpin3dStoredMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
@@ -257,5 +259,112 @@ describe("equivalent CH3 and Me ligands", () => {
       expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
       expect(await liveCanonical(flattened!)).toBe(await canonical("CC(C)(F)Cl"));
     }
+  });
+});
+
+describe("an element-symbol label the live structure reads as a group", () => {
+  // Bonded and typed, "Ac", "Pr" and "Ts" are acetyl, n-propyl and tosyl: the live atoms expand them
+  // (`expandNativeMoleculeLabelGroups`). Stored as the element they would name actinium,
+  // praseodymium and tennessine, so the stored copy keeps "*" and says so.
+  it.each([
+    ["Ac", "CCC(C)=O"], ["Pr", "CCCCC"], ["Ts", "CCS(=O)(=O)c1ccc(C)cc1"]
+  ])("bonded typed %s stores \"*\" with stored-structure-lossy; the live reading is unchanged", async (label, smiles) => {
+    const mol = ethylWith(`bonded-${label}`, label, true);
+    const expected = await canonical(smiles);
+    expect(await liveCanonical(mol)).toBe(expected);
+    const { outcome, lossy, flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol));
+    expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+    expect(flattened!.atoms.map(a => a.element)).toEqual(["C", "C", label]);
+    expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "*"]);
+    expect(await canonical(flattened!.structure)).toBe(await canonical("CC*"));
+    expect(lossy).toHaveLength(1);
+    expect(lossy[0]!.message).toMatch(new RegExp(
+      `^Atom label "${label}" stands for a group here \\(the live structure reads it as the .+ group, not the element ${label}\\); written as a dummy atom \\(\\*\\)`
+    ));
+    expect(await liveCanonical(flattened!)).toBe(expected);
+  });
+
+  it.each([["Pr"], ["Ac"]])("a lone typed %s, read as the element, stores the element with no warning", async label => {
+    const mol = molecule(`lone-${label}`, [atom("x", label, 100, 100, true)], []);
+    const expected = await canonical(`[${label}]`);
+    expect(await liveCanonical(mol)).toBe(expected);
+    const warnings: string[] = [];
+    const stored = serializeSpin3dStoredMolfile(mol, warnings);
+    expect(molfileSymbols(stored)).toEqual([label]);
+    expect(warnings).toEqual([]);
+    expect(await canonical(stored)).toBe(expected);
+  });
+});
+
+describe("isotopes, radicals and V3000 in the stored copy", () => {
+  // A carbon-13 methyl is a "C" atom carrying the isotope field (as "[13CH3]" pastes, and as the
+  // isotope command leaves it); the schema allows an isotope only on an element symbol, never on a
+  // "CH3" label, and a typed literal "C" states no hydrogens.
+  it.each([["implicit", {}], ["stated", { hydrogenCount: 3 }]] as const)(
+    "a carbon-13 methyl (%s hydrogens) stores the isotope; stored and live canonical SMILES agree", async (_name, extra) => {
+      const base = ethylWith(`c13-${_name}`, "C", false);
+      const mol = { ...base, atoms: base.atoms.map(a => a.id === "x" ? { ...a, ...extra, isotope: 13 } : a) };
+      const expected = await canonical("CC[13CH3]");
+      expect(await liveCanonical(mol)).toBe(expected);
+      const { outcome, lossy, flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol));
+      expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+      expect(lossy).toEqual([]);
+      expect(flattened!.atoms[2]).toMatchObject({ element: "C", isotope: 13 });
+      expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "C"]);
+      expect(flattened!.structure.split("\n")).toContain("M  ISO  1   3  13");
+      expect(await canonical(flattened!.structure)).toBe(expected);
+      expect(await liveCanonical(flattened!)).toBe(expected);
+    });
+
+  it("raw \"13CH3\" text, which the label grammar does not read, stores \"*\" with a warning", async () => {
+    const mol = ethylWith("raw13", "13CH3", true);
+    const { outcome, lossy, flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol));
+    expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+    expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "*"]);
+    expect(lossy.map(warning => warning.message)).toEqual([expect.stringMatching(/^Atom label "13CH3" is not an element symbol/)]);
+    // The live reading numbers its dummy ("[1*]"); both copies leave the label unrepresented.
+    expect(await canonical(flattened!.structure)).toBe(await canonical("CC*"));
+    expect(await liveCanonical(flattened!)).toMatch(/^\[\d+\*\]CC$/);
+  });
+
+  // The molfile carries the radical on the spelled atom (an explicit valence for its hydrogens, an
+  // M RAD record), and RDKit reads it with the same hydrogens and radical as the live atoms, so it is
+  // stored spelled with no warning rather than as a placeholder.
+  it("a typed radical CH2 stores spelled with its radical and no warning", async () => {
+    const base = ethylWith("radical", "CH2", true);
+    const document = normalizeCommittedDocument(applyChargeToolAtNativeAtom(documentWith(base), { kind: "radical-dot" }, {
+      objectId: base.id, kind: "atom", atomId: "x", distanceToPointer: 0
+    }));
+    const mol = moleculeIn(document, base.id);
+    expect(mol.atoms[2]).toMatchObject({ element: "CH2", markRadicals: 1 });
+    const expected = await canonical("CC[CH2]");
+    expect(await canonical(serializeSpin3dMolfile(mol))).not.toBe(expected);
+    expect(await liveCanonical(mol)).toBe(expected);
+    const { outcome, lossy, flattened } = await spinFlatten(document, mol.id, coordsOf(mol));
+    expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+    expect(lossy).toEqual([]);
+    expect(flattened!.atoms[2]).toMatchObject({ element: "CH2", markRadicals: 1 });
+    expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "C"]);
+    expect(flattened!.structure.split("\n")).toContain("M  RAD  1   3   2");
+    expect(await canonical(flattened!.structure)).toBe(expected);
+    expect(await liveCanonical(flattened!)).toBe(expected);
+  });
+
+  // Calls the storage writer directly: a 1001-atom flatten through the 3D path is too slow for a unit test.
+  it("a molecule past 999 atoms stores V3000 with the typed label spelled", async () => {
+    const atoms = Array.from({ length: 1000 }, (_, i) => atom(`c${i}`, "C", 100 + i * 26, i % 2 ? 85 : 100));
+    atoms.push(atom("o", "OH", 100 + 1000 * 26, 85, true));
+    const bonds = atoms.slice(1).map((a, i) => bond(`b${i}`, atoms[i]!.id, a.id));
+    const mol = molecule("long", atoms, bonds);
+    const warnings: string[] = [];
+    const stored = serializeSpin3dStoredMolfile(mol, warnings);
+    expect(warnings).toEqual([]);
+    expect(stored.split("\n")[3]).toContain("V3000");
+    const atomLines = stored.split("\n").filter(line => /^M {2}V30 \d+ \S+ /.test(line) && !/BEGIN|END|COUNTS/.test(line));
+    expect(atomLines).toHaveLength(1001 + 1000);
+    expect(atomLines[1000]).toMatch(/^M {2}V30 1001 O /);
+    const expected = await canonical(`${"C".repeat(1000)}O`);
+    expect(await canonical(stored)).toBe(expected);
+    expect(await liveCanonical(mol)).toBe(expected);
   });
 });
