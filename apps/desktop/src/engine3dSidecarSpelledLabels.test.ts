@@ -175,8 +175,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(createEngine3dSessionInputFromMolecule(fromFile).molfile).map(row => row.symbol)).toEqual(["C", "C", "Ac"]);
   });
 
-  // Each overfills its one heavy element. Spelled, the explicit valence would be one RDKit refuses (so the
-  // conformer worker would fall back to OpenChemLib and say "RDKit unavailable"); sent as "*", with a warning.
+  // Each overfills its one heavy element. Spelled, the explicit valence would be one RDKit refuses (so RDKit's
+  // embed would fail and the conformer worker would re-embed on OpenChemLib without a word); sent as "*", with a warning.
   const overfilled: [string, MoleculeObject, string][] = [
     ["NH3 on one bond", ethaneWith("NH3"), "Atom label \"NH3\" puts 4 bonds on N (1 to other atoms + 3 H), more than a neutral N can hold"],
     ["OH2 on one bond", ethaneWith("OH2"), "Atom label \"OH2\" puts 3 bonds on O (1 to other atoms + 2 H), more than a neutral O can hold"],
@@ -204,6 +204,20 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     const ocl = await oclGenerate({ molfile: input.molfile, originalAtomCount: drawn.atoms.length }, { seed: 42, optimize: "none" });
     expect(ocl.embedded.embed.status).toBe("ok");
     expect(ocl.embedded.mapping.coords3dByOriginalAtom).toHaveLength(3 * drawn.atoms.length);
+  });
+
+  it("counts a radical as a radical, never as a bond to another atom, and tells the user to fix a label the canvas flags too", async () => {
+    const warnings: string[] = [];
+    const radical = ethaneWith("CH3", { markRadicals: 1 });
+    const molfile = serializeEngine3dMolfile(radical, warnings);
+    expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
+    expect(await rdkitReads(molfile)).toBe(true);
+    expect(warnings).toEqual(['Atom label "CH3" puts 4 bonds on C (1 to other atoms + 3 H) and carries 1 radical, more than a neutral C ' +
+      "can hold; written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it."]);
+    // Two radicals: still one bond to another atom.
+    const two: string[] = [];
+    serializeEngine3dMolfile(ethaneWith("NH2", { markRadicals: 2 }), two);
+    expect(two).toEqual([expect.stringMatching(/^Atom label "NH2" puts 3 bonds on N \(1 to other atoms \+ 2 H\) and carries 2 radicals, more than a neutral N can hold;/)]);
   });
 
   it("the overfilled labels' storage spelling alone is a molfile RDKit refuses (why they go as the dummy)", async () => {
@@ -234,6 +248,68 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
       expect(result.embedded.mapping.coords3dByOriginalAtom, label).toHaveLength(3 * drawn.atoms.length);
       expect(Array.from(result.embedded.mapping.coords3dByOriginalAtom).every(Number.isFinite), label).toBe(true);
     }
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // A dative (dashed) bond: V2000 writes it as single, so it counts 1 toward the spelled valence
+  // ---------------------------------------------------------------------------------------------
+
+  const dashed = (id: string, fromAtomId: string, toAtomId: string): MoleculeBond =>
+    ({ ...bond(id, fromAtomId, toAtomId), display: { bondStyle: "dashed" } } as MoleculeBond);
+  /** CH3-CH2→X, X typed, the C-X bond dative (dashed). */
+  const ethaneDativeTo = (label: string) => molecule(
+    [atom("c1", "C", 0, 0), atom("c2", "C", 40, 0), typed("x", label, 80, 0)],
+    [bond("b1", "c1", "c2"), dashed("b2", "c2", "x")]
+  );
+  /** CH3-B←NH3: a typed NH3 on a dative bond to boron, a partner that is neither carbon nor a metal. */
+  const methylboraneAmmonia = () => molecule([atom("c1", "C", 0, 0), atom("b", "B", 40, 0), typed("x", "NH3", 80, 0)],
+    [bond("b1", "c1", "b"), dashed("b2", "b", "x")]);
+
+  /** RDKit embeds `molfile` itself (no OpenChemLib), one coordinate triple per drawn atom. */
+  async function rdkitEmbeds(molfile: string, atomCount: number) {
+    expect(await rdkitReads(molfile)).toBe(true);
+    const rdkit = await rdkitGenerate({ molfile, originalAtomCount: atomCount }, { seed: 42, optimize: "none" });
+    expect(rdkit.embedded.embed.status).toBe("ok");
+    expect(rdkit.embedded.engine.name).toBe("rdkit-wasm");
+    expect(rdkit.embedded.mapping.coords3dByOriginalAtom).toHaveLength(3 * atomCount);
+  }
+
+  it("sends a typed NH3 on a dative bond to a carbon as the dummy atom, named, in a molfile RDKit reads and embeds", async () => {
+    const drawn = ethaneDativeTo("NH3");
+    const warnings: string[] = [];
+    const molfile = serializeEngine3dMolfile(drawn, warnings);
+    // Spelled, N would carry valence 4 (3 H + the dative bond written as single): RDKit refuses that file.
+    expect(molfileAtomRows(serializeSpin3dStoredMolfile(drawn))[2]).toEqual({ symbol: "N", valence: 4 });
+    expect(await rdkitReads(serializeSpin3dStoredMolfile(drawn))).toBe(false);
+    expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
+    expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
+      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+    // The canvas does not flag a dative NH3, so the warning gives no "fix the label" advice; the writer's dative note stays.
+    expect(warnings.join(" ")).not.toContain("Fix the label");
+    expect(warnings).toContainEqual(expect.stringContaining("V2000 has no coordination bond type"));
+    expect(createEngine3dSessionInputFromMolecule(drawn).molfile).toBe(molfile);
+    await rdkitEmbeds(molfile, drawn.atoms.length);
+  });
+
+  it("sends a typed NH3 on a dative bond to boron (no metal) as the dummy atom, named, in a molfile RDKit reads and embeds", async () => {
+    const drawn = methylboraneAmmonia();
+    const warnings: string[] = [];
+    const molfile = serializeEngine3dMolfile(drawn, warnings);
+    expect(await rdkitReads(serializeSpin3dStoredMolfile(drawn))).toBe(false);
+    expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "B", "*"]);
+    expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
+      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+    expect(createEngine3dSessionInputFromMolecule(drawn).molfile).toBe(molfile);
+    await rdkitEmbeds(molfile, drawn.atoms.length);
+  });
+
+  it("keeps a typed label that fits with its dative bond spelled (NH2 on a dative bond is N, valence 3)", async () => {
+    const drawn = ethaneDativeTo("NH2");
+    const warnings: string[] = [];
+    const molfile = serializeEngine3dMolfile(drawn, warnings);
+    expect(molfileAtomRows(molfile)[2]).toEqual({ symbol: "N", valence: 3 });
+    expect(warnings.join(" ")).not.toMatch(/Atom label/);
+    await rdkitEmbeds(molfile, drawn.atoms.length);
   });
 
   it("refuses an unknown-order bond, as before", () => {

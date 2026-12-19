@@ -1,4 +1,4 @@
-import { atomicNumberForElementSymbol, UnknownBondOrderError, type MoleculeObject } from "@chemdraft/chem-core";
+import { atomicNumberForElementSymbol, isDativeBond, molfileWritableBonds, UnknownBondOrderError, type MoleculeObject } from "@chemdraft/chem-core";
 import { expandNativeMoleculeLabelGroups, nativeAtomChargeSupportsValence } from "@chemdraft/document-workflow-core";
 // One static import. Each function here used to run its own `import("@tauri-apps/api/core")`, and
 // the fire-and-forget one in logEngine3dDiagnostic overlapped the session start's; under Vitest's
@@ -289,17 +289,25 @@ function engine3dSessionHandle(state: Engine3dWorkspaceSessionState): Engine3dSe
 
 /**
  * Typed labels the storage spelling would write as their one heavy element (`OH`, `NH2`, `CH3`:
- * `nativeSingleHeavyElementLabelValence`) whose bonds and stated hydrogens are more than that
- * element can hold at the atom's charge (a typed "NH3" or "OH2" on one bond, an "NH2" with charge -1,
- * an "OH" on a double bond), each with the reason. The canvas badges these with the same valence rule
- * (`nativeAtomChargeSupportsValence`). Spelled, such an atom would carry an explicit valence no
- * structure reader accepts: RDKit refuses the molfile, and the conformer worker would fall back to
- * OpenChemLib under a misleading "RDKit unavailable" status. Labels the live reading writes out as a
- * group, or marks as a placeholder, are not spelled and are not listed.
+ * `nativeSingleHeavyElementLabelValence`) whose bonds, stated hydrogens and radicals are more than
+ * that element can hold at the atom's charge (a typed "NH3" or "OH2" on one bond, an "NH2" with
+ * charge -1, an "OH" on a double bond, a typed "NH3" or "BH3" on a dative bond), each with the reason.
+ *
+ * Bonds are counted exactly as the V2000 writer counts them into the explicit valence it writes
+ * (`literalAtomValences` in chem-core's molfile writer): every bond it writes, at its order, with an
+ * aromatic bond at its Kekulé order. V2000 has no coordination bond, so a dative (dashed) bond is
+ * written as a plain single bond and counts 1 at both ends, where the canvas's own valence badge
+ * (`nativeBondOrderResolution`, `nativeAtomChargeSupportsValence`) counts it as 0. An atom whose
+ * valence the writer leaves out (an unresolved aromatic bond) is not spelled with a valence, so it
+ * is not listed. Spelled, a listed atom would carry an explicit valence RDKit refuses: RDKit's embed
+ * of the molfile fails, and the conformer worker re-embeds it on OpenChemLib with no warning at all,
+ * so the view would open on the fallback engine without saying why. Labels the live reading writes
+ * out as a group, or marks as a placeholder, are not spelled and are not listed.
  */
 function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> {
   const overfilled = new Map<string, string>();
   let groupAtomIds: Set<string> | undefined;
+  let written: Map<string, { order: number; dative: number; unresolved: boolean }> | undefined;
   let resolution: ReturnType<typeof nativeBondOrderResolution> | undefined;
   for (const atom of molecule.atoms) {
     // A molfile symbol is written as itself, never spelled (chem-core's molfile writer).
@@ -313,16 +321,94 @@ function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> 
     }
     if (groupAtomIds.has(atom.id)) continue;
     resolution ??= nativeBondOrderResolution(molecule.atoms, molecule.bonds);
-    const bonded = (resolution.bondOrderUsage.get(atom.id) ?? 0) + (atom.markRadicals ?? 0);
-    const total = bonded + spelled.hydrogens;
+    written ??= writtenBondValences(molecule, resolution.kekuleOrders);
+    const bonds = written.get(atom.id) ?? { order: 0, dative: 0, unresolved: false };
+    if (bonds.unresolved) continue;
+    const radicals = atom.markRadicals ?? 0;
+    const total = bonds.order + spelled.hydrogens + radicals;
     if (nativeAtomChargeSupportsValence(spelled.element, total, atom.formalCharge)) continue;
-    const holder = atom.formalCharge === 0 ? `a neutral ${spelled.element}`
-      : `${spelled.element} with charge ${atom.formalCharge > 0 ? "+" : ""}${atom.formalCharge}`;
-    overfilled.set(atom.id, `Atom label "${atom.element.trim()}" puts ${total} bonds on ${spelled.element} ` +
-      `(${bonded} to other atoms + ${spelled.hydrogens} H), more than ${holder} can hold; ` +
-      "written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it.");
+    // The canvas counts a dative bond as 0, so it badges the label only if it overfills without them.
+    const canvasTotal = (resolution.bondOrderUsage.get(atom.id) ?? 0) + spelled.hydrogens + radicals;
+    const canvasFlags = !nativeAtomChargeSupportsValence(spelled.element, canvasTotal, atom.formalCharge);
+    overfilled.set(atom.id, overfilledLabelWarning(atom.element.trim(), spelled, atom.formalCharge, bonds, radicals, canvasFlags));
   }
   return overfilled;
+}
+
+/**
+ * Per atom, the bond orders the V2000 writer adds into an explicit valence (`bondValenceIncrements`
+ * without V3000 metal handling): each bond it writes (`molfileWritableBonds`) at its order, an aromatic
+ * bond at its Kekulé order or, without one, marking its atoms unresolved (the writer then writes them
+ * no valence); `dative` counts the dashed bonds among them, written as single.
+ */
+function writtenBondValences(molecule: MoleculeObject, kekuleOrders: ReadonlyMap<string, number>) {
+  const byAtom = new Map<string, { order: number; dative: number; unresolved: boolean }>();
+  const entry = (id: string) => {
+    let value = byAtom.get(id);
+    if (!value) byAtom.set(id, value = { order: 0, dative: 0, unresolved: false });
+    return value;
+  };
+  for (const bond of molfileWritableBonds(molecule)) {
+    const kekule = bond.order === "aromatic" ? kekuleOrders.get(bond.id) : undefined;
+    const order = bond.order === "aromatic" ? (kekule === 1 || kekule === 2 ? kekule : undefined)
+      : bond.order === "single" ? 1 : bond.order === "double" ? 2 : bond.order === "triple" ? 3 : undefined;
+    for (const id of [bond.fromAtomId, bond.toAtomId]) {
+      const value = entry(id);
+      if (order === undefined) { value.unresolved = true; continue; }
+      value.order += order;
+      if (isDativeBond(bond)) value.dative += 1;
+    }
+  }
+  return byAtom;
+}
+
+/**
+ * The warning for one overfilled label, each count named for what it is: bonds to other atoms, dative
+ * bonds (with why they count), stated hydrogens, and radicals, which are unpaired electrons and never
+ * bonds. "Fix the label or its charge" is advised only when the canvas flags the label too.
+ */
+function overfilledLabelWarning(
+  label: string,
+  spelled: { element: string; hydrogens: number },
+  formalCharge: number,
+  bonds: { order: number; dative: number },
+  radicals: number,
+  canvasFlags: boolean
+): string {
+  const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
+  const otherOrder = bonds.order - bonds.dative;
+  const parts = [
+    ...(otherOrder > 0 || bonds.dative === 0 ? [`${otherOrder} to other atoms`] : []),
+    ...(bonds.dative > 0 ? [plural(bonds.dative, "dative bond")] : []),
+    `${spelled.hydrogens} H`
+  ];
+  const holder = formalCharge === 0 ? `a neutral ${spelled.element}`
+    : `${spelled.element} with charge ${formalCharge > 0 ? "+" : ""}${formalCharge}`;
+  return `Atom label "${label}" puts ${bonds.order + spelled.hydrogens} bonds on ${spelled.element} (${parts.join(" + ")})` +
+    (radicals > 0 ? ` and carries ${plural(radicals, "radical")}` : "") +
+    `, more than ${holder} can hold` +
+    (bonds.dative > 0 ? ` once the 3D engine's molfile writes ${bonds.dative === 1 ? "its dative bond" : "its dative bonds"} as single` : "") +
+    "; written as a dummy atom (*), so the 3D engine places it without its hydrogens." +
+    (canvasFlags ? " Fix the label or its charge to model it." : "");
+}
+
+/** The most atoms, and the most bonds, a molecule the 3D views send their engines may have. */
+export const ENGINE3D_MOLFILE_MAX_COUNT = 999;
+
+/**
+ * Why `molecule` is too large for either 3D view, or undefined when it fits: the engine molfile is
+ * V2000, whose counts line holds at most 999 atoms and 999 bonds. Both views decline such a molecule
+ * up front, before any stereo perception or embed starts, and say so with this text (the V2000
+ * writer's own wording, as both views reported it before the engine molfile could switch to V3000).
+ * A V3000 molfile would carry it, but then numbered dummies are lost (RDKit's V3000 reader drops
+ * `MASS=` on a "*"), so the conformer engine could again swap two typed groups at random, and an embed
+ * that large is slow enough to look hung.
+ */
+export function engine3dMoleculeSizeLimitReason(molecule: Pick<MoleculeObject, "atoms" | "bonds">): string | undefined {
+  const bondCount = molfileWritableBonds(molecule).length;
+  if (molecule.atoms.length <= ENGINE3D_MOLFILE_MAX_COUNT && bondCount <= ENGINE3D_MOLFILE_MAX_COUNT) return undefined;
+  return `V2000 supports at most ${ENGINE3D_MOLFILE_MAX_COUNT} atoms and ${ENGINE3D_MOLFILE_MAX_COUNT} bonds ` +
+    `(got ${molecule.atoms.length} atoms, ${bondCount} bonds).`;
 }
 
 /**
@@ -333,8 +419,9 @@ function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> 
  * element with an explicit valence; a group the live reading writes out as one atom ("Me") as that
  * atom; a label standing for a larger group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or "Ts",
  * acetyl, propyl or tosyl there, never the element) as the dummy "*", with the writer's warning.
- * A one-element label whose hydrogens overfill its element (`overfilledSpelledLabels`) goes as "*"
- * too, with its own warning, rather than as an atom no engine can read.
+ * A one-element label whose hydrogens overfill its element as the molfile counts bonds
+ * (`overfilledSpelledLabels`; a dative bond counts there) goes as "*" too, with its own warning,
+ * rather than as an atom RDKit cannot read.
  *
  * Each dummy a typed label is sent as carries its label's number (`numberLabelDummies`), so two
  * different groups on one alkene carbon or stereocentre ("Et" and "OMe") are different ligands to the
@@ -343,11 +430,14 @@ function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> 
  * One molfile atom per drawn atom, in drawn order: spelling and the dummy atom add no atom, so
  * molfile index i is molecule.atoms[i] and the conformer maps back unchanged. The same molecule
  * always gives the same text (the conformer worker caches by it). Unknown-order bonds are refused,
- * never written.
+ * never written, and so is a molecule past 999 atoms or bonds (`engine3dMoleculeSizeLimitReason`):
+ * the text is always V2000.
  */
 export function serializeEngine3dMolfile(molecule: MoleculeObject, warnings?: string[]): string {
   const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
   if (unknownBondIds.length > 0) throw new UnknownBondOrderError(unknownBondIds);
+  const tooLarge = engine3dMoleculeSizeLimitReason(molecule);
+  if (tooLarge) throw new Error(tooLarge);
   const overfilled = overfilledSpelledLabels(molecule);
   if (overfilled.size === 0) return numberLabelDummies(molecule, serializeSpin3dStoredMolfile(molecule, warnings));
   warnings?.push(...overfilled.values());
@@ -386,8 +476,9 @@ export function serializeEngine3dMolfile(molecule: MoleculeObject, warnings?: st
  * Limits, both measured: RDKit's ETKDG embeds no conformer for a stereocentre whose three heavy
  * ligands are all such dummies (a CH carrying typed Et, OMe and Ph); the conformer worker then falls
  * back to OpenChemLib, which keeps the drawn hand, as it does for any structure RDKit cannot embed.
- * And RDKit's V3000 reader drops `MASS=` on a "*", so a molfile past 999 atoms or bonds (V3000) is
- * left as written: its dummies stay unnumbered, as before.
+ * And RDKit's V3000 reader drops `MASS=` on a "*", so numbering needs V2000: a molecule past 999
+ * atoms or bonds, which only V3000 could carry, is refused before it gets here
+ * (`engine3dMoleculeSizeLimitReason`), and any other molfile is left as written.
  */
 function numberLabelDummies(molecule: MoleculeObject, molfile: string): string {
   const lines = molfile.split("\n");
@@ -439,11 +530,6 @@ function numberLabelDummies(molecule: MoleculeObject, molfile: string): string {
   return kept.join("\n");
 }
 
-/** The structure format `serializeEngine3dMolfile` writes for this molecule (V3000 past 999 atoms or bonds). */
-function engine3dMolfileFormat(molecule: MoleculeObject): Engine3DSessionInput["format"] {
-  return molecule.atoms.length > 999 || molecule.bonds.length > 999 ? "molfile-v3000" : "molfile-v2000";
-}
-
 export function createEngine3dSessionInputFromMolecule(
   molecule: MoleculeObject,
   options: Engine3dMoleculeSessionOptions = {}
@@ -465,7 +551,7 @@ export function createEngine3dSessionInputFromMolecule(
     // still molecule.atoms[i] and atomIdByMolfileIndex holds. CIP perception spells its own molfile
     // (stereoPerceptionMolfile, R-groups) and never reads this one.
     molfile: serializeEngine3dMolfile(molecule, options.warnings),
-    format: engine3dMolfileFormat(molecule),
+    format: "molfile-v2000",
     atomIdByMolfileIndex,
     graphSignature: createEngine3DGraphSignature({
       atoms: molecule.atoms.map((atom) => ({ id: atom.id, element: atom.element })),

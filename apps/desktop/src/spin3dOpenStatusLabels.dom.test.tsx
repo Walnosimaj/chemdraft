@@ -28,7 +28,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createAtomLabelDraftRollback, recordAtomLabelDraftRollback } from "./atomLabelDraft";
 import { atomLabelEditWriteStart, finishedAtomLabelDraft, type AtomLabelEditState } from "./documentWindow/atomLabelEditSession";
 import {
-  analysisFacingStructure, applyNativeAtomLabelDraft, createPhase4Document, insertNativeMolfileMolecule, insertNativeSingleBondMolecule,
+  analysisFacingStructure, applyNativeAtomLabelDraft, applyNativeBondDisplayStyleTarget, createPhase4Document, insertNativeMolfileMolecule, insertNativeSingleBondMolecule,
   nativeSingleBondToolAtPoint, normalizeCommittedDocument, selectDocumentObject
 } from "./documentWorkflow";
 import { createEngine3dSessionInputFromMolecule, setEngine3dTransportForTesting } from "./engine3dSidecar";
@@ -144,6 +144,40 @@ function typeLabel(document: ChemDraftDocument, atomId: string, text: string): C
 function ethaneWith(label: string): { document: ChemDraftDocument; labelled: string } {
   const grown = growFrom(firstBond(), "atom_002");
   return { document: selectDocumentObject(typeLabel(grown.document, grown.atomId, label), moleculeOf(grown.document).id), labelled: grown.atomId };
+}
+
+/** The bond between `a` and `b` set to the dashed (dative) style, as the bond style command sets it. */
+function dash(document: ChemDraftDocument, a: string, b: string): ChemDraftDocument {
+  const molecule = moleculeOf(document);
+  const bond = molecule.bonds.find(candidate => [candidate.fromAtomId, candidate.toAtomId].sort().join() === [a, b].sort().join())!;
+  const dashed = normalizeCommittedDocument(applyNativeBondDisplayStyleTarget(document, { objectId: molecule.id, kind: "bond", bondId: bond.id,
+    fromAtomId: bond.fromAtomId, toAtomId: bond.toAtomId, distanceToPointer: 0 }, "dashed"));
+  expect(moleculeOf(dashed).bonds.find(candidate => candidate.id === bond.id)!.display?.bondStyle).toBe("dashed");
+  return dashed;
+}
+
+/**
+ * H3N→CH2-CH3: the bond tool's first bond (atom_001 to atom_002) set dashed, so atom_001 is the donor, NH3 typed
+ * on atom_001, then a carbon grown from atom_002.
+ */
+function ethaneDativeNh3(): { document: ChemDraftDocument; labelled: string } {
+  const typed = typeLabel(dash(firstBond(), "atom_001", "atom_002"), "atom_001", "NH3");
+  const grown = growFrom(typed, "atom_002");
+  expect(moleculeOf(grown.document).bonds.find(bond => bond.display?.bondStyle === "dashed")!.fromAtomId).toBe("atom_001");
+  return { document: selectDocumentObject(grown.document, moleculeOf(grown.document).id), labelled: "atom_001" };
+}
+
+/** CH3-B←NH3 from a structure file (C-B, N-B), the N-B bond set dashed (N the donor), then NH3 typed on the N: boron, no metal. */
+function methylboraneDativeNh3(): { document: ChemDraftDocument; labelled: string } {
+  const atom = (x: number, element: string) =>
+    `${x.toFixed(4).padStart(10)}${(0).toFixed(4).padStart(10)}${(0).toFixed(4).padStart(10)} ${element.padEnd(3)} 0  0  0  0  0  0  0  0  0  0  0  0`;
+  const molfile = ["", "  ChemDraft", "", "  3  2  0  0  0  0  0  0  0  0999 V2000",
+    atom(0, "C"), atom(1.5, "B"), atom(3, "N"), "  1  2  1  0", "  3  2  1  0", "M  END"].join("\n");
+  const fromFile = insertNativeMolfileMolecule(createPhase4Document("Dative NH3 on boron"), { x: 300, y: 300 }, molfile, "molfile-v2000");
+  const [, boron, nitrogen] = moleculeOf(fromFile).atoms.map(a => a.id) as [string, string, string];
+  const typed = typeLabel(dash(fromFile, boron, nitrogen), nitrogen, "NH3");
+  expect(moleculeOf(typed).bonds.find(bond => bond.display?.bondStyle === "dashed")!.fromAtomId).toBe(nitrogen);
+  return { document: selectDocumentObject(typed, moleculeOf(typed).id), labelled: nitrogen };
 }
 
 /** The bond tool's double bond; two atoms grown from atom_001 typed CH3 and Me, one from atom_002 typed Et. */
@@ -491,6 +525,32 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
     expect(overlay()).toBeNull();
     expect(conformer.requested).toHaveLength(0);
     expect(requests).toHaveLength(0);
+  });
+
+  // A typed NH3 on a dative bond fits on the canvas (a dative bond counts 0 there), but V2000 writes the bond as
+  // single, so spelled it would be N with valence 4, which RDKit refuses: the worker would then re-embed on
+  // OpenChemLib without a word. It goes as the dummy atom instead, named, and RDKit embeds it.
+  it.each([
+    // RDKit's own dative SMILES: NH3 donating to the carbon or the boron, each keeping its hydrogens.
+    ["a carbon", ethaneDativeNh3, ["*", "C", "C"], "CC<-N"],
+    ["boron (no metal)", methylboraneDativeNh3, ["C", "B", "*"], "CB<-N"]
+  ] as const)("Spin 3D on a typed NH3 with a dative bond to %s: sent as the dummy, named, embedded by RDKit; flatten keeps the chemistry", async (_partner, build, symbols, smiles) => {
+    const { document } = build();
+    const before = moleculeOf(document);
+    const { opened, request, flattened } = await openAndFlatten(document);
+    expect(molfileSymbols(request.molfile)).toEqual(symbols);
+    expect(opened).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
+      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*)");
+    expect(opened).not.toMatch(/RDKit|OpenChemLib|unavailable/i);
+    // RDKit reads and embeds exactly what was sent: no reason for the worker to fall back.
+    const mol = (await ensureRdkit()).get_mol(request.molfile);
+    expect(mol).toBeTruthy();
+    mol!.delete();
+    const embedded = await rdkitConformerGenerator.generate3DConformer({ molfile: request.molfile, originalAtomCount: before.atoms.length }, { seed: 42, optimize: "none" });
+    expect(embedded.embed.status).toBe("ok");
+    expect(embedded.engine.name).toBe("rdkit-wasm");
+    await expectSameChemistry(before, flattened, smiles);
+    expect(flattened.bonds.map(bond => bond.display?.bondStyle)).toEqual(before.bonds.map(bond => bond.display?.bondStyle));
   });
 
   it("an overfilled typed NH3 goes to both views as the dummy atom with an honest warning, never 'RDKit unavailable'", async () => {

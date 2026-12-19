@@ -1057,16 +1057,19 @@ describe("the engine molfile numbers the dummies typed labels are sent as", () =
     expect(isotopeEntries(serializeEngine3dMolfile(beside))).toEqual(new Map([[2, 1]]));
   });
 
-  it("leaves a V3000 molfile (past 999 atoms) as written: RDKit's V3000 reader drops a mass on \"*\"", async () => {
-    // A 1000-carbon chain with Et and OMe on its second carbon. A known limit, pinned so a change is seen.
+  it("never writes a V3000 engine molfile (RDKit's V3000 reader drops a mass on \"*\"): past 999 atoms it refuses, and both views decline first", async () => {
+    // A 1000-carbon chain with Et and OMe on its second carbon. Written as V3000 its dummies could not be
+    // numbered apart, so the conformer engine could swap Et and OMe at random again; the engine molfile
+    // refuses it with the V2000 limit, the wording both views show when they decline it up front.
     const chain = Array.from({ length: 1000 }, (_, i) => atom(`c${i}`, "C", i * 40, 0));
     const drawn = molecule([...chain, atom("et", "Et", 40, 40), atom("ome", "OMe", 40, -40)], [
       ...chain.slice(1).map((a, i) => bond(`b${i}`, `c${i}`, a.id)), bond("be", "c1", "et"), bond("bo", "c1", "ome")
     ]);
-    const molfile = serializeEngine3dMolfile(drawn);
-    expect(molfile.split("\n")[3]).toContain("V3000");
-    expect(molfile).toBe(serializeSpin3dStoredMolfile(drawn));
-    expect(molfile).not.toMatch(/MASS=/);
+    const limit = "V2000 supports at most 999 atoms and 999 bonds (got 1002 atoms, 1001 bonds).";
+    expect(() => serializeEngine3dMolfile(drawn)).toThrow(limit);
+    expect(() => createEngine3dSessionInputFromMolecule(drawn)).toThrow(limit);
+    // What a flatten stores is unaffected: the storage spelling still writes V3000 past 999.
+    expect(serializeSpin3dStoredMolfile(drawn).split("\n")[3]).toContain("V3000");
   });
 });
 

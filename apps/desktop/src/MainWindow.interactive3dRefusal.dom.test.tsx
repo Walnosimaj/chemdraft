@@ -10,9 +10,12 @@
 // way round) the status names the view asked for ("Couldn't open Interactive 3D: …"; Spin 3D keeps "Couldn't open
 // Spin 3D: …") and what would change, nothing opens, no engine session starts and the document
 // stays as it was. The later blocks drive that with an opt-in conformer worker; the tests above keep the real one.
+// Every other refusal on that path names Interactive 3D too (a conformer the engine could not generate, an
+// unknown-order bond), and a molecule past V2000's 999 atoms or bonds is declined by both views up front, before
+// any conformer request, with the V2000 limit in the words Spin 3D used before the engine molfile could go V3000.
 import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
-import { admitParsedDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
+import { admitParsedDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import type { Generate3DConformerResult } from "@chemdraft/chemistry-adapter";
 import { Engine3DProtocolVersion } from "@chemdraft/engine3d-api";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
@@ -44,7 +47,9 @@ vi.mock("./commitChemistryGuard", async original => {
 });
 // The conformer worker, replaced only while a test sets `active`: real RDKit ETKDG (the window's seed), with
 // the 3D places of the atoms in `swap` exchanged, a real flip of the drawing. Every other test gets the real client.
-const conformerWorker = vi.hoisted(() => ({ active: false, swap: undefined as undefined | [number, number], requests: 0 }));
+const conformerWorker = vi.hoisted(() => ({
+  active: false, swap: undefined as undefined | [number, number], failure: undefined as undefined | string, requests: 0
+}));
 vi.mock("./conformerClient", async original => {
   const actual = await original<typeof import("./conformerClient")>();
   const { generate3DConformerProgressive } = await import("@chemdraft/rdkit-adapter");
@@ -54,9 +59,12 @@ vi.mock("./conformerClient", async original => {
       handlers: { onEmbedded: (result: Generate3DConformerResult) => void; onError: (message: string) => void }) => {
       conformerWorker.requests += 1;
       const swap = conformerWorker.swap;
+      const failure = conformerWorker.failure;
       void generate3DConformerProgressive({ molfile, originalAtomCount },
         { optimize: "auto", seed: options?.seed, embedCandidates: SPIN3D_EMBED_CANDIDATES })
         .then(({ embedded }) => {
+          // An embed the engine reports as failed, with its reason, as the worker posts one.
+          if (failure) return handlers.onEmbedded({ ...embedded, embed: { status: "failed", failureReason: failure } });
           if (!swap) return handlers.onEmbedded(embedded);
           const coords = Float64Array.from(embedded.mapping.coords3dByOriginalAtom);
           const [a, b] = swap;
@@ -157,6 +165,7 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
     refusePreserve.armed = false;
     conformerWorker.active = false;
     conformerWorker.swap = undefined;
+    conformerWorker.failure = undefined;
     conformerWorker.requests = 0;
     await act(async () => root.unmount());
     container.remove();
@@ -468,5 +477,87 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
     await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `), { timeout: 10_000 });
     expect(overlay()).toBeTruthy();
     expect(created).toHaveLength(1);
+  });
+  // -------------------------------------------------------------------------------------------
+  // Every other refusal reached from an Interactive 3D request names Interactive 3D
+  // -------------------------------------------------------------------------------------------
+
+  /** `document` with its one molecule's atoms and bonds replaced, still selected. */
+  function withGraph(document: ChemDraftDocument, change: (molecule: MoleculeObject) => Pick<MoleculeObject, "atoms" | "bonds">) {
+    const molecule = document.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    const changed = { ...molecule, ...change(molecule) };
+    return selectDocumentObject({ ...document, pages: document.pages.map(page => ({
+      ...page, objects: page.objects.map(object => object.id === molecule.id ? changed : object)
+    })) }, molecule.id);
+  }
+
+  /** Opens `commandId` on `initial` and expects `refusal` as the status: nothing opens, no conformer request
+   * beyond `requests`, no engine session, and the document as it was. */
+  async function expectRefused(initial: ChemDraftDocument, commandId: string, refusal: string, requests: number, platform?: "macos" | "windows") {
+    const created = recordingEngine();
+    await mount(initial, platform);
+    const before = snapshot();
+    await command(commandId);
+    await vi.waitFor(() => expect(status()).toBe(refusal), { timeout: 10_000 });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(status()).toBe(refusal);
+    expect(overlay()).toBeNull();
+    expect(conformerWorker.requests).toBe(requests);
+    expect(created).toEqual([]);
+    expect(snapshot()).toEqual(before);
+    return before;
+  }
+
+  describe.each(["macos", "windows"] as const)("each view names itself when the engine generates no conformer, on %s", platform => {
+    it("Interactive 3D: 'Interactive 3D could not generate a 3D conformer: …'", async () => {
+      conformerWorker.active = true;
+      conformerWorker.failure = "the embedder found no coordinates";
+      const before = await expectRefused(r4Drawing(), "structure.openInteractive3d",
+        "Interactive 3D could not generate a 3D conformer: the embedder found no coordinates", 1, platform);
+      expect((await chemistryOf(snapshot())).smiles).toBe((await chemistryOf(before)).smiles);
+    });
+
+    it("Spin 3D keeps 'Could not generate a 3D conformer: …'", async () => {
+      conformerWorker.active = true;
+      conformerWorker.failure = "the embedder found no coordinates";
+      await expectRefused(r4Drawing(), "structure.spin3d", "Could not generate a 3D conformer: the embedder found no coordinates", 1, platform);
+      expect(status()).not.toContain("Interactive 3D");
+    });
+  });
+
+  it("an unknown-order bond: Interactive 3D says 'Interactive 3D unavailable: …', Spin 3D keeps '3D spin unavailable: …'", async () => {
+    conformerWorker.active = true;
+    const unknown = () => withGraph(r4Drawing(), molecule => ({
+      atoms: molecule.atoms, bonds: molecule.bonds.map((bond, index) => index === 0 ? { ...bond, order: "unknown" as const } : bond)
+    }));
+    const bondId = getSelectedMolecule(unknown())!.bonds[0]!.id;
+    await expectRefused(unknown(), "structure.openInteractive3d", `Interactive 3D unavailable: Bond ${bondId} has an unknown bond order.`, 0);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await expectRefused(unknown(), "structure.spin3d", `3D spin unavailable: Bond ${bondId} has an unknown bond order.`, 0);
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // Past V2000's 999 atoms or bonds both views decline up front
+  // -------------------------------------------------------------------------------------------
+
+  /** A 1000-carbon chain (999 bonds) in place of the R4 molecule. */
+  const largeChain = () => withGraph(r4Drawing(), molecule => {
+    const template = molecule.atoms[0]!;
+    const atoms = Array.from({ length: 1000 }, (_, i) => ({ ...template, id: `c${i}`, element: "C", labelLiteral: undefined,
+      x: 40 + (i % 50) * 10, y: 40 + Math.floor(i / 50) * 10 }));
+    return { atoms, bonds: atoms.slice(1).map((atom, i) => ({ ...molecule.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: atom.id,
+      order: "single" as const, display: undefined })) };
+  });
+  const SIZE_LIMIT = "V2000 supports at most 999 atoms and 999 bonds (got 1000 atoms, 999 bonds).";
+
+  it.each(["macos", "windows"] as const)("declines a 1000-atom molecule in Interactive 3D, naming the view and the limit, before any conformer request (%s)", async platform => {
+    conformerWorker.active = true;
+    await expectRefused(largeChain(), "structure.openInteractive3d", `Interactive 3D unavailable: ${SIZE_LIMIT}`, 0, platform);
+  });
+
+  it.each(["macos", "windows"] as const)("declines a 1000-atom molecule in Spin 3D as before 5d193436: '3D spin unavailable: V2000 supports at most …' (%s)", async platform => {
+    conformerWorker.active = true;
+    await expectRefused(largeChain(), "structure.spin3d", `3D spin unavailable: ${SIZE_LIMIT}`, 0, platform);
   });
 });

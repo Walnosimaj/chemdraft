@@ -1,4 +1,4 @@
-import { moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
+import { isDativeBond, moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
 import { nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
@@ -114,7 +114,15 @@ function spin3dExportGraph(source: MoleculeObject) {
     kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders,
     placeholderAtoms
   };
-  const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
+  // V2000 has no coordination bond: it writes a dative (dashed) bond as single, and a typed label's
+  // explicit valence then counts it, so a typed NH3 donating on one is N with valence 4, which RDKit
+  // refuses (no flatten of it could be checked). V3000 writes RDKit's dative bond, which adds nothing to
+  // the donor's valence. Only such a bond switches the format, so every other drawing reads as before.
+  // The choice rests on the graph alone, and both sides of every comparison are written here, so they
+  // always agree.
+  const typed = new Set(molecule.atoms.flatMap(atom => atom.labelLiteral === true ? [atom.id] : []));
+  const typedDative = molecule.bonds.some(bond => isDativeBond(bond) && (typed.has(bond.fromAtomId) || typed.has(bond.toAtomId)));
+  const write = molecule.atoms.length > 999 || molecule.bonds.length > 999 || typedDative
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
   return { molecule, expansions, options, molfile: write(molecule, options).contents };
 }
