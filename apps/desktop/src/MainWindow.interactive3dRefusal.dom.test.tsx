@@ -7,7 +7,8 @@
 //
 // Interactive 3D that cannot open is never silent either: it opens Spin 3D's conformer first, and when the
 // stereo check refuses that conformer (R4 on the Mac mini: the engine placed a typed alkene's groups the other
-// way round) the status names what would change, nothing opens, no engine session starts and the document
+// way round) the status names the view asked for ("Couldn't open Interactive 3D: …"; Spin 3D keeps "Couldn't open
+// Spin 3D: …") and what would change, nothing opens, no engine session starts and the document
 // stays as it was. The later blocks drive that with an opt-in conformer worker; the tests above keep the real one.
 import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
@@ -335,7 +336,12 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
   }
   /** Molfile indices of the typed CH3 (upper left) and the Et (lower left) on the R4 drawing's left alkene carbon. */
   const R4_LEFT_LIGANDS: [number, number] = [3, 4];
-  const R4_FLIP_REFUSAL = "Couldn't open Spin 3D: the C1=C2 double bond would change its E geometry in the generated conformer.";
+  /** What would change, in the stereo check's words; each view names itself in front of it. */
+  const R4_FLIP = "the C1=C2 double bond would change its E geometry in the generated conformer.";
+  /** Interactive 3D (the 3D button, Structure > Interactive 3D Workspace) names the view that was asked for. */
+  const R4_FLIP_REFUSAL = `Couldn't open Interactive 3D: ${R4_FLIP}`;
+  /** Spin 3D keeps its own wording. */
+  const R4_SPIN_FLIP_REFUSAL = `Couldn't open Spin 3D: ${R4_FLIP}`;
 
   /** The desktop shell with an engine that would embed where the window seeds it; counts session starts. */
   function recordingEngine() {
@@ -383,6 +389,26 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
       expect(await chemistryOf(snapshot())).toEqual(chemistryBefore);
     });
 
+    it("Spin 3D on the same flipped conformer keeps its own wording, opens nothing and leaves the document as it was", async () => {
+      conformerWorker.active = true;
+      conformerWorker.swap = R4_LEFT_LIGANDS;
+      const initial = r4Drawing();
+      const created = recordingEngine();
+      await mount(initial, platform);
+      const before = snapshot();
+      const chemistryBefore = await chemistryOf(before);
+      await command("structure.spin3d");
+      await vi.waitFor(() => expect(status()).toBe(R4_SPIN_FLIP_REFUSAL));
+      expect(status()).not.toContain("Interactive 3D");
+      expect(conformerWorker.requests).toBe(1);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+      expect(status()).toBe(R4_SPIN_FLIP_REFUSAL);
+      expect(overlay()).toBeNull();
+      expect(created).toEqual([]);
+      expect(snapshot()).toEqual(before);
+      expect(await chemistryOf(snapshot())).toEqual(chemistryBefore);
+    });
+
     it("a conformer that keeps the drawing opens Interactive 3D on the same document", async () => {
       conformerWorker.active = true;
       const initial = r4Drawing();
@@ -400,16 +426,16 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
     });
   });
 
-  // TODO(spin3d): a refused Interactive 3D leaves MainWindow's `interactive3dArmRef` set, so the next plain Spin 3D on
-  // the molecule attaches an Interactive 3D session the user did not ask for (its status reads "Drag empty space to
-  // rotate…"). The fix is in MainWindow's `structureSpin3dCommandId` branch, outside this change: clear the arm there
-  // when no overlay and no workspace is up. With it this passes; then make this `it`.
-  it.fails("after a refused Interactive 3D, a plain Spin 3D opens Spin 3D only: the refused request does not carry over", async () => {
+  // A refused Interactive 3D leaves no request behind: the next plain Spin 3D clears the arm (MainWindow's
+  // `structureSpin3dCommandId` branch) when no overlay and no workspace is up for the armed molecule, so it
+  // opens Spin 3D only and attaches no engine session. Before that it opened Interactive 3D.
+  it.each(["macos", "windows"] as const)("after a refused Interactive 3D, a plain Spin 3D opens Spin 3D only: the refused request does not carry over (%s)", async platform => {
     conformerWorker.active = true;
     conformerWorker.swap = R4_LEFT_LIGANDS;
     const initial = r4Drawing();
     const created = recordingEngine();
-    await mount(initial);
+    await mount(initial, platform);
+    const chemistryBefore = await chemistryOf(snapshot());
     await command("structure.openInteractive3d");
     await vi.waitFor(() => expect(status()).toBe(R4_FLIP_REFUSAL));
 
@@ -418,6 +444,29 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
     await vi.waitFor(() => expect(overlay()).toBeTruthy(), { timeout: 10_000 });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
     expect(status()).toContain("Spin 3D: drag the molecule to rotate");
+    expect(status()).not.toContain("Interactive 3D");
     expect(created).toEqual([]);
+    expect(conformerWorker.requests).toBe(2);
+    // And it flattens as a plain Spin 3D, the drawing's chemistry unchanged.
+    await clickOutside(initial);
+    await vi.waitFor(() => expect(overlay()).toBeNull());
+    expect(status()).toContain("Flattened");
+    expect(created).toEqual([]);
+    expect(await chemistryOf(snapshot())).toEqual(chemistryBefore);
+  });
+
+  it("after a refused Interactive 3D, asking for Interactive 3D again still opens it", async () => {
+    conformerWorker.active = true;
+    conformerWorker.swap = R4_LEFT_LIGANDS;
+    const initial = r4Drawing();
+    const created = recordingEngine();
+    await mount(initial);
+    await command("structure.openInteractive3d");
+    await vi.waitFor(() => expect(status()).toBe(R4_FLIP_REFUSAL));
+    conformerWorker.swap = undefined;
+    await command("structure.openInteractive3d");
+    await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `), { timeout: 10_000 });
+    expect(overlay()).toBeTruthy();
+    expect(created).toHaveLength(1);
   });
 });

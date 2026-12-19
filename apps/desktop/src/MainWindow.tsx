@@ -6739,7 +6739,9 @@ export function MainWindow({
       const coords3d = fragmentArrangement ? applySpinFragmentArrangement(embeddedCoords, fragmentArrangement, placement.scale) : embeddedCoords;
       const issue = stereoReference?.checkGeometry(coords3d);
       if (issue) {
-        setStatus(`Couldn't open Spin 3D: ${issue} in the generated conformer.`);
+        // Interactive 3D opens on Spin 3D's conformer, so its refusal lands here too: name the view asked for.
+        const view = interactive3dArmRef.current?.objectId === objectId ? "Interactive 3D" : "Spin 3D";
+        setStatus(`Couldn't open ${view}: ${issue} in the generated conformer.`);
         return;
       }
       applySpin({
@@ -14101,6 +14103,14 @@ export function MainWindow({
         }
 
         if (tool.id === structureSpin3dCommandId) {
+          // A plain Spin 3D never inherits an Interactive 3D request that did not open (its conformer was
+          // refused, or it was abandoned): with no overlay and no workspace up for the armed molecule, the
+          // arm is stale and would attach a session the user did not ask for.
+          const arm = interactive3dArmRef.current;
+          if (arm && spin3dStateRef.current?.objectId !== arm.objectId &&
+            interactive3dWorkspaceRef.current?.objectId !== arm.objectId) {
+            interactive3dArmRef.current = undefined;
+          }
           void startSpin3d();
           return;
         }

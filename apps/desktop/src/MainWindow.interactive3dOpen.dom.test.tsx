@@ -12,6 +12,11 @@
 // module instead. At 5d193436 the window sent every typed label as "*" and this drawing was refused for 8 of
 // these 20 seeds (42 among them); spin3dOpenStereoLabels.test.ts covers the same seeds and every way of
 // drawing it without a window.
+//
+// The Linux file (__fixtures__/r4-pasted-et-right-cis-alkene.chemdraft: the same molecule pasted as SMILES,
+// then Et and CH3 typed on the RIGHT alkene carbon, its first bond running from the left methyl inward) runs
+// through the same checks. In this window at 5d193436 it was refused for 11 of the 20 seeds (42, 1–5, 10–14),
+// in Spin 3D and, with the same words, in Interactive 3D.
 import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
 import { admitParsedDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
@@ -114,6 +119,9 @@ class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 
 // Repository-relative, as the other window tests read their files (jsdom's import.meta.url is not a file URL).
 const FIXTURE = "apps/desktop/src/__fixtures__/r4-typed-ch3-et-cis-alkene.chemdraft";
+/** The Linux R4 file: C/C=C(\C)CC pasted, Et and CH3 typed on the right alkene carbon, CH3 on the left; b0 runs inward. */
+const LINUX_FIXTURE = "apps/desktop/src/__fixtures__/r4-pasted-et-right-cis-alkene.chemdraft";
+const R4_FILES = [["the Mac mini's R4 file", FIXTURE], ["the Linux R4 file", LINUX_FIXTURE]] as const;
 const R4_SMILES = String.raw`C/C=C(\C)CC`;
 /** Twenty conformer seeds: the window's own (42) and 1–19. */
 const SEEDS = [42, ...Array.from({ length: 19 }, (_, index) => index + 1)];
@@ -126,8 +134,8 @@ beforeAll(async () => {
 afterAll(() => resetRdkitForTesting());
 
 /** File > Open: the app's reader, installed as MainWindow's history install does, the molecule selected. */
-function openFixture(): ChemDraftDocument {
-  const opened = openNativeDocument(readFileSync(FIXTURE, "utf8"));
+function openFixture(file: string = FIXTURE): ChemDraftDocument {
+  const opened = openNativeDocument(readFileSync(file, "utf8"));
   expect(opened.conflict).toBeUndefined();
   expect(opened.warnings).toEqual([]);
   const document = normalizeCommittedDocument(admitParsedDocument(opened.document!), { preserveElectronMarks: true });
@@ -294,9 +302,10 @@ describe("the R4 file in a mounted window", () => {
     expect(after.bonds.map(bond => [bond.id, bond.order])).toEqual(before.bonds.map(bond => [bond.id, bond.order]));
   }
 
-  it.each(SEEDS)("Spin 3D opens on it (conformer seed %i), keeps the refinement, and flattens to C/C=C(\\C)CC", async seed => {
+  it.each(R4_FILES.flatMap(([name, file]) => SEEDS.map(seed => [name, seed, file] as const)))(
+    "Spin 3D opens on %s (conformer seed %i), keeps the refinement, and flattens to C/C=C(\\C)CC", async (_name, seed, file) => {
     worker.seed = seed;
-    const document = openFixture();
+    const document = openFixture(file);
     const before = moleculeOf(document);
     await mount(document);
     await command("structure.spin3d");
@@ -314,9 +323,10 @@ describe("the R4 file in a mounted window", () => {
     await expectFlattenedR4(before);
   }, 30_000);
 
-  it.each(SEEDS)("Interactive 3D opens on it (conformer seed %i) and flattens to C/C=C(\\C)CC", async seed => {
+  it.each(R4_FILES.flatMap(([name, file]) => SEEDS.map(seed => [name, seed, file] as const)))(
+    "Interactive 3D opens on %s (conformer seed %i) and flattens to C/C=C(\\C)CC", async (_name, seed, file) => {
     worker.seed = seed;
-    const document = openFixture();
+    const document = openFixture(file);
     const before = moleculeOf(document);
     const requests = interactiveEngine(before.atoms.map(atom => atom.id));
     await mount(document);
@@ -361,6 +371,14 @@ describe("the R4 file in a mounted window", () => {
   it.each([42, 4, 5, 9, 10, 14, 15, 19])("the real engine opens the R4 file in Interactive 3D (conformer seed %i) and flattens to C/C=C(\\C)CC", async seed => {
     worker.seed = seed;
     const document = openFixture();
+    await openOnRealEngineAndFlatten(document);
+    await expectFlattenedR4(moleculeOf(document));
+  }, 40_000);
+
+  // The Linux file's eleven seeds the 5d193436 molfile refused, the app's 42 among them.
+  it.each([42, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14])("the real engine opens the Linux R4 file in Interactive 3D (conformer seed %i) and flattens to C/C=C(\\C)CC", async seed => {
+    worker.seed = seed;
+    const document = openFixture(LINUX_FIXTURE);
     await openOnRealEngineAndFlatten(document);
     await expectFlattenedR4(moleculeOf(document));
   }, 40_000);
