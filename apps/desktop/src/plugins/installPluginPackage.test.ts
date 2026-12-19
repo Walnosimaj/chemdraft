@@ -64,6 +64,13 @@ const PLUGIN_ID = "org.chemdraft.test.installable";
 const COMMAND_ID = "plugin.installable.run";
 
 /** In-memory {@link PluginStagingFs}. Records writes so staging can be asserted, including its absence. */
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(a.byteLength + b.byteLength);
+  joined.set(a);
+  joined.set(b, a.byteLength);
+  return joined;
+}
+
 class MemoryStagingFs implements PluginStagingFs {
   readonly files = new Map<string, Uint8Array>();
   failNextRename = false;
@@ -78,8 +85,16 @@ class MemoryStagingFs implements PluginStagingFs {
     this.writeLog.push({ kind: "write", path, length: bytes.byteLength });
     this.files.set(path, bytes.slice());
   }
+  /** Append the Nth piece (1-based) twice, as a resent IPC request would. */
+  duplicateOnAppend: number | undefined;
+  async fileSize(path: string): Promise<number> {
+    return this.files.get(path)?.byteLength ?? 0;
+  }
   async appendFile(path: string, bytes: Uint8Array): Promise<void> {
     this.appendCount += 1;
+    if (this.duplicateOnAppend === this.appendCount) {
+      this.files.set(path, concatBytes(this.files.get(path)!, bytes));
+    }
     if (this.failOnAppend === this.appendCount) {
       throw new Error(`Simulated append failure on piece ${this.appendCount}`);
     }
@@ -766,6 +781,49 @@ describe("staging large files in pieces", () => {
     expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
     expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
     expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+  });
+
+  it("refuses an install whose piece was appended twice, with the same rollback", async () => {
+    const fs = new MemoryStagingFs();
+    fs.duplicateOnAppend = 1;
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const runtime = createRuntime();
+
+    await expect(
+      installPluginPackage({ runtime, fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toThrow(/bytes on disk but/);
+
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
+    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+  });
+
+  it("keeps the installed version untouched when an update's piece is duplicated", async () => {
+    const { fs, runtime, result: installed } = await installFixture();
+    const before = new Map(fs.files);
+    const zip = await createPackage({
+      manifest: manifestDocument({ version: "2.1.0" }),
+      extraEntries: [{ path: MODEL_PATH, content: largeContent() }]
+    });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    fs.duplicateOnAppend = 1;
+
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker().handle
+      })
+    ).rejects.toThrow(/kept the installed version/i);
+
+    expect(fs.pathsUnder("installed-plugins/packages/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.0.1");
+    for (const [path, bytes] of before) expect(fs.files.get(path)).toEqual(bytes);
   });
 
   it("keeps the installed version untouched when an update's append fails", async () => {

@@ -3,7 +3,7 @@
  * writes instead of one large payload, and must arrive byte-identical.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createZipFixture } from "../testSupport/zipFixture";
 import { stagePluginEntries } from "./installPluginPackage";
@@ -30,6 +30,16 @@ class RecordingFs implements PluginStagingFs {
   }
   async appendFile(path: string, bytes: Uint8Array): Promise<void> {
     this.appends += 1;
+    this.inFlight += 1;
+    this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    this.inFlight -= 1;
+    if (this.duplicateAppend === this.appends) {
+      await this.appendOnce(path, bytes);
+    }
+    await this.appendOnce(path, bytes);
+  }
+  private async appendOnce(path: string, bytes: Uint8Array): Promise<void> {
     if (this.failOnAppend === this.appends) {
       throw new Error(`Simulated failure on append ${this.appends}`);
     }
@@ -40,6 +50,14 @@ class RecordingFs implements PluginStagingFs {
     joined.set(existing);
     joined.set(bytes, existing.byteLength);
     this.files.set(path, joined);
+  }
+  /** Append the Nth piece (1-based) twice, as a resent IPC request would. */
+  duplicateAppend: number | undefined;
+  /** Delay each append and track how many are in flight at once. */
+  inFlight = 0;
+  maxInFlight = 0;
+  async fileSize(path: string): Promise<number> {
+    return this.files.get(path)?.byteLength ?? 0;
   }
   async readTextFile(): Promise<string | undefined> { return undefined; }
   async writeTextFile(): Promise<void> { /* unused */ }
@@ -106,6 +124,81 @@ describe("writeFileInPieces", () => {
     const fs = new RecordingFs();
     fs.failOnAppend = 2;
     await expect(writeFileInPieces(fs, "a/b.bin", patterned(64 * 4, 5), 64)).rejects.toThrow(/append 2/);
+  });
+});
+
+describe("writeFileInPieces size check and ordering", () => {
+  it("refuses a file whose piece was appended twice", async () => {
+    const fs = new RecordingFs();
+    fs.duplicateAppend = 2;
+    await expect(writeFileInPieces(fs, "a/b.bin", patterned(64 * 4, 5), 64)).rejects.toThrow(
+      /320 bytes on disk but 256/
+    );
+  });
+
+  it("refuses a short file", async () => {
+    const fs = new RecordingFs();
+    fs.fileSize = async () => 100;
+    await expect(writeFileInPieces(fs, "a/b.bin", patterned(200, 5), 64)).rejects.toThrow(
+      /100 bytes on disk but 200/
+    );
+  });
+
+  it("refuses to write in pieces when the port can append but cannot report a size", async () => {
+    const fs = new RecordingFs();
+    (fs as { fileSize?: unknown }).fileSize = undefined;
+    await expect(writeFileInPieces(fs, "a/b.bin", patterned(200, 5), 64)).rejects.toThrow(/no fileSize/);
+  });
+
+  it("accepts a size that is an exact multiple of the piece size", async () => {
+    const fs = new RecordingFs();
+    const bytes = patterned(64 * 3, 9);
+    await writeFileInPieces(fs, "a/b.bin", bytes, 64);
+    expect(fs.ops.map((op) => op.kind)).toEqual(["write", "append", "append"]);
+    expect(fs.files.get("a/b.bin")).toEqual(bytes);
+  });
+
+  it("awaits pieces one after another", async () => {
+    const fs = new RecordingFs();
+    await writeFileInPieces(fs, "a/b.bin", patterned(64 * 6, 2), 64);
+    expect(fs.maxInFlight).toBe(1);
+  });
+
+  it("stops writing after a failed piece", async () => {
+    const fs = new RecordingFs();
+    fs.failOnAppend = 2;
+    await expect(writeFileInPieces(fs, "a/b.bin", patterned(64 * 6, 2), 64)).rejects.toThrow(/append 2/);
+    expect(fs.ops).toHaveLength(2); // the write and append 1 only
+  });
+});
+
+describe("Tauri staging binding", () => {
+  it("passes append:true for later pieces and not for the first", async () => {
+    vi.resetModules();
+    const writeFile = vi.fn(async () => undefined);
+    const stat = vi.fn(async () => ({ size: 200 }));
+    vi.doMock("@tauri-apps/plugin-fs", () => ({
+      BaseDirectory: { AppData: 7 },
+      exists: vi.fn(), mkdir: vi.fn(async () => undefined), readDir: vi.fn(), readTextFile: vi.fn(),
+      remove: vi.fn(), rename: vi.fn(), stat, writeFile, writeTextFile: vi.fn()
+    }));
+    try {
+      const mod = await import("./pluginStagingFs");
+      const fs = mod.createTauriPluginStagingFs();
+      await mod.writeFileInPieces(fs, "installed-plugins/p/m.bin", new Uint8Array(200), 64);
+      const calls = writeFile.mock.calls as unknown as Array<[string, Uint8Array, Record<string, unknown>]>;
+      expect(calls).toHaveLength(4);
+      expect(calls[0][2]).toEqual({ baseDir: 7 });
+      for (const call of calls.slice(1)) expect(call[2]).toEqual({ baseDir: 7, append: true });
+      expect(stat).toHaveBeenCalledWith("installed-plugins/p/m.bin", { baseDir: 7 });
+      stat.mockResolvedValueOnce({ size: 264 });
+      await expect(
+        mod.writeFileInPieces(fs, "installed-plugins/p/m.bin", new Uint8Array(200), 64)
+      ).rejects.toThrow(/264 bytes on disk but 200/);
+    } finally {
+      vi.doUnmock("@tauri-apps/plugin-fs");
+      vi.resetModules();
+    }
   });
 });
 
