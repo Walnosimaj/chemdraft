@@ -25,21 +25,21 @@ module lazily, in a worker per Interactive 3D session (AGENTS.md section 13).
 
 ## Vendored artifact
 
-The committed bytes are the `avogadro3d-wasm` artifact from `wasm-build` run **50509071444**,
+The committed bytes are the `avogadro3d-wasm` artifact from `wasm-build` run **50523113613**,
 built with `-sDYNAMIC_EXECUTION=0 -sEMBIND_AOT=1`. Its build manifest names the ChemDraft source and
 the avogadrolibs, image and Eigen pins below. This run used the two-build check: its
 `"reproducible": true` compared two whole builds in fresh containers. It built the session source
-with the guard change for the hard-pull relaxation. Only the wasm changed. The js glue is unchanged
+with the direction-sweep fix to the hard-pull relaxation. Only the wasm changed. The js glue is unchanged
 from run 49015546449. The link map is not: that run's link map named
 `native/avogadro3d-sidecar/src/main.cpp.o` on line 1, and the committed file was later edited by
-hand. `link-map.txt` is now run 50509071444's artifact, byte for byte.
+hand. `link-map.txt` is now run 50523113613's artifact, byte for byte.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `avogadro3d.js` | 48,886 | `291ce5cc5d1930325b49608f7c562d672cf27215374de27ec9b007eea0f4b2bd` |
-| `avogadro3d.wasm` | 835,870 | `96049dad453b2822deceff609a7abb7e4ebf2e9ab35d83cff87e4f0758cfdb41` |
+| `avogadro3d.wasm` | 836,583 | `4396dfab38edc1e23f1519ff6f14ffa5df0a17a58baf430ac9dc57002a7118f7` |
 
-`link-map.txt` is the link map from run 50509071444's artifact. It lists the objects in that link.
+`link-map.txt` is the link map from run 50523113613's artifact. It lists the objects in that link.
 `licenses/` carries the corresponding texts:
 `avogadrolibs-LICENSE.txt`, `cppoptlib-LICENSE.txt`, `Eigen-COPYING.MPL2.txt`,
 `emscripten-LICENSE.txt`, `musl-COPYRIGHT.txt`, `libcxx-LICENSE.txt`,

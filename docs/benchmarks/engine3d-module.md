@@ -72,10 +72,34 @@ catches a real change in geometry or energy. The entry's `source` and `rationale
   own checkout and never committed. The required `wasm-pin` check needs it: whenever a rebuild was
   requested, `wasm-pin` fails unless `wasm-gate` succeeded.
 - **The hard-pull smoke** (`pnpm smoke:engine3d-hard-pull --engine module`) runs after the gate in
-  `wasm-gate`, with the module smokes in `ci.yml`, and in the Intel smoke workflow: hard pulls of
-  ethanol (heavy atoms only, and with its hydrogens drawn in), ethylamine with its hydrogens and
-  tridecan-1-ol (whose far atoms the engine anchors) must relax after release, and a pull of
-  propyne's middle carbon, which folds it, must stay refused.
+  `wasm-gate`, with the module smokes in `ci.yml`, and in the Intel smoke workflow. It runs in both
+  drag modes and checks:
+  - *Fixed hard pulls* of ethanol (heavy atoms only, and with its hydrogens drawn in), ethylamine with
+    its hydrogens and tridecan-1-ol (whose far atoms the engine anchors) must relax after release,
+    and the gentle pull after them must not be refused.
+  - *A 26-direction sweep*: in a fresh session, one heavy atom is pulled along each of the 26
+    directions of a cube, released and followed by a gentle pull. Sweep pulls get the same relax and
+    gentle-pull checks as the fixed pulls. It pulls every heavy atom of ethanol (with and without
+    hydrogens), butane, isopropanol and acetic acid; C1 to C3 of pentane; C1 and C2 of cyclohexane; and
+    C and O of methanol with its hydrogens drawn in. After the settle, two heavy atoms that share no
+    bond must stay at least their fold floor apart: for two atoms bonded to the same atom, their
+    distance before the pull less 0.5 Å; for any other two, the smaller of that and 2.3 Å. In methanol,
+    two atoms bonded to the same atom, hydrogens included, must also stay at least 1.2 Å apart.
+  - `knownSweepExceptions` lists the pulls that fail on native builds of the source (or, for one,
+    only on the module). Each carries a reason: refused by the 1-3 rule that keeps the propyne pull
+    refused, or accepted by the guard before any recovery existed. A known exception may fail the
+    relax check (the settle is refused, or a bond ends more than 10% off its relaxed length), the
+    gentle-pull check (a step is refused) and the fold-floor and methanol checks. Those failures are
+    printed as known, not failed. A non-finite coordinate or a commit that changes the molecule
+    (atom ids, elements, bonds or bond orders) still fails.
+  - *Propyne* is the one must-stay-refused case: a hard pull of its middle carbon folds it, and the
+    settle must be refused as a collapse, with finite coordinates and no pair of heavy atoms that
+    share no bond closer than its fold floor (or, if the drag frames already left it lower, closer
+    than the last drag frame left it).
+  - *Pentane, C1 pulled onto C5's place and 20% past it*, is a far fold case. Every coordinate must
+    stay finite. The settle is expected to be accepted; an accepted settle must leave C1 and C5 no
+    closer than 2.3 Å. If a settle were refused, they must be no closer than the smaller of 2.3 Å
+    and their distance after the last drag frame.
 
 A failed gate blocks the change that caused it from landing.
 
