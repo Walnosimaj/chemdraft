@@ -372,7 +372,10 @@ for protocol output, so a stray `print` from a library cannot corrupt a protocol
 The result maps MolScribe's own output keys one-to-one: `atoms[].atom_symbol` → `symbol`, `x`/`y`
 (fractions of image width and height), `bonds[].endpoint_atoms` → `begin`/`end`, `bond_type` →
 `bondType` (`single`, `double`, `triple`, `aromatic`, `solid wedge`, `dashed wedge`), and each
-`confidence` as given. A value MolScribe did not return is `null`; nothing is filled in. An image that
+`confidence` as given. `molfile` is MolScribe's own, except for a reading in which an abbreviation was
+expanded: there it is a molfile of the expanded molecule, which the sidecar writes and checks against
+`smiles` (see [The expanded molfile](#the-expanded-molfile)). A value MolScribe did not return is
+`null`; nothing is filled in. An image that
 Pillow cannot decode is `invalid_image`. When every run raised, the model's own error is returned as
 `recognition_failed`; when runs answered but none of their SMILES parsed, `recognition_failed` carries
 the plain message "The engine could not read a valid structure from this image. Try a larger or
@@ -494,7 +497,12 @@ a full 15-run vote, 11 confident unparsable runs losing to 3 valid ones, every r
 `agreement`, missing confidences, a malformed line, a bad path, an undecodable image, and nothing
 answered after shutdown. It also checks the progress lines: one per reading numbered from 1, 5 of 5
 then 6 to 15 of 15 when the vote widens, one per run even when the run raises or does not parse, none
-for a request refused before reading, and never one after that request's final line. Where RDKit is importable (the engine venv) it also checks the canonical-SMILES key.
+for a request refused before reading, and never one after that request's final line. Where RDKit is importable (the engine venv) it also checks the canonical-SMILES key
+and the expanded molfile on hand-built molecules: drawn atoms keep their exact coordinate columns, a
+new atom lands about one drawn bond length from its group's first atom, a molfile that would read as
+another molecule (or a molecule without coordinates) is refused, and the `_convert_graph_to_smiles`
+wrapper returns the expanded molfile, leaves a reading with nothing expanded or a failed one
+untouched, and turns a disagreeing one into an invalid reading with one log line.
 Where `molscribe.chemistry` imports (the engine venv) it also runs the abbreviation expansion cases
 below; elsewhere it prints a note to stderr and skips them. The final self-test line reports
 `abbreviationExpansionChecked`.
@@ -519,19 +527,25 @@ the group's atoms. At the pinned commit (7296a304) that function is wrong in two
   (`F/C=C/*` with Me gave `CC=CF` instead of `C/C=C/F`).
 
 Both defects reach the SMILES (shown in the review and used for the vote between sizes). The
-molfile is different: `_convert_graph_to_smiles` writes it after `_verify_chirality` and before
-expansion, so its contents (each abbreviation still one `*` atom with its label as an alias) are the
-same with or without the patch. But when expansion raises, the same `except` that marks the reading
-invalid also replaces the molfile with an empty string. With upstream's function that happened to
-every image with an abbreviation; with the patch it happens only for the bond orders in item 1
-below, where upstream raises too. We do not patch the installed package.
+molfile has a third problem: `_convert_graph_to_smiles` writes it after `_verify_chirality` and
+before expansion ("otherwise the expanded group won't have coordinates", upstream's comment), so each
+abbreviation is still one `*` atom with its label as an alias (written `R`, alias `CHO`). The app
+imports the molfile through the shared MOL paste path, where that atom is an R placeholder: the
+review drew it as `R` with a `?` badge, and Accept failed with "Plugin write refused: cannot refresh
+stored chemistry … Atom label "R" is not an element symbol". Before the patch such readings were
+invalid, so this was never reached. The sidecar therefore also returns a molfile of the expanded
+molecule ([The expanded molfile](#the-expanded-molfile)); the app's MOL import is unchanged. When
+expansion raises, the same `except` that marks the reading invalid also replaces the molfile with an
+empty string; with the patch that happens only for the bond orders in item 1 below, where upstream
+raises too. We do not patch the installed package.
 Instead, right after `from molscribe import MolScribe`, the sidecar assigns its own
 `make_expand_functional_group(molscribe.chemistry)` to `molscribe.chemistry._expand_functional_group`
-(`install_expansion_patch`) and logs `abbreviation expansion patch active`. This works because
-`predict_image` converts in-process (`num_workers=1`) and `_convert_graph_to_smiles` looks the
-function up as a module global. If the function or one of its helpers (`get_smiles_from_symbol`,
-`convert_smiles_to_mol`, `BOND_TYPES`, `RGROUP_SYMBOLS`) is missing, the sidecar logs
-`abbreviation expansion patch NOT applied` and leaves the module alone.
+and wraps `molscribe.chemistry._convert_graph_to_smiles` (`install_expansion_patch`), and logs
+`abbreviation expansion patch active`. This works because `predict_image` converts in-process
+(`num_workers=1`), `convert_graph_to_smiles` looks `_convert_graph_to_smiles` up as a module global,
+and `_convert_graph_to_smiles` does the same with the expansion. If either function or one of the
+helpers (`get_smiles_from_symbol`, `convert_smiles_to_mol`, `BOND_TYPES`, `RGROUP_SYMBOLS`) is
+missing, the sidecar logs `abbreviation expansion patch NOT applied` and leaves the module alone.
 
 The replacement is upstream's code (MIT, Copyright (c) 2022 Yujie Qian; attribution in the
 sidecar) with these changes, and is otherwise unchanged:
@@ -580,6 +594,55 @@ sidecar) with these changes, and is otherwise unchanged:
    is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
+#### The expanded molfile
+
+When the patched expansion replaced at least one abbreviation in a reading, the result's `molfile`
+describes the expanded molecule, not MolScribe's pre-expansion one. How it is built
+(`expanded_molfile` and `make_convert_graph_to_smiles` in the sidecar):
+
+1. The patched expansion tags its working copy: every atom MolScribe built carries its index before
+   expansion, and each group's first atom carries the index of the `*` atom it replaces. Atom
+   properties survive `CombineMols` and `RemoveAtom`, so no index arithmetic is needed; the tags are
+   cleared before the expanded molecule is returned. It records the molecule before expansion (with
+   the 2D conformer `_verify_chirality` built from the drawing) and the expanded one.
+2. The wrapper around `_convert_graph_to_smiles` calls upstream's function unchanged, then, if an
+   expansion was recorded during that call and the reading is valid, writes the expanded molfile:
+   - every atom MolScribe placed keeps exactly its coordinates (the same coordinate columns upstream
+     writes), and each group's first atom takes the position of the label it replaces, so the
+     geometry around it, and any E/Z read from it, is the drawing's;
+   - only the group's other atoms are placed, by RDKit's 2D depiction (`Compute2DCoords` with every
+     other atom pinned through `coordMap`), after scaling the drawing so its median bond length
+     (bonds between drawn atoms, not to a label, whose position is its text's centre) is RDKit's
+     1.5; the new positions are scaled back. A pinned atom the depiction moved fails the molfile;
+   - wedges and hashes are written from the chiral tags the expansion carried; E/Z is carried by the
+     2D geometry. A stereo-capable double bond with no E/Z in the SMILES is written "either", as
+     RDKit does for an unlabelled one; the sidecar sets that explicitly for an E/Z label left
+     without stereo atoms (item 4's first fallback), which `MolToSmiles` does not write but the
+     drawn geometry would otherwise turn back into E or Z. The review's dropped-E/Z warning still
+     covers that mark. An empty stereo group, which RDKit 2023.9.6's `CombineMols` leaves and which
+     alone makes it write V3000, is dropped, so the molfile is V2000 as upstream's.
+3. The molfile is read back with `Chem.MolFromMolBlock`; unless RDKit's canonical isomeric SMILES of
+   it equals that of the returned SMILES (stereo included), it is never returned. Then, as for a
+   failed placement or a molecule that does not sanitize, the reading is returned as upstream returns
+   a failed one (`<invalid>`, empty molfile), so it loses the vote and another size is used, and one
+   stderr line (`no molfile agrees with the expanded reading`) says why.
+
+A reading with nothing expanded (no abbreviation, or only R-group labels, which are not expanded:
+`RGROUP_SYMBOLS`, such as the brevetoxin fixture's `R`) returns MolScribe's molfile byte for byte. An
+R group beside an expanded label stays a labelled `*` in the expanded molfile, as in the SMILES.
+The bytes of an expanded molfile can differ between RDKit versions (the Kekulé pattern, the order of
+a group's atoms, where they are placed); its molecule does not.
+
+Why not let the app expand the label instead: the recognition path deliberately imports through the
+same MOL import as paste, with no recognition-specific chemistry parser, and the SMILES the review
+shows is the expanded one, so the molfile the proposal is drawn from must describe that same molecule. Writing it where the expansion happens keeps the one chemistry
+decision, MolScribe's, and the check in item 3 makes a disagreement an invalid reading rather than a
+silent change (AGENTS.md §7).
+
+A known upstream limit, unchanged here: two labels on the same stereocentre (for example `Ph` and
+`CO2Me` both on the mandelate carbon) are two alike `*` neighbours to `_verify_chirality`, which
+therefore assigns that centre no stereo before expansion; the reading has none, and no warning says so.
+
 **Tests.** `packages/fixtures/ocsr/abbreviation_expansion_check.py` runs without a model or torch
 against a MolScribe source tree (see that folder's README). It has the two ledger cases and their
 mirror images, `*` first, last and in a ring-closure order, an implicit H, two abbreviations on
@@ -597,16 +660,31 @@ drawings passed through upstream's own
 `_convert_graph_to_smiles` (wedges to F or O with Me at each neighbour position, E/Z alkenes,
 cinnamaldehyde, methyl mandelate with CO2Me, and a wedge drawn to an E alkene carbon with Me or CHO
 at the alkene's far end, which must record the dropped E/Z), each compared with the same drawing
-written out in atoms and required to come with a molfile. On 2026-12-19 all 53 cases passed with
-RDKit 2023.9.6, 2025.9.3 and 2026.3.6; with `--unpatched`, upstream's own function failed 50 of
-them. The sidecar's `--selftest` runs the SMILES and fallback cases in the engine venv, and with
+written out in atoms and required to come with a molfile. Its molfile cases go through the wrapped
+`_convert_graph_to_smiles`: CHO on (E)-cinnamaldehyde at the fixture's 1000 x 640 image shape (E
+kept), CO2Me next to the mandelate stereocentre (hash kept), a wedge with Me, the wedge drawn to an E
+alkene carbon (E/Z written "either"), OMe, Ph, Boc, two abbreviations (CO2Me and a ring OMe), and an R
+group beside an expanded OMe each return a V2000 molfile that RDKit reads as exactly the returned
+SMILES, with no `*` atom left for an expanded label, every drawn atom on the line upstream wrote for it
+and each group's first atom on its label's line; two drawings without abbreviations and an R group
+alone return upstream's molfile byte for byte; and a molfile that disagrees with its SMILES makes the
+reading invalid with one log line. On 2026-12-19 all 69 cases passed with RDKit 2023.9.6, 2025.9.3
+and 2026.3.6; with `--unpatched` (which skips the molfile cases), upstream's own function failed 53
+of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
+sidecar wrote this way (cinnamaldehyde with CHO, methyl mandelate with CO2Me) through the review and
+the desktop's accept path (real plugin host, `previewAcceptedPluginProposal`,
+`refreshPluginPatchChemistry`) and checks that they insert with chemistry equal to the SMILES, and
+that MolScribe's own molfile, with the CHO label still a `*`, is refused with the message seen in
+the app. The sidecar's `--selftest` runs the SMILES and fallback cases in the engine venv, and with
 its fake model checks that a dropped mark reaches the result only from the size the vote returns
 (not from a losing size, nor from another agreeing one) and that the next request starts clean. The real-engine fixtures
 `cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the
 whole path with a real model (`pnpm test:ocsr-real`).
 
 **When the MolScribe pin moves**, check this again before shipping: diff upstream's
-`_expand_functional_group` and its helpers against the copy in the sidecar, run the check above
+`_expand_functional_group` and its helpers against the copy in the sidecar, check that
+`_convert_graph_to_smiles` still writes its molfile from the conformer-bearing molecule it hands to the
+expansion (and whether it now writes an expanded one itself), run the check above
 against the new source on the RDKit versions of both requirement profiles, and run
 `pnpm test:ocsr-real`. If upstream has fixed the bug, drop the patch instead of carrying it.
 

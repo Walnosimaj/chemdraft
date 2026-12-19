@@ -18,7 +18,14 @@ molfile. Stereo that cannot be carried (for example an E/Z label whose stereo at
 naming the case, as in the sidecar's `FALLBACK_CASES`. Every case also checks which kinds of
 dropped stereo mark the expansion records for the prediction's warnings (the result's "warnings"
 field): only the cases that lose a mark next to an abbreviation record one. Prints one line per case and exits
-non-zero on any failure. Pass `--unpatched` to see upstream's own results instead (expected to fail).
+non-zero on any failure. Pass `--unpatched` to see upstream's own results instead (expected to fail;
+the molfile cases are skipped).
+
+The molfile cases go through the sidecar's wrapped `_convert_graph_to_smiles`: a reading with an
+expanded abbreviation must return a V2000 molfile of the expanded molecule that RDKit reads as
+exactly the returned SMILES (stereo included), with no '*' atom left for the expanded label and
+every drawn atom on the line upstream wrote for it; a reading without one (or with only an R-group
+label) must return upstream's molfile byte for byte.
 """
 
 import argparse
@@ -268,6 +275,194 @@ def run_graph_cases(chemistry, report, sidecar):
     return failures
 
 
+# Molfile cases, through upstream's `_convert_graph_to_smiles` as the sidecar wraps it: when an
+# abbreviation is expanded the returned molfile is the expanded molecule's (upstream's still holds a
+# '*' atom per label, which the app imports as an R placeholder it cannot insert). Each is
+# (name, drawing, image shape or None, expect): `expect` is "expanded" (a molfile with no '*' atom,
+# every drawn atom on the line upstream wrote for it, each group's first atom where its label was)
+# or "upstream" (the molfile byte-identical to upstream's: no abbreviation, or only an R-group
+# label, which is not expanded). Every case checks that RDKit reads the molfile as exactly the
+# returned SMILES (canonical isomeric, stereo included), and `stereo` names what that SMILES must
+# hold: "E/Z", "@" or both, or None.
+def molfile_cases():
+    cases = []
+    by_name = {name: drawing for name, drawing, _, _, _ in graph_cases()}
+    # The cinnamaldehyde figure is 1000 x 640; MolScribe scales coordinates by the image's shape.
+    cases.append(("molfile: (E)-cinnamaldehyde, CHO (E kept)", by_name["graph: (E)-cinnamaldehyde, CHO"],
+                  (640, 1000, 3), "expanded", ("E/Z",)))
+    cases.append(("molfile: methyl mandelate, CO2Me next to the stereocentre (hash kept)",
+                  by_name["graph: methyl mandelate, CO2Me, hash to OH"], None, "expanded", ("@",)))
+    cases.append(("molfile: wedge to O, Me at neighbour 0 (wedge kept)",
+                  by_name["graph: wedge to O, Me at neighbour 0, centre first"], None, "expanded", ("@",)))
+    cases.append(("molfile: wedge to an E alkene carbon, Me at the far end (E/Z not read: written as either)",
+                  by_name["graph: wedge to an E alkene carbon, Me at the far end"], None, "expanded", ("@",)))
+    ring = [(0.20, 0.50), (0.25, 0.41), (0.35, 0.41), (0.40, 0.50), (0.35, 0.59), (0.25, 0.59)]
+    ring_bonds = [(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1)]
+    # Anisole: OMe on a drawn ring.
+    atoms = [("C",) + p for p in ring] + [("[OMe]", 0.50, 0.50)]
+    cases.append(("molfile: anisole, OMe", graph(atoms, ring_bonds + [(3, 6, 1)]), None, "expanded", ()))
+    # Acetophenone with the ring as Ph.
+    atoms = [("C", 0.30, 0.60), ("C", 0.40, 0.50), ("O", 0.40, 0.35), ("[Ph]", 0.52, 0.58)]
+    cases.append(("molfile: acetophenone, Ph", graph(atoms, [(0, 1, 1), (1, 2, 2), (1, 3, 1)]), None, "expanded", ()))
+    # N-Boc piperidine.
+    hexagon = [(0.40, 0.40), (0.50, 0.35), (0.60, 0.40), (0.60, 0.52), (0.50, 0.57), (0.40, 0.52)]
+    atoms = [("N",) + hexagon[0]] + [("C",) + p for p in hexagon[1:]] + [("[Boc]", 0.30, 0.34)]
+    bonds = [(k, (k + 1) % 6, 1) for k in range(6)] + [(0, 6, 1)]
+    cases.append(("molfile: N-Boc piperidine, Boc", graph(atoms, bonds), None, "expanded", ()))
+    # Two abbreviations: methyl (R)-mandelate with CO2Me at the stereocentre and OMe on the ring.
+    # (Two labels on one centre would not do: upstream's _verify_chirality sees two alike '*'
+    # neighbours there and assigns no stereo before expansion.)
+    atoms = ([("C",) + p for p in ring] + [("C", 0.50, 0.50), ("O", 0.50, 0.30), ("[CO2Me]", 0.62, 0.58),
+                                           ("[OMe]", 0.20, 0.32)])
+    bonds = ring_bonds + [(3, 6, 1), (6, 7, 6), (6, 8, 1), (1, 9, 1)]
+    cases.append(("molfile: methyl mandelate with CO2Me and a ring OMe (two abbreviations, hash kept)",
+                  graph(atoms, bonds), None, "expanded", ("@",)))
+    # No abbreviation: the written-out cinnamaldehyde, and the written-out mandelate with its hash.
+    for name, written in (("cinnamaldehyde", "graph: (E)-cinnamaldehyde, CHO"),
+                          ("methyl mandelate", "graph: methyl mandelate, CO2Me, hash to OH")):
+        drawing = [w for n, _, w, _, _ in graph_cases() if n == written][0]
+        cases.append(("molfile: {} with no abbreviation (upstream's molfile)".format(name), drawing, None, "upstream",
+                      ("E/Z",) if name == "cinnamaldehyde" else ("@",)))
+    # An R-group label is not expanded: upstream's molfile, R included.
+    atoms = [("C",) + p for p in ring] + [("[R]", 0.50, 0.50)]
+    cases.append(("molfile: an R group alone is not expanded (upstream's molfile)",
+                  graph(atoms, ring_bonds + [(3, 6, 1)]), None, "upstream", ()))
+    # An R group beside an expanded OMe: the R stays a labelled '*', the OMe is written out.
+    atoms = [("C",) + p for p in ring] + [("[R]", 0.50, 0.50), ("[OMe]", 0.20, 0.32)]
+    cases.append(("molfile: R kept beside an expanded OMe",
+                  graph(atoms, ring_bonds + [(3, 6, 1), (1, 7, 1)]), None, "expanded-with-R", ()))
+    return cases
+
+
+def molfile_atoms(molfile):
+    """[(symbol, coordinate columns as written)] from a V2000 molfile's atom block."""
+    lines = molfile.splitlines()
+    count = int(lines[3][0:3])
+    return [(line[31:34].strip(), line[0:30]) for line in lines[4:4 + count]]
+
+
+def run_molfile_cases(chemistry, report, sidecar):
+    import contextlib
+    import io
+
+    import numpy
+    from rdkit import Chem
+
+    failures = 0
+    convert = chemistry._convert_graph_to_smiles
+    upstream_convert = getattr(convert, "original", None)
+    if upstream_convert is None:
+        report("FAIL  molfile: _convert_graph_to_smiles is not the sidecar's wrapper")
+        return 1
+    for name, (symbols, coords, edges), image_shape, expect, stereo in molfile_cases():
+        try:
+            args = (coords, symbols, edges) + (() if image_shape is None else (numpy.zeros(image_shape),))
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured):
+                smiles, molfile, ok = convert(*args)
+                upstream_smiles, upstream_molfile, upstream_ok = upstream_convert(*args)
+            problems = []
+            if not ok or not molfile:
+                problems.append("not a valid reading with a molfile ({!r}, ok={})".format(smiles, ok))
+            else:
+                parsed = Chem.MolFromMolBlock(molfile)
+                got = Chem.MolToSmiles(parsed) if parsed is not None else None
+                want = Chem.MolToSmiles(Chem.MolFromSmiles(smiles))
+                if got != want:
+                    problems.append("molfile reads as {} but the SMILES is {}".format(got, want))
+                if "E/Z" in stereo and "/" not in want and "\\" not in want:
+                    problems.append("no E/Z in {}".format(want))
+                if "@" in stereo and "@" not in want:
+                    problems.append("no stereocentre in {}".format(want))
+                if "@" in stereo and not any(line[9:12].strip() in ("1", "6") for line in
+                                             molfile.splitlines()[4 + len(molfile_atoms(molfile)):] if len(line) >= 12
+                                             and not line.startswith(("M ", "A ", "V "))):
+                    problems.append("no wedge or hash bond in the molfile")
+                if "V2000" not in molfile.splitlines()[3]:
+                    # As upstream writes; RDKit 2023.9.6 once wrote V3000 for an empty stereo group.
+                    problems.append("not a V2000 molfile")
+                atoms = molfile_atoms(molfile)
+                upstream_atoms = molfile_atoms(upstream_molfile)
+                if expect == "upstream":
+                    if molfile != upstream_molfile or smiles != upstream_smiles:
+                        problems.append("not upstream's molfile")
+                else:
+                    labelled = [index for index, (symbol, _) in enumerate(upstream_atoms) if symbol == "R"]
+                    kept_r = sum(1 for symbol, _ in atoms if symbol == "R")
+                    if kept_r != (1 if expect == "expanded-with-R" else 0):
+                        problems.append("{} '*' (R) atoms left in the molfile".format(kept_r))
+                    if not labelled:
+                        problems.append("upstream's molfile had no abbreviation atom")
+                    # Drawn atoms keep their order (abbreviation atoms removed) and their exact lines.
+                    expanded_labels = [index for index in labelled
+                                       if not (expect == "expanded-with-R" and symbols[index] == "[R]")]
+                    drawn = [entry for index, entry in enumerate(upstream_atoms) if index not in expanded_labels]
+                    if atoms[:len(drawn)] != drawn:
+                        problems.append("a drawn atom moved or changed")
+                    # Each group's first atom, in the order the labels were expanded, is where its label was.
+                    firsts = [atoms[len(drawn):][k][1] for k in range(len(atoms) - len(drawn))]
+                    for index in expanded_labels:
+                        if upstream_atoms[index][1] not in firsts:
+                            problems.append("no expanded atom stands where label {} was".format(symbols[index]))
+            ok_case = not problems
+            failures += 0 if ok_case else 1
+            report("{}  {}: {}".format("PASS" if ok_case else "FAIL", name,
+                                       smiles if ok_case else "; ".join(problems)))
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            failures += 1
+            report("FAIL  {}: raised {!r}".format(name, problem))
+    failures += run_molfile_refusal_case(chemistry, report, sidecar)
+    return failures
+
+
+def run_molfile_refusal_case(chemistry, report, sidecar):
+    """A molfile that cannot agree with the SMILES is never returned: the reading becomes invalid
+    (as upstream returns a failed one) and one stderr line says why."""
+    import contextlib
+    import io
+
+    from rdkit import Chem
+
+    name = "molfile: an expanded molfile that disagrees with the SMILES makes the reading invalid"
+    recorder = sidecar.ExpandedMolecules()
+    before = Chem.RWMol(Chem.MolFromSmiles("F/C=C/*"))
+    conformer = Chem.Conformer(4)
+    for index, (x, y) in enumerate([(0.0, 0.0), (1.0, 0.6), (2.0, 0.0), (3.0, 0.6)]):
+        conformer.SetAtomPosition(index, (x, y, 0.0))
+    before.AddConformer(conformer)
+    expanded = Chem.RWMol(Chem.MolFromSmiles("F/C=C/C"))
+    for index in range(3):
+        expanded.GetAtomWithIdx(index).SetIntProp(sidecar.SOURCE_ATOM_PROP, index)
+    expanded.GetAtomWithIdx(3).SetIntProp(sidecar.REPLACED_ATOM_PROP, 3)
+
+    def upstream(coords, symbols, edges, image=None, debug=False):
+        recorder.record(Chem.Mol(before), Chem.Mol(expanded))
+        return coords, "upstream molfile", True
+
+    wrapped = sidecar.make_convert_graph_to_smiles(upstream, recorder)
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        agreeing = wrapped("C/C=C/F", None, None)
+        disagreeing = wrapped("C/C=C\\F", None, None)  # Z, against the drawn E
+        no_coordinates = (Chem.Mol(expanded), before)
+    lines = [line for line in captured.getvalue().splitlines() if "no molfile agrees" in line]
+    problems = []
+    if not (agreeing[2] and Chem.MolToSmiles(Chem.MolFromMolBlock(agreeing[1])) == "C/C=C/F"):
+        problems.append("the agreeing reading was not returned with its molfile: {!r}".format(agreeing))
+    if disagreeing != ("<invalid>", "", False):
+        problems.append("a disagreeing molfile was returned: {!r}".format(disagreeing))
+    if len(lines) != 1:
+        problems.append("{} log lines, expected 1".format(len(lines)))
+    try:
+        sidecar.expanded_molfile(Chem.Mol(no_coordinates[0]), Chem.Mol(expanded), "C/C=C/F")
+        problems.append("a molecule with no coordinates gave a molfile")
+    except sidecar.MolfileError:
+        pass
+    failures = 1 if problems else 0
+    report("{}  {}{}".format("PASS" if not problems else "FAIL", name, "" if not problems else ": " + "; ".join(problems)))
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--molscribe-src", required=True, help="MolScribe source tree (holds molscribe/chemistry.py)")
@@ -292,6 +487,8 @@ def main():
     failures = molscribe_sidecar.run_expansion_cases(chemistry, print)
     failures += run_wedge_cases(chemistry, print, molscribe_sidecar)
     failures += run_graph_cases(chemistry, print, molscribe_sidecar)
+    if not args.unpatched:
+        failures += run_molfile_cases(chemistry, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))
         return 1

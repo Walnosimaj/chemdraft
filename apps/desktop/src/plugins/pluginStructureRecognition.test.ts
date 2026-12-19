@@ -1,10 +1,12 @@
-import type { MoleculeObject } from "@chemdraft/chem-core";
+import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { PluginRecognitionResultSchema, type PluginCommandContext, type PluginProvidedImage } from "@chemdraft/plugin-api";
-import { PluginHost } from "@chemdraft/plugin-host";
+import { PluginHost, rebasePluginPatch } from "@chemdraft/plugin-host";
 import { describe, expect, it, vi } from "vitest";
 
-import { createPhase4Document } from "../documentWorkflow";
+import { createPhase4Document, normalizeCommittedDocument } from "../documentWorkflow";
+import { previewAcceptedPluginProposal, refreshPluginPatchChemistry } from "./applyPluginDocumentPatch";
 import { preparePluginStructureRecognition, recognitionEngineWarnings } from "./pluginStructureRecognition";
+import { desktopWriteInspectionContext, inspectMolecule, inspectSmiles } from "./requestWrites/structureIdentity";
 import type { StructureRecognitionOutcome } from "./structureRecognitionEngine";
 
 const molfile = [
@@ -325,6 +327,130 @@ describe("preparePluginStructureRecognition", () => {
 
       const [queued] = host.listProposedPatches("pending");
       expect(queued!.proposal.warnings).toEqual(both);
+    });
+  });
+
+  // MolScribe writes its molfile before it expands abbreviations, so a label such as CHO stays a '*'
+  // atom (written "R", alias CHO). Imported through the shared MOL path that atom is an R placeholder,
+  // and the accept's chemistry check refuses it. The sidecar (molscribe_sidecar.py,
+  // make_convert_graph_to_smiles) therefore returns a molfile of the expanded molecule whenever it
+  // expanded one. Both molfiles below were written by the sidecar through MolScribe's own
+  // _convert_graph_to_smiles (pinned commit, RDKit 2026.3.6) from the drawings in
+  // packages/fixtures/ocsr/abbreviation_expansion_check.py, the first on a 1000 x 640 image.
+  describe("a reading with an expanded abbreviation, accepted as the desktop accepts it", { timeout: 30_000 }, () => {
+    const v2000 = (atoms: string[], bonds: string[], extra: string[] = []) => [
+      "", "     RDKit          2D", "",
+      `${String(atoms.length).padStart(3)}${String(bonds.length).padStart(3)}  0  0  0  0  0  0  0  0999 V2000`,
+      ...atoms.map((atom) => `${atom}   0  0  0  0  0  0  0  0  0  0  0  0`), ...bonds, ...extra, "M  END"
+    ].join("\n");
+    const cinnamaldehydeRing = [
+      "    1.5625   -4.0000    0.0000 C", "    2.3438   -3.1000    0.0000 C", "    3.9062   -3.1000    0.0000 C",
+      "    4.6875   -4.0000    0.0000 C", "    3.9062   -4.9000    0.0000 C", "    2.3438   -4.9000    0.0000 C",
+      "    6.2500   -4.0000    0.0000 C", "    7.5000   -3.1000    0.0000 C"
+    ];
+    const cinnamaldehydeBonds = [
+      "  1  2  2  0", "  1  6  1  0", "  2  3  1  0", "  3  4  2  0", "  4  5  1  0", "  4  7  1  0", "  5  6  2  0", "  7  8  2  0"
+    ];
+    // The sidecar's molfile: CHO written out, its C where the label was, every drawn atom unmoved.
+    const expandedCinnamaldehyde = v2000(
+      [...cinnamaldehydeRing, "    9.0625   -3.1000    0.0000 C", "    9.7455   -4.2830    0.0000 O"],
+      [...cinnamaldehydeBonds, "  9 10  2  0", "  8  9  1  0"]
+    );
+    // What MolScribe itself returns for the same reading: the CHO label is one '*' atom.
+    const upstreamCinnamaldehyde = v2000(
+      [...cinnamaldehydeRing, "    9.0625   -3.1000    0.0000 R"], [...cinnamaldehydeBonds, "  8  9  1  0"], ["A    9", "CHO"]
+    );
+    // Methyl (R)-mandelate drawn with CO2Me beside the stereocentre and a hash to OH.
+    const expandedMandelate = v2000(
+      [
+        "    3.1250   -4.0000    0.0000 C", "    3.9062   -3.1000    0.0000 C", "    5.4688   -3.1000    0.0000 C",
+        "    6.2500   -4.0000    0.0000 C", "    5.4688   -4.9000    0.0000 C", "    3.9062   -4.9000    0.0000 C",
+        "    7.8125   -4.0000    0.0000 C", "    7.8125   -2.0000    0.0000 O", "    9.6875   -4.8000    0.0000 C",
+        "   10.7889   -3.9733    0.0000 O", "    9.8528   -6.1672    0.0000 O", "   11.1195   -6.7076    0.0000 C"
+      ],
+      [
+        "  1  2  2  0", "  1  6  1  0", "  2  3  1  0", "  3  4  2  0", "  4  5  1  0", "  4  7  1  0", "  5  6  2  0",
+        "  7  8  1  6", "  9 10  2  0", "  9 11  1  0", " 11 12  1  0", "  7  9  1  0"
+      ]
+    );
+
+    /** Recognize `reading` through the real plugin host, then accept the proposal as MainWindow's
+     * acceptPluginProposal does: the host's accept application, normalization and the RDKit-backed
+     * chemistry check every insertion passes before it commits. */
+    async function recognizeAndAccept(reading: typeof outcome) {
+      const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+      const before = createPhase4Document();
+      const prepared = await preparePluginStructureRecognition(reading, image, before, validate);
+      if (prepared.status !== "recognized") throw new Error(`expected a recognized result: ${JSON.stringify(prepared)}`);
+      const proposed = (prepared.result.proposedPatch!.patch as unknown as { object: MoleculeObject }).object;
+      const host = new PluginHost({
+        now: () => "2026-12-19T00:00:00.000Z",
+        getActiveDocument: () => before,
+        getSelection: () => ({ objectIds: [], molecules: [] }),
+        requestImage: async () => ({ status: "provided", image: { ...image } }),
+        recognizeStructure: async () => prepared
+      });
+      host.registerPlugin(
+        {
+          id: "org.test.recognizer", name: "Recognizer", version: "0.0.1", apiVersion: "^0.1.6", entry: "dist/plugin.js",
+          permissions: ["image.read", "ml.inference", "model.load", "native.execute", "document.proposePatch"],
+          contributes: { commands: [{ id: "plugin.recognizer.run", title: "Recognize" }] }
+        },
+        {
+          commandHandlers: {
+            "plugin.recognizer.run": async (context: PluginCommandContext) => {
+              const acquired = await context.images!.requestImage({ title: "Choose image" });
+              if (acquired.status !== "provided") throw new Error("fixture image missing");
+              const recognized = await context.recognition!.recognizeStructure(acquired.image);
+              if (recognized.status !== "recognized") throw new Error("fixture recognition missing");
+              await context.documents.proposePatch(recognized.result.proposedPatch!);
+            }
+          }
+        }
+      );
+      await host.invokeCommand("plugin.recognizer.run");
+      const [queued] = host.listProposedPatches("pending");
+      if (!queued) throw new Error("the proposal was not queued");
+      try {
+        let accepted = normalizeCommittedDocument(previewAcceptedPluginProposal(host, queued.id, before));
+        const refreshed = refreshPluginPatchChemistry(before, accepted, rebasePluginPatch(before, queued.proposal, true));
+        if (refreshed) accepted = await refreshed;
+        const committed: ChemDraftDocument = host.acceptProposedPatch(queued.id, before, { apply: () => accepted });
+        const molecule = committed.pages.flatMap((page) => page.objects).find((object) => object.id === proposed.id);
+        if (molecule?.type !== "molecule") throw new Error("the recognized molecule was not committed");
+        return { proposed, committed: molecule, refusal: undefined };
+      } catch (error) {
+        return { proposed, committed: undefined, refusal: error as Error };
+      }
+    }
+
+    it.each([
+      ["(E)-cinnamaldehyde, CHO expanded: E kept", "O=C/C=C/c1ccccc1", expandedCinnamaldehyde, "C9H8O"],
+      ["methyl (R)-mandelate, CO2Me expanded: the hashed stereocentre kept", "COC(=O)[C@@H](O)c1ccccc1", expandedMandelate, "C9H10O3"]
+    ])("%s: inserts with no refusal, and its chemistry is the reading's SMILES", async (_name, smiles, molfile, formula) => {
+      const { proposed, committed, refusal } = await recognizeAndAccept({ ...outcome, smiles, molfile });
+
+      expect(refusal).toBeUndefined();
+      expect(proposed.atoms.map((atom) => atom.element).filter((element) => element !== "C" && element !== "O")).toEqual([]);
+      expect(committed!.structure).toBe(molfile);
+      expect(committed!.chemistry?.formula).toBe(formula);
+      const context = desktopWriteInspectionContext();
+      const drawn = await inspectMolecule(context, committed!);
+      const read = await inspectSmiles(context, smiles);
+      expect(drawn.canonicalSmiles).toBe(read.canonicalSmiles);
+      expect(drawn.canonicalSmiles).toMatch(smiles.includes("@") ? /@/ : /\//);
+    });
+
+    it("MolScribe's own molfile, with the CHO label still a '*' atom, is the refusal seen in the app", async () => {
+      const { proposed, committed, refusal } = await recognizeAndAccept({
+        ...outcome, smiles: "O=C/C=C/c1ccccc1", molfile: upstreamCinnamaldehyde
+      });
+
+      // The preview draws the label as an R placeholder, not as CHO's atoms.
+      expect(proposed.atoms.some((atom) => atom.element === "R" || atom.element === "R1")).toBe(true);
+      expect(committed).toBeUndefined();
+      expect(refusal?.message ?? "").toMatch(/^Plugin write refused: cannot refresh stored chemistry for molecule "[^"]+"\./);
+      expect(refusal?.message ?? "").toContain('Atom label "R" is not an element symbol');
     });
   });
 

@@ -124,5 +124,14 @@ record none). It exits non-zero on any
 failure. `--unpatched` runs upstream's function instead, to show what the patch fixes. The
 sidecar's `--selftest` runs the SMILES and fallback cases too wherever `molscribe.chemistry` imports.
 
+Last come the molfile cases. MolScribe writes its molfile before expanding labels, so a label stays
+a `*` atom that the app cannot insert; the sidecar returns a molfile of the expanded molecule
+instead (engine doc, "The expanded molfile"). Through the wrapped `_convert_graph_to_smiles`, CHO on
+(E)-cinnamaldehyde (E kept), CO2Me beside a stereocentre (hash kept), OMe, Ph, Boc, two
+abbreviations and an R group beside OMe must each return a V2000 molfile that RDKit reads as exactly
+the returned SMILES, with no `*` left for an expanded label and every drawn atom at its exact
+coordinates; drawings without a label, and an R group alone, must return upstream's molfile byte for
+byte; and a molfile that disagrees with its SMILES must make the reading invalid.
+
 Add a fixture only when it is legally redistributable (see `../README.md`), and record its source,
 licence and how the expected SMILES was derived here.

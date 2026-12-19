@@ -29,6 +29,13 @@ result line for the prediction the vote returns lists it under the optional "war
 "ez_dropped_at_abbreviation", "atom_stereo_dropped_at_abbreviation"), at most MAX_RESULT_WARNINGS.
 "warnings" was added within protocol 2 and is omitted when there is nothing to say.
 
+MolScribe writes its molfile before it expands abbreviations, so each label stays a '*' atom that
+the app imports as an R placeholder it cannot insert. The sidecar also wraps
+molscribe.chemistry._convert_graph_to_smiles (make_convert_graph_to_smiles): when an abbreviation was
+expanded, the result's "molfile" is one of the expanded molecule (expanded_molfile), drawn atoms at
+their exact coordinates, checked to read as exactly the returned SMILES; if it cannot be, that
+reading counts as invalid in the vote. Other readings keep MolScribe's molfile unchanged.
+
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
 is pointed at stderr, so a stray print() from MolScribe, torch or a C extension
 lands in the log instead of corrupting a protocol line.
@@ -463,11 +470,13 @@ def serve(recognize, stream):
 #
 # `expand_functional_group` below keeps upstream's behaviour otherwise, using upstream's own
 # helpers (get_smiles_from_symbol, convert_smiles_to_mol, BOND_TYPES, RGROUP_SYMBOLS) from the
-# module it is installed into. The SMILES (review window and size vote) comes from expansion. The
-# molfile is written before expansion, so its contents are the same with or without this patch, but
+# module it is installed into. The SMILES (review window and size vote) comes from expansion.
+# Upstream writes its molfile before expansion (each label still a '*' atom), and
 # `_convert_graph_to_smiles` returns an empty molfile whenever expansion raises: with upstream's
 # function that was every figure with an abbreviation; with this one it is only the unreadable bond
-# order below, where upstream raises too.
+# order below, where upstream raises too. A reading with an expanded label gets a molfile of the
+# expanded molecule instead (make_convert_graph_to_smiles, expanded_molfile): this function tags
+# which atoms MolScribe placed and records the molecules before and after expansion for it.
 #
 # Adapted from MolScribe, https://github.com/thomas0809/MolScribe, commit
 # 7296a30413eb55436702011efdff78131f66d162, molscribe/chemistry.py `_expand_functional_group`.
@@ -554,6 +563,176 @@ def recording_dropped_stereo(predict, dropped_stereo):
     return predict_recording
 
 
+# Atom properties the patched expansion sets on its working copy, so the expanded molfile can tell
+# the atoms MolScribe placed from the ones expansion added. Cleared before the molecule is returned.
+SOURCE_ATOM_PROP = "_chemdraftSourceAtom"  # on an atom MolScribe built: its index before expansion
+REPLACED_ATOM_PROP = "_chemdraftReplacedAtom"  # on a group's first atom: the abbreviation atom's index
+# RDKit's 2D depiction places new atoms at this bond length (RDDepict::BOND_LEN).
+DEPICTION_BOND_LENGTH = 1.5
+# How far (in the depiction's units) a coordMap atom may end up from where it was pinned.
+PINNED_ATOM_TOLERANCE = 1e-3
+
+
+class ExpandedMolecules:
+    """The molecule before and after the last expansion that replaced an abbreviation, per conversion.
+
+    Like DroppedStereoMarks: the patched expansion calls record(); only a record made inside
+    collect() is kept, so nothing from one conversion reaches another.
+    """
+
+    def __init__(self):
+        self._current = None
+
+    @property
+    def collecting(self):
+        return self._current is not None
+
+    def record(self, before, expanded):
+        if self._current is not None:
+            self._current[:] = [(before, expanded)]
+
+    def collect(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def collecting():
+            records = []
+            previous, self._current = self._current, records
+            try:
+                yield records
+            finally:
+                self._current = previous
+
+        return collecting()
+
+
+class MolfileError(ValueError):
+    """No molfile that agrees with the expanded SMILES could be written; the reading is invalid."""
+
+
+def expanded_molfile(before, expanded, smiles):
+    """A V2000 molfile of the expanded molecule that describes exactly `smiles`, or MolfileError.
+
+    `before` is the molecule `_convert_graph_to_smiles` wrote its own molfile from (it holds the 2D
+    conformer MolScribe built from the drawing, with a '*' atom per abbreviation); `expanded` is the
+    patched expansion's result, its atoms carrying SOURCE_ATOM_PROP / REPLACED_ATOM_PROP. Every atom
+    MolScribe placed keeps exactly its coordinates; each group's first atom takes the position of the
+    abbreviation label it replaces, so the geometry around it (and any E/Z read from it) is the
+    drawing's; only the group's other atoms are placed, by RDKit's 2D depiction with every other atom
+    pinned (coordMap), at the drawing's median bond length. Wedges come from the chiral tags the
+    expansion carried; E/Z lives in the 2D geometry, and a double bond with no E/Z in `smiles` is
+    written as "either" (RDKit's own default for an unlabelled one; set here for a label left without
+    stereo atoms, which MolToSmiles does not write). The result is read back and refused unless
+    RDKit's canonical isomeric SMILES of it equals that of `smiles`.
+    """
+    import statistics
+
+    from rdkit import Chem, Geometry
+    from rdkit.Chem import rdDepictor
+
+    if before.GetNumConformers() == 0:
+        raise MolfileError("MolScribe's molecule has no 2D coordinates")
+    drawn = before.GetConformer()
+    mol = Chem.RWMol(expanded)
+    pinned = {}
+    replaced = set()
+    for atom in mol.GetAtoms():
+        if atom.HasProp(SOURCE_ATOM_PROP):
+            pinned[atom.GetIdx()] = drawn.GetAtomPosition(atom.GetIntProp(SOURCE_ATOM_PROP))
+        elif atom.HasProp(REPLACED_ATOM_PROP):
+            replaced.add(atom.GetIntProp(REPLACED_ATOM_PROP))
+            pinned[atom.GetIdx()] = drawn.GetAtomPosition(atom.GetIntProp(REPLACED_ATOM_PROP))
+        atom.ClearProp(SOURCE_ATOM_PROP)
+        atom.ClearProp(REPLACED_ATOM_PROP)
+
+    # The drawing's bond length: bonds between atoms MolScribe drew, not to an abbreviation's label
+    # (a label's position is its text's centre, so those bonds read long).
+    def length(bond):
+        return (drawn.GetAtomPosition(bond.GetBeginAtomIdx()) - drawn.GetAtomPosition(bond.GetEndAtomIdx())).Length()
+
+    lengths = [length(bond) for bond in before.GetBonds()
+               if bond.GetBeginAtomIdx() not in replaced and bond.GetEndAtomIdx() not in replaced]
+    lengths = [value for value in lengths or [length(bond) for bond in before.GetBonds()] if value > 1e-6]
+    scale = DEPICTION_BOND_LENGTH / statistics.median(lengths) if lengths else 1.0
+
+    try:
+        Chem.SanitizeMol(mol)
+    except Exception as problem:  # noqa: BLE001 - an unsanitizable expansion has no molfile
+        raise MolfileError("the expanded molecule does not sanitize: {}".format(problem))
+    # A double bond labelled E/Z without stereo atoms (upstream's _verify_chirality leaves these; see
+    # FALLBACK_CASES) has no E/Z in the SMILES, but its drawn geometry would give it one in a
+    # molfile: write it as "either", as the SMILES has it. The review already warns of that mark.
+    for bond in mol.GetBonds():
+        if bond.GetStereo() != Chem.BondStereo.STEREONONE and len(bond.GetStereoAtoms()) != 2:
+            bond.SetStereo(Chem.BondStereo.STEREOANY)
+    # RDKit 2023.9.6's CombineMols leaves an empty absolute stereo group, which alone makes
+    # MolToMolBlock write V3000; an empty group says nothing, so it is dropped (others are kept).
+    groups = list(mol.GetStereoGroups())
+    if any(not group.GetAtoms() for group in groups):
+        mol.SetStereoGroups([group for group in groups if group.GetAtoms()])
+    positions = {index: (point.x, point.y) for index, point in pinned.items()}
+    if len(pinned) < mol.GetNumAtoms():
+        placed = Chem.Mol(mol)
+        coord_map = {index: Geometry.Point2D(x * scale, y * scale) for index, (x, y) in positions.items()}
+        try:
+            rdDepictor.Compute2DCoords(placed, coordMap=coord_map, canonOrient=False, clearConfs=True)
+        except Exception as problem:  # noqa: BLE001 - no placement, no molfile
+            raise MolfileError("RDKit could not place the expanded atoms: {}".format(problem))
+        conformer = placed.GetConformer()
+        for index, point in coord_map.items():
+            got = conformer.GetAtomPosition(index)
+            if abs(got.x - point.x) > PINNED_ATOM_TOLERANCE or abs(got.y - point.y) > PINNED_ATOM_TOLERANCE:
+                raise MolfileError("RDKit moved drawn atom {} while placing the expanded atoms".format(index))
+        for index in range(mol.GetNumAtoms()):
+            if index not in positions:
+                got = conformer.GetAtomPosition(index)
+                positions[index] = (got.x / scale, got.y / scale)
+    conformer = Chem.Conformer(mol.GetNumAtoms())
+    conformer.Set3D(False)
+    for index, (x, y) in positions.items():
+        conformer.SetAtomPosition(index, (x, y, 0.0))
+    mol.RemoveAllConformers()
+    mol.AddConformer(conformer, assignId=True)
+    molfile = Chem.MolToMolBlock(mol)
+
+    want = rdkit_canonical_smiles(smiles)
+    parsed = Chem.MolFromMolBlock(molfile)
+    got = Chem.MolToSmiles(parsed) if parsed is not None else None
+    if want is None or got != want:
+        raise MolfileError("the expanded molfile reads as {} but the SMILES is {}".format(got, want))
+    return molfile
+
+
+def make_convert_graph_to_smiles(original, expanded_molecules):
+    """Wrap `molscribe.chemistry._convert_graph_to_smiles` so an expanded reading returns an expanded molfile.
+
+    Upstream writes the molfile before expanding abbreviations, so each abbreviation stays a '*' atom
+    with an alias, which the app imports as an R placeholder that cannot be inserted. When the patched
+    expansion replaced at least one abbreviation, the molfile is rewritten by expanded_molfile; if
+    that fails, or its molecule is not the SMILES's, the reading is returned as upstream returns a
+    failed one ('<invalid>', no molfile), so the size vote uses another size, and the reason is logged.
+    A reading with nothing expanded (no abbreviation, or only R-group labels) is returned untouched.
+    """
+
+    def convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
+        with expanded_molecules.collect() as records:
+            result = original(coords, symbols, edges, image, debug)
+        if not records or not result[-1]:
+            return result
+        before, expanded = records[-1]
+        try:
+            molfile = expanded_molfile(before, expanded, result[0])
+        except MolfileError as problem:
+            log("abbreviation expansion: no molfile agrees with the expanded reading {!r} ({}); the reading "
+                "is counted as invalid".format(result[0], problem))
+            return ("<invalid>", "") + tuple(result[2:-1]) + (False,)
+        return (result[0], molfile) + tuple(result[2:])
+
+    convert_graph_to_smiles.chemdraftPatched = True
+    convert_graph_to_smiles.original = original
+    return convert_graph_to_smiles
+
+
 def _permutation_is_odd(reference, permuted):
     """True when `permuted` is an odd permutation of `reference` (both hold the same distinct items)."""
     position = {item: index for index, item in enumerate(reference)}
@@ -574,18 +753,22 @@ def _permutation_is_odd(reference, permuted):
     return odd
 
 
-def make_expand_functional_group(chemistry, dropped_stereo=None):
+def make_expand_functional_group(chemistry, dropped_stereo=None, expanded_molecules=None):
     """Return a drop-in replacement for `chemistry._expand_functional_group`.
 
     `chemistry` is the molscribe.chemistry module (or anything with the same helpers); its helpers
     are looked up when the function runs, so the replacement follows that module's tables. Each
     stereo mark it cannot carry is recorded in `dropped_stereo` (a DroppedStereoMarks, created when
-    not given and exposed as the function's `dropped_stereo` attribute).
+    not given and exposed as the function's `dropped_stereo` attribute). When it replaces at least one
+    abbreviation, the molecule before and after expansion is recorded in `expanded_molecules` (an
+    ExpandedMolecules, likewise created and exposed as `expanded_molecules`).
     """
     from rdkit import Chem
 
     if dropped_stereo is None:
         dropped_stereo = DroppedStereoMarks()
+    if expanded_molecules is None:
+        expanded_molecules = ExpandedMolecules()
 
     bond_dir = Chem.rdchem.BondDir
     bond_stereo = Chem.rdchem.BondStereo
@@ -643,6 +826,8 @@ def make_expand_functional_group(chemistry, dropped_stereo=None):
         num_atoms = mol_w.GetNumAtoms()
         for atom in mol_w.GetAtoms():  # reset radical electrons
             atom.SetNumRadicalElectrons(0)
+            # Which drawn atom each atom is, for the expanded molfile (see expanded_molfile).
+            atom.SetIntProp(SOURCE_ATOM_PROP, atom.GetIdx())
 
         atoms_to_remove = []
         rebuild_directions = False
@@ -742,6 +927,8 @@ def make_expand_functional_group(chemistry, dropped_stereo=None):
             # combine main body and substituent into a single molecule object, then connect the
             # substituent's first atom to every former neighbour of the abbreviation
             mol_w = Chem.RWMol(Chem.CombineMols(mol_w, mol_r))
+            # The group's first atom stands where the abbreviation's label was (expanded_molfile).
+            mol_w.GetAtomWithIdx(attach).SetIntProp(REPLACED_ATOM_PROP, i)
             for link in links:
                 mol_w.AddBond(link["neighbour"], attach, order=link["bondType"])
                 if link["direction"] is not None:
@@ -824,31 +1011,47 @@ def make_expand_functional_group(chemistry, dropped_stereo=None):
                                     and has_directional_side(mol_w, bond, end)):
                 dropped_stereo.record("double_bond")
         smiles = Chem.MolToSmiles(mol_w)
+        if atoms_to_remove and expanded_molecules.collecting:
+            # At least one abbreviation became atoms: the molfile _convert_graph_to_smiles wrote
+            # before this call still holds its '*'. Hand both molecules to the wrapper installed
+            # around it (make_convert_graph_to_smiles), which writes the expanded molfile.
+            expanded_molecules.record(Chem.Mol(mol), Chem.Mol(mol_w))
+        for atom in mol_w.GetAtoms():
+            atom.ClearProp(SOURCE_ATOM_PROP)
+            atom.ClearProp(REPLACED_ATOM_PROP)
         return smiles, mol_w.GetMol()
 
     expand_functional_group.chemdraftPatched = True
     expand_functional_group.dropped_stereo = dropped_stereo
+    expand_functional_group.expanded_molecules = expanded_molecules
     return expand_functional_group
 
 
 def install_expansion_patch(chemistry):
-    """Replace `chemistry._expand_functional_group` with the corrected copy. Returns True when done.
+    """Replace `chemistry._expand_functional_group` with the corrected copy, and wrap
+    `chemistry._convert_graph_to_smiles` so a reading with an expanded abbreviation returns a molfile
+    of the expanded molecule (make_convert_graph_to_smiles). Returns True when done.
 
-    MolScribe's `_convert_graph_to_smiles` looks the function up as a module global at call time,
-    and `predict_image` converts in-process, so assigning the module attribute is enough. A module
-    without the function or its helpers (a different MolScribe) is left alone and logged. The
-    installed function's `dropped_stereo` records the marks it could not carry (see
-    recording_dropped_stereo).
+    MolScribe's `_convert_graph_to_smiles` looks the expansion up as a module global at call time,
+    `convert_graph_to_smiles` does the same with `_convert_graph_to_smiles`, and `predict_image`
+    converts in-process, so assigning the module attributes is enough. A module without either
+    function or the helpers (a different MolScribe) is left alone and logged. The installed
+    expansion's `dropped_stereo` records the marks it could not carry (see recording_dropped_stereo).
     """
-    missing = [name for name in ("_expand_functional_group",) + EXPANSION_HELPERS if not hasattr(chemistry, name)]
+    missing = [name for name in ("_expand_functional_group", "_convert_graph_to_smiles") + EXPANSION_HELPERS
+               if not hasattr(chemistry, name)]
     if missing:
         log("abbreviation expansion patch NOT applied: molscribe.chemistry has no {}".format(", ".join(missing)))
         return False
     if getattr(chemistry._expand_functional_group, "chemdraftPatched", False):
         return True
-    chemistry._expand_functional_group = make_expand_functional_group(chemistry)
+    expand = make_expand_functional_group(chemistry)
+    chemistry._convert_graph_to_smiles = make_convert_graph_to_smiles(
+        chemistry._convert_graph_to_smiles, expand.expanded_molecules)
+    chemistry._expand_functional_group = expand
     log("abbreviation expansion patch active: molscribe.chemistry._expand_functional_group replaced "
-        "(bond orders read before removal; tetrahedral and E/Z stereo carried)")
+        "(bond orders read before removal; tetrahedral and E/Z stereo carried) and "
+        "_convert_graph_to_smiles wrapped (an expanded reading returns an expanded molfile)")
     return True
 
 
@@ -1137,7 +1340,91 @@ def _selftest_rdkit():
     assert rdkit_canonical_smiles("C1CC") is None
     assert rdkit_canonical_smiles("C(C)(C)(C)(C)C") is None  # pentavalent carbon does not parse
     assert rdkit_canonical_smiles("") is None
+    _selftest_expanded_molfile()
     return True
+
+
+def _selftest_expanded_molfile():
+    """expanded_molfile and the _convert_graph_to_smiles wrapper on hand-built molecules (RDKit only)."""
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+
+    def drawn(smiles, points):
+        molecule = Chem.RWMol(Chem.MolFromSmiles(smiles))
+        conformer = Chem.Conformer(molecule.GetNumAtoms())
+        for index, (x, y) in enumerate(points):
+            conformer.SetAtomPosition(index, (x, y, 0.0))
+        molecule.AddConformer(conformer)
+        return molecule
+
+    def tagged(smiles, sources, replaced):
+        molecule = Chem.RWMol(Chem.MolFromSmiles(smiles))
+        for index in sources:
+            molecule.GetAtomWithIdx(index).SetIntProp(SOURCE_ATOM_PROP, index)
+        for index, label in replaced.items():
+            molecule.GetAtomWithIdx(index).SetIntProp(REPLACED_ATOM_PROP, label)
+        return molecule
+
+    def atom_lines(molfile):
+        lines = molfile.splitlines()
+        return [line[:34] for line in lines[4:4 + int(lines[3][:3])]]
+
+    # (E)-1-fluoropropene drawn with a Me label: every atom keeps its drawn coordinates, E kept.
+    zigzag = [(0.0, 0.0), (1.2, 0.7), (2.4, 0.0), (3.6, 0.7)]
+    before = drawn("F/C=C/*", zigzag)
+    molfile = expanded_molfile(before, tagged("F/C=C/C", range(3), {3: 3}), "C/C=C/F")
+    assert "V2000" in molfile.splitlines()[3] and "*" not in molfile, molfile
+    assert [line[:30] for line in atom_lines(molfile)] == [
+        "{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in zigzag], molfile
+    assert Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) == "C/C=C/F"
+    # A molfile that would read as another molecule is refused, never returned.
+    for problem_before, smiles in ((before, "C/C=C\\F"), (Chem.RWMol(Chem.MolFromSmiles("F/C=C/*")), "C/C=C/F")):
+        try:
+            expanded_molfile(problem_before, tagged("F/C=C/C", range(3), {3: 3}), smiles)
+        except MolfileError:
+            pass
+        else:
+            raise AssertionError("expanded_molfile must refuse {}".format(smiles))
+    # Anisole drawn with an OMe label: the ring stays, O stands on the label, the methyl is placed
+    # one drawn bond length (about 1.2) away from it.
+    hexagon = [(0.0, 0.0), (1.2, 0.0), (1.8, 1.04), (1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (3.0, 1.04)]
+    molfile = expanded_molfile(drawn("c1ccccc1*", hexagon), tagged("c1ccccc1OC", range(6), {6: 6}), "COc1ccccc1")
+    lines = atom_lines(molfile)
+    assert [line[:30] for line in lines[:7]] == ["{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in hexagon]
+    assert lines[6][31:34].strip() == "O" and lines[7][31:34].strip() == "C", lines
+    methyl = (float(lines[7][0:10]), float(lines[7][10:20]))
+    distance = ((methyl[0] - 3.0) ** 2 + (methyl[1] - 1.04) ** 2) ** 0.5
+    assert 1.1 < distance < 1.3, distance
+
+    # The wrapper: an expanded reading gets the expanded molfile; a reading with nothing expanded,
+    # or a failed one, is returned untouched; a disagreeing molfile makes the reading invalid.
+    recorder = ExpandedMolecules()
+    recorder.record(before, before)  # outside a conversion: discarded
+
+    def upstream(record):
+        def convert(coords, symbols, edges, image=None, debug=False):
+            if record:
+                recorder.record(Chem.Mol(before), tagged("F/C=C/C", range(3), {3: 3}))
+            reading = (coords, "upstream molfile")
+            return reading + ((None,) if debug else ()) + (coords != "<invalid>",)
+        return convert
+
+    wrapped = make_convert_graph_to_smiles(upstream(True), recorder)
+    assert wrapped.original is not None and wrapped.chemdraftPatched
+    smiles, molfile, ok = wrapped("C/C=C/F", [], [])
+    assert ok and smiles == "C/C=C/F" and Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) == "C/C=C/F"
+    assert make_convert_graph_to_smiles(upstream(False), recorder)("CO", [], []) == ("CO", "upstream molfile", True)
+    assert wrapped("<invalid>", [], []) == ("<invalid>", "upstream molfile", False)
+    real_log = globals()["log"]
+    logged = []
+    globals()["log"] = logged.append
+    try:
+        assert wrapped("C/C=C\\F", [], []) == ("<invalid>", "", False)
+        assert wrapped("C/C=C\\F", [], [], None, True) == ("<invalid>", "", None, False)
+    finally:
+        globals()["log"] = real_log
+    assert len(logged) == 2 and all("no molfile agrees" in line for line in logged), logged
 
 
 def _selftest_patch_guard():
@@ -1149,6 +1436,11 @@ def _selftest_patch_guard():
     assert not hasattr(different, "_expand_functional_group")
     helpers_missing = types.ModuleType("molscribe.chemistry")
     original = helpers_missing._expand_functional_group = lambda mol, mappings, debug=False: None
+    assert install_expansion_patch(helpers_missing) is False
+    assert helpers_missing._expand_functional_group is original
+    # Without _convert_graph_to_smiles the expanded molfile could not be returned: patch nothing.
+    for name in EXPANSION_HELPERS:
+        setattr(helpers_missing, name, object())
     assert install_expansion_patch(helpers_missing) is False
     assert helpers_missing._expand_functional_group is original
     assert _permutation_is_odd([1, 2, 3, 4], [1, 2, 3, 4]) is False
