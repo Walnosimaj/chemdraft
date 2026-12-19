@@ -9,21 +9,23 @@
 //! Both commands run on the main thread (they are sync Tauri commands off Windows), which GTK
 //! requires. `wait_for_*` spins a nested main loop there, as every GTK application's paste does.
 //!
-//! A clipboard manager that saves pictures (GPaste 51) can replace a ChemDraft copy with its own
-//! picture-only copy within milliseconds, so a paste gives a picture (GitHub #304). After a copy,
-//! ChemDraft watches the clipboard owner for a moment and publishes its offer again, once, when a
-//! picture-only offer replaced it. The decision is `clipboard_formats::linux_retake`; this file
-//! only records writes, watches `owner-change`, and re-publishes.
+//! A clipboard manager that saves pictures (GPaste 51, as reported in GitHub #304) can replace a
+//! ChemDraft copy with its own picture-only copy within milliseconds, so a paste gives a picture.
+//! After a copy, ChemDraft watches the clipboard owner for a moment and publishes its offer again,
+//! once, when a picture-only offer replaced it. The decision is `clipboard_formats::linux_retake`;
+//! this file only records writes, watches `owner-change`, and re-publishes. Qt-based managers
+//! (Klipper) keep every format of a copy and are out of scope.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr};
+use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 use std::time::Instant;
 
 use gtk::gdk;
 use gtk::glib::prelude::{ObjectExt, ObjectType};
 
-use crate::clipboard_formats::linux_retake::{self, CopyId, RetakeWatch};
+use crate::clipboard_formats::linux_retake::{self, OwnerChangeQuery, RetakeWatch};
 use crate::clipboard_formats::{ClipboardWriteResult, ValidatedClipboardItem};
 use crate::clipboard_images::{self, ClipboardImageItem, SkippedClipboardImageItem};
 use crate::clipboard_limits;
@@ -164,8 +166,10 @@ fn publish(offer: &Rc<PreparedOffer>) -> bool {
 pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteResult {
     watch_owner_changes();
     let offer = Rc::new(PreparedOffer::new(items));
+    // The copy's write time, the start of its retake window: taken as it is published.
+    let written_at = Instant::now();
     let owned = publish(&offer);
-    record_copy(owned, items, offer);
+    record_copy(owned, written_at, items, offer);
 
     let mut result = ClipboardWriteResult::new();
     for item in items {
@@ -189,23 +193,32 @@ pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteRes
     result
 }
 
-/// Start a fresh retake window for this copy, and drop its offer when the window is over.
-fn record_copy(owned: bool, items: &[ValidatedClipboardItem], offer: Rc<PreparedOffer>) {
+/// Start a fresh retake window for this copy, and drop its offer when its time is up.
+fn record_copy(
+    owned: bool,
+    written_at: Instant,
+    items: &[ValidatedClipboardItem],
+    offer: Rc<PreparedOffer>,
+) {
     let copy = RETAKE.with(|watch| {
-        let mut watch = watch.borrow_mut();
+        let mut watch = watch.try_borrow_mut().ok()?;
         if !owned {
             watch.forget();
             return None;
         }
         watch.record_copy(
-            Instant::now(),
+            written_at,
             items.iter().map(|item| item.r#type.as_str()),
             offer,
         )
     });
     if let Some(copy) = copy {
         gtk::glib::timeout_add_local_once(linux_retake::KEEP_OFFER_FOR, move || {
-            RETAKE.with(|watch| watch.borrow_mut().expire(copy));
+            RETAKE.with(|watch| {
+                if let Ok(mut watch) = watch.try_borrow_mut() {
+                    watch.expire(copy);
+                }
+            });
         });
     }
 }
@@ -217,51 +230,93 @@ fn watch_owner_changes() {
         return;
     }
     clipboard().connect_local("owner-change", false, |_| {
-        owner_changed();
+        // First, before anything else: the window is judged from when the signal fired, not from
+        // when the targets reply is handled.
+        let changed_at = Instant::now();
+        // GTK calls this from C. Nothing below should panic; if it does, the panic stops here
+        // instead of unwinding into GTK.
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| owner_changed(changed_at)));
         None
     });
 }
 
-fn owner_changed() {
-    let changed_at = Instant::now();
-    let Some(copy) = RETAKE.with(|watch| watch.borrow().should_query(changed_at)) else {
+fn owner_changed(changed_at: Instant) {
+    let Some(query) = RETAKE.with(|watch| {
+        watch
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut watch| watch.owner_changed(changed_at))
+    }) else {
         return;
     };
     // Asynchronous on purpose: the reply comes from the main loop later, so this signal handler
     // never spins a nested main loop the way `wait_for_targets` would. This is what
     // `gtk_clipboard_request_targets` (not wrapped by gtk-rs 0.18) does inside GTK.
     clipboard().request_contents(&gdk::Atom::intern("TARGETS"), move |_, selection| {
-        let targets = selection
-            .targets()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|atom| atom.name().to_string())
-            .collect::<Vec<_>>();
-        retake_if_replaced(copy, changed_at, &targets);
+        let replied_at = Instant::now();
+        // Also called from C: contain any panic here too.
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            let targets = target_names(selection.targets().unwrap_or_default());
+            retake_if_replaced(query, replied_at, &targets);
+        }));
     });
 }
 
-/// Publish the copy again if `linux_retake` says a picture-only offer replaced it. The retake does
-/// not call `store()`: that spins a main loop, which must not happen inside this reply, and the
-/// clipboard manager was already handed this same copy by the write itself.
-fn retake_if_replaced(copy: CopyId, changed_at: Instant, targets: &[String]) {
-    let offer = RETAKE.with(|watch| {
-        watch
-            .borrow_mut()
-            .offer_replaced(copy, changed_at, owns_clipboard(), targets)
+/// The names of `atoms`, skipping a null atom (`GDK_NONE`) and any atom GDK cannot name.
+fn target_names(atoms: Vec<gdk::Atom>) -> Vec<String> {
+    atoms.into_iter().filter_map(target_name).collect()
+}
+
+/// One target's name, or `None` for a null atom or one without a name. Read through
+/// `gdk_atom_name` directly: gtk-rs's `Atom::name` assumes a non-null UTF-8 name, and a foreign
+/// owner's target names are neither guaranteed (a non-UTF-8 name is decoded lossily here).
+fn target_name(atom: gdk::Atom) -> Option<String> {
+    use gtk::glib::translate::ToGlibPtr;
+    let raw: gdk::ffi::GdkAtom = atom.to_glib_none().0;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a non-null atom from GTK's TARGETS reply, used on the main thread.
+    // `gdk_atom_name` returns a newly allocated, nul-terminated string or null; it is read before
+    // being freed once with `g_free`.
+    unsafe {
+        let name = gdk::ffi::gdk_atom_name(raw);
+        if name.is_null() {
+            return None;
+        }
+        let text = CStr::from_ptr(name).to_string_lossy().into_owned();
+        gtk::glib::ffi::g_free(name.cast());
+        Some(text)
+    }
+}
+
+/// Publish the copy again if `linux_retake` says a picture-only offer replaced it.
+///
+/// The retake does not call `store()`. `store()` spins a nested main loop until the clipboard
+/// manager has read the data, and running one inside this clipboard reply callback is the stall to
+/// avoid. So the manager is not handed the data here: it takes the content again from ChemDraft
+/// the next time it asks for it.
+///
+/// If GTK refuses the publish (on X11, a timestamp older than the new owner's), the failure is
+/// logged once and the copy's one retake is used up: there is no retry.
+fn retake_if_replaced(query: OwnerChangeQuery, replied_at: Instant, targets: &[String]) {
+    let retake = RETAKE.with(|watch| {
+        watch.try_borrow_mut().ok().and_then(|mut watch| {
+            watch.offer_replaced(query, replied_at, owns_clipboard(), targets)
+        })
     });
-    let Some(offer) = offer else {
+    let Some(retake) = retake else {
         return;
     };
-    let owned = publish(&offer);
+    let owned = publish(&retake.offer);
     eprintln!(
-        "[clipboard] a picture-only offer ({}) replaced ChemDraft's copy after {} ms; {}",
-        targets.join(", "),
-        changed_at.elapsed().as_millis(),
+        "[clipboard] a picture-only offer {} replaced ChemDraft's copy {} ms after it; {}",
+        linux_retake::describe_targets(targets),
+        retake.replaced_after.as_millis(),
         if owned {
             "published the copy again (once for this copy)"
         } else {
-            "publishing the copy again failed"
+            "publishing the copy again failed; not retrying"
         }
     );
 }
