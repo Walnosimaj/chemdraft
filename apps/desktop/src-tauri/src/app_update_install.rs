@@ -737,6 +737,16 @@ pub(crate) fn check_before_download(
     }
 }
 
+/// The result of [`check_before_download`] after it ran on a blocking thread. If that thread stopped
+/// unexpectedly (`joined` is `Err`), the download goes ahead, as after any other probe failure: the
+/// install step reports its own cause.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn check_before_download_finished<E>(
+    joined: Result<Result<(), UpdateFailure>, E>,
+) -> Result<(), UpdateFailure> {
+    joined.unwrap_or(Ok(()))
+}
+
 /// Whether the folder of the AppImage at `appimage` takes a new file, tested the way
 /// [`replace_file_atomically`] writes one: resolve `appimage` (symlinks included), create a new file
 /// with a random name beside the real file, then remove it at once. A folder that refuses it is
@@ -945,10 +955,10 @@ mod linux {
     use tauri_plugin_updater::Update;
 
     use super::{
-        check_before_download, check_update, classify_check_error, classify_download_error,
-        dpkg_owner, dpkg_owner_query, failure_message, linux_feed_key, linux_update_package,
-        needs_deb_owner, pkexec_outcome, probe_appimage_folder, replace_file_atomically,
-        UpdateFailure, UpdateMetadata, UpdatePackage, TWO_STEP_MESSAGE,
+        check_before_download, check_before_download_finished, check_update, classify_check_error,
+        classify_download_error, dpkg_owner, dpkg_owner_query, failure_message, linux_feed_key,
+        linux_update_package, needs_deb_owner, pkexec_outcome, probe_appimage_folder,
+        replace_file_atomically, UpdateFailure, UpdateMetadata, UpdatePackage, TWO_STEP_MESSAGE,
     };
     use crate::app_update_root::{pkexec_command, PACKAGED_BINARY, ROOT_PATH};
 
@@ -1054,12 +1064,19 @@ mod linux {
         }
         let version = update.version.clone();
         let appimage = webview.app_handle().env().appimage.map(PathBuf::from);
-        check_before_download(package, appimage.as_deref(), probe_appimage_folder).map_err(
-            |failure| {
-                eprintln!("ChemDraft {version} not downloaded: {failure:?}");
-                failure_message(&failure, Some(&version))
-            },
-        )?;
+        // The folder probe creates and removes a file, so it runs off the async runtime, as the
+        // install does.
+        let joined = tauri::async_runtime::spawn_blocking(move || {
+            check_before_download(package, appimage.as_deref(), probe_appimage_folder)
+        })
+        .await;
+        if let Err(error) = &joined {
+            eprintln!("ChemDraft {version} folder check stopped unexpectedly: {error}");
+        }
+        check_before_download_finished(joined).map_err(|failure| {
+            eprintln!("ChemDraft {version} not downloaded: {failure:?}");
+            failure_message(&failure, Some(&version))
+        })?;
         let mut first_chunk = true;
         let bytes = update
             .download(
@@ -2261,6 +2278,17 @@ mod tests {
                 Ok(())
             );
         }
+        // The probe runs on a blocking thread: its result comes through as it is, and a thread that
+        // stopped unexpectedly lets the download go ahead, like any other probe failure.
+        assert_eq!(
+            check_before_download_finished::<String>(Ok(Err(not_writable.clone()))),
+            Err(not_writable.clone())
+        );
+        assert_eq!(check_before_download_finished::<String>(Ok(Ok(()))), Ok(()));
+        assert_eq!(
+            check_before_download_finished(Err("the blocking task panicked")),
+            Ok(())
+        );
         // What the user reads, right away: the existing message, with the release link.
         assert_eq!(
             failure_message(&not_writable, Some("1.2.6")),

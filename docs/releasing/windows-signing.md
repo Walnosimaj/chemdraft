@@ -105,13 +105,13 @@ Once the release certificate is active, delete the variable or set it to `on` to
 ## Run a release
 
 Use a reviewed commit that has landed on the public repository's `main` branch, with the workflow
-and signing tools present. Every release requires the Apple-silicon DMG, Intel DMG, and Windows
-installer. Linux is an optional, community-tested beta indefinitely; macOS and Windows releases never
-wait on Linux. Its `.deb` and AppImage may be attached when available. When included, both packages
-and their records must pass the same checks for the commit, version and artifact bytes as the required
-builds. The release body includes `## macOS (Apple silicon)`, `## macOS (Intel)`, and `## Windows`,
-plus `## Linux` when the Linux packages are included. The Platform differences note names each feature
-gap and its reason or says there are none. This workflow supplies the Windows artifacts only.
+and signing tools present. Every release requires four builds from that commit
+([four-builds.md](four-builds.md)): the Apple-silicon DMG, the Intel DMG, the Windows installers, and
+the Linux `.deb` and AppImage with their updater `.sig` files and `latest-linux.json`. Every build and
+its records must pass the same checks for the commit, version and artifact bytes. The release body
+includes `## macOS (Apple silicon)`, `## macOS (Intel)`, `## Windows` and `## Linux`. The Platform
+differences note names each feature gap and its reason or says there are none. This workflow supplies
+the Windows artifacts only.
 
 The generated `## Windows` section lists all three installers as release-page downloads: per-user,
 all-users, and `ChemDraft_<ver>_x64-allusers-offline-setup.exe`, labeled "offline, for IT-managed
@@ -173,15 +173,17 @@ machines", which the asset check requires to be attached.
    combined `SHA256SUMS.txt`. This preserves coverage of Mac assets already attached to the draft.
    It then downloads all attached release assets again and runs the
    [asset checker](four-builds.md#last-step-before-un-drafting). Every supplied build must pass
-   the hash, size and tag/commit checks. The checker lists wholly missing macOS or Windows build
-   pairs and rejects partial pairs or an incomplete Linux set. The Windows-only
+   the hash, size and tag/commit checks. The checker lists wholly missing macOS, Windows or Linux
+   builds and rejects partial pairs or an incomplete Linux set. The Windows-only
    result is INCOMPLETE, not a publishing pass. Windows passes `--skip-dmg-provenance` explicitly
    because it cannot mount DMGs; the final Mac gate must check their embedded commits.
-8. Collect both DMGs and the three Windows installers with their adjacent `.build.json` files. If you are including
-   Linux, also collect `ChemDraft_X.Y.Z-beta_amd64.deb`, `ChemDraft_X.Y.Z-beta_amd64.AppImage`, and their
-   records. The [Linux workflow](linux.md#releasing) builds and records both packages and uploads
-   them to the existing draft after smoke tests pass when `upload_to_release` is supplied. For a manual
-   Linux upload, download `linux-release-amd64` and upload the packages, records, and `SHA256SUMS-linux.txt`.
+8. Collect both DMGs and the three Windows installers with their adjacent `.build.json` files, and
+   the Linux `ChemDraft_X.Y.Z_amd64.deb` and `ChemDraft_X.Y.Z_amd64.AppImage`, each with its
+   `.build.json` and `.sig`, plus `latest-linux.json`. The [Linux workflow](linux.md#releasing)
+   builds, signs and records both packages, writes `latest-linux.json`, and uploads them to the
+   existing draft after smoke tests pass when `upload_to_release` is supplied. For a manual Linux
+   upload, download `linux-release-amd64` and upload the packages, records, `.sig` files,
+   `latest-linux.json` and `SHA256SUMS-linux.txt`.
 
    After all planned manual uploads and release upload workflows for the tag have finished, refresh the
    combined checksums from the assets attached to the draft. Do not change the draft's assets between this refresh and publication. From the repository
@@ -193,8 +195,8 @@ machines", which the asset check requires to be attached.
 
    Then pass the
    [joint release body check](four-builds.md) with the tag and explicit gaps or `--no-gaps`.
-   The generator adds a Linux section when those packages and records are present. Use
-   `--gap "linux:feature and reason"` for any Linux feature gaps. After the attached artifacts pass review,
+   The generator always writes the Linux section, from `release-notes/linux-X.Y.Z.md`, and fails
+   without the complete Linux set. Use `--gap "linux:feature and reason"` for any Linux feature gaps. After the attached artifacts pass review,
    **as the last step before un-drafting on a Mac** run
    `node tools/release/release-checksums.mjs --tag vX.Y.Z` to upload the final combined sums, both
    `verify-macos-app.mjs --release --dmg` checks and

@@ -1,29 +1,26 @@
 # Linux release
 
-Linux is an optional, community-tested beta indefinitely. A Linux build is named after its parent
-version plus β: the Linux build of 1.2.3 is ChemDraft 1.2.3β (in general, `<version>β`). It ships
-under the same release tag, `v<version>`, as the macOS and Windows builds. It is released only when the owner
-decides to, on its own schedule, and is not tied to the macOS and Windows releases (owner rule,
-2026-11-25): those never wait on Linux and never include it by default. Linux has no assigned
-maintainer; a contributor who wants to take it on is welcome. Run the workflow below with
-`upload_to_release` only when the owner has asked for Linux on that release: the release tools
-validate any Linux files attached to the draft, and add the `## Linux` section whenever a
-verified `.deb` is there, so attaching them is what includes Linux. When Linux packages are included, both packages
-and their `.build.json` records must be attached. The release checker validates their names,
-version, hashes, sizes and commit against the same release tag as the macOS DMGs and Windows
-installer. The GitHub-hosted Ubuntu 22.04 runner builds both packages in `linux-release.yml`.
+Linux is one of the four required builds of every release ([four-builds.md](four-builds.md)),
+beside the Apple-silicon DMG, the Intel DMG and the Windows installers. It is built from the same
+commit, under the same version and the same release tag, `v<version>`, and a release is not
+published without it. The Linux build of 1.2.3 is ChemDraft 1.2.3, with no suffix. The release
+requires both packages, each with its `.build.json` record and updater `.sig`, plus
+`latest-linux.json`. The release checker validates their names, version, hashes, sizes, commit and
+updater signatures against the same release tag as the macOS DMGs and Windows installers. The
+GitHub-hosted Ubuntu 22.04 runner builds both packages in `linux-release.yml`.
 
 | Package | For | Install |
 | --- | --- | --- |
-| `ChemDraft_<version>-beta_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>-beta_amd64.deb` |
-| `ChemDraft_<version>-beta_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>-beta_amd64.AppImage && ./ChemDraft_<version>-beta_amd64.AppImage` |
+| `ChemDraft_<version>_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>_amd64.deb` |
+| `ChemDraft_<version>_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>_amd64.AppImage && ./ChemDraft_<version>_amd64.AppImage` |
 
-For 1.2.3 these are `ChemDraft_1.2.3-beta_amd64.deb` and `ChemDraft_1.2.3-beta_amd64.AppImage`.
-The `.deb`'s package version is `<version>~beta` (`1.2.3~beta`). Debian sorts `~` before the plain
-release, so a later `<version>` final installs over the beta as an upgrade.
+For 1.2.3 these are `ChemDraft_1.2.3_amd64.deb` and `ChemDraft_1.2.3_amd64.AppImage`, the files
+Tauri writes, unrenamed. The `.deb`'s package version is `<version>` (`1.2.3`). No release file has
+`-beta` in its name and no `.rpm` is ever released: the release checks refuse both.
 
 `SHA256SUMS-linux.txt` lists both package checksums. The combined `SHA256SUMS.txt` covers all
-other attached release assets, including the Linux packages and records when supplied.
+other attached release assets, including the Linux packages, their records and `.sig` files, and
+`latest-linux.json`.
 
 ## Why Ubuntu 22.04
 
@@ -50,13 +47,13 @@ The workflow:
    footer's build stamp says `+dirty` otherwise. It builds a stable `.deb` and AppImage
    (`CHEMDRAFT_STABLE_BUILD=1`, no worktree label) and fails if the bundle build left the tree
    dirty. Any failure fails the job.
-3. Names the packages for the beta. Tauri writes `ChemDraft_<version>_amd64.*`; the workflow renames
-   the AppImage to `ChemDraft_<version>-beta_amd64.AppImage` and rebuilds the `.deb` with
-   `dpkg-deb` as `ChemDraft_<version>-beta_amd64.deb`, changing only its control `Version` to
-   `<version>~beta` (Tauri has no setting for it short of changing the shared app version).
-   Then it checks the bundle identity and that the `.deb` carries `chemdraft`, the OPSIN runtime and
-   the bundled licences. Interactive 3D's engine is the WebAssembly module inside the app's web
-   assets, so there is no separate 3D binary to check.
+3. Keeps Tauri's own file names, `ChemDraft_<version>_amd64.deb` and
+   `ChemDraft_<version>_amd64.AppImage`, and checks that the `.deb`'s control `Version` is
+   `<version>`. Then it checks the bundle identity and that the `.deb` carries `chemdraft`, the
+   OPSIN runtime and the bundled licences, is the `chem-draft` package with a `control.tar.gz`
+   control member, and names the app ChemDraft in its desktop entry. Interactive 3D's engine is the
+   WebAssembly module inside the app's web assets, so there is no separate 3D binary to check. The
+   `.deb` is final as Tauri wrote it, so the workflow signs it for the updater here.
 4. Repacks the AppImage after Tauri bundles it, then re-extracts the repacked AppImage to check it.
    It uses the host's Wayland and compiler runtime libraries and the host's `libgpg-error.so.0`. It also removes the bundled copies of libraries
    that host Mesa (`libEGL_mesa`, `libgallium`, `libgbm`, the DRI drivers) depends on, so the
@@ -72,9 +69,11 @@ The workflow:
    `libglapi*`, `*_dri.so`, `libvulkan*`, and any `dri` directory or symlink.
    The repack lets ChemDraft select the GTK backend and sets absolute paths for the WebKit injected
    bundle and bundled GIO modules in the AppRun hook. WebKitGTK starts its helpers relative to the
-   working folder set by AppRun.
-5. Records the source commit and final bytes of each package, then stages the packages, records,
-   and checksums as the `linux-release-amd64` workflow artifact.
+   working folder set by AppRun. The workflow signs the AppImage for the updater after the repack.
+5. Records the source commit and final bytes of each package, writes `latest-linux.json` from the
+   two `.sig` files and the release download URLs, and verifies every signature over the exact
+   bytes it stages. It stages the packages, records, `.sig` files, `latest-linux.json` and
+   checksums as the `linux-release-amd64` workflow artifact.
 6. Runs independent smoke jobs on **Ubuntu 22.04 and 24.04**. Each downloads and verifies the same
    22.04-built packages against `SHA256SUMS-linux.txt`. The jobs run both package checks, even
    when the AppImage or the other runner fails.
@@ -84,9 +83,14 @@ The workflow:
    commit. It uploads to the existing draft, validates the attached builds, and refreshes the
    combined checksums.
 
-The [release body generator](four-builds.md#draft-the-body-on-macos) adds `## Linux` when both
-packages and their records are present and verified. Passing `--include-linux` requires that complete
-verified set in the assets directory.
+Write the Linux release notes in `release-notes/linux-<version>.md`. The
+[release body generator](four-builds.md#draft-the-body-on-macos) always writes the `## Linux`
+section from that file, after the macOS and Windows sections, and lists both packages; a missing
+notes file fails the command. It also requires the complete verified Linux set in the assets
+directory (both packages, their records and `.sig` files, and `latest-linux.json`) and fails,
+naming what is missing, without it. Use `--gap "linux:feature and reason"` for any Linux feature
+gap. After the release is published, commit `latest-linux.json` to `main` with the other feeds
+through the normal PR flow.
 
 ## Ubuntu smoke diagnostics
 
@@ -403,11 +407,11 @@ not in a read-only folder.
 **What the release job must provide.** The published `.deb` must keep the control member Tauri's
 deb bundler writes, `control.tar.gz`: the administrator side refuses `control.tar.xz` and
 `control.tar.zst`, which `dpkg-deb --build` can write (its default compressor is xz, and zstd on
-Ubuntu), so a `.deb` rebuilt without `-Zgzip` could make every update to it fail. A release-gate job is to assert this on the
-final `.deb`. The packages are renamed, repacked and (for the `.deb`)
-rebuilt after Tauri bundles them, so a `.sig` from the bundler would not match the published bytes.
-Sign the final `.deb` and AppImage after the last step that changes them, as the Windows job does
-after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version
+Ubuntu), so a `.deb` rebuilt without `-Zgzip` could make every update to it fail. The release
+publishes the `.deb` as Tauri wrote it, and `linux-build.yml` checks its control member on the final
+`.deb` before signing. The AppImage is repacked after Tauri bundles it, so a `.sig` from the bundler would
+not match the published bytes. Sign the final `.deb` and AppImage after the last step that changes
+them, as the Windows job does after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version
 "$VERSION" <file>` with `TAURI_SIGNING_PRIVATE_KEY` set, then write `latest-linux.json` from those
 `.sig` files and the final download URLs.
 
