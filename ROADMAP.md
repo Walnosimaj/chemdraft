@@ -1,6 +1,6 @@
 # ChemDraft roadmap
 
-ChemDraft is free, open source, and runs on macOS and Windows. A [Linux beta](https://github.com/jgassens/ChemDraft/releases/tag/v1.2.0-linux-beta.2) is available. This page shows what is coming next. Dates are targets, not promises. Ideas and votes are welcome in [GitHub Issues](https://github.com/jgassens/ChemDraft/issues).
+ChemDraft is free, open source, and runs on macOS, Windows and Linux. This page shows what is coming next. Dates are targets, not promises. Ideas and votes are welcome in [GitHub Issues](https://github.com/jgassens/ChemDraft/issues).
 
 ## 1.3
 - Several document windows at once.
@@ -13,7 +13,7 @@ ChemDraft is free, open source, and runs on macOS and Windows. A [Linux beta](ht
 - Preferences in the File menu on macOS, and right-click a toolbar to customize it.
 
 ## Linux
-Linux is in beta now (.deb and AppImage). Each Linux build is named after its parent version plus β; the Linux build of 1.2.3 is ChemDraft 1.2.3β. It leaves beta once it passes testing on real desktops (GNOME, KDE and Cinnamon, on X11 and Wayland) and has its own update system.
+Linux ships with every release, from 1.2.6, as a .deb and an AppImage for x86_64. Both update themselves from inside the app. It is built from the same commit and version as the macOS and Windows builds.
 
 ## Later in 1.x
 - A biology clip-art plugin (antibodies, proteins, membranes).

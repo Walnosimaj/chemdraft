@@ -106,7 +106,7 @@ contains no App Paths code.
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
 - **Per-user feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest.json`.
 - **All-users feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-allusers.json`.
-  Both sit next to the macOS `appcast.xml` and `appcast-intel.xml`; joint releases use the same commit and version for all three builds.
+  Both sit next to the macOS `appcast.xml` and `appcast-intel.xml`; joint releases use the same commit and version for all four builds, including Linux (`latest-linux.json`).
 - **All-users overlay:** `apps/desktop/src-tauri/tauri.allusers.conf.json`, passed with `--config`
   in the release workflow. It sets NSIS `installMode: "perMachine"` and the separate feed. Both
   installers use the association quoting hook at `windows/installer-hooks.nsh` from the Windows
@@ -162,8 +162,8 @@ Dispatch on the release tag with the same tag in `ref`; optionally provide a tra
 file and an existing draft release tag in `upload_to_release`. The final `windows-release` artifact
 contains all three installers, each `.exe.build.json`, the two updater `.exe.sig` files, both feeds, and checksums. Missing signing secrets produce
 explicit warnings and dry-run output. Optional uploads refuse published releases; the workflow never
-publishes a release or commits the feeds. Collect all three platform builds (both DMGs and all three
-Windows installers) and their `.build.json` records
+publishes a release or commits the feeds. Collect all four platform builds (both DMGs, all three
+Windows installers and both Linux packages) and their `.build.json` records
 and run the [joint release body check](four-builds.md) against the release tag, declaring gaps or
 `--no-gaps`. As the last step before un-drafting on a Mac, run both DMG verifiers with
 `--release --dmg` as listed in [the final checklist](four-builds.md#last-step-before-un-drafting), and require

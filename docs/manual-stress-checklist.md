@@ -2081,7 +2081,7 @@ Run under KDE Plasma (Wayland session, so the app uses XWayland) and on GNOME.
   Shift+Ctrl+S and Esc, and Ctrl+O and Esc, several times. Every palette comes back exactly where
   it was, and after quitting and relaunching it opens at that same spot (toolbar-state.json is
   unchanged by the dialogs).
-- Work-area fits are not saved (B9, all three builds; on Linux run under XWayland): open Drawn
+- Work-area fits are not saved (B9, all four builds; on Linux run under XWayland): open Drawn
   Structure Settings at 1680x1050 and drag it to the right half, top edge about 160 px down.
   Switch the display live to 1024x768. It is pulled onto the smaller screen, and its top edge
   is below the Main toolbar, never under it: look at the grip column to confirm it is fully visible and
@@ -2463,7 +2463,7 @@ removed". `OMe-` stays text with its badge. Check on Windows and both macOS buil
 These steps hold a canvas gesture while something else happens. Run them after any change that
 moves or rewrites gesture, history, tab, save or plugin-write code of the document window, and in
 each release's hands-on pass: on macOS (Apple silicon and Intel builds) and Windows x64, and on
-Linux (beta) under KDE Plasma (XWayland) and GNOME when a Linux beta is being tested. A step marked
+Linux under KDE Plasma (XWayland) and GNOME. A step marked
 **Record** has no fixed expected result yet: run it first on the build before the change (the last
 release, or the commit before the change), write the result beside the step, and the build after
 the change must give the same result. Keep the stated invariants even when a detail is marked
@@ -2656,7 +2656,7 @@ as not run and give the reason.
   canvas, Accept again: it applies as one Undo step.
 
 Windows: when the insertion lands, the window that reports it does not take the keyboard (press a
-tool's one-key shortcut straight after: the tool changes). Linux (beta): if neither the Assistant
+tool's one-key shortcut straight after: the tool changes). Linux: if neither the Assistant
 nor Name to Structure is available, say so.
 
 ### Save during a held gesture
@@ -2697,7 +2697,7 @@ End task; Linux: `kill -KILL`). Relaunch: the restored tab holds the drawing fro
 resize, complete, with no half-sized molecule.
 
 macOS: confirm exactly one write (the file's modified time changes once) on both builds. Windows:
-Ctrl+S with the document focused, and again straight after clicking a palette tool. Linux (beta):
+Ctrl+S with the document focused, and again straight after clicking a palette tool. Linux:
 Ctrl+S on a named file does not open the Save dialog.
 
 ### Release after a cancel
@@ -2737,7 +2737,7 @@ the left button ends the move once.
 
 macOS: with a mouse and with the trackpad (a trackpad drag can end by lifting without a click).
 Windows: at 100% and 150% scaling; release a drag on a second monitor with a different scale; with
-a pen or touch screen if one is fitted. Linux (beta): also hold the Meta key mid-drag, which KDE
+a pen or touch screen if one is fitted. Linux: also hold the Meta key mid-drag, which KDE
 uses to move windows.
 
 ### Post-refactor smoke pass
@@ -2797,8 +2797,8 @@ and the installed-build menu churn wait for the release gate: there, run
 `.github/workflows/windows-release.yml`. Pass `--exe` with that installed executable if running
 the smoke from a branch worktree.
 
-Linux beta only (KDE Plasma under XWayland, and GNOME): with a molecule selected, Edit > Copy and
+Linux only (KDE Plasma under XWayland, and GNOME): with a molecule selected, Edit > Copy and
 Edit > Paste chosen with the mouse work, and Edit > Cut removes it; Window > Minimize, Maximize /
-Restore and Close Window act on the document window; the title shows the version with β; Ctrl+Y
+Restore and Close Window act on the document window; the title shows the plain version; Ctrl+Y
 redoes; F5 does not reload; click Target bond length and type 30: the digits go into the field;
 closing the window saves the session as before and the relaunch restores it.

@@ -125,7 +125,7 @@ Do not reuse a published version.
 4. After the release assets are reachable, land both feeds and their notes on `main` through the
    normal PR flow. Do not change the generated signature, length, or DMG URL.
 
-From release 1.2, the three builds have the same features unless a gap is genuinely impossible.
+From release 1.2, the four builds have the same features unless a gap is genuinely impossible.
 Name each gap and its reason in the release notes. Use this release body template:
 
 ```markdown
