@@ -165,7 +165,6 @@ import {
   toEngineDocument,
   createDocumentHistory,
   isDativeBond,
-  moleculeToMolfileV2000,
   UnknownBondOrderError,
   nativeDrawingStyleFromObjectStyle,
   nativeTextStyleFromObjectStyle,
@@ -1073,7 +1072,7 @@ import { bondDepthWeights, initialViewQuaternion, medianBondLength3d, projectSpi
 import { applySpinFragmentArrangement, computeSpinFragmentArrangement, type SpinFragmentArrangement } from "./interaction/spinFragmentPlacement";
 import { getConformerWorkerClient } from "./conformerClient";
 import { buildSpin3dFlattenStereoOptions } from "./spin3dFlattenStereoPolicy";
-import { hasSpin3dStereoCandidates, Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { hasSpin3dStereoCandidates, serializeSpin3dStoredMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { outOfPageEntryRefusal, outOfPageTurnRefusal, pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadRdkitWithAppLoader } from "./plugins/rdkitAppLoader";
 import {
@@ -1674,17 +1673,33 @@ function createShellCommandMap(commands: readonly CommandSpec[]): ReadonlyMap<st
 // it would be ~45 s and uninterruptible), so this generous cap is safe under either engine.
 const SPIN_PREFETCH_MAX_ATOMS = 200;
 
+/**
+ * The molfile Spin 3D sends the conformer engine, written by the speculative prefetch and the
+ * explicit request alike: the worker caches conformers by molfile text, so the two must agree
+ * character for character or the prefetch never hits.
+ *
+ * It is the storage spelling a flatten keeps (`serializeSpin3dStoredMolfile`): a typed label naming
+ * one heavy element and its hydrogens ("OH", "NH2", "CH3") goes as that element with an explicit
+ * valence, and a group the live atoms write out as one atom ("Me") as that atom, so the engine
+ * places them exactly as the same atoms drawn with the hotkey and the status does not call them
+ * dummy atoms. A label standing for a larger group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or
+ * "Ts", which is a group there, never the element) still goes as the dummy "*", with the writer's
+ * warning. Spelling never adds an atom: molfile atom i is molecule.atoms[i], so the conformer's
+ * `coords3dByOriginalAtom` maps back unchanged. Unknown-order bonds are refused, never written.
+ */
+function spin3dConformerMolfile(molecule: MoleculeObject, warnings?: string[]): string {
+  const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
+  if (unknownBondIds.length > 0) throw new UnknownBondOrderError(unknownBondIds);
+  return serializeSpin3dStoredMolfile(molecule, warnings);
+}
+
 /** Speculation is safe only when the aromatic interpretation is settled. Routine writer losses
  * (dative V2000 spelling, abbreviation placeholders) are reported by the explicit Spin action. */
 export function spin3dPrefetchMolfile(molecule: MoleculeObject): string | undefined {
   if (molecule.bonds.some((bond) => bond.order === "unknown")) return undefined;
   const resolution = nativeBondOrderResolution(molecule.atoms, molecule.bonds);
   if (resolution.unresolvedAtomIds.size > 0 || resolution.guessedHydrogenAtomIds.size > 0) return undefined;
-  return moleculeToMolfileV2000(molecule, {
-    unknownBondOrders: "refuse",
-    fromDocFrame: true,
-    kekuleBondOrders: resolution.kekuleOrders
-  }).contents;
+  return spin3dConformerMolfile(molecule);
 }
 
 /** Unique inferred N–H keeps its canvas badge without a guessed-tautomer Spin status. */
@@ -6663,15 +6678,11 @@ export function MainWindow({
     const molfileWarnings = spin3dHydrogenWarnings(molecule);
     let molfile: string;
     try {
-      // Geometry spelling: the conformer engine needs an atom it can place, so an abbreviated
-      // label goes as the dummy "*" here. Only CIP perception uses the R-group spelling
-      // (stereoPerceptionMolfile); the two never meet — this molfile is not perceived.
-      molfile = moleculeToMolfileV2000(molecule, {
-        unknownBondOrders: "refuse",
-        fromDocFrame: true,
-        warnings: molfileWarnings,
-        kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
-      }).contents;
+      // Geometry spelling (spin3dConformerMolfile, the prefetch's text exactly): a one-element
+      // label goes as its element, a larger group as the dummy "*" the engine can place, named in
+      // molfileWarnings. Only CIP perception uses the R-group spelling (stereoPerceptionMolfile);
+      // the two never meet — this molfile is not perceived.
+      molfile = spin3dConformerMolfile(molecule, molfileWarnings);
       molfileSpan.complete({ atomCount: molecule.atoms.length });
     } catch (error) {
       spin3dPendingRef.current = undefined;
