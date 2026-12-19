@@ -6,9 +6,11 @@
 //    `normalizeCommittedDocument`.
 // 2. Isotopes: typed labels never set one; the SMILES paste kernel and the CDXML importer do.
 // 3. A typed right-end "NH3+": the text tool's commit on the upper-right atom of a fresh bond.
+// 4. Routes to a lone atom (no bonds), each through the functions MainWindow's tool handlers call
+//    (`handlePagePointerDown`, `handleObjectPointerDown`, `convertCommittedText`), then Ac+ on it.
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createEmptyDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { createEmptyDocument, DefaultNativeTextStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { ensureOclResources } from "@chemdraft/ocl-adapter";
 import {
@@ -22,8 +24,10 @@ import {
   atomLabelEditWriteStart, documentHasAtomLabelDraft, finishedAtomLabelDraft, type AtomLabelEditState
 } from "./documentWindow/atomLabelEditSession";
 import { activeNativeTargetShortcutCommand } from "./documentWindow/selection/objectActivation";
+import { hitToleranceForScale, nativeMoleculeCanvasHoverTarget, nativeMoleculeHitFromPointerTarget } from "./interaction/hitTest";
 import {
-  applyChargeToolAtNativeAtom, applyNativeAtomLabelDraft, clearSelectedAtomIsotopesDisabledReason, createPhase4Document,
+  applyChargeToolAtNativeAtom, applyNativeMoleculeDeleteTarget, convertNativeTextObjectToAtomLabel,
+  convertNativeTextObjectToAtomResult, getSelectedTextObject, insertNativeTextObject, updateNativeTextObjectText, applyNativeAtomLabelDraft, clearSelectedAtomIsotopesDisabledReason, createPhase4Document,
   findNativeMoleculeDeleteHit, insertNativeSingleBondMolecule, insertSmilesMolecule, nativeChargeStackRefusal,
   nativeMoleculeInvalidAtomStates, nativeOwnChargePressRefusal, normalizeCommittedDocument, selectDocumentObject,
   SMILES_PASTE_RADICAL_OPTIONS, typedAcyliumOnBondRefusal
@@ -239,5 +243,122 @@ describe("Q3: a typed right-end NH3+", () => {
   it("the same typing on the lower-left atom draws H3N+ (the left-end layout)", () => {
     const typed = typeLabel(bond(), 0, "NH3+");
     expect(plusPoint(molecule(typed.document), typed.atomId).label).toBe("H3N+");
+  });
+});
+
+
+describe("Q4: routes to a lone atom, then Ac+ on it", () => {
+  const acyliumStatus =
+    "Cannot change the charge of Ac+: it is the acylium ion, and any other charge would read as actinium; retype the label instead";
+  const tolerance = hitToleranceForScale(1);
+  const origin = { x: 300, y: 300 };
+
+  /**
+   * Text Tool click on empty canvas (`applyTextDocumentAtPoint`: `insertNativeTextObject` with the "Text" placeholder),
+   * typing (`updateNativeTextObjectText`), then the finish (`convertCommittedText`): the atom-label conversion first, and
+   * with no atom in reach and no refusal, the open-space conversion with `skipAtomLabel`.
+   */
+  function textToolTyped(text: string) {
+    const placed = insertNativeTextObject(createPhase4Document("J4 probe"), origin, "Text", DefaultNativeTextStyle);
+    const box = getSelectedTextObject(placed)!;
+    expect(box.type).toBe("text");
+    const typed = updateNativeTextObjectText(placed, box.id, text);
+    const label = convertNativeTextObjectToAtomLabel(typed, box.id, undefined, origin);
+    const finished = label.target || label.message
+      ? label
+      : convertNativeTextObjectToAtomResult(typed, box.id, { skipAtomLabel: true, baselineStyle: DefaultNativeTextStyle });
+    return { placed, boxId: box.id, message: finished.message, document: normalizeCommittedDocument(finished.document) };
+  }
+
+  /** The pointer at an atom's page position. */
+  function atomPoint(document: ChemDraftDocument, atomId: string) {
+    return transformPointForObject(molecule(document), atomOf(document, atomId));
+  }
+
+  /** Eraser Tool click (`handleObjectPointerDown` → `eraseDocumentObjectTarget` → `applyNativeMoleculeDeleteTarget`). */
+  function eraserClick(document: ChemDraftDocument, point: { x: number; y: number }) {
+    const m = molecule(document);
+    const hit = nativeMoleculeHitFromPointerTarget(m, point, undefined, tolerance);
+    expect(hit).toBeDefined();
+    return { hit: hit!, document: normalizeCommittedDocument(applyNativeMoleculeDeleteTarget(document, { objectId: m.id, ...hit! })) };
+  }
+
+  /** Text Tool click on an atom (`handlePagePointerDown`'s hover target → `startAtomLabelEdit`), then type and Enter. */
+  function textToolOnAtom(document: ChemDraftDocument, atomId: string, text: string) {
+    const hovered = nativeMoleculeCanvasHoverTarget(document, atomPoint(document, atomId), undefined, tolerance);
+    expect(hovered).toMatchObject({ kind: "atom", atomId });
+    return typeLabel(document, molecule(document).atoms.findIndex(atom => atom.id === atomId), text);
+  }
+
+  function expectLoneAcylium(document: ChemDraftDocument) {
+    const m = molecule(document);
+    expect(m.atoms).toHaveLength(1);
+    expect(m.bonds).toHaveLength(0);
+    const atom = m.atoms[0]!;
+    expect(atom).toMatchObject({ element: "Ac", formalCharge: 1, labelAsGroup: true });
+    for (const charge of [1, -1] as const) {
+      expect(activeNativeTargetShortcutCommand(document, undefined, target(document, atom.id), charge === 1 ? "+" : "-"))
+        .toBe(charge === 1 ? "atom.addPositiveChargeToHoveredAtom" : "atom.addNegativeChargeToHoveredAtom");
+      const pressed = press(document, atom.id, charge);
+      expect(pressed.refused).toBe(true);
+      expect(pressed.ownRefusal).toBe(acyliumStatus);
+      expect(marks(pressed.document)).toHaveLength(0);
+    }
+  }
+
+  it("Text Tool, click empty canvas, type Ac+, finish: one lone Ac+ (acylium) atom; + and - are refused", () => {
+    const route = textToolTyped("Ac+");
+    expect(route.message).toBe("Made Ac+ ion; Undo restores the text");
+    expect(route.document.pages[0]!.objects.map(object => object.type)).toEqual(["molecule"]);
+    expect(atomOf(route.document, molecule(route.document).atoms[0]!.id).labelLiteral).toBe(true);
+    expectLoneAcylium(route.document);
+  });
+
+  it("Text Tool click on empty canvas makes a text box, not an atom; typing C and finishing makes a lone C", () => {
+    const route = textToolTyped("C");
+    expect(route.placed.pages[0]!.objects.map(object => object.type)).toEqual(["text"]);
+    expect(route.message).toBeUndefined(); // the app's status is then "Placed naked C atom"
+    const m = molecule(route.document);
+    expect(m.atoms).toHaveLength(1);
+    expect(m.bonds).toHaveLength(0);
+    expect(m.atoms[0]).toMatchObject({ element: "C", formalCharge: 0 });
+    // Text Tool on that atom, type Ac+, Enter.
+    const typed = textToolOnAtom(route.document, m.atoms[0]!.id, "Ac+");
+    expect(typed.result.refusal).toBeUndefined();
+    expectLoneAcylium(typed.document);
+  });
+
+  it("Atom Label Tool click on empty canvas makes nothing (status only)", () => {
+    // `handlePagePointerDown`'s tool.atom branch opens the label editor only on a hovered atom.
+    const empty = createPhase4Document("J4 probe");
+    expect(nativeMoleculeCanvasHoverTarget(empty, origin, undefined, tolerance)).toBeUndefined();
+    expect(empty.pages[0]!.objects.filter(object => object.type === "molecule")).toHaveLength(0);
+  });
+
+  for (const end of [0, 1] as const) {
+    it(`Single Bond click, then Eraser Tool on the ${end === 0 ? "lower-left" : "upper-right"} atom: the other atom stays, lone`, () => {
+      const drawn = bond();
+      const [left, right] = molecule(drawn).atoms;
+      const erased = eraserClick(drawn, atomPoint(drawn, (end === 0 ? left : right)!.id));
+      expect(erased.hit.kind).toBe("atom");
+      const kept = end === 0 ? right! : left!;
+      expect(molecule(erased.document).atoms.map(atom => atom.id)).toEqual([kept.id]);
+      expect(molecule(erased.document).bonds).toHaveLength(0);
+      const typed = textToolOnAtom(erased.document, kept.id, "Ac+");
+      expect(typed.result.refusal).toBeUndefined();
+      expectLoneAcylium(typed.document);
+    });
+  }
+
+  it("Single Bond click, then Eraser Tool on the bond's middle: the bond and one end (the terminal) go, one atom stays", () => {
+    const drawn = bond();
+    const [left, right] = molecule(drawn).atoms;
+    const middle = transformPointForObject(molecule(drawn), { x: (left!.x + right!.x) / 2, y: (left!.y + right!.y) / 2 });
+    const erased = eraserClick(drawn, middle);
+    expect(erased.hit).toMatchObject({ kind: "bond", terminalAtomId: left!.id });
+    expect(molecule(erased.document).atoms.map(atom => atom.id)).toEqual([right!.id]);
+    expect(molecule(erased.document).bonds).toHaveLength(0);
+    const typed = textToolOnAtom(erased.document, right!.id, "Ac+");
+    expectLoneAcylium(typed.document);
   });
 });
