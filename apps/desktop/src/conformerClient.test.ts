@@ -17,13 +17,20 @@ class FakeWorker {
     this.listeners.set(type, listeners);
   }
 
+  removeEventListener(type: string, listener: (event: MessageEvent<ConformerWorkResponse>) => void) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((existing) => existing !== listener));
+  }
+
   postMessage(message: ConformerWorkRequest) {
     this.posted.push(message);
   }
 
   terminate() {
     this.terminated = true;
+    this.terminateCalls += 1;
   }
+
+  terminateCalls = 0;
 
   emit(message: ConformerWorkResponse) {
     for (const listener of this.listeners.get("message") ?? []) {
@@ -42,6 +49,12 @@ class FakeWorker {
       listener({} as MessageEvent<ConformerWorkResponse>);
     }
   }
+}
+
+/** A worker whose listeners cannot be removed: proves late events are ignored by identity,
+ *  not only because removeEventListener happened to work. */
+class StickyWorker extends FakeWorker {
+  override removeEventListener() {}
 }
 
 const OPTS: Generate3DConformerOptions = { optimize: "mmff94", maxMinimiseIterations: 100 };
@@ -246,6 +259,201 @@ describe("conformer worker client tracing", () => {
     client?.generate("mol", 2, OPTS, "auto", noopHandlers(onError), { sessionId: "spin:messageerror" });
     fake.messageError();
     expect(onError).toHaveBeenCalledWith("conformer worker crashed", { workerCrashed: true });
+  });
+});
+
+describe("conformer worker client cancel", () => {
+  function pool(Kind: typeof FakeWorker = FakeWorker) {
+    const workers: FakeWorker[] = [];
+    const client = createConformerWorkerClient(() => {
+      const next = new Kind();
+      workers.push(next);
+      return next as unknown as Worker;
+    })!;
+    return { client, workers };
+  }
+
+  function traceStages(stage: string): Spin3dTraceEvent[] {
+    const traces: Spin3dTraceEvent[] = [];
+    window.addEventListener(DOM_SPIN3D_TRACE_EVENT, (event) => {
+      const trace = (event as CustomEvent<Spin3dTraceEvent>).detail;
+      if (trace?.stage === stage) traces.push(trace);
+    });
+    return traces;
+  }
+
+  it("drops a queued generate without terminating the warm worker", () => {
+    const { client, workers } = pool();
+    client.warmup("auto");
+    const handlers = noopHandlers();
+    const cancel = client.generate("mol", 2, OPTS, "auto", handlers, { sessionId: "spin:queued" });
+
+    cancel();
+
+    expect(workers).toHaveLength(1);
+    expect(workers[0].terminated).toBe(false);
+    expect(workers[0].posted.at(-1)).toEqual({ kind: "cancel", id: 2 });
+    // The worker drops it and answers "complete"; a stray result is never delivered.
+    workers[0].emit({ id: 2, stage: "complete" });
+    workers[0].emit({ id: 2, stage: "embedded", result: conformerResult("not-run") });
+    expect(handlers.onEmbedded).not.toHaveBeenCalled();
+    expect(workers[0].terminated).toBe(false);
+  });
+
+  it("terminates a running generate, recreates and re-warms the worker, and stays silent", () => {
+    const { client, workers } = pool();
+    const crashTraces = traceStages("worker.crash");
+    const cancelTraces = traceStages("worker.cancel-terminate");
+    client.warmup("openchemlib");
+    client.warmup("rdkit");
+    const handlers = noopHandlers();
+    const cancel = client.generate("chain", 999, OPTS, "rdkit", handlers, { sessionId: "spin:running" });
+    workers[0].emit({ id: 3, stage: "started" });
+
+    cancel();
+
+    expect(workers[0].terminateCalls).toBe(1);
+    expect(workers[0].posted.some((message) => message.kind === "cancel")).toBe(false);
+    expect(workers).toHaveLength(2);
+    expect(workers[1].posted).toEqual([
+      expect.objectContaining({ kind: "warmup", enginePreference: "openchemlib" }),
+      expect.objectContaining({ kind: "warmup", enginePreference: "rdkit" })
+    ]);
+    // Warmed again: no duplicate warmup on the next idle callback.
+    client.warmup("rdkit");
+    expect(workers[1].posted).toHaveLength(2);
+    expect(handlers.onEmbedded).not.toHaveBeenCalled();
+    expect(handlers.onRefined).not.toHaveBeenCalled();
+    expect(handlers.onError).not.toHaveBeenCalled();
+    expect(crashTraces).toEqual([]);
+    expect(cancelTraces).toEqual([expect.objectContaining({ sessionId: "spin:running", requestId: "3", status: "info" })]);
+
+    cancel(); // double cancel is a no-op
+    expect(workers).toHaveLength(2);
+    expect(workers[1].terminated).toBe(false);
+    expect(workers[1].posted).toHaveLength(2);
+  });
+
+  it("terminates while the request's own refinement runs after an ok embed", () => {
+    const { client, workers } = pool();
+    const handlers = noopHandlers();
+    const cancel = client.generate("mol", 2, OPTS, "auto", handlers);
+    workers[0].emit({ id: 1, stage: "started" });
+    workers[0].emit({ id: 1, stage: "embedded", result: conformerResult("not-run") });
+    expect(handlers.onEmbedded).toHaveBeenCalledOnce();
+
+    cancel();
+
+    expect(workers[0].terminateCalls).toBe(1);
+    expect(workers).toHaveLength(2);
+    expect(handlers.onRefined).not.toHaveBeenCalled();
+  });
+
+  it("never spends the crash-restart budget on cancel-terminates", () => {
+    const { client, workers } = pool();
+    for (let round = 0; round < 6; round += 1) {
+      const worker = workers.at(-1)!;
+      const cancel = client.generate(`mol${round}`, 2, OPTS, "auto", noopHandlers());
+      const request = worker.posted.at(-1)!;
+      worker.emit({ id: request.id, stage: "started" });
+      cancel();
+      expect(worker.terminateCalls).toBe(1);
+    }
+    expect(workers).toHaveLength(7);
+    // Still a full crash budget: a crash after all that recreates the worker.
+    const onError = vi.fn();
+    client.generate("after", 2, OPTS, "auto", noopHandlers(onError));
+    workers.at(-1)!.crash();
+    expect(onError).toHaveBeenCalledWith("conformer worker crashed", { workerCrashed: true });
+    expect(workers).toHaveLength(8);
+    const embedded = vi.fn();
+    client.generate("works", 2, OPTS, "auto", { ...noopHandlers(), onEmbedded: embedded });
+    const request = workers[7].posted.at(-1)!;
+    expect(request).toEqual(expect.objectContaining({ kind: "generate", molfile: "works" }));
+    workers[7].emit({ id: request.id, stage: "embedded", result: conformerResult("not-run") });
+    expect(embedded).toHaveBeenCalledOnce();
+  });
+
+  it("fails other in-flight requests over to the new worker, retry included", async () => {
+    const { client, workers } = pool();
+    const crashTraces = traceStages("worker.crash");
+    const cancel = client.generate("chain", 999, OPTS, "auto", noopHandlers());
+    const retried = vi.fn();
+    const onError = vi.fn(() => {
+      // MainWindow retries synchronously from onError.
+      client.generate("other", 2, OPTS, "auto", { ...noopHandlers(), onEmbedded: retried }, { sessionId: "spin:retry" });
+    });
+    client.generate("other", 2, OPTS, "auto", noopHandlers(onError), { sessionId: "spin:other" });
+    const seed = client.refineWorkspaceSeed("seed-mol", new Float64Array([0, 0, 0]));
+    workers[0].emit({ id: 1, stage: "started" });
+
+    cancel();
+
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(expect.any(String), { workerCrashed: true });
+    await expect(seed).resolves.toEqual({ status: "failed" });
+    expect(crashTraces).toEqual([]);
+    expect(workers).toHaveLength(2);
+    const retry = workers[1].posted.find((message) => message.kind === "generate");
+    expect(retry).toEqual(expect.objectContaining({ molfile: "other", sessionId: "spin:retry" }));
+    workers[1].emit({ id: retry!.id, stage: "embedded", result: conformerResult("not-run") });
+    expect(retried).toHaveBeenCalledOnce();
+  });
+
+  it.each([FakeWorker, StickyWorker])("ignores late messages and errors from the terminated worker (%o)", (Kind) => {
+    const { client, workers } = pool(Kind);
+    const handlers = noopHandlers();
+    const cancel = client.generate("chain", 999, OPTS, "auto", handlers);
+    const live = noopHandlers();
+    workers[0].emit({ id: 1, stage: "started" });
+    cancel();
+    client.generate("next", 2, OPTS, "auto", live);
+    const next = workers[1].posted.at(-1)!;
+
+    // Late traffic from the old worker object, including an id the new worker now uses.
+    workers[0].emit({ id: 1, stage: "refined", result: conformerResult("converged") });
+    workers[0].emit({ id: next.id, stage: "error", message: "stale" });
+    workers[0].crash();
+    workers[0].messageError();
+
+    expect(handlers.onRefined).not.toHaveBeenCalled();
+    expect(live.onError).not.toHaveBeenCalled();
+    expect(workers).toHaveLength(2);
+    expect(workers[1].terminated).toBe(false);
+    workers[1].emit({ id: next.id, stage: "embedded", result: conformerResult("not-run") });
+    expect(live.onEmbedded).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["refined", { id: 1, stage: "refined", result: conformerResult("converged") }],
+    ["complete", { id: 1, stage: "complete" }],
+    ["error", { id: 1, stage: "error", message: "engine failed" }],
+    ["failed embed", { id: 1, stage: "embedded", result: { ...conformerResult("not-run"), embed: { status: "failed" } } }]
+  ] as Array<[string, ConformerWorkResponse]>)("does nothing when cancelled after its terminal %s stage", (_name, terminal) => {
+    const { client, workers } = pool();
+    const cancel = client.generate("mol", 2, OPTS, "auto", noopHandlers());
+    workers[0].emit({ id: 1, stage: "started" });
+    workers[0].emit(terminal);
+    const posted = workers[0].posted.length;
+
+    cancel();
+
+    expect(workers[0].terminated).toBe(false);
+    expect(workers).toHaveLength(1);
+    expect(workers[0].posted).toHaveLength(posted);
+  });
+
+  it("terminates when the worker's started crosses a cancel sent while queued", () => {
+    const { client, workers } = pool();
+    const handlers = noopHandlers();
+    const cancel = client.generate("chain", 999, OPTS, "auto", handlers);
+    cancel(); // the client has not seen "started" yet
+    expect(workers[0].terminated).toBe(false);
+
+    workers[0].emit({ id: 1, stage: "started" }); // the worker had already begun
+    expect(workers[0].terminateCalls).toBe(1);
+    expect(workers).toHaveLength(2);
+    expect(handlers.onError).not.toHaveBeenCalled();
   });
 });
 

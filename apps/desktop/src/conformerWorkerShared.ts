@@ -24,7 +24,12 @@ export interface ConformerWorkRequest {
 
 export interface ConformerWorkResponse {
   id: number;
-  stage: "embedded" | "refined" | "error" | "warmed" | "trace" | "complete";
+  /** `started`: a `generate` left the queue and its engine work (embed, then the refinement
+   *  of that same request) is now running. That work is synchronous and uninterruptible, so
+   *  a client cancelling it must terminate the worker; before `started`, a `cancel` request
+   *  drops the job from the queue (answered with `complete`). Every generate ends with one
+   *  terminal stage: `refined`, `error`, `complete`, or `embedded` with a non-ok status. */
+  stage: "started" | "embedded" | "refined" | "error" | "warmed" | "trace" | "complete";
   result?: Generate3DConformerResult;
   message?: string;
   trace?: Spin3dTraceEvent;

@@ -180,3 +180,47 @@ describe("conformer worker Workspace seed refinement", () => {
     expect(postMessage).toHaveBeenCalledWith({ id: 2, stage: "error" });
   });
 });
+
+describe("conformer worker started signal", () => {
+  function generate(id: number, molfile: string): void {
+    receive({ data: {
+      kind: "generate", id, molfile, originalAtomCount: 2,
+      enginePreference: "rdkit", options: { optimize: "none" }
+    } } as MessageEvent<ConformerWorkRequest>);
+  }
+
+  const stagesFor = (id: number) => postMessage.mock.calls.map(([response]) => response)
+    .filter((response) => response.id === id && response.stage !== "trace")
+    .map((response) => response.stage);
+
+  it("posts started before a generate's embedded stage, and never for a cancelled queued job", async () => {
+    const embedded = { originalAtomCount: 2, embed: { status: "ok" }, mapping: { coords3dByOriginalAtom: new Float64Array(6) }, warnings: [] };
+    let finishFirst!: () => void;
+    engines.rdkitGenerate
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        finishFirst = () => resolve({ embedded, refineFromEmbedded: () => embedded });
+      }))
+      .mockResolvedValue({ embedded, refineFromEmbedded: () => embedded });
+
+    generate(1, "running");
+    await vi.waitFor(() => expect(engines.rdkitGenerate).toHaveBeenCalledOnce());
+    generate(2, "queued");
+    receive({ data: { kind: "cancel", id: 2 } } as MessageEvent<ConformerWorkRequest>);
+    finishFirst();
+    await vi.runAllTimersAsync();
+
+    expect(stagesFor(1)).toEqual(["started", "embedded", "complete"]);
+    // The dropped job ends with a terminal "complete" so the client can forget it.
+    expect(stagesFor(2)).toEqual(["complete"]);
+    expect(engines.rdkitGenerate).toHaveBeenCalledOnce();
+  });
+
+  it("does not post started for a prefetch", async () => {
+    const embedded = { originalAtomCount: 2, embed: { status: "ok" }, mapping: { coords3dByOriginalAtom: new Float64Array(6) }, warnings: [] };
+    engines.rdkitGenerate.mockResolvedValue({ embedded, refineFromEmbedded: () => embedded });
+    receive({ data: { kind: "prefetch", id: 5, molfile: "prefetched", originalAtomCount: 2, enginePreference: "rdkit" } } as MessageEvent<ConformerWorkRequest>);
+    await vi.runAllTimersAsync();
+    expect(engines.rdkitGenerate).toHaveBeenCalledOnce();
+    expect(stagesFor(5)).toEqual([]);
+  });
+});

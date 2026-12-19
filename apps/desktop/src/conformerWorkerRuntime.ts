@@ -318,10 +318,13 @@ async function drain(): Promise<void> {
 
 function submit(request: ConformerWorkRequest): void {
   if (request.kind === "cancel") {
-    // Drop the job if it is still queued; a running OCL call cannot be interrupted.
+    // Drop the job if it is still queued; a running engine call cannot be interrupted (the
+    // client terminates the worker for that, after it has seen the job's "started").
     const queuedIndex = pendingGenerates.findIndex((queued) => queued.id === request.id);
     if (queuedIndex >= 0) {
       const [cancelled] = pendingGenerates.splice(queuedIndex, 1);
+      // Terminal bookkeeping: the client forgets the id instead of waiting for "started".
+      post({ id: cancelled.id, stage: "complete" });
       postTrace(cancelled, {
         kind: "worker",
         stage: "worker.cancelled",
@@ -530,6 +533,10 @@ async function embedConformer(
 async function runGenerate(request: ConformerWorkRequest): Promise<void> {
   const molfile = request.molfile ?? "";
   const isPrefetch = request.kind === "prefetch";
+  // From here until this request's terminal stage (the embed, then its own refinement), the
+  // worker is busy with synchronous engine work a "cancel" can no longer reach. Tell the
+  // client, so cancelling it terminates the worker instead of leaving a core busy.
+  if (!isPrefetch) post({ id: request.id, stage: "started" });
   const runSpan = startSpin3dTraceSpan({
     sessionId: traceSessionId(request),
     requestId: request.id,

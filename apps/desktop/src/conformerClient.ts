@@ -32,8 +32,14 @@ type WorkspaceSeedRefinement =
   | { status: "skipped" | "failed" };
 
 export interface ConformerWorkerClient {
-  /** Stream a generation; returns a cancel that detaches the handlers (the worker
-   *  still finishes and caches, so a cancelled request warms future ones). */
+  /** Stream a generation; returns a cancel that detaches the handlers (none of them is
+   *  called afterwards). A request still queued in the worker is dropped there and the warm
+   *  worker, with its conformer cache, is kept. A request the worker has already started
+   *  (its embed, or the refinement of that same request) is synchronous WASM that cannot be
+   *  interrupted, so the client terminates that worker and starts a fresh one, re-warming
+   *  every engine preference that had been warmed; the old worker's cache is lost. Other
+   *  requests in flight on it fail over as `workerCrashed` (a retry reaches the new worker).
+   *  Cancelling twice, or after the request finished, does nothing. */
   generate(
     molfile: string,
     originalAtomCount: number,
@@ -61,6 +67,9 @@ let client: ConformerWorkerClient | null | undefined;
 type PendingRequest = {
   handlers: ConformerStageHandlers;
   traceContext?: ConformerTraceContext;
+  /** The worker posted "started": its engine work for this request is running and can only
+   *  be stopped by terminating the worker. Cleared with the entry at a terminal stage. */
+  started?: boolean;
 } | {
   onWorkspaceSeed: (outcome: WorkspaceSeedRefinement) => void;
   traceContext?: never;
@@ -83,6 +92,17 @@ export function createConformerWorkerClient(
   let worker: Worker | null = null;
   let restarts = 0;
   const warmedPreferences = new Set<Spin3dEnginePreference>();
+  /** Generates cancelled while the client had not yet seen "started" for them. The worker
+   *  either drops them from its queue (and posts "complete") or had already begun them, in
+   *  which case its "started" is still in transit and the worker must be terminated when it
+   *  arrives. Forgotten at any terminal stage and whenever the worker is replaced. */
+  const cancelledBeforeStart = new Set<number>();
+  /** Detaches the current worker's listeners (see ensureWorker). */
+  let detachWorker: (() => void) | undefined;
+
+  const isTerminalStage = (stage: ConformerWorkResponse["stage"], result?: Generate3DConformerResult): boolean =>
+    stage === "complete" || stage === "refined" || stage === "error" ||
+    (stage === "embedded" && result !== undefined && result.embed.status !== "ok");
 
   const handleMessage = (event: MessageEvent<ConformerWorkResponse>): void => {
     const { id, stage, result, message, trace } = event.data;
@@ -90,8 +110,22 @@ export function createConformerWorkerClient(
       broadcastSpin3dTraceEvent(trace);
     }
     if (stage === "trace") return;
+    if (cancelledBeforeStart.has(id)) {
+      if (stage === "started") {
+        // The cancel crossed the worker's "started" in flight: the job is running after all.
+        cancelledBeforeStart.delete(id);
+        cancelTerminate(id, undefined);
+      } else if (isTerminalStage(stage, result)) {
+        cancelledBeforeStart.delete(id);
+      }
+      return;
+    }
     const request = pending.get(id);
     if (!request) return;
+    if (stage === "started") {
+      if (!("onWorkspaceSeed" in request)) request.started = true;
+      return;
+    }
     if ("onWorkspaceSeed" in request) {
       if (stage === "refined" && result) {
         request.onWorkspaceSeed({ status: "refined", coords: result.mapping.coords3dByOriginalAtom });
@@ -123,41 +157,88 @@ export function createConformerWorkerClient(
     }
   };
 
-  const handleCrash = (): void => {
-    // Snapshot and clear the in-flight requests, recreate the worker, and ONLY THEN fire
-    // onError. The consumer's onError synchronously re-dispatches (generate → pending.set),
-    // so if we cleared pending or recreated the worker after firing, that retry entry would
-    // be wiped (or posted to the dead worker) — turning the documented transparent retry
-    // into a hard "could not generate" failure.
+  /**
+   * Terminate the current worker and fail over every request in flight on it. Shared by a
+   * crash and by cancelling a running generate (see cancelTerminate).
+   *
+   * Snapshot and clear the in-flight requests, recreate the worker, and ONLY THEN fire
+   * onError. The consumer's onError synchronously re-dispatches (generate → pending.set),
+   * so if we cleared pending or recreated the worker after firing, that retry entry would
+   * be wiped (or posted to the dead worker) — turning the documented transparent retry
+   * into a hard "could not generate" failure.
+   */
+  const replaceWorker = (reason: "crash" | "cancel"): Array<[number, PendingRequest]> => {
     const snapshot = [...pending.entries()];
     pending.clear();
+    cancelledBeforeStart.clear(); // their jobs die with this worker
+    detachWorker?.(); // a late event from the old worker object must reach nothing
+    detachWorker = undefined;
     try {
       worker?.terminate?.();
     } catch {
       /* already dead */
     }
     worker = null;
-    warmedPreferences.clear(); // a fresh worker needs its engines + resources again
-    if (restarts < MAX_WORKER_RESTARTS) {
+    // A fresh worker needs its engines + resources again.
+    const rewarm = reason === "cancel" ? [...warmedPreferences] : [];
+    warmedPreferences.clear();
+    if (reason === "cancel") {
+      // A deliberate stop, not a failure: it never spends the crash-restart budget.
+      ensureWorker("worker.cancel-restart");
+      // Re-warm eagerly so the next small spin does not pay a cold start on the click.
+      // The runtime runs warmups at the lowest priority, behind any generate retry.
+      for (const preference of rewarm) warmup(preference, { sessionId: `warmup:cancel-restart:${preference}` });
+    } else if (restarts < MAX_WORKER_RESTARTS) {
       restarts += 1;
       ensureWorker(); // recreate eagerly so the retry has a live target
     }
+    return snapshot;
+  };
+
+  const failOver = (
+    snapshot: Array<[number, PendingRequest]>,
+    stage: "worker.crash" | "worker.cancel-terminate",
+    error: string
+  ): void => {
     for (const [id, request] of snapshot) {
       broadcastSpin3dTraceEvent(createSpin3dTraceEvent({
         sessionId: request.traceContext?.sessionId ?? "worker-client",
         requestId: id,
         kind: "worker-client",
-        stage: "worker.crash",
+        stage,
         status: "failed",
         path: "worker",
-        error: "conformer worker crashed"
+        error
       }));
       if ("onWorkspaceSeed" in request) request.onWorkspaceSeed({ status: "failed" });
-      else request.handlers.onError("conformer worker crashed", { workerCrashed: true });
+      else request.handlers.onError(error, { workerCrashed: true });
     }
   };
 
-  const ensureWorker = (): Worker | null => {
+  const handleCrash = (): void => {
+    failOver(replaceWorker("crash"), "worker.crash", "conformer worker crashed");
+  };
+
+  /** Stop a cancelled generate whose engine work is running: terminate its worker. The
+   *  cancelled request's handlers were already detached and are never called. */
+  const cancelTerminate = (id: number, traceContext: ConformerTraceContext | undefined): void => {
+    pending.delete(id);
+    const snapshot = replaceWorker("cancel");
+    broadcastSpin3dTraceEvent(createSpin3dTraceEvent({
+      sessionId: traceContext?.sessionId ?? "worker-client",
+      requestId: id,
+      kind: "worker-client",
+      stage: "worker.cancel-terminate",
+      status: "info",
+      path: "worker",
+      message: snapshot.length > 0
+        ? `terminated a running request; ${snapshot.length} other request(s) fail over`
+        : "terminated a running request"
+    }));
+    failOver(snapshot, "worker.cancel-terminate", "conformer worker restarted to cancel another request");
+  };
+
+  const ensureWorker = (restartStage?: string): Worker | null => {
     if (worker) return worker;
     if (restarts > MAX_WORKER_RESTARTS) return null;
     try {
@@ -176,16 +257,31 @@ export function createConformerWorkerClient(
       }));
       return null;
     }
-    worker.addEventListener("message", handleMessage);
-    worker.addEventListener("error", handleCrash);
+    // Listeners are bound to THIS worker object: once it is replaced, a late message or
+    // error it still delivers is ignored rather than handled against (or crashing) the
+    // new worker. They are also removed when it is replaced.
+    const instance = worker;
+    const onMessage = (event: MessageEvent<ConformerWorkResponse>): void => {
+      if (worker === instance) handleMessage(event);
+    };
+    const onCrash = (): void => {
+      if (worker === instance) handleCrash();
+    };
+    instance.addEventListener("message", onMessage);
+    instance.addEventListener("error", onCrash);
     // A structured-clone deserialization failure fires "messageerror" (not "error" or
     // "message"); without this the pending request would leak and the UI would hang in
     // "Generating 3D conformer…" forever. Treat it as a crash so the request fails over.
-    worker.addEventListener("messageerror", handleCrash);
+    instance.addEventListener("messageerror", onCrash);
+    detachWorker = () => {
+      instance.removeEventListener?.("message", onMessage);
+      instance.removeEventListener?.("error", onCrash);
+      instance.removeEventListener?.("messageerror", onCrash);
+    };
     broadcastSpin3dTraceEvent(createSpin3dTraceEvent({
       sessionId: "worker-client",
       kind: "worker-client",
-      stage: restarts > 0 ? "worker.restart" : "worker.create",
+      stage: restartStage ?? (restarts > 0 ? "worker.restart" : "worker.create"),
       status: "completed",
       path: "worker"
     }));
@@ -199,6 +295,14 @@ export function createConformerWorkerClient(
     if (!target) return false;
     target.postMessage(request);
     return true;
+  };
+
+  const warmup = (enginePreference: Spin3dEnginePreference, traceContext?: ConformerTraceContext): void => {
+    if (warmedPreferences.has(enginePreference)) return;
+    const id = nextId++;
+    if (send({ kind: "warmup", id, enginePreference, sessionId: traceContext?.sessionId ?? `warmup:${id}` })) {
+      warmedPreferences.add(enginePreference);
+    }
   };
 
   return {
@@ -222,9 +326,19 @@ export function createConformerWorkerClient(
         return () => undefined;
       }
       return () => {
-        // Detach handlers AND tell the worker to drop the job if still queued
-        // (a running OCL call is synchronous and cannot be interrupted).
+        const request = pending.get(id);
+        // Already finished, already cancelled, or failed over by a crash: nothing to stop.
+        if (!request || "onWorkspaceSeed" in request) return;
+        if (request.started) {
+          // Running engine work is synchronous WASM: only terminating the worker stops it.
+          cancelTerminate(id, traceContext);
+          return;
+        }
+        // Still queued (as far as the client knows): detach the handlers and let the worker
+        // drop the job, keeping the warm worker and its cache. If the worker had in fact just
+        // started it, its "started" arrives next and terminates the worker then.
         pending.delete(id);
+        cancelledBeforeStart.add(id);
         send({ kind: "cancel", id });
       };
     },
@@ -259,13 +373,7 @@ export function createConformerWorkerClient(
       const id = nextId++;
       send({ kind: "prefetch", id, molfile, originalAtomCount, options, enginePreference, sessionId: traceContext?.sessionId ?? `prefetch:${id}` });
     },
-    warmup(enginePreference, traceContext) {
-      if (warmedPreferences.has(enginePreference)) return;
-      const id = nextId++;
-      if (send({ kind: "warmup", id, enginePreference, sessionId: traceContext?.sessionId ?? `warmup:${id}` })) {
-        warmedPreferences.add(enginePreference);
-      }
-    }
+    warmup
   };
 }
 
