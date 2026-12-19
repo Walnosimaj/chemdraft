@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -550,12 +550,23 @@ function runUpload(t, { files, env = {}, setup = () => {} }) {
   // Each call is one line: the command, then each argument, tab-separated. The draft's tag and the
   // commit it is on can be set apart from the request (DRAFT_TAG, TAG_COMMIT).
   const recorder = (answer) => `#!/bin/bash\n{ printf '%s' "$(basename "$0")"; printf '\\t%s' "$@"; printf '\\n'; } >> "${calls}"\n${answer}\n`;
-  writeFileSync(join(bin, "gh"), recorder('if [ "$1 $2" = "release view" ]; then echo "${DRAFT_TAG-$RELEASE_TAG}"; fi'), { mode: 0o755 });
-  writeFileSync(join(bin, "git"), recorder('if [ "$1" = rev-parse ]; then echo "${TAG_COMMIT:-$BUILD_COMMIT}"; fi'), { mode: 0o755 });
-  const result = spawnSync("bash", ["-c", script], {
+  for (const [name, answer] of [
+    ["gh", 'if [ "$1 $2" = "release view" ]; then echo "${DRAFT_TAG-$RELEASE_TAG}"; fi'],
+    ["git", 'if [ "$1" = rev-parse ]; then echo "${TAG_COMMIT:-$BUILD_COMMIT}"; fi']
+  ]) {
+    writeFileSync(join(bin, name), recorder(answer), { mode: 0o755 });
+    chmodSync(join(bin, name), 0o755); // The umask must not strip the execute bits.
+  }
+  // The stand-ins can never be bypassed: gh and git are shell functions that run the stand-in by its
+  // absolute path (a function wins over any gh or git on PATH, however the host orders or resets it),
+  // and PATH holds only the stand-ins and the system folders the script's coreutils live in.
+  const shell = ["/bin/bash", "/usr/bin/bash"].find((candidate) => existsSync(candidate)) ?? "bash";
+  const quote = (path) => `'${path.replaceAll("'", "'\\''")}'`;
+  const prelude = `gh() { ${quote(join(bin, "gh"))} "$@"; }\ngit() { ${quote(join(bin, "git"))} "$@"; }\n`;
+  const result = spawnSync(shell, ["-c", prelude + script], {
     cwd: root, encoding: "utf8",
     env: {
-      PATH: `${bin}:${process.env.PATH}`, RELEASE_TAG: "v1.2.6", VERSION: "1.2.6", BUILD_COMMIT: "a".repeat(40), UPDATER_SIGNED: "true",
+      PATH: `${bin}:/usr/bin:/bin`, RELEASE_TAG: "v1.2.6", VERSION: "1.2.6", BUILD_COMMIT: "a".repeat(40), UPDATER_SIGNED: "true",
       DEB: "ChemDraft_1.2.6_amd64.deb", APPIMAGE: "ChemDraft_1.2.6_amd64.AppImage", ...env
     }
   });
@@ -572,6 +583,7 @@ test("the release upload sends exactly the files the build made, by name", { ski
   for (const [signed, set] of [["true", signedSet], ["false", unsignedSet]]) {
     const result = runUpload(t, { files: [...set, "SHA256SUMS-linux.txt"], env: { UPDATER_SIGNED: signed } });
     assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.ok(result.calls.some(([command]) => command === "gh"), "the stand-in gh was never called:\n" + result.stdout + result.stderr);
     assert.equal(result.uploads.length, 1);
     assert.deepEqual(result.uploads[0].slice(1), ["release", "upload", "v1.2.6", ...[...set, "SHA256SUMS-linux.txt"].map((name) => `release-assets/${name}`), "--clobber"]);
     // The draft and the destination tag are checked first, in that order, right before the upload.
@@ -614,6 +626,7 @@ test("a published release, or a tag on another commit, gets nothing", { skip: pr
   ]) {
     const result = runUpload(t, { files, env });
     assert.notEqual(result.status, 0);
+    assert.ok(result.calls.some(([command]) => command === "gh"), "the stand-in gh was never called:\n" + result.stdout + result.stderr);
     assert.ok(result.stdout.includes(message), result.stdout + result.stderr);
     assert.deepEqual(result.uploads, []);
   }
