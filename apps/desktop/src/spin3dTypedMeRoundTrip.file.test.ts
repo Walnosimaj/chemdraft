@@ -11,11 +11,12 @@
 //
 // Asserted for each case: the live atoms' canonical SMILES before the flatten, after it and after reopen;
 // the reopened stored molfile read through RDKit; the typed label text on the canvas after reopen; no
-// stored-structure-lossy warning for Me; and the molecule's chemistry record (formula) after reopen.
+// stored-structure-lossy warning for Me; and the Hill formula of the reopened stored molfile (RDKit) against the live atoms'. The alkene's double bond is made by
+// the bond tool (`insertNativeSingleBondMolecule` with a double bond order). The save adds no warning for Me.
 import { beforeAll, describe, expect, it } from "vitest";
 import { admitParsedDocument, type ChemDraftDocument, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
 import { perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
-import { ensureRdkit } from "@chemdraft/rdkit-adapter";
+import { compositionFromRdkitJson, ensureRdkit, type RdkitJson } from "@chemdraft/rdkit-adapter";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 import { stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { createAtomLabelDraftRollback, recordAtomLabelDraftRollback } from "./atomLabelDraft";
@@ -54,9 +55,10 @@ function atomAt(document: ChemDraftDocument, atomId: string) {
   return moleculeOf(document).atoms.find(atom => atom.id === atomId)!;
 }
 
-/** The first bond: the bond tool's click on an empty page (atom_001 lower left, atom_002 upper right). */
-function firstBond(): ChemDraftDocument {
-  return normalizeCommittedDocument(insertNativeSingleBondMolecule(createPhase4Document("Typed Me round trip"), { x: 300, y: 300 }, {}));
+/** The first bond: the bond tool's click on an empty page (atom_001 lower left, atom_002 upper right); `double` is the bond tool set to a double bond. */
+function firstBond(order: "single" | "double" = "single"): ChemDraftDocument {
+  return normalizeCommittedDocument(insertNativeSingleBondMolecule(createPhase4Document("Typed Me round trip"), { x: 300, y: 300 },
+    order === "double" ? { bondOrder: "double" } : {}));
 }
 
 /** A bond-tool click on `atomId`: grows one single bond; returns the new atom's id. */
@@ -192,6 +194,24 @@ async function liveCanonical(molecule: MoleculeObject): Promise<string> {
   return canonical(analysisFacingStructure(molecule).structure);
 }
 
+/** The Hill formula RDKit reads from a structure (a molfile or SMILES), through the same composition the analysis reads. */
+async function rdkitFormula(structure: string): Promise<string> {
+  const mol = (await ensureRdkit()).get_mol(structure, JSON.stringify({ removeHs: false }));
+  if (!mol) throw new Error(`RDKit could not read ${structure.slice(0, 40)}`);
+  try { return compositionFromRdkitJson(JSON.parse(mol.get_json!()) as RdkitJson).formula; } finally { mol.delete(); }
+}
+
+/**
+ * The formula of the reopened STORED molfile (the copy the file kept) must equal the formula of the live atoms
+ * (their canonical SMILES, read by RDKit), and equal the expected one. Neither flatten nor open recomputes
+ * `chemistry`, so comparing that record with itself would prove nothing.
+ */
+async function expectStoredFormulaMatchesLive(after: MoleculeObject, expectedFormula: string) {
+  const live = await rdkitFormula(await liveCanonical(after));
+  expect(live).toBe(expectedFormula);
+  expect(await rdkitFormula(after.structure)).toBe(live);
+}
+
 function molfileSymbols(molfile: string): string[] {
   const lines = molfile.split("\n");
   const count = Number(lines[3]!.slice(0, 3));
@@ -202,6 +222,17 @@ function labels(molecule: MoleculeObject): string[] {
   return molecule.atoms.map(atom => atom.element).sort();
 }
 
+/**
+ * The save's own warnings (`createNativeSavePayload`) for a typed-label molecule. The CDXML codec notes every typed
+ * label ("Me", "OH", "CH3") as `cdxml.atom_element_symbol_exported`: an informational note that the label is written
+ * as a CDXML label, not a chemistry loss (the .chemdraft file keeps the native document). Anything else, above all a
+ * stored-structure-lossy or any other code, is unexpected and fails here.
+ */
+function expectSaveAddsNoLossWarning(warnings: readonly { code: string; message: string }[]) {
+  expect(warnings.filter(warning => warning.code !== "cdxml.atom_element_symbol_exported"), JSON.stringify(warnings)).toEqual([]);
+  expect(warnings.filter(warning => warning.code === "stored-structure-lossy")).toEqual([]);
+}
+
 /** Flatten, save, reopen; returns what each stage read. */
 async function roundTrip(drawn: ChemDraftDocument, depth: Record<string, number> = {}) {
   const before = moleculeOf(drawn);
@@ -210,6 +241,7 @@ async function roundTrip(drawn: ChemDraftDocument, depth: Record<string, number>
   const reopened = reopen(saved.contents);
   return {
     before, flat, reopened,
+    saveWarnings: saved.warnings,
     after: moleculeOf(reopened.document),
     lossy: flat.outcome.warnings.filter(warning => warning.code === "stored-structure-lossy")
   };
@@ -225,8 +257,9 @@ describe("a typed Me survives flatten, save and reopen", () => {
     const expected = await canonical("CC");
     expect(await liveCanonical(moleculeOf(drawn))).toBe(expected);
 
-    const { before, flat, after, reopened, lossy } = await roundTrip(drawn);
+    const { before, flat, after, reopened, lossy, saveWarnings } = await roundTrip(drawn);
     expect(lossy).toEqual([]);
+    expectSaveAddsNoLossWarning(saveWarnings);
     expect(await liveCanonical(flat.molecule)).toBe(expected);
     expect(molfileSymbols(flat.molecule.structure)).toEqual(["C", "C"]);
 
@@ -237,11 +270,12 @@ describe("a typed Me survives flatten, save and reopen", () => {
     expect(labels(after)).toEqual(["C", "Me"]);
     expect(after.atoms.find(atom => atom.element === "Me")).toMatchObject({ labelLiteral: true });
     expect(before.chemistry?.formula).toBe("C2H6");
-    expect(after.chemistry?.formula).toBe(before.chemistry?.formula);
+    await expectStoredFormulaMatchesLive(after, "C2H6");
   });
 
   it("the alkene with typed CH3 and Me on one carbon and typed CH3 on the other: CC=C(C)C throughout", async () => {
-    let document = firstBond();
+    // The first bond is the bond tool set to a double bond: the app's own path, with its order check and double-bond display.
+    let document = firstBond("double");
     const left = "atom_001", right = "atom_002";
     let grown = growFrom(document, right);
     document = grown.document;
@@ -252,23 +286,17 @@ describe("a typed Me survives flatten, save and reopen", () => {
       document = grown.document;
       leftEnds.push(grown.atomId);
     }
-    // The first bond is a single bond; make it the double bond as the bond tool's order change does.
-    const molecule = moleculeOf(document);
-    const alkeneBond = bondBetween(document, left, right);
-    expect(alkeneBond.order).toBe("single");
-    const doubled = normalizeCommittedDocument({ ...document, pages: [{ ...document.pages[0]!, objects: document.pages[0]!.objects.map(object =>
-      object.id === molecule.id && object.type === "molecule"
-        ? { ...object, bonds: object.bonds.map(bond => bond.id === alkeneBond.id ? { ...bond, order: "double" as const } : bond) }
-        : object) }] });
-    document = typeLabel(doubled, rightEnd, "CH3");
+    expect(bondBetween(document, left, right).order).toBe("double");
+    document = typeLabel(document, rightEnd, "CH3");
     document = typeLabel(document, leftEnds[0]!, "CH3");
     document = typeLabel(document, leftEnds[1]!, "Me");
 
     const expected = await canonical("CC=C(C)C");
     expect(await liveCanonical(moleculeOf(document))).toBe(expected);
 
-    const { before, flat, after, reopened, lossy } = await roundTrip(document, { [rightEnd]: 0.4 });
+    const { before, flat, after, reopened, lossy, saveWarnings } = await roundTrip(document, { [rightEnd]: 0.4 });
     expect(lossy).toEqual([]);
+    expectSaveAddsNoLossWarning(saveWarnings);
     expect(await liveCanonical(flat.molecule)).toBe(expected);
     expect(await canonical(flat.molecule.structure)).toBe(expected);
 
@@ -278,7 +306,7 @@ describe("a typed Me survives flatten, save and reopen", () => {
     expect(labels(after)).toEqual(["C", "C", "CH3", "CH3", "Me"]);
     expect(after.atoms.find(atom => atom.element === "Me")).toMatchObject({ labelLiteral: true });
     expect(before.chemistry?.formula).toBe("C5H10");
-    expect(after.chemistry?.formula).toBe(before.chemistry?.formula);
+    await expectStoredFormulaMatchesLive(after, "C5H10");
   });
 
   it("control: a typed Et on a chain is still stored as \"*\" with the warning, and the live SMILES is unchanged after reopen", async () => {
@@ -287,7 +315,9 @@ describe("a typed Me survives flatten, save and reopen", () => {
     const expected = await canonical("CCCC"); // C-C plus a typed ethyl: butane
     expect(await liveCanonical(moleculeOf(drawn))).toBe(expected);
 
-    const { before, flat, after, reopened, lossy } = await roundTrip(drawn);
+    const { before, flat, after, reopened, lossy, saveWarnings } = await roundTrip(drawn);
+    // The save adds nothing the flatten did not already say (the Et control's own warning is the flatten's).
+    expect(saveWarnings.filter(warning => warning.code === "stored-structure-lossy")).toEqual([]);
     expect(lossy).toHaveLength(1);
     expect(lossy[0]!.message).toMatch(/Et/);
     expect(molfileSymbols(flat.molecule.structure)).toEqual(["C", "C", "*"]);
@@ -298,7 +328,8 @@ describe("a typed Me survives flatten, save and reopen", () => {
     expect(labels(after)).toEqual(["C", "C", "Et"]);
     expect(await liveCanonical(after)).toBe(expected);
     expect(before.chemistry?.formula).toBe("C4H10");
-    expect(after.chemistry?.formula).toBe(before.chemistry?.formula);
+    // The stored copy writes Et as "*", so its formula differs from the live atoms' by design; the live one is checked.
+    expect(await rdkitFormula(await liveCanonical(after))).toBe("C4H10");
   });
 
   for (const wedged of ["hydroxyl", "me"] as const) {
@@ -322,8 +353,9 @@ describe("a typed Me survives flatten, save and reopen", () => {
       // A real stereocentre: one hand of butan-2-ol, not the flat SMILES.
       expect([await canonical("C[C@@H](O)CC"), await canonical("C[C@H](O)CC")]).toContain(drawn);
 
-      const { before, flat, after, reopened, lossy } = await roundTrip(document, { [wedgeTarget]: 0.9 });
+      const { before, flat, after, reopened, lossy, saveWarnings } = await roundTrip(document, { [wedgeTarget]: 0.9 });
       expect(lossy).toEqual([]);
+      expectSaveAddsNoLossWarning(saveWarnings);
       expect(await liveCanonical(flat.molecule)).toBe(drawn);
 
       expect(reopened.warnings).toEqual([]);
@@ -331,7 +363,7 @@ describe("a typed Me survives flatten, save and reopen", () => {
       expect(await canonical(after.structure)).toBe(drawn);
       expect(labels(after)).toEqual(["C", "C", "C", "Me", "OH"]);
       expect(before.chemistry?.formula).toBe("C4H10O");
-      expect(after.chemistry?.formula).toBe(before.chemistry?.formula);
+      await expectStoredFormulaMatchesLive(after, "C4H10O");
     });
   }
 });
