@@ -201,6 +201,9 @@ export function fitPageSetup(page: DocumentPage, bounds: PageContentBounds, allo
   const [marginTop, marginLeft, marginBottom, marginRight] = tuple(printMargins, 4)!;
   const printableWidth = paperWidth - marginLeft - marginRight;
   const printableHeight = paperHeight - marginTop - marginBottom;
+  const marginClipped = paperWidth > 0 && paperHeight > 0
+    && [marginTop, marginLeft, marginBottom, marginRight].every(value => Number.isFinite(value) && value >= 0)
+    && (printableWidth <= 0 || printableHeight <= 0);
   // Preserve the established padding and reversible offset for strokes and arrowheads.
   const offset = { x: bounds.left < 0 ? Math.ceil(18 - bounds.left) : 0,
     y: bounds.top < 0 ? Math.ceil(18 - bounds.top) : 0 };
@@ -212,11 +215,11 @@ export function fitPageSetup(page: DocumentPage, bounds: PageContentBounds, allo
     && margin.top === defaultPage.marginTopPx && margin.left === defaultPage.marginLeftPx
     && margin.bottom === defaultPage.marginBottomPx && margin.right === defaultPage.marginRightPx
     && right <= paperWidth && bottom <= paperHeight;
-  const columns = Math.max(1, Math.ceil((right - coordinateTolerance) / printableWidth));
-  const rows = Math.max(1, Math.ceil((bottom - coordinateTolerance) / printableHeight));
-  const width = plain ? paperWidth : columns * printableWidth;
-  const height = plain ? paperHeight : rows * printableHeight;
-  const finite = printableWidth > 0 && printableHeight > 0
+  const columns = marginClipped ? 1 : Math.max(1, Math.ceil((right - coordinateTolerance) / printableWidth));
+  const rows = marginClipped ? 1 : Math.max(1, Math.ceil((bottom - coordinateTolerance) / printableHeight));
+  const width = plain ? paperWidth : marginClipped ? Math.max(paperWidth, right) : columns * printableWidth;
+  const height = plain ? paperHeight : marginClipped ? Math.max(paperHeight, bottom) : rows * printableHeight;
+  const finite = (marginClipped || printableWidth > 0 && printableHeight > 0)
     && [offset.x, offset.y, width / 0.75, height / 0.75, bounds.right + offset.x, bounds.bottom + offset.y].every(Number.isFinite);
   const kept = Object.fromEntries(Object.entries(source).filter(([name]) => !regeneratedAttributes.has(name)));
   const keptRoot = Object.fromEntries(Object.entries(sourceRoot).filter(([name]) => !regeneratedAttributes.has(name)));

@@ -2,10 +2,11 @@ import { atomicNumberForElementSymbol, ChemDraftSyntheticStylePreset, normalizeA
 import { schemeSodiumHydroxideAbbreviation } from "@chemdraft/template-library";
 import type { CompatibilityConversionWarning } from "./index";
 import { cdxElementFromOrderedTree, type CdxElement } from "./cdxBinary";
+import { abbreviationExpansionIssue } from "./abbreviationExpansion";
 import { formatPoint } from "./coordinates";
 import { CdxmlNodeType, cdxmlConnectionPointElementNamesAtom, cdxmlConnectionPointElementReading, cdxmlElementLabelIsAcylium, cdxmlElementReading, cdxmlElementReadingIsElement, cdxmlElementTextReading, cdxmlNodeIsIsotopicElement, cdxmlNodeLabelRead, cdxmlNodeOwnLabelText, cdxmlNodeTypeIs, cdxmlNodeTypeIsLabel, elementFromCdxmlAtom, isCdxmlConnectionPoint } from "./cdxmlNodeReading";
 
-export { cdxmlNodeIsIsotopicElement };
+export { abbreviationExpansionIssue, cdxmlNodeIsIsotopicElement };
 
 /**
  * Whether filtering a connection point would discard explicitly declared chemistry. The caller has
@@ -20,40 +21,6 @@ export function cdxmlConnectionPointDeclaresAtom(attributes: Record<string, stri
   if (attributes.Radical !== undefined && !["None", "0"].includes(attributes.Radical)) return true;
   const reading = cdxmlConnectionPointElementReading(attributes);
   return reading.kind === "hydrogenIsotope" || cdxmlElementReadingIsElement(reading);
-}
-
-/** Shared structural gate for import and source measurements. No chemistry is inferred here. */
-export function abbreviationExpansionIssue(
-  attributes: Record<string, string>,
-  fragments: readonly { atoms: readonly Record<string, string>[]; bonds: readonly Record<string, string>[] }[],
-  outerBonds: readonly Record<string, string>[],
-  depth: number
-): string | undefined {
-  const { atoms = [], bonds = [] } = fragments[0] ?? {};
-  const connectionPoints = new Set(atoms.filter(isCdxmlConnectionPoint).map(atom => atom.id ?? ""));
-  const body = atoms.filter(atom => !isCdxmlConnectionPoint(atom));
-  const connections = bonds.filter(bond => connectionPoints.has(bond.B ?? "") || connectionPoints.has(bond.E ?? ""));
-  const attachment = connections.map(bond => connectionPoints.has(bond.B ?? "") ? bond.E : bond.B).find(id => id !== undefined);
-  const chargeValue = Number(attributes.Charge);
-  const charge = Number.isInteger(chargeValue) ? chargeValue : 0;
-  if (fragments.length !== 1) return "it carries more than one expanded fragment.";
-  if (depth > 4) return "its nesting exceeds the supported abbreviation depth.";
-  if (cdxmlNodeTypeIs(attributes, CdxmlNodeType.AnonymousAlternativeGroup, CdxmlNodeType.NamedAlternativeGroup)) {
-    return `NodeType="${attributes.NodeType}" carries alternative-group semantics that cannot be represented as a native superatom.`;
-  }
-  if (charge !== 0) return `its charge ${charge} cannot be assigned to a nested atom without guessing.`;
-  if (!body.length) return "it carries no atoms to expand.";
-  if (connectionPoints.size > 1) return `it attaches at ${connectionPoints.size} points, and which bond meets which atom cannot be read from the file.`;
-  const sharedId = body.map(atom => atom.id).find(id => id !== undefined && id !== "" && connectionPoints.has(id));
-  if (sharedId !== undefined) return `its external connection point shares id ${sharedId} with an atom inside it, so which bond is the attachment cannot be read from the file.`;
-  if (connections.length > connectionPoints.size) return "its external connection point does not have exactly one attachment bond.";
-  if (attachment !== undefined && !body.some(atom => atom.id === attachment)) return "its attachment bond does not reach a body atom.";
-  if (outerBonds.some(bond => bond.B === attributes.id || bond.E === attributes.id) && attachment === undefined) {
-    return "it has no attachment bond connecting its body to the outer drawing.";
-  }
-  if (attributes.Isotope !== undefined || (attributes.Radical !== undefined && !["None", "0"].includes(attributes.Radical))) {
-    return "its wrapper isotope or radical cannot be assigned to a nested atom without guessing.";
-  }
 }
 
 interface SourceAbbreviation {
@@ -212,6 +179,22 @@ function warnNestedFragmentNotWritten(record: SourceAbbreviation, atom: Molecule
     message: `Source atom node ${record.source.attrs.id ?? atom.id}: the retained nested fragment is NOT written because it would replace the live atom after edits. The source expansion remains in the native document.` });
 }
 
+const nativeIsotope = (state: { element: string; isotope?: number | null }): number | undefined =>
+  state.element === "D" ? 2 : state.element === "T" ? 3 : state.isotope ?? undefined;
+
+function abbreviationInnerIsotopeEdited(source: SourceAbbreviation | undefined, group: MoleculeObject["superatoms"][number],
+  molecule: MoleculeObject, sources: readonly SourceAbbreviation[]): boolean {
+  if (!source) return false;
+  const members = new Set(group.atomIds);
+  return sources.some(record => {
+    if (record === source || record.expanded || record.atomIds.length !== 1 || !members.has(record.atomIds[0])) return false;
+    const atom = molecule.atoms.find(candidate => candidate.id === record.atomIds[0]);
+    if (!atom) return false;
+    const original = record.nativeState ?? legacyNativeState(record.source, atom, molecule);
+    return nativeIsotope(atom) !== nativeIsotope(original);
+  });
+}
+
 function mergeSourceAtom(copy: CdxElement, generated: CdxElement, atom: MoleculeAtom,
   record: SourceAbbreviation, molecule: MoleculeObject, warnings: CompatibilityConversionWarning[]): void {
   const original = record.nativeState ?? legacyNativeState(record.source, atom, molecule);
@@ -225,7 +208,7 @@ function mergeSourceAtom(copy: CdxElement, generated: CdxElement, atom: Molecule
   if (current.formalCharge !== original.formalCharge) set("Charge", String(current.formalCharge));
   if (current.markRadicals !== original.markRadicals) set("Radical", generated.attrs.Radical);
   if (current.hydrogenCount !== original.hydrogenCount) set("NumHydrogens", generated.attrs.NumHydrogens);
-  const isotope = (state: typeof current) => state.element === "D" ? 2 : state.element === "T" ? 3 : state.isotope;
+  const isotope = nativeIsotope;
   if (isotope(current) !== isotope(original)) set("Isotope", generated.attrs.Isotope);
   const nestedSource = record.source.kids.some(child => child.name === "fragment");
   const isotopeCleared = cdxmlNodeIsIsotopicElement(record.source.attrs) && !cdxmlNodeIsIsotopicElement(copy.attrs);
@@ -465,7 +448,12 @@ export function restoreCdxmlAbbreviations(
     wrapper.kids = sourceCopy
       ? sourceCopy.kids.map(child => child.name === "fragment" ? body : child)
       : [body];
-    if (abbreviationLabel(wrapper) !== group.label) mergeLabel(wrapper, group.label, reason => warnings.push({
+    const staleIsotopeLabel = abbreviationInnerIsotopeEdited(source, group, molecule, sources);
+    if (staleIsotopeLabel) {
+      delete wrapper.attrs.GenericNickname;
+      wrapper.kids = wrapper.kids.filter(child => child.name !== "t");
+    }
+    if (!staleIsotopeLabel && abbreviationLabel(wrapper) !== group.label) mergeLabel(wrapper, group.label, reason => warnings.push({
       code: "cdxml.atom_snapshot_attribute_not_written", sourceObjectId: source?.source.attrs.id,
       message: `Source atom node ${source?.source.attrs.id ?? wrapperId}: ${reason}`
     }));

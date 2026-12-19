@@ -4,6 +4,7 @@ import { atomicNumberForElementSymbol } from "@chemdraft/chem-core";
 import { CHARSETS, OBJECTS, PROPS } from "./cdxTags";
 import { sha256Hex } from "./sha256";
 import { cdxmlElementLabelIsAcylium, cdxmlElementReading, cdxmlNodeLabelRead, elementFromCdxmlAtom, cdxmlNodeOwnLabelText, cdxmlNodeTypeValue, isCdxmlConnectionPoint } from "./cdxmlNodeReading";
+import { abbreviationExpansionIssue } from "./abbreviationExpansion";
 import { cdataContent } from "./cdxmlText";
 export interface CdxElement {
   /** `#text` children hold character data interleaved with element children. */
@@ -208,6 +209,14 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       ids.set(id, String(next)); used.add(next++);
     }
   });
+  const expansionContext = new WeakMap<CdxElement, { outerBonds: readonly Record<string, string>[]; depth: number }>();
+  const measureExpansions = (x: CdxElement, outerBonds: readonly Record<string, string>[] = [], depth = 0): void => {
+    if (x.name === "n") expansionContext.set(x, { outerBonds, depth });
+    const nestedDepth = depth + (x.name === "n" && x.kids.some(kid => kid.name === "fragment") ? 1 : 0);
+    const nestedBonds = x.name === "fragment" ? x.kids.filter(kid => kid.name === "b").map(kid => kid.attrs) : outerBonds;
+    for (const kid of x.kids) measureExpansions(kid, nestedBonds, nestedDepth);
+  };
+  measureExpansions(root);
   const copy = (x: CdxElement, insideNode = false): CdxElement => {
     const attrs = Object.fromEntries(Object.entries(x.attrs).map(([key, value]) => {
       const property = byName.get(key);
@@ -263,6 +272,12 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       const hasExpansion = kids.some((kid) => kid.name === "fragment");
       const ownLabelRead = cdxmlNodeLabelRead(attrs, { text: labelRun ? cdxText(labelRun) : undefined, hasFragment: hasExpansion });
       const ownText = cdxmlNodeOwnLabelText(attrs, labelRun ? cdxText(labelRun) : undefined);
+      const context = expansionContext.get(x)!;
+      const expandsWithoutLabel = hasExpansion && ownLabelRead === undefined && abbreviationExpansionIssue(x.attrs,
+        x.kids.filter(kid => kid.name === "fragment").map(fragment => ({
+          atoms: fragment.kids.filter(kid => kid.name === "n").map(kid => kid.attrs),
+          bonds: fragment.kids.filter(kid => kid.name === "b").map(kid => kid.attrs)
+        })), context.outerBonds, context.depth) === undefined;
       // An Element the import reads as naming no element ("1x") is the unknown atom "*" there, never
       // a label: a node holding a fragment ignores the label kind's "*" (`cdxmlNodeLabelRead`), so
       // writing the Element text would reopen as a label the import never showed.
@@ -272,7 +287,7 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       // The Element spelling left out of the file: a number the import reads as no element, or text
       // naming no element on a node that reads no label of its own (its own label otherwise says what was kept).
       const unwrittenElement = unreadNumber ?? (elementNamesNothing && ownLabelRead === undefined ? reading.text : undefined);
-      const acyliumLost = ownLabelRead === undefined && cdxmlElementLabelIsAcylium(attrs, insideNode);
+      const acyliumLost = !expandsWithoutLabel && ownLabelRead === undefined && cdxmlElementLabelIsAcylium(attrs, insideNode);
       // The node carries text the import does not read (a plain node with Element="Ar" and the text
       // "Ph" is aryl). Write the label the import reads in its place, or the CDX reopens as the text.
       const unreadText = ownText !== undefined && ownText !== label ? ownText : undefined;
@@ -281,13 +296,13 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
       if (!hasExpansion && (unreadText !== undefined || !attrs.GenericNickname?.trim())) attrs.GenericNickname = label;
       // An empty label object (<t/>, or runs holding only whitespace) would reopen from CDX with no
       // label, which a reader takes as carbon: write the label chosen above into it, as for unread text.
-      if (labelRun && (unreadText !== undefined || !cdxText(labelRun).trim())) {
+      if (labelRun && !expandsWithoutLabel && (unreadText !== undefined || !cdxText(labelRun).trim())) {
         // Keep the label object and its first run's style; only the text changes.
         const firstRun = labelRun.kids.find((kid) => kid.name === "s");
         const index = kids.indexOf(labelRun);
         kids[index] = { ...labelRun, text: "", kids: [{ name: "s", attrs: { ...firstRun?.attrs }, kids: [], text: label }] };
       }
-      if (!kids.some((kid) => kid.name === "t")) {
+      if (!expandsWithoutLabel && !kids.some((kid) => kid.name === "t")) {
         if (++count > MAX_OBJECTS) throw new Error(`CDX export failed: object count exceeds ${MAX_OBJECTS}`);
         while (used.has(next)) next++;
         const id = String(next);
@@ -316,12 +331,11 @@ function prepareCdxTree(root: CdxElement, warn: (warning: CdxWarning) => void): 
         message: `CDX export: Element="${unwrittenElement}" on node ${attrs.id ?? "0"} names no element as the CDXML import reads it, so it was not written; ` +
           (ownLabelRead !== undefined
             ? `the node's own label "${label}", which the import reads, was kept.`
-            // A node holding a fragment imports as "*" only where the fragment is kept unexpanded;
-            // an expanded one imports as its atoms with no label, and reopens from CDX labelled "*".
-            : hasExpansion
-              ? `the node holds a fragment and no label of its own, so it was written with the label "*": ChemDraft imports it as the unknown atom "*" ` +
-                `when the fragment is not expanded, and otherwise as the fragment's atoms with no label, which reopen from CDX as an abbreviation labelled "*".`
-              : `the node was written as the unknown atom "*" it imports as.`),
+            : expandsWithoutLabel
+              ? "the node holds an expandable fragment and no label of its own, so no replacement label was written; it reopens as the same unlabelled expansion."
+              : hasExpansion
+                ? `the node holds a fragment and no label of its own, so it was written with the label "*": ChemDraft imports it as the unknown atom "*" when the fragment is not expanded.`
+                : `the node was written as the unknown atom "*" it imports as.`),
         sourceObjectId: attrs.id
       });
       // Where it reads no label of the node's own, the CDXML import reads an Element "Ac" with

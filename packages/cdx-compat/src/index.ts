@@ -3914,8 +3914,10 @@ function cdxmlRectangleStyle(
     graphic.style.strokeDasharray && "Dashed",
     filled && "Filled"
   ].filter(Boolean).join(" ");
+  const strokeWidth = graphic.style.strokeWidth ?? defaultCdxmlLineWidthPx;
   const attributes = [
     ...(subtype ? [`RectangleType="${subtype}"`] : []),
+    ...(Number.isFinite(strokeWidth) && strokeWidth > 0 ? [`LineWidth="${formatNumber(cssPxToCdxml(strokeWidth))}"`] : []),
     ...(radius !== undefined ? [`CornerRadius="${formatNumber(cssPxToCdxml(radius) * defaultCdxmlCornerRadiusFactor)}"`] : []),
     // Shadow implies a white interior unless FillType explicitly turns it off.
     ...(shadow && !filled && fill !== defaultCdxmlBackgroundColor ? ['FillType="None"'] : [])
@@ -6849,6 +6851,10 @@ function graphicStyleFromCdxmlShape(
       style.fillColor = rectangleType.includes("shadow") ? "#ffffff" : defaultCdxmlFillColor;
     }
   }
+  const width = lineType === "bold"
+    ? parseNumber(element.attributes.BoldWidth) ?? parseNumber(element.attributes.LineWidth)
+    : parseNumber(element.attributes.LineWidth);
+  if (width !== undefined && width > 0) style.strokeWidth = cdxmlToCssPx(width);
 
   return style;
 }
