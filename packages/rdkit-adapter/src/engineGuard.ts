@@ -19,6 +19,11 @@
  *   `RdkitEngineRestartingError`.
  * - An Embind `BindingError`, a null from `get_mol`, or an error our own JavaScript throws outside an
  *   engine call are ordinary and retire nothing.
+ * - A `RangeError` still retires the instance even when the analysis run recovers from it
+ *   (`engineCallSkips.ts`). That recovery reruns on the replacement with the call skipped, and
+ *   remembers the call with the structure's size, so a repeat or a structure at least as large costs
+ *   no replacement. The pause below is unchanged: it guards against an engine that keeps crashing,
+ *   which no rerun can fix.
  *
  * The typed errors carry a plain sentence. The raw engine error is their `cause` and is written to the
  * console when the instance retires; it never becomes user-facing text.
@@ -118,14 +123,68 @@ export class RdkitStructureTooLargeError extends Error {
   readonly operation: string;
   readonly size: number;
   readonly limit: number;
-  constructor(operation: string, size: number, limit: number) {
-    super(`This structure is too large for ${operation} in this version of ChemDraft ` +
+  constructor(operation: string, size: number, limit: number, message?: string) {
+    super(message ?? `This structure is too large for ${operation} in this version of ChemDraft ` +
       `(a chain of up to ${groupDigits(size)} atoms; the limit is ${groupDigits(limit)}).`);
     this.name = "RdkitStructureTooLargeError";
     this.operation = operation;
     this.size = size;
     this.limit = limit;
   }
+}
+
+/** Plain names of the engine calls a stack overflow is known to hit, for the decline sentence. */
+const STACK_LIMITED_OPERATIONS: Readonly<Record<string, string>> = {
+  get_inchi: "InChI",
+  get_inchikey_for_inchi: "the InChIKey",
+  get_smiles: "SMILES",
+  get_cxsmiles: "SMILES",
+  get_smarts: "SMARTS",
+  get_cxsmarts: "SMARTS",
+  get_canonical_tautomer_molblock: "the canonical tautomer",
+  get_molblock: "a molfile",
+  get_v2Kmolblock: "a molfile",
+  get_v3Kmolblock: "a molfile",
+  get_substruct_match: "a substructure search",
+  get_substruct_matches: "a substructure search",
+  set_new_coords: "2D coordinates"
+};
+
+/** The plain name of an engine call, for a sentence ("InChI", "SMILES", "this calculation"). */
+export function rdkitCallOperationName(call: string): string {
+  return STACK_LIMITED_OPERATIONS[call] ?? "this calculation";
+}
+
+/**
+ * An engine call refused BEFORE it ran, because the same call threw a stack-overflow `RangeError`
+ * earlier on this structure or on one with no more heavy atoms (the analysis run's recovery,
+ * `engineCallSkips.ts`). A size refusal like `RdkitStructureTooLargeError`, whose subclass it is, so
+ * every place that declines for size declines
+ * for this too; it carries no measured size or limit (both 0), because there is none: the limit is the
+ * JavaScript stack of the thread the engine runs on, which differs by browser engine and thread.
+ *
+ * Unlike its parent it also escapes `throwIfRdkitEngineError`: a catch block that turns an ordinary
+ * refusal into "found nothing" (a SMARTS pattern that matched no atom) must not turn a skipped call into
+ * an empty answer. It reaches the method loop, which declines that one method.
+ */
+export class RdkitCallStackExceededError extends RdkitStructureTooLargeError {
+  /** The engine call that was skipped. */
+  readonly call: string;
+  constructor(call: string) {
+    const operation = rdkitCallOperationName(call);
+    super(operation, 0, 0, `This structure is too large for ${operation} on this computer, so it was not calculated.`);
+    this.name = "RdkitCallStackExceededError";
+    this.call = call;
+  }
+}
+
+/**
+ * The engine call whose stack-overflow `RangeError` retired the instance, or undefined for any other
+ * error (a WebAssembly trap or exception, an ordinary error, a refusal). Judged by class, never by
+ * message text.
+ */
+export function rdkitStackOverflowCall(error: unknown): string | undefined {
+  return error instanceof RdkitEngineFailureError && error.cause instanceof RangeError ? error.call : undefined;
 }
 
 function groupDigits(value: number): string {
@@ -145,6 +204,9 @@ export function isRdkitEngineError(error: unknown): error is RdkitEngineError {
  */
 export function throwIfRdkitEngineError(error: unknown): void {
   if (isRdkitEngineError(error)) throw error;
+  // A call skipped after a stack overflow is not "this pattern found nothing" either. Only an analysis
+  // run that recovers from an overflow ever sees one, so every other caller is unaffected.
+  if (error instanceof RdkitCallStackExceededError) throw error;
 }
 
 /** The three error classes that retire an instance when they come out of an engine call. */
