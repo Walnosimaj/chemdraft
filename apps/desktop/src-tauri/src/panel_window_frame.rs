@@ -1036,6 +1036,27 @@ pub(super) fn fit_frame_in_work_area(
     Some(ScreenRect::new(x, y, width, height))
 }
 
+/// Whether no part of `frame` lies on any of `work_areas` (all in one coordinate space): the
+/// toolbar is completely off-screen, with nothing left to grab (ledger
+/// toolbar-offscreen-first-launch, Windows: the Main toolbar came up at physical (-856, 398), off
+/// every work area, and that frame was saved over the good stored one). A frame that touches an
+/// area only along an edge has nothing on it either. With no work area known (no monitor
+/// information) nothing can be judged, so this is `false` and callers keep their behavior. A
+/// frame with only a part off-screen is never off every work area: partly off-screen palettes keep
+/// their rules (the grip rail, and the wide-palette exception).
+pub(super) fn frame_lies_off_every_work_area(frame: ScreenRect, work_areas: &[ScreenRect]) -> bool {
+    let finite = [frame.x, frame.y, frame.width, frame.height]
+        .iter()
+        .all(|n| n.is_finite());
+    finite
+        && frame.width > 0.0
+        && frame.height > 0.0
+        && !work_areas.is_empty()
+        && work_areas
+            .iter()
+            .all(|area| frame.overlap_area(area) <= 0.0)
+}
+
 /// One axis of [`fit_frame_in_work_area`]: the fitted start and size.
 fn fit_axis(start: f64, size: f64, area_start: f64, area_size: f64, minimum: f64) -> (f64, f64) {
     let size = size.min(area_size).max(minimum);
@@ -1629,6 +1650,70 @@ mod tests {
             ),
             Some(rect(-1920.0, 440.0, 800.0, 600.0))
         );
+    }
+
+    #[test]
+    fn a_toolbar_completely_off_every_work_area_is_judged_off_screen() {
+        // toolbar-offscreen-first-launch: Windows, one 1920 x 1032 work area (100%), Main came up
+        // at physical (-856, 398), 800 x 62: nothing of it on the area.
+        let area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let areas = [area];
+        assert!(frame_lies_off_every_work_area(
+            rect(-856.0, 398.0, 800.0, 62.0),
+            &areas
+        ));
+        // Touching the left edge only: still nothing on it.
+        assert!(frame_lies_off_every_work_area(
+            rect(-800.0, 398.0, 800.0, 62.0),
+            &areas
+        ));
+        // Past every other edge, under a top or bottom taskbar strip included.
+        for frame in [
+            rect(1920.0, 398.0, 800.0, 62.0),
+            rect(400.0, -62.0, 800.0, 62.0),
+            rect(400.0, 1040.0, 800.0, 40.0),
+        ] {
+            assert!(frame_lies_off_every_work_area(frame, &areas), "{frame:?}");
+        }
+        // On a second monitor to the left it is on screen.
+        let left = rect(-1920.0, 0.0, 1920.0, 1040.0);
+        assert!(!frame_lies_off_every_work_area(
+            rect(-856.0, 398.0, 800.0, 62.0),
+            &[area, left]
+        ));
+    }
+
+    #[test]
+    fn a_partly_off_screen_toolbar_is_never_judged_off_screen() {
+        let area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let areas = [area];
+        // One pixel on the area, the grip rail off its left edge, its bottom past the work area,
+        // and a toolbar wider than the area dropped with its rail off-screen (the wide-palette
+        // exception's case): each keeps its own rule.
+        for frame in [
+            rect(-799.0, 398.0, 800.0, 62.0),
+            rect(-100.0, 398.0, 800.0, 62.0),
+            rect(400.0, 1000.0, 800.0, 62.0),
+            rect(1900.0, 398.0, 800.0, 62.0),
+            rect(-300.0, 200.0, 2100.0, 62.0),
+        ] {
+            assert!(!frame_lies_off_every_work_area(frame, &areas), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn an_off_screen_judgement_needs_a_known_work_area_and_a_real_frame() {
+        let off = rect(-856.0, 398.0, 800.0, 62.0);
+        // No monitor information: nothing is judged, so nothing is refused.
+        assert!(!frame_lies_off_every_work_area(off, &[]));
+        let areas = [rect(0.0, 0.0, 1920.0, 1032.0)];
+        for frame in [
+            rect(f64::NAN, 398.0, 800.0, 62.0),
+            rect(-856.0, 398.0, 0.0, 62.0),
+            rect(-856.0, 398.0, 800.0, f64::INFINITY),
+        ] {
+            assert!(!frame_lies_off_every_work_area(frame, &areas), "{frame:?}");
+        }
     }
 
     #[test]
