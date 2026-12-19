@@ -9,8 +9,17 @@ import {
   chemistryAdvanceCeilings
 } from "./nativeFontCeilings.generated";
 
+/** `isPatrickHandFont` by family string: labels and text runs ask many times, for few families. */
+const patrickHandFamilies = new Map<string, boolean>();
+
 export function isPatrickHandFont(fontFamily: string): boolean {
-  return fontFamily.split(",")[0]!.trim().replace(/["']/g, "").toLowerCase() === "patrick hand";
+  let patrickHand = patrickHandFamilies.get(fontFamily);
+  if (patrickHand === undefined) {
+    if (patrickHandFamilies.size >= 256) patrickHandFamilies.clear();
+    patrickHand = fontFamily.split(",")[0]!.trim().replace(/["']/g, "").toLowerCase() === "patrick hand";
+    patrickHandFamilies.set(fontFamily, patrickHand);
+  }
+  return patrickHand;
 }
 
 /** Exact advances from the bundled 1.003 face; independent of installed system fonts. */

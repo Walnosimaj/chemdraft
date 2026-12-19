@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { Acs1996StylePreset, NativeStylePresets, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
-import { BoldBondStyle, atomLabelInkBoxes, nativeMoleculeBondDrawingStyle, planMoleculeAtomLabels, planPageSvgRender } from "./index";
+import {
+  BoldBondStyle,
+  atomLabelBondMarginPx,
+  atomLabelInkBoxes,
+  atomLabelRunClipShapes,
+  nativeMoleculeBondDrawingStyle,
+  planMoleculeAtomLabels,
+  planPageSvgRender
+} from "./index";
 import { elementFragments } from "./testing";
 import { boldBondFixture } from "./boldBond.fixture";
 import { boldBondWidth } from "./boldBonds";
@@ -283,6 +291,49 @@ describe("bold band geometry", () => {
       else expect(projection(points[2]!)).toBeLessThanOrEqual(Math.min(...corners) + 0.002);
     }
     expect(JSON.stringify(object)).toBe(before);
+  });
+
+  it("ends a bold double band on the plane its pi line ends on, a margin past the label's ink, wherever the label is anchored", () => {
+    const object = terminal();
+    object.bonds[0]!.order = "double";
+    object.atoms[1]!.element = "O";
+    object.atoms[1]!.y = 98;
+    // Anchored off its atom: the band used to be cut at the padded layout box placed on the atom itself.
+    object.atoms[1]!.labelOffset = { x: 5, y: -3 };
+    const from = object.atoms[0]!;
+    const to = object.atoms[1]!;
+    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    const unit = { x: (to.x - from.x) / length, y: (to.y - from.y) / length };
+    const along = (p: Point) => (p.x - from.x) * unit.x + (p.y - from.y) * unit.y;
+    const points = polygon(object, "b1");
+    const pi = ink(object, "b1").find(f => f.tag === "line")!;
+    const piEnd = along({ x: Number(pi.attrs.x2), y: Number(pi.attrs.y2) });
+    const bandEnd = Math.max(...points.map(along));
+    // Both lines stop on one plane (to the drawing's 4 decimals).
+    expect(bandEnd).toBeCloseTo(piEnd, 3);
+    expect(points.filter(p => Math.abs(along(p) - bandEnd) < 1e-3)).toHaveLength(2);
+    const [label] = planMoleculeAtomLabels(object);
+    expect(label!.label).toBe("O");
+    // Past where the old cut put it: the far corner of the padded layout box, placed on the atom.
+    const box = label!.layout.bodyBounds ?? label!.layout.bounds;
+    const oldCut = Math.min(...[box.x, box.x + box.width].flatMap(x => [box.y, box.y + box.height]
+      .map(y => along({ x: to.x + x, y: to.y + y }))));
+    expect(bandEnd).toBeGreaterThan(oldCut + 0.5);
+    // And still a full margin from the O's own clip shape (the ellipse inscribed in its box).
+    const shapes = atomLabelRunClipShapes(label!.layout.runs, label!.drawingStyle)!;
+    expect(shapes.map(shape => shape.round)).toEqual([true]);
+    const margin = atomLabelBondMarginPx(nativeMoleculeBondDrawingStyle(object, "b1"), label!.drawingStyle);
+    const shape = shapes[0]!.box;
+    const centre = { x: label!.anchor.x + shape.x + shape.width / 2, y: label!.anchor.y + shape.y + shape.height / 2 };
+    const outline = Array.from({ length: 4000 }, (_, i) => ({
+      x: centre.x + (shape.width / 2) * Math.cos((2 * Math.PI * i) / 4000),
+      y: centre.y + (shape.height / 2) * Math.sin((2 * Math.PI * i) / 4000)
+    }));
+    const end = points.filter(p => Math.abs(along(p) - bandEnd) < 1e-3);
+    for (let step = 0; step <= 200; step++) {
+      const p = { x: end[0]!.x + (end[1]!.x - end[0]!.x) * step / 200, y: end[0]!.y + (end[1]!.y - end[0]!.y) * step / 200 };
+      expect(Math.min(...outline.map(q => Math.hypot(q.x - p.x, q.y - p.y)))).toBeGreaterThanOrEqual(margin - 1e-3);
+    }
   });
 
   it("keeps the pi width, coordinates and shortening, with at least one line width of white gap", () => {

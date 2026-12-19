@@ -211,6 +211,44 @@ describe("moleculeInspectorModel", () => {
     expect(model.suggestedTab).toBe("atom-labels");
   });
 
+  it("reports no label background unless one was set, as the drawing draws none", () => {
+    const labelled = (style: MoleculeObject["style"]) => singleBondMolecule("mol_bg", 100, {
+      atoms: [
+        { id: "atom_o", element: "O", x: 100, y: 100, formalCharge: 0 },
+        { id: "atom_n", element: "N", x: 172, y: 100, formalCharge: 0 }
+      ],
+      bonds: [{ id: "bond_001", fromAtomId: "atom_o", toAtomId: "atom_n", order: "single" }],
+      style
+    });
+    const atomModel = (molecule: MoleculeObject, atomId: string) => createMoleculeInspectorModel(documentWithObjects([molecule]), {
+      selectedObjectIds: [],
+      selectedPart: { objectId: molecule.id, kind: "atom", atomId }
+    }).atomLabels.values.backgroundColor;
+    const moleculeModel = (molecule: MoleculeObject) =>
+      createMoleculeInspectorModel(documentWithObjects([molecule]), { selectedObjectIds: [molecule.id] }).atomLabels.values.backgroundColor;
+
+    // Nothing stored, or the paper white every preset stores: no outline is drawn, so none is reported.
+    for (const style of [{}, { atomLabelBackgroundColor: "#ffffff" }, { atomLabelBackgroundColor: "white" }]) {
+      const molecule = labelled(style);
+      // The style still reads paper white: only what is drawn changed.
+      expect(["#ffffff", "white"]).toContain(nativeDrawingStyleFromObjectStyle(molecule.style).atomLabelBackgroundColor);
+      expect(atomModel(molecule, "atom_o")).toEqual({ value: "transparent", mixed: false });
+      expect(moleculeModel(molecule)).toEqual({ value: "transparent", mixed: false });
+    }
+    // A background set on the atom is kept, paper white included; its neighbour still has none.
+    const perAtom = labelled({ atomLabelBackgroundColors: { atom_o: "#ffffff", atom_n: "transparent" } });
+    expect(atomModel(perAtom, "atom_o")).toEqual({ value: "#ffffff", mixed: false });
+    expect(atomModel(perAtom, "atom_n")).toEqual({ value: "transparent", mixed: false });
+    expect(createMoleculeInspectorModel(documentWithObjects([labelled({ atomLabelBackgroundColors: { atom_o: "#ffeeaa" } })]), {
+      selectedObjectIds: [],
+      selectedPart: { objectId: "mol_bg", kind: "atom", atomId: "atom_n" }
+    }).atomLabels.values.backgroundColor).toEqual({ value: "transparent", mixed: false });
+    // A molecule-wide colour other than paper white is drawn, on every label and the molecule alike.
+    const tinted = labelled({ atomLabelBackgroundColor: "#ffeeaa" });
+    expect(atomModel(tinted, "atom_n")).toEqual({ value: "#ffeeaa", mixed: false });
+    expect(moleculeModel(tinted)).toEqual({ value: "#ffeeaa", mixed: false });
+  });
+
   it("keeps selected rings separate from molecule targets and keeps Molecule Inspector on Structure", () => {
     const molecule = benzeneMolecule();
     const document = documentWithObjects([molecule]);

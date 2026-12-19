@@ -20,7 +20,9 @@ import {
   atomLabelInkBoxes,
   atomLabelLayout,
   atomLabelLayoutsClearOfNeighbourLabels,
+  atomLabelRunClipShapes,
   bandReachIntoBox,
+  bandReachIntoEllipse,
   planMoleculeAtomLabels,
   planPageSvgRender,
   type AtomLabelPlan,
@@ -401,4 +403,139 @@ describe("bandReachIntoBox", () => {
     // Behind the origin.
     expect(bandReachIntoBox(box, { x: -1, y: 0 }, -0.5, 0.5)).toBeCloseTo(-2, 9);
   });
+});
+
+describe("bandReachIntoEllipse", () => {
+  const box = { x: 2, y: -1.5, width: 4, height: 3 };
+  /** The reach by brute force: the ellipse's outline finely sampled, each point a disc of the radius. */
+  const sampled = (direction: Point, low: number, high: number, radius: number) => {
+    const normal = { x: -direction.y, y: direction.x };
+    let best = Number.NEGATIVE_INFINITY;
+    for (let step = 0; step < 20000; step++) {
+      const angle = (2 * Math.PI * step) / 20000;
+      const point = { x: 4 + 2 * Math.cos(angle), y: 1.5 * Math.sin(angle) };
+      const offset = point.x * normal.x + point.y * normal.y;
+      const near = Math.max(-radius, low - offset);
+      const far = Math.min(radius, high - offset);
+      if (near > far) continue;
+      const nearest = Math.min(Math.max(0, near), far);
+      best = Math.max(best, point.x * direction.x + point.y * direction.y + Math.sqrt(Math.max(0, radius * radius - nearest * nearest)));
+    }
+    return best;
+  };
+
+  it("measures how far a band reaches into the ellipse inscribed in a box, and its margin-grown copy", () => {
+    // Head on through the middle: the box's own reach.
+    expect(bandReachIntoEllipse(box, { x: 1, y: 0 }, -0.5, 0.5)).toBeCloseTo(6, 9);
+    expect(bandReachIntoEllipse(box, { x: 1, y: 0 }, -0.5, 0.5, 1)).toBeCloseTo(7, 9);
+    // Off the middle, short of the box's corner.
+    expect(bandReachIntoEllipse(box, { x: 1, y: 0 }, 1, 1.2)).toBeCloseTo(4 + 2 * Math.sqrt(1 - (1 / 1.5) ** 2), 9);
+    expect(bandReachIntoEllipse(box, { x: 1, y: 0 }, 1, 1.2)).toBeLessThan(bandReachIntoBox(box, { x: 1, y: 0 }, 1, 1.2));
+    expect(bandReachIntoEllipse(box, { x: 1, y: 0 }, 2, 3)).toBe(Number.NEGATIVE_INFINITY);
+    for (const angle of [0, 20, 45, 60, 90, 135, 200, 290]) {
+      const direction = { x: Math.cos((angle * Math.PI) / 180), y: Math.sin((angle * Math.PI) / 180) };
+      for (const [low, high] of [[-0.5, 0.5], [1.2, 1.6], [-3, -2.2], [-1.8, -1.1], [2.6, 3.4]] as const) {
+        for (const radius of [0, 0.4, 1.5]) {
+          const exact = bandReachIntoEllipse(box, direction, low, high, radius);
+          const brute = sampled(direction, low, high, radius);
+          if (brute === Number.NEGATIVE_INFINITY) {
+            expect(exact, `${angle} ${low} ${high} ${radius}`).toBe(Number.NEGATIVE_INFINITY);
+          } else {
+            // Never short of the sampled outline, and never past it by more than the sampling.
+            expect(exact, `${angle} ${low} ${high} ${radius}`).toBeGreaterThanOrEqual(brute - 1e-9);
+            expect(exact - brute, `${angle} ${low} ${high} ${radius}`).toBeLessThan(2e-3);
+          }
+          // Inside the box's reach: a bond is never cut shorter than by the box.
+          expect(exact).toBeLessThanOrEqual(bandReachIntoBox(box, direction, low, high, radius) + 1e-9);
+        }
+      }
+    }
+  });
+});
+
+describe("round glyphs clip bonds as ellipses", () => {
+  const synthetic = ChemDraftSyntheticStylePreset.drawing;
+  const shapesOf = (label: string, style = synthetic) => atomLabelRunClipShapes(atomLabelLayout(label, style).runs, style)!;
+
+  it("gives O, S, C and e, o, s, c and their round digits ellipses, and straight letters boxes", () => {
+    expect(shapesOf("O").map((shape) => shape.round)).toEqual([true]);
+    expect(shapesOf("S").map((shape) => shape.round)).toEqual([true]);
+    expect(shapesOf("NH").map((shape) => shape.round)).toEqual([false]);
+    expect(shapesOf("N").map((shape) => shape.round)).toEqual([false]);
+    // "OH": the O an ellipse, the H a box beside it; together they span the run's own box.
+    const oh = shapesOf("OH");
+    expect(oh.map((shape) => shape.round)).toEqual([true, false]);
+    const [ohInk] = atomLabelInkBoxes({ layout: atomLabelLayout("OH", synthetic), drawingStyle: synthetic, fontFamily: synthetic.atomLabelFontFamily } as AtomLabelPlan);
+    expect(oh[0]!.box.x).toBeCloseTo(ohInk!.x, 9);
+    expect(oh[1]!.box.x + oh[1]!.box.width).toBeCloseTo(ohInk!.x + ohInk!.width, 9);
+    expect(oh[0]!.box.x + oh[0]!.box.width).toBeCloseTo(oh[1]!.box.x, 9);
+    expect(oh[0]!.box.width).toBeCloseTo(0.778 * synthetic.atomLabelFontSizePx, 6);
+    // "SO3": S and O ellipses, and the subscript 3 too.
+    expect(shapesOf("SO3").map((shape) => shape.round)).toEqual([true, true, true]);
+    expect(shapesOf("Cl").map((shape) => shape.round)).toEqual([true, false]);
+  });
+
+  it("keeps boxes for italic, monospace and handwritten labels, whose outlines an ellipse does not follow", () => {
+    expect(shapesOf("O", { ...synthetic, atomLabelFontStyle: "italic" }).map((shape) => shape.round)).toEqual([false]);
+    expect(shapesOf("O", { ...synthetic, atomLabelFontFamily: "Courier New, monospace" }).map((shape) => shape.round)).toEqual([false]);
+    expect(shapesOf("O", { ...synthetic, atomLabelFontFamily: "'Patrick Hand', Arial, Helvetica, sans-serif" })
+      .map((shape) => shape.round)).toEqual([false]);
+  });
+
+  /** The distance from a point to the outline of the ellipse inscribed in `box`, finely sampled. */
+  const ellipseDistance = (point: Point, box: Box) => {
+    const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    let best = Number.POSITIVE_INFINITY;
+    for (let step = 0; step < 3000; step++) {
+      const angle = (2 * Math.PI * step) / 3000;
+      best = Math.min(best, Math.hypot(centre.x + (box.width / 2) * Math.cos(angle) - point.x,
+        centre.y + (box.height / 2) * Math.sin(angle) - point.y));
+    }
+    return best;
+  };
+
+  it.each([["ACS 1996", stylePresetToObjectStyle(Acs1996StylePreset)], ["ChemDraft Synthetic", stylePresetToObjectStyle(ChemDraftSyntheticStylePreset)]] as const)(
+    "at %s ends single and double bonds into O and S a full margin from the ellipse, at every angle, never shorter than at the box",
+    (_, style) => {
+      const drawing = { ...Acs1996StylePreset.drawing, ...style } as typeof acs;
+      const length = drawing.bondLengthPx;
+      for (const element of ["O", "S"]) {
+        for (const order of ["single", "double"] as const) {
+          for (let degrees = 0; degrees < 360; degrees += 15) {
+            const radians = (degrees * Math.PI) / 180;
+            const object = molecule([
+              { id: "c", element: "C", x: 200, y: 200, formalCharge: 0 },
+              { id: "x", element, x: 200 + length * Math.cos(radians), y: 200 - length * Math.sin(radians), formalCharge: 0, hydrogenCount: 0 }
+            ], [{ id: "b", fromAtomId: "c", toAtomId: "x", order }], style);
+            const [plan] = planMoleculeAtomLabels(object);
+            expect(plan!.label).toBe(element);
+            const [shape] = atomLabelRunClipShapes(plan!.layout.runs, plan!.drawingStyle)!;
+            expect(shape!.round).toBe(true);
+            const page = { ...shape!.box, x: plan!.anchor.x + shape!.box.x, y: plan!.anchor.y + shape!.box.y };
+            const margin = atomLabelBondMarginPx(drawing, plan!.drawingStyle);
+            const unit = { x: Math.cos(radians), y: -Math.sin(radians) };
+            const lines = bondLines(rendered(object), "b");
+            expect(lines).toHaveLength(order === "single" ? 1 : 2);
+            for (const line of lines) {
+              const [first, second] = ends(line);
+              const end = Math.hypot(first.x - plan!.atom.x, first.y - plan!.atom.y) < Math.hypot(second.x - plan!.atom.x, second.y - plan!.atom.y)
+                ? first : second;
+              const half = Number(line.attrs["stroke-width"]) / 2;
+              // Butt caps: the stroke's end is a flat edge across the line; every point of it keeps the margin.
+              for (const side of [-1, 0, 1]) {
+                const edge = { x: end.x - unit.y * half * side, y: end.y + unit.x * half * side };
+                expect(ellipseDistance(edge, page), `${element} ${order} ${degrees}`).toBeGreaterThanOrEqual(margin - 2e-3);
+              }
+              // Never shorter than the box would leave: the end is no nearer the C than the box's margin plane.
+              const boxBand = { low: -half, high: half };
+              const boxReach = bandReachIntoBox({ ...page, x: page.x - plan!.atom.x, y: page.y - plan!.atom.y },
+                { x: -unit.x, y: -unit.y }, -boxBand.high, -boxBand.low, margin);
+              const endReach = (plan!.atom.x - end.x) * unit.x + (plan!.atom.y - end.y) * unit.y;
+              if (order === "single") expect(endReach, `${element} ${degrees}`).toBeLessThanOrEqual(boxReach + 1e-3);
+            }
+          }
+        }
+      }
+    }
+  );
 });
