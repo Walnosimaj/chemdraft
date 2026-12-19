@@ -37,6 +37,33 @@ describe("cdxmlNodeLabelAnchorOffsetPt", () => {
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center", Justification: "Center" }, formula("CN"))!.x).toBeCloseTo(0, 6);
   });
 
+  it("reads element symbols by the label grammar: a name no element spells is passed over for one that is", () => {
+    // "Me" is no element: "MeO" set Left still stands its O over the atom, and "OMe" set Right does too.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("MeO"))!.x)
+      .toBeCloseTo((0.833 + 0.556 + advance.O / 2) * 10, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right" }, formula("OMe"))!.x).toBeCloseTo(advance.O * 5, 6);
+    // A label that spells no element centres its first (Left) or last (Right) capitalised name, as before.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("Me"))!.x).toBeCloseTo((0.833 + 0.556) * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right" }, formula("PhBn"))!.x)
+      .toBeCloseTo((0.667 + 0.556) * 10 + (0.667 + 0.556) * 5, 6);
+    // A capital set as a subscript or superscript is no symbol.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right" }, [{ text: "O", size: "10" }, { text: "N", size: "10", face: "64" }])!.x)
+      .toBeCloseTo(advance.O * 5, 6);
+  });
+
+  it("reads a label of several lines by its first line, where its text position is", () => {
+    for (const justification of ["Left", "Right", "Center"] as const) {
+      for (const text of ["O\nH", "O\r\nMe", "O\rCl"]) {
+        expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: justification }, formula(text)))
+          .toEqual(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: justification }, formula("O")));
+      }
+    }
+    // Later runs past the break are not read either, and the text's own Justification is the first line's.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right", Justification: "Right" }, [...formula("HO\n"), ...formula("CH2CH3")])!.x)
+      .toBeCloseTo(-advance.O * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("\nO"))).toBeUndefined();
+  });
+
   it("says nothing for a justification it does not read that way, or an empty label", () => {
     expect(cdxmlNodeLabelAnchorOffsetPt({}, formula("O"))).toBeUndefined();
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Auto" }, formula("O"))).toBeUndefined();
@@ -112,11 +139,31 @@ describe("CDXML import of MarginWidth (#655 b)", () => {
     expect(molecule.style.atomLabelBondClearancePx).toBe(molecule.style.bondMarginWidthPx);
   });
 
-  it("leaves the CDXML export as it was: the molecule's margin writes no MarginWidth", () => {
-    const opened = openChemDraftPayload(hydroxy(label, ` MarginWidth="1"`));
-    const exported = exportDocumentToCdxml(opened.document!, { embedNativePayload: false }).contents;
+  it("writes the margin it read back on the molecule's fragment, so open then save keeps it", () => {
+    for (const [file, expected] of [
+      [hydroxy(label, ` MarginWidth="1"`), "1"],
+      [hydroxy(label, ` MarginWidth="1.6"`, ` MarginWidth="0.75"`), "0.75"],
+      [hydroxy(label, ` MarginWidth="1.6"`).replace(`<page id="1">`, `<page id="1" MarginWidth="0.5">`), "0.5"]
+    ] as const) {
+      const opened = moleculeOf(file);
+      const exported = exportDocumentToCdxml(openChemDraftPayload(file).document!, { embedNativePayload: false }).contents;
+      expect(exported).toMatch(new RegExp(`<fragment [^>]*MarginWidth="${expected.replace(".", "\\.")}"`));
+      const reopened = moleculeOf(exported);
+      expect(reopened.style).toEqual(opened.style);
+      // Atom positions are untouched by the round trip.
+      expect(reopened.atoms.map(({ element, x, y }) => ({ element, x, y })))
+        .toEqual(moleculeOf(hydroxy(label)).atoms.map(({ element, x, y }) => ({ element, x, y })));
+    }
+  });
+
+  it("writes no MarginWidth for a molecule whose style states none", () => {
+    const exported = exportDocumentToCdxml(openChemDraftPayload(hydroxy(label)).document!, { embedNativePayload: false }).contents;
     expect(exported).not.toContain("MarginWidth");
-    expect(moleculeOf(exported).atoms.map(({ element, x, y }) => ({ element, x, y })))
-      .toEqual(moleculeOf(hydroxy(label)).atoms.map(({ element, x, y }) => ({ element, x, y })));
+  });
+
+  it("reports an unusable MarginWidth and keeps the enclosing one", () => {
+    const opened = openChemDraftPayload(hydroxy(label, ` MarginWidth="1"`, ` MarginWidth="90"`));
+    expect(opened.warnings.map((warning) => warning.code)).toContain("cdxml.margin_width_invalid");
+    expect(moleculeOf(hydroxy(label, ` MarginWidth="1"`, ` MarginWidth="90"`)).style.bondMarginWidthPx).toBe(1.3333);
   });
 });

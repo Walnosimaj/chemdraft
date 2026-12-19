@@ -1,4 +1,4 @@
-import { measureTextRun, nativeTextMetrics } from "@chemdraft/layout-engine";
+import { measureTextRun, nativeLabelWords, nativeTextMetrics } from "@chemdraft/layout-engine";
 
 /** One styled run of a node label's `<t>`: its text and its `<s>` size (points) and face bits, as written. */
 export interface CdxmlNodeLabelRun {
@@ -10,11 +10,11 @@ export interface CdxmlNodeLabelRun {
 /** The label size CDXML assumes for a run that states none, in points. */
 const defaultLabelSizePt = 10;
 
-interface LabelCharacter {
-  character: string;
-  /** Its advance, in points. */
-  advance: number;
+/** A piece of a label's first line in one size, weight and script, measured as one text run. */
+interface LabelPiece {
+  text: string;
   sizePt: number;
+  fontWeight: number;
   script: "normal" | "subscript" | "superscript";
 }
 
@@ -25,10 +25,16 @@ interface LabelCharacter {
  * A CDXML text position is the baseline point of the text's first line at its own `Justification` (the start for
  * Left, the default; the middle for Center; the end for Right), as captions read it. `LabelJustification` says
  * which part of the label stands over the atom: the first element symbol for Left ("O" of "OH", all of "Ag"), the
- * last for Right ("O" of "HO"), the whole text for Center. That symbol is centred on the atom across its advance and
- * down its cap height, which is what ChemDraw writes: an "O" in 10 pt Arial has its text position 3.89 pt left of
- * and 3.58 pt below its atom. The advances and cap height are the native Arial/Helvetica estimates layout-engine
+ * last for Right ("O" of "HO"), the whole text for Center. The symbols are the label grammar's
+ * (`nativeLabelWords`): upright capitalised words that spell one element; a label that spells none ("Me", "Ph")
+ * takes its first or last capitalised word instead, and one with no capitalised word its whole text. That symbol
+ * is centred on the atom across its advance and down its cap height, which is what ChemDraw writes: an "O" in
+ * 10 pt Arial has its text position 3.89 pt left of and 3.58 pt below its atom. The advances and cap height are
+ * layout-engine's text metrics (`measureTextRun`, `nativeTextMetrics`), the native Arial/Helvetica estimates it
  * draws labels with, so a label whose file centres it on its atom opens centred on it.
+ *
+ * A label of several lines is read by its first line alone: the text position is that line's, and where later
+ * lines sit depends on line spacing the file does not state.
  */
 export function cdxmlNodeLabelAnchorOffsetPt(
   attributes: Readonly<Record<string, string | undefined>>,
@@ -36,66 +42,59 @@ export function cdxmlNodeLabelAnchorOffsetPt(
 ): { x: number; y: number } | undefined {
   const justification = attributes.LabelJustification?.trim();
   if (justification !== "Left" && justification !== "Right" && justification !== "Center") return undefined;
-  const characters = labelCharacters(runs);
-  if (characters.length === 0) return undefined;
+  const pieces = firstLinePieces(runs);
+  const text = pieces.map((piece) => piece.text).join("");
+  if (text.length === 0) return undefined;
 
-  const starts: number[] = [];
-  let width = 0;
-  for (const character of characters) {
-    starts.push(width);
-    width += character.advance;
-  }
-  const symbols = elementSymbolRanges(characters);
-  const range = justification === "Center" || symbols.length === 0
-    ? { start: 0, end: characters.length }
-    : justification === "Left" ? symbols[0]! : symbols[symbols.length - 1]!;
-  const symbolStart = starts[range.start]!;
-  const last = range.end - 1;
-  const symbolEnd = starts[last]! + characters[last]!.advance;
+  // Which piece each UTF-16 index of the line lies in.
+  const pieceAt: LabelPiece[] = pieces.flatMap((piece) => Array.from({ length: piece.text.length }, () => piece));
+  const words = nativeLabelWords(text, (index) => pieceAt[index]!.script === "normal");
+  const symbols = words.filter((word) => word.element);
+  const range = justification === "Center" || words.length === 0
+    ? { start: 0, end: text.length }
+    : justification === "Left" ? (symbols[0] ?? words[0]!) : (symbols[symbols.length - 1] ?? words[words.length - 1]!);
+  // The advance from the line's start to `index`: each piece measured as one run up to there.
+  const advanceTo = (index: number) => {
+    let advance = 0;
+    let start = 0;
+    for (const piece of pieces) {
+      if (start >= index) break;
+      const part = piece.text.slice(0, index - start);
+      advance += measureTextRun(part, { fontSizePx: piece.sizePt, fontWeight: piece.fontWeight, script: piece.script });
+      start += piece.text.length;
+    }
+    return advance;
+  };
+  const width = advanceTo(text.length);
   const textJustification = attributes.Justification?.trim();
   const origin = textJustification === "Center" ? -width / 2 : textJustification === "Right" ? -width : 0;
   return {
-    x: origin + (symbolStart + symbolEnd) / 2,
-    y: -nativeTextMetrics.capHeightEm * characters[range.start]!.sizePt / 2
+    x: origin + (advanceTo(range.start) + advanceTo(range.end)) / 2,
+    y: -nativeTextMetrics.capHeightEm * pieceAt[range.start]!.sizePt / 2
   };
 }
 
-function labelCharacters(runs: readonly CdxmlNodeLabelRun[]): LabelCharacter[] {
-  const characters: LabelCharacter[] = [];
+/** The label's first line as pieces of one size, weight and script each, in order. */
+function firstLinePieces(runs: readonly CdxmlNodeLabelRun[]): LabelPiece[] {
+  const pieces: LabelPiece[] = [];
   for (const run of runs) {
     const size = Number(run.size);
     const sizePt = Number.isFinite(size) && size > 0 ? size : defaultLabelSizePt;
     const face = Number(run.face);
     const bits = Number.isInteger(face) && face >= 0 ? face : 0;
+    const fontWeight = (bits & 1) !== 0 ? 700 : 400;
     const subscript = (bits & 32) !== 0;
     const superscript = (bits & 64) !== 0;
-    for (const character of run.text) {
-      if (character === "\n" || character === "\r") continue;
+    const lineBreak = run.text.search(/[\r\n]/);
+    for (const character of lineBreak < 0 ? run.text : run.text.slice(0, lineBreak)) {
       // Face 96 is the formula face: counts subscripted, the rest upright.
       const script = subscript && superscript ? (/\d/.test(character) ? "subscript" : "normal")
         : subscript ? "subscript" : superscript ? "superscript" : "normal";
-      characters.push({
-        character,
-        advance: measureTextRun(character, { fontSizePx: sizePt, fontWeight: (bits & 1) !== 0 ? 700 : 400, script }),
-        sizePt,
-        script
-      });
+      const last = pieces[pieces.length - 1];
+      if (last && last.sizePt === sizePt && last.fontWeight === fontWeight && last.script === script) last.text += character;
+      else pieces.push({ text: character, sizePt, fontWeight, script });
     }
+    if (lineBreak >= 0) break;
   }
-  return characters;
-}
-
-/** Each element symbol or other capitalised name in the label: an upright capital and the upright lower-case
- *  letters after it ("Ag", "O", "Me"), as index ranges. */
-function elementSymbolRanges(characters: readonly LabelCharacter[]): { start: number; end: number }[] {
-  const ranges: { start: number; end: number }[] = [];
-  for (let index = 0; index < characters.length; index++) {
-    const { character, script } = characters[index]!;
-    if (script !== "normal" || !/^[A-Z]$/.test(character)) continue;
-    let end = index + 1;
-    while (end < characters.length && characters[end]!.script === "normal" && /^[a-z]$/.test(characters[end]!.character)) end++;
-    ranges.push({ start: index, end });
-    index = end - 1;
-  }
-  return ranges;
+  return pieces;
 }

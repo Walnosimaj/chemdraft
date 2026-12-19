@@ -138,7 +138,7 @@ and ToUnicode maps and compare the extracted text with its original input.
 Font terms, source and hashes are in [src/fonts/README.md](src/fonts/README.md).
 For a hands-on pass on macOS and Windows, export the Unicode fixture and a normal
 ASCII molecule from the app and CLI/MCP. Inspect μ, ₆, ⁻, Greek letters and arrows,
-all four font styles, label halos, centered labels and mixed styled spans. Select
+all four font styles, the gap between bond ends and label letters, centered labels and mixed styled spans. Select
 and copy text into a plain text editor, and search the PDF for the original Unicode
 string. Compare label alignment with the canvas, especially at small sizes.
 

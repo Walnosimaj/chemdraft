@@ -596,6 +596,36 @@ export function parseCondensedLabelFormula(label: string): Map<string, number> |
   return counts.size > 0 ? counts : undefined;
 }
 
+/** One capitalised word of a label's text (`nativeLabelWords`). */
+export interface NativeLabelWord {
+  /** Where it lies in the text, as UTF-16 indices: `start` up to, not including, `end`. */
+  start: number;
+  end: number;
+  /** Whether it spells one element symbol in its exact case (`nativeElementFromAtomLabel`). */
+  element: boolean;
+}
+
+/**
+ * The capitalised words of a label's text, in order: a capital and the lower-case letters after it, each
+ * marked where it is one element symbol in its exact case. "Ag" and "Cl" are symbols; "OH" is the symbols "O"
+ * and "H"; "NMe2" is the symbol "N" and the name "Me"; "Ph" and "Boc" are names. `counts(index)`, where given,
+ * says which characters can be part of a word (a file may set a letter as a subscript or superscript): any
+ * other character ends the word before it and starts none. Text only: what the words mean as a group is
+ * `nativeAtomLabelReading`'s.
+ */
+export function nativeLabelWords(text: string, counts: (index: number) => boolean = () => true): NativeLabelWord[] {
+  const words: NativeLabelWord[] = [];
+  for (let index = 0; index < text.length; index++) {
+    if (!/[A-Z]/.test(text[index]!) || !counts(index)) continue;
+    let end = index + 1;
+    while (end < text.length && /[a-z]/.test(text[end]!) && counts(end)) end++;
+    const word = text.slice(index, end);
+    words.push({ start: index, end, element: nativeElementFromAtomLabel(word) === word });
+    index = end - 1;
+  }
+  return words;
+}
+
 /**
  * Read a condensed label as ONE heavy element plus its spelled hydrogens ("NH2" → N + 2,
  * "OH" → O + 1). Undefined for anything else — multiple heavy atoms, abbreviations, pure-H

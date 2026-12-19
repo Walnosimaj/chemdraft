@@ -135,7 +135,7 @@ inventory.
   that skip the tested-version check; Crystal Builder status text; Cmd/Ctrl-wheel zoom drifting
   sideways; stale verification steps in the Windows update notes; cleaning up stale branches after
   1.2.4.
-- A last sweep of wording and tests: the charge sign's clearance from wedges and label halos, Clean
+- A last sweep of wording and tests: the charge sign's clearance from wedges and label letters, Clean
   Up messages and its status during the RDKit wait, picture-drop follow-ups, and the wording for
   dropped files.
 

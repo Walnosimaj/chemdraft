@@ -114,7 +114,7 @@ export function measureSvg(svg) {
         if (Number.isFinite(size) && size > 0) {
           group.lengths.push(size);
           // Secondary double-bond strokes are intentionally short. Primary ink can
-          // also end at a label halo, so defer measuring it to atom centers below.
+          // also end a gap before a label's letters, so defer measuring it to atom centers below.
           if (attrs['data-bond-segment'] !== 'secondary') {
             const from = point(x1, y1, frame.matrix), to = point(x2, y2, frame.matrix);
             group.primarySegments.push([...from, ...to]);

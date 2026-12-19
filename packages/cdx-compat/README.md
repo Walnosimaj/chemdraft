@@ -162,6 +162,29 @@ label and original source expansion instead of silently flattening it. Original 
 cannot be collapsed safely exports its live graph with `cdxml.superatom_not_collapsed`.
 Synthetic coverage includes biphenyl/Ph, Boc-NH, OTBS, OMe and three independent Me groups.
 
+### Node label positions (`LabelJustification`) and bond margins (`MarginWidth`)
+
+A node label's `<t>` without a `BoundingBox` is placed from its text position `p`, the baseline point of its
+first line at the text's own `Justification`. Its `LabelJustification` says which part stands over the atom:
+the first element symbol for `Left` (the O of `OH`, all of `Ag`), the last for `Right` (the O of `HO`), the
+whole text for `Center` (`cdxmlNodeLabelAnchorOffsetPt`). Element symbols are read by layout-engine's label
+grammar (`nativeLabelWords`): upright capitalised words that spell one element, so `MeO` set `Left` still
+stands its O over the atom; a label spelling none (`Me`, `Ph`) takes its first or last capitalised word, and
+one with none its whole text. Advances and cap height are layout-engine's text metrics (`measureTextRun`,
+`nativeTextMetrics`), the ones ChemDraft draws labels with. A label of several lines is read by its first line
+alone. The label opens at that symbol's centre (the atom's `labelOffset`); atom coordinates and chemistry are
+never changed by it, and a label with no justification read this way keeps `p` itself as its centre. An
+unmoved label writes its source position back unchanged.
+
+`MarginWidth` (points) is the gap between a bond's end and a label. Import takes the one in force for each
+fragment, its own over its enclosing group's, page's and root's, and sets it on the molecule as both its bond
+margin and its label clearance (`bondMarginWidthPx`, `atomLabelBondClearancePx`), from CDXML and binary CDX
+alike. A value that is not a number from 0 to 50 is not imported: `cdxml.margin_width_invalid` names the
+element and its value, and the enclosing margin (or ChemDraft's own, where none is) applies. CDXML export
+writes a molecule's bond margin back as its fragment's `MarginWidth`, so opening and saving a file keeps it; a
+molecule whose style states no margin writes none, and a document style passed to the export writes its own on
+the root.
+
 ### Stated hydrogen counts (`NumHydrogens`)
 
 `NumHydrogens` is kept as the atom field `hydrogenCount` where it carries information:

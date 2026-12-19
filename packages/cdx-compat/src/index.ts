@@ -94,7 +94,8 @@ import {
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
 } from "./cdxmlFontIndex";
 import {
-  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt, nativeBondMarginStyleFromCdxmlMarginWidth,
+  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt, cdxmlMarginWidthFromMoleculeStyle,
+  nativeBondMarginStyleFromCdxmlMarginWidth,
   type CdxmlDocumentStyle
 } from "./documentStyle";
 import { cdxmlNodeLabelAnchorOffsetPt, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
@@ -2691,8 +2692,11 @@ function exportMoleculeObject(
     });
   };
 
+  // The molecule's own bond margin, as import read it from the file's MarginWidth (root, page, group or
+  // fragment), goes back on its fragment, so opening and saving a file keeps it.
+  const marginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
   const contents = [
-    `<fragment id="${fragmentId}" BoundingBox="${formatBoundingBox(molecule)}">`,
+    `<fragment id="${fragmentId}" BoundingBox="${formatBoundingBox(molecule)}"${marginWidth === undefined ? "" : ` MarginWidth="${marginWidth}"`}>`,
     ...atomLines.map((line) => indent(line, 2)),
     ...bondLines.map((line) => indent(line, 2)),
     "</fragment>"

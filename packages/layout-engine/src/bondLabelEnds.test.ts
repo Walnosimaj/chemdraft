@@ -418,6 +418,10 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     plans.forEach((plan, index) => expect(layouts[index]).toEqual(plan.layout));
   });
 
+  // This scenario was at 225 degrees until signs kept the label's bond gap from every bond's drawn ink, own and
+  // passing bonds at their real widths (#655 b, r8). Since then, at 225 degrees each sign placed against its bonds
+  // alone already lands about 16.6 px (1.2 em) from the other, so the neighbour pass has nothing to move there. At
+  // 230 degrees the bonds alone still put the two signs on each other, which is the case this test is for.
   it("at 230 degrees keeps the two signs 0.06 em apart, where placing each against its bonds alone made them meet", () => {
     const object = nitrobenzene(230);
     const atomById = new Map(object.atoms.map((candidate) => [candidate.id, candidate]));

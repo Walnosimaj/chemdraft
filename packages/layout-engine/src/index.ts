@@ -169,6 +169,8 @@ export {
   type NativeLabelGroup,
   type NativeLabelGroupAttachment,
   nativeLabelReadingDependsOnBondSide,
+  type NativeLabelWord,
+  nativeLabelWords,
   nativeRelabelElementAndCharge,
   nativeTypedLabelIsAcylium,
   nativeTypedLabelSetsCharge,
@@ -7877,10 +7879,9 @@ export function planMoleculeAtomLabels(
   const entryOf = (index: number, withBonds: boolean): AtomLabelNeighbourEntry => {
     const plan = planned[index]!;
     const entry: AtomLabelNeighbourEntry = { anchor: plan.anchor, label: plan.label, drawingStyle: plan.drawingStyle, layout: plan.layout };
-    if (withBonds && movableChargeSignLabel(plan)) {
-      entry.bondDirections = signBonds[index]
-        ?? atomLabelBondDirections(plan.atom, resolution.bondsByAtom.get(plan.atom.id) ?? [], resolution.atomById, plan.drawingStyle);
-    }
+    // The bonds the sign was placed clear of in its own plan, which every charged label's plan records here.
+    const bondDirections = withBonds && movableChargeSignLabel(plan) ? signBonds[index] : undefined;
+    if (bondDirections) entry.bondDirections = bondDirections;
     return entry;
   };
   const relaid = (plan: AtomLabelPlan, layout: AtomLabelLayout) => layout === plan.layout ? plan : { ...plan, layout };
@@ -7992,17 +7993,40 @@ function atomLabelPlacementOffsetBound(object: MoleculeObject, drawingStyle: Nat
 }
 
 /**
+ * The most cells of `moleculeBondGrid` one bond is registered in, or one lookup reads (8 by 8 cells of 3 em
+ * hold any bond under 21 em). A bond whose box covers more, or whose cells lie past 2^20 either way, is read by
+ * every lookup instead; a lookup that would read more reads every bond. Either way each bond is still tested
+ * against its box, so the bonds found are the same, and work stays linear in the bonds however far apart a
+ * document's atoms are or however small its label font: the cells an atom-to-atom box covers grow with the square
+ * of its length over the font, and an untrusted document states both.
+ */
+const MOLECULE_BOND_GRID_MAX_CELLS = 64;
+const MOLECULE_BOND_GRID_MAX_INDEX = 1048576;
+
+/**
  * The molecule's bonds by where they lie, in square cells `cell` wide, each bond in every cell its atoms' box
- * covers: a lookup of the bonds whose box comes within `radius` of a point (a box test, so some may still pass
- * wide of it), each once. Bonds with an atom missing or nowhere finite are left out. Built once per molecule
- * (`signBondIndex`).
+ * covers (within `MOLECULE_BOND_GRID_MAX_CELLS`, past which it is read by every lookup): a lookup of the bonds
+ * whose box comes within `radius` of a point (a box test, so some may still pass wide of it), each once, in the
+ * molecule's bond order, so the same bonds as a pass over every bond would find. Bonds with an atom missing or
+ * nowhere finite are left out. Built once per molecule (`signBondIndex`).
  */
 function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutPoint, radius: number) => CoreMoleculeBond[] {
   const atomById = new Map(object.atoms.map((atom) => [atom.id, atom]));
   const cells = new Map<number, number[]>();
-  // Exact for cell indices under 2^20 either way, far past any page.
-  const key = (column: number, row: number) => (column + 1048576) * 2097152 + (row + 1048576);
+  // Exact for cell indices under 2^20 either way (`MOLECULE_BOND_GRID_MAX_INDEX`), far past any page.
+  const key = (column: number, row: number) => (column + MOLECULE_BOND_GRID_MAX_INDEX) * 2097152 + (row + MOLECULE_BOND_GRID_MAX_INDEX);
+  // The first and last cell index a span covers, or undefined where either lies past the grid (or nowhere).
+  const cellSpan = (low: number, high: number): [number, number] | undefined => {
+    const first = Math.floor(low / cell);
+    const last = Math.floor(high / cell);
+    return first >= -MOLECULE_BOND_GRID_MAX_INDEX && last < MOLECULE_BOND_GRID_MAX_INDEX && first <= last ? [first, last] : undefined;
+  };
+  const within = (columns: [number, number] | undefined, rows: [number, number] | undefined) =>
+    !!columns && !!rows && (columns[1] - columns[0] + 1) * (rows[1] - rows[0] + 1) <= MOLECULE_BOND_GRID_MAX_CELLS;
   const boxes: LayoutBounds[] = [];
+  // Every bond with a box, and those read by every lookup, each in bond order.
+  const boxed: number[] = [];
+  const wide: number[] = [];
   object.bonds.forEach((bond, index) => {
     const from = atomById.get(bond.fromAtomId);
     const to = atomById.get(bond.toAtomId);
@@ -8012,8 +8036,15 @@ function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutP
     } : undefined;
     if (!box || ![box.x, box.y, box.width, box.height].every(Number.isFinite)) return;
     boxes[index] = box;
-    for (let column = Math.floor(box.x / cell); column <= Math.floor((box.x + box.width) / cell); column++) {
-      for (let row = Math.floor(box.y / cell); row <= Math.floor((box.y + box.height) / cell); row++) {
+    boxed.push(index);
+    const columns = cellSpan(box.x, box.x + box.width);
+    const rows = cellSpan(box.y, box.y + box.height);
+    if (!within(columns, rows)) {
+      wide.push(index);
+      return;
+    }
+    for (let column = columns![0]; column <= columns![1]; column++) {
+      for (let row = rows![0]; row <= rows![1]; row++) {
         const bucket = cells.get(key(column, row));
         if (bucket) bucket.push(index);
         else cells.set(key(column, row), [index]);
@@ -8024,21 +8055,30 @@ function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutP
   let stamp = 0;
   return (point, radius) => {
     stamp++;
-    const found: CoreMoleculeBond[] = [];
-    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return found;
-    for (let column = Math.floor((point.x - radius) / cell); column <= Math.floor((point.x + radius) / cell); column++) {
-      for (let row = Math.floor((point.y - radius) / cell); row <= Math.floor((point.y + radius) / cell); row++) {
-        for (const index of cells.get(key(column, row)) ?? []) {
-          if (seen[index] === stamp) continue;
-          seen[index] = stamp;
-          const box = boxes[index]!;
-          if (point.x < box.x - radius || point.x > box.x + box.width + radius
-            || point.y < box.y - radius || point.y > box.y + box.height + radius) continue;
-          found.push(object.bonds[index]!);
+    const found: number[] = [];
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return [];
+    const take = (index: number) => {
+      if (seen[index] === stamp) return;
+      seen[index] = stamp;
+      const box = boxes[index]!;
+      if (point.x < box.x - radius || point.x > box.x + box.width + radius
+        || point.y < box.y - radius || point.y > box.y + box.height + radius) return;
+      found.push(index);
+    };
+    const columns = cellSpan(point.x - radius, point.x + radius);
+    const rows = cellSpan(point.y - radius, point.y + radius);
+    if (within(columns, rows)) {
+      for (let column = columns![0]; column <= columns![1]; column++) {
+        for (let row = rows![0]; row <= rows![1]; row++) {
+          for (const index of cells.get(key(column, row)) ?? []) take(index);
         }
       }
+      for (const index of wide) take(index);
+      found.sort((a, b) => a - b);
+    } else {
+      for (const index of boxed) take(index);
     }
-    return found;
+    return found.map((index) => object.bonds[index]!);
   };
 }
 
@@ -9751,9 +9791,11 @@ export function atomLabelBondDirections(
  * The sign goes to the first place, in that order, clear of the bonds and at least 0.06 em from every other
  * label's ink near it (`neighbourInk`, relative to the label's origin); where none is, to the first clear of
  * the bonds alone. Where no place clears the bonds even moved, it goes to the least-bad place: of every place
- * and move tried, the one whose ink comes nearest to keeping every bond's gap (the largest least margin, ink
- * inside a band counting by how deep it reaches), the earlier place and the smaller move on a tie. The bond
- * the sign still meets is then clipped past it (`labelEndpointClearance`).
+ * and move tried (each place unmoved among them), one whose ink does not touch any other label's ink where any
+ * such is, and of those the one whose ink comes nearest to keeping every bond's gap (the largest least margin,
+ * ink inside a band counting by how deep it reaches), then the one farthest from the nearest other label's ink,
+ * the earlier place and the smaller move on a tie. The bond the sign still meets is then clipped past it
+ * (`labelEndpointClearance`).
  */
 function elementChargeRunClearOfBonds(
   ordinary: AtomLabelLayoutRun,
@@ -9813,12 +9855,17 @@ function elementChargeRunClearOfBonds(
   });
   type Place = (typeof places)[number];
   // The least margin by which a place's ink, moved by (`dx`, `dy`), keeps every band's gap: at least 0 where clear.
+  // A box apart from the band's box by its gap keeps it (a band kept at no gap, by any distance at all).
+  const keeps = (box: LayoutBounds, band: SignBondBand, dx: number, dy: number) => {
+    const apart = layoutBoundsGap(band.bounds, box, dx, dy);
+    return apart > 0 && apart >= band.gap;
+  };
   const marginAt = ({ inkOf, outer }: Place, dx: number, dy: number): number => {
     let margin = Number.POSITIVE_INFINITY;
     for (const band of bands) {
-      if (outer && layoutBoundsGap(band.bounds, outer, dx, dy) >= band.gap) continue;
+      if (outer && keeps(outer, band, dx, dy)) continue;
       const ink = inkOf();
-      if (layoutBoundsGap(band.bounds, ink, dx, dy) >= band.gap) continue;
+      if (keeps(ink, band, dx, dy)) continue;
       margin = Math.min(margin, boxSignBondBandDistance(ink.x + dx, ink.y + dy, ink.width, ink.height, band) - band.gap);
     }
     return margin;
@@ -9826,7 +9873,22 @@ function elementChargeRunClearOfBonds(
   const moved = ({ run }: Place, dx: number, dy: number): AtomLabelLayoutRun =>
     dx === 0 && dy === 0 ? run : { ...run, x: run.x + dx, y: run.y + dy };
   let clearOfBondsOnly: AtomLabelLayoutRun | undefined;
-  let leastBad: { place: Place; dx: number; dy: number; margin: number } | undefined;
+  // The least-bad place and move so far: off every other label's ink first (`apart`), then the largest margin,
+  // then the widest gap to the nearest other label's ink, the earlier on a tie.
+  interface LeastBad { place: Place; dx: number; dy: number; margin: number; apart: boolean; neighbourGap: number }
+  let leastBad: LeastBad | undefined;
+  const consider = (place: Place, dx: number, dy: number, margin: number) => {
+    let gap = Number.POSITIVE_INFINITY;
+    if (neighbourInk.length) {
+      const ink = place.inkOf();
+      for (const other of neighbourInk) gap = Math.min(gap, layoutBoundsGap(other, ink, dx, dy));
+    }
+    const candidate: LeastBad = { place, dx, dy, margin, apart: gap > 0, neighbourGap: gap };
+    if (!leastBad || (candidate.apart !== leastBad.apart ? candidate.apart
+      : candidate.margin !== leastBad.margin ? candidate.margin > leastBad.margin : candidate.neighbourGap > leastBad.neighbourGap)) {
+      leastBad = candidate;
+    }
+  };
   for (const place of places) {
     // Away from the symbol's middle line, outward from the symbol, and both at once.
     const away = place.place >= 2 ? 1 : -1;
@@ -9835,7 +9897,7 @@ function elementChargeRunClearOfBonds(
     let dy = 0;
     const margin = marginAt(place, 0, 0);
     if (margin < 0) {
-      if (!leastBad || margin > leastBad.margin) leastBad = { place, dx, dy, margin };
+      consider(place, dx, dy, margin);
       // A move changes the margin by at most its own length, so none shorter than the shortfall can clear it.
       let cleared = false;
       for (let k = Math.max(1, Math.ceil(-margin / step - 1e-9)); !cleared && k <= moveSteps; k++) {
@@ -9848,7 +9910,7 @@ function elementChargeRunClearOfBonds(
             cleared = true;
             break;
           }
-          if (tried > leastBad.margin) leastBad = { place, dx: tryX, dy: tryY, margin: tried };
+          consider(place, tryX, tryY, tried);
         }
       }
       if (!cleared) continue;
@@ -9857,7 +9919,8 @@ function elementChargeRunClearOfBonds(
     if (neighbourInk.every((other) => layoutBoundsGap(other, ink, dx, dy) >= neighbourGap)) return moved(place, dx, dy);
     clearOfBondsOnly ??= moved(place, dx, dy);
   }
-  return clearOfBondsOnly ?? (leastBad ? moved(leastBad.place, leastBad.dx, leastBad.dy) : ordinary);
+  const fallback = leastBad as LeastBad | undefined;
+  return clearOfBondsOnly ?? (fallback ? moved(fallback.place, fallback.dx, fallback.dy) : ordinary);
 }
 
 /**
@@ -9960,11 +10023,13 @@ function signBondBandBounds(bond: AtomLabelBondDirection, from: LayoutPoint, len
 
 /**
  * The band of `bond` (`AtomLabelBondDirection`): `halfWidth` either side of its path's direction from `from` for
- * `length`, kept at `gap`; undefined where it does not come within that gap of `reach`.
+ * `length`, kept at `gap`; undefined where it does not come within that gap of `reach` (at a gap of 0, where it
+ * does not meet `reach`).
  */
 function signBondBand(bond: AtomLabelBondDirection, from: LayoutPoint, length: number, gap: number, reach: LayoutBounds): SignBondBand | undefined {
   const bounds = signBondBandBounds(bond, from, length);
-  if (!(layoutBoundsDistance(bounds, reach) < gap)) return undefined;
+  const distance = layoutBoundsDistance(bounds, reach);
+  if (!(gap > 0 ? distance < gap : distance <= 0)) return undefined;
   return { fromX: from.x, fromY: from.y, ux: bond.x, uy: bond.y, length, halfWidth: bond.halfWidth, bounds, gap };
 }
 

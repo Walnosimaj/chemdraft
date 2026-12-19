@@ -149,6 +149,20 @@ export function cdxmlMarginWidthAttributePt(raw: string | undefined): number | u
   return Number.isFinite(value) && value >= min && value <= max ? value : undefined;
 }
 
+/**
+ * The `MarginWidth` a molecule's own style states, for its `<fragment>`: its bond margin (`bondMarginWidthPx`, which
+ * import sets from the file's MarginWidth, `nativeBondMarginStyleFromCdxmlMarginWidth`) in points, written to four
+ * decimals as every CDXML number is, which recovers the value read (the import rounds pixels to four decimals, under
+ * 0.00005 pt). Undefined where the style states none, or one that is not a usable margin
+ * (`cdxmlMarginWidthAttributePt`).
+ */
+export function cdxmlMarginWidthFromMoleculeStyle(style: Readonly<Record<string, unknown>>): string | undefined {
+  const px = style.bondMarginWidthPx;
+  if (typeof px !== "number" || !Number.isFinite(px)) return undefined;
+  const written = formatPoints(px / cssPxPerPoint);
+  return cdxmlMarginWidthAttributePt(written) === undefined ? undefined : written;
+}
+
 /** The fonts a CDXML style names, once each: the writer registers them in its one `<fonttable>`. */
 export function cdxmlDocumentStyleFontNames(style: CdxmlDocumentStyle): string[] {
   return [...new Set([style.labelFontName, style.captionFontName].filter((name): name is string => name !== undefined))];
