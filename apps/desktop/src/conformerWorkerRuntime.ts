@@ -3,10 +3,15 @@
  * the main thread so the canvas never freezes, and streams results in two stages:
  *
  *   request          → { kind: "generate" | "prefetch", id, molfile, originalAtomCount }
+ *   stage "started"  → a generate (or Workspace seed refinement) left the queue and its
+ *                      synchronous, uninterruptible engine work is running; a client
+ *                      that cancels it from here on must terminate the worker.
  *   stage "embedded" → usable conformer (collision-free, parities correct): the UI
  *                      shows the spin overlay NOW.
  *   stage "refined"  → capped MMFF94-minimised coordinates for the same conformer:
  *                      the UI hot-swaps them under the live overlay.
+ *   stage "complete" → terminal bookkeeping when no "refined" follows (refinement skipped,
+ *                      a queued job cancelled or superseded).
  *
  * Jobs run strictly sequentially (OCL is synchronous); results are LRU-cached by
  * molfile so a prefetch issued when the user selects a molecule makes the actual
@@ -148,10 +153,13 @@ function postOclTrace(request: ConformerWorkRequest, event: Parameters<typeof cr
   });
 }
 
-// Single-consumer scheduler with PRIORITY + COALESCING. OCL embeds/minimisations are
-// synchronous and uninterruptible once started, so the only lever we have is ordering:
-// the work the user is actively waiting on (`generate`) must run before any speculative
-// work, and speculative work must never pile up behind a click.
+// Single-consumer scheduler with PRIORITY + COALESCING. OCL/RDKit embeds and minimisations
+// are synchronous and uninterruptible once started, so inside the worker the lever is
+// ordering: the work the user is actively waiting on (`generate`) must run before any
+// speculative work, and speculative work must never pile up behind a click. (From outside,
+// the client can still stop a running generate or Workspace seed refinement it no longer
+// wants, by terminating this worker after the job's "started"; speculative jobs post no
+// "started" and are never stopped that way.)
 //
 //   • generates  → FIFO queue (usually 0–1 deep), always taken first
 //   • prefetch   → only the NEWEST is kept; a burst of selection changes collapses to
@@ -318,10 +326,13 @@ async function drain(): Promise<void> {
 
 function submit(request: ConformerWorkRequest): void {
   if (request.kind === "cancel") {
-    // Drop the job if it is still queued; a running OCL call cannot be interrupted.
+    // Drop the job if it is still queued; a running engine call cannot be interrupted (the
+    // client terminates the worker for that, after it has seen the job's "started").
     const queuedIndex = pendingGenerates.findIndex((queued) => queued.id === request.id);
     if (queuedIndex >= 0) {
       const [cancelled] = pendingGenerates.splice(queuedIndex, 1);
+      // Terminal bookkeeping: the client forgets the id instead of waiting for "started".
+      post({ id: cancelled.id, stage: "complete" });
       postTrace(cancelled, {
         kind: "worker",
         stage: "worker.cancelled",
@@ -391,6 +402,10 @@ function submit(request: ConformerWorkRequest): void {
 }
 
 async function runRefineWorkspaceSeed(request: ConformerWorkRequest): Promise<void> {
+  // A seed refinement is a full minimisation of any size and is never preempted. Tell the
+  // client it is running, so a timed-out one terminates the worker instead of leaving a
+  // core busy (as for a cancelled generate, see runGenerate).
+  post({ id: request.id, stage: "started" });
   const entry = cache.get(request.molfile ?? "");
   const embedded = entry?.embedded.mapping.coords3dByOriginalAtom;
   const seed = request.workspaceSeed;
@@ -530,6 +545,10 @@ async function embedConformer(
 async function runGenerate(request: ConformerWorkRequest): Promise<void> {
   const molfile = request.molfile ?? "";
   const isPrefetch = request.kind === "prefetch";
+  // From here until this request's terminal stage (the embed, then its own refinement), the
+  // worker is busy with synchronous engine work a "cancel" can no longer reach. Tell the
+  // client, so cancelling it terminates the worker instead of leaving a core busy.
+  if (!isPrefetch) post({ id: request.id, stage: "started" });
   const runSpan = startSpin3dTraceSpan({
     sessionId: traceSessionId(request),
     requestId: request.id,
