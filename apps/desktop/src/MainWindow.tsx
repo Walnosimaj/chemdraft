@@ -17865,7 +17865,7 @@ export function MainWindow({
   const activeDocumentName = documentTabs.find((tab) => tab.id === activeDocumentTabId)?.title ?? document.title;
   const nativeTitleWriteRef = useRef(Promise.resolve());
   useEffect(() => {
-    // The Linux desktop build shows its version as "1.2.3β"; the browser build is not a Linux beta.
+    // The Linux desktop build shows its version in the title ("ChemDraft 1.2.3"); the browser build shows none.
     const title = documentWindowTitle(activeDocumentName, fileState.dirty, __WORKTREE_LABEL__, packageInfo.version,
       isDesktopRuntime() ? shortcutPlatform ?? detectDesktopShortcutPlatform() : "web");
     window.document.title = title;
