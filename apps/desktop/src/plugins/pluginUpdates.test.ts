@@ -7,6 +7,7 @@ import { MemoryStorage } from "../testSupport/memoryStorage";
 import type { InstalledPluginCatalogEntry } from "./installPluginPackage";
 import { createPluginUpdateChecker } from "./pluginUpdateAutoCheck";
 import { DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, sha256Hex } from "./pluginPackageArchive";
+import { strictSessionFlushRefusal } from "../documentSession";
 import { LARGE_PLUGIN_PACKAGE_BYTES } from "./pickPluginPackage";
 import {
   checkForPluginUpdates,
@@ -1014,17 +1015,29 @@ describe("package size limits on the update path (small injected limits)", () =>
     expect(preallocationBytes(0, limit, 5_000)).toBe(0);
   });
 
-  it("still refuses a body that is longer than the published size, however it is declared", async () => {
+  it("refuses a body one byte longer than the published size, however it is declared, and accepts exactly the published size", async () => {
     const zip = await pluginPackage("0.1.0");
     const offer = await offerFor(zip);
-    const longer = new Uint8Array(zip.byteLength + 8);
+    const sidecar = async () => new Response(`${await sha256Hex(zip)}  nmr-predictor-0.1.0.zip\n`);
+    const longer = new Uint8Array(zip.byteLength + 1);
     longer.set(zip);
+    const refusal = `is larger than its release published: more than ${zip.byteLength} bytes arrived, ` +
+      `but the release lists ${zip.byteLength} bytes (ChemDraft's limit is ${DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes} bytes).`;
     for (const headers of [{}, { "content-length": String(longer.byteLength) }] as Array<Record<string, string>>) {
       await expect(preparePluginUpdate(offer, {
         fetch: async (url: string) => url.endsWith(".sha256")
-          ? new Response(`${await sha256Hex(zip)}  nmr-predictor-0.1.0.zip\n`)
+          ? sidecar()
           : new Response(longer.slice().buffer, { status: 200, headers })
-      })).rejects.toThrow(/does not match its \.sha256 checksum/);
+      })).rejects.toThrow(refusal);
+    }
+    // Exactly the published size passes every download gate, with or without a Content-Length.
+    for (const headers of [{}, { "content-length": String(zip.byteLength) }] as Array<Record<string, string>>) {
+      const prepared = await preparePluginUpdate(offer, {
+        fetch: async (url: string) => url.endsWith(".sha256")
+          ? sidecar()
+          : new Response(zip.slice().buffer, { status: 200, headers })
+      });
+      expect(prepared.checksumVerified).toBe(true);
     }
   });
 
@@ -1325,6 +1338,14 @@ describe("isOfficialPluginExperimental", () => {
   });
 });
 
+/** The refusal the strict session write throws (MainWindow wraps `strictSessionFlushRefusal` in an Error). */
+function strictRefusal(hydrated: boolean): Error {
+  const reason = strictSessionFlushRefusal({ hydrated, saveEnabled: false, blank: false, fileState: { dirty: true } });
+  if (!reason) throw new Error("the fixture state must be refused");
+  return new Error(reason);
+}
+const AUTOSAVE_OFF = "autosave is off for this session, so the drawing could not be saved automatically. Save it with File ▸ Save";
+
 describe("saving open documents before a large official package is downloaded", () => {
   const PACKAGE_URL =
     "https://github.com/jgassens/ChemDraft-NMR-Plugin/releases/download/v0.1.0/nmr-predictor-0.1.0.zip";
@@ -1387,10 +1408,27 @@ describe("saving open documents before a large official package is downloaded", 
     const { offer, fetch, requests } = await scenario(300 * 1024 * 1024);
     const flush = vi.fn().mockRejectedValue(new Error("the session file is locked"));
     await expect(run(flush, fetch as never, offer)).rejects.toThrow(
-      "Could not save your open documents before installing NMR Shift Predictor (the session file is locked). Nothing was installed."
+      "Could not save your open documents before installing NMR Shift Predictor: the session file is locked. Nothing was installed."
     );
     expect(requests.filter((url) => url === PACKAGE_URL || url.endsWith(".sha256"))).toEqual([]);
     expect(fetch.mock.calls.every(([url]) => url === API_URL || url.includes("api.github.com"))).toBe(true);
+  });
+
+  it.each([
+    ["update", (flush: () => Promise<void>, fetch: never, offer: PluginUpdateOffer) =>
+      preparePluginUpdate(offer, { fetch, flushSessionBeforeLargePackage: flush })],
+    ["official install", (flush: () => Promise<void>, fetch: never) =>
+      prepareOfficialPluginInstall(PLUGIN_ID, { fetch, flushSessionBeforeLargePackage: flush })]
+  ])("%s: words the real strict-write refusal for a plugin install, without updater advice", async (_name, run) => {
+    const { offer, fetch } = await scenario(300 * 1024 * 1024);
+    for (const [hydrated, tail] of [
+      [true, `${AUTOSAVE_OFF}. Nothing was installed.`],
+      [false, "the last session is still loading. Try again in a moment. Nothing was installed."]
+    ] as const) {
+      const flush = vi.fn().mockRejectedValue(strictRefusal(hydrated));
+      const failure = await run(flush, fetch as never, offer).then(() => undefined, (error: Error) => error);
+      expect(failure?.message).toBe(`Could not save your open documents before installing NMR Shift Predictor: ${tail}`);
+    }
   });
 
   it("proceeds without a hook", async () => {

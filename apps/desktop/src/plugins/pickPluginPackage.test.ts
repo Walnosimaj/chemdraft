@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginApiVersion } from "@chemdraft/plugin-api";
 
 import { createZipFixture, sidecarFor } from "../testSupport/zipFixture";
+import { strictSessionFlushRefusal } from "../documentSession";
 import { LARGE_PLUGIN_PACKAGE_BYTES, pickPluginPackage } from "./pickPluginPackage";
 
 const mocks = vi.hoisted(() => ({ open: vi.fn(), invoke: vi.fn(), fs: vi.fn(), stat: vi.fn() }));
@@ -16,6 +17,14 @@ vi.mock("@tauri-apps/plugin-fs", async (importOriginal) => ({
   exists: mocks.fs,
   stat: mocks.stat
 }));
+
+/** The refusal the strict session write throws (MainWindow wraps `strictSessionFlushRefusal` in an Error). */
+function strictRefusal(hydrated: boolean): Error {
+  const reason = strictSessionFlushRefusal({ hydrated, saveEnabled: false, blank: false, fileState: { dirty: true } });
+  if (!reason) throw new Error("the fixture state must be refused");
+  return new Error(reason);
+}
+const AUTOSAVE_OFF = "autosave is off for this session, so the drawing could not be saved automatically. Save it with File ▸ Save";
 
 async function packageBytes() {
   return createZipFixture([
@@ -184,17 +193,28 @@ describe("pickPluginPackage saves the open documents before a large package is r
     const flush = vi.fn().mockRejectedValue(new Error("disk is full"));
 
     await expect(pickPluginPackage({ flushSessionBeforeLargePackage: flush })).rejects.toThrow(
-      "Could not save your open documents before installing big-model-plugin.zip (disk is full). Nothing was installed."
+      "Could not save your open documents before installing big-model-plugin.zip: disk is full. Nothing was installed."
     );
     expect(mocks.invoke).not.toHaveBeenCalled();
     expect(mocks.fs).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [true, `${AUTOSAVE_OFF}. Nothing was installed.`],
+    [false, "the last session is still loading. Try again in a moment. Nothing was installed."]
+  ])("words the real strict-write refusal (hydrated %s) for a plugin install, without updater advice", async (hydrated, tail) => {
+    mocks.stat.mockResolvedValue({ size: 300 * 1024 * 1024 });
+    const flush = vi.fn().mockRejectedValue(strictRefusal(hydrated));
+    const failure = await pickPluginPackage({ flushSessionBeforeLargePackage: flush }).then(() => undefined, (error: Error) => error);
+    expect(failure?.message).toBe(`Could not save your open documents before installing big-model-plugin.zip: ${tail}`);
+    expect(failure?.message).not.toMatch(/updates|\)\.|\.\./);
   });
 
   it("names a Windows file by its file name only", async () => {
     mocks.open.mockResolvedValue("C:\\Users\\chemist\\Downloads\\models.zip");
     mocks.stat.mockRejectedValue(new Error("outside scope"));
     await expect(pickPluginPackage({ flushSessionBeforeLargePackage: vi.fn().mockRejectedValue("no space") }))
-      .rejects.toThrow("before installing models.zip (no space). Nothing was installed.");
+      .rejects.toThrow("before installing models.zip: no space. Nothing was installed.");
   });
 
   it("proceeds without a hook and without asking for the size", async () => {

@@ -954,6 +954,19 @@ async function readBoundedResponseBytes(
       if (!value || value.byteLength === 0) continue;
       onProgress?.();
       total += value.byteLength;
+      // The read limit is min(published size, package limit): a package never grows past the size its
+      // release published. Only the package asset carries a published size.
+      if (publishedBytes !== undefined && total > publishedBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // The size violation remains authoritative; cancellation is best-effort cleanup.
+        }
+        throw new Error(
+          `${label} is larger than its release published: more than ${publishedBytes} bytes arrived, ` +
+            `but the release lists ${publishedBytes} bytes (ChemDraft's limit is ${limit} bytes).`
+        );
+      }
       if (total > limit) {
         try {
           await reader.cancel();

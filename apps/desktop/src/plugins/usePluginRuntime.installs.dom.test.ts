@@ -13,6 +13,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { strictSessionFlushRefusal } from "../documentSession";
 import { MemoryStorage } from "../testSupport/memoryStorage";
 import { deferred } from "../testSupport/deferred";
 import { createZipFixture, sidecarFor } from "../testSupport/zipFixture";
@@ -1005,10 +1006,22 @@ describe("usePluginRuntime saves open documents before a large package", () => {
     const flush = vi.fn().mockRejectedValue(new Error("disk is full"));
     const view = await mountHook(flush);
     await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow(
-      "Could not save your open documents before installing NMR Shift Predictor (disk is full). Nothing was installed."
+      "Could not save your open documents before installing NMR Shift Predictor: disk is full. Nothing was installed."
     );
     expect(hookMocks.httpFetch).not.toHaveBeenCalled();
     expect(hookMocks.updateInstalledPluginPackage).not.toHaveBeenCalled();
+  });
+
+  it("words the real strict-write refusal for a plugin update, without updater advice", async () => {
+    const reason = strictSessionFlushRefusal({ hydrated: true, saveEnabled: false, blank: false, fileState: { dirty: true } });
+    if (!reason) throw new Error("the fixture state must be refused");
+    const flush = vi.fn().mockRejectedValue(new Error(reason));
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow(
+      "Could not save your open documents before installing NMR Shift Predictor: autosave is off for this session, " +
+        "so the drawing could not be saved automatically. Save it with File ▸ Save. Nothing was installed."
+    );
+    expect(hookMocks.httpFetch).not.toHaveBeenCalled();
   });
 
   it("downloads a large update when no hook is provided", async () => {

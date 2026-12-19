@@ -39,11 +39,25 @@ export async function saveSessionBeforeLargePackage(
   try {
     await flush();
   } catch (cause: unknown) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
     throw new Error(
-      `Could not save your open documents before installing ${packageLabel} (${reason}). Nothing was installed.`
+      `Could not save your open documents before installing ${packageLabel}: ` +
+        `${sessionRefusalReason(cause)}. Nothing was installed.`
     );
   }
+}
+
+/**
+ * The reason a strict session write failed, as one sentence fragment for a plugin install message.
+ * The refusal text is shared with the app updater, whose advice ("then check for updates again")
+ * makes no sense here, so that tail is dropped; the trailing full stop goes too, so the caller's
+ * punctuation stays clean.
+ */
+function sessionRefusalReason(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  const reason = text
+    .replace(/,?\s*then check for updates again\.?\s*$/i, "")
+    .replace(/[\s.]+$/, "");
+  return reason || "the session could not be written";
 }
 
 /** The picked file's size, or `undefined` when it cannot be read (for example, outside the stat scope). */
