@@ -9,8 +9,8 @@ pub const MAX_RUNS_PLANNED: u32 = 64;
 /// The most warnings one result passes on. The sidecar sends at most 8 (one per kind of problem);
 /// the last slot is kept to say that more were omitted.
 pub const MAX_RESULT_WARNINGS: usize = 8;
-/// A warning code is a short snake_case word (`stereo_dropped_at_abbreviation`); the app prefixes
-/// it with `recognition.`.
+/// A warning code is a short snake_case word (`ez_dropped_at_abbreviation`); the app maps it to a
+/// review code under `recognition.`.
 pub const MAX_WARNING_CODE_CHARS: usize = 64;
 /// Longer messages are cut at this many characters and marked with an ellipsis.
 pub const MAX_WARNING_MESSAGE_CHARS: usize = 500;
@@ -134,7 +134,8 @@ impl RecognitionAgreement {
 }
 
 /// Something about a returned reading the reviewer must be told, such as a stereo mark the sidecar
-/// could not keep while expanding an abbreviation (`stereo_dropped_at_abbreviation`). Built only by
+/// could not keep while expanding an abbreviation (`ez_dropped_at_abbreviation`,
+/// `atom_stereo_dropped_at_abbreviation`: one code per kind of mark). Built only by
 /// `sanitize_warnings`: the code is a short snake_case word and the message plain, bounded text.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RecognitionWarning {
@@ -572,15 +573,23 @@ mod tests {
 
     #[test]
     fn warnings_present_pass_through() {
+        // Each kind of dropped mark has its own code, and both reach the app.
         let payload = result_with_warnings(Some(
-            r#"[{"code":"stereo_dropped_at_abbreviation","message":"An E/Z mark could not be kept."}]"#,
+            r#"[{"code":"ez_dropped_at_abbreviation","message":"An E/Z mark could not be kept."},
+                {"code":"atom_stereo_dropped_at_abbreviation","message":"A stereo mark could not be kept."}]"#,
         ));
         assert_eq!(
             payload.warnings,
-            vec![RecognitionWarning::new(
-                "stereo_dropped_at_abbreviation",
-                "An E/Z mark could not be kept."
-            )]
+            vec![
+                RecognitionWarning::new(
+                    "ez_dropped_at_abbreviation",
+                    "An E/Z mark could not be kept."
+                ),
+                RecognitionWarning::new(
+                    "atom_stereo_dropped_at_abbreviation",
+                    "A stereo mark could not be kept."
+                )
+            ]
         );
         assert_eq!(payload.smiles, "C");
     }
@@ -641,7 +650,7 @@ mod tests {
         }
         // Malformed entries become one generic warning beside the well-formed ones.
         let payload = result_with_warnings(Some(
-            r#"[{"code":"stereo_dropped_at_abbreviation","message":"kept"},
+            r#"[{"code":"ez_dropped_at_abbreviation","message":"kept"},
                 {"code":"Bad Code","message":"m"},
                 {"code":"no_message"},
                 {"code":"blank","message":"  \t "},
@@ -653,7 +662,7 @@ mod tests {
         assert_eq!(
             payload.warnings,
             vec![
-                RecognitionWarning::new("stereo_dropped_at_abbreviation", "kept"),
+                RecognitionWarning::new("ez_dropped_at_abbreviation", "kept"),
                 unreadable()
             ]
         );

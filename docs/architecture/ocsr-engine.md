@@ -383,11 +383,15 @@ one entry per run). `invalidRuns` was added within protocol 2; the host reads a 
 reporting none.
 
 **Result warnings** were also added within protocol 2 and are optional: a result may end with
-`"warnings":[{"code":"stereo_dropped_at_abbreviation","message":"…"}]`, and the sidecar omits the
+`"warnings":[{"code":"ez_dropped_at_abbreviation","message":"…"}]`, and the sidecar omits the
 field when there is nothing to say (an older sidecar never sends it, and the host reads that as no
-warnings). Today the only code is `stereo_dropped_at_abbreviation`, one entry per kind of mark (an
-E/Z mark on a double bond, a stereo mark on an atom) that the abbreviation expansion could not keep
-(see [Abbreviation expansion patch](#abbreviation-expansion-patch)); the sidecar sends at most 8.
+warnings). Today there are two codes, one per kind of mark the abbreviation expansion could not keep
+(see [Abbreviation expansion patch](#abbreviation-expansion-patch)): `ez_dropped_at_abbreviation`
+for an E/Z mark on a double bond, and `atom_stereo_dropped_at_abbreviation` for a stereo mark on an
+atom (a chiral tag, or a wedge or hash that begins at the abbreviation). Each kind has its own code
+and its own message because the plugin host keeps one warning per code when it builds the review
+(`mergeRecognitionWarnings` in `plugin-host`): under a shared code the second kind would vanish when
+both were dropped. The sidecar sends at most 8.
 The warnings belong to the prediction the vote returns: each size's prediction records only the
 marks dropped while it was made, so a mark dropped at a size that lost the vote, or at another size
 that agreed with it, never reaches the result. The host treats the field as untrusted
@@ -397,8 +401,9 @@ collapse, and past 8 entries the last one says more were omitted. A malformed en
 `warnings` that is not a list, becomes one "could not be read" warning (`unreadable_warning`)
 rather than vanishing, since it may be the only sign that a mark was lost. `ocsr_recognize_image`
 passes them on as `warnings`; the app shows each in the proposal review and on the proposed patch
-as `recognition.<code>` (`stereo_dropped_at_abbreviation` as `recognition.stereo_dropped`), right
-after the size-agreement warning.
+as `recognition.<code>` (`ez_dropped_at_abbreviation` as `recognition.stereo_dropped.ez`,
+`atom_stereo_dropped_at_abbreviation` as `recognition.stereo_dropped.atom`), right after the
+size-agreement warning.
 
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
@@ -538,7 +543,8 @@ sidecar) with these changes, and is otherwise unchanged:
    inverted on an odd permutation.
 3. `ENDUPRIGHT`/`ENDDOWNRIGHT` on the bond to `*` is copied to the new bond, flipped when `*` was the
    bond's begin atom (the new bond begins at the neighbour). A wedge or hash is copied only when it
-   began at the neighbour; the chiral tag already holds what it meant. Double bonds at the
+   began at the neighbour; the chiral tag already holds what it meant. One that began at the `*`
+   atom is not copied, and is a fallback in item 4. Double bonds at the
    neighbour keep their stereo label, and stereo atoms that named `*` name the new atom. If a side
    of such a double bond has no directional bond left, RDKit's
    `SetDoubleBondNeighborDirections` rebuilds the directions from the stereo atoms, because
@@ -549,7 +555,8 @@ sidecar) with these changes, and is otherwise unchanged:
    upstream handles it, every other mark is still carried, the sidecar logs one stderr line
    ending `handled as upstream MolScribe does` that names the case, and, where the mark is lost,
    the reviewer is told: the mark is recorded for the prediction being made, and the result line
-   for the prediction the vote returns carries a `stereo_dropped_at_abbreviation` warning (see
+   for the prediction the vote returns carries an `ez_dropped_at_abbreviation` or
+   `atom_stereo_dropped_at_abbreviation` warning (see
    **Result warnings** under the protocol), which the proposal review shows. The cases:
    - a double bond next to `*` labelled E/Z without stereo atoms keeps that label as it is, so
      `MolToSmiles` writes no E/Z for it. Upstream's `_verify_chirality` leaves exactly this when a
@@ -560,7 +567,11 @@ sidecar) with these changes, and is otherwise unchanged:
      upstream adds it (bond directions beside it are still carried as in item 3). When both ends
      of the new bond keep a directional single bond, `MolToSmiles` still reads the E/Z from them
      and nothing is lost, so only the log line is written; otherwise the E/Z is lost and recorded;
-   - a chiral tag other than tetrahedral at a neighbour, which upstream leaves as it was.
+   - a chiral tag other than tetrahedral at a neighbour, which upstream leaves as it was;
+   - a wedge or hash bond that begins at the `*` atom: it marks stereo at the abbreviation, which
+     the expanded group's attachment atom does not get, so it is not carried and the atom-stereo
+     mark is recorded. Upstream's `_verify_chirality` re-adds wedges only from the stereocentres it
+     finds, so this rarely reaches the expansion from a drawing.
 
    Two internal checks (a stereocentre whose neighbours changed, a double bond whose stereo atoms
    are no longer its neighbours) fall back the same way, and are recorded too. An E/Z label left
@@ -579,7 +590,8 @@ atoms, the fallbacks in item 4 (`FALLBACK_CASES`: an E/Z label without stereo at
 group, alone and next to an E/Z that is carried (with its directions kept, and cleared so they
 must be rebuilt, the case that crashes RDKit without the guard in item 3), such a label away
 from the group during a rebuild, an E/Z label on the bond to the group with its bond directions and
-without them, a square-planar neighbour; each must log exactly the expected fallback line and
+without them, a square-planar neighbour; and the wedge cases in the check itself: a wedge or a
+hash that begins at a CH label, and a wedge from a stereocentre to Me that is carried; each must log exactly the expected fallback line and
 record exactly the expected dropped-mark kinds, and every other case must record none), and
 drawings passed through upstream's own
 `_convert_graph_to_smiles` (wedges to F or O with Me at each neighbour position, E/Z alkenes,

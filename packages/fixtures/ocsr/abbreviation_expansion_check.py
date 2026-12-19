@@ -8,7 +8,8 @@
 registered and `molscribe/chemistry.py` is loaded from the source with importlib.
 
 The check installs the sidecar's patch into that module exactly as the sidecar does, then runs
-`EXPANSION_CASES` from the sidecar (SMILES in, canonical isomeric SMILES compared) and the graph
+`EXPANSION_CASES` from the sidecar (SMILES in, canonical isomeric SMILES compared), the wedge
+cases below (a molecule with a wedge or hash bond set by hand, expanded directly), and the graph
 cases below, which go through upstream's own `_convert_graph_to_smiles` (the function the model's
 output passes through): a drawing with an abbreviation must give the same canonical SMILES as the
 same drawing with the abbreviation written out as atoms, never an invalid reading or an empty
@@ -150,6 +151,69 @@ def graph_cases():
     return cases
 
 
+# Wedge or hash bonds that reach the expansion as drawn, each (name, SMILES parsed unsanitized,
+# aliases for its dummy atoms in order, wedges [(begin atom, end atom, "wedge" | "hash")], expected
+# SMILES, fallback words, dropped kinds), with `fallback` and `dropped` as for the graph cases.
+# Upstream's _verify_chirality re-adds wedges only from stereocentres it finds, so a wedge that
+# begins at an abbreviation rarely reaches the expansion through the graph; set by hand, it must be
+# logged once and recorded as a dropped atom-stereo mark, since the expanded group's attachment atom
+# does not get it.
+WEDGE_CASES = (
+    ("wedge: from CH to F (CHFClBr drawn with a CH label): mark not carried, warned",
+     "*(F)(Cl)Br", ("CH",), [(0, 1, "wedge")], "FC(Cl)Br", "begins at abbreviation 'CH'", ("atom",)),
+    ("hash: from CH to F: mark not carried, warned",
+     "*(F)(Cl)Br", ("CH",), [(0, 1, "hash")], "FC(Cl)Br", "begins at abbreviation 'CH'", ("atom",)),
+    ("wedge: from the stereocentre to Me: carried, nothing logged or recorded",
+     "[C@@H](*)(F)Cl", ("Me",), [(0, 1, "wedge")], "[C@@H](C)(F)Cl", None, ()),
+)
+
+
+def run_wedge_cases(chemistry, report, sidecar):
+    import contextlib
+    import io
+
+    from rdkit import Chem
+
+    failures = 0
+    expand = chemistry._expand_functional_group
+    dropped_stereo = getattr(expand, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
+    directions = {"wedge": Chem.BondDir.BEGINWEDGE, "hash": Chem.BondDir.BEGINDASH}
+    for name, smiles, aliases, wedges, expected, fallback, want_dropped in WEDGE_CASES:
+        try:
+            mol = Chem.RWMol(Chem.MolFromSmiles(smiles, sanitize=False))
+            dummies = [atom for atom in mol.GetAtoms() if atom.GetSymbol() == "*"]
+            for atom, alias in zip(dummies, aliases):
+                Chem.SetAtomAlias(atom, alias)
+            for begin, end, kind in wedges:
+                bond = mol.GetBondBetweenAtoms(begin, end)
+                if bond.GetBeginAtomIdx() != begin:
+                    raise ValueError("bond {}-{} does not begin at {}".format(begin, end, begin))
+                bond.SetBondDir(directions[kind])
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured), dropped_stereo.collect() as dropped:
+                got, _ = expand(mol, {})
+            fallback_lines = [line for line in captured.getvalue().splitlines() if sidecar.FALLBACK_MARKER in line]
+            want_lines = 0 if fallback is None else 1
+            got_key = Chem.CanonSmiles(got)
+            want_key = Chem.CanonSmiles(expected)
+            ok = (got_key == want_key and len(fallback_lines) == want_lines
+                  and all(fallback in line for line in fallback_lines)
+                  and sorted(dropped) == sorted(want_dropped))
+            if ok:
+                detail = got_key + ("" if fallback is None else " (logged: {})".format(fallback))
+                detail += "" if not dropped else " (warns: {})".format(", ".join(dropped))
+            else:
+                detail = ("{} (expected {}); fallback lines {!r}, expected {} holding {!r}; dropped marks "
+                          "{!r}, expected {!r}").format(got_key, want_key, fallback_lines, want_lines, fallback,
+                                                        dropped, list(want_dropped))
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            ok = False
+            detail = "raised {!r}".format(problem)
+        failures += 0 if ok else 1
+        report("{}  {}: {}".format("PASS" if ok else "FAIL", name, detail))
+    return failures
+
+
 def run_graph_cases(chemistry, report, sidecar):
     import contextlib
     import io
@@ -226,6 +290,7 @@ def main():
         return 1
 
     failures = molscribe_sidecar.run_expansion_cases(chemistry, print)
+    failures += run_wedge_cases(chemistry, print, molscribe_sidecar)
     failures += run_graph_cases(chemistry, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))

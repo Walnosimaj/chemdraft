@@ -111,9 +111,6 @@ pub struct RecognitionEngine {
     pub model_sha256: &'static str,
 }
 
-// One value per recognition, built once and serialized straight to the webview: boxing the
-// recognized variant to shrink the others would buy nothing.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize)]
 #[serde(
     tag = "status",
@@ -132,7 +129,8 @@ pub enum RecognitionResponse {
         /// What the reviewer must be told about this reading (validated sidecar warnings, such as
         /// a stereo mark dropped at an abbreviation). Empty when there is nothing to say.
         warnings: Vec<RecognitionWarning>,
-        engine: RecognitionEngine,
+        /// Boxed to keep the enum small (`clippy::large_enum_variant`); serializes as the value.
+        engine: Box<RecognitionEngine>,
     },
     NotInstalled,
     Failed {
@@ -668,11 +666,11 @@ fn run_recognition(
             agreement: payload.agreement,
             elapsed_ms: payload.elapsed_ms,
             warnings: payload.warnings,
-            engine: RecognitionEngine {
+            engine: Box::new(RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
                 model_sha256: launch.model.sha256,
-            },
+            }),
         },
         Err(ProcessError::InvalidImage(message)) => {
             failed(RecognitionErrorCode::InvalidImage, message)
@@ -1943,14 +1941,14 @@ mod tests {
             },
             elapsed_ms: 12,
             warnings: vec![RecognitionWarning {
-                code: "stereo_dropped_at_abbreviation".to_string(),
+                code: "ez_dropped_at_abbreviation".to_string(),
                 message: "An E/Z mark could not be kept.".to_string(),
             }],
-            engine: RecognitionEngine {
+            engine: Box::new(RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
                 model_sha256: pins::MODEL.sha256,
-            },
+            }),
         };
         let value = serde_json::to_value(response).expect("serialize response");
         assert_eq!(value["status"], "recognized");
@@ -1962,7 +1960,7 @@ mod tests {
         assert_eq!(value["confidence"], serde_json::Value::Null);
         assert_eq!(
             value["warnings"],
-            serde_json::json!([{"code": "stereo_dropped_at_abbreviation", "message": "An E/Z mark could not be kept."}])
+            serde_json::json!([{"code": "ez_dropped_at_abbreviation", "message": "An E/Z mark could not be kept."}])
         );
         assert_eq!(value["engine"]["name"], "MolScribe");
         assert_eq!(

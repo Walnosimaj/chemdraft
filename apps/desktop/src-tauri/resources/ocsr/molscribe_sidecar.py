@@ -25,7 +25,8 @@ removed and drops stereo at the atom an abbreviation such as Me, CHO or CO2Me is
 --selftest runs the expansion cases too when molscribe.chemistry imports (the engine venv). A stereo
 mark the corrected copy still cannot carry is recorded for the prediction being made, and the
 result line for the prediction the vote returns lists it under the optional "warnings" field:
-[{"code": "stereo_dropped_at_abbreviation", "message": ...}], at most MAX_RESULT_WARNINGS entries.
+[{"code": ..., "message": ...}], one code per kind of mark (DROPPED_STEREO_WARNINGS:
+"ez_dropped_at_abbreviation", "atom_stereo_dropped_at_abbreviation"), at most MAX_RESULT_WARNINGS.
 "warnings" was added within protocol 2 and is omitted when there is nothing to say.
 
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
@@ -62,12 +63,15 @@ MAX_RESULT_WARNINGS = 8
 # Where a prediction dict carries the dropped-mark kinds recorded while it was made (see
 # DroppedStereoMarks). Not a MolScribe key; map_prediction turns it into the result's "warnings".
 DROPPED_STEREO_KEY = "chemdraftDroppedStereo"
-STEREO_DROPPED_CODE = "stereo_dropped_at_abbreviation"
-# One warning per kind of mark the abbreviation expansion could not carry.
-DROPPED_STEREO_MESSAGES = {
-    "double_bond": "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; "
-                   "check the double-bond geometry.",
-    "atom": "A stereo mark on an atom next to an abbreviation could not be kept; check the stereochemistry.",
+# One warning per kind of mark the abbreviation expansion could not carry: kind -> (code, message).
+# Each kind has its own code, because the review keeps one warning per code.
+DROPPED_STEREO_WARNINGS = {
+    "double_bond": ("ez_dropped_at_abbreviation",
+                    "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; "
+                    "check the double-bond geometry."),
+    "atom": ("atom_stereo_dropped_at_abbreviation",
+             "A stereo mark (wedge, hash or chirality) on or next to an abbreviation could not be kept; "
+             "check the stereochemistry."),
 }
 
 ALL_RUNS_INVALID_MESSAGE = (
@@ -353,8 +357,8 @@ def map_warnings(prediction):
     """The result's "warnings": one {code, message} per kind of stereo mark dropped while this
     prediction was made, in a fixed order, at most MAX_RESULT_WARNINGS."""
     kinds = prediction.get(DROPPED_STEREO_KEY) or ()
-    warnings = [{"code": STEREO_DROPPED_CODE, "message": message}
-                for kind, message in DROPPED_STEREO_MESSAGES.items() if kind in kinds]
+    warnings = [{"code": code, "message": message}
+                for kind, (code, message) in DROPPED_STEREO_WARNINGS.items() if kind in kinds]
     return warnings[:MAX_RESULT_WARNINGS]
 
 
@@ -471,9 +475,10 @@ def serve(recognize, stream):
 # and stereo are read before any bond is removed; tetrahedral parity and double-bond stereo are
 # carried to the new bond. Only a bond order upstream cannot map either (its BOND_TYPES lookup
 # raises KeyError) fails the reading. Stereo that cannot be carried is handled exactly as upstream
-# handles it (a double bond's E/Z label is not carried, a non-tetrahedral tag is left as it was)
-# and one stderr line names the case; every other carried mark is kept. Each mark that is lost is
-# recorded (DroppedStereoMarks) and reaches the review as a warning on the returned prediction.
+# handles it (a double bond's E/Z label is not carried, a non-tetrahedral tag is left as it was, a
+# wedge that begins at the abbreviation is not copied) and one stderr line names the case; every
+# other carried mark is kept. Each mark that is lost is recorded (DroppedStereoMarks) and reaches
+# the review as a warning on the returned prediction, one code per kind of mark.
 # Double-bond directions are rebuilt only around E/Z labels that still have stereo atoms (RDKit
 # crashes on the others).
 #
@@ -514,7 +519,7 @@ class DroppedStereoMarks:
         self._current = None
 
     def record(self, kind):
-        if kind not in DROPPED_STEREO_MESSAGES:
+        if kind not in DROPPED_STEREO_WARNINGS:
             raise ValueError("unknown dropped stereo kind {!r}".format(kind))
         if self._current is not None and kind not in self._current:
             self._current.append(kind)
@@ -601,8 +606,10 @@ def make_expand_functional_group(chemistry, dropped_stereo=None):
             # reverses the direction.
             return flipped_end_dir[direction] if dummy_was_begin else direction
         if direction in (bond_dir.BEGINWEDGE, bond_dir.BEGINDASH):
-            # A wedge keeps its meaning only if it still starts at the same atom. The chiral tags
-            # were already assigned from the wedges and are carried below, so nothing is lost.
+            # A wedge keeps its meaning only if it still starts at the same atom. One starting at
+            # the neighbour: its chiral tag was already assigned from the wedges and is carried
+            # below, so nothing is lost. One starting at the abbreviation is not carried; the
+            # caller records that mark as dropped.
             return None if dummy_was_begin else direction
         if direction == bond_dir.NONE:
             return None
@@ -672,6 +679,10 @@ def make_expand_functional_group(chemistry, dropped_stereo=None):
                 if int(order) not in bond_types:
                     raise ExpansionError("bond {}-{} to abbreviation {!r} has order {}, which cannot be "
                                          "expanded".format(neighbour, i, symbol, order))
+                if bond.GetBondDir() in (bond_dir.BEGINWEDGE, bond_dir.BEGINDASH) and bond.GetBeginAtomIdx() == i:
+                    # The wedge marks stereo at the abbreviation, which the new group does not get.
+                    upstream_fallback("wedge or hash bond {}-{} begins at abbreviation {!r}; the mark is not "
+                                      "carried".format(i, neighbour, symbol), "atom")
                 unlabelled = bond.GetStereo() in carried_stereo
                 if unlabelled:
                     # Upstream adds the new double bond without a stereo label. Bond directions
@@ -1168,6 +1179,11 @@ def _selftest_expansion():
     return True
 
 
+def _selftest_warning(kind):
+    code, message = DROPPED_STEREO_WARNINGS[kind]
+    return {"code": code, "message": message}
+
+
 def _selftest_dropped_stereo():
     """The per-prediction record of dropped stereo marks and its mapping (no RDKit needed)."""
     marks = DroppedStereoMarks()
@@ -1196,8 +1212,11 @@ def _selftest_dropped_stereo():
     assert wrapped(()) == {"smiles": "C"}  # nothing carried over from the previous prediction
     # One warning per kind, in a fixed order, whatever order and repeats were recorded.
     warnings = map_warnings({DROPPED_STEREO_KEY: ["atom", "double_bond", "atom"]})
-    assert warnings == [{"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["double_bond"]},
-                        {"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["atom"]}], warnings
+    assert warnings == [_selftest_warning("double_bond"), _selftest_warning("atom")], warnings
+    # Each kind has its own code: the review keeps only the first warning with a given code.
+    assert len({warning["code"] for warning in warnings}) == len(DROPPED_STEREO_WARNINGS), warnings
+    assert [warning["code"] for warning in warnings] == ["ez_dropped_at_abbreviation",
+                                                         "atom_stereo_dropped_at_abbreviation"], warnings
     assert len(warnings) <= MAX_RESULT_WARNINGS
     assert map_warnings({}) == [] and map_warnings({DROPPED_STEREO_KEY: []}) == []
 
@@ -1335,6 +1354,10 @@ def selftest():
             assert sorted(ran) == first, ran
             # r10 the same image, nothing dropped: no warnings left over from r9.
             ask("r10", good, {})
+            # r11 both kinds dropped in the returned prediction (800 px, the most confident CO):
+            # two warnings with distinct codes, E/Z first.
+            ran = ask("r11", good, {800: ("CO", 0.99, "atom", "double_bond")})
+            assert sorted(ran) == first, ran
 
             size_answers.clear()
             default_answer[:] = ["CO", 0.93]
@@ -1358,12 +1381,16 @@ def selftest():
     assert len(warned) == 1 and warned[0]["type"] == "result", warned
     assert warned[0]["molfile"] == "fixture-1000" and warned[0]["agreement"]["agreeing"] == 4, warned
     assert warned[0]["warnings"] == [
-        {"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["double_bond"]}], warned
+        _selftest_warning("double_bond")], warned
     clean = [message for message in captured if message.get("id") == "r10"]
     assert len(clean) == 1 and clean[0]["type"] == "result" and "warnings" not in clean[0], clean
-    plain = [message for message in captured if message.get("id") != "r9"]
+    both = [message for message in captured if message.get("id") == "r11"]
+    assert len(both) == 1 and both[0]["type"] == "result" and both[0]["molfile"] == "fixture-800", both
+    assert both[0]["warnings"] == [_selftest_warning("double_bond"), _selftest_warning("atom")], both
+    warned += both
+    plain = [message for message in captured if message.get("id") not in ("r9", "r11")]
     assert all("warnings" not in message for message in plain), plain
-    captured = [message for message in captured if message.get("id") not in ("r9", "r10")]
+    captured = [message for message in captured if message.get("id") not in ("r9", "r10", "r11")]
     assert len(captured) == 9, captured  # nothing after shutdown
     stopped = captured[0]
     assert stopped["type"] == "result" and stopped["id"] == "r1", stopped

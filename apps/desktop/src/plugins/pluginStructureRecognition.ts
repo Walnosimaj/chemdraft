@@ -189,9 +189,12 @@ export async function preparePluginStructureRecognition(
   };
 }
 
-/** The engine code each warning is shown under; any other code is kept under `recognition.`. */
+/** The engine code each warning is shown under; any other code is kept under `recognition.`. Each kind
+ * of dropped stereo mark keeps its own code: the plugin host shows one warning per code, so a shared
+ * code would hide the second kind when both were dropped. */
 const ENGINE_WARNING_CODES: Readonly<Record<string, string>> = {
-  stereo_dropped_at_abbreviation: "recognition.stereo_dropped"
+  ez_dropped_at_abbreviation: "recognition.stereo_dropped.ez",
+  atom_stereo_dropped_at_abbreviation: "recognition.stereo_dropped.atom"
 };
 
 const UNREADABLE_ENGINE_WARNING: RecognitionWarning = {

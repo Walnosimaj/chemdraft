@@ -95,7 +95,8 @@ export interface StructureRecognitionAgreement {
 
 /** Mirrors Rust `RecognitionWarning`: something about the returned reading the reviewer must be told,
  * such as a stereo mark the engine could not keep while expanding an abbreviation
- * (`stereo_dropped_at_abbreviation`). The host has validated and capped these; `code` is snake_case. */
+ * (`ez_dropped_at_abbreviation`, `atom_stereo_dropped_at_abbreviation`). The host has validated and
+ * capped these; `code` is snake_case. */
 export interface StructureRecognitionEngineWarning {
   code: string;
   message: string;

@@ -108,14 +108,18 @@ These expectations have not yet been measured against a real installed engine; r
 It loads `molscribe/chemistry.py` from the source tree without running `molscribe/__init__.py`
 (which imports torch), installs the sidecar's patch as the sidecar does, and prints one line per
 case: the sidecar's `EXPANSION_CASES`, `STEREO_ATOM_CASES` and `FALLBACK_CASES` (SMILES in,
-canonical SMILES compared), then drawings passed through upstream's own `_convert_graph_to_smiles`,
+canonical SMILES compared), then the check's own wedge cases (a wedge or hash bond set by hand and
+expanded directly: one beginning at a CH label must be logged and recorded as a dropped atom-stereo
+mark, one from a stereocentre to Me is carried), then drawings passed through upstream's own
+`_convert_graph_to_smiles`,
 where a drawing with an abbreviation must give a valid reading with a molfile and the same SMILES
 as the same drawing written out in atoms. The fallback cases and the drawings with a wedge to an E
 alkene carbon beside Me or CHO cover stereo the patch cannot carry: the reading must stay valid,
 that mark must be handled as upstream handles it, and exactly one stderr line ending `handled as
 upstream MolScribe does` must name it (any other case must log none). Each case also checks the
-dropped-mark kinds recorded for the result's `warnings` (a lost E/Z or atom stereo mark next to an
-abbreviation; an E/Z the bond directions still carry records nothing, and any other case must
+dropped-mark kinds recorded for the result's `warnings` (a lost E/Z or atom stereo mark on or next
+to an abbreviation, each kind under its own warning code; an E/Z the bond directions still carry
+records nothing, and any other case must
 record none). It exits non-zero on any
 failure. `--unpatched` runs upstream's function instead, to show what the patch fixes. The
 sidecar's `--selftest` runs the SMILES and fallback cases too wherever `molscribe.chemistry` imports.

@@ -1,5 +1,6 @@
 import type { MoleculeObject } from "@chemdraft/chem-core";
-import { PluginRecognitionResultSchema } from "@chemdraft/plugin-api";
+import { PluginRecognitionResultSchema, type PluginCommandContext, type PluginProvidedImage } from "@chemdraft/plugin-api";
+import { PluginHost } from "@chemdraft/plugin-host";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPhase4Document } from "../documentWorkflow";
@@ -183,8 +184,13 @@ describe("preparePluginStructureRecognition", () => {
 
   describe("warnings from the recognition engine", () => {
     const stereoDropped = {
-      code: "stereo_dropped_at_abbreviation",
+      code: "ez_dropped_at_abbreviation",
       message: "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; check the double-bond geometry."
+    };
+    const atomStereoDropped = {
+      code: "atom_stereo_dropped_at_abbreviation",
+      message:
+        "A stereo mark (wedge, hash or chirality) on or next to an abbreviation could not be kept; check the stereochemistry."
     };
 
     it("shows a stereo mark dropped at an abbreviation in the review and in the proposed patch, after the agreement warning", async () => {
@@ -206,11 +212,11 @@ describe("preparePluginStructureRecognition", () => {
       const codes = prepared.result.warnings.map((warning) => warning.code);
       expect(codes).toEqual([
         "recognition.scale-disagreement",
-        "recognition.stereo_dropped",
+        "recognition.stereo_dropped.ez",
         "recognition.missing_confidence",
         "validation.stereo"
       ]);
-      expect(prepared.result.warnings[1]).toEqual({ code: "recognition.stereo_dropped", message: stereoDropped.message });
+      expect(prepared.result.warnings[1]).toEqual({ code: "recognition.stereo_dropped.ez", message: stereoDropped.message });
       expect(prepared.result.proposedPatch?.warnings).toEqual(prepared.result.warnings);
       const { hostReview: _hostReview, ...pluginFacing } = prepared;
       expect(PluginRecognitionResultSchema.safeParse(pluginFacing).success).toBe(true);
@@ -225,7 +231,7 @@ describe("preparePluginStructureRecognition", () => {
         validate
       );
       if (prepared.status !== "recognized") throw new Error("expected recognized result");
-      expect(prepared.result.warnings).toEqual([{ code: "recognition.stereo_dropped", message: stereoDropped.message }]);
+      expect(prepared.result.warnings).toEqual([{ code: "recognition.stereo_dropped.ez", message: stereoDropped.message }]);
       expect(prepared.result.proposedPatch?.warnings).toEqual(prepared.result.warnings);
     });
 
@@ -247,21 +253,78 @@ describe("preparePluginStructureRecognition", () => {
         recognitionEngineWarnings([
           stereoDropped,
           stereoDropped,
-          { code: "stereo_dropped_at_abbreviation", message: "A stereo mark on an atom next to an abbreviation could not be kept." },
+          { code: "ez_dropped_at_abbreviation", message: "Another E/Z message." },
+          atomStereoDropped,
           { code: "warnings_truncated", message: "More warnings were omitted." },
           { code: "", message: "No code." },
           { code: "no_message", message: "  " },
           null as unknown as { code: string; message: string }
         ])
       ).toEqual([
-        { code: "recognition.stereo_dropped", message: stereoDropped.message },
-        { code: "recognition.stereo_dropped", message: "A stereo mark on an atom next to an abbreviation could not be kept." },
+        { code: "recognition.stereo_dropped.ez", message: stereoDropped.message },
+        { code: "recognition.stereo_dropped.ez", message: "Another E/Z message." },
+        { code: "recognition.stereo_dropped.atom", message: atomStereoDropped.message },
         { code: "recognition.warnings_truncated", message: "More warnings were omitted." },
         {
           code: "recognition.unreadable_warning",
           message: "The recognition engine sent a warning that could not be read; check the structure."
         }
       ]);
+    });
+
+    // The plugin host keeps one warning per code when it builds the review (mergeRecognitionWarnings in
+    // plugin-host), so the two kinds of dropped mark must reach it under different codes.
+    it("shows an E/Z mark and an atom stereo mark dropped together, through the real plugin host's review", async () => {
+      const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+      const document = createPhase4Document();
+      const prepared = await preparePluginStructureRecognition(
+        { ...outcome, warnings: [stereoDropped, atomStereoDropped] },
+        image,
+        document,
+        validate
+      );
+      if (prepared.status !== "recognized") throw new Error("expected recognized result");
+      const both = [
+        { code: "recognition.stereo_dropped.ez", message: stereoDropped.message },
+        { code: "recognition.stereo_dropped.atom", message: atomStereoDropped.message }
+      ];
+      expect(prepared.result.warnings).toEqual(both);
+
+      const hostImage: PluginProvidedImage = { ...image };
+      const host = new PluginHost({
+        now: () => "2026-12-19T00:00:00.000Z",
+        createId: () => "fixed",
+        requestImage: async () => ({ status: "provided", image: hostImage }),
+        recognizeStructure: async () => prepared
+      });
+      host.registerPlugin(
+        {
+          id: "org.test.recognizer",
+          name: "Recognizer",
+          version: "0.0.1",
+          apiVersion: "^0.1.6",
+          entry: "dist/plugin.js",
+          permissions: ["image.read", "ml.inference", "model.load", "native.execute", "document.proposePatch"],
+          contributes: { commands: [{ id: "plugin.recognizer.run", title: "Recognize" }] }
+        },
+        {
+          commandHandlers: {
+            "plugin.recognizer.run": async (context: PluginCommandContext) => {
+              const acquired = await context.images!.requestImage({ title: "Choose image" });
+              if (acquired.status !== "provided") throw new Error("fixture image missing");
+              const recognized = await context.recognition!.recognizeStructure(acquired.image);
+              if (recognized.status !== "recognized") throw new Error("fixture recognition missing");
+              expect(recognized.result.warnings).toEqual(both);
+              await context.documents.proposePatch(recognized.result.proposedPatch!);
+            }
+          }
+        }
+      );
+
+      await host.invokeCommand("plugin.recognizer.run");
+
+      const [queued] = host.listProposedPatches("pending");
+      expect(queued!.proposal.warnings).toEqual(both);
     });
   });
 
