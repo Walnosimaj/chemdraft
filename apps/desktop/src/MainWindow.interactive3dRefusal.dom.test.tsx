@@ -12,7 +12,8 @@
 // stays as it was. The later blocks drive that with an opt-in conformer worker; the tests above keep the real one.
 // Every other refusal on that path names Interactive 3D too (a conformer the engine could not generate, an
 // unknown-order bond), and a molecule past V2000's 999 atoms or bonds is declined by both views up front, before
-// any conformer request, with the V2000 limit in the words Spin 3D used before the engine molfile could go V3000.
+// any conformer request, with the V2000 limit in the words Spin 3D used before the engine molfile could go V3000 (Interactive 3D
+// says it in plain words, without the file-format name).
 import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
 import { admitParsedDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
@@ -551,9 +552,11 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
   });
   const SIZE_LIMIT = "V2000 supports at most 999 atoms and 999 bonds (got 1000 atoms, 999 bonds).";
 
-  it.each(["macos", "windows"] as const)("declines a 1000-atom molecule in Interactive 3D, naming the view and the limit, before any conformer request (%s)", async platform => {
+  it.each(["macos", "windows"] as const)("declines a 1000-atom molecule in Interactive 3D, naming the view and the limit in plain words, before any conformer request (%s)", async platform => {
     conformerWorker.active = true;
-    await expectRefused(largeChain(), "structure.openInteractive3d", `Interactive 3D unavailable: ${SIZE_LIMIT}`, 0, platform);
+    await expectRefused(largeChain(), "structure.openInteractive3d", "Interactive 3D unavailable: Interactive 3D handles at most 999 atoms and 999 bonds (this structure has 1000 atoms and 999 bonds).",
+      0, platform);
+    expect(status()).not.toContain("V2000");
   });
 
   it.each(["macos", "windows"] as const)("declines a 1000-atom molecule in Spin 3D as before 5d193436: '3D spin unavailable: V2000 supports at most …' (%s)", async platform => {

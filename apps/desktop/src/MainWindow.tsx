@@ -1676,6 +1676,17 @@ function createShellCommandMap(commands: readonly CommandSpec[]): ReadonlyMap<st
 const SPIN_PREFETCH_MAX_ATOMS = 200;
 
 /**
+ * Interactive 3D's status for a molecule past the 999 atoms or bonds the 3D engine molfile holds, in plain
+ * words (no file-format name). `reason` is `engine3dMoleculeSizeLimitReason`'s text, whose "(got N atoms, M
+ * bonds)" counts it carries over; Spin 3D keeps that text as it is.
+ */
+function interactive3dSizeLimitStatus(reason: string): string {
+  const counts = /\(got (\d+) atoms, (\d+) bonds\)/.exec(reason);
+  return "Interactive 3D unavailable: Interactive 3D handles at most 999 atoms and 999 bonds" +
+    (counts ? ` (this structure has ${counts[1]} atoms and ${counts[2]} bonds).` : ".");
+}
+
+/**
  * The molfile Spin 3D sends the conformer engine, written by the speculative prefetch and the
  * explicit request alike: the worker caches conformers by molfile text, so the two must agree
  * character for character or the prefetch never hits.
@@ -6602,7 +6613,7 @@ export function MainWindow({
     if (tooLarge) {
       traceInfo("spin.too-large", { atomCount: molecule.atoms.length, message: tooLarge });
       commandSpan.complete({ message: "too large" });
-      setStatus(`${unavailable}: ${tooLarge}`);
+      setStatus(interactive ? interactive3dSizeLimitStatus(tooLarge) : `${unavailable}: ${tooLarge}`);
       return;
     }
 
@@ -7522,7 +7533,7 @@ export function MainWindow({
     // Same limit as Spin 3D, whose conformer it opens on: the engine molfile is V2000.
     const tooLarge = engine3dMoleculeSizeLimitReason(object);
     if (tooLarge) {
-      setStatus(`Interactive 3D unavailable: ${tooLarge}`);
+      setStatus(interactive3dSizeLimitStatus(tooLarge));
       return;
     }
 

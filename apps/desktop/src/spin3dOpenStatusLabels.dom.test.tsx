@@ -21,6 +21,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import type { Generate3DConformerResult } from "@chemdraft/chemistry-adapter";
 import { Engine3DProtocolVersion, type Engine3DCreateSessionRequest, type Engine3DRequest } from "@chemdraft/engine3d-api";
+import { Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { ensureRdkit, rdkitConformerGenerator, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -309,7 +310,7 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
    * wrote exactly the prefetch's molfile (so the worker's molfile-keyed cache hits) with one atom per drawn atom.
    * Returns the opening status, then flattens and returns the flattened molecule.
    */
-  async function openAndFlatten(document: ChemDraftDocument) {
+  async function openAndFlatten(document: ChemDraftDocument, expectFlatten = true) {
     const molecule = moleculeOf(document);
     await mount(document);
     await vi.waitFor(() => expect(conformer.prefetched).toHaveLength(1), { timeout: 3_000 });
@@ -333,6 +334,7 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
         bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 20, clientY: 20
       }), { pointerId: { value: 1 }, isPrimary: { value: true }, pointerType: { value: "mouse" } }));
     });
+    if (!expectFlatten) return { opened, request, flattened: moleculeOf(snapshot()) };
     expect(status()).toContain("Flattened");
     expect(status()).not.toMatch(/refus|couldn't|can't/i);
     expect(overlay()).toBeNull();
@@ -527,17 +529,20 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
     expect(requests).toHaveLength(0);
   });
 
-  // A typed NH3 on a dative bond fits on the canvas (a dative bond counts 0 there), but V2000 writes the bond as
-  // single, so spelled it would be N with valence 4, which RDKit refuses: the worker would then re-embed on
-  // OpenChemLib without a word. It goes as the dummy atom instead, named, and RDKit embeds it.
+  // A typed NH3 on a dative bond fits on the canvas (a dative bond counts 0 there), but the stereo reference
+  // (spin3dStereo.ts, as at 98408b80) still reads the drawing as V2000, which writes the bond as single: N with
+  // valence 4, which RDKit refuses. That guard is not widened here. What is pinned is that the refusal is loud:
+  // with no stereo in the drawing Spin 3D opens (the engine side sends the dummy atom, named, and RDKit embeds
+  // it), the flatten then says "Cannot flatten this view: RDKit couldn't verify the drawing's stereochemistry.",
+  // leaves the drawing exactly as it was, and never stores a changed structure.
   it.each([
     // RDKit's own dative SMILES: NH3 donating to the carbon or the boron, each keeping its hydrogens.
     ["a carbon", ethaneDativeNh3, ["*", "C", "C"], "CC<-N"],
     ["boron (no metal)", methylboraneDativeNh3, ["C", "B", "*"], "CB<-N"]
-  ] as const)("Spin 3D on a typed NH3 with a dative bond to %s: sent as the dummy, named, embedded by RDKit; flatten keeps the chemistry", async (_partner, build, symbols, smiles) => {
+  ] as const)("Spin 3D on a typed NH3 with a dative bond to %s: opens on the dummy, named, embedded by RDKit; the flatten is refused aloud and the drawing unchanged", async (_partner, build, symbols, smiles) => {
     const { document } = build();
     const before = moleculeOf(document);
-    const { opened, request, flattened } = await openAndFlatten(document);
+    const { opened, request, flattened } = await openAndFlatten(document, false);
     expect(molfileSymbols(request.molfile)).toEqual(symbols);
     expect(opened).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
       "3D engine's molfile writes its dative bond as single; written as a dummy atom (*)");
@@ -549,8 +554,63 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
     const embedded = await rdkitConformerGenerator.generate3DConformer({ molfile: request.molfile, originalAtomCount: before.atoms.length }, { seed: 42, optimize: "none" });
     expect(embedded.embed.status).toBe("ok");
     expect(embedded.engine.name).toBe("rdkit-wasm");
+    // Loud refusal, never a silent fallback: the status says so, the view stays open, the document is untouched.
+    expect(status()).toBe("Cannot flatten this view: RDKit couldn't verify the drawing's stereochemistry.");
+    expect(overlay()).toBeTruthy();
+    expect(flattened).toEqual(before);
     await expectSameChemistry(before, flattened, smiles);
-    expect(flattened.bonds.map(bond => bond.display?.bondStyle)).toEqual(before.bonds.map(bond => bond.display?.bondStyle));
+  });
+
+  // The same with a stereo double bond in the drawing, so the stereo reference is built at open: the refusal is
+  // then at open, named for the view, with the drawing unchanged. Typed NH3 as the donor (the dashed bond runs
+  // from the NH3) and as the acceptor (it runs to the NH3), each beside CH3-CH=CH-CH3 drawn by the bond tool.
+  it.each([
+    ["donor", true],
+    ["acceptor", false]
+  ] as const)("Spin 3D with a C=C and a typed NH3 as the dative %s: refused at open, aloud, the drawing unchanged", async (_role, donor) => {
+    let drawn = firstBond("double");
+    const methyl = growFrom(drawn, "atom_001");
+    drawn = methyl.document;
+    const methyl2 = growFrom(drawn, "atom_002");
+    drawn = methyl2.document;
+    const hook = growFrom(drawn, methyl.atomId);
+    drawn = dash(hook.document, methyl.atomId, hook.atomId);
+    const dashedBond = moleculeOf(drawn).bonds.find(bond => bond.display?.bondStyle === "dashed")!;
+    // The dashed bond runs from the donor to the acceptor: from the NH3 to the carbon, or from the carbon to the NH3.
+    const [fromAtomId, toAtomId] = donor ? [hook.atomId, methyl.atomId] : [methyl.atomId, hook.atomId];
+    drawn = { ...drawn, pages: drawn.pages.map(page => ({ ...page, objects: page.objects.map(object => object.type !== "molecule" ? object :
+      { ...object, bonds: object.bonds.map(bond => bond.id === dashedBond.id ? { ...bond, fromAtomId, toAtomId } : bond) }) })) } as ChemDraftDocument;
+    drawn = selectDocumentObject(typeLabel(drawn, hook.atomId, "NH3"), moleculeOf(drawn).id);
+    const before = moleculeOf(drawn);
+    const dative = before.bonds.find(bond => bond.display?.bondStyle === "dashed")!;
+    expect(donor ? dative.fromAtomId : dative.toAtomId).toBe(hook.atomId);
+    expect(before.bonds.filter(bond => bond.order === "double")).toHaveLength(1);
+    // The reference's own reading is the one RDKit refuses (V2000: the NH3's valence is 4).
+    const rdkit = await ensureRdkit();
+    expect(() => new Spin3dStereoReference(rdkit, before)).toThrow("RDKit couldn't verify the drawing's stereochemistry.");
+
+    await mount(drawn);
+    await vi.waitFor(() => expect(conformer.prefetched).toHaveLength(1), { timeout: 3_000 });
+    await command("structure.spin3d");
+    await vi.waitFor(() => expect(status()).toContain("Spin 3D couldn't verify stereochemistry: RDKit couldn't verify the drawing's stereochemistry."),
+      { timeout: 10_000 });
+    expect(overlay()).toBeNull();
+    expect(conformer.requested).toHaveLength(0);
+    expect(moleculeOf(snapshot())).toEqual(before);
+    const after = moleculeOf(snapshot());
+    expect(after.atoms.map(atom => [atom.id, atom.element])).toEqual(before.atoms.map(atom => [atom.id, atom.element]));
+    expect(after.bonds.map(bond => [bond.id, bond.order, bond.display?.bondStyle, bond.fromAtomId, bond.toAtomId]))
+      .toEqual(before.bonds.map(bond => [bond.id, bond.order, bond.display?.bondStyle, bond.fromAtomId, bond.toAtomId]));
+    if (donor) {
+      // RDKit's own dative SMILES for H3N->CH2-CH=CH-CH3: the drawn (Z) alkene and the donor arrow, before and after.
+      expect(await liveCanonical(before)).toBe("C/C=C\\C<-N");
+      expect(await liveCanonical(after)).toBe("C/C=C\\C<-N");
+    } else {
+      // The acceptor's analysis reading writes VAL=4 on the N (a dative bond into it counts there), which RDKit
+      // refuses too: no canonical SMILES exists to compare, which is why the open stops rather than guess.
+      expect(rdkit.get_mol(analysisFacingStructure(before).structure)).toBeNull();
+      expect(analysisFacingStructure(after).structure).toBe(analysisFacingStructure(before).structure);
+    }
   });
 
   it("an overfilled typed NH3 goes to both views as the dummy atom with an honest warning, never 'RDKit unavailable'", async () => {
