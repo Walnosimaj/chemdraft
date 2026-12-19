@@ -1,0 +1,32 @@
+{
+ "description": "MolScribe's output for two whole-page PNG exports from ChemDraft at 2x (1632 x 2112 px, white page), recognized by the real engine on Windows at commit 5de263d3: skeletal toluene with no label, and the same ring with its methyl relabelled Me. inkBox is the box of non-white pixels on the exported page, [left, top, right, bottom] inclusive (toluene 134 x 80 px, Me 165 x 80 px); the drawn ring is regular (sides 42.4-44.4 px). Atoms are MolScribe's symbols and positions as fractions of the white-cropped box it predicts in (x right, y down), bonds are before abbreviation expansion, smiles is what was returned. Used by abbreviation_expansion_check.py.",
+ "imagePx": [1632, 2112],
+ "figures": {
+  "toluene": {
+   "inkBox": [742, 418, 875, 497], "smiles": "Cc1ccccc1",
+   "bonds": [[0, 1, "single"], [1, 2, "single"], [1, 6, "double"], [2, 3, "double"], [3, 4, "single"], [4, 5, "double"], [5, 6, "single"]],
+   "atoms": [
+    ["C", 0.07874015748031496, 0.49606299212598426],
+    ["C", 0.3543307086614173, 0.49606299212598426],
+    ["C", 0.4881889763779528, 0.14173228346456693],
+    ["C", 0.7637795275590551, 0.14173228346456693],
+    ["C", 0.8976377952755905, 0.49606299212598426],
+    ["C", 0.7637795275590551, 0.8503937007874016],
+    ["C", 0.4881889763779528, 0.8503937007874016]
+   ]
+  },
+  "me": {
+   "inkBox": [711, 418, 875, 497], "smiles": "Cc1ccccc1",
+   "bonds": [[0, 1, "single"], [0, 2, "single"], [0, 6, "double"], [2, 3, "double"], [3, 4, "single"], [4, 5, "double"], [5, 6, "single"]],
+   "atoms": [
+    ["C", 0.4645669291338583, 0.5039370078740157],
+    ["[Me]", 0.23622047244094488, 0.5039370078740157],
+    ["C", 0.5669291338582677, 0.18110236220472442],
+    ["C", 0.7874015748031497, 0.18110236220472442],
+    ["C", 0.8976377952755905, 0.5039370078740157],
+    ["C", 0.7874015748031497, 0.8267716535433071],
+    ["C", 0.5669291338582677, 0.8267716535433071]
+   ]
+  }
+ }
+}

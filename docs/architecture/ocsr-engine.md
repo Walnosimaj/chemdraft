@@ -607,34 +607,49 @@ sidecar) with these changes, and is otherwise unchanged:
    is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
-#### Stretched coordinates (anisotropy correction)
+#### The crop's aspect ratio
 
-MolScribe's predicted atom positions can be stretched along one axis. On four real figures of toluene
-(456 × 408 px, the methyl relabelled Me, Ph, OMe and Boc; `packages/fixtures/ocsr/toluene-relabelled-macbook.json`)
-its y fractions came out about 1.8 times too large relative to x, so the ring's horizontal bonds were
-2.6-2.9 units and its diagonal ones 4.6-4.7 in the molfile, and every such ring looked squashed. This
-is MolScribe's own coordinate prediction: the sidecar's resizing keeps the aspect ratio, and upstream
-scales x by the image's width / height before writing the molfile.
+MolScribe predicts atom positions as fractions of a crop of the image, but its own conversion scales
+them with the shape of the whole image. The call path, at the pinned commit: the sidecar hands
+`MolScribe.predict_image` the RGB array of the flattened, resized image; `predict_image` calls
+`predict_images([image])`, which
 
-So, for every reading with bonds (with or without abbreviations), the wrapper around
-`_convert_graph_to_smiles` (`coordinate_correction`, `anisotropy_scale`) measures the drawing as
-upstream scales it and looks for one factor for the y coordinates that makes the bond lengths most
-even, by their coefficient of variation (standard deviation / mean). Bonds to a label (an
-abbreviation or R group, whose position is its text's centre) are not measured. The factor is
-searched in 0.4 to 2.5 (241 steps evenly spaced in log scale, then a golden-section refinement) and
-applied only when it clearly helps: the spread before is at least 0.10, the spread after is at most
-0.05 and at most half the spread before, there are at least three bonds, and the best factor is not
-at either end of the range (that would mean the lengths are uneven for some reason other than a
-stretch). On the four figures the spread falls from about 0.2 to under 0.01 (factors 0.51 to 0.59).
+1. feeds the model `self.transform(image=image)`, where `self.transform` is
+   `get_transforms(input_size, augment=False)` (`molscribe/dataset.py`): `CropWhite(pad=5)`
+   (`molscribe/augment.py`: crop to the box of pixels that are not `(255, 255, 255)`, then add 5 px
+   of white on every side), then a resize of that crop to a square. The predicted x and y are
+   fractions of the crop's width and height;
+2. calls `convert_graph_to_smiles(..., images=input_images, num_workers=self.num_workers)` with the
+   arrays it was given, before any transform. With `num_workers` 1 (MolScribe's default; the sidecar
+   keeps it) each reading reaches `_convert_graph_to_smiles(coords, symbols, edges, image)` in the
+   sidecar's process, which does `height, width, _ = image.shape; ratio = width / height` and
+   multiplies x by that ratio: the whole image's, not the crop's.
 
-A positive scaling of one axis keeps every atom on the same side of every bond, so it cannot change
-wedge-based tetrahedral stereo or E/Z geometry. It is still verified: the drawing is converted as
-given and corrected, and the corrected reading is used only when it is valid, reads as the same
-canonical SMILES, and its molfile reads as the same molecule (for an expanded reading, item 3 below
-already checks that); otherwise the reading as given is returned and one stderr line says why. A
-drawing that is not corrected is converted once, as before. Only the molfile's coordinates change:
-its atom and bond blocks are otherwise upstream's, and the result's `atoms` keep MolScribe's own
-fractions. The corrected positions are also the label positions the expanded molfile works from.
+So a drawing came back stretched or crushed whenever its ink box had another shape than the image.
+On four 456 × 408 px figures of toluene (the methyl relabelled Me, Ph, OMe and Boc;
+`packages/fixtures/ocsr/toluene-relabelled-macbook.json`), whose ink is about 326 × 161 px, the
+ring's diagonal bonds came out 1.6 to 1.8 times its horizontal ones; on two 1632 × 2112 px
+whole-page Windows exports (`toluene-wholepage-windows.json`, ink 134 × 80 and 165 × 80 px) the same
+ring came out crushed in x, 1.7 to 2.0 times longer one way than the other. Every drawn ring was
+regular.
+
+The sidecar's wrapper around `_convert_graph_to_smiles` (`make_convert_graph_to_smiles`) computes
+CropWhite's box on the same array, exactly as `CropWhite.update_params` does (`crop_white_box`: the
+same comparison with `(255, 255, 255)`, the same loops; the whole image when nothing is ink), adds
+the 5 px pad on each side (`cropped_shape`: `(bottom - top + 10, right - left + 10, 3)`), and hands
+upstream a stand-in (`CroppedShape`) whose `.shape` is the crop's, so upstream's own ratio is the
+crop's. Nothing else changes: the coordinates are MolScribe's, every reading is converted once, and
+the result's `atoms` keep MolScribe's own fractions (of the crop). The array is the resized one the
+model saw, so the pad counts in its pixels. When the box cannot be computed (an array CropWhite
+could not read either), upstream gets the image as it is, MolScribe's own behaviour, and the first
+such failure is logged.
+
+On the rebuilt readings (`abbreviation_expansion_check.py`), the rings come out with every bond
+within 0.1 to 5.2% of the ring's mean (longest over shortest 1.00 to 1.09) at the sizes the sidecar
+recognizes them at, where the whole image's ratio gave 1.58 to 1.96. What remains is MolScribe's
+own prediction, which sits on a grid of 128 steps per side of the crop (2-4% of a bond here). The
+Windows page with the Me label, given whole at 1632 × 2112 (which the sidecar never does: a page
+that size is always resized to 760-1240 px first), gives 7.6%.
 
 #### The expanded molfile
 
@@ -647,16 +662,16 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
    properties survive `CombineMols` and `RemoveAtom`, so no index arithmetic is needed; the tags are
    cleared before the expanded molecule is returned. It records the molecule before expansion (with
    the 2D conformer `_verify_chirality` built from the drawing) and the expanded one.
-2. The wrapper around `_convert_graph_to_smiles` calls upstream's function unchanged (on the
-   corrected coordinates too when the anisotropy correction applies, above), then, if an expansion
+2. The wrapper around `_convert_graph_to_smiles` calls upstream's function unchanged (with the
+   crop's shape, above), then, if an expansion
    was recorded during that call and the reading is valid, writes the expanded molfile:
    - every atom MolScribe placed keeps exactly its coordinates (the same coordinate columns upstream
-     writes, after the anisotropy correction when it applied);
+     writes with the crop's ratio);
    - each group's first atom stands one drawing bond length (the median of the bonds between drawn
      atoms, not to a label) from the atom the label was bonded to, along the direction towards the
      label (`_first_atom_position`). A label's position is its text's centre, which is rarely a bond
-     length out: on the MacBook figures it was 2.55 (OMe) and 2.82 (Boc) from the ring against a
-     4.6 bond, a stub. Staying on that ray keeps the first atom on the drawing's side of the bond,
+     length out: on the MacBook figures at commit 5de263d3 it was 2.55 (OMe) and 2.82 (Boc) from
+     the ring against a 4.6 bond, a stub. Staying on that ray keeps the first atom on the drawing's side of the bond,
      so any E/Z read from it is the drawing's. A label bonded to anything but exactly one drawn atom
      keeps the label's position;
    - only the group's other atoms are placed, by RDKit's 2D depiction (`Compute2DCoords` with every
@@ -666,7 +681,7 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
      molfile. At commit 5de263d3 the group bonds on the MacBook figures were 4.6 units, long beside the
      ring's 2.6-2.9 horizontal bonds; nothing in this placement made them long: the median they
      were scaled to came from the stretched ring (four of six bonds were the 4.6-4.7 diagonals),
-     which the anisotropy correction now removes;
+     which the crop's ratio now removes;
    - the placed atoms, each group's first atom and its bond to the drawing included, are then checked
      (`placement_problems`), in multiples of that median bond length: each added atom at least 0.5
      from every other atom and from every bond it is not part of; every drawn atom as far from each added bond, unless it is bonded to one of that bond's
@@ -700,9 +715,8 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
    stderr line (`no molfile agrees with the expanded reading`) says why.
 
 A reading with nothing expanded (no abbreviation, or only R-group labels, which are not expanded:
-`RGROUP_SYMBOLS`, such as the brevetoxin fixture's `R`) returns MolScribe's molfile, unchanged unless
-the anisotropy correction applies (then only its coordinates differ; a well-proportioned drawing's
-molfile is returned byte for byte). An
+`RGROUP_SYMBOLS`, such as the brevetoxin fixture's `R`) returns MolScribe's molfile, written with
+the crop's ratio (byte for byte what upstream writes when given the crop's shape). An
 R group beside an expanded label stays a labelled `*` in the expanded molfile, as in the SMILES.
 The bytes of an expanded molfile can differ between RDKit versions (the Kekulé pattern, the order of
 a group's atoms, where they are placed); its molecule does not.
@@ -753,17 +767,33 @@ group beside an expanded OMe each return a V2000 molfile that RDKit reads as exa
 SMILES, with no `*` atom left for an expanded label, every drawn atom on the line upstream wrote for it
 and each group's first atom one drawing bond length from its label's drawn neighbour, towards the
 label, and with the added atoms placed clear (no crowded warning); two drawings without
-abbreviations and an R group alone (all well proportioned, so not corrected) return upstream's
-molfile byte for byte; and a molfile that disagrees with its SMILES makes the reading invalid with
-one log line. Its MacBook cases rebuild the four real-engine toluene readings from
-`toluene-relabelled-macbook.json` (MolScribe's fractions, symbols and pre-expansion bonds, with its
-own 456 × 408 image ratio) through the wrapped function: each must give the recorded SMILES and a
-molfile that reads as it, be corrected (drawn atoms keep x and have y scaled by one factor), have
-every bond, ring and group, 0.8-1.25 times the median with no atom on another atom or bond and no
-crossing (or carry the crowded warning; none does: all bonds are 0.99-1.01 times the median), and
-record the `abbreviation_expanded` warning naming its label. Toluene with a plain methyl drawn on the
-same stretched coordinates must be corrected with only the coordinates changed, and drawn well
-proportioned must keep MolScribe's molfile byte for byte. Its layout cases measure the placement checks from the molfile
+abbreviations and an R group alone return upstream's molfile byte for byte (upstream called with
+the shape of MolScribe's crop, as the sidecar calls it); and a molfile that disagrees with its
+SMILES makes the reading invalid with one log line. Its crop cases load `molscribe/augment.py` from
+the same source (against small stand-ins for albumentations and cv2, which the engine venvs do not
+have; `CropWhite.update_params`, the code that chooses the box, runs as written) and require the
+sidecar's `crop_white_box` and `cropped_shape` to equal CropWhite's box and output shape on about
+two hundred small arrays (all white, single pixels at corners and edges, one channel off white,
+random ink); they also check that the source still crops with `CropWhite(pad=5)` and converts the
+images it was given. Its Windows cases rebuild the two whole-page readings from
+`toluene-wholepage-windows.json` on a 1632 × 2112 white page whose non-white pixels fill exactly the
+recorded ink box, as exported and resized by the sidecar to each first-pass size; its MacBook cases
+rebuild the four readings from `toluene-relabelled-macbook.json` on a 456 × 408 white image with ink
+in columns 34-359 and rows 124-284 (the Me label's left edge to the ring's right vertex, the ring's
+top to its bottom; one box for all four figures, which differ only in the label), as the PNG and at
+the sizes the sidecar recognizes it at, plus toluene with a plain methyl on the same coordinates.
+Through the wrapped function each must give the recorded SMILES and a molfile that reads as it, with
+the drawn atoms on the lines upstream writes given the crop's shape, and even ring bonds: every
+ring bond within one coordinate step at each end of the ring's mean (MolScribe's grid is 128 steps
+per side of the crop), where upstream's whole-image conversion of the same reading is 1.58-1.96
+times longer one way than the other. Whether each is within 5% of the mean is printed: all are but
+the MacBook MeO figure (5.0-5.2%, with the Me figure's box) and the Windows Me page given whole
+(7.6%). An expanded reading must also have every bond, ring and group, 0.8-1.25 times the median
+with no atom on another atom or bond and no crossing (or carry the crowded warning; none does: all
+bonds are 0.93-1.02 times the median), and record the `abbreviation_expanded` warning naming its
+label. Toluene drawn regular on a 1200 × 300 and a 300 × 1200 image, its positions given as
+fractions of CropWhite's crop, keeps a regular ring; and an exception while computing the crop box
+gives MolScribe's own reading, logged once, with the crop used again on the next call. Its layout cases measure the placement checks from the molfile
 alone (`layout_problems`, independent of the sidecar's code): a sweep puts every abbreviation in
 MolScribe's `ABBREVIATIONS` (75 names) on five host drawings: on a benzene ring, at the end of a
 chain, drawn close to the ring (0.4 bond lengths out), in a bay between ortho groups, and inside the
@@ -774,19 +804,19 @@ inside the ring must always fall back to the warning (`SEM` is not expanded, as 
 parse its SMILES, and `Me` adds no atom). A constructed case forces RDKit's placement onto a drawn
 atom (a turned placement must be taken, with no warning) and then every placement out of reach (the
 crowded fallback, with every seed tried); and `COCH3`, `NHCOCH3`, `OCOCH3` and `N3` on a ring must
-each make the reading invalid. On 2026-12-19 all 85 cases passed with RDKit 2023.9.6, 2025.9.3
-and 2026.3.6; with `--unpatched` (which skips the molfile and layout cases), upstream's own function
-failed 53 of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
+each make the reading invalid. On 2026-12-19 all 126 cases passed with RDKit 2023.9.6, 2025.9.3
+and 2026.3.6; with `--unpatched` (which skips the molfile, crop and layout cases), upstream's own
+function failed 53 of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
 sidecar wrote this way (cinnamaldehyde with CHO, methyl mandelate with CO2Me) through the review and
 the desktop's accept path (real plugin host, `previewAcceptedPluginProposal`,
 `refreshPluginPatchChemistry`) and checks that they insert with chemistry equal to the SMILES, and
 that MolScribe's own molfile, with the CHO label still a `*`, is refused with the message seen in
 the app; it also checks that `abbreviation_expanded` reaches the review, the proposed patch and the
 plugin host's queued proposal as `recognition.abbreviation_expanded`. The sidecar's `--selftest`
-runs the SMILES and fallback cases in the engine venv, the anisotropy search and the wrapper's
-accept/refuse decision on a stand-in benzene (a stretched ring corrected, a regular one converted
-once and returned as it is, an image ratio that already accounts for the stretch, a corrected
-reading with another SMILES refused), the first-atom rule, and the warning's wording, and with
+runs the SMILES and fallback cases in the engine venv, `crop_white_box` on small arrays, the
+wrapper handing a stand-in upstream the crop's shape (a regular benzene in a crop's fractions comes
+back regular; without an image nothing is given; an array the crop cannot read is passed as it is,
+logged once), the first-atom rule, and the warning's wording, and with
 its fake model checks that a dropped mark reaches the result only from the size the vote returns
 (not from a losing size, nor from another agreeing one) and that the next request starts clean. The real-engine fixtures
 `cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the
@@ -795,7 +825,10 @@ whole path with a real model (`pnpm test:ocsr-real`).
 **When the MolScribe pin moves**, check this again before shipping: diff upstream's
 `_expand_functional_group` and its helpers against the copy in the sidecar, check that
 `_convert_graph_to_smiles` still writes its molfile from the conformer-bearing molecule it hands to the
-expansion (and whether it now writes an expanded one itself), run the check above
+expansion (and whether it now writes an expanded one itself), check that the inference transform
+still begins with `CropWhite(pad=5)` and that `_convert_graph_to_smiles` still scales x by the shape
+of the image it is given (if upstream converts with the crop's shape itself, drop the stand-in), run
+the check above
 against the new source on the RDKit versions of both requirement profiles, and run
 `pnpm test:ocsr-real`. If upstream has fixed the bug, drop the patch instead of carrying it.
 

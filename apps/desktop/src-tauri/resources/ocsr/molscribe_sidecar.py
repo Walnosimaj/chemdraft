@@ -36,20 +36,19 @@ out, the app no longer sees a '*' atom and would otherwise not say an abbreviati
 
 MolScribe writes its molfile before it expands abbreviations, so each label stays a '*' atom that
 the app imports as an R placeholder it cannot insert. The sidecar also wraps
-molscribe.chemistry._convert_graph_to_smiles (make_convert_graph_to_smiles). First, MolScribe's
-coordinates can be stretched along one axis (y about 1.8 times x on a real figure); when the bond
-lengths are clearly uneven and one y scale factor in 0.4-2.5 makes them clearly even
-(coordinate_correction: spread from at least 0.10 to at most 0.05 and half), the drawing is converted
-corrected too, and the corrected reading is used only if it reads as the same SMILES and its molfile
-as the same molecule. Then, when an abbreviation was expanded, the result's "molfile" is one of the
-expanded molecule (expanded_molfile), drawn atoms at their exact (corrected) coordinates, checked to
-read as exactly the returned SMILES; if it cannot be, that reading counts as invalid in the vote.
+molscribe.chemistry._convert_graph_to_smiles (make_convert_graph_to_smiles). First, MolScribe
+predicts atom positions as fractions of the white-cropped image (CropWhite, 5 px pad) but upstream
+converts them with the whole image's width / height, which stretched or crushed drawings; the wrapper
+hands upstream the crop's shape instead (crop_white_box, computed as CropWhite computes it), so the
+ratio is the crop's. Then, when an abbreviation was expanded, the result's "molfile" is one of the
+expanded molecule (expanded_molfile), drawn atoms at their exact coordinates, checked to read as
+exactly the returned SMILES; if it cannot be, that reading counts as invalid in the vote.
 Each group's first atom stands one drawing bond length from the atom its label was bonded to,
 towards the label; the other added atoms are placed clear of the drawing (no atom closer than half a
 bond length, no crossing bond, bond lengths 0.8-1.25 of the drawing's median, the first atom's bond
 included), trying turned and mirrored placements; when none passes, the reading is kept with the
-crowded warning. Other readings keep MolScribe's molfile, unchanged unless the anisotropy correction
-applies (then only its coordinates differ). The result's "atoms" keep MolScribe's own fractions.
+crowded warning. Other readings keep MolScribe's molfile, written with the crop's ratio. The result's
+"atoms" keep MolScribe's own fractions (of the crop).
 
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
 is pointed at stderr, so a stray print() from MolScribe, torch or a C extension
@@ -713,120 +712,82 @@ PLACEMENT_SEEDS = (1, 7, 13, 29, 42, 101)
 LAYOUT_CROWDED_KIND = "layout_crowded"
 
 
-# MolScribe's predicted coordinates can be stretched along one axis: on a 456 x 408 figure of toluene
-# its y fractions came out about 1.8 times too large relative to x (its own prediction; the sidecar's
-# resizing keeps the aspect ratio), so the ring's diagonal bonds were 4.6-4.7 units and its
-# horizontal ones 2.6-2.9. Before a reading is converted, the y coordinates are scaled by the factor
-# in ANISOTROPY_SCALE_RANGE that makes the bond lengths most even (least coefficient of variation:
-# standard deviation over mean) - only when the drawing's bonds are clearly uneven, at least
-# ANISOTROPY_MIN_SPREAD_BEFORE, and the scaling makes them clearly even, at most
-# ANISOTROPY_MAX_SPREAD_AFTER and at most half the spread before, and only when the best factor is
-# inside the range, not at its ends. Bonds to an abbreviation or R-group label are not measured (a
-# label's position is its text's centre). A positive scaling of one axis keeps every atom on the
-# same side of every bond, so it cannot change wedge-based tetrahedral stereo or E/Z geometry; the
-# corrected reading is used only when it reads as the same SMILES as the uncorrected one and its
-# molfile reads as the same molecule (make_convert_graph_to_smiles); otherwise MolScribe's own
-# reading is kept unchanged.
-ANISOTROPY_SCALE_RANGE = (0.4, 2.5)
-ANISOTROPY_GRID_STEPS = 240  # factors tried, evenly spaced in log scale, before a golden-section refinement
-ANISOTROPY_MIN_SPREAD_BEFORE = 0.10
-ANISOTROPY_MAX_SPREAD_AFTER = 0.05
-ANISOTROPY_MIN_BONDS = 3
+# MolScribe's coordinates are fractions of a crop of the image, but upstream converts them with the
+# shape of the whole image. Call path, at the pinned commit: the sidecar's predict_once hands
+# MolScribe.predict_image the RGB array of the flattened, resized image (numpy.asarray of a Pillow
+# RGB image: uint8, height x width x 3); predict_image -> predict_images([image]), which (1) feeds
+# the model self.transform(image=image)['image'], where self.transform = get_transforms(input_size,
+# augment=False) (molscribe/dataset.py) = CropWhite(pad=5) (molscribe/augment.py: crop to the box of
+# pixels that are not (255, 255, 255), then pad 5 px of white on every side), then a resize of that
+# crop to a square, so the predicted x and y are fractions of the crop's width and height; and (2)
+# calls convert_graph_to_smiles(..., images=input_images, num_workers=self.num_workers) with the
+# same arrays it was given, as they were before any transform (the transform builds new arrays and
+# never changes the input's shape). num_workers is 1 (MolScribe's default; main() does not change
+# it), so each reading reaches _convert_graph_to_smiles(coords, symbols, edges, image) in this
+# process, through the module global the sidecar wraps. There, `height, width, _ = image.shape; ratio = width / height`, and x is
+# multiplied by the ratio of the WHOLE image, not of the crop: on a tight 456 x 408 figure whose ink
+# is about 326 x 161 px the ring's diagonal bonds came back 1.6 to 1.8 times its horizontal ones
+# (stretched in y), and on a whole-page 1632 x 2112 export with a 134 x 80 px drawing the ring came
+# back crushed in x. The wrapper therefore hands upstream a stand-in (CroppedShape) whose .shape is
+# the crop's, computed exactly as CropWhite computes it on the same array (crop_white_box: same
+# comparison, same loops, CROP_WHITE_PAD pixels added on each side), so upstream's own ratio is the
+# crop's. The array is the resized one the model saw, so the 5 px pad counts in its pixels. The
+# coordinates themselves, and everything else upstream does, are unchanged. When the box cannot be
+# computed (an array CropWhite could not read either), upstream gets the image as it is - MolScribe's
+# own behaviour - and the first such failure is logged.
+CROP_WHITE_VALUE = (255, 255, 255)  # CropWhite's default `value`
+CROP_WHITE_PAD = 5  # get_transforms: CropWhite(pad=5)
 
 
-def bond_length_spread(points, bonds, y_scale=1.0):
-    """The coefficient of variation (population standard deviation / mean) of the lengths of `bonds`
-    [(i, j)] between `points` [(x, y)] with every y multiplied by `y_scale`; None without a length."""
-    lengths = [((points[i][0] - points[j][0]) ** 2 + ((points[i][1] - points[j][1]) * y_scale) ** 2) ** 0.5
-               for i, j in bonds]
-    if not lengths:
-        return None
-    mean = sum(lengths) / len(lengths)
-    if mean <= 1e-12:
-        return None
-    return (sum((length - mean) ** 2 for length in lengths) / len(lengths)) ** 0.5 / mean
+def crop_white_box(image, value=CROP_WHITE_VALUE):
+    """(top, bottom, left, right) of the box MolScribe's CropWhite.update_params keeps for `image`
+    (an RGB array, height x width x channels): rows top..bottom-1 and columns left..right-1, found
+    with the same comparison and the same loops; the whole image when every pixel equals `value`
+    (CropWhite then leaves its crop parameters at 0). Raises as CropWhite would on an array that is
+    not height x width x channels."""
+    import numpy
+
+    img = numpy.asarray(image)
+    height, width, _ = img.shape
+    x = (img != value).sum(axis=2)
+    if x.sum() == 0:
+        return 0, height, 0, width
+    row_sum = x.sum(axis=1)
+    top = 0
+    while row_sum[top] == 0 and top + 1 < height:
+        top += 1
+    bottom = height
+    while row_sum[bottom - 1] == 0 and bottom - 1 > top:
+        bottom -= 1
+    col_sum = x.sum(axis=0)
+    left = 0
+    while col_sum[left] == 0 and left + 1 < width:
+        left += 1
+    right = width
+    while col_sum[right - 1] == 0 and right - 1 > left:
+        right -= 1
+    return top, bottom, left, right
 
 
-def anisotropy_scale(points, bonds):
-    """(y factor, spread before, spread after) when scaling y by the factor clearly evens the bond
-    lengths (see ANISOTROPY_SCALE_RANGE), else None. `points` are [(x, y)] in one unit on both axes."""
-    import math
+def cropped_shape(image, pad=CROP_WHITE_PAD):
+    """The shape of CropWhite(pad=`pad`)'s output for `image`: the crop_white_box crop with `pad`
+    pixels added on each side, (bottom - top + 2 pad, right - left + 2 pad, channels)."""
+    import numpy
 
-    bonds = [(i, j) for i, j in bonds if i != j]
-    if len(bonds) < ANISOTROPY_MIN_BONDS:
-        return None
-    before = bond_length_spread(points, bonds)
-    if before is None or before < ANISOTROPY_MIN_SPREAD_BEFORE:
-        return None
-    low, high = (math.log(bound) for bound in ANISOTROPY_SCALE_RANGE)
-    grid = [math.exp(low + (high - low) * k / ANISOTROPY_GRID_STEPS) for k in range(ANISOTROPY_GRID_STEPS + 1)]
-    spreads = [bond_length_spread(points, bonds, factor) for factor in grid]
-    if any(spread is None for spread in spreads):
-        return None
-    best = min(range(len(grid)), key=lambda k: spreads[k])
-    if best in (0, len(grid) - 1):
-        return None  # the most even lengths lie at or beyond the range: not a plain stretch
-    # Golden-section search between the best factor's neighbours on the grid.
-    a, b = math.log(grid[best - 1]), math.log(grid[best + 1])
-    ratio = (5 ** 0.5 - 1) / 2
-    for _ in range(40):
-        c, d = b - ratio * (b - a), a + ratio * (b - a)
-        if bond_length_spread(points, bonds, math.exp(c)) <= bond_length_spread(points, bonds, math.exp(d)):
-            b = d
-        else:
-            a = c
-    factor = math.exp((a + b) / 2)
-    after = bond_length_spread(points, bonds, factor)
-    if after > spreads[best]:
-        factor, after = grid[best], spreads[best]
-    if after > ANISOTROPY_MAX_SPREAD_AFTER or after > before / 2:
-        return None
-    return factor, before, after
+    shape = numpy.asarray(image).shape
+    top, bottom, left, right = crop_white_box(image)
+    return (bottom - top + 2 * pad, right - left + 2 * pad) + tuple(shape[2:])
 
 
-def drawn_bonds(symbols, edges, is_label):
-    """[(i, j)] for every bond in MolScribe's edge matrix (codes 1-6) between two atoms that are not
-    labels (`is_label(symbol)`)."""
-    count = len(symbols)
-    return [(i, j) for i in range(count) for j in range(i + 1, count)
-            if edges[i][j] in (1, 2, 3, 4, 5, 6) and not is_label(symbols[i]) and not is_label(symbols[j])]
+class CroppedShape:
+    """Stands in for the image in a call to upstream's _convert_graph_to_smiles, which reads only the
+    image's `.shape` (for its width / height ratio): the shape of the crop MolScribe predicted in."""
 
+    def __init__(self, shape):
+        self.shape = tuple(int(size) for size in shape)
 
-def label_predicate(label_names=()):
-    """`is_label(symbol)`: True for a symbol MolScribe's _convert_graph_to_smiles makes a '*' atom - a
-    name in `label_names` (its RGROUP_SYMBOLS and ABBREVIATIONS), brackets stripped, or anything
-    RDKit cannot read as one atom."""
-    names = frozenset(label_names)
-
-    def is_label(symbol):
-        from rdkit import Chem
-
-        symbol = str(symbol)
-        bare = symbol[1:-1] if symbol.startswith("[") and symbol.endswith("]") else symbol
-        if bare in names:
-            return True
-        try:
-            return Chem.AtomFromSmiles(symbol) is None
-        except Exception:  # noqa: BLE001 - unreadable: upstream makes it a '*' atom
-            return True
-
-    return is_label
-
-
-def coordinate_correction(coords, symbols, edges, image, is_label):
-    """(corrected coords, factor, spread before, spread after) for one conversion's input, or None when
-    the coordinates are left as they are. The spread is measured as upstream scales the coordinates
-    (x by the image's width / height when an image is given), and only y is scaled."""
-    if not isinstance(coords, (list, tuple)) or not len(coords) == len(symbols) == len(edges):
-        return None
-    shape = getattr(image, "shape", None)
-    ratio = shape[1] / shape[0] if shape is not None else 1.0
-    points = [(float(x) * ratio, float(y)) for x, y in coords]
-    found = anisotropy_scale(points, drawn_bonds(symbols, edges, is_label))
-    if found is None:
-        return None
-    factor, before, after = found
-    return [[x, y * factor] for x, y in coords], factor, before, after
+    def __repr__(self):
+        return "CroppedShape({})".format(self.shape)
 
 
 def _distance(p, q):
@@ -1066,7 +1027,7 @@ def expanded_molfile(before, expanded, smiles, on_crowded=None):
     """A V2000 molfile of the expanded molecule that describes exactly `smiles`, or MolfileError.
 
     `before` is the molecule `_convert_graph_to_smiles` wrote its own molfile from (it holds the 2D
-    conformer MolScribe built from the drawing, anisotropy-corrected when that applied, with a '*'
+    conformer MolScribe built from the drawing, in the crop's proportions, with a '*'
     atom per abbreviation); `expanded` is the patched expansion's result, its atoms carrying
     SOURCE_ATOM_PROP / REPLACED_ATOM_PROP. Every atom MolScribe placed keeps exactly its coordinates.
     Each group's first atom stands one drawing bond length (the median of the bonds between drawn
@@ -1173,17 +1134,16 @@ def expanded_labels(before, expanded):
     return labels
 
 
-def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=None, label_names=()):
-    """Wrap `molscribe.chemistry._convert_graph_to_smiles`: correct stretched coordinates, and return an
-    expanded molfile for a reading with an expanded abbreviation.
+def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=None):
+    """Wrap `molscribe.chemistry._convert_graph_to_smiles`: convert with the ratio of the crop MolScribe
+    predicted in, and return an expanded molfile for a reading with an expanded abbreviation.
 
-    Coordinates: when MolScribe's coordinates are stretched along one axis (coordinate_correction,
-    ANISOTROPY_SCALE_RANGE; bonds to labels in `label_names`, MolScribe's RGROUP_SYMBOLS and
-    ABBREVIATIONS, are not measured), the drawing is converted twice, as given and corrected, and
-    the corrected reading is returned only when it is valid, reads as the same canonical SMILES and
-    its molfile reads as the same molecule (for an expanded reading, expanded_molfile has already
-    checked that); otherwise the reading as given is returned and the reason logged. A reading whose
-    coordinates are not corrected is converted once, as before.
+    Ratio: upstream scales x by the width / height of the image it is given, the whole image, while
+    the coordinates are fractions of CropWhite's crop of it (see CROP_WHITE_PAD). Upstream is given
+    a CroppedShape of that crop (cropped_shape) instead of the image, so the drawing is converted
+    once, in its own proportions. When the crop cannot be computed, upstream gets the image as it
+    is (MolScribe's own behaviour) and the first such failure is logged. Without an image upstream
+    scales nothing, and nothing changes.
 
     Molfile: upstream writes the molfile before expanding abbreviations, so each abbreviation stays a
     '*' atom with an alias, which the app imports as an R placeholder that cannot be inserted. When
@@ -1191,13 +1151,13 @@ def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=No
     expanded_molfile and the labels are recorded for the abbreviation_expanded warning; if that
     fails, or its molecule is not the SMILES's, the reading is returned as upstream returns a failed
     one ('<invalid>', no molfile), so the size vote uses another size, and the reason is logged. A
-    reading with nothing expanded (no abbreviation, or only R-group labels) keeps upstream's molfile
-    (of the corrected coordinates when the correction applied). When the added atoms could only be
-    placed crowded, LAYOUT_CROWDED_KIND is recorded in `dropped_stereo` (a DroppedStereoMarks), so the
-    prediction carries that warning. Only the marks and labels of the reading returned are recorded.
+    reading with nothing expanded (no abbreviation, or only R-group labels) keeps upstream's molfile,
+    written with the crop's ratio. When the added atoms could only be placed crowded,
+    LAYOUT_CROWDED_KIND is recorded in `dropped_stereo` (a DroppedStereoMarks), so the prediction
+    carries that warning. Only the marks and labels of the reading returned are recorded.
     """
     notes = dropped_stereo if dropped_stereo is not None else DroppedStereoMarks()
-    is_label = label_predicate(label_names)
+    crop_failed = [False]  # the first failure to compute a crop box is logged, later ones are not
 
     def crowded():
         notes.record(LAYOUT_CROWDED_KIND)
@@ -1214,56 +1174,29 @@ def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=No
         notes.record_expanded(expanded_labels(before, expanded))
         return (result[0], molfile) + tuple(result[2:]), None
 
-    def attempt(coords, symbols, edges, image, debug):
-        with notes.collect() as marks:
-            with expanded_molecules.collect() as records:
-                raw = original(coords, symbols, edges, image, debug)
-            finished, problem = finish(raw, records)
-        return raw, finished, problem, marks, bool(records)
-
-    def correction(coords, symbols, edges, image):
-        try:
-            return coordinate_correction(coords, symbols, edges, image, is_label)
-        except Exception as problem:  # noqa: BLE001 - an input the correction cannot read is left as is
-            log("coordinate correction skipped: {!r}".format(problem))
+    def as_predicted(image):
+        """What upstream is given for `image`: the crop's CroppedShape, or the image itself."""
+        if image is None:
             return None
-
-    def why_not(raw, finished, problem, expanded, plain_raw, plain):
-        if not raw[-1]:
-            return "the corrected drawing is not a valid reading"
-        if rdkit_canonical_smiles(raw[0]) != rdkit_canonical_smiles(plain_raw[0]):
-            return "it reads as {} instead of {}".format(raw[0], plain_raw[0])
-        if problem is not None or not finished[-1]:
-            return "no expanded molfile ({})".format(problem)
-        if not expanded:
-            got, kept = _molfile_smiles(finished[1]), _molfile_smiles(plain[1])
-            if got is None or got != kept:
-                return "its molfile reads as {} instead of {}".format(got, kept)
-        return None
+        try:
+            return CroppedShape(cropped_shape(image))
+        except Exception as problem:  # noqa: BLE001 - an image the crop cannot read converts as upstream does
+            if not crop_failed[0]:
+                crop_failed[0] = True
+                log("crop box not computed ({!r}): converting with the whole image's ratio, as MolScribe "
+                    "does (logged once)".format(problem))
+            return image
 
     def convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
-        plain_raw, plain, plain_problem, plain_marks, _ = attempt(coords, symbols, edges, image, debug)
-        chosen, problem, marks = plain, plain_problem, plain_marks
-        corrected = correction(coords, symbols, edges, image) if plain_raw[-1] else None
-        if corrected is not None:
-            points, factor, spread_before, spread_after = corrected
-            try:
-                raw, finished, finished_problem, corrected_marks, expanded = attempt(
-                    points, symbols, edges, image, debug)
-                refused = why_not(raw, finished, finished_problem, expanded, plain_raw, plain)
-            except Exception as failure:  # noqa: BLE001 - the plain reading is already valid: keep it
-                log("coordinate correction failed, plain reading kept: {!r}".format(failure))
-            else:
-                if refused is None:
-                    chosen, problem, marks = finished, None, corrected_marks
-                else:
-                    log("coordinate correction (y x {:.3f}, bond length spread {:.3f} -> {:.3f}) not used: "
-                        "{}".format(factor, spread_before, spread_after, refused))
+        with notes.collect() as marks:
+            with expanded_molecules.collect() as records:
+                raw = original(coords, symbols, edges, as_predicted(image), debug)
+            result, problem = finish(raw, records)
         if problem is not None:
             log("abbreviation expansion: no molfile agrees with the expanded reading {!r} ({}); the reading "
-                "is counted as invalid".format(plain_raw[0], problem))
+                "is counted as invalid".format(raw[0], problem))
         notes.replay(marks)
-        return chosen
+        return result
 
     convert_graph_to_smiles.chemdraftPatched = True
     convert_graph_to_smiles.original = original
@@ -1566,8 +1499,9 @@ def make_expand_functional_group(chemistry, dropped_stereo=None, expanded_molecu
 
 def install_expansion_patch(chemistry):
     """Replace `chemistry._expand_functional_group` with the corrected copy, and wrap
-    `chemistry._convert_graph_to_smiles` so a reading with an expanded abbreviation returns a molfile
-    of the expanded molecule (make_convert_graph_to_smiles). Returns True when done.
+    `chemistry._convert_graph_to_smiles` so the drawing is converted with the ratio of the crop
+    MolScribe predicted in and a reading with an expanded abbreviation returns a molfile of the
+    expanded molecule (make_convert_graph_to_smiles). Returns True when done.
 
     MolScribe's `_convert_graph_to_smiles` looks the expansion up as a module global at call time,
     `convert_graph_to_smiles` does the same with `_convert_graph_to_smiles`, and `predict_image`
@@ -1583,13 +1517,13 @@ def install_expansion_patch(chemistry):
     if getattr(chemistry._expand_functional_group, "chemdraftPatched", False):
         return True
     expand = make_expand_functional_group(chemistry)
-    label_names = set(getattr(chemistry, "RGROUP_SYMBOLS", ())) | set(getattr(chemistry, "ABBREVIATIONS", {}))
     chemistry._convert_graph_to_smiles = make_convert_graph_to_smiles(
-        chemistry._convert_graph_to_smiles, expand.expanded_molecules, expand.dropped_stereo, label_names)
+        chemistry._convert_graph_to_smiles, expand.expanded_molecules, expand.dropped_stereo)
     chemistry._expand_functional_group = expand
     log("abbreviation expansion patch active: molscribe.chemistry._expand_functional_group replaced "
         "(bond orders read before removal; tetrahedral and E/Z stereo carried) and "
-        "_convert_graph_to_smiles wrapped (an expanded reading returns an expanded molfile)")
+        "_convert_graph_to_smiles wrapped (converted with the crop's width / height; an expanded reading "
+        "returns an expanded molfile)")
     return True
 
 
@@ -1879,91 +1813,86 @@ def _selftest_rdkit():
     assert rdkit_canonical_smiles("C(C)(C)(C)(C)C") is None  # pentavalent carbon does not parse
     assert rdkit_canonical_smiles("") is None
     _selftest_expanded_molfile()
-    _selftest_coordinate_correction()
+    _selftest_crop_ratio()
     return True
 
 
-def _selftest_coordinate_correction():
-    """The convert wrapper's anisotropy correction, with a stand-in for upstream that writes a real
-    benzene molfile from the coordinates it is given (RDKit only)."""
+def _selftest_crop_ratio():
+    """crop_white_box on small arrays, and the convert wrapper handing upstream the crop's shape, with a
+    stand-in for upstream that scales x by the shape it is given, as upstream does (RDKit and numpy)."""
     import math
 
+    import numpy
     from rdkit import Chem
 
-    regular = [[0.5 + 0.1 * math.cos(math.radians(60 * k)), 0.5 + 0.1 * math.sin(math.radians(60 * k))]
-               for k in range(6)]
-    stretched = [[x, 0.5 + (y - 0.5) * 1.8] for x, y in regular]  # y 1.8 times too long, as on the MacBook
+    white = numpy.full((40, 60, 3), 255, dtype=numpy.uint8)
+    assert crop_white_box(white) == (0, 40, 0, 60) and cropped_shape(white) == (50, 70, 3)
+    inked = white.copy()
+    inked[10:20, 5:45] = 0
+    inked[25, 50] = (255, 255, 254)  # one channel off white is ink, as CropWhite compares
+    assert crop_white_box(inked) == (10, 26, 5, 51), crop_white_box(inked)
+    assert cropped_shape(inked) == (26, 56, 3)
+    corner = white.copy()
+    corner[39, 59] = 0
+    assert crop_white_box(corner) == (39, 40, 59, 60)
+    for broken in (numpy.zeros((40, 60)), None):
+        try:
+            crop_white_box(broken)
+        except Exception:  # noqa: BLE001 - CropWhite cannot read these either
+            pass
+        else:
+            raise AssertionError("crop_white_box read {!r}".format(broken))
+
+    # A regular ring as MolScribe predicts it: fractions of a 30 x 110 crop of a 100 x 300 image.
+    image = numpy.full((100, 300, 3), 255, dtype=numpy.uint8)
+    image[40:60, 100:200] = 0  # crop: rows 40-59, columns 100-199, plus 5 px each side
+    crop_h, crop_w = 30, 110
+    ring = [[(55 + 20 * math.cos(math.radians(60 * k))) / crop_w, (15 + 20 * math.sin(math.radians(60 * k))) / crop_h]
+            for k in range(6)]
     symbols = ["C"] * 6
     edges = [[0] * 6 for _ in range(6)]
     for k in range(6):
         edges[k][(k + 1) % 6] = edges[(k + 1) % 6][k] = 4
-    calls = []
+    given = []
 
-    def upstream(reading_for=None):
-        def convert(coords, symbols, edges, image=None, debug=False):
-            calls.append([list(point) for point in coords])
-            mol = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1"))
-            conformer = Chem.Conformer(6)
-            for index, (x, y) in enumerate(coords):
-                conformer.SetAtomPosition(index, (x * 10, -y * 10, 0.0))
-            mol.AddConformer(conformer)
-            smiles = reading_for(coords) if reading_for else "c1ccccc1"
-            return smiles, Chem.MolToMolBlock(mol), True
-        return convert
+    def upstream(coords, symbols, edges, image=None, debug=False):
+        given.append(image)
+        ratio = image.shape[1] / image.shape[0] if image is not None else 1.0
+        mol = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1"))
+        conformer = Chem.Conformer(6)
+        for index, (x, y) in enumerate(coords):
+            conformer.SetAtomPosition(index, (x * ratio * 10, -y * 10, 0.0))
+        mol.AddConformer(conformer)
+        return "c1ccccc1", Chem.MolToMolBlock(mol), True
 
-    def lengths(molfile):
+    def spread(molfile):
         mol = Chem.MolFromMolBlock(molfile)
         conformer = mol.GetConformer()
-        return [(conformer.GetAtomPosition(bond.GetBeginAtomIdx()) - conformer.GetAtomPosition(bond.GetEndAtomIdx())).Length()
-                for bond in mol.GetBonds()]
+        lengths = [(conformer.GetAtomPosition(bond.GetBeginAtomIdx())
+                    - conformer.GetAtomPosition(bond.GetEndAtomIdx())).Length() for bond in mol.GetBonds()]
+        return max(lengths) / min(lengths)
 
-    # The search itself: a stretched ring is evened by about 1/1.8; a regular one, a ring of two bond
-    # directions only and a drawing of fewer than three bonds are left alone.
-    ring_bonds = [(k, (k + 1) % 6) for k in range(6)]
-    factor, before, after = anisotropy_scale([tuple(point) for point in stretched], ring_bonds)
-    assert abs(factor - 1 / 1.8) < 1e-3 and before > 0.15 and after < 1e-3, (factor, before, after)
-    assert anisotropy_scale([tuple(point) for point in regular], ring_bonds) is None
-    assert anisotropy_scale([(0, 0), (1, 0), (1, 3)], [(0, 1), (1, 2)]) is None
-    square = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)]  # evened at a factor of 1/2: in range
-    assert abs(anisotropy_scale(square, [(0, 1), (1, 2), (2, 3), (3, 0)])[0] - 1 / 2) < 1e-3
-    tall = [(0.0, 0.0), (1.0, 0.0), (1.0, 4.0), (0.0, 4.0)]  # would need 1/4, below the range
-    assert anisotropy_scale(tall, [(0, 1), (1, 2), (2, 3), (3, 0)]) is None
-    # A label's bonds are not measured: an R-group label drawn far out does not trigger a correction.
-    is_label = label_predicate({"R"})
-    assert is_label("[R]") and is_label("[Boc]") and not is_label("C") and not is_label("[NH+]")
-    assert drawn_bonds(["C", "C", "[R]"], [[0, 1, 0], [1, 0, 1], [0, 1, 0]], is_label) == [(0, 1)]
-
-    # Well proportioned: converted once, upstream's molfile returned as it is.
-    plain = upstream()
-    wrapped = make_convert_graph_to_smiles(plain, ExpandedMolecules())
-    assert wrapped(regular, symbols, edges) == plain(regular, symbols, edges)
-    calls.clear()
-    wrapped(regular, symbols, edges)
-    assert calls == [regular], calls
-    # Stretched: converted as given and corrected; the corrected molfile, with even bonds, is returned.
-    calls.clear()
-    smiles, molfile, ok = wrapped(stretched, symbols, edges)
-    assert ok and smiles == "c1ccccc1" and len(calls) == 2, calls
-    spread = max(lengths(molfile)) / min(lengths(molfile))
-    assert spread < 1.01 and Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) == "c1ccccc1", lengths(molfile)
-    # With an image, the spread is measured as upstream scales it (x by width / height).
-    class Image:
-        shape = (100, 180, 3)  # 1.8 times wider than tall: x stretched to match, nothing to correct
-
-    calls.clear()
-    wrapped(stretched, symbols, edges, Image())
-    assert len(calls) == 1, calls
-    # A corrected drawing that reads as another SMILES is never used: upstream's reading is kept.
-    disagreeing = make_convert_graph_to_smiles(
-        upstream(lambda coords: "c1ccccc1" if coords == stretched else "C1CCCCC1"), ExpandedMolecules())
+    wrapped = make_convert_graph_to_smiles(upstream, ExpandedMolecules())
+    smiles, molfile, ok = wrapped(ring, symbols, edges, image)
+    assert ok and smiles == "c1ccccc1" and len(given) == 1, given
+    assert isinstance(given[0], CroppedShape) and given[0].shape == (crop_h, crop_w, 3), given
+    assert spread(molfile) < 1.001, spread(molfile)
+    assert spread(upstream(ring, symbols, edges, image)[1]) > 1.15  # the whole image's ratio: crushed in x
+    given.clear()
+    assert wrapped(ring, symbols, edges) == upstream(ring, symbols, edges) and given == [None, None]
+    # A crop that cannot be computed: the image as it is (MolScribe's behaviour), logged once.
     real_log = globals()["log"]
     logged = []
     globals()["log"] = logged.append
     try:
-        assert disagreeing(stretched, symbols, edges) == plain(stretched, symbols, edges)
+        unreadable = numpy.zeros((100, 300))
+        given.clear()
+        wrapped(ring, symbols, edges, unreadable)
+        wrapped(ring, symbols, edges, unreadable)
     finally:
         globals()["log"] = real_log
-    assert len(logged) == 1 and "not used" in logged[0], logged
+    assert given[0] is unreadable and given[1] is unreadable, given
+    assert len(logged) == 1 and "crop box not computed" in logged[0], logged
 
 
 def _selftest_expanded_molfile():

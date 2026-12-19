@@ -26,17 +26,33 @@ expanded abbreviation must return a V2000 molfile of the expanded molecule that 
 exactly the returned SMILES (stereo included), with no '*' atom left for the expanded label, every
 drawn atom on the line upstream wrote for it, and each group's first atom one drawing bond length
 from the atom its label was bonded to, towards the label; a reading without one (or with only an
-R-group label) must return upstream's molfile unchanged unless the sidecar's anisotropy correction
-applies (these drawings are well proportioned, so it must not).
+R-group label) must return upstream's molfile unchanged. Upstream is called here as the sidecar
+calls it, with the shape of MolScribe's crop of the image.
 
-The MacBook cases rebuild four real-engine readings (toluene with the methyl relabelled Me, Ph, OMe,
-Boc; `toluene-relabelled-macbook.json`), whose MolScribe coordinates are stretched about 1.8 times
-in y, through the wrapped `_convert_graph_to_smiles` with MolScribe's own image ratio: each must give
-the recorded SMILES, a molfile that reads as it, the correction applied (drawn atoms keep x, y scaled
-by one factor), every bond (ring and group) 0.8-1.25 times the median with no atom on another atom
-or bond and no crossing (or the crowded warning), and the abbreviation_expanded warning naming the
-label. Toluene with a plain methyl drawn well proportioned must keep MolScribe's molfile byte for
-byte; drawn with the MacBook's stretched coordinates it must get the correction (coordinates only).
+The crop cases check the sidecar's crop box. MolScribe predicts atom positions as fractions of the
+box its CropWhite(pad=5) cuts from the image (non-white pixels, 5 px of white added on each side),
+but upstream's `_convert_graph_to_smiles` scales x by the whole image's width / height; the sidecar
+hands upstream the crop's shape instead. `molscribe/augment.py` is loaded from the same source
+(against small stand-ins for albumentations and cv2 when those are not installed; CropWhite's own
+box code runs as written), and the sidecar's `crop_white_box` and `cropped_shape` must equal what
+CropWhite chooses and returns on about two hundred small arrays (all white, single pixels at corners and edges,
+one channel off white, random ink).
+
+The Windows cases rebuild two real-engine readings of whole-page exports
+(`toluene-wholepage-windows.json`): a 1632 x 2112 white page whose non-white pixels fill exactly the
+recorded ink box, as exported and as the sidecar resizes it for each first-pass size. The MacBook
+cases rebuild four (toluene with the methyl relabelled Me, Ph, OMe, Boc;
+`toluene-relabelled-macbook.json`) on a 456 x 408 white image with the ink box MACBOOK_INK_BOX, as
+the PNG and at the sizes the sidecar recognizes it at, plus toluene with a plain methyl on the same
+coordinates. Through the wrapped `_convert_graph_to_smiles` each must give the recorded SMILES, a
+molfile that reads as it with the drawn atoms on the lines upstream writes given the crop's shape,
+and even ring bonds (each within one coordinate step at each end of the ring's mean: see
+ring_tolerance; whether each is within 5% is printed), where upstream's whole-image conversion of
+the same reading is uneven. An expanded reading must also have every bond (ring and group: no
+stub) 0.8-1.25 times the median with no atom on another atom or bond and no crossing (or the
+crowded warning), and the abbreviation_expanded warning naming the label. Toluene drawn regular on
+a wide and a tall image must keep a regular ring; an exception while computing the crop box must
+give MolScribe's own reading, logged once.
 
 The layout cases measure, from the molfile alone, where the atoms an expansion added stand: none
 closer than half the drawing's median bond length to another atom or bond, no added bond crossing
@@ -303,14 +319,15 @@ def run_graph_cases(chemistry, report, sidecar):
 # (name, drawing, image shape or None, expect): `expect` is "expanded" (a molfile with no '*' atom,
 # every drawn atom on the line upstream wrote for it, each group's first atom one drawing bond length
 # from the label's drawn neighbour towards the label) or "upstream" (the molfile byte-identical to
-# upstream's: no abbreviation, or only an R-group label, which is not expanded; every drawing here is
-# well proportioned, so the sidecar's anisotropy correction must not apply). Every case checks that RDKit reads the molfile as exactly the
-# returned SMILES (canonical isomeric, stereo included), and `stereo` names what that SMILES must
+# upstream's, called with the shape of MolScribe's crop of the image: no abbreviation, or only an
+# R-group label, which is not expanded). Every case checks that RDKit reads the molfile as exactly
+# the returned SMILES (canonical isomeric, stereo included), and `stereo` names what that SMILES must
 # hold: "E/Z", "@" or both, or None.
 def molfile_cases():
     cases = []
     by_name = {name: drawing for name, drawing, _, _, _ in graph_cases()}
-    # The cinnamaldehyde figure is 1000 x 640; MolScribe scales coordinates by the image's shape.
+    # The cinnamaldehyde figure is 1000 x 640 (an all-ink stand-in, so CropWhite keeps all of it and
+    # adds its pad); upstream scales x by the shape it is given.
     cases.append(("molfile: (E)-cinnamaldehyde, CHO (E kept)", by_name["graph: (E)-cinnamaldehyde, CHO"],
                   (640, 1000, 3), "expanded", ("E/Z",)))
     cases.append(("molfile: methyl mandelate, CO2Me next to the stereocentre (hash kept)",
@@ -390,7 +407,7 @@ def molfile_atoms(molfile):
     return [(line[31:34].strip(), line[0:30]) for line in lines[4:4 + count]]
 
 
-def run_molfile_cases(chemistry, report, sidecar):
+def run_molfile_cases(chemistry, augment, report, sidecar):
     import contextlib
     import io
 
@@ -411,7 +428,9 @@ def run_molfile_cases(chemistry, report, sidecar):
             with contextlib.redirect_stderr(captured), recorder.collect() as kinds:
                 smiles, molfile, ok = convert(*args)
             with contextlib.redirect_stderr(captured):
-                upstream_smiles, upstream_molfile, upstream_ok = upstream_convert(*args)
+                # Upstream as the sidecar calls it: with the shape of MolScribe's crop of the image.
+                upstream_smiles, upstream_molfile, upstream_ok = upstream_convert(
+                    *(args[:3] + tuple(as_molscribe_predicts(augment, image) for image in args[3:])))
             problems = []
             if not ok or not molfile:
                 problems.append("not a valid reading with a molfile ({!r}, ok={})".format(smiles, ok))
@@ -549,8 +568,7 @@ def layout_problems(molfile, upstream_molfile, label_indices):
     are upstream's atoms other than `label_indices` (they come first, in order); a remaining atom on
     a label's coordinates stands where the drawing put it; every other atom was added (each group's
     first atom included: the sidecar places it a bond length from the label's drawn neighbour). The
-    bond length is the median of the bonds between drawn atoms in `molfile` (after any anisotropy
-    correction)."""
+    bond length is the median of the bonds between drawn atoms in `molfile`."""
     import math
     import statistics
 
@@ -815,22 +833,370 @@ def run_forced_alternative_case(report, sidecar):
     return 1 if problems else 0
 
 
+# MolScribe's own CropWhite (molscribe/augment.py), the transform whose crop the model predicts in.
+# augment.py imports albumentations and cv2 at the top; where they are not installed (the engine
+# venvs here have neither), it is loaded against minimal stand-ins for the names it touches while
+# importing, and for the two CropWhite uses at run time: DualTransform (a base whose __init__ takes p
+# and whose update_params returns its params) and pad_with_params (constant padding with numpy).
+# CropWhite.update_params - the comparison and the loops that choose the box - and CropWhite.apply's
+# slicing run as MolScribe wrote them. The stand-ins are removed from sys.modules after the import.
+def augment_stand_ins():
+    import numpy
+
+    cv2 = types.ModuleType("cv2")
+    for code, name in enumerate(("INTER_LINEAR", "INTER_NEAREST", "INTER_AREA", "INTER_CUBIC",
+                                 "BORDER_CONSTANT", "BORDER_REFLECT_101")):
+        setattr(cv2, name, code)
+
+    class DualTransform:
+        def __init__(self, always_apply=False, p=0.5):
+            self.p = p
+
+        def update_params(self, params, **kwargs):
+            return params
+
+    class Unused(DualTransform):
+        """Base for augment.py's classes CropWhite does not need (SafeRotate, GridDistortion)."""
+
+    def unused(*args, **kwargs):
+        raise NotImplementedError("albumentations stand-in")
+
+    def pad_with_params(img, h_pad_top, h_pad_bottom, w_pad_left, w_pad_right, border_mode=None, value=None):
+        if border_mode != cv2.BORDER_CONSTANT:
+            raise NotImplementedError("only constant padding is stood in for")
+        img = numpy.asarray(img)
+        widths = ((h_pad_top, h_pad_bottom), (w_pad_left, w_pad_right))
+        return numpy.stack([numpy.pad(img[..., channel], widths, mode="constant", constant_values=value[channel])
+                            for channel in range(img.shape[2])], axis=-1)
+
+    albumentations = types.ModuleType("albumentations")
+    augmentations = types.ModuleType("albumentations.augmentations")
+    geometric = types.ModuleType("albumentations.augmentations.geometric")
+    functional = types.ModuleType("albumentations.augmentations.geometric.functional")
+    functional.safe_rotate_enlarged_img_size = functional._maybe_process_in_chunks = unused
+    functional.keypoint_rotate = functional.resize = unused
+    geometric.functional = functional
+    augmentations.geometric = geometric
+    augmentations.pad_with_params = pad_with_params
+    augmentations.transforms = types.SimpleNamespace(GridDistortion=Unused)
+    augmentations.functional = types.SimpleNamespace(grid_distortion=unused)
+    albumentations.augmentations = augmentations
+    albumentations.DualTransform = DualTransform
+    albumentations.SafeRotate = Unused
+    return {"cv2": cv2, "albumentations": albumentations, "albumentations.augmentations": augmentations,
+            "albumentations.augmentations.geometric": geometric,
+            "albumentations.augmentations.geometric.functional": functional}
+
+
+def load_augment(source):
+    """(molscribe.augment from `source`, how it was loaded): with the installed albumentations and cv2
+    when they import, otherwise against augment_stand_ins()."""
+    path = os.path.join(source, "molscribe", "augment.py")
+    if not os.path.isfile(path):
+        raise SystemExit("no molscribe/augment.py under {}".format(source))
+
+    def load():
+        spec = importlib.util.spec_from_file_location("molscribe.augment", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    try:
+        return load(), "with albumentations and cv2"
+    except ImportError:
+        pass
+    stand_ins = augment_stand_ins()
+    saved = {name: sys.modules.get(name) for name in stand_ins}
+    sys.modules.update(stand_ins)
+    try:
+        return load(), "with stand-ins for albumentations and cv2 (CropWhite's own box code)"
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+class Shaped:
+    """What upstream's _convert_graph_to_smiles reads of an image: its shape."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+
+def molscribe_crop(augment, image):
+    """((top, bottom, left, right), output shape) of MolScribe's CropWhite(pad=5) on `image`: the box
+    its update_params chooses, and the shape of what its apply returns (the image the model sees,
+    before the resize to a square)."""
+    crop = augment.CropWhite(pad=5)
+    params = crop.update_params({}, image=image)
+    height, width = image.shape[:2]
+    box = (params.get("crop_top", 0), height - params.get("crop_bottom", 0),
+           params.get("crop_left", 0), width - params.get("crop_right", 0))
+    return box, crop.apply(image, **params).shape
+
+
+def as_molscribe_predicts(augment, image):
+    """A stand-in for `image` with the shape of MolScribe's crop of it (None for None)."""
+    return None if image is None else Shaped(molscribe_crop(augment, image)[1])
+
+
+def run_crop_box_cases(augment, how, report, sidecar, source):
+    """The sidecar's crop box and crop shape against MolScribe's CropWhite on small arrays, and the
+    pinned source still crops with pad 5 and converts the arrays it was given."""
+    import numpy
+
+    problems = []
+    with open(os.path.join(source, "molscribe", "dataset.py"), encoding="utf-8") as handle:
+        if "CropWhite(pad={})".format(sidecar.CROP_WHITE_PAD) not in handle.read():
+            problems.append("dataset.py does not crop with CropWhite(pad={})".format(sidecar.CROP_WHITE_PAD))
+    with open(os.path.join(source, "molscribe", "interface.py"), encoding="utf-8") as handle:
+        interface = handle.read()
+    if "images=input_images" not in interface or "self.transform(image=image" not in interface:
+        problems.append("interface.py no longer converts the images it was given")
+    if tuple(augment.CropWhite().value) != sidecar.CROP_WHITE_VALUE:
+        problems.append("CropWhite's value is {}".format(augment.CropWhite().value))
+
+    random = numpy.random.RandomState(20261219)
+    arrays = []
+    for height, width in ((1, 1), (1, 7), (7, 1), (5, 5), (12, 30), (30, 12), (64, 48)):
+        white = numpy.full((height, width, 3), 255, dtype=numpy.uint8)
+        arrays.append(white)
+        for value in (0, 254):
+            for row, col in ((0, 0), (height - 1, width - 1), (height // 2, width // 2), (0, width - 1)):
+                single = white.copy()
+                single[row, col, value % 3] = value
+                arrays.append(single)
+        for density in (0.002, 0.02, 0.3):
+            for _ in range(6):
+                sparse = white.copy()
+                sparse[random.rand(height, width) < density] = random.randint(0, 255, 3)
+                arrays.append(sparse)
+    arrays.append(numpy.zeros((9, 14, 3)))  # float, all ink (the molfile cases' stand-in image)
+    arrays.append(numpy.full((9, 14, 3), 255.0))
+    mismatches = 0
+    for array in arrays:
+        box, shape = molscribe_crop(augment, array)
+        if tuple(sidecar.crop_white_box(array)) != tuple(box) or tuple(sidecar.cropped_shape(array)) != tuple(shape):
+            mismatches += 1
+            if mismatches <= 3:
+                problems.append("{} array: sidecar {} {}, CropWhite {} {}".format(
+                    array.shape, sidecar.crop_white_box(array), sidecar.cropped_shape(array), box, shape))
+    for unreadable in (numpy.zeros((9, 14)),):
+        for name, call in (("CropWhite", lambda a: molscribe_crop(augment, a)), ("sidecar", sidecar.crop_white_box)):
+            try:
+                call(unreadable)
+                problems.append("{} read a {} array".format(name, unreadable.shape))
+            except Exception:  # noqa: BLE001 - neither can read a 2D array
+                pass
+    report("{}  crop box: the sidecar's box and shape equal CropWhite's on {} arrays (augment.py loaded {}){}".format(
+        "FAIL" if problems else "PASS", len(arrays), how, ": " + "; ".join(problems) if problems else ""))
+    return 1 if problems else 0
+
+
+# Ring bonds are even when every one is within one coordinate step at each end of the ring's mean
+# bond length (ring_tolerance). MolScribe predicts positions on a grid of COORD_BINS per side of
+# its crop (tokenizer.py: x = bin / (bins - 1); the checkpoint's coord_bins is 128, and every fraction
+# recorded in the fixtures is a multiple of 1/127), so a reading of a regular ring is regular only to
+# within that grid: rounding alone moves each end by up to half a step in x and in y. On these
+# figures a step is 2-4% of a bond. RING_EVEN_REPORTED is only reported, not asserted: the readings
+# the tests rebuild are each said to be within it or not. Converted with the whole image's ratio
+# the same readings give rings 1.6-2.0 times longer one way than the other (RING_UNEVEN_WHOLE_IMAGE).
+COORD_BINS = 128
+RING_EVEN_REPORTED = 0.05
+RING_UNEVEN_WHOLE_IMAGE = 1.5
+
+
+def ring_tolerance(crop_shape):
+    """The largest allowed |bond - mean| in upstream's molfile units (y fraction x 10, x fraction x
+    width / height x 10) for a crop of `crop_shape`: one grid step in x and in y at each end."""
+    import math
+
+    height, width = crop_shape[:2]
+    step = 10.0 / (COORD_BINS - 1)
+    return 2 * math.hypot(step * width / height, step)
+
+
+def ring_lengths(molfile, ring):
+    """Lengths of the bonds `ring` [(i, j)] (indices into the molfile's atom block) in `molfile`."""
+    import math
+
+    points = molfile_points(molfile)
+    return [math.dist(points[i], points[j]) for i, j in ring]
+
+
+def evenness(lengths):
+    """(largest deviation from the mean, as a fraction of it; longest / shortest; mean)."""
+    mean = sum(lengths) / len(lengths)
+    return max(abs(length / mean - 1) for length in lengths), max(lengths) / min(lengths), mean
+
+
+def drawn_ring(symbols, bonds):
+    """The ring bonds: bonds between two non-label atoms that are not the methyl's (atom 0 of skeletal
+    toluene is its methyl carbon: bonded to one atom only)."""
+    degree = [0] * len(symbols)
+    for i, j, _ in bonds:
+        degree[i] += 1
+        degree[j] += 1
+    return [(i, j) for i, j, _ in bonds
+            if not symbols[i].startswith("[") and not symbols[j].startswith("[") and degree[i] > 1 and degree[j] > 1]
+
+
+def molfile_ring(molfile, ring, symbols):
+    """`ring` in the indices of `molfile`: upstream's keeps every atom where MolScribe put it (a label
+    as an R atom); an expanded one has the drawn atoms first, in order, and the added atoms after."""
+    labels = [index for index, symbol in enumerate(symbols) if symbol.startswith("[")]
+    if not labels or molfile_atoms(molfile)[labels[0]][0] == "R":
+        return ring
+    order = [index for index in range(len(symbols)) if index not in labels]
+    return [(order.index(i), order.index(j)) for i, j in ring]
+
+
+def check_converted(reading, upstream_crop, upstream_whole, kinds, drawing, recorded, label, sidecar, crop_shape):
+    """Problems with one reading of a toluene-like figure (see run_windows_cases)."""
+    from rdkit import Chem
+
+    smiles, molfile, ok = reading
+    symbols, _, _, bonds = drawing
+    problems = []
+    if not ok or smiles != recorded:
+        return ["read {!r} (ok={}), recorded {}".format(smiles, ok, recorded)], None
+    parsed = Chem.MolFromMolBlock(molfile)
+    if parsed is None or Chem.MolToSmiles(parsed) != Chem.CanonSmiles(recorded):
+        problems.append("the molfile does not read as {}".format(recorded))
+    labels = [index for index, symbol in enumerate(symbols) if symbol.startswith("[")]
+    drawn = [entry for index, entry in enumerate(molfile_atoms(upstream_crop[1])) if index not in labels]
+    if molfile_atoms(molfile)[:len(drawn)] != drawn:
+        problems.append("the drawn atoms are not where upstream puts them with the crop's shape")
+    if not labels and (smiles, molfile) != tuple(upstream_crop[:2]):
+        problems.append("not upstream's reading with the crop's shape")
+    ring = drawn_ring(symbols, bonds)
+    deviation, spread, mean = evenness(ring_lengths(molfile, molfile_ring(molfile, ring, symbols)))
+    _, whole, _ = evenness(ring_lengths(upstream_whole[1], ring))
+    allowed = ring_tolerance(crop_shape) / mean
+    if deviation > allowed:
+        problems.append("ring bonds up to {:.1%} from their mean, more than one coordinate step at each end "
+                        "({:.1%}; longest / shortest {:.3f})".format(deviation, allowed, spread))
+    if whole < RING_UNEVEN_WHOLE_IMAGE:
+        problems.append("MolScribe's whole-image conversion is not uneven here ({:.3f}): not the bug".format(whole))
+    if labels:
+        layout = whole_layout_problems(molfile)
+        if layout and sidecar.LAYOUT_CROWDED_KIND not in kinds:
+            problems.append("uneven or crowded without the warning: " + "; ".join(layout[:4]))
+        warnings = sidecar.map_warnings({sidecar.EXPANDED_LABELS_KEY: list(kinds.labels),
+                                         sidecar.DROPPED_STEREO_KEY: list(kinds)})
+        if not warnings or warnings[0]["code"] != "abbreviation_expanded" \
+                or ": {}.".format(label) not in warnings[0]["message"]:
+            problems.append("no abbreviation_expanded warning naming {}: {}".format(label, warnings))
+    elif list(kinds) or kinds.labels:
+        problems.append("warnings recorded: {} {}".format(list(kinds), kinds.labels))
+    return problems, ("ring longest / shortest {:.3f} (whole image {:.3f}), up to {:.1%} from the mean ({} {:.0%}; "
+                      "grid allows {:.1%})").format(spread, whole, deviation,
+                                                   "within" if deviation <= RING_EVEN_REPORTED else "NOT within",
+                                                   RING_EVEN_REPORTED, allowed)
+
+
+def convert_three_ways(chemistry, augment, sidecar, drawing, image):
+    """(sidecar's reading, upstream with MolScribe's crop shape, upstream with the whole image, kinds)."""
+    import contextlib
+    import io
+
+    symbols, coords, edges, _ = drawing
+    convert = chemistry._convert_graph_to_smiles
+    recorder = getattr(chemistry._expand_functional_group, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
+    with contextlib.redirect_stderr(io.StringIO()):
+        with recorder.collect() as kinds:
+            reading = convert(coords, symbols, edges, image)
+        upstream_crop = convert.original(coords, symbols, edges, as_molscribe_predicts(augment, image))
+        upstream_whole = convert.original(coords, symbols, edges, image)
+    return reading, upstream_crop, upstream_whole, kinds
+
+
+def figure_drawing(atoms, bonds):
+    """(symbols, coords, edges, bonds as (i, j, code)) for a fixture's atoms and bonds."""
+    codes = {"single": 1, "double": 2}
+    coded = [(i, j, codes[kind]) for i, j, kind in bonds]
+    symbols, coords, edges = graph([tuple(atom) for atom in atoms], coded)
+    return symbols, coords, edges, coded
+
+
+def page_with_ink(width, height, box):
+    """A white RGB page `width` x `height` whose non-white pixels fill exactly `box`, [left, top,
+    right, bottom] inclusive."""
+    import numpy
+
+    page = numpy.full((height, width, 3), 255, dtype=numpy.uint8)
+    left, top, right, bottom = box
+    page[top:bottom + 1, left:right + 1] = 0
+    return page
+
+
+def as_sidecar_resizes(page, long_side, sidecar):
+    """`page` as the sidecar hands it to MolScribe after resizing it to `long_side` (resize_to_long_side)."""
+    import numpy
+    from PIL import Image
+
+    return numpy.asarray(sidecar.resize_to_long_side(Image.fromarray(page), long_side))
+
+
+# Real-engine readings from Windows: whole-page exports, in toluene-wholepage-windows.json.
+WINDOWS_FIXTURE = os.path.join(HERE, "toluene-wholepage-windows.json")
+
+
+def run_windows_cases(chemistry, augment, report, sidecar):
+    """The two Windows whole-page readings, through the wrapped `_convert_graph_to_smiles` with a
+    1632 x 2112 white page whose non-white pixels fill exactly the recorded ink box: as the page
+    itself, and as the sidecar hands it to MolScribe after resizing it to each first-pass size (a
+    2112 px page is never recognized at its own size). Each must give the recorded SMILES, a molfile
+    that reads as it with the drawn atoms where upstream puts them given the crop's shape, and even
+    ring bonds (ring_tolerance), where MolScribe's own whole-page conversion is uneven."""
+    import json
+
+    with open(WINDOWS_FIXTURE, encoding="utf-8") as handle:
+        fixture = json.load(handle)
+    width, height = fixture["imagePx"]
+    failures = 0
+    for key, figure in fixture["figures"].items():
+        drawing = figure_drawing(figure["atoms"], figure["bonds"])
+        page = page_with_ink(width, height, figure["inkBox"])
+        label = next((symbol[1:-1] for symbol in drawing[0] if symbol.startswith("[")), None)
+        for size in (None,) + sidecar.FIRST_PASS_LONG_SIDES_PX:
+            image = page if size is None else as_sidecar_resizes(page, size, sidecar)
+            name = "Windows whole page {} x {}: {}, {}".format(
+                width, height, "toluene" if label is None else "toluene relabelled " + label,
+                "the page as exported" if size is None else "resized to {} px as the sidecar does".format(size))
+            try:
+                reading, upstream_crop, upstream_whole, kinds = convert_three_ways(chemistry, augment, sidecar, drawing, image)
+                crop = molscribe_crop(augment, image)[1]
+                problems, summary = check_converted(reading, upstream_crop, upstream_whole, kinds, drawing,
+                                                    figure["smiles"], label, sidecar, crop)
+                summary = "crop {} x {}, {}".format(crop[1], crop[0], summary)
+            except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+                problems, summary = ["raised {!r}".format(problem)], None
+            failures += 1 if problems else 0
+            report("{}  {}: {}".format("FAIL" if problems else "PASS", name, "; ".join(problems) or summary))
+    return failures
+
+
 # Real-engine readings from a MacBook (toluene with the methyl relabelled), in toluene-relabelled-macbook.json.
 MACBOOK_FIXTURE = os.path.join(HERE, "toluene-relabelled-macbook.json")
-MACBOOK_BOND_CODES = {"single": 1, "double": 2}
+# The figure's ink, [left, top, right, bottom] inclusive, on the 456 x 408 PNG: from the Me label's
+# left edge (x 34) to the ring's right vertex (x 359), and from the ring's top (y 124) to its bottom
+# (y 284). The four figures differ only in the label, so the same box stands in for each.
+MACBOOK_INK_BOX = (34, 124, 359, 284)
 
 
 def macbook_figures():
-    """(image shape as MolScribe sees it, {key: (label, SMILES, drawing)}) from MACBOOK_FIXTURE."""
+    """(image shape as MolScribe is given it, {key: (label, SMILES, drawing)}) from MACBOOK_FIXTURE."""
     import json
 
     with open(MACBOOK_FIXTURE, encoding="utf-8") as handle:
         fixture = json.load(handle)
     width, height = fixture["imagePx"]
-    bonds = [(i, j, MACBOOK_BOND_CODES[kind]) for i, j, kind in fixture["bonds"]]
     figures = {}
     for key, figure in fixture["figures"].items():
-        figures[key] = (figure["label"], figure["smiles"], graph([tuple(atom) for atom in figure["atoms"]], bonds))
+        figures[key] = (figure["label"], figure["smiles"], figure_drawing(figure["atoms"], fixture["bonds"]))
     return (height, width, 3), figures
 
 
@@ -874,6 +1240,59 @@ def whole_layout_problems(molfile):
     return problems
 
 
+def run_macbook_cases(chemistry, augment, report, sidecar):
+    """The four MacBook readings, and toluene with a plain methyl on the same coordinates, through the
+    wrapped `_convert_graph_to_smiles` with a 456 x 408 white image whose ink fills MACBOOK_INK_BOX:
+    as the PNG itself and resized to the sizes the sidecar recognizes a 456 x 408 image at. Each must
+    give the recorded SMILES, a molfile that reads as it with the drawn atoms where upstream puts them
+    given the crop's shape, even ring bonds, every bond (ring and group: no stub) 0.8-1.25 times the
+    median with no atom on another atom or bond and no crossing (or the crowded warning), and the
+    abbreviation_expanded warning naming the label. Without an image, upstream's molfile is
+    returned byte for byte (nothing to scale)."""
+    import contextlib
+    import io
+
+    from rdkit import Chem
+
+    shape, figures = macbook_figures()
+    height, width = shape[:2]
+    page = page_with_ink(width, height, MACBOOK_INK_BOX)
+    first, rest = sidecar.consensus_long_sides(width, height)
+    failures = 0
+    plain_symbols = ["C" if symbol == "[Me]" else symbol for symbol in figures["me"][2][0]]
+    cases = [(key, label, recorded, drawing) for key, (label, recorded, drawing) in figures.items()]
+    cases.append(("methyl", None, "Cc1ccccc1", (plain_symbols,) + figures["me"][2][1:]))
+    for key, label, recorded, drawing in cases:
+        for size in sorted(set(first + rest)):
+            image = page if size == max(width, height) else as_sidecar_resizes(page, size, sidecar)
+            name = "MacBook figure: toluene {} at {} px".format(
+                "with a plain methyl" if label is None else "with the methyl relabelled " + label, size)
+            try:
+                reading, upstream_crop, upstream_whole, kinds = convert_three_ways(chemistry, augment, sidecar, drawing, image)
+                crop = molscribe_crop(augment, image)[1]
+                problems, summary = check_converted(reading, upstream_crop, upstream_whole, kinds, drawing,
+                                                    recorded, label, sidecar, crop)
+                summary = "crop {} x {}, {}".format(crop[1], crop[0], summary)
+                if label is not None and not problems:
+                    summary += ", bonds {:.2f}-{:.2f} x median".format(*bond_ratio_range(reading[1]))
+                elif label is None and whole_layout_problems(reading[1]):
+                    problems.append("uneven: " + "; ".join(whole_layout_problems(reading[1])[:3]))
+            except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+                problems, summary = ["raised {!r}".format(problem)], None
+            failures += 1 if problems else 0
+            report("{}  {}: {}".format("FAIL" if problems else "PASS", name, "; ".join(problems) or summary))
+
+    name = "MacBook figure: toluene with a plain methyl, no image (upstream's molfile, nothing scaled)"
+    symbols, coords, edges, _ = cases[-1][3]
+    with contextlib.redirect_stderr(io.StringIO()):
+        reading = chemistry._convert_graph_to_smiles(coords, symbols, edges)
+        upstream = chemistry._convert_graph_to_smiles.original(coords, symbols, edges)
+    ok = tuple(reading) == tuple(upstream) and Chem.CanonSmiles(reading[0]) == "Cc1ccccc1"
+    failures += 0 if ok else 1
+    report("{}  {}".format("PASS" if ok else "FAIL", name))
+    return failures
+
+
 def bond_ratio_range(molfile):
     import math
     import statistics
@@ -884,254 +1303,123 @@ def bond_ratio_range(molfile):
     return min(lengths) / median, max(lengths) / median
 
 
-def y_factor(molfile, upstream_molfile, drawn):
-    """The one factor the drawn atoms' y (relative to the first) was scaled by from upstream's molfile
-    to `molfile`, with x unchanged; None when x moved or no single factor fits. `drawn` lists the
-    drawn atoms' upstream indices; in `molfile` they come first, in that order."""
-    points = molfile_points(molfile)
-    upstream = molfile_points(upstream_molfile)
-    (x0, y0), (u0, v0) = points[0], upstream[drawn[0]]
-    factors = []
-    for here, index in enumerate(drawn):
-        (x, y), (u, v) = points[here], upstream[index]
-        if abs((x - x0) - (u - u0)) > 2e-4:
-            return None
-        if abs(v - v0) > 0.5:
-            factors.append((y - y0) / (v - v0))
-    if not factors or max(factors) - min(factors) > 1e-3:
-        return None
-    return sum(factors) / len(factors)
-
-
-def run_macbook_cases(chemistry, report, sidecar):
-    """The four MacBook readings, and toluene with a plain methyl drawn stretched and well proportioned."""
-    import contextlib
-    import io
+def drawn_toluene(width, height, origin, bond_px=40, stroke=3):
+    """(image, positions in px) of skeletal toluene drawn regular (every bond `bond_px`) on a white
+    `width` x `height` RGB image, the ring's left vertex at `origin` and the methyl to its left; the
+    atoms in the MacBook fixture's order (0 ipso, 1 methyl, 2-6 round the ring)."""
     import math
 
     import numpy
+    from PIL import Image, ImageDraw
+
+    ox, oy = origin
+    centre = (ox + bond_px, oy)
+    points = [None] * 7
+    for ring_index, k in zip((0, 2, 3, 4, 5, 6), range(6)):
+        angle = math.radians(180 - 60 * k)
+        points[ring_index] = (centre[0] + bond_px * math.cos(angle), centre[1] - bond_px * math.sin(angle))
+    points[1] = (ox - bond_px, oy)
+    picture = Image.new("RGB", (width, height), (255, 255, 255))
+    pen = ImageDraw.Draw(picture)
+    for i, j in ((0, 1), (0, 2), (0, 6), (2, 3), (3, 4), (4, 5), (5, 6)):
+        pen.line([points[i], points[j]], fill=(0, 0, 0), width=stroke)
+    return numpy.asarray(picture), points
+
+
+def run_image_shape_cases(chemistry, augment, report, sidecar):
+    """Toluene drawn regular on a wide (1200 x 300) and a tall (300 x 1200) white image, off centre; the
+    atom positions given as MolScribe predicts them, fractions of its CropWhite crop of the image.
+    Through the wrapped `_convert_graph_to_smiles` the ring must stay regular (and the methyl bond as
+    long as the ring's), where the whole image's ratio stretches or crushes it."""
+    import contextlib
+    import io
+
     from rdkit import Chem
 
-    shape, figures = macbook_figures()
-    image = numpy.zeros(shape)
-    convert = chemistry._convert_graph_to_smiles
-    recorder = getattr(chemistry._expand_functional_group, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
-
-    def converted(drawing):
-        symbols, coords, edges = drawing
-        captured = io.StringIO()
-        with contextlib.redirect_stderr(captured):
-            with recorder.collect() as kinds:
-                reading = convert(coords, symbols, edges, image)
-            upstream = convert.original(coords, symbols, edges, image)
-        return reading, upstream, kinds
-
+    edges = next(iter(macbook_figures()[1].values()))[2][2]
     failures = 0
-    for key, (label, recorded, drawing) in figures.items():
-        name = "MacBook figure: toluene with the methyl relabelled {}".format(label)
+    for shape_name, width, height, origin in (("wide 1200x300", 1200, 300, (820, 110)),
+                                              ("tall 300x1200", 300, 1200, (90, 840))):
+        name = "image shape {}: toluene drawn regular keeps a regular ring".format(shape_name)
         problems = []
         try:
-            (smiles, molfile, ok), upstream, kinds = converted(drawing)
-            if not ok or smiles != recorded:
-                problems.append("read {!r} (ok={}), recorded {}".format(smiles, ok, recorded))
-            else:
-                parsed = Chem.MolFromMolBlock(molfile)
-                if parsed is None or Chem.MolToSmiles(parsed) != Chem.CanonSmiles(recorded):
-                    problems.append("the molfile does not read as {}".format(recorded))
-                symbols = drawing[0]
-                labels = [index for index, symbol in enumerate(symbols) if symbol.startswith("[")]
-                drawn = [index for index in range(len(symbols)) if index not in labels]
-                factor = y_factor(molfile, upstream[1], drawn)
-                if factor is None or not 0.45 < factor < 0.65:
-                    problems.append("the stretch was not corrected (y factor {})".format(factor))
-                layout = whole_layout_problems(molfile)
-                if layout and sidecar.LAYOUT_CROWDED_KIND not in kinds:
-                    problems.append("uneven or crowded without the warning: " + "; ".join(layout[:4]))
-                warnings = sidecar.map_warnings({sidecar.EXPANDED_LABELS_KEY: list(kinds.labels),
-                                                 sidecar.DROPPED_STEREO_KEY: list(kinds)})
-                if not warnings or warnings[0]["code"] != "abbreviation_expanded" \
-                        or ": {}.".format(label) not in warnings[0]["message"]:
-                    problems.append("no abbreviation_expanded warning naming {}: {}".format(label, warnings))
-                low, high = bond_ratio_range(molfile)
-        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
-            problems.append("raised {!r}".format(problem))
-        failures += 1 if problems else 0
-        report("{}  {}: {}".format("FAIL" if problems else "PASS", name, "; ".join(problems) if problems else
-                                   "{}, y x {:.3f}, bonds {:.2f}-{:.2f} x median".format(smiles, factor, low, high)))
-
-    # Toluene with a plain methyl ("C", no abbreviation): on the MacBook's stretched coordinates the
-    # correction applies (coordinates only: every other molfile line is upstream's); drawn well
-    # proportioned, MolScribe's molfile is returned byte for byte.
-    symbols, coords, edges = figures["me"][2]
-    plain = ["C" if symbol == "[Me]" else symbol for symbol in symbols]
-    width_over_height = shape[1] / shape[0]
-    centre, radius = (0.70, 0.50), 0.18
-    regular = [None] * 7
-    for ring_index, k in zip((0, 2, 3, 4, 5, 6), range(6)):  # atom 0 on the left, then round the ring
-        angle = math.radians(180 - 60 * k)
-        regular[ring_index] = [(centre[0] * width_over_height + radius * math.cos(angle)) / width_over_height,
-                               centre[1] - radius * math.sin(angle)]
-    regular[1] = [(centre[0] * width_over_height - 2 * radius) / width_over_height, centre[1]]
-    for name, drawing, expect in (
-            ("toluene with a plain methyl, the MacBook's stretched coordinates (corrected, coordinates only)",
-             (plain, coords, edges), "corrected"),
-            ("toluene with a plain methyl, well proportioned (MolScribe's molfile kept)",
-             (plain, regular, edges), "upstream")):
-        problems = []
-        try:
-            (smiles, molfile, ok), upstream, kinds = converted(drawing)
+            image, points = drawn_toluene(width, height, origin)
+            (top, bottom, left, right), crop = molscribe_crop(augment, image)
+            coords = [[(x - left + 5) / crop[1], (y - top + 5) / crop[0]] for x, y in points]
+            symbols = ["C"] * 7
+            with contextlib.redirect_stderr(io.StringIO()):
+                smiles, molfile, ok = chemistry._convert_graph_to_smiles(coords, symbols, edges, image)
+                whole = chemistry._convert_graph_to_smiles.original(coords, symbols, edges, image)
             if not ok or Chem.CanonSmiles(smiles) != "Cc1ccccc1":
                 problems.append("read {!r} (ok={})".format(smiles, ok))
             elif Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) != "Cc1ccccc1":
-                problems.append("the molfile is not toluene")
-            if kinds.labels or list(kinds):
-                problems.append("warnings recorded: {} {}".format(list(kinds), kinds.labels))
-            if expect == "upstream" and (smiles, molfile) != tuple(upstream[:2]):
-                problems.append("not MolScribe's molfile")
-            if expect == "corrected":
-                lines, upstream_lines = molfile.splitlines(), upstream[1].splitlines()
-                if len(lines) != len(upstream_lines) or any(
-                        line[30:] != other[30:] if 4 <= k < 11 else line != other
-                        for k, (line, other) in enumerate(zip(lines, upstream_lines))):
-                    problems.append("more than the coordinates changed")
-                factor = y_factor(molfile, upstream[1], list(range(7)))
-                if factor is None or not 0.45 < factor < 0.65:
-                    problems.append("the stretch was not corrected (y factor {})".format(factor))
-                if whole_layout_problems(molfile):
-                    problems.append("uneven: " + "; ".join(whole_layout_problems(molfile)[:3]))
+                problems.append("the molfile does not read as toluene")
+            low, high = bond_ratio_range(molfile)
+            if not 0.99 <= low <= high <= 1.01:
+                problems.append("bonds {:.3f}-{:.3f} x median".format(low, high))
+            whole_low, whole_high = bond_ratio_range(whole[1])
+            if whole_high / whole_low < RING_UNEVEN_WHOLE_IMAGE:
+                problems.append("the whole image's ratio left it even ({:.2f}): not the bug".format(whole_high / whole_low))
         except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
             problems.append("raised {!r}".format(problem))
         failures += 1 if problems else 0
-        report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else ""))
+        report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else
+                                 " (bonds {:.3f}-{:.3f} x median; whole image {:.2f}-{:.2f})".format(
+                                     low, high, whole_low, whole_high)))
     return failures
 
 
-def toluene_in_image(width, height, stretch=1.0):
-    """(symbols, coords, edges, image) for toluene (the MacBook fixture's atom order, a plain methyl) as
-    MolScribe's decoder would hand it over for a `width` x `height` image: coordinates are fractions of
-    the image, drawn so that after upstream's own scaling of x by width / height the ring is regular
-    (every bond one length, 120 degrees), with y then multiplied by `stretch`."""
-    import math
-
-    import numpy
-
-    edges = next(iter(macbook_figures()[1].values()))[2][2]
-    ratio = width / height
-    centre_y, radius = 0.5, 0.06
-    centre_x = 0.5 * ratio  # in upstream's scaled units
-    points = [None] * 7
-    for ring_index, k in zip((0, 2, 3, 4, 5, 6), range(6)):  # atom 0 on the left, then round the ring
-        angle = math.radians(180 - 60 * k)
-        points[ring_index] = [(centre_x + radius * math.cos(angle)) / ratio,
-                              centre_y - stretch * radius * math.sin(angle)]
-    points[1] = [(centre_x - 2 * radius) / ratio, centre_y]
-    return ["C"] * 7, points, edges, numpy.zeros((height, width, 3))
-
-
-def run_image_shape_cases(chemistry, report, sidecar):
-    """Toluene in a wide (900 x 300) and a tall (300 x 900) image, through the wrapped upstream
-    `_convert_graph_to_smiles` with the image: drawn in proportion after MolScribe's x scaling it is
-    returned as MolScribe wrote it; stretched 1.8 times in y it is corrected to even bond lengths and
-    still reads as toluene."""
+def run_crop_failure_cases(chemistry, augment, report, sidecar):
+    """An exception while computing the crop box must give MolScribe's own reading (upstream with the
+    whole image), with one stderr line for the first failure and none after, and the wrapper must
+    use the crop again once the box can be computed."""
     import contextlib
     import io
 
-    from rdkit import Chem
+    shape, figures = macbook_figures()
+    page = page_with_ink(shape[1], shape[0], MACBOOK_INK_BOX)
+    symbols, coords, edges, _ = figures["me"][2]
+    symbols = ["C" if symbol == "[Me]" else symbol for symbol in symbols]
+    upstream = chemistry._convert_graph_to_smiles.original
+    whole = upstream(coords, symbols, edges, page)
+    cropped = upstream(coords, symbols, edges, as_molscribe_predicts(augment, page))
+    wrapper = sidecar.make_convert_graph_to_smiles(upstream, sidecar.ExpandedMolecules())
+    real_box = sidecar.crop_white_box
 
-    convert = chemistry._convert_graph_to_smiles
-    failures = 0
-    for shape_name, width, height in (("wide 900x300", 900, 300), ("tall 300x900", 300, 900)):
-        for drawn, stretch in (("in proportion", 1.0), ("stretched 1.8x in y", 1.8)):
-            name = "image shape {}, toluene {}".format(shape_name, drawn)
-            problems = []
-            try:
-                symbols, coords, edges, image = toluene_in_image(width, height, stretch)
-                with contextlib.redirect_stderr(io.StringIO()):
-                    smiles, molfile, ok = convert(coords, symbols, edges, image)
-                    upstream = convert.original(coords, symbols, edges, image)
-                if not ok or Chem.CanonSmiles(smiles) != "Cc1ccccc1":
-                    problems.append("read {!r} (ok={})".format(smiles, ok))
-                elif Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) != "Cc1ccccc1":
-                    problems.append("the molfile does not read as toluene")
-                if stretch == 1.0:
-                    if (smiles, molfile) != tuple(upstream[:2]):
-                        problems.append("corrected, but it was in proportion (not MolScribe's molfile)")
-                else:
-                    if molfile == upstream[1]:
-                        problems.append("not corrected")
-                    else:
-                        factor = y_factor(molfile, upstream[1], list(range(7)))
-                        if factor is None or not abs(factor * stretch - 1) < 0.02:
-                            problems.append("the stretch was not undone (y factor {})".format(factor))
-                        low, high = bond_ratio_range(molfile)
-                        if not 0.97 <= low <= high <= 1.03:
-                            problems.append("bonds {:.2f}-{:.2f} x median".format(low, high))
-                        if smiles != upstream[0]:
-                            problems.append("SMILES changed from {}".format(upstream[0]))
-            except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
-                problems.append("raised {!r}".format(problem))
-            failures += 1 if problems else 0
-            report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else ""))
-    return failures
+    def broken(image, value=sidecar.CROP_WHITE_VALUE):
+        raise RuntimeError("forced failure in the crop box")
 
-
-def run_correction_failure_cases(chemistry, report, sidecar):
-    """An exception in the coordinate correction's conversion or check must return the plain reading
-    unchanged, with one stderr line, and leave the wrapper working for the next call."""
-    import contextlib
-    import io
-
-    symbols, coords, edges, image = toluene_in_image(900, 300, 1.8)
-    plain = chemistry._convert_graph_to_smiles.original(coords, symbols, edges, image)
-    calls = []
-    faulty = [True]
-
-    def second_call_raises(coords, symbols, edges, image=None, debug=False):
-        calls.append(coords)
-        if faulty[0] and len(calls) % 2 == 0:
-            raise RuntimeError("forced failure in the corrected conversion")
-        return chemistry._convert_graph_to_smiles.original(coords, symbols, edges, image, debug)
-
-    def run(wrapper):
+    def run():
         captured = io.StringIO()
         with contextlib.redirect_stderr(captured):
-            result = wrapper(coords, symbols, edges, image)
+            result = wrapper(coords, symbols, edges, page)
         return result, [line for line in captured.getvalue().splitlines() if line.strip()]
 
-    failures = 0
-    original_check = sidecar.rdkit_canonical_smiles
-    for name, patched in (("the corrected conversion raises", False), ("the correction's check raises", True)):
-        problems = []
-        wrapper = sidecar.make_convert_graph_to_smiles(
-            second_call_raises if not patched else chemistry._convert_graph_to_smiles.original,
-            sidecar.ExpandedMolecules())
+    problems = []
+    try:
+        sidecar.crop_white_box = broken
+        first, first_lines = run()
+        second, second_lines = run()
+    except Exception as problem:  # noqa: BLE001 - an escaping exception is the failure under test
+        problems.append("raised {!r}".format(problem))
+    finally:
+        sidecar.crop_white_box = real_box
+    if not problems:
+        if tuple(first) != tuple(whole) or tuple(second) != tuple(whole):
+            problems.append("MolScribe's own reading (the whole image's ratio) was not returned")
+        if len(first_lines) != 1 or "crop box not computed" not in first_lines[0]:
+            problems.append("expected one stderr line naming the failure, got {}".format(first_lines))
+        if second_lines:
+            problems.append("logged again: {}".format(second_lines))
         try:
-            if patched:
-                def broken(_smiles):
-                    raise RuntimeError("forced failure in the correction's check")
-
-                sidecar.rdkit_canonical_smiles = broken
-            result, lines = run(wrapper)
-            if tuple(result) != tuple(plain):
-                problems.append("the plain reading was not returned unchanged")
-            if len(lines) != 1 or "coordinate correction failed" not in lines[0]:
-                problems.append("expected one stderr line naming the failure, got {}".format(lines))
-        except Exception as problem:  # noqa: BLE001 - an escaping exception is the failure under test
-            problems.append("raised {!r}".format(problem))
-        finally:
-            sidecar.rdkit_canonical_smiles = original_check
-        if not problems:  # without the fault the same wrapper corrects again
-            faulty[0] = False
-            try:
-                result, lines = run(wrapper)
-                if tuple(result) == tuple(plain) or lines:
-                    problems.append("the wrapper did not correct the next drawing")
-            except Exception as problem:  # noqa: BLE001
-                problems.append("next call raised {!r}".format(problem))
-        failures += 1 if problems else 0
-        report("{}  correction failure: {}{}".format("FAIL" if problems else "PASS", name,
-                                                     ": " + "; ".join(problems) if problems else ""))
-    return failures
+            after, after_lines = run()
+            if tuple(after) != tuple(cropped) or after_lines or tuple(cropped) == tuple(whole):
+                problems.append("the wrapper did not use the crop once it could be computed")
+        except Exception as problem:  # noqa: BLE001
+            problems.append("next call raised {!r}".format(problem))
+    report("{}  crop failure: MolScribe's own conversion, logged once{}".format(
+        "FAIL" if problems else "PASS", ": " + "; ".join(problems) if problems else ""))
+    return 1 if problems else 0
 
 
 def main():
@@ -1148,6 +1436,7 @@ def main():
     import molscribe_sidecar  # noqa: E402
 
     chemistry = load_chemistry(os.path.abspath(args.molscribe_src))
+    augment, augment_how = load_augment(os.path.abspath(args.molscribe_src))
     print("rdkit {} · MolScribe source {}".format(rdBase.rdkitVersion, os.path.basename(os.path.abspath(args.molscribe_src))))
     if args.unpatched:
         print("UNPATCHED: upstream _expand_functional_group (failures expected)")
@@ -1159,13 +1448,16 @@ def main():
     failures += run_wedge_cases(chemistry, print, molscribe_sidecar)
     failures += run_graph_cases(chemistry, print, molscribe_sidecar)
     if not args.unpatched:
-        failures += run_molfile_cases(chemistry, print, molscribe_sidecar)
+        failures += run_crop_box_cases(augment, augment_how, print, molscribe_sidecar,
+                                       os.path.abspath(args.molscribe_src))
+        failures += run_molfile_cases(chemistry, augment, print, molscribe_sidecar)
         failures += run_forced_alternative_case(print, molscribe_sidecar)
         failures += run_layout_sweep(chemistry, print, molscribe_sidecar)
         failures += run_condensed_refusals(chemistry, print, molscribe_sidecar)
-        failures += run_macbook_cases(chemistry, print, molscribe_sidecar)
-        failures += run_image_shape_cases(chemistry, print, molscribe_sidecar)
-        failures += run_correction_failure_cases(chemistry, print, molscribe_sidecar)
+        failures += run_windows_cases(chemistry, augment, print, molscribe_sidecar)
+        failures += run_macbook_cases(chemistry, augment, print, molscribe_sidecar)
+        failures += run_image_shape_cases(chemistry, augment, print, molscribe_sidecar)
+        failures += run_crop_failure_cases(chemistry, augment, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))
         return 1

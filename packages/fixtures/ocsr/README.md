@@ -48,7 +48,8 @@ the agreement, the tier cap and the time taken.
 | `cinnamaldehyde-cho.png`, `methyl-r-mandelate-co2me.png`, `s-methoxyphenylethanol-me-ome.png` | Our own 1000 × 640 gray renderings with abbreviations drawn as text (see below) |
 | `generate_abbreviation_figures.py` | Renders those three PNGs with RDKit and checks their structures (`--check` verifies without rewriting) |
 | `abbreviation_expansion_check.py` | Model-free check of the sidecar's corrected abbreviation expansion (see below) |
-| `toluene-relabelled-macbook.json` | MolScribe's output (atom symbols and positions as image fractions, bonds, SMILES) for four of our own toluene figures with the methyl relabelled Me, Ph, OMe, Boc (456 × 408 px), recorded from the real engine on a MacBook; its y coordinates are stretched about 1.8 times |
+| `toluene-relabelled-macbook.json` | MolScribe's output (atom symbols and positions as fractions of its white-cropped box, bonds, SMILES) for four of our own toluene figures with the methyl relabelled Me, Ph, OMe, Boc (456 × 408 px), recorded from the real engine on a MacBook |
+| `toluene-wholepage-windows.json` | The same for two of our own whole-page exports (1632 × 2112 px: toluene, and toluene with the methyl relabelled Me), with each page's ink box, recorded from the real engine on Windows |
 | `expected.json` | Expected structure per fixture and the variants to try |
 | `run-real-engine-check.mjs` | Finds an installed engine and starts the check (`pnpm test:ocsr-real`) |
 | `real_engine_check.py` | The check itself; needs Pillow and RDKit, so it runs in the engine venv |
@@ -133,17 +134,28 @@ abbreviations and an R group beside OMe must each return a V2000 molfile that RD
 the returned SMILES, with no `*` left for an expanded label, every drawn atom at its exact
 coordinates, and each group's first atom one drawing bond length from its label's drawn neighbour,
 towards the label; drawings without a label, and an R group alone, must return upstream's molfile
-byte for byte (they are well proportioned, so the sidecar's anisotropy correction must not apply:
-otherwise only the coordinates would change); and a molfile that disagrees with its SMILES must make
-the reading invalid.
+byte for byte (upstream called with the shape of MolScribe's crop of the image, as the sidecar calls
+it); and a molfile that disagrees with its SMILES must make the reading invalid.
 
-The MacBook cases rebuild the four readings in `toluene-relabelled-macbook.json` through the wrapped
-`_convert_graph_to_smiles`, with MolScribe's own image ratio. Each must give the recorded SMILES, a
-molfile that reads as it, the stretch corrected (drawn atoms keep x, y scaled by one factor), every
-bond (ring and group) 0.8-1.25 times the median with no atom on another atom or bond and no crossing
-(or the crowded warning), and the `abbreviation_expanded` warning naming the label. Toluene with a
-plain methyl on the same stretched coordinates must be corrected (coordinates only), and drawn well
-proportioned must keep MolScribe's molfile byte for byte.
+MolScribe predicts atom positions as fractions of the box its `CropWhite(pad=5)` cuts from the image,
+but its own conversion scales x by the whole image's width / height; the sidecar hands it the crop's
+shape instead (engine doc, "The crop's aspect ratio"). The crop cases load `molscribe/augment.py`
+from the same source (against small stand-ins for albumentations and cv2 when those are not
+installed; CropWhite's own box code runs as written) and require the sidecar's box and crop shape to
+equal CropWhite's on about two hundred small arrays. The Windows cases rebuild the two readings in
+`toluene-wholepage-windows.json` on a 1632 × 2112 white page whose non-white pixels fill the
+recorded ink box, as exported and resized as the sidecar resizes it; the MacBook cases rebuild the
+four readings in `toluene-relabelled-macbook.json` on a 456 × 408 white image with ink in columns
+34-359 and rows 124-284, at the PNG's size and the sidecar's, plus toluene with a plain methyl. Each
+must give the recorded SMILES, a molfile that reads as it with the drawn atoms where upstream puts
+them given the crop's shape, and every ring bond within one coordinate step at each end of the
+ring's mean (MolScribe's grid is 128 steps per side of its crop), where the whole image's ratio
+makes the ring 1.58-1.96 times longer one way than the other; whether each is within 5% is
+printed. An expanded reading must also have every bond (ring and group) 0.8-1.25 times the median
+with no atom on another atom or bond and no crossing (or the crowded warning), and the
+`abbreviation_expanded` warning naming the label. Toluene drawn regular on a wide and a tall image
+must keep a regular ring, and an exception while computing the crop box must give MolScribe's own
+reading, logged once.
 
 The layout cases check where an expansion's added atoms stand (each group's first atom included),
 measured from the molfile alone: no added atom within half the drawing's median bond length of
