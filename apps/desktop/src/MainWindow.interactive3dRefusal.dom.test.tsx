@@ -4,8 +4,15 @@
 // shown there too, and in Spin 3D it stays visible. The message is the refusal's own text, it leaves the
 // document as it was, and it is gone once a later commit succeeds. With no overlay open a refusal shows on
 // the plain status line as before.
+//
+// Interactive 3D that cannot open is never silent either: it opens Spin 3D's conformer first, and when the
+// stereo check refuses that conformer (R4 on the Mac mini: the engine placed a typed alkene's groups the other
+// way round) the status names what would change, nothing opens, no engine session starts and the document
+// stays as it was. The later blocks drive that with an opt-in conformer worker; the tests above keep the real one.
+import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
-import type { ChemDraftDocument } from "@chemdraft/chem-core";
+import { admitParsedDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
+import type { Generate3DConformerResult } from "@chemdraft/chemistry-adapter";
 import { Engine3DProtocolVersion } from "@chemdraft/engine3d-api";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
@@ -15,7 +22,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { MainWindow } from "./MainWindow";
 import { chemistryRefusalStatus } from "./commitChemistryGuard";
 import { analysisFacingStructure, attachSpin3dModelFromConformer, createPhase4Document, getSelectedMolecule,
-  insertNativeMolfileMolecule } from "./documentWorkflow";
+  insertNativeMolfileMolecule, normalizeCommittedDocument, openNativeDocument, selectDocumentObject } from "./documentWorkflow";
 import { setEngine3dTransportForTesting } from "./engine3dSidecar";
 import { createEngine3dTestTransport } from "./engine3dTestTransport";
 import { interactive3dPhaseLabel } from "./interactive3dStatus";
@@ -33,6 +40,35 @@ vi.mock("./commitChemistryGuard", async original => {
     policyChemistryRefusals: (...args: Parameters<typeof actual.policyChemistryRefusals>) =>
       refusePreserve.armed && args[0].kind === "preserve" ? [refusePreserve.message] : actual.policyChemistryRefusals(...args)
   };
+});
+// The conformer worker, replaced only while a test sets `active`: real RDKit ETKDG (the window's seed), with
+// the 3D places of the atoms in `swap` exchanged, a real flip of the drawing. Every other test gets the real client.
+const conformerWorker = vi.hoisted(() => ({ active: false, swap: undefined as undefined | [number, number], requests: 0 }));
+vi.mock("./conformerClient", async original => {
+  const actual = await original<typeof import("./conformerClient")>();
+  const { generate3DConformerProgressive } = await import("@chemdraft/rdkit-adapter");
+  const { SPIN3D_EMBED_CANDIDATES } = await import("./chemistry3d/settings");
+  const client = {
+    generate: (molfile: string, originalAtomCount: number, options: { seed?: number }, _engine: unknown,
+      handlers: { onEmbedded: (result: Generate3DConformerResult) => void; onError: (message: string) => void }) => {
+      conformerWorker.requests += 1;
+      const swap = conformerWorker.swap;
+      void generate3DConformerProgressive({ molfile, originalAtomCount },
+        { optimize: "auto", seed: options?.seed, embedCandidates: SPIN3D_EMBED_CANDIDATES })
+        .then(({ embedded }) => {
+          if (!swap) return handlers.onEmbedded(embedded);
+          const coords = Float64Array.from(embedded.mapping.coords3dByOriginalAtom);
+          const [a, b] = swap;
+          for (let k = 0; k < 3; k++) [coords[3 * a + k], coords[3 * b + k]] = [coords[3 * b + k]!, coords[3 * a + k]!];
+          handlers.onEmbedded({ ...embedded, mapping: { ...embedded.mapping, coords3dByOriginalAtom: coords } });
+        }, (error: Error) => handlers.onError(error.message));
+      return () => undefined;
+    },
+    prefetch: () => undefined,
+    warmup: () => undefined,
+    refineWorkspaceSeed: async () => ({ status: "skipped" as const })
+  };
+  return { ...actual, getConformerWorkerClient: () => conformerWorker.active ? client : actual.getConformerWorkerClient() };
 });
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn() }));
@@ -118,6 +154,9 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
   });
   afterEach(async () => {
     refusePreserve.armed = false;
+    conformerWorker.active = false;
+    conformerWorker.swap = undefined;
+    conformerWorker.requests = 0;
     await act(async () => root.unmount());
     container.remove();
     window.history.replaceState(null, "", "/");
@@ -280,5 +319,105 @@ describe("a refused commit while Spin 3D or Interactive 3D is open", () => {
     await act(async () => { await Promise.resolve(); });
     expect(snapshot().pages[0].width).not.toBe(before.pages[0].width);
     expect(status()).not.toBe(refusalText());
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // Interactive 3D that cannot open says why
+  // -------------------------------------------------------------------------------------------
+
+  /** The Mac mini's R4 drawing, opened with the app's File > Open reader: C/C=C(\C)CC, typed CH3, Et and CH3. */
+  function r4Drawing(): ChemDraftDocument {
+    const opened = openNativeDocument(readFileSync("apps/desktop/src/__fixtures__/r4-typed-ch3-et-cis-alkene.chemdraft", "utf8"));
+    expect(opened.conflict).toBeUndefined();
+    const document = normalizeCommittedDocument(admitParsedDocument(opened.document!), { preserveElectronMarks: true });
+    const molecule = document.pages[0].objects.find(object => object.type === "molecule")!;
+    return selectDocumentObject(document, molecule.id);
+  }
+  /** Molfile indices of the typed CH3 (upper left) and the Et (lower left) on the R4 drawing's left alkene carbon. */
+  const R4_LEFT_LIGANDS: [number, number] = [3, 4];
+  const R4_FLIP_REFUSAL = "Couldn't open Spin 3D: the C1=C2 double bond would change its E geometry in the generated conformer.";
+
+  /** The desktop shell with an engine that would embed where the window seeds it; counts session starts. */
+  function recordingEngine() {
+    const created: string[] = [];
+    vi.mocked(invoke).mockImplementation(async name => name === "engine3d_status"
+      ? { available: true, source: "bundled", logEnabled: false } : undefined);
+    setEngine3dTransportForTesting(createEngine3dTestTransport(request => {
+      const output = { stdoutLines: [] as string[] };
+      if (request?.type !== "createSession") return output;
+      created.push(request.requestId);
+      const envelope = { protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId };
+      output.stdoutLines.push(
+        JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } }),
+        JSON.stringify({ ...envelope, type: "event", eventType: "coordinatesChanged", reason: "embed",
+          coordinateRevision: 1, coords3dByAtomId: request.input.coords3dByAtomId })
+      );
+      return output;
+    }));
+    return created;
+  }
+
+  describe.each(["macos", "windows"] as const)("Interactive 3D that cannot open, on %s", platform => {
+    it("shows the reason in the status, opens nothing, starts no engine session and leaves the document as it was", async () => {
+      conformerWorker.active = true;
+      conformerWorker.swap = R4_LEFT_LIGANDS;
+      const initial = r4Drawing();
+      const created = recordingEngine();
+      await mount(initial, platform);
+      const before = snapshot();
+      const chemistryBefore = await chemistryOf(before);
+      expect(chemistryBefore.smiles).toBe(String.raw`C/C=C(\C)CC`);
+
+      await command("structure.openInteractive3d");
+      await vi.waitFor(() => expect(status()).toBe(R4_FLIP_REFUSAL));
+      expect(conformerWorker.requests).toBe(1);
+      expect(container.querySelector("[data-status-message]")!.getAttribute("role")).toBe("status");
+      expect(container.querySelector("[data-status-message]")!.getAttribute("title")).toBe(R4_FLIP_REFUSAL);
+      // It stays: a settled microtask and the engine's start do not replace it with a phase or a blank.
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+      expect(status()).toBe(R4_FLIP_REFUSAL);
+      expect(overlay()).toBeNull();
+      expect(created).toEqual([]);
+      expect(status()).not.toContain(interactive3dPhaseLabel("attaching"));
+      expect(snapshot()).toEqual(before);
+      expect(await chemistryOf(snapshot())).toEqual(chemistryBefore);
+    });
+
+    it("a conformer that keeps the drawing opens Interactive 3D on the same document", async () => {
+      conformerWorker.active = true;
+      const initial = r4Drawing();
+      const created = recordingEngine();
+      await mount(initial, platform);
+      const chemistryBefore = await chemistryOf(snapshot());
+      await command("structure.openInteractive3d");
+      await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `), { timeout: 10_000 });
+      expect(overlay()).toBeTruthy();
+      expect(created).toHaveLength(1);
+      await clickOutside(initial);
+      await vi.waitFor(() => expect(overlay()).toBeNull());
+      expect(status()).toContain("Flattened");
+      expect(await chemistryOf(snapshot())).toEqual(chemistryBefore);
+    });
+  });
+
+  // TODO(spin3d): a refused Interactive 3D leaves MainWindow's `interactive3dArmRef` set, so the next plain Spin 3D on
+  // the molecule attaches an Interactive 3D session the user did not ask for (its status reads "Drag empty space to
+  // rotate…"). The fix is in MainWindow's `structureSpin3dCommandId` branch, outside this change: clear the arm there
+  // when no overlay and no workspace is up. With it this passes; then make this `it`.
+  it.fails("after a refused Interactive 3D, a plain Spin 3D opens Spin 3D only: the refused request does not carry over", async () => {
+    conformerWorker.active = true;
+    conformerWorker.swap = R4_LEFT_LIGANDS;
+    const initial = r4Drawing();
+    const created = recordingEngine();
+    await mount(initial);
+    await command("structure.openInteractive3d");
+    await vi.waitFor(() => expect(status()).toBe(R4_FLIP_REFUSAL));
+
+    conformerWorker.swap = undefined;
+    await command("structure.spin3d");
+    await vi.waitFor(() => expect(overlay()).toBeTruthy(), { timeout: 10_000 });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(status()).toContain("Spin 3D: drag the molecule to rotate");
+    expect(created).toEqual([]);
   });
 });

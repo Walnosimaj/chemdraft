@@ -336,6 +336,10 @@ function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> 
  * A one-element label whose hydrogens overfill its element (`overfilledSpelledLabels`) goes as "*"
  * too, with its own warning, rather than as an atom no engine can read.
  *
+ * Each dummy a typed label is sent as carries its label's number (`numberLabelDummies`), so two
+ * different groups on one alkene carbon or stereocentre ("Et" and "OMe") are different ligands to the
+ * conformer engine, as they are to the Spin 3D stereo check, and the embed keeps the drawn E/Z and R/S.
+ *
  * One molfile atom per drawn atom, in drawn order: spelling and the dummy atom add no atom, so
  * molfile index i is molecule.atoms[i] and the conformer maps back unchanged. The same molecule
  * always gives the same text (the conformer worker caches by it). Unknown-order bonds are refused,
@@ -345,7 +349,7 @@ export function serializeEngine3dMolfile(molecule: MoleculeObject, warnings?: st
   const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
   if (unknownBondIds.length > 0) throw new UnknownBondOrderError(unknownBondIds);
   const overfilled = overfilledSpelledLabels(molecule);
-  if (overfilled.size === 0) return serializeSpin3dStoredMolfile(molecule, warnings);
+  if (overfilled.size === 0) return numberLabelDummies(molecule, serializeSpin3dStoredMolfile(molecule, warnings));
   warnings?.push(...overfilled.values());
   // Element, charge, isotope and radical record stay as drawn; only the symbol becomes the dummy
   // atom, and its stated count goes with the label it belonged to.
@@ -353,7 +357,86 @@ export function serializeEngine3dMolfile(molecule: MoleculeObject, warnings?: st
     ...molecule,
     atoms: molecule.atoms.map((atom) => overfilled.has(atom.id) ? { ...atom, element: "*", hydrogenCount: undefined } : atom)
   };
-  return serializeSpin3dStoredMolfile(sent, warnings);
+  return numberLabelDummies(molecule, serializeSpin3dStoredMolfile(sent, warnings));
+}
+
+/**
+ * `molfile` (written for `molecule`, one atom line per drawn atom) with each dummy atom ("*") that
+ * stands for a typed label numbered in its mass field (`M  ISO`), as RDKit numbers R-group dummies
+ * ([1*], [2*]): one number per distinct label, keyed by everything a reading of the label could tell
+ * apart (its text, isotope, charge, radicals and stated hydrogens), so the same label always has the
+ * same number and different labels never share one.
+ *
+ * Why: the Spin 3D stereo check reads the drawing with each group written out
+ * (`Spin3dStereoReference`), so "Et" beside "OMe" on an alkene carbon is an E/Z it holds the 3D view
+ * to. Sent as two bare "*", the conformer engine saw two identical ligands there, no E/Z, and placed
+ * them either way round: the open check then refused about half of all embeds at random. Numbered,
+ * RDKit ranks them apart as the check does, reads the drawn E/Z or R/S from the 2D coordinates, and
+ * ETKDG keeps it. Two typed "Et" share a number and stay one ligand, as the check reads them. A
+ * number can only add a distinction the 2D drawing already fixes, never remove one.
+ *
+ * A "*" drawn as such names no group and keeps its own mass field; numbers skip any mass a drawn "*"
+ * carries, so a label never reads as a drawn dummy. Only a molfile with dummies of two or more kinds
+ * (distinct labels, or a label beside a drawn "*") changes: a number breaks ties between dummies
+ * only, so with one kind every dummy already reads alike and the text stays as written. Nothing but
+ * the conformer engine reads the number: the Interactive 3D session reads atom symbols and charges only
+ * (engine3d_session.cpp), the stored structure is `serializeSpin3dStoredMolfile` itself, and CIP
+ * perception spells its own file.
+ *
+ * Limits, both measured: RDKit's ETKDG embeds no conformer for a stereocentre whose three heavy
+ * ligands are all such dummies (a CH carrying typed Et, OMe and Ph); the conformer worker then falls
+ * back to OpenChemLib, which keeps the drawn hand, as it does for any structure RDKit cannot embed.
+ * And RDKit's V3000 reader drops `MASS=` on a "*", so a molfile past 999 atoms or bonds (V3000) is
+ * left as written: its dummies stay unnumbered, as before.
+ */
+function numberLabelDummies(molecule: MoleculeObject, molfile: string): string {
+  const lines = molfile.split("\n");
+  // V2000 only (see above); its atom block is lines 4.. in drawn order.
+  if (!lines[3]?.endsWith(" V2000") || Number(lines[3].slice(0, 3)) !== molecule.atoms.length) return molfile;
+  const symbolAt = (atomIndex: number) => lines[4 + atomIndex]!.slice(31, 34).trim();
+  const drawnDummyMasses = new Set(molecule.atoms.flatMap((atom) => atom.element.trim() === "*" && atom.isotope !== undefined ? [atom.isotope] : []));
+  const numberByLabel = new Map<string, number>();
+  const numbered = new Map<number, number>();
+  let next = 1;
+  molecule.atoms.forEach((atom, atomIndex) => {
+    if (symbolAt(atomIndex) !== "*" || atom.element.trim() === "*") return;
+    const label = JSON.stringify([atom.element.trim(), atom.isotope ?? null, atom.formalCharge, atom.markRadicals ?? 0,
+      atom.hydrogenCount ?? null]);
+    let number = numberByLabel.get(label);
+    if (number === undefined) {
+      while (drawnDummyMasses.has(next)) next++;
+      number = next++;
+      numberByLabel.set(label, number);
+    }
+    numbered.set(atomIndex, number);
+  });
+  const drawnDummy = molecule.atoms.some((atom, atomIndex) => atom.element.trim() === "*" && symbolAt(atomIndex) === "*");
+  if (numberByLabel.size + (drawnDummy ? 1 : 0) < 2) return molfile;
+  // The mass of every atom, the writer's own `M  ISO` entries kept, rewritten as one block.
+  const masses = new Map<number, number>();
+  const isotopeLines = lines.flatMap((line, index) => line.startsWith("M  ISO") ? [index] : []);
+  for (const index of isotopeLines) {
+    const line = lines[index]!;
+    const count = Number(line.slice(6, 9));
+    for (let pair = 0; pair < count; pair++) {
+      const at = 9 + pair * 8;
+      masses.set(Number(line.slice(at, at + 4)), Number(line.slice(at + 4, at + 8)));
+    }
+  }
+  for (const [atomIndex, number] of numbered) masses.set(atomIndex + 1, number);
+  const entries = [...masses].sort(([a], [b]) => a - b);
+  const block: string[] = [];
+  for (let start = 0; start < entries.length; start += 8) {
+    const chunk = entries.slice(start, start + 8);
+    block.push(`M  ISO${String(chunk.length).padStart(3)}${chunk.map(([atom, mass]) =>
+      `${String(atom).padStart(4)}${String(mass).padStart(4)}`).join("")}`);
+  }
+  const insertAt = isotopeLines[0] ?? lines.indexOf("M  END");
+  if (insertAt < 0) return molfile;
+  const kept = lines.filter((_, index) => !isotopeLines.includes(index));
+  // Every line removed sits at or after `insertAt`, so it is the same place in `kept`.
+  kept.splice(insertAt, 0, ...block);
+  return kept.join("\n");
 }
 
 /** The structure format `serializeEngine3dMolfile` writes for this molecule (V3000 past 999 atoms or bonds). */

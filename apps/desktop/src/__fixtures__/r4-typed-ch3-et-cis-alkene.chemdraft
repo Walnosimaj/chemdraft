@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft" attrib4345="|x|32">
+  <colortable>
+    <color r="1" g="1" b="1"/>
+    <color r="0" g="0" b="0"/>
+    <color r="1" g="0" b="0"/>
+    <color r="1" g="1" b="0"/>
+    <color r="0" g="1" b="0"/>
+    <color r="0" g="1" b="1"/>
+    <color r="0" g="0" b="1"/>
+    <color r="1" g="0" b="1"/>
+  </colortable>
+  <page id="page_001" BoundingBox="0 0 612 792">
+    <fragment id="1" BoundingBox="201.8981 239.8125 258.9769 280.3125">
+  <n id="2" p="222.1875 260.0625"/>
+  <n id="3" p="238.6875 260.0625"/>
+  <n id="4" p="252.9769 251.8125" Element="CH3" NodeType="GenericNickname" GenericNickname="CH3"><t><s>CH3</s></t></n>
+  <n id="5" p="207.8981 251.8125" Element="CH3" NodeType="GenericNickname" GenericNickname="CH3"><t><s>CH3</s></t></n>
+  <n id="6" p="207.8981 268.3125" Element="Et" NodeType="GenericNickname" GenericNickname="Et"><t><s>Et</s></t></n>
+  <b id="7" B="2" E="3" Order="2" DoublePosition="Left"/>
+  <b id="8" B="3" E="4" Order="1"/>
+  <b id="9" B="2" E="5" Order="1"/>
+  <b id="10" B="2" E="6" Order="1"/>
+</fragment>
+  
+    <objecttag Name="org.chemdraft/codec-version" Persistent="yes" TagType="String" Value="chemdraft.cdxml.v2"/>
+    <objecttag Name="org.chemdraft/schema-version" Persistent="yes" TagType="String" Value="chemdraft.document.v1"/>
+    <objecttag Name="org.chemdraft/native-payload-hash" Persistent="yes" TagType="String" Value="cc86a8beb76662b6dbc98af4378149452b7466a0672116ad567171d3b4861608"/>
+    <objecttag Name="org.chemdraft/visible-cdxml-hash" Persistent="yes" TagType="String" Value="5b77a041f69bece78beefce8c7c6e3a746d8173cad28e89095eb2714b78dda46"/>
+    <objecttag Name="org.chemdraft/native-document" Persistent="yes" TagType="String" Value="eyJzY2hlbWEiOiJjaGVtZHJhZnQuZG9jdW1lbnQudjEiLCJpZCI6ImRvY18wMDEiLCJ0aXRsZSI6IlVudGl0bGVkLmNoZW1kcmFmdCIsImNyZWF0ZWRBdCI6IjIwMjYtMDUtMjlUMDA6MDA6MDAuMDAwWiIsInVwZGF0ZWRBdCI6IjIwMjYtMDUtMjlUMDA6MDA6MDAuMDAwWiIsInBhZ2VzIjpbeyJpZCI6InBhZ2VfMDAxIiwid2lkdGgiOjgxNiwiaGVpZ2h0IjoxMDU2LCJtYXJnaW4iOnsidG9wIjo3MiwicmlnaHQiOjcyLCJib3R0b20iOjcyLCJsZWZ0Ijo3Mn0sImxheW91dCI6eyJwcmVzZXRJZCI6ImxldHRlciIsIm9yaWVudGF0aW9uIjoicG9ydHJhaXQiLCJ3aWR0aFB4Ijo4MTYsImhlaWdodFB4IjoxMDU2LCJtYXJnaW5Ub3BQeCI6NzIsIm1hcmdpblJpZ2h0UHgiOjcyLCJtYXJnaW5Cb3R0b21QeCI6NzIsIm1hcmdpbkxlZnRQeCI6NzIsInNvdXJjZVVuaXQiOiJpbmNoIiwic291cmNlV2lkdGgiOjguNSwic291cmNlSGVpZ2h0IjoxMX0sIm9iamVjdHMiOlt7ImlkIjoibW9sX2JvbmRfMDAxIiwieCI6MjY5LjE5NzQ0MTExNjc0MjM3LCJ5IjozMTkuNzUsIndpZHRoIjo3Ni4xMDUxMTc3NjY1MTUyNiwiaGVpZ2h0Ijo1NCwicm90YXRpb24iOjAsInN0eWxlIjp7ImNoYWluQW5nbGVEZWdyZWVzIjoxMjAsImJvbmRMZW5ndGhQeCI6MjIsImJvbmRTdHJva2VXaWR0aFB4IjoyLCJib25kQm9sZFdpZHRoUHgiOjQuOCwiYm9uZENvbG9yIjoiIzAwMDAwMCIsImJvbmRMaW5lQ2FwIjoiYnV0dCIsImJvbmRTcGFjaW5nTW9kZSI6ImFic29sdXRlIiwiYm9uZFNwYWNpbmdQZXJjZW50IjoxOCwibXVsdGlwbGVCb25kR2FwUHgiOjQuOCwiZG91YmxlQm9uZEluc2V0UHgiOjQuNSwiYm9uZE1hcmdpbldpZHRoUHgiOjYsImJvbmRIYXNoU3BhY2luZ1B4Ijo5LCJib25kT3ZlcmxhcENsZWFyYW5jZVB4Ijo2LCJhdG9tSW5kaWNhdG9yU2hvd1F1ZXJ5Ijp0cnVlLCJhdG9tSW5kaWNhdG9yU2hvd1N0ZXJlb2NoZW1pc3RyeSI6ZmFsc2UsImF0b21JbmRpY2F0b3JTaG93RW5oYW5jZWRTdGVyZW9jaGVtaXN0cnkiOnRydWUsImF0b21JbmRpY2F0b3JTaG93QXRvbU51bWJlcnMiOmZhbHNlLCJib25kSW5kaWNhdG9yU2hvd1F1ZXJ5Ijp0cnVlLCJib25kSW5kaWNhdG9yU2hvd1N0ZXJlb2NoZW1pc3RyeSI6ZmFsc2UsImJvbmRJbmRpY2F0b3JTaG93UmVhY3Rpb24iOnRydWUsImF0b21MYWJlbEZvbnRGYW1pbHkiOiJBcmlhbCwgSGVsdmV0aWNhLCBzYW5zLXNlcmlmIiwiYXRvbUxhYmVsRm9udFNpemVQeCI6MTUsImF0b21MYWJlbEZvbnRXZWlnaHQiOjQwMCwiYXRvbUxhYmVsRm9udFN0eWxlIjoibm9ybWFsIiwiYXRvbUxhYmVsQ29sb3IiOiIjMDAwMDAwIiwiYXRvbUxhYmVsQmFja2dyb3VuZENvbG9yIjoiI2ZmZmZmZiIsImF0b21MYWJlbFBhZGRpbmdQeCI6MiwiYXRvbUxhYmVsQm9uZENsZWFyYW5jZVB4Ijo3LCJhdG9tTGFiZWxBbGlnbm1lbnQiOiJhdXRvbWF0aWMiLCJhdG9tTGFiZWxQbGFjZW1lbnQiOiJhdXRvbWF0aWMiLCJhdG9tTGFiZWxTaG93VGVybWluYWxDYXJib25zIjpmYWxzZSwiYXRvbUxhYmVsSGlkZUltcGxpY2l0SHlkcm9nZW5zIjpmYWxzZSwic3R5bGVQcmVzZXRJZCI6ImNoZW1kcmFmdC5zeW50aGV0aWMiLCJzb3VyY2UiOiJjaGVtZHJhZnQtbmF0aXZlLWRyYXdpbmciLCJkcmF3aW5nUHJpbWl0aXZlIjoic2luZ2xlLWJvbmQifSwiY29tcGF0aWJpbGl0eSI6eyJzb3VyY2VGb3JtYXQiOiJjaGVtZHJhZnQtbmF0aXZlIiwid2FybmluZ3MiOltdLCJ1bmtub3duIjp7fX0sInR5cGUiOiJtb2xlY3VsZSIsInN0cnVjdHVyZUZvcm1hdCI6InNtaWxlcyIsInN0cnVjdHVyZSI6IltDSDNdQz1DKFtDSDNdKUNDIiwiY2hlbWlzdHJ5Ijp7ImZvcm11bGEiOiJDNkgxMiIsImF2ZXJhZ2VNYXNzIjo4NC4xNjIsImV4YWN0TWFzcyI6ODQuMDkzOSwiYXRvbUNvdW50Ijo1LCJib25kQ291bnQiOjQsInRvdGFsQ2hhcmdlIjowLCJyYWRpY2FsQ291bnQiOjAsImlzb3RvcGVMYWJlbHMiOltdLCJzdGVyZW9jaGVtaXN0cnkiOltdLCJ3YXJuaW5ncyI6W119LCJhdG9tcyI6W3siaWQiOiJhdG9tXzAwMSIsImVsZW1lbnQiOiJDIiwieCI6Mjk2LjI1LCJ5IjozNDYuNzUsImZvcm1hbENoYXJnZSI6MH0seyJpZCI6ImF0b21fMDAyIiwiZWxlbWVudCI6IkMiLCJ4IjozMTguMjUsInkiOjM0Ni43NSwiZm9ybWFsQ2hhcmdlIjowfSx7ImlkIjoiYXRvbV8wMDMiLCJlbGVtZW50IjoiQ0gzIiwieCI6MzM3LjMwMjU1ODg4MzI1NzYzLCJ5IjozMzUuNzUsImZvcm1hbENoYXJnZSI6MCwibGFiZWxMaXRlcmFsIjp0cnVlfSx7ImlkIjoiYXRvbV8wMDQiLCJlbGVtZW50IjoiQ0gzIiwieCI6Mjc3LjE5NzQ0MTExNjc0MjM3LCJ5IjozMzUuNzUsImZvcm1hbENoYXJnZSI6MCwibGFiZWxMaXRlcmFsIjp0cnVlfSx7ImlkIjoiYXRvbV8wMDUiLCJlbGVtZW50IjoiRXQiLCJ4IjoyNzcuMTk3NDQxMTE2NzQyMzcsInkiOjM1Ny43NSwiZm9ybWFsQ2hhcmdlIjowLCJsYWJlbExpdGVyYWwiOnRydWV9XSwiYm9uZHMiOlt7ImlkIjoiYm9uZF8wMDEiLCJmcm9tQXRvbUlkIjoiYXRvbV8wMDEiLCJ0b0F0b21JZCI6ImF0b21fMDAyIiwib3JkZXIiOiJkb3VibGUiLCJkaXNwbGF5Ijp7ImRvdWJsZUJvbmRTaWRlIjoibGVmdCJ9fSx7ImlkIjoiYm9uZF8wMDIiLCJmcm9tQXRvbUlkIjoiYXRvbV8wMDIiLCJ0b0F0b21JZCI6ImF0b21fMDAzIiwib3JkZXIiOiJzaW5nbGUifSx7ImlkIjoiYm9uZF8wMDMiLCJmcm9tQXRvbUlkIjoiYXRvbV8wMDEiLCJ0b0F0b21JZCI6ImF0b21fMDA0Iiwib3JkZXIiOiJzaW5nbGUifSx7ImlkIjoiYm9uZF8wMDQiLCJmcm9tQXRvbUlkIjoiYXRvbV8wMDEiLCJ0b0F0b21JZCI6ImF0b21fMDA1Iiwib3JkZXIiOiJzaW5nbGUifV0sInRyYW5zZm9ybSI6eyJzY2FsZVgiOjEsInNjYWxlWSI6MSwicm90YXRpb25EZWdyZWVzIjowfSwic3VwZXJhdG9tcyI6W10sInJHcm91cHMiOltdfV0sImNyb3NzaW5ncyI6W119XSwic2VsZWN0aW9uIjp7InBhZ2VJZCI6InBhZ2VfMDAxIiwib2JqZWN0SWRzIjpbIm1vbF9ib25kXzAwMSJdfSwic3R5bGVzIjp7fSwicGx1Z2lucyI6e30sImNvbXBhdGliaWxpdHkiOnsid2FybmluZ3MiOltdfX0"/>
+  </page>
+</CDXML>
