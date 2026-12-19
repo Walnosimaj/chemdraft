@@ -199,7 +199,22 @@ floating palette (Structure, Arrows, Annotations, Art, Orbitals, Layout, Style, 
 resizable inspectors (Drawn Structure Settings, Molecular Inspector): each has the same grip column
 and close control, no title row, and is dragged by the grip; the inspectors still resize from their
 edges and their content still scrolls. Fixed toolbars are never resizable, scaled, wrapped or given
-a scrollbar (Linux keeps its sideways scroller only when the screen is narrower than Main).
+a scrollbar, and their buttons never scroll (GitHub #304): a toolbar wider than the screen runs off
+it and is dragged.
+
+Fixed toolbars never scroll (Linux, GitHub #304): on KDE Plasma under XWayland at 150% display
+scale, open the Main toolbar so it is wider than the screen and drag it so its right end runs off
+the screen. Over it, turn the mouse wheel both ways, Shift+wheel, and swipe a trackpad up, down,
+left and right: no button moves and no scrollbar appears. Click a button on Main, then press Tab
+and Shift+Tab through every control, including the ones past the screen edge: the focus ring moves
+but the buttons stay put (drag the toolbar back to see the focused ones). Repeat with a vertical
+toolbar (Structure, Arrows) and the Ring Inspector: the wheel, swipe and Tab never shift their
+tools either. On a screen too short for a vertical toolbar, its tools scroll up and down only, so
+the last tool is still reachable, and never sideways. Ctrl+wheel over a fixed toolbar does nothing
+(by design: zooming a content-fit toolbar would break its fit). Open Drawn Structure Settings and
+the Molecular Inspector, make each smaller than its content, and check the wheel, swipe and Tab
+still scroll their content. Repeat the wheel and Tab passes on GNOME, at 100% on macOS and at 150%
+on Windows.
 
 Toolbar right-click menu (macOS, Windows and Linux): right-click the Main toolbar on its grip column,
 on a gap between buttons, and on a tool button (Single Bond, then Undo). Each time a native menu
