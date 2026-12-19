@@ -69,10 +69,32 @@ export function formatAnalysisRunStatus(run: AnalysisRun): string {
   return `Analyzed: ${parts.join(", ")}`;
 }
 
+/**
+ * The code of the engine's notice that it computed no isotope envelope (rdkit-adapter's
+ * `envelopeResult`), whatever the reason: no IsoSpec engine in the window that ran the analysis (the
+ * document window never has one; only the Molecular Inspector's worker registers it), or a nuclide
+ * or element the envelope does not cover. The adapter's message stays as it is for the CLI and the
+ * Inspector, which do compute envelopes.
+ */
+const ENVELOPE_DECLINED_CODE = "envelope.declined";
+
+/**
+ * Validate's own statement that it does not compute isotope patterns (owner decision). It is not
+ * asked for, which is not the same as unavailable, so it is plain text and never a row of the
+ * warnings table; an engine's envelope decline is never shown by Validate.
+ */
+export const VALIDATE_NO_ISOTOPE_PATTERN_LINE = "Validate does not compute isotope patterns; the Molecular Inspector shows them.";
+
+/** Whether a notice of a Validate analysis is about the isotope envelope, which Validate never asks for. */
+function isValidateEnvelopeNotice(notice: { code: string }): boolean {
+  return notice.code === ENVELOPE_DECLINED_CODE;
+}
+
 export function formatAnalysisStatus(analysis: StructureAnalysisResult): string {
   const formula = analysis.properties.formula ?? "formula unavailable";
   const mass = analysis.properties.averageMass ? `, avg mass ${analysis.properties.averageMass.toFixed(3)}` : "";
-  const warningText = analysis.validation.warnings.length > 0 ? ` with ${analysis.validation.warnings.length} warning(s)` : "";
+  const warnings = analysis.validation.warnings.filter((notice) => !isValidateEnvelopeNotice(notice));
+  const warningText = warnings.length > 0 ? ` with ${warnings.length} warning(s)` : "";
   return `Validated ${formula}${mass}${warningText}`;
 }
 
@@ -168,7 +190,7 @@ export function validationResultReport(analysis: StructureAnalysisResult): Plugi
     ...analysis.validation.warnings,
     ...analysis.warnings
   ].filter(
-    (notice, index, all) =>
+    (notice, index, all) => !isValidateEnvelopeNotice(notice) &&
       all.findIndex((candidate) => candidate.code === notice.code && candidate.message === notice.message) === index
   );
 
@@ -176,6 +198,7 @@ export function validationResultReport(analysis: StructureAnalysisResult): Plugi
     title: "Validation Result",
     sections: [
       { kind: "keyValue", title: "Selected structure", rows },
+      { kind: "text", body: VALIDATE_NO_ISOTOPE_PATTERN_LINE },
       ...(notices.length > 0
         ? [
             {

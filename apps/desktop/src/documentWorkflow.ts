@@ -23931,7 +23931,7 @@ export function applyAnalysisToSelectedMolecule(
       op: "updateObject",
       objectId: selectedMolecule.id,
       changes: {
-        chemistry: chemistryMetadataFromAnalysis(analysis)
+        chemistry: chemistryMetadataFromAnalysis(analysis, selectedMolecule)
       }
     },
     { now: phase4Timestamp }
@@ -25042,27 +25042,52 @@ export async function exportPhase4Pdf(
       (await import("./svgPicture/svgPictureRaster")).rasterizeSvgPicture(picture)) });
 }
 
-export function chemistryMetadataFromAnalysis(result: StructureAnalysisResult): ChemicalMetadata {
+/**
+ * The chemistry record an engine analysis (Validate) stores for a molecule drawn as `drawn`.
+ *
+ * - Formula, masses, atom and bond counts, total charge and stereochemistry are the engine's. The
+ *   masses are stored to the record's precision (average 3 decimals, exact 5), the precision the
+ *   drawn record (`nativeSingleBondGraphMetadata`) stores them at, so validating a molecule whose
+ *   record already states the engine's numbers leaves the record exactly as it was: an open plugin
+ *   report keyed on it stays current, and a lone H• the open refresh compares field by field reads
+ *   as today's record. Every display shows fewer decimals than that.
+ * - Radicals and isotope labels are the drawing's, read by `nativeSingleBondGraphMetadata`, the one
+ *   implementation of those counts: the engine result carries neither, and writing 0 and [] here
+ *   would make the saved record deny the radicals and isotopes the atoms keep.
+ * - Warnings are the drawing's own diagnostics (`nativeSingleBondGraphMetadata`: an atom's valence,
+ *   an unknown bond, a nuclide with no tabulated mass), facts about the molecule that every edit
+ *   writes. The engine's notes are not stored: they describe the analysis run (a method that
+ *   declined or was not computed, such as the isotope envelope or a neutral loss, or a derived
+ *   interpretation), not the molecule, and the Validation Result window shows them. A drawn note
+ *   that the masses were not calculated is dropped when the engine supplied both.
+ *
+ * With no drawn atoms (an atomless fallback molecule) nothing is read from atoms: the radical count
+ * is left unstated and the isotope labels are the schema's empty default.
+ */
+export function chemistryMetadataFromAnalysis(
+  result: StructureAnalysisResult,
+  drawn?: Pick<MoleculeObject, "atoms" | "bonds">
+): ChemicalMetadata {
+  const drawnRecord = drawn && drawn.atoms.length > 0 ? nativeSingleBondGraphMetadata(drawn.atoms, drawn.bonds) : undefined;
+  const { averageMass, exactMass } = result.properties;
+  const enginePriced = averageMass !== undefined && exactMass !== undefined;
   return {
     formula: result.properties.formula,
-    averageMass: result.properties.averageMass,
-    exactMass: result.properties.exactMass,
+    averageMass: averageMass === undefined ? undefined : Number(averageMass.toFixed(3)),
+    exactMass: exactMass === undefined ? undefined : Number(exactMass.toFixed(5)),
     atomCount: result.properties.atomCount,
     bondCount: result.properties.bondCount,
     totalCharge: result.properties.totalCharge,
-    radicalCount: 0,
-    isotopeLabels: [],
+    radicalCount: drawnRecord?.radicalCount,
+    isotopeLabels: drawnRecord?.isotopeLabels ?? [],
     stereochemistry: result.properties.stereochemistry,
-    warnings: chemistryWarningsToCompatibilityWarnings(result.warnings)
+    warnings: (drawnRecord?.warnings ?? []).filter((warning) =>
+      !(enginePriced && warning.code === NATIVE_ISOTOPE_MASS_UNKNOWN_CODE))
   };
 }
 
-function chemistryWarningsToCompatibilityWarnings(warnings: StructureAnalysisResult["warnings"]): CompatibilityWarning[] {
-  return warnings.map((warning) => ({
-    code: warning.code,
-    message: warning.message
-  }));
-}
+/** The drawn record's note that a labelled nuclide has no tabulated mass, so no mass was calculated. */
+const NATIVE_ISOTOPE_MASS_UNKNOWN_CODE = "native.isotope_mass_unknown";
 
 function findTextObject(document: ChemDraftDocument, objectId: string): TextObject | undefined {
   return findTextObjectLocation(document, objectId)?.object;

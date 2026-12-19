@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import {
   RDKIT_ENGINE_FAILURE_MESSAGE,
   RdkitEngineFailureError,
@@ -10,8 +10,17 @@ import {
   isRdkitEngineError
 } from "@chemdraft/rdkit-adapter";
 import type { AnalysisRun } from "@chemdraft/analysis-core";
-import { RDKIT_ANALYSIS_INCOMPLETE_MESSAGE, RdkitAnalysisIncompleteError } from "@chemdraft/rdkit-adapter/adapter";
-import { formatAnalysisRunStatus, validationNotCheckedReport } from "./documentWindow/status/statusText";
+import { RDKIT_ANALYSIS_INCOMPLETE_MESSAGE, RdkitAnalysisIncompleteError, createRdkitAdapter } from "@chemdraft/rdkit-adapter/adapter";
+import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
+import { setIsoSpecModuleLoader } from "@chemdraft/isospec-adapter";
+import { installNodeIsoSpecModuleLoader } from "@chemdraft/isospec-adapter/node";
+import {
+  VALIDATE_NO_ISOTOPE_PATTERN_LINE,
+  formatAnalysisRunStatus,
+  formatAnalysisStatus,
+  validationNotCheckedReport,
+  validationResultReport
+} from "./documentWindow/status/statusText";
 import {
   ENGINE_LOAD_FAILED_SENTENCE,
   ENGINE_STEP_FAILED_SENTENCE,
@@ -203,5 +212,63 @@ describe("the Validation Result of a resolved analysis", () => {
       properties: { stereochemistry: [] }, warnings: [raw] };
     expect(formatValidationFailure(analysis)).toBe(`Validation unavailable: ${ENGINE_STEP_FAILED_SENTENCE}`);
     expect(JSON.stringify(validationResultReport(analysis))).not.toMatch(RAW_WORDS);
+  });
+});
+
+describe("Validate's report on isotope patterns", () => {
+  // rdkit-adapter's own decline, unchanged: the CLI and the Molecular Inspector still show it.
+  const ISOSPEC_UNAVAILABLE = "The IsoSpec engine is not available in this environment, so no isotope envelope was computed.";
+  afterAll(() => { installNodeIsoSpecModuleLoader(); });
+
+  /** The engine as the document window runs it for Validate: RDKit, and no IsoSpec engine registered. */
+  async function analyzeInDocumentWindow(smiles: string) {
+    await installNodeRdkitModuleLoader();
+    setIsoSpecModuleLoader(null);
+    return createRdkitAdapter().analyzeStructure({ format: "smiles", value: smiles });
+  }
+
+  for (const [name, smiles, formula] of [
+    ["benzene", "c1ccccc1", "C6H6"],
+    ["caffeine", "Cn1c(=O)c2c(ncn2C)n(C)c1=O", "C8H10N4O2"]
+  ] as const) {
+    it(`says plainly that Validate does not compute isotope patterns for ${name}, and never that IsoSpec is unavailable`, async () => {
+      const analysis = await analyzeInDocumentWindow(smiles);
+      expect(analysis.validation.valid).toBe(true);
+      expect(analysis.properties.formula).toBe(formula);
+      // The engine still declines the envelope with its own words (the adapter is unchanged)...
+      expect(analysis.warnings).toContainEqual({ code: "envelope.declined", severity: "info", message: ISOSPEC_UNAVAILABLE });
+      // ...but Validate never asked for an isotope pattern, so its report does not show that decline.
+      const report = validationResultReport(analysis);
+      const text = JSON.stringify(report);
+      expect(text).not.toContain("IsoSpec");
+      expect(text).not.toContain("envelope.declined");
+      expect(text).not.toContain("isotope envelope");
+      // One plain line, as text: not asked for, which must not look like a warning that something is unavailable.
+      const lines = report.sections.filter((section) => JSON.stringify(section).includes(VALIDATE_NO_ISOTOPE_PATTERN_LINE));
+      expect(lines).toEqual([{ kind: "text", body: VALIDATE_NO_ISOTOPE_PATTERN_LINE }]);
+      expect(text.split("isotope pattern").length - 1).toBe(1);
+      // The status line does not count the envelope decline as a warning either.
+      const others = analysis.validation.warnings.filter((notice) => notice.code !== "envelope.declined");
+      expect(others.length).toBeLessThan(analysis.validation.warnings.length);
+      expect(formatAnalysisStatus(analysis)).toBe(formatAnalysisStatus({ ...analysis,
+        validation: { ...analysis.validation, warnings: others } }));
+    });
+  }
+
+  it("drops every envelope decline by its code, whatever its words, and keeps the other notices", () => {
+    const other = { code: "stereo.note", severity: "warning" as const, message: "A drawn note about the structure." };
+    const analysis = {
+      input: { format: "smiles" as const, value: "[99C]" },
+      validation: { valid: true, errors: [], warnings: [
+        { code: "envelope.declined", severity: "info" as const, message: "IsoSpec has no abundance for 99C." }, other] },
+      properties: { formula: "[99C]H4", stereochemistry: [] },
+      warnings: []
+    };
+    const report = validationResultReport(analysis);
+    expect(JSON.stringify(report)).not.toContain("99C.");
+    expect(report.sections).toContainEqual({ kind: "table", title: "Warnings and errors", columns: ["Severity", "Code", "Message"],
+      rows: [["warning", "stereo.note", "A drawn note about the structure."]] });
+    expect(report.sections).toContainEqual({ kind: "text", body: VALIDATE_NO_ISOTOPE_PATTERN_LINE });
+    expect(formatAnalysisStatus(analysis)).toBe("Validated [99C]H4 with 1 warning(s)");
   });
 });
