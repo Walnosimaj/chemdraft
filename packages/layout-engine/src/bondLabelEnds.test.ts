@@ -4,6 +4,7 @@
 
 import {
   Acs1996StylePreset,
+  DefaultNativeDrawingStyle,
   ChemDraftSyntheticStylePreset,
   RscJournalStylePreset,
   createEmptyDocument,
@@ -15,6 +16,7 @@ import {
 } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import {
+  ATOM_LABEL_BOND_MARGIN_MAX_EM,
   atomLabelBondDirections,
   atomLabelBondMarginPx,
   atomLabelBondMinimumVisibleLength,
@@ -128,12 +130,45 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(200 + bondLength - end.x).toBeLessThan(acs.atomLabelBondClearancePx);
   });
 
-  it("keeps an explicit per-atom bond clearance, which the preset's molecule-wide value does not set", () => {
+  // A clearance the user set is a minimum gap from the ink, never more than 0.2 em of the label.
+  const capPx = ATOM_LABEL_BOND_MARGIN_MAX_EM * acs.atomLabelFontSizePx;
+  const cnGap = (style: MoleculeObject["style"]) => {
     const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200, 0)],
-      [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }], { atomLabelBondClearances: { n: 9 } });
+      [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }], style);
     object.atoms[1] = { ...object.atoms[1]!, hydrogenCount: 0 };
+    const [ink] = pageInk(planMoleculeAtomLabels(object)[0]!);
     const [line] = bondLines(rendered(object), "b");
-    expect(200 + bondLength - ends(line!)[1].x).toBeCloseTo(9, 6);
+    return ink!.x - ends(line!)[1].x;
+  };
+
+  it("keeps an explicit per-atom bond clearance as a minimum gap from the ink, under the 0.2 em cap", () => {
+    expect(margin).toBeLessThan(capPx);
+    expect(cnGap({ atomLabelBondClearances: { n: 2.5 } })).toBeCloseTo(Math.max(margin, 2.5), 6);
+    expect(cnGap({ atomLabelBondClearances: { n: 9 } })).toBeCloseTo(capPx, 6);
+    // Below the margin it changes nothing.
+    expect(cnGap({ atomLabelBondClearances: { n: 1 } })).toBeCloseTo(margin, 6);
+  });
+
+  it("honours a molecule-wide bond clearance the user set as a minimum gap, but not the stored default", () => {
+    expect(acs.atomLabelBondClearancePx).toBe(DefaultNativeDrawingStyle.atomLabelBondClearancePx);
+    // The preset's stored default leaves the bond one margin from the ink.
+    expect(cnGap({})).toBeCloseTo(margin, 6);
+    expect(cnGap({ atomLabelBondClearancePx: DefaultNativeDrawingStyle.atomLabelBondClearancePx })).toBeCloseTo(margin, 6);
+    // A larger value moves the bond end away from the label, up to the cap and no further.
+    expect(cnGap({ atomLabelBondClearancePx: 2.5 })).toBeCloseTo(2.5, 6);
+    expect(cnGap({ atomLabelBondClearancePx: 2.5 })).toBeGreaterThan(cnGap({}) + 0.3);
+    expect(cnGap({ atomLabelBondClearancePx: 20 })).toBeCloseTo(capPx, 6);
+    // Per atom, the larger of the two applies.
+    expect(cnGap({ atomLabelBondClearancePx: 2.5, atomLabelBondClearances: { n: 1 } })).toBeCloseTo(2.5, 6);
+    expect(cnGap({ atomLabelBondClearancePx: 2.4, atomLabelBondClearances: { n: 2.6 } })).toBeCloseTo(2.6, 6);
+  });
+
+  it("keeps the minimum visible bond under a large molecule-wide clearance", () => {
+    const short = 13;
+    const object = molecule([atom("a", "N", 200, 200), atom("b", "N", 200 + short, 200)],
+      [{ id: "b", fromAtomId: "a", toAtomId: "b", order: "single" }], { atomLabelBondClearancePx: 40 });
+    const [line] = bondLines(rendered(object), "b");
+    expect(lineLength(line!)).toBeGreaterThanOrEqual(atomLabelBondMinimumVisibleLength(short, acs) - 1e-6);
   });
 
   it("lets the margins give way before the ink on a crowded bond, and never lets a bond vanish", () => {

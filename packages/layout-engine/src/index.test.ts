@@ -2759,6 +2759,8 @@ describe("layout-engine page SVG planner", () => {
       bonds: [{ id: "bond_target", fromAtomId: targetId, toAtomId: "atom_neighbor", order: "single" }],
       style: {
         ...stylePresetToObjectStyle(ChemDraftSyntheticStylePreset),
+        // A margin below its 0.2 em cap, so a per-atom bond clearance (a minimum gap under that cap) shows.
+        bondMarginWidthPx: 1,
         atomLabelShowTerminalCarbons: true,
         atomLabelHideImplicitHydrogens: false
       }

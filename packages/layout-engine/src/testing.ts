@@ -2,7 +2,7 @@ import type { MoleculeAtom, MoleculeBond } from "@chemdraft/chem-core";
 
 export { kekuleSearchWorkForTesting } from "./valence";
 export { atomLabelReferenceInk } from "./atomLabelInk.fixture";
-export { setAtomLabelSignRelocationForTesting } from "./index";
+export { setAtomLabelSignRelocationForTesting } from "./atomLabelSignRelocation";
 
 import type { NativeDrawingStyle } from "@chemdraft/chem-core";
 

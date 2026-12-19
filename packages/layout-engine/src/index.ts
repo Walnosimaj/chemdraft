@@ -111,6 +111,7 @@ import { planTableObjectSvg, tableVisualBoundsForArrangement } from "./table";
 import { textAdvanceEm, measureTextRun, measureNativeTextSpanLineWidth, nativeTextMetrics, isPatrickHandFont, patrickHandTextAdvanceEm, patrickHandTextInkBoundsEm } from "./textMetrics";
 import { planTextObjectPlacement } from "./textPlacement";
 import { formatNumber } from "./formatNumber";
+import { atomLabelSignRelocationEnabled } from "./atomLabelSignRelocation";
 import {
   nativeTextObjectLineMetrics, nativeTextSpanLayout, nativeTextRenderedSpanFont, nativeTextRenderedSpanMetrics, nativeTextSpanMetrics,
   textObjectSpanLayout, textObjectSpanLines,
@@ -7030,12 +7031,28 @@ export function bondLineSegments(
     {
       bands: bondLineEndBands(lines({ from: 0, to: 0 }), fromAtom, toAtom, object, bond, drawingStyle, length),
       explicitClearance: {
-        from: styleNumberMapValue(object.style.atomLabelBondClearances, fromAtom.id),
-        to: styleNumberMapValue(object.style.atomLabelBondClearances, toAtom.id)
+        from: atomLabelSetBondClearancePx(object, fromAtom.id),
+        to: atomLabelSetBondClearancePx(object, toAtom.id)
       }
     }
   );
   return lines(clearance);
+}
+
+/**
+ * The bond clearance the user set for an atom's label, if any: the larger of its own (the per-atom map
+ * `atomLabelBondClearances`) and the molecule's (`atomLabelBondClearancePx`). The molecule-wide field
+ * counts only where it differs from the default that every preset and new document stores
+ * (`DefaultNativeDrawingStyle.atomLabelBondClearancePx`, 7): that stored default would otherwise widen
+ * the gap on every label of every preset whose margin is below its 0.2 em cap (ACS and RSC among them).
+ */
+function atomLabelSetBondClearancePx(object: MoleculeObject, atomId: string): number | undefined {
+  const perAtom = styleNumberMapValue(object.style.atomLabelBondClearances, atomId);
+  const stored = object.style.atomLabelBondClearancePx;
+  const molecule = typeof stored === "number" && Number.isFinite(stored) && stored >= 0
+    && stored !== DefaultNativeDrawingStyle.atomLabelBondClearancePx ? stored : undefined;
+  if (perAtom === undefined) return molecule;
+  return molecule === undefined ? perAtom : Math.max(perAtom, molecule);
 }
 
 /** `bondLineSegments`' lines for a bond whose ends are clipped `clearance.from` and `clearance.to`
@@ -7322,8 +7339,9 @@ function joinCenteredDoubleBondSegments(
  *
  * `drawingStyle` is the bond's own style (its stroke, cap and margin). `options.bands` is the band
  * each end's lines draw across the bond, as offsets along its left normal (`bondLineEndBands`); left
- * out, a single line at the bond's stroke. `options.explicitClearance` is a label's own clearance set
- * in the per-atom style map (`atomLabelBondClearances`), which the bond keeps as a minimum.
+ * out, a single line at the bond's stroke. `options.explicitClearance` is the bond clearance the user set
+ * for each label (`atomLabelSetBondClearancePx`): a minimum gap between the label's ink and the bond end,
+ * under the same 0.2 em cap as the margin (`atomLabelBondGapPx`), which gives way like the margin does.
  */
 export function labelEndpointClearance(
   fromAtom: MoleculeAtom,
@@ -7348,11 +7366,11 @@ export function labelEndpointClearance(
   const fromBand = options.bands?.from ?? { low: -halfStroke, high: halfStroke, capPx: bondLineCapReach(drawingStyle) };
   const toBand = options.bands?.to ?? fromBand;
   const from = atomLabelBondEndClearance(fromAtom, fromLabel, fromLabelStyle, unit, fromLabelLayout,
-    fromBand, atomLabelBondMarginPx(drawingStyle, fromLabelStyle), options.explicitClearance?.from);
+    fromBand, atomLabelBondGapPx(drawingStyle, fromLabelStyle, options.explicitClearance?.from));
   // At the far end the bond runs the other way, so its left normal, and the band's sides, turn over.
   const to = atomLabelBondEndClearance(toAtom, toLabel, toLabelStyle, { x: -unit.x, y: -unit.y }, toLabelLayout,
-    { low: -toBand.high, high: -toBand.low, capPx: toBand.capPx }, atomLabelBondMarginPx(drawingStyle, toLabelStyle),
-    options.explicitClearance?.to);
+    { low: -toBand.high, high: -toBand.low, capPx: toBand.capPx },
+    atomLabelBondGapPx(drawingStyle, toLabelStyle, options.explicitClearance?.to));
   const budget = bondLength - atomLabelBondMinimumVisibleLength(bondLength, drawingStyle);
   if (from.full + to.full <= budget) {
     return { from: from.full, to: to.full };
@@ -7377,6 +7395,21 @@ export const ATOM_LABEL_BOND_MARGIN_MAX_EM = 0.2;
  */
 export function atomLabelBondMarginPx(bondStyle: NativeDrawingStyle, labelStyle: NativeDrawingStyle): number {
   return Math.min(bondStyle.bondMarginWidthPx, ATOM_LABEL_BOND_MARGIN_MAX_EM * labelStyle.atomLabelFontSizePx);
+}
+
+/**
+ * The gap a bond end keeps from a label's ink: the margin (`atomLabelBondMarginPx`), widened to a clearance
+ * the user set (`clearancePx`) but never past `ATOM_LABEL_BOND_MARGIN_MAX_EM` of the label's font size, so a
+ * large clearance cannot cut bonds to labels down to stubs.
+ */
+export function atomLabelBondGapPx(
+  bondStyle: NativeDrawingStyle,
+  labelStyle: NativeDrawingStyle,
+  clearancePx?: number
+): number {
+  const margin = atomLabelBondMarginPx(bondStyle, labelStyle);
+  if (clearancePx === undefined) return margin;
+  return Math.max(margin, Math.min(clearancePx, ATOM_LABEL_BOND_MARGIN_MAX_EM * labelStyle.atomLabelFontSizePx));
 }
 
 /** The least of a bond between two labels that stays drawn: twice its stroke, or 15% of its length,
@@ -7470,9 +7503,8 @@ function bondLineInkOffsets(
 /**
  * How far along `direction` one end of a bond stops short of its atom for `label`: `ink`, just clear of
  * the label's drawn ink (every glyph run, charge and isotope included: `atomLabelRunInkBoxes`) that
- * `band` runs into, and `full`, a further `marginPx` clear of each of those glyphs all round, never less
- * than `explicitPx`. A glyph the band passes beside (a charge sign moved clear of the bond) does not
- * shorten it. Each includes the cap's reach. Zero where the band meets no ink.
+ * `band` runs into, and `full`, a further `marginPx` clear of each of those glyphs all round. A glyph the
+ * band passes beside (a charge sign moved clear of the bond) does not shorten it. Each includes the cap's reach. Zero where the band meets no ink.
  */
 function atomLabelBondEndClearance(
   atom: MoleculeAtom,
@@ -7481,8 +7513,7 @@ function atomLabelBondEndClearance(
   direction: LayoutPoint,
   layout: AtomLabelLayout | undefined,
   band: BondLineBand,
-  marginPx: number,
-  explicitPx?: number
+  marginPx: number
 ): { ink: number; full: number } {
   if (!label) {
     return { ink: 0, full: 0 };
@@ -7498,7 +7529,7 @@ function atomLabelBondEndClearance(
     full = Math.max(full, reach(shape.box, direction, band.low, band.high, marginPx));
   }
   const cap = (reach: number) => reach > 0 ? reach + band.capPx : 0;
-  return { ink: cap(ink), full: Math.max(cap(ink), cap(full), explicitPx ?? 0) };
+  return { ink: cap(ink), full: Math.max(cap(ink), cap(full)) };
 }
 
 /**
@@ -7799,20 +7830,6 @@ export interface AtomLabelPlan {
   fontStyle: NativeDrawingStyle["atomLabelFontStyle"];
 }
 
-/** Whether a charged label's sign keeps clear of its bonds and its neighbours' ink; off only in tests. */
-let atomLabelSignRelocation = true;
-
-/**
- * @internal Testing only: turns sign relocation (a charged label's sign kept clear of its bonds and of
- * the other labels' ink) off or on, so a cost test can time the labels as they were planned before it.
- * Returns a function that restores the previous setting.
- */
-export function setAtomLabelSignRelocationForTesting(enabled: boolean): () => void {
-  const previous = atomLabelSignRelocation;
-  atomLabelSignRelocation = enabled;
-  return () => { atomLabelSignRelocation = previous; };
-}
-
 export function planMoleculeAtomLabels(
   object: MoleculeObject,
   resolution: NativeBondOrderResolution = nativeBondOrderResolution(object.atoms, object.bonds),
@@ -7849,7 +7866,7 @@ export function planMoleculeAtomLabels(
     if (!atomIds || atomIds.has(atom.id)) requested.push(index);
   });
   const plans = requested.flatMap((index) => planAt(index) ?? []);
-  if (!atomLabelSignRelocation || !plans.some(movableChargeSignLabel)) return plans;
+  if (!atomLabelSignRelocationEnabled() || !plans.some(movableChargeSignLabel)) return plans;
   const entryOf = (index: number, withBonds: boolean): AtomLabelNeighbourEntry => {
     const plan = planned[index]!;
     const entry: AtomLabelNeighbourEntry = { anchor: plan.anchor, label: plan.label, drawingStyle: plan.drawingStyle, layout: plan.layout };
@@ -8352,12 +8369,6 @@ function uncachedAtomLabelFontClass(fontFamily: string): "sans-serif" | "monospa
   // stack that names Courier first is known.
   if (families[0] !== "monospace" && families.every(family => monospaceLabelFamilies.has(family))) return "monospace";
   return "unknown";
-}
-
-/** Characters whose advance (`sansSerifAdvanceEm`, or the 0.62 em fallback, which is at least as wide)
- * and vertical extent (`atomLabelCharacterExtent`) are known; @, %, &, Greek, dashes and the like are not. */
-function atomLabelCharacterIsCovered(character: string): boolean {
-  return atomLabelCharacterMetrics(character).covered;
 }
 
 /** Per character, whether its metrics are known and its extent (`atomLabelCharacterExtent`), worked out once. */
@@ -9229,7 +9240,7 @@ function planAtomLabelWithSignBonds(
   // A charged label's sign keeps clear of the atom's bonds; only those labels need them. Only the atom's
   // own bonds: the resolution's lookup has them, where scanning every bond would cost a pass over the
   // molecule per charged label.
-  const bondDirections = atomLabelSignRelocation && splitAtomLabelCharge(label).charge
+  const bondDirections = atomLabelSignRelocationEnabled() && splitAtomLabelCharge(label).charge
     ? atomLabelBondDirections(atom, resolution?.bondsByAtom.get(atom.id) ?? (resolution ? [] : bonds),
       resolution?.atomById ?? new Map(atoms.map((candidate) => [candidate.id, candidate])), drawingStyle)
     : undefined;
@@ -11791,14 +11802,6 @@ export const NativeAtomLabelStyleMapKeys = [
 ] as const satisfies readonly (keyof MoleculeObject["style"])[];
 
 /**
- * The knockout a label draws under its glyphs (`AtomLabelPlan.backgroundColor`), or "transparent" for
- * none. Bonds end a margin short of a label's ink on their own (`labelEndpointClearance`), so by default a
- * label draws nothing under its letters, on paper or on a coloured ring fill. Only a background the user
- * set is drawn, as a glyph-hugging halo of that colour: the atom's own (`perAtom`, from the per-atom map
- * `atomLabelBackgroundColors`, paper white included), or a molecule-wide colour other than paper white,
- * which every preset and CLI document stores as its default.
- */
-/**
  * The background an atom's label draws under its glyphs (`nativeMoleculeAtomLabelKnockoutColor`), or
  * "transparent" where none is set: the atom's own background, else the molecule's own other than paper
  * white. Without `atomId`, the molecule's. The Inspector reports this, so it shows what the drawing draws.
@@ -11811,6 +11814,14 @@ export function nativeMoleculeAtomLabelBackgroundColor(object: MoleculeObject, a
   );
 }
 
+/**
+ * The knockout a label draws under its glyphs (`AtomLabelPlan.backgroundColor`), or "transparent" for
+ * none. Bonds end a margin short of a label's ink on their own (`labelEndpointClearance`), so by default a
+ * label draws nothing under its letters, on paper or on a coloured ring fill. Only a background the user
+ * set is drawn, as a glyph-hugging halo of that colour: the atom's own (`perAtom`, from the per-atom map
+ * `atomLabelBackgroundColors`, paper white included), or a molecule-wide colour other than paper white,
+ * which every preset and CLI document stores as its default.
+ */
 function nativeMoleculeAtomLabelKnockoutColor(
   object: MoleculeObject,
   perAtom: string | undefined,

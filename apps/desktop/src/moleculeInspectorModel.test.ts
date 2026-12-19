@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type GraphicObject, type MoleculeObject } from "@chemdraft/chem-core";
+import {
+  Acs1996StylePreset,
+  createEmptyDocument,
+  nativeDrawingStyleFromObjectStyle,
+  stylePresetToObjectStyle,
+  type ChemDraftDocument,
+  type GraphicObject,
+  type MoleculeObject
+} from "@chemdraft/chem-core";
 import { structureTemplateMolecule } from "@chemdraft/document-workflow-core";
 import { structureTemplateById } from "@chemdraft/template-library";
-import { applyMoleculeBaseStylePatch, applyMoleculeTargetBondLength } from "./documentWorkflow";
-import { moleculeStructureNumberRanges } from "./commands";
+import { planPageSvgRender } from "@chemdraft/layout-engine";
+import { elementFragments } from "@chemdraft/layout-engine/testing";
+import { applyMoleculeAtomLabelStylePatch, applyMoleculeBaseStylePatch, applyMoleculeTargetBondLength } from "./documentWorkflow";
+import {
+  customMoleculeAtomLabelBondClearanceCommandPrefix,
+  moleculeAtomLabelBondClearanceForCommand,
+  moleculeStructureNumberRanges
+} from "./commands";
 import { createMoleculeInspectorModel, representativeMoleculeBondLengthPx, resolveMoleculeInspectorTargets } from "./moleculeInspectorModel";
 import {
   moleculeInspectorTemplatePatchFromDrawingStyle,
@@ -527,3 +541,48 @@ function benzeneMolecule(): MoleculeObject {
     rGroups: []
   };
 }
+
+describe("atom label bond clearance from the Inspector", () => {
+  // The Inspector's clearance command writes the molecule's `atomLabelBondClearancePx` (no atom labels
+  // targeted) or the atoms' own map entries; either must move the bond end away from the label's ink.
+  const acsMolecule = (): MoleculeObject => ({
+    ...singleBondMolecule("mol_clearance", 100),
+    style: stylePresetToObjectStyle(Acs1996StylePreset),
+    atoms: [
+      { id: "mol_clearance_c", element: "C", x: 100, y: 100, formalCharge: 0 },
+      { id: "mol_clearance_n", element: "N", x: 100 + Acs1996StylePreset.drawing.bondLengthPx, y: 100, formalCharge: 0, hydrogenCount: 0 }
+    ],
+    bonds: [{ id: "mol_clearance_bond", fromAtomId: "mol_clearance_c", toAtomId: "mol_clearance_n", order: "single" }]
+  });
+  const bondEndX = (document: ChemDraftDocument): number => {
+    const line = planPageSvgRender(document.pages[0]!).fragments.flatMap(elementFragments).find((fragment) =>
+      fragment.tag === "line" && fragment.attrs["data-bond-id"] === "mol_clearance_bond");
+    return Math.max(Number(line!.attrs.x1), Number(line!.attrs.x2));
+  };
+  const command = (value: number) => moleculeAtomLabelBondClearanceForCommand(`${customMoleculeAtomLabelBondClearanceCommandPrefix}${value}`)!;
+
+  it("moves the bond end away from the label when the molecule-wide clearance is raised", () => {
+    const molecule = acsMolecule();
+    const document = documentWithObjects([molecule]);
+    const before = bondEndX(document);
+    const { value } = command(2.5);
+    const changed = applyMoleculeBaseStylePatch(document, [molecule.id], { atomLabelBondClearancePx: value });
+    expect(createMoleculeInspectorModel(changed, { selectedObjectIds: [molecule.id] }).atomLabels.values.bondClearancePx)
+      .toEqual({ value: 2.5, mixed: false });
+    const after = bondEndX(changed);
+    // ACS margin is 1.6 pt (2.133 units); 2.5 is under the 0.2 em cap (2.667 units), so the end moves by the difference.
+    expect(before - after).toBeCloseTo(2.5 - Acs1996StylePreset.drawing.bondMarginWidthPx, 6);
+    // Back to the stored default, the drawing is the default one again.
+    const restored = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: 7 });
+    expect(bondEndX(restored)).toBeCloseTo(before, 9);
+  });
+
+  it("moves the bond end when the clearance is set on the atom's own label", () => {
+    const molecule = acsMolecule();
+    const document = documentWithObjects([molecule]);
+    const before = bondEndX(document);
+    const changed = applyMoleculeAtomLabelStylePatch(document, [{ objectId: molecule.id, atomId: "mol_clearance_n" }],
+      { atomLabelBondClearancePx: command(2.5).value });
+    expect(before - bondEndX(changed)).toBeCloseTo(2.5 - Acs1996StylePreset.drawing.bondMarginWidthPx, 6);
+  });
+});
