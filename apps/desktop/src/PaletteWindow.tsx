@@ -52,6 +52,7 @@ import {
   getToolsetPaletteGroups,
   initialToolsetWindowSize,
   paletteCommandGroupsFromItemGroups,
+  toolsetUsesResizableWindow,
   type DesktopToolsetDefinition,
   type DesktopToolsetRegistry,
   type ToolbarPaletteGroupModel
@@ -160,6 +161,92 @@ function pendingPlaceholderToolset(toolsetId: string): DesktopToolsetDefinition 
   };
 }
 
+/**
+ * GitHub #304, owner rule for toolbars ("wide OK, hidden verboten"): a fixed toolbar's window is as
+ * big as its content, which is laid out at its natural size and never scrolls, by wheel, trackpad,
+ * keyboard focus, scrollIntoView or anything else. A toolbar wider than the screen runs off it and
+ * the user drags it. App.css makes the content body `overflow: clip` for these windows, so it is not
+ * a scroll container at all. This attribute marks a body whose content is taller than the work area
+ * (the native window's height is capped there): only that body keeps its vertical scroll, so no
+ * tool is ever out of reach.
+ */
+const TALLER_THAN_WORK_AREA = "data-palette-taller-than-work-area";
+
+/** The content's natural height, whatever the body's height cap and scroll offset. */
+function naturalBodyHeight(body: HTMLElement): number {
+  const top = body.getBoundingClientRect().top - body.scrollTop;
+  let bottom = top;
+  for (const child of Array.from(body.children)) bottom = Math.max(bottom, child.getBoundingClientRect().bottom);
+  return bottom - top;
+}
+
+const SCROLLING_OVERFLOW = new Set(["auto", "scroll", "overlay"]);
+
+/** True when a wheel over `target` belongs to something inside the toolbar that scrolls or takes
+ *  wheel input of its own: a form control, or a nested scroller with something to scroll. */
+function wheelBelongsInside(target: EventTarget | null, body: HTMLElement | null): boolean {
+  if (!(target instanceof Element) || !body?.contains(target)) return false;
+  if (body.hasAttribute(TALLER_THAN_WORK_AREA)) return true;
+  for (let element: Element | null = target; element && element !== body; element = element.parentElement) {
+    if (element.matches("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return true;
+    const style = getComputedStyle(element);
+    const [shorthandX = "", shorthandY = shorthandX] = style.overflow.split(/\s+/).filter(Boolean);
+    const scrollsX = [style.overflowX, shorthandX].some(value => SCROLLING_OVERFLOW.has(value));
+    const scrollsY = [style.overflowY, shorthandY].some(value => SCROLLING_OVERFLOW.has(value));
+    if ((scrollsX && element.scrollWidth > element.clientWidth) || (scrollsY && element.scrollHeight > element.clientHeight)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The defensive layer of the #304 fix, for a fixed toolbar's window. `overflow: clip` (App.css)
+ * already makes the content body unscrollable, but the page's viewport cannot be made so: CSS turns
+ * `clip` on the root into `hidden`, which still scrolls for focus moves, scrollIntoView, find and
+ * caret moves, and a viewport narrower than the content is real (before the first fit lands, or
+ * where the window manager refuses a frame wider than the screen). So every chrome box (the
+ * viewport, html, body, the React root, the shell, the content body and the tool palette itself) is
+ * put back at 0 on any scroll of its own, before the frame paints, and a wheel that nothing inside
+ * the toolbar consumes is cancelled, so an engine that scrolls a hidden viewport from the wheel
+ * thread has nothing to scroll. Nested scrollers (lists, inline popovers, inputs) and a body taller
+ * than the work area keep their own scrolling.
+ */
+function pinFixedToolbarScroll(shell: HTMLElement, body: HTMLElement): () => void {
+  const pinned = (): Element[] => {
+    const boxes: Element[] = [];
+    if (document.scrollingElement) boxes.push(document.scrollingElement);
+    boxes.push(document.documentElement, document.body);
+    for (let element = shell.parentElement; element && element !== document.body; element = element.parentElement) {
+      boxes.push(element);
+    }
+    boxes.push(shell, ...Array.from(body.children).filter(child => child.classList.contains("tool-palette")));
+    return boxes;
+  };
+  const unscroll = (element: Element, keepVertical = false) => {
+    if (element.scrollLeft !== 0) element.scrollLeft = 0;
+    if (!keepVertical && element.scrollTop !== 0) element.scrollTop = 0;
+  };
+  const reset = () => {
+    for (const element of pinned()) unscroll(element);
+    unscroll(body, body.hasAttribute(TALLER_THAN_WORK_AREA));
+  };
+  const onScroll = (event: Event) => {
+    const target = event.target;
+    if (target === document || target === body || (target instanceof Element && pinned().includes(target))) reset();
+  };
+  const onWheel = (event: WheelEvent) => {
+    if (!wheelBelongsInside(event.target, body)) event.preventDefault();
+  };
+  reset();
+  document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  document.addEventListener("wheel", onWheel, { capture: true, passive: false });
+  return () => {
+    document.removeEventListener("scroll", onScroll, { capture: true });
+    document.removeEventListener("wheel", onWheel, { capture: true });
+  };
+}
+
 const PALETTE_FIT_ATTEMPTS = 3;
 const PALETTE_FIT_SETTLE_MS = 50;
 /** Linux: how many times, and how long apart, the fit measures again after a reading that asked for
@@ -219,7 +306,9 @@ export function PaletteWindow({
   // owner rule for toolbars). If its window comes out narrower than the content, whether by a
   // pixel of rounding at a fractional scale or because the window manager refused a frame wider
   // than the screen, the document clips the overhang instead of showing a scrollbar that scrolls
-  // the tools out of view. Resizable inspectors, macOS and Windows are unchanged.
+  // the tools out of view. Resizable inspectors, macOS and Windows are unchanged. A hidden viewport
+  // still scrolls for focus moves and scripts, and the content body was a scroll container of its
+  // own: pinFixedToolbarScroll and App.css's `overflow: clip` close both routes on every platform.
   useEffect(() => {
     if (platform !== "linux" || resizable) return;
     const html = document.documentElement;
@@ -235,6 +324,15 @@ export function PaletteWindow({
   const dragRef = useRef<PaletteWindowDrag | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // A fixed toolbar: content-fit, never resizable. The two inspectors are resizable by identity
+  // (toolsetUsesResizableWindow) and keep their scrolling whichever way their window was opened.
+  const fixedToolbar = !resizable && !toolsetUsesResizableWindow(toolsetId);
+  useEffect(() => {
+    const shell = shellRef.current;
+    const body = bodyRef.current;
+    if (!fixedToolbar || !shell || !body) return;
+    return pinFixedToolbarScroll(shell, body);
+  }, [fixedToolbar]);
   const settlingBeforeForwardRef = useRef(false);
   const lastLoggedSizeRef = useRef<string>("");
   const sizeAnimationFrameRef = useRef<number | undefined>(undefined);
@@ -773,7 +871,11 @@ export function PaletteWindow({
         // not above it, so the body may use the full work-area height. Measure only after applying
         // the monitor-based cap (never a vh feedback loop).
         const availableHeight = paletteAvailableHeight(area, pageRatio ?? linuxPixelRatio);
-        if (bodyRef.current) bodyRef.current.style.maxHeight = `${Math.max(0, availableHeight)}px`;
+        if (bodyRef.current) {
+          bodyRef.current.style.maxHeight = `${Math.max(0, availableHeight)}px`;
+          // Only content taller than the work area keeps a vertical scroll (fixed toolbars, App.css).
+          bodyRef.current.toggleAttribute(TALLER_THAN_WORK_AREA, naturalBodyHeight(bodyRef.current) > Math.max(0, availableHeight) + 1);
+        }
         // Fit the window to the palette's own content in BOTH dimensions. The shell is
         // width/height:max-content (see CSS), so its measured box is the natural content size:
         // the window shrinks when the manifest size is too big (blank gaps) and grows when
@@ -921,6 +1023,17 @@ export function PaletteWindow({
     void applySize().catch(() => undefined);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(scheduleSize);
     if (shell) observer?.observe(shell);
+    // A body at its height cap keeps its size while its content grows past the work area, so the
+    // content is watched too: the taller-than-work-area scroll (#304) follows it, and nothing is
+    // clipped out of reach. A new child (customize mode) is watched as it arrives.
+    const contentBody = bodyRef.current;
+    const observeContent = () => {
+      if (contentBody) for (const child of Array.from(contentBody.children)) observer?.observe(child);
+    };
+    observeContent();
+    const contentChildren = observer && contentBody && typeof MutationObserver !== "undefined"
+      ? new MutationObserver(observeContent) : undefined;
+    if (contentBody) contentChildren?.observe(contentBody, { childList: true });
     let unlisten: (() => void) | undefined;
     void listenForCurrentWindowWorkAreaChanges(scheduleSize, true).then((cleanup) => {
       if (disposed) cleanup();
@@ -966,6 +1079,7 @@ export function PaletteWindow({
       disposed = true;
       window.clearTimeout(ratioRetryTimer);
       observer?.disconnect();
+      contentChildren?.disconnect();
       resolution?.removeEventListener("change", onResolutionChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       unlistenDocumentResize?.();
@@ -1783,6 +1897,7 @@ export function PaletteWindow({
       aria-label={`ChemDraft floating ${toolset.title}`}
       data-toolset-id={toolset.id}
       data-resizable={resizable || undefined}
+      data-fixed-toolbar={fixedToolbar || undefined}
       data-palette-drag-surface={customizeThisPalette ? undefined : "true"}
       onPointerDown={startDragFromPaletteSurface}
       onPointerUp={stopPaletteWindowDrag}

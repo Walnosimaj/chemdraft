@@ -88,6 +88,8 @@ it.each(["macos", "windows"] as const)(
     // JSDOM cannot lay out the shell. Model the intrinsic size with the body cap the effect applies.
     // The grip rail sits beside the body (no title row above it), so the shell is as tall as the body.
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      // The body's own content keeps its natural height whatever the body's cap (#304).
+      if (this.parentElement?.classList.contains("palette-window-content")) return new DOMRect(0, 0, content.width, content.bodyHeight);
       const body = this.querySelector<HTMLElement>(".palette-window-content");
       if (!body) return new DOMRect();
       const cap = parseFloat(body.style.maxHeight);
@@ -114,8 +116,13 @@ it.each(["macos", "windows"] as const)(
         const body = shell.querySelector<HTMLElement>(".palette-window-content")!;
         const controls = body.querySelector<HTMLElement>(".ring-inspector-controls")!;
         expect(getComputedStyle(controls).maxHeight).toBe("none");
-        expect(getComputedStyle(body).overflowY).toBe("auto");
         expect(body.style.maxHeight).toBe(`${workAreaHeight}px`);
+        // A fixed palette's body never scrolls (#304) unless its content is taller than the work
+        // area: then it scrolls vertically, so no control is out of reach, and never sideways.
+        const taller = content.bodyHeight > workAreaHeight;
+        expect(body.hasAttribute("data-palette-taller-than-work-area")).toBe(taller);
+        expect(getComputedStyle(body).overflowY).toBe(taller ? "auto" : "clip");
+        expect(getComputedStyle(body).overflowX).toBe(taller ? "hidden" : "clip");
         const size = { width: 339, height: expectedHeight };
         expect(invoke).toHaveBeenCalledWith("resize_toolset_window", platform === "windows" ? { ...size, physicalSize: size } : size);
         expect([window.innerWidth, window.innerHeight]).toEqual([339, expectedHeight]);

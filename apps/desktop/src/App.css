@@ -1129,7 +1129,11 @@ textarea:focus-visible,
   max-height: 104px;
   gap: var(--cd-space-3);
   padding: 3px 6px 4px;
+  /* A toolbar strip never scrolls (#304). The longhands repeat the shorthand so a cascade reader
+     that does not expand it (jsdom) sees the `overflow-y: auto` of .tool-palette.floating undone. */
   overflow: visible;
+  overflow-x: visible;
+  overflow-y: visible;
 }
 
 .tool-palette.horizontal.main-style-palette,
@@ -2690,6 +2694,28 @@ textarea:focus-visible,
   /* Initial safety cap until PaletteWindow reads the monitor's work area. This must be independent
      of the webview viewport: the shell's measured content drives the native window size. */
   max-height: 746px;
+  overflow-y: auto;
+}
+
+/* GitHub #304, owner rule for toolbars ("wide OK, hidden verboten"): a fixed toolbar's content never
+   scrolls. `overflow-y: auto` above computes `overflow-x` to auto as well (CSS Overflow 3), so the
+   body of every fixed toolbar was a scroll container in both axes: the wheel scrolled Main's tools
+   out of view on Linux at 150%, where the toolbar runs off the screen. `clip` makes the body no
+   scroll container at all (no wheel, focus, scrollIntoView or script scrolling); the window is as
+   big as the content, so nothing is clipped. Only a body whose content is taller than the work area
+   (PaletteWindow sets the attribute; the native height is capped there) keeps a vertical scroll, so
+   no tool is ever out of reach. Resizable inspectors keep theirs (below). */
+.palette-window-shell[data-fixed-toolbar] > .palette-window-content {
+  /* `hidden` first for an engine without `clip` (WebKit before 16): no user scrolling, and
+     PaletteWindow's scroll pin puts any scripted scroll back. */
+  overflow-x: hidden;
+  overflow-y: hidden;
+  overflow-x: clip;
+  overflow-y: clip;
+}
+
+.palette-window-shell[data-fixed-toolbar] > .palette-window-content[data-palette-taller-than-work-area] {
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
