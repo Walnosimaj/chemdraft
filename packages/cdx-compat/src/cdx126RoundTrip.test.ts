@@ -203,7 +203,10 @@ describe("abbreviation labels after an inner isotope edit", () => {
     expectFlatAbbreviation(tree(xml.contents));
     expectFlatAbbreviation(decoded);
     for (const exported of [xml, binary]) {
-      expect(exported.warnings).toContainEqual(expect.objectContaining({ code: "cdxml.superatom_not_collapsed" }));
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining('Abbreviation "OCH3" is written as its live expanded atoms: its label can\'t carry the isotope.')
+      }));
     }
     expect(await chemistry(xmlReopened)).toEqual(expected);
     expect(await chemistry(binaryReopened)).toEqual(expected);
@@ -314,6 +317,7 @@ describe("rectangle line widths", () => {
 
 describe("margin-clipped page fitting", () => {
   const margins = { top: 96, left: 96, bottom: 96, right: 96 };
+  const zeroMargins = { top: 0, left: 0, bottom: 0, right: 0 };
   const page = {
     ...createEmptyDocument().pages[0]!,
     width: 160,
@@ -321,20 +325,65 @@ describe("margin-clipped page fitting", () => {
     margin: margins,
     layout: createCustomPageLayout(160, 120, "css-px", margins)
   };
+  const bounds = { left: 12, top: 12, right: 96, bottom: 96 };
+  const rectangle = (id: string, width: number, height: number): GraphicObject => ({
+    id, type: "graphic", graphicKind: "rect", x: 16, y: 16, width, height, rotation: 0,
+    style: { strokeColor: "#000000", fillColor: "none", strokeWidth: 0.8 }, data: {}
+  });
 
-  it("fits one finite page when print margins consume the printable area", () => {
-    const fitted = fitPageSetup(page, { left: 12, top: 12, right: 96, bottom: 80 }, false);
+  it("silently fits one finite page for the zero-layout-margin scoped-copy shape", () => {
+    const scopedPage = { ...page, layout: createCustomPageLayout(160, 120, "css-px", zeroMargins) };
+    const fitted = fitPageSetup(scopedPage, bounds, false);
     expect(fitted.unrepresentable).toBeUndefined();
+    expect(fitted.marginsExceedPage).toBeUndefined();
     expect(fitted.attributes.WidthPages).toBe("1");
     expect(fitted.attributes.HeightPages).toBe("1");
     const box = fitted.attributes.BoundingBox.split(" ").map(Number);
     expect(box.every(Number.isFinite)).toBe(true);
+    expect(box[2]).toBeGreaterThanOrEqual(bounds.right);
+    expect(box[3]).toBeGreaterThanOrEqual(bounds.bottom);
+  });
+
+  it("warns and enlarges an ordinary page whose print margins exceed its size", () => {
+    const fitted = fitPageSetup(page, bounds, false);
+    expect(fitted.unrepresentable).toBeUndefined();
+    expect(fitted.marginsExceedPage).toBe(true);
+    expect(fitted.attributes.WidthPages).toBe("1");
+    expect(fitted.attributes.HeightPages).toBe("1");
+
+    const document = { ...createEmptyDocument(), pages: [{ ...page, objects: [rectangle("content", 112, 112)] }] };
+    const exported = exportDocumentToCdxml(document, plain);
+    expect(exported.warnings).toContainEqual(expect.objectContaining({
+      code: "cdxml.page_margins_exceed_page",
+      sourceObjectId: page.id,
+      message: expect.stringContaining(`Page ${page.id}: its print margins are larger than the page`)
+    }));
+    expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_fit_unrepresentable");
+    const writtenPage = tree(exported.contents).kids.find(kid => kid.name === "page")!;
+    expect(writtenPage.attrs.WidthPages).toBe("1");
+    expect(writtenPage.attrs.HeightPages).toBe("1");
+    const box = writtenPage.attrs.BoundingBox.split(" ").map(Number);
+    expect(box.every(Number.isFinite)).toBe(true);
     expect(box[2]).toBeGreaterThanOrEqual(96);
-    expect(box[3]).toBeGreaterThanOrEqual(80);
+    expect(box[3]).toBeGreaterThanOrEqual(96);
   });
 
   it("still rejects a non-finite content extent", () => {
     const fitted = fitPageSetup(page, { left: 0, top: 0, right: Infinity, bottom: 80 }, false);
     expect(fitted.unrepresentable).toBe(true);
+    expect(fitted.marginsExceedPage).toBeUndefined();
+  });
+
+  it("keeps ordinary multi-page grid counts without a page-fit warning", () => {
+    const document = createEmptyDocument();
+    document.pages[0]!.objects = [rectangle("wide", 700, 80)];
+    document.pages.push({ ...structuredClone(document.pages[0]!), id: "page_002",
+      objects: [rectangle("tall", 80, 1000)] });
+
+    const exported = exportDocumentToCdxml(document, plain);
+    expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_fit_unrepresentable");
+    expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_margins_exceed_page");
+    const pages = tree(exported.contents).kids.filter(kid => kid.name === "page");
+    expect(pages.map(page => [page.attrs.WidthPages, page.attrs.HeightPages])).toEqual([["2", "1"], ["1", "2"]]);
   });
 });

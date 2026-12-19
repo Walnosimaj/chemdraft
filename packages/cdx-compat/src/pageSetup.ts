@@ -17,6 +17,7 @@ export interface VisiblePageSetup {
   attributes: Attributes;
   rootAttributes: Attributes;
   offset?: { x: number; y: number };
+  marginsExceedPage?: boolean;
   unrepresentable?: boolean;
 }
 
@@ -185,17 +186,6 @@ export function fitPageSetup(page: DocumentPage, bounds: PageContentBounds, allo
   const sourceMargins = source.PrintMargins ?? sourceRoot.PrintMargins;
   const counted = source.WidthPages !== undefined || source.HeightPages !== undefined
     || sourceRoot.WidthPages !== undefined || sourceRoot.HeightPages !== undefined;
-  // A preserved grid is valid only for the document-wide margins that will actually be written.
-  const matchingMargins = equalPrintMargins(pagePrintMargins(page), printMargins)
-    && (sourceMargins === undefined ? !counted : equalPrintMargins(sourceMargins, printMargins));
-  if (page.compatibility?.unknown.cdxmlPageNativeSetup === nativeSetup(page) && box && originalOffset
-      && matchingMargins
-      && bounds.left + originalOffset.x >= box[0] - coordinateTolerance && bounds.top + originalOffset.y >= box[1] - coordinateTolerance
-      && bounds.right + originalOffset.x <= box[2] + coordinateTolerance && bounds.bottom + originalOffset.y <= box[3] + coordinateTolerance) {
-    return { attributes: source, rootAttributes: sourceRoot,
-      ...(originalOffset.x || originalOffset.y ? { offset: originalOffset } : {}) };
-  }
-
   const paperWidth = page.width * 0.75, paperHeight = page.height * 0.75;
   const margin = page.margin;
   const [marginTop, marginLeft, marginBottom, marginRight] = tuple(printMargins, 4)!;
@@ -204,6 +194,20 @@ export function fitPageSetup(page: DocumentPage, bounds: PageContentBounds, allo
   const marginClipped = paperWidth > 0 && paperHeight > 0
     && [marginTop, marginLeft, marginBottom, marginRight].every(value => Number.isFinite(value) && value >= 0)
     && (printableWidth <= 0 || printableHeight <= 0);
+  const scopedCopyMargins = [page.layout.marginTopPx, page.layout.marginLeftPx,
+    page.layout.marginBottomPx, page.layout.marginRightPx].every(value => value === 0);
+  const marginsExceedPage = marginClipped && !scopedCopyMargins;
+  // A preserved grid is valid only for the document-wide margins that will actually be written.
+  const matchingMargins = equalPrintMargins(pagePrintMargins(page), printMargins)
+    && (sourceMargins === undefined ? !counted : equalPrintMargins(sourceMargins, printMargins));
+  if (page.compatibility?.unknown.cdxmlPageNativeSetup === nativeSetup(page) && box && originalOffset
+      && matchingMargins && !marginsExceedPage
+      && bounds.left + originalOffset.x >= box[0] - coordinateTolerance && bounds.top + originalOffset.y >= box[1] - coordinateTolerance
+      && bounds.right + originalOffset.x <= box[2] + coordinateTolerance && bounds.bottom + originalOffset.y <= box[3] + coordinateTolerance) {
+    return { attributes: source, rootAttributes: sourceRoot,
+      ...(originalOffset.x || originalOffset.y ? { offset: originalOffset } : {}) };
+  }
+
   // Preserve the established padding and reversible offset for strokes and arrowheads.
   const offset = { x: bounds.left < 0 ? Math.ceil(18 - bounds.left) : 0,
     y: bounds.top < 0 ? Math.ceil(18 - bounds.top) : 0 };
@@ -236,5 +240,6 @@ export function fitPageSetup(page: DocumentPage, bounds: PageContentBounds, allo
   return { attributes: { ...kept, BoundingBox: `0 0 ${number(width)} ${number(height)}`,
     ...(!plain ? { WidthPages: String(columns), HeightPages: String(rows) } : {}) },
     rootAttributes: { ...keptRoot, ...(!plain ? { PrintMargins: printMargins } : {}) },
-    ...(offset.x || offset.y ? { offset } : {}) };
+    ...(offset.x || offset.y ? { offset } : {}),
+    ...(marginsExceedPage ? { marginsExceedPage: true } : {}) };
 }

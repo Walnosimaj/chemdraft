@@ -40,6 +40,7 @@ describe("Copy As CDXML page fitting", () => {
     const scoped = copyAsScopedDocument(ringDocument(ringCount));
     const exported = exportDocumentToCdxml(scoped, { embedNativePayload: false });
     expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_fit_unrepresentable");
+    expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.page_margins_exceed_page");
 
     const page = exported.contents.match(/<page\b[^>]*>/)![0];
     const attribute = (name: string) => page.match(new RegExp(`${name}="([^"]*)"`))?.[1];

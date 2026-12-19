@@ -420,7 +420,7 @@ export function restoreCdxmlAbbreviations(
       warn(group.label, "it overlaps another abbreviation without containing it."); continue;
     }
     if (abbreviationInnerIsotopeEdited(source, group, molecule, sources, atomsById)) {
-      warn(group.label, "an inner atom's isotope changed while its label still shows the imported source label."); continue;
+      warn(group.label, "its label can't carry the isotope."); continue;
     }
     const ids = new Set(nodes.map(([node]) => node.attrs.id));
     const bodyBonds = fragment.kids.filter(node => node.name === "b" && ids.has(node.attrs.B) && ids.has(node.attrs.E));

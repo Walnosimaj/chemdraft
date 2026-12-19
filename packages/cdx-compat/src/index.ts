@@ -1383,6 +1383,8 @@ function fitVisiblePage(page: DocumentPage, children: string, warnings: Compatib
       message: `Page ${page.id} cannot be fitted within finite coordinate limits; original visible coordinates were retained and the finite page may not cover all content.` });
     return { page, children, setup };
   }
+  if (setup.marginsExceedPage) warnings.push({ code: "cdxml.page_margins_exceed_page", sourceObjectId: page.id,
+    message: `Page ${page.id}: its print margins are larger than the page; the written page was enlarged to hold the content on one page.` });
   const offset = setup.offset;
   if (offset) visitVisibleCoordinates(content, (x, y) => ({ x: x + offset.x, y: y + offset.y }));
   return {
