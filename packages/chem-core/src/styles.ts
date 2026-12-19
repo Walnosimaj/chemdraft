@@ -139,6 +139,9 @@ export const DocumentStylePreset = {
     multipleBondGapPx: 22 * 0.18,
     bondHashSpacingPx: documentStyleUnits(2.5),
     bondMarginWidthPx: documentStyleUnits(1.6),
+    // A preset with its own label margin stores it as the molecule-wide label clearance too: the layout
+    // honours that clearance as a minimum gap, so the base 7 would widen this preset's reference margin.
+    atomLabelBondClearancePx: documentStyleUnits(1.6),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
     atomLabelFontSizePx: documentStyleUnits(10)
   }
@@ -148,7 +151,8 @@ export const DocumentStylePreset = {
  * ACS Chemical Reviews author guidelines: https://researcher-resources.acs.org/publish/author_guidelines?coden=chreay
  * ACS journals' published structure-drawing settings:
  * bond length 14.4 pt (0.2 in), line width 0.6 pt, bold width 2.0 pt,
- * double-bond spacing 18% of bond length, hash spacing 2.5 pt, label margin 1.6 pt,
+ * double-bond spacing 18% of bond length, hash spacing 2.5 pt, label margin 1.6 pt (stored as the
+ * label bond clearance too),
  * Arial/Helvetica (sans-serif fallback) labels 10 pt, regular weight 400.
  * All unspecified fields retain Document style values, including chain angle, colours,
  * line cap, inset, overlap clearance, label padding/placement and indicator toggles.
@@ -169,6 +173,7 @@ export const Acs1996StylePreset = {
     multipleBondGapPx: pagePointUnits(14.4) * 0.18,
     bondHashSpacingPx: pagePointUnits(2.5),
     bondMarginWidthPx: pagePointUnits(1.6),
+    atomLabelBondClearancePx: pagePointUnits(1.6),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
     atomLabelFontSizePx: pagePointUnits(10),
     atomLabelFontWeight: 400
@@ -180,7 +185,7 @@ export const Acs1996StylePreset = {
  * Chemical structures: Arial/Helvetica (sans-serif fallback) labels 7 pt, bond length 12.2 pt,
  * line width 0.5 pt, bold width 1.6 pt, hash spacing 1.8 pt, double-bond spacing 20%.
  * The public values transcribed in PR #191 agree for Analytical Methods and RSC Advances.
- * Label margin uses Document style's 1.6 pt, expressed in page units. All other unspecified
+ * Label margin (and label bond clearance) uses Document style's 1.6 pt, expressed in page units. All other unspecified
  * fields retain Document style values, including regular weight (400), chain angle, colours,
  * line cap, inset, overlap clearance, label padding/placement and indicator toggles.
  * values transcribed from the publisher's public author guidelines; not an endorsement or compliance certificate
@@ -200,6 +205,7 @@ export const RscJournalStylePreset = {
     multipleBondGapPx: pagePointUnits(12.2) * 0.20,
     bondHashSpacingPx: pagePointUnits(1.8),
     bondMarginWidthPx: pagePointUnits(1.6),
+    atomLabelBondClearancePx: pagePointUnits(1.6),
     atomLabelFontFamily: "Arial, Helvetica, sans-serif",
     atomLabelFontSizePx: pagePointUnits(7)
   }

@@ -7396,9 +7396,11 @@ export function atomLabelBondMarginPx(bondStyle: NativeDrawingStyle, labelStyle:
 }
 
 /**
- * The gap a bond end keeps from a label's ink: the margin (`atomLabelBondMarginPx`), widened to a clearance
- * the user set (`clearancePx`) but never past `ATOM_LABEL_BOND_MARGIN_MAX_EM` of the label's font size, so a
- * large clearance cannot cut bonds to labels down to stubs.
+ * The gap a bond end keeps from a label's ink: the margin (`atomLabelBondMarginPx`), widened to the label's
+ * bond clearance (`clearancePx`: the larger of the atom's own and the molecule-wide value the style stores,
+ * from `atomLabelSetBondClearancePx`) but never past `ATOM_LABEL_BOND_MARGIN_MAX_EM` of the label's font size,
+ * so a large clearance cannot cut bonds to labels down to stubs. Presets with their own margin store it as the
+ * clearance, so a fresh drawing keeps its margin; the base style stores 7, which the cap holds to 0.2 em.
  */
 export function atomLabelBondGapPx(
   bondStyle: NativeDrawingStyle,

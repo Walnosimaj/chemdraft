@@ -104,17 +104,18 @@ describe("CLI bonds to labels at the default style", () => {
       for (const line of linesOf(bond.id)) shortest[key] = Math.min(shortest[key] ?? Number.POSITIVE_INFINITY, lineLength(line));
     }
     console.info(JSON.stringify({ depiction: "methanesulfonanilide, ACS 1996", shortest }));
-    // At the 1.6 pt margin, clipped at the glyphs' boxes: S=O 2.88, S-N 2.88, C-S 10.66, N-C 7.44 (of 19.2).
-    // The ellipses gave S=O 5.10, S-N 3.39 and C-S 12.16; the N-C, which meets the N's stem, kept 7.44. The
-    // preset's stored 7-unit clearance now counts, so each end keeps 0.2 em (2.667 units, 0.533 more): S=O
-    // 4.03, C-S 11.63, N-C 6.91, and the S-N falls to its floor, 15% of the bond (2.88).
+    // At the 1.6 pt margin (the preset stores it as its clearance too), clipped at the glyphs' boxes: S=O 2.88,
+    // S-N 2.88, C-S 10.66, N-C 7.44 (of 19.2). The ellipses give S=O 5.10, S-N 3.39 and C-S 12.16; the N-C,
+    // which meets the N's stem, keeps 7.44.
+    expect(molecule.style.atomLabelBondClearancePx).toBe(Acs1996StylePreset.drawing.bondMarginWidthPx);
     const sulfonyl = shortest["S-O"] ?? shortest["O-S"]!;
     const sulfurNitrogen = shortest["S-N"] ?? shortest["N-S"]!;
-    expect(sulfonyl).toBeGreaterThanOrEqual(4.02);
-    expect(sulfurNitrogen).toBeGreaterThanOrEqual(atomLabelBondMinimumVisibleLength(Acs1996StylePreset.drawing.bondLengthPx,
-      Acs1996StylePreset.drawing) - 1e-3);
-    expect(shortest["C-S"] ?? shortest["S-C"]!).toBeGreaterThanOrEqual(11.62);
-    expect(shortest["N-C"] ?? shortest["C-N"]!).toBeGreaterThanOrEqual(6.9);
+    expect(sulfonyl).toBeGreaterThanOrEqual(5.09);
+    expect(sulfurNitrogen).toBeGreaterThanOrEqual(3.38);
+    expect(sulfurNitrogen).toBeGreaterThan(atomLabelBondMinimumVisibleLength(Acs1996StylePreset.drawing.bondLengthPx,
+      Acs1996StylePreset.drawing));
+    expect(shortest["C-S"] ?? shortest["S-C"]!).toBeGreaterThanOrEqual(12.15);
+    expect(shortest["N-C"] ?? shortest["C-N"]!).toBeGreaterThanOrEqual(7.43);
 
     // Every line end at a label keeps the margin from each of its clip shapes, sampled along the shape.
     const plans = planMoleculeAtomLabels(molecule);

@@ -1,8 +1,7 @@
 // Bonds end a margin short of a label's drawn ink (GitHub #655), not at its box, and no label draws an
-// outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, 1.6 pt = 2.133-unit
-// margin, and the 7-unit molecule-wide bond clearance every preset stores) a bond keeps 0.2 em (2 pt,
-// 2.667 units) from the ink; a bond between two labels may get short, but never shorter than
-// max(2 strokes, 15%).
+// outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, and a 1.6 pt = 2.133-unit
+// margin that the preset also stores as its molecule-wide bond clearance) a bond keeps the 1.6 pt margin
+// from the ink; a bond between two labels may get short, but never shorter than max(2 strokes, 15%).
 
 import {
   Acs1996StylePreset,
@@ -42,7 +41,7 @@ type Box = { x: number; y: number; width: number; height: number };
 const acs = Acs1996StylePreset.drawing;
 const bondLength = acs.bondLengthPx;
 const margin = acs.bondMarginWidthPx;
-/** The gap an ACS bond keeps from label ink: the margin widened to the stored 7-unit clearance, capped at 0.2 em. */
+/** The gap an ACS bond keeps from label ink: the margin, widened to the preset's stored clearance (equal to it). */
 const gap = atomLabelBondGapPx(acs, acs, acs.atomLabelBondClearancePx);
 
 function molecule(atoms: MoleculeAtom[], bonds: MoleculeBond[], style: MoleculeObject["style"] = {}): MoleculeObject {
@@ -109,7 +108,7 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(visible).toBeLessThan(bondLength * 0.45);
     for (const plan of plans) {
       for (const box of pageInk(plan)) {
-        // Each end at least a margin from every glyph (on this short bond the 0.2 em gap gives way toward
+        // Each end at least a margin from every glyph (on this short bond the gap gives way toward
         // the floor at some angles); the stroke never meets one.
         expect(Math.min(pointBoxDistance(start, box), pointBoxDistance(end, box))).toBeGreaterThanOrEqual(margin - 1e-6);
         expect(segmentBoxDistance(start, end, box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
@@ -118,7 +117,7 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(atomLabelBondMinimumVisibleLength(bondLength, acs)).toBeCloseTo(floor, 9);
   });
 
-  it("ends a C-N bond 0.2 em past the N's ink, not at its label box", () => {
+  it("ends a C-N bond the 1.6 pt margin past the N's ink, not at its label box", () => {
     const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200)],
       [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }]);
     object.atoms[1] = { ...object.atoms[1]!, hydrogenCount: 0 };
@@ -128,8 +127,9 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     const [line] = bondLines(rendered(object), "b");
     const [, end] = ends(line!);
     expect(end.y).toBeCloseTo(200, 9);
-    // The stored 7-unit clearance, capped at 0.2 em, short of N's left ink edge.
-    expect(gap).toBeCloseTo(ATOM_LABEL_BOND_MARGIN_MAX_EM * acs.atomLabelFontSizePx, 9);
+    // The preset's 1.6 pt margin (its stored clearance is the same), short of N's left ink edge.
+    expect(gap).toBe(margin);
+    expect(gap).toBeCloseTo(1.6 * 4 / 3, 9);
     expect(ink!.x - end.x).toBeCloseTo(gap, 6);
     // Not at the padded layout box.
     const boxLeft = plan!.anchor.x + plan!.layout.bounds.x;
@@ -157,10 +157,10 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(own(1)).toBeCloseTo(margin, 6);
   });
 
-  it("honours the molecule-wide bond clearance as a minimum gap, the stored default 7 included", () => {
-    expect(acs.atomLabelBondClearancePx).toBe(DefaultNativeDrawingStyle.atomLabelBondClearancePx);
-    // The preset's stored 7 is above the cap, so the bond keeps 0.2 em from the ink.
-    expect(cnGap({})).toBeCloseTo(capPx, 6);
+  it("honours the molecule-wide bond clearance as a minimum gap", () => {
+    // The preset stores its own margin as the clearance, so a fresh drawing keeps the 1.6 pt margin.
+    expect(acs.atomLabelBondClearancePx).toBe(margin);
+    expect(cnGap({})).toBeCloseTo(margin, 6);
     expect(cnGap({ atomLabelBondClearancePx: 0 })).toBeCloseTo(margin, 6);
     // A value between the margin and the cap moves the bond end away from the label, up to the cap and no further.
     expect(cnGap({ atomLabelBondClearancePx: 2.5 })).toBeCloseTo(2.5, 6);
@@ -169,6 +169,18 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     // Per atom, the larger of the two applies.
     expect(cnGap({ atomLabelBondClearancePx: 2.5, atomLabelBondClearances: { n: 1 } })).toBeCloseTo(2.5, 6);
     expect(cnGap({ atomLabelBondClearancePx: 2.4, atomLabelBondClearances: { n: 2.6 } })).toBeCloseTo(2.6, 6);
+  });
+
+  it("gives an older ACS 1996 drawing that stores the base 7-unit clearance the 0.2 em gap, a fresh one the 1.6 pt margin", () => {
+    // Before the preset stored its margin as the clearance, every drawing stored the base style's 7. Those
+    // documents keep the honoured clearance, capped at 0.2 em (2 pt): up to 0.4 pt shorter bonds to labels.
+    expect(DefaultNativeDrawingStyle.atomLabelBondClearancePx).toBe(7);
+    const old = cnGap({ atomLabelBondClearancePx: DefaultNativeDrawingStyle.atomLabelBondClearancePx });
+    const fresh = cnGap({});
+    expect(old).toBeCloseTo(capPx, 6);
+    expect(old).toBeCloseTo(2 * 4 / 3, 6);
+    expect(fresh).toBeCloseTo(1.6 * 4 / 3, 6);
+    expect(old - fresh).toBeCloseTo(0.4 * 4 / 3, 6);
   });
 
   it("keeps the minimum visible bond under a large molecule-wide clearance", () => {
@@ -277,7 +289,7 @@ describe("the margin a bond keeps from label ink is at most 0.2 em", () => {
     expect(lineLength(line!)).toBeGreaterThanOrEqual(13);
   });
 
-  it.each([0, 30, 90, 150, 225])("leaves the ACS 1996 clipping distance of a C-N bond at %d degrees 0.2 em (2 pt)", (degrees) => {
+  it.each([0, 30, 90, 150, 225])("leaves the ACS 1996 clipping distance of a C-N bond at %d degrees at its 1.6 pt margin", (degrees) => {
     const radians = (degrees * Math.PI) / 180;
     const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength * Math.cos(radians), 200 - bondLength * Math.sin(radians))],
       [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }]);
@@ -287,8 +299,8 @@ describe("the margin a bond keeps from label ink is at most 0.2 em", () => {
     const [start, end] = ends(line!);
     const length = Math.hypot(end.x - start.x, end.y - start.y);
     const half = { x: -(end.y - start.y) / length * acs.bondStrokeWidthPx / 2, y: (end.x - start.x) / length * acs.bondStrokeWidthPx / 2 };
-    // Butt caps: the stroke ends in a flat edge across the bond, which sits 0.2 em (the stored 7-unit clearance,
-    // capped) from N's ink.
+    // Butt caps: the stroke ends in a flat edge across the bond, which sits the 1.6 pt margin (the preset's
+    // stored clearance is the same) from N's ink.
     expect(acs.bondLineCap).toBe("butt");
     const edge: [Point, Point] = [{ x: end.x + half.x, y: end.y + half.y }, { x: end.x - half.x, y: end.y - half.y }];
     const distance = Math.min(...pageInk(plan!).map((box) => segmentBoxDistance(...edge, box)));

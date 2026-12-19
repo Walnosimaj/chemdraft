@@ -1,7 +1,6 @@
 // A restyled document scales every *Px style value with the page (`scalePageGeometry`, which
-// `applyDocumentStyle` uses), the stored 7-unit molecule-wide bond clearance included. The gap a bond keeps
-// from a label's ink must scale with it, exactly as the drawing does: a scaled 7 is still the stored
-// default, not a clearance the user set.
+// `applyDocumentStyle` uses), the stored molecule-wide bond clearance included (ACS 1996 stores its 1.6 pt
+// margin there). The gap a bond keeps from a label's ink must scale with it, exactly as the drawing does.
 
 import { describe, expect, it } from "vitest";
 import {
@@ -77,8 +76,10 @@ describe("bond-to-label gaps in a rescaled document", () => {
     const page = acsPage();
     const scaled = scalePageGeometry(page, scale);
     const scaledStyle = (scaled.objects[0] as MoleculeObject).style;
-    // The page-scaling path scales the stored 7 and the per-atom map with everything else.
-    expect(scaledStyle.atomLabelBondClearancePx).toBeCloseTo(7 * scale, 9);
+    // The page-scaling path scales the stored clearance and the per-atom map with everything else.
+    expect(Acs1996StylePreset.drawing.atomLabelBondClearancePx).toBe(Acs1996StylePreset.drawing.bondMarginWidthPx);
+    expect(scaledStyle.atomLabelBondClearancePx).toBeCloseTo(Acs1996StylePreset.drawing.atomLabelBondClearancePx * scale, 9);
+    expect(scaledStyle.bondMarginWidthPx).toBeCloseTo(Acs1996StylePreset.drawing.bondMarginWidthPx * scale, 9);
     expect(scaledStyle.atomLabelBondClearances).toEqual({ o2: 2.4 * scale });
 
     const before = labelGaps(page);
@@ -87,7 +88,9 @@ describe("bond-to-label gaps in a rescaled document", () => {
     expect([...before.keys()]).toHaveLength(6);
     expect([...after.keys()]).toEqual([...before.keys()]);
     for (const [key, gap] of before) {
-      expect(gap, key).toBeGreaterThan(0.5);
+      // Every end clear of the label's ink box. The C=O's second line is clipped a margin from O's oval, which
+      // sits inside the box, so it ends nearer the box (about 0.35 units at ACS 1996's 1.6 pt margin).
+      expect(gap, key).toBeGreaterThan(0.25);
       expect(after.get(key)!, key).toBeCloseTo(gap * scale, 3);
     }
   });

@@ -561,8 +561,8 @@ describe("atom label bond clearance from the Inspector", () => {
   };
   const command = (value: number) => moleculeAtomLabelBondClearanceForCommand(`${customMoleculeAtomLabelBondClearanceCommandPrefix}${value}`)!;
 
-  // ACS margin is 1.6 pt (2.133 units) and the 0.2 em cap 2.667 units. The preset's stored 7 is above the cap,
-  // so a clearance of 1 (under the margin) is where a raised clearance shows.
+  // ACS margin is 1.6 pt (2.133 units) and the 0.2 em cap 2.667 units. The preset stores its margin as the
+  // clearance, so a clearance of 1 (under the margin) changes nothing and a raised one shows from the margin up.
   const margin = Acs1996StylePreset.drawing.bondMarginWidthPx;
   const capPx = 0.2 * Acs1996StylePreset.drawing.atomLabelFontSizePx;
   const lowered = (document: ChemDraftDocument, moleculeId: string) =>
@@ -574,17 +574,21 @@ describe("atom label bond clearance from the Inspector", () => {
     const stored = bondEndX(document);
     const low = lowered(document, molecule.id);
     const before = bondEndX(low);
-    // The stored default 7 counts: the bond keeps the 0.2 em cap, not the margin.
-    expect(before - stored).toBeCloseTo(capPx - margin, 6);
+    // The preset's stored clearance is its margin, so lowering it under the margin moves nothing.
+    expect(Acs1996StylePreset.drawing.atomLabelBondClearancePx).toBe(margin);
+    expect(before - stored).toBeCloseTo(0, 6);
     const { value } = command(2.5);
     const changed = applyMoleculeBaseStylePatch(low, [molecule.id], { atomLabelBondClearancePx: value });
     expect(createMoleculeInspectorModel(changed, { selectedObjectIds: [molecule.id] }).atomLabels.values.bondClearancePx)
       .toEqual({ value: 2.5, mixed: false });
     // 2.5 is between the margin and the cap, so the end moves by the difference.
     expect(before - bondEndX(changed)).toBeCloseTo(2.5 - margin, 6);
-    // Back to the stored default, the drawing is the default one again.
-    const restored = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: 7 });
+    // Back to the preset's value, the drawing is the preset's one again.
+    const restored = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: margin });
     expect(bondEndX(restored)).toBeCloseTo(stored, 9);
+    // The base style's 7 (what older ACS drawings store) is above the cap, so the bond keeps 0.2 em.
+    const base = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: 7 });
+    expect(stored - bondEndX(base)).toBeCloseTo(capPx - margin, 6);
   });
 
   it("moves the bond end when the clearance is set on the atom's own label", () => {
