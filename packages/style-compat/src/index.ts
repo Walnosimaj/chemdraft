@@ -176,21 +176,24 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     "chainAngleDegrees",
     fixed16Property(properties, cdxStylePropertyTags.chainAngleDegrees)
   );
-  setNumber(
+  setPositiveNumber(
     "bondLengthPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondLengthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondStrokeWidthPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondStrokeWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondBoldWidthPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthPoints))
   );
   setPositiveNumber(
     "bondSpacingPercent",
-    scaleValue(uint16Property(properties, cdxStylePropertyTags.bondSpacingPercentTenths), 0.1)
+    scaleValue(
+      signedInt16(uint16Property(properties, cdxStylePropertyTags.bondSpacingPercentTenths)),
+      0.1
+    )
   );
   if (patch.bondSpacingPercent !== undefined) {
     // A decoded BondSpacing percentage takes precedence when BondSpacingAbs is also present.
@@ -209,7 +212,7 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     "bondMarginWidthPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondMarginWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondHashSpacingPx",
     pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondHashSpacingPoints))
   );
@@ -252,6 +255,10 @@ function fixed16Property(properties: readonly CdxProperty[], tag: number): numbe
 function uint16Property(properties: readonly CdxProperty[], tag: number): number | undefined {
   const property = properties.find((candidate) => candidate.tag === tag && candidate.data.length === 2);
   return property ? uint16At(property.data, 0) : undefined;
+}
+
+function signedInt16(value: number | undefined): number | undefined {
+  return value === undefined ? undefined : value >= 0x8000 ? value - 0x10000 : value;
 }
 
 function scaleValue(value: number | undefined, scale: number): number | undefined {

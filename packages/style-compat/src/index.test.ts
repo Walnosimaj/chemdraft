@@ -240,6 +240,36 @@ describe("ChemDraw .cds style-sheet import", () => {
     });
   });
 
+  it("ignores zero line width and zero bond length", () => {
+    for (const [tag, field] of [[0x0807, "bondStrokeWidthPx"], [0x0805, "bondLengthPx"], [0x0806, "bondBoldWidthPx"], [0x0809, "bondHashSpacingPx"]] as const) {
+      const baseline = importChemDrawStyleSheet(syntheticCdsFixture(["Zero Dim.cds"]));
+      const result = importChemDrawStyleSheet(new Uint8Array([
+        ...syntheticCdsFixture(["Zero Dim.cds"]),
+        ...fixed16Property(tag, 0)
+      ]));
+
+      expect(result.source.decodedFields).not.toContain(field);
+      expect(result.source.decodedFields).toEqual([]);
+      expect(result.preset.drawing[field]).toBe(baseline.preset.drawing[field]);
+      expect(result.warnings).toContainEqual({
+        code: "style.cds.partial_binary_decode",
+        message: "Imported .cds style-sheet identity/font metadata and applied ChemDraft-supported drawing defaults; other settings in the file were not read."
+      });
+    }
+  });
+
+  it("ignores a negative signed percent and uses the absolute gap", () => {
+    const result = importChemDrawStyleSheet(new Uint8Array([
+      ...syntheticCdsFixture(["Negative Percent.cds"]),
+      ...cdxProperty(0x0804, [0x9c, 0xff]),
+      ...fixed16Property(0x0822, 2.592)
+    ]));
+
+    expect(result.preset.drawing.bondSpacingMode).toBe("absolute");
+    expect(result.preset.drawing.multipleBondGapPx).toBe(3.456);
+    expect(result.source.decodedFields).toEqual(["multipleBondGapPx", "bondSpacingMode"]);
+  });
+
   it("still accepts a zero margin", () => {
     const result = importChemDrawStyleSheet(new Uint8Array([
       ...syntheticCdsFixture(["Zero Margin.cds"]),
