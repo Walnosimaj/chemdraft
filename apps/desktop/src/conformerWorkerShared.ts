@@ -24,11 +24,13 @@ export interface ConformerWorkRequest {
 
 export interface ConformerWorkResponse {
   id: number;
-  /** `started`: a `generate` left the queue and its engine work (embed, then the refinement
-   *  of that same request) is now running. That work is synchronous and uninterruptible, so
-   *  a client cancelling it must terminate the worker; before `started`, a `cancel` request
-   *  drops the job from the queue (answered with `complete`). Every generate ends with one
-   *  terminal stage: `refined`, `error`, `complete`, or `embedded` with a non-ok status. */
+  /** `started`: a `generate` or `refine-workspace-seed` left the queue and its engine work
+   *  (a generate's embed, then the refinement of that same request; or the seed's
+   *  minimisation) is now running. That work is synchronous and uninterruptible, so a client
+   *  cancelling it must terminate the worker; before `started`, a `cancel` request drops the
+   *  job from the queue (answered with `complete`). A `prefetch` never posts `started`. Every
+   *  generate ends with one terminal stage: `refined`, `error`, `complete`, or `embedded`
+   *  with a non-ok status; a seed refinement ends with `refined`, `error`, or `complete`. */
   stage: "started" | "embedded" | "refined" | "error" | "warmed" | "trace" | "complete";
   result?: Generate3DConformerResult;
   message?: string;

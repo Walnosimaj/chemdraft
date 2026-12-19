@@ -177,7 +177,10 @@ describe("conformer worker Workspace seed refinement", () => {
     await vi.runAllTimersAsync();
 
     expect(refineFromEmbedded).toHaveBeenCalledWith(expect.any(Number), { forceField: "mmff94s" });
-    expect(postMessage).toHaveBeenCalledWith({ id: 2, stage: "error" });
+    const seedStages = postMessage.mock.calls.map(([response]) => response)
+      .filter((response) => response.id === 2 && response.stage !== "trace")
+      .map((response) => response.stage);
+    expect(seedStages).toEqual(["started", "error"]);
   });
 });
 
@@ -222,5 +225,66 @@ describe("conformer worker started signal", () => {
     await vi.runAllTimersAsync();
     expect(engines.rdkitGenerate).toHaveBeenCalledOnce();
     expect(stagesFor(5)).toEqual([]);
+  });
+
+  it("posts started on the cache-hit generate path too", async () => {
+    const embedded = { originalAtomCount: 2, embed: { status: "ok" }, mapping: { coords3dByOriginalAtom: new Float64Array(6) }, warnings: [] };
+    engines.rdkitGenerate.mockResolvedValue({ embedded, refineFromEmbedded: () => embedded });
+    generate(1, "cached");
+    await vi.runAllTimersAsync();
+    generate(2, "cached");
+    await vi.runAllTimersAsync();
+
+    expect(engines.rdkitGenerate).toHaveBeenCalledOnce();
+    const cache = postMessage.mock.calls.map(([response]) => response)
+      .filter((response) => response.id === 2 && response.trace?.stage === "worker.cache");
+    expect(cache.map((response) => response.trace?.cacheStatus)).toEqual(["hit"]);
+    expect(stagesFor(2)).toEqual(["started", "embedded", "complete"]);
+  });
+
+  describe("Workspace seed refinement", () => {
+    const workspaceSeed = new Float64Array([0, 0, 0, 1, 0, 0]);
+    const embedded = { originalAtomCount: 2, embed: { status: "ok" }, mapping: { coords3dByOriginalAtom: workspaceSeed }, warnings: [] };
+
+    async function cacheEmbed(): Promise<void> {
+      engines.rdkitGenerate.mockResolvedValue({
+        embedded,
+        refineFromEmbedded: () => ({ ...embedded, forceField: { status: "converged" } })
+      });
+      generate(1, "seeded");
+      await vi.runAllTimersAsync();
+    }
+
+    function refineSeed(id: number, seed = workspaceSeed): void {
+      receive({ data: { kind: "refine-workspace-seed", id, molfile: "seeded", workspaceSeed: seed } } as MessageEvent<ConformerWorkRequest>);
+    }
+
+    it("posts started before refining a matching seed", async () => {
+      await cacheEmbed();
+      refineSeed(2);
+      await vi.runAllTimersAsync();
+      expect(stagesFor(2)).toEqual(["started", "refined"]);
+    });
+
+    it("posts started then complete for a seed that does not match the cached embed", async () => {
+      await cacheEmbed();
+      refineSeed(2, new Float64Array([9, 9, 9, 9, 9, 9]));
+      await vi.runAllTimersAsync();
+      expect(stagesFor(2)).toEqual(["started", "complete"]);
+    });
+
+    it("drops a queued seed refinement on cancel without posting started", async () => {
+      let finishFirst!: () => void;
+      engines.rdkitGenerate.mockImplementationOnce(() => new Promise((resolve) => {
+        finishFirst = () => resolve({ embedded, refineFromEmbedded: () => embedded });
+      }));
+      generate(1, "seeded");
+      await vi.waitFor(() => expect(engines.rdkitGenerate).toHaveBeenCalledOnce());
+      refineSeed(2);
+      receive({ data: { kind: "cancel", id: 2 } } as MessageEvent<ConformerWorkRequest>);
+      finishFirst();
+      await vi.runAllTimersAsync();
+      expect(stagesFor(2)).toEqual(["complete"]);
+    });
   });
 });
