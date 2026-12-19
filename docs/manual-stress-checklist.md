@@ -2181,6 +2181,23 @@ Use the LibreOffice your distribution ships.
   text goes in.
 - Copy from a text editor (gedit or KWrite), a browser and ChemDraft itself: paste is unchanged.
 
+## Linux copy with a picture-saving clipboard manager (GitHub #304)
+
+Run under KDE Plasma (Wayland session) with GPaste 51 installed and its picture support
+(`images-support`) on. Start ChemDraft from a terminal so its stderr is visible.
+
+- Copy a molecule in ChemDraft, wait about one second, then press Ctrl+V on the canvas: the
+  structure pastes as an editable molecule, never as a picture. Repeat five times with different
+  molecules.
+- With GPaste running, stderr shows the `[clipboard] a picture-only offer … replaced ChemDraft's
+  copy` retake line at least once over the five copies, and never more than once per copy. Its
+  list of type names is on one line.
+- Copy a molecule in ChemDraft, then straight away copy text in another app (KWrite or a browser)
+  and paste it into a text editor: the text pastes, not ChemDraft's copy. ChemDraft never takes the
+  clipboard back from the other app's copy.
+- With GPaste stopped, or with Klipper as the only manager, a copy and paste works as before and
+  stderr shows no retake line.
+
 ## Image drag and drop (macOS and Windows, 1.2.3)
 
 Run on macOS (Retina and a 1x external display) and on Windows at 100%, 150% and 200% display
