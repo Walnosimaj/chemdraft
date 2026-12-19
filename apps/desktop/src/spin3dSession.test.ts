@@ -393,6 +393,73 @@ describe("Spin 3D session state", () => {
     }
   });
 
+  describe("stops a refinement still running when the session ends", () => {
+    const pressEscape = async () => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+    };
+    const embedOnly = async (bridge: ChemDraftAgentBridge) => {
+      await act(async () => { await bridge.command("structure.spin3d"); });
+      await act(async () => {
+        conformerMock.handlers?.onEmbedded(conformerResult("converged"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+
+    it("cancels the request once when Esc closes the overlay before the refined stage", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        const before = bridge.snapshot().document;
+        await embedOnly(bridge);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+        expect(conformerMock.cancel).not.toHaveBeenCalled();
+
+        await pressEscape();
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+        expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+        expect(container.textContent).not.toContain("3D generation canceled");
+
+        // A second Esc, a late refined stage and unmounting never cancel again or touch the drawing.
+        await pressEscape();
+        await act(async () => { conformerMock.handlers?.onRefined(conformerResult("converged")); });
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+        expect(bridge.snapshot().document).toEqual(before);
+        await act(async () => { root.unmount(); });
+        expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+
+    it("cancels the request once when New ends the session before the refined stage", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await embedOnly(bridge);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+        await act(async () => { await bridge.command("document.new"); });
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+        expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not cancel a request whose refined stage arrived before the overlay closed", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await startSpinSession(bridge);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+        await pressEscape();
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.cancel).not.toHaveBeenCalled();
+    });
+  });
+
   it("clears the transient spin overlay when New replaces the document", async () => {
     const { bridge, container, root } = await renderMainWindow();
     try {
