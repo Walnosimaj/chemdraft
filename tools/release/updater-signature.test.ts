@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as shared from "./updater-signature.mjs";
 import * as windows from "./windows-updater.mjs";
 import {
+  isMainModule,
   loadLinuxUpdaterPublicKey,
   loadUpdaterPublicKey,
   main,
@@ -125,6 +126,40 @@ describe("shared updater signature verifier", () => {
     const result = spawnSync(process.execPath, [join(linked, "updater-signature.mjs"), "--platform", "linux", "--version", "1.2.6", file], { encoding: "utf8" });
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/updater-signature: .*key ID mismatch/);
+  });
+
+  it("fails closed when it cannot tell whether it was run as the script", () => {
+    const self = fileURLToPath(new URL("./updater-signature.mjs", import.meta.url));
+    const cannotRead = (path: string): string => {
+      throw new Error(`ENOENT: no such file or directory, realpath '${path}'`);
+    };
+    // The plain path matches with no file system access, as in the sibling tools.
+    expect(isMainModule(self, self, cannotRead)).toBe(true);
+    expect(isMainModule(undefined, self)).toBe(false);
+    expect(isMainModule("", self)).toBe(false);
+    // Another script that exists is not this one.
+    expect(isMainModule(fileURLToPath(import.meta.url), self)).toBe(false);
+    // A symlinked path is matched by real path.
+    const root = tempRoot();
+    const linked = join(root, "linked-release");
+    symlinkSync(fileURLToPath(new URL(".", import.meta.url)), linked, "dir");
+    expect(isMainModule(join(linked, "updater-signature.mjs"), self)).toBe(true);
+    // A path whose real path cannot be read is an error, never "not the script".
+    expect(() => isMainModule(join(root, "gone", "updater-signature.mjs"), self))
+      .toThrow(/can't tell whether .*updater-signature\.mjs is updater-signature\.mjs, so nothing was verified: ENOENT/);
+    expect(() => isMainModule(join(linked, "updater-signature.mjs"), self, cannotRead)).toThrow(/so nothing was verified/);
+    // End to end: loaded with an unreadable script path, the module exits 1 and says why.
+    const load = (scriptPath: string) => spawnSync(process.execPath, ["--input-type=module", "-e",
+      `process.argv[1] = ${JSON.stringify(scriptPath)}; await import(${JSON.stringify(new URL("./updater-signature.mjs", import.meta.url).href)});`],
+    { encoding: "utf8" });
+    const failed = load(join(root, "gone", "updater-signature.mjs"));
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toMatch(/^updater-signature: can't tell whether .* so nothing was verified/m);
+    // Imported by another script that exists, it runs nothing and exits 0.
+    const imported = load(fileURLToPath(import.meta.url));
+    expect(imported.status).toBe(0);
+    expect(imported.stderr).toBe("");
+    expect(imported.stdout).toBe("");
   });
 
   it("reads the signed version by the plugin's rule, and only from a verified comment", () => {

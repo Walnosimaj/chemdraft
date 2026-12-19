@@ -13,3 +13,5 @@ export function signedVersionOf(trustedComment: string): string | undefined;
 export function verifyUpdaterSignatureVersion(installer: Buffer, encodedSignature: string, encodedPublicKey: string, version: string): string;
 export function verifyUpdaterFiles(files: readonly string[], publicKey: string, version: string): readonly string[];
 export function main(args: readonly string[], options?: { log?: (message: string) => void }): void;
+/** Whether this file is the script Node was started with; throws when that cannot be told. */
+export function isMainModule(scriptPath?: string, modulePath?: string, realpath?: (path: string) => string): boolean;

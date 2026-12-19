@@ -67,15 +67,29 @@ export function linuxUpdateFiles(version) {
 }
 
 /**
- * Linux stays optional, but its updater set is all or nothing: both .sig files and latest-linux.json,
- * each signature valid over its package, signed for this version, and equal to the feed's. Returns
- * whether the set is present.
+ * Every Linux file a published release carries: both packages, each with its .build.json and its
+ * updater .sig, and latest-linux.json.
  */
-export function verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey } = {}) {
+export function requiredLinuxFiles(version) {
+  return [
+    ...linuxUpdateFiles(version).flatMap(({ package: name, signature }) => [name, `${name}.build.json`, signature]),
+    LINUX_UPDATE_FEED
+  ];
+}
+
+/**
+ * The Linux updater set is all or nothing: both .sig files and latest-linux.json, each signature
+ * valid over its package, signed for this version, and equal to the feed's. With `required` (a
+ * release being published), an absent set fails too. Returns whether the set is present.
+ */
+export function verifyLinuxUpdateAssets({ assets, version, required = false }, { updaterPublicKey } = {}) {
   const present = new Set(readdirSync(assets));
   const files = linuxUpdateFiles(version);
   const names = [...files.map(({ signature }) => signature), LINUX_UPDATE_FEED];
-  if (!names.some((name) => present.has(name))) return false;
+  if (!names.some((name) => present.has(name))) {
+    if (required) throw new Error(`Linux updater files are missing: ${names.join(", ")}. A release needs both .sig files and ${LINUX_UPDATE_FEED}.`);
+    return false;
+  }
   const missing = names.filter((name) => !present.has(name));
   if (missing.length) throw new Error(`Linux updater files are incomplete: missing ${missing.join(", ")}. Upload both .sig files and ${LINUX_UPDATE_FEED} together, or none of them.`);
   const read = (name, encoding) => {
@@ -130,14 +144,21 @@ export function releaseBuildFiles(version) {
     suffixes.map((suffix) => ({ target, name: buildFileName(version, target, suffix) })));
 }
 
+/** Every file a publishable release still lacks: each build and its record, and Linux's updater set. */
 export function missingBuildFiles(assets, version) {
-  // verifyBuildAssets rejects incomplete Linux sets before the checker reports missing required files.
-  return releaseBuildFiles(version)
-    .filter(({ target }) => target !== LINUX_BUILD_TARGET)
-    .flatMap(({ name }) => [name, `${name}.build.json`])
-    .filter((name) => {
-      try { return !statSync(join(assets, name)).isFile(); } catch { return true; }
-    });
+  const builds = releaseBuildFiles(version).flatMap(({ name }) => [name, `${name}.build.json`]);
+  const linuxUpdater = requiredLinuxFiles(version).filter((name) => !builds.includes(name));
+  return [...builds, ...linuxUpdater].filter((name) => {
+    try { return !statSync(join(assets, name)).isFile(); } catch { return true; }
+  });
+}
+
+/** Why a file can never be part of a release, or undefined. Checked over every attached file. */
+export function refusedReleaseFile(name, version) {
+  const linux = linuxUpdateFiles(version).map(({ package: file }) => file).join(" and ");
+  if (/\.rpm(?:$|\.)/i.test(name)) return `Unexpected release build: ${name}: RPM packages are never released; Linux ships only ${linux}`;
+  if (/-beta/i.test(name)) return `Unexpected release file: ${name}: Linux is no longer a beta, so no release file has "-beta" in its name (the Linux packages are ${linux})`;
+  return undefined;
 }
 
 export function verifyBuildAssets({ assets, version, expectedCommit, allowIncomplete = false }, { checkDmgCommit, updaterPublicKey } = {}) {
@@ -151,19 +172,34 @@ export function verifyBuildAssets({ assets, version, expectedCommit, allowIncomp
   for (const { signature } of linuxUpdateFiles(version)) allowed.add(signature);
   allowed.add(LINUX_UPDATE_FEED);
   const errors = [];
-  // Feeds, checksums and notes are allowed; unexpected packages/signatures/records are not (an RPM never is).
+  // Feeds, checksums and notes are allowed; unexpected packages/signatures/records are not. An RPM
+  // and a "-beta" name never are, whatever the file.
   const present = new Set(readdirSync(assets));
   const isPresent = ({ name }) => present.has(name) || present.has(`${name}.build.json`);
   const hasLinuxAssets = builds.some((build) => build.target === LINUX_BUILD_TARGET && isPresent(build));
   for (const name of present) {
-    if (/\.(?:dmg|exe|deb|appimage|build\.json|sig|msi|zip|pkg|rpm|tar\.gz)$/i.test(name) && !allowed.has(name)) errors.push(`Unexpected release build: ${name}`);
+    const refused = refusedReleaseFile(name, version);
+    if (refused) errors.push(refused);
+    else if (/\.(?:dmg|exe|deb|appimage|build\.json|sig|msi|zip|pkg|tar\.gz)$/i.test(name) && !allowed.has(name)) errors.push(`Unexpected release build: ${name}`);
+  }
+  // Publishing requires Linux like every other build: both packages, their records and .sig files,
+  // and latest-linux.json. Incomplete mode defers a wholly absent Linux set, as it does the others.
+  if (!allowIncomplete) {
+    const required = requiredLinuxFiles(version);
+    const missing = required.filter((name) => !present.has(name));
+    if (missing.length === required.length) {
+      errors.push(`The release has no Linux build: missing ${missing.join(", ")}. Every release includes Linux; run linux-release.yml with upload_to_release=v${version}.`);
+    } else if (missing.length) {
+      errors.push(`The Linux build is incomplete: missing ${missing.join(", ")}.`);
+    }
   }
   let commonCommit;
   let commonBuild;
   const checked = [];
   for (const build of builds) {
     const { target, name } = build;
-    // The optional Linux set must be complete once any package or record appears.
+    // A Linux set must be complete once any package or record appears; with none, the Linux
+    // requirement above names every missing file at once.
     if (target === LINUX_BUILD_TARGET ? !hasLinuxAssets : allowIncomplete && !isPresent(build)) continue;
     const file = join(assets, name);
     const recordName = `${name}.build.json`;
@@ -190,8 +226,8 @@ export function verifyBuildAssets({ assets, version, expectedCommit, allowIncomp
     } catch (error) { errors.push(`${name}: ${error.code === "ENOENT" ? "missing release file" : error.message}`); }
   }
   if (errors.length) throw new Error(errors.join("\n"));
-  // In both modes: a partial or unverified Linux updater set fails closed.
-  verifyLinuxUpdateAssets({ assets, version }, { updaterPublicKey });
+  // In both modes a partial or unverified Linux updater set fails closed; publishing requires it.
+  verifyLinuxUpdateAssets({ assets, version, required: !allowIncomplete }, { updaterPublicKey });
   if (!allowIncomplete) verifyWindowsUpdateAssets({ assets, version }, { updaterPublicKey });
   return checked;
 }

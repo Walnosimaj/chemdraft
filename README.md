@@ -257,7 +257,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
 [AGENTS.md](AGENTS.md) has the full development rules, platform notes and verification guidance.
-Release builds are documented in [docs/releasing/](docs/releasing/three-builds.md).
+Release builds are documented in [docs/releasing/](docs/releasing/four-builds.md).
 
 ## Contributing
 

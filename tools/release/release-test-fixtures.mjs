@@ -51,7 +51,28 @@ export function updaterSignature(bytes, file = installer, signedVersion = versio
   return Buffer.from(`untrusted comment: ephemeral test signature\n${packet.toString("base64")}\ntrusted comment: ${comment}\n${global.toString("base64")}\n`).toString("base64");
 }
 
-export function releaseFixture(t, { withLinux = true } = {}) {
+// The Linux updater set the signed build uploads: a .sig per package and latest-linux.json. `skip`
+// leaves files out, `feed` edits the feed, and `signedVersion` is the AppImage signature's version.
+export function addLinuxUpdater(assets, { skip = [], feed = (value) => value, signedVersion = version } = {}) {
+  const platforms = {};
+  for (const [name, platform] of [[deb, "linux-x86_64-deb"], [appImage, "linux-x86_64-appimage"]]) {
+    const signature = updaterSignature(readFileSync(join(assets, name)), name, name === appImage ? signedVersion : version);
+    if (!skip.includes(`${name}.sig`)) writeFileSync(join(assets, `${name}.sig`), `${signature}\n`);
+    platforms[platform] = { url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/${name}`, signature };
+  }
+  if (!skip.includes("latest-linux.json")) {
+    writeFileSync(join(assets, "latest-linux.json"), JSON.stringify(feed({ version, pub_date: "2026-12-18T00:00:00.000Z", platforms })));
+  }
+  writeReleaseChecksums(assets);
+}
+
+/**
+ * A complete release in a temporary folder: every build with its record, the Windows updater set,
+ * and the Linux updater set. `withLinux: false` leaves Linux out entirely; `linuxUpdater: false`
+ * keeps the Linux packages and records but leaves out their .sig files and feed, and an object is
+ * passed to `addLinuxUpdater`.
+ */
+export function releaseFixture(t, { withLinux = true, linuxUpdater = withLinux } = {}) {
   const rootDir = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".release-test-"));
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const assets = join(rootDir, "assets");
@@ -69,7 +90,8 @@ export function releaseFixture(t, { withLinux = true } = {}) {
       version, platforms: { [windowsPlatformKey]: { url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/${name}`, signature } }
     }));
   }
-  writeReleaseChecksums(assets);
+  if (withLinux && linuxUpdater) addLinuxUpdater(assets, linuxUpdater === true ? {} : linuxUpdater);
+  else writeReleaseChecksums(assets);
   return { rootDir, assets, version };
 }
 

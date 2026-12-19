@@ -590,6 +590,20 @@ describe("runUpdateFlow on Linux", () => {
     expect(flow.flushSession).not.toHaveBeenCalled();
   });
 
+  it("shows an AppImage folder that isn't writable at the download, with the release link, and saves or installs nothing", async () => {
+    // The native download refuses before fetching anything (check_before_download in app_update_install.rs).
+    const text = "ChemDraft couldn't replace /home/ada/Applications/ChemDraft.AppImage: the folder isn't writable. Download 0.3.6 from the releases page: https://github.com/jgassens/ChemDraft/releases/tag/v0.3.6";
+    const update = fakeUpdate({ download: vi.fn(() => Promise.reject(text)) });
+    const flow = deps({ check: vi.fn(async () => update) });
+    expect(await runUpdateFlow("manual", flow, LINUX)).toBe("install-failed");
+    expect(flow.message).toHaveBeenCalledWith(text, expect.objectContaining({ kind: "error" }));
+    expect(flow.setStatus).toHaveBeenLastCalledWith("ChemDraft 0.3.6 was not installed");
+    expect(flow.flushSession).not.toHaveBeenCalled();
+    expect(update.install).not.toHaveBeenCalled();
+    expect(flow.restart).not.toHaveBeenCalled();
+    expect(update.close).toHaveBeenCalledTimes(1);
+  });
+
   it("words a failed save before the install itself, since it is the webview's own step", async () => {
     const update = fakeUpdate();
     const flow = deps({ check: vi.fn(async () => update), flushSession: vi.fn(() => Promise.reject(new Error("disk full"))) });

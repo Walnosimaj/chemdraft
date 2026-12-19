@@ -330,8 +330,10 @@ test("the Linux release passes the signing key by name and gates the upload on v
     at("uses: actions/download-artifact@"),
     at("- name: Verify updater signatures over the bytes being uploaded"),
     at("- name: Upload only to an existing draft release"),
-    at('gh release upload "$RELEASE_TAG" release-assets/*')
+    at('gh release upload "$RELEASE_TAG" "${upload[@]}" --clobber')
   ];
+  // Never a glob: the upload names each file.
+  assert.doesNotMatch(upload, /gh release upload "\$RELEASE_TAG" release-assets\//);
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.match(upload, /pattern: linux-release-\*\n/);
   const gate = releaseStepOf("Require verified updater signatures before release upload");
@@ -340,7 +342,7 @@ test("the Linux release passes the signing key by name and gates the upload on v
   const verify = releaseStepOf("Verify updater signatures over the bytes being uploaded");
   assert.match(verify, /node tools\/release\/updater-signature\.mjs --platform linux --version "\$VERSION" "release-assets\/\$DEB" "release-assets\/\$APPIMAGE"/);
   assert.match(verify, /VERSION: \$\{\{ needs\.build\.outputs\.version \}\}/);
-  assert.match(verify, /verifyLinuxUpdateAssets\(\{ assets: 'release-assets', version: process\.env\.VERSION \}\)/);
+  assert.match(verify, /verifyLinuxUpdateAssets\(\{ assets: 'release-assets', version: process\.env\.VERSION, required: true \}\)/);
 });
 
 test("the release upload gate refuses unsigned packages unless the override is set", { skip: process.platform === "win32" && "needs bash" }, () => {
@@ -394,7 +396,7 @@ test("the release re-verification refuses missing or stray signatures before any
   rmSync(join(assets, `${appImage}.sig`));
   result = spawnSync("bash", ["-c", feedCheck], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, VERSION: "1.2.6" } });
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /latest-linux\.json is missing\./);
+  assert.match(result.stderr, /Linux updater files are missing: [^\n]*amd64\.deb\.sig, [^\n]*amd64\.AppImage\.sig, latest-linux\.json\./);
 });
 
 test("every updater signing command in every workflow binds the app version, never through ${{ }} in its script", () => {
@@ -460,5 +462,257 @@ test("the workflow's own signing script writes a signature bound to the build's 
     assert.throws(() => verifyUpdaterSignatureVersion(readFileSync(pkg), signature, pubkey, "1.2.7"), /for version 1\.2\.6, not 1\.2\.7/);
     // A second run refuses to overwrite the signature.
     assert.notEqual(run("1.2.6").status, 0);
+  }
+});
+
+// ---- A release upload: from its own tag only, and exactly the files the build made ----------------
+
+// The jobs of a workflow: name -> body.
+const jobsOf = (workflow) => new Map([...workflow.split(/^jobs:\n/m)[1].matchAll(/^  ([\w-]+):\n([\s\S]*?)(?=^  [\w-]+:\n|$(?![\s\S]))/gm)]
+  .map(([, name, body]) => [name, body]));
+const needsOf = (body) => {
+  const match = body.match(/^ {4}needs: (?:\[([^\]]*)\]|(\S+))$/m);
+  return match ? (match[1] ?? match[2]).split(",").map((need) => need.trim()) : [];
+};
+
+test("a release upload is refused before anything is built unless it comes from its own release tag", () => {
+  const jobs = jobsOf(read(".github/workflows/linux-release.yml"));
+  const refJob = jobs.get("release-ref");
+  assert.ok(refJob, "linux-release.yml lacks the release-ref job");
+  assert.deepEqual(needsOf(refJob), []);
+  assert.deepEqual(needsOf(jobs.get("build")), ["release-ref"]);
+  // Every other job runs after the build, so after the ref check.
+  for (const [name, body] of jobs) {
+    if (name === "release-ref" || name === "build") continue;
+    assert.ok(needsOf(body).includes("build"), `${name} must need build`);
+  }
+  // The version comes from the tag's own tauri.conf.json, read with nothing else checked out.
+  assert.match(refJob, /if: inputs\.upload_to_release != ''\n\s+with:\n\s+ref: \$\{\{ github\.sha \}\}\n\s+persist-credentials: false\n\s+sparse-checkout: apps\/desktop\/src-tauri\/tauri\.conf\.json\n/);
+  const step = stepOf(refJob, "Require the release tag for a release upload");
+  assert.match(step, /RELEASE_TAG: \$\{\{ inputs\.upload_to_release \}\}/);
+  assert.match(step, /WORKFLOW_REF: \$\{\{ github\.ref \}\}/);
+  assert.match(step, /BUILD_REF: \$\{\{ inputs\.ref \}\}/);
+});
+
+test("the release-tag check accepts only v<version> dispatched from and building that tag", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const script = scriptOf(stepOf(jobsOf(read(".github/workflows/linux-release.yml")).get("release-ref"), "Require the release tag for a release upload"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-release-ref-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "apps/desktop/src-tauri"), { recursive: true });
+  const conf = (version) => writeFileSync(join(root, "apps/desktop/src-tauri/tauri.conf.json"), JSON.stringify({ version }));
+  conf("1.2.6");
+  const run = (env) => spawnSync("bash", ["-c", script], {
+    cwd: root, encoding: "utf8",
+    env: { PATH: process.env.PATH, RELEASE_TAG: "v1.2.6", WORKFLOW_REF: "refs/tags/v1.2.6", BUILD_REF: "v1.2.6", ...env }
+  });
+  let result = run({ RELEASE_TAG: "" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /No release upload requested\./);
+  for (const env of [{}, { BUILD_REF: "refs/tags/v1.2.6" }]) {
+    result = run(env);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /Release upload to v1\.2\.6, built from that tag\./);
+  }
+  for (const [env, message] of [
+    [{ WORKFLOW_REF: "refs/heads/main" }, "::error::A release upload must be dispatched from its release tag (--ref v1.2.6), not refs/heads/main."],
+    [{ WORKFLOW_REF: "refs/heads/release/1.2.6" }, "not refs/heads/release/1.2.6."],
+    [{ WORKFLOW_REF: "refs/tags/v1.2.5" }, "not refs/tags/v1.2.5."],
+    [{ BUILD_REF: "main" }, "::error::A release upload must build its release tag (-f ref=v1.2.6), not main."],
+    [{ BUILD_REF: "0123456789abcdef0123456789abcdef01234567" }, "not 0123456789abcdef0123456789abcdef01234567."],
+    [{ BUILD_REF: "v1.2.5" }, "not v1.2.5."],
+    [{ RELEASE_TAG: "main", WORKFLOW_REF: "refs/tags/main", BUILD_REF: "main" }, "::error::upload_to_release must be a release tag v<version>, not 'main'."],
+    [{ RELEASE_TAG: "1.2.6", WORKFLOW_REF: "refs/tags/1.2.6", BUILD_REF: "1.2.6" }, "not '1.2.6'."],
+    [{ RELEASE_TAG: "v1.2.6-test", WORKFLOW_REF: "refs/tags/v1.2.6-test", BUILD_REF: "v1.2.6-test" }, "not 'v1.2.6-test'."]
+  ]) {
+    result = run(env);
+    assert.notEqual(result.status, 0, JSON.stringify(env));
+    assert.ok(result.stdout.includes(message), `${JSON.stringify(env)}: ${result.stdout}`);
+  }
+  // A tag whose app version is another one.
+  conf("1.2.5");
+  result = run({});
+  assert.notEqual(result.status, 0);
+  assert.ok(result.stdout.includes("::error::upload_to_release must be v1.2.5 (the app version at v1.2.6), not v1.2.6."), result.stdout);
+});
+
+// Runs the upload step with stand-ins for gh and git that record every call.
+function runUpload(t, { files, env = {}, setup = () => {} }) {
+  const script = scriptOf(releaseStepOf("Upload only to an existing draft release"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-upload-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(root, "release-assets"));
+  for (const name of files) writeFileSync(join(root, "release-assets", name), name);
+  setup(join(root, "release-assets"));
+  const calls = join(root, "calls");
+  writeFileSync(calls, "");
+  // Each call is one line: the command, then each argument, tab-separated. The draft's tag and the
+  // commit it is on can be set apart from the request (DRAFT_TAG, TAG_COMMIT).
+  const recorder = (answer) => `#!/bin/bash\n{ printf '%s' "$(basename "$0")"; printf '\\t%s' "$@"; printf '\\n'; } >> "${calls}"\n${answer}\n`;
+  writeFileSync(join(bin, "gh"), recorder('if [ "$1 $2" = "release view" ]; then echo "${DRAFT_TAG-$RELEASE_TAG}"; fi'), { mode: 0o755 });
+  writeFileSync(join(bin, "git"), recorder('if [ "$1" = rev-parse ]; then echo "${TAG_COMMIT:-$BUILD_COMMIT}"; fi'), { mode: 0o755 });
+  const result = spawnSync("bash", ["-c", script], {
+    cwd: root, encoding: "utf8",
+    env: {
+      PATH: `${bin}:${process.env.PATH}`, RELEASE_TAG: "v1.2.6", VERSION: "1.2.6", BUILD_COMMIT: "a".repeat(40), UPDATER_SIGNED: "true",
+      DEB: "ChemDraft_1.2.6_amd64.deb", APPIMAGE: "ChemDraft_1.2.6_amd64.AppImage", ...env
+    }
+  });
+  const recorded = readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => line.split("\t"));
+  return { ...result, calls: recorded, uploads: recorded.filter(([command, a, b]) => command === "gh" && a === "release" && b === "upload") };
+}
+
+const linuxDeb = "ChemDraft_1.2.6_amd64.deb";
+const linuxAppImage = "ChemDraft_1.2.6_amd64.AppImage";
+const unsignedSet = [linuxDeb, `${linuxDeb}.build.json`, linuxAppImage, `${linuxAppImage}.build.json`];
+const signedSet = [...unsignedSet, `${linuxDeb}.sig`, `${linuxAppImage}.sig`, "latest-linux.json"];
+
+test("the release upload sends exactly the files the build made, by name", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  for (const [signed, set] of [["true", signedSet], ["false", unsignedSet]]) {
+    const result = runUpload(t, { files: [...set, "SHA256SUMS-linux.txt"], env: { UPDATER_SIGNED: signed } });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(result.uploads.length, 1);
+    assert.deepEqual(result.uploads[0].slice(1), ["release", "upload", "v1.2.6", ...[...set, "SHA256SUMS-linux.txt"].map((name) => `release-assets/${name}`), "--clobber"]);
+    // The draft and the destination tag are checked first, in that order, right before the upload.
+    assert.deepEqual(result.calls.map(([command, first]) => `${command} ${first}`), ["gh release", "git fetch", "git rev-parse", "gh release"]);
+  }
+});
+
+test("a missing, extra or odd file stops the release upload before the draft is touched", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const all = [...signedSet, "SHA256SUMS-linux.txt"];
+  for (const [label, options, message] of [
+    ["no feed", { files: all.filter((name) => name !== "latest-linux.json") }, "::error::release-assets lacks files to upload: latest-linux.json"],
+    ["no checksums", { files: signedSet }, "::error::release-assets lacks files to upload: SHA256SUMS-linux.txt"],
+    ["no AppImage or its record", { files: all.filter((name) => !name.startsWith(`${linuxAppImage}`) || name.endsWith(".sig")) },
+      `::error::release-assets lacks files to upload: ${linuxAppImage} ${linuxAppImage}.build.json`],
+    ["an extra file", { files: [...all, "ChemDraft_1.2.6_x86_64.rpm"] }, "::error::release-assets holds files that are not uploaded: ChemDraft_1.2.6_x86_64.rpm"],
+    ["a hidden file", { files: [...all, ".notes"] }, "::error::release-assets holds files that are not uploaded: .notes"],
+    ["signatures on an unsigned build", { files: all, env: { UPDATER_SIGNED: "false" } },
+      `::error::release-assets holds files that are not uploaded: ${linuxAppImage}.sig ${linuxDeb}.sig latest-linux.json`],
+    ["an old -beta name", { files: [...all, "ChemDraft_1.2.6-beta_amd64.deb"] }, "::error::release-assets holds files that are not uploaded: ChemDraft_1.2.6-beta_amd64.deb"],
+    ["a folder in place of a file", { files: all.filter((name) => name !== "latest-linux.json"), setup: (assets) => mkdirSync(join(assets, "latest-linux.json")) },
+      "::error::release-assets/latest-linux.json is not a regular file."],
+    ["a symlink in place of a file", { files: all.filter((name) => name !== "latest-linux.json"), setup: (assets) => symlinkSync(join(assets, linuxDeb), join(assets, "latest-linux.json")) },
+      "::error::release-assets/latest-linux.json is not a regular file."],
+    ["package names that are not the release's", { files: all, env: { DEB: "ChemDraft_1.2.6-beta_amd64.deb" } },
+      "::error::The packages must be ChemDraft_1.2.6_amd64.deb and ChemDraft_1.2.6_amd64.AppImage, not 'ChemDraft_1.2.6-beta_amd64.deb' and 'ChemDraft_1.2.6_amd64.AppImage'."],
+    ["a tag that is not the version's", { files: all, env: { RELEASE_TAG: "v1.2.5" } }, "::error::Release tag must match the package version."]
+  ]) {
+    const result = runUpload(t, options);
+    assert.notEqual(result.status, 0, label);
+    assert.ok(result.stdout.includes(message), `${label}: ${result.stdout}${result.stderr}`);
+    assert.deepEqual(result.calls, [], `${label}: nothing may reach gh or git`);
+  }
+});
+
+test("a published release, or a tag on another commit, gets nothing", { skip: process.platform === "win32" && "needs bash" }, (t) => {
+  const files = [...signedSet, "SHA256SUMS-linux.txt"];
+  for (const [env, message] of [
+    [{ DRAFT_TAG: "" }, "::error::Refusing to upload outside the requested draft."],
+    [{ TAG_COMMIT: "b".repeat(40) }, "::error::Destination release tag does not match the built commit."]
+  ]) {
+    const result = runUpload(t, { files, env });
+    assert.notEqual(result.status, 0);
+    assert.ok(result.stdout.includes(message), result.stdout + result.stderr);
+    assert.deepEqual(result.uploads, []);
+  }
+});
+
+// ---- The stable .deb: chem-draft, control.tar.gz, ChemDraft ---------------------------------------
+
+// A .deb-shaped ar archive with the given members, as dpkg-deb and Tauri's bundler write it.
+function arArchive(members) {
+  const member = ([name, data]) => {
+    const header = Buffer.alloc(60, " ");
+    header.write(name, 0);
+    header.write("0", 16);
+    header.write("0", 28);
+    header.write("0", 34);
+    header.write("100644", 40);
+    header.write(String(data.length), 48);
+    header.write("`\n", 58);
+    return Buffer.concat([header, data, Buffer.alloc(data.length % 2, "\n")]);
+  };
+  return Buffer.concat([Buffer.from("!<arch>\n"), ...members.map(member)]);
+}
+
+// Runs the .deb identity step against a .deb whose control, members and desktop entry are given; a
+// stand-in dpkg-deb answers -f, -c and --fsys-tarfile from them, and the real ar and tar read the rest.
+function runDebCheck(t, { packageName = "chem-draft", members = ["debian-binary", "control.tar.gz", "data.tar.gz"], desktop = { "./usr/share/applications/ChemDraft.desktop": "[Desktop Entry]\nName=ChemDraft\nName[de]=ChemDraft\nExec=chemdraft\n" } } = {}) {
+  const script = scriptOf(stepOf(read(".github/workflows/linux-build.yml"), "Check the .deb is ChemDraft's stable package"));
+  const root = mkdtempSync(join(tmpdir(), "chemdraft-linux-deb-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  const data = join(root, "data");
+  mkdirSync(bin);
+  mkdirSync(data);
+  const deb = join(root, "ChemDraft_1.2.6_amd64.deb");
+  writeFileSync(deb, arArchive(members.map((name) => [name, Buffer.from(name === "debian-binary" ? "2.0\n" : "member")])));
+  const listing = ["drwxr-xr-x root/root         0 2026-12-18 00:00 ./usr/bin/", "-rwxr-xr-x root/root       100 2026-12-18 00:00 ./usr/bin/chemdraft"];
+  const files = { "./usr/bin/chemdraft": "binary", ...desktop };
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(data, path)), { recursive: true });
+    writeFileSync(join(data, path), text);
+    if (path in desktop) listing.push(`-rw-r--r-- root/root        ${text.length} 2026-12-18 00:00 ${path}`);
+  }
+  writeFileSync(join(root, "listing"), `${listing.join("\n")}\n`);
+  const archive = spawnSync("tar", ["-cf", join(root, "data.tar"), "-C", data, ...Object.keys(files)], { encoding: "utf8" });
+  assert.equal(archive.status, 0, archive.stderr);
+  writeFileSync(join(bin, "dpkg-deb"), `#!/bin/bash
+[ "$2" = "${deb}" ] || [ "$1 $2" = "-f ${deb}" ] || { echo "unexpected dpkg-deb $*" >&2; exit 2; }
+case "$1" in
+  -f) [ "$3" = Package ] && echo '${packageName}' ;;
+  -c) cat '${join(root, "listing")}' ;;
+  --fsys-tarfile) cat '${join(root, "data.tar")}' ;;
+  *) echo "unexpected dpkg-deb $*" >&2; exit 2 ;;
+esac
+`, { mode: 0o755 });
+  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, DEB: deb } });
+}
+
+const hasAr = process.platform !== "win32" && spawnSync("ar", ["--version"]).error === undefined;
+
+test("the stable .deb check reads the package's own control, members and desktop entry", () => {
+  const build = read(".github/workflows/linux-build.yml");
+  const at = indexer(build, "linux-build.yml");
+  assert.ok(at("- name: Verify stable bundle identity") < at("- name: Check the .deb is ChemDraft's stable package"));
+  assert.ok(at("- name: Check the .deb is ChemDraft's stable package") < at("- name: Sign the .deb for the Tauri updater"));
+  const step = stepOf(build, "Check the .deb is ChemDraft's stable package");
+  assert.match(step, /DEB: \$\{\{ steps\.bundle\.outputs\.deb \}\}/);
+  assert.match(step, /package=\$\(dpkg-deb -f "\$DEB" Package\)/);
+  assert.match(step, /members=\$\(ar t "\$DEB"\)/);
+  assert.match(step, /dpkg-deb --fsys-tarfile "\$DEB" \| tar -xOf - "\$desktop"/);
+  // Reads only: nothing here may change the package before it is signed.
+  assert.doesNotMatch(step, /\b(?:mv|cp|rm|ar [rdqm]|dpkg-deb (?:-b|--build|-R))\b/);
+});
+
+test("the stable .deb check passes chem-draft with control.tar.gz and the ChemDraft desktop entry", { skip: !hasAr && "needs bash and ar" }, (t) => {
+  const result = runDebCheck(t);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /package chem-draft, control\.tar\.gz, product ChemDraft\./);
+  // A listing without the "./" prefix is read the same way.
+  const plain = runDebCheck(t, { desktop: { "usr/share/applications/ChemDraft.desktop": "[Desktop Entry]\nName=ChemDraft\n" } });
+  assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+});
+
+test("the stable .deb check refuses another package, control member or product name", { skip: !hasAr && "needs bash and ar" }, (t) => {
+  for (const [label, options, message] of [
+    ["a branch build's package", { packageName: "chem-draft-dev" }, "has control Package 'chem-draft-dev', not chem-draft."],
+    ["an xz control member", { members: ["debian-binary", "control.tar.xz", "data.tar.xz"] }, "stores its control member as 'control.tar.xz', not control.tar.gz, which the updater's install step requires."],
+    ["a zstd control member", { members: ["debian-binary", "control.tar.zst", "data.tar.zst"] }, "stores its control member as 'control.tar.zst', not control.tar.gz"],
+    ["an uncompressed control member", { members: ["debian-binary", "control.tar", "data.tar.gz"] }, "stores its control member as 'control.tar', not control.tar.gz"],
+    ["two control members", { members: ["debian-binary", "control.tar.gz", "control.tar.xz", "data.tar.gz"] }, "stores its control member as 'control.tar.gz control.tar.xz', not control.tar.gz"],
+    ["no control member", { members: ["debian-binary", "data.tar.gz"] }, "stores its control member as 'none', not control.tar.gz"],
+    ["debian-binary not first", { members: ["control.tar.gz", "debian-binary", "data.tar.gz"] }, "starts with the member 'control.tar.gz', not debian-binary."],
+    ["a development product name", { desktop: { "./usr/share/applications/ChemDraft (dev).desktop": "[Desktop Entry]\nName=ChemDraft (dev)\n" } }, "desktop entry names the app 'ChemDraft (dev)', not ChemDraft."],
+    ["another name in the entry", { desktop: { "./usr/share/applications/ChemDraft.desktop": "[Desktop Entry]\nName=ChemDraft (dev)\n" } }, "desktop entry names the app 'ChemDraft (dev)', not ChemDraft."],
+    ["no desktop entry", { desktop: {} }, "must carry exactly one desktop entry in usr/share/applications, found: none"],
+    ["two desktop entries", { desktop: { "./usr/share/applications/ChemDraft.desktop": "Name=ChemDraft\n", "./usr/share/applications/other.desktop": "Name=Other\n" } },
+      "must carry exactly one desktop entry in usr/share/applications, found: ./usr/share/applications/ChemDraft.desktop ./usr/share/applications/other.desktop"]
+  ]) {
+    const result = runDebCheck(t, options);
+    assert.notEqual(result.status, 0, label);
+    assert.ok(result.stdout.includes(message), `${label}: ${result.stdout}${result.stderr}`);
   }
 });

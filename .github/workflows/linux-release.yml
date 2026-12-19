@@ -8,8 +8,10 @@ name: Linux release
 #
 #   gh workflow run linux-release.yml --ref v1.2.0 -f ref=v1.2.0 -f upload_to_release=v1.2.0
 #
+# With upload_to_release set, the run stops before anything is built unless it was dispatched from
+# that release tag (--ref v<version>) to build that tag (-f ref=v<version>), and the tag is v<app version>.
 # The upload refuses packages without verified updater signatures unless allow_unsigned_upload is set,
-# which is for dry runs only.
+# which is for dry runs only, and uploads exactly the files the build made, by name.
 #
 # Built on Ubuntu 22.04 on purpose: a binary links against the glibc and WebKitGTK of the host it is
 # built on, so the oldest supported base sets the floor. 22.04 covers Ubuntu 22.04+, Linux Mint 21+
@@ -48,7 +50,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs first, before the build. A release upload must come from its own release tag: never main, a
+  # branch, a commit, or another tag. Without upload_to_release it checks nothing.
+  release-ref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: inputs.upload_to_release != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+      - name: Require the release tag for a release upload
+        env:
+          RELEASE_TAG: ${{ inputs.upload_to_release }}
+          WORKFLOW_REF: ${{ github.ref }}
+          BUILD_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo 'No release upload requested.'
+            exit 0
+          fi
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::upload_to_release must be a release tag v<version>, not '$RELEASE_TAG'."; exit 1; }
+          [ "$WORKFLOW_REF" = "refs/tags/$RELEASE_TAG" ] \
+            || { echo "::error::A release upload must be dispatched from its release tag (--ref $RELEASE_TAG), not $WORKFLOW_REF."; exit 1; }
+          [ "$BUILD_REF" = "$RELEASE_TAG" ] || [ "$BUILD_REF" = "refs/tags/$RELEASE_TAG" ] \
+            || { echo "::error::A release upload must build its release tag (-f ref=$RELEASE_TAG), not $BUILD_REF."; exit 1; }
+          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          [ "$RELEASE_TAG" = "v$version" ] \
+            || { echo "::error::upload_to_release must be v$version (the app version at $RELEASE_TAG), not $RELEASE_TAG."; exit 1; }
+          echo "Release upload to $RELEASE_TAG, built from that tag."
+
   build:
+    needs: release-ref
     uses: ./.github/workflows/linux-build.yml
     with:
       ref: ${{ inputs.ref }}
@@ -205,7 +243,10 @@ jobs:
           [ "${#sigs[@]}" = 2 ] && [ -f "release-assets/$DEB.sig" ] && [ -f "release-assets/$APPIMAGE.sig" ] \
             || { echo "::error::release-assets must hold exactly $DEB.sig and $APPIMAGE.sig: ${sigs[*]-}"; exit 1; }
           node tools/release/updater-signature.mjs --platform linux --version "$VERSION" "release-assets/$DEB" "release-assets/$APPIMAGE"
-          node --input-type=module -e "import { verifyLinuxUpdateAssets } from './tools/release/release-assets.mjs'; if (!verifyLinuxUpdateAssets({ assets: 'release-assets', version: process.env.VERSION })) throw new Error('latest-linux.json is missing.');"
+          node --input-type=module -e "import { verifyLinuxUpdateAssets } from './tools/release/release-assets.mjs'; verifyLinuxUpdateAssets({ assets: 'release-assets', version: process.env.VERSION, required: true });"
+      # Uploads exactly the files the build made, by name: both packages and their records, the
+      # .sig files and latest-linux.json when signed, and SHA256SUMS-linux.txt. A missing or extra
+      # file stops the upload before the draft is touched.
       - name: Upload only to an existing draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -213,16 +254,39 @@ jobs:
           RELEASE_TAG: ${{ inputs.upload_to_release }}
           VERSION: ${{ needs.build.outputs.version }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          UPDATER_SIGNED: ${{ needs.build.outputs.updater_signed }}
+          DEB: ${{ needs.build.outputs.deb }}
+          APPIMAGE: ${{ needs.build.outputs.appimage }}
         run: |
           set -euo pipefail
           [ "$RELEASE_TAG" = "v$VERSION" ] || { echo '::error::Release tag must match the package version.'; exit 1; }
+          [ "$DEB" = "ChemDraft_${VERSION}_amd64.deb" ] && [ "$APPIMAGE" = "ChemDraft_${VERSION}_amd64.AppImage" ] \
+            || { echo "::error::The packages must be ChemDraft_${VERSION}_amd64.deb and ChemDraft_${VERSION}_amd64.AppImage, not '$DEB' and '$APPIMAGE'."; exit 1; }
+          expected=("$DEB" "$DEB.build.json" "$APPIMAGE" "$APPIMAGE.build.json")
+          if [ "$UPDATER_SIGNED" = true ]; then expected+=("$DEB.sig" "$APPIMAGE.sig" latest-linux.json); fi
+          expected+=(SHA256SUMS-linux.txt)
+          shopt -s nullglob dotglob
+          found=()
+          for path in release-assets/*; do found+=("${path#release-assets/}"); done
+          shopt -u nullglob dotglob
+          sorted() { if [ "$#" -gt 0 ]; then printf '%s\n' "$@" | LC_ALL=C sort; fi; }
+          missing=$(LC_ALL=C comm -23 <(sorted "${expected[@]}") <(sorted ${found[@]+"${found[@]}"}) | tr '\n' ' ')
+          extra=$(LC_ALL=C comm -13 <(sorted "${expected[@]}") <(sorted ${found[@]+"${found[@]}"}) | tr '\n' ' ')
+          [ -z "$missing" ] || { echo "::error::release-assets lacks files to upload: ${missing% }"; exit 1; }
+          [ -z "$extra" ] || { echo "::error::release-assets holds files that are not uploaded: ${extra% }"; exit 1; }
+          upload=()
+          for name in "${expected[@]}"; do
+            [ -f "release-assets/$name" ] && [ ! -L "release-assets/$name" ] \
+              || { echo "::error::release-assets/$name is not a regular file."; exit 1; }
+            upload+=("release-assets/$name")
+          done
           draft_tag=$(gh release view "$RELEASE_TAG" --json isDraft,tagName --jq 'select(.isDraft).tagName') || { echo '::error::Target release must already exist.'; exit 1; }
           [ "$draft_tag" = "$RELEASE_TAG" ] || { echo '::error::Refusing to upload outside the requested draft.'; exit 1; }
           # Fetch immediately before upload and peel annotated tags.
           git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           destination_commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
           [ "$destination_commit" = "$BUILD_COMMIT" ] || { echo '::error::Destination release tag does not match the built commit.'; exit 1; }
-          gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          gh release upload "$RELEASE_TAG" "${upload[@]}" --clobber
 
       - name: Check attached builds and refresh combined checksums
         env:

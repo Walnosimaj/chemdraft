@@ -120,7 +120,7 @@ Do not reuse a published version.
    `/Users/jeremiahgassensmith/programming/.notary/NOTORIZE.md`.
 3. Generate and verify both feeds as described below. Create GitHub release `vX.Y.Z` with both
    final DMGs and the Windows installer, each with its `.build.json` record. Run the
-   [joint release body check](three-builds.md) with explicit gaps or `--no-gaps`, then run the
+   [joint release body check](four-builds.md) with explicit gaps or `--no-gaps`, then run the
    strict attached-asset gate in that guide as the last step before un-drafting. It must report PASS.
 4. After the release assets are reachable, land both feeds and their notes on `main` through the
    normal PR flow. Do not change the generated signature, length, or DMG URL.
@@ -397,10 +397,10 @@ Acceptance on a **real Intel Mac**, including the declared minimum OS, remains
 mandatory; Rosetta and unsigned hosted CI do not establish it:
 
 - [ ] Collect all three `.build.json` records beside their artifacts and pass the
-      [joint release body check](three-builds.md), including the release tag and any explicit `--commit` assertion.
+      [joint release body check](four-builds.md), including the release tag and any explicit `--commit` assertion.
 - [ ] As the last step before un-drafting, run the mandatory `verify-macos-app.mjs --release --dmg`
       checks for **both** attached DMGs and `check-release-assets.mjs` on a Mac, exactly as listed in
-      [three-builds.md](three-builds.md#last-step-before-un-drafting), without skip or incomplete flags.
+      [four-builds.md](four-builds.md#last-step-before-un-drafting), without skip or incomplete flags.
       An INCOMPLETE workflow result does not satisfy this gate.
 - [ ] On a real Intel Mac, launch, draw, save and reopen, export, run Name to Structure via OPSIN,
       use Spin 3D, install a plugin and check for updates. Complete the existing Apple-silicon and

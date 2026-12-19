@@ -84,7 +84,7 @@ The workflow:
    commit. It uploads to the existing draft, validates the attached builds, and refreshes the
    combined checksums.
 
-The [release body generator](three-builds.md#draft-the-body-on-macos) adds `## Linux` when both
+The [release body generator](four-builds.md#draft-the-body-on-macos) adds `## Linux` when both
 packages and their records are present and verified. Passing `--include-linux` requires that complete
 verified set in the assets directory.
 

@@ -172,7 +172,7 @@ machines", which the asset check requires to be attached.
    with its draft-visible token to download every attached asset and upload a freshly computed
    combined `SHA256SUMS.txt`. This preserves coverage of Mac assets already attached to the draft.
    It then downloads all attached release assets again and runs the
-   [asset checker](three-builds.md#last-step-before-un-drafting). Every supplied build must pass
+   [asset checker](four-builds.md#last-step-before-un-drafting). Every supplied build must pass
    the hash, size and tag/commit checks. The checker lists wholly missing macOS or Windows build
    pairs and rejects partial pairs or an incomplete Linux set. The Windows-only
    result is INCOMPLETE, not a publishing pass. Windows passes `--skip-dmg-provenance` explicitly
@@ -192,14 +192,14 @@ machines", which the asset check requires to be attached.
    ```
 
    Then pass the
-   [joint release body check](three-builds.md) with the tag and explicit gaps or `--no-gaps`.
+   [joint release body check](four-builds.md) with the tag and explicit gaps or `--no-gaps`.
    The generator adds a Linux section when those packages and records are present. Use
    `--gap "linux:feature and reason"` for any Linux feature gaps. After the attached artifacts pass review,
    **as the last step before un-drafting on a Mac** run
    `node tools/release/release-checksums.mjs --tag vX.Y.Z` to upload the final combined sums, both
    `verify-macos-app.mjs --release --dmg` checks and
    `node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha>` against GitHub,
-   as listed in [the final checklist](three-builds.md#last-step-before-un-drafting).
+   as listed in [the final checklist](four-builds.md#last-step-before-un-drafting).
    It must report PASS without skip or incomplete flags; then publish the joint release. Only **after** both installer
    URLs are publicly downloadable, commit the generated `latest.json` and `latest-allusers.json`
    together to `main` through the normal PR path. This workflow neither publishes the release nor

@@ -154,15 +154,30 @@ export function main(args, { log = console.log } = {}) {
   for (const file of verifyUpdaterFiles(files, key, version)) log(`Updater signature verified for ${version}: ${file}`);
 }
 
-// Compare real paths: run through a symlinked path, a plain comparison would skip main() and exit 0
-// without verifying anything.
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
-  catch { return false; }
+/**
+ * Whether this file is the script Node was started with (`scriptPath`, process.argv[1]). The plain
+ * resolved path matches first, as in the sibling tools (check-release-assets.mjs, record-build.mjs),
+ * with no file system access. A symlinked path is then matched by real path, or a run through it
+ * would skip main() and exit 0 without verifying anything. When a real path cannot be read, this
+ * throws instead of answering false, so that case fails too.
+ */
+export function isMainModule(scriptPath = process.argv[1], modulePath = fileURLToPath(import.meta.url), realpath = realpathSync) {
+  if (!scriptPath) return false;
+  if (resolve(scriptPath) === modulePath) return true;
+  try { return realpath(scriptPath) === realpath(modulePath); }
+  catch (error) {
+    throw new Error(`can't tell whether ${scriptPath} is updater-signature.mjs, so nothing was verified: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
-if (isMainModule()) {
+let runAsScript = false;
+try { runAsScript = isMainModule(); }
+catch (error) {
+  console.error(`updater-signature: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}
+
+if (runAsScript) {
   try {
     main(process.argv.slice(2));
   } catch (error) {

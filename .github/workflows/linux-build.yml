@@ -347,6 +347,33 @@ jobs:
           echo "deb-name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
           echo "appimage-name=$(basename "$appimage")" >> "$GITHUB_OUTPUT"
 
+      # The .deb must be the package the stable app's updater installs (app_update_root.rs): control
+      # Package chem-draft (a branch build is chem-draft-dev), debian-binary first and a control member
+      # stored as control.tar.gz (the administrator side reads gzip and refuses xz or zstd), and
+      # ChemDraft as the name its desktop entry shows. Read only, before signing.
+      - name: Check the .deb is ChemDraft's stable package
+        env:
+          DEB: ${{ steps.bundle.outputs.deb }}
+        run: |
+          set -euo pipefail
+          oneline() { paste -s -d ' ' - <<<"$1"; }
+          package=$(dpkg-deb -f "$DEB" Package)
+          [ "$package" = chem-draft ] || { echo "::error::$DEB has control Package '$package', not chem-draft."; exit 1; }
+          members=$(ar t "$DEB")
+          first=$(sed -n 1p <<<"$members")
+          [ "$first" = debian-binary ] || { echo "::error::$DEB starts with the member '$first', not debian-binary."; exit 1; }
+          control=$(grep '^control\.tar' <<<"$members" || true)
+          [ "$control" = control.tar.gz ] \
+            || { echo "::error::$DEB stores its control member as '$(oneline "${control:-none}")', not control.tar.gz, which the updater's install step requires."; exit 1; }
+          # Regular files only ("-" mode), path after the five listing fields, "./" prefix and all, so
+          # tar finds the member by its exact name.
+          desktop=$(dpkg-deb -c "$DEB" | sed -E -n 's#^-[^ ]* +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +((\./)?usr/share/applications/[^/]+\.desktop)$#\1#p')
+          [ -n "$desktop" ] && [ "$(grep -c . <<<"$desktop")" = 1 ] \
+            || { echo "::error::$DEB must carry exactly one desktop entry in usr/share/applications, found: $(oneline "${desktop:-none}")"; exit 1; }
+          name=$(dpkg-deb --fsys-tarfile "$DEB" | tar -xOf - "$desktop" | sed -n 's/^Name=//p')
+          [ "$name" = ChemDraft ] || { echo "::error::$DEB's desktop entry names the app '$name', not ChemDraft."; exit 1; }
+          echo "$DEB: package chem-draft, control.tar.gz, product ChemDraft."
+
       # The .deb is final as Tauri wrote it. Sign it now; nothing may change it after this point.
       - name: Sign the .deb for the Tauri updater
         if: steps.signing.outputs.updater == 'true'

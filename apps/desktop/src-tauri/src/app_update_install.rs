@@ -49,7 +49,9 @@
 //! - The plugin's AppImage install renames the running image aside and then writes the new one: a
 //!   crash in between leaves no app, and a symlinked `$APPIMAGE` becomes a plain file. ChemDraft
 //!   writes a temporary file beside the real image and renames it over it in one step
-//!   ([`replace_file_atomically`]).
+//!   ([`replace_file_atomically`]). Before downloading, it makes that same first write in the
+//!   image's folder ([`probe_appimage_folder`]); a folder that isn't writable gets the message
+//!   with the release link at once, and nothing is downloaded ([`check_before_download`]).
 //! - Every failure reaches the user as one short, specific sentence ([`failure_message`]): the
 //!   plugin's errors are classified natively, where their variants are visible, not by matching
 //!   text in the webview.
@@ -714,14 +716,47 @@ pub(crate) fn replace_file_atomically(appimage: &Path, bytes: &[u8]) -> Result<(
     })
 }
 
-/// [`replace_file_atomically`] with the write step injected, so a test can fail it half way.
-#[cfg(unix)]
-fn replace_file_with(
-    appimage: &Path,
-    bytes: &[u8],
-    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+/// Whether an update may be downloaded for `package`. An AppImage whose folder refuses a new file
+/// can never be replaced, so its update stops here, before the download, with the message the
+/// install would end with ([`UpdateFailure::FolderNotWritable`], which links the release page).
+/// `probe` makes the replacement's first write in that folder ([`probe_appimage_folder`]) and runs
+/// only for an AppImage. Any other probe failure is left to the install step, which reports its own
+/// cause. The `.deb` is installed by the administrator side and is never probed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn check_before_download(
+    package: UpdatePackage,
+    appimage: Option<&Path>,
+    probe: impl FnOnce(&Path) -> Result<(), UpdateFailure>,
 ) -> Result<(), UpdateFailure> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match (package, appimage) {
+        (UpdatePackage::AppImage, Some(appimage)) => match probe(appimage) {
+            Err(failure @ UpdateFailure::FolderNotWritable(_)) => Err(failure),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Whether the folder of the AppImage at `appimage` takes a new file, tested the way
+/// [`replace_file_atomically`] writes one: resolve `appimage` (symlinks included), create a new file
+/// with a random name beside the real file, then remove it at once. A folder that refuses it is
+/// [`UpdateFailure::FolderNotWritable`], naming the real file, as the replacement would report.
+/// Unix, not Linux only, so its tests run on macOS too.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn probe_appimage_folder(appimage: &Path) -> Result<(), UpdateFailure> {
+    let (real, _) = resolve_appimage(appimage)?;
+    let (probe, file) = create_beside(&real)?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// The real file behind `appimage` (symlinks resolved) and its permission bits, or why it cannot
+/// be replaced.
+#[cfg(unix)]
+fn resolve_appimage(appimage: &Path) -> Result<(PathBuf, u32), UpdateFailure> {
+    use std::os::unix::fs::PermissionsExt;
 
     let real = std::fs::canonicalize(appimage).map_err(|error| {
         UpdateFailure::InstallFailed(format!("couldn't find {} ({error})", appimage.display()))
@@ -735,7 +770,16 @@ fn replace_file_with(
         )));
     }
     // The permission bits only: never carry a set-user-ID or set-group-ID bit over.
-    let mode = metadata.permissions().mode() & 0o777;
+    Ok((real, metadata.permissions().mode() & 0o777))
+}
+
+/// A new, empty file with a random name in the folder of `real` (`create_new`, no symlink
+/// followed, readable only by this user), and its path. A folder that refuses the write is
+/// [`UpdateFailure::FolderNotWritable`].
+#[cfg(unix)]
+fn create_beside(real: &Path) -> Result<(PathBuf, std::fs::File), UpdateFailure> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let (Some(folder), Some(name)) = (real.parent(), real.file_name()) else {
         return Err(UpdateFailure::InstallFailed(format!(
             "{} has no folder",
@@ -750,14 +794,27 @@ fn replace_file_with(
         ".{}.chemdraft-update-{suffix}",
         name.to_string_lossy()
     ));
-
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&temporary)
-        .map_err(|error| appimage_io_failure(&error, &real))?;
+        .map_err(|error| appimage_io_failure(&error, real))?;
+    Ok((temporary, file))
+}
+
+/// [`replace_file_atomically`] with the write step injected, so a test can fail it half way.
+#[cfg(unix)]
+fn replace_file_with(
+    appimage: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), UpdateFailure> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (real, mode) = resolve_appimage(appimage)?;
+    let (temporary, mut file) = create_beside(&real)?;
     let written = (|| {
         write(&mut file, bytes)?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -771,7 +828,7 @@ fn replace_file_with(
     }
     // The rename is done; making it durable is best effort (some file systems refuse a folder
     // fsync), and failing here would wrongly report an installed update as not installed.
-    if let Ok(folder) = std::fs::File::open(folder) {
+    if let Some(Ok(folder)) = real.parent().map(std::fs::File::open) {
         let _ = folder.sync_all();
     }
     Ok(())
@@ -888,9 +945,10 @@ mod linux {
     use tauri_plugin_updater::Update;
 
     use super::{
-        check_update, classify_check_error, classify_download_error, dpkg_owner, dpkg_owner_query,
-        failure_message, linux_feed_key, linux_update_package, needs_deb_owner, pkexec_outcome,
-        replace_file_atomically, UpdateFailure, UpdateMetadata, UpdatePackage, TWO_STEP_MESSAGE,
+        check_before_download, check_update, classify_check_error, classify_download_error,
+        dpkg_owner, dpkg_owner_query, failure_message, linux_feed_key, linux_update_package,
+        needs_deb_owner, pkexec_outcome, probe_appimage_folder, replace_file_atomically,
+        UpdateFailure, UpdateMetadata, UpdatePackage, TWO_STEP_MESSAGE,
     };
     use crate::app_update_root::{pkexec_command, PACKAGED_BINARY, ROOT_PATH};
 
@@ -974,7 +1032,8 @@ mod linux {
     }
 
     /// The plugin's `download`: fetch the package and verify its minisign signature (the plugin's
-    /// `Update::download` does both), then keep the verified bytes for `install`.
+    /// `Update::download` does both), then keep the verified bytes for `install`. An AppImage whose
+    /// folder isn't writable is stopped first, without downloading ([`check_before_download`]).
     #[tauri::command]
     pub(crate) async fn download<R: Runtime>(
         webview: Webview<R>,
@@ -982,7 +1041,7 @@ mod linux {
         on_event: Channel<super::DownloadEvent>,
         timeout: Option<u64>,
     ) -> Result<ResourceId, String> {
-        supported_package(webview.app_handle())?;
+        let package = supported_package(webview.app_handle())?;
         let update = webview
             .resources_table()
             .get::<Update>(rid)
@@ -994,6 +1053,13 @@ mod linux {
             update.timeout = Some(std::time::Duration::from_millis(timeout));
         }
         let version = update.version.clone();
+        let appimage = webview.app_handle().env().appimage.map(PathBuf::from);
+        check_before_download(package, appimage.as_deref(), probe_appimage_folder).map_err(
+            |failure| {
+                eprintln!("ChemDraft {version} not downloaded: {failure:?}");
+                failure_message(&failure, Some(&version))
+            },
+        )?;
         let mut first_chunk = true;
         let bytes = update
             .download(
@@ -2155,6 +2221,153 @@ mod tests {
             replace_file_atomically(&folder, b"new"),
             Err(UpdateFailure::InstallFailed(_))
         ));
+        assert!(entries(&folder).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // ---- The AppImage folder check before a download ----------------------------------------
+
+    #[test]
+    fn only_an_appimage_whose_folder_refuses_a_new_file_is_stopped_before_the_download() {
+        let appimage = Path::new(APPIMAGE);
+        let not_writable = UpdateFailure::FolderNotWritable(appimage.to_path_buf());
+        // The decision: a folder that isn't writable stops the update before anything is fetched.
+        assert_eq!(
+            check_before_download(UpdatePackage::AppImage, Some(appimage), |path| {
+                assert_eq!(path, appimage);
+                Err(not_writable.clone())
+            }),
+            Err(not_writable.clone())
+        );
+        assert_eq!(
+            check_before_download(UpdatePackage::AppImage, Some(appimage), |_| Ok(())),
+            Ok(())
+        );
+        // Any other probe failure is the install step's to report, with its own cause.
+        assert_eq!(
+            check_before_download(UpdatePackage::AppImage, Some(appimage), |_| Err(
+                UpdateFailure::InstallFailed("couldn't find it".into())
+            )),
+            Ok(())
+        );
+        // The .deb, an unsupported run and an AppImage without $APPIMAGE are never probed.
+        for (package, path) in [
+            (UpdatePackage::Deb, Some(appimage)),
+            (UpdatePackage::Unsupported, Some(appimage)),
+            (UpdatePackage::AppImage, None),
+        ] {
+            assert_eq!(
+                check_before_download(package, path, |_| panic!("probed {package:?}")),
+                Ok(())
+            );
+        }
+        // What the user reads, right away: the existing message, with the release link.
+        assert_eq!(
+            failure_message(&not_writable, Some("1.2.6")),
+            format!(
+                "ChemDraft couldn't replace {}: the folder isn't writable. Download 1.2.6 from the \
+                 releases page: https://github.com/jgassens/ChemDraft/releases/tag/v1.2.6",
+                appimage.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_probe_writes_nothing_that_stays_and_finds_a_writable_folder() {
+        let folder = appimage_folder("probe-ok");
+        let appimage = folder.join("ChemDraft.AppImage");
+        std::fs::write(&appimage, b"old image").unwrap();
+        set_mode(&appimage, 0o755);
+        assert_eq!(probe_appimage_folder(&appimage), Ok(()));
+        assert_eq!(
+            check_before_download(
+                UpdatePackage::AppImage,
+                Some(&appimage),
+                probe_appimage_folder
+            ),
+            Ok(())
+        );
+        assert_eq!(std::fs::read(&appimage).unwrap(), b"old image");
+        assert_eq!(mode(&appimage), 0o755);
+        assert_eq!(entries(&folder), ["ChemDraft.AppImage"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_probe_finds_a_read_only_folder_as_the_replacement_would() {
+        let folder = appimage_folder("probe-read-only");
+        let appimage = folder.join("ChemDraft.AppImage");
+        std::fs::write(&appimage, b"old image").unwrap();
+        set_mode(&folder, 0o555);
+        let probed = probe_appimage_folder(&appimage);
+        let checked = check_before_download(
+            UpdatePackage::AppImage,
+            Some(&appimage),
+            probe_appimage_folder,
+        );
+        let replaced = replace_file_atomically(&appimage, b"new image");
+        set_mode(&folder, 0o755);
+        // Root ignores folder permissions; the check only means something for a user.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let not_writable = Err(UpdateFailure::FolderNotWritable(appimage.clone()));
+            assert_eq!(probed, not_writable);
+            assert_eq!(checked, not_writable);
+            // The probe and the replacement agree.
+            assert_eq!(replaced, not_writable);
+        }
+        assert_eq!(std::fs::read(&appimage).unwrap(), b"old image");
+        assert_eq!(entries(&folder), ["ChemDraft.AppImage"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_probe_follows_a_symlinked_appimage_to_the_real_files_folder() {
+        let links = appimage_folder("probe-links");
+        let images = appimage_folder("probe-images");
+        let real = images.join("ChemDraft_1.2.5_amd64.AppImage");
+        let link = links.join("ChemDraft.AppImage");
+        std::fs::write(&real, b"old image").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The real file's folder is read-only, the symlink's is not: the update is stopped, and
+        // the message names the real file, the one that would be replaced.
+        set_mode(&images, 0o555);
+        let behind_read_only = probe_appimage_folder(&link);
+        set_mode(&images, 0o755);
+        // The other way round: a read-only folder holding only the symlink does not matter.
+        set_mode(&links, 0o555);
+        let link_in_read_only = probe_appimage_folder(&link);
+        set_mode(&links, 0o755);
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                behind_read_only,
+                Err(UpdateFailure::FolderNotWritable(real.clone()))
+            );
+        }
+        assert_eq!(link_in_read_only, Ok(()));
+        assert_eq!(entries(&images), ["ChemDraft_1.2.5_amd64.AppImage"]);
+        assert_eq!(entries(&links), ["ChemDraft.AppImage"]);
+        std::fs::remove_dir_all(&links).unwrap();
+        std::fs::remove_dir_all(&images).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_appimage_is_left_to_the_install_step() {
+        let folder = appimage_folder("probe-missing");
+        let gone = folder.join("gone.AppImage");
+        assert!(matches!(
+            probe_appimage_folder(&gone),
+            Err(UpdateFailure::InstallFailed(_))
+        ));
+        assert_eq!(
+            check_before_download(UpdatePackage::AppImage, Some(&gone), probe_appimage_folder),
+            Ok(())
+        );
         assert!(entries(&folder).is_empty());
         std::fs::remove_dir_all(&folder).unwrap();
     }
