@@ -668,7 +668,7 @@ describe.each(["CDXML", "CDX"] as const)("C1 remaining losses in %s", format => 
   });
 
   it("keeps inner atom attributes and unchanged wrapper label runs when rebuilding a superatom", () => {
-    const xml = page('<fragment id="2"><n id="3" NodeType="Nickname" NeedsClean="yes" Warning="wrapper" p="60 60"><fragment id="4"><n id="5" Element="6" AS="R" NumHydrogens="1" Warning="body" p="60 60"/></fragment><t id="6"><s face="1">M</s><s face="2">e</s></t></n></fragment>');
+    const xml = page('<fragment id="2"><n id="3" NodeType="Nickname" NeedsClean="yes" Warning="wrapper" p="60 60"><fragment id="4"><n id="5" Element="6" AS="R" NumHydrogens="1" Warning="body" p="60 60"/></fragment><t id="6"><s face="1">M</s><s face="2">e-</s></t></n></fragment>');
     const imported = open(xml);
     const native = nativeMolecule(imported.document!);
     expect(native.superatoms).toHaveLength(1);

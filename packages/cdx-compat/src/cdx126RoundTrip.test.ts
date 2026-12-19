@@ -82,6 +82,33 @@ function abbreviationSource(label?: string, nodeType = "Nickname", element = "1x
     <n id="3" p="30 0" Element="17"/><b id="4" B="8" E="3" Order="1"/>`);
 }
 
+interface NativeAbbreviationDefinition {
+  atoms: readonly (readonly [element: string, formalCharge: number])[];
+  bonds: readonly (readonly [from: number, to: number, order: 1 | 2])[];
+}
+
+const methoxy: NativeAbbreviationDefinition = { atoms: [["O", 0], ["C", 0]], bonds: [[0, 1, 1]] };
+
+function nativeAbbreviationDocument(label: string, definition: NativeAbbreviationDefinition = methoxy): ChemDraftDocument {
+  const atoms: MoleculeObject["atoms"] = definition.atoms.map(([element, formalCharge], index) => ({
+    id: `a${index}`, element, formalCharge, x: 24 + index * 12, y: 24
+  }));
+  atoms.push({ id: "outside", element: "Cl", formalCharge: 0, x: 54, y: 24 });
+  const bonds: MoleculeObject["bonds"] = definition.bonds.map(([from, to, order], index) => ({
+    id: `b${index}`, fromAtomId: `a${from}`, toAtomId: `a${to}`, order: order === 2 ? "double" : "single"
+  }));
+  bonds.push({ id: "outer", fromAtomId: "a0", toAtomId: "outside", order: "single" });
+  const molecule: MoleculeObject = {
+    id: "molecule", type: "molecule", x: 0, y: 0, width: 60, height: 30, rotation: 0, style: {},
+    structureFormat: "smiles", structure: "", atoms, bonds, rGroups: [],
+    superatoms: [{ label, atomIds: definition.atoms.map((_, index) => `a${index}`),
+      attachmentPoints: [{ kind: "atom", objectId: "molecule", atomId: "a0" }], warnings: [] }]
+  };
+  const document = createEmptyDocument();
+  document.pages[0]!.objects = [molecule];
+  return document;
+}
+
 function nestedAbbreviationSource(outerLabel: string, innerLabel?: string): string {
   return page(`
     <n id="30" p="0 0" NodeType="Nickname" Element="1x"><t><s>${outerLabel}</s></t><fragment id="39">
@@ -181,12 +208,127 @@ describe("CDX unlabelled expandable nodes", () => {
     expect(await chemistry(binaryReopened)).toEqual(expected);
   });
 
-  it("preserves a formal charge inside an abbreviation through both formats", async () => {
+  it("writes an imported OCH3 group flat after an inner charge edit its label does not show", async () => {
     const document = structuredClone(openChemDraftPayload(abbreviationSource("OCH3")).document!);
     moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.formalCharge = -1;
-    const expected = await chemistry({ document });
+    const expected = { ...await chemistry({ document }), superatoms: [] };
     expect(expected.atoms).toContainEqual({ element: "C", isotope: null, formalCharge: -1, labelLiteral: false });
-    const { xmlReopened, binaryReopened } = roundTrip(document);
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining('Abbreviation "OCH3" is written as its live expanded atoms: its label can\'t carry the charge.')
+      }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+});
+
+describe("native abbreviation label chemistry", () => {
+  it("flattens a native OCH3 group with an inner carbon-13 and preserves its chemistry and warning in both formats", async () => {
+    const document = nativeAbbreviationDocument("OCH3");
+    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.isotope = 13;
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+    expect(expected.atoms).toContainEqual({ element: "C", isotope: 13, formalCharge: 0, labelLiteral: false });
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining('Abbreviation "OCH3" is written as its live expanded atoms: its label can\'t carry the isotope.')
+      }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it.each(["O13CH3", "O¹³CH3"])("keeps a native %s label that shows its inner carbon-13", async label => {
+    const document = nativeAbbreviationDocument(label);
+    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.isotope = 13;
+    const expected = await chemistry({ document });
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe(label);
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe(label);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed")).toBe(false);
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it("flattens a native OCH3 group whose net charge its label does not show", async () => {
+    const document = nativeAbbreviationDocument("OCH3");
+    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.formalCharge = 1;
+    const expected = { ...await chemistry({ document }), superatoms: [] };
+
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expectFlatAbbreviation(tree(xml.contents));
+    expectFlatAbbreviation(decoded);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings).toContainEqual(expect.objectContaining({
+        code: "cdxml.superatom_not_collapsed",
+        message: expect.stringContaining('Abbreviation "OCH3" is written as its live expanded atoms: its label can\'t carry the charge.')
+      }));
+    }
+    expect(await chemistry(xmlReopened)).toEqual(expected);
+    expect(await chemistry(binaryReopened)).toEqual(expected);
+  });
+
+  it.each([
+    ["OCH3+", 1], ["OCH3+2", 2], ["OCH32+", 2], ["OCH3²⁺", 2]
+  ])("keeps a native %s label that shows the group's net charge", async (label, charge) => {
+    const document = nativeAbbreviationDocument(label);
+    moleculeOf({ document }).atoms.find(atom => atom.element === "C")!.formalCharge = charge;
+    const { xml, binary, decoded } = roundTrip(document);
+    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe(label);
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe(label);
+    for (const exported of [xml, binary]) {
+      expect(exported.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed")).toBe(false);
+    }
+  });
+});
+
+const nativeByteFixtures: Record<string, { definition: NativeAbbreviationDefinition; xml: string; cdx: string }> = {
+  OMe: {
+    definition: methoxy,
+    xml: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIENEWE1MIFNZU1RFTSAiaHR0cDovL3d3dy5jYW1icmlkZ2Vzb2Z0LmNvbS94bWwvY2R4bWwuZHRkIj4KPENEWE1MIENyZWF0aW9uUHJvZ3JhbT0iQ2hlbURyYWZ0Ij4KICA8Y29sb3J0YWJsZT4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMCIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjEiIGc9IjAiIGI9IjAiLz4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIwIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMSIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjAiIGc9IjEiIGI9IjEiLz4KICAgIDxjb2xvciByPSIwIiBnPSIwIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMSIgZz0iMCIgYj0iMSIvPgogIDwvY29sb3J0YWJsZT4KICA8cGFnZSBpZD0icGFnZV8wMDEiIEJvdW5kaW5nQm94PSIwIDAgNjEyIDc5MiI+CiAgICA8ZnJhZ21lbnQgaWQ9IjEiIEJvdW5kaW5nQm94PSIwIDAgNDUgMjIuNSI+JiMxMDsgICYjMTA7ICAmIzEwOyAgPG4gaWQ9IjQiIHA9IjQwLjUgMTgiIEVsZW1lbnQ9IjE3Ij48L24+JiMxMDsgICYjMTA7ICA8YiBpZD0iNiIgQj0iNyIgRT0iNCIgT3JkZXI9IjEiPjwvYj4mIzEwOzxuIGlkPSI3IiBOb2RlVHlwZT0iTmlja25hbWUiIHA9IjE4IDE4Ij48ZnJhZ21lbnQgaWQ9IjgiPjxuIGlkPSIyIiBwPSIxOCAxOCIgRWxlbWVudD0iOCI+PC9uPjxuIGlkPSIzIiBwPSIyNyAxOCI+PC9uPjxiIGlkPSI1IiBCPSIyIiBFPSIzIiBPcmRlcj0iMSI+PC9iPjxuIGlkPSI5IiBOb2RlVHlwZT0iRXh0ZXJuYWxDb25uZWN0aW9uUG9pbnQiPjwvbj48YiBpZD0iMTAiIEI9IjkiIEU9IjIiIE9yZGVyPSIxIj48L2I+PC9mcmFnbWVudD48dD48cz5PTWU8L3M+PC90Pjwvbj48L2ZyYWdtZW50PgogIDwvcGFnZT4KPC9DRFhNTD4K",
+    cdx: "VmpDRDAxMDAEAwIBAAAAAAAAAAAAAACAAAAAAAMACwAAAENoZW1EcmFmdEdDAwB4eXoAAzIACAD///////8AAAAAAAD//wAAAAD/////AAAAAP//AAAAAP////8AAAAA/////wAA//8BgAsAAAAEAhAAAAAAAAAAAAAAABgDAABkAgOAAQAAAAQCEAAAAAAAAAAAAACAFgAAAC0ABIAEAAAAAAIIAAAAEgAAgCgAAgQCABEAAAAFgAYAAAAEBgQABwAAAAUGBAAEAAAAAAYCAAEAAAAEgAcAAAAABAIABAAAAggAAAASAAAAEgADgAgAAAAEgAIAAAAAAggAAAASAAAAEgACBAIACAAAAASAAwAAAAACCAAAABIAAAAbAAAABYAFAAAABAYEAAIAAAAFBgQAAwAAAAAGAgABAAAABIAJAAAAAAQCAAwAAAAFgAoAAAAEBgQACQAAAAUGBAACAAAAAAYCAAEAAAAAAAaAAAAAAAAHDwABAAAA//8AAAAAAwBPTWUJBw8AAQAAAP//AAAAAAMAT01lAAAAAAAAAAAAAA=="
+  },
+  NO2: {
+    definition: { atoms: [["N", 1], ["O", 0], ["O", -1]], bonds: [[0, 1, 2], [0, 2, 1]] },
+    xml: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIENEWE1MIFNZU1RFTSAiaHR0cDovL3d3dy5jYW1icmlkZ2Vzb2Z0LmNvbS94bWwvY2R4bWwuZHRkIj4KPENEWE1MIENyZWF0aW9uUHJvZ3JhbT0iQ2hlbURyYWZ0Ij4KICA8Y29sb3J0YWJsZT4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMCIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjEiIGc9IjAiIGI9IjAiLz4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIwIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMSIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjAiIGc9IjEiIGI9IjEiLz4KICAgIDxjb2xvciByPSIwIiBnPSIwIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMSIgZz0iMCIgYj0iMSIvPgogIDwvY29sb3J0YWJsZT4KICA8cGFnZSBpZD0icGFnZV8wMDEiIEJvdW5kaW5nQm94PSIwIDAgNjEyIDc5MiI+CiAgICA8ZnJhZ21lbnQgaWQ9IjEiIEJvdW5kaW5nQm94PSIwIDAgNDUgMjIuNSI+JiMxMDsgICYjMTA7ICAmIzEwOyAgJiMxMDsgIDxuIGlkPSI1IiBwPSI0MC41IDE4IiBFbGVtZW50PSIxNyI+PC9uPiYjMTA7ICAmIzEwOyAgJiMxMDsgIDxiIGlkPSI4IiBCPSI5IiBFPSI1IiBPcmRlcj0iMSI+PC9iPiYjMTA7PG4gaWQ9IjkiIE5vZGVUeXBlPSJOaWNrbmFtZSIgcD0iMTggMTgiPjxmcmFnbWVudCBpZD0iMTAiPjxuIGlkPSIyIiBwPSIxOCAxOCIgRWxlbWVudD0iNyIgQ2hhcmdlPSIxIj48L24+PG4gaWQ9IjMiIHA9IjI3IDE4IiBFbGVtZW50PSI4Ij48L24+PG4gaWQ9IjQiIHA9IjM2IDE4IiBFbGVtZW50PSI4IiBDaGFyZ2U9Ii0xIj48L24+PGIgaWQ9IjYiIEI9IjIiIEU9IjMiIE9yZGVyPSIyIj48L2I+PGIgaWQ9IjciIEI9IjIiIEU9IjQiIE9yZGVyPSIxIj48L2I+PG4gaWQ9IjExIiBOb2RlVHlwZT0iRXh0ZXJuYWxDb25uZWN0aW9uUG9pbnQiPjwvbj48YiBpZD0iMTIiIEI9IjExIiBFPSIyIiBPcmRlcj0iMSI+PC9iPjwvZnJhZ21lbnQ+PHQ+PHM+Tk8yPC9zPjwvdD48L24+PC9mcmFnbWVudD4KICA8L3BhZ2U+CjwvQ0RYTUw+Cg==",
+    cdx: "VmpDRDAxMDAEAwIBAAAAAAAAAAAAAACAAAAAAAMACwAAAENoZW1EcmFmdEdDAwB4eXoAAzIACAD///////8AAAAAAAD//wAAAAD/////AAAAAP//AAAAAP////8AAAAA/////wAA//8BgA0AAAAEAhAAAAAAAAAAAAAAABgDAABkAgOAAQAAAAQCEAAAAAAAAAAAAACAFgAAAC0ABIAFAAAAAAIIAAAAEgAAgCgAAgQCABEAAAAFgAgAAAAEBgQACQAAAAUGBAAFAAAAAAYCAAEAAAAEgAkAAAAABAIABAAAAggAAAASAAAAEgADgAoAAAAEgAIAAAAAAggAAAASAAAAEgACBAIABwAhBAEAAQAABIADAAAAAAIIAAAAEgAAABsAAgQCAAgAAAAEgAQAAAAAAggAAAASAAAAJAACBAIACAAhBAEA/wAABYAGAAAABAYEAAIAAAAFBgQAAwAAAAAGAgACAAAABYAHAAAABAYEAAIAAAAFBgQABAAAAAAGAgABAAAABIALAAAAAAQCAAwAAAAFgAwAAAAEBgQACwAAAAUGBAACAAAAAAYCAAEAAAAAAAaAAAAAAAAHDwABAAAA//8AAAAAAwBOTzIJBw8AAQAAAP//AAAAAAMATk8yAAAAAAAAAAAAAA=="
+  },
+  N3: {
+    definition: { atoms: [["N", 0], ["N", 1], ["N", -1]], bonds: [[0, 1, 2], [1, 2, 2]] },
+    xml: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIENEWE1MIFNZU1RFTSAiaHR0cDovL3d3dy5jYW1icmlkZ2Vzb2Z0LmNvbS94bWwvY2R4bWwuZHRkIj4KPENEWE1MIENyZWF0aW9uUHJvZ3JhbT0iQ2hlbURyYWZ0Ij4KICA8Y29sb3J0YWJsZT4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMCIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjEiIGc9IjAiIGI9IjAiLz4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIwIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMSIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjAiIGc9IjEiIGI9IjEiLz4KICAgIDxjb2xvciByPSIwIiBnPSIwIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMSIgZz0iMCIgYj0iMSIvPgogIDwvY29sb3J0YWJsZT4KICA8cGFnZSBpZD0icGFnZV8wMDEiIEJvdW5kaW5nQm94PSIwIDAgNjEyIDc5MiI+CiAgICA8ZnJhZ21lbnQgaWQ9IjEiIEJvdW5kaW5nQm94PSIwIDAgNDUgMjIuNSI+JiMxMDsgICYjMTA7ICAmIzEwOyAgJiMxMDsgIDxuIGlkPSI1IiBwPSI0MC41IDE4IiBFbGVtZW50PSIxNyI+PC9uPiYjMTA7ICAmIzEwOyAgJiMxMDsgIDxiIGlkPSI4IiBCPSI5IiBFPSI1IiBPcmRlcj0iMSI+PC9iPiYjMTA7PG4gaWQ9IjkiIE5vZGVUeXBlPSJOaWNrbmFtZSIgcD0iMTggMTgiPjxmcmFnbWVudCBpZD0iMTAiPjxuIGlkPSIyIiBwPSIxOCAxOCIgRWxlbWVudD0iNyI+PC9uPjxuIGlkPSIzIiBwPSIyNyAxOCIgRWxlbWVudD0iNyIgQ2hhcmdlPSIxIj48L24+PG4gaWQ9IjQiIHA9IjM2IDE4IiBFbGVtZW50PSI3IiBDaGFyZ2U9Ii0xIj48L24+PGIgaWQ9IjYiIEI9IjIiIEU9IjMiIE9yZGVyPSIyIj48L2I+PGIgaWQ9IjciIEI9IjMiIEU9IjQiIE9yZGVyPSIyIj48L2I+PG4gaWQ9IjExIiBOb2RlVHlwZT0iRXh0ZXJuYWxDb25uZWN0aW9uUG9pbnQiPjwvbj48YiBpZD0iMTIiIEI9IjExIiBFPSIyIiBPcmRlcj0iMSI+PC9iPjwvZnJhZ21lbnQ+PHQ+PHM+TjM8L3M+PC90Pjwvbj48L2ZyYWdtZW50PgogIDwvcGFnZT4KPC9DRFhNTD4K",
+    cdx: "VmpDRDAxMDAEAwIBAAAAAAAAAAAAAACAAAAAAAMACwAAAENoZW1EcmFmdEdDAwB4eXoAAzIACAD///////8AAAAAAAD//wAAAAD/////AAAAAP//AAAAAP////8AAAAA/////wAA//8BgA0AAAAEAhAAAAAAAAAAAAAAABgDAABkAgOAAQAAAAQCEAAAAAAAAAAAAACAFgAAAC0ABIAFAAAAAAIIAAAAEgAAgCgAAgQCABEAAAAFgAgAAAAEBgQACQAAAAUGBAAFAAAAAAYCAAEAAAAEgAkAAAAABAIABAAAAggAAAASAAAAEgADgAoAAAAEgAIAAAAAAggAAAASAAAAEgACBAIABwAAAASAAwAAAAACCAAAABIAAAAbAAIEAgAHACEEAQABAAAEgAQAAAAAAggAAAASAAAAJAACBAIABwAhBAEA/wAABYAGAAAABAYEAAIAAAAFBgQAAwAAAAAGAgACAAAABYAHAAAABAYEAAMAAAAFBgQABAAAAAAGAgACAAAABIALAAAAAAQCAAwAAAAFgAwAAAAEBgQACwAAAAUGBAACAAAAAAYCAAEAAAAAAAaAAAAAAAAHDgABAAAA//8AAAAAAwBOMwkHDgABAAAA//8AAAAAAwBOMwAAAAAAAAAAAAA="
+  },
+  "CO2-": {
+    definition: { atoms: [["C", 0], ["O", 0], ["O", -1]], bonds: [[0, 1, 2], [0, 2, 1]] },
+    xml: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIENEWE1MIFNZU1RFTSAiaHR0cDovL3d3dy5jYW1icmlkZ2Vzb2Z0LmNvbS94bWwvY2R4bWwuZHRkIj4KPENEWE1MIENyZWF0aW9uUHJvZ3JhbT0iQ2hlbURyYWZ0Ij4KICA8Y29sb3J0YWJsZT4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMCIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjEiIGc9IjAiIGI9IjAiLz4KICAgIDxjb2xvciByPSIxIiBnPSIxIiBiPSIwIi8+CiAgICA8Y29sb3Igcj0iMCIgZz0iMSIgYj0iMCIvPgogICAgPGNvbG9yIHI9IjAiIGc9IjEiIGI9IjEiLz4KICAgIDxjb2xvciByPSIwIiBnPSIwIiBiPSIxIi8+CiAgICA8Y29sb3Igcj0iMSIgZz0iMCIgYj0iMSIvPgogIDwvY29sb3J0YWJsZT4KICA8cGFnZSBpZD0icGFnZV8wMDEiIEJvdW5kaW5nQm94PSIwIDAgNjEyIDc5MiI+CiAgICA8ZnJhZ21lbnQgaWQ9IjEiIEJvdW5kaW5nQm94PSIwIDAgNDUgMjIuNSI+JiMxMDsgICYjMTA7ICAmIzEwOyAgJiMxMDsgIDxuIGlkPSI1IiBwPSI0MC41IDE4IiBFbGVtZW50PSIxNyI+PC9uPiYjMTA7ICAmIzEwOyAgJiMxMDsgIDxiIGlkPSI4IiBCPSI5IiBFPSI1IiBPcmRlcj0iMSI+PC9iPiYjMTA7PG4gaWQ9IjkiIE5vZGVUeXBlPSJOaWNrbmFtZSIgcD0iMTggMTgiPjxmcmFnbWVudCBpZD0iMTAiPjxuIGlkPSIyIiBwPSIxOCAxOCI+PC9uPjxuIGlkPSIzIiBwPSIyNyAxOCIgRWxlbWVudD0iOCI+PC9uPjxuIGlkPSI0IiBwPSIzNiAxOCIgRWxlbWVudD0iOCIgQ2hhcmdlPSItMSI+PC9uPjxiIGlkPSI2IiBCPSIyIiBFPSIzIiBPcmRlcj0iMiI+PC9iPjxiIGlkPSI3IiBCPSIyIiBFPSI0IiBPcmRlcj0iMSI+PC9iPjxuIGlkPSIxMSIgTm9kZVR5cGU9IkV4dGVybmFsQ29ubmVjdGlvblBvaW50Ij48L24+PGIgaWQ9IjEyIiBCPSIxMSIgRT0iMiIgT3JkZXI9IjEiPjwvYj48L2ZyYWdtZW50Pjx0PjxzPkNPMi08L3M+PC90Pjwvbj48L2ZyYWdtZW50PgogIDwvcGFnZT4KPC9DRFhNTD4K",
+    cdx: "VmpDRDAxMDAEAwIBAAAAAAAAAAAAAACAAAAAAAMACwAAAENoZW1EcmFmdEdDAwB4eXoAAzIACAD///////8AAAAAAAD//wAAAAD/////AAAAAP//AAAAAP////8AAAAA/////wAA//8BgA0AAAAEAhAAAAAAAAAAAAAAABgDAABkAgOAAQAAAAQCEAAAAAAAAAAAAACAFgAAAC0ABIAFAAAAAAIIAAAAEgAAgCgAAgQCABEAAAAFgAgAAAAEBgQACQAAAAUGBAAFAAAAAAYCAAEAAAAEgAkAAAAABAIABAAAAggAAAASAAAAEgADgAoAAAAEgAIAAAAAAggAAAASAAAAEgAAAASAAwAAAAACCAAAABIAAAAbAAIEAgAIAAAABIAEAAAAAAIIAAAAEgAAACQAAgQCAAgAIQQBAP8AAAWABgAAAAQGBAACAAAABQYEAAMAAAAABgIAAgAAAAWABwAAAAQGBAACAAAABQYEAAQAAAAABgIAAQAAAASACwAAAAAEAgAMAAAABYAMAAAABAYEAAsAAAAFBgQAAgAAAAAGAgABAAAAAAAGgAAAAAAABxAAAQAAAP//AAAAAAMAQ08yLQkHEAABAAAA//8AAAAAAwBDTzItAAAAAAAAAAAAAA=="
+  }
+};
+
+describe("unchanged native abbreviation bytes", () => {
+  it.each(Object.keys(nativeByteFixtures))("%s keeps its label and exact CDXML and CDX bytes", async label => {
+    const fixture = nativeByteFixtures[label]!;
+    const document = nativeAbbreviationDocument(label, fixture.definition);
+    const expected = await chemistry({ document });
+    const { xml, xmlReopened, binary, decoded, binaryReopened } = roundTrip(document);
+    expect(Buffer.from(xml.contents).toString("base64")).toBe(fixture.xml);
+    expect(Buffer.from(binary.bytes).toString("base64")).toBe(fixture.cdx);
+    expect(ownLabel(abbreviationWrapper(tree(xml.contents)))).toBe(label);
+    expect(ownLabel(abbreviationWrapper(decoded))).toBe(label);
+    expect(xml.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed")).toBe(false);
+    expect(binary.warnings.some(warning => warning.code === "cdxml.superatom_not_collapsed")).toBe(false);
     expect(await chemistry(xmlReopened)).toEqual(expected);
     expect(await chemistry(binaryReopened)).toEqual(expected);
   });

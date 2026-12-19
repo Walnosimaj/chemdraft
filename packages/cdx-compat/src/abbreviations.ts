@@ -182,17 +182,51 @@ function warnNestedFragmentNotWritten(record: SourceAbbreviation, atom: Molecule
 const nativeIsotope = (state: { element: string; isotope?: number | null }): number | undefined =>
   state.element === "D" ? 2 : state.element === "T" ? 3 : state.isotope ?? undefined;
 
-function abbreviationInnerIsotopeEdited(source: SourceAbbreviation | undefined, group: MoleculeObject["superatoms"][number],
-  molecule: MoleculeObject, sources: readonly SourceAbbreviation[], atomsById: ReadonlyMap<string, MoleculeAtom>): boolean {
-  if (!source || abbreviationLabel(source.source) !== group.label) return false;
-  const members = new Set(group.atomIds);
-  return sources.some(record => {
-    if (record === source || record.expanded || record.atomIds.length !== 1 || !members.has(record.atomIds[0])) return false;
-    const atom = atomsById.get(record.atomIds[0]);
-    if (!atom) return false;
-    const original = record.nativeState ?? legacyNativeState(record.source, atom, molecule);
-    return nativeIsotope(atom) !== nativeIsotope(original);
-  });
+const superscriptNumber = (value: number) => [...String(value)].map(digit => SUPERSCRIPT_DIGITS[Number(digit)]).join("");
+
+function labelShowsIsotope(label: string, atom: MoleculeAtom): boolean {
+  const isotope = nativeIsotope(atom);
+  if (isotope === undefined) return true;
+  const hydrogen = atom.element === "D" || atom.element === "T" || atom.element === "H";
+  const symbol = hydrogen ? "H" : atom.element;
+  if (label.includes(`${isotope}${symbol}`) || label.includes(`${superscriptNumber(isotope)}${symbol}`)) return true;
+  return hydrogen && ((isotope === 2 && label.includes("D")) || (isotope === 3 && label.includes("T")));
+}
+
+function labelCharge(label: string): number | undefined {
+  const characters = Array.from(label.trim());
+  const plain = characters.map(character => ({
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-", "−": "-"
+  } as Record<string, string>)[character] ?? character).join("");
+  const signFirst = /([+-])(\d+)$/.exec(plain);
+  if (signFirst) return (signFirst[1] === "-" ? -1 : 1) * Number(signFirst[2]);
+  if (!/[+-]$/.test(plain)) return 0;
+  if (/[+-]{2}$/.test(plain)) return undefined;
+  const digitFirst = /(\d+)([+-])$/.exec(plain);
+  if (!digitFirst) return plain.endsWith("-") ? -1 : 1;
+  const sign = digitFirst[2] === "-" ? -1 : 1;
+  const magnitude = Number(digitFirst[1]);
+  const originalDigits = characters.slice(-digitFirst[1].length - 1, -1);
+  if (originalDigits.every(character => SUPERSCRIPT_DIGITS.includes(character))) return sign * magnitude;
+  const body = plain.slice(0, digitFirst.index);
+  // A count after a multi-atom label is not a charge magnitude: CO2- and NH4+ show only the sign.
+  // Consecutive counts are different: SO42- has four oxygens and charge -2. A lone element has no count.
+  const loneElement = /^(?:\d+)?(?:[A-Z][a-z]?|D|T)$/.test(body);
+  if (loneElement) return sign * magnitude;
+  return sign * (digitFirst[1].length > 1 ? Number(digitFirst[1].at(-1)) : 1);
+}
+
+function abbreviationLabelIssue(group: MoleculeObject["superatoms"][number],
+  atomsById: ReadonlyMap<string, MoleculeAtom>): "isotope" | "charge" | undefined {
+  const atoms = group.atomIds?.flatMap(id => {
+    const atom = atomsById.get(id);
+    return atom ? [atom] : [];
+  }) ?? [];
+  if (atoms.some(atom => !labelShowsIsotope(group.label, atom))) return "isotope";
+  const netCharge = atoms.reduce((sum, atom) => sum + atom.formalCharge, 0);
+  return labelCharge(group.label) === netCharge ? undefined : "charge";
 }
 
 function mergeSourceAtom(copy: CdxElement, generated: CdxElement, atom: MoleculeAtom,
@@ -419,8 +453,9 @@ export function restoreCdxmlAbbreviations(
     if (nodes.some(([, ids]) => [...ids].some(id => !members.has(id)))) {
       warn(group.label, "it overlaps another abbreviation without containing it."); continue;
     }
-    if (abbreviationInnerIsotopeEdited(source, group, molecule, sources, atomsById)) {
-      warn(group.label, "its label can't carry the isotope."); continue;
+    const labelIssue = abbreviationLabelIssue(group, atomsById);
+    if (labelIssue) {
+      warn(group.label, `its label can't carry the ${labelIssue}.`); continue;
     }
     const ids = new Set(nodes.map(([node]) => node.attrs.id));
     const bodyBonds = fragment.kids.filter(node => node.name === "b" && ids.has(node.attrs.B) && ids.has(node.attrs.E));
