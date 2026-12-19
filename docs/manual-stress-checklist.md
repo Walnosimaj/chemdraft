@@ -2028,6 +2028,14 @@ for processor-specific behavior. Use an eligible official catalog plugin and its
 - Start a native Wayland session with XWayland disabled. With `DISPLAY` and `GDK_BACKEND` unset,
   launch both packages and verify that the document window and drawing canvas appear. Repeat
   on Wayland with XWayland enabled and check the default and an explicit Wayland override.
+- One-time Linux notice (Linux desktop build): on a first launch with the key
+  `chemdraft.linux-untested-notice.shown.v1` cleared from the webview's local storage, a native box
+  titled "ChemDraft on Linux" appears once, a couple of seconds after the document shows. On Linux
+  it may be free-standing rather than attached to the document window. Press "Report an issue…" and
+  verify that https://github.com/jgassens/ChemDraft/issues opens in the default browser. Clear the
+  key, relaunch, press "OK", and verify that it only closes the box and opens nothing. Relaunch
+  again and verify that nothing is shown. On macOS and Windows verify that no notice ever appears,
+  even with the key absent.
 
 ## Linux floating palettes and the Window menu (1.2.2)
 

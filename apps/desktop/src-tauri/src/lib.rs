@@ -1990,6 +1990,7 @@ pub fn run() {
             dialog_windows::dialog_publish,
             dialog_windows::dialog_close,
             problem_reports::open_problem_report_email,
+            problem_reports::open_issue_tracker,
             structure_search::open_structure_search,
             structure_search::set_structure_search_enabled,
             problem_reports::take_pending_crash_report,

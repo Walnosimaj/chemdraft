@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "issue-tracker",
+  "description": "Allow only the document window to open ChemDraft's GitHub issues page, from the one-time Linux notice. The command takes no URL.",
+  "windows": ["main"],
+  "permissions": ["allow-open-issue-tracker"]
+}

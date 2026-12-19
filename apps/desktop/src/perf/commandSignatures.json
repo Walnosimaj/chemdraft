@@ -1073,6 +1073,14 @@
   },
   {
     "file": "problem_reports.rs",
+    "name": "open_issue_tracker",
+    "async": false,
+    "generics": "",
+    "parameters": "",
+    "returnType": "Result<(), String>"
+  },
+  {
+    "file": "problem_reports.rs",
     "name": "take_pending_crash_report",
     "async": false,
     "generics": "<R: Runtime>",

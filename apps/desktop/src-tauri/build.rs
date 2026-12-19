@@ -146,6 +146,7 @@ fn main() {
             "window_logical_position",
             "take_pending_open_document",
             "open_problem_report_email",
+            "open_issue_tracker",
             "take_pending_crash_report",
         ]),
     ))
