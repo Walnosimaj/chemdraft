@@ -1,8 +1,9 @@
 // A Spin 3D / Interactive 3D flatten stores the molecule's molfile (MoleculeObject.structure, saved in
 // the .chemdraft file) in the storage spelling: a typed "OH" or "NH2" is written as O or N with its
 // hydrogens, exactly as the hotkey atom is, so the stored copy and the live atoms name the same
-// molecule. The stereo checks keep their own spelling (every label "*"), written from the atoms on
-// both sides, so the storage spelling can never refuse an unchanged molecule. Group and unknown
+// molecule; so is a group the live atoms write out as one atom ("Me", a methyl carbon). The stereo
+// checks read the live atoms (groups written out, labels spelled) on both sides, never the storage
+// spelling, so it can never refuse an unchanged molecule. Other group and unknown
 // labels still store "*" and say so, and so does an element-symbol label the live atoms read as a
 // group (a bonded typed "Ac" is acetyl, never actinium), while a lone one read as the element stores
 // it; isotopes, a spelled radical and a V3000 copy store what the live atoms read; the CIP
@@ -213,8 +214,7 @@ describe("a document saved by 1.2.4 (a \"*\" stored molfile for a typed label)",
 
 describe("equivalent CH3 and Me ligands", () => {
   // CH3 and Me on one alkene carbon, F on the other. CH3 and Me are both methyl, so this C=C has no
-  // E/Z; but in the storage spelling CH3 is C and Me stays "*", which reads as a specified E/Z. A
-  // conformer may place the two methyls either way round: here they are swapped.
+  // E/Z. A conformer may place the two methyls either way round: here they are swapped.
   const alkene = () => molecule("alkene", [
     atom("c1", "C", 100, 100), atom("c2", "C", 130, 100), atom("ch3", "CH3", 85, 74, true),
     atom("me", "Me", 85, 126, true), atom("f", "F", 145, 74)
@@ -222,17 +222,39 @@ describe("equivalent CH3 and Me ligands", () => {
     bond("b1", "c1", "c2", { order: "double" }), bond("b2", "c1", "ch3"), bond("b3", "c1", "me"), bond("b4", "c2", "f")
   ]);
 
-  it("the storage spelling would read an E/Z change here (the comparison a stored-spelling check makes)", async () => {
+  it("the storage spelling writes Me as the methyl carbon the live atoms read, so it reads no E/Z either", async () => {
     const mol = alkene();
     const { flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol, {}, ["ch3", "me"]), quatToViewMatrix(quatIdentity()));
     expect(flattened).toBeDefined();
-    const before = await canonical(serializeSpin3dStoredMolfile(mol));
-    const after = await canonical(serializeSpin3dStoredMolfile(flattened!));
-    expect(before).toMatch(/[/\\]/);
-    expect(after).not.toBe(before);
+    const expected = await canonical("CC(C)=CF");
+    expect(await canonical(serializeSpin3dStoredMolfile(mol))).toBe(expected);
+    expect(await canonical(serializeSpin3dStoredMolfile(flattened!))).toBe(expected);
     // The real molecule, with Me read as the methyl it is, is the same and has no E/Z.
     expect(await liveCanonical(flattened!)).toBe(await liveCanonical(mol));
-    expect(await liveCanonical(mol)).toBe(await canonical("CC(C)=CF"));
+    expect(await liveCanonical(mol)).toBe(expected);
+  });
+
+  it("a multi-atom group still stores \"*\", which can read an E/Z the live atoms do not: never the stereo comparison", async () => {
+    // A typed "Et" beside a drawn ethyl on one alkene carbon: no E/Z, but the storage spelling keeps
+    // Et a "*" (one molfile atom per drawn atom), which ranks apart from the drawn CH2CH3.
+    const mol = molecule("ethyls", [
+      atom("c1", "C", 100, 100), atom("c2", "C", 130, 100), atom("et", "Et", 85, 74, true),
+      atom("ch2", "C", 85, 126), atom("ch3", "C", 59, 141), atom("f", "F", 145, 74)
+    ], [
+      bond("b1", "c1", "c2", { order: "double" }), bond("b2", "c1", "et"), bond("b3", "c1", "ch2"),
+      bond("b4", "ch2", "ch3"), bond("b5", "c2", "f")
+    ]);
+    const expected = await canonical("CCC(CC)=CF");
+    expect(await liveCanonical(mol)).toBe(expected);
+    const before = await canonical(serializeSpin3dStoredMolfile(mol));
+    expect(before).toMatch(/[/\\]/);
+    for (const view of [quatToViewMatrix(quatIdentity()), TILTED]) {
+      const { outcome, lossy, flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol, {}, ["et", "ch2"]), view);
+      expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
+      expect(await canonical(serializeSpin3dStoredMolfile(flattened!))).not.toBe(before);
+      expect(lossy.map(warning => warning.message)).toEqual([expect.stringMatching(/^Atom label "Et" is not an element symbol/)]);
+      expect(await liveCanonical(flattened!)).toBe(expected);
+    }
   });
 
   it.each([["front", quatToViewMatrix(quatIdentity())], ["tilted", TILTED]] as const)(
@@ -240,10 +262,12 @@ describe("equivalent CH3 and Me ligands", () => {
       const mol = alkene();
       const { outcome, lossy, flattened } = await spinFlatten(documentWith(mol), mol.id, coordsOf(mol, {}, ["ch3", "me"]), view);
       expect(outcome.status, outcome.refusalReasons.join("; ")).toBe("committed");
-      expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "C", "*", "F"]);
-      // Only Me is lost from the stored copy; CH3 is spelled.
-      expect(lossy.map(warning => warning.message)).toEqual([expect.stringMatching(/^Atom label "Me" is not an element symbol/)]);
-      expect(await liveCanonical(flattened!)).toBe(await canonical("CC(C)=CF"));
+      // CH3 is spelled and Me is the methyl carbon it stands for: nothing is lost from the stored copy.
+      expect(molfileSymbols(flattened!.structure)).toEqual(["C", "C", "C", "C", "F"]);
+      expect(lossy).toEqual([]);
+      const expected = await canonical("CC(C)=CF");
+      expect(await liveCanonical(flattened!)).toBe(expected);
+      expect(await canonical(flattened!.structure)).toBe(expected);
     });
 
   it("a CH3/Me center with a drawn wedge flattens with no stereo refusal", async () => {

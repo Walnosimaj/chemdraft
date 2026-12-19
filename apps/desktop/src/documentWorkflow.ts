@@ -343,6 +343,7 @@ import {
   phase4Timestamp,
   scaleParsedMolfileAtoms,
   SMILES_PASTE_SOURCE,
+  liveStereoPerceptionMolfile,
   stereoPerceptionMolfile,
   unverifiableStereoReason
 } from "@chemdraft/document-workflow-core";
@@ -22881,13 +22882,27 @@ export interface FlattenNative3DOutcome extends Omit<FlattenSpunOutcome, "docume
 }
 
 /** Snapshot perceived E/Z once for repeated projections. Undefined keeps the conservative
- * drawn-geometry guard when the caller has no reader or the drawing cannot be perceived. */
+ * drawn-geometry guard when the caller has no reader or the drawing cannot be perceived.
+ *
+ * Perceived on the live reading (`liveStereoPerceptionMolfile`: groups written out, one-element
+ * labels spelled), as the commit chemistry guard reads it, so an alkene end carrying a typed "CH3"
+ * and a typed "Me" (or a drawn methyl) has no E/Z to hold, where the R-group spelling ranked the two
+ * labels apart. Drawn atoms keep their indices there, so the perceived bonds map onto the drawn
+ * ones; a bond inside an expanded group never matches one. When the live reading cannot be written
+ * (over 999 atoms once the groups are written out), the R-group spelling is read instead, which
+ * holds every drawn double bond it ranks as stereogenic: stricter, never looser. */
 export function specifiedDoubleBondIdsForFlatten(
   molecule: MoleculeObject, reader?: DoubleBondStereoReader
 ): ReadonlySet<string> | undefined {
   if (!reader || skipUnknownBondStereoGuard(molecule)) return undefined;
   if (!molecule.bonds.some(bond => bond.order === "double" && bond.stereo !== "either")) return new Set<string>();
-  return perceivedSpecifiedDoubleBondIds(molecule, stereoPerceptionMolfile(molecule), reader);
+  let molfile: string;
+  try {
+    molfile = liveStereoPerceptionMolfile(molecule).molfile;
+  } catch {
+    molfile = stereoPerceptionMolfile(molecule);
+  }
+  return perceivedSpecifiedDoubleBondIds(molecule, molfile, reader);
 }
 
 /** What a committed flatten stores: the storage spelling (`serializeSpin3dStoredMolfile`) of
