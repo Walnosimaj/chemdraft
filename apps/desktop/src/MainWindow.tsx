@@ -6101,6 +6101,11 @@ export function MainWindow({
         spinRafRef.current = null;
       }
       spinDirtyRef.current = false;
+      // Every path that ends the session lands here: stop a refinement still running for it.
+      // Last, so a throwing cancel cannot skip the cleanup above.
+      const refineCancel = spin3dRefineCancelRef.current;
+      spin3dRefineCancelRef.current = undefined;
+      refineCancel?.();
     }
   }, []);
 
@@ -6409,6 +6414,13 @@ export function MainWindow({
   // The generation currently awaited (no overlay yet): repeated Spin 3D clicks for
   // the same structure are absorbed instead of stacking engine jobs in the worker.
   const spin3dPendingRef = useRef<{ molecule: MoleculeObject; objectId: string; cancel: () => void } | undefined>(undefined);
+  // The worker request whose overlay is up but whose refinement has not finished: ending the session calls it.
+  const spin3dRefineCancelRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => {
+    const refineCancel = spin3dRefineCancelRef.current;
+    spin3dRefineCancelRef.current = undefined;
+    refineCancel?.();
+  }, []);
 
   // Molfile of the last speculative prefetch, so a stable selection doesn't re-prefetch.
   const lastSpinPrefetchRef = useRef<string | undefined>(undefined);
@@ -6563,6 +6575,8 @@ export function MainWindow({
       return;
     }
     spin3dPendingRef.current?.cancel();
+    spin3dRefineCancelRef.current?.(); // a refinement for the overlay this request supersedes
+    spin3dRefineCancelRef.current = undefined;
     const requestToken = ++spin3dRequestRef.current;
     spin3dPendingRef.current = { molecule, objectId, cancel: () => undefined };
     let stereoReference: Spin3dStereoReference | undefined;
@@ -6849,10 +6863,20 @@ export function MainWindow({
       const dispatch = (): void => {
         const cancel = client.generate(molfile, molecule.atoms.length, conformerOptions, spin3dSettingsRef.current.enginePreference, {
           onEmbedded: (result) => {
-            if (spin3dRequestRef.current === requestToken) handleEmbedded(result);
+            if (spin3dRequestRef.current !== requestToken) return;
+            handleEmbedded(result);
+            if (result.embed.status !== "ok") return;
+            // Keep the handle while the overlay for this molecule awaits its refinement;
+            // with no overlay (refused or selection changed) nothing wants it, so stop it now.
+            if (spin3dStateRef.current?.sourceMolecule === molecule) spin3dRefineCancelRef.current = cancel;
+            else cancel();
           },
-          onRefined: handleRefined,
+          onRefined: (result) => {
+            if (spin3dRefineCancelRef.current === cancel) spin3dRefineCancelRef.current = undefined;
+            handleRefined(result);
+          },
           onError: (message, info) => {
+            if (spin3dRefineCancelRef.current === cancel) spin3dRefineCancelRef.current = undefined;
             if (spin3dRequestRef.current !== requestToken) return;
             clearSlowTimer();
             spin3dPendingRef.current = undefined;
@@ -6876,6 +6900,10 @@ export function MainWindow({
           }
         }, { sessionId });
         spin3dPendingRef.current = { molecule, objectId, cancel };
+        // A failover retry while the overlay is up: ending the session must reach its refinement.
+        if (spin3dRequestRef.current === requestToken && spin3dStateRef.current?.sourceMolecule === molecule) {
+          spin3dRefineCancelRef.current = cancel;
+        }
       };
       dispatch();
       return;

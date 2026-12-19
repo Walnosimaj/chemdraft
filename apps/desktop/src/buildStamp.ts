@@ -15,6 +15,6 @@
  * Nothing else belongs here, so a merge conflict in this file is only ever two stamps: resolve it
  * by writing a new one.
  */
-const CURRENT_BUILD_STAMP = "12.19.12.45-pluginsize";
+const CURRENT_BUILD_STAMP = "12.19.14.11-pluginsize";
 
 export { CURRENT_BUILD_STAMP };
