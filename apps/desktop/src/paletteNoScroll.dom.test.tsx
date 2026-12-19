@@ -109,6 +109,43 @@ describe.each(platforms)("a fixed toolbar's content never scrolls on %s (#304)",
     expect(SCROLLING).not.toContain(overflowAxes(palette).y);
   });
 
+  it("gives a vertical toolbar (Structure) a strip and body that cannot scroll in either axis", async () => {
+    const { shell, body } = await renderPalette(platform, "core.structure");
+    expect(shell.hasAttribute("data-fixed-toolbar")).toBe(true);
+    const palette = body.querySelector<HTMLElement>(":scope > .tool-palette")!;
+    expect(palette.classList.contains("horizontal")).toBe(false);
+    // `.tool-palette.floating` alone would make this strip `overflow-y: auto`, a hidden-scrollbar
+    // scroll container; under a fixed toolbar it is clipped instead, in both axes.
+    for (const element of [body, palette]) {
+      const axes = overflowAxes(element);
+      expect(NON_SCROLLING).toContain(axes.x);
+      expect(NON_SCROLLING).toContain(axes.y);
+    }
+    expect(overflowAxes(palette)).toEqual({ x: "clip", y: "clip" });
+    for (const target of [firstTool(shell), palette, body]) {
+      expect(wheel(target).defaultPrevented).toBe(true);
+      expect(wheel(target, { deltaX: 80 }).defaultPrevented).toBe(true);
+      // Ctrl+wheel is cancelled too, by design: zooming a content-fit toolbar would break its fit.
+      expect(wheel(target, { deltaY: -120, ctrlKey: true }).defaultPrevented).toBe(true);
+    }
+    for (const element of [palette, body]) {
+      await scrollBy(element, 40, 200);
+      expect(element.scrollLeft).toBe(0);
+      expect(element.scrollTop).toBe(0);
+    }
+  });
+
+  it("clips the Ring Inspector's tab panel so focus cannot scroll it, and pins it at 0", async () => {
+    const { shell, body } = await renderPalette(platform, "core.ringInspector");
+    expect(shell.hasAttribute("data-fixed-toolbar")).toBe(true);
+    const panel = body.querySelector<HTMLElement>(".molecule-inspector-tab-panel")!;
+    expect(panel).not.toBeNull();
+    expect(overflowAxes(panel)).toEqual({ x: "clip", y: "clip" });
+    await scrollBy(panel, 30, 90);
+    expect(panel.scrollLeft).toBe(0);
+    expect(panel.scrollTop).toBe(0);
+  });
+
   it("cancels a mouse wheel or trackpad swipe over the toolbar and leaves every offset at 0", async () => {
     const { shell, body } = await renderPalette(platform);
     const palette = body.querySelector<HTMLElement>(":scope > .tool-palette")!;
@@ -263,6 +300,43 @@ describe.each(platforms)("resizable inspectors keep their scrolling on %s", plat
     expect(wheel(body).defaultPrevented).toBe(false);
     await scrollBy(body, 0, 150);
     expect(body.scrollTop).toBe(150);
+  });
+});
+
+describe.each(platforms)("the page viewport of a palette window on %s", platform => {
+  // Linux only: the window manager may refuse a frame as wide as Main, so a fixed toolbar's page
+  // hides its viewport overflow instead of showing a scrollbar. Gated on the same fixedToolbar as
+  // the clip and pin, so an inspector keeps its viewport even when opened without the flag.
+  it.each([
+    ["Main", "core.main", false, true],
+    ["Structure (vertical)", "core.structure", false, true],
+    ["the Ring Inspector", "core.ringInspector", false, true],
+    ["Drawn Structure Settings opened without the flag", "core.drawnStructureSettings", false, false],
+    ["Drawn Structure Settings opened resizable", "core.drawnStructureSettings", true, false],
+    ["the Molecular Inspector opened without the flag", "core.molecularInspector", false, false],
+    ["the Molecular Inspector opened resizable", "core.molecularInspector", true, false]
+  ] as const)("hides the viewport overflow for %s only where it is a fixed toolbar on Linux", async (_case, toolsetId, resizable, fixed) => {
+    await renderPalette(platform, toolsetId, resizable);
+    const hidden = platform === "linux" && fixed;
+    expect(document.documentElement.style.overflow).toBe(hidden ? "hidden" : "");
+    expect(document.body.style.overflow).toBe(hidden ? "hidden" : "");
+    await act(async () => root!.unmount());
+    root = undefined;
+    expect(document.documentElement.style.overflow).toBe("");
+    expect(document.body.style.overflow).toBe("");
+  });
+});
+
+describe.each(platforms)("Drawn Structure Settings' tab panel on %s", platform => {
+  it("keeps its own rules in the resizable window: the panel body inside it still scrolls", async () => {
+    const { body } = await renderPalette(platform, "core.drawnStructureSettings", true);
+    const panel = body.querySelector<HTMLElement>(".molecule-inspector-tab-panel")!;
+    expect(panel).not.toBeNull();
+    // Not a fixed toolbar, so not clipped: `overflow: hidden` as before, inside a window that scrolls.
+    expect(overflowAxes(panel)).toEqual({ x: "hidden", y: "hidden" });
+    expect(SCROLLING).toContain(overflowAxes(body).y);
+    const panelBody = panel.querySelector<HTMLElement>(".molecule-inspector-panel-body");
+    if (panelBody) expect(SCROLLING).toContain(overflowAxes(panelBody).y);
   });
 });
 

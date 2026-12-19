@@ -221,6 +221,9 @@ function pinFixedToolbarScroll(shell: HTMLElement, body: HTMLElement): () => voi
       boxes.push(element);
     }
     boxes.push(shell, ...Array.from(body.children).filter(child => child.classList.contains("tool-palette")));
+    // A clipped panel inside the toolbar (the Ring Inspector's tab panel): `hidden` where `clip` is
+    // unknown still scrolls for focus moves and scrollIntoView.
+    boxes.push(...Array.from(body.querySelectorAll(".molecule-inspector-tab-panel")));
     return boxes;
   };
   const unscroll = (element: Element, keepVertical = false) => {
@@ -302,25 +305,6 @@ export function PaletteWindow({
   platform?: ShortcutPlatform;
 }) {
   useEffect(() => installNativeFlyoutKeyboard(platform), [platform]);
-  // Linux: a fixed-content palette always keeps its natural size and never scrolls (GitHub #304;
-  // owner rule for toolbars). If its window comes out narrower than the content, whether by a
-  // pixel of rounding at a fractional scale or because the window manager refused a frame wider
-  // than the screen, the document clips the overhang instead of showing a scrollbar that scrolls
-  // the tools out of view. Resizable inspectors, macOS and Windows are unchanged. A hidden viewport
-  // still scrolls for focus moves and scripts, and the content body was a scroll container of its
-  // own: pinFixedToolbarScroll and App.css's `overflow: clip` close both routes on every platform.
-  useEffect(() => {
-    if (platform !== "linux" || resizable) return;
-    const html = document.documentElement;
-    const page = document.body;
-    const previous = { html: html.style.overflow, page: page.style.overflow };
-    html.style.overflow = "hidden";
-    page.style.overflow = "hidden";
-    return () => {
-      html.style.overflow = previous.html;
-      page.style.overflow = previous.page;
-    };
-  }, [platform, resizable]);
   const dragRef = useRef<PaletteWindowDrag | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -333,6 +317,26 @@ export function PaletteWindow({
     if (!fixedToolbar || !shell || !body) return;
     return pinFixedToolbarScroll(shell, body);
   }, [fixedToolbar]);
+  // Linux: a fixed toolbar always keeps its natural size and never scrolls (GitHub #304; owner rule
+  // for toolbars). If its window comes out narrower than the content, whether by a pixel of
+  // rounding at a fractional scale or because the window manager refused a frame wider than the
+  // screen, the page clips the overhang instead of showing a viewport scrollbar. The clip and pin
+  // above stop the scrolling but not that scrollbar, so this stays, gated on the same
+  // `fixedToolbar` as they are: the inspectors are resizable by identity and keep their viewport
+  // whether or not their window was opened with the resizable flag. macOS and Windows size the
+  // window to the content and are unchanged.
+  useEffect(() => {
+    if (platform !== "linux" || !fixedToolbar) return;
+    const html = document.documentElement;
+    const page = document.body;
+    const previous = { html: html.style.overflow, page: page.style.overflow };
+    html.style.overflow = "hidden";
+    page.style.overflow = "hidden";
+    return () => {
+      html.style.overflow = previous.html;
+      page.style.overflow = previous.page;
+    };
+  }, [platform, fixedToolbar]);
   const settlingBeforeForwardRef = useRef(false);
   const lastLoggedSizeRef = useRef<string>("");
   const sizeAnimationFrameRef = useRef<number | undefined>(undefined);

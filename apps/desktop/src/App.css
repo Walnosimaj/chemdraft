@@ -2719,6 +2719,27 @@ textarea:focus-visible,
   overflow-y: auto;
 }
 
+/* The toolbar strip of a fixed vertical palette (Structure, Arrows, ...) is no scroll container
+   either: `.tool-palette.floating` gives it `overflow-y: auto` (so `overflow-x: auto` too) for the
+   docked and web variants. In a window the strip has no height cap, so it is as tall and wide as its
+   tools and `clip` hides nothing that `auto` showed (both clip painting at the same edge); content
+   taller than the work area is reached through the body's own vertical scroll above, never the
+   strip's. Horizontal strips are already `overflow: visible` (not a scroll container) and keep it,
+   so their tooltips still paint below the strip. `hidden` first is the fallback where `clip` is
+   unknown; PaletteWindow's scroll pin puts a scripted scroll of it back at 0.
+   The Ring Inspector is a fixed toolbar too, and its tab panel is `overflow: hidden`, which focus
+   and scrollIntoView can still scroll: `clip` paints the same and cannot scroll. Drawn Structure
+   Settings, the other user of that panel, is resizable by identity and keeps its rules. */
+.palette-window-shell[data-fixed-toolbar] > .palette-window-content > .tool-palette.floating:not(.horizontal),
+.palette-window-shell[data-fixed-toolbar] .molecule-inspector-tab-panel {
+  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: hidden;
+  overflow: clip;
+  overflow-x: clip;
+  overflow-y: clip;
+}
+
 .palette-window-shell[data-resizable] {
   width: 100%;
   height: 100vh;
