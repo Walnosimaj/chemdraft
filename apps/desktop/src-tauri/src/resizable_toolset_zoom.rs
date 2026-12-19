@@ -311,7 +311,14 @@ impl ResizableToolsetZoom {
     /// each built palette sized with another zoom and the factor its logical size must be scaled by
     /// to keep its CSS size, now recorded as sized with `zoom`. A palette still being built is
     /// recorded too but left to [`Self::finish_build`]; one opened at an older build's size keeps
-    /// its size. A measurement of 1 resets an earlier zoom (back to 100%).
+    /// its size.
+    ///
+    /// A `zoom` of 1 after another zoom would reset to it (back to 100%), but the page never sends
+    /// one today: a page drawn at the window's own scale sends no physical size
+    /// (`linuxPalettePixelRatio` in paletteDrawRatio.ts returns undefined at ratio 1), so
+    /// [`palette_page_zoom_from_content_fit`] learns nothing from it. A scale changed back to 100%
+    /// within a session therefore keeps the earlier zoom until the next launch, where the
+    /// remembered zoom is refused at the new font DPI ([`Self::seed`]).
     pub(crate) fn learn(&mut self, zoom: f64) -> Option<Vec<(String, f64)>> {
         let zoom = valid_page_zoom(zoom);
         // With nothing learned every palette is sized at 1, so measuring 1 changes none.
@@ -396,21 +403,64 @@ pub(crate) fn begin_build<R: Runtime>(
 }
 
 /// `window` (the palette `label`, built at `built`) exists now: apply a zoom learned while it was
-/// built ([`ResizableToolsetZoom::finish_build`]).
+/// built ([`ResizableToolsetZoom::finish_build`]), and keep the grown frame inside its work area as
+/// [`learn_palette_page_zoom`] keeps a built one. `requested` is the position the creation clamp
+/// started from, `saved` whether that was the user's saved position, and `native_wayland` whether
+/// the compositor places the window (ChemDraft then sets only its size).
+///
+/// The window has not been mapped yet, so its frame cannot be read back (on X11 tao's `outer_size`
+/// is no reading until the first configure event): the grown frame is clamped from the creation
+/// request instead, exactly as the build would have clamped it had the zoom been known.
 pub(crate) fn finish_build<R: Runtime>(
+    app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     label: &str,
     built: BuildSize,
+    requested: super::ToolsetWindowPosition,
+    saved: bool,
+    native_wayland: bool,
 ) {
     let Some(factor) = with_state(|state| state.finish_build(label)) else {
         return;
     };
     let min = with_state(|state| state.min_size_of(label));
     let _ = window.set_min_size(Some(tauri::LogicalSize::new(min.0, min.1)));
-    let _ = window.set_size(tauri::LogicalSize::new(
-        built.logical.0 * factor,
-        built.logical.1 * factor,
-    ));
+    let grown = (built.logical.0 * factor, built.logical.1 * factor);
+    #[cfg(not(windows))]
+    {
+        if native_wayland {
+            let _ = window.set_size(tauri::LogicalSize::new(grown.0, grown.1));
+            return;
+        }
+        let (position, width, height) =
+            super::clamp_creation_toolset_frame(app, label, requested, grown, true, saved, true);
+        super::palette_frame_log(format_args!(
+            "page-zoom-build label={label} factor={factor} \
+             logical=({:.1},{:.1}) -> ({:.1},{:.1}) clamped=({width:.1},{height:.1}) \
+             at=({:.1},{:.1})",
+            built.logical.0, built.logical.1, grown.0, grown.1, position.x, position.y
+        ));
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        let _ = window.set_position(tauri::LogicalPosition::new(position.x, position.y));
+    }
+    // Not reached today (a page zoom is learned only on Linux). A Windows palette is placed in
+    // physical px (clamp_windows_toolset_frame), so a grown one is recovered as the learn path
+    // recovers it.
+    #[cfg(windows)]
+    {
+        let _ = (requested, saved, native_wayland);
+        let _ = window.set_size(tauri::LogicalSize::new(grown.0, grown.1));
+        super::recover_offscreen_toolset_window(app, window, true, "page zoom");
+    }
+}
+
+/// Store `zoom` as the page zoom remembered for the next launch, with the font DPI it was measured
+/// at. When the DPI cannot be read the stored value stays as it is: a zoom remembered at a DPI
+/// that may still be current is not erased by a failed read.
+fn remember_page_zoom(stored: &mut Option<PersistedPageZoom>, zoom: f64, font_dpi: Option<i32>) {
+    if let Some(font_dpi) = font_dpi {
+        *stored = Some(PersistedPageZoom { zoom, font_dpi });
+    }
 }
 
 /// Learn the page zoom a fixed palette's content fit measured
@@ -426,11 +476,17 @@ pub(crate) fn learn_palette_page_zoom<R: Runtime>(app: &tauri::AppHandle<R>, zoo
         return;
     };
     let zoom = valid_page_zoom(zoom);
-    let remembered = font_dpi(app).map(|font_dpi| PersistedPageZoom { zoom, font_dpi });
-    if let Err(error) = super::update_toolset_layout_state(app, move |layout| {
-        layout.palette_page_zoom = remembered;
-    }) {
-        eprintln!("Could not remember the ChemDraft palette page zoom: {error}");
+    match font_dpi(app) {
+        Some(dpi) => {
+            if let Err(error) = super::update_toolset_layout_state(app, move |layout| {
+                remember_page_zoom(&mut layout.palette_page_zoom, zoom, Some(dpi));
+            }) {
+                eprintln!("Could not remember the ChemDraft palette page zoom: {error}");
+            }
+        }
+        None => super::palette_frame_log(format_args!(
+            "page-zoom zoom={zoom} not-remembered=font-dpi-unreadable"
+        )),
     }
     for (label, factor) in rescaled {
         let Some(window) = app.get_webview_window(&label) else {
@@ -603,11 +659,13 @@ mod tests {
     }
 
     #[test]
-    fn a_real_measurement_of_one_resets_a_learned_zoom() {
+    fn learning_one_after_another_zoom_rescales_back_to_one() {
+        // State-machine behaviour only: the page sends no measurement at ratio 1 today
+        // (linuxPalettePixelRatio returns undefined there), so no fit in the app reaches this.
         let mut state = ResizableToolsetZoom::default();
         built(&mut state, SETTINGS, None);
         assert_eq!(state.learn(1.5).unwrap().len(), 1);
-        // Back at 100% a fit measures 1: the palette shrinks back to its CSS size at zoom 1.
+        // Were 1 learned, the palette would shrink back to its CSS size at zoom 1.
         assert_eq!(
             state.learn(1.0).unwrap(),
             vec![(SETTINGS.to_string(), 1.0 / 1.5)]
@@ -801,6 +859,30 @@ mod tests {
         // An old-units palette's page is drawn at the current zoom too.
         state.begin_build(INSPECTOR, unmarked((700.0, 800.0)), DEFAULT);
         assert_eq!(state.min_size_of(INSPECTOR), (192.0, 112.0));
+    }
+
+    #[test]
+    fn an_unreadable_font_dpi_keeps_the_remembered_zoom() {
+        let earlier = PersistedPageZoom {
+            zoom: 1.5,
+            font_dpi: 147_456,
+        };
+        // GTK's DPI could not be read: the zoom remembered earlier stays, not erased.
+        let mut stored = Some(earlier);
+        remember_page_zoom(&mut stored, 1.75, None);
+        assert_eq!(stored, Some(earlier));
+        let mut nothing = None;
+        remember_page_zoom(&mut nothing, 1.75, None);
+        assert_eq!(nothing, None);
+        // A readable DPI stores the new zoom with it.
+        remember_page_zoom(&mut stored, 1.75, Some(168_960));
+        assert_eq!(
+            stored,
+            Some(PersistedPageZoom {
+                zoom: 1.75,
+                font_dpi: 168_960
+            })
+        );
     }
 
     #[test]

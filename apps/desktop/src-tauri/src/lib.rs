@@ -12321,6 +12321,69 @@ fn record_creation_fit(
     );
 }
 
+/// What placing a palette's creation frame does to its fit memory (B9).
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationFitChange {
+    Keep,
+    /// A saved frame was squeezed onto a smaller work area: a fit ([`record_creation_fit`]).
+    Record,
+    /// A frame placed again after the build (`refit`) needs no squeezing: a fit the first placement
+    /// recorded for its smaller frame no longer describes it.
+    Forget,
+}
+
+/// [`CreationFitChange`] for a palette with a `saved` position whose creation frame the clamp
+/// `adjusted`; `refit` when the frame is placed again after the build, at a size a page zoom
+/// learned meanwhile changed ([`clamp_creation_toolset_frame`]).
+#[cfg(any(not(windows), test))]
+fn creation_fit_change(saved: bool, adjusted: bool, refit: bool) -> CreationFitChange {
+    match (saved, adjusted, refit) {
+        (false, _, _) => CreationFitChange::Keep,
+        (true, true, _) => CreationFitChange::Record,
+        (true, false, true) => CreationFitChange::Forget,
+        (true, false, false) => CreationFitChange::Keep,
+    }
+}
+
+/// Clamp a palette's creation frame, `requested` at `size`, onto a work area
+/// ([`clamp_toolset_frame`]), and record a saved frame it squeezes as a creation fit, never the
+/// user's new frame (B9). `refit`: the frame is placed again once the window exists because a page
+/// zoom learned while it was built changed its size (resizable_toolset_zoom::finish_build), so the
+/// result is the frame the palette would have been built with had that zoom been known.
+#[cfg(not(windows))]
+fn clamp_creation_toolset_frame<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    requested: ToolsetWindowPosition,
+    size: (f64, f64),
+    resizable: bool,
+    saved: bool,
+    refit: bool,
+) -> (ToolsetWindowPosition, f64, f64) {
+    let (position, width, height, adjusted) =
+        clamp_toolset_frame(app, label, requested, size, resizable);
+    match creation_fit_change(saved, adjusted, refit) {
+        CreationFitChange::Keep => {}
+        CreationFitChange::Forget => toolset_fit::with_memory(|memory| memory.forget(label)),
+        CreationFitChange::Record => {
+            let scale = scale_at_logical_point(app, position.x, position.y);
+            let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
+            let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+            toolset_fit::with_memory(|memory| {
+                record_creation_fit(
+                    memory,
+                    label,
+                    (to.x, to.y),
+                    (to_size.width, to_size.height),
+                    scale,
+                )
+            });
+        }
+    }
+    (position, width, height)
+}
+
 fn ensure_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
     toolset_id: &str,
@@ -12409,26 +12472,19 @@ fn ensure_toolset_window<R: Runtime>(
             TOOLSET_DOCUMENT_CHROME_GAP,
         )
     });
+    // The frame asked for, before the clamp: placed again if a page zoom learned while the window
+    // is built changes its size (resizable_toolset_zoom::finish_build).
+    let requested_position = position;
     #[cfg(not(windows))]
-    let (position, width, height) = {
-        let (position, width, height, adjusted) =
-            clamp_toolset_frame(app, &label, position, (width, height), resizable);
-        if adjusted && saved_position.is_some() {
-            let scale = scale_at_logical_point(app, position.x, position.y);
-            let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
-            let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-            toolset_fit::with_memory(|memory| {
-                record_creation_fit(
-                    memory,
-                    &label,
-                    (to.x, to.y),
-                    (to_size.width, to_size.height),
-                    scale,
-                )
-            });
-        }
-        (position, width, height)
-    };
+    let (position, width, height) = clamp_creation_toolset_frame(
+        app,
+        &label,
+        position,
+        (width, height),
+        resizable,
+        saved_position.is_some(),
+        false,
+    );
     // Windows: a toolbar opens fully on screen (owner rule, 1.2.5). One whose frame at this size
     // runs past the work area moves up/left just enough, and the move is a fit: never saved, so
     // the toolbar opens at the user's spot again once it fits there (B9). Its size here is the
@@ -12541,9 +12597,18 @@ fn ensure_toolset_window<R: Runtime>(
     };
 
     disable_default_context_menus(&window);
-    // A zoom learned while it was built (resizable_toolset_zoom::finish_build).
+    // A zoom learned while it was built (resizable_toolset_zoom::finish_build): the grown frame is
+    // clamped into the work area like the one built.
     if let Some(size) = build_size {
-        resizable_toolset_zoom::finish_build(&window, &label, size);
+        resizable_toolset_zoom::finish_build(
+            app,
+            &window,
+            &label,
+            size,
+            requested_position,
+            saved_position.is_some(),
+            native_wayland,
+        );
     }
     // Before the first map: the size hints replace GTK's 200x200 floor, and the position hint
     // keeps the window manager from re-placing the palette whenever it is shown again.
@@ -16486,6 +16551,81 @@ mod tests {
             (position.x, position.y, width, height),
             (1400.0, 24.0, 500.0, 600.0)
         );
+    }
+
+    #[test]
+    fn a_palette_grown_by_a_zoom_learned_while_built_is_clamped_into_the_work_area() {
+        // A first launch at KDE 150% under XWayland (GTK scale 1): a 1680 x 1050 display with a
+        // 40 px panel. Drawn Structure Settings is built before Main's first content fit.
+        let label = "toolset-core-drawnStructureSettings";
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 1010.0);
+        let requested = ToolsetWindowPosition {
+            x: 1100.0,
+            y: 154.0,
+        };
+        let mut zoom = resizable_toolset_zoom::ResizableToolsetZoom::default();
+        let build = zoom.begin_build(label, None, (520.0, 640.0));
+        let clamp = |size: (f64, f64)| {
+            toolset_frame_in_work_area(
+                requested,
+                size,
+                true,
+                area,
+                panel_window_frame::LogicalFrameEdges::NONE,
+                WidePaletteReach::RailOnly,
+            )
+        };
+        // At zoom 1 it fits where it was asked for: the build clamp leaves it there.
+        let (built_at, width, height) = clamp(build.logical);
+        assert_eq!(
+            (built_at.x, built_at.y, width, height),
+            (1100.0, 154.0, 520.0, 640.0)
+        );
+        // Main's fit learns 1.5 while it is built; once it exists it grows to 780 x 960, which at
+        // its built position would overhang the work area's right and bottom edges.
+        assert_eq!(zoom.learn(1.5), Some(Vec::new()));
+        let factor = zoom.finish_build(label).unwrap();
+        let grown = (build.logical.0 * factor, build.logical.1 * factor);
+        assert_eq!(grown, (780.0, 960.0));
+        assert!(built_at.x + grown.0 > area.x + area.width);
+        assert!(built_at.y + grown.1 > area.y + area.height);
+        // finish_build clamps the grown frame from the same request (clamp_creation_toolset_frame):
+        // it lies inside the work area, as the page-zoom learn path's recovery keeps a built one.
+        let (position, width, height) = clamp(grown);
+        assert!(position.x >= area.x && position.y >= area.y, "{position:?}");
+        assert!(
+            position.x + width <= area.x + area.width + 0.5,
+            "{position:?} {width}"
+        );
+        assert!(
+            position.y + height <= area.y + area.height + 0.5,
+            "{position:?} {height}"
+        );
+        // A saved frame squeezed by that second placement is a creation fit (B9); one that needs no
+        // squeezing any more drops the fit recorded for its smaller frame. A first-ever placement
+        // (no saved position) is never a fit.
+        assert_eq!(
+            creation_fit_change(true, true, true),
+            CreationFitChange::Record
+        );
+        assert_eq!(
+            creation_fit_change(true, false, true),
+            CreationFitChange::Forget
+        );
+        assert_eq!(
+            creation_fit_change(true, false, false),
+            CreationFitChange::Keep
+        );
+        assert_eq!(
+            creation_fit_change(true, true, false),
+            CreationFitChange::Record
+        );
+        for (adjusted, refit) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(
+                creation_fit_change(false, adjusted, refit),
+                CreationFitChange::Keep
+            );
+        }
     }
 
     #[test]
