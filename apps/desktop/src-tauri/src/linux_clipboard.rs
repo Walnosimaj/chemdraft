@@ -8,12 +8,22 @@
 //!
 //! Both commands run on the main thread (they are sync Tauri commands off Windows), which GTK
 //! requires. `wait_for_*` spins a nested main loop there, as every GTK application's paste does.
+//!
+//! A clipboard manager that saves pictures (GPaste 51) can replace a ChemDraft copy with its own
+//! picture-only copy within milliseconds, so a paste gives a picture (GitHub #304). After a copy,
+//! ChemDraft watches the clipboard owner for a moment and publishes its offer again, once, when a
+//! picture-only offer replaced it. The decision is `clipboard_formats::linux_retake`; this file
+//! only records writes, watches `owner-change`, and re-publishes.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr};
+use std::rc::Rc;
+use std::time::Instant;
 
 use gtk::gdk;
-use gtk::glib::prelude::ObjectType;
+use gtk::glib::prelude::{ObjectExt, ObjectType};
 
+use crate::clipboard_formats::linux_retake::{self, CopyId, RetakeWatch};
 use crate::clipboard_formats::{ClipboardWriteResult, ValidatedClipboardItem};
 use crate::clipboard_images::{self, ClipboardImageItem, SkippedClipboardImageItem};
 use crate::clipboard_limits;
@@ -51,45 +61,91 @@ const PLAIN_TEXT_ALIASES: [&str; 5] = [
 ];
 
 /// X11 bookkeeping targets; never pasteable content.
-const META_TARGETS: [&str; 6] = [
-    "TARGETS",
-    "TIMESTAMP",
-    "MULTIPLE",
-    "SAVE_TARGETS",
-    "DELETE",
-    "INSERT_PROPERTY",
-];
+const META_TARGETS: [&str; 6] = linux_retake::BOOKKEEPING_TARGETS;
 
 fn clipboard() -> gtk::Clipboard {
     gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD)
 }
 
-pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteResult {
-    // `info` indexes into `payloads`; a target alias shares its item's index.
-    let mut targets = Vec::new();
-    let mut payloads: Vec<(bool, Vec<u8>)> = Vec::new();
-    for item in items {
-        let index = payloads.len() as u32;
-        let plain = item.r#type == "text/plain";
-        payloads.push((plain, item.data.bytes().to_vec()));
-        targets.push(gtk::TargetEntry::new(
-            &item.r#type,
-            gtk::TargetFlags::empty(),
-            index,
-        ));
-        if plain {
-            for alias in PLAIN_TEXT_ALIASES {
-                targets.push(gtk::TargetEntry::new(
-                    alias,
-                    gtk::TargetFlags::empty(),
-                    index,
-                ));
+/// One clipboard offer: its targets and the bytes behind them. The live GTK offer and the retake
+/// watch share it, so keeping it for a re-publish costs no second copy of the bytes.
+struct PreparedOffer {
+    /// Each target name with the index into `payloads` it is served from; an alias shares its
+    /// item's index.
+    targets: Vec<(String, u32)>,
+    /// Whether the payload is plain text, and its bytes.
+    payloads: Vec<(bool, Vec<u8>)>,
+}
+
+impl PreparedOffer {
+    fn new(items: &[ValidatedClipboardItem]) -> Self {
+        let mut targets = Vec::new();
+        let mut payloads: Vec<(bool, Vec<u8>)> = Vec::new();
+        for item in items {
+            let index = payloads.len() as u32;
+            let plain = item.r#type == "text/plain";
+            payloads.push((plain, item.data.bytes().to_vec()));
+            targets.push((item.r#type.clone(), index));
+            if plain {
+                for alias in PLAIN_TEXT_ALIASES {
+                    targets.push((alias.to_string(), index));
+                }
             }
         }
+        Self { targets, payloads }
     }
+}
 
-    let owned = clipboard().set_with_data(&targets, move |_, selection, info| {
-        let Some((plain, bytes)) = payloads.get(info as usize) else {
+/// The offer as GTK holds it while ChemDraft owns the clipboard. GTK drops it when another owner
+/// takes the clipboard or ChemDraft publishes again, and the drop is how [`owns_clipboard`] knows.
+struct PublishedOffer {
+    offer: Rc<PreparedOffer>,
+    publish: u64,
+}
+
+impl Drop for PublishedOffer {
+    fn drop(&mut self) {
+        // `try_with`: GTK may drop the last offer while thread-locals are being torn down.
+        let _ = OWNING_PUBLISH.try_with(|owner| {
+            if owner.get() == self.publish {
+                owner.set(0);
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// The last ChemDraft copy and its offer, for one re-publish (`linux_retake`).
+    static RETAKE: RefCell<RetakeWatch<Rc<PreparedOffer>>> =
+        const { RefCell::new(RetakeWatch::new()) };
+    /// The publish GTK currently holds for ChemDraft, or 0 when another owner has the clipboard.
+    static OWNING_PUBLISH: Cell<u64> = const { Cell::new(0) };
+    static LAST_PUBLISH: Cell<u64> = const { Cell::new(0) };
+    static WATCHING_OWNER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn owns_clipboard() -> bool {
+    OWNING_PUBLISH.with(Cell::get) != 0
+}
+
+/// Put `offer` on the clipboard. Returns whether GTK took ownership.
+fn publish(offer: &Rc<PreparedOffer>) -> bool {
+    let entries = offer
+        .targets
+        .iter()
+        .map(|(name, index)| gtk::TargetEntry::new(name, gtk::TargetFlags::empty(), *index))
+        .collect::<Vec<_>>();
+    let publish = LAST_PUBLISH.with(|last| {
+        last.set(last.get() + 1);
+        last.get()
+    });
+    // `PublishedOffer` has a destructor, so the closure owns all of it, not only the field read.
+    let published = PublishedOffer {
+        offer: Rc::clone(offer),
+        publish,
+    };
+    let owned = clipboard().set_with_data(&entries, move |_, selection, info| {
+        let Some((plain, bytes)) = published.offer.payloads.get(info as usize) else {
             return;
         };
         if *plain {
@@ -99,6 +155,17 @@ pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteRes
             selection.set(&selection.target(), 8, bytes);
         }
     });
+    if owned {
+        OWNING_PUBLISH.with(|owner| owner.set(publish));
+    }
+    owned
+}
+
+pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteResult {
+    watch_owner_changes();
+    let offer = Rc::new(PreparedOffer::new(items));
+    let owned = publish(&offer);
+    record_copy(owned, items, offer);
 
     let mut result = ClipboardWriteResult::new();
     for item in items {
@@ -115,10 +182,88 @@ pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteRes
         );
     }
     if owned {
-        // Hand the data to the clipboard manager, so a copy survives ChemDraft quitting.
+        // Hand the data to the clipboard manager, so a copy survives ChemDraft quitting. The copy
+        // is recorded first: this may spin a main loop in which a manager replaces it.
         clipboard().store();
     }
     result
+}
+
+/// Start a fresh retake window for this copy, and drop its offer when the window is over.
+fn record_copy(owned: bool, items: &[ValidatedClipboardItem], offer: Rc<PreparedOffer>) {
+    let copy = RETAKE.with(|watch| {
+        let mut watch = watch.borrow_mut();
+        if !owned {
+            watch.forget();
+            return None;
+        }
+        watch.record_copy(
+            Instant::now(),
+            items.iter().map(|item| item.r#type.as_str()),
+            offer,
+        )
+    });
+    if let Some(copy) = copy {
+        gtk::glib::timeout_add_local_once(linux_retake::KEEP_OFFER_FOR, move || {
+            RETAKE.with(|watch| watch.borrow_mut().expire(copy));
+        });
+    }
+}
+
+/// Connect `owner-change` once per process. The clipboard object is a per-display singleton and
+/// every write runs on the main thread, so a thread-local flag is the process-wide one.
+fn watch_owner_changes() {
+    if WATCHING_OWNER.with(|watching| watching.replace(true)) {
+        return;
+    }
+    clipboard().connect_local("owner-change", false, |_| {
+        owner_changed();
+        None
+    });
+}
+
+fn owner_changed() {
+    let changed_at = Instant::now();
+    let Some(copy) = RETAKE.with(|watch| watch.borrow().should_query(changed_at)) else {
+        return;
+    };
+    // Asynchronous on purpose: the reply comes from the main loop later, so this signal handler
+    // never spins a nested main loop the way `wait_for_targets` would. This is what
+    // `gtk_clipboard_request_targets` (not wrapped by gtk-rs 0.18) does inside GTK.
+    clipboard().request_contents(&gdk::Atom::intern("TARGETS"), move |_, selection| {
+        let targets = selection
+            .targets()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|atom| atom.name().to_string())
+            .collect::<Vec<_>>();
+        retake_if_replaced(copy, changed_at, &targets);
+    });
+}
+
+/// Publish the copy again if `linux_retake` says a picture-only offer replaced it. The retake does
+/// not call `store()`: that spins a main loop, which must not happen inside this reply, and the
+/// clipboard manager was already handed this same copy by the write itself.
+fn retake_if_replaced(copy: CopyId, changed_at: Instant, targets: &[String]) {
+    let offer = RETAKE.with(|watch| {
+        watch
+            .borrow_mut()
+            .offer_replaced(copy, changed_at, owns_clipboard(), targets)
+    });
+    let Some(offer) = offer else {
+        return;
+    };
+    let owned = publish(&offer);
+    eprintln!(
+        "[clipboard] a picture-only offer ({}) replaced ChemDraft's copy after {} ms; {}",
+        targets.join(", "),
+        changed_at.elapsed().as_millis(),
+        if owned {
+            "published the copy again (once for this copy)"
+        } else {
+            "publishing the copy again failed"
+        }
+    );
 }
 
 fn read_bytes(clipboard: &gtk::Clipboard, target: &str) -> Option<Vec<u8>> {
