@@ -36,9 +36,17 @@ export function engineLine() {
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
 // jitter, mirroring how the desktop app seeds an interactive 3D session from the drawing.
-export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber) {
+// The engine adds no hydrogens, and OCL folds a SMILES's [H] atoms back into implicit ones, so
+// `explicitHydrogens: true` draws every hydrogen in as an atom of its own (after the heavy atoms):
+// OCL places it beside its atom, and it is moved out along that direction to the layout's ordinary
+// bond length, as a hydrogen drawn with the bond tool is. Its bond then starts as long as a C-C bond,
+// well above the force field's X-H length.
+export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber, { explicitHydrogens = false } = {}) {
   const mol = OCL.Molecule.fromSmiles(inputSmiles);
   mol.inventCoordinates();
+  if (explicitHydrogens) {
+    drawHydrogensIn(mol);
+  }
   const atomIds = [];
   const atoms = [];
   const coordinates = [];
@@ -79,6 +87,27 @@ export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber) {
     bondSignature: createBondSignature(bonds),
     selectedAtomId
   };
+}
+
+// Adds every implicit hydrogen of a laid-out molecule as an atom, each at the layout's ordinary bond
+// length (1 in OCL's units) from its atom, in the direction OCL placed it.
+function drawHydrogensIn(mol) {
+  const heavyAtomCount = mol.getAllAtoms();
+  mol.ensureHelperArrays(OCL.Molecule.cHelperNeighbours);
+  mol.addImplicitHydrogens();
+  for (let bond = 0; bond < mol.getAllBonds(); bond += 1) {
+    const [first, second] = [mol.getBondAtom(0, bond), mol.getBondAtom(1, bond)];
+    if (first < heavyAtomCount && second < heavyAtomCount) continue;
+    const [parent, hydrogen] = first < heavyAtomCount ? [first, second] : [second, first];
+    const dx = mol.getAtomX(hydrogen) - mol.getAtomX(parent);
+    const dy = mol.getAtomY(hydrogen) - mol.getAtomY(parent);
+    const length = Math.hypot(dx, dy);
+    if (!(length > 1e-6)) {
+      fail(`OCL placed a hydrogen on top of atom ${parent + 1}.`);
+    }
+    mol.setAtomX(hydrogen, mol.getAtomX(parent) + dx / length);
+    mol.setAtomY(hydrogen, mol.getAtomY(parent) + dy / length);
+  }
 }
 
 // Outward-from-centroid drag target, matching the real-structure smoke's tug direction.
