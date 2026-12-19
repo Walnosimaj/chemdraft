@@ -3,6 +3,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_retake;
+
 // Preserve main's existing UTF-8/binary input envelope for copy. Paste has extra headroom
 // for native encodings, terminators/allocation padding, and interoperable siblings.
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;

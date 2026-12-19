@@ -146,7 +146,21 @@ describe("warnings presentation source guards", () => {
     expect(native).not.toContain("install_app_menu(");
     expect(native).not.toContain("addChildWindow_");
     expect(native).toContain("native.orderFront(None)");
-    expect(native).toContain("super::raise_among_owned_windows(window)");
+    // The warnings window is raised among the document's owned windows without activation.
+    // a47cdf73 moved that raise into the shared dialog_windows helper: the warnings window now
+    // shows (SW_SHOWNOACTIVATE) and then takes RaiseMode::Top through the non-failing
+    // raise_shown_window, so check both the call site and that Top stays a nonactivating
+    // HWND_TOP raise (never HWND_TOPMOST) in the helper's single SetWindowPos.
+    const configure = native.split('#[cfg(not(target_os = "macos"))]\nfn configure<R: Runtime>')[1]!.split("\n}\n")[0]!;
+    expect(configure).toMatch(/super::utility_window::set_visible\(window, true\)\?;\s*super::raise_shown_window\(window, super::RaiseMode::Top\);/);
+    expect(native).not.toContain("raise_among_owned_windows(");
+    const dialogs = source("../src-tauri/src/dialog_windows.rs");
+    const helper = dialogs.split("pub(crate) fn raise_among_owned_windows<R: Runtime>(")[1]!.split("\n}\n")[0]!;
+    const windowsRaise = helper.split("#[cfg(windows)]")[1]!.split('#[cfg(target_os = "linux")]')[0]!;
+    expect(windowsRaise).toContain("RaiseMode::Top => HWND_TOP,");
+    expect(windowsRaise.split("SetWindowPos(").length).toBe(2); // exactly one SetWindowPos call
+    expect(windowsRaise).toMatch(/SetWindowPos\(\s*hwnd,\s*insert_after,[\s\S]*?SWP_NOACTIVATE \| SWP_NOMOVE \| SWP_NOSIZE \| SWP_NOOWNERZORDER,/);
+    expect(windowsRaise).not.toMatch(/HWND_TOPMOST|SetForegroundWindow|SetActiveWindow|SetFocus\(/);
     expect(native).toContain("native.setLevel(window_level(NSFloatingWindowLevel))");
     expect(source("./App.tsx")).toContain('window.addEventListener("pointerdown", dismiss, true)');
   });
