@@ -7,8 +7,8 @@ agent and human contributor, on every branch. It is repo-wide: scope for one sli
 
 ## 1. Both platforms, every change
 
-**ChemDraft ships macOS Apple silicon, macOS Intel, and Windows x64 builds together, from the same commit, under one version number.**
-Every code change must work on all three. A change that works on only one build is not finished, and
+**ChemDraft ships macOS Apple silicon, macOS Intel, Windows x64, and Linux x64 builds together, from the same commit, under one version number.**
+Every code change must work on all four. A change that works on only one build is not finished, and
 "the other builds are a follow-up" is not an acceptable state to merge.
 
 - **Shared code by default.** Branch on the platform only where the operating system forces it, and
@@ -49,17 +49,15 @@ Every code change must work on all three. A change that works on only one build 
   did not run.
 - **Releases** are joint: the Apple-silicon DMG, Intel DMG, and the per-user and all-users Windows NSIS
   installers (the all-users one also as offline media carrying WebView2) are built from the same commit
-  and version. The GitHub release body has `## macOS (Apple silicon)`, `## macOS (Intel)`, and
-  `## Windows` sections. See `docs/releasing/`. The Windows installers are
+  and version. The GitHub release body has `## macOS (Apple silicon)`, `## macOS (Intel)`, `## Windows`, and
+  `## Linux` sections. See `docs/releasing/`. The Windows installers are
   built only by `.github/workflows/windows-release.yml` on a GitHub-hosted runner (owner rule,
   2026-10-22), never on a local machine or VM; the Windows session tests the installers CI built.
-- **Linux is not part of the joint release (owner rule, 2026-11-25).** The Linux `.deb` and AppImage
-  are a beta that ships only when the owner says so, on its own schedule. A macOS or Windows release
-  never waits for Linux, never includes it by default, and is never held or changed to suit it. No
-  session starts, schedules or holds a Linux release on its own initiative. Linux has no assigned
-  maintainer; the owner would like someone to take it on. Code changes still keep Linux building and
-  CI's Linux checks green. Attach Linux packages to a release draft only when the owner asks: the
-  release tools include whatever Linux files are attached. See `docs/releasing/linux.md`.
+- **Linux joins the joint release from 1.2.6 (owner rule, 2026-12-13; replaces the 2026-11-25 beta
+  rule).** The Linux `.deb` and AppImage are built from the same commit and version as the macOS and
+  Windows builds and ship in the same release, with their own `release-notes/linux-X.Y.Z.md` and a
+  `## Linux` section in the release body. A release is not complete without them. See
+  `docs/releasing/four-builds.md` and `docs/releasing/linux.md`.
 
 ## 2. Orientation
 
