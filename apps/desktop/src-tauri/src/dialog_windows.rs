@@ -2947,14 +2947,40 @@ fn bring_to_front_on_main<R: Runtime>(
             native.orderFront(None);
         }
     }
+    // Windows and Linux: the same nonactivating raise every reshown utility window uses.
+    #[cfg(not(target_os = "macos"))]
+    raise_among_owned_windows(window)?;
+    Ok(())
+}
+
+/// Raise a shown (or about to be shown) floating window above the document's other floating
+/// windows (palettes, popovers, the tooltip, analysis panels, dialogs) without activating it,
+/// focusing it, or making it topmost. The one raise every reveal and reshow uses: dialogs
+/// ([`bring_to_front_on_main`]), analysis and plugin panels (`reveal_plugin_panel`), palettes
+/// reopened from View > Toolbars, popovers, the tooltip and the file warnings window.
+///
+/// - Windows: a hidden window keeps its OLD z-order slot when ShowWindow(SW_SHOWNOACTIVATE) shows
+///   it again, so a reshown panel landed under a palette raised since (ledger
+///   reshown-dialog-under-main-toolbar). Insert it directly above the highest visible sibling,
+///   using that sibling's predecessor as SetWindowPos's insert-after, so the document group keeps
+///   its place among other applications' windows. SWP_NOACTIVATE, never HWND_TOPMOST, and
+///   SWP_NOOWNERZORDER so the document window itself does not move.
+/// - Linux: a restack request (gdk_window_raise) once Tao has mapped the window, never
+///   gtk_window_present, so the document keeps focus; nothing on native Wayland.
+/// - macOS: nothing here. Every reveal orders its window front itself, with orderFront (never
+///   makeKey or app activation) within the window's level.
+///
+/// Main thread on Windows and macOS callers; Linux schedules its raise on the main loop.
+pub(crate) fn raise_among_owned_windows<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindow, GetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WS_EX_TOPMOST,
         };
-        // Both dialogs and toolbars are non-topmost document-owned windows. Insert above the
-        // highest visible sibling using its predecessor, preserving the group's global position.
+        // Dialogs, panels and toolbars are all non-topmost document-owned windows.
         let siblings: Vec<_> = window
             .app_handle()
             .webview_windows()
@@ -2966,48 +2992,95 @@ fn bring_to_front_on_main<R: Runtime>(
                     && !sibling.is_minimized().unwrap_or(true)
             })
             .collect();
-        if let Some(label) = super::utility_windows_top_to_bottom(&siblings)?.first() {
-            let sibling = window
-                .app_handle()
-                .get_webview_window(label)
-                .ok_or("Dialog stacking sibling disappeared")?;
-            let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as _;
-            let anchor = sibling.hwnd().map_err(|e| e.to_string())?.0 as _;
-            // SAFETY: live top-level HWNDs on the main thread; z-order only, no activation.
-            let mut predecessor = unsafe { GetWindow(anchor, GW_HWNDPREV) };
-            // Insertion after a topmost foreign window could promote this dialog to topmost.
-            // Use the ordinary top of the non-topmost band in that case instead.
-            if !predecessor.is_null()
-                && unsafe { GetWindowLongPtrW(predecessor, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize
-                    != 0
-            {
-                predecessor = HWND_TOP;
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as _;
+        let highest = match super::utility_windows_top_to_bottom(&siblings) {
+            Ok(order) => match order.first() {
+                None => None,
+                Some(label) => {
+                    let sibling = window
+                        .app_handle()
+                        .get_webview_window(label)
+                        .ok_or("Raise stacking sibling disappeared")?;
+                    let anchor = sibling.hwnd().map_err(|e| e.to_string())?.0 as _;
+                    // SAFETY: live top-level HWNDs; a z-order query only.
+                    let predecessor = unsafe { GetWindow(anchor, GW_HWNDPREV) };
+                    Some((!predecessor.is_null()).then(|| {
+                        // SAFETY: a style query on the live window GetWindow just returned.
+                        let style = unsafe { GetWindowLongPtrW(predecessor, GWL_EXSTYLE) };
+                        (predecessor, style & WS_EX_TOPMOST as isize != 0)
+                    }))
+                }
+            },
+            // Unreadable order (a sibling closing mid-snapshot): the ordinary top of the
+            // non-topmost band still puts this window above every sibling, as before.
+            Err(error) => {
+                log::debug!(
+                    "raise of {} falls back to HWND_TOP: {error}",
+                    window.label()
+                );
+                Some(None)
             }
-            // Null means the sibling is globally first: HWND_TOP is ordinary, never TOPMOST.
-            // This path only runs for an explicitly revealed or active dialog, not restoration.
-            if predecessor != hwnd
-                && unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        predecessor,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
-                    )
-                } == 0
-            {
-                return Err(format!(
-                    "Could not raise native dialog: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+        };
+        let insert_after = match owned_raise_insert_after(hwnd, highest) {
+            OwnedRaise::Keep => return Ok(()),
+            OwnedRaise::Top => HWND_TOP,
+            OwnedRaise::After(predecessor) => predecessor,
+        };
+        // SAFETY: live top-level HWNDs on the main thread; z-order only, no activation.
+        if unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "Could not raise {}: {}",
+                window.label(),
+                std::io::Error::last_os_error()
+            ));
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    super::utility_window::raise_after_queued_show(window, || !super::utility_windows_suspended())?;
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = window;
     Ok(())
+}
+
+/// Where [`raise_among_owned_windows`] puts a window in the Windows z-order.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnedRaise<H> {
+    /// Already directly above the highest sibling, or no sibling is visible (an owned window is
+    /// always above its owner): leave the z-order alone.
+    Keep,
+    /// The ordinary top of the non-topmost band (HWND_TOP, never HWND_TOPMOST).
+    Top,
+    /// Directly below this window, i.e. directly above the highest visible sibling.
+    After(H),
+}
+
+/// `highest`: None when no other floating window is visible; otherwise the window directly above
+/// the highest visible sibling (None when that sibling is first in the z-order) and whether that
+/// window is topmost. Inserting after a topmost window would make the raised window topmost, so
+/// that case, like a sibling already first, takes the ordinary top of the non-topmost band.
+#[cfg(any(windows, test))]
+fn owned_raise_insert_after<H: Copy + PartialEq>(
+    window: H,
+    highest: Option<Option<(H, bool)>>,
+) -> OwnedRaise<H> {
+    match highest {
+        None => OwnedRaise::Keep,
+        Some(None) | Some(Some((_, true))) => OwnedRaise::Top,
+        Some(Some((predecessor, false))) if predecessor == window => OwnedRaise::Keep,
+        Some(Some((predecessor, false))) => OwnedRaise::After(predecessor),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -11186,5 +11259,175 @@ mod tests {
             .map(|c| c["previewChunk"]["text"].as_str().unwrap())
             .collect();
         assert_eq!(restored, text);
+    }
+}
+
+#[cfg(test)]
+mod owned_raise_tests {
+    use super::{owned_raise_insert_after, OwnedRaise};
+
+    /// The text of the function whose signature starts with `signature`, up to its closing brace.
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let end = source[start..].find("\n}\n").unwrap();
+        &source[start..start + end]
+    }
+
+    #[test]
+    fn a_reshown_window_goes_directly_above_the_highest_visible_sibling() {
+        let (window, other) = (1usize, 7usize);
+        // Something (another app's window, or one of ours) sits directly above the highest
+        // sibling: insert after it, which is directly above that sibling.
+        assert_eq!(
+            owned_raise_insert_after(window, Some(Some((other, false)))),
+            OwnedRaise::After(other)
+        );
+        // Already directly above it: nothing to move.
+        assert_eq!(
+            owned_raise_insert_after(window, Some(Some((window, false)))),
+            OwnedRaise::Keep
+        );
+        // No other floating window is visible: an owned window already sits above its owner.
+        assert_eq!(owned_raise_insert_after(window, None), OwnedRaise::Keep);
+    }
+
+    #[test]
+    fn a_raise_never_inherits_topmost_from_the_window_it_is_inserted_after() {
+        // Inserting after a topmost window would make the raised window topmost; the ordinary top
+        // of the non-topmost band is used instead, as when the sibling is already first.
+        assert_eq!(
+            owned_raise_insert_after(1usize, Some(Some((7usize, true)))),
+            OwnedRaise::Top
+        );
+        assert_eq!(
+            owned_raise_insert_after(1usize, Some(None)),
+            OwnedRaise::Top
+        );
+    }
+
+    #[test]
+    fn the_shared_raise_never_activates_focuses_or_makes_a_window_topmost() {
+        let source = include_str!("dialog_windows.rs");
+        let raise = body(
+            source,
+            "pub(crate) fn raise_among_owned_windows<R: Runtime>(",
+        );
+        // Doc comments sit above the signature, so this is code (and its inline comments) only.
+        for flag in [
+            "SWP_NOACTIVATE",
+            "SWP_NOMOVE",
+            "SWP_NOSIZE",
+            "SWP_NOOWNERZORDER",
+        ] {
+            assert!(raise.contains(flag), "{flag}");
+        }
+        assert!(raise.contains("owned_raise_insert_after(hwnd, highest)"));
+        assert!(raise.contains("OwnedRaise::Top => HWND_TOP,"));
+        for activation in [
+            "HWND_TOPMOST",
+            "SWP_SHOWWINDOW",
+            "SetForegroundWindow",
+            "SetActiveWindow",
+            "BringWindowToTop",
+            "set_focus",
+            "present",
+            "makeKey",
+            "activate",
+        ] {
+            assert!(!raise.contains(activation), "{activation}");
+        }
+        // One implementation: the dialog raise reuses it instead of a second SetWindowPos copy.
+        let dialog = body(source, "fn bring_to_front_on_main<R: Runtime>(");
+        assert!(dialog.contains(
+            "#[cfg(not(target_os = \"macos\"))]\n    raise_among_owned_windows(window)?;"
+        ));
+        assert!(!dialog.contains("SetWindowPos"));
+        assert_eq!(source.matches("SetWindowPos(\n").count(), 1);
+        // Linux restacks once Tao has mapped the window, and never while a native prompt holds
+        // the floating windows.
+        assert!(raise.contains(
+            "super::utility_window::raise_after_queued_show(window, || !super::utility_windows_suspended())?"
+        ));
+    }
+
+    #[test]
+    fn every_reshown_floating_window_kind_raises_without_activation() {
+        let lib = include_str!("lib.rs");
+        // lib.rs keeps no copy of its own; it imports the shared raise.
+        assert!(lib.contains("use dialog_windows::raise_among_owned_windows;"));
+        assert!(!lib.contains("fn raise_among_owned_windows"));
+
+        // Analysis and plugin panels (Validate, Molecular Inspector, plugin reports): raised on
+        // every explicit open, after the nonactivating show, on Windows and Linux.
+        let mut reveals = lib.match_indices("fn reveal_plugin_panel<R: Runtime>(");
+        let (mac_at, _) = reveals.next().unwrap();
+        let (other_at, _) = reveals.next().unwrap();
+        let mac = body(&lib[mac_at - 40..], "fn reveal_plugin_panel<R: Runtime>(");
+        assert!(lib[..mac_at].ends_with("#[cfg(target_os = \"macos\")]\n"));
+        assert!(mac.contains("configure_analysis_window_on_main_thread(window)"));
+        let configure = body(
+            lib,
+            "fn configure_analysis_window_on_main_thread<R: Runtime>(",
+        );
+        assert!(configure.contains("ns_window.orderFront(None);"));
+        assert!(!configure.contains("makeKey"));
+        assert!(lib[..other_at].ends_with("#[cfg(not(target_os = \"macos\"))]\n"));
+        let other = body(&lib[other_at..], "fn reveal_plugin_panel<R: Runtime>(");
+        let shown = other.find("window.show()").unwrap();
+        let raised = other.find("raise_among_owned_windows(window)").unwrap();
+        assert!(shown < raised);
+        // Raised whether it was hidden or already showing, not only inside the show branch.
+        assert!(other
+            .trim_end()
+            .ends_with("raise_among_owned_windows(window)"));
+        assert!(!other.contains("set_focus("));
+
+        // Palettes reopened from View > Toolbars, after their show and map correction.
+        let ensure = body(lib, "fn ensure_toolset_window<");
+        let reopen = &ensure[..ensure.find("builder.build()").unwrap()];
+        let shown = reopen.find("window.show()").unwrap();
+        let corrected = reopen
+            .find("correct_pinned_palette_after_map(&window, \"reopen\")")
+            .unwrap();
+        let raised = reopen
+            .find(
+                "run_on_main_thread_blocking(&window, move || raise_among_owned_windows(&target))",
+            )
+            .unwrap();
+        assert!(shown < corrected && corrected < raised);
+        assert!(
+            raised
+                < reopen
+                    .find("configure_toolset_utility_window(&window, true)")
+                    .unwrap()
+        );
+
+        // The tooltip and the flyout popovers, after their nonactivating show.
+        for signature in [
+            "fn show_toolset_tooltip_window(",
+            "fn show_toolset_popover_window(",
+        ] {
+            let show = body(lib, signature);
+            let raised = show.find("raise_among_owned_windows(&window)").unwrap();
+            assert!(show.find("window.show()").unwrap() < raised, "{signature}");
+        }
+
+        // Dialogs: every explicit reveal and reopen ends with the raise.
+        let dialogs = include_str!("dialog_windows.rs");
+        let show = body(dialogs, "fn show_on_main<R: Runtime>(");
+        assert!(
+            show.find("window.show()").unwrap()
+                < show.find("bring_to_front_on_main(window, true)").unwrap()
+        );
+
+        // The file warnings window.
+        let warnings = include_str!("file_warnings_window.rs");
+        assert!(warnings.contains("super::raise_among_owned_windows(window)?;"));
+
+        // Restoring after a native prompt keeps the recorded sibling order: no raise there.
+        let restore = body(lib, "fn restore_utility_window<R: Runtime>(");
+        assert!(!restore.contains("raise_among_owned_windows"));
     }
 }

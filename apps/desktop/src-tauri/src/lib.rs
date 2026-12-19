@@ -96,6 +96,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dialog_windows::raise_among_owned_windows;
 use download_diagnosis::diagnose_download_host;
 use panel_window_frame::{toolset_content_placement, toolset_position_in_work_area};
 use plugin_starter::plugin_starter_computer;
@@ -6474,7 +6475,11 @@ fn reveal_plugin_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(
             .set_focusable(false)
             .map_err(|error| error.to_string())?;
     }
-    Ok(())
+    // A panel hidden by its close comes back at its OLD z-order slot (SW_SHOWNOACTIVATE), under a
+    // palette clicked since (ledger reshown-dialog-under-main-toolbar). Every explicit open raises
+    // it above the document's other floating windows, as macOS's orderFront above does, without
+    // activating it. Suspension restores keep their recorded order (restore_utility_window).
+    raise_among_owned_windows(window)
 }
 
 /// Main-thread-only. Recover a hidden panel immediately before either reveal path.
@@ -7747,35 +7752,6 @@ fn tooltip_physical_size(
         palette_fit_math::physical_extent_covering(width, scale),
         palette_fit_math::physical_extent_covering(height, scale),
     ))
-}
-
-/// Raise a just-shown floating window above its siblings (the palettes and the other utility
-/// windows the document owns) without activating it. On Windows a hidden window comes back at its
-/// OLD z-order, so a tooltip or popover shown over its own palette landed underneath it. macOS
-/// orders these panels by window level instead, so there is nothing to do there.
-fn raise_among_owned_windows<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        };
-        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        // SAFETY: a z-order-only change on a live window.
-        unsafe {
-            SetWindowPos(
-                hwnd.0 as _,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = window;
-    Ok(())
 }
 
 #[derive(Debug, PartialEq, serde::Deserialize)]
@@ -12419,6 +12395,10 @@ fn ensure_toolset_window<R: Runtime>(
             if hidden {
                 correct_pinned_palette_after_map(&window, "reopen");
             }
+            // A reopened palette keeps its old z-order slot on Windows; raise it above the other
+            // floating windows without activating it, as macOS's orderFront below does.
+            let target = window.clone();
+            run_on_main_thread_blocking(&window, move || raise_among_owned_windows(&target))??;
         }
         configure_toolset_utility_window(&window, true)?;
         return Ok(());
@@ -12971,7 +12951,7 @@ fn toolset_utility_window_level(label: &str) -> NSWindowLevel {
     // AppKit can bring the clicked palette forward when the opening mouse press ends.
     // orderFront only wins within a level: popovers need their own higher level on every
     // creation/reuse/reveal, so palette clicks and focus leases cannot cover them.
-    // Windows keeps its existing document ownership and nonactivating HWND_TOP raise.
+    // Windows keeps its document ownership and nonactivating raise (raise_among_owned_windows).
     if label.starts_with("toolset-popover-") {
         NSFloatingWindowLevel + 1
     } else {
