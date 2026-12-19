@@ -1046,7 +1046,7 @@ bool isHydrogenElement(const std::string& element) {
 // it while the step moves it apart, so a recovery can open a fold the drag frames made; no such step
 // may make a fold or deepen one.
 // Hydrogens are left out because, held to the same rule, they refuse ordinary recoveries. Measured on
-// native builds with smoke-engine3d-hard-pull.mjs, in its sessions of ethanol and ethylamine with
+// native builds with smoke-engine3d-hard-pull.mjs, in its outward pulls of ethanol and ethylamine with
 // every hydrogen drawn in (both drag modes):
 //  - with hydrogens in, the settle of 44 of the 76 hard pulls was refused as a collapse, and the
 //    molecule stayed stretched (bonds up to 1.87x relaxed), the failure this recovery exists to fix;
@@ -1115,24 +1115,92 @@ bool foldsAgainstPrePullShape(
   return false;
 }
 
+// The radius of gyration a recovery step is measured against (collapseIsStretchRecovery): the shape
+// before the pull, less the folds the drag frames have made among heavy atoms and the recovery has not
+// yet undone. Each pair of heavy atoms counts at the shorter of its distance before the pull and its
+// distance where the step starts. A pair that the pull pressed together therefore counts as close as
+// it is now, and a pair that the pull stretched counts at its length before the pull. Every pair
+// with a hydrogen counts at its distance before the pull. It is
+// prePullRadius * sqrt(credited sum / pre-pull sum) over the pairs' squared distances (a radius of
+// gyration squared is the sum of its pairs' squared distances over n^2). With no heavy pair closer
+// than before the pull, that ratio is exactly 1 and this is prePullRadius exactly.
+// Why: the drag frames are accepted by the guard as they always were, and a hard pull can fold the
+// molecule while it stretches the bonds. The two atoms bonded to the pulled one trail behind it and
+// close the angle between them. A recovery first brings the bonds back and opens such an angle more
+// slowly, because a force field's angle term pushes weakly near 0 degrees. The molecule is therefore
+// smaller than before the pull partway through a recovery, and measured against the whole pre-pull
+// radius such a step was refused. Measured on native builds, 4 A pulls of the middle carbon of
+// ethanol drawn without hydrogens (CCO), seeded as the app seeds it:
+//  - pulled along +x (deterministic drag), the drag frames take C1-O3 from 2.38 A apart to 0.83 A
+//    (C-C-O about 17 degrees). The first settle step brings the bonds from 2.83 and 2.84 A back to
+//    1.46 and 1.35 A and opens C1-O3 to 1.53 A, but ends at radius 0.837 A, under 0.82 of the
+//    pre-pull 1.049 A (0.860), because the angle is still about 66 degrees. Its 3-iteration retry
+//    shrinks the bonds before the angle opens, so it takes C1-O3 from 0.83 to 0.77 A and the fold
+//    check refuses it. The settle stopped there, C1 and O3 0.83 A apart. Two other directions failed
+//    the same way (radius 0.859 and 0.856 A against 0.860; C1-O3 left 1.25 and 1.10 A apart). Here
+//    the radius is 0.740 A, so the floor is 0.607 A, and the first step is let through; the settle
+//    then ends with C1-O3 2.37 A apart;
+//  - for isopropanol (CC(C)O) pulled at its middle carbon along +x (continuous drag), the drag frames
+//    stretch the bonds to 2.17-2.92 A and fold C1-O4 and C3-O4 to 0.92 and 1.04 A apart, so the
+//    molecule starts the step at radius 1.240 A, under the pre-pull 1.277 A, and no step counted as a
+//    recovery. This radius is 0.879 A.
+// The fold check (foldsAgainstPrePullShape) holds every pair of heavy atoms to its own floor.
+// Lowering the radius floor for heavy pairs therefore lets through no step that brings two heavy atoms
+// closer while they are below their floor. Hydrogens are outside the fold check, so for them this
+// radius is the only check on the whole shape, and they earn no credit. With the credit for every
+// pair, a sweep of 4 A pulls of methanol drawn with its hydrogens (CO, 26 directions, both drag modes)
+// let through 27 steps that only the hydrogens' credit allowed, and none was needed: the settles all
+// relax without them. One took the two hydrogens on the carbon from 0.536 A to 0.080 A apart.
+// The credit is taken afresh from the shape each step starts from, so it shrinks as the recovery
+// reopens what the pull folded. It fails closed: elements missing, or a distance that is not a
+// number, earns no credit.
+double prePullRadiusCreditingDragFolds(
+    const std::vector<Coordinate>& before,
+    const PrePullShape& prePull) {
+  const std::vector<Coordinate>& prePullCoordinates = prePull.coordinates;
+  const double prePullRadius = radiusOfGyration(prePullCoordinates);
+  const std::size_t atomCount = prePullCoordinates.size();
+  if (before.size() != atomCount || prePull.elements.size() < atomCount) {
+    return prePullRadius;
+  }
+  double prePullSum = 0.0;
+  double creditedSum = 0.0;
+  for (std::size_t i = 0; i < atomCount; ++i) {
+    const bool heavyI = !isHydrogenElement(prePull.elements[i]);
+    for (std::size_t j = i + 1; j < atomCount; ++j) {
+      const double prePullDistance = coordinateDistance(prePullCoordinates[i], prePullCoordinates[j]);
+      const double startDistance = coordinateDistance(before[i], before[j]);
+      const bool credited = heavyI && !isHydrogenElement(prePull.elements[j]) && startDistance < prePullDistance;
+      const double creditedDistance = credited ? startDistance : prePullDistance;
+      prePullSum += prePullDistance * prePullDistance;
+      creditedSum += creditedDistance * creditedDistance;
+    }
+  }
+  if (!(prePullSum > 0.0) || !(creditedSum < prePullSum)) {
+    return prePullRadius;
+  }
+  return prePullRadius * std::sqrt(creditedSum / prePullSum);
+}
+
 // The collapse check measures a step against the shape the step started from. After a pull that shape
 // is stretched: its bonds are longer than they were, so the molecule is larger than it was before the
 // pull, and a step that brings the bonds back shrinks it faster than the check allows. Measured that
 // way, every relaxation step after a hard pull of a small molecule (ethanol) is refused, and the
 // molecule stays stretched. Such a step is a recovery, not a collapse, when all of these hold:
-//  - prePull, the shape before the pull, is given, and its radius of gyration is smaller than the
-//    radius the step started from;
-//  - the molecule ends at least 0.82 of that pre-pull radius: the collapse check's own margin, measured
-//    against the shape before the pull instead of the stretched one;
+//  - prePull, the shape before the pull, is given;
 //  - the step brings the bonds back: the bond stretch scale falls, no bond ends more stretched than the
 //    most stretched bond started, and no bond ends shorter than its floor (kRecoveryMinBondCompression)
 //    unless it started the step shorter and did not get shorter;
+//  - the pre-pull radius, less the heavy-atom folds the drag frames made
+//    (prePullRadiusCreditingDragFolds), is smaller than the radius the step started from, and the
+//    molecule ends at least 0.82 of it: the collapse check's own margin, measured against the shape
+//    before the pull instead of the stretched one;
 //  - nothing folds: no two heavy atoms that share no bond end more than
 //    kRecoveryNonbondedMarginAngstroms closer than the same two were before the pull, unless they
 //    started the step closer still and end no closer than they started (foldsAgainstPrePullShape).
 // It fails closed: a shape before the pull of another size, or with a coordinate that is not finite,
 // is no recovery, and every comparison is written so that a value that is not a number refuses.
-// The checks are ordered cheapest first; the last is the only O(n^2) one. Only a step the collapse check
+// The checks are ordered cheapest first; the last two are O(n^2). Only a step the collapse check
 // refuses comes here, so none of this runs for a step the guard accepted before.
 bool collapseIsStretchRecovery(
     const std::vector<Coordinate>& before,
@@ -1147,10 +1215,6 @@ bool collapseIsStretchRecovery(
     return false;
   }
   const std::vector<Coordinate>& prePullCoordinates = prePull->coordinates;
-  const double prePullRadius = radiusOfGyration(prePullCoordinates);
-  if (!(prePullRadius < beforeRadius) || !(afterRadius >= prePullRadius * 0.82)) {
-    return false;
-  }
   if (!(bondStretchScale(after, bonds, restLengths) < bondStretchScale(before, bonds, restLengths))) {
     return false;
   }
@@ -1176,6 +1240,10 @@ bool collapseIsStretchRecovery(
     if (!(afterLength >= floorLength) && !(afterLength >= coordinateDistance(before[from], before[to]))) {
       return false;
     }
+  }
+  const double prePullRadius = prePullRadiusCreditingDragFolds(before, *prePull);
+  if (!(prePullRadius < beforeRadius) || !(afterRadius >= prePullRadius * 0.82)) {
+    return false;
   }
   return !foldsAgainstPrePullShape(before, after, bonds, *prePull);
 }

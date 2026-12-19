@@ -35,6 +35,22 @@
 //   - tridecan-1-ol, 14 heavy atoms: most pulls anchor the far end of the chain (e), and at least one
 //     must, so the case cannot quietly stop covering it.
 //
+// Direction sweep. Whether a molecule recovers depends on which way the atom is pulled: pulled one
+// way, the two atoms bonded to ethanol's middle carbon trail behind it and the drag frames press them
+// together. Every settle step was then refused, and the middle carbon was left under the O label. The
+// outward pulls above missed that. So for ethanol, heavy atoms only and with every hydrogen drawn in,
+// each heavy atom is pulled in a fresh session --hard-pull A along each of the 26 directions of a cube
+// (6 faces, 12 edges, 8 corners, normalized; in the engine's frame, with no added depth) over 6 frames,
+// released, and followed by a gentle pull of the next atom, in both drag modes. Asserted: (a)-(d) as
+// for the recovery cases, and
+//   (i) after the settle, no two heavy atoms bonded to the same atom are closer than their fold floor
+//       (their distance before the pull less 0.5 A, as in (h)): the angles the drag frames closed are
+//       open again. Pairs further apart in the graph are not held to it, since turning about a bond
+//       may bring them closer than that (butane's end carbons are 3.84 A apart anti, 3.1 A gauche).
+// A pull that fails is printed with its direction, the steps the guard refused and why, and the
+// closest pair of heavy atoms that share no bond: before the pull, after the last drag frame and after
+// the settle.
+//
 // Refusal case. Propyne, a hard pull of its middle carbon in each drag mode: the drag frames fold the
 // molecule (the end carbons come together), and the settle's steps would fold it further or swing the
 // end carbons through each other. Asserted:
@@ -49,8 +65,8 @@
 //       carbons from 2.67 A to 1.5-1.6 A.
 //
 // It prints every refused step with the guard's reason, then every failed assertion, and exits 1 if
-// any failed. --smiles runs that one molecule as a recovery case instead of the list
-// (--explicit-hydrogens draws its hydrogens in).
+// any failed. --smiles runs that one molecule as a recovery case and through the direction sweep
+// instead of the lists (--explicit-hydrogens draws its hydrogens in).
 import {
   argValue,
   resolveEngine,
@@ -91,6 +107,13 @@ const recoveryCases = customSmiles
       { label: "ethylamine, hydrogens drawn in", smiles: "CCN", explicitHydrogens: true },
       { label: "tridecan-1-ol", smiles: "CCCCCCCCCCCCCO", explicitHydrogens: false, requireAnchoredShell: true }
     ];
+const sweepCases = customSmiles
+  ? recoveryCases
+  : [
+      { label: "ethanol", smiles: "CCO", explicitHydrogens: false },
+      { label: "ethanol, hydrogens drawn in", smiles: "CCO", explicitHydrogens: true }
+    ];
+const sweepDirections = cubeDirections();
 const refusalCases = customSmiles
   ? []
   : [{ label: "propyne, middle carbon", smiles: "C#CC", atomNumber: 2 }];
@@ -128,6 +151,34 @@ for (const recoveryCase of recoveryCases) {
     failures.push(`${molecule.label}: (e) no hard pull anchored any atoms, so the anchored-shell path was not covered.`);
   }
 }
+let sweepPulls = 0;
+const failedSweepPulls = [];
+for (const sweepCase of sweepCases) {
+  const molecule = createMolecule(sweepCase);
+  for (const mode of modes) {
+    for (const atomId of molecule.heavyAtomIds) {
+      const failed = [];
+      for (const direction of sweepDirections) {
+        sweepPulls += 1;
+        if (!(await runSweepPull(molecule, mode, atomId, direction))) {
+          failed.push(direction.label);
+        }
+      }
+      failedSweepPulls.push(...failed.map((label) => `[${mode.label}] ${molecule.label} ${molecule.atomLabel(atomId)} ${label}`));
+      console.log(
+        `\n[${mode.label}] ${molecule.label}: direction sweep of ${molecule.atomLabel(atomId)}: ` +
+        `${sweepDirections.length - failed.length} of ${sweepDirections.length} directions relax` +
+        (failed.length > 0 ? `; failed ${failed.join(" ")}` : "")
+      );
+    }
+  }
+}
+if (failedSweepPulls.length > 0) {
+  console.log(`\nDirection sweep: ${failedSweepPulls.length} of ${sweepPulls} pulls failed:`);
+  for (const pull of failedSweepPulls) {
+    console.log(`  ${pull}`);
+  }
+}
 for (const refusalCase of refusalCases) {
   const molecule = createMolecule(refusalCase);
   const atomId = molecule.fixture.atomIds[refusalCase.atomNumber - 1];
@@ -147,7 +198,9 @@ console.log(
   `\nEngine 3D hard-pull smoke passed: hard pulls of ${hardPull} A of ` +
   `${recoveryCases.map((recoveryCase) => recoveryCase.label).join("; ")} relax to within ${bondTolerance * 100}% ` +
   "of the relaxed bond lengths in both drag modes, the gentle pulls after them are not refused, and anchored " +
-  "atoms keep their shape" +
+  "atoms keep their shape; " +
+  `all ${sweepPulls} pulls of the direction sweep (${sweepCases.map((sweepCase) => sweepCase.label).join("; ")}, ` +
+  `every heavy atom, ${sweepDirections.length} directions) relax with no fold left` +
   (refusalCases.length > 0
     ? `; the pull of ${refusalCases.map((refusalCase) => refusalCase.label).join("; ")} stays refused as a collapse, ` +
       "with finite coordinates and no further fold."
@@ -164,6 +217,8 @@ function createMolecule({ label, smiles, explicitHydrogens }) {
   return {
     label: `${label} (${fixture.atomIds.length} atoms)`,
     fixture,
+    heavyAtomIds: fixture.atomIds.filter((atomId) => !isHydrogen(elementById[atomId])),
+    isHeavy: (atomId) => !isHydrogen(elementById[atomId]),
     atomLabel: (atomId) => `${atomId} (${elementById[atomId]})`,
     bondLabel: (bond) => `${elementById[bond.fromAtomId]}${number(bond.fromAtomId)}-${elementById[bond.toAtomId]}${number(bond.toAtomId)}`,
     nextAtomId: (atomId) => fixture.atomIds[(fixture.atomIds.indexOf(atomId) + 1) % fixture.atomIds.length],
@@ -255,6 +310,115 @@ async function runScenario(molecule, mode, title, pulls) {
   return anchoredPulls;
 }
 
+// One pull of the direction sweep: a fresh session, a hard pull of `atomId` along `direction`, then a
+// gentle pull of the next atom. Returns true when every assertion held; a pull that fails is printed
+// with what the guard refused and where the closest heavy atoms that share no bond ended up.
+async function runSweepPull(molecule, mode, atomId, direction) {
+  const label = `[${mode.label}] ${molecule.label}: sweep pull ${molecule.atomLabel(atomId)} along ${direction.label}`;
+  const failuresBefore = failures.length;
+  const session = await openModuleSession(mode.env);
+  let steps = [];
+  let relaxedCoords = null;
+  try {
+    relaxedCoords = createSession(session, molecule, label);
+    if (!relaxedCoords) return false;
+    const { fixture } = molecule;
+    const relaxedLengths = fixture.bonds.map((bond) => distance(relaxedCoords[bond.fromAtomId], relaxedCoords[bond.toAtomId]));
+    const hard = { atomId, distance: hardPull, kind: "hard", direction };
+    steps = performPull(session, molecule, hard, relaxedCoords, 0);
+    const settle = steps.at(-1);
+    if (settle.status === "guarded") {
+      failures.push(`${label}: (a) the settle after release was refused: "${settle.warning}"`);
+    }
+    const committed = commitAndCheck(session, molecule, label, relaxedLengths, 1);
+    if (!committed) return false;
+    if (!settle.coords) {
+      failures.push(`${label}: (i) the settle sent no coordinates.`);
+    } else {
+      for (const [fromId, toId] of nonbondedPairs(fixture)) {
+        if (!molecule.isHeavy(fromId) || !molecule.isHeavy(toId) || molecule.graphDistances(fromId)[toId] !== 2) continue;
+        const floor = distance(relaxedCoords[fromId], relaxedCoords[toId]) - foldMargin;
+        const settled = distance(settle.coords[fromId], settle.coords[toId]);
+        if (!(settled >= floor - foldTolerance)) {
+          failures.push(
+            `${label}: (i) after the settle ${molecule.atomLabel(fromId)}-${molecule.atomLabel(toId)} are ` +
+            `${settled.toFixed(3)} A apart, under their fold floor ${floor.toFixed(3)} A.`
+          );
+        }
+      }
+    }
+    const gentle = { atomId: molecule.nextAtomId(atomId), distance: gentlePull, kind: "gentle" };
+    const gentleSteps = performPull(session, molecule, gentle, committed, 1);
+    const refused = gentleSteps.filter((step) => step.status === "guarded");
+    if (refused.length > 0) {
+      failures.push(
+        `${label}: (c) the gentle pull of ${molecule.atomLabel(gentle.atomId)} after it was refused on ` +
+        `${refused.map((step) => step.name).join(", ")}: "${refused[0].warning}"`
+      );
+    }
+    commitAndCheck(session, molecule, `${label}, then a gentle pull`, relaxedLengths, 2);
+  } finally {
+    session.dispose();
+  }
+  if (failures.length === failuresBefore) return true;
+  console.log(`\n  FAILED ${label}`);
+  for (const step of steps.filter((entry) => entry.status === "guarded")) {
+    console.log(`    refused ${step.name}: ${step.warning}`);
+  }
+  const closest = closestHeavyNonbondedPair(molecule, relaxedCoords, steps.at(-2)?.coords, steps.at(-1)?.coords);
+  if (closest) console.log(`    ${closest}`);
+  return false;
+}
+
+// Commits, checks the commit (b, d) without printing, and returns its coordinates, or null after
+// recording a failure.
+function commitAndCheck(session, molecule, label, relaxedLengths, commitIndex) {
+  const commit = session.send({ protocolVersion, type: "commit", requestId: `req_commit_${commitIndex}`, sessionId })
+    .find((message) => message.type === "response");
+  if (!commit?.ok || !commit.result?.coords3dByAtomId) {
+    failures.push(`${label}: commit failed: ${JSON.stringify(commit)}.`);
+    return null;
+  }
+  checkCommit(molecule, label, commit, relaxedLengths, { quiet: true });
+  return commit.result.coords3dByAtomId;
+}
+
+// The pair of heavy atoms that share no bond and end the settle closest together, as text: their
+// distance before the pull, after the last drag frame, and after the settle.
+function closestHeavyNonbondedPair(molecule, relaxedCoords, lastDragCoords, settleCoords) {
+  if (!relaxedCoords || !lastDragCoords || !settleCoords) return null;
+  let closest = null;
+  for (const [fromId, toId] of nonbondedPairs(molecule.fixture)) {
+    if (!molecule.isHeavy(fromId) || !molecule.isHeavy(toId)) continue;
+    const settled = distance(settleCoords[fromId], settleCoords[toId]);
+    if (!closest || settled < closest.settled) closest = { fromId, toId, settled };
+  }
+  if (!closest) return null;
+  const { fromId, toId, settled } = closest;
+  return `closest heavy atoms that share no bond: ${molecule.atomLabel(fromId)}-${molecule.atomLabel(toId)} ` +
+    `${distance(relaxedCoords[fromId], relaxedCoords[toId]).toFixed(3)} A before the pull, ` +
+    `${distance(lastDragCoords[fromId], lastDragCoords[toId]).toFixed(3)} A after the last drag frame, ` +
+    `${settled.toFixed(3)} A after the settle`;
+}
+
+// The 26 directions from the centre of a cube to its 6 faces, 12 edges and 8 corners, normalized.
+function cubeDirections() {
+  const directions = [];
+  for (const x of [-1, 0, 1]) {
+    for (const y of [-1, 0, 1]) {
+      for (const z of [-1, 0, 1]) {
+        if (x === 0 && y === 0 && z === 0) continue;
+        directions.push({ ...normalize({ x, y, z }), label: `(${x},${y},${z})` });
+      }
+    }
+  }
+  return directions;
+}
+
+function isHydrogen(element) {
+  return element === "H" || element === "D" || element === "T";
+}
+
 async function runRefusalScenario(molecule, mode, atomId) {
   const label = `[${mode.label}] ${molecule.label}: hard pull ${molecule.atomLabel(atomId)} (must stay refused)`;
   console.log(`\n${label}`);
@@ -316,13 +480,15 @@ async function runRefusalScenario(molecule, mode, atomId) {
 }
 
 // beginDrag, `frames` updateDrag frames walking the atom `pull.distance` angstroms outward from the
-// molecule's centroid (plus a little depth), then endDrag. Returns each step's forceField report.
+// molecule's centroid (plus a little depth), or along `pull.direction` (a unit vector, no added depth)
+// when the pull has one, then endDrag. Returns each step's forceField report.
 function performPull(session, molecule, pull, current, pullIndex) {
   const { fixture } = molecule;
   const frames = pull.kind === "hard" ? hardFrames : gentleFrames;
   const start = current[pull.atomId];
-  const outward = normalize(subtract(start, vectorCentroid(fixture.atomIds.map((atomId) => current[atomId]))));
-  const depth = pull.kind === "hard" ? 0.5 : 0.05;
+  const outward = pull.direction ??
+    normalize(subtract(start, vectorCentroid(fixture.atomIds.map((atomId) => current[atomId]))));
+  const depth = pull.direction ? 0 : pull.kind === "hard" ? 0.5 : 0.05;
   const target = {
     x: start.x + outward.x * pull.distance,
     y: start.y + outward.y * pull.distance,
@@ -392,7 +558,7 @@ function nonbondedPairs(fixture) {
   return pairs;
 }
 
-function checkCommit(molecule, pullLabel, commit, relaxedLengths) {
+function checkCommit(molecule, pullLabel, commit, relaxedLengths, { quiet = false } = {}) {
   const { fixture } = molecule;
   const result = commit.result;
   if (result.graphSignature !== fixture.graphSignature) {
@@ -426,6 +592,7 @@ function checkCommit(molecule, pullLabel, commit, relaxedLengths) {
       );
     }
   }
+  if (quiet) return;
   console.log(
     `    after the settle: furthest bond from relaxed ${molecule.bondLabel(worst.bond)} ${worst.length.toFixed(3)} A ` +
     `(${worst.ratio.toFixed(2)}x relaxed, ${(worst.length / worst.drawn).toFixed(2)}x drawn); commit status ${result.forceField?.status}`
