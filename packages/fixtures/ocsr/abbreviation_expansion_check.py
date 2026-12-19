@@ -1006,6 +1006,134 @@ def run_macbook_cases(chemistry, report, sidecar):
     return failures
 
 
+def toluene_in_image(width, height, stretch=1.0):
+    """(symbols, coords, edges, image) for toluene (the MacBook fixture's atom order, a plain methyl) as
+    MolScribe's decoder would hand it over for a `width` x `height` image: coordinates are fractions of
+    the image, drawn so that after upstream's own scaling of x by width / height the ring is regular
+    (every bond one length, 120 degrees), with y then multiplied by `stretch`."""
+    import math
+
+    import numpy
+
+    edges = next(iter(macbook_figures()[1].values()))[2][2]
+    ratio = width / height
+    centre_y, radius = 0.5, 0.06
+    centre_x = 0.5 * ratio  # in upstream's scaled units
+    points = [None] * 7
+    for ring_index, k in zip((0, 2, 3, 4, 5, 6), range(6)):  # atom 0 on the left, then round the ring
+        angle = math.radians(180 - 60 * k)
+        points[ring_index] = [(centre_x + radius * math.cos(angle)) / ratio,
+                              centre_y - stretch * radius * math.sin(angle)]
+    points[1] = [(centre_x - 2 * radius) / ratio, centre_y]
+    return ["C"] * 7, points, edges, numpy.zeros((height, width, 3))
+
+
+def run_image_shape_cases(chemistry, report, sidecar):
+    """Toluene in a wide (900 x 300) and a tall (300 x 900) image, through the wrapped upstream
+    `_convert_graph_to_smiles` with the image: drawn in proportion after MolScribe's x scaling it is
+    returned as MolScribe wrote it; stretched 1.8 times in y it is corrected to even bond lengths and
+    still reads as toluene."""
+    import contextlib
+    import io
+
+    from rdkit import Chem
+
+    convert = chemistry._convert_graph_to_smiles
+    failures = 0
+    for shape_name, width, height in (("wide 900x300", 900, 300), ("tall 300x900", 300, 900)):
+        for drawn, stretch in (("in proportion", 1.0), ("stretched 1.8x in y", 1.8)):
+            name = "image shape {}, toluene {}".format(shape_name, drawn)
+            problems = []
+            try:
+                symbols, coords, edges, image = toluene_in_image(width, height, stretch)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    smiles, molfile, ok = convert(coords, symbols, edges, image)
+                    upstream = convert.original(coords, symbols, edges, image)
+                if not ok or Chem.CanonSmiles(smiles) != "Cc1ccccc1":
+                    problems.append("read {!r} (ok={})".format(smiles, ok))
+                elif Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) != "Cc1ccccc1":
+                    problems.append("the molfile does not read as toluene")
+                if stretch == 1.0:
+                    if (smiles, molfile) != tuple(upstream[:2]):
+                        problems.append("corrected, but it was in proportion (not MolScribe's molfile)")
+                else:
+                    if molfile == upstream[1]:
+                        problems.append("not corrected")
+                    else:
+                        factor = y_factor(molfile, upstream[1], list(range(7)))
+                        if factor is None or not abs(factor * stretch - 1) < 0.02:
+                            problems.append("the stretch was not undone (y factor {})".format(factor))
+                        low, high = bond_ratio_range(molfile)
+                        if not 0.97 <= low <= high <= 1.03:
+                            problems.append("bonds {:.2f}-{:.2f} x median".format(low, high))
+                        if smiles != upstream[0]:
+                            problems.append("SMILES changed from {}".format(upstream[0]))
+            except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+                problems.append("raised {!r}".format(problem))
+            failures += 1 if problems else 0
+            report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else ""))
+    return failures
+
+
+def run_correction_failure_cases(chemistry, report, sidecar):
+    """An exception in the coordinate correction's conversion or check must return the plain reading
+    unchanged, with one stderr line, and leave the wrapper working for the next call."""
+    import contextlib
+    import io
+
+    symbols, coords, edges, image = toluene_in_image(900, 300, 1.8)
+    plain = chemistry._convert_graph_to_smiles.original(coords, symbols, edges, image)
+    calls = []
+    faulty = [True]
+
+    def second_call_raises(coords, symbols, edges, image=None, debug=False):
+        calls.append(coords)
+        if faulty[0] and len(calls) % 2 == 0:
+            raise RuntimeError("forced failure in the corrected conversion")
+        return chemistry._convert_graph_to_smiles.original(coords, symbols, edges, image, debug)
+
+    def run(wrapper):
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            result = wrapper(coords, symbols, edges, image)
+        return result, [line for line in captured.getvalue().splitlines() if line.strip()]
+
+    failures = 0
+    original_check = sidecar.rdkit_canonical_smiles
+    for name, patched in (("the corrected conversion raises", False), ("the correction's check raises", True)):
+        problems = []
+        wrapper = sidecar.make_convert_graph_to_smiles(
+            second_call_raises if not patched else chemistry._convert_graph_to_smiles.original,
+            sidecar.ExpandedMolecules())
+        try:
+            if patched:
+                def broken(_smiles):
+                    raise RuntimeError("forced failure in the correction's check")
+
+                sidecar.rdkit_canonical_smiles = broken
+            result, lines = run(wrapper)
+            if tuple(result) != tuple(plain):
+                problems.append("the plain reading was not returned unchanged")
+            if len(lines) != 1 or "coordinate correction failed" not in lines[0]:
+                problems.append("expected one stderr line naming the failure, got {}".format(lines))
+        except Exception as problem:  # noqa: BLE001 - an escaping exception is the failure under test
+            problems.append("raised {!r}".format(problem))
+        finally:
+            sidecar.rdkit_canonical_smiles = original_check
+        if not problems:  # without the fault the same wrapper corrects again
+            faulty[0] = False
+            try:
+                result, lines = run(wrapper)
+                if tuple(result) == tuple(plain) or lines:
+                    problems.append("the wrapper did not correct the next drawing")
+            except Exception as problem:  # noqa: BLE001
+                problems.append("next call raised {!r}".format(problem))
+        failures += 1 if problems else 0
+        report("{}  correction failure: {}{}".format("FAIL" if problems else "PASS", name,
+                                                     ": " + "; ".join(problems) if problems else ""))
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--molscribe-src", required=True, help="MolScribe source tree (holds molscribe/chemistry.py)")
@@ -1036,6 +1164,8 @@ def main():
         failures += run_layout_sweep(chemistry, print, molscribe_sidecar)
         failures += run_condensed_refusals(chemistry, print, molscribe_sidecar)
         failures += run_macbook_cases(chemistry, print, molscribe_sidecar)
+        failures += run_image_shape_cases(chemistry, print, molscribe_sidecar)
+        failures += run_correction_failure_cases(chemistry, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))
         return 1

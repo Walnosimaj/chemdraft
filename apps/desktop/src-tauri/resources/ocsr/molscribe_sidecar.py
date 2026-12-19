@@ -1247,13 +1247,18 @@ def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=No
         corrected = correction(coords, symbols, edges, image) if plain_raw[-1] else None
         if corrected is not None:
             points, factor, spread_before, spread_after = corrected
-            raw, finished, finished_problem, corrected_marks, expanded = attempt(points, symbols, edges, image, debug)
-            refused = why_not(raw, finished, finished_problem, expanded, plain_raw, plain)
-            if refused is None:
-                chosen, problem, marks = finished, None, corrected_marks
+            try:
+                raw, finished, finished_problem, corrected_marks, expanded = attempt(
+                    points, symbols, edges, image, debug)
+                refused = why_not(raw, finished, finished_problem, expanded, plain_raw, plain)
+            except Exception as failure:  # noqa: BLE001 - the plain reading is already valid: keep it
+                log("coordinate correction failed, plain reading kept: {!r}".format(failure))
             else:
-                log("coordinate correction (y x {:.3f}, bond length spread {:.3f} -> {:.3f}) not used: {}".format(
-                    factor, spread_before, spread_after, refused))
+                if refused is None:
+                    chosen, problem, marks = finished, None, corrected_marks
+                else:
+                    log("coordinate correction (y x {:.3f}, bond length spread {:.3f} -> {:.3f}) not used: "
+                        "{}".format(factor, spread_before, spread_after, refused))
         if problem is not None:
             log("abbreviation expansion: no molfile agrees with the expanded reading {!r} ({}); the reading "
                 "is counted as invalid".format(plain_raw[0], problem))
