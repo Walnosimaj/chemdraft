@@ -9481,6 +9481,28 @@ export function applyChargeToolAtNativeAtom(
     );
   }
 
+  // An atom whose charge is its OWN (drawn or imported: a typed "N+", a group label "Ar" with a
+  // charge, a charged element) shows that charge in its label and carries no charge mark. For the +
+  // and - key and the charge-tool click, a press of EITHER sign on such an atom moves that own
+  // charge by the pressed amount within the ±9 limit and adds no mark, so + and - undo each other
+  // (- on +1 gives 0 and + then gives +1 again; + on +1 gives +2). Palette drops of a charge mark
+  // and the radical-ion variants are not covered: they still add a mark over an own charge, by
+  // design. An atom with no own charge and no marks, or one that already carries a mark, is
+  // handled by the mark paths above and below, unchanged.
+  const ownChargePlan = nativeOwnChargePressPlan(page, molecule, target.atomId, normalized);
+  if (ownChargePlan) {
+    if (ownChargePlan.refusal) {
+      return document;
+    }
+    const atoms = molecule.atoms.map((candidate) =>
+      candidate.id === target.atomId ? { ...candidate, formalCharge: ownChargePlan.next } : candidate);
+    return applyPatch(
+      document,
+      { op: "updateObject", objectId: molecule.id, changes: refreshNativeSingleBondGraph(molecule, atoms, molecule.bonds) },
+      { now: phase4Timestamp }
+    );
+  }
+
   const placement = normalized.kind === "lone-pair"
     ? lonePairPlacementPlanForAtom(molecule, target.atomId, page.objects, page.width, page.height, directionRadians)
     : undefined;
@@ -9496,6 +9518,66 @@ export function applyChargeToolAtNativeAtom(
         explicit: molecule.rotation !== 0
       }, placement?.rotation)
     : document;
+}
+
+/**
+ * What a + or - key / charge-tool click does to an atom whose charge is its own (nonzero formal
+ * charge, no mark share, no owned mark): the own charge moves by the pressed amount. Undefined for
+ * every other press (radical-ion variants, lone pairs and radical dots, a neutral atom, an atom
+ * with a mark). A refusal carries the message naming what actually stopped the press:
+ * - the result would pass the ±9 limit (`nativeChargeMarkMaxMagnitude`);
+ * - the atom is the typed acylium ion "Ac+" (`labelAsGroup`): at any other charge the label editor
+ *   reads "Ac" as actinium, a different species, so a press cannot move its charge (AGENTS.md §7).
+ */
+function nativeOwnChargePressPlan(
+  page: DocumentPage,
+  molecule: MoleculeObject,
+  atomId: string,
+  spec: NativeElectronMarkSpec
+): { next: number; refusal?: string } | undefined {
+  if (spec.kind !== "charge" || spec.radical) {
+    return undefined;
+  }
+  const atom = molecule.atoms.find((candidate) => candidate.id === atomId);
+  if (!atom || atom.formalCharge === 0 || (atom.markCharge ?? 0) !== 0 || atomOwnsChargeMark(page, molecule.id, atom.id)) {
+    return undefined;
+  }
+  const next = atom.formalCharge + spec.charge;
+  if (atom.labelAsGroup === true) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}${atom.formalCharge > 0 ? "+" : "-"}: ` +
+      "it is the acylium ion, and any other charge would read as actinium; retype the label instead" };
+  }
+  // A charge already past the limit (imported) may still move toward zero; only a press that goes further out is refused.
+  if (Math.abs(next) > nativeChargeMarkMaxMagnitude && Math.abs(next) > Math.abs(atom.formalCharge)) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}: it would go beyond ±${nativeChargeMarkMaxMagnitude}` };
+  }
+  return { next };
+}
+
+/**
+ * Why a charge press on an atom with its own charge was refused (`nativeOwnChargePressPlan`), as a
+ * message ready for the status line; undefined when the press is not refused on that ground.
+ */
+export function nativeOwnChargePressRefusal(
+  document: ChemDraftDocument,
+  spec: NativeElectronMarkSpec | NativeChargeValue,
+  target: NativeMoleculeDeleteTarget
+): string | undefined {
+  if (target.kind !== "atom") {
+    return undefined;
+  }
+  const page = firstPage(document);
+  const molecule = page.objects.find((object): object is MoleculeObject =>
+    object.id === target.objectId && object.type === "molecule" && isEditableNativeMoleculeGraph(object)
+  );
+  if (!molecule) {
+    return undefined;
+  }
+  const normalized = normalizeElectronMarkSpec(spec);
+  if (nativeChargeStackPlan(page, molecule, target.atomId, normalized)) {
+    return undefined;
+  }
+  return nativeOwnChargePressPlan(page, molecule, target.atomId, normalized)?.refusal;
 }
 
 /**
@@ -10969,9 +11051,9 @@ export function findNativeMoleculeDeleteHit(
 }
 
 /**
- * A terminal ammonium's sign drawn clear of its bond (H3N+ on a left end) can lie outside its atom's hit
- * circle. It is still that atom's label, so a point on it picks the atom, before any bond: the same box the
- * canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
+ * The sign of any charged atom label (H3N+, NH3+, O-, a ring N+ and the like), when drawn outside its atom's
+ * hit circle, has no atom circle under it. It is still that atom's label, so a point on it picks the atom,
+ * before any bond: the same box the canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
  * the pointer's to the atom itself, so a nearer part of another molecule still wins the cross-molecule sort.
  * The boxes are measured in the label font the canvas paints (`nativeMoleculeAsPainted`).
  */
@@ -11744,6 +11826,92 @@ export function applyNativeAtomWarningSuppression(
     { op: "updateObject", objectId: molecule.id, changes: nextMolecule },
     { now: phase4Timestamp }
   );
+}
+
+/** The command that clears an atom's isotope; the relabel refusal names its menu path. */
+export const clearIsotopeCommandId = "atom.clearIsotope";
+
+interface SelectedIsotopeAtom { objectId: string; atom: MoleculeAtom }
+
+/**
+ * The atoms Clear Isotope acts on, with an isotope each. A molecule with atoms selected in it
+ * (`fragments`: its selected atom parts) contributes only those atoms; a molecule selected as a
+ * whole object contributes all of its atoms. A selection with no isotope atom yields none.
+ */
+function selectedIsotopeAtoms(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[]
+): SelectedIsotopeAtom[] {
+  const selectedObjectIds = new Set(document.selection.objectIds);
+  return document.pages.flatMap(page => page.objects.flatMap(object => {
+    if (object.type !== "molecule" || !isEditableNativeMoleculeGraph(object)) return [];
+    const parts = fragments.filter(fragment => fragment.objectId === object.id);
+    if (parts.length === 0 && !selectedObjectIds.has(object.id)) return [];
+    const partAtomIds = new Set(parts.flatMap(fragment => fragment.atomIds));
+    return object.atoms
+      .filter(atom => atom.isotope !== undefined && (parts.length === 0 || partAtomIds.has(atom.id)))
+      .map(atom => ({ objectId: object.id, atom }));
+  }));
+}
+
+/** Why Clear Isotope cannot run on the current selection; undefined when it can. */
+export function clearSelectedAtomIsotopesDisabledReason(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string | undefined {
+  return selectedIsotopeAtoms(document, fragments).length > 0 ? undefined : "Select an atom with an isotope";
+}
+
+/** What Clear Isotope did, for the status line: "Cleared isotope 141 from Pr". */
+export function clearSelectedAtomIsotopesStatus(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string {
+  const atoms = selectedIsotopeAtoms(document, fragments).map(entry => entry.atom);
+  if (atoms.length === 0) return clearSelectedAtomIsotopesDisabledReason(document, fragments)!;
+  if (atoms.length === 1) return `Cleared isotope ${atoms[0]!.isotope} from ${atoms[0]!.element}`;
+  return `Cleared isotopes from ${atoms.length} atoms`;
+}
+
+/**
+ * Removes the isotope from every selected atom that has one, in one patch set (one undo step), and
+ * changes nothing else: the graph refresh re-derives only what the isotope feeds (labels, formula,
+ * masses, SMILES). The label is drawn from element + isotope, so no label text is stored to edit.
+ * Returns the same document when nothing would change.
+ */
+export function clearSelectedAtomIsotopes(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): ChemDraftDocument {
+  const clearedByObject = new Map<string, Set<string>>();
+  for (const { objectId, atom } of selectedIsotopeAtoms(document, fragments)) {
+    const ids = clearedByObject.get(objectId) ?? new Set<string>();
+    ids.add(atom.id);
+    clearedByObject.set(objectId, ids);
+  }
+  if (clearedByObject.size === 0) return document;
+  const patches = document.pages.flatMap(page => page.objects.flatMap(object => {
+    const ids = clearedByObject.get(object.id);
+    if (object.type !== "molecule" || !ids) return [];
+    const atoms = object.atoms.map(atom => {
+      if (!ids.has(atom.id)) return atom;
+      const { isotope: _isotope, ...rest } = atom;
+      return rest;
+    });
+    // Compare against the molecule with the isotopes already removed: the refresh treats any
+    // isotope difference as a chemistry edit and drops the atom's imported hydrogenCount, but
+    // clearing an isotope must keep every stated hydrogen count (and an aromatic [15nH] position).
+    const refreshed = refreshNativeSingleBondGraph({ ...object, atoms }, atoms, object.bonds);
+    const updates = [{ op: "updateObject" as const, objectId: object.id, changes: refreshed }];
+    // The patch layer diffs an update against the STORED atoms, which still carry the isotope, so
+    // it drops the count of every cleared atom again. Put those counts back in the same patch set
+    // (still one undo step): the atoms are unchanged but for the isotope, so the count stays true.
+    if (refreshed.atoms.some(atom => ids.has(atom.id) && atom.hydrogenCount !== undefined)) {
+      updates.push({ op: "updateObject" as const, objectId: object.id, changes: { atoms: refreshed.atoms } as typeof refreshed });
+    }
+    return updates;
+  }));
+  return applyPatches(document, patches, { now: phase4Timestamp });
 }
 
 export function applyNativeAtomLabelClearTarget(
@@ -25565,7 +25733,7 @@ function atomLabelIsotopeRefusal(
     bonded, typed: literal, labelAsGroup: literal && nativeTypedLabelIsAcylium(label, ownCharge)
   });
   if (reading.kind === "element" || reading.kind === "heavy-hydrogen") return undefined;
-  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; clear the isotope first to relabel`;
+  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; use Structure > Clear Isotope first to relabel`;
 }
 
 function nativeAtomWithElement(

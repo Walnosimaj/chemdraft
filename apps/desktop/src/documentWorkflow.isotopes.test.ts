@@ -78,7 +78,7 @@ describe.each([false, true])("isotope relabelling (typed=%s)", (literal) => {
     expect(unchanged.chemistry?.isotopeLabels).toEqual(["13C"]);
     const refusal = commitNativeAtomLabelTarget(inserted, target, "CH3", { literal });
     expect(refusal.document).toBe(inserted);
-    expect(refusal.refusal).toBe("Cannot relabel 13C as CH3: the label cannot keep isotope 13; clear the isotope first to relabel");
+    expect(refusal.refusal).toBe("Cannot relabel 13C as CH3: the label cannot keep isotope 13; use Structure > Clear Isotope first to relabel");
   });
 });
 

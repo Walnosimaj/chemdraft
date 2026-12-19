@@ -25,7 +25,10 @@ const mechanismLabels = new Set(["SN1", "SN2", "SNi", "SNAr", "SN1'", "SN2'", "E
  * and the two are spelled identically: in "Ca2+" the 2 is the charge, in "NH4+" the 4 is a count.
  * Two or more digits always split (the last is the magnitude, as in "SO42-"); a single digit is
  * read as the magnitude only when the body is one element symbol, which is what separates the
- * metal cations from the polyatomic ions.
+ * metal cations from the polyatomic ions. A single digit straight after a closing square bracket
+ * is also the magnitude: "[Fe(CN)6]3-" and "[Cu(NH3)4]2+" are complex ions, whose charge is written
+ * after the bracket. (A count after a bracket stays a count whenever no sign ends the text.) The
+ * glyph typed for the sign is kept as typed.
  */
 function formulaChargeStart(text: string): number {
   const match = /(\d*)([+\-±−])$/.exec(text);
@@ -44,6 +47,9 @@ function formulaChargeStart(text: string): number {
     return signIndex;
   }
   if (digits.length >= 2) {
+    return signIndex - 1;
+  }
+  if (body.endsWith("]")) {
     return signIndex - 1;
   }
   return singleElementPattern.test(body) ? signIndex - 1 : signIndex;

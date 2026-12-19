@@ -1081,7 +1081,8 @@ const BASE_IDS: readonly string[] = [
   "page.setSizeCustom",
   "view.customizeToolbars",
   "view.customizeMainToolbar",
-  "view.toggleOpenWarnings"
+  "view.toggleOpenWarnings",
+  "atom.clearIsotope"
 ];
 
 interface Insertion { after: string; ids: string[] }

@@ -304,7 +304,7 @@ describe("unchanged Ketcher save of a marked molecule is refused and keeps charg
     }).toEqual({ formalCharge: 0, markCharge: 0, markRadicals: 1, marks: 1 });
   });
 
-  it("(e) N with a plain +1 and a + mark on top stays 2+, one + of it from the one mark", () => {
+  it("(e) N with a plain +1 pressed + becomes an own +2 with no mark, and survives the save", () => {
     const { document: plain, nitrogenId } = methylamine();
     const molecule = moleculeOf(plain);
     const atoms = molecule.atoms.map(atom => atom.id === nitrogenId ? { ...atom, formalCharge: 1 } : atom);
@@ -315,6 +315,34 @@ describe("unchanged Ketcher save of a marked molecule is refused and keeps charg
         chemistry: nativeSingleBondGraphMetadata(atoms, molecule.bonds)
       } }));
     const charged = chargedByTool(intrinsic, nitrogenId, [1]);
+    // presses on an own-charge atom edit the own charge so that + and - undo each other
+    expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 0, marks: 0 });
+
+    const { v3000, refusal, committed } = unchangedKetcherSave(charged);
+    expect(refusal).toBeUndefined();
+    expect(nitrogenLine(v3000)).toContain("CHG=2");
+    expect(chargeState(committed, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 0, marks: 0 });
+  });
+
+  it("(e2) N with an own +1 and a same-sign + mark on top is refused on an unchanged save and stays 2+, one + of it from the mark", () => {
+    const { document: plain, nitrogenId } = methylamine();
+    const molecule = moleculeOf(plain);
+    const atoms = molecule.atoms.map(atom => atom.id === nitrogenId ? { ...atom, formalCharge: 1 } : atom);
+    const intrinsic = normalizeCommittedDocument(applyPatch(plain, { op: "updateObject", objectId,
+      changes: {
+        atoms,
+        structure: nativeSingleBondGraphSmiles(atoms, molecule.bonds),
+        chemistry: nativeSingleBondGraphMetadata(atoms, molecule.bonds)
+      } }));
+    // A + press on an own +1 now edits that charge, so it cannot build this state; it is still
+    // reachable by a palette drop or a file. Add the +1 mark the tool draws on a plain N.
+    const mark = marksOf(chargedByTool(plain, nitrogenId, [1]))[0]!;
+    expect(mark).toMatchObject({ markKind: "charge", charge: 1, anchor: { kind: "atom", atomId: nitrogenId } });
+    const charged = normalizeCommittedDocument(applyPatch(intrinsic,
+      { op: "addObject", pageId: intrinsic.pages[0].id, object: mark }));
+    // Precondition: own +1, exactly one + mark, total 2.
+    expect(nitrogenOf(intrinsic, nitrogenId).formalCharge).toBe(1);
+    expect(marksOf(charged)).toHaveLength(1);
     expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 2, markCharge: 1, marks: 1 });
 
     const { v3000, refusal, committed } = unchangedKetcherSave(charged);
@@ -544,7 +572,18 @@ describe("an unchanged charge under a mark is still refused (1.2.2)", () => {
         structure: nativeSingleBondGraphSmiles(atoms, molecule.bonds),
         chemistry: nativeSingleBondGraphMetadata(atoms, molecule.bonds)
       } }));
-    const charged = chargedByTool(intrinsic, nitrogenId, [1]);
+    // Build "own -1 plus a +1 mark" directly. A + press on an atom with its own -1 now edits that
+    // charge to 0 instead of drawing a cancelling mark, so the press cannot build this state; it is
+    // still reachable by dropping a charge mark on the atom or from a file. The +1 mark is the one
+    // the tool draws on a plain N, added to the intrinsic -1 document as an atom-anchored object.
+    const mark = marksOf(chargedByTool(plain, nitrogenId, [1]))[0]!;
+    expect(mark).toMatchObject({ markKind: "charge", charge: 1, anchor: { kind: "atom", atomId: nitrogenId } });
+    const charged = normalizeCommittedDocument(applyPatch(intrinsic,
+      { op: "addObject", pageId: intrinsic.pages[0].id, object: mark }));
+    // Precondition: own charge -1 (total 0 = -1 + the mark's +1), exactly one + mark, nothing else.
+    expect(nitrogenOf(intrinsic, nitrogenId).formalCharge).toBe(-1);
+    expect(marksOf(charged)).toHaveLength(1);
+    expect(marksOf(charged)[0]).toMatchObject({ markKind: "charge", charge: 1, anchor: { kind: "atom", atomId: nitrogenId } });
     expect(chargeState(charged, nitrogenId)).toEqual({ formalCharge: 0, markCharge: 1, marks: 1 });
 
     const { v3000, refusal, committed } = editedKetcherSave(charged, molfile => molfile);

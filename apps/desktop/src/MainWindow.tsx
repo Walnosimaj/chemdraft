@@ -707,6 +707,11 @@ import {
   nativeBondOrderTargetRefusal,
   nativeChargeMarkMaxMagnitude,
   nativeChargeStackRefusal,
+  nativeOwnChargePressRefusal,
+  clearIsotopeCommandId,
+  clearSelectedAtomIsotopes,
+  clearSelectedAtomIsotopesDisabledReason,
+  clearSelectedAtomIsotopesStatus,
   stereoPerceptionMolfile,
   specifiedDoubleBondIdsForFlatten,
   nativeElementFromKeyboardKey,
@@ -5805,8 +5810,18 @@ export function MainWindow({
     // Otherwise the workflow selects the mark it placed, bumped or converted; the selection policy
     // decides whether that replaces the selection or joins a whole-selected owner molecule (a mark
     // follows its atom).
-    const placedMarkIds = removedMark ? [] : placedDocument.selection.objectIds.filter(id =>
-      findDocumentObject(placedDocument, id)?.type === "electron-mark");
+    // Only a mark the press put there counts: a new one, or one whose charge, kind or radical the
+    // press bumped or converted. A mark that was already selected and is unchanged (Select All, then a
+    // press on an atom's own charge, which keeps the selection) is not a placement.
+    const marksBeforePress = new Map(currentDocument.pages.flatMap(candidate => candidate.objects)
+      .filter((object): object is ElectronMarkObject => object.type === "electron-mark").map(object => [object.id, object]));
+    const placedMarkIds = removedMark ? [] : placedDocument.selection.objectIds.filter(id => {
+      const mark = findDocumentObject(placedDocument, id);
+      if (mark?.type !== "electron-mark") return false;
+      const before = marksBeforePress.get(id);
+      return !before || before.markKind !== mark.markKind || before.charge !== mark.charge ||
+        before.radical !== mark.radical || before.chargeStyle !== mark.chargeStyle;
+    });
     const placedSelection = placedDocument !== currentDocument && placedMarkIds.length > 0
       ? fromSelectionItems(selectionAfterElectronMarkPlacement(
           toSelectionItemsMulti(currentDocument.selection.objectIds, selectedNativeMoleculePartsRef.current),
@@ -5822,11 +5837,12 @@ export function MainWindow({
       // what stopped the press — the ±9 representation cap — instead
       // of claiming the charge could not be placed.
       const refusal = nativeChargeStackRefusal(currentDocument, markSpec, target);
-      setStatus(refusal === "cap"
+      // A press on an atom's own charge that was refused names its own reason (the ±9 limit, the acylium ion).
+      setStatus(nativeOwnChargePressRefusal(currentDocument, markSpec, target) ?? (refusal === "cap"
         ? `Charge is already at the ±${nativeChargeMarkMaxMagnitude} limit`
         : markSpec.kind === "lone-pair"
           ? "Cannot place a lone pair on this atom: there is no room inside the page."
-          : `Cannot place ${noun} on hovered atom`);
+          : `Cannot place ${noun} on hovered atom`));
       return;
     }
 
@@ -5846,6 +5862,15 @@ export function MainWindow({
       const removedCharge = typeof removedMark.charge === "number" ? removedMark.charge : markSpec.kind === "charge" ? -markSpec.charge : 1;
       setStatus(`Removed ${electronMarkSpecStatusNoun({ kind: "charge", charge: removedCharge > 0 ? 1 : -1,
         radical: removedMark.radical, chargeStyle: removedMark.chargeStyle }, removedCharge)} from hovered atom`);
+      return;
+    }
+    // A press that moved the atom's own charge placed no mark: say what the charge is now.
+    const ownChargeBefore = findDocumentObject(currentDocument, target.objectId);
+    const ownChargeAfter = findDocumentObject(nextDocument, target.objectId);
+    const chargeBefore = ownChargeBefore?.type === "molecule" ? ownChargeBefore.atoms.find(candidate => candidate.id === target.atomId)?.formalCharge : undefined;
+    const chargeAfter = ownChargeAfter?.type === "molecule" ? ownChargeAfter.atoms.find(candidate => candidate.id === target.atomId)?.formalCharge : undefined;
+    if (placedMarkIds.length === 0 && chargeBefore !== undefined && chargeAfter !== undefined && chargeBefore !== chargeAfter) {
+      setStatus(`Charge set to ${chargeAfter > 0 ? "+" : ""}${chargeAfter}`);
       return;
     }
     // Both placement paths select the mark they placed/bumped, so the committed document names
@@ -14245,6 +14270,29 @@ export function MainWindow({
       openWarningsRef,
       setStatus,
       setOpenWarningsListOpen
+    });
+
+    // Structure > Clear Isotope: the same registry command the menu and the relabel refusal name.
+    const isotopeFragments = nativeMoleculeFragmentSelections(selectedNativeMoleculeParts);
+    const clearIsotopeDisabledReason = clearSelectedAtomIsotopesDisabledReason(document, isotopeFragments);
+    register({
+      id: clearIsotopeCommandId,
+      title: "Clear Isotope",
+      icon: "atom",
+      source: "core",
+      enabled: clearIsotopeDisabledReason === undefined,
+      disabledReason: clearIsotopeDisabledReason
+    }, () => {
+      const current = documentRef.current;
+      const fragments = nativeMoleculeFragmentSelections(selectedNativeMoleculePartsRef.current);
+      const disabledReason = clearSelectedAtomIsotopesDisabledReason(current, fragments);
+      if (disabledReason) { setStatus(disabledReason); return; }
+      const cleared = clearSelectedAtomIsotopes(current, fragments);
+      // A refused commit has already set its own status: keep it rather than claim the isotope went.
+      if (!commitDocumentChange(cleared, "Clear Isotope", false, undefined,
+        chemistryEditOf(current.pages.flatMap(page => page.objects).filter(object => object.type === "molecule" &&
+          findDocumentObject(cleared, object.id) !== object).map(object => object.id), "clear an isotope"))) return;
+      setStatus(clearSelectedAtomIsotopesStatus(current, fragments));
     });
 
     return bindings;
@@ -24740,6 +24788,7 @@ export function MainWindow({
         structureSearchEnabled,
         hasSearchableStructure,
         canConvertTextToAtomLabel: quickActions.find((action) => action.id === convertTextToAtomLabelCommandId)?.enabled === true,
+        canClearIsotope: clearSelectedAtomIsotopesDisabledReason(document, nativeMoleculeFragmentSelections(selectedNativeMoleculeParts)) === undefined,
         toolbars: getToolbarsMenuModel(visibleToolsetIds, toolsetRegistry),
         pluginMenuItems: [...bracketMenuItems, ...pluginRuntime.pluginMenuItems],
         availablePluginUpdateCount,
@@ -24752,6 +24801,8 @@ export function MainWindow({
       crosshairsVisible,
       canUndo,
       canRedo,
+      document,
+      selectedNativeMoleculeParts,
       document.selection.objectIds.length,
       quickActions,
       shortcutOverrides,
