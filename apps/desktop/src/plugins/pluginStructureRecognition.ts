@@ -10,7 +10,7 @@ import type { HostRecognitionOutcome } from "@chemdraft/plugin-host";
 import { createNativeMolfileMolecule } from "../documentWorkflow";
 import { hostRecognitionConfidenceTier, recognitionAgreementWarning } from "./recognitionAgreement";
 import { loadRdkitWithAppLoader } from "./rdkitAppLoader";
-import type { StructureRecognitionOutcome } from "./structureRecognitionEngine";
+import type { StructureRecognitionEngineWarning, StructureRecognitionOutcome } from "./structureRecognitionEngine";
 
 export type RecognitionStructureValidator = (input: {
   format: "molfile-v2000" | "molfile-v3000";
@@ -134,6 +134,9 @@ export async function preparePluginStructureRecognition(
   // on wrong answers as on right ones.
   const agreementWarning = recognitionAgreementWarning(outcome.agreement);
   const agreementWarnings: RecognitionWarning[] = agreementWarning ? [agreementWarning] : [];
+  // What the engine itself could not keep in the returned reading (a stereo mark dropped while an
+  // abbreviation was expanded) comes next: chemistry is never changed quietly (AGENTS.md §7, §4.5).
+  const engineWarnings = recognitionEngineWarnings(outcome.warnings);
   // MolScribe may omit a per-atom or per-bond score. A missing score is not a low one, and the SDK
   // schema accepts only real scores, so the points are left out and the reviewer is told (AGENTS.md §8).
   const atomConfidence = confidencePoints(outcome.atoms.map((atom) => [String(atom.index), atom.confidence]));
@@ -154,6 +157,7 @@ export async function preparePluginStructureRecognition(
       : [];
   const validationWarnings: RecognitionWarning[] = [
     ...agreementWarnings,
+    ...engineWarnings,
     ...confidenceWarnings,
     ...validation.warnings.map((warning) => ({
       code: `validation.${warning.code}`,
@@ -183,6 +187,36 @@ export async function preparePluginStructureRecognition(
     },
     hostReview: { confidenceTier: hostRecognitionConfidenceTier(outcome.confidence, outcome.agreement) }
   };
+}
+
+/** The engine code each warning is shown under; any other code is kept under `recognition.`. Each kind
+ * of dropped stereo mark keeps its own code: the plugin host shows one warning per code, so a shared
+ * code would hide the second kind when both were dropped. */
+const ENGINE_WARNING_CODES: Readonly<Record<string, string>> = {
+  ez_dropped_at_abbreviation: "recognition.stereo_dropped.ez",
+  atom_stereo_dropped_at_abbreviation: "recognition.stereo_dropped.atom"
+};
+
+const UNREADABLE_ENGINE_WARNING: RecognitionWarning = {
+  code: "recognition.unreadable_warning",
+  message: "The recognition engine sent a warning that could not be read; check the structure."
+};
+
+/** The engine's warnings as review warnings, in the engine's order, without repeats. The native host
+ * has already validated them; an entry that still lacks a code or message is shown as unreadable
+ * rather than dropped, since it may be the only sign that a stereo mark was lost. */
+export function recognitionEngineWarnings(
+  warnings: readonly StructureRecognitionEngineWarning[] | undefined
+): RecognitionWarning[] {
+  const mapped: RecognitionWarning[] = [];
+  for (const warning of warnings ?? []) {
+    const code = typeof warning?.code === "string" ? warning.code.trim() : "";
+    const message = typeof warning?.message === "string" ? warning.message.trim() : "";
+    const entry: RecognitionWarning =
+      code && message ? { code: ENGINE_WARNING_CODES[code] ?? `recognition.${code}`, message } : UNREADABLE_ENGINE_WARNING;
+    if (!mapped.some((seen) => seen.code === entry.code && seen.message === entry.message)) mapped.push(entry);
+  }
+  return mapped;
 }
 
 function confidencePoints(entries: readonly (readonly [string, number | null])[]): {
