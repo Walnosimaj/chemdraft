@@ -41,7 +41,28 @@ import {
 
 import { compositionFromRdkitJson, elementSymbol, rdkitHasIndeterminateBonds, type DerivedComposition, type RdkitJson } from "./composition";
 import { ensureRdkit, type RdkitJsMol, type RdkitMinimalModule } from "./conformer";
-import { RdkitStructureTooLargeError, rdkitEngineInstanceKey, throwIfRdkitEngineError } from "./engineGuard";
+import {
+  RdkitCallStackExceededError,
+  RdkitEngineRestartingError,
+  RdkitEngineRetiredError,
+  RdkitStructureTooLargeError,
+  rdkitEngineInstanceKey,
+  rdkitStackOverflowCall,
+  throwIfRdkitEngineError,
+  type RdkitEngineFailureError
+} from "./engineGuard";
+import {
+  RDKIT_STACK_OVERFLOW_ENGINE_WAITS,
+  RDKIT_STACK_OVERFLOW_MAX_SKIPPED_CALLS,
+  RdkitAnalysisCancelledError,
+  RdkitStackOverflowRefusedError,
+  StackOverflowSkipPlan,
+  learnStackOverflowCeiling,
+  readStackOverflowMemo,
+  stackOverflowMemoKey,
+  withSkippedRdkitCalls,
+  writeStackOverflowMemo
+} from "./engineCallSkips";
 import {
   deriveInterpretation,
   describeInterpretation,
@@ -172,6 +193,20 @@ export interface AnalyzeStructureRequest {
   maxHeavyAtoms?: number;
   /** Omit the optional ionization depiction for callers running on a UI thread. Defaults to true. */
   includeDepiction?: boolean;
+  /**
+   * Recover from a stack overflow in one engine call (engineCallSkips.ts): run again on the replacement
+   * engine with that call skipped, declining only the methods that need it as too large for this
+   * computer. Off by default; the Molecular Inspector's analysis worker turns it on, where WebKit's
+   * smaller worker stack makes InChI and SMILES overflow on big structures. Every other caller
+   * (validation, the CLI) keeps the plain failure.
+   */
+  recoverFromStackOverflow?: boolean;
+  /**
+   * With `recoverFromStackOverflow`: asked before each further pass of the recovery (a rerun after an
+   * overflow, or after waiting for the engine). True stops the run with `RdkitAnalysisCancelledError`,
+   * so a superseded request spends no more engine replacements. A pass already running is not stopped.
+   */
+  isCancelled?: () => boolean;
 }
 
 const DEFAULT_FALLBACK_INTERPRETATIONS: readonly DerivedInterpretationId[] = [
@@ -696,10 +731,93 @@ export async function analyzeStructure(request: AnalyzeStructureRequest): Promis
  * a second one.
  */
 export async function analyzeStructureDetailed(request: AnalyzeStructureRequest): Promise<DetailedAnalysis> {
+  return request.recoverFromStackOverflow
+    ? analyzeRecoveringFromStackOverflow(request)
+    : analyzeStructureRun(request);
+}
+
+/**
+ * The run, retried on the replacement engine with each engine call that overflowed the JavaScript
+ * stack skipped (engineCallSkips.ts).
+ *
+ * The retry lives here, around the whole run, rather than in the engine guard or the worker: the guard
+ * must keep retiring an instance whose call was abandoned midway (its state cannot be trusted), and
+ * only the run knows which results need which call. Skipping a call makes each method that needs it
+ * throw a size refusal, which the method loop already turns into an `unsupported` decline.
+ *
+ * The engine's replacement budget (five a minute, then a pause that refuses even benzene) is protected
+ * three ways. One request recovers from at most `RDKIT_STACK_OVERFLOW_MAX_SKIPPED_CALLS` overflows, so
+ * its worst case is four replacements (three recovered, a fourth that ends the recovery), one short of
+ * the pause. Each overflow on a structure of at least `RDKIT_STACK_OVERFLOW_CEILING_FLOOR` heavy atoms
+ * teaches a size ceiling for its call, with a 10% margin below the structure, so a later structure at
+ * least that large (an edit of the same sheet, a few atoms deleted, a longer chain) skips the call up
+ * front at no cost. And the exact-input memo makes a structure that could not recover refused without
+ * entering the engine again, with a sentence that does not claim the engine restarted on that attempt. A request that is cancelled stops
+ * before its next pass. Nothing here touches the pause itself, which still guards real crashes.
+ */
+async function analyzeRecoveringFromStackOverflow(request: AnalyzeStructureRequest): Promise<DetailedAnalysis> {
+  const key = stackOverflowMemoKey(request.format, request.value);
+  const remembered = readStackOverflowMemo(key);
+  if (remembered?.refused) throw new RdkitStackOverflowRefusedError();
+  const plan = new StackOverflowSkipPlan(remembered?.skipped);
+  /** Overflows in THIS request: each one cost a replacement. */
+  let overflows = 0;
+  /** The first overflow of this request, whose sentence (the engine was restarted) is true for it. */
+  let firstFailure: RdkitEngineFailureError | undefined;
+  let engineWaits = 0;
+  const beforeNextPass = (): void => {
+    if (request.isCancelled?.()) throw new RdkitAnalysisCancelledError();
+  };
+  for (;;) {
+    try {
+      return await analyzeStructureRun(request, plan);
+    } catch (error) {
+      if (error instanceof RdkitCallStackExceededError) {
+        // A skipped call the run cannot do without (the parse, the composition, the descriptors): no
+        // report without it. Remembered, so this input never enters the engine again.
+        writeStackOverflowMemo(key, { skipped: [...plan.skipped], refused: true });
+        throw firstFailure ?? new RdkitStackOverflowRefusedError();
+      }
+      if ((error instanceof RdkitEngineRetiredError || error instanceof RdkitEngineRestartingError) &&
+          engineWaits < RDKIT_STACK_OVERFLOW_ENGINE_WAITS) {
+        // Another request's failure retired the instance under this run (the worker interleaves
+        // requests at their awaits). Wait for the replacement and run again; a paused engine rejects
+        // in `ensureRdkit()` with its own error, which is never waited out.
+        engineWaits += 1;
+        beforeNextPass();
+        await ensureRdkit();
+        beforeNextPass();
+        continue;
+      }
+      const call = rdkitStackOverflowCall(error);
+      if (call === undefined) throw error; // a trap, an exception, a pause, an ordinary error: unchanged
+      const failure = error as RdkitEngineFailureError;
+      firstFailure ??= failure;
+      overflows += 1;
+      if (plan.heavyAtoms !== undefined) learnStackOverflowCeiling(call, plan.heavyAtoms);
+      if (plan.skipped.has(call) || overflows > RDKIT_STACK_OVERFLOW_MAX_SKIPPED_CALLS) {
+        writeStackOverflowMemo(key, { skipped: [...plan.skipped], refused: true });
+        throw failure;
+      }
+      plan.skipped.add(call);
+      writeStackOverflowMemo(key, { skipped: [...plan.skipped], refused: false });
+      // What was learned is kept even when the request was superseded: the next one benefits.
+      beforeNextPass();
+      // The next pass waits for the replacement instance in `ensureRdkit()`; a paused engine rejects
+      // there with its own error.
+    }
+  }
+}
+
+async function analyzeStructureRun(request: AnalyzeStructureRequest, skips?: StackOverflowSkipPlan): Promise<DetailedAnalysis> {
   const interpretation = sourceInterpretation(request.format, request.value);
   const module = (await ensureRdkit()) as AnalysisModule;
   const engineVersion = typeof module.version === "function" ? module.version() : PINNED_RDKIT_VERSION;
+  // Probes and ion masses (small fixed molecules, cached per instance) read the engine directly; in a
+  // recovering run this structure's calls go through `engine`, where a call that overflowed on it (or
+  // on a structure no larger) is skipped.
   const capabilities = detectEngineCapabilities(module);
+  const engine = skips ? withSkippedRdkitCalls(module, skips) : module;
   const contracts = rdkitAnalysisContracts(engineVersion, capabilities);
   const registry = new MethodRegistry();
   for (const contract of contracts) registry.register(contract);
@@ -817,7 +935,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
     return finish("failed", [], [warning("structure.empty", "The structure input is empty.", "error")]);
   }
 
-  const mol = module.get_mol(request.value);
+  const mol = engine.get_mol(request.value);
   if (!mol) {
     return finish(
       "failed",
@@ -852,6 +970,9 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
     const composition = compositionFromRdkitJson(sourceJson);
     const heavyAtoms = composition.elements.reduce((count, element) =>
       count + (element.symbol === "H" ? 0 : element.count), 0);
+    // The size the recovery's learned ceilings compare against, measured before any call that has been
+    // seen to overflow (engineCallSkips.ts).
+    skips?.measured(heavyAtoms);
     if (request.maxHeavyAtoms !== undefined && heavyAtoms > request.maxHeavyAtoms) {
       // Refused before any descriptor runs. `unsupported` rather than `failed`: nothing went wrong,
       // the structure is outside what this call agreed to compute.
@@ -875,7 +996,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
     // Derivations that were needed and could not be built (as opposed to ones with nothing to change).
     const unavailableDerivations = new Set<DerivedInterpretationId>();
     const derive = (id: DerivedInterpretationId): DerivedContext | undefined =>
-      resolveDerivedContext(id, module, sourceContext, sourceJson, derivedInterpretations, descriptorDetails,
+      resolveDerivedContext(id, engine, sourceContext, sourceJson, derivedInterpretations, descriptorDetails,
         unavailableDerivations);
 
     const wanted = request.methodIds ? new Set(request.methodIds) : undefined;
@@ -941,14 +1062,18 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
       try {
         runOneMethod(contract);
       } catch (error) {
+        // A call refused for size (the measured chain limit, or a call skipped because it overflowed
+        // the stack on this structure before) is a decline with its plain sentence, not a method that
+        // went wrong.
+        if (error instanceof RdkitStructureTooLargeError) {
+          results.push(declineForSize({ contract, interpretation: primary.interpretation, composition: primary.composition }, error));
+          continue;
+        }
         // Except an engine failure: the instance behind every handle in this run was retired, so no
         // result of this run can be trusted. It rejects the whole analysis instead of becoming one
         // method's "failed".
         throwIfRdkitEngineError(error);
-        // A call refused for size is a decline with its plain sentence, not a method that went wrong.
-        results.push(error instanceof RdkitStructureTooLargeError
-          ? declineForSize({ contract, interpretation: primary.interpretation, composition: primary.composition }, error)
-          : failedMethod(contract, primary, error));
+        results.push(failedMethod(contract, primary, error));
       }
     }
 
@@ -966,7 +1091,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
       }
 
       if (JOBACK_METHOD_IDS.has(contract.id)) {
-        jobackFragmentation ??= fragmentationFor(primary, module);
+        jobackFragmentation ??= fragmentationFor(primary, engine);
         results.push(jobackResultFor(contract, primary, jobackFragmentation));
         return;
       }
@@ -981,7 +1106,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
       // in its own right rather than being silently absorbed by the canonicalization.
       const computeFor = (context: DerivedContext): AnalysisResult => {
         if (contract.id !== IONIZATION_SITES_METHOD_ID) {
-          return resultFor(contract, context, module, ionMasses);
+          return resultFor(contract, context, engine, ionMasses);
         }
         // An explicit override wins: a caller who asked to see a particular form gets that form,
         // canonicalization included. Silently substituting a different one would make the panel's
@@ -1002,7 +1127,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
             exceedsV2000(context.mol)
           );
         }
-        if (!canonical || canonical === context) return ionizationResultFor(contract, context, module, request.includeDepiction !== false);
+        if (!canonical || canonical === context) return ionizationResultFor(contract, context, engine, request.includeDepiction !== false);
         registry.assertRunnable(contract.id, canonical.interpretation);
         // The SUBMITTED structure is passed alongside the canonical one, and only for the unsupported
         // -basicity notice. Measured: `reference-protomer` strips the charge from a drawn `C=[OH+]` in
@@ -1011,7 +1136,7 @@ export async function analyzeStructureDetailed(request: AnalyzeStructureRequest)
         // derivations preserve atom order, which `siteDetection.real.test.ts` asserts over 12,062
         // molecules.
         return withProtomerNotice(
-          ionizationResultFor(contract, canonical, module, request.includeDepiction !== false, context),
+          ionizationResultFor(contract, canonical, engine, request.includeDepiction !== false, context),
           canonical.interpretation
         );
       };
@@ -1980,6 +2105,7 @@ function computeResult(
       try {
         inchi = mol.get_inchi();
       } catch (error) {
+        if (error instanceof RdkitStructureTooLargeError) return declineForSize(context, error, "inchi");
         throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchi", error instanceof Error ? error.message : String(error));
       }
@@ -2011,6 +2137,7 @@ function computeResult(
         const inchi = mol.get_inchi();
         key = inchi.startsWith("InChI=") ? module.get_inchikey_for_inchi(inchi) : "";
       } catch (error) {
+        if (error instanceof RdkitStructureTooLargeError) return declineForSize(context, error, "inchikey");
         throwIfRdkitEngineError(error);
         return failedIdentifier(context, "inchikey", error instanceof Error ? error.message : String(error));
       }
