@@ -21,6 +21,19 @@ export * from "./depictionWorkerClient";
 // a method contract (docs/plans/PLANS.md §9 Release 1). Replaces the fixture-backed placeholder that shipped ten
 // hardcoded SMILES with hand-entered masses — "a second implementation by another name" (§7).
 export * from "./analysis";
+// The analysis run's recovery from a stack overflow in one engine call (see engineCallSkips.ts).
+export {
+  RDKIT_STACK_OVERFLOW_CEILING_FLOOR,
+  RDKIT_STACK_OVERFLOW_CEILING_MARGIN,
+  RDKIT_STACK_OVERFLOW_ENGINE_WAITS,
+  RDKIT_STACK_OVERFLOW_MAX_CEILINGS,
+  RDKIT_STACK_OVERFLOW_MAX_SKIPPED_CALLS,
+  RDKIT_STACK_OVERFLOW_MEMO_SIZE,
+  RDKIT_STACK_OVERFLOW_REFUSED_MESSAGE,
+  RdkitAnalysisCancelledError,
+  RdkitStackOverflowRefusedError,
+  resetStackOverflowMemoForTesting
+} from "./engineCallSkips";
 export * from "./composition";
 // The isotope envelope (docs/plans/PLANS.md §9 Release 2). Lives here rather than in `isospec-adapter` because it
 // needs RDKit's composition and IsoSpec's distribution, so neither engine owns the method.
