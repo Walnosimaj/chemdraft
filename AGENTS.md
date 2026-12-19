@@ -5,7 +5,7 @@ core stays small, stable, testable, legally clean, and focused on drawing. This 
 agent and human contributor, on every branch. It is repo-wide: scope for one slice belongs in
 `docs/plans/PLANS.md`, never here.
 
-## 1. Both platforms, every change
+## 1. Every platform, every change
 
 **ChemDraft ships macOS Apple silicon, macOS Intel, Windows x64, and Linux x64 builds together, from the same commit, under one version number.**
 Every code change must work on all four. A change that works on only one build is not finished, and
@@ -42,11 +42,11 @@ Every code change must work on all four. A change that works on only one build i
 - **CI runs three hosts:** Linux (types, tests, web build), macOS (Rust fmt, clippy, tests), and
   Windows (types, tests, web build, Rust fmt, clippy, tests). All of them, Windows included, must pass
   to merge.
-- **Verify on both, or say which you did not.** When a change touches native code, windows, menus,
-  shortcuts, focus, the clipboard, file input/output, paths, the updater, or plugin install and
-  serving, check it on both platforms. If you can run only one, the report must name the other as
-  unverified and say exactly what needs checking there. Never report a platform as verified that you
-  did not run.
+- **Verify on each platform, or say which you did not.** When a change touches native code, windows,
+  menus, shortcuts, focus, the clipboard, file input/output, paths, the updater, or plugin install
+  and serving, check it on macOS, Windows and Linux. If you cannot run one of them, the report must
+  name each one you did not run as unverified and say exactly what needs checking there. Never
+  report a platform as verified that you did not run.
 - **Releases** are joint: the Apple-silicon DMG, Intel DMG, and the per-user and all-users Windows NSIS
   installers (the all-users one also as offline media carrying WebView2) are built from the same commit
   and version. The GitHub release body has `## macOS (Apple silicon)`, `## macOS (Intel)`, `## Windows`, and
@@ -451,7 +451,7 @@ Keep tasks narrow and never invent a dependency's capabilities. At closeout:
 - Launch the new build (§15) and run the gauntlet (§14).
 - Move a finished slice from `docs/plans/PLANS.md` to `docs/shipped/README.md`.
 - Report: **Summary**, **Files changed**, **Tests run**, **Results** (pass or fail, honestly),
-  **Platforms** (macOS and Windows each verified, or unverified with what remains to check),
+  **Platforms** (macOS, Windows and Linux each verified, or unverified with what remains to check),
   **Known limitations**, and **One recommended next task**.
 
 ## 17. Older section numbers
