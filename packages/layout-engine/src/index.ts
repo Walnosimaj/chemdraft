@@ -7993,7 +7993,7 @@ function atomLabelPlacementOffsetBound(object: MoleculeObject, drawingStyle: Nat
 }
 
 /**
- * The most cells of `moleculeBondGrid` one bond is registered in, or one lookup reads (8 by 8 cells of 3 em
+ * The most cells of `bondGrid` one bond is registered in, or one lookup reads (8 by 8 cells of 3 em
  * hold any bond under 21 em). A bond whose box covers more, or whose cells lie past 2^20 either way, is read by
  * every lookup instead; a lookup that would read more reads every bond. Either way each bond is still tested
  * against its box, so the bonds found are the same, and work stays linear in the bonds however far apart a
@@ -8004,14 +8004,18 @@ const MOLECULE_BOND_GRID_MAX_CELLS = 64;
 const MOLECULE_BOND_GRID_MAX_INDEX = 1048576;
 
 /**
- * The molecule's bonds by where they lie, in square cells `cell` wide, each bond in every cell its atoms' box
- * covers (within `MOLECULE_BOND_GRID_MAX_CELLS`, past which it is read by every lookup): a lookup of the bonds
- * whose box comes within `radius` of a point (a box test, so some may still pass wide of it), each once, in the
- * molecule's bond order, so the same bonds as a pass over every bond would find. Bonds with an atom missing or
- * nowhere finite are left out. Built once per molecule (`signBondIndex`).
+ * Bonds by where they lie, in square cells `cell` wide, each bond in every cell its atoms' box (at `atomById`)
+ * covers (within `MOLECULE_BOND_GRID_MAX_CELLS`, past which it is read by every lookup): a lookup of the indices,
+ * in `bonds`, of the bonds whose box comes within `radius` of a point (a box test, so some may still pass wide of
+ * it), each once, in ascending order, so the same bonds as a pass over every bond would find. Bonds with an atom
+ * missing or nowhere finite are left out. Built once per molecule (`signBondIndex`), or once per frame of the
+ * Spin 3D overlay (`atomLabelBondIndex`).
  */
-function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutPoint, radius: number) => CoreMoleculeBond[] {
-  const atomById = new Map(object.atoms.map((atom) => [atom.id, atom]));
+function bondGrid(
+  bonds: readonly CoreMoleculeBond[],
+  atomById: ReadonlyMap<string, Pick<MoleculeAtom, "x" | "y">>,
+  cell: number
+): (point: LayoutPoint, radius: number) => number[] {
   const cells = new Map<number, number[]>();
   // Exact for cell indices under 2^20 either way (`MOLECULE_BOND_GRID_MAX_INDEX`), far past any page.
   const key = (column: number, row: number) => (column + MOLECULE_BOND_GRID_MAX_INDEX) * 2097152 + (row + MOLECULE_BOND_GRID_MAX_INDEX);
@@ -8027,7 +8031,7 @@ function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutP
   // Every bond with a box, and those read by every lookup, each in bond order.
   const boxed: number[] = [];
   const wide: number[] = [];
-  object.bonds.forEach((bond, index) => {
+  bonds.forEach((bond, index) => {
     const from = atomById.get(bond.fromAtomId);
     const to = atomById.get(bond.toAtomId);
     const box = from && to ? {
@@ -8051,7 +8055,7 @@ function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutP
       }
     }
   });
-  const seen = new Uint32Array(object.bonds.length);
+  const seen = new Uint32Array(bonds.length);
   let stamp = 0;
   return (point, radius) => {
     stamp++;
@@ -8078,7 +8082,7 @@ function moleculeBondGrid(object: MoleculeObject, cell: number): (point: LayoutP
     } else {
       for (const index of boxed) take(index);
     }
-    return found.map((index) => object.bonds[index]!);
+    return found;
   };
 }
 
@@ -9347,22 +9351,24 @@ function planAtomLabelWithSignBonds(
   // them, where scanning every bond would cost a pass over the molecule per charged label.
   let bondDirections: AtomLabelBondDirection[] | undefined;
   if (atomLabelSignRelocationEnabled() && splitAtomLabelCharge(label).charge) {
-    const own = resolution?.bondsByAtom.get(atom.id) ?? (resolution ? [] : bonds);
     const atomById = resolution?.atomById ?? new Map(atoms.map((candidate) => [candidate.id, candidate]));
     if (molecule) {
       // In a molecule's plan, read once per atom while the molecule's atoms, bonds and style stay the same: its
-      // own bonds and the other bonds whose path can pass within reach of the label (`atomLabelBondDirections`).
+      // own bonds and the other bonds whose path can pass within reach of the label, found through the
+      // molecule's bond index as the Spin 3D overlay finds them through its frame's (`atomLabelBondDirections`).
       const index = signBondIndex(molecule);
       const fontSizePx = drawingStyle.atomLabelFontSizePx;
       let read = index.directions.get(atom.id);
       if (read?.fontSizePx !== fontSizePx) {
-        const origin = { x: atom.x + (atom.labelOffset?.x ?? 0), y: atom.y + (atom.labelOffset?.y ?? 0) };
-        const near = index.grid(origin, atomLabelSignBondReach(drawingStyle)).filter((bond) => !own.includes(bond));
-        read = { fontSizePx, directions: atomLabelBondDirections(atom, [...own, ...near], atomById, drawingStyle, { molecule }) };
+        read = {
+          fontSizePx,
+          directions: atomLabelBondDirections(atom, molecule.bonds, atomById, drawingStyle, { molecule, bondIndex: index.bondIndex() })
+        };
         index.directions.set(atom.id, read);
       }
       bondDirections = read.directions;
     } else {
+      const own = resolution?.bondsByAtom.get(atom.id) ?? (resolution ? [] : bonds);
       bondDirections = atomLabelBondDirections(atom, own, atomById, drawingStyle);
     }
   }
@@ -9621,6 +9627,97 @@ export interface AtomLabelBondDirectionOptions {
    * stored clearance.
    */
   molecule?: MoleculeObject;
+  /**
+   * Where `bonds` lie (`atomLabelBondIndex`, built from these same `bonds` at the positions `atomById` gives):
+   * only the atom's own bonds and those the index finds near the label are read, in `bonds` order, so the
+   * directions are the same as reading every bond, at a cost that grows with what is near the label rather
+   * than with the molecule. An index built from another bonds array is not read.
+   */
+  bondIndex?: AtomLabelBondIndex;
+}
+
+/**
+ * Where a molecule's bonds lie, for reading the bonds near each label (`AtomLabelBondDirectionOptions.bondIndex`):
+ * built once per drawing, such as once per frame of the Spin 3D overlay from its projected atoms, and shared by
+ * every label's `atomLabelBondDirections`, rather than each label passing over every bond.
+ */
+export interface AtomLabelBondIndex {
+  /** The bonds it was built from: `atomLabelBondDirections` reads it only when given this same array. */
+  readonly bonds: readonly CoreMoleculeBond[];
+}
+
+interface AtomLabelBondIndexLookups {
+  /** By atom id, the indices in `bonds` of the bonds at that atom, ascending. */
+  bondsAtAtom: Map<string, number[]>;
+  /** The indices of the bonds whose box comes within a radius of a point, ascending (`bondGrid`). */
+  near: (point: LayoutPoint, radius: number) => number[];
+}
+
+const atomLabelBondIndexLookups = new WeakMap<AtomLabelBondIndex, AtomLabelBondIndexLookups>();
+
+/**
+ * Index `bonds` by where they lie at the positions `atomById` gives, in cells of 3 em of `drawingStyle`'s label
+ * font (as far as a sign reads, `atomLabelSignBondReach`), for `atomLabelBondDirections` to read through its
+ * `bondIndex` option. Building it is one pass over the bonds; each read then looks only at the cells near its
+ * label, and work stays linear in the bonds however far apart the atoms are (`MOLECULE_BOND_GRID_MAX_CELLS`).
+ */
+export function atomLabelBondIndex(
+  bonds: readonly CoreMoleculeBond[],
+  atomById: ReadonlyMap<string, Pick<MoleculeAtom, "x" | "y">>,
+  drawingStyle: NativeDrawingStyle
+): AtomLabelBondIndex {
+  const index: AtomLabelBondIndex = { bonds };
+  const bondsAtAtom = new Map<string, number[]>();
+  const at = (atomId: string, bondIndex: number) => {
+    const list = bondsAtAtom.get(atomId);
+    if (!list) bondsAtAtom.set(atomId, [bondIndex]);
+    else if (list[list.length - 1] !== bondIndex) list.push(bondIndex);
+  };
+  bonds.forEach((bond, bondIndex) => {
+    at(bond.fromAtomId, bondIndex);
+    at(bond.toAtomId, bondIndex);
+  });
+  let grid: ((point: LayoutPoint, radius: number) => number[]) | undefined;
+  atomLabelBondIndexLookups.set(index, {
+    bondsAtAtom,
+    near: (point, radius) => (grid ??= bondGrid(bonds, atomById, drawingStyle.atomLabelFontSizePx * 3))(point, radius)
+  });
+  return index;
+}
+
+/**
+ * The bonds `atomLabelBondDirections` reads through an index: those at the atom and those whose box comes within
+ * `reach` of the label's origin (a hair wider, so rounding never drops one the exact test keeps), each once, in
+ * `bonds` order.
+ */
+function atomLabelBondsNear(
+  lookups: AtomLabelBondIndexLookups,
+  bonds: readonly CoreMoleculeBond[],
+  atomId: string,
+  origin: LayoutPoint,
+  reach: number
+): CoreMoleculeBond[] {
+  const own = lookups.bondsAtAtom.get(atomId) ?? [];
+  const near = lookups.near(origin, reach * (1 + 1e-9) + 1e-9);
+  const read: CoreMoleculeBond[] = [];
+  let ownAt = 0;
+  let nearAt = 0;
+  while (ownAt < own.length || nearAt < near.length) {
+    const next = nearAt >= near.length || (ownAt < own.length && own[ownAt]! <= near[nearAt]!) ? own[ownAt]! : near[nearAt]!;
+    if (ownAt < own.length && own[ownAt] === next) ownAt++;
+    if (nearAt < near.length && near[nearAt] === next) nearAt++;
+    read.push(bonds[next]!);
+  }
+  return read;
+}
+
+/**
+ * Whether `atomLabelLayout` or `atomLabelLayoutsClearOfNeighbourLabels` reads bond directions for a label: only a
+ * charged label's sign keeps clear of bonds, so every other label lays out the same without them and need not
+ * read them (`atomLabelBondDirections`).
+ */
+export function atomLabelReadsBondDirections(label: string): boolean {
+  return splitAtomLabelCharge(label).charge !== undefined;
 }
 
 /**
@@ -9656,7 +9753,7 @@ function atomLabelSignBondHalfWidth(bond: CoreMoleculeBond, style: NativeDrawing
  * What sign placement reads of a molecule's bonds, worked out once and kept by its bonds array while its atoms
  * and style stay the same objects: the molecule's drawing style, each bond's resolved style
  * (`nativeMoleculeBondDrawingStyle`) and whether a double bond draws centred, and where the bonds lie
- * (`moleculeBondGrid`).
+ * (`atomLabelBondIndex`, at the molecule's own atoms).
  */
 interface SignBondIndex {
   atoms: readonly MoleculeAtom[];
@@ -9664,7 +9761,8 @@ interface SignBondIndex {
   moleculeStyle: NativeDrawingStyle;
   bondStyles: Map<string, NativeDrawingStyle>;
   centred: Map<string, boolean>;
-  grid: (point: LayoutPoint, radius: number) => CoreMoleculeBond[];
+  /** Where the bonds lie at the molecule's atoms, built on the first charged label. */
+  bondIndex: () => AtomLabelBondIndex;
   /** By atom id: the bonds its charged label's sign keeps clear of in the page plan, read at that label font size. */
   directions: Map<string, { fontSizePx: number; directions: AtomLabelBondDirection[] }>;
 }
@@ -9675,10 +9773,11 @@ function signBondIndex(molecule: MoleculeObject): SignBondIndex {
   let index = signBondIndices.get(molecule.bonds);
   if (!index || index.atoms !== molecule.atoms || index.style !== molecule.style) {
     const moleculeStyle = nativeDrawingStyleFromObjectStyle(molecule.style);
-    let grid: SignBondIndex["grid"] | undefined;
+    let bondIndex: AtomLabelBondIndex | undefined;
     index = {
       atoms: molecule.atoms, style: molecule.style, moleculeStyle, bondStyles: new Map(), centred: new Map(),
-      grid: (point, radius) => (grid ??= moleculeBondGrid(molecule, moleculeStyle.atomLabelFontSizePx * 3))(point, radius),
+      bondIndex: () => bondIndex ??= atomLabelBondIndex(molecule.bonds,
+        new Map(molecule.atoms.map((atom) => [atom.id, atom])), moleculeStyle),
       directions: new Map()
     };
     signBondIndices.set(molecule.bonds, index);
@@ -9732,7 +9831,8 @@ export function atomLabelBondDirections(
   let clearance: number | undefined;
   let clearanceRead = false;
   const directions: AtomLabelBondDirection[] = [];
-  for (const bond of bonds) {
+  const lookups = options.bondIndex?.bonds === bonds ? atomLabelBondIndexLookups.get(options.bondIndex) : undefined;
+  for (const bond of lookups ? atomLabelBondsNear(lookups, bonds, atom.id, origin, reach) : bonds) {
     const atFrom = bond.fromAtomId === atom.id;
     const own = atFrom || bond.toAtomId === atom.id;
     // A bond from the atom to itself has no path.

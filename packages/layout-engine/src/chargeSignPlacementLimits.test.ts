@@ -1,6 +1,6 @@
 // Where a bare element's charge sign goes at the edges of `elementChargeRunClearOfBonds` (#655 b, review of
 // r8): an untrusted document's far-apart atoms and tiny label font cannot stall the lookup of the bonds near a
-// label (`moleculeBondGrid`); when no place clears the bonds, the least-bad place keeps off other labels' ink;
+// label (`bondGrid`); when no place clears the bonds, the least-bad place keeps off other labels' ink;
 // a bond ending inside the label's letters still keeps the sign off its path; a wedge, hashed or bold bond
 // blocks at the width it draws; a label with more than one run keeps its sign where it always went; and the
 // same drawing always places its signs the same way.

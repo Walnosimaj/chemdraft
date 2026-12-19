@@ -3,15 +3,14 @@ import { useCanvasHandwritingFont } from "../../canvasHandwritingFont";
 import { type PointerEvent, useMemo } from "react";
 import type { MoleculeAtom, MoleculeObject, NativeDrawingStyle } from "@chemdraft/chem-core";
 import {
-  type PageSvgElementFragment, atomLabelAnchorOffset, atomLabelBondDirections, atomLabelHaloWidthPx, atomLabelLayout,
-  atomLabelLayoutsClearOfNeighbourLabels, atomLabelRunFontSize,
-  averageDefinedDepthWeights, depthCuedLabelColor, depthCuedLabelScale, nativeElementFromAtomLabel, nonElementAtomLabelPlacement,
-  recordedLabelBondSide
+  type PageSvgElementFragment, atomLabelHaloWidthPx, atomLabelRunFontSize,
+  averageDefinedDepthWeights, depthCuedLabelColor, depthCuedLabelScale
 } from "@chemdraft/layout-engine";
 import type { CarriedElectronMarkPlacement, Spin3dEngineProvenance } from "../../documentWorkflow";
 import { type Quaternion, quatToViewMatrix } from "../../interaction/rotation3d";
 import { type ScreenPlacement, bondDepthWeights, projectSpin, spinJoinedBondFragments } from "../../interaction/spinOverlay";
 import type { SpinFragmentArrangement } from "../../interaction/spinFragmentPlacement";
+import { spinOverlayLabelLayouts } from "../../interaction/spinOverlayLabels";
 import type { Spin3dStereoReference } from "../../interaction/spin3dStereo";
 import { renderStaticPageSvgFragment } from "./pageSvgFragments";
 
@@ -115,68 +114,16 @@ export function SpinOverlay({
   // the projection stacks them; a set background's halo shares this order. Each label resolves its
   // per-atom Inspector style (font, color, set background and its halo width, anchor placement)
   // exactly as the committed 2D render does, so styled labels look identical live and on flatten.
-  // A group label ("OMe") is drawn the way round its bond reads, with the atom it bonds to on the
-  // atom, as the flat drawing does (layout-engine's nonElementAtomLabelPlacement). Its bonds turn as
-  // the molecule spins, so it is placed from the projected heavy neighbours each frame.
+  // Group labels, and a charged element's sign kept clear of the projected bonds and the other labels,
+  // are placed as the drawing the overlay flattens to places them (`spinOverlayLabelLayouts`).
   const projectedByIndex = new Map(projection.atoms.map((atom) => [atom.index, atom]));
   const carriedMarkPlacements = carriedMarks.length > 0 ? placeCarriedMarks?.(state.atoms.map((atom, index) => {
     const projected = projectedByIndex.get(index);
     return projected ? { ...atom, x: projected.sx, y: projected.sy } : atom;
   })) : undefined;
-  // Where each atom is drawn, by id: a charged element's sign keeps clear of the projected bonds
-  // (`atomLabelBondDirections`), as the drawing the overlay flattens to places it.
-  const projectedAtomById = new Map(state.atoms.flatMap((source, index) => {
-    const projected = projectedByIndex.get(index);
-    return projected ? [[source.id, { x: projected.sx, y: projected.sy }] as const] : [];
-  }));
-  const heavyNeighbourIndices: number[][] = state.atoms.map(() => []);
-  state.bondPairs.forEach(([from, to]) => {
-    if (nativeElementFromAtomLabel(state.atoms[to]?.element ?? "") !== "H") heavyNeighbourIndices[from]?.push(to);
-    if (nativeElementFromAtomLabel(state.atoms[from]?.element ?? "") !== "H") heavyNeighbourIndices[to]?.push(from);
-  });
-  const laidOutLabels = projection.atoms
-    .flatMap((atom) => {
-      const drawnLabel = state.atomLabels[atom.index];
-      if (!drawnLabel) return [];
-      const labelStyle = state.atomLabelStyles[atom.index] ?? drawingStyle;
-      const groupAtom = state.atoms[atom.index];
-      const placement = groupAtom
-        ? nonElementAtomLabelPlacement(
-            { ...groupAtom, x: atom.sx, y: atom.sy },
-            (heavyNeighbourIndices[atom.index] ?? []).flatMap((index) => {
-              const neighbour = projectedByIndex.get(index);
-              return neighbour ? [{ x: neighbour.sx, y: neighbour.sy }] : [];
-            }),
-            labelStyle,
-            recordedLabelBondSide(groupAtom, heavyNeighbourIndices[atom.index]?.map((index) => state.atoms[index]?.id).filter((id): id is string => id !== undefined) ?? [])
-          )
-        : undefined;
-      const label = placement?.label ?? drawnLabel;
-      // Read as the page reads them: from the atom, which a label drawn off it (`labelOffset`) is not on, each
-      // bond at its own style, and every bond passing near the label as well as the atom's own.
-      const bondDirections = groupAtom
-        ? atomLabelBondDirections({ id: groupAtom.id, x: atom.sx, y: atom.sy, labelOffset: groupAtom.labelOffset },
-          state.sourceMolecule.bonds, projectedAtomById, labelStyle, { molecule: state.sourceMolecule })
-        : undefined;
-      const layout = atomLabelLayout(label, labelStyle, placement?.anchor, bondDirections);
-      const sourceAtom = state.atoms[atom.index];
-      const anchorOffset = sourceAtom
-        ? atomLabelAnchorOffset(sourceAtom, label, labelStyle, layout)
-        : { x: 0, y: 0 };
-      return [{ atom, label, labelStyle, labelAnchor: placement?.anchor, bondDirections, layout, anchorOffset }];
-    });
-  // A charged element's sign also keeps clear of the other labels' ink, as on the page
-  // (`planMoleculeAtomLabels`), so the flatten commit places it where the overlay showed it.
-  const clearLayouts = atomLabelLayoutsClearOfNeighbourLabels(laidOutLabels.map((entry) => ({
-    anchor: { x: entry.atom.sx + entry.anchorOffset.x, y: entry.atom.sy + entry.anchorOffset.y },
-    label: entry.label,
-    drawingStyle: entry.labelStyle,
-    labelAnchor: entry.labelAnchor,
-    bondDirections: entry.bondDirections,
-    layout: entry.layout
-  })));
+  const laidOutLabels = spinOverlayLabelLayouts(state, projection, drawingStyle);
   const spinLabels = laidOutLabels
-    .map(({ atom, label, labelStyle, anchorOffset }, index) => {
+    .map(({ atom, label, labelStyle, anchorOffset, layout }) => {
       const weight = averageDefinedDepthWeights(atomIncidentWeights[atom.index] ?? []);
       return {
         atom,
@@ -185,7 +132,7 @@ export function SpinOverlay({
         anchorOffset,
         weight,
         scale: depthCuedLabelScale(weight),
-        runs: clearLayouts[index]!.runs,
+        runs: layout.runs,
         haloColor: labelStyle.atomLabelBackgroundColor !== "transparent" ? labelStyle.atomLabelBackgroundColor : undefined,
         haloWidth: atomLabelHaloWidthPx(labelStyle)
       };
