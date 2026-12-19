@@ -133,5 +133,15 @@ the returned SMILES, with no `*` left for an expanded label and every drawn atom
 coordinates; drawings without a label, and an R group alone, must return upstream's molfile byte for
 byte; and a molfile that disagrees with its SMILES must make the reading invalid.
 
+The layout cases check where an expansion's added atoms stand, measured from the molfile alone: no
+added atom within half the drawing's median bond length of another atom or bond, no added bond
+crossing another, added bonds 0.8-1.25 bond lengths. Every abbreviation in MolScribe's
+`ABBREVIATIONS` is swept over five host drawings (on a ring, at the end of a chain, close to the
+ring, in a bay between ortho groups, inside the ring). A placement that fails must carry the
+sidecar's `abbreviation_layout_crowded` warning and one that passes must not, and the label inside
+the ring always falls back to the warning. A constructed case forces both an alternative placement
+and the fallback. The condensed labels COCH3, NHCOCH3, OCOCH3 and N3, whose upstream expansion
+cannot match its own SMILES, must make the reading invalid.
+
 Add a fixture only when it is legally redistributable (see `../README.md`), and record its source,
 licence and how the expected SMILES was derived here.

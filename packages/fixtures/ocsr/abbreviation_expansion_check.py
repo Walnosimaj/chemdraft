@@ -26,6 +26,17 @@ expanded abbreviation must return a V2000 molfile of the expanded molecule that 
 exactly the returned SMILES (stereo included), with no '*' atom left for the expanded label and
 every drawn atom on the line upstream wrote for it; a reading without one (or with only an R-group
 label) must return upstream's molfile byte for byte.
+
+The layout cases measure, from the molfile alone, where the atoms an expansion added stand: none
+closer than half the drawing's median bond length to another atom or bond, no added bond crossing
+another, added bonds 0.8-1.25 bond lengths (`layout_problems`). Every expanded molfile case must pass
+them with no warning. A sweep puts every abbreviation in MolScribe's ABBREVIATIONS on five host
+drawings (on a ring, at the end of a chain, drawn close to the ring, in a bay between ortho groups,
+and inside the ring); a reading that fails the checks must carry the sidecar's crowded warning, one
+that passes must not, and the label inside the ring must always fall back to it. A constructed case
+forces RDKit's placement onto a drawn atom (an alternative must be taken) and then every placement
+out of reach (the crowded fallback). Condensed labels whose upstream expansion cannot match its own
+SMILES (COCH3, NHCOCH3, OCOCH3, N3) must make the reading invalid.
 """
 
 import argparse
@@ -354,12 +365,14 @@ def run_molfile_cases(chemistry, report, sidecar):
     if upstream_convert is None:
         report("FAIL  molfile: _convert_graph_to_smiles is not the sidecar's wrapper")
         return 1
+    recorder = getattr(chemistry._expand_functional_group, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
     for name, (symbols, coords, edges), image_shape, expect, stereo in molfile_cases():
         try:
             args = (coords, symbols, edges) + (() if image_shape is None else (numpy.zeros(image_shape),))
             captured = io.StringIO()
-            with contextlib.redirect_stderr(captured):
+            with contextlib.redirect_stderr(captured), recorder.collect() as kinds:
                 smiles, molfile, ok = convert(*args)
+            with contextlib.redirect_stderr(captured):
                 upstream_smiles, upstream_molfile, upstream_ok = upstream_convert(*args)
             problems = []
             if not ok or not molfile:
@@ -404,6 +417,11 @@ def run_molfile_cases(chemistry, report, sidecar):
                     for index in expanded_labels:
                         if upstream_atoms[index][1] not in firsts:
                             problems.append("no expanded atom stands where label {} was".format(symbols[index]))
+                    # Every one of these drawings has room: the added atoms must be placed clear.
+                    layout = layout_problems(molfile, upstream_molfile, expanded_labels)
+                    if layout or sidecar.LAYOUT_CROWDED_KIND in kinds:
+                        problems.append("added atoms crowd the drawing ({}; warnings {})".format(
+                            "; ".join(layout[:3]), kinds))
             ok_case = not problems
             failures += 0 if ok_case else 1
             report("{}  {}: {}".format("PASS" if ok_case else "FAIL", name,
@@ -463,6 +481,294 @@ def run_molfile_refusal_case(chemistry, report, sidecar):
     return failures
 
 
+# Layout of the atoms an expansion adds (the sidecar's placement checks, measured here from the
+# molfile alone): each added atom at least LAYOUT_MIN_SEPARATION drawn bond lengths from every other
+# atom and from every bond it is not part of, every drawn atom as far from each added bond unless it
+# is bonded to that bond's atoms, each added bond LAYOUT_BOND_RANGE bond lengths long, and no added
+# bond crossing another bond. A reading that fails them must carry the crowded warning; one that
+# passes must not. The bond length is the median of upstream's molfile's bonds between drawn atoms.
+LAYOUT_MIN_SEPARATION = 0.5
+LAYOUT_BOND_RANGE = (0.8, 1.25)
+LAYOUT_SLACK = 1e-3  # the molfile's coordinates are written to four decimals
+
+
+def molfile_graph(molfile):
+    """([(symbol, x, y, coordinate columns)], [(begin, end)]) from a V2000 molfile, 0-based."""
+    lines = molfile.splitlines()
+    atom_count, bond_count = int(lines[3][0:3]), int(lines[3][3:6])
+    atoms = [(line[31:34].strip(), float(line[0:10]), float(line[10:20]), line[0:30])
+             for line in lines[4:4 + atom_count]]
+    bonds = [(int(line[0:3]) - 1, int(line[3:6]) - 1)
+             for line in lines[4 + atom_count:4 + atom_count + bond_count]]
+    return atoms, bonds
+
+
+def layout_problems(molfile, upstream_molfile, label_indices):
+    """What is wrong with where the expanded molfile's added atoms stand (empty: nothing). Drawn atoms
+    are upstream's atoms other than `label_indices` (they come first, in order); each label's first
+    atom is the remaining atom on that label's coordinates; every other atom was added."""
+    import math
+    import statistics
+
+    atoms, bonds = molfile_graph(molfile)
+    up_atoms, up_bonds = molfile_graph(upstream_molfile)
+    labels = set(label_indices)
+
+    def up_length(bond):
+        (_, x1, y1, _), (_, x2, y2, _) = up_atoms[bond[0]], up_atoms[bond[1]]
+        return math.hypot(x1 - x2, y1 - y2)
+
+    lengths = [up_length(bond) for bond in up_bonds if not set(bond) & labels] or [up_length(b) for b in up_bonds]
+    bond_length = statistics.median(value for value in lengths if value > 1e-6)
+    drawn = len(up_atoms) - len(labels)
+    pinned = set(range(drawn))
+    for label in sorted(labels):
+        for index in range(drawn, len(atoms)):
+            if index not in pinned and atoms[index][3] == up_atoms[label][3]:
+                pinned.add(index)
+                break
+    added = set(range(len(atoms))) - pinned
+    point = {index: (x, y) for index, (_, x, y, _) in enumerate(atoms)}
+
+    def distance(p, q):
+        return math.hypot(p[0] - q[0], p[1] - q[1])
+
+    def to_segment(p, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        span = dx * dx + dy * dy
+        t = 0.0 if span == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / span))
+        return distance(p, (a[0] + t * dx, a[1] + t * dy))
+
+    def crosses(a, b, c, d):
+        def side(p, q, r):
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+    near = LAYOUT_MIN_SEPARATION * bond_length * (1 - LAYOUT_SLACK)
+    shortest = LAYOUT_BOND_RANGE[0] * bond_length * (1 - LAYOUT_SLACK)
+    longest = LAYOUT_BOND_RANGE[1] * bond_length * (1 + LAYOUT_SLACK)
+    bonded = {index: set() for index in point}
+    for u, v in bonds:
+        bonded[u].add(v)
+        bonded[v].add(u)
+    problems = []
+    for atom in sorted(added):
+        for other in point:
+            if other != atom and distance(point[atom], point[other]) < near:
+                problems.append("added atom {} on atom {}".format(atom + 1, other + 1))
+        for u, v in bonds:
+            if atom not in (u, v) and to_segment(point[atom], point[u], point[v]) < near:
+                problems.append("added atom {} on bond {}-{}".format(atom + 1, u + 1, v + 1))
+    for u, v in bonds:
+        if not {u, v} & added:
+            continue
+        length = distance(point[u], point[v])
+        if not shortest <= length <= longest:
+            problems.append("added bond {}-{} is {:.2f} bond lengths".format(u + 1, v + 1, length / bond_length))
+        for atom in sorted(pinned - {u, v} - bonded[u] - bonded[v]):
+            if to_segment(point[atom], point[u], point[v]) < near:
+                problems.append("atom {} on added bond {}-{}".format(atom + 1, u + 1, v + 1))
+        for p, q in bonds:
+            if not {p, q} & {u, v} and crosses(point[u], point[v], point[p], point[q]):
+                problems.append("added bond {}-{} crosses bond {}-{}".format(u + 1, v + 1, p + 1, q + 1))
+    return problems
+
+
+def convert_collecting(chemistry, sidecar, drawing):
+    """(sidecar's reading, upstream's reading, warning kinds recorded, stderr) for one graph() drawing."""
+    import contextlib
+    import io
+
+    symbols, coords, edges = drawing
+    args = (coords, symbols, edges)
+    convert = chemistry._convert_graph_to_smiles
+    recorder = getattr(chemistry._expand_functional_group, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        with recorder.collect() as kinds:
+            reading = convert(*args)
+        upstream = convert.original(*args)
+    return reading, upstream, list(kinds), captured.getvalue()
+
+
+def layout_verdict(reading, upstream, kinds, label_indices, sidecar):
+    """(problems, crowded) for an expanded reading; problems is what is wrong with the verdict."""
+    smiles, molfile, ok = reading
+    crowded = sidecar.LAYOUT_CROWDED_KIND in kinds
+    layout = layout_problems(molfile, upstream[1], label_indices)
+    if layout and not crowded:
+        return ["crowded without the warning: " + "; ".join(layout[:3])], crowded
+    if crowded and not layout:
+        return ["warned crowded, but the layout passes"], crowded
+    return [], crowded
+
+
+# Host drawings for the sweep over MolScribe's ABBREVIATIONS: (name, atoms, bonds, label index,
+# expect) where atoms hold "{label}" for the abbreviation. Hosts with the same atoms and bonds (the
+# label drawn at another place on the ring) must read as the same molecule. `expect` is "clear" (every expansion must
+# be placed without crowding), "crowded" (a label drawn inside the ring: no placement can pass, so
+# every expansion that adds atoms must fall back with the warning), or "either" (a cramped drawing:
+# clear, or the warning).
+def sweep_hosts():
+    ring = [(0.20, 0.50), (0.25, 0.41), (0.35, 0.41), (0.40, 0.50), (0.35, 0.59), (0.25, 0.59)]
+    ring_bonds = [(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1)]
+    carbons = [("C",) + p for p in ring]
+    hosts = [
+        ("on a benzene ring", carbons + [("{label}", 0.50, 0.50)], ring_bonds + [(3, 6, 1)], 6, "clear"),
+        ("at the end of a chain", [("C", 0.10, 0.60), ("C", 0.20, 0.43), ("C", 0.30, 0.60), ("{label}", 0.40, 0.43)],
+         [(0, 1, 1), (1, 2, 1), (2, 3, 1)], 3, "clear"),
+        ("drawn close to the ring (0.4 bond lengths out)", carbons + [("{label}", 0.44, 0.50)],
+         ring_bonds + [(3, 6, 1)], 6, "clear"),
+        ("in a bay between ortho groups",
+         carbons + [("{label}", 0.47, 0.43), ("O", 0.40, 0.32), ("C", 0.50, 0.32), ("F", 0.40, 0.68)],
+         ring_bonds + [(3, 6, 1), (2, 7, 1), (7, 8, 1), (4, 9, 1)], 6, "either"),
+        ("drawn inside the ring (forces the fallback)", carbons + [("{label}", 0.30, 0.50)],
+         ring_bonds + [(3, 6, 1)], 6, "crowded"),
+    ]
+    return hosts
+
+
+def run_layout_sweep(chemistry, report, sidecar):
+    from rdkit import Chem
+
+    failures = 0
+    abbreviations = sorted(chemistry.ABBREVIATIONS)
+    reference = {}  # (skeleton, abbreviation) -> the SMILES on the first host with that skeleton
+    for host, atoms, bonds, label, expect in sweep_hosts():
+        skeleton = (tuple(symbol for symbol, _, _ in atoms), tuple(bonds))
+        counts = {"clear": 0, "crowded": 0, "nothing added": 0, "not expanded": 0}
+        problems_here = []
+        for abbreviation in abbreviations:
+            drawing = graph([(symbol.format(label="[{}]".format(abbreviation)), x, y) for symbol, x, y in atoms], bonds)
+            try:
+                reading, upstream, kinds, _ = convert_collecting(chemistry, sidecar, drawing)
+                smiles, molfile, ok = reading
+                substitution = chemistry.ABBREVIATIONS[abbreviation].smiles
+                if Chem.MolFromSmiles(substitution) is None:
+                    # Upstream cannot parse this group's own SMILES (SEM writes Si unbracketed), so
+                    # nothing is expanded: the reading and its molfile must be upstream's.
+                    if reading != tuple(upstream):
+                        problems_here.append("{}: not expanded upstream, but the reading changed".format(abbreviation))
+                    counts["not expanded"] += 1
+                    continue
+                if not ok or not molfile:
+                    problems_here.append("{}: invalid reading {!r}".format(abbreviation, smiles))
+                    continue
+                parsed = Chem.MolFromMolBlock(molfile)
+                if parsed is None or Chem.MolToSmiles(parsed) != Chem.CanonSmiles(smiles):
+                    problems_here.append("{}: the molfile does not read as {}".format(abbreviation, smiles))
+                    continue
+                # The same skeleton with the label drawn elsewhere is the same molecule.
+                key = (skeleton, abbreviation)
+                if reference.setdefault(key, Chem.CanonSmiles(smiles)) != Chem.CanonSmiles(smiles):
+                    problems_here.append("{}: {} here, {} on the host's first drawing".format(
+                        abbreviation, smiles, reference[key]))
+                    continue
+                drawn_atoms = sum(1 for symbol, _, _ in atoms if symbol != "{label}")
+                if parsed.GetNumAtoms() == drawn_atoms + 1:
+                    counts["nothing added"] += 1  # a one-atom group (Me): nothing is placed
+                    if sidecar.LAYOUT_CROWDED_KIND in kinds:
+                        problems_here.append("{}: warned crowded with no atom added".format(abbreviation))
+                    continue
+                verdict, crowded = layout_verdict(reading, upstream, kinds, [label], sidecar)
+                if expect == "clear" and crowded:
+                    verdict.append("crowded on a host with room")
+                if expect == "crowded" and not crowded:
+                    verdict.append("not crowded with its label inside the ring")
+                if verdict:
+                    problems_here.append("{}: {}".format(abbreviation, "; ".join(verdict)))
+                    continue
+                counts["crowded" if crowded else "clear"] += 1
+            except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+                problems_here.append("{}: raised {!r}".format(abbreviation, problem))
+        summary = ", ".join("{} {}".format(count, kind) for kind, count in counts.items() if count)
+        if problems_here:
+            failures += len(problems_here)
+            for line in problems_here:
+                report("FAIL  layout sweep, label {}: {}".format(host, line))
+        report("{}  layout sweep, label {}: {} abbreviations ({})".format(
+            "FAIL" if problems_here else "PASS", host, len(abbreviations), summary))
+    return failures
+
+
+# Condensed labels whose upstream expansion cannot match its own SMILES (it leaves an atom short of
+# hydrogens, a radical the SMILES does not have): each reading is invalid, never wrong chemistry.
+CONDENSED_REFUSALS = ("COCH3", "NHCOCH3", "OCOCH3", "N3")
+
+
+def run_condensed_refusals(chemistry, report, sidecar):
+    ring = [(0.20, 0.50), (0.25, 0.41), (0.35, 0.41), (0.40, 0.50), (0.35, 0.59), (0.25, 0.59)]
+    bonds = [(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (3, 6, 1)]
+    failures = 0
+    for label in CONDENSED_REFUSALS:
+        drawing = graph([("C",) + p for p in ring] + [("[{}]".format(label), 0.50, 0.50)], bonds)
+        try:
+            reading, upstream, _, log = convert_collecting(chemistry, sidecar, drawing)
+            ok = reading == ("<invalid>", "", False) and "no molfile agrees" in log
+            detail = "invalid (upstream read {})".format(upstream[0]) if ok else "returned {!r}".format(reading[:1])
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            ok, detail = False, "raised {!r}".format(problem)
+        failures += 0 if ok else 1
+        report("{}  condensed label {} on a ring: {}".format("PASS" if ok else "FAIL", label, detail))
+    return failures
+
+
+def run_forced_alternative_case(report, sidecar):
+    """RDKit's placement forced onto a drawn atom: an alternative placement (turned or mirrored about
+    the label's atom) must be taken, with no warning; and with every placement forced onto it, the
+    reading is kept, its molfile still reads as the SMILES, and the crowded warning is recorded."""
+    from rdkit import Chem
+
+    hexagon = [(0.0, 0.0), (1.2, 0.0), (1.8, 1.04), (1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (3.0, 1.04)]
+    before = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1*"))
+    conformer = Chem.Conformer(7)
+    for index, (x, y) in enumerate(hexagon):
+        conformer.SetAtomPosition(index, (x, y, 0.0))
+    before.AddConformer(conformer)
+    expanded = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1OC"))
+    for index in range(6):
+        expanded.GetAtomWithIdx(index).SetIntProp(sidecar.SOURCE_ATOM_PROP, index)
+    expanded.GetAtomWithIdx(6).SetIntProp(sidecar.REPLACED_ATOM_PROP, 6)
+    upstream_molfile = Chem.MolToMolBlock(before)
+    real = sidecar._depicted_new_atoms
+    problems = []
+    # RDKit's placement replaced: first by the methyl on drawn atom 2 (1.8, 1.04), 1.2 from the O, a
+    # bond length the checks accept, which turning it about the O can clear; then, from every seed,
+    # by the methyl three bond lengths out, which no turn or mirror can shorten.
+    for name, forced_seeds, methyl in (("RDKit's placement only", (None,), (1.8, 1.04)),
+                                       ("every placement", "all", (6.6, 1.04))):
+        calls = []
+
+        def onto_ring_atom(mol, coord_map, scale, seed=None, forced_seeds=forced_seeds, methyl=methyl):
+            got = real(mol, coord_map, scale, seed)
+            if got is not None and (forced_seeds == "all" or seed in forced_seeds):
+                got = {index: methyl for index in got}
+            calls.append(seed)
+            return got
+
+        crowded = []
+        sidecar._depicted_new_atoms = onto_ring_atom
+        try:
+            molfile = sidecar.expanded_molfile(Chem.Mol(before), Chem.Mol(expanded), "COc1ccccc1",
+                                               on_crowded=lambda: crowded.append(True))
+        finally:
+            sidecar._depicted_new_atoms = real
+        layout = layout_problems(molfile, upstream_molfile, [6])
+        if Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) != "COc1ccccc1":
+            problems.append("{}: the molfile is not anisole".format(name))
+        if forced_seeds == "all":
+            if crowded != [True] or not layout:
+                problems.append("{}: expected the crowded fallback, got warnings {} and layout {}".format(
+                    name, crowded, layout))
+            if len(calls) != 1 + len(sidecar.PLACEMENT_SEEDS):
+                problems.append("{}: {} placements tried, expected RDKit's and one per seed".format(name, len(calls)))
+        elif crowded or layout:
+            problems.append("{}: no alternative was taken ({}; warnings {})".format(name, layout, crowded))
+    name = "layout: a crowded RDKit placement is replaced; with none possible the reading warns"
+    report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else ""))
+    return 1 if problems else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--molscribe-src", required=True, help="MolScribe source tree (holds molscribe/chemistry.py)")
@@ -489,6 +795,9 @@ def main():
     failures += run_graph_cases(chemistry, print, molscribe_sidecar)
     if not args.unpatched:
         failures += run_molfile_cases(chemistry, print, molscribe_sidecar)
+        failures += run_forced_alternative_case(print, molscribe_sidecar)
+        failures += run_layout_sweep(chemistry, print, molscribe_sidecar)
+        failures += run_condensed_refusals(chemistry, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))
         return 1

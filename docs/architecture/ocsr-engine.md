@@ -388,10 +388,14 @@ reporting none.
 **Result warnings** were also added within protocol 2 and are optional: a result may end with
 `"warnings":[{"code":"ez_dropped_at_abbreviation","message":"…"}]`, and the sidecar omits the
 field when there is nothing to say (an older sidecar never sends it, and the host reads that as no
-warnings). Today there are two codes, one per kind of mark the abbreviation expansion could not keep
-(see [Abbreviation expansion patch](#abbreviation-expansion-patch)): `ez_dropped_at_abbreviation`
+warnings). Today there are three codes. Two name a kind of mark the abbreviation expansion could not
+keep (see [Abbreviation expansion patch](#abbreviation-expansion-patch)): `ez_dropped_at_abbreviation`
 for an E/Z mark on a double bond, and `atom_stereo_dropped_at_abbreviation` for a stereo mark on an
-atom (a chiral tag, or a wedge or hash that begins at the abbreviation). Each kind has its own code
+atom (a chiral tag, or a wedge or hash that begins at the abbreviation). The third,
+`abbreviation_layout_crowded` ("Atoms added for an abbreviation could not be placed without
+crowding; tidy the drawing after inserting it."), says that the atoms an expansion added could not
+be placed clear of the drawing (see [The expanded molfile](#the-expanded-molfile)); the chemistry is
+still right. Each kind has its own code
 and its own message because the plugin host keeps one warning per code when it builds the review
 (`mergeRecognitionWarnings` in `plugin-host`): under a shared code the second kind would vanish when
 both were dropped. The sidecar sends at most 8.
@@ -405,8 +409,8 @@ collapse, and past 8 entries the last one says more were omitted. A malformed en
 rather than vanishing, since it may be the only sign that a mark was lost. `ocsr_recognize_image`
 passes them on as `warnings`; the app shows each in the proposal review and on the proposed patch
 as `recognition.<code>` (`ez_dropped_at_abbreviation` as `recognition.stereo_dropped.ez`,
-`atom_stereo_dropped_at_abbreviation` as `recognition.stereo_dropped.atom`), right after the
-size-agreement warning.
+`atom_stereo_dropped_at_abbreviation` as `recognition.stereo_dropped.atom`, and any other code, such
+as `abbreviation_layout_crowded`, as `recognition.<code>`), right after the size-agreement warning.
 
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
@@ -614,6 +618,24 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
      other atom pinned through `coordMap`), after scaling the drawing so its median bond length
      (bonds between drawn atoms, not to a label, whose position is its text's centre) is RDKit's
      1.5; the new positions are scaled back. A pinned atom the depiction moved fails the molfile;
+   - the placed atoms are then checked (`placement_problems`), in multiples of that median bond
+     length: each added atom at least 0.5 from every other atom and from every bond it is not part
+     of; every drawn atom as far from each added bond, unless it is bonded to one of that bond's
+     atoms (a drawn neighbour of the label's atom always lies within one bond of a bond leaving it);
+     each added bond 0.8 to 1.25 long; no added bond crossing another bond. RDKit's coordMap does not
+     steer new atoms away from pinned ones, so a label drawn close to or inside the ring could put a
+     group atom on a drawn atom or across a drawn bond. When the check fails, `_place_new_atoms`
+     tries alternatives, one group of added atoms at a time: the group turned about its attachment
+     atom (the label's atom) in 30° steps, smallest turns first, then mirrored across the line from
+     that atom towards its drawn neighbours and turned again; then the same from RDKit placements
+     whose rotatable bonds are flipped at random from fixed seeds (`PLACEMENT_SEEDS`). Every
+     candidate must also give a molfile that reads as the SMILES (stereo included: turning a group
+     can move an E/Z stereo atom), and the first that passes both is kept. When none passes, the
+     candidate that reads as the SMILES with the fewest problems is kept, the reading stays valid
+     (its chemistry is right), and the prediction carries the `abbreviation_layout_crowded`
+     warning, recorded with the dropped-stereo marks and so only for the prediction the vote
+     returns. Drawn atoms and the label's position never move: the user's drawing is not
+     rearranged to make room;
    - wedges and hashes are written from the chiral tags the expansion carried; E/Z is carried by the
      2D geometry. A stereo-capable double bond with no E/Z in the SMILES is written "either", as
      RDKit does for an unlabelled one; the sidecar sets that explicitly for an E/Z label left
@@ -638,6 +660,17 @@ same MOL import as paste, with no recognition-specific chemistry parser, and the
 shows is the expanded one, so the molfile the proposal is drawn from must describe that same molecule. Writing it where the expansion happens keeps the one chemistry
 decision, MolScribe's, and the check in item 3 makes a disagreement an invalid reading rather than a
 silent change (AGENTS.md §7).
+
+**Condensed labels that cannot match their SMILES are refused, deliberately.** For some condensed
+formulas upstream's expansion builds a group that disagrees with its own SMILES: it leaves an atom
+short of hydrogens (a radical in the molecule, none in the SMILES), and the formula parse itself can
+be wrong (`COCH3` on a ring reads as methoxymethyl, `COCc1ccccc1`, not acetyl). Labels seen to do this
+are `COCH3`, `NHCOCH3`, `OCOCH3` and `N3`. The molfile check in item 3 fails for them, so the reading
+is invalid, loses the vote, and if no size reads otherwise the user gets "could not read a valid
+structure" instead of a wrong molecule. This is deliberate (AGENTS.md §7, Chemistry invariants: an
+operation that cannot preserve chemical meaning must fail, never degrade quietly); the names in
+MolScribe's `ABBREVIATIONS` table (`Ac`, `OAc`, `NHAc` and the rest) are not affected. Fixing the
+condensed-formula parser would be a separate change to upstream behaviour.
 
 A known upstream limit, unchanged here: two labels on the same stereocentre (for example `Ph` and
 `CO2Me` both on the mandelate carbon) are two alike `*` neighbours to `_verify_chirality`, which
@@ -666,11 +699,23 @@ kept), CO2Me next to the mandelate stereocentre (hash kept), a wedge with Me, th
 alkene carbon (E/Z written "either"), OMe, Ph, Boc, two abbreviations (CO2Me and a ring OMe), and an R
 group beside an expanded OMe each return a V2000 molfile that RDKit reads as exactly the returned
 SMILES, with no `*` atom left for an expanded label, every drawn atom on the line upstream wrote for it
-and each group's first atom on its label's line; two drawings without abbreviations and an R group
+and each group's first atom on its label's line, and with the added atoms placed clear (no
+crowded warning); two drawings without abbreviations and an R group
 alone return upstream's molfile byte for byte; and a molfile that disagrees with its SMILES makes the
-reading invalid with one log line. On 2026-12-19 all 69 cases passed with RDKit 2023.9.6, 2025.9.3
-and 2026.3.6; with `--unpatched` (which skips the molfile cases), upstream's own function failed 53
-of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
+reading invalid with one log line. Its layout cases measure the placement checks from the molfile
+alone (`layout_problems`, independent of the sidecar's code): a sweep puts every abbreviation in
+MolScribe's `ABBREVIATIONS` (75 names) on five host drawings: on a benzene ring, at the end of a
+chain, drawn close to the ring (0.4 bond lengths out), in a bay between ortho groups, and inside the
+ring. Each reading must be valid with a molfile that reads as its SMILES, the same molecule wherever
+the label is drawn on the ring; a placement that fails the checks must carry the crowded warning
+and one that passes must not; the first three hosts must place every group clear, and the label
+inside the ring must always fall back to the warning (`SEM` is not expanded, as upstream cannot
+parse its SMILES, and `Me` adds no atom). A constructed case forces RDKit's placement onto a drawn
+atom (a turned placement must be taken, with no warning) and then every placement out of reach (the
+crowded fallback, with every seed tried); and `COCH3`, `NHCOCH3`, `OCOCH3` and `N3` on a ring must
+each make the reading invalid. On 2026-12-19 all 79 cases passed with RDKit 2023.9.6, 2025.9.3
+and 2026.3.6; with `--unpatched` (which skips the molfile and layout cases), upstream's own function
+failed 53 of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
 sidecar wrote this way (cinnamaldehyde with CHO, methyl mandelate with CO2Me) through the review and
 the desktop's accept path (real plugin host, `previewAcceptedPluginProposal`,
 `refreshPluginPatchChemistry`) and checks that they insert with chemistry equal to the SMILES, and
