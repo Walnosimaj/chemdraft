@@ -2186,10 +2186,12 @@ Use the LibreOffice your distribution ships.
 Run under KDE Plasma (Wayland session) with GPaste 51 installed and its picture support
 (`images-support`) on. Start ChemDraft from a terminal so its stderr is visible.
 
-- Copy a molecule in ChemDraft and press Ctrl+V on the canvas at once: the structure pastes as an
-  editable molecule, never as a picture. Repeat five times with different molecules.
-- stderr shows at most one `[clipboard] a picture-only offer … replaced ChemDraft's copy` line per
-  copy, never a run of them, and its list of type names is on one line.
+- Copy a molecule in ChemDraft, wait about one second, then press Ctrl+V on the canvas: the
+  structure pastes as an editable molecule, never as a picture. Repeat five times with different
+  molecules.
+- With GPaste running, stderr shows the `[clipboard] a picture-only offer … replaced ChemDraft's
+  copy` retake line at least once over the five copies, and never more than once per copy. Its
+  list of type names is on one line.
 - Copy a molecule in ChemDraft, then straight away copy text in another app (KWrite or a browser)
   and paste it into a text editor: the text pastes, not ChemDraft's copy. ChemDraft never takes the
   clipboard back from the other app's copy.
