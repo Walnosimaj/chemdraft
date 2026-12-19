@@ -38,7 +38,15 @@
 // Refusal case. Propyne, a hard pull of its middle carbon in each drag mode: the drag frames fold the
 // molecule (the end carbons come together), and the settle's steps would fold it further or swing the
 // end carbons through each other. Asserted:
-//   (f) the settle is refused, with the guard's collapse reason ("...collapsed...").
+//   (f) the settle is refused, with the guard's collapse reason ("...collapsed...");
+//   (g) every coordinate stays finite, in every drag frame, the settle and the commit;
+//   (h) the settle does not fold the molecule further. The fold floor of two atoms that share no bond
+//       (here the end carbons) is their distance before the pull less 0.5 A, the margin the engine's
+//       recovery allows (kRecoveryNonbondedMarginAngstroms). After the settle the pair is no closer
+//       than that floor, or, where the drag frames already brought it below the floor, no closer than
+//       the last drag frame left it. The drag frames themselves are not held to the floor: the guard
+//       accepted them before any recovery existed, and with a 4 A pull they bring propyne's end
+//       carbons from 2.67 A to 1.5-1.6 A.
 //
 // It prints every refused step with the guard's reason, then every failed assertion, and exits 1 if
 // any failed. --smiles runs that one molecule as a recovery case instead of the list
@@ -68,6 +76,8 @@ const hardFrames = 6;
 const gentleFrames = 3;
 const bondTolerance = 0.1;
 const anchoredTolerance = 0.001;
+const foldMargin = 0.5;
+const foldTolerance = 1e-4;
 const sessionId = "engine3d-session-1";
 if (!(hardPull > 0) || !(gentlePull > 0)) {
   fail("--hard-pull and --gentle-pull must be positive distances in angstroms.");
@@ -139,7 +149,8 @@ console.log(
   "of the relaxed bond lengths in both drag modes, the gentle pulls after them are not refused, and anchored " +
   "atoms keep their shape" +
   (refusalCases.length > 0
-    ? `; the pull of ${refusalCases.map((refusalCase) => refusalCase.label).join("; ")} stays refused as a collapse.`
+    ? `; the pull of ${refusalCases.map((refusalCase) => refusalCase.label).join("; ")} stays refused as a collapse, ` +
+      "with finite coordinates and no further fold."
     : ".")
 );
 
@@ -265,6 +276,40 @@ async function runRefusalScenario(molecule, mode, atomId) {
         "it must stay refused as a collapse."
       );
     }
+    const commit = session.send({ protocolVersion, type: "commit", requestId: "req_commit_1", sessionId })
+      .find((message) => message.type === "response");
+    if (!commit?.ok || !commit.result?.coords3dByAtomId) {
+      failures.push(`${label}: commit failed: ${JSON.stringify(commit)}.`);
+      return;
+    }
+    const frames = [...steps, { name: "commit", coords: commit.result.coords3dByAtomId }];
+    const nonFinite = frames.flatMap((step) => {
+      const atomIds = molecule.fixture.atomIds.filter((id) => !isFiniteCoord(step.coords?.[id]));
+      return atomIds.length > 0 ? [`${step.name} (${atomIds.join(", ")})`] : [];
+    });
+    if (nonFinite.length > 0) {
+      failures.push(`${label}: (g) missing or non-finite coordinates after ${nonFinite.join("; ")}.`);
+      return;
+    }
+    const lastFrame = steps.at(-2).coords;
+    for (const [fromId, toId] of nonbondedPairs(molecule.fixture)) {
+      const pairLabel = `${molecule.atomLabel(fromId)}-${molecule.atomLabel(toId)}`;
+      const prePull = distance(relaxedCoords[fromId], relaxedCoords[toId]);
+      const floor = prePull - foldMargin;
+      const dragged = distance(lastFrame[fromId], lastFrame[toId]);
+      const settled = distance(settle.coords[fromId], settle.coords[toId]);
+      console.log(
+        `    ${pairLabel}: ${prePull.toFixed(3)} A before the pull (fold floor ${floor.toFixed(3)} A), ` +
+        `${dragged.toFixed(3)} A after the last drag frame, ${settled.toFixed(3)} A after the settle`
+      );
+      if (settled < Math.min(floor, dragged) - foldTolerance) {
+        failures.push(
+          `${label}: (h) the settle brought ${pairLabel} to ${settled.toFixed(3)} A, below the fold floor ` +
+          `${floor.toFixed(3)} A (${prePull.toFixed(3)} A before the pull less ${foldMargin} A) and closer than the ` +
+          `${dragged.toFixed(3)} A the drag frames left.`
+        );
+      }
+    }
   } finally {
     session.dispose();
   }
@@ -314,13 +359,37 @@ function expectOk(lines, requestId) {
   }
 }
 
+// A step's forceField status and warning, and the coordinates it sent (undefined if it sent none).
 function stepReport(lines, requestId, name) {
   expectOk(lines, requestId);
   const energy = lines.find((message) => message.eventType === "energyChanged");
   if (!energy?.forceField) {
     fail(`${requestId} sent no energyChanged event.`);
   }
-  return { name, status: energy.forceField.status, warning: energy.forceField.warning ?? "" };
+  const moved = lines.find((message) => message.eventType === "coordinatesChanged");
+  return {
+    name,
+    status: energy.forceField.status,
+    warning: energy.forceField.warning ?? "",
+    coords: moved?.coords3dByAtomId
+  };
+}
+
+// Every pair of atoms that share no bond, as [atomId, atomId].
+function nonbondedPairs(fixture) {
+  const bonded = new Set(fixture.bonds.flatMap((bond) => [
+    `${bond.fromAtomId}|${bond.toAtomId}`,
+    `${bond.toAtomId}|${bond.fromAtomId}`
+  ]));
+  const pairs = [];
+  for (let i = 0; i < fixture.atomIds.length; i += 1) {
+    for (let j = i + 1; j < fixture.atomIds.length; j += 1) {
+      if (!bonded.has(`${fixture.atomIds[i]}|${fixture.atomIds[j]}`)) {
+        pairs.push([fixture.atomIds[i], fixture.atomIds[j]]);
+      }
+    }
+  }
+  return pairs;
 }
 
 function checkCommit(molecule, pullLabel, commit, relaxedLengths) {

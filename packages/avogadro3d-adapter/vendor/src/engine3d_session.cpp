@@ -1026,36 +1026,54 @@ double bondStretchScale(
 // that starts the step below its floor may end below it too, but no shorter than it started.
 constexpr double kRecoveryMinBondCompression = 0.75;
 
-// How much closer than the closest non-bonded heavy atoms were before the pull, in angstroms, two
-// non-bonded heavy atoms may end in a step let through only thanks to a recovery chance
-// (foldsAgainstPrePullShape). Before a pull the closest such pair is ordinarily two atoms bonded to a
-// common one, about 2.4-2.7 A apart. A recovery may bend angles on the way back: closing a 109.5 degree
-// angle between 1.5 A bonds to 90 degrees brings that pair 0.33 A closer, to about 80 degrees 0.5 A. An
-// atom that folds onto another, or passes through it, ends far closer: the steps this refuses in a pull
-// of propyne's middle carbon would have taken its end carbons, 2.67 A apart before the pull, to
-// 1.26-1.44 A. Half an angstrom keeps the floor near 2 A for an ordinary organic molecule, below any
-// bend a recovery makes and well above a fold.
+// In a step let through only thanks to a recovery chance, two heavy atoms that share no bond may end
+// at most this many angstroms closer than the same two atoms were before the pull
+// (foldsAgainstPrePullShape). A recovery may bend angles on the way back: closing a 109.5 degree angle
+// between 1.5 A bonds to 90 degrees brings its end atoms 0.33 A closer, and closing it to about 80
+// degrees brings them 0.5 A closer. An atom that folds onto another, or passes through it, comes far
+// closer: the steps this refuses in a pull of propyne's middle carbon would have taken its end
+// carbons from 2.67 A apart before the pull to 1.26-1.44 A.
 constexpr double kRecoveryNonbondedMarginAngstroms = 0.5;
 
 bool isHydrogenElement(const std::string& element) {
   return element == "H" || element == "D" || element == "T";
 }
 
-double squaredDistance(const Coordinate& a, const Coordinate& b) {
-  const double dx = a.x - b.x;
-  const double dy = a.y - b.y;
-  const double dz = a.z - b.z;
-  return dx * dx + dy * dy + dz * dz;
-}
-
-// Calls visit(i, j) for every pair i < j of heavy (non-hydrogen) atoms that share no bond, among the
-// first atomCount atoms. O(n^2) in the atoms.
-template <typename Visit>
-void forEachNonbondedHeavyPair(
-    std::size_t atomCount,
+// True when a step from `before` to `after` folds the molecule against the shape before the pull:
+// some two heavy atoms that share no bond end more than kRecoveryNonbondedMarginAngstroms closer than
+// the same two were before the pull (each pair against its own distance, its floor), and closer than
+// they started the step. A pair that the pull itself already brought below its floor may stay below
+// it while the step moves it apart, so a recovery can open a fold the drag frames made; no such step
+// may make a fold or deepen one.
+// Hydrogens are left out because, held to the same rule, they refuse ordinary recoveries. Measured on
+// native builds with smoke-engine3d-hard-pull.mjs, in its sessions of ethanol and ethylamine with
+// every hydrogen drawn in (both drag modes):
+//  - with hydrogens in, the settle of 44 of the 76 hard pulls was refused as a collapse, and the
+//    molecule stayed stretched (bonds up to 1.87x relaxed), the failure this recovery exists to fix;
+//  - with heavy atoms only, every one of the 60 steps that reached this check passed it, and every
+//    settle relaxed. In 42 of those steps some hydrogen pair ends more than 0.5 A closer than before
+//    the pull: 81 pairs of hydrogens on different atoms (0.50-1.32 A closer, still 1.96-3.52 A apart),
+//    21 pairs of a heavy atom and a hydrogen (0.52-0.82 A closer, 1.45-2.92 A apart), and 29 pairs of
+//    hydrogens on one atom, which the drag frames had already pressed together (0.49-1.51 A apart when
+//    the step starts, 0.41-1.49 A after it; the original guard accepts such frames).
+// The cost: a step let through by a recovery chance is not checked for a hydrogen coming down onto an
+// atom it is not bonded to; only the hydrogen's own bond is checked, by the recovery's bond floor and
+// by the guard's bond checks.
+// It fails closed: shapes of different sizes, elements missing, or a shape before the pull with a
+// coordinate that is not finite count as a fold, and so does a distance that is not a number, so a
+// step is never let through on data that cannot be measured. One pass over the pairs, O(n^2), reading
+// each pair's distance before the pull from that shape directly; nothing is kept between calls.
+bool foldsAgainstPrePullShape(
+    const std::vector<Coordinate>& before,
+    const std::vector<Coordinate>& after,
     const std::vector<Bond>& bonds,
-    const std::vector<std::string>& elements,
-    Visit visit) {
+    const PrePullShape& prePull) {
+  const std::vector<Coordinate>& prePullCoordinates = prePull.coordinates;
+  const std::size_t atomCount = after.size();
+  if (before.size() != atomCount || prePullCoordinates.size() != atomCount ||
+      prePull.elements.size() < atomCount || !allCoordinatesFinite(prePullCoordinates)) {
+    return true;
+  }
   std::vector<std::vector<std::size_t>> neighbors(atomCount);
   for (const Bond& bond : bonds) {
     if (bond.from < 0 || bond.to < 0 ||
@@ -1067,8 +1085,8 @@ void forEachNonbondedHeavyPair(
     neighbors[static_cast<std::size_t>(bond.to)].push_back(static_cast<std::size_t>(bond.from));
   }
   std::vector<bool> heavy(atomCount, true);
-  for (std::size_t index = 0; index < atomCount && index < elements.size(); ++index) {
-    heavy[index] = !isHydrogenElement(elements[index]);
+  for (std::size_t index = 0; index < atomCount; ++index) {
+    heavy[index] = !isHydrogenElement(prePull.elements[index]);
   }
   std::vector<bool> bondedToCurrent(atomCount, false);
   for (std::size_t i = 0; i < atomCount; ++i) {
@@ -1079,46 +1097,22 @@ void forEachNonbondedHeavyPair(
       bondedToCurrent[neighbor] = true;
     }
     for (std::size_t j = i + 1; j < atomCount; ++j) {
-      if (heavy[j] && !bondedToCurrent[j]) {
-        visit(i, j);
+      if (!heavy[j] || bondedToCurrent[j]) {
+        continue;
+      }
+      const double floorDistance =
+          coordinateDistance(prePullCoordinates[i], prePullCoordinates[j]) - kRecoveryNonbondedMarginAngstroms;
+      const double afterDistance = coordinateDistance(after[i], after[j]);
+      // Negated comparisons, so a distance that is not a number counts as below the floor and closer.
+      if (!(afterDistance >= floorDistance) && !(afterDistance >= coordinateDistance(before[i], before[j]))) {
+        return true;
       }
     }
     for (const std::size_t neighbor : neighbors[i]) {
       bondedToCurrent[neighbor] = false;
     }
   }
-}
-
-// True when a step from `before` to `after` folds the molecule against the shape before the pull: some
-// two non-bonded heavy atoms end closer than the floor (the closest two were before the pull, less
-// kRecoveryNonbondedMarginAngstroms) and closer than they started the step. A pair that the pull itself
-// already brought below the floor may stay below it while the step moves it apart, so a recovery can
-// open a fold the drag frames made; no such step may make a fold or deepen one. Two passes over the
-// pairs, O(n^2).
-bool foldsAgainstPrePullShape(
-    const std::vector<Coordinate>& before,
-    const std::vector<Coordinate>& after,
-    const std::vector<Bond>& bonds,
-    const PrePullShape& prePull) {
-  const std::vector<Coordinate>& prePullCoordinates = prePull.coordinates;
-  const std::size_t atomCount = std::min({before.size(), after.size(), prePullCoordinates.size()});
-  double prePullClosestSquared = std::numeric_limits<double>::infinity();
-  forEachNonbondedHeavyPair(atomCount, bonds, prePull.elements, [&](std::size_t i, std::size_t j) {
-    prePullClosestSquared = std::min(prePullClosestSquared, squaredDistance(prePullCoordinates[i], prePullCoordinates[j]));
-  });
-  const double floorDistance = std::sqrt(prePullClosestSquared) - kRecoveryNonbondedMarginAngstroms;
-  if (!(floorDistance > 0.0)) {
-    return false;
-  }
-  const double floorSquared = floorDistance * floorDistance;
-  bool folds = false;
-  forEachNonbondedHeavyPair(atomCount, bonds, prePull.elements, [&](std::size_t i, std::size_t j) {
-    const double afterSquared = squaredDistance(after[i], after[j]);
-    if (afterSquared < floorSquared && afterSquared < squaredDistance(before[i], before[j])) {
-      folds = true;
-    }
-  });
-  return folds;
+  return false;
 }
 
 // The collapse check measures a step against the shape the step started from. After a pull that shape
@@ -1133,9 +1127,11 @@ bool foldsAgainstPrePullShape(
 //  - the step brings the bonds back: the bond stretch scale falls, no bond ends more stretched than the
 //    most stretched bond started, and no bond ends shorter than its floor (kRecoveryMinBondCompression)
 //    unless it started the step shorter and did not get shorter;
-//  - nothing folds: no two non-bonded heavy atoms end more than kRecoveryNonbondedMarginAngstroms
-//    closer than the closest two were before the pull, unless they started the step closer still and
-//    end no closer than they started (foldsAgainstPrePullShape).
+//  - nothing folds: no two heavy atoms that share no bond end more than
+//    kRecoveryNonbondedMarginAngstroms closer than the same two were before the pull, unless they
+//    started the step closer still and end no closer than they started (foldsAgainstPrePullShape).
+// It fails closed: a shape before the pull of another size, or with a coordinate that is not finite,
+// is no recovery, and every comparison is written so that a value that is not a number refuses.
 // The checks are ordered cheapest first; the last is the only O(n^2) one. Only a step the collapse check
 // refuses comes here, so none of this runs for a step the guard accepted before.
 bool collapseIsStretchRecovery(
@@ -1146,18 +1142,19 @@ bool collapseIsStretchRecovery(
     double beforeRadius,
     double afterRadius,
     const PrePullShape* prePull) {
-  if (prePull == nullptr || prePull->coordinates.size() != after.size() || before.size() != after.size()) {
+  if (prePull == nullptr || prePull->coordinates.size() != after.size() || before.size() != after.size() ||
+      !allCoordinatesFinite(prePull->coordinates)) {
     return false;
   }
   const std::vector<Coordinate>& prePullCoordinates = prePull->coordinates;
   const double prePullRadius = radiusOfGyration(prePullCoordinates);
-  if (!(prePullRadius < beforeRadius) || afterRadius < prePullRadius * 0.82) {
+  if (!(prePullRadius < beforeRadius) || !(afterRadius >= prePullRadius * 0.82)) {
     return false;
   }
   if (!(bondStretchScale(after, bonds, restLengths) < bondStretchScale(before, bonds, restLengths))) {
     return false;
   }
-  if (maxBondStretch(after, bonds, restLengths) > maxBondStretch(before, bonds, restLengths)) {
+  if (!(maxBondStretch(after, bonds, restLengths) <= maxBondStretch(before, bonds, restLengths))) {
     return false;
   }
   for (std::size_t bondIndex = 0; bondIndex < bonds.size(); ++bondIndex) {
@@ -1176,7 +1173,7 @@ bool collapseIsStretchRecovery(
     const double prePullLength = coordinateDistance(prePullCoordinates[from], prePullCoordinates[to]);
     const double floorLength = kRecoveryMinBondCompression * std::min(seedLength, prePullLength);
     const double afterLength = coordinateDistance(after[from], after[to]);
-    if (afterLength < floorLength && afterLength < coordinateDistance(before[from], before[to])) {
+    if (!(afterLength >= floorLength) && !(afterLength >= coordinateDistance(before[from], before[to]))) {
       return false;
     }
   }
