@@ -167,7 +167,7 @@ to touch, and updates only from its own GitHub releases, checked against a SHA-2
 - **Structure from Image (MolScribe). Experimental.** Recognizes a drawn structure from an image or
   screenshot. It works best on clean, computer-drawn structures; hand-drawn, sketch-style or
   color-filled drawings and images with grid lines are often misread. You review every result
-  before it is inserted. Installing it downloads a local recognition engine (about 2.5 GB), and
+  before it is inserted. Installing it downloads a local recognition engine (about 1.5 GB), and
   recognition runs on your computer.
 
 <p align="center">

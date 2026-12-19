@@ -7810,6 +7810,13 @@ export interface AtomLabelLayout {
   chargeBounds?: { x: number; y: number; width: number; height: number };
   /** With `chargeBounds`: the padded box of the label body alone, which the bond is clipped against. */
   bodyBounds?: { x: number; y: number; width: number; height: number };
+  /**
+   * Set for every layout that draws a charge run: that run's box as it is drawn, relative to the label
+   * anchor. It is what a click on the sign is tested against (`atomLabelChargeHitBox`) and nothing else:
+   * bond clipping, selection bounds and the drawing never read it, so it can be set wherever a sign is
+   * drawn (a typed right-end "NH3+", an imported or pasted ammonium) without moving anything.
+   */
+  chargeHitBounds?: { x: number; y: number; width: number; height: number };
 }
 
 export interface AtomLabelPlan {
@@ -8214,7 +8221,7 @@ function moleculeLabelDepthWeights(object: MoleculeObject, atomIds: Iterable<str
   );
 }
 
-/** A terminal ammonium's moved sign as an atom hit box, in the molecule's own (unrotated) page coordinates. */
+/** A drawn charge sign that lies outside its atom's hit circle, as an atom hit box in the molecule's own (unrotated) page coordinates. */
 export interface NativeAtomLabelChargeHitBox {
   atomId: string;
   x: number;
@@ -8224,21 +8231,24 @@ export interface NativeAtomLabelChargeHitBox {
 }
 
 /**
- * The box a terminal ammonium's sign drawn clear of its bond is hit by: its run box
- * (`AtomLabelLayout.chargeBounds`) scaled about the label anchor by the depth cue, as the fill is drawn.
- * Undefined for every label whose sign was not moved, which keeps the atom circle as its only target.
+ * The box a label's drawn charge sign is hit by: its run box (`AtomLabelLayout.chargeHitBounds`, whichever
+ * layout drew it) scaled about the label anchor by the depth cue, as the fill is drawn. Undefined for a label
+ * with no charge run, and for one whose sign lies wholly inside its atom's hit circle, which stays its target.
  */
 function atomLabelChargeHitBox(plan: AtomLabelPlan, depthWeight: number | undefined): NativeAtomLabelChargeHitBox | undefined {
-  const box = plan.layout.chargeBounds;
+  const box = plan.layout.chargeHitBounds;
   if (!box) return undefined;
   const scale = depthCuedLabelScale(depthWeight);
-  return {
+  const hit = {
     atomId: plan.atom.id,
     x: plan.anchor.x + box.x * scale,
     y: plan.anchor.y + box.y * scale,
     width: box.width * scale,
     height: box.height * scale
   };
+  // A sign wholly inside the atom's own hit circle is already picked by it; no target of its own.
+  const corners = [[hit.x, hit.y], [hit.x + hit.width, hit.y], [hit.x, hit.y + hit.height], [hit.x + hit.width, hit.y + hit.height]];
+  return corners.every(([x, y]) => Math.hypot(x! - plan.atom.x, y! - plan.atom.y) <= nativeAtomHitRadiusPx) ? undefined : hit;
 }
 
 function atomLabelChargeHitBoxes(
@@ -8246,7 +8256,7 @@ function atomLabelChargeHitBoxes(
   plans: readonly AtomLabelPlan[],
   depthWeights?: ReadonlyMap<string, number | undefined>
 ): readonly NativeAtomLabelChargeHitBox[] {
-  const moved = plans.filter((plan) => plan.layout.chargeBounds);
+  const moved = plans.filter((plan) => plan.layout.chargeHitBounds);
   if (moved.length === 0) return [];
   const weights = depthWeights ?? moleculeLabelDepthWeights(object, moved.map((plan) => plan.atom.id));
   return moved.flatMap((plan) => {
@@ -8259,8 +8269,8 @@ function atomLabelChargeHitBoxes(
 const atomLabelChargeHitBoxCache = new WeakMap<MoleculeObject, readonly NativeAtomLabelChargeHitBox[]>();
 
 /**
- * Every terminal ammonium sign in the molecule that is drawn clear of its bond, as the atom hit boxes the
- * canvas draws for it (`native-atom-hit-target` rects): the editor's coordinate lookup uses the same boxes,
+ * Every charge sign in the molecule drawn outside its atom's hit circle (the "+" of an ammonium label, typed,
+ * imported or pasted, at either end of its bond), as the atom hit boxes the canvas draws for it (`native-atom-hit-target` rects): the editor's coordinate lookup uses the same boxes,
  * so a click on the visible sign picks its atom with or without a hit-target hint. Empty for a molecule with
  * no such label. Cached per molecule object. The boxes are measured in `object`'s own label font, so pass the
  * molecule as it is painted: while the canvas draws a handwriting label in its sans fallback, that copy.
@@ -9286,7 +9296,7 @@ export function atomLabelLayout(
    * clear of (`atomLabelLayoutsClearOfNeighbourLabels`). */
   neighbourInk?: readonly LayoutBounds[]
 ): AtomLabelLayout {
-  const layout = atomLabelLayoutForRuns(label, drawingStyle, anchor, bonds, neighbourInk);
+  const layout = withChargeHitBounds(atomLabelLayoutForRuns(label, drawingStyle, anchor, bonds, neighbourInk), label, drawingStyle);
   if (!isPatrickHandFont(drawingStyle.atomLabelFontFamily)) return layout;
   // Selection, hit testing and measurement consume these bounds (bond clipping reads the ink itself,
   // `atomLabelRunInkBoxes`). Keep placement intact, but enclose real handwriting ink as well as the old padding.
@@ -9301,7 +9311,24 @@ export function atomLabelLayout(
   return { ...layout, bounds: enclose(layout.bounds, layout.runs, padding),
     // A terminal ammonium's sign is its last run (`anchoredAtomLabelLayout`).
     ...(layout.bodyBounds ? { bodyBounds: enclose(layout.bodyBounds, layout.runs.slice(0, -1), padding) } : {}),
-    ...(layout.chargeBounds ? { chargeBounds: enclose(layout.chargeBounds, layout.runs.slice(-1), 0) } : {}) };
+    ...(layout.chargeBounds ? { chargeBounds: enclose(layout.chargeBounds, layout.runs.slice(-1), 0) } : {}),
+    ...(layout.chargeHitBounds ? { chargeHitBounds: enclose(layout.chargeHitBounds, layout.runs.slice(-1), 0) } : {}) };
+}
+
+/**
+ * `layout` with the box of its charge run for hit testing (`AtomLabelLayout.chargeHitBounds`). Every layout
+ * path (centred, leading hydrogens, anchored from either end) ends its runs with the charge run, so the box is
+ * read from that final run as it is placed: the same x origin the canvas gives its `text-anchor`, the same
+ * 1.04 em height the clear-of-bond sign's `chargeBounds` uses. A label with no charge is returned as it was.
+ */
+function withChargeHitBounds(layout: AtomLabelLayout, label: string, drawingStyle: NativeDrawingStyle): AtomLabelLayout {
+  const chargeRun = atomLabelParts(label).chargeRun;
+  const run = layout.runs[layout.runs.length - 1];
+  if (!chargeRun || !run || run.text !== chargeRun.text || run.script !== chargeRun.script) return layout;
+  const size = atomLabelRunFontSize(run.script, drawingStyle) ?? drawingStyle.atomLabelFontSizePx;
+  const advance = atomLabelRunAdvance(run, drawingStyle);
+  const x = run.textAnchor === "middle" ? run.x - advance / 2 : run.textAnchor === "end" ? run.x - advance : run.x;
+  return { ...layout, chargeHitBounds: { x, y: run.y - size * 0.52, width: advance, height: size * 1.04 } };
 }
 
 function handwritingLabelGlyphBounds(runs: readonly AtomLabelLayoutRun[], drawingStyle: NativeDrawingStyle): LayoutBounds {

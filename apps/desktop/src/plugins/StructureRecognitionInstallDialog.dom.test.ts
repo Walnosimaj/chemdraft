@@ -91,7 +91,7 @@ describe("StructureRecognitionInstallDialog", () => {
     const prompt = consent.prompt();
     expect(document.querySelector('[aria-modal="true"]')).toBeNull();
     expect(prompt.message).toContain("Requested by MolScribe OCSR");
-    expect(prompt.message).toContain("a private Python, PyTorch and a 1.1 GB model");
+    expect(prompt.message).toContain("a private Python, PyTorch and a 190 MB model");
     expect(prompt.message).toContain("Needs about 2.0 GB free while installing. Free now: 3.0 GB.");
     expect(prompt.message).toContain("Images never leave it.");
     expect(prompt.message).toContain("Experimental");
@@ -312,9 +312,9 @@ describe("StructureRecognitionInstallDialog", () => {
     ],
     [
       "downloadingModel",
-      { phase: "downloadingModel", message: "m", bytesDone: 100e6, bytesTotal: 1134.9e6 },
+      { phase: "downloadingModel", message: "m", bytesDone: 100e6, bytesTotal: 194.27306e6 },
       "Step 4 of 5: Downloading the recognition model",
-      "100 MB of 1,135 MB"
+      "100 MB of 194 MB"
     ],
     ["verifying", { phase: "verifying", message: "m" }, "Step 5 of 5: Checking the installation", "usually takes"],
     ["done", { phase: "done", message: "m" }, "Step 5 of 5: Finished", "installed"]
@@ -350,8 +350,11 @@ describe("StructureRecognitionInstallDialog", () => {
     ];
     expect(values).toEqual([...values].sort((a, b) => a - b));
     expect(values[0]).toBe(0);
-    expect(values[2]).toBeGreaterThan(20);
-    expect(values[2]).toBeLessThan(40);
+    // uv 20 MB + Python 40 MB + packages 1.2 GB + the 190 MB float16 model + the check: half the
+    // packages is about 45% of the whole, and the model starts about 86% of the way in.
+    expect(values[2]).toBeGreaterThan(40);
+    expect(values[2]).toBeLessThan(50);
+    expect(values[3]).toBeGreaterThan(80);
     expect(values[5]).toBe(100);
   });
 });
