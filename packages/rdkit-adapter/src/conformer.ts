@@ -85,13 +85,16 @@ export {
   RdkitEngineRestartingError,
   RdkitEngineUnavailableError,
   RdkitStructureTooLargeError,
+  RdkitCallStackExceededError,
   RDKIT_CHAIN_ATOM_LIMIT,
   RDKIT_ENGINE_FAILURE_MESSAGE,
   RDKIT_ENGINE_RESTARTING_MESSAGE,
   RDKIT_ENGINE_RETIRED_MESSAGE,
   RDKIT_ENGINE_UNAVAILABLE_MESSAGE,
   isRdkitEngineError,
+  rdkitCallOperationName,
   rdkitEngineInstanceKey,
+  rdkitStackOverflowCall,
   throwIfRdkitEngineError
 } from "./engineGuard";
 export type { RdkitEngineErrorKind } from "./engineGuard";

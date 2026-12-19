@@ -2,11 +2,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader, type RdkitMinimalModule } from "./conformer";
 import {
+  RDKIT_STACK_OVERFLOW_CEILING_FLOOR,
+  RDKIT_STACK_OVERFLOW_CEILING_MARGIN,
+  RDKIT_STACK_OVERFLOW_MAX_CEILINGS,
+  StackOverflowSkipPlan,
+  callsSkippedAtSize,
+  learnStackOverflowCeiling,
+  resetStackOverflowMemoForTesting,
+  setStackOverflowCeilingFloorForTesting,
+  stackOverflowCeilingFor,
+  stackOverflowCeilingsForTesting,
+  withSkippedRdkitCalls
+} from "./engineCallSkips";
+import {
   RDKIT_CHAIN_ATOM_LIMIT,
   RDKIT_ENGINE_FAILURE_MESSAGE,
   RDKIT_ENGINE_MAX_REPLACEMENTS,
   RDKIT_ENGINE_REPLACEMENT_WINDOW_MS,
   RDKIT_ENGINE_RESTARTING_MESSAGE,
+  RdkitCallStackExceededError,
   RdkitEngineFailureError,
   RdkitEngineRestartingError,
   RdkitEngineRetiredError,
@@ -17,6 +31,7 @@ import {
   isRetiredRdkitHandleForTesting,
   longestChainAtomBound,
   rdkitEngineInstanceKey,
+  rdkitStackOverflowCall,
   throwIfRdkitEngineError
 } from "./engineGuard";
 
@@ -469,5 +484,104 @@ describe("the chain limit", () => {
     setRdkitModuleLoader(async () => mockModule(comb));
     const front = await ensureRdkit();
     expect(front.get_mol("comb")!.get_smiles?.()).toBe("CCO");
+  });
+});
+
+describe("stack-overflow recovery helpers", () => {
+  it("names the overflowing call only for a RangeError cause, judged by class", () => {
+    expect(rdkitStackOverflowCall(new RdkitEngineFailureError(new RangeError("anything at all"), "get_inchi"))).toBe("get_inchi");
+    expect(rdkitStackOverflowCall(new RdkitEngineFailureError(new WebAssembly.RuntimeError("Maximum call stack size exceeded"), "get_inchi")))
+      .toBeUndefined();
+    expect(rdkitStackOverflowCall(new RangeError("Maximum call stack size exceeded"))).toBeUndefined();
+  });
+
+  it("lets a skipped call escape a catch that keeps an ordinary size refusal", () => {
+    expect(() => throwIfRdkitEngineError(new RdkitCallStackExceededError("get_substruct_matches"))).toThrow(RdkitCallStackExceededError);
+    expect(() => throwIfRdkitEngineError(new RdkitStructureTooLargeError("SMILES", 3001, 2100))).not.toThrow();
+    const skipped = new RdkitCallStackExceededError("get_substruct_matches");
+    expect(skipped).toBeInstanceOf(RdkitStructureTooLargeError);
+    expect(skipped.message).toBe("This structure is too large for a substructure search on this computer, so it was not calculated.");
+    expect(new RdkitCallStackExceededError("compute_something").message).toContain("too large for this calculation");
+  });
+
+  it("skips only the named calls, wraps returned handles and unwraps them as arguments", () => {
+    const query = { delete: vi.fn(), tag: "query" };
+    const mol = {
+      delete: vi.fn(),
+      get_inchi: vi.fn(() => "InChI=1S/x"),
+      get_smiles: vi.fn(() => "C"),
+      get_substruct_matches: vi.fn((arg: unknown) => (arg === query ? "[]" : "wrong argument"))
+    };
+    const module = { get_mol: vi.fn(() => mol), get_qmol: vi.fn(() => query), version: () => "x" };
+    const skipped = new Set(["get_inchi"]);
+    const view = withSkippedRdkitCalls(module, skipped);
+    const viewed = view.get_mol();
+    expect(viewed).not.toBe(mol);
+    expect(view.get_mol()).toBe(viewed);
+    expect(() => viewed.get_inchi()).toThrow(RdkitCallStackExceededError);
+    expect(mol.get_inchi).not.toHaveBeenCalled();
+    expect(viewed.get_smiles()).toBe("C");
+    expect(viewed.get_substruct_matches(view.get_qmol())).toBe("[]");
+    // The plan is read at call time: a call added after the view was made is skipped from then on.
+    skipped.add("get_smiles");
+    expect(() => viewed.get_smiles()).toThrow(RdkitCallStackExceededError);
+    expect(mol.get_smiles).toHaveBeenCalledOnce();
+    viewed.delete();
+    expect(mol.delete).toHaveBeenCalledOnce();
+    expect(view.version()).toBe("x");
+  });
+
+  it("learns a size ceiling per call, 10% under the overflow and never under the floor, that only falls", () => {
+    resetStackOverflowMemoForTesting();
+    expect(RDKIT_STACK_OVERFLOW_CEILING_FLOOR).toBe(150);
+    expect(RDKIT_STACK_OVERFLOW_CEILING_MARGIN).toBe(0.9);
+    // The smallest overflows measured on a worker (~240-carbon sheets, ~275-carbon chains) are above it,
+    // and it is far under the chain bound.
+    expect(RDKIT_STACK_OVERFLOW_CEILING_FLOOR).toBeLessThan(218);
+    expect(RDKIT_STACK_OVERFLOW_CEILING_FLOOR).toBeLessThan(RDKIT_CHAIN_ATOM_LIMIT);
+    expect(stackOverflowCeilingFor(240)).toBe(216);
+    expect(stackOverflowCeilingFor(275)).toBe(247); // floor(247.5)
+    expect(stackOverflowCeilingFor(160)).toBe(150); // 144 would be under the floor
+    expect(stackOverflowCeilingFor(150)).toBe(150);
+    expect(stackOverflowCeilingFor(149)).toBeUndefined();
+    expect(stackOverflowCeilingFor(40)).toBeUndefined();
+    expect(stackOverflowCeilingFor(0)).toBeUndefined();
+    expect(stackOverflowCeilingFor(Number.NaN)).toBeUndefined();
+
+    learnStackOverflowCeiling("get_inchi", 240);
+    learnStackOverflowCeiling("get_inchi", 300);
+    learnStackOverflowCeiling("get_smiles", 275);
+    learnStackOverflowCeiling("get_smarts", 0); // no measured size: nothing learned
+    learnStackOverflowCeiling("get_json", 40); // under the floor (any RangeError on a small structure): nothing learned
+    expect(stackOverflowCeilingsForTesting()).toEqual(new Map([["get_inchi", 216], ["get_smiles", 247]]));
+    expect(callsSkippedAtSize(215)).toEqual([]);
+    expect(callsSkippedAtSize(216)).toEqual(["get_inchi"]);
+    expect(callsSkippedAtSize(500).sort()).toEqual(["get_inchi", "get_smiles"]);
+    learnStackOverflowCeiling("get_inchi", 200);
+    expect(stackOverflowCeilingsForTesting().get("get_inchi")).toBe(180);
+    expect(callsSkippedAtSize(180)).toEqual(["get_inchi"]);
+    learnStackOverflowCeiling("get_inchi", 100);
+    expect(stackOverflowCeilingsForTesting().get("get_inchi"), "the floor holds").toBe(180);
+    expect(callsSkippedAtSize(RDKIT_STACK_OVERFLOW_CEILING_FLOOR - 1)).toEqual([]);
+
+    const plan = new StackOverflowSkipPlan(["get_json"]);
+    plan.measured(250);
+    expect([...plan.skipped].sort()).toEqual(["get_inchi", "get_json", "get_smiles"]);
+    expect(plan.heavyAtoms).toBe(250);
+
+    for (let i = 0; i < RDKIT_STACK_OVERFLOW_MAX_CEILINGS + 4; i += 1) learnStackOverflowCeiling(`call_${i}`, 200);
+    expect(stackOverflowCeilingsForTesting().size).toBe(RDKIT_STACK_OVERFLOW_MAX_CEILINGS);
+  });
+
+  it("restores the floor on reset after a test lowered it", () => {
+    resetStackOverflowMemoForTesting();
+    setStackOverflowCeilingFloorForTesting(10);
+    expect(stackOverflowCeilingFor(60)).toBe(54);
+    expect(stackOverflowCeilingFor(10)).toBe(10);
+    learnStackOverflowCeiling("get_inchi", 60);
+    expect(callsSkippedAtSize(54)).toEqual(["get_inchi"]);
+    resetStackOverflowMemoForTesting();
+    expect(stackOverflowCeilingsForTesting().size).toBe(0);
+    expect(stackOverflowCeilingFor(60), "the real floor again").toBeUndefined();
   });
 });

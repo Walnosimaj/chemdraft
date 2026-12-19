@@ -72,3 +72,46 @@ describe("analysis worker error replies", () => {
     expect(await reply(analyze(5))).toEqual({ id: 5, kind: "error", message: "The structure input is empty." });
   });
 });
+
+describe("analysis worker stack-overflow recovery", () => {
+  it("asks the adapter to recover from a stack overflow in one engine call, for every analysis", async () => {
+    const run = { results: [] };
+    engine.analyze.mockResolvedValueOnce(run);
+    expect(await reply(analyze(6))).toEqual({ id: 6, kind: "run", run });
+    expect(engine.analyze).toHaveBeenCalledWith(expect.objectContaining({
+      format: "smiles", value: "CCO", runId: "run-6", recoverFromStackOverflow: true
+    }));
+  });
+
+  it("keeps a cancelled request cancelled while its run recovers", async () => {
+    let finish: (value: unknown) => void = () => {};
+    engine.analyze.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    listener!({ data: analyze(7) } as MessageEvent<AnalysisWorkRequest>);
+    listener!({ data: { kind: "cancel", id: 7 } } as MessageEvent<AnalysisWorkRequest>);
+    finish({ results: [] });
+    engine.analyze.mockResolvedValueOnce({ results: [] });
+    // The next reply is request 8's: request 7 never answers.
+    expect((await reply(analyze(8))).id).toBe(8);
+    expect(posted).toEqual([]);
+  });
+
+  it("tells the adapter when a request is cancelled, so its recovery starts no further pass", async () => {
+    let finish: (value: unknown) => void = () => {};
+    engine.analyze.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    listener!({ data: analyze(9) } as MessageEvent<AnalysisWorkRequest>);
+    const passed = engine.analyze.mock.calls[0]![0] as { isCancelled?: () => boolean };
+    expect(passed.isCancelled?.()).toBe(false);
+    listener!({ data: { kind: "cancel", id: 9 } } as MessageEvent<AnalysisWorkRequest>);
+    expect(passed.isCancelled?.()).toBe(true);
+    // The adapter stops with its cancellation error; nothing is posted for the request.
+    const { RdkitAnalysisCancelledError } = await import("@chemdraft/rdkit-adapter");
+    engine.analyze.mockReset();
+    finish(Promise.reject(new RdkitAnalysisCancelledError()));
+    engine.analyze.mockResolvedValueOnce({ results: [] });
+    expect((await reply(analyze(10))).id).toBe(10);
+    expect(posted).toEqual([]);
+    // Another request's cancellation is not this one's.
+    const other = engine.analyze.mock.calls[0]![0] as { isCancelled?: () => boolean };
+    expect(other.isCancelled?.()).toBe(false);
+  });
+});
