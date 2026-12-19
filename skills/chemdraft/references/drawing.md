@@ -47,12 +47,12 @@ in that document at the same scale. Document-style SVG reports `widthPt` and
 one-off `--style fit` image requested at a particular size.
 Use `--background transparent` for slide backgrounds; view on the actual
 slide background to check contrast. `both` writes `.svg` and `.png`.
-Check label masks too: a transparent canvas does not ensure that atom-label
-backgrounds blend with a colored slide. Known limitation: `render` paints
-an opaque white patch behind every atom label even with
-`--background transparent`. For a figure on a colored background, use
-`document` and `render-document` with the molecule's
-`atomLabelBackgroundColor` set to `"transparent"` ([art](art.md)).
+Atom labels draw no outline by default: bonds end a small gap before each
+label's letters, so with `--background transparent` nothing is painted
+behind the labels and the slide shows through. A label background set in the
+document (an atom's entry in `atomLabelBackgroundColors`, or a molecule-wide
+`atomLabelBackgroundColor` other than white) still draws, as an outline of
+that color around the letters; check it against the slide ([art](art.md)).
 Render results include specified and unspecified stereo counts and warnings.
 
 ## Grid

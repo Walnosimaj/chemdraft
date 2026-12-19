@@ -188,13 +188,13 @@ If the slide software cannot show SVG, render a PNG from the same document
 style with `--style document --dpi 300` and insert it at the SVG's reported
 physical size, not a fitted width. Check contrast against the slide
 background. Keep the SMILES/options.
-Known limitation: `render` still paints an opaque white patch behind each
-atom label (the O and OH here) on a transparent background. On a colored
-slide, build the figure with `document --style document`, set
-`molecule.style.atomLabelBackgroundColor` to `"transparent"`, and render it
-with `render-document --style document --background transparent`
-([art](art.md)). This document-style path keeps the figure's colors and the
-transparent label background; it changes only its fixed physical sizes.
+Atom labels (the O and OH here) draw no outline by default: bonds end a
+small gap before their letters, so on a transparent background nothing is
+painted behind them. A label background set in a document (`atomLabelBackgroundColors`,
+or a molecule-wide `atomLabelBackgroundColor` other than white) still draws as an
+outline of that color; to render such a document on a colored slide, set it to
+`"transparent"` and use `render-document --style document --background transparent`
+([art](art.md)).
 
 ## 10. Human hand-edit loop via CDXML
 
@@ -300,9 +300,10 @@ each call creates unique decoration IDs and groups only its own artwork.
    on a light one, chosen by the fill's relative luminance as drawn (white
    below 0.34). All atom labels on fills, including ring atoms and inward
    substituents, use the same luminance rule and a transparent per-atom
-   background (no halo). The renderer preserves authored text colors;
-   its default halos match the fill beneath them. Fills are plain polygons
-   reaching the atom centers and bond lines.
+   background (no outline). The renderer preserves authored text colors
+   and draws no label outline by default: bonds end a small gap before each
+   label's letters. Fills are plain polygons reaching the atom centers and
+   bond lines.
 5. **Fill colors.** Twelve saturated colors in letter order, so each
    ring gets its own; beyond twelve, a greedy coloring over ring
    adjacency keeps rings that share an atom apart.
@@ -513,8 +514,8 @@ convention names and reads on its fill; the colors are loud and no two
 touching rings match; every wedge and hash is where it was, including on
 each new H; no label is clipped or sits on another label or a letter. Ring
 fills reach every bond line as plain atom-center polygons. All labels on fills
-use luminance-contrast text and no halo in this recipe. Default renderer halos
-match each fill beneath them, clipped per ring, with paper elsewhere.
+use luminance-contrast text and no outline in this recipe; the renderer draws
+none by default either, and bonds end a small gap before each label's letters.
 The figure check rejects any fill with a hole, evenodd notch or extra vertices.
 
 - **`STILL ON A FILL`.** Read the reason. "Enclosed by filled rings"

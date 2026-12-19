@@ -248,8 +248,10 @@ rings.forEach((r, i) => page.objects.push({ id: `ring-${i}`, type: "text", text:
 
 Verified on gonane: four filled rings (solid and linear gradient fills,
 one glowing) with letters A–D centered, SMILES unchanged. Ring fills are
-plain polygons reaching the atom centers and bond lines. Labels sit on the fill, with
-glyph-hugging halos that match the fill beneath each part and paper outside it.
+plain polygons reaching the atom centers and bond lines. Labels sit directly on the
+fill with no outline: bonds end a small gap before each label's letters, so nothing
+is drawn under them. A label background set in the document still draws, as an
+outline of that color around the letters.
 
 For a vivid look (Nicolaou style), use saturated colors at
 `fillOpacity` about 0.9, never two alike side by side, and pick each
@@ -258,7 +260,7 @@ blue, purple or magenta; near-black on yellow, orange, cyan or light
 green. `scripts/ring-style.mjs` (pattern 7) does all of this with a
 twelve-color palette. Every atom label on a fill, including ring atoms and
 substituents left inside it, gets white or near-black text chosen by that
-fill's luminance and a transparent per-atom background (no halo). This is
+fill's luminance and a transparent per-atom background (so no outline). This is
 script-applied styling; the renderer preserves authored label colors.
 
 ### 2. Explicit H at a ring fusion, bold fusion bond, CH3 or Me
@@ -509,10 +511,6 @@ style step cannot repair).
 
 ## Known limits
 
-- With `--background transparent`, `render` and an unstyled
-  `render-document` still paint an opaque white patch behind every atom
-  label. For a transparent figure, use `render-document` with
-  `molecule.style.atomLabelBackgroundColor = "transparent"`.
 - Text spans export with a space between spans, so `C`, subscript `6`,
   `H`… reads "C 6 H 10 O" in the SVG and PNG. Unicode subscript
   characters (`C₆H₁₀O`) in one span avoid the gaps but may fall back to

@@ -1,5 +1,7 @@
 `paclitaxel-filled.svg` is a real `render-document` output of `paclitaxel-doc.json`
 from the full ring polygon renderer. It replaces the old before/after notch fixtures.
+It was re-rendered on 2026-12-19, when labels stopped drawing a default outline (halo):
+bonds now end a gap before each label's letters, so its halo markup is gone.
 
 `golden-14459a46/identity.json` retains the original CLI molecule identity capture
 from the pre-grouping recipe-11 code at 14459a46. Its chemistry expectations are unchanged.
@@ -8,6 +10,10 @@ The six artwork SVGs were regenerated on 2026-10-24 from this branch: call the c
 strychnine, then render both returned variants through the real CLI (default 24 px
 padding, white background). This updates the artwork for full polygon fills and the
 ring-label luminance rule. The folder name records the original identity provenance.
+They were regenerated the same way on 2026-12-19 for the no-outline default: labels draw no
+halo (no stroked copy of their text, no halo paint or clip definitions), bonds and hashed
+wedges end a gap before each label's letters, and the picture's bounds no longer include
+the halo's stroke. Nothing else in them changed.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

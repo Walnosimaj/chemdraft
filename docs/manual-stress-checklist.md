@@ -517,9 +517,20 @@ unchanged.
 
 Ring-fill labels: fill every ring of pyridinium, CBPQT4+ and 1,3,5-oxathiazinane with light blue
 (25%), solid blue and a vivid alternating palette (90%). Check N+, NH, O and S: each fill reaches
-every bond, without a missing box or white glyph outline. At shared-ring nitrogens each part of the
-halo must match the fill beneath it. Repeat with linear/radial gradients, shadow/glow/sketch, explicit
-label background colors and transparent backgrounds. Compare canvas, PNG, SVG and PDF on both hosts.
+every bond, and each label sits straight on the fill with no outline (no white glyph outline, box or
+halo), every bond ending a small gap before its letters, at shared-ring nitrogens too. Repeat with
+linear/radial gradients, shadow/glow/sketch, explicit label background colors (each draws an outline
+of its own colour around the letters) and transparent backgrounds. Compare canvas, PNG, SVG and PDF
+on both hosts.
+
+Label bond ends and charge signs (macOS and Windows): draw nitrobenzene in the default style and in
+ACS 1996 and turn it in 45-degree steps; also open a CDXML nitrobenzene whose labels carry only a text
+position (no label BoundingBox), so each label sits off its atom, flat and as a rotated 3D projection.
+At every angle no bond runs under a letter or a charge sign, every sign keeps a small gap from every
+bond line and never sits on a bond, and a sign whose usual upper-right place is taken moves to another
+corner (moved a little where that clears it). Click each moved sign: it selects its atom,
+and its old place selects nothing. Spin it in Spin 3D and release: the signs stay where the overlay
+showed them. Export SVG, PNG and PDF and compare each with the canvas.
 
 Document window placement (macOS and Windows): move/resize, quit, and relaunch; the window must
 reopen where it was left, without flashing at the OS cascade position. With no saved frame it

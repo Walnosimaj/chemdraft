@@ -123,7 +123,7 @@ export function SpinOverlay({
     const projected = projectedByIndex.get(index);
     return projected ? { ...atom, x: projected.sx, y: projected.sy } : atom;
   })) : undefined;
-  // Where each atom is drawn, by id: a charged element's sign keeps clear of its projected bonds
+  // Where each atom is drawn, by id: a charged element's sign keeps clear of the projected bonds
   // (`atomLabelBondDirections`), as the drawing the overlay flattens to places it.
   const projectedAtomById = new Map(state.atoms.flatMap((source, index) => {
     const projected = projectedByIndex.get(index);
@@ -152,8 +152,11 @@ export function SpinOverlay({
           )
         : undefined;
       const label = placement?.label ?? drawnLabel;
+      // Read as the page reads them: from the atom, which a label drawn off it (`labelOffset`) is not on, each
+      // bond at its own style, and every bond passing near the label as well as the atom's own.
       const bondDirections = groupAtom
-        ? atomLabelBondDirections({ id: groupAtom.id, x: atom.sx, y: atom.sy }, state.sourceMolecule.bonds, projectedAtomById, labelStyle)
+        ? atomLabelBondDirections({ id: groupAtom.id, x: atom.sx, y: atom.sy, labelOffset: groupAtom.labelOffset },
+          state.sourceMolecule.bonds, projectedAtomById, labelStyle, { molecule: state.sourceMolecule })
         : undefined;
       const layout = atomLabelLayout(label, labelStyle, placement?.anchor, bondDirections);
       const sourceAtom = state.atoms[atom.index];

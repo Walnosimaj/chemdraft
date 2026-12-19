@@ -411,27 +411,28 @@ describe("nitrobenzene at the ACS preset, turned", () => {
       label: plan.label,
       drawingStyle: plan.drawingStyle,
       labelAnchor: plan.labelAnchor,
-      bondDirections: atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle),
+      bondDirections: atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle, { molecule: object }),
       layout: atomLabelLayout(plan.label, plan.drawingStyle, plan.labelAnchor,
-        atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle))
+        atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle, { molecule: object }))
     })));
     plans.forEach((plan, index) => expect(layouts[index]).toEqual(plan.layout));
   });
 
-  it("at 225 degrees keeps the two signs 0.06 em apart, where placing each against its bonds alone left 0.39 units", () => {
-    const object = nitrobenzene(225);
+  it("at 230 degrees keeps the two signs 0.06 em apart, where placing each against its bonds alone made them meet", () => {
+    const object = nitrobenzene(230);
     const atomById = new Map(object.atoms.map((candidate) => [candidate.id, candidate]));
     const plans = planMoleculeAtomLabels(object);
     const nitrogen = plans.find((plan) => plan.atom.id === "n")!;
     const oxide = plans.find((plan) => plan.atom.id === "o1")!;
     const em = nitrogen.drawingStyle.atomLabelFontSizePx;
     const bondsOnly = (plan: AtomLabelPlan): AtomLabelPlan => ({ ...plan, layout: atomLabelLayout(plan.label, plan.drawingStyle,
-      undefined, atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle)) });
+      undefined, atomLabelBondDirections(plan.atom, object.bonds, atomById, plan.drawingStyle, { molecule: object })) });
     const signGap = (a: AtomLabelPlan, b: AtomLabelPlan) => boxDistance(pageInk(a).at(-1)!, pageInk(b).at(-1)!);
     const before = signGap(bondsOnly(nitrogen), bondsOnly(oxide));
     const after = signGap(nitrogen, oxide);
-    console.info(JSON.stringify({ nitrobenzene: 225, signGapBefore: before, signGapAfter: after, em }));
-    expect(before).toBeCloseTo(0.39, 2);
+    console.info(JSON.stringify({ nitrobenzene: 230, signGapBefore: before, signGapAfter: after, em }));
+    // Each sign kept its bond gap from the bonds alone, and they met.
+    expect(before).toBe(0);
     expect(after).toBeGreaterThanOrEqual(0.06 * em);
     // N+ is taken first and keeps its place; O-'s sign, placed after it, moves off it. Only the sign moves.
     expect(nitrogen.layout).toEqual(bondsOnly(nitrogen).layout);

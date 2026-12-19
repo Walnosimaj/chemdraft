@@ -3,29 +3,63 @@
 Ring fills use the original atom-center polygon for every paint and visual effect. They have no
 label cutouts, compound subpaths or evenodd fill rule. Label colors and molecular data are unchanged.
 
-For a default label halo overlapping a fill, layout-engine creates one SVG pattern containing paper
-and the overlapping ring paints in underlay order. Each ring paint is clipped to its polygon. The
-pattern contents transform back to page coordinates, reusing the original user-space gradients and
-fill opacities. Its explicit viewBox preserves the tile origin. The glyph stroke samples this already
-composited background once, avoiding the white antialias fringe produced by painting paper and color
-as separate glyph copies. Shadow, glow and sketch effects are excluded from the halo paint. Transparent
-background overrides opt out; other explicit background colors retain the existing solid halo.
+## No label outline by default
 
-SVG and PNG consume that same plan. svg2pdf.js 2.7.0 ignores SVG paint servers on text, and patterned
-PDF text strokes do not render consistently across consumers. The PDF writer therefore renders the
-same SVG composite paint into a tiling pattern and paints it through a luminosity soft mask made from
-the original stroked text. The mask retains its font, text matrix and scaled stroke width. These PDFs
-use PDF 1.4 transparency. Unfilled documents keep their existing conversion path.
+An atom label draws no outline (no halo or knockout under its letters) by default, on paper or on a
+ring fill. Bonds end a small gap before each label's letters instead, so nothing under the letters
+needs hiding. All of this is layout-engine's math (`labelEndpointClearance`), which the canvas, SVG,
+PNG and PDF share:
 
-The PDF adapter deliberately uses jsPDF 4.2.1 stream/resource hooks. Its tests check actual polygon
-operators, clipping, font-backed glyph masks, stream lengths, balanced graphics state and pattern
-resources. Recheck these when upgrading either PDF dependency.
+- Each bond end stops short of the label's drawn ink (every glyph run, its charge sign included;
+  round letters such as O and S as ovals) by the label's bond gap (`atomLabelBondGapPx`: the bond
+  margin, widened to a clearance the style stores, never more than 0.2 em of the label's font). The
+  gap is measured across the whole band the bond draws: both lines of a double, all three of a
+  triple, a bold band or a wedge at its width.
+- A bond between two labels keeps at least its minimum visible length
+  (`atomLabelBondMinimumVisibleLength`). Where the two gaps would leave less, the gaps give way first;
+  only where the letters themselves leave the bond less room than that does it reach into them.
+
+A label background the user sets is still drawn: an atom's own colour (`atomLabelBackgroundColors`,
+paper white included) or a molecule-wide `atomLabelBackgroundColor` other than paper white, which
+every preset and CLI document stores as its default. It is a stroked copy of the label's own text in
+that solid colour under its letters (`native-atom-label-halo`, as wide as `atomLabelHaloWidthPx`).
+A transparent background draws none. A ring fill under a label is never composited into an outline.
+
+## Charge signs
+
+A bare charged element's sign ("N+", "O-") is placed by `elementChargeRunClearOfBonds`. Its four
+places, in order, are raised after the symbol (its usual place), raised before it, and the same two
+lowered. A place is clear where the sign's ink keeps the label's bond gap from every bond's drawn band
+(the atom's own bonds and any other bond passing near the label, each at its own stroke, bold, wedge
+and multiple-line width) and never meets a bond's path. A bond at the label's atom draws no ink
+within the label's letters, so there the sign only keeps off its path. Bonds are read from the atom,
+which a label drawn off its atom (a `labelOffset`, such as a CDXML file's text position gives) is not
+on. A blocked place may move by up to 0.2 em away from the symbol's middle line, outward from the symbol,
+or both, and is taken at the least move that clears it. A double bond the molecule draws centred counts at
+its centred width. The sign takes the first place in order that is clear of the bonds and of other
+labels' ink, else the first clear of the bonds.
+Where none is, it takes the least-bad place: the one whose ink comes nearest to keeping every bond's
+gap (ink inside a band counts by how deep it reaches), the earlier place and the smaller move on a tie.
+
+## SVG, PNG and PDF
+
+SVG and PNG draw the canvas's own plan. The PDF writer converts that same SVG with svg2pdf.js; with no
+default outline there is no paint server on text to convert, so it needs no tiling pattern or soft
+mask, and a set background's outline is ordinary stroked text. Ring fills are PDF polygon fills.
+
+## Tests
+
+- layout-engine: `bondLabelEnds.test.ts` (bond ends a gap from the letters, outlines only where set),
+  `ringFillHalos.test.ts` (labels straight on light, solid and vivid fills; set and transparent
+  backgrounds; byte-identical unfilled and toluene plans) and `chargeSignBondClearance.test.ts` (signs
+  against every bond's drawn ink, including nitrobenzenes opened from CDXML with their labels off
+  their atoms, and bond ends against the letters).
+- export-engine: `labelBondEnds.test.ts` (the export draws the canvas's bond ends and no outline) and
+  `pdf.test.ts` (actual PDF polygon fills, no stroked glyphs or masks for unset backgrounds).
+- tools/agent-skill: `ringStyle.test.ts` compares the skill's ring-style figures with golden SVGs
+  rendered through the real CLI; the skill applies luminance-based text colors to ring labels and
+  rejects non-polygon ring fills.
 
 Fixtures come from real CLI documents for pyridinium, CBPQT4+ (the blue box), 1,3,5-oxathiazinane and
-toluene. Tests cover light, solid and vivid fills; shared-ring label junctions; linear and radial
-gradients; background overrides; effects; PNG halo fringes; and byte-identical unfilled/toluene plans.
-The skill applies luminance-based text colors to ring labels too and rejects non-polygon ring fills.
-
-On macOS, the solid pyridinium and oxathiazinane 800 px CLI PNGs were inspected, plus the blue box and
-solid/gradient PDFs rasterized with pdftoppm. Fills reach bonds, labels have no white outline or box,
-and bond ends remain clear. Windows native canvas/export inspection remains to be run.
+toluene. The hands-on checks are in `docs/manual-stress-checklist.md` (ring-fill labels; label bond
+ends and charge signs) and are to be run on both macOS and Windows.
