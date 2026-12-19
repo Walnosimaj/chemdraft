@@ -3,6 +3,7 @@ import type { MoleculeAtom, MoleculeBond } from "@chemdraft/chem-core";
 export { kekuleSearchWorkForTesting } from "./valence";
 export { atomLabelReferenceInk } from "./atomLabelInk.fixture";
 export { setAtomLabelSignRelocationForTesting } from "./atomLabelSignRelocation";
+export { setAtomLabelOvalClippingForTesting } from "./atomLabelOvalClipping";
 
 import type { NativeDrawingStyle } from "@chemdraft/chem-core";
 

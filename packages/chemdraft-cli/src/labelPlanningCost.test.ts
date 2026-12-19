@@ -1,8 +1,9 @@
 // What keeping charge signs clear of bonds and of other labels costs label planning, on a large, heavily
 // charged molecule: the whole drawing's plan, the subsets the layout search re-plans for each trial
-// reflection, the label boxes it reads for them, and the page render, which clips every bond against its
-// labels' round glyphs as ovals (`bandReachIntoEllipse`). Measured against the same code with sign
-// relocation off (as the labels were planned before it), interleaved in one run so both see the same machine.
+// reflection and the label boxes it reads for them, each measured against the same code with sign
+// relocation off (as the labels were planned before it). And what clipping bonds at the labels' round
+// glyphs as ovals (`bandReachIntoEllipse`) costs the page render, measured against the same render with
+// oval clipping off (every run clipped at its ink box). Interleaved in one run so both see the same machine.
 
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -12,7 +13,7 @@ import {
   planMoleculeAtomLabels,
   planPageSvgRender
 } from "@chemdraft/layout-engine";
-import { setAtomLabelSignRelocationForTesting } from "@chemdraft/layout-engine/testing";
+import { setAtomLabelOvalClippingForTesting, setAtomLabelSignRelocationForTesting } from "@chemdraft/layout-engine/testing";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { buildSmilesDocument, depictSmiles } from "./document";
 
@@ -33,15 +34,18 @@ function median(values: readonly number[]): number {
   return sorted[sorted.length >> 1]!;
 }
 
+/** A test-only switch: sets the feature on or off and returns a function that restores the previous setting. */
+type FeatureSwitch = (enabled: boolean) => () => void;
+
 /**
- * Batches of `work` with relocation off and on, timed by CPU time in adjacent pairs (alternating which goes
- * first), so each pair sees the same load on a shared machine: the median batch of each, and the median of the pairs'
- * ratios. Warmed first (`warmBatches` of each) until both have run long enough for the optimizing compiler,
- * which other test files running alongside can starve.
+ * Batches of `work` with the feature (`toggle`) off and on, timed by CPU time in adjacent pairs (alternating
+ * which goes first), so each pair sees the same load on a shared machine: the median batch of each, and the
+ * median of the pairs' ratios. Warmed first (`warmBatches` of each) until both have run long enough for the
+ * optimizing compiler, which other test files running alongside can starve.
  */
-function compare(work: () => void, batch: number, warmBatches: number, rounds = 15): { off: number; on: number; ratio: number } {
-  const timeBatch = (relocation: boolean) => {
-    const restore = setAtomLabelSignRelocationForTesting(relocation);
+function compare(toggle: FeatureSwitch, work: () => void, batch: number, warmBatches: number, rounds = 15): { off: number; on: number; ratio: number } {
+  const timeBatch = (enabled: boolean) => {
+    const restore = toggle(enabled);
     try {
       // This process's own CPU time, in ms: time spent waiting for a core while other files run is not
       // the planner's.
@@ -81,8 +85,8 @@ function searchSubsets(molecule: MoleculeObject): ReadonlySet<string>[] {
     new Set(branch.atoms.flatMap((atom) => [atom, ...neighbours[atom]!]).map((atom) => molecule.atoms[atom]!.id)));
 }
 
-describe("label planning cost with charge signs kept clear", () => {
-  it("costs at most 1.5x the planning without them, whole, by subset, through the layout search's boxes and in the render", async () => {
+describe("label planning cost with charge signs kept clear, and render cost with oval clipping", () => {
+  it("costs at most 1.5x without them: signs whole, by subset and through the layout search's boxes; ovals in the render", async () => {
     const { molecule, document } = await buildSmilesDocument(smiles);
     const page = document.pages[0]!;
     expect(page.objects).toEqual([molecule]);
@@ -97,24 +101,32 @@ describe("label planning cost with charge signs kept clear", () => {
     expect(subsets.some((subset) => signs.some((plan) => subset.has(plan.atom.id)))).toBe(true);
     const everyAtom = new Set(molecule.atoms.map((atom) => atom.id));
 
+    const relocation: FeatureSwitch = setAtomLabelSignRelocationForTesting;
+    const ovalClipping: FeatureSwitch = setAtomLabelOvalClippingForTesting;
     const workloads = {
-      wholeMolecule: { batch: 40, work: () => { planMoleculeAtomLabels(molecule, resolution); } },
-      searchSubsets: { batch: 20, work: () => { for (const subset of subsets) planMoleculeAtomLabels(molecule, resolution, subset); } },
+      wholeMolecule: { toggle: relocation, batch: 40, work: () => { planMoleculeAtomLabels(molecule, resolution); } },
+      searchSubsets: { toggle: relocation, batch: 20, work: () => { for (const subset of subsets) planMoleculeAtomLabels(molecule, resolution, subset); } },
       // One search pass: every label once, then each trial's subset (`cleanupComponentLabelBoxes`).
-      searchLabelBoxes: { batch: 10, work: () => {
+      searchLabelBoxes: { toggle: relocation, batch: 10, work: () => {
         moleculeLayoutLabelBoxes(molecule, { resolution, atomIds: everyAtom });
         for (const subset of subsets) moleculeLayoutLabelBoxes(molecule, { resolution, atomIds: subset });
       } },
       // The whole page plan: every label planned, and every bond to a label clipped against its ink, the
-      // round glyphs (O, C, S) as ovals. A fresh copy of the molecule each time, as after an edit, since the
-      // render keeps a molecule's plan for as long as the object is unchanged.
-      renderPage: { batch: 4, work: () => { planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } }
+      // round glyphs (O, C, S) as ovals or, off, at their boxes. A fresh copy of the molecule each time, as
+      // after an edit, since the render keeps a molecule's plan for as long as the object is unchanged.
+      renderPage: { toggle: ovalClipping, batch: 4, work: () => { planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } }
     };
+    // The oval switch changes the drawing (bonds into O and S end elsewhere), so the render timing measures the ovals.
+    const renderWithOvals = (enabled: boolean) => {
+      const restore = ovalClipping(enabled);
+      try { return planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } finally { restore(); }
+    };
+    expect(renderWithOvals(false)).not.toEqual(renderWithOvals(true));
     // Other test files running alongside can starve one batch or a run of them, so each workload is compared
     // `runs` times and judged on the median ratio: one starved run can neither fail it nor pass it.
     const results: Record<string, { off: number; on: number; ratio: number }[]> = {};
-    for (const [name, { batch, work }] of Object.entries(workloads)) {
-      results[name] = Array.from({ length: runs }, (_, run) => compare(work, batch, run === 0 ? 20 : 2));
+    for (const [name, { toggle, batch, work }] of Object.entries(workloads)) {
+      results[name] = Array.from({ length: runs }, (_, run) => compare(toggle, work, batch, run === 0 ? 20 : 2));
     }
     const medians = Object.fromEntries(Object.entries(results).map(([name, list]) =>
       [name, { off: median(list.map(({ off }) => off)), on: median(list.map(({ on }) => on)), ratio: median(list.map(({ ratio }) => ratio)) }]));

@@ -112,6 +112,7 @@ import { textAdvanceEm, measureTextRun, measureNativeTextSpanLineWidth, nativeTe
 import { planTextObjectPlacement } from "./textPlacement";
 import { formatNumber } from "./formatNumber";
 import { atomLabelSignRelocationEnabled } from "./atomLabelSignRelocation";
+import { atomLabelOvalClippingEnabled } from "./atomLabelOvalClipping";
 import {
   nativeTextObjectLineMetrics, nativeTextSpanLayout, nativeTextRenderedSpanFont, nativeTextRenderedSpanMetrics, nativeTextSpanMetrics,
   textObjectSpanLayout, textObjectSpanLines,
@@ -7040,17 +7041,14 @@ export function bondLineSegments(
 }
 
 /**
- * The bond clearance the user set for an atom's label, if any: the larger of its own (the per-atom map
- * `atomLabelBondClearances`) and the molecule's (`atomLabelBondClearancePx`). The molecule-wide field
- * counts only where it differs from the default that every preset and new document stores
- * (`DefaultNativeDrawingStyle.atomLabelBondClearancePx`, 7): that stored default would otherwise widen
- * the gap on every label of every preset whose margin is below its 0.2 em cap (ACS and RSC among them).
+ * The bond clearance set for an atom's label: the larger of its own (the per-atom map
+ * `atomLabelBondClearances`) and the molecule's (`atomLabelBondClearancePx`). It is a minimum gap, capped
+ * at 0.2 em of the label's font size by `atomLabelBondGapPx`.
  */
 function atomLabelSetBondClearancePx(object: MoleculeObject, atomId: string): number | undefined {
   const perAtom = styleNumberMapValue(object.style.atomLabelBondClearances, atomId);
   const stored = object.style.atomLabelBondClearancePx;
-  const molecule = typeof stored === "number" && Number.isFinite(stored) && stored >= 0
-    && stored !== DefaultNativeDrawingStyle.atomLabelBondClearancePx ? stored : undefined;
+  const molecule = typeof stored === "number" && Number.isFinite(stored) && stored >= 0 ? stored : undefined;
   if (perAtom === undefined) return molecule;
   return molecule === undefined ? perAtom : Math.max(perAtom, molecule);
 }
@@ -7587,8 +7585,8 @@ export function atomLabelRunClipShapes(
   const boxes = atomLabelRunInkBoxes(runs, drawingStyle);
   if (!boxes) return undefined;
   const fontFamily = drawingStyle.atomLabelFontFamily;
-  const rounded = atomLabelFontClass(fontFamily) === "sans-serif" && !isPatrickHandFont(fontFamily)
-    && drawingStyle.atomLabelFontStyle !== "italic";
+  const rounded = atomLabelOvalClippingEnabled() && atomLabelFontClass(fontFamily) === "sans-serif"
+    && !isPatrickHandFont(fontFamily) && drawingStyle.atomLabelFontStyle !== "italic";
   return runs.flatMap((run, index) => {
     const box = boxes[index]!;
     // A run with a slash overhangs its advance (`atomLabelRunInkBoxes`): its glyphs' shares are not known.
