@@ -207,7 +207,16 @@ describe("palette work-area sizing", () => {
   it("samples the visible native palette instead of persisting queued move coordinates", () => {
     const nativeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const moved = nativeSource.split("WindowEvent::Moved(_) => {")[1]!.split("WindowEvent::CloseRequested")[0]!;
-    expect(moved).toMatch(/visible_toolset_physical_position\(window\)[\s\S]*persist_toolset_position\(/);
+    // The Moved arm ignores the event's coordinates (`Moved(_)`), samples the visible native
+    // position, and hands that sampled `position` to the off-screen-guarded save.
+    expect(moved).toMatch(
+      /let Some\(position\) = visible_toolset_physical_position\(window\) else[\s\S]*?toolset_off_screen::persist_toolset_position_on_screen\(\s*window,\s*&toolset_id,\s*position,/,
+    );
+    // The guarded save persists exactly the position it was given (or refuses an off-screen one).
+    const offScreenSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/toolset_off_screen.rs"), "utf8");
+    const guardedSave = offScreenSource.split("fn persist_toolset_position_on_screen<")[1]!.split("\n}\n")[0]!;
+    expect(guardedSave).toMatch(/physical: tauri::PhysicalPosition<i32>,/);
+    expect(guardedSave).toMatch(/super::persist_toolset_position\(window\.app_handle\(\), toolset_id, physical, scale\)/);
     const sample = nativeSource.split("fn visible_toolset_physical_position<")[1]!.split("fn current_toolset_window_position<")[0]!;
     expect(sample).toMatch(/!window\.is_visible\(\)[\s\S]*toolset_frame_is_transient\([\s\S]*return None;[\s\S]*window\.outer_position\(\)/);
   });
@@ -218,7 +227,11 @@ describe("palette work-area sizing", () => {
     expect(open).toMatch(
       /let moved_to =\s*recover_offscreen_toolset_window\(app, &window, resizable, TOOLSET_REOPEN_PATH\);(?:\s*\/\/[^\n]*)*\s*if !palette_first_paint::reopened\(&label\) \{(?:\s*\/\/[^\n]*)*\s*if hidden \{\s*pin_palette_for_map\(app, &window, resizable, moved_to, [^)]*\);\s*\}\s*window\.show\(/,
     );
-    expect(open).toMatch(/let \(position, width, height, adjusted\) =\s*clamp_toolset_frame\([\s\S]*?\.inner_size\(width, height\)/);
+    // The creation clamp (which also records a squeezed saved frame as a fit) runs before the
+    // builder is given the frame, and is clamp_toolset_frame underneath.
+    expect(open).toMatch(/let \(position, width, height\) = clamp_creation_toolset_frame\([\s\S]*?\.inner_size\(width, height\)/);
+    const creationClamp = nativeSource.split("fn clamp_creation_toolset_frame<")[1]!.split("\n}\n")[0]!;
+    expect(creationClamp).toMatch(/let \(position, width, height, adjusted\) =\s*clamp_toolset_frame\(app, label, requested, size, resizable\);/);
     // Windows: clamp, build hidden through palette_first_paint, place, then the reveal is armed.
     expect(open).toMatch(
       /clamp_windows_toolset_frame\([\s\S]*?palette_first_paint::builder_step\([\s\S]*?builder\.build\(\)[\s\S]*?panel_full_size::apply\([\s\S]*?palette_first_paint::arm_toolbar\(&target\)/,

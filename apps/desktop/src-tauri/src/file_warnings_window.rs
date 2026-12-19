@@ -263,9 +263,10 @@ fn configure<R: Runtime>(window: &tauri::WebviewWindow<R>, reveal: bool) -> Resu
 fn configure<R: Runtime>(window: &tauri::WebviewWindow<R>, reveal: bool) -> Result<(), String> {
     if reveal {
         // focus:false uses SW_SHOWNOACTIVATE; HWND_TOP then raises among the
-        // document's owned windows without activation or HWND_TOPMOST.
+        // document's owned windows without activation or HWND_TOPMOST. Already shown: a failed
+        // raise is logged, never a failed open.
         super::utility_window::set_visible(window, true)?;
-        super::raise_among_owned_windows(window)?;
+        super::raise_shown_window(window, super::RaiseMode::Top);
     }
     Ok(())
 }
