@@ -7,8 +7,9 @@
 //! shown again: after a Save As or Open dialog had hidden it (utility_suspension), or when it was
 //! reopened from View ▸ Toolbars. The Moved event then saved that position as the user's (GitHub
 //! #304; Linux VM retest: Main moved from 450,315 to 369,315, 1680 - 1311, on a 1680-px screen).
-//! None of ChemDraft's own clamps move a palette whose title strip is reachable (on Linux, nor one
-//! wider than the work area with enough of it on it: lib.rs `WidePaletteReach`).
+//! None of ChemDraft's own clamps move a palette whose title strip is reachable (nor, on every
+//! platform since the Nov 25 owner decision, one wider than the work area with enough of it on it:
+//! lib.rs `WidePaletteReach`).
 //!
 //! Before such a map ChemDraft pins the palette at the position it must keep. For a short time
 //! afterwards a Moved event that lands exactly where that clamp would put the pinned frame (pushed
@@ -143,8 +144,8 @@ pub(crate) struct WorkArea {
 
 /// What a Moved event is judged against: the palette's outer frame size, the current work areas,
 /// and whether the palette's title strip could be grabbed at a given outer position (its grip
-/// rail; on Linux also, for a palette wider than the work area, enough of the frame on it: lib.rs
-/// `WidePaletteReach`). A frame wider than its work area is always pushed to the area's left edge
+/// rail; also, for a palette wider than the work area, enough of the frame on it: lib.rs
+/// `WidePaletteReach`, on for every platform, though only Linux X11 has pins). A frame wider than its work area is always pushed to the area's left edge
 /// ([`clamp_axis`]), so such a palette dropped with its rail off the left edge and pushed to x = 0
 /// as it is mapped again is moved back to where it was dropped.
 pub(crate) struct Layout<'a> {
