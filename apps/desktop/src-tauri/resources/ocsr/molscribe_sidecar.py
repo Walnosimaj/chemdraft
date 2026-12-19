@@ -22,7 +22,11 @@ does not read them is not affected, because the final line is unchanged.
 After importing MolScribe, the sidecar replaces molscribe.chemistry._expand_functional_group with a
 corrected copy (make_expand_functional_group): upstream reads bond orders from bonds it has already
 removed and drops stereo at the atom an abbreviation such as Me, CHO or CO2Me is attached to. The
---selftest runs the expansion cases too when molscribe.chemistry imports (the engine venv).
+--selftest runs the expansion cases too when molscribe.chemistry imports (the engine venv). A stereo
+mark the corrected copy still cannot carry is recorded for the prediction being made, and the
+result line for the prediction the vote returns lists it under the optional "warnings" field:
+[{"code": "stereo_dropped_at_abbreviation", "message": ...}], at most MAX_RESULT_WARNINGS entries.
+"warnings" was added within protocol 2 and is omitted when there is nothing to say.
 
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
 is pointed at stderr, so a stray print() from MolScribe, torch or a C extension
@@ -52,6 +56,19 @@ ADAPTIVE_STOP_AGREEING = 4
 ALL_LONG_SIDES_PX = tuple(sorted(set(CONSENSUS_LONG_SIDES_PX) | set(FIRST_PASS_LONG_SIDES_PX)))
 # A drawing enlarged more than this is blurred rather than clarified, so larger targets are skipped.
 MAX_UPSCALE = 2.0
+
+# The most warnings one result line carries (the host caps them again).
+MAX_RESULT_WARNINGS = 8
+# Where a prediction dict carries the dropped-mark kinds recorded while it was made (see
+# DroppedStereoMarks). Not a MolScribe key; map_prediction turns it into the result's "warnings".
+DROPPED_STEREO_KEY = "chemdraftDroppedStereo"
+STEREO_DROPPED_CODE = "stereo_dropped_at_abbreviation"
+# One warning per kind of mark the abbreviation expansion could not carry.
+DROPPED_STEREO_MESSAGES = {
+    "double_bond": "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; "
+                   "check the double-bond geometry.",
+    "atom": "A stereo mark on an atom next to an abbreviation could not be kept; check the stereochemistry.",
+}
 
 ALL_RUNS_INVALID_MESSAGE = (
     "The engine could not read a valid structure from this image. Try a larger or sharper image."
@@ -332,10 +349,19 @@ def map_bond(raw):
     }
 
 
+def map_warnings(prediction):
+    """The result's "warnings": one {code, message} per kind of stereo mark dropped while this
+    prediction was made, in a fixed order, at most MAX_RESULT_WARNINGS."""
+    kinds = prediction.get(DROPPED_STEREO_KEY) or ()
+    warnings = [{"code": STEREO_DROPPED_CODE, "message": message}
+                for kind, message in DROPPED_STEREO_MESSAGES.items() if kind in kinds]
+    return warnings[:MAX_RESULT_WARNINGS]
+
+
 def map_prediction(request_id, prediction, agreement, elapsed_ms):
     if not isinstance(prediction, dict):
         raise ValueError("MolScribe returned a non-object prediction")
-    return {
+    result = {
         "id": request_id,
         "type": "result",
         "smiles": str(prediction.get("smiles") or ""),
@@ -351,6 +377,10 @@ def map_prediction(request_id, prediction, agreement, elapsed_ms):
         },
         "elapsedMs": int(elapsed_ms),
     }
+    warnings = map_warnings(prediction)
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def error(request_id, code, message):
@@ -442,8 +472,10 @@ def serve(recognize, stream):
 # carried to the new bond. Only a bond order upstream cannot map either (its BOND_TYPES lookup
 # raises KeyError) fails the reading. Stereo that cannot be carried is handled exactly as upstream
 # handles it (a double bond's E/Z label is not carried, a non-tetrahedral tag is left as it was)
-# and one stderr line names the case; every other carried mark is kept. Double-bond directions are
-# rebuilt only around E/Z labels that still have stereo atoms (RDKit crashes on the others).
+# and one stderr line names the case; every other carried mark is kept. Each mark that is lost is
+# recorded (DroppedStereoMarks) and reaches the review as a warning on the returned prediction.
+# Double-bond directions are rebuilt only around E/Z labels that still have stereo atoms (RDKit
+# crashes on the others).
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -470,6 +502,53 @@ class ExpansionError(ValueError):
     """A bond to an abbreviation has an order upstream cannot expand either; the reading is invalid."""
 
 
+class DroppedStereoMarks:
+    """The kinds of stereo mark ("double_bond", "atom") the expansion could not carry, per prediction.
+
+    The patched expansion calls record(); a mark counts only inside collect(), which starts an empty
+    list for one prediction and closes it when that prediction is made, so nothing recorded for one
+    image size can reach another size's (or another request's) result.
+    """
+
+    def __init__(self):
+        self._current = None
+
+    def record(self, kind):
+        if kind not in DROPPED_STEREO_MESSAGES:
+            raise ValueError("unknown dropped stereo kind {!r}".format(kind))
+        if self._current is not None and kind not in self._current:
+            self._current.append(kind)
+
+    def collect(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def collecting():
+            marks = []
+            previous, self._current = self._current, marks
+            try:
+                yield marks
+            finally:
+                self._current = previous
+
+        return collecting()
+
+
+def recording_dropped_stereo(predict, dropped_stereo):
+    """Wrap `predict(image)` so the marks recorded while it runs go onto the prediction it returns
+    (under DROPPED_STEREO_KEY). A prediction without dropped marks is returned unchanged."""
+
+    def predict_recording(image):
+        with dropped_stereo.collect() as marks:
+            prediction = predict(image)
+        if marks and isinstance(prediction, dict):
+            prediction = dict(prediction)
+            prediction[DROPPED_STEREO_KEY] = list(marks)
+        return prediction
+
+    return predict_recording
+
+
 def _permutation_is_odd(reference, permuted):
     """True when `permuted` is an odd permutation of `reference` (both hold the same distinct items)."""
     position = {item: index for index, item in enumerate(reference)}
@@ -490,13 +569,18 @@ def _permutation_is_odd(reference, permuted):
     return odd
 
 
-def make_expand_functional_group(chemistry):
+def make_expand_functional_group(chemistry, dropped_stereo=None):
     """Return a drop-in replacement for `chemistry._expand_functional_group`.
 
     `chemistry` is the molscribe.chemistry module (or anything with the same helpers); its helpers
-    are looked up when the function runs, so the replacement follows that module's tables.
+    are looked up when the function runs, so the replacement follows that module's tables. Each
+    stereo mark it cannot carry is recorded in `dropped_stereo` (a DroppedStereoMarks, created when
+    not given and exposed as the function's `dropped_stereo` attribute).
     """
     from rdkit import Chem
+
+    if dropped_stereo is None:
+        dropped_stereo = DroppedStereoMarks()
 
     bond_dir = Chem.rdchem.BondDir
     bond_stereo = Chem.rdchem.BondStereo
@@ -524,9 +608,17 @@ def make_expand_functional_group(chemistry):
             return None
         return direction  # UNKNOWN (wavy) or EITHERDOUBLE: symmetric marks, kept as drawn
 
-    def upstream_fallback(case):
-        """Stereo that cannot be carried is left as upstream leaves it; say so on stderr."""
+    def upstream_fallback(case, dropped=None):
+        """Stereo that cannot be carried is left as upstream leaves it; say so on stderr. `dropped`
+        names the kind of mark lost ("double_bond", "atom"), recorded for the prediction's warnings,
+        or is None when the mark is still read from what was carried (checked by the caller)."""
         log("abbreviation expansion: {}; handled as upstream MolScribe does".format(case))
+        if dropped is not None:
+            dropped_stereo.record(dropped)
+
+    def has_directional_side(mol, bond, end_atom):
+        return any(side.GetIdx() != bond.GetIdx() and side.GetBondDir() in flipped_end_dir
+                   for side in mol.GetAtomWithIdx(end_atom).GetBonds())
 
     def expand_functional_group(mol, mappings, debug=False):
         get_smiles_from_symbol = chemistry.get_smiles_from_symbol
@@ -547,6 +639,9 @@ def make_expand_functional_group(chemistry):
 
         atoms_to_remove = []
         rebuild_directions = False
+        # New double bonds whose E/Z label was not carried: the mark survives only if both ends
+        # keep a directional single bond, checked once every bond is in place.
+        unlabelled_double_bonds = []
         for i in range(num_atoms):
             atom = mol_w.GetAtomWithIdx(i)
             if atom.GetSymbol() != '*':
@@ -577,7 +672,8 @@ def make_expand_functional_group(chemistry):
                 if int(order) not in bond_types:
                     raise ExpansionError("bond {}-{} to abbreviation {!r} has order {}, which cannot be "
                                          "expanded".format(neighbour, i, symbol, order))
-                if bond.GetStereo() in carried_stereo:
+                unlabelled = bond.GetStereo() in carried_stereo
+                if unlabelled:
                     # Upstream adds the new double bond without a stereo label. Bond directions
                     # beside it are carried as for any bond, and RDKit may read E/Z from them.
                     upstream_fallback("double bond {}={} to abbreviation {!r} carries {}, which cannot be "
@@ -587,6 +683,7 @@ def make_expand_functional_group(chemistry):
                     "neighbour": neighbour,
                     "bondType": bond_types[int(order)],
                     "direction": carried_direction(bond.GetBondDir(), bond.GetBeginAtomIdx() == i),
+                    "unlabelled": unlabelled,
                 })
             neighbours = [link["neighbour"] for link in links]
             centres = {}
@@ -597,7 +694,8 @@ def make_expand_functional_group(chemistry):
                 elif tag != chiral.CHI_UNSPECIFIED:
                     # Upstream leaves the tag untouched.
                     upstream_fallback("atom {} next to abbreviation {!r} has chirality {}, which cannot be "
-                                      "carried; its tag is left as it was".format(neighbour, symbol, tag))
+                                      "carried; its tag is left as it was".format(neighbour, symbol, tag),
+                                      "atom")
             # Stereo double bonds at the neighbours (not the bonds to the abbreviation): RDKit may
             # clear their stereo atoms when a bond next to them is removed, and any that name the
             # abbreviation atom must name the new attachment atom instead.
@@ -613,7 +711,8 @@ def make_expand_functional_group(chemistry):
                         # MolToSmiles then writes no E/Z. Leave the bond to upstream's handling.
                         upstream_fallback("double bond {}={} has {} without two stereo atoms; its E/Z is "
                                           "not carried".format(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(),
-                                                           bond.GetStereo()))
+                                                               bond.GetStereo()),
+                                          "double_bond")
                         continue
                     double_bonds.append((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetStereo(),
                                          stereo_atoms))
@@ -636,6 +735,9 @@ def make_expand_functional_group(chemistry):
                 mol_w.AddBond(link["neighbour"], attach, order=link["bondType"])
                 if link["direction"] is not None:
                     mol_w.GetBondBetweenAtoms(link["neighbour"], attach).SetBondDir(link["direction"])
+                if link["unlabelled"]:
+                    # Atom indices, not the bond: mol_w is rebuilt for the next abbreviation.
+                    unlabelled_double_bonds.append((link["neighbour"], attach))
 
             # Tetrahedral tags are relative to the order of the centre's bonds: compare the order
             # the tag was written for (abbreviation replaced by the attachment atom) with the
@@ -645,7 +747,7 @@ def make_expand_functional_group(chemistry):
                 after = neighbour_order(mol_w, centre)
                 if sorted(expected) != sorted(after):
                     upstream_fallback("neighbours of stereocentre {} changed unexpectedly; its tag is left "
-                                      "as it was".format(centre))
+                                      "as it was".format(centre), "atom")
                     continue
                 odd = _permutation_is_odd(expected, after)
                 mol_w.GetAtomWithIdx(centre).SetChiralTag(inverted_tag[tag] if odd else tag)
@@ -653,13 +755,14 @@ def make_expand_functional_group(chemistry):
             for begin, end, stereo, stereo_atoms in double_bonds:
                 bond = mol_w.GetBondBetweenAtoms(begin, end)
                 if bond is None:
-                    upstream_fallback("double bond {}={} disappeared during expansion".format(begin, end))
+                    upstream_fallback("double bond {}={} disappeared during expansion".format(begin, end),
+                                      "double_bond")
                     continue
                 first, second = [attach if index == i else index for index in stereo_atoms]
                 if (mol_w.GetBondBetweenAtoms(bond.GetBeginAtomIdx(), first) is None
                         or mol_w.GetBondBetweenAtoms(bond.GetEndAtomIdx(), second) is None):
                     upstream_fallback("stereo atoms of double bond {}={} are no longer its neighbours; its "
-                                      "E/Z is left as RDKit left it".format(begin, end))
+                                      "E/Z is left as RDKit left it".format(begin, end), "double_bond")
                     continue
                 bond.SetStereoAtoms(first, second)
                 bond.SetStereo(stereo)
@@ -668,8 +771,7 @@ def make_expand_functional_group(chemistry):
                 # when the stereo atoms alone named the abbreviation, the directions are rebuilt
                 # from the stereo atoms after expansion.
                 for end_atom in (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()):
-                    if not any(side.GetIdx() != bond.GetIdx() and side.GetBondDir() in flipped_end_dir
-                               for side in mol_w.GetAtomWithIdx(end_atom).GetBonds()):
+                    if not has_directional_side(mol_w, bond, end_atom):
                         rebuild_directions = True
 
             # reset radical electrons
@@ -696,10 +798,25 @@ def make_expand_functional_group(chemistry):
             Chem.SetDoubleBondNeighborDirections(mol_w)
             for bond, stereo in unanchored:
                 bond.SetStereo(stereo)
+        # An E/Z label not carried onto a new double bond is lost unless RDKit can still read the
+        # geometry from directional bonds at both of its ends (MolToSmiles re-perceives it). The
+        # removed atoms shifted the indices after them; a bond not found (its neighbour was itself
+        # an abbreviation, expanded later) counts as lost.
+        for begin, end in unlabelled_double_bonds:
+            if begin in atoms_to_remove or end in atoms_to_remove:
+                dropped_stereo.record("double_bond")
+                continue
+            begin -= sum(1 for removed in atoms_to_remove if removed < begin)
+            end -= sum(1 for removed in atoms_to_remove if removed < end)
+            bond = mol_w.GetBondBetweenAtoms(begin, end)
+            if bond is None or not (has_directional_side(mol_w, bond, begin)
+                                    and has_directional_side(mol_w, bond, end)):
+                dropped_stereo.record("double_bond")
         smiles = Chem.MolToSmiles(mol_w)
         return smiles, mol_w.GetMol()
 
     expand_functional_group.chemdraftPatched = True
+    expand_functional_group.dropped_stereo = dropped_stereo
     return expand_functional_group
 
 
@@ -708,7 +825,9 @@ def install_expansion_patch(chemistry):
 
     MolScribe's `_convert_graph_to_smiles` looks the function up as a module global at call time,
     and `predict_image` converts in-process, so assigning the module attribute is enough. A module
-    without the function or its helpers (a different MolScribe) is left alone and logged.
+    without the function or its helpers (a different MolScribe) is left alone and logged. The
+    installed function's `dropped_stereo` records the marks it could not carry (see
+    recording_dropped_stereo).
     """
     missing = [name for name in ("_expand_functional_group",) + EXPANSION_HELPERS if not hasattr(chemistry, name)]
     if missing:
@@ -772,7 +891,10 @@ STEREO_ATOM_CASES = (
 # Stereo that cannot be carried, read the way upstream reads it: the reading stays valid, that one
 # mark is handled as upstream handles it, every other mark is carried, and one stderr line naming
 # the case is logged. Each is (name, input SMILES, aliases, preparation, expected SMILES, words the
-# one fallback line holds, or None for no fallback line). Preparation None parses the input
+# one fallback line holds, or None for no fallback line, the kinds of dropped mark recorded for the
+# prediction's warnings). A fallback line without a recorded kind means the mark is still read
+# from what was carried (the E/Z on the bond to the group, from the bond directions beside it); a
+# case outside this table must record nothing. Preparation None parses the input
 # unsanitized; otherwise it is (bonds, clear directions): the input is sanitized (which records E/Z
 # labels and stereo atoms), every bond direction is cleared if asked, and each bond (a, b) is
 # removed and re-added as a plain single bond, as upstream's _verify_chirality does to every wedge
@@ -781,17 +903,24 @@ STEREO_ATOM_CASES = (
 # RDKit would crash on the label left without stereo atoms (see expand_functional_group).
 FALLBACK_CASES = (
     ("E/Z label without stereo atoms beside Me: E/Z dropped, stereocentre kept",
-     "*/C=C/C[C@H](F)O", ("Me",), (((2, 3),), False), "CC=CC[C@H](F)O", "without two stereo atoms"),
+     "*/C=C/C[C@H](F)O", ("Me",), (((2, 3),), False), "CC=CC[C@H](F)O", "without two stereo atoms",
+     ("double_bond",)),
     ("E/Z label without stereo atoms beside Me, E/Z beside Et carried",
-     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), False), "CC=CC/C=C/CC", "without two stereo atoms"),
+     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), False), "CC=CC/C=C/CC", "without two stereo atoms",
+     ("double_bond",)),
     ("E/Z label without stereo atoms beside Me, E/Z beside Et carried and its directions rebuilt",
-     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), True), "CC=CC/C=C/CC", "without two stereo atoms"),
+     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), True), "CC=CC/C=C/CC", "without two stereo atoms",
+     ("double_bond",)),
+    # Lost before expansion (upstream's _verify_chirality) and not next to an abbreviation: the
+    # expansion neither logs nor records it.
     ("E/Z label without stereo atoms away from the abbreviation while directions are rebuilt",
-     "F/C=C/C/C=C/*", ("Me",), (((2, 3),), True), "FC=CC/C=C/C", None),
+     "F/C=C/C/C=C/*", ("Me",), (((2, 3),), True), "FC=CC/C=C/C", None, ()),
     ("E/Z label on the double bond to the abbreviation: label not carried, bond directions are",
-     "F/C=*/Cl", ("CH",), ((), False), "F/C=C/Cl", "to abbreviation 'CH' carries"),
+     "F/C=*/Cl", ("CH",), ((), False), "F/C=C/Cl", "to abbreviation 'CH' carries", ()),
+    ("E/Z label on the double bond to the abbreviation, no bond directions: E/Z dropped",
+     "F/C=*/Cl", ("CH",), ((), True), "FC=CCl", "to abbreviation 'CH' carries", ("double_bond",)),
     ("square-planar tag next to Me: left as it was",
-     "*[Pt@SP1](F)(Cl)Br", ("Me",), None, "[Pt@SP1](F)(Cl)(Br)C", "CHI_SQUAREPLANAR"),
+     "*[Pt@SP1](F)(Cl)Br", ("Me",), None, "[Pt@SP1](F)(Cl)(Br)C", "CHI_SQUAREPLANAR", ("atom",)),
 )
 
 FALLBACK_MARKER = "handled as upstream MolScribe does"
@@ -802,7 +931,9 @@ def run_expansion_cases(chemistry, report):
 
     `report(line)` receives one line per case. Returns the number of failed cases. The function
     must already be patched. A case also fails if the number of fallback lines it logs is not the
-    one expected (none, except where a FALLBACK_CASES entry names one).
+    one expected (none, except where a FALLBACK_CASES entry names one), or if the dropped-mark kinds
+    it records for the prediction's warnings are not the ones expected (none, except where a
+    FALLBACK_CASES entry names them). Unpatched (no `dropped_stereo`), recorded kinds read as none.
     """
     import contextlib
     import io
@@ -811,12 +942,13 @@ def run_expansion_cases(chemistry, report):
 
     failures = 0
     expand = chemistry._expand_functional_group
-    cases = ([case + ("unsanitized", None) for case in EXPANSION_CASES]
-             + [case + ("stereo atoms only", None) for case in STEREO_ATOM_CASES]
+    dropped_stereo = getattr(expand, "dropped_stereo", None) or DroppedStereoMarks()
+    cases = ([case + ("unsanitized", None, ()) for case in EXPANSION_CASES]
+             + [case + ("stereo atoms only", None, ()) for case in STEREO_ATOM_CASES]
              + [(name, smiles, aliases, {}, expected,
-                 "unsanitized" if preparation is None else ("sanitized",) + preparation, fallback)
-                for name, smiles, aliases, preparation, expected, fallback in FALLBACK_CASES])
-    for name, smiles, aliases, mappings, expected, prepare, fallback in cases:
+                 "unsanitized" if preparation is None else ("sanitized",) + preparation, fallback, dropped)
+                for name, smiles, aliases, preparation, expected, fallback, dropped in FALLBACK_CASES])
+    for name, smiles, aliases, mappings, expected, prepare, fallback, want_dropped in cases:
         try:
             if prepare == "stereo atoms only":
                 mol = Chem.RWMol(Chem.MolFromSmiles(smiles))
@@ -838,19 +970,22 @@ def run_expansion_cases(chemistry, report):
             for atom, alias in zip(dummies, aliases):
                 Chem.SetAtomAlias(atom, alias)
             captured = io.StringIO()
-            with contextlib.redirect_stderr(captured):
+            with contextlib.redirect_stderr(captured), dropped_stereo.collect() as dropped:
                 got, _ = expand(mol, dict(mappings))
             fallback_lines = [line for line in captured.getvalue().splitlines() if FALLBACK_MARKER in line]
             got_key = Chem.CanonSmiles(got)
             want_key = Chem.CanonSmiles(expected)
             want_lines = 0 if fallback is None else 1
             ok = (got_key == want_key and len(fallback_lines) == want_lines
-                  and all(fallback in line for line in fallback_lines))
+                  and all(fallback in line for line in fallback_lines)
+                  and sorted(dropped) == sorted(want_dropped))
             if ok:
                 detail = got_key + ("" if fallback is None else " (logged: {})".format(fallback))
+                detail += "" if not dropped else " (warns: {})".format(", ".join(dropped))
             else:
-                detail = "{} (expected {}); fallback lines {!r}, expected {} holding {!r}".format(
-                    got_key, want_key, fallback_lines, want_lines, fallback)
+                detail = ("{} (expected {}); fallback lines {!r}, expected {} holding {!r}; dropped marks "
+                          "{!r}, expected {!r}").format(got_key, want_key, fallback_lines, want_lines, fallback,
+                                                        dropped, list(want_dropped))
         except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
             ok = False
             detail = "raised {!r}".format(problem)
@@ -1033,6 +1168,40 @@ def _selftest_expansion():
     return True
 
 
+def _selftest_dropped_stereo():
+    """The per-prediction record of dropped stereo marks and its mapping (no RDKit needed)."""
+    marks = DroppedStereoMarks()
+    marks.record("atom")  # outside any prediction: discarded
+    with marks.collect() as first:
+        marks.record("double_bond")
+        marks.record("double_bond")
+    with marks.collect() as second:
+        pass
+    assert first == ["double_bond"] and second == [], (first, second)
+    try:
+        marks.record("bond_order")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown kind must be refused")
+
+    def predict(image):
+        for kind in image:
+            marks.record(kind)
+        return {"smiles": "C"}
+
+    wrapped = recording_dropped_stereo(predict, marks)
+    assert wrapped(()) == {"smiles": "C"}
+    assert wrapped(("atom", "double_bond"))[DROPPED_STEREO_KEY] == ["atom", "double_bond"]
+    assert wrapped(()) == {"smiles": "C"}  # nothing carried over from the previous prediction
+    # One warning per kind, in a fixed order, whatever order and repeats were recorded.
+    warnings = map_warnings({DROPPED_STEREO_KEY: ["atom", "double_bond", "atom"]})
+    assert warnings == [{"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["double_bond"]},
+                        {"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["atom"]}], warnings
+    assert len(warnings) <= MAX_RESULT_WARNINGS
+    assert map_warnings({}) == [] and map_warnings({DROPPED_STEREO_KEY: []}) == []
+
+
 def _selftest_progress_lines(captured):
     """Progress lines: one per reading, numbered from 1, each before its request's final line.
 
@@ -1070,6 +1239,7 @@ def selftest():
     size_answers = {}
     default_answer = ["CO", 0.93]
     predicted_sizes = []
+    dropped_stereo = DroppedStereoMarks()
 
     def fake_predict(image):
         long_side = max(image.size)
@@ -1078,7 +1248,10 @@ def selftest():
         answer = size_answers.get(long_side, default_answer)
         if answer == "boom":
             raise RuntimeError("model exploded")
-        smiles, confidence = answer
+        smiles, confidence = answer[:2]
+        # As the patched expansion would while this size's prediction is made.
+        for kind in answer[2:]:
+            dropped_stereo.record(kind)
         return {
             "smiles": smiles,
             "molfile": "fixture-{}".format(long_side),
@@ -1091,7 +1264,8 @@ def selftest():
         }
 
     def recognize(path, on_progress):
-        return recognize_consensus(fake_predict, _selftest_canonicalize, path, on_progress)
+        return recognize_consensus(recording_dropped_stereo(fake_predict, dropped_stereo),
+                                   _selftest_canonicalize, path, on_progress)
 
     def ask(request_id, path, answers, default=("CO", 0.93)):
         size_answers.clear()
@@ -1117,6 +1291,7 @@ def selftest():
             _selftest_voting()
             rdkit_checked = _selftest_rdkit()
             _selftest_patch_guard()
+            _selftest_dropped_stereo()
             expansion_checked = _selftest_expansion()
 
             good = os.path.join(directory, "good.png")
@@ -1151,6 +1326,16 @@ def selftest():
             # r5 every run raised: the model error is reported.
             ask("r5", good, {size: "boom" for size in every})
 
+            # r9 dropped stereo marks: the returned prediction (1000 px, the most confident CO) had
+            # an E/Z mark dropped; marks dropped while other sizes were read, one of them agreeing
+            # (1100) and one losing (900), must not reach the result.
+            ran = ask("r9", good, {800: ("CO", 0.6), 900: ("OC=O", 0.99, "atom"),
+                                   1000: ("CO", 0.7, "double_bond"), 1100: ("CO", 0.65, "atom"),
+                                   1200: ("CO", 0.5)})
+            assert sorted(ran) == first, ran
+            # r10 the same image, nothing dropped: no warnings left over from r9.
+            ask("r10", good, {})
+
             size_answers.clear()
             default_answer[:] = ["CO", 0.93]
             lines = [
@@ -1169,6 +1354,16 @@ def selftest():
     _selftest_progress_lines(captured)
     progress_lines = [message for message in captured if message.get("type") == "progress"]
     captured = [message for message in captured if message.get("type") != "progress"]
+    warned = [message for message in captured if message.get("id") == "r9"]
+    assert len(warned) == 1 and warned[0]["type"] == "result", warned
+    assert warned[0]["molfile"] == "fixture-1000" and warned[0]["agreement"]["agreeing"] == 4, warned
+    assert warned[0]["warnings"] == [
+        {"code": STEREO_DROPPED_CODE, "message": DROPPED_STEREO_MESSAGES["double_bond"]}], warned
+    clean = [message for message in captured if message.get("id") == "r10"]
+    assert len(clean) == 1 and clean[0]["type"] == "result" and "warnings" not in clean[0], clean
+    plain = [message for message in captured if message.get("id") != "r9"]
+    assert all("warnings" not in message for message in plain), plain
+    captured = [message for message in captured if message.get("id") not in ("r9", "r10")]
     assert len(captured) == 9, captured  # nothing after shutdown
     stopped = captured[0]
     assert stopped["type"] == "result" and stopped["id"] == "r1", stopped
@@ -1199,7 +1394,7 @@ def selftest():
     assert unanimous["id"] == "r8" and unanimous["agreement"]["agreeing"] == 5
     assert unanimous["agreement"]["runs"] == 5 and unanimous["agreement"]["invalidRuns"] == 0
     assert unanimous["confidence"] == 0.93 and unanimous["molfile"] == "fixture-800"
-    for message in progress_lines + captured:
+    for message in progress_lines + captured + warned + clean:
         line = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
         assert "\n" not in line and json.loads(line) == message
         emit(message)
@@ -1232,6 +1427,10 @@ def main():
         # Upstream's abbreviation expansion reads removed bonds and drops stereo; see
         # make_expand_functional_group. Patched only when the function exists, and logged.
         install_expansion_patch(molscribe.chemistry)
+        # The marks the patched expansion could not carry, collected per prediction (an unpatched
+        # module records nothing).
+        dropped_stereo = (getattr(molscribe.chemistry._expand_functional_group, "dropped_stereo", None)
+                          or DroppedStereoMarks())
         from rdkit import RDLogger
 
         RDLogger.DisableLog("rdApp.*")  # an unparsable candidate is an expected vote, not log noise
@@ -1245,10 +1444,14 @@ def main():
         emit({"type": "fatal", "code": "model_load_failed", "message": str(problem) or type(problem).__name__})
         return 1
 
-    def predict(image):
+    def predict_once(image):
         # MolScribe's predict_image takes an RGB array, exactly what predict_image_file produces
         # after cv2.imread + BGR->RGB; handing it the flattened image skips the lossy OpenCV read.
         return model.predict_image(numpy.asarray(image), return_atoms_bonds=True, return_confidence=True)
+
+    # Each size's prediction carries only the marks dropped while that prediction was made, so the
+    # result's warnings belong to the prediction the vote returns.
+    predict = recording_dropped_stereo(predict_once, dropped_stereo)
 
     def recognize(path, on_progress):
         return recognize_consensus(predict, rdkit_canonical_smiles, path, on_progress)

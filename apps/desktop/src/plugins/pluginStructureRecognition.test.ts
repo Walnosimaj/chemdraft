@@ -3,7 +3,7 @@ import { PluginRecognitionResultSchema } from "@chemdraft/plugin-api";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPhase4Document } from "../documentWorkflow";
-import { preparePluginStructureRecognition } from "./pluginStructureRecognition";
+import { preparePluginStructureRecognition, recognitionEngineWarnings } from "./pluginStructureRecognition";
 import type { StructureRecognitionOutcome } from "./structureRecognitionEngine";
 
 const molfile = [
@@ -178,6 +178,90 @@ describe("preparePluginStructureRecognition", () => {
     it("says nothing about a stated count on a radical atom that agrees with the drawn, radical-free atom", async () => {
       const { warnings } = await recognize(build({ valence: 2 }, ["M  RAD  1   2   2"]));
       expect(warnings.map((warning) => warning.code)).toEqual(["import.radicals_not_drawn"]);
+    });
+  });
+
+  describe("warnings from the recognition engine", () => {
+    const stereoDropped = {
+      code: "stereo_dropped_at_abbreviation",
+      message: "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; check the double-bond geometry."
+    };
+
+    it("shows a stereo mark dropped at an abbreviation in the review and in the proposed patch, after the agreement warning", async () => {
+      const validate = vi.fn(async () => ({
+        valid: true,
+        errors: [],
+        warnings: [{ code: "stereo", message: "Validator note." }]
+      }));
+      const warned: typeof outcome = {
+        ...outcome,
+        atoms: [{ index: 0, symbol: "C", x: 0, y: 0, confidence: null }, outcome.atoms[1]!],
+        agreement: { runs: 5, agreeing: 4, invalidRuns: 0, scalesPx: [800, 900, 1000, 1100, 1200] },
+        warnings: [stereoDropped]
+      };
+
+      const prepared = await preparePluginStructureRecognition(warned, image, createPhase4Document(), validate);
+
+      if (prepared.status !== "recognized") throw new Error("expected recognized result");
+      const codes = prepared.result.warnings.map((warning) => warning.code);
+      expect(codes).toEqual([
+        "recognition.scale-disagreement",
+        "recognition.stereo_dropped",
+        "recognition.missing_confidence",
+        "validation.stereo"
+      ]);
+      expect(prepared.result.warnings[1]).toEqual({ code: "recognition.stereo_dropped", message: stereoDropped.message });
+      expect(prepared.result.proposedPatch?.warnings).toEqual(prepared.result.warnings);
+      const { hostReview: _hostReview, ...pluginFacing } = prepared;
+      expect(PluginRecognitionResultSchema.safeParse(pluginFacing).success).toBe(true);
+    });
+
+    it("puts the engine warning first when the readings agreed", async () => {
+      const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+      const prepared = await preparePluginStructureRecognition(
+        { ...outcome, warnings: [stereoDropped] },
+        image,
+        createPhase4Document(),
+        validate
+      );
+      if (prepared.status !== "recognized") throw new Error("expected recognized result");
+      expect(prepared.result.warnings).toEqual([{ code: "recognition.stereo_dropped", message: stereoDropped.message }]);
+      expect(prepared.result.proposedPatch?.warnings).toEqual(prepared.result.warnings);
+    });
+
+    it("leaves a result without engine warnings exactly as before", async () => {
+      const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+      const document = createPhase4Document();
+      const without = await preparePluginStructureRecognition(outcome, image, document, validate);
+      const empty = await preparePluginStructureRecognition({ ...outcome, warnings: [] }, image, document, validate);
+      if (without.status !== "recognized" || empty.status !== "recognized") throw new Error("expected recognized results");
+      expect(without.result.warnings).toEqual([]);
+      expect(without.result.proposedPatch?.warnings).toEqual([]);
+      expect(empty.result.warnings).toEqual(without.result.warnings);
+      expect(empty.hostReview).toEqual(without.hostReview);
+    });
+
+    it("keeps any other engine code under recognition., drops repeats, and never drops an unreadable entry", () => {
+      expect(recognitionEngineWarnings(undefined)).toEqual([]);
+      expect(
+        recognitionEngineWarnings([
+          stereoDropped,
+          stereoDropped,
+          { code: "stereo_dropped_at_abbreviation", message: "A stereo mark on an atom next to an abbreviation could not be kept." },
+          { code: "warnings_truncated", message: "More warnings were omitted." },
+          { code: "", message: "No code." },
+          { code: "no_message", message: "  " },
+          null as unknown as { code: string; message: string }
+        ])
+      ).toEqual([
+        { code: "recognition.stereo_dropped", message: stereoDropped.message },
+        { code: "recognition.stereo_dropped", message: "A stereo mark on an atom next to an abbreviation could not be kept." },
+        { code: "recognition.warnings_truncated", message: "More warnings were omitted." },
+        {
+          code: "recognition.unreadable_warning",
+          message: "The recognition engine sent a warning that could not be read; check the structure."
+        }
+      ]);
     });
   });
 

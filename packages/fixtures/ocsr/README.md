@@ -113,7 +113,10 @@ where a drawing with an abbreviation must give a valid reading with a molfile an
 as the same drawing written out in atoms. The fallback cases and the drawings with a wedge to an E
 alkene carbon beside Me or CHO cover stereo the patch cannot carry: the reading must stay valid,
 that mark must be handled as upstream handles it, and exactly one stderr line ending `handled as
-upstream MolScribe does` must name it (any other case must log none). It exits non-zero on any
+upstream MolScribe does` must name it (any other case must log none). Each case also checks the
+dropped-mark kinds recorded for the result's `warnings` (a lost E/Z or atom stereo mark next to an
+abbreviation; an E/Z the bond directions still carry records nothing, and any other case must
+record none). It exits non-zero on any
 failure. `--unpatched` runs upstream's function instead, to show what the patch fixes. The
 sidecar's `--selftest` runs the SMILES and fallback cases too wherever `molscribe.chemistry` imports.
 

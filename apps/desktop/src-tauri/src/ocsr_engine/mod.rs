@@ -26,7 +26,7 @@ use tauri::{Manager, Runtime};
 use install::{InstallPaths, RunningChild, SystemInstallIo};
 use platform::EnginePlatform;
 use process::{KillSwitch, LaunchPaths, ProcessError, ProcessManager, RecognitionProgress};
-use protocol::{RecognitionAgreement, RecognizedAtom, RecognizedBond};
+use protocol::{RecognitionAgreement, RecognitionWarning, RecognizedAtom, RecognizedBond};
 use receipt::{LegacyReceiptV1, ReceiptRead};
 use upgrade::{ModelPin, UpgradeError};
 
@@ -111,6 +111,9 @@ pub struct RecognitionEngine {
     pub model_sha256: &'static str,
 }
 
+// One value per recognition, built once and serialized straight to the webview: boxing the
+// recognized variant to shrink the others would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize)]
 #[serde(
     tag = "status",
@@ -126,6 +129,9 @@ pub enum RecognitionResponse {
         bonds: Vec<RecognizedBond>,
         agreement: RecognitionAgreement,
         elapsed_ms: u64,
+        /// What the reviewer must be told about this reading (validated sidecar warnings, such as
+        /// a stereo mark dropped at an abbreviation). Empty when there is nothing to say.
+        warnings: Vec<RecognitionWarning>,
         engine: RecognitionEngine,
     },
     NotInstalled,
@@ -661,6 +667,7 @@ fn run_recognition(
             bonds: payload.bonds,
             agreement: payload.agreement,
             elapsed_ms: payload.elapsed_ms,
+            warnings: payload.warnings,
             engine: RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
@@ -1568,6 +1575,7 @@ mod tests {
                     scales_px: vec![800],
                 },
                 elapsed_ms: 1,
+                warnings: Vec::new(),
             })
         }
 
@@ -1934,6 +1942,10 @@ mod tests {
                 scales_px: vec![800, 1000, 1200],
             },
             elapsed_ms: 12,
+            warnings: vec![RecognitionWarning {
+                code: "stereo_dropped_at_abbreviation".to_string(),
+                message: "An E/Z mark could not be kept.".to_string(),
+            }],
             engine: RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
@@ -1948,6 +1960,10 @@ mod tests {
             serde_json::json!({"runs": 3, "agreeing": 2, "invalidRuns": 1, "scalesPx": [800, 1000, 1200]})
         );
         assert_eq!(value["confidence"], serde_json::Value::Null);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([{"code": "stereo_dropped_at_abbreviation", "message": "An E/Z mark could not be kept."}])
+        );
         assert_eq!(value["engine"]["name"], "MolScribe");
         assert_eq!(
             serde_json::to_value(RecognitionResponse::Cancelled).expect("cancelled"),

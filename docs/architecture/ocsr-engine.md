@@ -382,6 +382,24 @@ inconsistent one (`agreeing` outside `1..=runs`, `agreeing + invalidRuns > runs`
 one entry per run). `invalidRuns` was added within protocol 2; the host reads a result without it as
 reporting none.
 
+**Result warnings** were also added within protocol 2 and are optional: a result may end with
+`"warnings":[{"code":"stereo_dropped_at_abbreviation","message":"…"}]`, and the sidecar omits the
+field when there is nothing to say (an older sidecar never sends it, and the host reads that as no
+warnings). Today the only code is `stereo_dropped_at_abbreviation`, one entry per kind of mark (an
+E/Z mark on a double bond, a stereo mark on an atom) that the abbreviation expansion could not keep
+(see [Abbreviation expansion patch](#abbreviation-expansion-patch)); the sidecar sends at most 8.
+The warnings belong to the prediction the vote returns: each size's prediction records only the
+marks dropped while it was made, so a mark dropped at a size that lost the vote, or at another size
+that agreed with it, never reaches the result. The host treats the field as untrusted
+(`protocol::sanitize_warnings`) and never fails a result because of it: a code must be 1 to 64
+characters of `a-z`, `0-9` and `_`, a message is made one line and cut at 500 characters, duplicates
+collapse, and past 8 entries the last one says more were omitted. A malformed entry, or a
+`warnings` that is not a list, becomes one "could not be read" warning (`unreadable_warning`)
+rather than vanishing, since it may be the only sign that a mark was lost. `ocsr_recognize_image`
+passes them on as `warnings`; the app shows each in the proposal review and on the proposed patch
+as `recognition.<code>` (`stereo_dropped_at_abbreviation` as `recognition.stereo_dropped`), right
+after the size-agreement warning.
+
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
 the sidecar sends `{"id", "type": "progress", "stage": "reading", "run", "runsPlanned"}`, always before
@@ -528,20 +546,27 @@ sidecar) with these changes, and is otherwise unchanged:
    call crashes the process (segmentation fault, RDKit 2023.9.6 and 2026.3.6) on any double bond
    labelled E/Z without stereo atoms, so such labels are hidden from it and restored afterwards.
 4. Stereo that cannot be carried never fails the reading. That one mark is handled exactly as
-   upstream handles it, every other mark is still carried, and the sidecar logs one stderr line
-   ending `handled as upstream MolScribe does` that names the case:
+   upstream handles it, every other mark is still carried, the sidecar logs one stderr line
+   ending `handled as upstream MolScribe does` that names the case, and, where the mark is lost,
+   the reviewer is told: the mark is recorded for the prediction being made, and the result line
+   for the prediction the vote returns carries a `stereo_dropped_at_abbreviation` warning (see
+   **Result warnings** under the protocol), which the proposal review shows. The cases:
    - a double bond next to `*` labelled E/Z without stereo atoms keeps that label as it is, so
      `MolToSmiles` writes no E/Z for it. Upstream's `_verify_chirality` leaves exactly this when a
      wedge at a stereocentre is drawn to an alkene carbon: it removes and re-adds the wedge bond,
      and RDKit then clears the stereo atoms of the double bond but keeps its label. The same drawing
      with the group written out in atoms reads without that E/Z too;
    - a double bond to the `*` atom itself labelled E/Z: the new double bond gets no label, as
-     upstream adds it (bond directions beside it are still carried as in item 3);
+     upstream adds it (bond directions beside it are still carried as in item 3). When both ends
+     of the new bond keep a directional single bond, `MolToSmiles` still reads the E/Z from them
+     and nothing is lost, so only the log line is written; otherwise the E/Z is lost and recorded;
    - a chiral tag other than tetrahedral at a neighbour, which upstream leaves as it was.
 
    Two internal checks (a stereocentre whose neighbours changed, a double bond whose stereo atoms
-   are no longer its neighbours) fall back the same way. No stereo is invented, and a result stays
-   a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
+   are no longer its neighbours) fall back the same way, and are recorded too. An E/Z label left
+   without stereo atoms on a double bond that is not next to an abbreviation was lost before
+   expansion (upstream's `_verify_chirality`) and is neither logged nor recorded here. No stereo
+   is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
 **Tests.** `packages/fixtures/ocsr/abbreviation_expansion_check.py` runs without a model or torch
@@ -553,14 +578,18 @@ an R group (not expanded), molecules without abbreviations (unchanged), E/Z held
 atoms, the fallbacks in item 4 (`FALLBACK_CASES`: an E/Z label without stereo atoms beside the
 group, alone and next to an E/Z that is carried (with its directions kept, and cleared so they
 must be rebuilt, the case that crashes RDKit without the guard in item 3), such a label away
-from the group during a rebuild, an E/Z label on the bond to the group, a square-planar neighbour;
-each must log exactly the expected fallback line), and drawings passed through upstream's own
+from the group during a rebuild, an E/Z label on the bond to the group with its bond directions and
+without them, a square-planar neighbour; each must log exactly the expected fallback line and
+record exactly the expected dropped-mark kinds, and every other case must record none), and
+drawings passed through upstream's own
 `_convert_graph_to_smiles` (wedges to F or O with Me at each neighbour position, E/Z alkenes,
 cinnamaldehyde, methyl mandelate with CO2Me, and a wedge drawn to an E alkene carbon with Me or CHO
-at the alkene's far end), each compared with the same drawing written out in atoms and required to
-come with a molfile. On 2026-12-19 all 52 cases passed with RDKit 2023.9.6, 2025.9.3 and 2026.3.6;
-with `--unpatched`, upstream's own function failed 49 of them. The sidecar's `--selftest` runs the
-SMILES and fallback cases in the engine venv. The real-engine fixtures
+at the alkene's far end, which must record the dropped E/Z), each compared with the same drawing
+written out in atoms and required to come with a molfile. On 2026-12-19 all 53 cases passed with
+RDKit 2023.9.6, 2025.9.3 and 2026.3.6; with `--unpatched`, upstream's own function failed 50 of
+them. The sidecar's `--selftest` runs the SMILES and fallback cases in the engine venv, and with
+its fake model checks that a dropped mark reaches the result only from the size the vote returns
+(not from a losing size, nor from another agreeing one) and that the next request starts clean. The real-engine fixtures
 `cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the
 whole path with a real model (`pnpm test:ocsr-real`).
 
@@ -632,7 +661,7 @@ Python and packages.
 | `ocsr_engine_install` | `onProgress: Channel<InstallProgress>` | status, or `Err({code, message})` with `insufficientDisk`, `network`, `checksumMismatch`, `cancelled`, `unsupported` or `failed`. One install at a time; a second call fails with `failed`. |
 | `ocsr_engine_cancel_install` | — | `()` |
 | `ocsr_engine_uninstall` | — | status. Cancels a running install and waits for it, stops the sidecar, then removes the three `ocsr-engine*` directories. |
-| `ocsr_recognize_image` | `{mediaType, bytesBase64, onProgress?: Channel<RecognitionProgress>}` | `{status: "recognized", smiles, molfile, confidence, atoms, bonds, agreement: {runs, agreeing, invalidRuns, scalesPx}, elapsedMs, engine: {name: "MolScribe", molscribeCommit, modelSha256}}`, `{status: "notInstalled"}` (also while installing or on an unsupported platform), `{status: "cancelled"}` (the user's Cancel only), or `{status: "failed", code, message}` with `invalidImage`, `recognitionFailed`, `engineCrashed` (including a `broken` install, and a stop for exit, install or uninstall), `timeout` or `busy` |
+| `ocsr_recognize_image` | `{mediaType, bytesBase64, onProgress?: Channel<RecognitionProgress>}` | `{status: "recognized", smiles, molfile, confidence, atoms, bonds, agreement: {runs, agreeing, invalidRuns, scalesPx}, elapsedMs, warnings: [{code, message}], engine: {name: "MolScribe", molscribeCommit, modelSha256}}`, `{status: "notInstalled"}` (also while installing or on an unsupported platform), `{status: "cancelled"}` (the user's Cancel only), or `{status: "failed", code, message}` with `invalidImage`, `recognitionFailed`, `engineCrashed` (including a `broken` install, and a stop for exit, install or uninstall), `timeout` or `busy` |
 | `ocsr_recognize_cancel` | — | `()`. Stops the running recognition at once (see Process lifetime); does nothing when none is running, and never touches an install or the engine check. |
 
 `InstallProgress` is `{phase, message, bytesDone?, bytesTotal?, estimated?}` with `phase` one of

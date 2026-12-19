@@ -93,6 +93,14 @@ export interface StructureRecognitionAgreement {
   scalesPx: number[];
 }
 
+/** Mirrors Rust `RecognitionWarning`: something about the returned reading the reviewer must be told,
+ * such as a stereo mark the engine could not keep while expanding an abbreviation
+ * (`stereo_dropped_at_abbreviation`). The host has validated and capped these; `code` is snake_case. */
+export interface StructureRecognitionEngineWarning {
+  code: string;
+  message: string;
+}
+
 export type StructureRecognitionOutcome =
   | {
       status: "recognized";
@@ -102,6 +110,8 @@ export type StructureRecognitionOutcome =
       atoms: StructureRecognitionAtom[];
       bonds: StructureRecognitionBond[];
       agreement: StructureRecognitionAgreement;
+      /** Absent from an older host; empty when there is nothing to say. */
+      warnings?: StructureRecognitionEngineWarning[];
       elapsedMs: number;
       engine: { name: "MolScribe"; molscribeCommit: string; modelSha256: string };
     }

@@ -6,6 +6,20 @@ pub const MAX_PROTOCOL_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// The most readings one request may announce. The sidecar plans at most 15 (its whole size grid,
 /// plus the original size for a small image); anything far beyond that is a broken sidecar.
 pub const MAX_RUNS_PLANNED: u32 = 64;
+/// The most warnings one result passes on. The sidecar sends at most 8 (one per kind of problem);
+/// the last slot is kept to say that more were omitted.
+pub const MAX_RESULT_WARNINGS: usize = 8;
+/// A warning code is a short snake_case word (`stereo_dropped_at_abbreviation`); the app prefixes
+/// it with `recognition.`.
+pub const MAX_WARNING_CODE_CHARS: usize = 64;
+/// Longer messages are cut at this many characters and marked with an ellipsis.
+pub const MAX_WARNING_MESSAGE_CHARS: usize = 500;
+const UNREADABLE_WARNING_CODE: &str = "unreadable_warning";
+const UNREADABLE_WARNING_MESSAGE: &str =
+    "The recognition engine sent a warning that could not be read; check the structure.";
+const WARNINGS_TRUNCATED_CODE: &str = "warnings_truncated";
+const WARNINGS_TRUNCATED_MESSAGE: &str =
+    "The recognition engine sent more warnings than can be shown; check the whole structure.";
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -38,6 +52,10 @@ pub enum SidecarMessage {
         agreement: RecognitionAgreement,
         #[serde(rename = "elapsedMs")]
         elapsed_ms: u64,
+        /// Added within protocol 2 and optional: an older sidecar omits it. Read as untyped JSON
+        /// so that a malformed list never fails the whole result; `sanitize_warnings` validates it.
+        #[serde(default)]
+        warnings: serde_json::Value,
     },
     Error {
         id: Option<String>,
@@ -115,6 +133,91 @@ impl RecognitionAgreement {
     }
 }
 
+/// Something about a returned reading the reviewer must be told, such as a stereo mark the sidecar
+/// could not keep while expanding an abbreviation (`stereo_dropped_at_abbreviation`). Built only by
+/// `sanitize_warnings`: the code is a short snake_case word and the message plain, bounded text.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RecognitionWarning {
+    pub code: String,
+    pub message: String,
+}
+
+impl RecognitionWarning {
+    fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    fn from_entry(entry: &serde_json::Value) -> Option<Self> {
+        let object = entry.as_object()?;
+        let code = object.get("code")?.as_str()?;
+        let message = object.get("message")?.as_str()?;
+        let code_ok = !code.is_empty()
+            && code.chars().count() <= MAX_WARNING_CODE_CHARS
+            && code
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !code_ok {
+            return None;
+        }
+        // Control characters (newlines included) become spaces, so the message stays one line.
+        let cleaned: String = message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let message = if cleaned.chars().count() > MAX_WARNING_MESSAGE_CHARS {
+            let mut cut: String = cleaned.chars().take(MAX_WARNING_MESSAGE_CHARS).collect();
+            cut.push('…');
+            cut
+        } else {
+            cleaned.to_string()
+        };
+        Some(Self {
+            code: code.to_string(),
+            message,
+        })
+    }
+}
+
+/// Validates the sidecar's optional `warnings`, untrusted input. Absent (null) means none. A
+/// warning is never dropped silently, because it may be the only sign that a stereo mark was lost:
+/// a malformed entry, or a `warnings` that is not a list, becomes one generic "could not be read"
+/// warning; duplicates collapse; past `MAX_RESULT_WARNINGS`, the last slot says more were omitted.
+pub fn sanitize_warnings(value: serde_json::Value) -> Vec<RecognitionWarning> {
+    let entries = match value {
+        serde_json::Value::Null => return Vec::new(),
+        serde_json::Value::Array(entries) => entries,
+        _ => {
+            return vec![RecognitionWarning::new(
+                UNREADABLE_WARNING_CODE,
+                UNREADABLE_WARNING_MESSAGE,
+            )]
+        }
+    };
+    let mut warnings: Vec<RecognitionWarning> = Vec::new();
+    for entry in &entries {
+        let warning = RecognitionWarning::from_entry(entry).unwrap_or_else(|| {
+            RecognitionWarning::new(UNREADABLE_WARNING_CODE, UNREADABLE_WARNING_MESSAGE)
+        });
+        if warnings.contains(&warning) {
+            continue;
+        }
+        if warnings.len() == MAX_RESULT_WARNINGS {
+            warnings[MAX_RESULT_WARNINGS - 1] =
+                RecognitionWarning::new(WARNINGS_TRUNCATED_CODE, WARNINGS_TRUNCATED_MESSAGE);
+            break;
+        }
+        warnings.push(warning);
+    }
+    warnings
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SidecarProgressStage {
@@ -179,6 +282,8 @@ pub struct RecognitionPayload {
     pub bonds: Vec<RecognizedBond>,
     pub agreement: RecognitionAgreement,
     pub elapsed_ms: u64,
+    /// The sidecar's validated warnings about this reading (see `sanitize_warnings`).
+    pub warnings: Vec<RecognitionWarning>,
 }
 
 pub fn encode_request(request: &SidecarRequest<'_>) -> Result<String, String> {
@@ -232,6 +337,7 @@ pub fn result_for_id(
             bonds,
             agreement,
             elapsed_ms,
+            warnings,
         } if id == expected_id => {
             agreement.validate().map_err(ProtocolResultError::Crashed)?;
             Ok(RecognitionPayload {
@@ -242,6 +348,7 @@ pub fn result_for_id(
                 bonds,
                 agreement,
                 elapsed_ms,
+                warnings: sanitize_warnings(warnings),
             })
         }
         SidecarMessage::Error { id, code, message }
@@ -435,6 +542,124 @@ mod tests {
             classify_for_id(result, "r1"),
             RequestLine::Final(Ok(payload)) if payload.smiles == "C"
         ));
+    }
+
+    fn result_with_warnings(warnings: Option<&str>) -> RecognitionPayload {
+        let field = warnings
+            .map(|warnings| format!(r#","warnings":{warnings}"#))
+            .unwrap_or_default();
+        let line = format!(
+            r#"{{"id":"r1","type":"result","smiles":"C","molfile":"m","confidence":0.5,"atoms":[],"bonds":[],"agreement":{{"runs":1,"agreeing":1,"scalesPx":[800]}},"elapsedMs":1{field}}}"#
+        );
+        result_for_id(parse_line(&line).expect("result JSON"), "r1").expect("matching result")
+    }
+
+    fn unreadable() -> RecognitionWarning {
+        RecognitionWarning::new(UNREADABLE_WARNING_CODE, UNREADABLE_WARNING_MESSAGE)
+    }
+
+    #[test]
+    fn warnings_absent_or_empty_parse_as_none() {
+        // An older protocol-2 sidecar omits the field; null and an empty list mean the same.
+        for warnings in [None, Some("null"), Some("[]")] {
+            assert_eq!(
+                result_with_warnings(warnings).warnings,
+                Vec::new(),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warnings_present_pass_through() {
+        let payload = result_with_warnings(Some(
+            r#"[{"code":"stereo_dropped_at_abbreviation","message":"An E/Z mark could not be kept."}]"#,
+        ));
+        assert_eq!(
+            payload.warnings,
+            vec![RecognitionWarning::new(
+                "stereo_dropped_at_abbreviation",
+                "An E/Z mark could not be kept."
+            )]
+        );
+        assert_eq!(payload.smiles, "C");
+    }
+
+    #[test]
+    fn oversized_warnings_are_capped() {
+        let many: Vec<String> = (0..20)
+            .map(|index| format!(r#"{{"code":"kind_{index}","message":"Message {index}."}}"#))
+            .collect();
+        let payload = result_with_warnings(Some(&format!("[{}]", many.join(","))));
+        assert_eq!(payload.warnings.len(), MAX_RESULT_WARNINGS);
+        assert_eq!(payload.warnings[0].code, "kind_0");
+        assert_eq!(
+            payload.warnings[MAX_RESULT_WARNINGS - 2].code,
+            format!("kind_{}", MAX_RESULT_WARNINGS - 2)
+        );
+        assert_eq!(
+            payload.warnings[MAX_RESULT_WARNINGS - 1],
+            RecognitionWarning::new(WARNINGS_TRUNCATED_CODE, WARNINGS_TRUNCATED_MESSAGE)
+        );
+        // Exactly the cap fits without the "omitted" entry; duplicates do not count against it.
+        let exact = format!("[{}]", many[..MAX_RESULT_WARNINGS].join(","));
+        let payload = result_with_warnings(Some(&exact));
+        assert_eq!(payload.warnings.len(), MAX_RESULT_WARNINGS);
+        assert_eq!(
+            payload.warnings[MAX_RESULT_WARNINGS - 1].code,
+            format!("kind_{}", MAX_RESULT_WARNINGS - 1)
+        );
+        let repeated = format!("[{}]", vec![many[0].as_str(); 30].join(","));
+        assert_eq!(result_with_warnings(Some(&repeated)).warnings.len(), 1);
+
+        // A long message is cut at the limit and marked; control characters become spaces.
+        let long = "x".repeat(MAX_WARNING_MESSAGE_CHARS * 4);
+        let payload = result_with_warnings(Some(&format!(
+            r#"[{{"code":"long","message":"{long}"}},{{"code":"lines","message":"one\ntwo"}}]"#
+        )));
+        assert_eq!(
+            payload.warnings[0].message.chars().count(),
+            MAX_WARNING_MESSAGE_CHARS + 1
+        );
+        assert!(payload.warnings[0].message.ends_with('…'));
+        assert_eq!(payload.warnings[1].message, "one two");
+        // A code past its limit is malformed.
+        let long_code = "a".repeat(MAX_WARNING_CODE_CHARS + 1);
+        let payload = result_with_warnings(Some(&format!(
+            r#"[{{"code":"{long_code}","message":"m"}}]"#
+        )));
+        assert_eq!(payload.warnings, vec![unreadable()]);
+    }
+
+    #[test]
+    fn malformed_warnings_never_fail_the_result_nor_vanish() {
+        // Not a list at all: one generic warning, the reading itself still returned.
+        for warnings in [r#""stereo lost""#, "{}", "7", "true"] {
+            let payload = result_with_warnings(Some(warnings));
+            assert_eq!(payload.warnings, vec![unreadable()], "{warnings}");
+            assert_eq!(payload.smiles, "C");
+        }
+        // Malformed entries become one generic warning beside the well-formed ones.
+        let payload = result_with_warnings(Some(
+            r#"[{"code":"stereo_dropped_at_abbreviation","message":"kept"},
+                {"code":"Bad Code","message":"m"},
+                {"code":"no_message"},
+                {"code":"blank","message":"  \t "},
+                {"code":7,"message":"m"},
+                "text",
+                null,
+                {"code":"has-dash","message":"m"}]"#,
+        ));
+        assert_eq!(
+            payload.warnings,
+            vec![
+                RecognitionWarning::new("stereo_dropped_at_abbreviation", "kept"),
+                unreadable()
+            ]
+        );
+        // Extra keys on an entry are ignored, not fatal.
+        let payload = result_with_warnings(Some(r#"[{"code":"a","message":"b","extra":1}]"#));
+        assert_eq!(payload.warnings, vec![RecognitionWarning::new("a", "b")]);
     }
 
     #[test]
