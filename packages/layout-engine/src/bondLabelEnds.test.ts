@@ -136,7 +136,7 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(Math.abs(end.x - boxLeft)).toBeGreaterThan(0.5);
   });
 
-  // A clearance the user set is a minimum gap from the ink, never more than 0.2 em of the label.
+  // A stored clearance (per atom or molecule-wide) is a minimum gap from the ink, never more than 0.2 em of the label.
   const capPx = ATOM_LABEL_BOND_MARGIN_MAX_EM * acs.atomLabelFontSizePx;
   const cnGap = (style: MoleculeObject["style"]) => {
     const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200, 0)],

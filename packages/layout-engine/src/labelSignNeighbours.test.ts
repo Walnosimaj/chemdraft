@@ -16,6 +16,8 @@ import {
   atomLabelInkBoxes,
   atomLabelLayout,
   atomLabelLayoutsClearOfNeighbourLabels,
+  nativeAtomHitRadiusPx,
+  nativeAtomLabelChargeHitBoxes,
   planMoleculeAtomLabels,
   type AtomLabelLayout,
   type AtomLabelNeighbourEntry,
@@ -212,5 +214,61 @@ describe("atomLabelLayoutsClearOfNeighbourLabels", () => {
     // Not read: the sign stays where its bonds put it, the same layout.
     expect(outside[0]).toBe(outsideLabels[0]!.layout);
     expect(outside).toEqual(plainPass(outsideLabels));
+  });
+});
+
+// A click on a charge sign is tested against `AtomLabelLayout.chargeHitBounds`, read from the sign's run as
+// placed. Every layout a sign can end up in carries it there: the sign kept clear of its bonds (each label's
+// own plan), kept clear of other labels' ink (the neighbour pass), and the same labels planned as a subset.
+describe("a moved sign's click box is where the sign is drawn", () => {
+  /** Whether `outer` holds `inner`, to a hair. */
+  const encloses = (outer: { x: number; y: number; width: number; height: number }, inner: typeof outer) =>
+    outer.x <= inner.x + 1e-9 && outer.y <= inner.y + 1e-9
+    && outer.x + outer.width >= inner.x + inner.width - 1e-9 && outer.y + outer.height >= inner.y + inner.height - 1e-9;
+
+  it("on crowded nitro groups at every turn, whole and as each atom's subset, and moved both ways", () => {
+    let movedOffBonds = 0;
+    let movedOffNeighbours = 0;
+    for (const turn of degrees) {
+      const object = crowded(turn);
+      const bondsOnly = bondsOnlySigns(object);
+      const whole = planMoleculeAtomLabels(object);
+      const hitBoxes = nativeAtomLabelChargeHitBoxes(object);
+      for (const plan of whole) {
+        if (!/[+-]$/.test(plan.label)) continue;
+        const sign = plan.layout.runs.at(-1)!;
+        expect(sign.text, `${turn} ${plan.atom.id}`).toMatch(/^[+-]$/);
+        const box = plan.layout.chargeHitBounds;
+        expect(box, `${turn} ${plan.atom.id}`).toBeDefined();
+        // The box holds the sign's ink as drawn, wherever the sign went.
+        expect(encloses(box!, atomLabelInkBoxes(plan).at(-1)!), `${turn} ${plan.atom.id}`).toBe(true);
+        const unmoved = atomLabelLayout(plan.label, plan.drawingStyle);
+        const bondsPlaced = bondsOnly.get(plan.atom.id)!;
+        if (JSON.stringify(bondsPlaced.runs.at(-1)) !== JSON.stringify(unmoved.runs.at(-1))) movedOffBonds++;
+        if (JSON.stringify(sign) !== JSON.stringify(bondsPlaced.runs.at(-1))) movedOffNeighbours++;
+        if (JSON.stringify(sign) !== JSON.stringify(unmoved.runs.at(-1))) {
+          // Moved: the box follows the sign, not its unmoved place.
+          expect(box, `${turn} ${plan.atom.id}`).not.toEqual(unmoved.chargeHitBounds);
+        }
+        // The canvas's hit target and the click lookup read the same box, at the anchor.
+        const target = hitBoxes.find((candidate) => candidate.atomId === plan.atom.id);
+        if (target) {
+          expect(target.x, `${turn} ${plan.atom.id}`).toBeCloseTo(plan.anchor.x + box!.x, 9);
+          expect(target.y, `${turn} ${plan.atom.id}`).toBeCloseTo(plan.anchor.y + box!.y, 9);
+        } else {
+          // Only a sign wholly inside its atom's circle has none.
+          const corners = [[box!.x, box!.y], [box!.x + box!.width, box!.y + box!.height]];
+          for (const [x, y] of corners) {
+            expect(Math.hypot(plan.anchor.x + x! - plan.atom.x, plan.anchor.y + y! - plan.atom.y)).toBeLessThanOrEqual(nativeAtomHitRadiusPx);
+          }
+        }
+        // Planned alone, the label carries the same box.
+        const [alone] = planMoleculeAtomLabels(object, undefined, new Set([plan.atom.id]));
+        expect(alone!.layout.chargeHitBounds, `${turn} ${plan.atom.id} alone`).toEqual(box);
+      }
+    }
+    // Both kinds of move happen here, so the checks above are not vacuous.
+    expect(movedOffBonds).toBeGreaterThan(0);
+    expect(movedOffNeighbours).toBeGreaterThan(0);
   });
 });

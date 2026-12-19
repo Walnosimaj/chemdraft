@@ -89,8 +89,9 @@ describe("bond-to-label gaps in a rescaled document", () => {
     expect([...after.keys()]).toEqual([...before.keys()]);
     for (const [key, gap] of before) {
       // Every end clear of the label's ink box. The C=O's second line is clipped a margin from O's oval, which
-      // sits inside the box, so it ends nearer the box (about 0.35 units at ACS 1996's 1.6 pt margin).
-      expect(gap, key).toBeGreaterThan(0.25);
+      // sits inside the box, so it ends nearer the box (about 0.35 units at ACS 1996's 1.6 pt margin, the
+      // nearest of the six; every other end is over 2 units clear).
+      expect(gap, key).toBeGreaterThan(0.3);
       expect(after.get(key)!, key).toBeCloseTo(gap * scale, 3);
     }
   });

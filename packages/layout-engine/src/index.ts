@@ -7041,7 +7041,7 @@ export function bondLineSegments(
 }
 
 /**
- * The bond clearance set for an atom's label: the larger of its own (the per-atom map
+ * The bond clearance the style stores for an atom's label: the larger of its own (the per-atom map
  * `atomLabelBondClearances`) and the molecule's (`atomLabelBondClearancePx`). It is a minimum gap, capped
  * at 0.2 em of the label's font size by `atomLabelBondGapPx`.
  */
@@ -7337,8 +7337,8 @@ function joinCenteredDoubleBondSegments(
  *
  * `drawingStyle` is the bond's own style (its stroke, cap and margin). `options.bands` is the band
  * each end's lines draw across the bond, as offsets along its left normal (`bondLineEndBands`); left
- * out, a single line at the bond's stroke. `options.explicitClearance` is the bond clearance the user set
- * for each label (`atomLabelSetBondClearancePx`): a minimum gap between the label's ink and the bond end,
+ * out, a single line at the bond's stroke. `options.explicitClearance` is each label's bond clearance as the
+ * style stores it (`atomLabelSetBondClearancePx`): a minimum gap between the label's ink and the bond end,
  * under the same 0.2 em cap as the margin (`atomLabelBondGapPx`), which gives way like the margin does.
  */
 export function labelEndpointClearance(
