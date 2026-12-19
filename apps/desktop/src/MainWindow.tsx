@@ -495,6 +495,7 @@ import {
   beginEngine3dWorkspaceDrag,
   closeEngine3dWorkspaceSession,
   createEngine3dSessionInputFromMolecule,
+  serializeEngine3dMolfile,
   describeEngine3dWorkspaceSession,
   endEngine3dWorkspaceDrag,
   endEngine3dWorkspaceHeldDrag,
@@ -1072,7 +1073,7 @@ import { bondDepthWeights, initialViewQuaternion, medianBondLength3d, projectSpi
 import { applySpinFragmentArrangement, computeSpinFragmentArrangement, type SpinFragmentArrangement } from "./interaction/spinFragmentPlacement";
 import { getConformerWorkerClient } from "./conformerClient";
 import { buildSpin3dFlattenStereoOptions } from "./spin3dFlattenStereoPolicy";
-import { hasSpin3dStereoCandidates, serializeSpin3dStoredMolfile, Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { hasSpin3dStereoCandidates, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { outOfPageEntryRefusal, outOfPageTurnRefusal, pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadRdkitWithAppLoader } from "./plugins/rdkitAppLoader";
 import {
@@ -1678,19 +1679,18 @@ const SPIN_PREFETCH_MAX_ATOMS = 200;
  * explicit request alike: the worker caches conformers by molfile text, so the two must agree
  * character for character or the prefetch never hits.
  *
- * It is the storage spelling a flatten keeps (`serializeSpin3dStoredMolfile`): a typed label naming
- * one heavy element and its hydrogens ("OH", "NH2", "CH3") goes as that element with an explicit
- * valence, and a group the live atoms write out as one atom ("Me") as that atom, so the engine
- * places them exactly as the same atoms drawn with the hotkey and the status does not call them
- * dummy atoms. A label standing for a larger group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or
- * "Ts", which is a group there, never the element) still goes as the dummy "*", with the writer's
- * warning. Spelling never adds an atom: molfile atom i is molecule.atoms[i], so the conformer's
- * `coords3dByOriginalAtom` maps back unchanged. Unknown-order bonds are refused, never written.
+ * It is the molfile Interactive 3D sends too (`serializeEngine3dMolfile`), the storage spelling a
+ * flatten keeps (`serializeSpin3dStoredMolfile`): a typed label naming one heavy element and its
+ * hydrogens ("OH", "NH2", "CH3") goes as that element with an explicit valence, and a group the live
+ * atoms write out as one atom ("Me") as that atom, so the engine places them exactly as the same atoms
+ * drawn with the hotkey and the status does not call them dummy atoms. A label standing for a larger
+ * group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or "Ts", which is a group there, never the
+ * element), or a one-element label whose hydrogens overfill its element, still goes as the dummy "*",
+ * with a warning naming it. Spelling never adds an atom: molfile atom i is molecule.atoms[i], so the
+ * conformer's `coords3dByOriginalAtom` maps back unchanged. Unknown-order bonds are refused, never written.
  */
 function spin3dConformerMolfile(molecule: MoleculeObject, warnings?: string[]): string {
-  const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
-  if (unknownBondIds.length > 0) throw new UnknownBondOrderError(unknownBondIds);
-  return serializeSpin3dStoredMolfile(molecule, warnings);
+  return serializeEngine3dMolfile(molecule, warnings);
 }
 
 /** Speculation is safe only when the aromatic interpretation is settled. Routine writer losses
@@ -6971,7 +6971,14 @@ export function MainWindow({
       const client = getConformerWorkerClient();
       if (!client) return;
       // Same geometry spelling as the conformer request (the prefetch must key on the same text).
-      const molfile = spin3dPrefetchMolfile(molecule);
+      // Speculative work: a molecule the writer cannot spell is skipped here, never thrown out of the
+      // timer; the explicit Spin 3D action writes it again and reports why.
+      let molfile: string | undefined;
+      try {
+        molfile = spin3dPrefetchMolfile(molecule);
+      } catch {
+        return;
+      }
       if (!molfile) return;
       if (lastSpinPrefetchRef.current === molfile) return;
       lastSpinPrefetchRef.current = molfile;

@@ -21514,9 +21514,17 @@ function arrangeNativeMonodentateLigands(
  * before it runs and says so, rather than handing back a shape that looks authoritative.
  */
 export function nativeMoleculeUnmodeledMetalElements(molecule: MoleculeObject): string[] {
+  // A label the live reading treats as a group is that group, never the element its letters spell:
+  // a bonded typed "Ac", "Pr" or "Ts" is acetyl, propyl or tosyl (written out by
+  // `expandNativeMoleculeLabelGroups`, or a placeholder when its bonds don't fit), and both 3D views
+  // send it as the group's spelling (`serializeSpin3dStoredMolfile`), not as actinium,
+  // praseodymium or tennessine. The same expansion decides here, so no second rule list can drift.
+  // A lone typed "Ac", or an Ac from a structure file (no `labelLiteral`), is the element still.
+  const { expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+  const groupAtomIds = new Set([...placeholderAtoms.keys(), ...expansions.map(({ atomId }) => atomId)]);
   const elements = new Set<string>();
   for (const atom of molecule.atoms) {
-    if (isNativeMetalAtom(atom)) {
+    if (!groupAtomIds.has(atom.id) && isNativeMetalAtom(atom)) {
       elements.add(nativeElementFromAtomLabel(atom.element) ?? atom.element);
     }
   }

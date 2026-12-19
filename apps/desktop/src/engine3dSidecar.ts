@@ -1,10 +1,12 @@
-import { moleculeToMolfileV2000, type MoleculeObject } from "@chemdraft/chem-core";
+import { atomicNumberForElementSymbol, UnknownBondOrderError, type MoleculeObject } from "@chemdraft/chem-core";
+import { expandNativeMoleculeLabelGroups, nativeAtomChargeSupportsValence } from "@chemdraft/document-workflow-core";
 // One static import. Each function here used to run its own `import("@tauri-apps/api/core")`, and
 // the fire-and-forget one in logEngine3dDiagnostic overlapped the session start's; under Vitest's
 // module mocker the overlapping import resolved to the real module, not the test's mock. The browser
 // build loads this module too: `invoke` throws only when called, and every caller here handles that.
 import { invoke } from "@tauri-apps/api/core";
 import { nativeBondOrderResolution, nativeSingleHeavyElementLabelValence } from "@chemdraft/layout-engine";
+import { serializeSpin3dStoredMolfile } from "./interaction/spin3dStereo";
 import {
   Engine3DProtocolVersion,
   createEngine3DBondSignature,
@@ -285,6 +287,80 @@ function engine3dSessionHandle(state: Engine3dWorkspaceSessionState): Engine3dSe
   return state.handle ?? { processSessionId: state.processSessionId };
 }
 
+/**
+ * Typed labels the storage spelling would write as their one heavy element (`OH`, `NH2`, `CH3`:
+ * `nativeSingleHeavyElementLabelValence`) whose bonds and stated hydrogens are more than that
+ * element can hold at the atom's charge (a typed "NH3" or "OH2" on one bond, an "NH2" with charge -1,
+ * an "OH" on a double bond), each with the reason. The canvas badges these with the same valence rule
+ * (`nativeAtomChargeSupportsValence`). Spelled, such an atom would carry an explicit valence no
+ * structure reader accepts: RDKit refuses the molfile, and the conformer worker would fall back to
+ * OpenChemLib under a misleading "RDKit unavailable" status. Labels the live reading writes out as a
+ * group, or marks as a placeholder, are not spelled and are not listed.
+ */
+function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> {
+  const overfilled = new Map<string, string>();
+  let groupAtomIds: Set<string> | undefined;
+  let resolution: ReturnType<typeof nativeBondOrderResolution> | undefined;
+  for (const atom of molecule.atoms) {
+    // A molfile symbol is written as itself, never spelled (chem-core's molfile writer).
+    if (atom.element === "D" || atom.element === "T" || atom.element === "*" ||
+        atomicNumberForElementSymbol(atom.element) !== undefined) continue;
+    const spelled = nativeSingleHeavyElementLabelValence(atom.element);
+    if (!spelled) continue;
+    if (!groupAtomIds) {
+      const { expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+      groupAtomIds = new Set([...placeholderAtoms.keys(), ...expansions.map(({ atomId }) => atomId)]);
+    }
+    if (groupAtomIds.has(atom.id)) continue;
+    resolution ??= nativeBondOrderResolution(molecule.atoms, molecule.bonds);
+    const bonded = (resolution.bondOrderUsage.get(atom.id) ?? 0) + (atom.markRadicals ?? 0);
+    const total = bonded + spelled.hydrogens;
+    if (nativeAtomChargeSupportsValence(spelled.element, total, atom.formalCharge)) continue;
+    const holder = atom.formalCharge === 0 ? `a neutral ${spelled.element}`
+      : `${spelled.element} with charge ${atom.formalCharge > 0 ? "+" : ""}${atom.formalCharge}`;
+    overfilled.set(atom.id, `Atom label "${atom.element.trim()}" puts ${total} bonds on ${spelled.element} ` +
+      `(${bonded} to other atoms + ${spelled.hydrogens} H), more than ${holder} can hold; ` +
+      "written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it.");
+  }
+  return overfilled;
+}
+
+/**
+ * The molfile both 3D views send their engine: Spin 3D's conformer request and speculative prefetch,
+ * and Interactive 3D's session. It is the storage spelling a flatten keeps
+ * (`serializeSpin3dStoredMolfile`), so the 3D views read typed labels the way the flatten stores
+ * them: a typed label naming one heavy element and its hydrogens ("OH", "NH2", "CH3") goes as that
+ * element with an explicit valence; a group the live reading writes out as one atom ("Me") as that
+ * atom; a label standing for a larger group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or "Ts",
+ * acetyl, propyl or tosyl there, never the element) as the dummy "*", with the writer's warning.
+ * A one-element label whose hydrogens overfill its element (`overfilledSpelledLabels`) goes as "*"
+ * too, with its own warning, rather than as an atom no engine can read.
+ *
+ * One molfile atom per drawn atom, in drawn order: spelling and the dummy atom add no atom, so
+ * molfile index i is molecule.atoms[i] and the conformer maps back unchanged. The same molecule
+ * always gives the same text (the conformer worker caches by it). Unknown-order bonds are refused,
+ * never written.
+ */
+export function serializeEngine3dMolfile(molecule: MoleculeObject, warnings?: string[]): string {
+  const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
+  if (unknownBondIds.length > 0) throw new UnknownBondOrderError(unknownBondIds);
+  const overfilled = overfilledSpelledLabels(molecule);
+  if (overfilled.size === 0) return serializeSpin3dStoredMolfile(molecule, warnings);
+  warnings?.push(...overfilled.values());
+  // Element, charge, isotope and radical record stay as drawn; only the symbol becomes the dummy
+  // atom, and its stated count goes with the label it belonged to.
+  const sent: MoleculeObject = {
+    ...molecule,
+    atoms: molecule.atoms.map((atom) => overfilled.has(atom.id) ? { ...atom, element: "*", hydrogenCount: undefined } : atom)
+  };
+  return serializeSpin3dStoredMolfile(sent, warnings);
+}
+
+/** The structure format `serializeEngine3dMolfile` writes for this molecule (V3000 past 999 atoms or bonds). */
+function engine3dMolfileFormat(molecule: MoleculeObject): Engine3DSessionInput["format"] {
+  return molecule.atoms.length > 999 || molecule.bonds.length > 999 ? "molfile-v3000" : "molfile-v2000";
+}
+
 export function createEngine3dSessionInputFromMolecule(
   molecule: MoleculeObject,
   options: Engine3dMoleculeSessionOptions = {}
@@ -298,23 +374,15 @@ export function createEngine3dSessionInputFromMolecule(
   }));
 
   return {
-    // Geometry spelling for the 3D engine. A condensed label naming one heavy element and its
-    // hydrogens ("OH", "NH2") is written as that heavy element (valence field set, as every other
-    // molfile reader here spells it), so the engine places it exactly as it places the same element
-    // drawn with the hotkey. The engine models heavy atoms only and adds no hydrogens for any atom.
-    // Spelling never adds an atom (the hydrogens stay implicit), so molfile index i is still
-    // molecule.atoms[i] and atomIdByMolfileIndex holds.
-    // Any other label (an abbreviation, an unknown word) goes as the dummy "*" the engine can
-    // place, with the writer's warning. CIP perception spells its own molfile
+    // Geometry spelling for the 3D engine, the one Spin 3D sends (`serializeEngine3dMolfile`): a
+    // one-element label ("OH", "NH2", "CH3") as its element with its hydrogens, a one-atom group
+    // ("Me") as its carbon, a larger group ("Et", "Ph", a bonded typed "Ac") or an overfilled label as
+    // the dummy "*" the engine can place, with a warning naming it. The engine models heavy atoms
+    // only and adds no hydrogens for any atom. Spelling never adds an atom, so molfile index i is
+    // still molecule.atoms[i] and atomIdByMolfileIndex holds. CIP perception spells its own molfile
     // (stereoPerceptionMolfile, R-groups) and never reads this one.
-    molfile: moleculeToMolfileV2000(molecule, {
-      unknownBondOrders: "refuse",
-      fromDocFrame: true,
-      warnings: options.warnings,
-      spellLabel: nativeSingleHeavyElementLabelValence,
-      kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
-    }).contents,
-    format: "molfile-v2000",
+    molfile: serializeEngine3dMolfile(molecule, options.warnings),
+    format: engine3dMolfileFormat(molecule),
     atomIdByMolfileIndex,
     graphSignature: createEngine3DGraphSignature({
       atoms: molecule.atoms.map((atom) => ({ id: atom.id, element: atom.element })),
