@@ -10100,7 +10100,8 @@ function signLabelLetterShapes(runs: readonly AtomLabelLayoutRun[], drawingStyle
   return shapes;
 }
 
-/** Whether a band (`signBondBand`) comes within its gap of the box `reach`, read from the box enclosing it. */
+/** Whether a band (`signBondBand`) comes within its gap of the box `reach` (at a gap of 0, meets it), read from the box
+ * enclosing it. */
 function signBondBandWithin(bond: AtomLabelBondDirection, from: LayoutPoint, length: number, gap: number, reach: LayoutBounds): boolean {
   const acrossX = Math.abs(bond.y * bond.halfWidth);
   const acrossY = Math.abs(bond.x * bond.halfWidth);
@@ -10108,7 +10109,8 @@ function signBondBandWithin(bond: AtomLabelBondDirection, from: LayoutPoint, len
   const toY = from.y + bond.y * length;
   const dx = Math.max(0, Math.min(from.x, toX) - acrossX - (reach.x + reach.width), reach.x - (Math.max(from.x, toX) + acrossX));
   const dy = Math.max(0, Math.min(from.y, toY) - acrossY - (reach.y + reach.height), reach.y - (Math.max(from.y, toY) + acrossY));
-  return dx * dx + dy * dy < gap * gap;
+  // At a gap of 0 a band that meets `reach` is kept, as `signBondBand` keeps it.
+  return gap > 0 ? dx * dx + dy * dy < gap * gap : dx * dx + dy * dy <= 0;
 }
 
 function signBondBandBounds(bond: AtomLabelBondDirection, from: LayoutPoint, length: number): LayoutBounds {
