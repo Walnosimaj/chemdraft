@@ -69,7 +69,7 @@ import {
   type PluginPackageArchiveLimits,
   type PluginPackageEntry
 } from "./pluginPackageArchive";
-import type { PluginStagingFs } from "./pluginStagingFs";
+import { writeFileInPieces, type PluginStagingFs } from "./pluginStagingFs";
 import { comparePluginVersions } from "./pluginVersion";
 import { releaseBytes } from "./releasePackageBuffers";
 import { deletePersistentPluginStorage } from "./pluginStorage";
@@ -1215,12 +1215,14 @@ function assertStagedPath(path: string): string {
 export async function stagePluginEntries(
   fs: PluginStagingFs,
   stagingDir: string,
-  entries: readonly PluginPackageEntry[]
+  entries: readonly PluginPackageEntry[],
+  pieceBytes?: number
 ): Promise<void> {
   for (const entry of entries) {
     // The archive reader already refused traversal. Restate it at the write boundary so a future
     // inspection source cannot quietly bypass the invariant.
-    await fs.writeFile(`${stagingDir}/${assertStagedPath(entry.path)}`, entry.bytes);
+    // Written in 8 MiB pieces so a large file never crosses the webview boundary as one payload.
+    await writeFileInPieces(fs, `${stagingDir}/${assertStagedPath(entry.path)}`, entry.bytes, pieceBytes);
   }
 }
 

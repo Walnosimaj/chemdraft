@@ -52,7 +52,8 @@ import {
 import {
   DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS,
   PluginPackageError,
-  PluginPackageErrorCodes
+  PluginPackageErrorCodes,
+  sha256Hex
 } from "./pluginPackageArchive";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { createPersistentPluginStorage, deletePersistentPluginStorage } from "./pluginStorage";
@@ -67,9 +68,28 @@ class MemoryStagingFs implements PluginStagingFs {
   readonly files = new Map<string, Uint8Array>();
   failNextRename = false;
   readonly refusedRemovals = new Set<string>();
+  /** Every file write and append, in order, so piece-wise staging can be asserted. */
+  readonly writeLog: Array<{ kind: "write" | "append"; path: string; length: number }> = [];
+  /** Throw on the Nth append (1-based) since this was set to a number. */
+  failOnAppend: number | undefined;
+  private appendCount = 0;
 
   async writeFile(path: string, bytes: Uint8Array): Promise<void> {
+    this.writeLog.push({ kind: "write", path, length: bytes.byteLength });
     this.files.set(path, bytes.slice());
+  }
+  async appendFile(path: string, bytes: Uint8Array): Promise<void> {
+    this.appendCount += 1;
+    if (this.failOnAppend === this.appendCount) {
+      throw new Error(`Simulated append failure on piece ${this.appendCount}`);
+    }
+    this.writeLog.push({ kind: "append", path, length: bytes.byteLength });
+    const existing = this.files.get(path);
+    if (!existing) throw new Error(`Append to missing file ${path}`);
+    const joined = new Uint8Array(existing.byteLength + bytes.byteLength);
+    joined.set(existing);
+    joined.set(bytes, existing.byteLength);
+    this.files.set(path, joined);
   }
   async readTextFile(path: string): Promise<string | undefined> {
     const bytes = this.files.get(path);
@@ -689,6 +709,97 @@ describe("installPluginPackage", () => {
     ).rejects.toThrow(/unsafe installed-plugin id/i);
 
     expect(fs.files.has(sentinelPath)).toBe(true);
+  });
+});
+
+describe("staging large files in pieces", () => {
+  const PIECE = 8 * 1024 * 1024;
+  // One piece and a bit: the smallest file that is written in two calls at the real piece size.
+  const LARGE = PIECE + 1024 * 1024;
+  const MODEL_PATH = "assets/model.bin";
+
+  function largeContent(): string {
+    return "0123456789abcdef".repeat(LARGE / 16);
+  }
+
+  it("installs a file over 8 MiB as a write plus an append, byte-identical, and small files in one write", async () => {
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const { fs, result } = await installFixture({ zip });
+    const staged = `installed-plugins/${PLUGIN_ID}`;
+
+    expect(fs.writeLog.filter((op) => op.path === `${staged}/${MODEL_PATH}`)).toEqual([
+      { kind: "write", path: `${staged}/${MODEL_PATH}`, length: PIECE },
+      { kind: "append", path: `${staged}/${MODEL_PATH}`, length: LARGE - PIECE }
+    ]);
+    expect(fs.writeLog.filter((op) => op.path === `${staged}/entry.js`)).toEqual([
+      { kind: "write", path: `${staged}/entry.js`, length: "export const entry = true;".length }
+    ]);
+    expect(await sha256Hex(fs.files.get(`${staged}/${MODEL_PATH}`)!)).toBe(
+      await sha256Hex(new TextEncoder().encode(largeContent()))
+    );
+    expect(result.record.id).toBe(PLUGIN_ID);
+  });
+
+  it("fails an install on a failed append, removes the staging folder, and records nothing", async () => {
+    const fs = new MemoryStagingFs();
+    fs.failOnAppend = 1;
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const runtime = createRuntime();
+    let workerStarts = 0;
+
+    await expect(
+      installPluginPackage({
+        runtime,
+        fs,
+        inspection,
+        origin: ORIGIN,
+        createWorker: () => {
+          workerStarts += 1;
+          return createFakeWorker().handle;
+        }
+      })
+    ).rejects.toThrow(/Simulated append failure/);
+
+    expect(workerStarts).toBe(0);
+    // No partial model file, and nothing else left of the staged package either.
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
+    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+  });
+
+  it("keeps the installed version untouched when an update's append fails", async () => {
+    const { fs, runtime, result: installed, worker: oldWorker } = await installFixture();
+    const before = new Map(fs.files);
+    const zip = await createPackage({
+      manifest: manifestDocument({ version: "2.1.0" }),
+      extraEntries: [{ path: MODEL_PATH, content: largeContent() }]
+    });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const candidateWorker = createFakeWorker();
+    fs.failOnAppend = 1;
+
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => candidateWorker.handle
+      })
+    ).rejects.toThrow(/kept the installed version/i);
+
+    expect(fs.pathsUnder("installed-plugins/packages/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.0.1");
+    expect(oldWorker.terminated()).toBe(false);
+    expect(await loadInstalledPluginRecords(fs)).toEqual([installed.record]);
+    // Every file that existed before the failed update is still there, byte for byte.
+    for (const [path, bytes] of before) {
+      expect(fs.files.get(path)).toEqual(bytes);
+    }
+    expect(fs.files.size).toBe(before.size);
   });
 });
 
