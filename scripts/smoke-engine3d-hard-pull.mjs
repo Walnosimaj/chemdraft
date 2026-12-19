@@ -38,31 +38,67 @@
 // Direction sweep. Whether a molecule recovers depends on which way the atom is pulled: pulled one
 // way, the two atoms bonded to ethanol's middle carbon trail behind it and the drag frames press them
 // together. Every settle step was then refused, and the middle carbon was left under the O label. The
-// outward pulls above missed that. So for ethanol, heavy atoms only and with every hydrogen drawn in,
-// each heavy atom is pulled in a fresh session --hard-pull A along each of the 26 directions of a cube
-// (6 faces, 12 edges, 8 corners, normalized; in the engine's frame, with no added depth) over 6 frames,
-// released, and followed by a gentle pull of the next atom, in both drag modes. Asserted: (a)-(d) as
-// for the recovery cases, and
-//   (i) after the settle, no two heavy atoms bonded to the same atom are closer than their fold floor
-//       (their distance before the pull less 0.5 A, as in (h)): the angles the drag frames closed are
-//       open again. Pairs further apart in the graph are not held to it, since turning about a bond
-//       may bring them closer than that (butane's end carbons are 3.84 A apart anti, 3.1 A gauche).
+// outward pulls above missed that. So in a fresh session each pulled atom is pulled --hard-pull A along
+// each of the 26 directions of a cube (6 faces, 12 edges, 8 corners, normalized; in the engine's frame,
+// with no added depth) over 6 frames, released, and followed by a gentle pull of the next atom, in both
+// drag modes. The molecules, and the atoms pulled:
+//   - ethanol, heavy atoms only and with every hydrogen drawn in; butane; isopropanol; acetic acid:
+//     every heavy atom;
+//   - pentane: C1, C2 and C3. Its planar seed is nearly symmetric about C3, so C4 and C5 would repeat
+//     C2 and C1 pulled along mirrored directions, and the 26 directions are closed under that mirror;
+//   - cyclohexane: C1 and C2. Every ring atom has the same surroundings; two of them sample the ring,
+//     they do not cover the other four's directions;
+//   - methanol with every hydrogen drawn in: C and O.
+// The trimming keeps the whole smoke near 5 s on the module (Apple silicon). Asserted: (a)-(d) as for
+// the recovery cases, and
+//   (i) after the settle, every two heavy atoms that share no bond are at least their fold floor apart,
+//       the floor the engine's recovery holds them to (foldsAgainstPrePullShape): for two atoms bonded
+//       to the same atom, their distance before the pull less 0.5 A (kRecoveryNonbondedMarginAngstroms);
+//       for any other two, the smaller of that and 2.3 A (kRecoveryContactFloorAngstroms). Turning about
+//       a bond brings atoms further apart in the graph much closer than bending an angle does (butane's
+//       end carbons are 3.84 A apart anti, 3.1 A gauche), so they are held only to the contact floor;
+//   (k) for methanol with its hydrogens drawn in, after the settle every two atoms bonded to the same
+//       atom, hydrogens included, are at least 1.2 A apart (about 1.8 A relaxed). The engine's fold
+//       check leaves hydrogens out, so this checks what is left of the shape around each centre. It
+//       does not catch the engine crediting hydrogens in its radius rule: measured on native builds,
+//       with that credit the same sweep ends the same way (the credited steps are undone by later
+//       settle passes).
 // A pull that fails is printed with its direction, the steps the guard refused and why, and the
 // closest pair of heavy atoms that share no bond: before the pull, after the last drag frame and after
 // the settle.
+// Known exceptions (knownSweepExceptions, each with its reason) are pulls that fail (a)-(c), (i) or (k)
+// on native builds of this source, and one that failed (k) only on the module, for reasons this smoke
+// documents rather than hides: the recovery
+// refuses them by the same 1-3 rule that keeps the propyne pull refused, or the guard accepted every
+// step of the settle before any recovery existed and the result is the same at 750ed805. Their failures
+// are printed as known and do not fail the smoke; a non-finite coordinate or a commit that changes the
+// molecule (d) still does. A known exception that passes is printed, not failed: the module and a
+// native build of the same source can differ on a pull near a threshold.
 //
 // Refusal case. Propyne, a hard pull of its middle carbon in each drag mode: the drag frames fold the
 // molecule (the end carbons come together), and the settle's steps would fold it further or swing the
-// end carbons through each other. Asserted:
+// end carbons through each other. Measured on native builds, the first settle step of the continuous
+// pull would bring the end carbons from 1.61 to 1.43 A apart while the angle at the middle carbon opens
+// from 28.5 to 64 degrees: the engine holds two atoms bonded to the same atom to their distance, not
+// their angle (foldsAgainstPrePullShape), and that refuses it. Asserted:
 //   (f) the settle is refused, with the guard's collapse reason ("...collapsed...");
 //   (g) every coordinate stays finite, in every drag frame, the settle and the commit;
-//   (h) the settle does not fold the molecule further. The fold floor of two atoms that share no bond
-//       (here the end carbons) is their distance before the pull less 0.5 A, the margin the engine's
-//       recovery allows (kRecoveryNonbondedMarginAngstroms). After the settle the pair is no closer
-//       than that floor, or, where the drag frames already brought it below the floor, no closer than
-//       the last drag frame left it. The drag frames themselves are not held to the floor: the guard
-//       accepted them before any recovery existed, and with a 4 A pull they bring propyne's end
-//       carbons from 2.67 A to 1.5-1.6 A.
+//   (h) the settle does not fold the molecule further: after the settle each pair of heavy atoms that
+//       share no bond (here the end carbons, bonded to the same atom) is no closer than its fold floor, as in
+//       (i), or, where the drag frames already brought it below the floor, no closer than the last drag
+//       frame left it. The drag frames themselves are not held to the floor: the guard accepted them
+//       before any recovery existed, and with a 4 A pull they bring propyne's end carbons from 2.67 A
+//       to 1.5-1.6 A.
+//
+// Far fold case. Pentane, its C1 dragged onto C5's place and 20% past it over 6 frames, in each drag
+// mode: the drag frames bring two carbons four bonds apart to 1.1-1.9 A. Asserted:
+//   (j) every coordinate stays finite, in every drag frame, the settle and the commit, and no settle
+//       the guard accepts leaves C1 and C5 under the contact floor (2.3 A); a refused settle leaves
+//       them no closer than that floor or than the last drag frame left them. Measured on native
+//       builds, the settle is accepted in all four and leaves C1 and C5 4.94 A apart (5.02 A before
+//       the pull): UFF's van der Waals term pushes them apart, and no recovery step in any measured
+//       pull brought two heavy atoms three or more bonds apart closer and under 2.5 A, so the contact
+//       floor has nothing to refuse here. This case holds the outcome, whichever check keeps it.
 //
 // It prints every refused step with the guard's reason, then every failed assertion, and exits 1 if
 // any failed. --smiles runs that one molecule as a recovery case and through the direction sweep
@@ -92,7 +128,13 @@ const hardFrames = 6;
 const gentleFrames = 3;
 const bondTolerance = 0.1;
 const anchoredTolerance = 0.001;
+// The engine's recovery floors (foldsAgainstPrePullShape in engine3d_session.cpp): two heavy atoms
+// bonded to the same atom may end foldMargin closer than before the pull; any other two that share no
+// bond, down to the smaller of that and contactFloor.
 const foldMargin = 0.5;
+const contactFloor = 2.3;
+// (k): the closest two atoms bonded to the same atom may end, hydrogens included (about 1.8 A relaxed).
+const sameCentreFloor = 1.2;
 const foldTolerance = 1e-4;
 const sessionId = "engine3d-session-1";
 if (!(hardPull > 0) || !(gentlePull > 0)) {
@@ -107,16 +149,90 @@ const recoveryCases = customSmiles
       { label: "ethylamine, hydrogens drawn in", smiles: "CCN", explicitHydrogens: true },
       { label: "tridecan-1-ol", smiles: "CCCCCCCCCCCCCO", explicitHydrogens: false, requireAnchoredShell: true }
     ];
+// atomNumbers: the atoms pulled (default every heavy atom); sameCentreCheck: assertion (k).
 const sweepCases = customSmiles
   ? recoveryCases
   : [
       { label: "ethanol", smiles: "CCO", explicitHydrogens: false },
-      { label: "ethanol, hydrogens drawn in", smiles: "CCO", explicitHydrogens: true }
+      { label: "ethanol, hydrogens drawn in", smiles: "CCO", explicitHydrogens: true },
+      { label: "butane", smiles: "CCCC", explicitHydrogens: false },
+      { label: "pentane", smiles: "CCCCC", explicitHydrogens: false, atomNumbers: [1, 2, 3] },
+      { label: "isopropanol", smiles: "CC(C)O", explicitHydrogens: false },
+      { label: "acetic acid", smiles: "CC(=O)O", explicitHydrogens: false },
+      { label: "cyclohexane", smiles: "C1CCCCC1", explicitHydrogens: false, atomNumbers: [1, 2] },
+      { label: "methanol, hydrogens drawn in", smiles: "CO", explicitHydrogens: true, sameCentreCheck: true }
     ];
 const sweepDirections = cubeDirections();
+
+// Sweep pulls that fail on native builds of this source, keyed "<sweep case label>|<drag mode>|<atom
+// id>|<direction>", each with why, and one that fails only on the module. Measured on native builds of
+// engine3d_session.cpp and on the module built from the previous source: near a threshold a native
+// build and the module can differ on a pull, so a listed pull that passes is only reported.
+const refusedByOneThreePair =
+  "refused by the 1-3 rule that keeps the propyne pull refused: the first settle step brings a bond the " +
+  "drag frames stretched back faster than it opens the angle they closed, so two atoms bonded to the same " +
+  "atom would end closer than their fold floor (their distance before the pull less 0.5 A), and the step " +
+  "is refused (foldsAgainstPrePullShape)";
+const acceptedBeforeRecovery =
+  "the pull is byte for byte the same at 750ed805: the guard judged every step of it as it did before any " +
+  "recovery existed, so no recovery rule can change it";
+const knownSweepExceptions = new Map([
+  ...[
+    ["deterministic", "atom_1", "(-1,0,0)"],
+    ["deterministic", "atom_4", "(1,0,0)"]
+  ].map(([mode, atomId, direction]) => [`butane|${mode}|${atomId}|${direction}`, refusedByOneThreePair]),
+  ...[
+    ["continuous", "atom_1", "(0,1,0)"],
+    ["continuous", "atom_3", "(-1,-1,0)"],
+    ["continuous", "atom_3", "(1,-1,0)"],
+    ["continuous", "atom_4", "(0,1,0)"],
+    ["continuous", "atom_4", "(1,-1,-1)"],
+    ["continuous", "atom_4", "(1,-1,0)"],
+    ["deterministic", "atom_1", "(0,1,0)"],
+    ["deterministic", "atom_2", "(1,-1,0)"],
+    ["deterministic", "atom_3", "(-1,-1,0)"],
+    ["deterministic", "atom_3", "(1,-1,0)"],
+    ["deterministic", "atom_4", "(0,1,0)"],
+    ["deterministic", "atom_4", "(1,-1,-1)"],
+    ["deterministic", "atom_4", "(1,-1,0)"]
+  ].map(([mode, atomId, direction]) => [`isopropanol|${mode}|${atomId}|${direction}`, refusedByOneThreePair]),
+  [
+    "isopropanol|continuous|atom_2|(1,-1,0)",
+    `${acceptedBeforeRecovery}. The drag frames press C1 and C3 to 0.98 A apart and the settle leaves them ` +
+      "0.04 A apart: UFF has no van der Waals term between two atoms bonded to the same atom, and its " +
+      "angle term pushes weakly near 0 degrees, so nothing parts them"
+  ],
+  [
+    "acetic acid|deterministic|atom_3|(1,-1,0)",
+    `${acceptedBeforeRecovery}. The drag frames press C1-C2 to 0.93 A; the settle's first seven passes ` +
+      "barely move it, and its eighth and last starts warm, so it gets no recovery chance, and is refused " +
+      "as a collapse"
+  ],
+  ...["continuous", "deterministic"].map((mode) => [
+    `methanol, hydrogens drawn in|${mode}|atom_1|(-1,0,0)`,
+    `${acceptedBeforeRecovery}. The drag frames press H3 and H4 on the carbon to 0.10-0.13 A apart and ` +
+      "the settle leaves them 0.01 A apart (UFF has no van der Waals term between them and its angle term " +
+      "pushes weakly near 0 degrees)"
+  ]),
+  [
+    "methanol, hydrogens drawn in|continuous|atom_1|(0,-1,0)",
+    "on native builds the pull is byte for byte the same at 750ed805, every step of it judged as before any " +
+      "recovery existed. The drag frames press H3 and H5 to about 0.17 A apart; native " +
+      "builds part them again (1.79 A after the settle), but the module, whose arithmetic differs from a " +
+      "native build's in the last digits, left them 0.04 A apart when built from the previous source"
+  ]
+]);
+// The assertions a known exception may fail; any other failure of it (a commit that changes the
+// molecule, a coordinate that is not finite, a failed request) still fails the smoke.
+const knownExceptionAssertions = new Set(["a", "b", "c", "i", "k"]);
+
 const refusalCases = customSmiles
   ? []
   : [{ label: "propyne, middle carbon", smiles: "C#CC", atomNumber: 2 }];
+// The far fold case: draggedAtom pulled onto towardAtom's place (fraction 1) and past it.
+const farFoldCases = customSmiles
+  ? []
+  : [{ label: "pentane, C1 onto C5", smiles: "CCCCC", draggedAtomNumber: 1, towardAtomNumber: 5, fractions: [1, 1.2] }];
 
 // Every Engine 3D switch is deleted first (undefined), so none leaks in from the caller's shell
 // (moduleSwitches in engine3d-smoke-lib.mjs); then the drag mode is set.
@@ -132,6 +248,7 @@ const modes = [
 ];
 
 const failures = [];
+const knownFailures = [];
 for (const recoveryCase of recoveryCases) {
   const molecule = createMolecule(recoveryCase);
   let anchoredPulls = 0;
@@ -152,32 +269,52 @@ for (const recoveryCase of recoveryCases) {
   }
 }
 let sweepPulls = 0;
-const failedSweepPulls = [];
+const sweepSummaries = [];
+const passingKnownExceptions = [];
 for (const sweepCase of sweepCases) {
   const molecule = createMolecule(sweepCase);
+  const pulledAtomIds = sweepCase.atomNumbers
+    ? sweepCase.atomNumbers.map((atomNumber) => molecule.fixture.atomIds[atomNumber - 1])
+    : molecule.heavyAtomIds;
+  let casePulls = 0;
+  const caseFailed = [];
+  const caseKnown = [];
   for (const mode of modes) {
-    for (const atomId of molecule.heavyAtomIds) {
+    for (const atomId of pulledAtomIds) {
       const failed = [];
+      const known = [];
       for (const direction of sweepDirections) {
         sweepPulls += 1;
-        if (!(await runSweepPull(molecule, mode, atomId, direction))) {
-          failed.push(direction.label);
-        }
+        casePulls += 1;
+        const key = `${sweepCase.label}|${mode.label}|${atomId}|${direction.label}`;
+        const outcome = await runSweepPull(molecule, sweepCase, mode, atomId, direction, knownSweepExceptions.get(key));
+        if (outcome === "failed") failed.push(direction.label);
+        if (outcome === "known") known.push(direction.label);
+        if (outcome === "passed" && knownSweepExceptions.has(key)) passingKnownExceptions.push(key);
       }
-      failedSweepPulls.push(...failed.map((label) => `[${mode.label}] ${molecule.label} ${molecule.atomLabel(atomId)} ${label}`));
+      caseFailed.push(...failed.map((label) => `[${mode.label}] ${molecule.atomLabel(atomId)} ${label}`));
+      caseKnown.push(...known.map((label) => `[${mode.label}] ${molecule.atomLabel(atomId)} ${label}`));
       console.log(
         `\n[${mode.label}] ${molecule.label}: direction sweep of ${molecule.atomLabel(atomId)}: ` +
-        `${sweepDirections.length - failed.length} of ${sweepDirections.length} directions relax` +
-        (failed.length > 0 ? `; failed ${failed.join(" ")}` : "")
+        `${sweepDirections.length - failed.length - known.length} of ${sweepDirections.length} directions pass` +
+        (failed.length > 0 ? `; failed ${failed.join(" ")}` : "") +
+        (known.length > 0 ? `; known exceptions failed ${known.join(" ")}` : "")
       );
     }
   }
+  sweepSummaries.push(
+    `${molecule.label}: ${casePulls} pulls, ${caseFailed.length} failed` +
+    (caseFailed.length > 0 ? ` (${caseFailed.join(", ")})` : "") +
+    `, ${caseKnown.length} known exceptions failed` +
+    (caseKnown.length > 0 ? ` (${caseKnown.join(", ")})` : "")
+  );
 }
-if (failedSweepPulls.length > 0) {
-  console.log(`\nDirection sweep: ${failedSweepPulls.length} of ${sweepPulls} pulls failed:`);
-  for (const pull of failedSweepPulls) {
-    console.log(`  ${pull}`);
-  }
+console.log(`\nDirection sweep, ${sweepPulls} pulls:`);
+for (const summary of sweepSummaries) {
+  console.log(`  ${summary}`);
+}
+for (const key of passingKnownExceptions) {
+  console.log(`  known exception ${key} passed on this engine; it is listed because it fails on another build of this source.`);
 }
 for (const refusalCase of refusalCases) {
   const molecule = createMolecule(refusalCase);
@@ -186,7 +323,24 @@ for (const refusalCase of refusalCases) {
     await runRefusalScenario(molecule, mode, atomId);
   }
 }
+for (const farFoldCase of farFoldCases) {
+  const molecule = createMolecule(farFoldCase);
+  for (const mode of modes) {
+    for (const fraction of farFoldCase.fractions) {
+      await runFarFoldScenario(molecule, farFoldCase, mode, fraction);
+    }
+  }
+}
 
+if (knownFailures.length > 0) {
+  console.log(`\nKnown exceptions that failed (${knownFailures.length} pulls; not counted as failures):`);
+  for (const reason of new Set(knownFailures.map((known) => known.reason))) {
+    console.log(`  Because ${reason}:`);
+    for (const known of knownFailures.filter((entry) => entry.reason === reason)) {
+      console.log(`    ${known.label}: failed ${[...new Set(known.letters)].map((letter) => `(${letter})`).join(" ")}`);
+    }
+  }
+}
 if (failures.length > 0) {
   console.error(`\nEngine 3D hard-pull smoke FAILED: ${failures.length} problem(s).`);
   for (const failure of failures) {
@@ -199,12 +353,23 @@ console.log(
   `${recoveryCases.map((recoveryCase) => recoveryCase.label).join("; ")} relax to within ${bondTolerance * 100}% ` +
   "of the relaxed bond lengths in both drag modes, the gentle pulls after them are not refused, and anchored " +
   "atoms keep their shape; " +
-  `all ${sweepPulls} pulls of the direction sweep (${sweepCases.map((sweepCase) => sweepCase.label).join("; ")}, ` +
-  `every heavy atom, ${sweepDirections.length} directions) relax with no fold left` +
+  `of the ${sweepPulls} pulls of the direction sweep (${sweepCases.map((sweepCase) => sweepCase.label).join("; ")}; ` +
+  `${sweepDirections.length} directions), every pull but the listed known exceptions relaxes to within ` +
+  `${bondTolerance * 100}% with its gentle pull not refused, and leaves every two heavy atoms that share no bond at ` +
+  `least their fold floor apart (two bonded to the same atom: their distance before the pull less ${foldMargin} A; ` +
+  `any other two: the smaller of that and ${contactFloor} A)` +
+  (sweepCases.some((sweepCase) => sweepCase.sameCentreCheck)
+    ? `, and in methanol with its hydrogens every two atoms bonded to the same atom at least ${sameCentreFloor} A apart`
+    : "") +
   (refusalCases.length > 0
     ? `; the pull of ${refusalCases.map((refusalCase) => refusalCase.label).join("; ")} stays refused as a collapse, ` +
-      "with finite coordinates and no further fold."
-    : ".")
+      "with finite coordinates and no further fold"
+    : "") +
+  (farFoldCases.length > 0
+    ? `; the drags of ${farFoldCases.map((farFoldCase) => farFoldCase.label).join("; ")} keep finite coordinates and ` +
+      `leave the two no closer than ${contactFloor} A after an accepted settle`
+    : "") +
+  "."
 );
 
 function createMolecule({ label, smiles, explicitHydrogens }) {
@@ -214,16 +379,40 @@ function createMolecule({ label, smiles, explicitHydrogens }) {
   }
   const elementById = Object.fromEntries(fixture.atoms.map((atom) => [atom.id, atom.element]));
   const number = (atomId) => atomId.replace("atom_", "");
+  const isHeavy = (atomId) => !isHydrogen(elementById[atomId]);
+  // Every two atoms that share no bond, with whether they are bonded to the same atom (a 1-3 pair).
+  const distancesById = Object.fromEntries(fixture.atomIds.map((atomId) => [atomId, graphDistances(fixture, atomId)]));
+  const pairs = nonbondedPairs(fixture).map(([fromId, toId]) => ({
+    fromId,
+    toId,
+    sharedNeighbor: distancesById[fromId][toId] === 2
+  }));
   return {
     label: `${label} (${fixture.atomIds.length} atoms)`,
     fixture,
-    heavyAtomIds: fixture.atomIds.filter((atomId) => !isHydrogen(elementById[atomId])),
-    isHeavy: (atomId) => !isHydrogen(elementById[atomId]),
+    heavyAtomIds: fixture.atomIds.filter(isHeavy),
+    isHeavy,
     atomLabel: (atomId) => `${atomId} (${elementById[atomId]})`,
     bondLabel: (bond) => `${elementById[bond.fromAtomId]}${number(bond.fromAtomId)}-${elementById[bond.toAtomId]}${number(bond.toAtomId)}`,
     nextAtomId: (atomId) => fixture.atomIds[(fixture.atomIds.indexOf(atomId) + 1) % fixture.atomIds.length],
-    graphDistances: (atomId) => graphDistances(fixture, atomId)
+    graphDistances: (atomId) => distancesById[atomId],
+    // (i), (h): heavy pairs and their fold floors.
+    heavyNonbondedPairs: pairs.filter((pair) => isHeavy(pair.fromId) && isHeavy(pair.toId)),
+    // (k): every 1-3 pair, hydrogens included.
+    sameCentrePairs: pairs.filter((pair) => pair.sharedNeighbor)
   };
+}
+
+// The fold floor the engine's recovery holds a pair of heavy atoms that share no bond to
+// (foldsAgainstPrePullShape): its distance before the pull less foldMargin for two atoms bonded to the
+// same atom, and the smaller of that and contactFloor for any other two.
+function foldFloor(pair, prePullCoords) {
+  const relativeFloor = distance(prePullCoords[pair.fromId], prePullCoords[pair.toId]) - foldMargin;
+  return pair.sharedNeighbor ? relativeFloor : Math.min(relativeFloor, contactFloor);
+}
+
+function pairLabel(molecule, pair) {
+  return `${molecule.atomLabel(pair.fromId)}-${molecule.atomLabel(pair.toId)}`;
 }
 
 // Opens a session on the molecule and returns its relaxed (initial-relax) coordinates, or null after
@@ -311,9 +500,11 @@ async function runScenario(molecule, mode, title, pulls) {
 }
 
 // One pull of the direction sweep: a fresh session, a hard pull of `atomId` along `direction`, then a
-// gentle pull of the next atom. Returns true when every assertion held; a pull that fails is printed
-// with what the guard refused and where the closest heavy atoms that share no bond ended up.
-async function runSweepPull(molecule, mode, atomId, direction) {
+// gentle pull of the next atom. Returns "passed" when every assertion held, "known" when it is a known
+// exception (knownReason) and failed only assertions such an exception may fail, and "failed"
+// otherwise. A pull that fails is printed with what the guard refused and where the closest heavy
+// atoms that share no bond ended up.
+async function runSweepPull(molecule, sweepCase, mode, atomId, direction, knownReason) {
   const label = `[${mode.label}] ${molecule.label}: sweep pull ${molecule.atomLabel(atomId)} along ${direction.label}`;
   const failuresBefore = failures.length;
   const session = await openModuleSession(mode.env);
@@ -321,7 +512,7 @@ async function runSweepPull(molecule, mode, atomId, direction) {
   let relaxedCoords = null;
   try {
     relaxedCoords = createSession(session, molecule, label);
-    if (!relaxedCoords) return false;
+    if (!relaxedCoords) return "failed";
     const { fixture } = molecule;
     const relaxedLengths = fixture.bonds.map((bond) => distance(relaxedCoords[bond.fromAtomId], relaxedCoords[bond.toAtomId]));
     const hard = { atomId, distance: hardPull, kind: "hard", direction };
@@ -331,19 +522,32 @@ async function runSweepPull(molecule, mode, atomId, direction) {
       failures.push(`${label}: (a) the settle after release was refused: "${settle.warning}"`);
     }
     const committed = commitAndCheck(session, molecule, label, relaxedLengths, 1);
-    if (!committed) return false;
+    if (!committed) return sortSweepPullFailures(label, failuresBefore, steps, relaxedCoords, molecule, knownReason);
     if (!settle.coords) {
-      failures.push(`${label}: (i) the settle sent no coordinates.`);
+      failures.push(`${label}: the settle sent no coordinates.`);
     } else {
-      for (const [fromId, toId] of nonbondedPairs(fixture)) {
-        if (!molecule.isHeavy(fromId) || !molecule.isHeavy(toId) || molecule.graphDistances(fromId)[toId] !== 2) continue;
-        const floor = distance(relaxedCoords[fromId], relaxedCoords[toId]) - foldMargin;
-        const settled = distance(settle.coords[fromId], settle.coords[toId]);
+      for (const pair of molecule.heavyNonbondedPairs) {
+        const floor = foldFloor(pair, relaxedCoords);
+        const settled = distance(settle.coords[pair.fromId], settle.coords[pair.toId]);
         if (!(settled >= floor - foldTolerance)) {
           failures.push(
-            `${label}: (i) after the settle ${molecule.atomLabel(fromId)}-${molecule.atomLabel(toId)} are ` +
-            `${settled.toFixed(3)} A apart, under their fold floor ${floor.toFixed(3)} A.`
+            `${label}: (i) after the settle ${pairLabel(molecule, pair)} are ${settled.toFixed(3)} A apart, under ` +
+            `their fold floor ${floor.toFixed(3)} A (${pair.sharedNeighbor ? "bonded to the same atom" : "further apart in the graph"}).`
           );
+        }
+      }
+      if (sweepCase.sameCentreCheck) {
+        for (const pair of molecule.sameCentrePairs) {
+          const settled = distance(settle.coords[pair.fromId], settle.coords[pair.toId]);
+          if (!(settled >= sameCentreFloor)) {
+            failures.push(
+              `${label}: (k) after the settle ${pairLabel(molecule, pair)}, bonded to the same atom, are ` +
+              `${settled.toFixed(3)} A apart, under ${sameCentreFloor} A (` +
+              `${distance(relaxedCoords[pair.fromId], relaxedCoords[pair.toId]).toFixed(3)} A before the pull, ` +
+              `${steps.at(-2).coords ? distance(steps.at(-2).coords[pair.fromId], steps.at(-2).coords[pair.toId]).toFixed(3) : "?"} A ` +
+              "after the last drag frame)."
+            );
+          }
         }
       }
     }
@@ -360,14 +564,33 @@ async function runSweepPull(molecule, mode, atomId, direction) {
   } finally {
     session.dispose();
   }
-  if (failures.length === failuresBefore) return true;
-  console.log(`\n  FAILED ${label}`);
+  return sortSweepPullFailures(label, failuresBefore, steps, relaxedCoords, molecule, knownReason);
+}
+
+// Sorts the failures one sweep pull recorded since failuresBefore: a known exception's failures of the
+// assertions it may fail move to knownFailures. Prints a pull that failed.
+function sortSweepPullFailures(label, failuresBefore, steps, relaxedCoords, molecule, knownReason) {
+  if (failures.length === failuresBefore) return "passed";
+  const pullFailures = failures.splice(failuresBefore);
+  const knownOnly = knownReason !== undefined && pullFailures.every((failure) => {
+    const letter = failure.match(/: \(([a-z])\) /)?.[1];
+    return knownExceptionAssertions.has(letter) && !failure.includes("non-finite");
+  });
+  if (knownOnly) {
+    knownFailures.push({ label, reason: knownReason, letters: pullFailures.map((failure) => failure.match(/: \(([a-z])\) /)[1]) });
+  } else {
+    failures.push(...pullFailures);
+  }
+  console.log(`\n  ${knownOnly ? "KNOWN EXCEPTION" : "FAILED"} ${label}`);
+  for (const failure of pullFailures) {
+    console.log(`    ${failure.startsWith(label) ? failure.slice(label.length).replace(/^: /, "") : failure}`);
+  }
   for (const step of steps.filter((entry) => entry.status === "guarded")) {
     console.log(`    refused ${step.name}: ${step.warning}`);
   }
   const closest = closestHeavyNonbondedPair(molecule, relaxedCoords, steps.at(-2)?.coords, steps.at(-1)?.coords);
   if (closest) console.log(`    ${closest}`);
-  return false;
+  return knownOnly ? "known" : "failed";
 }
 
 // Commits, checks the commit (b, d) without printing, and returns its coordinates, or null after
@@ -456,23 +679,82 @@ async function runRefusalScenario(molecule, mode, atomId) {
       return;
     }
     const lastFrame = steps.at(-2).coords;
-    for (const [fromId, toId] of nonbondedPairs(molecule.fixture)) {
-      const pairLabel = `${molecule.atomLabel(fromId)}-${molecule.atomLabel(toId)}`;
-      const prePull = distance(relaxedCoords[fromId], relaxedCoords[toId]);
-      const floor = prePull - foldMargin;
-      const dragged = distance(lastFrame[fromId], lastFrame[toId]);
-      const settled = distance(settle.coords[fromId], settle.coords[toId]);
+    for (const pair of molecule.heavyNonbondedPairs) {
+      const prePull = distance(relaxedCoords[pair.fromId], relaxedCoords[pair.toId]);
+      const floor = foldFloor(pair, relaxedCoords);
+      const dragged = distance(lastFrame[pair.fromId], lastFrame[pair.toId]);
+      const settled = distance(settle.coords[pair.fromId], settle.coords[pair.toId]);
       console.log(
-        `    ${pairLabel}: ${prePull.toFixed(3)} A before the pull (fold floor ${floor.toFixed(3)} A), ` +
+        `    ${pairLabel(molecule, pair)}: ${prePull.toFixed(3)} A before the pull (fold floor ${floor.toFixed(3)} A), ` +
         `${dragged.toFixed(3)} A after the last drag frame, ${settled.toFixed(3)} A after the settle`
       );
       if (settled < Math.min(floor, dragged) - foldTolerance) {
         failures.push(
-          `${label}: (h) the settle brought ${pairLabel} to ${settled.toFixed(3)} A, below the fold floor ` +
-          `${floor.toFixed(3)} A (${prePull.toFixed(3)} A before the pull less ${foldMargin} A) and closer than the ` +
-          `${dragged.toFixed(3)} A the drag frames left.`
+          `${label}: (h) the settle brought ${pairLabel(molecule, pair)} to ${settled.toFixed(3)} A, below the fold ` +
+          `floor ${floor.toFixed(3)} A and closer than the ${dragged.toFixed(3)} A the drag frames left.`
         );
       }
+    }
+  } finally {
+    session.dispose();
+  }
+}
+
+// The far fold case: a fresh session, `draggedAtomNumber` dragged over hardFrames frames onto the place
+// `towardAtomNumber` had before the pull (fraction 1) or past it, released and committed. Asserted (j):
+// finite coordinates throughout, and the two no closer than contactFloor after an accepted settle, or
+// than the smaller of that and the last drag frame's distance after a refused one.
+async function runFarFoldScenario(molecule, farFoldCase, mode, fraction) {
+  const { fixture } = molecule;
+  const draggedId = fixture.atomIds[farFoldCase.draggedAtomNumber - 1];
+  const towardId = fixture.atomIds[farFoldCase.towardAtomNumber - 1];
+  const label = `[${mode.label}] ${molecule.label}: ${molecule.atomLabel(draggedId)} dragged ${fraction}x of the way ` +
+    `onto ${molecule.atomLabel(towardId)} (must not end folded)`;
+  console.log(`\n${label}`);
+  if (!(molecule.graphDistances(draggedId)[towardId] >= 3)) {
+    fail(`${label}: the two atoms must be three or more bonds apart.`);
+  }
+  const session = await openModuleSession(mode.env);
+  try {
+    const relaxedCoords = createSession(session, molecule, label);
+    if (!relaxedCoords) return;
+    const start = relaxedCoords[draggedId];
+    const toward = relaxedCoords[towardId];
+    const reach = distance(start, toward) * fraction;
+    const pull = { atomId: draggedId, distance: reach, kind: "hard", direction: normalize(subtract(toward, start)) };
+    const steps = performPull(session, molecule, pull, relaxedCoords, 0);
+    const settle = steps.at(-1);
+    const commit = session.send({ protocolVersion, type: "commit", requestId: "req_commit_1", sessionId })
+      .find((message) => message.type === "response");
+    if (!commit?.ok || !commit.result?.coords3dByAtomId) {
+      failures.push(`${label}: commit failed: ${JSON.stringify(commit)}.`);
+      return;
+    }
+    const frames = [...steps, { name: "commit", coords: commit.result.coords3dByAtomId }];
+    const nonFinite = frames.flatMap((step) => {
+      const atomIds = fixture.atomIds.filter((id) => !isFiniteCoord(step.coords?.[id]));
+      return atomIds.length > 0 ? [`${step.name} (${atomIds.join(", ")})`] : [];
+    });
+    if (nonFinite.length > 0) {
+      failures.push(`${label}: (j) missing or non-finite coordinates after ${nonFinite.join("; ")}.`);
+      return;
+    }
+    const pairDistance = (coords) => distance(coords[draggedId], coords[towardId]);
+    const closestInDrag = Math.min(...steps.slice(0, -1).map((step) => pairDistance(step.coords)));
+    const dragged = pairDistance(steps.at(-2).coords);
+    const settled = pairDistance(settle.coords);
+    const accepted = settle.status !== "guarded";
+    console.log(
+      `    ${distance(start, toward).toFixed(3)} A before the pull, ${closestInDrag.toFixed(3)} A at the closest drag ` +
+      `frame, ${dragged.toFixed(3)} A after the last drag frame; settle ${accepted ? "accepted" : `refused ("${settle.warning}")`}, ` +
+      `${settled.toFixed(3)} A after it`
+    );
+    const floor = accepted ? contactFloor : Math.min(contactFloor, dragged);
+    if (settled < floor - foldTolerance) {
+      failures.push(
+        `${label}: (j) the ${accepted ? "accepted" : "refused"} settle left the two ${settled.toFixed(3)} A apart, under ` +
+        `${floor.toFixed(3)} A (the contact floor ${contactFloor} A${accepted ? "" : `, or the ${dragged.toFixed(3)} A the drag frames left`}).`
+      );
     }
   } finally {
     session.dispose();
