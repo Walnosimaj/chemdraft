@@ -472,9 +472,77 @@ a full 15-run vote, 11 confident unparsable runs losing to 3 valid ones, every r
 answered after shutdown. It also checks the progress lines: one per reading numbered from 1, 5 of 5
 then 6 to 15 of 15 when the vote widens, one per run even when the run raises or does not parse, none
 for a request refused before reading, and never one after that request's final line. Where RDKit is importable (the engine venv) it also checks the canonical-SMILES key.
+Where `molscribe.chemistry` imports (the engine venv) it also runs the abbreviation expansion cases
+below; elsewhere it prints a note to stderr and skips them. The final self-test line reports
+`abbreviationExpansionChecked`.
 
 `pnpm test:ocsr-real` is the opt-in accuracy check against a real installed engine and the fixtures
 in `packages/fixtures/ocsr/` (see its README). It is not part of `pnpm test`.
+
+### Abbreviation expansion patch
+
+MolScribe reads a text label (Me, Ph, CHO, OMe, Boc, CF3, CO2H, or a condensed formula such as
+CO2Me or NHBn) as one `*` atom, then `molscribe.chemistry._expand_functional_group` replaces it with
+the group's atoms. At the pinned commit (7296a304) that function is wrong in two ways:
+
+- **Use after free.** It removes the bonds to the `*` atom and only then reads their bond orders
+  from the removed `Bond` objects. The result is undefined: RDKit 2023.9.6 (the Intel Mac profile),
+  2025.9.3 and 2026.3.6 all return 0 on Apple silicon too, `BOND_TYPES[0]` raises `KeyError`, and
+  every image with an abbreviation failed with "could not read a valid structure".
+- **Stereo lost or inverted.** The bond to the group is appended at the end of the neighbour's
+  bond list, but a tetrahedral tag is relative to that order, so the tag could come to mean the
+  mirror image (`N[C@](F)(*)O` with Me gave `C[C@](N)(O)F` instead of `C[C@@](N)(O)F`). A
+  directional bond (`/`, `\`) to the `*` atom, which carries a double bond's E/Z, was dropped
+  (`F/C=C/*` with Me gave `CC=CF` instead of `C/C=C/F`).
+
+The molfile MolScribe returns is written before expansion and was never affected; the SMILES (shown
+in the review and used for the vote between sizes) was. We do not patch the installed package.
+Instead, right after `from molscribe import MolScribe`, the sidecar assigns its own
+`make_expand_functional_group(molscribe.chemistry)` to `molscribe.chemistry._expand_functional_group`
+(`install_expansion_patch`) and logs `abbreviation expansion patch active`. This works because
+`predict_image` converts in-process (`num_workers=1`) and `_convert_graph_to_smiles` looks the
+function up as a module global. If the function or one of its helpers (`get_smiles_from_symbol`,
+`convert_smiles_to_mol`, `BOND_TYPES`, `RGROUP_SYMBOLS`) is missing, the sidecar logs
+`abbreviation expansion patch NOT applied` and leaves the module alone.
+
+The replacement is upstream's code (MIT, Copyright (c) 2022 Yujie Qian; attribution in the
+sidecar) with these changes, and is otherwise unchanged:
+
+1. Every bond order, bond direction and nearby stereo is read before any bond is removed. An order
+   outside single, double or triple (after upstream's own rounding of aromatic to single) raises.
+2. For each tetrahedral neighbour, the neighbour order the tag was written for (with `*` replaced by
+   the group's first atom) is compared with the order after the new bond is added, and the tag is
+   inverted on an odd permutation.
+3. `ENDUPRIGHT`/`ENDDOWNRIGHT` on the bond to `*` is copied to the new bond, flipped when `*` was the
+   bond's begin atom (the new bond begins at the neighbour). A wedge or hash is copied only when it
+   began at the neighbour; the chiral tag already holds what it meant. Double bonds at the
+   neighbour keep their stereo label, and stereo atoms that named `*` name the new atom. If a side
+   of such a double bond has no directional bond left, RDKit's
+   `SetDoubleBondNeighborDirections` rebuilds the directions from the stereo atoms, because
+   `MolToSmiles` re-perceives double-bond stereo from directions once the molecule is edited.
+4. Stereo that cannot be carried fails the reading (an `ExpansionError` that MolScribe reports as
+   invalid, so the run loses the vote): a stereo double bond to the `*` atom itself, or a chiral tag
+   other than tetrahedral at a neighbour. No stereo is invented, and a result stays a proposal the
+   user reviews.
+
+**Tests.** `packages/fixtures/ocsr/abbreviation_expansion_check.py` runs without a model or torch
+against a MolScribe source tree (see that folder's README). It has the two ledger cases and their
+mirror images, `*` first, last and in a ring-closure order, an implicit H, two abbreviations on
+one stereocentre, Ph, CHO (E- and Z-cinnamaldehyde), OMe, Boc, CF3, CO2H, NHBn and CO2Me, an
+isotope-mapped `*` from the `mappings` argument, a double bond to the group (`=*` keeps order 2),
+an R group (not expanded), molecules without abbreviations (unchanged), E/Z held only by stereo
+atoms, and drawings passed through upstream's own `_convert_graph_to_smiles` (wedges to F or O with
+Me at each neighbour position, E/Z alkenes, cinnamaldehyde, methyl mandelate with CO2Me), each
+compared with the same drawing written out in atoms. On 2026-12-19 every case passed with RDKit
+2023.9.6, 2025.9.3 and 2026.3.6; upstream's own function failed 40 of them. The sidecar's
+`--selftest` runs the SMILES cases in the engine venv. The real-engine fixtures
+`cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the
+whole path with a real model (`pnpm test:ocsr-real`).
+
+**When the MolScribe pin moves**, check this again before shipping: diff upstream's
+`_expand_functional_group` and its helpers against the copy in the sidecar, run the check above
+against the new source on the RDKit versions of both requirement profiles, and run
+`pnpm test:ocsr-real`. If upstream has fixed the bug, drop the patch instead of carrying it.
 
 ## Process lifetime
 

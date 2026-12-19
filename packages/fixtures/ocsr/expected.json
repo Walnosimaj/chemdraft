@@ -10,6 +10,36 @@
         "retina-2x-on-white": "majority",
         "1x-on-white-20px-margin": "exactLowOrFailed"
       }
+    },
+    {
+      "id": "cinnamaldehyde-cho",
+      "image": "cinnamaldehyde-cho.png",
+      "expectedSmiles": "O=C/C=C/c1ccccc1",
+      "source": "(E)-cinnamaldehyde drawn with CHO as a text label; expected SMILES written from the name, E checked with RDKit's CIP labeler.",
+      "licence": "ChemDraft's own rendering (generate_abbreviation_figures.py, RDKit MolDraw2DCairo); Apache-2.0, the repository's licence; no third-party content.",
+      "variants": {
+        "file": "majority"
+      }
+    },
+    {
+      "id": "methyl-r-mandelate-co2me",
+      "image": "methyl-r-mandelate-co2me.png",
+      "expectedSmiles": "COC(=O)[C@H](O)c1ccccc1",
+      "source": "Methyl (R)-mandelate drawn with CO2Me as a text label and a hashed bond to it; expected SMILES written from the name, R checked with RDKit's CIP labeler.",
+      "licence": "ChemDraft's own rendering (generate_abbreviation_figures.py, RDKit MolDraw2DCairo); Apache-2.0, the repository's licence; no third-party content.",
+      "variants": {
+        "file": "majority"
+      }
+    },
+    {
+      "id": "s-methoxyphenylethanol-me-ome",
+      "image": "s-methoxyphenylethanol-me-ome.png",
+      "expectedSmiles": "COc1ccc([C@H](C)O)cc1",
+      "source": "(S)-1-(4-methoxyphenyl)ethan-1-ol drawn with Me and OMe as text labels and a hashed bond to Me; expected SMILES written from the name, S checked with RDKit's CIP labeler.",
+      "licence": "ChemDraft's own rendering (generate_abbreviation_figures.py, RDKit MolDraw2DCairo); Apache-2.0, the repository's licence; no third-party content.",
+      "variants": {
+        "file": "majority"
+      }
     }
   ]
 }

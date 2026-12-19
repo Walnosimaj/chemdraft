@@ -45,6 +45,9 @@ the agreement, the tier cap and the time taken.
 | --- | --- |
 | `brevetoxin-a.svg` | Source drawing of brevetoxin A |
 | `brevetoxin-a-1920.png` | Wikimedia's 1920 × 690 PNG rendering of that SVG: 8-bit gray + alpha, transparent background |
+| `cinnamaldehyde-cho.png`, `methyl-r-mandelate-co2me.png`, `s-methoxyphenylethanol-me-ome.png` | Our own 1000 × 640 gray renderings with abbreviations drawn as text (see below) |
+| `generate_abbreviation_figures.py` | Renders those three PNGs with RDKit and checks their structures (`--check` verifies without rewriting) |
+| `abbreviation_expansion_check.py` | Model-free check of the sidecar's corrected abbreviation expansion (see below) |
 | `expected.json` | Expected structure per fixture and the variants to try |
 | `run-real-engine-check.mjs` | Finds an installed engine and starts the check (`pnpm test:ocsr-real`) |
 | `real_engine_check.py` | The check itself; needs Pillow and RDKit, so it runs in the engine venv |
@@ -69,6 +72,46 @@ transparent background, which is how it exposed two engine defects: OpenCV drops
 so the transparent PNG was read as noise (confidence 0.087), and the answer on a white background
 changed with the image size — sometimes wrong with a confidence as high as a right one. See the
 engine doc for what the sidecar does about each.
+
+## Abbreviation figures
+
+MolScribe reads a text label such as CHO, CO2Me, Me or OMe as one abbreviation atom and expands it
+into atoms after recognition. Upstream's expansion read bond orders from bonds it had already
+removed (every such figure failed) and dropped stereo next to the label; the sidecar replaces it
+(see the engine doc, "Abbreviation expansion patch"). These figures check the whole path with a real
+model, each expecting `majority` on the file as shipped:
+
+| Fixture | Drawn as | Expected (RDKit canonical isomeric SMILES) |
+| --- | --- | --- |
+| `cinnamaldehyde-cho` | (E)-cinnamaldehyde with CHO as a label | `O=C/C=C/c1ccccc1` |
+| `methyl-r-mandelate-co2me` | methyl (R)-mandelate with CO2Me as a label, hashed bond to it | `COC(=O)[C@H](O)c1ccccc1` |
+| `s-methoxyphenylethanol-me-ome` | (S)-1-(4-methoxyphenyl)ethan-1-ol with Me and OMe as labels, hashed bond to Me | `COc1ccc([C@H](C)O)cc1` |
+
+**Source and licence.** ChemDraft's own renderings, made by `generate_abbreviation_figures.py`
+with RDKit's MolDraw2DCairo (RDKit 2026.03.6) and saved as 8-bit gray; Apache-2.0 like the rest of
+the repository, with no third-party content. Each expected SMILES is written from the compound's
+name. Before drawing, the script checks that writing each group back in place of its label gives
+exactly that SMILES and that RDKit's CIP labeler assigns the named E, R or S. Regenerate with
+`python -I -B packages/fixtures/ocsr/generate_abbreviation_figures.py` in any venv with RDKit and
+Pillow; PNG bytes may differ between RDKit versions, so only regenerate deliberately.
+
+These expectations have not yet been measured against a real installed engine; record the first
+`pnpm test:ocsr-real` result here.
+
+## Model-free expansion check
+
+```bash
+<venv with RDKit, numpy, SmilesPE>/bin/python -I -B packages/fixtures/ocsr/abbreviation_expansion_check.py \
+  --molscribe-src <unpacked MolScribe source at the pinned commit>
+```
+
+It loads `molscribe/chemistry.py` from the source tree without running `molscribe/__init__.py`
+(which imports torch), installs the sidecar's patch as the sidecar does, and prints one line per
+case: the sidecar's `EXPANSION_CASES` and `STEREO_ATOM_CASES` (SMILES in, canonical SMILES compared),
+then drawings passed through upstream's own `_convert_graph_to_smiles`, where a drawing with an
+abbreviation must give the same SMILES as the same drawing written out in atoms. It exits non-zero
+on any failure. `--unpatched` runs upstream's function instead, to show what the patch fixes. The
+sidecar's `--selftest` runs the SMILES cases too wherever `molscribe.chemistry` imports.
 
 Add a fixture only when it is legally redistributable (see `../README.md`), and record its source,
 licence and how the expected SMILES was derived here.

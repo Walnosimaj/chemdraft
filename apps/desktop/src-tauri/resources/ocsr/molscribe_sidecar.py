@@ -19,6 +19,11 @@ the first-pass count (usually 5) and grows to the full vote (usually 15) when th
 first pass disagrees. Progress lines were added within protocol 2; a host that
 does not read them is not affected, because the final line is unchanged.
 
+After importing MolScribe, the sidecar replaces molscribe.chemistry._expand_functional_group with a
+corrected copy (make_expand_functional_group): upstream reads bond orders from bonds it has already
+removed and drops stereo at the atom an abbreviation such as Me, CHO or CO2Me is attached to. The
+--selftest runs the expansion cases too when molscribe.chemistry imports (the engine venv).
+
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
 is pointed at stderr, so a stray print() from MolScribe, torch or a C extension
 lands in the log instead of corrupting a protocol line.
@@ -408,6 +413,348 @@ def serve(recognize, stream):
 
 
 # ---------------------------------------------------------------------------------------------
+# Abbreviation expansion (replaces molscribe.chemistry._expand_functional_group)
+#
+# Upstream MolScribe (commit 7296a304) turns each abbreviation atom (Me, Ph, CHO, OMe, CO2Me ...)
+# into its substituent in `_expand_functional_group`. Two defects there change or lose the reading:
+#
+# 1. It removes the bonds to the abbreviation atom and only afterwards reads their bond orders from
+#    the removed Bond objects. That is a use-after-free: RDKit 2023.9.6, 2025.9.3 and 2026.3.6 all
+#    return order 0, BOND_TYPES[0] raises KeyError, and every figure with an abbreviation becomes
+#    "could not read a valid structure".
+# 2. It appends the bond to the substituent at the end of the neighbour's bond list without
+#    touching stereo, so a tetrahedral tag can come to mean the mirror image (the tag is relative
+#    to the order of the atom's bonds), and a double bond's E/Z, carried by a directional single
+#    bond to the abbreviation or by stereo atoms naming it, is lost.
+#
+# `expand_functional_group` below keeps upstream's behaviour otherwise, using upstream's own
+# helpers (get_smiles_from_symbol, convert_smiles_to_mol, BOND_TYPES, RGROUP_SYMBOLS) from the
+# module it is installed into. The molfile MolScribe returns is written before expansion and is not
+# affected; the SMILES (review window and size vote) is.
+#
+# Adapted from MolScribe, https://github.com/thomas0809/MolScribe, commit
+# 7296a30413eb55436702011efdff78131f66d162, molscribe/chemistry.py `_expand_functional_group`.
+# MIT License, Copyright (c) 2022 Yujie Qian (MolScribe authors). Changes: bond orders, directions
+# and stereo are read before any bond is removed; tetrahedral parity and double-bond stereo are
+# carried to the new bond; an unreadable bond order or uncarriable stereo fails the reading.
+
+EXPANSION_HELPERS = ("get_smiles_from_symbol", "convert_smiles_to_mol", "BOND_TYPES", "RGROUP_SYMBOLS")
+
+
+class ExpansionError(ValueError):
+    """An abbreviation cannot be expanded without changing the chemistry; the reading is invalid."""
+
+
+def _permutation_is_odd(reference, permuted):
+    """True when `permuted` is an odd permutation of `reference` (both hold the same distinct items)."""
+    position = {item: index for index, item in enumerate(reference)}
+    order = [position[item] for item in permuted]
+    odd = False
+    seen = [False] * len(order)
+    for start in range(len(order)):
+        if seen[start]:
+            continue
+        length = 0
+        index = start
+        while not seen[index]:
+            seen[index] = True
+            index = order[index]
+            length += 1
+        if length % 2 == 0:
+            odd = not odd
+    return odd
+
+
+def make_expand_functional_group(chemistry):
+    """Return a drop-in replacement for `chemistry._expand_functional_group`.
+
+    `chemistry` is the molscribe.chemistry module (or anything with the same helpers); its helpers
+    are looked up when the function runs, so the replacement follows that module's tables.
+    """
+    from rdkit import Chem
+
+    bond_dir = Chem.rdchem.BondDir
+    bond_stereo = Chem.rdchem.BondStereo
+    chiral = Chem.rdchem.ChiralType
+    flipped_end_dir = {bond_dir.ENDUPRIGHT: bond_dir.ENDDOWNRIGHT, bond_dir.ENDDOWNRIGHT: bond_dir.ENDUPRIGHT}
+    carried_stereo = (bond_stereo.STEREOE, bond_stereo.STEREOZ, bond_stereo.STEREOCIS, bond_stereo.STEREOTRANS)
+    tetrahedral = (chiral.CHI_TETRAHEDRAL_CW, chiral.CHI_TETRAHEDRAL_CCW)
+    inverted_tag = {chiral.CHI_TETRAHEDRAL_CW: chiral.CHI_TETRAHEDRAL_CCW,
+                    chiral.CHI_TETRAHEDRAL_CCW: chiral.CHI_TETRAHEDRAL_CW}
+
+    def neighbour_order(mol, index):
+        return [bond.GetOtherAtomIdx(index) for bond in mol.GetAtomWithIdx(index).GetBonds()]
+
+    def carried_direction(direction, dummy_was_begin):
+        """The direction for the new bond, which begins at the neighbour, or None to leave it unset."""
+        if direction in flipped_end_dir:
+            # ENDUPRIGHT / ENDDOWNRIGHT are read from the bond's begin atom: reversing the bond
+            # reverses the direction.
+            return flipped_end_dir[direction] if dummy_was_begin else direction
+        if direction in (bond_dir.BEGINWEDGE, bond_dir.BEGINDASH):
+            # A wedge keeps its meaning only if it still starts at the same atom. The chiral tags
+            # were already assigned from the wedges and are carried below, so nothing is lost.
+            return None if dummy_was_begin else direction
+        if direction == bond_dir.NONE:
+            return None
+        return direction  # UNKNOWN (wavy) or EITHERDOUBLE: symmetric marks, kept as drawn
+
+    def expand_functional_group(mol, mappings, debug=False):
+        get_smiles_from_symbol = chemistry.get_smiles_from_symbol
+        convert_smiles_to_mol = chemistry.convert_smiles_to_mol
+        bond_types = chemistry.BOND_TYPES
+        rgroup_symbols = chemistry.RGROUP_SYMBOLS
+
+        def _need_expand(mol, mappings):
+            return any([len(Chem.GetAtomAlias(atom)) > 0 for atom in mol.GetAtoms()]) or len(mappings) > 0
+
+        if not _need_expand(mol, mappings):
+            return Chem.MolToSmiles(mol), mol
+
+        mol_w = Chem.RWMol(mol)
+        num_atoms = mol_w.GetNumAtoms()
+        for atom in mol_w.GetAtoms():  # reset radical electrons
+            atom.SetNumRadicalElectrons(0)
+
+        atoms_to_remove = []
+        rebuild_directions = False
+        for i in range(num_atoms):
+            atom = mol_w.GetAtomWithIdx(i)
+            if atom.GetSymbol() != '*':
+                continue
+            symbol = Chem.GetAtomAlias(atom)
+            isotope = atom.GetIsotope()
+            if isotope > 0 and isotope in mappings:
+                symbol = mappings[isotope]
+            if not (isinstance(symbol, str) and len(symbol) > 0):
+                continue
+            # rgroups do not need to be expanded
+            if symbol in rgroup_symbols:
+                continue
+
+            bonds = list(atom.GetBonds())
+            sub_smiles = get_smiles_from_symbol(symbol, mol_w, atom, bonds)
+            # create mol object for abbreviation/condensed formula from its SMILES
+            mol_r = convert_smiles_to_mol(sub_smiles)
+            if mol_r is None:
+                atom.SetIsotope(0)
+                continue
+
+            # Read everything about the bonds to the abbreviation while they still exist.
+            links = []
+            for bond in bonds:
+                neighbour = bond.GetOtherAtomIdx(i)
+                order = bond.GetBondTypeAsDouble()
+                if int(order) not in bond_types:
+                    raise ExpansionError("bond {}-{} to abbreviation {!r} has order {}, which cannot be "
+                                         "expanded".format(neighbour, i, symbol, order))
+                if bond.GetStereo() in carried_stereo:
+                    raise ExpansionError("double bond {}={} to abbreviation {!r} carries {}; its stereo "
+                                         "cannot be carried into the expansion".format(
+                                             neighbour, i, symbol, bond.GetStereo()))
+                links.append({
+                    "neighbour": neighbour,
+                    "bondType": bond_types[int(order)],
+                    "direction": carried_direction(bond.GetBondDir(), bond.GetBeginAtomIdx() == i),
+                })
+            neighbours = [link["neighbour"] for link in links]
+            centres = {}
+            for neighbour in neighbours:
+                tag = mol_w.GetAtomWithIdx(neighbour).GetChiralTag()
+                if tag in tetrahedral:
+                    centres[neighbour] = (tag, neighbour_order(mol_w, neighbour))
+                elif tag != chiral.CHI_UNSPECIFIED:
+                    raise ExpansionError("atom {} next to abbreviation {!r} has chirality {}, which cannot "
+                                         "be carried".format(neighbour, symbol, tag))
+            # Stereo double bonds at the neighbours (not the bonds to the abbreviation): RDKit may
+            # clear their stereo atoms when a bond next to them is removed, and any that name the
+            # abbreviation atom must name the new attachment atom instead.
+            double_bonds = []
+            for neighbour in neighbours:
+                for bond in mol_w.GetAtomWithIdx(neighbour).GetBonds():
+                    if bond.GetOtherAtomIdx(neighbour) == i or bond.GetStereo() not in carried_stereo:
+                        continue
+                    stereo_atoms = list(bond.GetStereoAtoms())
+                    if len(stereo_atoms) != 2:
+                        raise ExpansionError("double bond {}={} has {} without two stereo atoms".format(
+                            bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetStereo()))
+                    double_bonds.append((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetStereo(),
+                                         stereo_atoms))
+
+            # remove bonds connected to abbreviation/condensed formula
+            for neighbour in neighbours:
+                mol_w.RemoveBond(i, neighbour)
+
+            # assume indices are concatenated after combining mol_w and mol_r
+            attach = mol_w.GetNumAtoms()
+            bonding_atoms_r = [attach]
+            for atm in mol_r.GetAtoms():
+                if atm.GetNumRadicalElectrons() and atm.GetIdx() > 0:
+                    bonding_atoms_r.append(attach + atm.GetIdx())
+
+            # combine main body and substituent into a single molecule object, then connect the
+            # substituent's first atom to every former neighbour of the abbreviation
+            mol_w = Chem.RWMol(Chem.CombineMols(mol_w, mol_r))
+            for link in links:
+                mol_w.AddBond(link["neighbour"], attach, order=link["bondType"])
+                if link["direction"] is not None:
+                    mol_w.GetBondBetweenAtoms(link["neighbour"], attach).SetBondDir(link["direction"])
+
+            # Tetrahedral tags are relative to the order of the centre's bonds: compare the order
+            # the tag was written for (abbreviation replaced by the attachment atom) with the
+            # order now, and invert the tag on an odd permutation.
+            for centre, (tag, before) in centres.items():
+                expected = [attach if index == i else index for index in before]
+                after = neighbour_order(mol_w, centre)
+                if sorted(expected) != sorted(after):
+                    raise ExpansionError("neighbours of stereocentre {} changed unexpectedly".format(centre))
+                odd = _permutation_is_odd(expected, after)
+                mol_w.GetAtomWithIdx(centre).SetChiralTag(inverted_tag[tag] if odd else tag)
+
+            for begin, end, stereo, stereo_atoms in double_bonds:
+                bond = mol_w.GetBondBetweenAtoms(begin, end)
+                if bond is None:
+                    raise ExpansionError("double bond {}={} disappeared during expansion".format(begin, end))
+                first, second = [attach if index == i else index for index in stereo_atoms]
+                if (mol_w.GetBondBetweenAtoms(bond.GetBeginAtomIdx(), first) is None
+                        or mol_w.GetBondBetweenAtoms(bond.GetEndAtomIdx(), second) is None):
+                    raise ExpansionError("stereo atoms of double bond {}={} are no longer its "
+                                         "neighbours".format(begin, end))
+                bond.SetStereoAtoms(first, second)
+                bond.SetStereo(stereo)
+                # RDKit writes double-bond stereo from the directions of the single bonds beside
+                # it (the molecule is re-perceived once edited). If a side has none, for example
+                # when the stereo atoms alone named the abbreviation, the directions are rebuilt
+                # from the stereo atoms after expansion.
+                for end_atom in (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()):
+                    if not any(side.GetIdx() != bond.GetIdx() and side.GetBondDir() in flipped_end_dir
+                               for side in mol_w.GetAtomWithIdx(end_atom).GetBonds()):
+                        rebuild_directions = True
+
+            # reset radical electrons
+            for neighbour in neighbours:
+                mol_w.GetAtomWithIdx(neighbour).SetNumRadicalElectrons(0)
+            for atm in bonding_atoms_r:
+                mol_w.GetAtomWithIdx(atm).SetNumRadicalElectrons(0)
+            atoms_to_remove.append(i)
+
+        # Remove atoms at the end, otherwise the ids change; larger ids first. Each has no bonds
+        # left, so removing it changes no neighbour order.
+        atoms_to_remove.sort(reverse=True)
+        for i in atoms_to_remove:
+            mol_w.RemoveAtom(i)
+        if rebuild_directions:
+            Chem.SetDoubleBondNeighborDirections(mol_w)
+        smiles = Chem.MolToSmiles(mol_w)
+        return smiles, mol_w.GetMol()
+
+    expand_functional_group.chemdraftPatched = True
+    return expand_functional_group
+
+
+def install_expansion_patch(chemistry):
+    """Replace `chemistry._expand_functional_group` with the corrected copy. Returns True when done.
+
+    MolScribe's `_convert_graph_to_smiles` looks the function up as a module global at call time,
+    and `predict_image` converts in-process, so assigning the module attribute is enough. A module
+    without the function or its helpers (a different MolScribe) is left alone and logged.
+    """
+    missing = [name for name in ("_expand_functional_group",) + EXPANSION_HELPERS if not hasattr(chemistry, name)]
+    if missing:
+        log("abbreviation expansion patch NOT applied: molscribe.chemistry has no {}".format(", ".join(missing)))
+        return False
+    if getattr(chemistry._expand_functional_group, "chemdraftPatched", False):
+        return True
+    chemistry._expand_functional_group = make_expand_functional_group(chemistry)
+    log("abbreviation expansion patch active: molscribe.chemistry._expand_functional_group replaced "
+        "(bond orders read before removal; tetrahedral and E/Z stereo carried)")
+    return True
+
+
+# Cases for the corrected expansion, run without a model by --selftest (when molscribe.chemistry
+# imports) and by packages/fixtures/ocsr/abbreviation_expansion_check.py. Each is
+# (name, input SMILES with '*' or '[n*]' abbreviation atoms, aliases for the '*' atoms in order,
+# isotope mappings, expected SMILES). The input is parsed without sanitizing, as MolScribe builds
+# its molecules; expected and actual are compared as RDKit canonical isomeric SMILES.
+EXPANSION_CASES = (
+    ("ledger: tetrahedral, Me", "N[C@](F)(*)O", ("Me",), {}, "C[C@@](N)(O)F"),
+    ("ledger: E double bond, Me", "F/C=C/*", ("Me",), {}, "C/C=C/F"),
+    ("mirror: tetrahedral, Me", "N[C@@](F)(*)O", ("Me",), {}, "C[C@](N)(O)F"),
+    ("mirror: Z double bond, Me", "F/C=C\\*", ("Me",), {}, "C/C=C\\F"),
+    ("tetrahedral, * written first", "*[C@](N)(F)O", ("Me",), {}, "C[C@](N)(F)O"),
+    ("tetrahedral, * written last", "N[C@](F)(O)*", ("Me",), {}, "N[C@](F)(O)C"),
+    ("tetrahedral, * in a ring-closure order", "[C@]1(*)(N)CCO1", ("Me",), {}, "[C@]1(C)(N)CCO1"),
+    ("tetrahedral, implicit H", "N[C@H](*)O", ("Me",), {}, "N[C@H](C)O"),
+    ("double bond, * written first", "*/C=C/F", ("Me",), {}, "C/C=C/F"),
+    ("double bond, * as branch", "F/C=C(/*)Cl", ("Me",), {}, "F/C=C(/C)Cl"),
+    ("double bond, * on the far side", "*\\C(C)=C/F", ("Et",), {}, "CC\\C(C)=C/F"),
+    ("stereocentre with two abbreviations", "N[C@](*)(*)O", ("Me", "Et"), {}, "N[C@](C)(CC)O"),
+    ("stereocentre with two abbreviations, swapped", "N[C@](*)(*)O", ("Et", "Me"), {}, "N[C@](CC)(C)O"),
+    ("Ph", "O=C*", ("Ph",), {}, "O=Cc1ccccc1"),
+    ("CHO, (E)-cinnamaldehyde", "c1ccccc1/C=C/*", ("CHO",), {}, "O=C/C=C/c1ccccc1"),
+    ("CHO, (Z)-cinnamaldehyde", "c1ccccc1/C=C\\*", ("CHO",), {}, "O=C\\C=C/c1ccccc1"),
+    ("OMe", "c1ccccc1*", ("OMe",), {}, "COc1ccccc1"),
+    ("Boc", "C1CCN(*)CC1", ("Boc",), {}, "CC(C)(C)OC(=O)N1CCCCC1"),
+    ("CF3", "c1ccccc1*", ("CF3",), {}, "FC(F)(F)c1ccccc1"),
+    ("CO2H", "CC*", ("CO2H",), {}, "CCC(=O)O"),
+    ("NHBn (condensed formula)", "O=C(C)*", ("NHBn",), {}, "CC(=O)NCc1ccccc1"),
+    ("CO2Me (condensed formula) at a stereocentre", "O[C@@H](c1ccccc1)*", ("CO2Me",), {},
+     "O[C@@H](c1ccccc1)C(=O)OC"),
+    ("isotope-mapped dummy", "N[C@](F)([50*])O", (), {50: "Me"}, "C[C@@](N)(O)F"),
+    ("double bond to the abbreviation keeps order 2", "CC=*", ("CH2",), {}, "CC=C"),
+    ("R group is not expanded", "N[C@](F)(*)O", ("R1",), {}, "N[C@](F)(*)O"),
+    ("no abbreviation: unchanged", "N[C@](F)(Cl)O", (), {}, "N[C@](F)(Cl)O"),
+    ("no abbreviation: E double bond unchanged", "F/C=C/Cl", (), {}, "F/C=C/Cl"),
+)
+
+
+# Double-bond stereo held only as stereo atoms and a STEREOE/Z label, with no bond directions: the
+# input is sanitized (which records the stereo atoms) and then every bond direction is cleared.
+STEREO_ATOM_CASES = (
+    ("stereo atoms only: E, * is a stereo atom", "F/C=C/*", ("Me",), {}, "C/C=C/F"),
+    ("stereo atoms only: Z, * is a stereo atom", "F/C=C\\*", ("Me",), {}, "C/C=C\\F"),
+    ("stereo atoms only: * beside the stereo atom", "*/C(C)=C/F", ("Et",), {}, "CC/C(C)=C/F"),
+    ("stereo atoms only: (E)-cinnamaldehyde, CHO", "c1ccccc1/C=C/*", ("CHO",), {}, "O=C/C=C/c1ccccc1"),
+)
+
+
+def run_expansion_cases(chemistry, report):
+    """Run EXPANSION_CASES and STEREO_ATOM_CASES against `chemistry._expand_functional_group`.
+
+    `report(line)` receives one line per case. Returns the number of failed cases. The function
+    must already be patched.
+    """
+    from rdkit import Chem
+
+    failures = 0
+    expand = chemistry._expand_functional_group
+    cases = [case + (False,) for case in EXPANSION_CASES] + [case + (True,) for case in STEREO_ATOM_CASES]
+    for name, smiles, aliases, mappings, expected, stereo_atoms_only in cases:
+        try:
+            if stereo_atoms_only:
+                mol = Chem.RWMol(Chem.MolFromSmiles(smiles))
+                for bond in mol.GetBonds():
+                    bond.SetBondDir(Chem.BondDir.NONE)
+            else:
+                mol = Chem.RWMol(Chem.MolFromSmiles(smiles, sanitize=False))
+            dummies = [atom for atom in mol.GetAtoms() if atom.GetSymbol() == "*" and atom.GetIsotope() == 0]
+            assert len(dummies) == len(aliases), "{} '*' atoms for {} aliases".format(len(dummies), len(aliases))
+            for atom, alias in zip(dummies, aliases):
+                Chem.SetAtomAlias(atom, alias)
+            got, _ = expand(mol, dict(mappings))
+            got_key = Chem.CanonSmiles(got)
+            want_key = Chem.CanonSmiles(expected)
+            ok = got_key == want_key
+            detail = got_key if ok else "{} (expected {})".format(got_key, want_key)
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            ok = False
+            detail = "raised {!r}".format(problem)
+        failures += 0 if ok else 1
+        report("{}  {}: {} -> {}".format("PASS" if ok else "FAIL", name, smiles, detail))
+    return failures
+
+
+# ---------------------------------------------------------------------------------------------
 # Self-test (no model)
 
 
@@ -542,6 +889,45 @@ def _selftest_rdkit():
     return True
 
 
+def _selftest_patch_guard():
+    """A MolScribe without the upstream function or its helpers is left alone (no RDKit needed)."""
+    import types
+
+    different = types.ModuleType("molscribe.chemistry")
+    assert install_expansion_patch(different) is False
+    assert not hasattr(different, "_expand_functional_group")
+    helpers_missing = types.ModuleType("molscribe.chemistry")
+    original = helpers_missing._expand_functional_group = lambda mol, mappings, debug=False: None
+    assert install_expansion_patch(helpers_missing) is False
+    assert helpers_missing._expand_functional_group is original
+    assert _permutation_is_odd([1, 2, 3, 4], [1, 2, 3, 4]) is False
+    assert _permutation_is_odd([1, 2, 3, 4], [2, 1, 3, 4]) is True
+    assert _permutation_is_odd([1, 2, 3, 4], [2, 3, 4, 1]) is True  # a 4-cycle is odd
+    assert _permutation_is_odd([1, 2, 3], [2, 3, 1]) is False  # a 3-cycle is even
+
+
+def _selftest_expansion():
+    """The corrected abbreviation expansion, where molscribe.chemistry imports (the engine venv).
+
+    Elsewhere the cases are skipped with a note; packages/fixtures/ocsr/abbreviation_expansion_check.py
+    runs the same cases against a MolScribe source tree without torch.
+    """
+    try:
+        import molscribe.chemistry as chemistry
+    except Exception as problem:  # noqa: BLE001 - absent, or present without torch: skip, do not fail
+        log("selftest: abbreviation expansion cases skipped: molscribe.chemistry does not import "
+            "here ({}); run packages/fixtures/ocsr/abbreviation_expansion_check.py".format(
+                type(problem).__name__))
+        return False
+    from rdkit import RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    assert install_expansion_patch(chemistry), "the expansion patch must install on the pinned MolScribe"
+    failures = run_expansion_cases(chemistry, lambda line: log("selftest: expansion " + line))
+    assert failures == 0, "{} abbreviation expansion case(s) failed".format(failures)
+    return True
+
+
 def _selftest_progress_lines(captured):
     """Progress lines: one per reading, numbered from 1, each before its request's final line.
 
@@ -625,6 +1011,8 @@ def selftest():
             _selftest_preprocessing(directory)
             _selftest_voting()
             rdkit_checked = _selftest_rdkit()
+            _selftest_patch_guard()
+            expansion_checked = _selftest_expansion()
 
             good = os.path.join(directory, "good.png")
             Image.new("LA", (1920, 690), (0, 0)).save(good)
@@ -710,7 +1098,8 @@ def selftest():
         line = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
         assert "\n" not in line and json.loads(line) == message
         emit(message)
-    emit({"type": "selftest", "protocol": PROTOCOL_VERSION, "rdkitChecked": rdkit_checked, "ok": True})
+    emit({"type": "selftest", "protocol": PROTOCOL_VERSION, "rdkitChecked": rdkit_checked,
+          "abbreviationExpansionChecked": expansion_checked, "ok": True})
     return 0
 
 
@@ -733,6 +1122,11 @@ def main():
         import PIL  # noqa: F401 - fail at load, not at the first request
         import torch
         from molscribe import MolScribe
+        import molscribe.chemistry
+
+        # Upstream's abbreviation expansion reads removed bonds and drops stereo; see
+        # make_expand_functional_group. Patched only when the function exists, and logged.
+        install_expansion_patch(molscribe.chemistry)
         from rdkit import RDLogger
 
         RDLogger.DisableLog("rdApp.*")  # an unparsable candidate is an expected vote, not log noise
