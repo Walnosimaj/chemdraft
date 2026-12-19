@@ -9,11 +9,12 @@ import type { ConformerStageHandlers } from "./conformerClient";
 import type { ChemDraftAgentBridge } from "./agentBridge";
 
 const conformerMock = vi.hoisted(() => {
-  let handlers: ConformerStageHandlers | undefined;
-  const cancel = vi.fn();
+  // Each generate call gets its own handlers and its own cancel, so a test can tell requests apart.
+  const requests: { handlers: ConformerStageHandlers; cancel: ReturnType<typeof vi.fn> }[] = [];
   const client = {
     generate: vi.fn((_molfile, _atomCount, _options, _enginePreference, nextHandlers: ConformerStageHandlers) => {
-      handlers = nextHandlers;
+      const cancel = vi.fn();
+      requests.push({ handlers: nextHandlers, cancel });
       return cancel;
     }),
     prefetch: vi.fn(),
@@ -21,14 +22,20 @@ const conformerMock = vi.hoisted(() => {
   };
 
   return {
-    cancel,
     client,
+    requests,
+    /** The latest request's handlers. */
     get handlers() {
-      return handlers;
+      return requests.at(-1)?.handlers;
+    },
+    /** The latest request's cancel. */
+    get cancel() {
+      const latest = requests.at(-1);
+      if (!latest) throw new Error("No conformer request was made.");
+      return latest.cancel;
     },
     reset() {
-      handlers = undefined;
-      cancel.mockClear();
+      requests.length = 0;
       client.generate.mockClear();
       client.prefetch.mockClear();
       client.warmup.mockClear();
@@ -457,6 +464,80 @@ describe("Spin 3D session state", () => {
         await act(async () => { root.unmount(); });
       }
       expect(conformerMock.cancel).not.toHaveBeenCalled();
+    });
+
+    it("cancels once on unmount while the refinement is still running", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await embedOnly(bridge);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+        expect(conformerMock.cancel).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.requests).toHaveLength(1);
+      expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops the handle without cancelling when the request fails after the overlay opened", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await embedOnly(bridge);
+        await act(async () => { conformerMock.handlers?.onError("refinement failed"); });
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+        await pressEscape();
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.cancel).not.toHaveBeenCalled();
+    });
+
+    it("cancels an ok embed whose overlay is refused because the molecule changed", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await act(async () => { await bridge.command("structure.spin3d"); });
+        const spunId = bridge.snapshot().selection.objectIds[0];
+        const spun = bridge.snapshot().document.pages[0].objects.find((object) => object.id === spunId);
+        await act(async () => { await bridge.command("object.color.red"); });
+        expect(bridge.snapshot().document.pages[0].objects.find((object) => object.id === spunId)).not.toBe(spun);
+        await act(async () => {
+          conformerMock.handlers?.onEmbedded(conformerResult("converged"));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+        expect(container.textContent).toContain("Selection changed; spin canceled");
+        expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a failover retry's handle while the overlay is up and cancels only it on flatten", async () => {
+      const { bridge, container, root } = await renderMainWindow();
+      try {
+        await embedOnly(bridge);
+        const [first] = conformerMock.requests;
+        // The worker crashes during refinement: the client fails the request over and the app retries once.
+        await act(async () => { first.handlers.onError("worker crashed", { workerCrashed: true }); });
+        expect(conformerMock.requests).toHaveLength(2);
+        const [, retry] = conformerMock.requests;
+        expect(retry.cancel).not.toBe(first.cancel);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).not.toBeNull();
+
+        // A late refined stage from the superseded request must not drop the retry's handle.
+        await act(async () => { first.handlers.onRefined(conformerResult("converged")); });
+
+        await commitSpinOverlay(container, bridge);
+        expect(container.querySelector('[data-spin3d-overlay="true"]')).toBeNull();
+        expect(retry.cancel).toHaveBeenCalledTimes(1);
+        expect(first.cancel).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+      expect(conformerMock.requests[0].cancel).not.toHaveBeenCalled();
+      expect(conformerMock.requests[1].cancel).toHaveBeenCalledTimes(1);
     });
   });
 
