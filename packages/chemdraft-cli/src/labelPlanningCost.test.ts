@@ -116,12 +116,6 @@ describe("label planning cost with charge signs kept clear, and render cost with
       // after an edit, since the render keeps a molecule's plan for as long as the object is unchanged.
       renderPage: { toggle: ovalClipping, batch: 4, work: () => { planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } }
     };
-    // The oval switch changes the drawing (bonds into O and S end elsewhere), so the render timing measures the ovals.
-    const renderWithOvals = (enabled: boolean) => {
-      const restore = ovalClipping(enabled);
-      try { return planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } finally { restore(); }
-    };
-    expect(renderWithOvals(false)).not.toEqual(renderWithOvals(true));
     // Other test files running alongside can starve one batch or a run of them, so each workload is compared
     // `runs` times and judged on the median ratio: one starved run can neither fail it nor pass it.
     const results: Record<string, { off: number; on: number; ratio: number }[]> = {};
@@ -135,6 +129,13 @@ describe("label planning cost with charge signs kept clear, and render cost with
       medianBatchMs: Object.fromEntries(Object.entries(medians).map(([name, { off, on }]) => [name, { off, on }])),
       ratios: Object.fromEntries(Object.entries(results).map(([name, list]) => [name, list.map(({ ratio }) => Number(ratio.toFixed(3)))]))
     }));
+    // The oval switch changes the drawing (bonds into O and S end elsewhere), so the render timing measures
+    // the ovals. Checked after the timings, so these renders do not load the first batches.
+    const renderWithOvals = (enabled: boolean) => {
+      const restore = ovalClipping(enabled);
+      try { return planPageSvgRender({ ...page, objects: [{ ...molecule }] }); } finally { restore(); }
+    };
+    expect(renderWithOvals(false)).not.toEqual(renderWithOvals(true));
     for (const { off, ratio } of Object.values(medians)) {
       expect(ratio).toBeLessThanOrEqual(allowedRatio + floorMs / off);
     }
