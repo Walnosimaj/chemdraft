@@ -7553,6 +7553,16 @@ export type MoleculeBaseStylePatch = Partial<
   >
 >;
 
+/**
+ * The Inspector's Margin width for whole molecules: the bond margin and, with it, the labels' bond clearance. The
+ * gap a bond end keeps from a label is the larger of the two (each capped at 0.2 em, `atomLabelBondGapPx`), so a
+ * margin set alone under a stored clearance (the base style's 7, an older drawing's) would change nothing on the
+ * page. Presets with their own margin store it as their clearance the same way. One patch, so one undo entry.
+ */
+export function moleculeBondMarginWidthStylePatch(value: number): MoleculeBaseStylePatch {
+  return { bondMarginWidthPx: value, atomLabelBondClearancePx: value };
+}
+
 export function applyMoleculeBaseStylePatch(
   document: ChemDraftDocument,
   moleculeObjectIds: readonly string[],

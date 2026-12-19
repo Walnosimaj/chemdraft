@@ -18,7 +18,8 @@ import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 
 interface FileAtom { id: string; p: [number, number]; element?: number; charge?: number; hydrogens: number; label?: string; t?: [number, number] }
 
-/** A one-fragment CDXML page, its labels given only a text position (no BoundingBox), as the reporter's files. */
+/** A one-fragment CDXML page, its labels given only a text position and justification (no BoundingBox), as the
+ * reporter's files. */
 function cdxml(atoms: readonly FileAtom[], bonds: readonly [string, string, number][]): string {
   const nodes = atoms.map((atom) => `<n id="${atom.id}" p="${atom.p.join(" ")}"`
     + (atom.element ? ` Element="${atom.element}"` : "") + (atom.charge ? ` Charge="${atom.charge}"` : "")
@@ -158,8 +159,11 @@ describe("charge signs keep the label's bond gap from every exported bond line",
   ])("in %s, opened from CDXML", async (_name, contents) => {
     const document = opened(contents);
     const molecule = document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
-    // The import draws each label at the file's text position, off its atom.
-    expect(molecule.atoms.some((atom) => atom.labelOffset && Math.hypot(atom.labelOffset.x, atom.labelOffset.y) > 4)).toBe(true);
+    // Each file's text position and LabelJustification centre its label's symbol on the atom, and the import reads
+    // them so: no label opens off its atom (it used to, by the text position's 4.8 px from the symbol's centre).
+    const labelled = molecule.atoms.filter((atom) => atom.labelOffset);
+    expect(labelled.length).toBeGreaterThan(0);
+    for (const atom of labelled) expect(Math.hypot(atom.labelOffset!.x, atom.labelOffset!.y), atom.id).toBeLessThan(0.5);
     await checkSigns(document);
   });
 

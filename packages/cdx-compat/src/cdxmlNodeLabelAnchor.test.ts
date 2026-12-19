@@ -1,0 +1,122 @@
+// #655 b: how CDXML import reads a node label's text position and justification, and its MarginWidth.
+
+import { describe, expect, it } from "vitest";
+import { XMLParser } from "fast-xml-parser";
+import type { MoleculeObject } from "@chemdraft/chem-core";
+import { cdxElementFromOrderedTree, writeCdx } from "./cdxBinary";
+import { cdxmlNodeLabelAnchorOffsetPt } from "./cdxmlNodeLabelAnchor";
+import { exportDocumentToCdxml, importCdx, openChemDraftPayload } from "./index";
+
+const pt = 4 / 3;
+// Arial/Helvetica advances (em) and cap height the import measures with.
+const advance = { H: 0.722, O: 0.778, A: 0.667, g: 0.556, N: 0.722, C: 0.722 };
+const capHalf = (0.716 * 10) / 2;
+
+const formula = (text: string) => [{ text, size: "10", face: "96" }];
+
+describe("cdxmlNodeLabelAnchorOffsetPt", () => {
+  it("centres the first element symbol for Left: the text position is its left baseline end", () => {
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("O"))!.x).toBeCloseTo(advance.O * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("O"))!.y).toBeCloseTo(-capHalf, 6);
+    // A two-letter symbol is centred whole; "OH" centres its O.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("Ag"))!.x).toBeCloseTo((advance.A + advance.g) * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("OH"))!.x).toBeCloseTo(advance.O * 5, 6);
+  });
+
+  it("centres the last element symbol for Right, the text still starting at its position", () => {
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right" }, formula("HO"))!.x).toBeCloseTo((advance.H + advance.O / 2) * 10, 6);
+    // Counts are subscripts of the formula face, narrower than upright digits.
+    const h2n = cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Right" }, formula("H2N"))!.x;
+    expect(h2n).toBeCloseTo((advance.H + 0.556 * 0.72 + advance.N / 2) * 10, 6);
+  });
+
+  it("centres the whole text for Center, and reads the text's own Justification as where its position stands", () => {
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("CN"))!.x).toBeCloseTo((advance.C + advance.N) * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left", Justification: "Right" }, formula("OH"))!.x)
+      .toBeCloseTo((advance.O / 2 - advance.O - advance.H) * 10, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center", Justification: "Center" }, formula("CN"))!.x).toBeCloseTo(0, 6);
+  });
+
+  it("says nothing for a justification it does not read that way, or an empty label", () => {
+    expect(cdxmlNodeLabelAnchorOffsetPt({}, formula("O"))).toBeUndefined();
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Auto" }, formula("O"))).toBeUndefined();
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula(""))).toBeUndefined();
+  });
+});
+
+/** A C-O fragment whose O label is `label` (the `<t>` element), the O at (24.4, 10). */
+const hydroxy = (label: string, rootAttributes = "", fragmentAttributes = "") => `<CDXML${rootAttributes}><page id="1"><fragment id="2"${fragmentAttributes}>
+<n id="3" p="10 10"/><n id="4" p="24.4 10" Element="8" NumHydrogens="1">${label}</n><b id="5" B="3" E="4"/>
+</fragment></page></CDXML>`;
+
+const moleculeOf = (contents: string): MoleculeObject => {
+  const opened = openChemDraftPayload(contents);
+  expect(opened.document, JSON.stringify(opened.warnings)).toBeDefined();
+  return opened.document!.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+};
+
+const oxygenOffset = (contents: string) => moleculeOf(contents).atoms.find((atom) => atom.element === "O")!.labelOffset;
+
+describe("CDXML import of a node label's text position", () => {
+  it("opens a Left or Right label centred on its atom, as the file places it", () => {
+    const left = oxygenOffset(hydroxy(`<t p="${24.4 - advance.O * 5} ${10 + capHalf}" LabelJustification="Left"><s font="3" size="10" face="96">OH</s></t>`))!;
+    expect(Math.hypot(left.x, left.y)).toBeLessThan(1e-9);
+    const right = oxygenOffset(hydroxy(`<t p="${24.4 - (advance.H + advance.O / 2) * 10} ${10 + capHalf}" LabelJustification="Right"><s font="3" size="10" face="96">HO</s></t>`))!;
+    expect(Math.hypot(right.x, right.y)).toBeLessThan(1e-9);
+  });
+
+  it("keeps a BoundingBox centre first, and a position with no justification as the label's centre", () => {
+    const boxed = oxygenOffset(hydroxy(`<t p="1 2" BoundingBox="20 6 28 12" LabelJustification="Left"><s>OH</s></t>`))!;
+    expect(boxed.x).toBeCloseTo((24 - 24.4) * pt, 9);
+    expect(boxed.y).toBeCloseTo((9 - 10) * pt, 9);
+    const plain = oxygenOffset(hydroxy(`<t p="22 13"><s>OH</s></t>`))!;
+    expect(plain.x).toBeCloseTo((22 - 24.4) * pt, 9);
+    expect(plain.y).toBeCloseTo(3 * pt, 9);
+  });
+
+  it("reads the same from binary CDX", () => {
+    const xml = hydroxy(`<t p="${24.4 - advance.O * 5} ${10 + capHalf}" LabelJustification="Left"><s font="3" size="10" face="96">OH</s></t>`);
+    const parser = new XMLParser({ preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: "", parseAttributeValue: false });
+    const opened = importCdx(writeCdx(cdxElementFromOrderedTree(parser.parse(xml))));
+    const molecule = opened.document!.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    const offset = molecule.atoms.find((atom) => atom.element === "O")!.labelOffset!;
+    // Binary CDX stores coordinates in 1/65536 pt.
+    expect(Math.hypot(offset.x, offset.y)).toBeLessThan(1e-3);
+  });
+});
+
+describe("CDXML import of MarginWidth (#655 b)", () => {
+  const label = `<t p="20.51 13.58" LabelJustification="Left"><s font="3" size="10" face="96">OH</s></t>`;
+
+  it("sets the bond margin and the label clearance together from the root, and nothing else", () => {
+    expect(moleculeOf(hydroxy(label, ` MarginWidth="1.6" LineWidth="0.6"`)).style)
+      .toEqual({ bondMarginWidthPx: 2.1333, atomLabelBondClearancePx: 2.1333 });
+    expect(moleculeOf(hydroxy(label)).style).toEqual({});
+  });
+
+  it("takes a page's, group's or fragment's own MarginWidth over the root's", () => {
+    expect(moleculeOf(hydroxy(label, ` MarginWidth="1.6"`, ` MarginWidth="1"`)).style)
+      .toEqual({ bondMarginWidthPx: 1.3333, atomLabelBondClearancePx: 1.3333 });
+    const page = hydroxy(label, ` MarginWidth="1.6"`).replace(`<page id="1">`, `<page id="1" MarginWidth="0.5">`);
+    expect(moleculeOf(page).style).toEqual({ bondMarginWidthPx: 0.6667, atomLabelBondClearancePx: 0.6667 });
+    const grouped = hydroxy(label, ` MarginWidth="1.6"`)
+      .replace(`<page id="1">`, `<page id="1"><group id="9" MarginWidth="2">`).replace(`</page>`, `</group></page>`);
+    expect(moleculeOf(grouped).style).toEqual({ bondMarginWidthPx: 2.6667, atomLabelBondClearancePx: 2.6667 });
+  });
+
+  it("reads MarginWidth from binary CDX too", () => {
+    const parser = new XMLParser({ preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: "", parseAttributeValue: false });
+    const opened = importCdx(writeCdx(cdxElementFromOrderedTree(parser.parse(hydroxy(label, ` MarginWidth="1"`)))));
+    const molecule = opened.document!.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    expect(molecule.style.bondMarginWidthPx).toBeCloseTo(1.3333, 4);
+    expect(molecule.style.atomLabelBondClearancePx).toBe(molecule.style.bondMarginWidthPx);
+  });
+
+  it("leaves the CDXML export as it was: the molecule's margin writes no MarginWidth", () => {
+    const opened = openChemDraftPayload(hydroxy(label, ` MarginWidth="1"`));
+    const exported = exportDocumentToCdxml(opened.document!, { embedNativePayload: false }).contents;
+    expect(exported).not.toContain("MarginWidth");
+    expect(moleculeOf(exported).atoms.map(({ element, x, y }) => ({ element, x, y })))
+      .toEqual(moleculeOf(hydroxy(label)).atoms.map(({ element, x, y }) => ({ element, x, y })));
+  });
+});

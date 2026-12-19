@@ -12,10 +12,17 @@ import { structureTemplateMolecule } from "@chemdraft/document-workflow-core";
 import { structureTemplateById } from "@chemdraft/template-library";
 import { planPageSvgRender } from "@chemdraft/layout-engine";
 import { elementFragments } from "@chemdraft/layout-engine/testing";
-import { applyMoleculeAtomLabelStylePatch, applyMoleculeBaseStylePatch, applyMoleculeTargetBondLength } from "./documentWorkflow";
+import {
+  applyMoleculeAtomLabelStylePatch,
+  applyMoleculeBaseStylePatch,
+  applyMoleculeTargetBondLength,
+  moleculeBondMarginWidthStylePatch
+} from "./documentWorkflow";
 import {
   customMoleculeAtomLabelBondClearanceCommandPrefix,
   moleculeAtomLabelBondClearanceForCommand,
+  moleculeStructureBondMarginWidthCommandId,
+  moleculeStructureBondMarginWidthForCommand,
   moleculeStructureNumberRanges
 } from "./commands";
 import { createMoleculeInspectorModel, representativeMoleculeBondLengthPx, resolveMoleculeInspectorTargets } from "./moleculeInspectorModel";
@@ -589,6 +596,26 @@ describe("atom label bond clearance from the Inspector", () => {
     // The base style's 7 (what older ACS drawings store) is above the cap, so the bond keeps 0.2 em.
     const base = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: 7 });
     expect(stored - bondEndX(base)).toBeCloseTo(capPx - margin, 6);
+  });
+
+  it("Margin width sets the margin and the clearance together, so it moves the bond end of a molecule storing clearance 7", () => {
+    // An older or imported molecule on the base style: margin 6, clearance 7, 15 px labels, so its bonds end 0.2 em
+    // (3 px) from the label. The margin alone cannot bring them nearer: the clearance holds the gap at the cap.
+    const molecule = { ...acsMolecule(), style: { atomLabelBondClearancePx: 7 } };
+    const document = documentWithObjects([molecule]);
+    const stored = bondEndX(document);
+    const { value } = moleculeStructureBondMarginWidthForCommand(moleculeStructureBondMarginWidthCommandId(1))!;
+    expect(bondEndX(applyMoleculeBaseStylePatch(document, [molecule.id], { bondMarginWidthPx: value }))).toBeCloseTo(stored, 9);
+    const changed = applyMoleculeBaseStylePatch(document, [molecule.id], moleculeBondMarginWidthStylePatch(value));
+    const style = changed.pages[0]!.objects[0]!.style;
+    expect(style).toMatchObject({ bondMarginWidthPx: 1, atomLabelBondClearancePx: 1 });
+    // One update of the molecule, both fields in it.
+    expect(changed.pages[0]!.objects).toHaveLength(1);
+    const model = createMoleculeInspectorModel(changed, { selectedObjectIds: [molecule.id] });
+    expect(model.structure.values.bondMarginWidthPx).toEqual({ value: 1, mixed: false });
+    expect(model.atomLabels.values.bondClearancePx).toEqual({ value: 1, mixed: false });
+    // The end moves from 0.2 em of the 15 px label to the 1 px margin.
+    expect(bondEndX(changed) - stored).toBeCloseTo(0.2 * 15 - 1, 6);
   });
 
   it("moves the bond end when the clearance is set on the atom's own label", () => {

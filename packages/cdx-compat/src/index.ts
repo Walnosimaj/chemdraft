@@ -93,7 +93,11 @@ import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
 } from "./cdxmlFontIndex";
-import { cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, type CdxmlDocumentStyle } from "./documentStyle";
+import {
+  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt, nativeBondMarginStyleFromCdxmlMarginWidth,
+  type CdxmlDocumentStyle
+} from "./documentStyle";
+import { cdxmlNodeLabelAnchorOffsetPt, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
 import {
   childElements, elementView, parseCdxml, stripByteOrderMark, xmlRootElement,
   type OrderedXmlNode, type OrderedXmlTree, type XmlElementView
@@ -584,6 +588,9 @@ interface ImportPageContext {
   /** The document's font table, indexed by id once per document (`importCdxmlFonts`). */
   fonts: CdxmlImportFonts;
   curveLineDefaults: Record<string, string>;
+  /** The `MarginWidth` (points) in force where the importer is: the root's, overridden by the page's and each
+   *  enclosing group's (`inheritedCdxmlMarginWidthPt`); a fragment's own overrides it for that molecule. */
+  marginWidthPt: number | undefined;
   preserveReactionIds: boolean;
   /** Every node id a lone pair may reference, abbreviation aliases included; undefined when ambiguous. */
   atomAnchorsBySourceId: Map<string, Anchor | undefined>;
@@ -4306,6 +4313,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   const root = tree.map(elementView).find(element => element?.name.toLowerCase() === "cdxml");
   const isChemDraftSource = root?.attributes.CreationProgram === chemDraftCreationProgram;
   const curveLineDefaults = cdxmlCurveLineDefaults(root?.attributes ?? {});
+  const rootMarginWidthPt = root ? inheritedCdxmlMarginWidthPt(root, undefined, sourceFormat, warnings) : undefined;
   const base = createEmptyDocument({ title: `Imported ${sourceFormat}.chemdraft`, now: nativeImportTimestamp });
   let importedPages: DocumentPage[];
   // One budget for the root page setup every page stores (cdxmlLimits.rootPageAttributeCopyChars).
@@ -4319,7 +4327,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
       const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
-        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
+        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, rootMarginWidthPt, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
         importTransform
       );
       // Preserve page-local tags on their owning page; document-level tags use the first page.
@@ -4433,6 +4441,7 @@ function importPageObjects(
   colorTable: CdxmlColorTable,
   fonts: CdxmlImportFonts,
   curveLineDefaults: Record<string, string>,
+  rootMarginWidthPt: number | undefined,
   sourceFormat: "CDXML" | "CDX",
   isChemDraftSource: boolean,
   pictureBudget: EmbeddedPictureCheckBudget,
@@ -4452,6 +4461,7 @@ function importPageObjects(
     colorTable,
     fonts,
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
+    marginWidthPt: inheritedCdxmlMarginWidthPt(pageElement, rootMarginWidthPt, sourceFormat, warnings),
     preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
     atomAnchorsBySourceId: new Map(),
     nodeCountBySourceId: new Map(),
@@ -4603,14 +4613,20 @@ function importPageObjects(
   const importGroup = (groupElement: XmlElementView): { objects: DocumentObject[]; rootIds: string[] } => {
     const members: DocumentObject[] = [];
     const memberRootIds: string[] = [];
-    for (const child of groupElement.children) {
-      const element = elementView(child);
-      if (!element || isChemDraftObjectTag(element)) {
-        continue;
+    const enclosingMarginWidthPt = context.marginWidthPt;
+    context.marginWidthPt = inheritedCdxmlMarginWidthPt(groupElement, enclosingMarginWidthPt, sourceFormat, warnings);
+    try {
+      for (const child of groupElement.children) {
+        const element = elementView(child);
+        if (!element || isChemDraftObjectTag(element)) {
+          continue;
+        }
+        const imported = importElement(element);
+        members.push(...imported.objects);
+        memberRootIds.push(...imported.rootIds);
       }
-      const imported = importElement(element);
-      members.push(...imported.objects);
-      memberRootIds.push(...imported.rootIds);
+    } finally {
+      context.marginWidthPt = enclosingMarginWidthPt;
     }
     // A native group needs two members to mean anything (the app's own Group command requires two);
     // with fewer, the lone member simply stands on the page — said, not done silently (§11).
@@ -5308,6 +5324,7 @@ function importFragment(
   }
 
   const objectId = `cdxml_molecule_${pageIndex + 1}_${objectIndex}`;
+  const marginWidthPt = inheritedCdxmlMarginWidthPt(fragment, context.marginWidthPt, context.sourceFormat, warnings);
   const atomIdAt = (atomIndex: number) => `atom_${String(atomIndex + 1).padStart(3, "0")}`;
   // One resolution of source ids per fragment, decided before any reference is read and before any
   // atom is built (`resolveCdxmlFragmentSourceIds`). Every consumer below (literal labels, bond
@@ -5719,6 +5736,7 @@ function importFragment(
     height: bounds.height,
     rotation: 0,
     style: {
+      ...(marginWidthPt !== undefined ? nativeBondMarginStyleFromCdxmlMarginWidth(marginWidthPt) : {}),
       ...(Object.keys(atomLabelColors).length ? { atomLabelColors } : {}),
       ...(Object.keys(bondColors).length ? { bondColors } : {})
     },
@@ -5776,9 +5794,10 @@ function positionRetainedAtomLabel(source: CdxElement, atom: MoleculeAtom): void
   if (!text) return;
   const target = { x: atom.x + (atom.labelOffset?.x ?? 0), y: atom.y + (atom.labelOffset?.y ?? 0) };
   const box = text.attrs.BoundingBox ? parseBoundingBox(text.attrs.BoundingBox) : undefined;
-  // Match cdxmlAtomLabelPoint: bounds centre takes precedence over the text baseline p.
+  // Match cdxmlAtomLabelPoint: bounds centre takes precedence over the text position p, which is read
+  // through its justification where the label states one.
   const anchor = box ? { x: box.x + box.width / 2, y: box.y + box.height / 2 }
-    : text.attrs.p ? parseCdxmlPoint(text.attrs.p) : undefined;
+    : text.attrs.p ? cdxmlLabelTextAnchor(text.attrs, cdxLabelRuns(text)) : undefined;
   if (!anchor) {
     if (atom.labelOffset) text.attrs.p = formatPoint(target);
     return;
@@ -5803,7 +5822,34 @@ function cdxmlAtomLabelPoint(atomElement: XmlElementView): Point | undefined {
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   }
 
-  return labelElement.attributes.p ? parseCdxmlPoint(labelElement.attributes.p) : undefined;
+  return labelElement.attributes.p ? cdxmlLabelTextAnchor(labelElement.attributes, xmlLabelRuns(labelElement)) : undefined;
+}
+
+/**
+ * A node label's anchor from its text position `p` (no BoundingBox): the centre of the symbol the label's
+ * `LabelJustification` stands over its atom (`cdxmlNodeLabelAnchorOffsetPt`), or `p` itself when the label
+ * states no justification read that way. Import and the export of a kept label both read it here, so an
+ * unmoved label writes its source position back unchanged.
+ */
+function cdxmlLabelTextAnchor(attributes: Readonly<Record<string, string | undefined>>, runs: readonly CdxmlNodeLabelRun[]): Point {
+  const point = parseCdxmlPoint(attributes.p);
+  const offset = parseCdxmlXyPoint(attributes.p) ? cdxmlNodeLabelAnchorOffsetPt(attributes, runs) : undefined;
+  return offset ? { x: point.x + cdxmlToCssPx(offset.x), y: point.y + cdxmlToCssPx(offset.y) } : point;
+}
+
+function xmlLabelRuns(labelElement: XmlElementView): CdxmlNodeLabelRun[] {
+  const runs = childElements(labelElement, "s");
+  return runs.length
+    ? runs.map(run => ({ text: textContent(run.children), size: run.attributes.size, face: run.attributes.face }))
+    : [{ text: textContent(labelElement.children) }];
+}
+
+function cdxLabelRuns(text: CdxElement): CdxmlNodeLabelRun[] {
+  const content = (node: CdxElement): string => node.text + node.kids.map(content).join("");
+  const runs = text.kids.filter(child => child.name === "s");
+  return runs.length
+    ? runs.map(run => ({ text: content(run), size: run.attrs.size, face: run.attrs.face }))
+    : [{ text: content(text) }];
 }
 
 function doubleBondSideFromCdxmlDoublePosition(value: string | undefined): DoubleBondSide | undefined {
@@ -6878,6 +6924,28 @@ function graphicStyleFromCdxmlCurve(element: XmlElementView, colorTable: CdxmlCo
     : parseNumber(element.attributes.LineWidth);
   if (width !== undefined && width > 0) style.strokeWidth = cdxmlToCssPx(width);
   return style;
+}
+
+/**
+ * The `MarginWidth` (points) in force on `element`: its own when it states a usable one, else `inherited`. CDXML
+ * style attributes apply to what an element contains, so the root's reaches every fragment unless a page, group or
+ * fragment between them states its own. An unusable value is reported and the enclosing margin kept.
+ */
+function inheritedCdxmlMarginWidthPt(
+  element: XmlElementView,
+  inherited: number | undefined,
+  sourceFormat: "CDXML" | "CDX",
+  warnings: CompatibilityConversionWarning[]
+): number | undefined {
+  const raw = element.attributes.MarginWidth;
+  if (raw === undefined) return inherited;
+  const value = cdxmlMarginWidthAttributePt(raw);
+  if (value !== undefined) return value;
+  const id = element.attributes.id;
+  warnings.push({ code: "cdxml.margin_width_invalid", ...(id !== undefined ? { sourceObjectId: id } : {}),
+    message: `${sourceFormat} <${element.name}${id !== undefined ? ` id="${id}"` : ""}> has MarginWidth="${raw}", which is not a bond margin ` +
+      `from 0 to 50 points; it was not imported, and ${inherited === undefined ? "ChemDraft's own margin" : `the enclosing ${inherited} pt margin`} applies.` });
+  return inherited;
 }
 
 function cdxmlCurveLineDefaults(attributes: Record<string, string>): Record<string, string> {
