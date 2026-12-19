@@ -96,6 +96,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_os = "macos"))]
+use dialog_windows::{raise_shown_window, RaiseMode};
 use download_diagnosis::diagnose_download_host;
 use panel_window_frame::{toolset_content_placement, toolset_position_in_work_area};
 use plugin_starter::plugin_starter_computer;
@@ -6474,6 +6476,12 @@ fn reveal_plugin_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(
             .set_focusable(false)
             .map_err(|error| error.to_string())?;
     }
+    // A panel hidden by its close comes back at its OLD z-order slot (SW_SHOWNOACTIVATE), under a
+    // palette clicked since (ledger reshown-dialog-under-main-toolbar). Every explicit open raises
+    // it above the document's other floating windows, as macOS's orderFront above does, without
+    // activating it. Suspension restores keep their recorded order (restore_utility_window).
+    // The panel is already shown, so a failed raise is logged and the open still succeeds.
+    raise_shown_window(window, RaiseMode::AboveSiblings);
     Ok(())
 }
 
@@ -7482,7 +7490,7 @@ fn attach_toolset_popover_to_owner<R: Runtime>(
 }
 
 /// macOS keeps popovers unparented (see `toolset_popover_window_config`) and Windows orders them
-/// through their owner and `raise_among_owned_windows`.
+/// through their owner and `raise_shown_window(.., RaiseMode::Top)`.
 #[cfg(not(target_os = "linux"))]
 fn attach_toolset_popover_to_owner<R: Runtime>(
     _window: &tauri::WebviewWindow<R>,
@@ -7722,8 +7730,10 @@ fn show_toolset_tooltip_window(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = source_toolset_id;
     // SW_SHOWNOACTIVATE keeps the hidden window's old z-order, which left the tooltip behind the
-    // palette it describes.
-    raise_among_owned_windows(&window)
+    // palette it describes. Windows: HWND_TOP, as before; Linux keeps its X11 raise above.
+    #[cfg(not(target_os = "macos"))]
+    raise_shown_window(&window, RaiseMode::Top);
+    Ok(())
 }
 
 /// A tooltip size the show command may apply: both sides given, finite and positive.
@@ -7747,35 +7757,6 @@ fn tooltip_physical_size(
         palette_fit_math::physical_extent_covering(width, scale),
         palette_fit_math::physical_extent_covering(height, scale),
     ))
-}
-
-/// Raise a just-shown floating window above its siblings (the palettes and the other utility
-/// windows the document owns) without activating it. On Windows a hidden window comes back at its
-/// OLD z-order, so a tooltip or popover shown over its own palette landed underneath it. macOS
-/// orders these panels by window level instead, so there is nothing to do there.
-fn raise_among_owned_windows<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        };
-        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        // SAFETY: a z-order-only change on a live window.
-        unsafe {
-            SetWindowPos(
-                hwnd.0 as _,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = window;
-    Ok(())
 }
 
 #[derive(Debug, PartialEq, serde::Deserialize)]
@@ -7978,7 +7959,10 @@ fn show_toolset_popover_window(
     // windows; this raise and its palette parent (attach_toolset_popover_to_owner) lift it again.
     #[cfg(target_os = "linux")]
     utility_window::raise(&window)?;
-    raise_among_owned_windows(&window)?;
+    // Windows: HWND_TOP, so a flyout opened from a palette is never clipped behind another
+    // application's window. Already shown: a failed raise is logged, not an open failure.
+    #[cfg(not(target_os = "macos"))]
+    raise_shown_window(&window, RaiseMode::Top);
     let visibility = window.is_visible();
     #[cfg(windows)]
     if !matches!(visibility, Ok(true)) {
@@ -12419,6 +12403,18 @@ fn ensure_toolset_window<R: Runtime>(
             if hidden {
                 correct_pinned_palette_after_map(&window, "reopen");
             }
+            // A reopened palette keeps its old z-order slot on Windows; raise it above the other
+            // floating windows without activating it, as macOS's orderFront below does. It is
+            // shown already, so a failed raise is logged and the reopen still succeeds.
+            #[cfg(not(target_os = "macos"))]
+            {
+                let target = window.clone();
+                if let Err(error) = run_on_main_thread_blocking(&window, move || {
+                    raise_shown_window(&target, RaiseMode::AboveSiblings)
+                }) {
+                    eprintln!("chemdraft: could not raise reopened palette {label}: {error}");
+                }
+            }
         }
         configure_toolset_utility_window(&window, true)?;
         return Ok(());
@@ -12971,7 +12967,7 @@ fn toolset_utility_window_level(label: &str) -> NSWindowLevel {
     // AppKit can bring the clicked palette forward when the opening mouse press ends.
     // orderFront only wins within a level: popovers need their own higher level on every
     // creation/reuse/reveal, so palette clicks and focus leases cannot cover them.
-    // Windows keeps its existing document ownership and nonactivating HWND_TOP raise.
+    // Windows keeps its document ownership and nonactivating HWND_TOP raise (RaiseMode::Top).
     if label.starts_with("toolset-popover-") {
         NSFloatingWindowLevel + 1
     } else {
