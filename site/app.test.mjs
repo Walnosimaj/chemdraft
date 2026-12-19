@@ -142,12 +142,12 @@ const linuxVersion = (version, date) => ({ tag_name: `v${version}`, published_at
 ] });
 
 test("latest Linux release uses one fetch and both links", async () => {
-  const { elements, calls } = await runLinuxPage({ tag_name: "v1.2.4", assets: linuxRelease }, [], "linux-present");
+  const { elements, calls } = await runLinuxPage({ tag_name: "v1.2.6", assets: linuxRelease }, [], "linux-present");
   assert.deepEqual(calls, ["https://api.github.com/repos/jgassens/ChemDraft/releases/latest"]);
   assert.equal(elements["#download-linux"].href, "https://example.test/ChemDraft_1.2.6_amd64.AppImage");
   assert.equal(elements["#download-linux-deb"].href, "https://example.test/ChemDraft_1.2.6_amd64.deb");
   assert.equal(elements["#download-linux"].option.hidden, false);
-  assert.match(elements["#release-meta-linux"].textContent, /v1\.2\.4/);
+  assert.match(elements["#release-meta-linux"].textContent, /v1\.2\.6/);
 });
 
 test("uses newest published stable Linux release and keeps latest Mac and Windows", async () => {

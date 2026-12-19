@@ -557,9 +557,9 @@ function runUpload(t, { files, env = {}, setup = () => {} }) {
     writeFileSync(join(bin, name), recorder(answer), { mode: 0o755 });
     chmodSync(join(bin, name), 0o755); // The umask must not strip the execute bits.
   }
-  // The stand-ins can never be bypassed: gh and git are shell functions that run the stand-in by its
-  // absolute path (a function wins over any gh or git on PATH, however the host orders or resets it),
-  // and PATH holds only the stand-ins and the system folders the script's coreutils live in.
+  // The gh() and git() shell functions call the stand-ins by absolute path, and that is what keeps the
+  // real gh and git from running. The reduced PATH (<bin>:/usr/bin:/bin) only limits what else the script
+  // can find; on a Linux host /usr/bin may itself hold a real gh or git.
   const shell = ["/bin/bash", "/usr/bin/bash"].find((candidate) => existsSync(candidate)) ?? "bash";
   const quote = (path) => `'${path.replaceAll("'", "'\\''")}'`;
   const prelude = `gh() { ${quote(join(bin, "gh"))} "$@"; }\ngit() { ${quote(join(bin, "git"))} "$@"; }\n`;

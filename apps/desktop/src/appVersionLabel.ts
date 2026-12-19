@@ -3,10 +3,9 @@
 import { detectShortcutPlatform, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 
 /**
- * The plain version as the running build shows it on every platform. The platform defaults to
- * detection so one test host can check every platform. Mirrors `display_version` in src-tauri/src/lib.rs.
+ * The plain version as the running build shows it on every platform. Mirrors `display_version` in src-tauri/src/lib.rs.
  */
-export function versionLabel(version: string, _platform: ShortcutPlatform = detectShortcutPlatform()): string {
+export function versionLabel(version: string): string {
   return version;
 }
 
@@ -22,6 +21,6 @@ export function documentWindowTitle(
   version: string,
   platform: ShortcutPlatform | "web" = detectShortcutPlatform()
 ): string {
-  const product = platform === "linux" ? "ChemDraft " + versionLabel(version, platform) : "ChemDraft";
+  const product = platform === "linux" ? "ChemDraft " + versionLabel(version) : "ChemDraft";
   return `${documentName}${dirty ? " •" : ""} — ${product}${worktreeLabel ? ` — ${worktreeLabel}` : ""}`;
 }
