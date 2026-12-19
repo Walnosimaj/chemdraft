@@ -46,7 +46,9 @@ import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangeme
 import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
 import { doubleBondStereoState, perceivedSpecifiedDoubleBondIds } from "./interaction/doubleBondStereo";
-import { separateProjectedStereoLigands, serializeSpin3dMolfile, type Spin3dStereoIssue, type Spin3dStereoReference } from "./interaction/spin3dStereo";
+import {
+  separateProjectedStereoLigands, serializeSpin3dStoredMolfile, type Spin3dStereoIssue, type Spin3dStereoReference
+} from "./interaction/spin3dStereo";
 import { projectPoint } from "./interaction/rotation3d";
 import { pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadDrawingSettings } from "./drawingSettings";
@@ -22371,7 +22373,6 @@ export function flattenSpunMolecule(
           ...candidate.molecule,
           bonds: candidate.molecule.bonds.map(bond => open.has(bond.id) ? { ...bond, stereo: "either" as const } : bond)
         };
-        next.structure = serializeSpin3dMolfile(next);
         candidate.molecule = next;
         issues = stereo.compare(next);
       }
@@ -22416,8 +22417,17 @@ export function flattenSpunMolecule(
       refusalReasons: [`${issues[0].message} from this view. Rotate slightly and try again.`]
     };
   }
-  const { molecule: flattened, crossings, ...outcome } = result;
-  if (!flattened || result.status !== "committed") return { document, ...outcome };
+  const { molecule: verified, crossings, ...outcome } = result;
+  if (!verified || result.status !== "committed") return { document, ...outcome };
+  // The stereo read-back may have changed bonds after flattenNativeMolecule3d stored its molfile
+  // (an open "either" made explicit, a repaired marker). Store the final graph, now that every check
+  // has passed, and report only what that storage write could not keep.
+  let flattened = verified;
+  if (stereo) {
+    const stored = storedFlattenStructure(verified);
+    flattened = { ...verified, structure: stored.structure, structureFormat: stored.structureFormat };
+    outcome.warnings = [...outcome.warnings.filter(warning => warning.code !== "stored-structure-lossy"), ...stored.warnings];
+  }
   const committed = {
     atoms: flattened.atoms, bonds: flattened.bonds, x: flattened.x, y: flattened.y,
     width: flattened.width, height: flattened.height, structure: flattened.structure,
@@ -22773,7 +22783,6 @@ function repairSpin3dStereoMarkers(
   const search = (i: number): MoleculeObject | undefined => {
     if (i === choices.length) {
       const trial = { ...projected, bonds: bonds.slice() };
-      trial.structure = serializeSpin3dMolfile(trial);
       return !stereo.compare(trial).some(issue => issue.centerIndex !== undefined) ? trial : undefined;
     }
     for (const choice of choices[i]) {
@@ -22881,6 +22890,21 @@ export function specifiedDoubleBondIdsForFlatten(
   return perceivedSpecifiedDoubleBondIds(molecule, stereoPerceptionMolfile(molecule), reader);
 }
 
+/** What a committed flatten stores: the storage spelling (`serializeSpin3dStoredMolfile`) of
+ * `molecule`, and one stored-structure-lossy warning per thing that write could not keep. */
+function storedFlattenStructure(molecule: MoleculeObject): {
+  structure: string; structureFormat: "molfile-v2000" | "molfile-v3000"; warnings: FlattenWarning[];
+} {
+  const warnings: string[] = [];
+  const structure = serializeSpin3dStoredMolfile(molecule, warnings);
+  const useV3000 = molecule.atoms.length > 999 || molecule.bonds.length > 999;
+  return {
+    structure,
+    structureFormat: useV3000 ? "molfile-v3000" : "molfile-v2000",
+    warnings: [...new Set(warnings)].map((message): FlattenWarning => ({ code: "stored-structure-lossy", message }))
+  };
+}
+
 export function flattenNativeMolecule3d(
   molecule: MoleculeObject,
   coords3d: ArrayLike<number>,
@@ -22924,9 +22948,12 @@ export function flattenNativeMolecule3d(
     };
   }
 
-  const structureWarnings: string[] = [];
+  // The R-group spelling below is for OpenChemLib's CIP perception only and is never stored, so its
+  // placeholder notes ("written as R-group placeholder R1") are not losses and are not collected:
+  // both reads use the same spelling, and the one blind spot (more labels than OpenChemLib ranks)
+  // is refused above. Only the storage write's warnings become stored-structure-lossy.
   const perceive = !skipUnknownBondStereoGuard(molecule) ? options.perceiveStereo : undefined;
-  const referenceStereo = perceive?.(stereoPerceptionMolfile(molecule, structureWarnings));
+  const referenceStereo = perceive?.(stereoPerceptionMolfile(molecule));
   const specifiedCenterIds = options.stereoCenterAtomIds ?? (referenceStereo
     ? new Set(molecule.atoms.flatMap((atom, i) =>
       referenceStereo[i]?.descriptor === "R" || referenceStereo[i]?.descriptor === "S" ? [atom.id] : []))
@@ -23080,7 +23107,7 @@ export function flattenNativeMolecule3d(
       nextBonds,
       reference,
       perceive,
-      { depthByAtomId, warnings: structureWarnings }
+      { depthByAtomId }
     );
     if (!reconciled.ok) {
       return {
@@ -23097,7 +23124,7 @@ export function flattenNativeMolecule3d(
     committedBonds = reconciled.bonds;
     // Reconciliation validates assigned centres. Also read every originally open atom:
     // a neighbouring wedge must never introduce a new assignment there.
-    const actual = perceive(stereoPerceptionMolfile({ ...molecule, atoms: nextAtoms, bonds: committedBonds }, structureWarnings));
+    const actual = perceive(stereoPerceptionMolfile({ ...molecule, atoms: nextAtoms, bonds: committedBonds }));
     const gained = molecule.atoms.filter((_, i) => referenceStereo[i]?.descriptor === "unspecified" &&
       (actual[i]?.descriptor === "R" || actual[i]?.descriptor === "S"));
     if (gained.length) return {
@@ -23136,22 +23163,19 @@ export function flattenNativeMolecule3d(
       refusalReasons: [`flatten would change ${expected === "either" ? "unspecified" : "specified E/Z"} stereo at bond ${id}; re-orient and try again`]
     };
   }
-  // Stored-structure spelling (dummy "*" for an abbreviated label), not the perception one —
-  // see the note where a new molecule's structure is first written. Aromatic bonds pass their Kekulé
-  // orders so a literal atom keeps its valence, and anything the writer could not keep is reported
-  // with the flatten rather than stored silently.
-  const useV3000 = stagedMolecule.atoms.length > 999 || stagedMolecule.bonds.length > 999;
-  const structure = serializeSpin3dMolfile(stagedMolecule, structureWarnings);
+  // The storage spelling, written after every check above has passed: a typed "OH" or "NH2" is
+  // stored as O or N with its hydrogens, as the hotkey atom is, and a group label ("Ph", "OMe") or
+  // an unknown one stays the dummy "*". Aromatic bonds pass their Kekulé orders so a literal atom
+  // keeps its valence, and anything the writer could not keep is reported with the flatten rather
+  // than stored silently.
+  const stored = storedFlattenStructure(stagedMolecule);
   mark("flatten.serialize");
 
   return {
-    molecule: { ...stagedMolecule, structure, structureFormat: useV3000 ? "molfile-v3000" : "molfile-v2000" },
+    molecule: { ...stagedMolecule, structure: stored.structure, structureFormat: stored.structureFormat },
     crossings: result.crossings,
     status: "committed",
-    warnings: [
-      ...result.warnings,
-      ...[...new Set(structureWarnings)].map((message): FlattenWarning => ({ code: "stored-structure-lossy", message }))
-    ],
+    warnings: [...result.warnings, ...stored.warnings],
     refusalReasons: [],
     stereoCenters: result.stereoCenters
   };
@@ -24730,9 +24754,10 @@ export function analysisFacingStructure(molecule: MoleculeObject, document?: Che
  * What Validate hands the engine for `molecule`. A drawn graph is read from its live atoms through
  * `analysisFacingStructure`, so a valid group is analysed as the atoms it stands for. The stored
  * `structure` is never trusted for a graph: after a 3D flatten it is a molfile with a dummy "*" for
- * every label, and an engine result for that placeholder graph would overwrite the correct formula
- * (once a valid group no longer counts as a placeholder, nothing else would stop it). A molecule with
- * no graph keeps its stored structure, as before.
+ * every group label ("OMe", "Ph"; for every label at all in a file a 1.2.4 flatten saved), and an
+ * engine result for that placeholder graph would overwrite the correct formula (once a valid group no
+ * longer counts as a placeholder, nothing else would stop it). A molecule with no graph keeps its
+ * stored structure, as before.
  */
 export function validationFacingStructure(
   molecule: MoleculeObject
