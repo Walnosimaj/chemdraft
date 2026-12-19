@@ -210,6 +210,33 @@ describe("Validate's stored chemistry record", () => {
     expect(computeObjectFingerprint(validated, molecule.id)).not.toBe(computeObjectFingerprint(stale, molecule.id));
   });
 
+  it("returns the identical document when the record already states what Validate computes", async () => {
+    for (const draw of [carbon13Ethane, cd3od, cd3odAsIsotopeLabels, ethylRadical, loneHydrogen]) {
+      const drawn = draw();
+      const { validated } = await validate(drawn);
+      // No write: the commit records no Undo entry and the document stays saved.
+      expect(validated).toBe(drawn);
+    }
+  });
+
+  it("returns a new document, with the corrected record and the same chemistry, when the record differs", async () => {
+    const drawn = carbon13Ethane();
+    const molecule = getSelectedMolecule(drawn)!;
+    // A record as an earlier Validate stored it: no isotope label, the exact mass at full precision.
+    const stale = admitParsedDocument({ ...drawn, pages: [{ ...drawn.pages[0]!, objects: [{ ...molecule,
+      chemistry: { ...molecule.chemistry!, isotopeLabels: [], exactMass: molecule.chemistry!.exactMass! + 0.0000004 } }] }] });
+    const { validated } = await validate(stale);
+    expect(validated).not.toBe(stale);
+    const record = getSelectedMolecule(validated)!.chemistry!;
+    expect(record).toEqual(molecule.chemistry);
+    expect(record.isotopeLabels).toEqual(["13C"]);
+    const after = getSelectedMolecule(validated)!;
+    expect(after.atoms).toEqual(molecule.atoms);
+    expect(await canonical(after)).toBe("C[13CH3]");
+    // Validating the corrected record again changes nothing.
+    expect((await validate(validated)).validated).toBe(validated);
+  });
+
   it("states no radical count for a molecule with no drawn atoms, and stores no engine notes", () => {
     const analysis: StructureAnalysisResult = {
       input: { format: "smiles", value: "CCO" },

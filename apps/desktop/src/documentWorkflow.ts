@@ -23925,7 +23925,7 @@ export function applyAnalysisToSelectedMolecule(
     return document;
   }
 
-  return applyPatch(
+  const next = applyPatch(
     document,
     {
       op: "updateObject",
@@ -23936,6 +23936,26 @@ export function applyAnalysisToSelectedMolecule(
     },
     { now: phase4Timestamp }
   );
+  // A record that already states what Validate computes is no write: the same document comes back, so
+  // the commit records no Undo entry and the document stays saved. Compared as stored (after the
+  // schema's defaults), field by field, never by reference.
+  const stored = findMoleculeObject(next, selectedMolecule.id)?.chemistry;
+  return sameRecordValue(stored, selectedMolecule.chemistry) ? document : next;
+}
+
+/** A stable deep compare of plain record data: key order and keys holding `undefined` do not count. */
+function sameRecordValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => sameRecordValue(item, b[index]));
+  }
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left).filter((key) => left[key] !== undefined);
+  const other = Object.keys(right).filter((key) => right[key] !== undefined);
+  return keys.length === other.length && keys.every((key) => sameRecordValue(left[key], right[key]));
 }
 
 export function applyEditorSaveResultToSelectedObject(
