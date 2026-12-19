@@ -48,7 +48,11 @@ import {
   uninstallPlugin,
   updateInstalledPluginPackage
 } from "./installPluginPackage";
-import { PluginPackageError, PluginPackageErrorCodes } from "./pluginPackageArchive";
+import {
+  DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS,
+  PluginPackageError,
+  PluginPackageErrorCodes
+} from "./pluginPackageArchive";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { createPersistentPluginStorage, deletePersistentPluginStorage } from "./pluginStorage";
 import { applyEnabledPlugins } from "./registerBundledPlugins";
@@ -338,6 +342,57 @@ describe("inspectPluginPackage", () => {
     const zip = await createPackage();
     const sidecar = await sidecarFor(zip);
     await expect(inspectPluginPackage({ zipBytes: tamperByte(zip, 45), sidecar })).rejects.toThrow(PluginPackageError);
+  });
+
+  it("hashes the package once when a sidecar is present, and still refuses a mismatch with the same error", async () => {
+    const zip = await createPackage();
+    const sidecar = await sidecarFor(zip);
+    const subtle = globalThis.crypto.subtle;
+    const realDigest = subtle.digest.bind(subtle);
+    let digests = 0;
+    subtle.digest = ((...args: Parameters<typeof realDigest>) => { digests += 1; return realDigest(...args); }) as typeof subtle.digest;
+    try {
+      const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar });
+      expect(digests).toBe(1);
+      expect(inspection.sourceChecksum).toBe(sidecar.slice(0, 64));
+
+      digests = 0;
+      const wrong = `${"0".repeat(64)}  package.zip\n`;
+      const error = await inspectPluginPackage({ zipBytes: zip, sidecar: wrong }).then(() => undefined, (cause: unknown) => cause);
+      expect(digests).toBe(1);
+      expect(error).toBeInstanceOf(PluginPackageError);
+      expect((error as PluginPackageError).code).toBe(PluginPackageErrorCodes.ChecksumMismatch);
+      expect((error as PluginPackageError).message).toBe(
+        "This plugin package does not match its .sha256 checksum, so it is corrupted or was modified after " +
+          `packaging. Expected ${"0".repeat(64)}, got ${inspection.sourceChecksum}. Refusing to install it.`
+      );
+    } finally {
+      subtle.digest = realDigest;
+    }
+  });
+
+  it("only tightens the archive limits: a looser `limits` value is ignored", async () => {
+    const zip = await createPackage();
+    const d = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    const loose = {
+      maxCompressedBytes: d.maxCompressedBytes * 4,
+      maxEntryCount: d.maxEntryCount * 4,
+      maxEntryUncompressedBytes: d.maxEntryUncompressedBytes * 4,
+      maxTotalUncompressedBytes: d.maxTotalUncompressedBytes * 4,
+      maxCompressionRatio: d.maxCompressionRatio * 4
+    };
+    // Loose values cannot raise the defaults, which a small package already satisfies...
+    await expect(inspectPluginPackage({ zipBytes: zip, limits: loose })).resolves.toMatchObject({ manifest: { id: PLUGIN_ID } });
+    // ...and a tighter value still applies.
+    await expect(inspectPluginPackage({ zipBytes: zip, limits: { ...loose, maxCompressedBytes: zip.byteLength - 1 } }))
+      .rejects.toMatchObject({ code: PluginPackageErrorCodes.ResourceLimitExceeded });
+    // A looser ratio cannot admit a package the default ratio refuses.
+    const bomb = await createZipFixture([
+      { path: "manifest.json", content: "{}" },
+      { path: "pad.txt", content: "A".repeat(200_000), deflate: true }
+    ]);
+    await expect(inspectPluginPackage({ zipBytes: bomb, limits: { ...d, maxCompressionRatio: 1_000_000 } }))
+      .rejects.toMatchObject({ code: PluginPackageErrorCodes.ResourceLimitExceeded });
   });
 
   it("refuses a package with no manifest.json", async () => {

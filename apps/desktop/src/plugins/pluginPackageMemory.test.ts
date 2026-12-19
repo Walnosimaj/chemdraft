@@ -6,12 +6,20 @@
  *   CHEMDRAFT_PLUGIN_MEMORY_TEST=1 NODE_OPTIONS=--expose-gc \
  *     pnpm -s vitest run --configLoader runner apps/desktop/src/plugins/pluginPackageMemory.test.ts
  *
- * It builds a ~480 MiB stored zip of incompressible bytes plus a tiny valid manifest and entry, then
+ * Add `-t "stored package"` or `-t "deflated package"` to run one case per process: RSS never shrinks
+ * back, so a second case in the same process reads a polluted baseline.
+ *
+ * It builds a ~480 MiB zip of incompressible bytes plus a tiny valid manifest and entry, once with the
+ * large file stored and once with it deflated (the way `plugin:package` ships real packages), then
  * runs `inspectPluginPackage` and the staging step against an in-memory fake that, like the real disk,
  * does not keep the bytes it is given. Node counts ArrayBuffer backing stores in `external`, and
  * `arrayBuffers` is the part of `external` that is ArrayBuffers, so the two overlap; the test records
  * both and gates on `external` (the larger, so the safer figure). The baseline is taken before the
  * package exists, so the package itself (held by the caller, as the picker's response buffer is) counts.
+ *
+ * Sampling: a 1 ms timer, plus a reading at every digest call, every staged write and after each phase.
+ * The synchronous CRC pass allocates nothing, so the peaks sit in the asynchronous phases the timer and
+ * hooks can observe.
  */
 import { describe, expect, it } from "vitest";
 
@@ -64,13 +72,29 @@ function incompressible(length: number): Uint8Array {
   return bytes;
 }
 
-function collect(): void {
-  (globalThis as { gc?: () => void }).gc?.();
+/**
+ * Force collection and wait until Node has actually released ArrayBuffer backing stores, which are
+ * freed after the collection itself. Without the wait, a baseline taken right after a previous case
+ * still counts that case's buffers.
+ */
+async function collect(): Promise<void> {
+  const gc = (globalThis as { gc?: () => void }).gc;
+  if (!gc) throw new Error("Run with NODE_OPTIONS=--expose-gc so memory readings are meaningful.");
+  let previous = Number.POSITIVE_INFINITY;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    gc();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const current = process.memoryUsage().external;
+    if (current >= previous) return;
+    previous = current;
+  }
 }
 
+const MODEL_BYTES = 480 * MEBIBYTE - 4096;
+
 describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1)", () => {
-  it("inspects and stages a ~480 MiB package within 3x its size", async () => {
-    collect();
+  async function measure(deflate: boolean): Promise<{ packageBytes: number; external: number; arrayBuffers: number; rss: number }> {
+    await collect();
     const baseline = process.memoryUsage();
     const peak = { external: 0, arrayBuffers: 0, rss: 0 };
     const phases: Array<{ phase: string; external: number; arrayBuffers: number }> = [];
@@ -92,22 +116,39 @@ describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1
 
     let zip: Uint8Array | undefined;
     {
-      let model: Uint8Array | undefined = incompressible(480 * MEBIBYTE - 4096);
+      let model: Uint8Array | undefined = incompressible(MODEL_BYTES);
       zip = await createZipFixture([
         { path: "manifest.json", content: JSON.stringify(manifest) },
         { path: "entry.js", content: "export const ready = true;" },
         { path: "LICENSE", content: "MIT" },
-        { path: "model.bin", content: model }
+        { path: "model.bin", content: model, deflate }
       ]);
       model = undefined;
     }
-    collect();
+    await collect();
     const packageBytes = zip.byteLength;
     expect(packageBytes).toBeGreaterThan(470 * MEBIBYTE);
     expect(packageBytes).toBeLessThanOrEqual(500 * MEBIBYTE);
-    record("package built (held by caller)");
+    record(`package built (held by caller, ${deflate ? "deflated" : "stored"})`);
 
-    const sampler = setInterval(sample, 5);
+    // Digest and staged writes are where the large copies live, so read memory at each of them too.
+    const subtle = globalThis.crypto.subtle;
+    const realDigest = subtle.digest.bind(subtle);
+    // A plain wrapper, not a vitest spy: a spy records its arguments and would keep the package alive.
+    subtle.digest = (async (...args: Parameters<typeof realDigest>) => {
+      sample();
+      const result = await realDigest(...args);
+      sample();
+      return result;
+    }) as typeof subtle.digest;
+    class SamplingFs extends CountingStagingFs {
+      override async writeFile(path: string, bytes: Uint8Array): Promise<void> {
+        sample();
+        await super.writeFile(path, bytes);
+      }
+    }
+
+    const sampler = setInterval(sample, 1);
     try {
       let inspection: Awaited<ReturnType<typeof inspectPluginPackage>> | undefined = await inspectPluginPackage({
         zipBytes: zip
@@ -117,23 +158,25 @@ describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1
 
       // The picker drops its response buffer once inspection returns.
       zip = undefined;
-      collect();
+      await collect();
       record("after the caller released the zip");
 
-      const fs = new CountingStagingFs();
+      const fs = new SamplingFs();
       await stagePluginEntries(fs, "installed-plugins/probe", inspection.entries);
       record("after stagePluginEntries");
-      expect(fs.written.get("installed-plugins/probe/model.bin")).toBe(480 * MEBIBYTE - 4096);
+      expect(fs.written.get("installed-plugins/probe/model.bin")).toBe(MODEL_BYTES);
 
       inspection = undefined;
-      collect();
+      await collect();
       record("after the inspection was released");
     } finally {
       clearInterval(sampler);
+      subtle.digest = realDigest;
     }
 
     const toMiB = (bytes: number): string => `${(bytes / MEBIBYTE).toFixed(1)} MiB`;
     const lines = [
+      `large file: ${deflate ? "deflated" : "stored"}`,
       `package size: ${packageBytes} bytes (${toMiB(packageBytes)})`,
       `peak external above baseline: ${peak.external} bytes (${toMiB(peak.external)}), ${(peak.external / packageBytes).toFixed(2)}x package`,
       `peak arrayBuffers above baseline: ${peak.arrayBuffers} bytes (${toMiB(peak.arrayBuffers)}), ${(peak.arrayBuffers / packageBytes).toFixed(2)}x package`,
@@ -141,7 +184,20 @@ describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1
       ...phases.map((entry) => `  ${entry.phase}: external ${toMiB(entry.external)}, arrayBuffers ${toMiB(entry.arrayBuffers)}`)
     ];
     console.log(`\n[plugin package memory]\n${lines.join("\n")}`);
+    return { packageBytes, ...peak };
+  }
 
-    expect(peak.external).toBeLessThanOrEqual(3 * packageBytes);
+  // Gates: JS buffers (external) stay within 3x the package; process memory stays within 4x. RSS is noisy
+  // and includes the transient copy made while hashing, so its bound is looser.
+  it("inspects and stages a ~480 MiB stored package within 3x its size", async () => {
+    const result = await measure(false);
+    expect(result.external).toBeLessThanOrEqual(3 * result.packageBytes);
+    expect(result.rss).toBeLessThanOrEqual(4 * result.packageBytes);
+  }, 600_000);
+
+  it("inspects and stages a ~480 MiB deflated package within 3x its size", async () => {
+    const result = await measure(true);
+    expect(result.external).toBeLessThanOrEqual(3 * result.packageBytes);
+    expect(result.rss).toBeLessThanOrEqual(4 * result.packageBytes);
   }, 600_000);
 });

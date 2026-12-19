@@ -80,6 +80,26 @@ export const DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS: Readonly<PluginPackageArchiv
   maxCompressionRatio: 200
 });
 
+/**
+ * Limits a caller may supply, clamped so they can only tighten the defaults. A missing, non-finite or
+ * looser value falls back to the default for that field; the defaults are the ceiling in production.
+ */
+export function tightenPluginPackageLimits(
+  given?: Readonly<PluginPackageArchiveLimits>
+): Readonly<PluginPackageArchiveLimits> {
+  if (!given) return DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+  const d = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+  const clamp = (value: number, ceiling: number): number =>
+    typeof value === "number" && !Number.isNaN(value) ? Math.min(value, ceiling) : ceiling;
+  return {
+    maxCompressedBytes: clamp(given.maxCompressedBytes, d.maxCompressedBytes),
+    maxEntryCount: clamp(given.maxEntryCount, d.maxEntryCount),
+    maxEntryUncompressedBytes: clamp(given.maxEntryUncompressedBytes, d.maxEntryUncompressedBytes),
+    maxTotalUncompressedBytes: clamp(given.maxTotalUncompressedBytes, d.maxTotalUncompressedBytes),
+    maxCompressionRatio: clamp(given.maxCompressionRatio, d.maxCompressionRatio)
+  };
+}
+
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
 const EOCD_SIGNATURE = 0x06054b50;
@@ -111,8 +131,9 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
         "Refusing to install unverified bytes."
     );
   }
-  // digest() hashes exactly the view's window, so a view onto a larger buffer needs no copy. Copying
-  // here would cost a whole extra package (up to 500 MiB) for the duration of the digest.
+  // digest() hashes exactly the view's window, so we make no copy of our own. Web Crypto itself copies
+  // its input while it hashes, so a digest still costs one transient extra package-sized copy; that is
+  // why callers hash a package once and reuse the digest.
   const digest = await subtle.digest("SHA-256", bytes as unknown as BufferSource);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -128,7 +149,11 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
  */
 export async function verifyPackageChecksum(zipBytes: Uint8Array, sidecar: string): Promise<void> {
   const expected = parseChecksumSidecar(sidecar);
-  const actual = await sha256Hex(zipBytes);
+  assertDigestMatchesChecksum(await sha256Hex(zipBytes), expected);
+}
+
+/** Refuse a package whose SHA-256 differs from the digest its sidecar declares. */
+export function assertDigestMatchesChecksum(actual: string, expected: string): void {
   if (actual !== expected) {
     throw new PluginPackageError(
       PluginPackageErrorCodes.ChecksumMismatch,
@@ -308,6 +333,16 @@ async function readEntryData(
   return bytes;
 }
 
+/** Compressed bytes handed to the decompressor per write, so no whole-entry copy is ever made. */
+const INFLATE_WRITE_SLICE_BYTES = 1024 * 1024;
+
+/**
+ * Inflate one deflated entry straight from a view onto the archive.
+ *
+ * The compressed bytes are written to the decompressor in bounded slices (subarray views, never
+ * copied), and the output is read into one buffer sized from the declared length. Memory beyond the
+ * archive itself is therefore the output buffer plus the stream's small internal queues.
+ */
 async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
     throw unsupported(
@@ -316,9 +351,15 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
     );
   }
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let writer: WritableStreamDefaultWriter<BufferSource> | undefined;
   try {
-    const stream = new Blob([raw.slice()]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    reader = stream.getReader();
+    const stream = new DecompressionStream("deflate-raw");
+    writer = stream.writable.getWriter();
+    reader = stream.readable.getReader();
+    // Writing and reading must run together: the writer waits for the reader to drain the output.
+    const feeding = feedSlices(writer, raw);
+    // If the read loop fails first, a later write failure is the same incident, not a second error.
+    feeding.catch(() => undefined);
     const output = new Uint8Array(expectedBytes);
     let offset = 0;
     while (true) {
@@ -334,6 +375,7 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
       output.set(value, offset);
       offset += value.byteLength;
     }
+    await feeding;
     return offset === expectedBytes ? output : output.slice(0, offset);
   } catch (cause: unknown) {
     if (cause instanceof PluginPackageError) throw cause;
@@ -344,7 +386,15 @@ async function inflateRaw(raw: Uint8Array, path: string, expectedBytes: number):
     );
   } finally {
     reader?.releaseLock();
+    writer?.releaseLock();
   }
+}
+
+async function feedSlices(writer: WritableStreamDefaultWriter<BufferSource>, raw: Uint8Array): Promise<void> {
+  for (let start = 0; start < raw.byteLength; start += INFLATE_WRITE_SLICE_BYTES) {
+    await writer.write(raw.subarray(start, Math.min(start + INFLATE_WRITE_SLICE_BYTES, raw.byteLength)) as Uint8Array<ArrayBuffer>);
+  }
+  await writer.close();
 }
 
 function assertEntryResourceLimits(

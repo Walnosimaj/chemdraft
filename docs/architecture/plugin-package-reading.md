@@ -48,8 +48,21 @@ all judged from the archive's directory before any entry is inflated. The update
 the same compressed cap to the release asset's published size, its `Content-Length`, and the bytes
 actually received.
 
-Inspecting a package holds the ZIP and the unpacked entries at the same time, so memory for a
-package of N bytes is about 2N (the ZIP plus one unpacked copy of each stored file). Update
-downloads are read into one buffer sized from `Content-Length`; bytes sent beyond the declared
-length are still bounded by the cap. The update download's timeout is a no-progress timeout (60
-seconds without response headers or body bytes) with a 2 hour ceiling, not a fixed total.
+Inspecting a package holds the ZIP and the unpacked entries at the same time. Measured by the opt-in
+`pluginPackageMemory.test.ts` (Node, a 480 MiB package whose large file is incompressible, run once
+stored and once deflated), the JavaScript buffers peak at about 2.0 times the package size (2.00x
+stored, 2.04x deflated): the ZIP plus one unpacked copy of each file. Process memory (RSS) peaks higher,
+at about 3.0 times (stored) to 3.3 times (deflated); the extra is outside the JavaScript buffers and is
+probably the transient copy Web Crypto makes of its input while hashing (not isolated by the test). A deflated entry is inflated straight from a view onto the ZIP
+in 1 MiB slices into one buffer sized from the entry's declared length, so inflation adds no
+package-sized copy of the compressed data. These figures are from Node; the webview engines on macOS
+and Windows were not measured. The package is hashed once, and that digest is both compared with the
+sidecar and recorded.
+
+Update downloads are read into one buffer sized from `Content-Length`, but never larger than the cap or the
+size the release publishes for the asset; bytes sent beyond that are still bounded by the cap and then
+fail the checksum. An empty chunk is not progress. The optional `limits` parameters of the inspection
+and download functions can only tighten the defaults.
+
+The update download's timeout is a no-progress timeout (60 seconds without response headers or body
+bytes) with a 2 hour ceiling, not a fixed total.

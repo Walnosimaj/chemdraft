@@ -61,9 +61,11 @@ import type { BundledPluginDescriptor } from "./registerBundledPlugins";
 import {
   PluginPackageError,
   PluginPackageErrorCodes,
+  assertDigestMatchesChecksum,
+  parseChecksumSidecar,
   readPluginPackageArchive,
   sha256Hex,
-  verifyPackageChecksum,
+  tightenPluginPackageLimits,
   type PluginPackageArchiveLimits,
   type PluginPackageEntry
 } from "./pluginPackageArchive";
@@ -158,17 +160,20 @@ export async function inspectPluginPackage(options: {
   /** Contents of the adjacent `.sha256`, when the picker found one. Integrity only (ADR-0029 §4). */
   sidecar?: string;
   hostApiVersion?: string;
-  /** Tests only: small injected archive limits. Production always uses the defaults. */
+  /** Tests only: small injected archive limits. They can only tighten the defaults, never loosen them. */
   limits?: Readonly<PluginPackageArchiveLimits>;
 }): Promise<PluginPackageInspection> {
-  const { zipBytes, sidecar, hostApiVersion = PluginApiVersion, limits } = options;
+  const { zipBytes, sidecar, hostApiVersion = PluginApiVersion } = options;
+  const limits = tightenPluginPackageLimits(options.limits);
 
   // 1. Integrity. The sidecar covers the whole archive when present; `readPluginPackageArchive` then
   //    proves every entry against the archive's own CRC-32 regardless of whether a sidecar existed.
-  if (sidecar !== undefined) {
-    await verifyPackageChecksum(zipBytes, sidecar);
-  }
+  //    The package is hashed once; that digest is both compared with the sidecar and recorded.
+  const expectedChecksum = sidecar === undefined ? undefined : parseChecksumSidecar(sidecar);
   const sourceChecksum = await sha256Hex(zipBytes);
+  if (expectedChecksum !== undefined) {
+    assertDigestMatchesChecksum(sourceChecksum, expectedChecksum);
+  }
   const entries = await readPluginPackageArchive(zipBytes, limits);
 
   // 2. The manifest, held to exactly the schema a bundled plugin faces.

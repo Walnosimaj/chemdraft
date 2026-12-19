@@ -17,7 +17,7 @@ import {
   type PluginPackageInspection
 } from "./installPluginPackage";
 import {
-  DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS,
+  tightenPluginPackageLimits,
   type PluginPackageArchiveLimits
 } from "./pluginPackageArchive";
 import {
@@ -127,7 +127,7 @@ type DiagnosisInvoke = (command: "diagnose_download_host", args: { host: string 
 interface DownloadOptions {
   fetch?: HostFetch;
   invoke?: DiagnosisInvoke;
-  /** Tests only: small injected package limits. Production always uses the defaults. */
+  /** Tests only: small injected package limits. They can only tighten the defaults, never loosen them. */
   limits?: Readonly<PluginPackageArchiveLimits>;
 }
 
@@ -282,7 +282,7 @@ export async function checkForPluginUpdates(
   options: DownloadOptions = {}
 ): Promise<readonly PluginUpdateCheckResult[]> {
   const fetch = options.fetch ?? (tauriFetch as HostFetch);
-  const limits = options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+  const limits = tightenPluginPackageLimits(options.limits);
   return Promise.all(
     installedPlugins.map(async (entry): Promise<PluginUpdateCheckResult> => {
       const source = OFFICIAL_PLUGIN_SOURCES.get(entry.record.id);
@@ -350,7 +350,7 @@ export async function preparePluginUpdate(
   const inspection = await prepareTrustedReleasePackage(
     offer,
     fetch,
-    options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+    tightenPluginPackageLimits(options.limits)
   );
   if (comparePluginVersions(inspection.manifest.version, offer.installedVersion) <= 0) {
     throw new Error(
@@ -378,7 +378,7 @@ export async function prepareOfficialPluginInstall(
   }
   const fetch = diagnosedFetch(options);
   const metadataFetch = options.fetch ?? (tauriFetch as HostFetch);
-  const limits = options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+  const limits = tightenPluginPackageLimits(options.limits);
   let metadata: unknown;
   try {
     metadata = await fetchReleaseMetadata(source, metadataFetch);
@@ -467,8 +467,8 @@ interface SelectedRelease {
 async function selectCompatibleRelease(
   source: OfficialPluginCatalogEntry,
   fetch: HostFetch,
-  installedVersion?: string,
-  limits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+  installedVersion: string | undefined,
+  limits: Readonly<PluginPackageArchiveLimits>
 ): Promise<SelectedRelease | undefined> {
   let releases: unknown;
   try {
@@ -576,7 +576,7 @@ function stableReleaseVersion(source: OfficialPluginCatalogEntry, release: Recor
 function releaseOfferFromMetadata(
   source: OfficialPluginCatalogEntry,
   release: Record<string, unknown>,
-  limits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+  limits: Readonly<PluginPackageArchiveLimits>
 ): OfficialPluginReleaseOffer {
   const version = stableReleaseVersion(source, release);
   const tag = requiredString(release.tag_name, "release tag");
@@ -642,6 +642,7 @@ async function prepareTrustedReleasePackage(
   const zipBytes = await downloadTrustedReleaseAsset(fetch, {
     url: offer.packageUrl,
     limit: limits.maxCompressedBytes,
+    publishedBytes: offer.compressedBytes,
     timeout: {
       kind: "progress",
       noProgressMs: UPDATE_DOWNLOAD_NO_PROGRESS_MS,
@@ -792,6 +793,8 @@ async function downloadTrustedReleaseAsset(
   options: {
     url: string;
     limit: number;
+    /** The release's published asset size, when known; caps the body preallocation. */
+    publishedBytes?: number;
     timeout:
       | { kind: "total"; ms: number }
       | { kind: "progress"; noProgressMs: number; ceilingMs: number };
@@ -847,7 +850,7 @@ async function downloadTrustedReleaseAsset(
     }
 
     return readBoundedResponseBytes(
-      response, options.limit, options.boundedLabel, responseUrl, signal, false, touch
+      response, options.limit, options.boundedLabel, responseUrl, signal, false, touch, options.publishedBytes
     );
   };
   return options.timeout.kind === "progress"
@@ -892,7 +895,8 @@ async function readBoundedResponseBytes(
   responseUrl: string,
   signal: AbortSignal,
   quietMetadata = false,
-  onProgress?: () => void
+  onProgress?: () => void,
+  publishedBytes?: number
 ): Promise<Uint8Array> {
   const declaredBytes = parseContentLength(response.headers.get("content-length"));
   if (declaredBytes !== undefined && declaredBytes > limit) {
@@ -907,7 +911,9 @@ async function readBoundedResponseBytes(
   // With a declared length inside the limit, read straight into one buffer so a large package costs
   // one copy of itself, not a chunk list plus a concatenation. Bytes beyond the declared length (a
   // server that sends more than it said) spill into `overflow` and remain bound by `limit`.
-  const preallocated = declaredBytes === undefined ? undefined : new Uint8Array(declaredBytes);
+  const preallocated = declaredBytes === undefined
+    ? undefined
+    : new Uint8Array(preallocationBytes(declaredBytes, limit, publishedBytes));
   let filled = 0;
   const overflow: Uint8Array[] = [];
   let overflowBytes = 0;
@@ -924,7 +930,8 @@ async function readBoundedResponseBytes(
         throw new Error(`Couldn't reach ${host}: the connection was interrupted during the download; try again.`);
       });
       if (done) break;
-      if (!value) continue;
+      // An empty chunk carries no data, so it is not progress and must not re-arm the stall timer.
+      if (!value || value.byteLength === 0) continue;
       onProgress?.();
       total += value.byteLength;
       if (total > limit) {
@@ -1058,6 +1065,17 @@ function parseAssetDigest(value: unknown): string {
     throw new Error("The plugin release asset does not carry a valid SHA-256 digest.");
   }
   return match[1];
+}
+
+/**
+ * How many bytes to allocate up front for a body that declares `declaredBytes`. Never more than the
+ * limit or, when the release publishes its asset size, that size: a server's own header cannot make
+ * ChemDraft reserve more than the package is known to be. Bytes beyond the allocation still arrive
+ * (bounded by the limit) and then fail the checksum and size checks as before.
+ */
+export function preallocationBytes(declaredBytes: number, limit: number, publishedBytes?: number): number {
+  const ceiling = publishedBytes === undefined ? limit : Math.min(limit, publishedBytes);
+  return Math.min(declaredBytes, ceiling);
 }
 
 function parseContentLength(value: string | null): number | undefined {
