@@ -1,4 +1,4 @@
-use super::pins;
+use super::pins::{self, ModelArtifact};
 use super::platform::EnginePlatform;
 use super::progress;
 use super::receipt::{read_current_receipt, write_receipt, InstallReceipt};
@@ -213,12 +213,12 @@ impl EngineSpec for MolScribeSpec {
             InstallPhase::DownloadingModel,
             "Downloading the pinned MolScribe model.",
         ));
-        let model = partial.join(pins::MODEL_FILENAME);
+        let model = partial.join(pins::MODEL.filename);
         io.download(
             Download {
-                url: pins::MODEL_URL,
-                sha256: pins::MODEL_SHA256,
-                size: Some(pins::MODEL_BYTES),
+                url: pins::MODEL.url,
+                sha256: pins::MODEL.sha256,
+                size: Some(pins::MODEL.bytes),
                 phase: InstallPhase::DownloadingModel,
             },
             &model,
@@ -260,11 +260,49 @@ impl EngineSpec for MolScribeSpec {
         is_restorable(root, platform)
     }
 }
+/// The layout check the shared install code runs, on a tree being installed (no receipt yet: it
+/// must hold the model installs download) and on an installed one (the model its receipt names).
 pub fn verify_layout(root: &Path, platform: &dyn EnginePlatform) -> Result<(), InstallError> {
+    verify_layout_for(root, platform, layout_model(root)?)
+}
+
+/// The model a tree at `root` must hold. A receipt is written last, so a tree without one is an
+/// install in progress and holds [`pins::MODEL`]; a tree with one holds the artifact it names.
+fn layout_model(root: &Path) -> Result<&'static ModelArtifact, InstallError> {
+    let receipt = root.join(RECEIPT_FILE);
+    if matches!(
+        fs::symlink_metadata(&receipt),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(&pins::MODEL);
+    }
+    installed_model(root).ok_or_else(|| {
+        InstallError::failed(format!(
+            "The installation record at {} names no model this version of ChemDraft accepts.",
+            receipt.display()
+        ))
+    })
+}
+
+/// The accepted model the current receipt at `root` names, if there is one.
+pub fn installed_model(root: &Path) -> Option<&'static ModelArtifact> {
+    read_current_receipt(&root.join(RECEIPT_FILE)).and_then(|receipt| receipt.model_artifact())
+}
+
+/// `root` holds uv, the venv's Python, and `model`'s file at `model`'s size.
+pub fn verify_layout_for(
+    root: &Path,
+    platform: &dyn EnginePlatform,
+    model: &'static ModelArtifact,
+) -> Result<(), InstallError> {
     let uv = platform.uv_executable(root);
     let python = platform.venv_python(root);
-    let model = root.join(pins::MODEL_FILENAME);
-    for (label, path) in [("uv", uv), ("Python", python), ("model", model.clone())] {
+    let model_path = root.join(model.filename);
+    for (label, path) in [
+        ("uv", uv),
+        ("Python", python),
+        ("model", model_path.clone()),
+    ] {
         if !path.is_file() {
             return Err(InstallError::failed(format!(
                 "The installed {label} file is missing at {}.",
@@ -273,15 +311,15 @@ pub fn verify_layout(root: &Path, platform: &dyn EnginePlatform) -> Result<(), I
         }
     }
     let size = FileOps::new::<MolScribeSpec>(None)
-        .run(format!("inspect file {}", model.display()), || {
-            fs::metadata(&model)
+        .run(format!("inspect file {}", model_path.display()), || {
+            fs::metadata(&model_path)
         })
         .map_err(file_ops::failed::<MolScribeSpec>)?
         .len();
-    if size != pins::MODEL_BYTES {
+    if size != model.bytes {
         return Err(InstallError::checksum(format!(
             "The installed model is {size} bytes; expected {}.",
-            pins::MODEL_BYTES
+            model.bytes
         )));
     }
     Ok(())
@@ -294,15 +332,20 @@ pub fn verify_layout(root: &Path, platform: &dyn EnginePlatform) -> Result<(), I
 /// there (or, worse, resolves into whatever tree is there now). So the links are checked as
 /// entries, not followed. The receipt carries the weight: it was written last, after the engine
 /// verified in place, and nothing deletes inside a set-aside tree (every teardown renames it away
-/// whole first), so a set-aside tree with a current receipt is a whole, verified engine.
+/// whole first), so a set-aside tree with a current receipt is a whole, verified engine. That holds
+/// for either accepted model; the file checked is the one its receipt names.
 fn is_restorable(root: &Path, platform: &dyn EnginePlatform) -> bool {
-    let receipt_ok = read_current_receipt(&root.join(RECEIPT_FILE))
-        .is_some_and(|receipt| receipt.matches_pins(platform));
-    let model = root.join(pins::MODEL_FILENAME);
-    receipt_ok
+    let Some(receipt) = read_current_receipt(&root.join(RECEIPT_FILE)) else {
+        return false;
+    };
+    let Some(model) = receipt.model_artifact() else {
+        return false;
+    };
+    let model_path = root.join(model.filename);
+    receipt.matches_pins(platform)
         && platform.uv_executable(root).is_file()
         && fs::symlink_metadata(platform.venv_python(root)).is_ok()
-        && fs::metadata(&model).is_ok_and(|meta| meta.is_file() && meta.len() == pins::MODEL_BYTES)
+        && fs::metadata(&model_path).is_ok_and(|meta| meta.is_file() && meta.len() == model.bytes)
 }
 
 pub fn install(
@@ -381,7 +424,18 @@ mod tests {
         runs: Mutex<Vec<(&'static str, Vec<OsString>)>>,
         /// Each download's step name and pinned SHA-256/size, in order.
         downloads: Mutex<Vec<(&'static str, String, Option<u64>)>>,
+        /// Each download request as the installer made it, in order.
+        requests: Mutex<Vec<DownloadRequest>>,
         fail_at: Option<(&'static str, InstallErrorCode)>,
+    }
+
+    /// One call to `InstallIo::download`: where from, where to, and the pinned size and digest.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DownloadRequest {
+        url: String,
+        destination: PathBuf,
+        size: Option<u64>,
+        sha256: String,
     }
 
     impl FakeIo {
@@ -390,6 +444,7 @@ mod tests {
                 steps: Mutex::new(Vec::new()),
                 runs: Mutex::new(Vec::new()),
                 downloads: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
                 fail_at,
             }
         }
@@ -447,6 +502,15 @@ mod tests {
                 spec.sha256.to_string(),
                 spec.size,
             ));
+            self.requests
+                .lock()
+                .expect("requests")
+                .push(DownloadRequest {
+                    url: spec.url.to_string(),
+                    destination: destination.to_path_buf(),
+                    size: spec.size,
+                    sha256: spec.sha256.to_string(),
+                });
             let file = File::create(destination).expect("fake download");
             crate::ocsr_engine::set_sparse_len(&file, spec.size.unwrap_or(8))
                 .expect("fake download size");
@@ -626,7 +690,65 @@ mod tests {
         let round_trip =
             read_current_receipt(&paths.final_dir().join(RECEIPT_FILE)).expect("receipt");
         assert_eq!(receipt, round_trip);
-        assert!(receipt.disk_bytes >= pins::MODEL_BYTES);
+        assert!(receipt.disk_bytes >= pins::MODEL.bytes);
+        // A fresh install downloads and records the float16 model, and nothing else.
+        assert_eq!(receipt.model_artifact(), Some(&pins::MODEL));
+        let model_downloads: Vec<_> = io
+            .downloads
+            .lock()
+            .expect("downloads")
+            .iter()
+            .filter(|(name, _, _)| *name == "model")
+            .cloned()
+            .collect();
+        assert_eq!(
+            model_downloads,
+            [(
+                "model",
+                pins::MODEL.sha256.to_string(),
+                Some(pins::MODEL.bytes)
+            )]
+        );
+        // The model request itself: the float16 URL, into the staging tree under the float16
+        // file name, at the pinned size and digest.
+        let model_requests: Vec<_> = io
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|request| {
+                request.destination.file_name() == Some(pins::MODEL.filename.as_ref())
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            model_requests,
+            [DownloadRequest {
+                url: pins::MODEL.url.to_string(),
+                destination: paths.partial_dir().join(pins::MODEL.filename),
+                size: Some(pins::MODEL.bytes),
+                sha256: pins::MODEL.sha256.to_string(),
+            }]
+        );
+        assert!(
+            !io.requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .any(|request| request.url == pins::LEGACY_FP32_MODEL.url
+                    || request.sha256 == pins::LEGACY_FP32_MODEL.sha256),
+            "nothing requests the float32 model"
+        );
+        assert_eq!(
+            fs::metadata(paths.final_dir().join(pins::MODEL.filename))
+                .expect("float16 model")
+                .len(),
+            pins::MODEL.bytes
+        );
+        assert!(!paths
+            .final_dir()
+            .join(pins::LEGACY_FP32_MODEL.filename)
+            .exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -639,7 +761,7 @@ mod tests {
             (InstallPhase::DownloadingUv, 20e6),
             (InstallPhase::InstallingPython, 40e6),
             (InstallPhase::InstallingPackages, 1.2e9),
-            (InstallPhase::DownloadingModel, 1.13e9),
+            (InstallPhase::DownloadingModel, 0.19e9),
             (InstallPhase::Verifying, 10e6),
         ];
         if event.phase == InstallPhase::Done {
@@ -1081,6 +1203,157 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Turns the installed engine at `engine` into one an earlier ChemDraft left: the float32
+    /// model (a sparse stand-in at its real size) and a receipt that records it.
+    fn hold_float32_model(engine: &Path, platform: &dyn EnginePlatform) {
+        fs::remove_file(engine.join(pins::MODEL.filename)).expect("float16 model");
+        let float32 = &pins::LEGACY_FP32_MODEL;
+        File::create(engine.join(float32.filename))
+            .and_then(|model| crate::ocsr_engine::set_sparse_len(&model, float32.bytes))
+            .expect("float32 model");
+        let installed = read_current_receipt(&engine.join(RECEIPT_FILE)).expect("receipt");
+        let receipt = InstallReceipt {
+            installed_at: installed.installed_at,
+            ..InstallReceipt::recording(platform, installed.disk_bytes, float32)
+        };
+        write_receipt(&engine.join(RECEIPT_FILE), &receipt).expect("float32 receipt");
+    }
+
+    /// Every file named `name` anywhere under `root`.
+    fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).expect("list") {
+                let entry = entry.expect("entry");
+                let kind = entry.file_type().expect("file type");
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if entry.file_name() == name {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn an_engine_holding_the_float32_model_stays_healthy_and_restorable() {
+        let root = temp_root("float32-engine");
+        let paths = test_paths(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        run_install(&paths, &FakeIo::new(None)).expect("install");
+        hold_float32_model(&paths.final_dir(), &platform);
+        assert_eq!(
+            installed_model(&paths.final_dir()),
+            Some(&pins::LEGACY_FP32_MODEL)
+        );
+        assert!(verify_layout(&paths.final_dir(), &platform).is_ok());
+        assert!(is_healthy(&paths.final_dir(), &platform));
+        assert!(is_restorable(&paths.final_dir(), &platform));
+
+        // Set aside by an interrupted reinstall, it is a whole engine and is renamed back.
+        fs::rename(paths.final_dir(), paths.previous_dir()).expect("set aside");
+        assert!(is_restorable(&paths.previous_dir(), &platform));
+        assert!(remove_stale_staging(
+            &paths,
+            &platform,
+            &FakeIo::new(None),
+            &AtomicBool::new(false)
+        )
+        .is_empty());
+        assert!(is_healthy(&paths.final_dir(), &platform));
+        assert_eq!(
+            installed_model(&paths.final_dir()),
+            Some(&pins::LEGACY_FP32_MODEL)
+        );
+        assert_no_staging(&paths);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_set_aside_float16_engine_is_restorable() {
+        let root = temp_root("float16-restorable");
+        let paths = test_paths(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        run_install(&paths, &FakeIo::new(None)).expect("install");
+        fs::rename(paths.final_dir(), paths.previous_dir()).expect("set aside");
+        assert!(is_restorable(&paths.previous_dir(), &platform));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_receipt_whose_model_file_is_not_on_disk_is_neither_healthy_nor_restorable() {
+        let root = temp_root("model-mismatch");
+        let paths = test_paths(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        run_install(&paths, &FakeIo::new(None)).expect("install");
+        let engine = paths.final_dir();
+        // The receipt names the float16 model, but only the float32 file is there.
+        fs::remove_file(engine.join(pins::MODEL.filename)).expect("float16 model");
+        File::create(engine.join(pins::LEGACY_FP32_MODEL.filename))
+            .and_then(|model| {
+                crate::ocsr_engine::set_sparse_len(&model, pins::LEGACY_FP32_MODEL.bytes)
+            })
+            .expect("float32 model");
+        assert_eq!(installed_model(&engine), Some(&pins::MODEL));
+        assert!(verify_layout(&engine, &platform).is_err());
+        assert!(!is_healthy(&engine, &platform));
+        assert!(!is_restorable(&engine, &platform));
+
+        // The float16 file at the float32 model's size is not the float16 model either.
+        File::create(engine.join(pins::MODEL.filename))
+            .and_then(|model| {
+                crate::ocsr_engine::set_sparse_len(&model, pins::LEGACY_FP32_MODEL.bytes)
+            })
+            .expect("wrong-size float16 model");
+        assert_eq!(
+            verify_layout(&engine, &platform)
+                .expect_err("wrong size")
+                .code,
+            InstallErrorCode::ChecksumMismatch
+        );
+        assert!(!is_restorable(&engine, &platform));
+
+        // A receipt mixing the two models names neither, whatever is on disk.
+        let mut mixed = read_current_receipt(&engine.join(RECEIPT_FILE)).expect("receipt");
+        mixed.model_bytes = pins::LEGACY_FP32_MODEL.bytes;
+        write_receipt(&engine.join(RECEIPT_FILE), &mixed).expect("mixed receipt");
+        assert_eq!(installed_model(&engine), None);
+        assert!(verify_layout(&engine, &platform).is_err());
+        assert!(!is_healthy(&engine, &platform));
+        assert!(!is_restorable(&engine, &platform));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reinstalling_over_a_float32_engine_downloads_the_float16_model_and_leaves_no_float32_file() {
+        let root = temp_root("float32-reinstall");
+        let paths = test_paths(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        run_install(&paths, &FakeIo::new(None)).expect("first install");
+        hold_float32_model(&paths.final_dir(), &platform);
+
+        let io = FakeIo::new(None);
+        let receipt = run_install(&paths, &io).expect("reinstall");
+        assert_eq!(receipt.model_artifact(), Some(&pins::MODEL));
+        assert!(io.downloads.lock().expect("downloads").contains(&(
+            "model",
+            pins::MODEL.sha256.to_string(),
+            Some(pins::MODEL.bytes)
+        )));
+        assert!(is_healthy(&paths.final_dir(), &platform));
+        assert_eq!(installed_model(&paths.final_dir()), Some(&pins::MODEL));
+        assert_eq!(
+            files_named(&root, pins::LEGACY_FP32_MODEL.filename),
+            Vec::<PathBuf>::new(),
+            "the float32 model was left behind"
+        );
+        assert_no_staging(&paths);
+        assert_no_discards(&paths);
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn assert_no_discards(paths: &InstallPaths) {
         assert_eq!(
             discard_dirs(&paths.app_data),
@@ -1200,8 +1473,8 @@ mod tests {
             fs::create_dir_all(file.parent().expect("parent")).expect("dir");
             fs::write(file, b"x").expect("file");
         }
-        File::create(fresh.join(pins::MODEL_FILENAME))
-            .and_then(|model| crate::ocsr_engine::set_sparse_len(&model, pins::MODEL_BYTES))
+        File::create(fresh.join(pins::MODEL.filename))
+            .and_then(|model| crate::ocsr_engine::set_sparse_len(&model, pins::MODEL.bytes))
             .expect("model");
         assert!(verify_layout(&paths.final_dir(), &platform).is_ok());
         assert!(!is_healthy(&paths.final_dir(), &platform));
@@ -1467,7 +1740,7 @@ mod tests {
             io.download(
                 Download {
                     url,
-                    sha256: pins::MODEL_SHA256,
+                    sha256: pins::MODEL.sha256,
                     size: None,
                     phase: InstallPhase::DownloadingModel,
                 },
@@ -1574,7 +1847,7 @@ mod tests {
             .download(
                 Download {
                     url: "http://127.0.0.1:9/never",
-                    sha256: pins::MODEL_SHA256,
+                    sha256: pins::MODEL.sha256,
                     size: None,
                     phase: InstallPhase::DownloadingModel,
                 },

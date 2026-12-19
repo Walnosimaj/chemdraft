@@ -166,7 +166,8 @@ pub struct OcsrEngineState {
     /// value later means the user cancelled that recognition (see `cancel_recognition`).
     recognition_cancels: Arc<AtomicU64>,
     /// Set when the in-place receipt upgrade (`upgrade.rs`) refused the installed engine, so status
-    /// reports it without checking again: the check hashes a 1.1 GB model. Holds the plain text
+    /// reports it without checking again: the check hashes the model (about 190 MB, or 1.1 GB for
+    /// an engine that holds the float32 model). Holds the plain text
     /// the user sees. Cleared by an install or uninstall.
     upgrade_refused: Arc<Mutex<Option<String>>>,
 }
@@ -477,6 +478,7 @@ pub async fn ocsr_recognize_image<R: Runtime>(
     let request_gate = state.request_gate.clone();
     let manager = state.process.clone();
     let cancels = state.recognition_cancels.clone();
+    let installing = state.installing.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(_request) = enter_request(&request_gate) else {
             return failed(
@@ -502,11 +504,8 @@ pub async fn ocsr_recognize_image<R: Runtime>(
             Err(message) => return failed(RecognitionErrorCode::EngineCrashed, message),
         };
         let root = install_paths.final_dir();
-        let launch = LaunchPaths::for_engine(
-            platform.venv_python(&root),
-            sidecar,
-            root.join(pins::MODEL_FILENAME),
-        );
+        let select_launch =
+            || select_engine_launch(&root, platform.as_ref(), &sidecar, &installing);
         let throttle = Mutex::new(progress::RecognitionThrottle::new(progress::EMIT_INTERVAL));
         let report = |event: RecognitionProgress| {
             if let Some(channel) = &on_progress {
@@ -518,7 +517,7 @@ pub async fn ocsr_recognize_image<R: Runtime>(
         run_recognition(
             &manager,
             platform.as_ref(),
-            &launch,
+            &select_launch,
             temp.path(),
             &cancels,
             cancels_at_start,
@@ -550,12 +549,72 @@ fn cancel_recognition(cancels: &AtomicU64, kill: &KillSwitch) {
     crate::local_engine::process::cancel_request(cancels, kill);
 }
 
+/// How the sidecar is started, and the accepted model its `paths.model` file is.
+struct EngineLaunch {
+    paths: LaunchPaths,
+    model: &'static pins::ModelArtifact,
+}
+
+/// How the sidecar is started for the engine at `root`, which holds `model`.
+fn engine_launch(
+    root: &Path,
+    platform: &dyn EnginePlatform,
+    sidecar: PathBuf,
+    model: &'static pins::ModelArtifact,
+) -> EngineLaunch {
+    EngineLaunch {
+        paths: LaunchPaths::for_engine(
+            platform.venv_python(root),
+            sidecar,
+            root.join(model.filename),
+        )
+        .with_model_sha256(model.sha256),
+        model,
+    }
+}
+
+/// The launch for the engine installed at `root` as it is now, read by `run_recognition` under the
+/// process manager's lock, right before a sidecar may be started. A recognition that passed the
+/// status check just before an install began must not start a sidecar on a half-replaced engine:
+/// once an install has set `installing` this answers `notInstalled`, and an install that sets it
+/// later stops the sidecar (`stop_sidecar_blocking`, which waits for this lock) before it touches
+/// any file. The model is the one the receipt names now, as its static pin (the file name never
+/// comes from the receipt), and its files are checked again.
+fn select_engine_launch(
+    root: &Path,
+    platform: &dyn EnginePlatform,
+    sidecar: &Path,
+    installing: &AtomicBool,
+) -> Result<EngineLaunch, Box<RecognitionResponse>> {
+    if installing.load(Ordering::SeqCst) {
+        return Err(Box::new(RecognitionResponse::NotInstalled));
+    }
+    let Some(model) = install::installed_model(root) else {
+        return Err(Box::new(failed(
+            RecognitionErrorCode::EngineCrashed,
+            "The MolScribe installation is unavailable.",
+        )));
+    };
+    if let Err(error) = install::verify_layout_for(root, platform, model) {
+        return Err(Box::new(failed(
+            RecognitionErrorCode::EngineCrashed,
+            error.message,
+        )));
+    }
+    Ok(engine_launch(root, platform, sidecar.to_path_buf(), model))
+}
+
 /// One recognition on the blocking pool, after the request gate: the part of
 /// `ocsr_recognize_image` that tests drive with a fake sidecar.
+///
+/// `select_launch` is called once the manager's lock is held (see `select_engine_launch`); an
+/// error it returns is the answer. A warm sidecar that loaded a different model than the one
+/// selected is stopped and a new one started (`ProcessManager` matches
+/// `LaunchPaths::loaded_artifact`), so the hash in the answer is always the model that answered.
 fn run_recognition(
     manager: &Mutex<ProcessManager>,
     platform: &dyn EnginePlatform,
-    launch: &LaunchPaths,
+    select_launch: &dyn Fn() -> Result<EngineLaunch, Box<RecognitionResponse>>,
     image: &Path,
     cancels: &AtomicU64,
     cancels_at_start: u64,
@@ -566,14 +625,34 @@ fn run_recognition(
         return RecognitionResponse::Cancelled;
     }
     let mut process = lock_ignoring_poison(manager);
-    match process.recognize_with(
+    let launch = match select_launch() {
+        Ok(launch) => launch,
+        Err(response) => return *response,
+    };
+    let result = match process.recognize_reporting_loaded(
         platform,
-        launch,
+        &launch.paths,
         image,
         process::REQUEST_TIMEOUT,
         report,
         &cancelled,
     ) {
+        // The manager reports what the answering process loaded, taken when it answered (a stop
+        // racing the answer clears the manager's own record but not this); an answer is labelled
+        // only with that.
+        Ok((payload, answered_by)) => {
+            if !answered_by_launch(answered_by.as_deref(), &launch.paths) {
+                process.stop();
+                return failed(
+                    RecognitionErrorCode::EngineCrashed,
+                    "The MolScribe engine that answered was not started from the installed model.",
+                );
+            }
+            Ok(payload)
+        }
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(payload) => RecognitionResponse::Recognized {
             smiles: payload.smiles,
             molfile: payload.molfile,
@@ -585,7 +664,7 @@ fn run_recognition(
             engine: RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
-                model_sha256: pins::MODEL_SHA256,
+                model_sha256: launch.model.sha256,
             },
         },
         Err(ProcessError::InvalidImage(message)) => {
@@ -603,6 +682,12 @@ fn run_recognition(
                  engine is being reinstalled or removed.",
         ),
     }
+}
+
+/// Whether a process that reported `answered_by` (its `LaunchPaths::loaded_artifact`, as recorded
+/// when it answered) was started from the launch `paths` selected.
+fn answered_by_launch(answered_by: Option<&str>, paths: &LaunchPaths) -> bool {
+    answered_by == Some(paths.loaded_artifact().as_str())
 }
 
 fn status_impl<R: Runtime>(app: &tauri::AppHandle<R>, state: &OcsrEngineState) -> OcsrEngineStatus {
@@ -700,10 +785,13 @@ fn engine_status_at(
             return broken_status(free, error.plain_message());
         }
     };
-    if !receipt.matches_pins(platform) {
-        return broken_status(free, upgrade::ENGINE_NEEDS_UPDATE);
-    }
-    if let Err(error) = install::verify_layout(root, platform) {
+    // The model is matched as a whole to one accepted artifact; its file name and size come from
+    // that artifact, never from the receipt.
+    let model = match receipt.model_artifact() {
+        Some(model) if receipt.matches_pins(platform) => model,
+        _ => return broken_status(free, upgrade::ENGINE_NEEDS_UPDATE),
+    };
+    if let Err(error) = install::verify_layout_for(root, platform, model) {
         return broken_status(free, error.message);
     }
     OcsrEngineStatus {
@@ -712,7 +800,7 @@ fn engine_status_at(
             uv_version: receipt.uv_version,
             python_version: receipt.python_version,
             molscribe_commit: receipt.molscribe_commit,
-            model_sha256: receipt.model_sha256,
+            model_sha256: model.sha256.to_string(),
             installed_at: receipt.installed_at,
             disk_bytes: receipt.disk_bytes,
         }),
@@ -1001,7 +1089,8 @@ impl Drop for TempImage {
 
 /// Sizes a test stand-in for a large download without writing it. `set_len` is sparse on APFS and
 /// ext4 but allocates every byte on NTFS unless the file is flagged sparse first, and the tests that
-/// stand in for the 1.1 GB model would otherwise fill a Windows disk between them.
+/// stand in for the model (about 190 MB, or 1.1 GB for the float32 one) would otherwise fill a
+/// Windows disk between them.
 #[cfg(test)]
 pub(crate) fn set_sparse_len(file: &fs::File, len: u64) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1133,8 +1222,8 @@ mod tests {
         // sparse file gives without writing a gigabyte.
         fs::File::options()
             .write(true)
-            .open(engine.join(pins::MODEL_FILENAME))
-            .and_then(|model| super::set_sparse_len(&model, pins::MODEL_BYTES))
+            .open(engine.join(pins::LEGACY_FP32_MODEL.filename))
+            .and_then(|model| super::set_sparse_len(&model, pins::LEGACY_FP32_MODEL.bytes))
             .expect("pinned-size model");
 
         for _ in 0..3 {
@@ -1146,6 +1235,14 @@ mod tests {
                     .as_ref()
                     .map(|engine| engine.installed_at.as_str()),
                 Some("2026-09-24T21:32:08.676809+00:00")
+            );
+            // The upgraded receipt records the float32 model the engine holds.
+            assert_eq!(
+                status
+                    .installed
+                    .as_ref()
+                    .map(|engine| engine.model_sha256.as_str()),
+                Some(pins::LEGACY_FP32_MODEL.sha256)
             );
         }
         assert_eq!(starts.load(Ordering::SeqCst), 1, "the check ran once");
@@ -1162,7 +1259,7 @@ mod tests {
         let root = upgrade::tests::temp_root("status-refused");
         let engine = upgrade::tests::fake_legacy_engine(&root);
         fs::write(
-            engine.join(pins::MODEL_FILENAME),
+            engine.join(pins::LEGACY_FP32_MODEL.filename),
             b"x".repeat(upgrade::tests::FAKE_MODEL.len()),
         )
         .expect("tampered model");
@@ -1187,6 +1284,107 @@ mod tests {
             receipt::read_receipt(&engine.join(install::RECEIPT_FILE)),
             Ok(ReceiptRead::Legacy(_))
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Status for an engine laid out by `fake_legacy_engine` (uv and Python present) whose current
+    /// receipt is `receipt`, with `files` as (name, size) sparse model files.
+    fn status_of_engine(
+        engine: &Path,
+        receipt: &receipt::InstallReceipt,
+        files: &[(&str, u64)],
+    ) -> OcsrEngineStatus {
+        for artifact in pins::ACCEPTED_MODELS {
+            let _ = fs::remove_file(engine.join(artifact.filename));
+        }
+        for (name, len) in files {
+            fs::File::create(engine.join(name))
+                .and_then(|model| super::set_sparse_len(&model, *len))
+                .expect("model file");
+        }
+        receipt::write_receipt(&engine.join(install::RECEIPT_FILE), receipt).expect("receipt");
+        engine_status_at(
+            engine,
+            &MacPlatform::new(MacArchitecture::Aarch64),
+            0,
+            &OcsrEngineState::default(),
+            |_| panic!("not a legacy receipt"),
+        )
+    }
+
+    #[test]
+    fn an_engine_holding_either_accepted_model_is_installed_and_launches_with_that_file() {
+        let root = upgrade::tests::temp_root("status-models");
+        let engine = upgrade::tests::fake_legacy_engine(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        for artifact in pins::ACCEPTED_MODELS {
+            let receipt = receipt::InstallReceipt::recording(&platform, 1, artifact);
+            let status =
+                status_of_engine(&engine, &receipt, &[(artifact.filename, artifact.bytes)]);
+            assert_eq!(status.state, EngineState::Installed, "{:?}", status.detail);
+            assert_eq!(
+                status
+                    .installed
+                    .as_ref()
+                    .map(|engine| engine.model_sha256.as_str()),
+                Some(artifact.sha256)
+            );
+            let model = install::installed_model(&engine).expect("named model");
+            assert_eq!(model, artifact);
+            let launch = engine_launch(&engine, &platform, "sidecar.py".into(), model);
+            assert_eq!(launch.paths.model, engine.join(artifact.filename));
+            assert_eq!(launch.model, artifact);
+        }
+        // The float32 engine an earlier ChemDraft installed launches with the float32 file.
+        let receipt = receipt::InstallReceipt::recording(&platform, 1, &pins::LEGACY_FP32_MODEL);
+        let status = status_of_engine(
+            &engine,
+            &receipt,
+            &[(
+                pins::LEGACY_FP32_MODEL.filename,
+                pins::LEGACY_FP32_MODEL.bytes,
+            )],
+        );
+        assert_eq!(status.state, EngineState::Installed);
+        let model = install::installed_model(&engine).expect("float32 model");
+        assert_eq!(
+            engine_launch(&engine, &platform, "sidecar.py".into(), model)
+                .paths
+                .model,
+            engine.join("swin_base_char_aux_1m.pth")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_receipt_naming_a_model_that_is_not_on_disk_or_no_accepted_model_is_broken() {
+        let root = upgrade::tests::temp_root("status-model-mismatch");
+        let engine = upgrade::tests::fake_legacy_engine(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        let float32 = &pins::LEGACY_FP32_MODEL;
+
+        // Names the float16 model; only the float32 file is there.
+        let receipt = receipt::InstallReceipt::pinned(&platform, 1);
+        let status = status_of_engine(&engine, &receipt, &[(float32.filename, float32.bytes)]);
+        assert_eq!(status.state, EngineState::Broken);
+        assert!(status.installed.is_none());
+
+        // Mixes the two models' fields: names neither, so the engine needs updating.
+        let mixed = receipt::InstallReceipt {
+            model_bytes: float32.bytes,
+            ..receipt::InstallReceipt::pinned(&platform, 1)
+        };
+        let status = status_of_engine(
+            &engine,
+            &mixed,
+            &[
+                (pins::MODEL.filename, pins::MODEL.bytes),
+                (float32.filename, float32.bytes),
+            ],
+        );
+        assert_eq!(status.state, EngineState::Broken);
+        assert_eq!(status.detail.as_deref(), Some(upgrade::ENGINE_NEEDS_UPDATE));
+        assert_eq!(install::installed_model(&engine), None);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1239,6 +1437,17 @@ mod tests {
         worker
     }
 
+    fn test_launch() -> EngineLaunch {
+        EngineLaunch {
+            paths: LaunchPaths::for_engine(
+                "python".into(),
+                "sidecar.py".into(),
+                "model.pth".into(),
+            ),
+            model: &pins::MODEL,
+        }
+    }
+
     /// Runs `run_recognition` on its own thread against `state`'s manager, collecting progress, and
     /// returns once the recognition holds the manager (so it is past its first cancel check).
     fn start_observed_recognition(
@@ -1253,12 +1462,10 @@ mod tests {
         let (events, received) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let events = Mutex::new(events);
-            let launch =
-                LaunchPaths::for_engine("python".into(), "sidecar.py".into(), "model.pth".into());
             run_recognition(
                 &process,
                 &MacPlatform::new(MacArchitecture::Aarch64),
-                &launch,
+                &|| Ok(test_launch()),
                 Path::new("image.png"),
                 &cancels,
                 at_start,
@@ -1316,13 +1523,11 @@ mod tests {
         let at_start = state.recognition_cancels.load(Ordering::SeqCst);
         // Nothing is running yet, so this only bumps the count the recognition compares against.
         cancel_recognition(&state.recognition_cancels, &state.sidecar_kill);
-        let launch =
-            LaunchPaths::for_engine("python".into(), "sidecar.py".into(), "model.pth".into());
         let events = Mutex::new(Vec::new());
         let response = run_recognition(
             &state.process,
             &MacPlatform::new(MacArchitecture::Aarch64),
-            &launch,
+            &|| Ok(test_launch()),
             Path::new("image.png"),
             &state.recognition_cancels,
             at_start,
@@ -1333,6 +1538,280 @@ mod tests {
             lock_ignoring_poison(&events).is_empty(),
             "no engine started"
         );
+    }
+
+    /// A sidecar stand-in that answers every request with the checkpoint it was started from, so a
+    /// test can tell which process answered.
+    struct LoadedModelProcess {
+        model: PathBuf,
+        shutdowns: Arc<AtomicU64>,
+    }
+
+    impl EngineProcess for LoadedModelProcess {
+        fn recognize(
+            &mut self,
+            _request_id: &str,
+            _image_path: &Path,
+            _timeout: Duration,
+            _progress: &dyn Fn(RecognitionProgress),
+        ) -> Result<RecognitionPayload, ProcessError> {
+            Ok(RecognitionPayload {
+                smiles: self.model.display().to_string(),
+                molfile: "mol".to_string(),
+                confidence: None,
+                atoms: Vec::new(),
+                bonds: Vec::new(),
+                agreement: protocol::RecognitionAgreement {
+                    runs: 1,
+                    agreeing: 1,
+                    invalid_runs: 0,
+                    scales_px: vec![800],
+                },
+                elapsed_ms: 1,
+            })
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Records the checkpoint of every sidecar it starts.
+    #[derive(Default)]
+    struct RecordingSpawner {
+        spawned: Mutex<Vec<PathBuf>>,
+        shutdowns: Arc<AtomicU64>,
+    }
+
+    impl ProcessSpawner for RecordingSpawner {
+        fn spawn(
+            &self,
+            _platform: &dyn EnginePlatform,
+            paths: &LaunchPaths,
+            _timeout: Duration,
+            _kill_switch: &KillSwitch,
+        ) -> Result<Box<dyn EngineProcess>, ProcessError> {
+            lock_ignoring_poison(&self.spawned).push(paths.model.clone());
+            Ok(Box::new(LoadedModelProcess {
+                model: paths.model.clone(),
+                shutdowns: self.shutdowns.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn a_warm_sidecar_is_restarted_when_a_reinstall_changes_the_model() {
+        let root = upgrade::tests::temp_root("warm-model-switch");
+        let engine = upgrade::tests::fake_legacy_engine(&root);
+        let platform = MacPlatform::new(MacArchitecture::Aarch64);
+        let float32 = &pins::LEGACY_FP32_MODEL;
+        let float16 = &pins::MODEL;
+        let spawner = Arc::new(RecordingSpawner::default());
+        let state = OcsrEngineState::with_process_manager(ProcessManager::new(spawner.clone()));
+        let recognize = || {
+            run_recognition(
+                &state.process,
+                &platform,
+                &|| {
+                    select_engine_launch(
+                        &engine,
+                        &platform,
+                        Path::new("sidecar.py"),
+                        &state.installing,
+                    )
+                },
+                Path::new("image.png"),
+                &state.recognition_cancels,
+                state.recognition_cancels.load(Ordering::SeqCst),
+                &|_| {},
+            )
+        };
+        let answered_by = |response: RecognitionResponse| match response {
+            RecognitionResponse::Recognized { smiles, engine, .. } => {
+                (PathBuf::from(smiles), engine.model_sha256)
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        };
+
+        // An engine an earlier ChemDraft installed, with the float32 model.
+        let receipt = receipt::InstallReceipt::recording(&platform, 1, float32);
+        let status = status_of_engine(&engine, &receipt, &[(float32.filename, float32.bytes)]);
+        assert_eq!(status.state, EngineState::Installed, "{:?}", status.detail);
+        let float32_path = engine.join(float32.filename);
+        assert_eq!(
+            answered_by(recognize()),
+            (float32_path.clone(), float32.sha256)
+        );
+        // The same model again: the warm sidecar answers.
+        assert_eq!(
+            answered_by(recognize()),
+            (float32_path.clone(), float32.sha256)
+        );
+        assert_eq!(
+            *lock_ignoring_poison(&spawner.spawned),
+            vec![float32_path.clone()]
+        );
+
+        // A reinstall swaps in the float16 model and its receipt while the float32 sidecar is warm
+        // (as when a recognition started it just before the install stopped the sidecar).
+        let receipt = receipt::InstallReceipt::recording(&platform, 1, float16);
+        let status = status_of_engine(&engine, &receipt, &[(float16.filename, float16.bytes)]);
+        assert_eq!(status.state, EngineState::Installed, "{:?}", status.detail);
+        let float16_path = engine.join(float16.filename);
+        assert_eq!(
+            answered_by(recognize()),
+            (float16_path.clone(), float16.sha256),
+            "the answer comes from, and names, the float16 model"
+        );
+        assert_eq!(
+            *lock_ignoring_poison(&spawner.spawned),
+            vec![float32_path, float16_path.clone()],
+            "the float32 sidecar was replaced"
+        );
+        assert_eq!(
+            spawner.shutdowns.load(Ordering::SeqCst),
+            1,
+            "the old sidecar was stopped"
+        );
+        assert_eq!(
+            lock_ignoring_poison(&state.process).loaded_artifact(),
+            Some(
+                LaunchPaths::for_engine("python".into(), "sidecar.py".into(), float16_path)
+                    .with_model_sha256(float16.sha256)
+                    .loaded_artifact()
+                    .as_str()
+            )
+        );
+
+        // Once an install is running, a recognition that passed status earlier starts nothing.
+        state.installing.store(true, Ordering::SeqCst);
+        lock_ignoring_poison(&state.process).stop();
+        assert!(matches!(recognize(), RecognitionResponse::NotInstalled));
+        state.installing.store(false, Ordering::SeqCst);
+        assert_eq!(lock_ignoring_poison(&spawner.spawned).len(), 2);
+
+        // A receipt that no longer names an installed model starts nothing either.
+        fs::remove_file(engine.join(install::RECEIPT_FILE)).expect("remove receipt");
+        assert!(matches!(
+            recognize(),
+            RecognitionResponse::Failed {
+                code: RecognitionErrorCode::EngineCrashed,
+                ..
+            }
+        ));
+        assert_eq!(lock_ignoring_poison(&spawner.spawned).len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Answers every request, but a stop (app quit, reinstall: `KillSwitch::kill_now`, which is how
+    /// `shutdown` and `stop_sidecar_blocking` reach a sidecar whose manager is busy) lands after the
+    /// answer was read and before the recognition looks at it.
+    struct StoppedAfterAnswerSpawner;
+
+    struct StoppedAfterAnswerProcess {
+        kill_switch: KillSwitch,
+        inner: LoadedModelProcess,
+    }
+
+    impl EngineProcess for StoppedAfterAnswerProcess {
+        fn recognize(
+            &mut self,
+            request_id: &str,
+            image_path: &Path,
+            timeout: Duration,
+            progress: &dyn Fn(RecognitionProgress),
+        ) -> Result<RecognitionPayload, ProcessError> {
+            let answer = self
+                .inner
+                .recognize(request_id, image_path, timeout, progress);
+            self.kill_switch.kill_now();
+            answer
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    impl ProcessSpawner for StoppedAfterAnswerSpawner {
+        fn spawn(
+            &self,
+            _platform: &dyn EnginePlatform,
+            paths: &LaunchPaths,
+            _timeout: Duration,
+            kill_switch: &KillSwitch,
+        ) -> Result<Box<dyn EngineProcess>, ProcessError> {
+            Ok(Box::new(StoppedAfterAnswerProcess {
+                kill_switch: kill_switch.clone(),
+                inner: LoadedModelProcess {
+                    model: paths.model.clone(),
+                    shutdowns: Arc::new(AtomicU64::new(0)),
+                },
+            }))
+        }
+    }
+
+    #[test]
+    fn a_good_answer_that_races_a_stop_is_returned_not_an_engine_failure() {
+        let state = OcsrEngineState::with_process_manager(ProcessManager::new(Arc::new(
+            StoppedAfterAnswerSpawner,
+        )));
+        let launch = || {
+            Ok(EngineLaunch {
+                paths: test_launch().paths.with_model_sha256(pins::MODEL.sha256),
+                model: &pins::MODEL,
+            })
+        };
+        let response = run_recognition(
+            &state.process,
+            &MacPlatform::new(MacArchitecture::Aarch64),
+            &launch,
+            Path::new("image.png"),
+            &state.recognition_cancels,
+            state.recognition_cancels.load(Ordering::SeqCst),
+            &|_| {},
+        );
+        match response {
+            RecognitionResponse::Recognized { smiles, engine, .. } => {
+                assert_eq!(smiles, "model.pth");
+                assert_eq!(engine.model_sha256, pins::MODEL.sha256);
+            }
+            other => panic!("expected the answer, got {other:?}"),
+        }
+        // The stop still took effect: the sidecar is gone and its record with it.
+        let manager = lock_ignoring_poison(&state.process);
+        assert!(manager.process.is_none());
+        assert_eq!(manager.loaded_artifact(), None);
+    }
+
+    #[test]
+    fn an_answer_is_accepted_only_from_the_model_selected() {
+        let float16 = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::MODEL.filename),
+        )
+        .with_model_sha256(pins::MODEL.sha256);
+        let float32 = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::LEGACY_FP32_MODEL.filename),
+        )
+        .with_model_sha256(pins::LEGACY_FP32_MODEL.sha256);
+        let same_path_other_hash = LaunchPaths::for_engine(
+            "python".into(),
+            "sidecar.py".into(),
+            PathBuf::from("engine").join(pins::MODEL.filename),
+        )
+        .with_model_sha256(pins::LEGACY_FP32_MODEL.sha256);
+        let float16_loaded = float16.loaded_artifact();
+        assert!(answered_by_launch(Some(&float16_loaded), &float16));
+        assert!(!answered_by_launch(Some(&float16_loaded), &float32));
+        assert!(!answered_by_launch(
+            Some(&float16_loaded),
+            &same_path_other_hash
+        ));
+        assert!(!answered_by_launch(None, &float16));
     }
 
     #[test]
@@ -1458,7 +1937,7 @@ mod tests {
             engine: RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
-                model_sha256: pins::MODEL_SHA256,
+                model_sha256: pins::MODEL.sha256,
             },
         };
         let value = serde_json::to_value(response).expect("serialize response");
@@ -1502,7 +1981,7 @@ mod tests {
                 uv_version: pins::UV_VERSION.to_string(),
                 python_version: pins::PYTHON_VERSION.to_string(),
                 molscribe_commit: pins::MOLSCRIBE_COMMIT.to_string(),
-                model_sha256: pins::MODEL_SHA256.to_string(),
+                model_sha256: pins::MODEL.sha256.to_string(),
                 installed_at: "2026-09-24T00:00:00+00:00".to_string(),
                 disk_bytes: 1,
             }),
