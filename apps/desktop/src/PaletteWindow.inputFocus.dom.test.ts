@@ -609,8 +609,9 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     try {
       await mountSettings("core.structure");
       const palette = container.querySelector<HTMLElement>(".tool-palette.floating.vertical")!;
-      expect(getComputedStyle(palette).overflowY).toBe("auto");
-      // It really scrolls, but with no visible scrollbar its own box is all background.
+      // A fixed toolbar's strip is no scroll container (#304): clipped, so its whole box is
+      // background. Model content overflowing it anyway, as `.tool-palette.floating` alone allows.
+      expect(getComputedStyle(palette).overflowY).toBe("clip");
       overflowVertically(palette);
       await act(async () => pointer(palette, "pointerdown"));
       await flush();
