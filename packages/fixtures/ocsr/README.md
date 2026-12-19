@@ -48,6 +48,7 @@ the agreement, the tier cap and the time taken.
 | `cinnamaldehyde-cho.png`, `methyl-r-mandelate-co2me.png`, `s-methoxyphenylethanol-me-ome.png` | Our own 1000 × 640 gray renderings with abbreviations drawn as text (see below) |
 | `generate_abbreviation_figures.py` | Renders those three PNGs with RDKit and checks their structures (`--check` verifies without rewriting) |
 | `abbreviation_expansion_check.py` | Model-free check of the sidecar's corrected abbreviation expansion (see below) |
+| `toluene-relabelled-macbook.json` | MolScribe's output (atom symbols and positions as image fractions, bonds, SMILES) for four of our own toluene figures with the methyl relabelled Me, Ph, OMe, Boc (456 × 408 px), recorded from the real engine on a MacBook; its y coordinates are stretched about 1.8 times |
 | `expected.json` | Expected structure per fixture and the variants to try |
 | `run-real-engine-check.mjs` | Finds an installed engine and starts the check (`pnpm test:ocsr-real`) |
 | `real_engine_check.py` | The check itself; needs Pillow and RDKit, so it runs in the engine venv |
@@ -129,12 +130,24 @@ a `*` atom that the app cannot insert; the sidecar returns a molfile of the expa
 instead (engine doc, "The expanded molfile"). Through the wrapped `_convert_graph_to_smiles`, CHO on
 (E)-cinnamaldehyde (E kept), CO2Me beside a stereocentre (hash kept), OMe, Ph, Boc, two
 abbreviations and an R group beside OMe must each return a V2000 molfile that RDKit reads as exactly
-the returned SMILES, with no `*` left for an expanded label and every drawn atom at its exact
-coordinates; drawings without a label, and an R group alone, must return upstream's molfile byte for
-byte; and a molfile that disagrees with its SMILES must make the reading invalid.
+the returned SMILES, with no `*` left for an expanded label, every drawn atom at its exact
+coordinates, and each group's first atom one drawing bond length from its label's drawn neighbour,
+towards the label; drawings without a label, and an R group alone, must return upstream's molfile
+byte for byte (they are well proportioned, so the sidecar's anisotropy correction must not apply:
+otherwise only the coordinates would change); and a molfile that disagrees with its SMILES must make
+the reading invalid.
 
-The layout cases check where an expansion's added atoms stand, measured from the molfile alone: no
-added atom within half the drawing's median bond length of another atom or bond, no added bond
+The MacBook cases rebuild the four readings in `toluene-relabelled-macbook.json` through the wrapped
+`_convert_graph_to_smiles`, with MolScribe's own image ratio. Each must give the recorded SMILES, a
+molfile that reads as it, the stretch corrected (drawn atoms keep x, y scaled by one factor), every
+bond (ring and group) 0.8-1.25 times the median with no atom on another atom or bond and no crossing
+(or the crowded warning), and the `abbreviation_expanded` warning naming the label. Toluene with a
+plain methyl on the same stretched coordinates must be corrected (coordinates only), and drawn well
+proportioned must keep MolScribe's molfile byte for byte.
+
+The layout cases check where an expansion's added atoms stand (each group's first atom included),
+measured from the molfile alone: no added atom within half the drawing's median bond length of
+another atom or bond, no added bond
 crossing another, added bonds 0.8-1.25 bond lengths. Every abbreviation in MolScribe's
 `ABBREVIATIONS` is swept over five host drawings (on a ring, at the end of a chain, close to the
 ring, in a bay between ortho groups, inside the ring). A placement that fails must carry the

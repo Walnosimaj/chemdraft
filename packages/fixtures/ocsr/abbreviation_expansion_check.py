@@ -23,9 +23,20 @@ the molfile cases are skipped).
 
 The molfile cases go through the sidecar's wrapped `_convert_graph_to_smiles`: a reading with an
 expanded abbreviation must return a V2000 molfile of the expanded molecule that RDKit reads as
-exactly the returned SMILES (stereo included), with no '*' atom left for the expanded label and
-every drawn atom on the line upstream wrote for it; a reading without one (or with only an R-group
-label) must return upstream's molfile byte for byte.
+exactly the returned SMILES (stereo included), with no '*' atom left for the expanded label, every
+drawn atom on the line upstream wrote for it, and each group's first atom one drawing bond length
+from the atom its label was bonded to, towards the label; a reading without one (or with only an
+R-group label) must return upstream's molfile unchanged unless the sidecar's anisotropy correction
+applies (these drawings are well proportioned, so it must not).
+
+The MacBook cases rebuild four real-engine readings (toluene with the methyl relabelled Me, Ph, OMe,
+Boc; `toluene-relabelled-macbook.json`), whose MolScribe coordinates are stretched about 1.8 times
+in y, through the wrapped `_convert_graph_to_smiles` with MolScribe's own image ratio: each must give
+the recorded SMILES, a molfile that reads as it, the correction applied (drawn atoms keep x, y scaled
+by one factor), every bond (ring and group) 0.8-1.25 times the median with no atom on another atom
+or bond and no crossing (or the crowded warning), and the abbreviation_expanded warning naming the
+label. Toluene with a plain methyl drawn well proportioned must keep MolScribe's molfile byte for
+byte; drawn with the MacBook's stretched coordinates it must get the correction (coordinates only).
 
 The layout cases measure, from the molfile alone, where the atoms an expansion added stand: none
 closer than half the drawing's median bond length to another atom or bond, no added bond crossing
@@ -290,9 +301,10 @@ def run_graph_cases(chemistry, report, sidecar):
 # abbreviation is expanded the returned molfile is the expanded molecule's (upstream's still holds a
 # '*' atom per label, which the app imports as an R placeholder it cannot insert). Each is
 # (name, drawing, image shape or None, expect): `expect` is "expanded" (a molfile with no '*' atom,
-# every drawn atom on the line upstream wrote for it, each group's first atom where its label was)
-# or "upstream" (the molfile byte-identical to upstream's: no abbreviation, or only an R-group
-# label, which is not expanded). Every case checks that RDKit reads the molfile as exactly the
+# every drawn atom on the line upstream wrote for it, each group's first atom one drawing bond length
+# from the label's drawn neighbour towards the label) or "upstream" (the molfile byte-identical to
+# upstream's: no abbreviation, or only an R-group label, which is not expanded; every drawing here is
+# well proportioned, so the sidecar's anisotropy correction must not apply). Every case checks that RDKit reads the molfile as exactly the
 # returned SMILES (canonical isomeric, stereo included), and `stereo` names what that SMILES must
 # hold: "E/Z", "@" or both, or None.
 def molfile_cases():
@@ -343,6 +355,32 @@ def molfile_cases():
     cases.append(("molfile: R kept beside an expanded OMe",
                   graph(atoms, ring_bonds + [(3, 6, 1), (1, 7, 1)]), None, "expanded-with-R", ()))
     return cases
+
+
+def molfile_points(molfile):
+    """[(x, y)] from a V2000 molfile's atom block."""
+    lines = molfile.splitlines()
+    return [(float(line[0:10]), float(line[10:20])) for line in lines[4:4 + int(lines[3][0:3])]]
+
+
+def first_atom_point(upstream_molfile, label, labels):
+    """Where the sidecar puts the first atom of the group replacing upstream atom `label`: one median
+    bond length (bonds between drawn atoms) from its one drawn neighbour, towards the label; on the
+    label when it has any other number of neighbours (or one that is a label too)."""
+    import math
+    import statistics
+
+    atoms, bonds = molfile_graph(upstream_molfile)
+    point = [(x, y) for _, x, y, _ in atoms]
+    labels = set(labels)
+    lengths = [math.dist(point[u], point[v]) for u, v in bonds if not {u, v} & labels]
+    bond_length = statistics.median(lengths)
+    neighbours = [v if u == label else u for u, v in bonds if label in (u, v)]
+    if len(neighbours) != 1 or neighbours[0] in labels:
+        return point[label]
+    (ax, ay), (lx, ly) = point[neighbours[0]], point[label]
+    span = math.hypot(lx - ax, ly - ay)
+    return (ax + (lx - ax) * bond_length / span, ay + (ly - ay) * bond_length / span)
 
 
 def molfile_atoms(molfile):
@@ -412,11 +450,14 @@ def run_molfile_cases(chemistry, report, sidecar):
                     drawn = [entry for index, entry in enumerate(upstream_atoms) if index not in expanded_labels]
                     if atoms[:len(drawn)] != drawn:
                         problems.append("a drawn atom moved or changed")
-                    # Each group's first atom, in the order the labels were expanded, is where its label was.
-                    firsts = [atoms[len(drawn):][k][1] for k in range(len(atoms) - len(drawn))]
+                    # Each group's first atom stands one drawing bond length from the label's drawn
+                    # neighbour, towards the label.
+                    added = [point for point in molfile_points(molfile)[len(drawn):]]
                     for index in expanded_labels:
-                        if upstream_atoms[index][1] not in firsts:
-                            problems.append("no expanded atom stands where label {} was".format(symbols[index]))
+                        want = first_atom_point(upstream_molfile, index, expanded_labels)
+                        if not any(abs(x - want[0]) <= 2e-4 and abs(y - want[1]) <= 2e-4 for x, y in added):
+                            problems.append("no expanded atom stands a bond length from label {}'s atom, at {}".format(
+                                symbols[index], want))
                     # Every one of these drawings has room: the added atoms must be placed clear.
                     layout = layout_problems(molfile, upstream_molfile, expanded_labels)
                     if layout or sidecar.LAYOUT_CROWDED_KIND in kinds:
@@ -505,22 +546,26 @@ def molfile_graph(molfile):
 
 def layout_problems(molfile, upstream_molfile, label_indices):
     """What is wrong with where the expanded molfile's added atoms stand (empty: nothing). Drawn atoms
-    are upstream's atoms other than `label_indices` (they come first, in order); each label's first
-    atom is the remaining atom on that label's coordinates; every other atom was added."""
+    are upstream's atoms other than `label_indices` (they come first, in order); a remaining atom on
+    a label's coordinates stands where the drawing put it; every other atom was added (each group's
+    first atom included: the sidecar places it a bond length from the label's drawn neighbour). The
+    bond length is the median of the bonds between drawn atoms in `molfile` (after any anisotropy
+    correction)."""
     import math
     import statistics
 
     atoms, bonds = molfile_graph(molfile)
-    up_atoms, up_bonds = molfile_graph(upstream_molfile)
+    up_atoms, _ = molfile_graph(upstream_molfile)
     labels = set(label_indices)
 
-    def up_length(bond):
-        (_, x1, y1, _), (_, x2, y2, _) = up_atoms[bond[0]], up_atoms[bond[1]]
+    drawn = len(up_atoms) - len(labels)
+
+    def length(bond):
+        (_, x1, y1, _), (_, x2, y2, _) = atoms[bond[0]], atoms[bond[1]]
         return math.hypot(x1 - x2, y1 - y2)
 
-    lengths = [up_length(bond) for bond in up_bonds if not set(bond) & labels] or [up_length(b) for b in up_bonds]
+    lengths = [length(bond) for bond in bonds if max(bond) < drawn] or [length(bond) for bond in bonds]
     bond_length = statistics.median(value for value in lengths if value > 1e-6)
-    drawn = len(up_atoms) - len(labels)
     pinned = set(range(drawn))
     for label in sorted(labels):
         for index in range(drawn, len(atoms)):
@@ -719,7 +764,8 @@ def run_forced_alternative_case(report, sidecar):
     reading is kept, its molfile still reads as the SMILES, and the crowded warning is recorded."""
     from rdkit import Chem
 
-    hexagon = [(0.0, 0.0), (1.2, 0.0), (1.8, 1.04), (1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (3.0, 1.04)]
+    # The OMe label (atom 6) is drawn beside ring atom 5, the atom "c1ccccc1*" bonds it to.
+    hexagon = [(1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (0.0, 0.0), (1.2, 0.0), (1.8, 1.04), (3.0, 1.04)]
     before = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1*"))
     conformer = Chem.Conformer(7)
     for index, (x, y) in enumerate(hexagon):
@@ -732,7 +778,7 @@ def run_forced_alternative_case(report, sidecar):
     upstream_molfile = Chem.MolToMolBlock(before)
     real = sidecar._depicted_new_atoms
     problems = []
-    # RDKit's placement replaced: first by the methyl on drawn atom 2 (1.8, 1.04), 1.2 from the O, a
+    # RDKit's placement replaced: first by the methyl on drawn atom 5 (1.8, 1.04), 1.2 from the O, a
     # bond length the checks accept, which turning it about the O can clear; then, from every seed,
     # by the methyl three bond lengths out, which no turn or mirror can shorten.
     for name, forced_seeds, methyl in (("RDKit's placement only", (None,), (1.8, 1.04)),
@@ -769,6 +815,197 @@ def run_forced_alternative_case(report, sidecar):
     return 1 if problems else 0
 
 
+# Real-engine readings from a MacBook (toluene with the methyl relabelled), in toluene-relabelled-macbook.json.
+MACBOOK_FIXTURE = os.path.join(HERE, "toluene-relabelled-macbook.json")
+MACBOOK_BOND_CODES = {"single": 1, "double": 2}
+
+
+def macbook_figures():
+    """(image shape as MolScribe sees it, {key: (label, SMILES, drawing)}) from MACBOOK_FIXTURE."""
+    import json
+
+    with open(MACBOOK_FIXTURE, encoding="utf-8") as handle:
+        fixture = json.load(handle)
+    width, height = fixture["imagePx"]
+    bonds = [(i, j, MACBOOK_BOND_CODES[kind]) for i, j, kind in fixture["bonds"]]
+    figures = {}
+    for key, figure in fixture["figures"].items():
+        figures[key] = (figure["label"], figure["smiles"], graph([tuple(atom) for atom in figure["atoms"]], bonds))
+    return (height, width, 3), figures
+
+
+def whole_layout_problems(molfile):
+    """What is wrong with the whole drawing in `molfile` (empty: nothing): every bond LAYOUT_BOND_RANGE
+    times the median bond, no atom within LAYOUT_MIN_SEPARATION of another atom or of a bond it is
+    not part of, no two bonds without a shared atom crossing."""
+    import math
+    import statistics
+
+    atoms, bonds = molfile_graph(molfile)
+    point = [(x, y) for _, x, y, _ in atoms]
+    lengths = {bond: math.dist(point[bond[0]], point[bond[1]]) for bond in bonds}
+    median = statistics.median(lengths.values())
+    near = LAYOUT_MIN_SEPARATION * median * (1 - LAYOUT_SLACK)
+    problems = []
+    for (u, v), length in lengths.items():
+        ratio = length / median
+        if not LAYOUT_BOND_RANGE[0] * (1 - LAYOUT_SLACK) <= ratio <= LAYOUT_BOND_RANGE[1] * (1 + LAYOUT_SLACK):
+            problems.append("bond {}-{} is {:.2f} bond lengths".format(u + 1, v + 1, ratio))
+    for a in range(len(point)):
+        for b in range(a + 1, len(point)):
+            if math.dist(point[a], point[b]) < near:
+                problems.append("atom {} on atom {}".format(a + 1, b + 1))
+        for u, v in bonds:
+            if a not in (u, v):
+                dx, dy = point[v][0] - point[u][0], point[v][1] - point[u][1]
+                t = max(0.0, min(1.0, ((point[a][0] - point[u][0]) * dx + (point[a][1] - point[u][1]) * dy)
+                                 / (dx * dx + dy * dy)))
+                if math.dist(point[a], (point[u][0] + t * dx, point[u][1] + t * dy)) < near:
+                    problems.append("atom {} on bond {}-{}".format(a + 1, u + 1, v + 1))
+
+    def side(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    for k, (u, v) in enumerate(bonds):
+        for p, q in bonds[k + 1:]:
+            if not {u, v} & {p, q} and side(point[u], point[v], point[p]) * side(point[u], point[v], point[q]) < 0 \
+                    and side(point[p], point[q], point[u]) * side(point[p], point[q], point[v]) < 0:
+                problems.append("bond {}-{} crosses bond {}-{}".format(u + 1, v + 1, p + 1, q + 1))
+    return problems
+
+
+def bond_ratio_range(molfile):
+    import math
+    import statistics
+
+    atoms, bonds = molfile_graph(molfile)
+    lengths = [math.dist(atoms[u][1:3], atoms[v][1:3]) for u, v in bonds]
+    median = statistics.median(lengths)
+    return min(lengths) / median, max(lengths) / median
+
+
+def y_factor(molfile, upstream_molfile, drawn):
+    """The one factor the drawn atoms' y (relative to the first) was scaled by from upstream's molfile
+    to `molfile`, with x unchanged; None when x moved or no single factor fits. `drawn` lists the
+    drawn atoms' upstream indices; in `molfile` they come first, in that order."""
+    points = molfile_points(molfile)
+    upstream = molfile_points(upstream_molfile)
+    (x0, y0), (u0, v0) = points[0], upstream[drawn[0]]
+    factors = []
+    for here, index in enumerate(drawn):
+        (x, y), (u, v) = points[here], upstream[index]
+        if abs((x - x0) - (u - u0)) > 2e-4:
+            return None
+        if abs(v - v0) > 0.5:
+            factors.append((y - y0) / (v - v0))
+    if not factors or max(factors) - min(factors) > 1e-3:
+        return None
+    return sum(factors) / len(factors)
+
+
+def run_macbook_cases(chemistry, report, sidecar):
+    """The four MacBook readings, and toluene with a plain methyl drawn stretched and well proportioned."""
+    import contextlib
+    import io
+    import math
+
+    import numpy
+    from rdkit import Chem
+
+    shape, figures = macbook_figures()
+    image = numpy.zeros(shape)
+    convert = chemistry._convert_graph_to_smiles
+    recorder = getattr(chemistry._expand_functional_group, "dropped_stereo", None) or sidecar.DroppedStereoMarks()
+
+    def converted(drawing):
+        symbols, coords, edges = drawing
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            with recorder.collect() as kinds:
+                reading = convert(coords, symbols, edges, image)
+            upstream = convert.original(coords, symbols, edges, image)
+        return reading, upstream, kinds
+
+    failures = 0
+    for key, (label, recorded, drawing) in figures.items():
+        name = "MacBook figure: toluene with the methyl relabelled {}".format(label)
+        problems = []
+        try:
+            (smiles, molfile, ok), upstream, kinds = converted(drawing)
+            if not ok or smiles != recorded:
+                problems.append("read {!r} (ok={}), recorded {}".format(smiles, ok, recorded))
+            else:
+                parsed = Chem.MolFromMolBlock(molfile)
+                if parsed is None or Chem.MolToSmiles(parsed) != Chem.CanonSmiles(recorded):
+                    problems.append("the molfile does not read as {}".format(recorded))
+                symbols = drawing[0]
+                labels = [index for index, symbol in enumerate(symbols) if symbol.startswith("[")]
+                drawn = [index for index in range(len(symbols)) if index not in labels]
+                factor = y_factor(molfile, upstream[1], drawn)
+                if factor is None or not 0.45 < factor < 0.65:
+                    problems.append("the stretch was not corrected (y factor {})".format(factor))
+                layout = whole_layout_problems(molfile)
+                if layout and sidecar.LAYOUT_CROWDED_KIND not in kinds:
+                    problems.append("uneven or crowded without the warning: " + "; ".join(layout[:4]))
+                warnings = sidecar.map_warnings({sidecar.EXPANDED_LABELS_KEY: list(kinds.labels),
+                                                 sidecar.DROPPED_STEREO_KEY: list(kinds)})
+                if not warnings or warnings[0]["code"] != "abbreviation_expanded" \
+                        or ": {}.".format(label) not in warnings[0]["message"]:
+                    problems.append("no abbreviation_expanded warning naming {}: {}".format(label, warnings))
+                low, high = bond_ratio_range(molfile)
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            problems.append("raised {!r}".format(problem))
+        failures += 1 if problems else 0
+        report("{}  {}: {}".format("FAIL" if problems else "PASS", name, "; ".join(problems) if problems else
+                                   "{}, y x {:.3f}, bonds {:.2f}-{:.2f} x median".format(smiles, factor, low, high)))
+
+    # Toluene with a plain methyl ("C", no abbreviation): on the MacBook's stretched coordinates the
+    # correction applies (coordinates only: every other molfile line is upstream's); drawn well
+    # proportioned, MolScribe's molfile is returned byte for byte.
+    symbols, coords, edges = figures["me"][2]
+    plain = ["C" if symbol == "[Me]" else symbol for symbol in symbols]
+    width_over_height = shape[1] / shape[0]
+    centre, radius = (0.70, 0.50), 0.18
+    regular = [None] * 7
+    for ring_index, k in zip((0, 2, 3, 4, 5, 6), range(6)):  # atom 0 on the left, then round the ring
+        angle = math.radians(180 - 60 * k)
+        regular[ring_index] = [(centre[0] * width_over_height + radius * math.cos(angle)) / width_over_height,
+                               centre[1] - radius * math.sin(angle)]
+    regular[1] = [(centre[0] * width_over_height - 2 * radius) / width_over_height, centre[1]]
+    for name, drawing, expect in (
+            ("toluene with a plain methyl, the MacBook's stretched coordinates (corrected, coordinates only)",
+             (plain, coords, edges), "corrected"),
+            ("toluene with a plain methyl, well proportioned (MolScribe's molfile kept)",
+             (plain, regular, edges), "upstream")):
+        problems = []
+        try:
+            (smiles, molfile, ok), upstream, kinds = converted(drawing)
+            if not ok or Chem.CanonSmiles(smiles) != "Cc1ccccc1":
+                problems.append("read {!r} (ok={})".format(smiles, ok))
+            elif Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) != "Cc1ccccc1":
+                problems.append("the molfile is not toluene")
+            if kinds.labels or list(kinds):
+                problems.append("warnings recorded: {} {}".format(list(kinds), kinds.labels))
+            if expect == "upstream" and (smiles, molfile) != tuple(upstream[:2]):
+                problems.append("not MolScribe's molfile")
+            if expect == "corrected":
+                lines, upstream_lines = molfile.splitlines(), upstream[1].splitlines()
+                if len(lines) != len(upstream_lines) or any(
+                        line[30:] != other[30:] if 4 <= k < 11 else line != other
+                        for k, (line, other) in enumerate(zip(lines, upstream_lines))):
+                    problems.append("more than the coordinates changed")
+                factor = y_factor(molfile, upstream[1], list(range(7)))
+                if factor is None or not 0.45 < factor < 0.65:
+                    problems.append("the stretch was not corrected (y factor {})".format(factor))
+                if whole_layout_problems(molfile):
+                    problems.append("uneven: " + "; ".join(whole_layout_problems(molfile)[:3]))
+        except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
+            problems.append("raised {!r}".format(problem))
+        failures += 1 if problems else 0
+        report("{}  {}{}".format("FAIL" if problems else "PASS", name, ": " + "; ".join(problems) if problems else ""))
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--molscribe-src", required=True, help="MolScribe source tree (holds molscribe/chemistry.py)")
@@ -798,6 +1035,7 @@ def main():
         failures += run_forced_alternative_case(print, molscribe_sidecar)
         failures += run_layout_sweep(chemistry, print, molscribe_sidecar)
         failures += run_condensed_refusals(chemistry, print, molscribe_sidecar)
+        failures += run_macbook_cases(chemistry, print, molscribe_sidecar)
     if failures:
         print("{} case(s) failed".format(failures))
         return 1

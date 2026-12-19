@@ -388,8 +388,16 @@ reporting none.
 **Result warnings** were also added within protocol 2 and are optional: a result may end with
 `"warnings":[{"code":"ez_dropped_at_abbreviation","message":"…"}]`, and the sidecar omits the
 field when there is nothing to say (an older sidecar never sends it, and the host reads that as no
-warnings). Today there are three codes. Two name a kind of mark the abbreviation expansion could not
-keep (see [Abbreviation expansion patch](#abbreviation-expansion-patch)): `ez_dropped_at_abbreviation`
+warnings). Today there are four codes. The first, `abbreviation_expanded`, is sent whenever the
+returned reading had at least one abbreviation expanded into atoms, and names the labels as MolScribe
+read them ("Abbreviations expanded into atoms: MeO, Boc. Check they were read correctly."; one label:
+"Abbreviation expanded into atoms: OMe. Check it was read correctly."). Labels are made plain
+(printable characters, at most 16 each), deduplicated in order, and at most six are named, the rest
+counted ("… and 3 more"). It replaces a note the review used to show: before the sidecar returned an
+expanded molfile, the host's validator saw the label's `*` atom and said "An abbreviation or superatom
+may be present; confirm that it was interpreted correctly."; with the label written out as atoms that
+note is gone, so the sidecar says it instead. It comes first in the list. Two name a kind of mark the
+abbreviation expansion could not keep (see [Abbreviation expansion patch](#abbreviation-expansion-patch)): `ez_dropped_at_abbreviation`
 for an E/Z mark on a double bond, and `atom_stereo_dropped_at_abbreviation` for a stereo mark on an
 atom (a chiral tag, or a wedge or hash that begins at the abbreviation). The third,
 `abbreviation_layout_crowded` ("Atoms added for an abbreviation could not be placed without
@@ -400,7 +408,7 @@ and its own message because the plugin host keeps one warning per code when it b
 (`mergeRecognitionWarnings` in `plugin-host`): under a shared code the second kind would vanish when
 both were dropped. The sidecar sends at most 8.
 The warnings belong to the prediction the vote returns: each size's prediction records only the
-marks dropped while it was made, so a mark dropped at a size that lost the vote, or at another size
+marks dropped (and the labels expanded) while it was made, so a mark dropped at a size that lost the vote, or at another size
 that agreed with it, never reaches the result. The host treats the field as untrusted
 (`protocol::sanitize_warnings`) and never fails a result because of it: a code must be 1 to 64
 characters of `a-z`, `0-9` and `_`, a message is made one line and cut at 500 characters, duplicates
@@ -410,7 +418,8 @@ rather than vanishing, since it may be the only sign that a mark was lost. `ocsr
 passes them on as `warnings`; the app shows each in the proposal review and on the proposed patch
 as `recognition.<code>` (`ez_dropped_at_abbreviation` as `recognition.stereo_dropped.ez`,
 `atom_stereo_dropped_at_abbreviation` as `recognition.stereo_dropped.atom`, and any other code, such
-as `abbreviation_layout_crowded`, as `recognition.<code>`), right after the size-agreement warning.
+as `abbreviation_expanded` and `abbreviation_layout_crowded`, as `recognition.<code>`), right after the
+size-agreement warning.
 
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
@@ -598,6 +607,35 @@ sidecar) with these changes, and is otherwise unchanged:
    is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
+#### Stretched coordinates (anisotropy correction)
+
+MolScribe's predicted atom positions can be stretched along one axis. On four real figures of toluene
+(456 × 408 px, the methyl relabelled Me, Ph, OMe and Boc; `packages/fixtures/ocsr/toluene-relabelled-macbook.json`)
+its y fractions came out about 1.8 times too large relative to x, so the ring's horizontal bonds were
+2.6-2.9 units and its diagonal ones 4.6-4.7 in the molfile, and every such ring looked squashed. This
+is MolScribe's own coordinate prediction: the sidecar's resizing keeps the aspect ratio, and upstream
+scales x by the image's width / height before writing the molfile.
+
+So, for every reading with bonds (with or without abbreviations), the wrapper around
+`_convert_graph_to_smiles` (`coordinate_correction`, `anisotropy_scale`) measures the drawing as
+upstream scales it and looks for one factor for the y coordinates that makes the bond lengths most
+even, by their coefficient of variation (standard deviation / mean). Bonds to a label (an
+abbreviation or R group, whose position is its text's centre) are not measured. The factor is
+searched in 0.4 to 2.5 (241 steps evenly spaced in log scale, then a golden-section refinement) and
+applied only when it clearly helps: the spread before is at least 0.10, the spread after is at most
+0.05 and at most half the spread before, there are at least three bonds, and the best factor is not
+at either end of the range (that would mean the lengths are uneven for some reason other than a
+stretch). On the four figures the spread falls from about 0.2 to under 0.01 (factors 0.51 to 0.59).
+
+A positive scaling of one axis keeps every atom on the same side of every bond, so it cannot change
+wedge-based tetrahedral stereo or E/Z geometry. It is still verified: the drawing is converted as
+given and corrected, and the corrected reading is used only when it is valid, reads as the same
+canonical SMILES, and its molfile reads as the same molecule (for an expanded reading, item 3 below
+already checks that); otherwise the reading as given is returned and one stderr line says why. A
+drawing that is not corrected is converted once, as before. Only the molfile's coordinates change:
+its atom and bond blocks are otherwise upstream's, and the result's `atoms` keep MolScribe's own
+fractions. The corrected positions are also the label positions the expanded molfile works from.
+
 #### The expanded molfile
 
 When the patched expansion replaced at least one abbreviation in a reading, the result's `molfile`
@@ -609,18 +647,29 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
    properties survive `CombineMols` and `RemoveAtom`, so no index arithmetic is needed; the tags are
    cleared before the expanded molecule is returned. It records the molecule before expansion (with
    the 2D conformer `_verify_chirality` built from the drawing) and the expanded one.
-2. The wrapper around `_convert_graph_to_smiles` calls upstream's function unchanged, then, if an
-   expansion was recorded during that call and the reading is valid, writes the expanded molfile:
+2. The wrapper around `_convert_graph_to_smiles` calls upstream's function unchanged (on the
+   corrected coordinates too when the anisotropy correction applies, above), then, if an expansion
+   was recorded during that call and the reading is valid, writes the expanded molfile:
    - every atom MolScribe placed keeps exactly its coordinates (the same coordinate columns upstream
-     writes), and each group's first atom takes the position of the label it replaces, so the
-     geometry around it, and any E/Z read from it, is the drawing's;
+     writes, after the anisotropy correction when it applied);
+   - each group's first atom stands one drawing bond length (the median of the bonds between drawn
+     atoms, not to a label) from the atom the label was bonded to, along the direction towards the
+     label (`_first_atom_position`). A label's position is its text's centre, which is rarely a bond
+     length out: on the MacBook figures it was 2.55 (OMe) and 2.82 (Boc) from the ring against a
+     4.6 bond, a stub. Staying on that ray keeps the first atom on the drawing's side of the bond,
+     so any E/Z read from it is the drawing's. A label bonded to anything but exactly one drawn atom
+     keeps the label's position;
    - only the group's other atoms are placed, by RDKit's 2D depiction (`Compute2DCoords` with every
-     other atom pinned through `coordMap`), after scaling the drawing so its median bond length
-     (bonds between drawn atoms, not to a label, whose position is its text's centre) is RDKit's
-     1.5; the new positions are scaled back. A pinned atom the depiction moved fails the molfile;
-   - the placed atoms are then checked (`placement_problems`), in multiples of that median bond
-     length: each added atom at least 0.5 from every other atom and from every bond it is not part
-     of; every drawn atom as far from each added bond, unless it is bonded to one of that bond's
+     other atom pinned through `coordMap`), after scaling the drawing so its median bond length is
+     RDKit's 1.5; the new positions are scaled back, so they come out at the drawing's median bond
+     length (within about 1.5%, RDKit's own layout). A pinned atom the depiction moved fails the
+     molfile. At commit 5de263d3 the group bonds on the MacBook figures were 4.6 units, long beside the
+     ring's 2.6-2.9 horizontal bonds; nothing in this placement made them long: the median they
+     were scaled to came from the stretched ring (four of six bonds were the 4.6-4.7 diagonals),
+     which the anisotropy correction now removes;
+   - the placed atoms, each group's first atom and its bond to the drawing included, are then checked
+     (`placement_problems`), in multiples of that median bond length: each added atom at least 0.5
+     from every other atom and from every bond it is not part of; every drawn atom as far from each added bond, unless it is bonded to one of that bond's
      atoms (a drawn neighbour of the label's atom always lies within one bond of a bond leaving it);
      each added bond 0.8 to 1.25 long; no added bond crossing another bond. RDKit's coordMap does not
      steer new atoms away from pinned ones, so a label drawn close to or inside the ring could put a
@@ -634,8 +683,9 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
      candidate that reads as the SMILES with the fewest problems is kept, the reading stays valid
      (its chemistry is right), and the prediction carries the `abbreviation_layout_crowded`
      warning, recorded with the dropped-stereo marks and so only for the prediction the vote
-     returns. Drawn atoms and the label's position never move: the user's drawing is not
-     rearranged to make room;
+     returns. Drawn atoms and each group's first atom never move: the user's drawing is not
+     rearranged to make room. A one-atom group (Me) has nothing to place, but its atom is still
+     checked, and the warning is given when it crowds the drawing;
    - wedges and hashes are written from the chiral tags the expansion carried; E/Z is carried by the
      2D geometry. A stereo-capable double bond with no E/Z in the SMILES is written "either", as
      RDKit does for an unlabelled one; the sidecar sets that explicitly for an E/Z label left
@@ -650,7 +700,9 @@ describes the expanded molecule, not MolScribe's pre-expansion one. How it is bu
    stderr line (`no molfile agrees with the expanded reading`) says why.
 
 A reading with nothing expanded (no abbreviation, or only R-group labels, which are not expanded:
-`RGROUP_SYMBOLS`, such as the brevetoxin fixture's `R`) returns MolScribe's molfile byte for byte. An
+`RGROUP_SYMBOLS`, such as the brevetoxin fixture's `R`) returns MolScribe's molfile, unchanged unless
+the anisotropy correction applies (then only its coordinates differ; a well-proportioned drawing's
+molfile is returned byte for byte). An
 R group beside an expanded label stays a labelled `*` in the expanded molfile, as in the SMILES.
 The bytes of an expanded molfile can differ between RDKit versions (the Kekulé pattern, the order of
 a group's atoms, where they are placed); its molecule does not.
@@ -699,10 +751,19 @@ kept), CO2Me next to the mandelate stereocentre (hash kept), a wedge with Me, th
 alkene carbon (E/Z written "either"), OMe, Ph, Boc, two abbreviations (CO2Me and a ring OMe), and an R
 group beside an expanded OMe each return a V2000 molfile that RDKit reads as exactly the returned
 SMILES, with no `*` atom left for an expanded label, every drawn atom on the line upstream wrote for it
-and each group's first atom on its label's line, and with the added atoms placed clear (no
-crowded warning); two drawings without abbreviations and an R group
-alone return upstream's molfile byte for byte; and a molfile that disagrees with its SMILES makes the
-reading invalid with one log line. Its layout cases measure the placement checks from the molfile
+and each group's first atom one drawing bond length from its label's drawn neighbour, towards the
+label, and with the added atoms placed clear (no crowded warning); two drawings without
+abbreviations and an R group alone (all well proportioned, so not corrected) return upstream's
+molfile byte for byte; and a molfile that disagrees with its SMILES makes the reading invalid with
+one log line. Its MacBook cases rebuild the four real-engine toluene readings from
+`toluene-relabelled-macbook.json` (MolScribe's fractions, symbols and pre-expansion bonds, with its
+own 456 × 408 image ratio) through the wrapped function: each must give the recorded SMILES and a
+molfile that reads as it, be corrected (drawn atoms keep x and have y scaled by one factor), have
+every bond, ring and group, 0.8-1.25 times the median with no atom on another atom or bond and no
+crossing (or carry the crowded warning; none does: all bonds are 0.99-1.01 times the median), and
+record the `abbreviation_expanded` warning naming its label. Toluene with a plain methyl drawn on the
+same stretched coordinates must be corrected with only the coordinates changed, and drawn well
+proportioned must keep MolScribe's molfile byte for byte. Its layout cases measure the placement checks from the molfile
 alone (`layout_problems`, independent of the sidecar's code): a sweep puts every abbreviation in
 MolScribe's `ABBREVIATIONS` (75 names) on five host drawings: on a benzene ring, at the end of a
 chain, drawn close to the ring (0.4 bond lengths out), in a bay between ortho groups, and inside the
@@ -713,14 +774,19 @@ inside the ring must always fall back to the warning (`SEM` is not expanded, as 
 parse its SMILES, and `Me` adds no atom). A constructed case forces RDKit's placement onto a drawn
 atom (a turned placement must be taken, with no warning) and then every placement out of reach (the
 crowded fallback, with every seed tried); and `COCH3`, `NHCOCH3`, `OCOCH3` and `N3` on a ring must
-each make the reading invalid. On 2026-12-19 all 79 cases passed with RDKit 2023.9.6, 2025.9.3
+each make the reading invalid. On 2026-12-19 all 85 cases passed with RDKit 2023.9.6, 2025.9.3
 and 2026.3.6; with `--unpatched` (which skips the molfile and layout cases), upstream's own function
 failed 53 of the other 56. `apps/desktop/src/plugins/pluginStructureRecognition.test.ts` takes molfiles the
 sidecar wrote this way (cinnamaldehyde with CHO, methyl mandelate with CO2Me) through the review and
 the desktop's accept path (real plugin host, `previewAcceptedPluginProposal`,
 `refreshPluginPatchChemistry`) and checks that they insert with chemistry equal to the SMILES, and
 that MolScribe's own molfile, with the CHO label still a `*`, is refused with the message seen in
-the app. The sidecar's `--selftest` runs the SMILES and fallback cases in the engine venv, and with
+the app; it also checks that `abbreviation_expanded` reaches the review, the proposed patch and the
+plugin host's queued proposal as `recognition.abbreviation_expanded`. The sidecar's `--selftest`
+runs the SMILES and fallback cases in the engine venv, the anisotropy search and the wrapper's
+accept/refuse decision on a stand-in benzene (a stretched ring corrected, a regular one converted
+once and returned as it is, an image ratio that already accounts for the stretch, a corrected
+reading with another SMILES refused), the first-atom rule, and the warning's wording, and with
 its fake model checks that a dropped mark reaches the result only from the size the vote returns
 (not from a losing size, nor from another agreeing one) and that the next request starts clean. The real-engine fixtures
 `cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the

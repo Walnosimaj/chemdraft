@@ -237,6 +237,64 @@ describe("preparePluginStructureRecognition", () => {
       expect(prepared.result.proposedPatch?.warnings).toEqual(prepared.result.warnings);
     });
 
+    // The sidecar expands abbreviations into atoms before it writes the molfile, so the validator no
+    // longer sees a '*' atom and its "an abbreviation or superatom may be present" note is gone; the
+    // sidecar's abbreviation_expanded warning (map_warnings in molscribe_sidecar.py) says it instead.
+    it("shows the abbreviation_expanded warning in the review, the proposed patch and the host's proposal", async () => {
+      const expanded = {
+        code: "abbreviation_expanded",
+        message: "Abbreviations expanded into atoms: MeO, Boc. Check they were read correctly."
+      };
+      const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+      const prepared = await preparePluginStructureRecognition(
+        { ...outcome, warnings: [expanded, atomStereoDropped] },
+        image,
+        createPhase4Document(),
+        validate
+      );
+      if (prepared.status !== "recognized") throw new Error("expected recognized result");
+      const shown = [
+        { code: "recognition.abbreviation_expanded", message: expanded.message },
+        { code: "recognition.stereo_dropped.atom", message: atomStereoDropped.message }
+      ];
+      expect(prepared.result.warnings).toEqual(shown);
+      expect(prepared.result.proposedPatch?.warnings).toEqual(shown);
+      const { hostReview: _hostReview, ...pluginFacing } = prepared;
+      expect(PluginRecognitionResultSchema.safeParse(pluginFacing).success).toBe(true);
+
+      const host = new PluginHost({
+        now: () => "2026-12-19T00:00:00.000Z",
+        createId: () => "fixed",
+        requestImage: async () => ({ status: "provided", image: { ...image } }),
+        recognizeStructure: async () => prepared
+      });
+      host.registerPlugin(
+        {
+          id: "org.test.recognizer",
+          name: "Recognizer",
+          version: "0.0.1",
+          apiVersion: "^0.1.6",
+          entry: "dist/plugin.js",
+          permissions: ["image.read", "ml.inference", "model.load", "native.execute", "document.proposePatch"],
+          contributes: { commands: [{ id: "plugin.recognizer.run", title: "Recognize" }] }
+        },
+        {
+          commandHandlers: {
+            "plugin.recognizer.run": async (context: PluginCommandContext) => {
+              const acquired = await context.images!.requestImage({ title: "Choose image" });
+              if (acquired.status !== "provided") throw new Error("fixture image missing");
+              const recognized = await context.recognition!.recognizeStructure(acquired.image);
+              if (recognized.status !== "recognized") throw new Error("fixture recognition missing");
+              await context.documents.proposePatch(recognized.result.proposedPatch!);
+            }
+          }
+        }
+      );
+      await host.invokeCommand("plugin.recognizer.run");
+      const [queued] = host.listProposedPatches("pending");
+      expect(queued!.proposal.warnings).toEqual(shown);
+    });
+
     it("leaves a result without engine warnings exactly as before", async () => {
       const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
       const document = createPhase4Document();
@@ -336,7 +394,8 @@ describe("preparePluginStructureRecognition", () => {
   // make_convert_graph_to_smiles) therefore returns a molfile of the expanded molecule whenever it
   // expanded one. Both molfiles below were written by the sidecar through MolScribe's own
   // _convert_graph_to_smiles (pinned commit, RDKit 2026.3.6) from the drawings in
-  // packages/fixtures/ocsr/abbreviation_expansion_check.py, the first on a 1000 x 640 image.
+  // packages/fixtures/ocsr/abbreviation_expansion_check.py, both on a 1000 x 640 image: each group's
+  // first atom one drawing bond length from the atom its label was bonded to, towards the label.
   describe("a reading with an expanded abbreviation, accepted as the desktop accepts it", { timeout: 30_000 }, () => {
     const v2000 = (atoms: string[], bonds: string[], extra: string[] = []) => [
       "", "     RDKit          2D", "",
@@ -351,9 +410,9 @@ describe("preparePluginStructureRecognition", () => {
     const cinnamaldehydeBonds = [
       "  1  2  2  0", "  1  6  1  0", "  2  3  1  0", "  3  4  2  0", "  4  5  1  0", "  4  7  1  0", "  5  6  2  0", "  7  8  2  0"
     ];
-    // The sidecar's molfile: CHO written out, its C where the label was, every drawn atom unmoved.
+    // The sidecar's molfile: CHO written out, its C a bond length towards the label, every drawn atom unmoved.
     const expandedCinnamaldehyde = v2000(
-      [...cinnamaldehydeRing, "    9.0625   -3.1000    0.0000 C", "    9.7455   -4.2830    0.0000 O"],
+      [...cinnamaldehydeRing, "    8.8660   -3.1000    0.0000 C", "    9.5491   -4.2830    0.0000 O"],
       [...cinnamaldehydeBonds, "  9 10  2  0", "  8  9  1  0"]
     );
     // What MolScribe itself returns for the same reading: the CHO label is one '*' atom.
@@ -365,8 +424,8 @@ describe("preparePluginStructureRecognition", () => {
       [
         "    3.1250   -4.0000    0.0000 C", "    3.9062   -3.1000    0.0000 C", "    5.4688   -3.1000    0.0000 C",
         "    6.2500   -4.0000    0.0000 C", "    5.4688   -4.9000    0.0000 C", "    3.9062   -4.9000    0.0000 C",
-        "    7.8125   -4.0000    0.0000 C", "    7.8125   -2.0000    0.0000 O", "    9.6875   -4.8000    0.0000 C",
-        "   10.7889   -3.9733    0.0000 O", "    9.8528   -6.1672    0.0000 O", "   11.1195   -6.7076    0.0000 C"
+        "    7.8125   -4.0000    0.0000 C", "    7.8125   -2.0000    0.0000 O", "    9.0792   -4.5404    0.0000 C",
+        "   10.1805   -3.7137    0.0000 O", "    9.2445   -5.9076    0.0000 O", "   10.5111   -6.4481    0.0000 C"
       ],
       [
         "  1  2  2  0", "  1  6  1  0", "  2  3  1  0", "  3  4  2  0", "  4  5  1  0", "  4  7  1  0", "  5  6  2  0",

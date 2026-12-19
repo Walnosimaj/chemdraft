@@ -28,18 +28,28 @@ result line for the prediction the vote returns lists it under the optional "war
 [{"code": ..., "message": ...}], one code per kind of mark (DROPPED_STEREO_WARNINGS:
 "ez_dropped_at_abbreviation", "atom_stereo_dropped_at_abbreviation"), at most MAX_RESULT_WARNINGS.
 The same field carries "abbreviation_layout_crowded" when the atoms an expansion added could not be
-placed without crowding the drawing (see the next paragraph).
+placed without crowding the drawing (see the next paragraph), and, first, "abbreviation_expanded"
+naming the labels expanded into atoms ("Abbreviations expanded into atoms: MeO, Boc. Check they were
+read correctly."; deduplicated, at most EXPANDED_WARNING_MAX_LABELS named): with the label written
+out, the app no longer sees a '*' atom and would otherwise not say an abbreviation was interpreted.
 "warnings" was added within protocol 2 and is omitted when there is nothing to say.
 
 MolScribe writes its molfile before it expands abbreviations, so each label stays a '*' atom that
 the app imports as an R placeholder it cannot insert. The sidecar also wraps
-molscribe.chemistry._convert_graph_to_smiles (make_convert_graph_to_smiles): when an abbreviation was
-expanded, the result's "molfile" is one of the expanded molecule (expanded_molfile), drawn atoms at
-their exact coordinates, checked to read as exactly the returned SMILES; if it cannot be, that
-reading counts as invalid in the vote. The added atoms are placed clear of the drawing (no atom
-closer than half a bond length, no crossing bond, bond lengths 0.8-1.25 of the drawing's median),
-trying turned and mirrored placements; when none passes, the reading is kept with the crowded
-warning. Other readings keep MolScribe's molfile unchanged.
+molscribe.chemistry._convert_graph_to_smiles (make_convert_graph_to_smiles). First, MolScribe's
+coordinates can be stretched along one axis (y about 1.8 times x on a real figure); when the bond
+lengths are clearly uneven and one y scale factor in 0.4-2.5 makes them clearly even
+(coordinate_correction: spread from at least 0.10 to at most 0.05 and half), the drawing is converted
+corrected too, and the corrected reading is used only if it reads as the same SMILES and its molfile
+as the same molecule. Then, when an abbreviation was expanded, the result's "molfile" is one of the
+expanded molecule (expanded_molfile), drawn atoms at their exact (corrected) coordinates, checked to
+read as exactly the returned SMILES; if it cannot be, that reading counts as invalid in the vote.
+Each group's first atom stands one drawing bond length from the atom its label was bonded to,
+towards the label; the other added atoms are placed clear of the drawing (no atom closer than half a
+bond length, no crossing bond, bond lengths 0.8-1.25 of the drawing's median, the first atom's bond
+included), trying turned and mirrored placements; when none passes, the reading is kept with the
+crowded warning. Other readings keep MolScribe's molfile, unchanged unless the anisotropy correction
+applies (then only its coordinates differ). The result's "atoms" keep MolScribe's own fractions.
 
 Stdout is reserved for the protocol. Before any heavy import, file descriptor 1
 is pointed at stderr, so a stray print() from MolScribe, torch or a C extension
@@ -89,6 +99,14 @@ DROPPED_STEREO_WARNINGS = {
                        "Atoms added for an abbreviation could not be placed without crowding; tidy the drawing "
                        "after inserting it."),
 }
+
+# Where a prediction dict carries the labels of the abbreviations expanded into atoms while it was
+# made (MolScribe's text for each, e.g. "MeO"); map_prediction turns them into one warning, first.
+EXPANDED_LABELS_KEY = "chemdraftExpandedLabels"
+EXPANDED_WARNING_CODE = "abbreviation_expanded"
+# At most this many labels are named (the rest are counted), each cut to EXPANDED_LABEL_CHARS.
+EXPANDED_WARNING_MAX_LABELS = 6
+EXPANDED_LABEL_CHARS = 16
 
 ALL_RUNS_INVALID_MESSAGE = (
     "The engine could not read a valid structure from this image. Try a larger or sharper image."
@@ -369,12 +387,42 @@ def map_bond(raw):
     }
 
 
+def plain_label(label):
+    """An abbreviation label as plain, short text: printable characters only, at most
+    EXPANDED_LABEL_CHARS of them ("" when nothing printable is left)."""
+    text = "".join(character for character in str(label) if character.isprintable()).strip()
+    return text if len(text) <= EXPANDED_LABEL_CHARS else text[:EXPANDED_LABEL_CHARS - 1] + "\u2026"
+
+
+def expanded_warning_message(labels):
+    """The abbreviation_expanded message naming `labels` (deduplicated in order, at most
+    EXPANDED_WARNING_MAX_LABELS named, the rest counted), or None when no label is left."""
+    named = []
+    for label in labels:
+        text = plain_label(label)
+        if text and text not in named:
+            named.append(text)
+    if not named:
+        return None
+    shown = ", ".join(named[:EXPANDED_WARNING_MAX_LABELS])
+    if len(named) > EXPANDED_WARNING_MAX_LABELS:
+        shown += " and {} more".format(len(named) - EXPANDED_WARNING_MAX_LABELS)
+    if len(named) == 1:
+        return "Abbreviation expanded into atoms: {}. Check it was read correctly.".format(shown)
+    return "Abbreviations expanded into atoms: {}. Check they were read correctly.".format(shown)
+
+
 def map_warnings(prediction):
-    """The result's "warnings": one {code, message} per kind of stereo mark dropped while this
-    prediction was made, in a fixed order, at most MAX_RESULT_WARNINGS."""
+    """The result's "warnings": first one abbreviation_expanded warning naming the labels expanded
+    while this prediction was made, then one {code, message} per kind of stereo mark dropped (and
+    the crowded layout), in a fixed order; at most MAX_RESULT_WARNINGS."""
+    warnings = []
+    expanded = expanded_warning_message(prediction.get(EXPANDED_LABELS_KEY) or ())
+    if expanded:
+        warnings.append({"code": EXPANDED_WARNING_CODE, "message": expanded})
     kinds = prediction.get(DROPPED_STEREO_KEY) or ()
-    warnings = [{"code": code, "message": message}
-                for kind, (code, message) in DROPPED_STEREO_WARNINGS.items() if kind in kinds]
+    warnings += [{"code": code, "message": message}
+                 for kind, (code, message) in DROPPED_STEREO_WARNINGS.items() if kind in kinds]
     return warnings[:MAX_RESULT_WARNINGS]
 
 
@@ -525,13 +573,25 @@ class ExpansionError(ValueError):
     """A bond to an abbreviation has an order upstream cannot expand either; the reading is invalid."""
 
 
+class CollectedMarks(list):
+    """The kinds recorded during one collect(), in order; `labels` holds the abbreviation labels
+    recorded there with record_expanded (in order, without repeats)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.labels = []
+
+
 class DroppedStereoMarks:
     """The kinds of stereo mark ("double_bond", "atom") the expansion could not carry, per prediction,
-    and LAYOUT_CROWDED_KIND when the expanded molfile's added atoms could not be placed uncrowded.
+    LAYOUT_CROWDED_KIND when the expanded molfile's added atoms could not be placed uncrowded, and
+    the labels of the abbreviations expanded into atoms (record_expanded).
 
     The patched expansion calls record(); a mark counts only inside collect(), which starts an empty
     list for one prediction and closes it when that prediction is made, so nothing recorded for one
-    image size can reach another size's (or another request's) result.
+    image size can reach another size's (or another request's) result. collect() nests: an inner
+    collection hides what is recorded in it from the outer one (the convert wrapper uses that to keep
+    only the marks of the reading it returns, then records them again outside).
     """
 
     def __init__(self):
@@ -543,12 +603,24 @@ class DroppedStereoMarks:
         if self._current is not None and kind not in self._current:
             self._current.append(kind)
 
+    def record_expanded(self, labels):
+        if self._current is not None:
+            for label in labels:
+                if label not in self._current.labels:
+                    self._current.labels.append(label)
+
+    def replay(self, marks):
+        """Record `marks` (a CollectedMarks from an inner collect()) in the current collection."""
+        for kind in marks:
+            self.record(kind)
+        self.record_expanded(getattr(marks, "labels", ()))
+
     def collect(self):
         import contextlib
 
         @contextlib.contextmanager
         def collecting():
-            marks = []
+            marks = CollectedMarks()
             previous, self._current = self._current, marks
             try:
                 yield marks
@@ -560,14 +632,18 @@ class DroppedStereoMarks:
 
 def recording_dropped_stereo(predict, dropped_stereo):
     """Wrap `predict(image)` so the marks recorded while it runs go onto the prediction it returns
-    (under DROPPED_STEREO_KEY). A prediction without dropped marks is returned unchanged."""
+    (kinds under DROPPED_STEREO_KEY, expanded labels under EXPANDED_LABELS_KEY). A prediction
+    without either is returned unchanged."""
 
     def predict_recording(image):
         with dropped_stereo.collect() as marks:
             prediction = predict(image)
-        if marks and isinstance(prediction, dict):
+        if (marks or marks.labels) and isinstance(prediction, dict):
             prediction = dict(prediction)
-            prediction[DROPPED_STEREO_KEY] = list(marks)
+            if marks:
+                prediction[DROPPED_STEREO_KEY] = list(marks)
+            if marks.labels:
+                prediction[EXPANDED_LABELS_KEY] = list(marks.labels)
         return prediction
 
     return predict_recording
@@ -635,6 +711,122 @@ PLACEMENT_ROTATION_STEP_DEGREES = 30
 PLACEMENT_SEEDS = (1, 7, 13, 29, 42, 101)
 # The warning kind recorded (with the dropped stereo marks) when no placement passes the checks.
 LAYOUT_CROWDED_KIND = "layout_crowded"
+
+
+# MolScribe's predicted coordinates can be stretched along one axis: on a 456 x 408 figure of toluene
+# its y fractions came out about 1.8 times too large relative to x (its own prediction; the sidecar's
+# resizing keeps the aspect ratio), so the ring's diagonal bonds were 4.6-4.7 units and its
+# horizontal ones 2.6-2.9. Before a reading is converted, the y coordinates are scaled by the factor
+# in ANISOTROPY_SCALE_RANGE that makes the bond lengths most even (least coefficient of variation:
+# standard deviation over mean) - only when the drawing's bonds are clearly uneven, at least
+# ANISOTROPY_MIN_SPREAD_BEFORE, and the scaling makes them clearly even, at most
+# ANISOTROPY_MAX_SPREAD_AFTER and at most half the spread before, and only when the best factor is
+# inside the range, not at its ends. Bonds to an abbreviation or R-group label are not measured (a
+# label's position is its text's centre). A positive scaling of one axis keeps every atom on the
+# same side of every bond, so it cannot change wedge-based tetrahedral stereo or E/Z geometry; the
+# corrected reading is used only when it reads as the same SMILES as the uncorrected one and its
+# molfile reads as the same molecule (make_convert_graph_to_smiles); otherwise MolScribe's own
+# reading is kept unchanged.
+ANISOTROPY_SCALE_RANGE = (0.4, 2.5)
+ANISOTROPY_GRID_STEPS = 240  # factors tried, evenly spaced in log scale, before a golden-section refinement
+ANISOTROPY_MIN_SPREAD_BEFORE = 0.10
+ANISOTROPY_MAX_SPREAD_AFTER = 0.05
+ANISOTROPY_MIN_BONDS = 3
+
+
+def bond_length_spread(points, bonds, y_scale=1.0):
+    """The coefficient of variation (population standard deviation / mean) of the lengths of `bonds`
+    [(i, j)] between `points` [(x, y)] with every y multiplied by `y_scale`; None without a length."""
+    lengths = [((points[i][0] - points[j][0]) ** 2 + ((points[i][1] - points[j][1]) * y_scale) ** 2) ** 0.5
+               for i, j in bonds]
+    if not lengths:
+        return None
+    mean = sum(lengths) / len(lengths)
+    if mean <= 1e-12:
+        return None
+    return (sum((length - mean) ** 2 for length in lengths) / len(lengths)) ** 0.5 / mean
+
+
+def anisotropy_scale(points, bonds):
+    """(y factor, spread before, spread after) when scaling y by the factor clearly evens the bond
+    lengths (see ANISOTROPY_SCALE_RANGE), else None. `points` are [(x, y)] in one unit on both axes."""
+    import math
+
+    bonds = [(i, j) for i, j in bonds if i != j]
+    if len(bonds) < ANISOTROPY_MIN_BONDS:
+        return None
+    before = bond_length_spread(points, bonds)
+    if before is None or before < ANISOTROPY_MIN_SPREAD_BEFORE:
+        return None
+    low, high = (math.log(bound) for bound in ANISOTROPY_SCALE_RANGE)
+    grid = [math.exp(low + (high - low) * k / ANISOTROPY_GRID_STEPS) for k in range(ANISOTROPY_GRID_STEPS + 1)]
+    spreads = [bond_length_spread(points, bonds, factor) for factor in grid]
+    if any(spread is None for spread in spreads):
+        return None
+    best = min(range(len(grid)), key=lambda k: spreads[k])
+    if best in (0, len(grid) - 1):
+        return None  # the most even lengths lie at or beyond the range: not a plain stretch
+    # Golden-section search between the best factor's neighbours on the grid.
+    a, b = math.log(grid[best - 1]), math.log(grid[best + 1])
+    ratio = (5 ** 0.5 - 1) / 2
+    for _ in range(40):
+        c, d = b - ratio * (b - a), a + ratio * (b - a)
+        if bond_length_spread(points, bonds, math.exp(c)) <= bond_length_spread(points, bonds, math.exp(d)):
+            b = d
+        else:
+            a = c
+    factor = math.exp((a + b) / 2)
+    after = bond_length_spread(points, bonds, factor)
+    if after > spreads[best]:
+        factor, after = grid[best], spreads[best]
+    if after > ANISOTROPY_MAX_SPREAD_AFTER or after > before / 2:
+        return None
+    return factor, before, after
+
+
+def drawn_bonds(symbols, edges, is_label):
+    """[(i, j)] for every bond in MolScribe's edge matrix (codes 1-6) between two atoms that are not
+    labels (`is_label(symbol)`)."""
+    count = len(symbols)
+    return [(i, j) for i in range(count) for j in range(i + 1, count)
+            if edges[i][j] in (1, 2, 3, 4, 5, 6) and not is_label(symbols[i]) and not is_label(symbols[j])]
+
+
+def label_predicate(label_names=()):
+    """`is_label(symbol)`: True for a symbol MolScribe's _convert_graph_to_smiles makes a '*' atom - a
+    name in `label_names` (its RGROUP_SYMBOLS and ABBREVIATIONS), brackets stripped, or anything
+    RDKit cannot read as one atom."""
+    names = frozenset(label_names)
+
+    def is_label(symbol):
+        from rdkit import Chem
+
+        symbol = str(symbol)
+        bare = symbol[1:-1] if symbol.startswith("[") and symbol.endswith("]") else symbol
+        if bare in names:
+            return True
+        try:
+            return Chem.AtomFromSmiles(symbol) is None
+        except Exception:  # noqa: BLE001 - unreadable: upstream makes it a '*' atom
+            return True
+
+    return is_label
+
+
+def coordinate_correction(coords, symbols, edges, image, is_label):
+    """(corrected coords, factor, spread before, spread after) for one conversion's input, or None when
+    the coordinates are left as they are. The spread is measured as upstream scales the coordinates
+    (x by the image's width / height when an image is given), and only y is scaled."""
+    if not isinstance(coords, (list, tuple)) or not len(coords) == len(symbols) == len(edges):
+        return None
+    shape = getattr(image, "shape", None)
+    ratio = shape[1] / shape[0] if shape is not None else 1.0
+    points = [(float(x) * ratio, float(y)) for x, y in coords]
+    found = anisotropy_scale(points, drawn_bonds(symbols, edges, is_label))
+    if found is None:
+        return None
+    factor, before, after = found
+    return [[x, y * factor] for x, y in coords], factor, before, after
 
 
 def _distance(p, q):
@@ -800,9 +992,10 @@ def _group_placements(mol, group, anchor, base, positions):
             yield placement
 
 
-def _place_new_atoms(mol, pinned, coord_map, scale, want):
+def _place_new_atoms(mol, pinned, coord_map, scale, want, checked=()):
     """(molfile, crowded) for the expanded molecule with the atoms not in `pinned` placed, or None when
-    no placement tried reads as `want`.
+    no placement tried reads as `want`. The pinned atoms in `checked` (each group's first atom, placed
+    by expanded_molfile) are checked with the placed ones.
 
     RDKit's placement comes first, then (for each group of new atoms in turn) the alternatives of
     _group_placements, then RDKit placements from PLACEMENT_SEEDS with the same alternatives. The
@@ -843,7 +1036,7 @@ def _place_new_atoms(mol, pinned, coord_map, scale, want):
         molfile = _molfile_at(mol, positions)
         if _molfile_smiles(molfile) != want:
             continue
-        problems = len(placement_problems(positions, bonds, new_atoms, bond_length))
+        problems = len(placement_problems(positions, bonds, new_atoms | set(checked), bond_length))
         if not problems:
             return molfile, False
         if fallback is None or problems < fallback[0]:
@@ -851,22 +1044,44 @@ def _place_new_atoms(mol, pinned, coord_map, scale, want):
     return None if fallback is None else (fallback[1], True)
 
 
+def _first_atom_position(before, drawn, label, labels, bond_length):
+    """Where the first atom of the group replacing label atom `label` stands: one `bond_length` from
+    the label's one drawn neighbour, towards where the label was drawn (so the side it lies on, and
+    any E/Z read from it, is the drawing's). A label bonded to anything but exactly one drawn atom
+    (`labels` are the expanded label atoms) keeps the label's position. Returns ((x, y), placed)."""
+    point = drawn.GetAtomPosition(label)
+    at = (point.x, point.y)
+    neighbours = [atom.GetIdx() for atom in before.GetAtomWithIdx(label).GetNeighbors()]
+    if len(neighbours) != 1 or neighbours[0] in labels:
+        return at, False
+    anchor = drawn.GetAtomPosition(neighbours[0])
+    dx, dy = at[0] - anchor.x, at[1] - anchor.y
+    span = (dx * dx + dy * dy) ** 0.5
+    if span <= 1e-9 or bond_length <= 0:
+        return at, False
+    return (anchor.x + dx * bond_length / span, anchor.y + dy * bond_length / span), True
+
+
 def expanded_molfile(before, expanded, smiles, on_crowded=None):
     """A V2000 molfile of the expanded molecule that describes exactly `smiles`, or MolfileError.
 
     `before` is the molecule `_convert_graph_to_smiles` wrote its own molfile from (it holds the 2D
-    conformer MolScribe built from the drawing, with a '*' atom per abbreviation); `expanded` is the
-    patched expansion's result, its atoms carrying SOURCE_ATOM_PROP / REPLACED_ATOM_PROP. Every atom
-    MolScribe placed keeps exactly its coordinates; each group's first atom takes the position of the
-    abbreviation label it replaces, so the geometry around it (and any E/Z read from it) is the
-    drawing's; only the group's other atoms are placed, by RDKit's 2D depiction with every other atom
-    pinned (coordMap), at the drawing's median bond length, then checked (placement_problems) and, if
-    they crowd the drawing, placed again (_place_new_atoms). When no placement passes, the least
-    crowded one that reads as `smiles` is used and `on_crowded()` is called. Wedges come from the chiral tags the
-    expansion carried; E/Z lives in the 2D geometry, and a double bond with no E/Z in `smiles` is
-    written as "either" (RDKit's own default for an unlabelled one; set here for a label left without
-    stereo atoms, which MolToSmiles does not write). The result is read back and refused unless
-    RDKit's canonical isomeric SMILES of it equals that of `smiles`.
+    conformer MolScribe built from the drawing, anisotropy-corrected when that applied, with a '*'
+    atom per abbreviation); `expanded` is the patched expansion's result, its atoms carrying
+    SOURCE_ATOM_PROP / REPLACED_ATOM_PROP. Every atom MolScribe placed keeps exactly its coordinates.
+    Each group's first atom stands one drawing bond length (the median of the bonds between drawn
+    atoms) from the atom the label was bonded to, towards the label (_first_atom_position): a label's
+    position is its text's centre, which is rarely a bond length out, so the first atom is not left a
+    stub or stretched, and it stays on the drawing's side of the bond (any E/Z read from it is the
+    drawing's). The group's other atoms are placed by RDKit's 2D depiction with every other atom
+    pinned (coordMap), at that same bond length, then checked with the first atom and its bond
+    (placement_problems) and, if they crowd the drawing, placed again (_place_new_atoms). When no
+    placement passes, the least crowded one that reads as `smiles` is used and `on_crowded()` is
+    called (also when a one-atom group's atom crowds the drawing). Wedges come from the chiral tags
+    the expansion carried; E/Z lives in the 2D geometry, and a double bond with no E/Z in `smiles`
+    is written as "either" (RDKit's own default for an unlabelled one; set here for a label left
+    without stereo atoms, which MolToSmiles does not write). The result is read back and refused
+    unless RDKit's canonical isomeric SMILES of it equals that of `smiles`.
     """
     import statistics
 
@@ -876,26 +1091,36 @@ def expanded_molfile(before, expanded, smiles, on_crowded=None):
         raise MolfileError("MolScribe's molecule has no 2D coordinates")
     drawn = before.GetConformer()
     mol = Chem.RWMol(expanded)
-    pinned = {}
-    replaced = set()
+    sources, firsts = {}, {}
     for atom in mol.GetAtoms():
         if atom.HasProp(SOURCE_ATOM_PROP):
-            pinned[atom.GetIdx()] = drawn.GetAtomPosition(atom.GetIntProp(SOURCE_ATOM_PROP))
+            sources[atom.GetIdx()] = atom.GetIntProp(SOURCE_ATOM_PROP)
         elif atom.HasProp(REPLACED_ATOM_PROP):
-            replaced.add(atom.GetIntProp(REPLACED_ATOM_PROP))
-            pinned[atom.GetIdx()] = drawn.GetAtomPosition(atom.GetIntProp(REPLACED_ATOM_PROP))
+            firsts[atom.GetIdx()] = atom.GetIntProp(REPLACED_ATOM_PROP)
         atom.ClearProp(SOURCE_ATOM_PROP)
         atom.ClearProp(REPLACED_ATOM_PROP)
+    replaced = set(firsts.values())
 
     # The drawing's bond length: bonds between atoms MolScribe drew, not to an abbreviation's label
-    # (a label's position is its text's centre, so those bonds read long).
+    # (a label's position is its text's centre, so those bonds read long or short).
     def length(bond):
         return (drawn.GetAtomPosition(bond.GetBeginAtomIdx()) - drawn.GetAtomPosition(bond.GetEndAtomIdx())).Length()
 
     lengths = [length(bond) for bond in before.GetBonds()
                if bond.GetBeginAtomIdx() not in replaced and bond.GetEndAtomIdx() not in replaced]
     lengths = [value for value in lengths or [length(bond) for bond in before.GetBonds()] if value > 1e-6]
-    scale = DEPICTION_BOND_LENGTH / statistics.median(lengths) if lengths else 1.0
+    bond_length = statistics.median(lengths) if lengths else DEPICTION_BOND_LENGTH
+    scale = DEPICTION_BOND_LENGTH / bond_length
+
+    positions = {}
+    for index, source in sources.items():
+        point = drawn.GetAtomPosition(source)
+        positions[index] = (point.x, point.y)
+    checked = set()  # first atoms placed a bond length out: checked with the atoms RDKit places
+    for index, label in firsts.items():
+        positions[index], placed = _first_atom_position(before, drawn, label, replaced, bond_length)
+        if placed:
+            checked.add(index)
 
     try:
         Chem.SanitizeMol(mol)
@@ -913,15 +1138,17 @@ def expanded_molfile(before, expanded, smiles, on_crowded=None):
     if any(not group.GetAtoms() for group in groups):
         mol.SetStereoGroups([group for group in groups if group.GetAtoms()])
     want = rdkit_canonical_smiles(smiles)
-    positions = {index: (point.x, point.y) for index, point in pinned.items()}
-    if len(pinned) == mol.GetNumAtoms():
+    if len(positions) == mol.GetNumAtoms():
         molfile = _molfile_at(mol, positions)
         got = _molfile_smiles(molfile)
         if want is None or got != want:
             raise MolfileError("the expanded molfile reads as {} but the SMILES is {}".format(got, want))
+        bonds = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in mol.GetBonds()]
+        if checked and placement_problems(positions, bonds, checked, bond_length) and on_crowded is not None:
+            on_crowded()
         return molfile
     coord_map = {index: Geometry.Point2D(x * scale, y * scale) for index, (x, y) in positions.items()}
-    placement = _place_new_atoms(mol, positions, coord_map, scale, want)
+    placement = _place_new_atoms(mol, positions, coord_map, scale, want, checked)
     if placement is None:
         raise MolfileError("no placement of the expanded atoms reads as the SMILES {}".format(want))
     molfile, crowded = placement
@@ -930,36 +1157,108 @@ def expanded_molfile(before, expanded, smiles, on_crowded=None):
     return molfile
 
 
-def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=None):
-    """Wrap `molscribe.chemistry._convert_graph_to_smiles` so an expanded reading returns an expanded molfile.
+def expanded_labels(before, expanded):
+    """The labels (MolScribe's text, e.g. "MeO") of the abbreviations `expanded` replaced, in the
+    order of their atoms in `before`."""
+    from rdkit import Chem
 
-    Upstream writes the molfile before expanding abbreviations, so each abbreviation stays a '*' atom
-    with an alias, which the app imports as an R placeholder that cannot be inserted. When the patched
-    expansion replaced at least one abbreviation, the molfile is rewritten by expanded_molfile; if
-    that fails, or its molecule is not the SMILES's, the reading is returned as upstream returns a
-    failed one ('<invalid>', no molfile), so the size vote uses another size, and the reason is logged.
-    A reading with nothing expanded (no abbreviation, or only R-group labels) is returned untouched.
-    When the added atoms could only be placed crowded, LAYOUT_CROWDED_KIND is recorded in
-    `dropped_stereo` (a DroppedStereoMarks), so the prediction carries that warning.
+    indices = sorted({atom.GetIntProp(REPLACED_ATOM_PROP) for atom in expanded.GetAtoms()
+                      if atom.HasProp(REPLACED_ATOM_PROP)})
+    labels = []
+    for index in indices:
+        atom = before.GetAtomWithIdx(index)
+        label = atom.GetProp("molFileAlias") if atom.HasProp("molFileAlias") else Chem.GetAtomAlias(atom)
+        if label:
+            labels.append(label)
+    return labels
+
+
+def make_convert_graph_to_smiles(original, expanded_molecules, dropped_stereo=None, label_names=()):
+    """Wrap `molscribe.chemistry._convert_graph_to_smiles`: correct stretched coordinates, and return an
+    expanded molfile for a reading with an expanded abbreviation.
+
+    Coordinates: when MolScribe's coordinates are stretched along one axis (coordinate_correction,
+    ANISOTROPY_SCALE_RANGE; bonds to labels in `label_names`, MolScribe's RGROUP_SYMBOLS and
+    ABBREVIATIONS, are not measured), the drawing is converted twice, as given and corrected, and
+    the corrected reading is returned only when it is valid, reads as the same canonical SMILES and
+    its molfile reads as the same molecule (for an expanded reading, expanded_molfile has already
+    checked that); otherwise the reading as given is returned and the reason logged. A reading whose
+    coordinates are not corrected is converted once, as before.
+
+    Molfile: upstream writes the molfile before expanding abbreviations, so each abbreviation stays a
+    '*' atom with an alias, which the app imports as an R placeholder that cannot be inserted. When
+    the patched expansion replaced at least one abbreviation, the molfile is rewritten by
+    expanded_molfile and the labels are recorded for the abbreviation_expanded warning; if that
+    fails, or its molecule is not the SMILES's, the reading is returned as upstream returns a failed
+    one ('<invalid>', no molfile), so the size vote uses another size, and the reason is logged. A
+    reading with nothing expanded (no abbreviation, or only R-group labels) keeps upstream's molfile
+    (of the corrected coordinates when the correction applied). When the added atoms could only be
+    placed crowded, LAYOUT_CROWDED_KIND is recorded in `dropped_stereo` (a DroppedStereoMarks), so the
+    prediction carries that warning. Only the marks and labels of the reading returned are recorded.
     """
+    notes = dropped_stereo if dropped_stereo is not None else DroppedStereoMarks()
+    is_label = label_predicate(label_names)
 
     def crowded():
-        if dropped_stereo is not None:
-            dropped_stereo.record(LAYOUT_CROWDED_KIND)
+        notes.record(LAYOUT_CROWDED_KIND)
 
-    def convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
-        with expanded_molecules.collect() as records:
-            result = original(coords, symbols, edges, image, debug)
+    def finish(result, records):
+        """(reading, problem): the reading with its expanded molfile, or invalid with why."""
         if not records or not result[-1]:
-            return result
+            return result, None
         before, expanded = records[-1]
         try:
             molfile = expanded_molfile(before, expanded, result[0], on_crowded=crowded)
         except MolfileError as problem:
+            return ("<invalid>", "") + tuple(result[2:-1]) + (False,), problem
+        notes.record_expanded(expanded_labels(before, expanded))
+        return (result[0], molfile) + tuple(result[2:]), None
+
+    def attempt(coords, symbols, edges, image, debug):
+        with notes.collect() as marks:
+            with expanded_molecules.collect() as records:
+                raw = original(coords, symbols, edges, image, debug)
+            finished, problem = finish(raw, records)
+        return raw, finished, problem, marks, bool(records)
+
+    def correction(coords, symbols, edges, image):
+        try:
+            return coordinate_correction(coords, symbols, edges, image, is_label)
+        except Exception as problem:  # noqa: BLE001 - an input the correction cannot read is left as is
+            log("coordinate correction skipped: {!r}".format(problem))
+            return None
+
+    def why_not(raw, finished, problem, expanded, plain_raw, plain):
+        if not raw[-1]:
+            return "the corrected drawing is not a valid reading"
+        if rdkit_canonical_smiles(raw[0]) != rdkit_canonical_smiles(plain_raw[0]):
+            return "it reads as {} instead of {}".format(raw[0], plain_raw[0])
+        if problem is not None or not finished[-1]:
+            return "no expanded molfile ({})".format(problem)
+        if not expanded:
+            got, kept = _molfile_smiles(finished[1]), _molfile_smiles(plain[1])
+            if got is None or got != kept:
+                return "its molfile reads as {} instead of {}".format(got, kept)
+        return None
+
+    def convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
+        plain_raw, plain, plain_problem, plain_marks, _ = attempt(coords, symbols, edges, image, debug)
+        chosen, problem, marks = plain, plain_problem, plain_marks
+        corrected = correction(coords, symbols, edges, image) if plain_raw[-1] else None
+        if corrected is not None:
+            points, factor, spread_before, spread_after = corrected
+            raw, finished, finished_problem, corrected_marks, expanded = attempt(points, symbols, edges, image, debug)
+            refused = why_not(raw, finished, finished_problem, expanded, plain_raw, plain)
+            if refused is None:
+                chosen, problem, marks = finished, None, corrected_marks
+            else:
+                log("coordinate correction (y x {:.3f}, bond length spread {:.3f} -> {:.3f}) not used: {}".format(
+                    factor, spread_before, spread_after, refused))
+        if problem is not None:
             log("abbreviation expansion: no molfile agrees with the expanded reading {!r} ({}); the reading "
-                "is counted as invalid".format(result[0], problem))
-            return ("<invalid>", "") + tuple(result[2:-1]) + (False,)
-        return (result[0], molfile) + tuple(result[2:])
+                "is counted as invalid".format(plain_raw[0], problem))
+        notes.replay(marks)
+        return chosen
 
     convert_graph_to_smiles.chemdraftPatched = True
     convert_graph_to_smiles.original = original
@@ -1279,8 +1578,9 @@ def install_expansion_patch(chemistry):
     if getattr(chemistry._expand_functional_group, "chemdraftPatched", False):
         return True
     expand = make_expand_functional_group(chemistry)
+    label_names = set(getattr(chemistry, "RGROUP_SYMBOLS", ())) | set(getattr(chemistry, "ABBREVIATIONS", {}))
     chemistry._convert_graph_to_smiles = make_convert_graph_to_smiles(
-        chemistry._convert_graph_to_smiles, expand.expanded_molecules, expand.dropped_stereo)
+        chemistry._convert_graph_to_smiles, expand.expanded_molecules, expand.dropped_stereo, label_names)
     chemistry._expand_functional_group = expand
     log("abbreviation expansion patch active: molscribe.chemistry._expand_functional_group replaced "
         "(bond orders read before removal; tetrahedral and E/Z stereo carried) and "
@@ -1574,7 +1874,91 @@ def _selftest_rdkit():
     assert rdkit_canonical_smiles("C(C)(C)(C)(C)C") is None  # pentavalent carbon does not parse
     assert rdkit_canonical_smiles("") is None
     _selftest_expanded_molfile()
+    _selftest_coordinate_correction()
     return True
+
+
+def _selftest_coordinate_correction():
+    """The convert wrapper's anisotropy correction, with a stand-in for upstream that writes a real
+    benzene molfile from the coordinates it is given (RDKit only)."""
+    import math
+
+    from rdkit import Chem
+
+    regular = [[0.5 + 0.1 * math.cos(math.radians(60 * k)), 0.5 + 0.1 * math.sin(math.radians(60 * k))]
+               for k in range(6)]
+    stretched = [[x, 0.5 + (y - 0.5) * 1.8] for x, y in regular]  # y 1.8 times too long, as on the MacBook
+    symbols = ["C"] * 6
+    edges = [[0] * 6 for _ in range(6)]
+    for k in range(6):
+        edges[k][(k + 1) % 6] = edges[(k + 1) % 6][k] = 4
+    calls = []
+
+    def upstream(reading_for=None):
+        def convert(coords, symbols, edges, image=None, debug=False):
+            calls.append([list(point) for point in coords])
+            mol = Chem.RWMol(Chem.MolFromSmiles("c1ccccc1"))
+            conformer = Chem.Conformer(6)
+            for index, (x, y) in enumerate(coords):
+                conformer.SetAtomPosition(index, (x * 10, -y * 10, 0.0))
+            mol.AddConformer(conformer)
+            smiles = reading_for(coords) if reading_for else "c1ccccc1"
+            return smiles, Chem.MolToMolBlock(mol), True
+        return convert
+
+    def lengths(molfile):
+        mol = Chem.MolFromMolBlock(molfile)
+        conformer = mol.GetConformer()
+        return [(conformer.GetAtomPosition(bond.GetBeginAtomIdx()) - conformer.GetAtomPosition(bond.GetEndAtomIdx())).Length()
+                for bond in mol.GetBonds()]
+
+    # The search itself: a stretched ring is evened by about 1/1.8; a regular one, a ring of two bond
+    # directions only and a drawing of fewer than three bonds are left alone.
+    ring_bonds = [(k, (k + 1) % 6) for k in range(6)]
+    factor, before, after = anisotropy_scale([tuple(point) for point in stretched], ring_bonds)
+    assert abs(factor - 1 / 1.8) < 1e-3 and before > 0.15 and after < 1e-3, (factor, before, after)
+    assert anisotropy_scale([tuple(point) for point in regular], ring_bonds) is None
+    assert anisotropy_scale([(0, 0), (1, 0), (1, 3)], [(0, 1), (1, 2)]) is None
+    square = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)]  # evened at a factor of 1/2: in range
+    assert abs(anisotropy_scale(square, [(0, 1), (1, 2), (2, 3), (3, 0)])[0] - 1 / 2) < 1e-3
+    tall = [(0.0, 0.0), (1.0, 0.0), (1.0, 4.0), (0.0, 4.0)]  # would need 1/4, below the range
+    assert anisotropy_scale(tall, [(0, 1), (1, 2), (2, 3), (3, 0)]) is None
+    # A label's bonds are not measured: an R-group label drawn far out does not trigger a correction.
+    is_label = label_predicate({"R"})
+    assert is_label("[R]") and is_label("[Boc]") and not is_label("C") and not is_label("[NH+]")
+    assert drawn_bonds(["C", "C", "[R]"], [[0, 1, 0], [1, 0, 1], [0, 1, 0]], is_label) == [(0, 1)]
+
+    # Well proportioned: converted once, upstream's molfile returned as it is.
+    plain = upstream()
+    wrapped = make_convert_graph_to_smiles(plain, ExpandedMolecules())
+    assert wrapped(regular, symbols, edges) == plain(regular, symbols, edges)
+    calls.clear()
+    wrapped(regular, symbols, edges)
+    assert calls == [regular], calls
+    # Stretched: converted as given and corrected; the corrected molfile, with even bonds, is returned.
+    calls.clear()
+    smiles, molfile, ok = wrapped(stretched, symbols, edges)
+    assert ok and smiles == "c1ccccc1" and len(calls) == 2, calls
+    spread = max(lengths(molfile)) / min(lengths(molfile))
+    assert spread < 1.01 and Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) == "c1ccccc1", lengths(molfile)
+    # With an image, the spread is measured as upstream scales it (x by width / height).
+    class Image:
+        shape = (100, 180, 3)  # 1.8 times wider than tall: x stretched to match, nothing to correct
+
+    calls.clear()
+    wrapped(stretched, symbols, edges, Image())
+    assert len(calls) == 1, calls
+    # A corrected drawing that reads as another SMILES is never used: upstream's reading is kept.
+    disagreeing = make_convert_graph_to_smiles(
+        upstream(lambda coords: "c1ccccc1" if coords == stretched else "C1CCCCC1"), ExpandedMolecules())
+    real_log = globals()["log"]
+    logged = []
+    globals()["log"] = logged.append
+    try:
+        assert disagreeing(stretched, symbols, edges) == plain(stretched, symbols, edges)
+    finally:
+        globals()["log"] = real_log
+    assert len(logged) == 1 and "not used" in logged[0], logged
 
 
 def _selftest_expanded_molfile():
@@ -1619,27 +2003,49 @@ def _selftest_expanded_molfile():
             pass
         else:
             raise AssertionError("expanded_molfile must refuse {}".format(smiles))
-    # Anisole drawn with an OMe label: the ring stays, O stands on the label, the methyl is placed
-    # one drawn bond length (about 1.2) away from it.
-    hexagon = [(0.0, 0.0), (1.2, 0.0), (1.8, 1.04), (1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (3.0, 1.04)]
+    def point(line):
+        return float(line[0:10]), float(line[10:20])
+
+    def near(p, q, tolerance=2e-3):
+        return abs(p[0] - q[0]) <= tolerance and abs(p[1] - q[1]) <= tolerance
+
+    # Anisole drawn with an OMe label beside ring atom 5 (bond length about 1.2): the ring stays, the O
+    # stands one bond length from atom 5 towards the label, the methyl one bond length from the O.
+    hexagon = [(1.2, 2.08), (0.0, 2.08), (-0.6, 1.04), (0.0, 0.0), (1.2, 0.0), (1.8, 1.04)]
     crowded = []
-    molfile = expanded_molfile(drawn("c1ccccc1*", hexagon), tagged("c1ccccc1OC", range(6), {6: 6}), "COc1ccccc1",
-                               on_crowded=lambda: crowded.append(True))
+    molfile = expanded_molfile(drawn("c1ccccc1*", hexagon + [(3.0, 1.04)]), tagged("c1ccccc1OC", range(6), {6: 6}),
+                               "COc1ccccc1", on_crowded=lambda: crowded.append(True))
     assert crowded == [], "anisole has room for its methyl"
     lines = atom_lines(molfile)
-    assert [line[:30] for line in lines[:7]] == ["{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in hexagon]
+    assert [line[:30] for line in lines[:6]] == ["{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in hexagon]
     assert lines[6][31:34].strip() == "O" and lines[7][31:34].strip() == "C", lines
-    methyl = (float(lines[7][0:10]), float(lines[7][10:20]))
-    distance = ((methyl[0] - 3.0) ** 2 + (methyl[1] - 1.04) ** 2) ** 0.5
+    assert near(point(lines[6]), (3.0, 1.04)), lines[6]
+    distance = _distance(point(lines[7]), point(lines[6]))
     assert 1.1 < distance < 1.3, distance
-    # The OMe label drawn at the ring's centre: every place for the methyl one bond from the O crosses
-    # the ring, so the least crowded molfile is returned (still anisole) and on_crowded is called once.
-    inside = hexagon[:6] + [(0.6, 1.04)]
-    molfile = expanded_molfile(drawn("c1ccccc1*", inside), tagged("c1ccccc1OC", range(6), {6: 6}), "COc1ccccc1",
-                               on_crowded=lambda: crowded.append(True))
+    # The OMe label drawn far out (3.6 from the ring, a long label's centre): the O still stands one
+    # bond length from the ring, towards the label, not on it.
+    molfile = expanded_molfile(drawn("c1ccccc1*", hexagon + [(5.4, 1.04)]), tagged("c1ccccc1OC", range(6), {6: 6}),
+                               "COc1ccccc1", on_crowded=lambda: crowded.append(True))
+    assert crowded == [] and near(point(atom_lines(molfile)[6]), (3.0, 1.04)), atom_lines(molfile)
+    # The OMe label drawn at the ring's centre: the O lands there, and every place for the methyl one
+    # bond from it crosses the ring, so the least crowded molfile is returned (still anisole) and
+    # on_crowded is called once.
+    molfile = expanded_molfile(drawn("c1ccccc1*", hexagon + [(0.6, 1.04)]), tagged("c1ccccc1OC", range(6), {6: 6}),
+                               "COc1ccccc1", on_crowded=lambda: crowded.append(True))
     assert crowded == [True] and Chem.MolToSmiles(Chem.MolFromMolBlock(molfile)) == "COc1ccccc1", crowded
-    assert [line[:30] for line in atom_lines(molfile)[:7]] == [
-        "{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in inside]
+    assert [line[:30] for line in atom_lines(molfile)[:6]] == [
+        "{:10.4f}{:10.4f}{:10.4f}".format(x, y, 0.0) for x, y in hexagon]
+    # A one-atom group (Me) is checked too. Drawn at the ring's centre, the methyl lands there, a bond
+    # length from every ring atom and about 0.87 from every ring bond: nothing within half a bond
+    # length, so no warning.
+    crowded.clear()
+    expanded_molfile(drawn("c1ccccc1*", hexagon + [(0.6, 1.04)]), tagged("c1ccccc1C", range(6), {6: 6}),
+                     "Cc1ccccc1", on_crowded=lambda: crowded.append(True))
+    assert crowded == [], crowded
+    # ... and one drawn almost on ring atom 4's bond: the methyl lands on it, and the warning is given.
+    expanded_molfile(drawn("c1ccccc1*", hexagon + [(1.5, 0.3)]), tagged("c1ccccc1C", range(6), {6: 6}),
+                     "Cc1ccccc1", on_crowded=lambda: crowded.append(True))
+    assert crowded == [True], crowded
     # The checks themselves, at bond length 1: a new atom on a drawn one, a new bond crossing a drawn
     # one, a new bond too long; a clear placement has no problems.
     square = {0: (0.0, 0.0), 1: (1.0, 0.0), 2: (0.5, -0.5), 3: (0.5, 0.5)}
@@ -1764,6 +2170,36 @@ def _selftest_dropped_stereo():
                                                          "abbreviation_layout_crowded"], warnings
     assert len(warnings) <= MAX_RESULT_WARNINGS
     assert map_warnings({}) == [] and map_warnings({DROPPED_STEREO_KEY: []}) == []
+    # Expanded labels: one abbreviation_expanded warning first, naming them plainly, without repeats,
+    # at most EXPANDED_WARNING_MAX_LABELS named.
+    warnings = map_warnings({EXPANDED_LABELS_KEY: ["MeO", "CHO", "MeO"], DROPPED_STEREO_KEY: ["atom"]})
+    assert warnings == [
+        {"code": "abbreviation_expanded",
+         "message": "Abbreviations expanded into atoms: MeO, CHO. Check they were read correctly."},
+        _selftest_warning("atom")], warnings
+    assert map_warnings({EXPANDED_LABELS_KEY: ["Boc"]}) == [
+        {"code": "abbreviation_expanded", "message": "Abbreviation expanded into atoms: Boc. Check it was read correctly."}]
+    many = expanded_warning_message(["L{}".format(k) for k in range(9)] + ["a\nvery\tlong label text here"])
+    assert many == ("Abbreviations expanded into atoms: L0, L1, L2, L3, L4, L5 and 4 more. "
+                    "Check they were read correctly."), many
+    assert plain_label("a\nvery\tlong label text here") == "averylong label\u2026"
+    assert expanded_warning_message(["", "\n"]) is None and map_warnings({EXPANDED_LABELS_KEY: [""]}) == []
+    # Labels are collected per prediction like the marks, and an inner collection is replayed outside.
+    with marks.collect() as outer:
+        with marks.collect() as inner:
+            marks.record("atom")
+            marks.record_expanded(["OMe", "OMe", "Ph"])
+        assert outer == [] and outer.labels == []
+        marks.replay(inner)
+    assert outer == ["atom"] and outer.labels == ["OMe", "Ph"], (outer, outer.labels)
+
+    def predict_expanding(image):
+        marks.record_expanded(image)
+        return {"smiles": "C"}
+
+    labelled = recording_dropped_stereo(predict_expanding, marks)
+    assert labelled(["MeO"]) == {"smiles": "C", EXPANDED_LABELS_KEY: ["MeO"]}
+    assert labelled([]) == {"smiles": "C"}
 
 
 def _selftest_progress_lines(captured):
