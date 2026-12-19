@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Opt-in real-engine OCSR accuracy check (`pnpm test:ocsr-real`). Not part of `pnpm test`: it needs
-// an installed MolScribe engine and its 1.1 GB model, which CI does not have.
+// an installed MolScribe engine and its model (194 MB as float16, or 1.1 GB for an older engine that
+// holds the float32 file), which CI does not have.
 //
 // Finds an installed engine, then runs real_engine_check.py with that engine's own venv interpreter
 // against the sidecar in this checkout. Set CHEMDRAFT_OCSR_ENGINE_DIR to an `ocsr-engine` directory
@@ -12,11 +13,11 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { modelFile } from "./engine-model.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../..");
 const sidecar = join(repoRoot, "apps/desktop/src-tauri/resources/ocsr/molscribe_sidecar.py");
-const MODEL_FILENAME = "swin_base_char_aux_1m.pth";
 const STABLE_ID = "org.chemdraft.desktop";
 
 function venvPython(engineDir) {
@@ -32,8 +33,9 @@ function appDataRoots() {
   return [process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share")];
 }
 
+/** Quick check for discovery: a venv interpreter and a model file of the right kind and size. */
 function isUsable(engineDir) {
-  return existsSync(venvPython(engineDir)) && existsSync(join(engineDir, MODEL_FILENAME));
+  return existsSync(venvPython(engineDir)) && modelFile(engineDir, { hash: false }).path !== undefined;
 }
 
 function discoverEngines() {
@@ -57,11 +59,13 @@ function discoverEngines() {
   return found.sort((a, b) => b.installedAt - a.installedAt).map((entry) => entry.engineDir);
 }
 
-let engineDir = process.env.CHEMDRAFT_OCSR_ENGINE_DIR;
+// Absolute before anything uses it: the sidecar runs with the engine as its working directory and
+// would resolve a relative checkpoint path against it again.
+let engineDir = process.env.CHEMDRAFT_OCSR_ENGINE_DIR ? resolve(process.env.CHEMDRAFT_OCSR_ENGINE_DIR) : undefined;
 if (engineDir) {
   if (!isUsable(engineDir)) {
     console.error(
-      `CHEMDRAFT_OCSR_ENGINE_DIR=${engineDir} has no venv interpreter (${venvPython(engineDir)}) or no ${MODEL_FILENAME}.`
+      `CHEMDRAFT_OCSR_ENGINE_DIR=${engineDir} has no venv interpreter (${venvPython(engineDir)}) or no usable model: ${modelFile(engineDir, { hash: false }).error ?? "unknown"}.`
     );
     process.exit(2);
   }
@@ -77,6 +81,14 @@ if (engineDir) {
   if (engines.length > 1) console.log(`found ${engines.length} engines; using the newest:\n  ${engines.join("\n  ")}`);
   engineDir = engines[0];
 }
+
+// The full check, SHA-256 included, of the one engine that will run.
+const model = modelFile(engineDir);
+if (model.error) {
+  console.error(`The model in ${engineDir} cannot be used: ${model.error}`);
+  process.exit(2);
+}
+console.log(`model    ${model.path} (verified ${model.artifact.bytes} bytes, SHA-256 ${model.artifact.sha256})`);
 
 const result = spawnSync(
   venvPython(engineDir),

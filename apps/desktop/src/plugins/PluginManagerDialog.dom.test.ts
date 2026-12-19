@@ -1106,7 +1106,7 @@ describe("PluginManagerDialog", () => {
       "Recognition engine: not installed"
     );
     expect(document.querySelector('[data-testid="molscribe-engine-install-note"]')?.textContent).toContain(
-      "Downloads about 2.5 GB and uses about 2.4 GB once installed. Needs about 2.0 GB free while installing. Free now: 8.0 GB. It runs entirely on this computer."
+      "Downloads about 1.5 GB and uses about 1.5 GB once installed. Needs about 2.0 GB free while installing. Free now: 8.0 GB. It runs entirely on this computer."
     );
     const install = document.querySelector<HTMLButtonElement>('[data-action="install-recognition-engine"]')!;
     // A full-size button, never a small text link.
@@ -2489,7 +2489,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     await reviewAndConfirmMolscribe();
     const disclosure = document.querySelector('[data-testid="plugin-package-engine-disclosure"]');
     expect(disclosure?.textContent).toContain("Also installs the local recognition engine");
-    expect(disclosure?.textContent).toContain("downloads about 2.5 GB and uses about 2.4 GB once installed");
+    expect(disclosure?.textContent).toContain("downloads about 1.5 GB and uses about 1.5 GB once installed");
     // 3,000,000,000 bytes is 3 GB, as every other size in the flow is stated (not 2.8 "GB" of 1024³).
     expect(disclosure?.textContent).toContain("Needs about 3.0 GB free while installing. Free now: 8.0 GB.");
     expect(fake.engine.install).not.toHaveBeenCalled();
@@ -2542,7 +2542,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-action="confirm-install-package"]')!.click();
     });
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 194_273_060 });
 
     await fake.fail({ code: "network", message: "Download interrupted for https://huggingface.co/…" });
 
@@ -2618,7 +2618,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     expect(document.querySelector('[data-action="cancel-recognition-engine-install"]')).not.toBeNull();
     expect(fake.engine.install).toHaveBeenCalledOnce();
 
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 500e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 100e6, bytesTotal: 194_273_060 });
     expect(stepText()).toBe("Step 4 of 5: Downloading the recognition model");
   });
 

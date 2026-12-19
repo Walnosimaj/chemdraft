@@ -40,7 +40,7 @@ export function StructureRecognitionInstallDialog({
     message: [
       `Requested by ${request.pluginName} (${request.pluginId})`,
       unsupported ? "This computer isn’t supported by the MolScribe recognition engine yet." :
-        `MolScribe recognition engine: a private Python, PyTorch and a 1.1 GB model.\n${installSpaceStatement(request.status.requiredDiskBytes, request.status.freeDiskBytes)}\nIt runs entirely on this computer. Images never leave it.\n${EXPERIMENTAL_PLUGIN_NOTICE}`,
+        `MolScribe recognition engine: a private Python, PyTorch and a 190 MB model.\n${installSpaceStatement(request.status.requiredDiskBytes, request.status.freeDiskBytes)}\nIt runs entirely on this computer. Images never leave it.\n${EXPERIMENTAL_PLUGIN_NOTICE}`,
       request.status.detail,
       request.error ? recognitionInstallErrorMessage(request.error, request.status) : undefined
     ].filter(Boolean).join("\n\n"),
@@ -105,7 +105,7 @@ export function StructureRecognitionInstallDialog({
             <p role="alert">This computer isn’t supported by the MolScribe recognition engine yet.</p>
           ) : (
             <>
-              <p>MolScribe recognition engine: a private Python, PyTorch and a 1.1 GB model.</p>
+              <p>MolScribe recognition engine: a private Python, PyTorch and a 190 MB model.</p>
               <p>
                 {installSpaceStatement(request.status.requiredDiskBytes, request.status.freeDiskBytes)}
               </p>

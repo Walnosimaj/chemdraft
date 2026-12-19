@@ -18,7 +18,7 @@ A catalog entry that needs the engine says so as data — `requiresEngine: "stru
 plugin id. For such an entry the single **Install** button does both installs:
 
 1. The package review states, before the user confirms, that the local recognition engine comes too:
-   about 2.5 GB to download, the free space it needs, and the free space now (status is re-read when
+   about 1.5 GB to download, the free space it needs, and the free space now (status is re-read when
    the review opens). It warns if space is short; it says so instead when the engine is already
    installed or the computer is unsupported.
 2. Confirming installs the plugin, then immediately starts the engine install in the plugin's row,
@@ -41,13 +41,14 @@ install ends.
 
 Every phase shows **Step N of 5**, an overall bar, the elapsed time, and for the current step either a
 byte bar ("X MB of Y MB") or, when a step reports no bytes, how long it usually takes. The overall bar
-weights steps by size: uv ≈ 20 MB, Python ≈ 40 MB, packages ≈ 1.2 GB, model 1.13 GB, verify small
+weights steps by size: uv ≈ 20 MB, Python ≈ 40 MB, packages ≈ 1.2 GB, model 0.19 GB, verify small
 (`structureRecognitionInstallProgress.ts`). The overall bar must never move backwards, which a Rust
 test checks by replaying a scripted install through the same weights. That is why the ~5.7 MB
 MolScribe source download, which runs inside the packages step, reports its progress as text only
 ("Downloaded 2.1 of 5.7 MB.") with no byte counts: the UI reads bytes in a step as that step's
-fraction, so a finished 5.7 MB download would put the bar at ~52% before the 1.2 GB package estimate
-pulled it back to ~3%.
+fraction, so a finished 5.7 MB download would put the bar at ~86% before the 1.2 GB package estimate
+pulled it back to ~4% (weights total about 1.46 GB, of which the 60 MB before the packages step is
+~4%).
 
 uv prints no byte counts when not attached to a terminal, so the two uv steps are **estimated** in Rust
 (`src/local_engine/progress.rs`): while `uv python install` runs, the growth of `python/` and the uv cache is measured
@@ -78,7 +79,9 @@ ocsr-engine/
   python-bin/, uv-state/     uv's executable links and state, kept inside the tree
   venv/                      isolated MolScribe environment
   requirements.txt           the hash-locked package set (copied from resources/ocsr/)
-  swin_base_char_aux_1m.pth  pinned model
+  swin_base_char_aux_1m.fp16.pth
+                             pinned float16 model (an engine installed before it
+                             holds swin_base_char_aux_1m.pth, the float32 one)
   install.json               receipt: schema version, every pin, install date and size
 ```
 
@@ -112,10 +115,11 @@ waits for the sweep: all three take one staging lock before touching these direc
    archive with `--no-deps --no-index --no-build-isolation`: its dependencies are the locked set, nothing
    is fetched, and the sdist builds with the venv's hash-locked setuptools rather than an unverified
    build environment. The archive is deleted afterwards.
-6. **Model.** Streamed to disk with throttled progress (about one event per MB); the byte count and
-   SHA-256 must both match the pin, and a response that runs past the pinned size is cut off.
-7. **Receipt.** The download cache, temporary directory and uv archive are removed, the layout is
-   checked, and `install.json` is written with the measured size.
+6. **Model.** The float16 model (`pins::MODEL`, about 194 MB; see [Model precision](#model-precision))
+   is streamed to disk with throttled progress (about one event per MB); the byte count and SHA-256
+   must both match the pin, and a response that runs past the pinned size is cut off.
+7. **Clean up and measure.** The download cache, temporary directory and uv archive are removed, the
+   layout is checked, and the tree's size is measured for the receipt. The receipt is not written yet.
 8. **Swap and relocate.** An existing `ocsr-engine/` is renamed to `ocsr-engine.previous/`, and the
    staging tree is renamed to `ocsr-engine/`. uv writes the interpreter's location as an absolute path
    — the venv's `python` link, `pyvenv.cfg`'s `home`, and the managed Python's minor-version link —
@@ -124,10 +128,15 @@ waits for the sweep: all three take one staging lock before touching these direc
    onto the final prefix (both the path as given and its canonical spelling). On Windows it then
    re-runs the installed uv's `venv --allow-existing` against the final tree to regenerate the
    absolute interpreter paths embedded in `python.exe` and `pythonw.exe` (see Adding Windows).
-9. **Prove it.** `python -c "import cv2, molscribe, numpy, torch, torchvision"` runs from the final
-   location. This is the only check that the relocation worked, so it runs after the swap, not before.
-   If the launcher rewrite or probe fails or is canceled, the new tree is deleted and `ocsr-engine.previous/` is renamed back —
-   a failed reinstall never costs the user a working engine. On success the previous tree is removed.
+9. **Prove it, then write the receipt.** The layout is checked again and
+   `python -c "import cv2, molscribe, numpy, torch, torchvision"` runs from the final location. This
+   is the only check that the relocation worked, so it runs after the swap, not before. Only then is
+   `install.json` written into `ocsr-engine/`, as the very last step (`commit_staged_tree` in
+   `src/local_engine/install.rs`): an `ocsr-engine/` holding a current receipt is a complete, verified
+   engine, and one without is an interrupted install that status never reports as installed.
+   If the relocation, launcher rewrite, layout check, probe or receipt write fails or is canceled, the
+   new tree is set aside and deleted and `ocsr-engine.previous/` is renamed back — a failed reinstall
+   never costs the user a working engine. On success the previous tree is removed.
 
 Every child process runs with inherited `UV_*`, `PIP_*`, `PYTHON*`, `VIRTUAL_ENV*` and `CONDA*`
 variables removed and `UV_NO_CONFIG=1`, so ambient configuration cannot redirect the reviewed install
@@ -150,8 +159,11 @@ idempotent.
 
 `ocsr_engine_status` re-reads the receipt on every call. A missing or malformed receipt, a receipt
 whose pins differ from this build's, a missing uv/interpreter/model, or a model of the wrong size is
-reported as `broken` with a `detail`, never accepted silently. Status checks sizes, not hashes: hashing
-1.1 GB on every status call would be too slow, and the hash was verified before the file was kept.
+reported as `broken` with a `detail`, never accepted silently. The model checked is the accepted model
+the receipt names (see [Model precision](#model-precision)): its file name and size come from the
+matched pin in `pins.rs`, never from text in the receipt. Status checks sizes, not hashes: hashing
+194 MB (or 1.1 GB for an engine with the float32 model) on every status call would be too slow, and
+the hash was verified before the file was kept.
 A receipt from an older ChemDraft is the exception: it is checked once, in full, and upgraded in place
 (see [Receipt versions](#receipt-versions-and-in-place-upgrade)).
 
@@ -177,14 +189,15 @@ A version newer than the build understands reads as `broken` ("installed by a ne
 ChemDraft").
 
 A version-1 engine may be exactly what a fresh install makes today; rejecting it, as 6635f42 did,
-costs every existing user a 2.4 GB re-download. Instead, the first status call that finds one starts a check
+costs every existing user a re-download of the whole engine. Instead, the first status call that finds one starts a check
 on its own thread and reports `installing` with phase `verifying` ("Checking the installation") while
 it runs; the check never runs on the main thread (a synchronous Tauri command does) and never runs
 twice. It takes the install's `installing` flag and staging lock, so a real install waits, uninstall
 cancels it, and the startup sweep leaves the tree alone. Nothing is downloaded; Windows refreshes
 the venv launchers, and the only other write is the new receipt. In order, cheapest first (`upgrade.rs`):
 
-1. The old receipt's uv, Python, MolScribe and model pins equal the current ones.
+1. The old receipt's uv, Python and MolScribe pins equal the current ones, and its four model fields
+   (revision, URL, SHA-256, size) are exactly those of one accepted model.
 2. The bundled requirements file is the reviewed lock for the build target's requirements profile.
 3. The installed `uv --version` is the pinned version.
 4. Windows first refreshes the venv launchers using the final managed Python path (see Adding
@@ -197,7 +210,9 @@ the venv launchers, and the only other write is the new receipt. In order, cheap
    does not understand fails the check rather than being guessed. An `.egg-info` fails it too.
 6. MolScribe's `direct_url.json` names the pinned archive URL (or, for the current installer, the
    verified local archive).
-7. The model's size and SHA-256 equal the pin — hashed last, since it is the slow step.
+7. That model's file has its pinned size and SHA-256 — hashed last, since it is the slow step. The
+   new receipt records the model the engine actually holds, so a version-1 engine with the float32
+   model keeps it and is never made to download the float16 one.
 
 Name-and-version equality is enough for step 5 because PyPI never lets a published file be replaced:
 the same version on the same platform is the same wheel the lock hashes. On success the receipt is
@@ -210,8 +225,11 @@ the same way with its own message; a restart checks again.
 
 The first real engine checked this way, a macOS arm64 install from 2026-09-24 with the owner's version-1
 receipt, passed every step (89 distributions: the 88 lock entries that apply on that platform, plus
-MolScribe) in 56 s in a debug build, most of it the model hash. To repeat that check read-only against
-any installed engine:
+MolScribe) in 56 s in a debug build, most of it the model hash. To repeat that check read-only
+against an installed engine that still has a version-1 receipt (the ignored test
+`real_engine_passes_the_upgrade_verification_read_only`, built on macOS only, checks the engine as an
+Apple-silicon Mac's and fails on an engine whose receipt is already current; it runs steps 1-7 and
+asserts `install.json` is left byte for byte as it was, without writing the new receipt):
 
 ```bash
 cd apps/desktop/src-tauri
@@ -237,8 +255,33 @@ versions. Both generated locks and their reviewed SHA-256 pins are present.
 | Python packages, Apple silicon and Windows | Unchanged `resources/ocsr/requirements.txt`: 109 exact pins with SHA-256 hashes (torch 2.14.0, torchvision 0.29.0, NumPy 1.26.4, RDKit 2026.3.6, both OpenCV packages 4.11.0.86); `REQUIREMENTS_LOCK_SHA256` stays unchanged |
 | Python packages, Intel Mac | `resources/ocsr/requirements-macos-x86_64.txt`, generated from its own `.in`: 88 exact pins with SHA-256 hashes, including torch 2.2.2, torchvision 0.17.2, RDKit 2023.9.6, both OpenCV packages 4.9.0.80; NumPy remains 1.26.4 and all other pins stay unchanged; separate `REQUIREMENTS_LOCK_SHA256_MACOS_X86_64` |
 | MolScribe | `thomas0809/MolScribe` archive at `7296a30413eb55436702011efdff78131f66d162`, 5,727,892 bytes, SHA-256 `8e323f47…e2d6` |
-| Model | `yujieq/MolScribe` revision `a0189776…`, `swin_base_char_aux_1m.pth`, 1,134,940,406 bytes, SHA-256 `6f0df56f…ea1d` |
+| Model (installs download) | float16 conversion of `yujieq/MolScribe` revision `a0189776…`: `swin_base_char_aux_1m.fp16.pth`, 194,273,060 bytes, SHA-256 `62fc3d92…dfcb1`, from `MODEL_FP16_URL` (`github.com/jgassens/ChemDraft-MolScribe-Weights`, release `fp16-v1`) |
+| Model (still accepted, never downloaded) | `yujieq/MolScribe` revision `a0189776…`, `swin_base_char_aux_1m.pth`, 1,134,940,406 bytes, SHA-256 `6f0df56f…ea1d` |
 | Free disk | 3.0 GB |
+
+### Model precision
+
+New installs download a float16 copy of the MolScribe checkpoint (`pins::MODEL`), about 194 MB instead
+of the 1,134,940,406-byte float32 original. ChemDraft made it from the pinned revision with
+`scripts/ocsr/convert/convert_molscribe_fp16.py`: it keeps only `args`, `encoder` and `decoder`, rounds
+every float32 tensor to float16, and its `verify` step checks that every value is bit-identical to the
+original rounded to float16. Storage is float16; computation is not. MolScribe loads the weights with
+`load_state_dict`, which copies them into its float32 parameters, so inference still runs in float32
+(on weights rounded to float16 precision) and the sidecar is unchanged. Whether the rounding changes recognitions is measured by
+`scripts/ocsr/precision-gate`, which runs the same images through both checkpoints and compares the
+results.
+
+The float32 file is still accepted (`pins::LEGACY_FP32_MODEL`), so an engine installed before the
+change keeps working with no download. `pins::ACCEPTED_MODELS` lists both. A receipt names an accepted
+model only when its revision, URL, SHA-256 and size are all one model's, never a mix; the file name and
+size used for every check and for starting the sidecar come from that matched pin. A receipt that
+names no accepted model is `broken` ("needs to be updated"), as before. Nothing downloads the float32
+file again: **Install engine again** over a float32 engine downloads the float16 one, and the whole old
+tree, the 1.1 GB file with it, is set aside and deleted by the usual swap. Removing
+`LEGACY_FP32_MODEL` from `ACCEPTED_MODELS` is the one change that would make those engines download
+again; it is not forced now because the two files differ only by the rounding the precision gate
+measures, and the only gain, about 0.95 GB of disk, does not justify making every existing user
+reinstall the whole engine (about 1.5 GB to download).
 
 ### The requirements lock
 
