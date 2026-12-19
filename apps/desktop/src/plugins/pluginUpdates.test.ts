@@ -279,10 +279,10 @@ describe("host-managed plugin update catalog", () => {
         }
       });
       const expected = stage === "zip"
-        ? "Downloading NMR Shift Predictor 0.1.0 timed out after 120 seconds."
+        ? "Downloading NMR Shift Predictor 0.1.0 stalled: no progress for 60 seconds."
         : "Downloading the NMR Shift Predictor 0.1.0 checksum timed out after 20 seconds.";
       const assertion = expect(pending).rejects.toThrow(expected);
-      await vi.advanceTimersByTimeAsync(120_000);
+      await vi.advanceTimersByTimeAsync(stage === "zip" ? 60_000 : 20_000);
       await assertion;
       expect(invoke).not.toHaveBeenCalled();
       expect(warn).not.toHaveBeenCalled();
@@ -887,9 +887,12 @@ describe("host-managed plugin update catalog", () => {
     ).rejects.toThrow(/trusted release-asset host/i);
     expect(cancel).toHaveBeenCalledOnce();
 
-    const tooLarge = new Uint8Array(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes + 1);
+    // Small injected limit: never allocate default-limit-sized buffers in a test.
+    const limits = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxCompressedBytes: 64 };
+    const tooLarge = new Uint8Array(limits.maxCompressedBytes + 1);
     await expect(
       preparePluginUpdate(offer!, {
+        limits,
         fetch: async () =>
           new Response(
             new ReadableStream<Uint8Array>({
@@ -901,7 +904,201 @@ describe("host-managed plugin update catalog", () => {
             { status: 200 }
           )
       })
-    ).rejects.toThrow(/exceeded.*limit/i);
+    ).rejects.toThrow(/exceeded.*64-byte limit/i);
+  });
+});
+
+describe("package size limits on the update path (small injected limits)", () => {
+  async function offerFor(zip: Uint8Array, limits = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS): Promise<PluginUpdateOffer> {
+    const checked = await checkForPluginUpdates([installedEntry("0.0.9")], {
+      limits,
+      fetch: async () => jsonResponse(await releaseDocument("0.1.0", zip))
+    });
+    if (checked[0]?.status !== "available") throw new Error(`no offer: ${JSON.stringify(checked[0])}`);
+    return checked[0].offer;
+  }
+
+  function serve(zip: Uint8Array, headers: Record<string, string> = {}) {
+    return async (url: string) => {
+      if (url.endsWith(".sha256")) return new Response(`${await sha256Hex(zip)}  nmr-predictor-0.1.0.zip\n`);
+      return new Response(zip.slice().buffer, { status: 200, headers });
+    };
+  }
+
+  it("accepts a package exactly at the compressed limit and refuses one byte more", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const atLimit = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxCompressedBytes: zip.byteLength };
+    const pastLimit = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxCompressedBytes: zip.byteLength - 1 };
+
+    for (const headers of [{}, { "content-length": String(zip.byteLength) }] as Array<Record<string, string>>) {
+      const prepared = await preparePluginUpdate(offer, { limits: atLimit, fetch: serve(zip, headers) });
+      expect(prepared.inspection.sourceChecksum).toBe(offer.sourceChecksum);
+    }
+    await expect(preparePluginUpdate(offer, { limits: pastLimit, fetch: serve(zip) }))
+      .rejects.toThrow(/exceeded ChemDraft's \d+-byte limit while downloading/);
+    await expect(
+      preparePluginUpdate(offer, { limits: pastLimit, fetch: serve(zip, { "content-length": String(zip.byteLength) }) })
+    ).rejects.toThrow(/declares \d+ bytes, exceeding ChemDraft's \d+-byte limit/);
+  });
+
+  it("still enforces the limit when the server sends more than its Content-Length", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const understated = { "content-length": "10" };
+    // Within the limit, the extra bytes are kept and the package still verifies.
+    const prepared = await preparePluginUpdate(offer, { fetch: serve(zip, understated) });
+    expect(prepared.inspection.manifest.version).toBe("0.1.0");
+    // Past the limit, the read stops at the limit regardless of the declared length.
+    const limits = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxCompressedBytes: zip.byteLength - 1 };
+    await expect(preparePluginUpdate(offer, { limits, fetch: serve(zip, understated) }))
+      .rejects.toThrow(/exceeded.*limit while downloading/);
+  });
+
+  it("refuses a release whose published size is over the limit, and accepts exactly the limit", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const release = await releaseDocument("0.1.0", zip);
+    const check = (maxCompressedBytes: number) => checkForPluginUpdates([installedEntry("0.0.9")], {
+      limits: { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxCompressedBytes },
+      fetch: async () => jsonResponse(release)
+    });
+    expect((await check(zip.byteLength))[0]?.status).toBe("available");
+    const refused = (await check(zip.byteLength - 1))[0];
+    expect(refused?.status).toBe("failed");
+    expect(refused?.status === "failed" ? refused.message : "").toMatch(/compressed bytes, exceeding ChemDraft's/);
+  });
+
+  it("applies the per-entry, total, entry-count and ratio limits to a downloaded package", async () => {
+    const zip = await pluginPackage("0.1.0");
+    const offer = await offerFor(zip);
+    const base = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    for (const [limits, message] of [
+      [{ ...base, maxEntryUncompressedBytes: 8 }, /per-entry limit/],
+      [{ ...base, maxTotalUncompressedBytes: 8 }, /total limit/],
+      [{ ...base, maxEntryCount: 2 }, /3 archive entries/],
+      [{ ...base, maxCompressionRatio: 0.5 }, /compression ratio/]
+    ] as const) {
+      await expect(preparePluginUpdate(offer, { limits, fetch: serve(zip) })).rejects.toThrow(message);
+    }
+  });
+});
+
+describe("package download progress timeout", () => {
+  const rawFailure = "aborted";
+
+  /** A package body that releases one chunk per entry in `delaysMs`, then closes. Honours `signal`. */
+  function slowBody(zip: Uint8Array, delaysMs: readonly number[], signal?: AbortSignal, headers: HeadersInit = {}): Response {
+    const size = Math.ceil(zip.byteLength / delaysMs.length);
+    let index = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          try { controller.error(new Error(rawFailure)); } catch { /* already closed */ }
+        });
+      },
+      pull(controller) {
+        if (index >= delaysMs.length) { controller.close(); return undefined; }
+        return new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            controller.enqueue(zip.subarray(index * size, Math.min((index + 1) * size, zip.byteLength)));
+            index += 1;
+            resolve();
+          }, delaysMs[index]);
+        });
+      }
+    }), { status: 200, headers });
+  }
+
+  async function setup() {
+    const zip = await pluginPackage("0.1.0");
+    const checked = await checkForPluginUpdates([installedEntry("0.0.9")], {
+      fetch: async () => jsonResponse(await releaseDocument("0.1.0", zip))
+    });
+    if (checked[0]?.status !== "available") throw new Error("no offer");
+    const offer = checked[0].offer;
+    const fetchWith = (body: (signal?: AbortSignal) => Response | Promise<Response>) =>
+      async (url: string, init?: { signal?: AbortSignal | null }) => {
+        if (url.endsWith(".sha256")) return new Response(`${await sha256Hex(zip)}  nmr-predictor-0.1.0.zip\n`);
+        return body(init?.signal ?? undefined);
+      };
+    return { zip, offer, fetchWith };
+  }
+
+  it.each([false, true])(
+    "completes a slow but steady 10-minute download (chunk every 50 s, Content-Length=%s)",
+    async (withLength) => {
+      const { zip, offer, fetchWith } = await setup();
+      vi.useFakeTimers();
+      try {
+        const pending = preparePluginUpdate(offer, {
+          fetch: fetchWith((signal) =>
+            slowBody(zip, Array<number>(12).fill(50_000), signal, withLength ? { "content-length": String(zip.byteLength) } : {}))
+        });
+        const settled = pending.then((value) => ({ value }), (error: unknown) => ({ error }));
+        await vi.advanceTimersByTimeAsync(10 * 60_000 + 1_000);
+        const result = await settled;
+        expect(result).not.toHaveProperty("error");
+        expect(result).toMatchObject({ value: { inspection: { sourceChecksum: offer.sourceChecksum } } });
+      } finally { vi.useRealTimers(); }
+    }
+  );
+
+  it("fails with the no-progress message after a 61 s stall mid-body", async () => {
+    const { zip, offer, fetchWith } = await setup();
+    vi.useFakeTimers();
+    try {
+      const pending = preparePluginUpdate(offer, {
+        fetch: fetchWith((signal) => slowBody(zip, [10_000, 61_000, 1_000], signal))
+      });
+      const assertion = expect(pending).rejects.toThrow(
+        "Downloading NMR Shift Predictor 0.1.0 stalled: no progress for 60 seconds."
+      );
+      await vi.advanceTimersByTimeAsync(10_000 + 60_000);
+      await assertion;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("fails with the no-progress message when no response headers arrive for 60 s", async () => {
+    const { offer, fetchWith } = await setup();
+    vi.useFakeTimers();
+    try {
+      const pending = preparePluginUpdate(offer, {
+        fetch: fetchWith((signal) => new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error(rawFailure)));
+        }))
+      });
+      const assertion = expect(pending).rejects.toThrow(/stalled: no progress for 60 seconds/);
+      await vi.advanceTimersByTimeAsync(59_999);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("fails after the 2 hour ceiling even when bytes keep trickling in", async () => {
+    const { zip, offer, fetchWith } = await setup();
+    vi.useFakeTimers();
+    try {
+      // A chunk every 50 s never trips the 60 s stall timer, but the body would need > 2 hours.
+      const pending = preparePluginUpdate(offer, {
+        fetch: fetchWith((signal) => slowBody(zip.subarray(0, 400), Array<number>(400).fill(50_000), signal))
+      });
+      const assertion = expect(pending).rejects.toThrow("Downloading NMR Shift Predictor 0.1.0 exceeded 2 hours.");
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+      await assertion;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not let a transport that ignores cancellation hang the caller", async () => {
+    const { offer, fetchWith } = await setup();
+    vi.useFakeTimers();
+    try {
+      const pending = preparePluginUpdate(offer, { fetch: fetchWith(() => new Promise<Response>(() => undefined)) });
+      const assertion = expect(pending).rejects.toThrow(/stalled: no progress for 60 seconds/);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await assertion;
+    } finally { vi.useRealTimers(); }
   });
 });
 

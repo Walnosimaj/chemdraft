@@ -16,8 +16,10 @@ the webview's scope.
 3. Derives the checksum name from that final long name plus `.sha256`, opens it the same way, and
    requires it to share the ZIP's final parent folder (Windows compares names case-insensitively).
 4. Reads both byte streams from the validated handles, never by reopening a path, within the size
-   caps (32 MB ZIP, 4 KB checksum), and returns them as one binary IPC response with a length
-   header.
+   caps (500 MiB ZIP, 4 KB checksum), and returns them as one binary IPC response with a length
+   header. The ZIP is read once, straight into a buffer sized for the header, checksum and ZIP, so
+   a package costs one copy of itself in the native process; the ZIP's reported length is checked
+   against the cap before it is read, and the read itself is capped too.
 
 The checksum is optional (ADR-0029 §4): if the sibling does not exist, the install goes ahead and
 is not marked verified. A sibling that exists but is a link, not a regular file, too large,
@@ -35,3 +37,19 @@ can replace the ZIP and its checksum together, so winning that race gains it not
 guards against accidental corruption, not against an attacker on the machine; it is not a signature
 (see `docs/plugin-architecture/AUTHORING.md`). Tauri's own filesystem plugin has the same
 path-based boundary.
+
+## Size limits
+
+The native cap (`MAX_ZIP_BYTES` in `plugin_package.rs`) and the archive reader's
+`maxCompressedBytes` (`pluginPackageArchive.ts`) are the same number, 500 MiB, and
+`pluginPackageLimits.test.ts` fails if they differ. The reader also refuses more than 1024 entries,
+500 MiB for one entry, 640 MiB unpacked in total, and a 200:1 compression ratio for any one entry,
+all judged from the archive's directory before any entry is inflated. The update download applies
+the same compressed cap to the release asset's published size, its `Content-Length`, and the bytes
+actually received.
+
+Inspecting a package holds the ZIP and the unpacked entries at the same time, so memory for a
+package of N bytes is about 2N (the ZIP plus one unpacked copy of each stored file). Update
+downloads are read into one buffer sized from `Content-Length`; bytes sent beyond the declared
+length are still bounded by the cap. The update download's timeout is a no-progress timeout (60
+seconds without response headers or body bytes) with a 2 hour ceiling, not a fixed total.

@@ -58,9 +58,10 @@ export interface PluginPackageEntry {
 }
 
 /**
- * Hard limits applied to untrusted zip metadata before any entry is decompressed. The NMR plugin's
- * current package is comfortably below these ceilings; they are deliberately large enough for
- * code-split chemistry workers while small enough to bound memory use during package inspection.
+ * Hard limits applied to untrusted zip metadata before any entry is decompressed. They are large
+ * enough for a plugin that ships model files (500 MiB package, 500 MiB per file, 640 MiB unpacked) and
+ * still bound memory use during package inspection. The compressed-size cap must equal
+ * `MAX_ZIP_BYTES` in `src-tauri/src/plugin_package.rs`; `pluginPackageLimits.test.ts` fails if they differ.
  */
 export interface PluginPackageArchiveLimits {
   maxCompressedBytes: number;
@@ -72,10 +73,10 @@ export interface PluginPackageArchiveLimits {
 
 const MEBIBYTE = 1024 * 1024;
 export const DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS: Readonly<PluginPackageArchiveLimits> = Object.freeze({
-  maxCompressedBytes: 32 * MEBIBYTE,
+  maxCompressedBytes: 500 * MEBIBYTE,
   maxEntryCount: 1024,
-  maxEntryUncompressedBytes: 64 * MEBIBYTE,
-  maxTotalUncompressedBytes: 128 * MEBIBYTE,
+  maxEntryUncompressedBytes: 500 * MEBIBYTE,
+  maxTotalUncompressedBytes: 640 * MEBIBYTE,
   maxCompressionRatio: 200
 });
 
@@ -110,9 +111,9 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
         "Refusing to install unverified bytes."
     );
   }
-  // Copy into a standalone buffer: `bytes` may be a view onto a larger one, and digest() takes the
-  // whole buffer, not the view's window.
-  const digest = await subtle.digest("SHA-256", bytes.slice().buffer);
+  // digest() hashes exactly the view's window, so a view onto a larger buffer needs no copy. Copying
+  // here would cost a whole extra package (up to 500 MiB) for the duration of the digest.
+  const digest = await subtle.digest("SHA-256", bytes as unknown as BufferSource);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

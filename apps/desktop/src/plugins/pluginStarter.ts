@@ -143,7 +143,7 @@ If \`git checkout v${appVersion}\` fails (for example in a dev build or before a
 
 Before pnpm install, create examples/plugins/<your-plugin> modelled on examples/plugins/mass-fragment-demo, including package.json, a LICENSE file, src/index.ts, src/manifest.ts, src/register.ts, src/workerEntry.ts and the modules your worker imports. Use the workspace SDK dependency supplied by the clone. Add meaningful Vitest tests for your plugin's behavior and permission/error paths, then run the test step in the table. Test on both macOS and Windows, or report which platform remains unverified. If tests need changes, finish them before staging and committing. Stage the plugin folder and any pnpm-lock.yaml change together; commit them before packaging. plugin:package refuses uncommitted or untracked plugin files. Packaging builds the worker entry and checks the license and import boundary.
 
-The .zip and .zip.sha256 appear in dist/plugin-packages/. Deliver both files together. Packages over 32 MB are refused by ChemDraft.
+The .zip and .zip.sha256 appear in dist/plugin-packages/. Deliver both files together. Packages over 500 MiB are refused by ChemDraft (limits: 500 MiB package, 500 MiB per file, 640 MiB unpacked, 1024 files, 200:1 per-file compression ratio); download larger assets separately.
 
 In ChemDraft choose **Plugins ▸ Add or Remove Plugins…**, then **Add plugin from package…**, and pick the .zip with its .zip.sha256 beside it. Review the declared permissions and approve installation only if you trust the plugin. Select a molecule if the plugin needs one, invoke its contributed command, and verify its output and undo behavior in the installed app on macOS and Windows.
 `;

@@ -64,6 +64,7 @@ import {
   readPluginPackageArchive,
   sha256Hex,
   verifyPackageChecksum,
+  type PluginPackageArchiveLimits,
   type PluginPackageEntry
 } from "./pluginPackageArchive";
 import type { PluginStagingFs } from "./pluginStagingFs";
@@ -157,8 +158,10 @@ export async function inspectPluginPackage(options: {
   /** Contents of the adjacent `.sha256`, when the picker found one. Integrity only (ADR-0029 §4). */
   sidecar?: string;
   hostApiVersion?: string;
+  /** Tests only: small injected archive limits. Production always uses the defaults. */
+  limits?: Readonly<PluginPackageArchiveLimits>;
 }): Promise<PluginPackageInspection> {
-  const { zipBytes, sidecar, hostApiVersion = PluginApiVersion } = options;
+  const { zipBytes, sidecar, hostApiVersion = PluginApiVersion, limits } = options;
 
   // 1. Integrity. The sidecar covers the whole archive when present; `readPluginPackageArchive` then
   //    proves every entry against the archive's own CRC-32 regardless of whether a sidecar existed.
@@ -166,7 +169,7 @@ export async function inspectPluginPackage(options: {
     await verifyPackageChecksum(zipBytes, sidecar);
   }
   const sourceChecksum = await sha256Hex(zipBytes);
-  const entries = await readPluginPackageArchive(zipBytes);
+  const entries = await readPluginPackageArchive(zipBytes, limits);
 
   // 2. The manifest, held to exactly the schema a bundled plugin faces.
   const manifestEntry = entries.find((entry) => entry.path === PACKAGE_MANIFEST_FILE);
@@ -1140,7 +1143,8 @@ function assertStagedPath(path: string): string {
   return path;
 }
 
-async function stagePluginEntries(
+/** Write every unpacked entry under `stagingDir`. Exported so the memory test can run staging alone. */
+export async function stagePluginEntries(
   fs: PluginStagingFs,
   stagingDir: string,
   entries: readonly PluginPackageEntry[]

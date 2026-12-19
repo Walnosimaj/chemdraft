@@ -17,7 +17,8 @@ import {
   type PluginPackageInspection
 } from "./installPluginPackage";
 import {
-  DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+  DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS,
+  type PluginPackageArchiveLimits
 } from "./pluginPackageArchive";
 import {
   comparePluginVersions,
@@ -126,6 +127,8 @@ type DiagnosisInvoke = (command: "diagnose_download_host", args: { host: string 
 interface DownloadOptions {
   fetch?: HostFetch;
   invoke?: DiagnosisInvoke;
+  /** Tests only: small injected package limits. Production always uses the defaults. */
+  limits?: Readonly<PluginPackageArchiveLimits>;
 }
 
 /** Keep only the public address, never credentials or a signed URL's temporary tokens. */
@@ -178,7 +181,10 @@ function diagnosedFetch(options: DownloadOptions): HostFetch {
 
 const RELEASE_METADATA_LIMIT_BYTES = 1024 * 1024;
 const UPDATE_CHECK_TIMEOUT_MS = 20_000;
-const UPDATE_DOWNLOAD_TIMEOUT_MS = 120_000;
+/** A package download fails when no response headers or body bytes arrive for this long. */
+const UPDATE_DOWNLOAD_NO_PROGRESS_MS = 60_000;
+/** Absolute ceiling so a trickle cannot hold a package download open forever. */
+const UPDATE_DOWNLOAD_CEILING_MS = 2 * 60 * 60 * 1000;
 const UPDATE_CONNECT_TIMEOUT_MS = 15_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 /**
@@ -276,6 +282,7 @@ export async function checkForPluginUpdates(
   options: DownloadOptions = {}
 ): Promise<readonly PluginUpdateCheckResult[]> {
   const fetch = options.fetch ?? (tauriFetch as HostFetch);
+  const limits = options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
   return Promise.all(
     installedPlugins.map(async (entry): Promise<PluginUpdateCheckResult> => {
       const source = OFFICIAL_PLUGIN_SOURCES.get(entry.record.id);
@@ -299,7 +306,7 @@ export async function checkForPluginUpdates(
         const message = incompatibleReleaseMessage(release);
         let selected: SelectedRelease | undefined;
         if (message) {
-          selected = await selectCompatibleRelease(source, fetch, entry.record.version);
+          selected = await selectCompatibleRelease(source, fetch, entry.record.version, limits);
           if (selected === undefined) {
             return {
               status: "incompatible", pluginId: entry.record.id,
@@ -308,7 +315,7 @@ export async function checkForPluginUpdates(
           }
         }
         const offer: PluginUpdateOffer = {
-          ...(selected?.offer ?? releaseOfferFromMetadata(source, release)),
+          ...(selected?.offer ?? releaseOfferFromMetadata(source, release, limits)),
           installedVersion: entry.record.version
         };
         return {
@@ -340,7 +347,11 @@ export async function preparePluginUpdate(
   options: DownloadOptions = {}
 ): Promise<PreparedPluginUpdate> {
   const fetch = diagnosedFetch(options);
-  const inspection = await prepareTrustedReleasePackage(offer, fetch);
+  const inspection = await prepareTrustedReleasePackage(
+    offer,
+    fetch,
+    options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
+  );
   if (comparePluginVersions(inspection.manifest.version, offer.installedVersion) <= 0) {
     throw new Error(
       `The downloaded plugin version ${inspection.manifest.version} is not newer than installed version ` +
@@ -367,6 +378,7 @@ export async function prepareOfficialPluginInstall(
   }
   const fetch = diagnosedFetch(options);
   const metadataFetch = options.fetch ?? (tauriFetch as HostFetch);
+  const limits = options.limits ?? DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
   let metadata: unknown;
   try {
     metadata = await fetchReleaseMetadata(source, metadataFetch);
@@ -382,7 +394,7 @@ export async function prepareOfficialPluginInstall(
   let selectionMessage: string | undefined;
   let selected: SelectedRelease | undefined;
   if (requirement) {
-    selected = await selectCompatibleRelease(source, metadataFetch);
+    selected = await selectCompatibleRelease(source, metadataFetch, undefined, limits);
     if (selected === undefined) throw new Error(requirement);
     if (selected.offer) {
       selectionMessage = selected.marked
@@ -391,8 +403,8 @@ export async function prepareOfficialPluginInstall(
     }
     if (selected.metadataUnavailable) selectionMessage = PLUGIN_INSTALL_METADATA_UNAVAILABLE_MESSAGE;
   }
-  const offer = selected?.offer ?? releaseOfferFromMetadata(source, release);
-  const inspection = await prepareTrustedReleasePackage(offer, fetch);
+  const offer = selected?.offer ?? releaseOfferFromMetadata(source, release, limits);
+  const inspection = await prepareTrustedReleasePackage(offer, fetch, limits);
   return {
     pluginId,
     selectionMessage,
@@ -453,7 +465,10 @@ interface SelectedRelease {
 }
 
 async function selectCompatibleRelease(
-  source: OfficialPluginCatalogEntry, fetch: HostFetch, installedVersion?: string
+  source: OfficialPluginCatalogEntry,
+  fetch: HostFetch,
+  installedVersion?: string,
+  limits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
 ): Promise<SelectedRelease | undefined> {
   let releases: unknown;
   try {
@@ -478,7 +493,7 @@ async function selectCompatibleRelease(
   let assetError: unknown;
   for (const candidate of candidates) {
     try {
-      return { offer: releaseOfferFromMetadata(source, candidate.release), marked: candidate.marked };
+      return { offer: releaseOfferFromMetadata(source, candidate.release, limits), marked: candidate.marked };
     } catch (cause) { assetError ??= cause; }
   }
   if (assetError) throw assetError;
@@ -560,7 +575,8 @@ function stableReleaseVersion(source: OfficialPluginCatalogEntry, release: Recor
 
 function releaseOfferFromMetadata(
   source: OfficialPluginCatalogEntry,
-  release: Record<string, unknown>
+  release: Record<string, unknown>,
+  limits: Readonly<PluginPackageArchiveLimits> = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS
 ): OfficialPluginReleaseOffer {
   const version = stableReleaseVersion(source, release);
   const tag = requiredString(release.tag_name, "release tag");
@@ -596,10 +612,10 @@ function releaseOfferFromMetadata(
 
   const sourceChecksum = parseAssetDigest(packageAsset.digest);
   const compressedBytes = requiredPositiveInteger(packageAsset.size, "package size");
-  if (compressedBytes > DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes) {
+  if (compressedBytes > limits.maxCompressedBytes) {
     throw new Error(
       `Plugin release ${tag} is ${compressedBytes} compressed bytes, exceeding ChemDraft's ` +
-        `${DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes}-byte package limit.`
+        `${limits.maxCompressedBytes}-byte package limit.`
     );
   }
   const publishedAt = requiredIsoDate(release.published_at, "release publication time");
@@ -619,13 +635,18 @@ function releaseOfferFromMetadata(
 
 async function prepareTrustedReleasePackage(
   offer: OfficialPluginReleaseOffer,
-  fetch: HostFetch
+  fetch: HostFetch,
+  limits: Readonly<PluginPackageArchiveLimits>
 ): Promise<PluginPackageInspection> {
   const source = assertTrustedOffer(offer);
   const zipBytes = await downloadTrustedReleaseAsset(fetch, {
     url: offer.packageUrl,
-    limit: DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes,
-    timeoutMs: UPDATE_DOWNLOAD_TIMEOUT_MS,
+    limit: limits.maxCompressedBytes,
+    timeout: {
+      kind: "progress",
+      noProgressMs: UPDATE_DOWNLOAD_NO_PROGRESS_MS,
+      ceilingMs: UPDATE_DOWNLOAD_CEILING_MS
+    },
     timeoutLabel: `Downloading ${offer.pluginName} ${offer.version}`,
     assetLabel: "plugin package",
     boundedLabel: `${offer.pluginName} package`,
@@ -636,7 +657,7 @@ async function prepareTrustedReleasePackage(
   // The release's own published `.sha256` must agree with GitHub's recorded asset digest. Both are
   // integrity metadata, not a publisher signature.
   const sidecar = await fetchReleaseSidecar(offer, fetch);
-  const inspection = await inspectPluginPackage({ zipBytes, sidecar });
+  const inspection = await inspectPluginPackage({ zipBytes, sidecar, limits });
   if (inspection.manifest.id !== source.pluginId) {
     throw new Error(
       `The package declares plugin id "${inspection.manifest.id}", but the trusted offer is for ` +
@@ -703,6 +724,62 @@ async function withUpdateTimeout<T>(
   }
 }
 
+/**
+ * Run one package download under a no-progress timeout plus an absolute ceiling.
+ *
+ * `noProgressMs` is armed immediately (it covers waiting for response headers) and re-armed by every
+ * `touch()` the operation makes: once per response head and once per received body chunk. A slow but
+ * steady download of a large package therefore completes, while a stalled one fails promptly. The
+ * ceiling is never re-armed. Abort also rejects the returned promise itself, so a transport that
+ * ignores cancellation cannot leave the caller hanging.
+ */
+async function withProgressTimeout<T>(
+  timeout: { noProgressMs: number; ceilingMs: number },
+  label: string,
+  operation: (signal: AbortSignal, touch: () => void) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let failure: Error | undefined;
+  let rejectOnAbort: ((cause: Error) => void) | undefined;
+  const abortWith = (message: string): void => {
+    failure ??= new Error(message);
+    controller.abort();
+    rejectOnAbort?.(failure);
+  };
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const touch = (): void => {
+    if (controller.signal.aborted) return;
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(
+      () => abortWith(`${label} stalled: no progress for ${Math.ceil(timeout.noProgressMs / 1000)} seconds.`),
+      timeout.noProgressMs
+    );
+  };
+  const ceilingTimer = setTimeout(
+    () => abortWith(`${label} exceeded ${formatCeiling(timeout.ceilingMs)}.`),
+    timeout.ceilingMs
+  );
+  touch();
+  try {
+    return await Promise.race([
+      operation(controller.signal, touch),
+      new Promise<never>((_resolve, reject) => { rejectOnAbort = reject; })
+    ]);
+  } catch (cause: unknown) {
+    if (failure) throw failure;
+    throw new Error(messageOf(cause));
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(ceilingTimer);
+  }
+}
+
+function formatCeiling(ms: number): string {
+  const hours = ms / 3_600_000;
+  if (Number.isInteger(hours) && hours >= 1) return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  return `${Math.ceil(ms / 1000)} seconds`;
+}
+
 /** A shasum-format digest file is a few dozen bytes; anything larger is not one. */
 const MAX_SIDECAR_BYTES = 4096;
 
@@ -715,7 +792,9 @@ async function downloadTrustedReleaseAsset(
   options: {
     url: string;
     limit: number;
-    timeoutMs: number;
+    timeout:
+      | { kind: "total"; ms: number }
+      | { kind: "progress"; noProgressMs: number; ceilingMs: number };
     timeoutLabel: string;
     assetLabel: string;
     boundedLabel: string;
@@ -723,13 +802,14 @@ async function downloadTrustedReleaseAsset(
     redirectLabel: string;
   }
 ): Promise<Uint8Array> {
-  return withUpdateTimeout(options.timeoutMs, options.timeoutLabel, async (signal) => {
+  const run = async (signal: AbortSignal, touch: () => void): Promise<Uint8Array> => {
     const initialResponse = await fetch(options.url, {
       method: "GET",
       maxRedirections: 0,
       connectTimeout: UPDATE_CONNECT_TIMEOUT_MS,
       signal
     });
+    touch();
     await assertResponseStayedAt(initialResponse, options.url, options.assetLabel);
 
     let response = initialResponse;
@@ -751,6 +831,7 @@ async function downloadTrustedReleaseAsset(
         connectTimeout: UPDATE_CONNECT_TIMEOUT_MS,
         signal
       });
+      touch();
       responseUrl = redirectUrl;
       await assertResponseStayedAt(response, redirectUrl, "release asset");
     }
@@ -765,15 +846,20 @@ async function downloadTrustedReleaseAsset(
       );
     }
 
-    return readBoundedResponseBytes(response, options.limit, options.boundedLabel, responseUrl, signal);
-  });
+    return readBoundedResponseBytes(
+      response, options.limit, options.boundedLabel, responseUrl, signal, false, touch
+    );
+  };
+  return options.timeout.kind === "progress"
+    ? withProgressTimeout(options.timeout, options.timeoutLabel, run)
+    : withUpdateTimeout(options.timeout.ms, options.timeoutLabel, (signal) => run(signal, () => undefined));
 }
 
 async function fetchReleaseSidecar(offer: OfficialPluginReleaseOffer, fetch: HostFetch): Promise<string> {
   const bytes = await downloadTrustedReleaseAsset(fetch, {
     url: `${offer.packageUrl}.sha256`,
     limit: MAX_SIDECAR_BYTES,
-    timeoutMs: UPDATE_CHECK_TIMEOUT_MS,
+    timeout: { kind: "total", ms: UPDATE_CHECK_TIMEOUT_MS },
     timeoutLabel: `Downloading the ${offer.pluginName} ${offer.version} checksum`,
     assetLabel: "plugin checksum",
     boundedLabel: `The ${offer.pluginName} ${offer.version} checksum`,
@@ -805,7 +891,8 @@ async function readBoundedResponseBytes(
   label: string,
   responseUrl: string,
   signal: AbortSignal,
-  quietMetadata = false
+  quietMetadata = false,
+  onProgress?: () => void
 ): Promise<Uint8Array> {
   const declaredBytes = parseContentLength(response.headers.get("content-length"));
   if (declaredBytes !== undefined && declaredBytes > limit) {
@@ -817,7 +904,13 @@ async function readBoundedResponseBytes(
   }
 
   const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+  // With a declared length inside the limit, read straight into one buffer so a large package costs
+  // one copy of itself, not a chunk list plus a concatenation. Bytes beyond the declared length (a
+  // server that sends more than it said) spill into `overflow` and remain bound by `limit`.
+  const preallocated = declaredBytes === undefined ? undefined : new Uint8Array(declaredBytes);
+  let filled = 0;
+  const overflow: Uint8Array[] = [];
+  let overflowBytes = 0;
   let total = 0;
   try {
     while (true) {
@@ -832,6 +925,7 @@ async function readBoundedResponseBytes(
       });
       if (done) break;
       if (!value) continue;
+      onProgress?.();
       total += value.byteLength;
       if (total > limit) {
         try {
@@ -841,7 +935,21 @@ async function readBoundedResponseBytes(
         }
         throw new Error(`${label} exceeded ChemDraft's ${limit}-byte limit while downloading.`);
       }
-      chunks.push(value);
+      if (preallocated) {
+        const room = preallocated.byteLength - filled;
+        const direct = Math.min(room, value.byteLength);
+        if (direct > 0) {
+          preallocated.set(direct === value.byteLength ? value : value.subarray(0, direct), filled);
+          filled += direct;
+        }
+        if (direct < value.byteLength) {
+          overflow.push(value.slice(direct));
+          overflowBytes += value.byteLength - direct;
+        }
+      } else {
+        overflow.push(value);
+        overflowBytes += value.byteLength;
+      }
     }
   } catch (cause: unknown) {
     try {
@@ -854,9 +962,18 @@ async function readBoundedResponseBytes(
     reader.releaseLock();
   }
 
+  if (preallocated && overflowBytes === 0) {
+    // The common case: exactly the declared bytes. A short body (fewer than declared) is trimmed so
+    // the result is exactly what arrived.
+    return filled === preallocated.byteLength ? preallocated : preallocated.slice(0, filled);
+  }
   const bytes = new Uint8Array(total);
   let offset = 0;
-  for (const chunk of chunks) {
+  if (preallocated) {
+    bytes.set(preallocated.subarray(0, filled), 0);
+    offset = filled;
+  }
+  for (const chunk of overflow) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }

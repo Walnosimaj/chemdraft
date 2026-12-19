@@ -1779,6 +1779,29 @@ the `.zip.sha256` beside it: ChemDraft reads it automatically and refuses the in
 present but wrong. Without it the package still installs, unverified by checksum. See
 `docs/architecture/plugin-package-reading.md`.
 
+**Package limits.** ChemDraft refuses a package that exceeds any of these, from a file and from an
+update alike:
+
+| Limit | Value |
+| --- | --- |
+| Package (`.zip`) size | 500 MiB |
+| Size of one file, unpacked | 500 MiB |
+| Total unpacked size | 640 MiB |
+| Files in the archive | 1024 |
+| Compression ratio of one file | 200:1 |
+
+Anything larger than these (for example a model above 500 MiB) must be downloaded separately and
+cannot ride in the package. A package over 500 MiB is refused with a message naming the limit,
+before any of it is unpacked. Check the size of your `dist/plugin-packages/` output before
+publishing.
+
+A large package is read into memory whole, so installing one needs free memory of roughly twice its
+size while ChemDraft verifies it.
+
+An update download is not cut off by a fixed total time. It fails only when no data arrives for 60
+seconds, or when it has taken longer than 2 hours in all, so a slow but steady connection can finish
+a large package.
+
 ## Official catalog, installs, and updates
 
 Plugins do not advertise themselves to ChemDraft, self-update, or carry install/update URLs in their

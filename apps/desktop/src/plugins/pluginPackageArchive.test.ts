@@ -79,6 +79,39 @@ describe("readPluginPackageArchive", () => {
     expect(error.message).toContain("compressed bytes");
   });
 
+  it("accepts an archive exactly at each limit and refuses one past it", async () => {
+    const zip = await createZipFixture([
+      { path: "one.js", content: "1234" },
+      { path: "two.js", content: "5678" }
+    ]);
+    const base = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    const cases: Array<[string, Partial<typeof base>, Partial<typeof base>, RegExp]> = [
+      ["compressed", { maxCompressedBytes: zip.byteLength }, { maxCompressedBytes: zip.byteLength - 1 }, /compressed bytes/],
+      ["per-entry", { maxEntryUncompressedBytes: 4 }, { maxEntryUncompressedBytes: 3 }, /per-entry limit/],
+      ["total", { maxTotalUncompressedBytes: 8 }, { maxTotalUncompressedBytes: 7 }, /total limit/],
+      ["entry-count", { maxEntryCount: 2 }, { maxEntryCount: 1 }, /2 archive entries/]
+    ];
+    for (const [, atLimit, pastLimit, message] of cases) {
+      await expect(readPluginPackageArchive(zip, { ...base, ...atLimit })).resolves.toHaveLength(2);
+      const error = await expectPackageError(
+        readPluginPackageArchive(zip, { ...base, ...pastLimit }),
+        PluginPackageErrorCodes.ResourceLimitExceeded
+      );
+      expect(error.message).toMatch(message);
+    }
+  });
+
+  it("ships the documented default limits", () => {
+    const mebibyte = 1024 * 1024;
+    expect(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS).toEqual({
+      maxCompressedBytes: 500 * mebibyte,
+      maxEntryCount: 1024,
+      maxEntryUncompressedBytes: 500 * mebibyte,
+      maxTotalUncompressedBytes: 640 * mebibyte,
+      maxCompressionRatio: 200
+    });
+  });
+
   it("enforces the central-directory entry-count limit", async () => {
     const zip = await createZipFixture([
       { path: "one.js", content: "1" },
@@ -276,6 +309,12 @@ describe("checksums", () => {
     const digest = "9d83a901d94764d60bc4ba2c7aaf1bac90f9b8fc5e5577cd9aaeac182a56d8c9";
     expect(parseChecksumSidecar(`${digest}  mass-fragment-demo-0.0.0.zip\n`)).toBe(digest);
     expect(parseChecksumSidecar(`${digest.toUpperCase()}  x.zip`)).toBe(digest);
+  });
+
+  it("hashes exactly a view's window without needing a copy of the larger buffer", async () => {
+    const backing = new TextEncoder().encode("xxabcxx");
+    const view = backing.subarray(2, 5);
+    expect(await sha256Hex(view)).toBe(await sha256Hex(new TextEncoder().encode("abc")));
   });
 
   it("computes a known SHA-256", async () => {
