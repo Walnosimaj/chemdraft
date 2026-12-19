@@ -26,7 +26,9 @@ MAX_BYTES = 200 * 1024
 WIDTH, HEIGHT = 1000, 640
 
 # id, file, expected SMILES, abbreviated SMILES, [(label markup, SMILES of the group written as
-# its first atom followed by branches)], {atom index in expected SMILES: CIP} / {bond: CIP}, title
+# its first atom followed by branches)], {atom index in expected SMILES: CIP} / {bond: CIP}, title.
+# RDKit's PrepareMolForDrawing picks which bond at a stereocentre to wedge or hash; each title says
+# what the committed image shows (a hashed bond to the label, a plain bond to OH).
 FIGURES = (
     {
         "id": "cinnamaldehyde-cho",
@@ -40,7 +42,8 @@ FIGURES = (
     {
         "id": "methyl-r-mandelate-co2me",
         "image": "methyl-r-mandelate-co2me.png",
-        "name": "methyl (R)-mandelate (methyl (2R)-2-hydroxy-2-phenylacetate), CO2Me drawn as a label, wedged OH",
+        "name": ("methyl (R)-mandelate (methyl (2R)-2-hydroxy-2-phenylacetate), CO2Me drawn as a label, "
+                 "hashed bond to CO2Me, plain bond to OH"),
         "expected": "COC(=O)[C@H](O)c1ccccc1",
         "abbreviated": "*[C@H](O)c1ccccc1",
         "groups": (("CO<sub>2</sub>Me", "C(=O)(OC)"),),
@@ -49,7 +52,8 @@ FIGURES = (
     {
         "id": "s-methoxyphenylethanol-me-ome",
         "image": "s-methoxyphenylethanol-me-ome.png",
-        "name": "(S)-1-(4-methoxyphenyl)ethan-1-ol, Me and OMe drawn as labels, wedged OH",
+        "name": ("(S)-1-(4-methoxyphenyl)ethan-1-ol, Me and OMe drawn as labels, hashed bond to Me, "
+                 "plain bond to OH"),
         "expected": "C[C@H](O)c1ccc(OC)cc1",
         "abbreviated": "*[C@H](O)c1ccc(*)cc1",
         "groups": (("Me", "C"), ("OMe", "O(C)")),

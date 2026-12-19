@@ -46,7 +46,8 @@ MolScribe (abbreviation expansion, adapted)
   _expand_functional_group in molscribe/chemistry.py of MolScribe,
   https://github.com/thomas0809/MolScribe, commit 7296a30413eb55436702011efdff78131f66d162.
   Modified for ChemDraft: bond orders, directions and stereo are read before bonds are
-  removed, and tetrahedral and double-bond stereo are carried to the expanded group.
+  removed, and tetrahedral and double-bond stereo are carried to the expanded group; stereo
+  that cannot be carried is left as upstream leaves it and logged.
   Copyright (c) 2022 Yujie Qian
   License: MIT
 

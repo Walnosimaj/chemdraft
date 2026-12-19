@@ -495,8 +495,13 @@ the group's atoms. At the pinned commit (7296a304) that function is wrong in two
   directional bond (`/`, `\`) to the `*` atom, which carries a double bond's E/Z, was dropped
   (`F/C=C/*` with Me gave `CC=CF` instead of `C/C=C/F`).
 
-The molfile MolScribe returns is written before expansion and was never affected; the SMILES (shown
-in the review and used for the vote between sizes) was. We do not patch the installed package.
+Both defects reach the SMILES (shown in the review and used for the vote between sizes). The
+molfile is different: `_convert_graph_to_smiles` writes it after `_verify_chirality` and before
+expansion, so its contents (each abbreviation still one `*` atom with its label as an alias) are the
+same with or without the patch. But when expansion raises, the same `except` that marks the reading
+invalid also replaces the molfile with an empty string. With upstream's function that happened to
+every image with an abbreviation; with the patch it happens only for the bond orders in item 1
+below, where upstream raises too. We do not patch the installed package.
 Instead, right after `from molscribe import MolScribe`, the sidecar assigns its own
 `make_expand_functional_group(molscribe.chemistry)` to `molscribe.chemistry._expand_functional_group`
 (`install_expansion_patch`) and logs `abbreviation expansion patch active`. This works because
@@ -519,11 +524,25 @@ sidecar) with these changes, and is otherwise unchanged:
    neighbour keep their stereo label, and stereo atoms that named `*` name the new atom. If a side
    of such a double bond has no directional bond left, RDKit's
    `SetDoubleBondNeighborDirections` rebuilds the directions from the stereo atoms, because
-   `MolToSmiles` re-perceives double-bond stereo from directions once the molecule is edited.
-4. Stereo that cannot be carried fails the reading (an `ExpansionError` that MolScribe reports as
-   invalid, so the run loses the vote): a stereo double bond to the `*` atom itself, or a chiral tag
-   other than tetrahedral at a neighbour. No stereo is invented, and a result stays a proposal the
-   user reviews.
+   `MolToSmiles` re-perceives double-bond stereo from directions once the molecule is edited. That
+   call crashes the process (segmentation fault, RDKit 2023.9.6 and 2026.3.6) on any double bond
+   labelled E/Z without stereo atoms, so such labels are hidden from it and restored afterwards.
+4. Stereo that cannot be carried never fails the reading. That one mark is handled exactly as
+   upstream handles it, every other mark is still carried, and the sidecar logs one stderr line
+   ending `handled as upstream MolScribe does` that names the case:
+   - a double bond next to `*` labelled E/Z without stereo atoms keeps that label as it is, so
+     `MolToSmiles` writes no E/Z for it. Upstream's `_verify_chirality` leaves exactly this when a
+     wedge at a stereocentre is drawn to an alkene carbon: it removes and re-adds the wedge bond,
+     and RDKit then clears the stereo atoms of the double bond but keeps its label. The same drawing
+     with the group written out in atoms reads without that E/Z too;
+   - a double bond to the `*` atom itself labelled E/Z: the new double bond gets no label, as
+     upstream adds it (bond directions beside it are still carried as in item 3);
+   - a chiral tag other than tetrahedral at a neighbour, which upstream leaves as it was.
+
+   Two internal checks (a stereocentre whose neighbours changed, a double bond whose stereo atoms
+   are no longer its neighbours) fall back the same way. No stereo is invented, and a result stays
+   a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
+   reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
 **Tests.** `packages/fixtures/ocsr/abbreviation_expansion_check.py` runs without a model or torch
 against a MolScribe source tree (see that folder's README). It has the two ledger cases and their
@@ -531,11 +550,17 @@ mirror images, `*` first, last and in a ring-closure order, an implicit H, two a
 one stereocentre, Ph, CHO (E- and Z-cinnamaldehyde), OMe, Boc, CF3, CO2H, NHBn and CO2Me, an
 isotope-mapped `*` from the `mappings` argument, a double bond to the group (`=*` keeps order 2),
 an R group (not expanded), molecules without abbreviations (unchanged), E/Z held only by stereo
-atoms, and drawings passed through upstream's own `_convert_graph_to_smiles` (wedges to F or O with
-Me at each neighbour position, E/Z alkenes, cinnamaldehyde, methyl mandelate with CO2Me), each
-compared with the same drawing written out in atoms. On 2026-12-19 every case passed with RDKit
-2023.9.6, 2025.9.3 and 2026.3.6; upstream's own function failed 40 of them. The sidecar's
-`--selftest` runs the SMILES cases in the engine venv. The real-engine fixtures
+atoms, the fallbacks in item 4 (`FALLBACK_CASES`: an E/Z label without stereo atoms beside the
+group, alone and next to an E/Z that is carried (with its directions kept, and cleared so they
+must be rebuilt, the case that crashes RDKit without the guard in item 3), such a label away
+from the group during a rebuild, an E/Z label on the bond to the group, a square-planar neighbour;
+each must log exactly the expected fallback line), and drawings passed through upstream's own
+`_convert_graph_to_smiles` (wedges to F or O with Me at each neighbour position, E/Z alkenes,
+cinnamaldehyde, methyl mandelate with CO2Me, and a wedge drawn to an E alkene carbon with Me or CHO
+at the alkene's far end), each compared with the same drawing written out in atoms and required to
+come with a molfile. On 2026-12-19 all 52 cases passed with RDKit 2023.9.6, 2025.9.3 and 2026.3.6;
+with `--unpatched`, upstream's own function failed 49 of them. The sidecar's `--selftest` runs the
+SMILES and fallback cases in the engine venv. The real-engine fixtures
 `cinnamaldehyde-cho`, `methyl-r-mandelate-co2me` and `s-methoxyphenylethanol-me-ome` check the
 whole path with a real model (`pnpm test:ocsr-real`).
 

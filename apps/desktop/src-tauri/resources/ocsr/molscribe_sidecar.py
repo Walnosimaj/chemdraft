@@ -429,20 +429,27 @@ def serve(recognize, stream):
 #
 # `expand_functional_group` below keeps upstream's behaviour otherwise, using upstream's own
 # helpers (get_smiles_from_symbol, convert_smiles_to_mol, BOND_TYPES, RGROUP_SYMBOLS) from the
-# module it is installed into. The molfile MolScribe returns is written before expansion and is not
-# affected; the SMILES (review window and size vote) is.
+# module it is installed into. The SMILES (review window and size vote) comes from expansion. The
+# molfile is written before expansion, so its contents are the same with or without this patch, but
+# `_convert_graph_to_smiles` returns an empty molfile whenever expansion raises: with upstream's
+# function that was every figure with an abbreviation; with this one it is only the unreadable bond
+# order below, where upstream raises too.
 #
 # Adapted from MolScribe, https://github.com/thomas0809/MolScribe, commit
 # 7296a30413eb55436702011efdff78131f66d162, molscribe/chemistry.py `_expand_functional_group`.
 # MIT License, Copyright (c) 2022 Yujie Qian (MolScribe authors). Changes: bond orders, directions
 # and stereo are read before any bond is removed; tetrahedral parity and double-bond stereo are
-# carried to the new bond; an unreadable bond order or uncarriable stereo fails the reading.
+# carried to the new bond. Only a bond order upstream cannot map either (its BOND_TYPES lookup
+# raises KeyError) fails the reading. Stereo that cannot be carried is handled exactly as upstream
+# handles it (a double bond's E/Z label is not carried, a non-tetrahedral tag is left as it was)
+# and one stderr line names the case; every other carried mark is kept. Double-bond directions are
+# rebuilt only around E/Z labels that still have stereo atoms (RDKit crashes on the others).
 
 EXPANSION_HELPERS = ("get_smiles_from_symbol", "convert_smiles_to_mol", "BOND_TYPES", "RGROUP_SYMBOLS")
 
 
 class ExpansionError(ValueError):
-    """An abbreviation cannot be expanded without changing the chemistry; the reading is invalid."""
+    """A bond to an abbreviation has an order upstream cannot expand either; the reading is invalid."""
 
 
 def _permutation_is_odd(reference, permuted):
@@ -499,6 +506,10 @@ def make_expand_functional_group(chemistry):
             return None
         return direction  # UNKNOWN (wavy) or EITHERDOUBLE: symmetric marks, kept as drawn
 
+    def upstream_fallback(case):
+        """Stereo that cannot be carried is left as upstream leaves it; say so on stderr."""
+        log("abbreviation expansion: {}; handled as upstream MolScribe does".format(case))
+
     def expand_functional_group(mol, mappings, debug=False):
         get_smiles_from_symbol = chemistry.get_smiles_from_symbol
         convert_smiles_to_mol = chemistry.convert_smiles_to_mol
@@ -549,9 +560,11 @@ def make_expand_functional_group(chemistry):
                     raise ExpansionError("bond {}-{} to abbreviation {!r} has order {}, which cannot be "
                                          "expanded".format(neighbour, i, symbol, order))
                 if bond.GetStereo() in carried_stereo:
-                    raise ExpansionError("double bond {}={} to abbreviation {!r} carries {}; its stereo "
-                                         "cannot be carried into the expansion".format(
-                                             neighbour, i, symbol, bond.GetStereo()))
+                    # Upstream adds the new double bond without a stereo label. Bond directions
+                    # beside it are carried as for any bond, and RDKit may read E/Z from them.
+                    upstream_fallback("double bond {}={} to abbreviation {!r} carries {}, which cannot be "
+                                      "carried; the new double bond gets no E/Z label".format(
+                                          neighbour, i, symbol, bond.GetStereo()))
                 links.append({
                     "neighbour": neighbour,
                     "bondType": bond_types[int(order)],
@@ -564,8 +577,9 @@ def make_expand_functional_group(chemistry):
                 if tag in tetrahedral:
                     centres[neighbour] = (tag, neighbour_order(mol_w, neighbour))
                 elif tag != chiral.CHI_UNSPECIFIED:
-                    raise ExpansionError("atom {} next to abbreviation {!r} has chirality {}, which cannot "
-                                         "be carried".format(neighbour, symbol, tag))
+                    # Upstream leaves the tag untouched.
+                    upstream_fallback("atom {} next to abbreviation {!r} has chirality {}, which cannot be "
+                                      "carried; its tag is left as it was".format(neighbour, symbol, tag))
             # Stereo double bonds at the neighbours (not the bonds to the abbreviation): RDKit may
             # clear their stereo atoms when a bond next to them is removed, and any that name the
             # abbreviation atom must name the new attachment atom instead.
@@ -576,8 +590,13 @@ def make_expand_functional_group(chemistry):
                         continue
                     stereo_atoms = list(bond.GetStereoAtoms())
                     if len(stereo_atoms) != 2:
-                        raise ExpansionError("double bond {}={} has {} without two stereo atoms".format(
-                            bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetStereo()))
+                        # Seen when upstream's _verify_chirality re-adds a wedge to an atom of this
+                        # double bond: RDKit clears the stereo atoms but keeps the label, and
+                        # MolToSmiles then writes no E/Z. Leave the bond to upstream's handling.
+                        upstream_fallback("double bond {}={} has {} without two stereo atoms; its E/Z is "
+                                          "not carried".format(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(),
+                                                           bond.GetStereo()))
+                        continue
                     double_bonds.append((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), bond.GetStereo(),
                                          stereo_atoms))
 
@@ -607,19 +626,23 @@ def make_expand_functional_group(chemistry):
                 expected = [attach if index == i else index for index in before]
                 after = neighbour_order(mol_w, centre)
                 if sorted(expected) != sorted(after):
-                    raise ExpansionError("neighbours of stereocentre {} changed unexpectedly".format(centre))
+                    upstream_fallback("neighbours of stereocentre {} changed unexpectedly; its tag is left "
+                                      "as it was".format(centre))
+                    continue
                 odd = _permutation_is_odd(expected, after)
                 mol_w.GetAtomWithIdx(centre).SetChiralTag(inverted_tag[tag] if odd else tag)
 
             for begin, end, stereo, stereo_atoms in double_bonds:
                 bond = mol_w.GetBondBetweenAtoms(begin, end)
                 if bond is None:
-                    raise ExpansionError("double bond {}={} disappeared during expansion".format(begin, end))
+                    upstream_fallback("double bond {}={} disappeared during expansion".format(begin, end))
+                    continue
                 first, second = [attach if index == i else index for index in stereo_atoms]
                 if (mol_w.GetBondBetweenAtoms(bond.GetBeginAtomIdx(), first) is None
                         or mol_w.GetBondBetweenAtoms(bond.GetEndAtomIdx(), second) is None):
-                    raise ExpansionError("stereo atoms of double bond {}={} are no longer its "
-                                         "neighbours".format(begin, end))
+                    upstream_fallback("stereo atoms of double bond {}={} are no longer its neighbours; its "
+                                      "E/Z is left as RDKit left it".format(begin, end))
+                    continue
                 bond.SetStereoAtoms(first, second)
                 bond.SetStereo(stereo)
                 # RDKit writes double-bond stereo from the directions of the single bonds beside
@@ -644,7 +667,17 @@ def make_expand_functional_group(chemistry):
         for i in atoms_to_remove:
             mol_w.RemoveAtom(i)
         if rebuild_directions:
+            # SetDoubleBondNeighborDirections crashes the process (segmentation fault, RDKit
+            # 2023.9.6 and 2026.3.6) on a double bond labelled E/Z without stereo atoms, which
+            # upstream's _verify_chirality can leave anywhere in the molecule. Hide those labels
+            # from it and put them back afterwards, so those bonds stay exactly as upstream has them.
+            unanchored = [(bond, bond.GetStereo()) for bond in mol_w.GetBonds()
+                          if bond.GetStereo() != bond_stereo.STEREONONE and len(bond.GetStereoAtoms()) != 2]
+            for bond, _ in unanchored:
+                bond.SetStereo(bond_stereo.STEREONONE)
             Chem.SetDoubleBondNeighborDirections(mol_w)
+            for bond, stereo in unanchored:
+                bond.SetStereo(stereo)
         smiles = Chem.MolToSmiles(mol_w)
         return smiles, mol_w.GetMol()
 
@@ -718,34 +751,88 @@ STEREO_ATOM_CASES = (
 )
 
 
+# Stereo that cannot be carried, read the way upstream reads it: the reading stays valid, that one
+# mark is handled as upstream handles it, every other mark is carried, and one stderr line naming
+# the case is logged. Each is (name, input SMILES, aliases, preparation, expected SMILES, words the
+# one fallback line holds, or None for no fallback line). Preparation None parses the input
+# unsanitized; otherwise it is (bonds, clear directions): the input is sanitized (which records E/Z
+# labels and stereo atoms), every bond direction is cleared if asked, and each bond (a, b) is
+# removed and re-added as a plain single bond, as upstream's _verify_chirality does to every wedge
+# at a stereocentre: RDKit then clears the stereo atoms of a double bond at either end but keeps its
+# E/Z label. With directions cleared, the carried E/Z needs its directions rebuilt, which is where
+# RDKit would crash on the label left without stereo atoms (see expand_functional_group).
+FALLBACK_CASES = (
+    ("E/Z label without stereo atoms beside Me: E/Z dropped, stereocentre kept",
+     "*/C=C/C[C@H](F)O", ("Me",), (((2, 3),), False), "CC=CC[C@H](F)O", "without two stereo atoms"),
+    ("E/Z label without stereo atoms beside Me, E/Z beside Et carried",
+     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), False), "CC=CC/C=C/CC", "without two stereo atoms"),
+    ("E/Z label without stereo atoms beside Me, E/Z beside Et carried and its directions rebuilt",
+     "*/C=C/C/C=C/*", ("Me", "Et"), (((2, 3),), True), "CC=CC/C=C/CC", "without two stereo atoms"),
+    ("E/Z label without stereo atoms away from the abbreviation while directions are rebuilt",
+     "F/C=C/C/C=C/*", ("Me",), (((2, 3),), True), "FC=CC/C=C/C", None),
+    ("E/Z label on the double bond to the abbreviation: label not carried, bond directions are",
+     "F/C=*/Cl", ("CH",), ((), False), "F/C=C/Cl", "to abbreviation 'CH' carries"),
+    ("square-planar tag next to Me: left as it was",
+     "*[Pt@SP1](F)(Cl)Br", ("Me",), None, "[Pt@SP1](F)(Cl)(Br)C", "CHI_SQUAREPLANAR"),
+)
+
+FALLBACK_MARKER = "handled as upstream MolScribe does"
+
+
 def run_expansion_cases(chemistry, report):
-    """Run EXPANSION_CASES and STEREO_ATOM_CASES against `chemistry._expand_functional_group`.
+    """Run EXPANSION_CASES, STEREO_ATOM_CASES and FALLBACK_CASES against `chemistry._expand_functional_group`.
 
     `report(line)` receives one line per case. Returns the number of failed cases. The function
-    must already be patched.
+    must already be patched. A case also fails if the number of fallback lines it logs is not the
+    one expected (none, except where a FALLBACK_CASES entry names one).
     """
+    import contextlib
+    import io
+
     from rdkit import Chem
 
     failures = 0
     expand = chemistry._expand_functional_group
-    cases = [case + (False,) for case in EXPANSION_CASES] + [case + (True,) for case in STEREO_ATOM_CASES]
-    for name, smiles, aliases, mappings, expected, stereo_atoms_only in cases:
+    cases = ([case + ("unsanitized", None) for case in EXPANSION_CASES]
+             + [case + ("stereo atoms only", None) for case in STEREO_ATOM_CASES]
+             + [(name, smiles, aliases, {}, expected,
+                 "unsanitized" if preparation is None else ("sanitized",) + preparation, fallback)
+                for name, smiles, aliases, preparation, expected, fallback in FALLBACK_CASES])
+    for name, smiles, aliases, mappings, expected, prepare, fallback in cases:
         try:
-            if stereo_atoms_only:
+            if prepare == "stereo atoms only":
                 mol = Chem.RWMol(Chem.MolFromSmiles(smiles))
                 for bond in mol.GetBonds():
                     bond.SetBondDir(Chem.BondDir.NONE)
-            else:
+            elif prepare == "unsanitized":
                 mol = Chem.RWMol(Chem.MolFromSmiles(smiles, sanitize=False))
+            else:
+                _, bonds, clear_directions = prepare
+                mol = Chem.RWMol(Chem.MolFromSmiles(smiles))
+                if clear_directions:
+                    for bond in mol.GetBonds():
+                        bond.SetBondDir(Chem.BondDir.NONE)
+                for begin, end in bonds:
+                    mol.RemoveBond(begin, end)
+                    mol.AddBond(begin, end, Chem.BondType.SINGLE)
             dummies = [atom for atom in mol.GetAtoms() if atom.GetSymbol() == "*" and atom.GetIsotope() == 0]
             assert len(dummies) == len(aliases), "{} '*' atoms for {} aliases".format(len(dummies), len(aliases))
             for atom, alias in zip(dummies, aliases):
                 Chem.SetAtomAlias(atom, alias)
-            got, _ = expand(mol, dict(mappings))
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured):
+                got, _ = expand(mol, dict(mappings))
+            fallback_lines = [line for line in captured.getvalue().splitlines() if FALLBACK_MARKER in line]
             got_key = Chem.CanonSmiles(got)
             want_key = Chem.CanonSmiles(expected)
-            ok = got_key == want_key
-            detail = got_key if ok else "{} (expected {})".format(got_key, want_key)
+            want_lines = 0 if fallback is None else 1
+            ok = (got_key == want_key and len(fallback_lines) == want_lines
+                  and all(fallback in line for line in fallback_lines))
+            if ok:
+                detail = got_key + ("" if fallback is None else " (logged: {})".format(fallback))
+            else:
+                detail = "{} (expected {}); fallback lines {!r}, expected {} holding {!r}".format(
+                    got_key, want_key, fallback_lines, want_lines, fallback)
         except Exception as problem:  # noqa: BLE001 - a raising case is a failed case
             ok = False
             detail = "raised {!r}".format(problem)
