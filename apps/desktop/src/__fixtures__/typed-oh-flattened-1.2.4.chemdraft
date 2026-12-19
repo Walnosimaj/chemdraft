@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd">
+<CDXML CreationProgram="ChemDraft" attrib4345="|x|32">
+  <colortable>
+    <color r="1" g="1" b="1"/>
+    <color r="0" g="0" b="0"/>
+    <color r="1" g="0" b="0"/>
+    <color r="1" g="1" b="0"/>
+    <color r="0" g="1" b="0"/>
+    <color r="0" g="1" b="1"/>
+    <color r="0" g="0" b="1"/>
+    <color r="1" g="0" b="1"/>
+  </colortable>
+  <page id="page_001" BoundingBox="0 0 612 792">
+    <fragment id="1" BoundingBox="0 0 150 150">
+  <n id="2" p="75 75"/>
+  <n id="3" p="94.5 63.75"/>
+  <n id="4" p="114 75" Element="OH" NodeType="GenericNickname" GenericNickname="OH"><t><s>OH</s></t></n>
+  <b id="5" B="2" E="3" Order="1"/>
+  <b id="6" B="3" E="4" Order="1"/>
+</fragment>
+
+    <objecttag Name="org.chemdraft/codec-version" Persistent="yes" TagType="String" Value="chemdraft.cdxml.v2"/>
+    <objecttag Name="org.chemdraft/schema-version" Persistent="yes" TagType="String" Value="chemdraft.document.v1"/>
+    <objecttag Name="org.chemdraft/native-payload-hash" Persistent="yes" TagType="String" Value="d1f692293dab3bac6c791e4e02f6f558c3c7c659fd98f1293fb63246c4cb0997"/>
+    <objecttag Name="org.chemdraft/visible-cdxml-hash" Persistent="yes" TagType="String" Value="6315338f177db3f4490754f0f2d49e1337d11b15bb96c1e6206ff784b0ca1797"/>
+    <objecttag Name="org.chemdraft/native-document" Persistent="yes" TagType="String" Value="eyJzY2hlbWEiOiJjaGVtZHJhZnQuZG9jdW1lbnQudjEiLCJpZCI6ImRvY18wMDEiLCJ0aXRsZSI6IlR5cGVkIE9IIGZsYXR0ZW5lZCBieSAxLjIuNCIsImNyZWF0ZWRBdCI6IjIwMjYtMDUtMjlUMDA6MDA6MDAuMDAwWiIsInVwZGF0ZWRBdCI6IjIwMjYtMTItMTlUMTM6NTA6MjUuNTMzWiIsInBhZ2VzIjpbeyJpZCI6InBhZ2VfMDAxIiwid2lkdGgiOjgxNiwiaGVpZ2h0IjoxMDU2LCJtYXJnaW4iOnsidG9wIjo3MiwicmlnaHQiOjcyLCJib3R0b20iOjcyLCJsZWZ0Ijo3Mn0sImxheW91dCI6eyJwcmVzZXRJZCI6ImxldHRlciIsIm9yaWVudGF0aW9uIjoicG9ydHJhaXQiLCJ3aWR0aFB4Ijo4MTYsImhlaWdodFB4IjoxMDU2LCJtYXJnaW5Ub3BQeCI6NzIsIm1hcmdpblJpZ2h0UHgiOjcyLCJtYXJnaW5Cb3R0b21QeCI6NzIsIm1hcmdpbkxlZnRQeCI6NzIsInNvdXJjZVVuaXQiOiJpbmNoIiwic291cmNlV2lkdGgiOjguNSwic291cmNlSGVpZ2h0IjoxMX0sIm9iamVjdHMiOlt7ImlkIjoiZXRoYW5vbCIsIngiOjAsInkiOjAsIndpZHRoIjoyMDAsImhlaWdodCI6MjAwLCJyb3RhdGlvbiI6MCwic3R5bGUiOnt9LCJ0eXBlIjoibW9sZWN1bGUiLCJzdHJ1Y3R1cmVGb3JtYXQiOiJtb2xmaWxlLXYyMDAwIiwic3RydWN0dXJlIjoiXG4gIENoZW1EcmFmdFxuXG4gIDMgIDIgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDA5OTkgVjIwMDBcbiAgMTAwLjAwMDAgLTEwMC4wMDAwICAgIDAuMDAwMCBDICAgMCAgMCAgMCAgMCAgMCAgMCAgMCAgMCAgMCAgMCAgMCAgMFxuICAxMjYuMDAwMCAgLTg1LjAwMDAgICAgMC4wMDAwIEMgICAwICAwICAwICAwICAwICAwICAwICAwICAwICAwICAwICAwXG4gIDE1Mi4wMDAwIC0xMDAuMDAwMCAgICAwLjAwMDAgKiAgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDAgIDBcbiAgMSAgMiAgMSAgMCAgMCAgMCAgMFxuICAyICAzICAxICAwICAwICAwICAwXG5NICBFTkRcbiIsImF0b21zIjpbeyJpZCI6ImMxIiwiZWxlbWVudCI6IkMiLCJ4IjoxMDAsInkiOjEwMCwiZm9ybWFsQ2hhcmdlIjowfSx7ImlkIjoiYzIiLCJlbGVtZW50IjoiQyIsIngiOjEyNiwieSI6ODUsImZvcm1hbENoYXJnZSI6MH0seyJpZCI6IngiLCJlbGVtZW50IjoiT0giLCJ4IjoxNTIsInkiOjEwMCwiZm9ybWFsQ2hhcmdlIjowLCJsYWJlbExpdGVyYWwiOnRydWV9XSwiYm9uZHMiOlt7ImlkIjoiYjEiLCJmcm9tQXRvbUlkIjoiYzEiLCJ0b0F0b21JZCI6ImMyIiwib3JkZXIiOiJzaW5nbGUifSx7ImlkIjoiYjIiLCJmcm9tQXRvbUlkIjoiYzIiLCJ0b0F0b21JZCI6IngiLCJvcmRlciI6InNpbmdsZSJ9XSwic3VwZXJhdG9tcyI6W10sInJHcm91cHMiOltdfV0sImNyb3NzaW5ncyI6W119XSwic2VsZWN0aW9uIjp7Im9iamVjdElkcyI6W119LCJzdHlsZXMiOnt9LCJwbHVnaW5zIjp7fSwiY29tcGF0aWJpbGl0eSI6eyJ3YXJuaW5ncyI6W119fQ"/>
+  </page>
+</CDXML>
