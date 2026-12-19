@@ -57,10 +57,12 @@ mod plugin_package;
 mod plugin_panel_acl_tests;
 mod plugin_starter;
 mod problem_reports;
+mod resizable_toolset_zoom;
 mod screen_capture;
 mod shortcut_recording_menu;
 mod structure_search;
 mod toolset_fit;
+mod toolset_off_screen;
 mod utility_suspension;
 #[cfg(test)]
 mod utility_suspension_tests;
@@ -1329,18 +1331,14 @@ struct PersistedToolsetState {
     // The backing scale makes x/y unambiguous in the Windows virtual desktop.
     #[serde(skip_serializing_if = "Option::is_none")]
     position_scale: Option<f64>,
-    // A resizable palette's client size in CSS px, the units its page lays out in
-    // ([`resizable_toolset_logical_size`] converts it to the window's logical size). Older builds
-    // wrote the window's logical size, which is the same number wherever the page is drawn at the
-    // window's own scale: macOS, Windows, and Linux at 100% and at whole GTK scales. Only at a
-    // fractional Linux scale (KDE on XWayland at 150%: GTK scale 1, the page drawn 1.5x) did the
-    // two differ, and there the older value (logical = physical px) was 1.5 times the CSS width
-    // the user saw; read as CSS px it opens that much wider, never narrower than before
-    // (linux-structure-settings-narrow-at-150).
+    // A resizable palette's client size: CSS px when `size_unit` is "css", else (older builds) the
+    // window's logical px (resizable_toolset_zoom::SavedToolsetSize).
     #[serde(skip_serializing_if = "Option::is_none")]
     width: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     height: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_unit: Option<String>,
 }
 
 impl PersistedToolsetState {
@@ -1356,6 +1354,13 @@ impl PersistedToolsetState {
         (resizable && width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
             .then_some((width, height))
     }
+
+    fn saved_size(&self, resizable: bool) -> Option<resizable_toolset_zoom::SavedToolsetSize> {
+        Some(resizable_toolset_zoom::SavedToolsetSize {
+            size: self.window_size(resizable)?,
+            marked_css: self.size_unit.as_deref() == Some(resizable_toolset_zoom::CSS_SIZE_UNIT),
+        })
+    }
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -1369,6 +1374,9 @@ struct ToolsetLayoutState {
     main_window: Option<MainWindowGeometry>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     plugin_panels: HashMap<String, panel_window_frame::Frame>,
+    /// Linux: the palette page zoom last learned (resizable_toolset_zoom::PersistedPageZoom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    palette_page_zoom: Option<resizable_toolset_zoom::PersistedPageZoom>,
 }
 
 impl Default for ToolsetLayoutState {
@@ -1378,6 +1386,7 @@ impl Default for ToolsetLayoutState {
             toolsets: HashMap::new(),
             main_window: None,
             plugin_panels: HashMap::new(),
+            palette_page_zoom: None,
         }
     }
 }
@@ -1864,17 +1873,17 @@ pub fn run() {
                     if decision == toolset_fit::FitEventDecision::Skip {
                         return;
                     }
-                    match persist_toolset_position_on_screen(
+                    match toolset_off_screen::persist_toolset_position_on_screen(
                         window,
                         &toolset_id,
                         position,
                         window.scale_factor().unwrap_or(1.0),
                     ) {
-                        Ok(ToolsetPositionSave::Saved) => {}
+                        Ok(toolset_off_screen::ToolsetPositionSave::Saved) => {}
                         // Nothing of it is on a work area: the stored position stays, and the
                         // palette is brought back (toolbar-offscreen-first-launch).
-                        Ok(ToolsetPositionSave::OffScreen) => {
-                            recover_toolset_off_screen(window, &toolset_id);
+                        Ok(toolset_off_screen::ToolsetPositionSave::OffScreen) => {
+                            toolset_off_screen::recover_toolset_off_screen(window, &toolset_id);
                             return;
                         }
                         Err(error) => eprintln!(
@@ -1913,7 +1922,7 @@ pub fn run() {
                     // Resizing a fitted inspector makes its fitted position the user's too.
                     if decision == toolset_fit::FitEventDecision::PersistFrame {
                         if let Some(position) = visible_toolset_physical_position(window) {
-                            if let Err(error) = persist_toolset_position_on_screen(
+                            if let Err(error) = toolset_off_screen::persist_toolset_position_on_screen(
                                 window,
                                 &toolset_id,
                                 position,
@@ -1929,6 +1938,7 @@ pub fn run() {
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                     if matches!(event, WindowEvent::Destroyed) {
                         toolset_fit::with_memory(|memory| memory.forget(window.label()));
+                        resizable_toolset_zoom::with_state(|zoom| zoom.forget(window.label()));
                     }
                     // Only a user close reaches the saved layout state; quit teardown must not.
                     if APP_QUITTING.load(Ordering::SeqCst) {
@@ -3943,7 +3953,7 @@ fn close_toolset_window(
             // `update_toolset_layout_state` began propagating read errors instead of swallowing
             // them as defaults, a `?` here meant an unreadable toolbar-state.json left the palette
             // on screen with its menu item still checked and no state event emitted.
-            if let Err(error) = persist_toolset_position_on_screen(
+            if let Err(error) = toolset_off_screen::persist_toolset_position_on_screen(
                 &native,
                 &toolset_id,
                 position,
@@ -8134,11 +8144,11 @@ fn resize_toolset_window(
     let scale = monitor.scale_factor();
     // Linux at a fractional scale: the page zoom this fit measured sizes the resizable palettes
     // too (linux-structure-settings-narrow-at-150). Nothing is learned elsewhere.
-    learn_palette_page_zoom(
+    resizable_toolset_zoom::learn_palette_page_zoom(
         app,
-        palette_page_zoom_from_content_fit(
+        resizable_toolset_zoom::palette_page_zoom_from_content_fit(
             ContentFitPlatform::current(),
-            physical_size,
+            physical_size.map(|size| (size.width, size.height)),
             (width, height),
             window.scale_factor().unwrap_or(scale),
         ),
@@ -12288,178 +12298,6 @@ fn toolset_is_resizable(toolset_id: &str) -> bool {
     )
 }
 
-/// How much larger than its window's own scale a palette page is drawn: physical px per CSS px over
-/// the window's scale. 1 wherever the window's scale is the page's (macOS, Windows, Linux at whole
-/// GTK scales). KDE on XWayland at 150%: GTK's (and tao's) window scale is the whole number 1 while
-/// WebKitGTK draws each CSS px 1.5 physical px wide (paletteDrawRatio.ts), so the zoom is 1.5.
-///
-/// Rust reads no fractional scale on Linux (palette_scale_log), so the zoom is learned from what a
-/// fixed palette's page measured: its content fit (resize_toolset_window) sends its CSS size and,
-/// when the page is drawn at another ratio than GTK's scale, the physical size covering it
-/// (`contentPhysicalSize`, each side `ceil(css x ratio)`). `None` (nothing learned) off Linux, with
-/// no physical size (the page is drawn at GTK's scale), or when the longer side is under
-/// [`PAGE_ZOOM_MIN_CSS_EXTENT`] CSS px, where one pixel of that rounding is more than
-/// [`PAGE_ZOOM_TOLERANCE`].
-fn palette_page_zoom_from_content_fit(
-    platform: ContentFitPlatform,
-    requested: Option<tauri::PhysicalSize<u32>>,
-    css: (f64, f64),
-    window_scale: f64,
-) -> Option<f64> {
-    if platform != ContentFitPlatform::Linux || !(window_scale.is_finite() && window_scale > 0.0) {
-        return None;
-    }
-    let requested = requested?;
-    let (physical, css) = if css.0 >= css.1 {
-        (requested.width, css.0)
-    } else {
-        (requested.height, css.1)
-    };
-    if !css.is_finite() || css < PAGE_ZOOM_MIN_CSS_EXTENT || physical == 0 {
-        return None;
-    }
-    let zoom = f64::from(physical) / css / window_scale;
-    (PAGE_ZOOM_RANGE.contains(&zoom)).then_some(zoom)
-}
-
-/// The shortest longer side, in CSS px, a content fit may learn the page zoom from
-/// ([`palette_page_zoom_from_content_fit`]): its covering physical size is at most one pixel over
-/// the content as drawn, which here is under [`PAGE_ZOOM_TOLERANCE`].
-const PAGE_ZOOM_MIN_CSS_EXTENT: f64 = 96.0;
-
-/// Two page zooms closer than this are the same zoom: one font-DPI step (1/96).
-const PAGE_ZOOM_TOLERANCE: f64 = 1.0 / 96.0;
-
-/// The page zooms that are believed (paletteDrawRatio.ts accepts ratios 0.5 to 8).
-const PAGE_ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
-
-/// The logical window size (tao's units, which a builder and `set_size(LogicalSize)` take) of a
-/// resizable palette whose page is `css` CSS px, drawn at `zoom` ([`palette_page_zoom_from_content_fit`]).
-/// Its default (the registry's size from TypeScript) and its saved size are both CSS px.
-fn resizable_toolset_logical_size(css: (f64, f64), zoom: f64) -> (f64, f64) {
-    let zoom = valid_page_zoom(zoom);
-    (css.0 * zoom, css.1 * zoom)
-}
-
-/// [`resizable_toolset_logical_size`] reversed: the CSS size to save for a resizable palette whose
-/// window is `logical` (tao's units) and whose page is drawn at `zoom`.
-fn resizable_toolset_css_size(logical: (f64, f64), zoom: f64) -> (f64, f64) {
-    let zoom = valid_page_zoom(zoom);
-    (logical.0 / zoom, logical.1 / zoom)
-}
-
-fn valid_page_zoom(zoom: f64) -> f64 {
-    if zoom.is_finite() && PAGE_ZOOM_RANGE.contains(&zoom) {
-        zoom
-    } else {
-        1.0
-    }
-}
-
-/// The page zoom learned this session, and the zoom each resizable palette's frame was sized with
-/// (linux-structure-settings-narrow-at-150). A resizable palette can be built before any fixed
-/// palette has fitted (a relaunch opens them together), so it is built at the zoom known then
-/// (1 until one is learned); when a content fit learns another zoom, every resizable palette sized
-/// with a different one is rescaled to it, keeping its CSS size.
-#[derive(Debug, Default)]
-struct ResizableToolsetZoom {
-    learned: Option<f64>,
-    sized_with: HashMap<String, f64>,
-}
-
-impl ResizableToolsetZoom {
-    /// The zoom a resizable palette built now is sized with.
-    fn current(&self) -> f64 {
-        self.learned.unwrap_or(1.0)
-    }
-
-    /// The zoom the palette `label`'s frame was sized with: its CSS size is its logical size over
-    /// this.
-    fn zoom_of(&self, label: &str) -> f64 {
-        self.sized_with
-            .get(label)
-            .copied()
-            .unwrap_or_else(|| self.current())
-    }
-
-    /// Record that `label`'s frame was sized with `zoom`.
-    fn sized(&mut self, label: &str, zoom: f64) {
-        self.sized_with.insert(label.to_string(), zoom);
-    }
-
-    /// Learn `zoom` from a content fit. Returns each resizable palette sized with another zoom and
-    /// the factor its logical size must be scaled by to keep its CSS size, now recorded as sized
-    /// with `zoom`.
-    fn learn(&mut self, zoom: f64) -> Vec<(String, f64)> {
-        let zoom = valid_page_zoom(zoom);
-        if self
-            .learned
-            .is_some_and(|learned| (learned - zoom).abs() < PAGE_ZOOM_TOLERANCE)
-        {
-            return Vec::new();
-        }
-        self.learned = Some(zoom);
-        let mut rescaled = self
-            .sized_with
-            .iter_mut()
-            .filter(|(_, sized)| (**sized - zoom).abs() >= PAGE_ZOOM_TOLERANCE)
-            .map(|(label, sized)| {
-                let factor = zoom / *sized;
-                *sized = zoom;
-                (label.clone(), factor)
-            })
-            .collect::<Vec<_>>();
-        rescaled.sort_by(|a, b| a.0.cmp(&b.0));
-        rescaled
-    }
-}
-
-static RESIZABLE_TOOLSET_ZOOM: std::sync::LazyLock<Mutex<ResizableToolsetZoom>> =
-    std::sync::LazyLock::new(|| Mutex::new(ResizableToolsetZoom::default()));
-
-fn with_resizable_toolset_zoom<T>(task: impl FnOnce(&mut ResizableToolsetZoom) -> T) -> T {
-    task(
-        &mut RESIZABLE_TOOLSET_ZOOM
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    )
-}
-
-/// Learn the page zoom a fixed palette's content fit measured
-/// ([`palette_page_zoom_from_content_fit`]), and rescale every resizable palette sized with another
-/// zoom so it keeps its CSS size, then keep it inside its work area as the inspector clamp does.
-/// Its Resized event saves the same CSS size again. A no-op off Linux, where nothing is learned.
-fn learn_palette_page_zoom<R: Runtime>(app: &tauri::AppHandle<R>, zoom: Option<f64>) {
-    let Some(zoom) = zoom else {
-        return;
-    };
-    let rescaled = with_resizable_toolset_zoom(|state| state.learn(zoom));
-    for (label, factor) in rescaled {
-        let Some(window) = app.get_webview_window(&label) else {
-            continue;
-        };
-        let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) else {
-            continue;
-        };
-        let logical = size.to_logical::<f64>(scale);
-        palette_frame_log(format_args!(
-            "page-zoom label={label} zoom={zoom} factor={factor} \
-             logical=({:.1},{:.1}) -> ({:.1},{:.1})",
-            logical.width,
-            logical.height,
-            logical.width * factor,
-            logical.height * factor
-        ));
-        let _ = window.set_size(tauri::LogicalSize::new(
-            logical.width * factor,
-            logical.height * factor,
-        ));
-        if window.is_visible().unwrap_or(false) {
-            recover_offscreen_toolset_window(app, &window, true, "page zoom");
-        }
-    }
-}
-
 /// A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame: its
 /// creation events must not overwrite the saved one (B9). `to` and `to_size` are the physical frame
 /// it is built with. Windows: record_windows_creation_fit.
@@ -12481,6 +12319,69 @@ fn record_creation_fit(
             tolerance: toolset_fit::tolerance(scale),
         },
     );
+}
+
+/// What placing a palette's creation frame does to its fit memory (B9).
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationFitChange {
+    Keep,
+    /// A saved frame was squeezed onto a smaller work area: a fit ([`record_creation_fit`]).
+    Record,
+    /// A frame placed again after the build (`refit`) needs no squeezing: a fit the first placement
+    /// recorded for its smaller frame no longer describes it.
+    Forget,
+}
+
+/// [`CreationFitChange`] for a palette with a `saved` position whose creation frame the clamp
+/// `adjusted`; `refit` when the frame is placed again after the build, at a size a page zoom
+/// learned meanwhile changed ([`clamp_creation_toolset_frame`]).
+#[cfg(any(not(windows), test))]
+fn creation_fit_change(saved: bool, adjusted: bool, refit: bool) -> CreationFitChange {
+    match (saved, adjusted, refit) {
+        (false, _, _) => CreationFitChange::Keep,
+        (true, true, _) => CreationFitChange::Record,
+        (true, false, true) => CreationFitChange::Forget,
+        (true, false, false) => CreationFitChange::Keep,
+    }
+}
+
+/// Clamp a palette's creation frame, `requested` at `size`, onto a work area
+/// ([`clamp_toolset_frame`]), and record a saved frame it squeezes as a creation fit, never the
+/// user's new frame (B9). `refit`: the frame is placed again once the window exists because a page
+/// zoom learned while it was built changed its size (resizable_toolset_zoom::finish_build), so the
+/// result is the frame the palette would have been built with had that zoom been known.
+#[cfg(not(windows))]
+fn clamp_creation_toolset_frame<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    requested: ToolsetWindowPosition,
+    size: (f64, f64),
+    resizable: bool,
+    saved: bool,
+    refit: bool,
+) -> (ToolsetWindowPosition, f64, f64) {
+    let (position, width, height, adjusted) =
+        clamp_toolset_frame(app, label, requested, size, resizable);
+    match creation_fit_change(saved, adjusted, refit) {
+        CreationFitChange::Keep => {}
+        CreationFitChange::Forget => toolset_fit::with_memory(|memory| memory.forget(label)),
+        CreationFitChange::Record => {
+            let scale = scale_at_logical_point(app, position.x, position.y);
+            let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
+            let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+            toolset_fit::with_memory(|memory| {
+                record_creation_fit(
+                    memory,
+                    label,
+                    (to.x, to.y),
+                    (to_size.width, to_size.height),
+                    scale,
+                )
+            });
+        }
+    }
+    (position, width, height)
 }
 
 fn ensure_toolset_window<R: Runtime>(
@@ -12545,17 +12446,18 @@ fn ensure_toolset_window<R: Runtime>(
     };
     let layout = load_toolset_layout_state(app);
     let saved = layout.toolsets.get(toolset_id);
-    let (width, height) = saved
-        .and_then(|state| state.window_size(resizable))
-        .unwrap_or((width, height));
-    // A resizable palette's saved and default sizes are CSS px: sized at the page zoom known now
-    // (linux-structure-settings-narrow-at-150; 1 off Linux and at whole GTK scales). A fixed
-    // palette is sized by its content fit.
-    let page_zoom = resizable.then(|| with_resizable_toolset_zoom(|state| state.current()));
-    let (width, height) = match page_zoom {
-        Some(zoom) => resizable_toolset_logical_size((width, height), zoom),
-        None => (width, height),
-    };
+    // A resizable palette is sized at the page zoom known now, read and recorded in one step
+    // (resizable_toolset_zoom; 1 off Linux). A fixed palette is sized by its content fit.
+    let build_size = resizable.then(|| {
+        resizable_toolset_zoom::begin_build(
+            app,
+            &label,
+            saved.and_then(|state| state.saved_size(resizable)),
+            (width, height),
+            layout.palette_page_zoom,
+        )
+    });
+    let (width, height) = build_size.map_or((width, height), |size| size.logical);
     // A persisted position wins (the user moved it before); otherwise the JS-supplied default.
     // Either way it's clamped onto an attached monitor — a position saved on a display that's since
     // been unplugged would otherwise open the palette offscreen with no way to get it back.
@@ -12570,26 +12472,19 @@ fn ensure_toolset_window<R: Runtime>(
             TOOLSET_DOCUMENT_CHROME_GAP,
         )
     });
+    // The frame asked for, before the clamp: placed again if a page zoom learned while the window
+    // is built changes its size (resizable_toolset_zoom::finish_build).
+    let requested_position = position;
     #[cfg(not(windows))]
-    let (position, width, height) = {
-        let (position, width, height, adjusted) =
-            clamp_toolset_frame(app, &label, position, (width, height), resizable);
-        if adjusted && saved_position.is_some() {
-            let scale = scale_at_logical_point(app, position.x, position.y);
-            let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
-            let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-            toolset_fit::with_memory(|memory| {
-                record_creation_fit(
-                    memory,
-                    &label,
-                    (to.x, to.y),
-                    (to_size.width, to_size.height),
-                    scale,
-                )
-            });
-        }
-        (position, width, height)
-    };
+    let (position, width, height) = clamp_creation_toolset_frame(
+        app,
+        &label,
+        position,
+        (width, height),
+        resizable,
+        saved_position.is_some(),
+        false,
+    );
     // Windows: a toolbar opens fully on screen (owner rule, 1.2.5). One whose frame at this size
     // runs past the work area moves up/left just enough, and the move is a fit: never saved, so
     // the toolbar opens at the user's spot again once it fits there (B9). Its size here is the
@@ -12626,7 +12521,10 @@ fn ensure_toolset_window<R: Runtime>(
     let native_resizable = resizable;
     // A creation that fails from here on leaves no window, so no Destroyed event clears a fit
     // recorded above; a stale one would swallow the next window's first matching Moved or Resized.
-    let forget_creation_fit = || toolset_fit::with_memory(|memory| memory.forget(&label));
+    let forget_creation_fit = || {
+        toolset_fit::with_memory(|memory| memory.forget(&label));
+        resizable_toolset_zoom::with_state(|zoom| zoom.forget(&label));
+    };
     let native_wayland =
         utility_window::uses_native_wayland(app).inspect_err(|_| forget_creation_fit())?;
 
@@ -12673,8 +12571,9 @@ fn ensure_toolset_window<R: Runtime>(
     };
     // Only scrolling inspectors need a floor for manual resize. A toolbar's frame is fixed
     // at the DOM's measured size until the next fit. A floor here would leave narrow grids padded.
+    let min_size = build_size.map_or((0.0, 0.0), |size| size.min);
     let builder = if resizable {
-        builder.min_inner_size(TOOLSET_INSPECTOR_MIN_SIZE.0, TOOLSET_INSPECTOR_MIN_SIZE.1)
+        builder.min_inner_size(min_size.0, min_size.1)
     } else {
         builder
     };
@@ -12696,11 +12595,21 @@ fn ensure_toolset_window<R: Runtime>(
             return Err(error.to_string());
         }
     };
-    if let Some(zoom) = page_zoom {
-        with_resizable_toolset_zoom(|state| state.sized(&label, zoom));
-    }
 
     disable_default_context_menus(&window);
+    // A zoom learned while it was built (resizable_toolset_zoom::finish_build): the grown frame is
+    // clamped into the work area like the one built.
+    if let Some(size) = build_size {
+        resizable_toolset_zoom::finish_build(
+            app,
+            &window,
+            &label,
+            size,
+            requested_position,
+            saved_position.is_some(),
+            native_wayland,
+        );
+    }
     // Before the first map: the size hints replace GTK's 200x200 floor, and the position hint
     // keeps the window manager from re-placing the palette whenever it is shown again.
     #[cfg(target_os = "linux")]
@@ -13207,8 +13116,6 @@ const TOOLSET_GRIP_RAIL_WIDTH: f64 = 14.0;
 const TOOLSET_GRIP_RAIL_REACH_HEIGHT: f64 = 22.0;
 /// The Main toolbar, which stacks above the other palettes (`DEFAULT_TOOLSET_ID` in TypeScript).
 const MAIN_TOOLSET_ID: &str = "core.main";
-/// The smallest a scrolling inspector may be resized to (its builder's `min_inner_size`).
-const TOOLSET_INSPECTOR_MIN_SIZE: (f64, f64) = (96.0, 56.0);
 /// Space between the document window's menu bar and a palette placed below it.
 const TOOLSET_DOCUMENT_CHROME_GAP: f64 = 8.0;
 /// Height of the menu bar GTK draws inside the document window's client area (Breeze and Adwaita
@@ -13388,7 +13295,7 @@ fn clamp_toolset_frame<R: Runtime>(
         area,
         toolbar,
         TOOLSET_TITLE_HEIGHT,
-        TOOLSET_INSPECTOR_MIN_SIZE.1,
+        resizable_toolset_zoom::with_state(|zoom| zoom.min_size_of(label)).1,
     );
     (clamped, width, height, true)
 }
@@ -13928,7 +13835,8 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
                     monitor.work_area,
                     toolbar,
                     TOOLSET_TITLE_HEIGHT,
-                    TOOLSET_INSPECTOR_MIN_SIZE.1,
+                    // Windows: the page zoom is always 1.
+                    resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
                 );
             match (moved, resizable) {
                 (false, _) => (clamped, width, height),
@@ -14104,11 +14012,8 @@ fn plan_windows_toolset_recovery(
         .filter(|_| fitted)
         .and_then(|state| {
             let position = state.position()?;
-            let saved_size = state.window_size(resizable).map(|css| {
-                resizable_toolset_logical_size(
-                    css,
-                    with_resizable_toolset_zoom(|zoom| zoom.zoom_of(label)),
-                )
+            let saved_size = state.saved_size(resizable).map(|saved| {
+                resizable_toolset_zoom::with_state(|zoom| zoom.saved_logical_size(label, saved))
             });
             Some((
                 ToolsetFrameOrigin::Logical(position, state.position_scale),
@@ -14208,11 +14113,8 @@ fn recover_offscreen_toolset_window<R: Runtime>(
         .flatten()
         .and_then(|state| {
             let position = state.position()?;
-            let saved_size = state.window_size(resizable).map(|css| {
-                resizable_toolset_logical_size(
-                    css,
-                    with_resizable_toolset_zoom(|zoom| zoom.zoom_of(label)),
-                )
+            let saved_size = state.saved_size(resizable).map(|saved| {
+                resizable_toolset_zoom::with_state(|zoom| zoom.saved_logical_size(label, saved))
             });
             Some((position, saved_size.unwrap_or(live_size)))
         })
@@ -14973,110 +14875,6 @@ fn logical_toolset_position_from_physical(
     }
 }
 
-/// Whether a palette window whose outer frame starts at physical `position` lies completely off
-/// every monitor's work area ([`panel_window_frame::frame_lies_off_every_work_area`]), judged with
-/// its live outer size. `false` whenever that cannot be judged: native Wayland (the compositor
-/// places windows and positions are unknown, as recovery skips them), an unreadable frame, or no
-/// monitor information. Units as [`toolset_grip_rail_reachable`]: points on macOS (AppKit reports
-/// the frame in the window's backing scale), virtual-desktop pixels elsewhere. On Windows the outer
-/// frame includes the invisible resize border, so only a frame off-screen even by its outer edges
-/// counts.
-fn toolset_frame_lies_off_screen<R: Runtime>(
-    window: &tauri::Window<R>,
-    position: tauri::PhysicalPosition<i32>,
-) -> bool {
-    let app = window.app_handle();
-    if utility_window::uses_native_wayland(app).unwrap_or(true) {
-        return false;
-    }
-    let Ok(size) = window.outer_size() else {
-        return false;
-    };
-    let monitors = monitor_query::available_monitors(app).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let (frame, areas) = {
-        let Ok(scale) = window.scale_factor() else {
-            return false;
-        };
-        (
-            ScreenRect::new(
-                f64::from(position.x) / scale,
-                f64::from(position.y) / scale,
-                f64::from(size.width) / scale,
-                f64::from(size.height) / scale,
-            ),
-            monitors
-                .iter()
-                .map(monitor_logical_work_area)
-                .collect::<Vec<_>>(),
-        )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (frame, areas) = (
-        ScreenRect::new(
-            f64::from(position.x),
-            f64::from(position.y),
-            f64::from(size.width),
-            f64::from(size.height),
-        ),
-        monitors
-            .iter()
-            .map(|monitor| physical_work_area_rect(&monitor_query::work_area(monitor)))
-            .collect::<Vec<_>>(),
-    );
-    panel_window_frame::frame_lies_off_every_work_area(frame, &areas)
-}
-
-/// What saving a palette's position did ([`persist_toolset_position_on_screen`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolsetPositionSave {
-    /// Handed to [`persist_toolset_position`].
-    Saved,
-    /// Refused: the frame lies completely off every work area, so the stored position stays.
-    OffScreen,
-}
-
-/// Save a palette's position unless its frame at `physical` lies completely off every work area
-/// ([`toolset_frame_lies_off_screen`]). Owner rule (12-13, ledger toolbar-offscreen-first-launch):
-/// a fully off-screen position is never written over a stored one; a partly off-screen palette is
-/// saved exactly as before. Every save of a palette's position (its Moved event, a resize that makes
-/// a fitted inspector's frame the user's, a close) goes through here.
-fn persist_toolset_position_on_screen<R: Runtime>(
-    window: &tauri::Window<R>,
-    toolset_id: &str,
-    physical: tauri::PhysicalPosition<i32>,
-    scale: f64,
-) -> Result<ToolsetPositionSave, String> {
-    if toolset_frame_lies_off_screen(window, physical) {
-        palette_frame_log(format_args!(
-            "save-position label={} toolset={toolset_id} physical=({}, {}) \
-             not-saved=off-every-work-area",
-            window.label(),
-            physical.x,
-            physical.y
-        ));
-        return Ok(ToolsetPositionSave::OffScreen);
-    }
-    persist_toolset_position(window.app_handle(), toolset_id, physical, scale)
-        .map(|()| ToolsetPositionSave::Saved)
-}
-
-/// Bring back a palette whose Moved event found it completely off every work area (the save was
-/// refused, [`persist_toolset_position_on_screen`]): the usual recovery moves it onto the work area
-/// its origin belongs to, or the primary one, since its grip rail cannot be reached. Run on its own
-/// thread, so the move it makes does not re-enter this window's event handler while it runs; the
-/// recovery records its move as a fit, which is never saved (B9).
-fn recover_toolset_off_screen<R: Runtime>(window: &tauri::Window<R>, toolset_id: &str) {
-    let app = window.app_handle().clone();
-    let Some(palette) = app.get_webview_window(window.label()) else {
-        return;
-    };
-    let resizable = toolset_is_resizable(toolset_id);
-    std::thread::spawn(move || {
-        recover_offscreen_toolset_window(&app, &palette, resizable, "off-screen move");
-    });
-}
-
 fn persist_toolset_position<R: Runtime>(
     app: &tauri::AppHandle<R>,
     toolset_id: &str,
@@ -15152,13 +14950,18 @@ fn persist_toolset_size<R: Runtime>(
     if size.width <= 0.0 || size.height <= 0.0 {
         return Ok(());
     }
-    // Saved in CSS px, at the page zoom the frame was sized with (PersistedToolsetState).
-    let zoom = with_resizable_toolset_zoom(|state| state.zoom_of(window.label()));
-    let (width, height) = resizable_toolset_css_size((size.width, size.height), zoom);
+    // CSS px at the page zoom the frame was sized with, marked so (resizable_toolset_zoom).
+    let save = resizable_toolset_zoom::with_state(|zoom| {
+        zoom.size_to_save(
+            window.label(),
+            (size.width, size.height),
+            ContentFitPlatform::current(),
+        )
+    });
+    let (width, height) = save.size();
     if cfg!(target_os = "linux") && palette_frame_log_enabled() {
         palette_frame_log(format_args!(
-            "save-size toolset={toolset_id} physical=({}, {}) scale={scale} zoom={zoom} \
-             saved=({width}, {height})",
+            "save-size toolset={toolset_id} physical=({}, {}) scale={scale} saved={save:?}",
             physical.width, physical.height
         ));
     }
@@ -15167,6 +14970,7 @@ fn persist_toolset_size<R: Runtime>(
         let state = layout_state.toolsets.entry(toolset_id).or_default();
         state.width = Some(width);
         state.height = Some(height);
+        state.size_unit = save.unit();
     })
 }
 
@@ -16750,6 +16554,81 @@ mod tests {
     }
 
     #[test]
+    fn a_palette_grown_by_a_zoom_learned_while_built_is_clamped_into_the_work_area() {
+        // A first launch at KDE 150% under XWayland (GTK scale 1): a 1680 x 1050 display with a
+        // 40 px panel. Drawn Structure Settings is built before Main's first content fit.
+        let label = "toolset-core-drawnStructureSettings";
+        let area = ScreenRect::new(0.0, 0.0, 1680.0, 1010.0);
+        let requested = ToolsetWindowPosition {
+            x: 1100.0,
+            y: 154.0,
+        };
+        let mut zoom = resizable_toolset_zoom::ResizableToolsetZoom::default();
+        let build = zoom.begin_build(label, None, (520.0, 640.0));
+        let clamp = |size: (f64, f64)| {
+            toolset_frame_in_work_area(
+                requested,
+                size,
+                true,
+                area,
+                panel_window_frame::LogicalFrameEdges::NONE,
+                WidePaletteReach::RailOnly,
+            )
+        };
+        // At zoom 1 it fits where it was asked for: the build clamp leaves it there.
+        let (built_at, width, height) = clamp(build.logical);
+        assert_eq!(
+            (built_at.x, built_at.y, width, height),
+            (1100.0, 154.0, 520.0, 640.0)
+        );
+        // Main's fit learns 1.5 while it is built; once it exists it grows to 780 x 960, which at
+        // its built position would overhang the work area's right and bottom edges.
+        assert_eq!(zoom.learn(1.5), Some(Vec::new()));
+        let factor = zoom.finish_build(label).unwrap();
+        let grown = (build.logical.0 * factor, build.logical.1 * factor);
+        assert_eq!(grown, (780.0, 960.0));
+        assert!(built_at.x + grown.0 > area.x + area.width);
+        assert!(built_at.y + grown.1 > area.y + area.height);
+        // finish_build clamps the grown frame from the same request (clamp_creation_toolset_frame):
+        // it lies inside the work area, as the page-zoom learn path's recovery keeps a built one.
+        let (position, width, height) = clamp(grown);
+        assert!(position.x >= area.x && position.y >= area.y, "{position:?}");
+        assert!(
+            position.x + width <= area.x + area.width + 0.5,
+            "{position:?} {width}"
+        );
+        assert!(
+            position.y + height <= area.y + area.height + 0.5,
+            "{position:?} {height}"
+        );
+        // A saved frame squeezed by that second placement is a creation fit (B9); one that needs no
+        // squeezing any more drops the fit recorded for its smaller frame. A first-ever placement
+        // (no saved position) is never a fit.
+        assert_eq!(
+            creation_fit_change(true, true, true),
+            CreationFitChange::Record
+        );
+        assert_eq!(
+            creation_fit_change(true, false, true),
+            CreationFitChange::Forget
+        );
+        assert_eq!(
+            creation_fit_change(true, false, false),
+            CreationFitChange::Keep
+        );
+        assert_eq!(
+            creation_fit_change(true, true, false),
+            CreationFitChange::Record
+        );
+        for (adjusted, refit) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(
+                creation_fit_change(false, adjusted, refit),
+                CreationFitChange::Keep
+            );
+        }
+    }
+
+    #[test]
     fn restored_inspector_frame_fits_a_smaller_monitor_work_area() {
         let area = ScreenRect::new(1200.0, 24.0, 800.0, 600.0);
         let (position, width, height) = inspector_frame_in_work_area(
@@ -17074,6 +16953,7 @@ mod tests {
             position_scale: None,
             width: None,
             height: None,
+            size_unit: None,
         };
         let state = saved_state_with_queued_position(
             Some(saved),
@@ -17091,6 +16971,7 @@ mod tests {
             position_scale: Some(1.5),
             width: Some(400.0),
             height: Some(300.0),
+            size_unit: None,
         };
         let queued = toolset_fit::QueuedPosition {
             x: 640.0,
@@ -19969,161 +19850,6 @@ mod tests {
     }
 
     #[test]
-    fn the_page_zoom_is_learned_only_from_a_linux_content_fit_drawn_above_gtks_scale() {
-        let main = (1306.0, 60.0);
-        // KDE on XWayland at 150%: GTK scale 1, the page drawn at 1.5 (1959 x 90 physical).
-        let zoom = palette_page_zoom_from_content_fit(
-            ContentFitPlatform::Linux,
-            Some(tauri::PhysicalSize::new(1959, 90)),
-            main,
-            1.0,
-        )
-        .unwrap();
-        assert!((zoom - 1.5).abs() < PAGE_ZOOM_TOLERANCE, "{zoom}");
-        // 250%: GTK scale 2, the page drawn at 2.5.
-        let zoom = palette_page_zoom_from_content_fit(
-            ContentFitPlatform::Linux,
-            Some(tauri::PhysicalSize::new(3265, 150)),
-            main,
-            2.0,
-        )
-        .unwrap();
-        assert!((zoom - 1.25).abs() < PAGE_ZOOM_TOLERANCE, "{zoom}");
-        // A tall palette is judged on its height.
-        let zoom = palette_page_zoom_from_content_fit(
-            ContentFitPlatform::Linux,
-            Some(tauri::PhysicalSize::new(144, 630)),
-            (96.0, 420.0),
-            1.0,
-        )
-        .unwrap();
-        assert!((zoom - 1.5).abs() < PAGE_ZOOM_TOLERANCE, "{zoom}");
-        // Nothing learned: the CSS path (no physical size), macOS and Windows (whose physical
-        // size is the window's own scale), a palette too small to measure, a bad scale.
-        assert_eq!(
-            palette_page_zoom_from_content_fit(ContentFitPlatform::Linux, None, main, 1.0),
-            None
-        );
-        for platform in [ContentFitPlatform::MacOs, ContentFitPlatform::Windows] {
-            assert_eq!(
-                palette_page_zoom_from_content_fit(
-                    platform,
-                    Some(tauri::PhysicalSize::new(1959, 90)),
-                    main,
-                    1.0
-                ),
-                None
-            );
-        }
-        assert_eq!(
-            palette_page_zoom_from_content_fit(
-                ContentFitPlatform::Linux,
-                Some(tauri::PhysicalSize::new(60, 30)),
-                (40.0, 20.0),
-                1.0
-            ),
-            None
-        );
-        assert_eq!(
-            palette_page_zoom_from_content_fit(
-                ContentFitPlatform::Linux,
-                Some(tauri::PhysicalSize::new(1959, 90)),
-                main,
-                0.0
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn drawn_structure_settings_opens_at_least_as_wide_at_150_percent_as_at_100() {
-        // linux-structure-settings-narrow-at-150: its default (and a saved size) is 520 CSS px
-        // wide. At 100% that is 520 logical (= physical) px; at KDE 150% under XWayland (GTK scale
-        // 1, page zoom 1.5) it must be 780 physical px, not 520.
-        let css = (520.0, 640.0);
-        let at_100 = resizable_toolset_logical_size(css, 1.0);
-        let at_150 = resizable_toolset_logical_size(css, 1.5);
-        assert_eq!(at_100, css);
-        assert_eq!(at_150, (780.0, 960.0));
-        // In logical px over the page zoom, i.e. CSS px, it is never narrower at 150%.
-        assert!(at_150.0 / 1.5 >= at_100.0);
-        // Saving converts back: the size saved is the CSS size the page shows.
-        assert_eq!(resizable_toolset_css_size(at_150, 1.5), css);
-        // The user's own 802-px frame at 150% is saved as its CSS size and comes back at 802.
-        let saved = resizable_toolset_css_size((802.0, 960.0), 1.5);
-        assert_eq!(resizable_toolset_logical_size(saved, 1.5), (802.0, 960.0));
-        // macOS, Windows and whole GTK scales (zoom 1): the same numbers as before.
-        for size in [(520.0, 640.0), (333.5, 401.25)] {
-            assert_eq!(resizable_toolset_logical_size(size, 1.0), size);
-            assert_eq!(resizable_toolset_css_size(size, 1.0), size);
-        }
-        // An unusable zoom is 1.
-        assert_eq!(resizable_toolset_logical_size(css, f64::NAN), css);
-        assert_eq!(resizable_toolset_logical_size(css, 0.0), css);
-    }
-
-    #[test]
-    fn a_resizable_palette_built_before_the_zoom_was_learned_is_rescaled_once_it_is() {
-        let settings = toolset_window_label("core.drawnStructureSettings");
-        let inspector = toolset_window_label("core.molecularInspector");
-        let mut state = ResizableToolsetZoom::default();
-        // A relaunch at 150%: both inspectors are built before Main's first content fit.
-        assert_eq!(state.current(), 1.0);
-        state.sized(&settings, state.current());
-        state.sized(&inspector, state.current());
-        // Main's fit measures 1.5: both grow by 1.5, keeping their CSS sizes.
-        let rescaled = state.learn(1.5);
-        assert_eq!(
-            rescaled,
-            vec![(settings.clone(), 1.5), (inspector.clone(), 1.5)]
-        );
-        assert_eq!(state.zoom_of(&settings), 1.5);
-        // Later fits measuring the same zoom (to within a DPI step) change nothing.
-        assert!(state.learn(1.5).is_empty());
-        assert!(state.learn(1.5 + 0.5 / 96.0).is_empty());
-        // A palette built after the zoom was learned is built at it and not rescaled again.
-        let late = "toolset-core-late";
-        state.sized(late, state.current());
-        assert_eq!(state.zoom_of(late), 1.5);
-        // The display scale changes to 175%: every resizable palette follows.
-        let rescaled = state.learn(1.75);
-        assert_eq!(rescaled.len(), 3);
-        for (_, factor) in rescaled {
-            assert!((factor - 1.75 / 1.5).abs() < 1e-9);
-        }
-        // A palette never sized has the current zoom.
-        assert_eq!(state.zoom_of("toolset-core-unknown"), 1.75);
-    }
-
-    #[test]
-    fn a_resizable_palette_is_never_rescaled_off_linux() {
-        // Nothing is learned off Linux, so every resizable palette keeps zoom 1 and its size.
-        let mut state = ResizableToolsetZoom::default();
-        state.sized("toolset-core-drawnStructureSettings", state.current());
-        for platform in [ContentFitPlatform::MacOs, ContentFitPlatform::Windows] {
-            let learned = palette_page_zoom_from_content_fit(
-                platform,
-                Some(tauri::PhysicalSize::new(2612, 120)),
-                (1306.0, 60.0),
-                2.0,
-            );
-            assert_eq!(learned, None);
-        }
-        assert_eq!(state.zoom_of("toolset-core-drawnStructureSettings"), 1.0);
-        // A legacy saved size (no units recorded) reads as CSS px: at zoom 1 it is the logical
-        // size it always was.
-        let legacy = PersistedToolsetState {
-            width: Some(520.0),
-            height: Some(640.0),
-            ..PersistedToolsetState::default()
-        };
-        let css = legacy.window_size(true).unwrap();
-        assert_eq!(resizable_toolset_logical_size(css, 1.0), (520.0, 640.0));
-        // At 150% on Linux it opens 1.5 times as wide, never narrower than before.
-        assert_eq!(resizable_toolset_logical_size(css, 1.5), (780.0, 960.0));
-    }
-
-    #[test]
     fn the_keep_inside_rule_keeps_a_wide_kept_palettes_horizontal_place_only() {
         assert_eq!(
             wide_palette_rule_position(true, (-300, 400), (0, 400)),
@@ -21778,6 +21504,7 @@ mod tests {
                 height: 600.0,
                 maximized: false,
             }),
+            palette_page_zoom: None,
         };
         let json = serde_json::to_string(&saved).expect("serialize");
         let loaded = toolset_layout_state_from_read(Ok(Some(json))).expect("valid state parses");
