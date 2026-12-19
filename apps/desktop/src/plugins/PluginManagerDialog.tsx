@@ -959,7 +959,7 @@ function RecognitionEngineRow({
   const installing = run ? run.running : status?.state === "installing";
   const installed = !installing && status?.state === "installed";
   // The one-time check of an engine already on disk after an app update. It is not an install: there
-  // is nothing to cancel (cancelling it marked the engine broken and offered a 2.5 GB download), and it
+  // is nothing to cancel (cancelling it marked the engine broken and offered a 1.5 GB download), and it
   // ends by itself in about a minute.
   const engineCheck = installing && status?.engineCheck === true;
 
@@ -1031,7 +1031,7 @@ function RecognitionEngineRow({
       ) : null}
       {canInstall && status && onInstall ? (
         <p className="plugin-manager-update-status" data-testid="molscribe-engine-install-note">
-          Downloads about {naming ? "100 MB" : "2.5 GB"} and uses about {naming ? "0.3 GB" : "2.4 GB"} once installed. {installSpaceStatement(status.requiredDiskBytes, status.freeDiskBytes)} It runs entirely on this computer.
+          Downloads about {naming ? "100 MB" : "1.5 GB"} and uses about {naming ? "0.3 GB" : "1.5 GB"} once installed. {installSpaceStatement(status.requiredDiskBytes, status.freeDiskBytes)} It runs entirely on this computer.
         </p>
       ) : null}
       <div className="plugin-manager-package-actions">
@@ -1152,10 +1152,13 @@ function RecognitionEngineDisclosure({ status }: { status?: EngineRowStatus | nu
   const shortOfSpace = status != null && status.freeDiskBytes < status.requiredDiskBytes;
   return (
     <div className="plugin-manager-engine-disclosure" data-testid="plugin-package-engine-disclosure">
-      {/* Measured 2026-10-21 on macOS arm64: du of the installed ocsr-engine directory was 2.4 GB. */}
+      {/* Measured 2026-10-21 on macOS arm64: du of the installed ocsr-engine directory was 2.4 GB with the
+          float32 model. Since the float16 model the installed figure is derived, not measured: 2.4 GB minus
+          the 0.95 GB the smaller model saves ≈ 1.5 GB. Download: uv 20 MB + Python 40 MB + packages ≈ 1.2 GB
+          + model 0.19 GB ≈ 1.5 GB. Re-measure both on the next install. */}
       <p>
         <strong>Also installs the local recognition engine:</strong> a private Python, PyTorch and the MolScribe
-        model — downloads about 2.5 GB and uses about 2.4 GB once installed. It runs entirely on this computer; images
+        model — downloads about 1.5 GB and uses about 1.5 GB once installed. It runs entirely on this computer; images
         never leave it.
       </p>
       <p>{status != null ? installSpaceStatement(status.requiredDiskBytes, status.freeDiskBytes) : "Free space: checking…"}</p>
