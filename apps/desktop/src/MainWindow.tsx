@@ -4087,11 +4087,26 @@ export function MainWindow({
   // A refused commit's reason goes on the status line. Many callers report their own outcome right
   // after committing ("Grouped selection", "Select a group"), so it is set again once the current
   // task has finished, where it is the last word.
+  // While Spin 3D or Interactive 3D is open its own message is drawn ahead of the plain status (and the
+  // Interactive 3D workspace status hides it), so the refusal also goes there, as the overlay's error. It
+  // clears as the overlay's other errors do (its next press, or the overlay closing), and on the next
+  // change to the document, so it never stands over a later commit.
+  const overlayRefusalRef = useRef<string | undefined>(undefined);
   const reportChemistryRefusal = useCallback((message: string) => {
     lastReportedCommitRefusalRef.current = message;
     setStatus(message);
     queueMicrotask(() => setStatus(message));
+    if (spin3dStateRef.current) {
+      overlayRefusalRef.current = message;
+      setSpin3dErrorMessage(message);
+    }
   }, []);
+  useEffect(() => {
+    const refusal = overlayRefusalRef.current;
+    if (refusal === undefined) return;
+    overlayRefusalRef.current = undefined;
+    setSpin3dErrorMessage(current => current === refusal ? undefined : current);
+  }, [document]);
   // Ordinary edits and assistant history pushes/amendments share commit preparation.
   // Given the document the edit started from, every mark associated with an atom the edit moved
   // follows it first (owner ruling 2026-11-21, charge always follows): Clean Up, relayout, Spin 3D
