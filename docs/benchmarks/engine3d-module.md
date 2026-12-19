@@ -71,6 +71,8 @@ catches a real change in geometry or energy. The entry's `source` and `rationale
   artifact's `avogadro3d.js` and `avogadro3d.wasm` are copied over the vendored files in the job's
   own checkout and never committed. The required `wasm-pin` check needs it: whenever a rebuild was
   requested, `wasm-pin` fails unless `wasm-gate` succeeded.
+- **The hard-pull smoke** (`pnpm smoke:engine3d-hard-pull --engine module`) runs after the gate in
+  `wasm-gate` and with the module smokes in `ci.yml`: hard pulls of ethanol must relax after release.
 
 A failed gate blocks the change that caused it from landing.
 

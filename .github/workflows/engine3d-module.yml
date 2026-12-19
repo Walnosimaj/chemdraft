@@ -10,9 +10,10 @@ name: Interactive 3D engine module
 # the module with its provenance as the avogadro3d-wasm artifact; wasm-pin requires the vendored
 # module to equal it.
 #
-# wasm-gate runs the module parity gate (scripts/engine3d-conformance.mjs --engine module) on that
-# freshly built module, copied over the vendored files in its own checkout only, never committed:
-# the same gate ci.yml runs on the vendored module.
+# wasm-gate runs the module parity gate (scripts/engine3d-conformance.mjs --engine module) and the
+# hard-pull smoke (scripts/smoke-engine3d-hard-pull.mjs --engine module) on that freshly built
+# module, copied over the vendored files in its own checkout only, never committed: the same gate and
+# smoke ci.yml runs on the vendored module.
 
 on:
   # No paths filter on pull_request: wasm-pin is a required check, and a filtered-out workflow
@@ -35,6 +36,7 @@ on:
       - scripts/engine3d-conformance.mjs
       - scripts/engine3d-conformance-lib.mjs
       - scripts/engine3d-smoke-lib.mjs
+      - scripts/smoke-engine3d-hard-pull.mjs
       - scripts/fixtures/engine3d-conformance/**
       - packages/avogadro3d-adapter/vendor/cmake/**
       - packages/avogadro3d-adapter/vendor/avogadro3d.js
@@ -89,6 +91,7 @@ jobs:
             'scripts/engine3d-conformance.mjs'
             'scripts/engine3d-conformance-lib.mjs'
             'scripts/engine3d-smoke-lib.mjs'
+            'scripts/smoke-engine3d-hard-pull.mjs'
             'scripts/fixtures/engine3d-conformance/**'
             'packages/avogadro3d-adapter/vendor/cmake/**'
             'packages/avogadro3d-adapter/vendor/avogadro3d.js'
@@ -680,7 +683,8 @@ jobs:
 
   # A required check, so it is never skipped (a skipped job passes a required check): it always
   # runs and fails unless changes succeeded and either no module input changed or both wasm-build
-  # and the parity gate on its fresh build (wasm-gate) succeeded. A cancelled job counts as failed.
+  # and the parity gate and hard-pull smoke on its fresh build (wasm-gate) succeeded. A cancelled job
+  # counts as failed.
   wasm-pin:
     needs: [changes, wasm-build, wasm-gate]
     if: always()
@@ -710,7 +714,7 @@ jobs:
                 exit 1
               fi
               if [ "$GATE_RESULT" != success ]; then
-                echo "::error::The module parity gate on the fresh build (wasm-gate) did not succeed (result: ${GATE_RESULT:-none})."
+                echo "::error::The module parity gate or hard-pull smoke on the fresh build (wasm-gate) did not succeed (result: ${GATE_RESULT:-none})."
                 exit 1
               fi
               echo "check=true" >> "$GITHUB_OUTPUT"
@@ -752,8 +756,9 @@ jobs:
             fi
           done
 
-  # The module parity gate on the fresh build: the vendored files are replaced in this job's own
-  # checkout by the artifact's, so the gate reads exactly what wasm-build linked. Nothing is committed.
+  # The module parity gate and the hard-pull smoke on the fresh build: the vendored files are
+  # replaced in this job's own checkout by the artifact's, so both read exactly what wasm-build
+  # linked. Nothing is committed.
   wasm-gate:
     needs: wasm-build
     runs-on: ubuntu-latest
@@ -788,3 +793,8 @@ jobs:
 
       - name: Interactive 3D module parity gate on the fresh build
         run: pnpm contract:engine3d --engine module
+
+      # A hard pull of ethanol must relax after release, and the gentle pull after it must not be
+      # refused: the geometry guard's settle in vendor/src/engine3d_session.cpp, on the module just built.
+      - name: Interactive 3D hard-pull smoke on the fresh build
+        run: pnpm smoke:engine3d-hard-pull --engine module

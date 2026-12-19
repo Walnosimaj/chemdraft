@@ -976,13 +976,88 @@ double maxAnchoredAtomMovement(
   return maxMovement;
 }
 
+// How stretched the bonds are as a whole: the sum over bonds of the longer of each bond's length and
+// its rest length, over the sum of the rest lengths. It is 1 when no bond is longer than its rest
+// length. A bond shorter than its rest length counts at its rest length, so compressing a bond never
+// lowers it.
+double bondStretchScale(
+    const std::vector<Coordinate>& coordinates,
+    const std::vector<Bond>& bonds,
+    const std::vector<double>& restLengths) {
+  double stretchedSum = 0.0;
+  double restSum = 0.0;
+  for (std::size_t bondIndex = 0; bondIndex < bonds.size(); ++bondIndex) {
+    const Bond& bond = bonds[bondIndex];
+    if (bond.from < 0 || bond.to < 0 ||
+        static_cast<std::size_t>(bond.from) >= coordinates.size() ||
+        static_cast<std::size_t>(bond.to) >= coordinates.size()) {
+      continue;
+    }
+    const double restLength = bondIndex < restLengths.size() ? restLengths[bondIndex] : 0.0;
+    if (restLength <= 0.001) {
+      continue;
+    }
+    const double currentLength = coordinateDistance(
+        coordinates[static_cast<std::size_t>(bond.from)],
+        coordinates[static_cast<std::size_t>(bond.to)]);
+    stretchedSum += std::max(currentLength, restLength);
+    restSum += restLength;
+  }
+  return restSum > 0.0 ? stretchedSum / restSum : 1.0;
+}
+
+// The shortest a bond may end, as a fraction of its rest length, in a step that the collapse check
+// lets through as a recovery from a pull (unless some bond already started shorter).
+constexpr double kRecoveryMinBondCompression = 0.75;
+
+// The collapse check measures a step against the shape the step started from. After a pull that shape
+// is stretched: its bonds are longer than rest, so the molecule is larger than it was before the pull,
+// and a step that brings the bonds back shrinks it faster than the check allows. Measured that way,
+// every relaxation step after a hard pull of a small molecule (ethanol) is refused, and the molecule
+// stays stretched. Such a step is a recovery, not a collapse, when all of these hold:
+//  - restRadius, the molecule's radius of gyration before the pull, is given and is smaller than the
+//    radius the step started from;
+//  - the molecule ends at least 0.82 of restRadius: the collapse check's own margin, measured against
+//    the shape before the pull instead of the stretched one;
+//  - the step brings the bonds toward rest: the bond stretch scale falls, no bond ends more stretched
+//    than the most stretched bond started, and no bond ends shorter than kRecoveryMinBondCompression of
+//    its rest length unless some bond already started shorter.
+bool collapseIsStretchRecovery(
+    const std::vector<Coordinate>& before,
+    const std::vector<Coordinate>& after,
+    const std::vector<Bond>& bonds,
+    const std::vector<double>& restLengths,
+    double beforeRadius,
+    double afterRadius,
+    double restRadius) {
+  if (!std::isfinite(restRadius) || !(restRadius < beforeRadius)) {
+    return false;
+  }
+  if (afterRadius < restRadius * 0.82) {
+    return false;
+  }
+  if (!(bondStretchScale(after, bonds, restLengths) < bondStretchScale(before, bonds, restLengths))) {
+    return false;
+  }
+  if (maxBondStretch(after, bonds, restLengths) > maxBondStretch(before, bonds, restLengths)) {
+    return false;
+  }
+  const double minAllowedCompression =
+      std::min(kRecoveryMinBondCompression, minBondCompression(before, bonds, restLengths));
+  return minBondCompression(after, bonds, restLengths) >= minAllowedCompression;
+}
+
+// restRadius is the molecule's radius of gyration before the current pull, or NaN (the default). Only
+// the collapse check reads it, and only to let a recovery from a pull through
+// (collapseIsStretchRecovery); with NaN every check is measured against `before` alone.
 bool geometryChangeIsUnsafe(
     const std::vector<Coordinate>& before,
     const std::vector<Coordinate>& after,
     const std::vector<Bond>& bonds,
     const std::vector<double>& restLengths,
     const std::vector<bool>& mobileAtoms,
-    std::string& reason) {
+    std::string& reason,
+    double restRadius = std::numeric_limits<double>::quiet_NaN()) {
   if (before.size() != after.size()) {
     reason = "Rejected UFF step because atom coordinates changed shape.";
     return true;
@@ -996,7 +1071,8 @@ bool geometryChangeIsUnsafe(
 
   const double beforeRadius = radiusOfGyration(before);
   const double afterRadius = radiusOfGyration(after);
-  if (beforeRadius > 1.0 && afterRadius < beforeRadius * 0.82) {
+  if (beforeRadius > 1.0 && afterRadius < beforeRadius * 0.82 &&
+      !collapseIsStretchRecovery(before, after, bonds, restLengths, beforeRadius, afterRadius, restRadius)) {
     reason = "Rejected UFF step because it collapsed the molecule too quickly.";
     return true;
   }
@@ -1187,6 +1263,7 @@ public:
 
   void reset() {
     m_state = Avogadro::Calc::OptimizerState{};
+    m_optimizerCold = true;
     // A new session means new topology; drop the cached molecule + force field so the next
     // optimize rebuilds them (see prepareForceField).
     m_uff.reset();
@@ -1198,6 +1275,14 @@ public:
 
   void resetOptimizer() {
     m_state = Avogadro::Calc::OptimizerState{};
+    m_optimizerCold = true;
+  }
+
+  // True from a reset until optimize next runs the optimizer. A step taken then carries no momentum
+  // or history from earlier steps, so it is a pure function of the shape it starts from and the atoms
+  // it may move: refused, it would repeat exactly on every later try with both unchanged.
+  bool optimizerIsCold() const {
+    return m_optimizerCold;
   }
 
   const ForceFieldReport& lastReport() const {
@@ -1267,6 +1352,7 @@ public:
     options.lbfgs.maxStep = 0.18;
 
     const bool optimized = Avogadro::Calc::optimizeSteps(*m_uff, positions, options, &m_state);
+    m_optimizerCold = false;
     if (!optimized || !positions.allFinite()) {
       m_lastReport = {
           true,
@@ -1396,6 +1482,7 @@ private:
   }
 
   Avogadro::Calc::OptimizerState m_state;
+  bool m_optimizerCold = true;
   std::unique_ptr<Avogadro::Core::Molecule> m_molecule;
   std::unique_ptr<Avogadro::Calc::UFF> m_uff;
   bool m_forceFieldReady = false;
@@ -1404,6 +1491,16 @@ private:
   ForceFieldReport m_lastReport = notRunForceFieldReport();
 };
 
+// One optimizer step under the geometry guard. A refused step is undone and the optimizer reset, so
+// the next step starts cold from the same shape; a cold step is a pure function of that shape and the
+// mobile atoms, so a refused cold step repeats exactly on every later pass of a settle, which then
+// never moves.
+// restRadius, the molecule's radius of gyration before the current pull (NaN, the default, for none),
+// gives a step that starts cold, and only such a step, two more chances before it is refused: the
+// collapse check may accept its shrink as a recovery from the pull (collapseIsStretchRecovery), and,
+// refused anyway, it is tried once more from the same shape with a quarter of the iterations under
+// the same guard. Neither touches a step the guard accepts, and with no restRadius the step is judged
+// exactly as before.
 ForceFieldReport optimizeWithGeometryGuard(
     AvogadroMechanics& mechanics,
     const std::vector<std::string>& elements,
@@ -1413,8 +1510,11 @@ ForceFieldReport optimizeWithGeometryGuard(
     const std::vector<double>& restLengths,
     int frozenAtomIndex,
     std::size_t chunkIterations,
-    const std::vector<bool>& mobileAtoms) {
+    const std::vector<bool>& mobileAtoms,
+    double restRadius = std::numeric_limits<double>::quiet_NaN()) {
   const std::vector<Coordinate> before = coordinates;
+  const double stepRestRadius =
+      mechanics.optimizerIsCold() ? restRadius : std::numeric_limits<double>::quiet_NaN();
   ForceFieldReport report = mechanics.optimize(
       elements,
       bonds,
@@ -1428,12 +1528,35 @@ ForceFieldReport optimizeWithGeometryGuard(
   }
 
   std::string reason;
-  if (geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, reason)) {
+  if (!geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, reason, stepRestRadius)) {
+    return report;
+  }
+  coordinates = before;
+  mechanics.resetOptimizer();
+
+  // One retry, cold, from the same shape: fewer iterations move each atom less (the optimizer caps
+  // every iteration's move), so the retry cannot overshoot as far as the refused step did.
+  if (std::isfinite(stepRestRadius) && chunkIterations > 1) {
+    const std::size_t retryIterations = std::max<std::size_t>(1, chunkIterations / 4);
+    const ForceFieldReport retry = mechanics.optimize(
+        elements,
+        bonds,
+        formalCharges,
+        coordinates,
+        frozenAtomIndex,
+        retryIterations,
+        &mobileAtoms);
+    std::string retryReason;
+    if (retry.ok &&
+        !geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, retryReason, stepRestRadius)) {
+      return retry;
+    }
     coordinates = before;
     mechanics.resetOptimizer();
-    report.status = "guarded";
-    report.warning = reason;
   }
+
+  report.status = "guarded";
+  report.warning = reason;
   return report;
 }
 
@@ -1447,7 +1570,8 @@ ForceFieldReport optimizeMobileAtoms(
     int frozenAtomIndex,
     const std::vector<bool>& mobileAtoms,
     std::size_t maxPasses,
-    std::size_t chunkIterations) {
+    std::size_t chunkIterations,
+    double restRadius = std::numeric_limits<double>::quiet_NaN()) {
   ForceFieldReport report = mechanics.lastReport();
   if (!mechanics.usesAvogadro() || !hasMobileAtoms(mobileAtoms)) {
     return report;
@@ -1462,7 +1586,8 @@ ForceFieldReport optimizeMobileAtoms(
         restLengths,
         frozenAtomIndex,
         chunkIterations,
-        mobileAtoms);
+        mobileAtoms,
+        restRadius);
     if (!report.ok) {
       break;
     }
@@ -1856,7 +1981,8 @@ public:
         // Continuous mode: preserve optimizer state (FIRE momentum) across updates so the
         // molecule flows viscously around the moving constraint instead of cold-restarting
         // each frame. Legacy mode cold-resets per update. Either way the geometry guard still
-        // resets the optimizer when it reverts an unsafe step.
+        // resets the optimizer when it reverts an unsafe step. The shape before the drag is the
+        // rest shape a recovery from the pull is measured against (optimizeWithGeometryGuard).
         if (!continuousDragEnabled) {
           mechanics.resetOptimizer();
         }
@@ -1876,7 +2002,8 @@ public:
             restBondLengths,
             draggedAtomIndex,
             3,
-            mobileAtoms);
+            mobileAtoms,
+            radiusOfGyration(reference));
         emitEngine3dTiming(
             diagnostics,
             timingEnabled,
@@ -1925,6 +2052,9 @@ public:
             5,
             true);
         const auto settleStart = std::chrono::steady_clock::now();
+        // The settle relaxes the pulled shape back toward the shape before the drag, the rest shape
+        // its steps are measured against when they recover from the pull (optimizeWithGeometryGuard).
+        // The annealed settle below passes none, so its trials are judged as before.
         forceField = optimizeMobileAtoms(
             mechanics,
             elements,
@@ -1935,7 +2065,8 @@ public:
             -1,
             mobileAtoms,
             8,
-            12);
+            12,
+            radiusOfGyration(reference));
         emitEngine3dTiming(
             diagnostics,
             timingEnabled,
