@@ -1795,11 +1795,10 @@ cannot ride in the package. A package over 200 MiB is refused with a message nam
 before any of it is unpacked. Check the size of your `dist/plugin-packages/` output before
 publishing.
 
-A large package is read into memory whole. Measured with a 480 MiB package of incompressible files, under
-the earlier 500 MiB limit (Node, so an estimate for the app's webview), installing one holds about 2 times
-its size in buffers (the package plus its unpacked files) and peaks at about 3.0 to 3.3 times its size in
-process memory, whether the large file is stored or deflated. That measurement has not been repeated at
-the 200 MiB limit, or with the buffer release described next. Plan for that much free memory when you
+A large package is read into memory whole. Measured with a 190 MiB package of incompressible files, 10 MiB
+under the 200 MiB limit (Node measurements, so an estimate for the app's webview), installing one holds about
+2 times its size in buffers (the package plus its unpacked files; 2.00x stored, 2.09x deflated) and peaks at
+about 3.0 times (stored) to 3.4 times (deflated) its size in process memory. Plan for that much free memory when you
 publish a package near the 200 MiB limit. ChemDraft saves the user's open documents before it installs or
 updates to a package of 100 MiB or more, and refuses the install if that save fails.
 

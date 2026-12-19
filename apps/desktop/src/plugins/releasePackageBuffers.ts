@@ -8,9 +8,9 @@
  * with `ArrayBuffer.prototype.transfer(0)` detaches it and frees the backing store at once, without
  * waiting for a collection and without depending on every reference having been found and dropped.
  *
- * `transfer` is newer than some webviews ChemDraft ships on (WebKit on macOS 13 has no such method). Where it is
- * missing every function here does nothing and returns `false`; callers must still drop their own
- * references, and an install never fails or is refused because release was unavailable. Nothing here
+ * `transfer` comes with WebKit/Safari 17.4 and later, so an older macOS WebKit webview lacks it; it is
+ * present in WebView2 (Windows) and in current WebKitGTK. Where it is missing every function here
+ * does nothing and returns `false`; callers must still drop their own references, and an install never fails or is refused because release was unavailable. Nothing here
  * throws.
  *
  * ## Views
@@ -22,7 +22,7 @@
  * {@link releaseArrayBuffer}.
  */
 
-/** Where the method is missing (older WebKit) or stubbed away (tests), release is a no-op. */
+/** Where the method is missing (older WebKit) or stubbed away (tests), buffers are only dropped, not released early. */
 export function canReleasePackageBuffers(): boolean {
   return typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
 }

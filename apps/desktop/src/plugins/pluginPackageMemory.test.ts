@@ -1,7 +1,8 @@
 /**
- * Peak-memory measurement for a package near the 500 MiB limit.
+ * Peak-memory measurement for a package just under the package size limit
+ * (`DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes`, 200 MiB).
  *
- * Off by default (it allocates ~1.5 GiB and takes a while); run it with
+ * Off by default (it allocates about 600 MiB and takes a while); run it with
  *
  *   CHEMDRAFT_PLUGIN_MEMORY_TEST=1 NODE_OPTIONS=--expose-gc \
  *     pnpm -s vitest run --configLoader runner apps/desktop/src/plugins/pluginPackageMemory.test.ts
@@ -9,7 +10,7 @@
  * Add `-t "stored package"` or `-t "deflated package"` to run one case per process: RSS never shrinks
  * back, so a second case in the same process reads a polluted baseline.
  *
- * It builds a ~480 MiB zip of incompressible bytes plus a tiny valid manifest and entry, once with the
+ * It builds a zip about 10 MiB under the limit, of incompressible bytes plus a tiny valid manifest and entry, once with the
  * large file stored and once with it deflated (the way `plugin:package` ships real packages), then
  * runs `inspectPluginPackage` and the staging step against an in-memory fake that, like the real disk,
  * does not keep the bytes it is given. Node counts ArrayBuffer backing stores in `external`, and
@@ -24,6 +25,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createZipFixture } from "../testSupport/zipFixture";
+import { DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS } from "./pluginPackageArchive";
 import { inspectPluginPackage, stagePluginEntries } from "./installPluginPackage";
 import type { PluginStagingFs } from "./pluginStagingFs";
 
@@ -90,7 +92,9 @@ async function collect(): Promise<void> {
   }
 }
 
-const MODEL_BYTES = 480 * MEBIBYTE - 4096;
+const PACKAGE_LIMIT = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS.maxCompressedBytes;
+// About 10 MiB under the limit; the zip's own headers and the small files add well under 1 MiB.
+const MODEL_BYTES = PACKAGE_LIMIT - 10 * MEBIBYTE;
 
 describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1)", () => {
   async function measure(deflate: boolean): Promise<{ packageBytes: number; external: number; arrayBuffers: number; rss: number }> {
@@ -127,8 +131,8 @@ describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1
     }
     await collect();
     const packageBytes = zip.byteLength;
-    expect(packageBytes).toBeGreaterThan(470 * MEBIBYTE);
-    expect(packageBytes).toBeLessThanOrEqual(500 * MEBIBYTE);
+    expect(packageBytes).toBeGreaterThan(PACKAGE_LIMIT - 12 * MEBIBYTE);
+    expect(packageBytes).toBeLessThanOrEqual(PACKAGE_LIMIT);
     record(`package built (held by caller, ${deflate ? "deflated" : "stored"})`);
 
     // Digest and staged writes are where the large copies live, so read memory at each of them too.
@@ -189,13 +193,13 @@ describe.skipIf(!enabled)("plugin package memory (CHEMDRAFT_PLUGIN_MEMORY_TEST=1
 
   // Gates: JS buffers (external) stay within 3x the package; process memory stays within 4x. RSS is noisy
   // and includes the transient copy made while hashing, so its bound is looser.
-  it("inspects and stages a ~480 MiB stored package within 3x its size", async () => {
+  it("inspects and stages a just-under-limit stored package within 3x its size", async () => {
     const result = await measure(false);
     expect(result.external).toBeLessThanOrEqual(3 * result.packageBytes);
     expect(result.rss).toBeLessThanOrEqual(4 * result.packageBytes);
   }, 600_000);
 
-  it("inspects and stages a ~480 MiB deflated package within 3x its size", async () => {
+  it("inspects and stages a just-under-limit deflated package within 3x its size", async () => {
     const result = await measure(true);
     expect(result.external).toBeLessThanOrEqual(3 * result.packageBytes);
     expect(result.rss).toBeLessThanOrEqual(4 * result.packageBytes);

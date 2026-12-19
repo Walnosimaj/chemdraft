@@ -49,12 +49,13 @@ the same compressed cap to the release asset's published size, its `Content-Leng
 actually received.
 
 Inspecting a package holds the ZIP and the unpacked entries at the same time. Measured by the opt-in
-`pluginPackageMemory.test.ts` (Node, a 480 MiB package whose large file is incompressible, run once
-stored and once deflated, under the earlier 500 MiB limit; that test's 480 MiB package is now over the
-limit and it has not been updated or re-run at 200 MiB), the JavaScript buffers peak at about 2.0 times the package size (2.00x
-stored, 2.04x deflated): the ZIP plus one unpacked copy of each file. Process memory (RSS) peaks higher,
-at about 3.0 times (stored) to 3.3 times (deflated); the extra is outside the JavaScript buffers and is
-probably the transient copy Web Crypto makes of its input while hashing (not isolated by the test). A deflated entry is inflated straight from a view onto the ZIP
+`pluginPackageMemory.test.ts` (Node, a 190 MiB package, 10 MiB under the 200 MiB limit, whose large file
+is incompressible, run once stored and once deflated), the JavaScript buffers peak at about 2.0 times the
+package size (2.00x stored, 2.09x deflated): the ZIP plus one unpacked copy of each file. Process memory
+(RSS) peaks higher, at about 3.0 times (stored) to 3.4 times (deflated); the extra is outside the
+JavaScript buffers and is probably the transient copy Web Crypto makes of its input while hashing (not
+isolated by the test). After the caller released the ZIP, buffers fell to about 1.0 times, and to zero once
+the inspection was released. A deflated entry is inflated straight from a view onto the ZIP
 in 64 KiB slices into one buffer sized from the entry's declared length, so inflation adds no
 package-sized copy of the compressed data. These figures are from Node; the webview engines on macOS
 and Windows were not measured. The package is hashed once, and that digest is both compared with the
