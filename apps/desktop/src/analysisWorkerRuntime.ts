@@ -17,7 +17,9 @@
  * Cancellation is cooperative and coarse. `analyzeStructure` is one synchronous WASM call per method
  * with no yield points the worker can interrupt, so a cancel that arrives mid-run does not stop it —
  * it stops the *reply*. The main thread has already moved on, and the scheduler discards the answer.
- * Honest limits beat a cancellation that pretends to be pre-emptive.
+ * Honest limits beat a cancellation that pretends to be pre-emptive. The one place a run does yield is
+ * between the passes of its stack-overflow recovery, and there a cancelled request stops: it starts no
+ * further pass, so it spends no more engine replacements.
  */
 import { analyzeStructure, type AnalyzeStructureRequest } from "@chemdraft/rdkit-adapter";
 import type { AnalysisRun } from "@chemdraft/analysis-core";
@@ -29,7 +31,10 @@ import { registerRdkitWasmLoader } from "./rdkitWasmLoader";
 export interface AnalysisWorkRequest {
   kind: "analyze" | "cancel" | "warmup";
   id: number;
-  request?: Omit<AnalyzeStructureRequest, "runId" | "startedAt"> & { runId: string; startedAt: string };
+  // `isCancelled` is the worker's own (a function does not cross postMessage); `recoverFromStackOverflow`
+  // is set by the worker for every analysis.
+  request?: Omit<AnalyzeStructureRequest, "runId" | "startedAt" | "isCancelled" | "recoverFromStackOverflow"> &
+    { runId: string; startedAt: string };
 }
 
 export interface AnalysisWorkResponse {
@@ -107,7 +112,16 @@ async function handle(message: AnalysisWorkRequest): Promise<void> {
   }
 
   try {
-    const run = await analyzeStructure(message.request);
+    // The Inspector's run recovers from a stack overflow in one engine call: WebKit gives this worker a
+    // smaller JavaScript stack than the main thread, so InChI or SMILES can overflow on a big
+    // structure. That line is declined as too large for this computer and the rest of the report shows
+    // (rdkit-adapter engineCallSkips.ts); the overflowing call is remembered for the worker's life,
+    // with the size it overflowed at. A request cancelled while it recovers starts no further pass.
+    const run = await analyzeStructure({
+      ...message.request,
+      recoverFromStackOverflow: true,
+      isCancelled: () => cancelled.has(id)
+    });
     if (cancelled.delete(id)) return;
     // `run` carries typed arrays for any bulk channel; structured clone moves them intact (§3).
     self.postMessage({ id, kind: "run", run } satisfies AnalysisWorkResponse);
