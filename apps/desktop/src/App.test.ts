@@ -5430,7 +5430,8 @@ describe("ChemDraft desktop shell", () => {
     expect(nLabelMarkup).toContain('data-atom-label-run="normal"');
     expect(nLabelMarkup).toContain('text-anchor="middle">N</text>');
     expect(nLabelMarkup).toContain('data-atom-label-run="charge"');
-    expect(nLabelMarkup).toContain('font-size="13.2"');
+    // A charge sign on an atom label is 0.75 em of the label size (15 x 0.75); isotopes stay at 0.88.
+    expect(nLabelMarkup).toContain('font-size="11.25"');
     expect(nLabelMarkup).toContain(">+</text>");
     expect(markup).not.toContain("native-atom-invalid-marker");
     expect(markup).not.toContain("native-atom-invalid-ring");
