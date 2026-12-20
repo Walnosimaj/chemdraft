@@ -6,7 +6,7 @@
 ChemDraft on Windows updates itself with Tauri's updater (`tauri-plugin-updater`). It behaves like
 the macOS Sparkle updater ([`macos-updates.md`](macos-updates.md)):
 
-- A released app checks the signed update feed **at most once a day**, 15 seconds after launch.
+- A released app checks the update feed **at most once a day**, 15 seconds after launch.
 - It **asks before installing**. It never installs silently.
 - **File > Check for Updates…** starts the same check at any time, and reports "up to date" or any
   failure.
@@ -34,7 +34,9 @@ and the webview also shows and focuses its window after any failed install.
 - **Only the released app.** It is built from `main`, or with `CHEMDRAFT_STABLE_BUILD=1`, and has
   the identifier `org.chemdraft.desktop`.
 - A branch build ("ChemDraft (dev)", with its own identifier) and a `pnpm dev` session never check.
-  Choosing File > Check for Updates… in one says so in the status bar.
+  Choosing File > Check for Updates… in one says so in the status bar. The native side refuses
+  every updater command on such a build as well, on Windows and Linux, whatever the webview asks
+  (`route` in `apps/desktop/src-tauri/src/app_update_install.rs`).
 
 ## Choose an installer
 
@@ -98,16 +100,29 @@ so other programs only ever find stable. `scripts/desktop-tauri.mjs` sets
 other Tauri command (`bundle` included); makensis reads it at compile time, so a branch installer
 contains no App Paths code.
 
-- **Crate:** `tauri-plugin-updater` 2.12.0, `cfg(windows)` only (Apache-2.0 OR MIT).
+- **Crate:** `tauri-plugin-updater` 2.12.0, Windows and Linux only (`cfg(any(windows,
+  target_os = "linux"))`; Apache-2.0 OR MIT). Linux uses it with its own feed and the same key; see
+  [Linux release](linux.md#updates).
 - **Frontend package:** `@tauri-apps/plugin-updater` 2.12.0 (Apache-2.0 OR MIT).
 - **Per-user feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest.json`.
 - **All-users feed:** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-allusers.json`.
-  Both sit next to the macOS `appcast.xml` and `appcast-intel.xml`; joint releases use the same commit and version for all three builds.
+  Both sit next to the macOS `appcast.xml` and `appcast-intel.xml`; joint releases use the same commit and version for all four builds, including Linux (`latest-linux.json`).
 - **All-users overlay:** `apps/desktop/src-tauri/tauri.allusers.conf.json`, passed with `--config`
   in the release workflow. It sets NSIS `installMode: "perMachine"` and the separate feed. Both
   installers use the association quoting hook at `windows/installer-hooks.nsh` from the Windows
   config, along with its updater public key and passive update mode.
 - **Public key:** `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.windows.conf.json`.
+- **Signed version:** `plugins.updater.requireSignedVersion` is `true` in
+  `tauri.windows.conf.json` (the all-users overlay inherits it). Every updater `.sig` must carry the
+  version it is released as, `version:X.Y.Z` in its trusted comment, which the signature covers.
+  The app installs an update only when that version equals the feed's `version`; otherwise it shows
+  "This update's signature doesn't match its version. Nothing was installed." and keeps running.
+  Tauri CLI 2.11.5 writes the field: `tauri signer sign --app-version X.Y.Z`, as the release workflow
+  signs, and `tauri build` itself when it signs updater artifacts. `@tauri-apps/cli` is pinned to
+  that exact version in `apps/desktop/package.json`.
+  - ChemDraft 1.2.5 and earlier do not have the setting on and accept these signatures as well.
+  - From 1.2.6 on, the app refuses a signature without a version, so every release from 1.2.6 on
+    must be signed with its version.
 - **Private key:** `%USERPROFILE%\.tauri\chemdraft-updater.key`.
   - It is outside the repository. Never commit it, and never print it.
   - It has no password, so the Windows account protects it, the way the login Keychain protects the
@@ -117,9 +132,10 @@ contains no App Paths code.
   - CI uses the repository secret `TAURI_SIGNING_PRIVATE_KEY`, populated by the owner from this
     same key. See [Windows installer signing](windows-signing.md) for SignPath setup and secret handling.
 - **Permission:** the document window alone gets `updater:default`, from
-  `capabilities/app-updates.json`. That capability is marked `"platforms": ["windows"]`: the
-  updater plugin exists only in Windows builds, and Tauri skips a capability for another platform
-  before it resolves any permission name, so macOS builds never look `updater:default` up.
+  `capabilities/app-updates.json`. That capability is marked `"platforms": ["windows", "linux"]`:
+  the updater plugin exists only in Windows and Linux builds, and Tauri skips a capability for
+  another platform before it resolves any permission name, so macOS builds never look
+  `updater:default` up.
 
 **Back up the private key.** Put the key file in your password manager, or another store you trust.
 Without it, installed copies can never be updated again, and every user would have to download the
@@ -136,7 +152,8 @@ published version. The same value is kept in three more files; step 1 of
 
 This is the only release path (owner rule, 2026-10-22). The manual-dispatch [Windows release workflow](../../.github/workflows/windows-release.yml) builds
 both installers on `windows-latest`, optionally Authenticode-signs the CI artifacts through SignPath
-Foundation, then signs each installer's **final bytes** for the Tauri updater and generates
+Foundation, then signs each installer's **final bytes** for the Tauri updater with
+`tauri signer sign … --app-version X.Y.Z` (the version from `tauri.conf.json`) and generates
 `latest.json` and `latest-allusers.json` with the existing `release:windows-manifest` generator.
 The [signing guide](windows-signing.md) covers the owner's SignPath application, trusted build setup,
 repository secrets/variables, workflow inputs and release checks.
@@ -145,17 +162,18 @@ Dispatch on the release tag with the same tag in `ref`; optionally provide a tra
 file and an existing draft release tag in `upload_to_release`. The final `windows-release` artifact
 contains all three installers, each `.exe.build.json`, the two updater `.exe.sig` files, both feeds, and checksums. Missing signing secrets produce
 explicit warnings and dry-run output. Optional uploads refuse published releases; the workflow never
-publishes a release or commits the feeds. Collect all three platform builds (both DMGs and all three
-Windows installers) and their `.build.json` records
-and run the [joint release body check](three-builds.md) against the release tag, declaring gaps or
+publishes a release or commits the feeds. Collect all four platform builds (both DMGs, all three
+Windows installers and both Linux packages) and their `.build.json` records
+and run the [joint release body check](four-builds.md) against the release tag, declaring gaps or
 `--no-gaps`. As the last step before un-drafting on a Mac, run both DMG verifiers with
-`--release --dmg` as listed in [the final checklist](three-builds.md#last-step-before-un-drafting), and require
+`--release --dmg` as listed in [the final checklist](four-builds.md#last-step-before-un-drafting), and require
 `node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha>` to report PASS
 over the attached GitHub assets without skip or incomplete flags. The workflow runs the asset
 checker after upload inside the same draft-visible job, explicitly skipping mounted DMG provenance
 on Windows. Wholly missing build pairs produce INCOMPLETE; every supplied build is still checked.
 The checker verifies both `latest.json` and `latest-allusers.json` against their own installer's
-`.exe.sig`. A Windows-only upload is not a publishing pass.
+`.exe.sig`, and requires each signature's signed version to be the release version. A Windows-only
+upload is not a publishing pass.
 Publish the joint release only after the strict gate passes, then **commit `latest-allusers.json`
 together with `latest.json` to `main` at each release**, only after both installer URLs work. Never
 point an all-users feed entry at the per-user installer. Build records bind SHA-256 and size to the
@@ -183,8 +201,8 @@ pnpm -s release:windows-manifest --version X.Y.Z --installer "release-assets/Che
 ```
 
 The same version, branch-build, and missing/empty-signature guards apply to both installers. The
-signature is verified against the inherited updater public key before either generated feed is
-included in the signed workflow output.
+generator verifies each signature against the checked-in updater public key, and requires its signed
+version to be `--version`, before it writes the feed.
 
 ### Windows VM path (retired)
 
@@ -218,7 +236,8 @@ CI builds; submitting a VM-built installer through the workflow is not supported
    ```
 
    The script refuses a version with a leading `v`, an installer from a different version, a branch
-   ("dev") installer, and a missing or empty signature.
+   ("dev") installer, a missing or empty signature, a signature that does not verify against the
+   checked-in public key, and a signature whose signed version is missing or is not `X.Y.Z`.
 
 4. Commit `latest.json` and `latest-allusers.json` together to `main` **only after** both release assets are downloadable. An app that sees
    the feed first would fail its download. Do not hand-edit a generated entry: the signature covers
@@ -238,11 +257,13 @@ Download the `windows-release` artifact of the run. Use the installers and `.exe
 
 These need no installed app and no network feed.
 
-1. Check each updater signature against the checked-in public key (`tools/release/verify-windows-updater.ts`):
+1. Check each updater signature against the checked-in public key, and its signed version
+   (`tools/release/verify-windows-updater.ts`; the version comes from the installer's name, or from
+   `--version X.Y.Z`):
 
    ```text
-   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-setup.exe
-   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-allusers-setup.exe
+   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-setup.exe --version X.Y.Z
+   pnpm exec tsx tools/release/verify-windows-updater.ts path/to/ChemDraft_X.Y.Z_x64-allusers-setup.exe --version X.Y.Z
    ```
 
 2. Open `latest.json` and `latest-allusers.json` from the artifact. Each `version` must be the
@@ -325,4 +346,6 @@ the session and exited. ChemDraft 0.3.6 reopened 11 seconds later with the drawi
 own launch check found it up to date.
 
 A tampered installer, or a manifest signed with another key, must fail the check with a signature
-error and leave the app running. `appUpdates.test.ts` covers that path.
+error and leave the app running. A signature whose signed version is missing or differs from the
+feed's must fail with "This update's signature doesn't match its version. Nothing was installed."
+and leave the app running. `appUpdates.test.ts` covers both paths.

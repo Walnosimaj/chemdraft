@@ -46,6 +46,22 @@ pub(crate) fn open_problem_report_email(url: String) -> Result<(), String> {
         .map_err(|error| format!("Could not open your email program to send the report: {error}"))
 }
 
+/// The one page `open_issue_tracker` opens. The command takes no argument, so no caller can change it.
+pub(crate) const ISSUE_TRACKER_URL: &str = "https://github.com/jgassens/ChemDraft/issues";
+
+/// Opens ChemDraft's GitHub issues page in the default browser. Takes no URL: it opens only
+/// `ISSUE_TRACKER_URL`, on macOS, Windows and Linux alike.
+#[tauri::command]
+pub(crate) fn open_issue_tracker() -> Result<(), String> {
+    open_external_address(issue_tracker_address())
+        .map_err(|error| format!("Could not open the ChemDraft issue tracker: {error}"))
+}
+
+/// The only address the issue-tracker command hands to the operating system.
+fn issue_tracker_address() -> &'static str {
+    ISSUE_TRACKER_URL
+}
+
 /// OS protocol opener; callers validate the address before handing it to this helper.
 pub(crate) fn open_external_address(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -182,6 +198,30 @@ mod tests {
             "a".repeat(MAX_MAILTO_LEN)
         );
         assert!(!is_problem_report_mailto(&long));
+    }
+
+    #[test]
+    fn issue_tracker_url_is_exactly_the_issues_page() {
+        assert_eq!(
+            ISSUE_TRACKER_URL,
+            "https://github.com/jgassens/ChemDraft/issues"
+        );
+        assert_eq!(issue_tracker_address(), ISSUE_TRACKER_URL);
+    }
+
+    #[test]
+    fn issue_tracker_command_body_hands_only_the_helper_to_the_opener() {
+        let source = include_str!("problem_reports.rs");
+        let start = source.find("pub(crate) fn open_issue_tracker()").unwrap();
+        let body = &source[start..source[start..].find("\n}\n").unwrap() + start];
+        assert!(body.contains("open_external_address(issue_tracker_address())"));
+        assert!(!body.contains("http"));
+    }
+
+    #[test]
+    fn issue_tracker_command_takes_no_argument() {
+        // Assigning to a zero-argument fn pointer fails to compile if a parameter is ever added.
+        let _command: fn() -> Result<(), String> = open_issue_tracker;
     }
 
     #[test]

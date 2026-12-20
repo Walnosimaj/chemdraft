@@ -22,6 +22,12 @@ The check:
    KWin accepts XWayland's emulated (XTEST) input without its "Remote Control" prompt
    (Session.preauthorize_kwin_input cites the KWin source), and it logs the input path and
    whether that prompt (kwin_eis_prompter) appeared;
+   then waits for the one-time "ChemDraft on Linux" notice that a fresh profile shows on Linux
+   (apps/desktop/src/linuxUntestedNotice.ts), found by its X window title on XWayland or over
+   AT-SPI (linux_notice.py), fails if it never appears, and closes it with the "OK" answer: its
+   "OK" button over AT-SPI when AT-SPI lists it, else Escape, else a window close request, all
+   of which answer "OK". While it is open it is modal and hides the floating toolbars, so
+   nothing below runs, and no focus is reported, until it has closed;
 2. pastes propane with Edit > Paste and records the document's chemistry with Edit > Select All,
    Edit > Copy As > SMILES and Edit > Copy (the native selection JSON);
 3. opens Drawn Structure Settings from View > Toolbars, whose number fields are enabled only
@@ -71,6 +77,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# The first-launch notice handling shared with x11-interaction.py, from this script's folder.
+import linux_notice
+from linux_notice import NOTICE_TITLE
 
 SOCKET = "chemdraft-field-smoke"
 TEXT = "UTF8_STRING"
@@ -421,6 +431,11 @@ class Session:
             transient = run("xprop", "-id", window, "WM_TRANSIENT_FOR", check=False)
             if "window id" in transient.stdout.decode(errors="replace"):
                 continue
+            # GTK3 ignores the notice's owner, so it is not transient either; only its title
+            # tells it apart from the document.
+            name = run("xdotool", "getwindowname", window, check=False)
+            if name.stdout.decode(errors="replace").strip() == NOTICE_TITLE:
+                continue
             return window
         raise SmokeFailure("no visible ChemDraft document window")
 
@@ -692,6 +707,24 @@ def click_document(session, Atspi, document):
     report_focus(Atspi, session.main_pid, f"after focusing the document by {how}")
     # The click on empty canvas cleared the selection that enables the settings fields.
     choose(Atspi, session.main_pid, "Edit", "Select All")
+
+
+def dismiss_linux_notice(session, Atspi):
+    """Wait for the first-launch notice, then close it with OK, as a user would.
+
+    linux_notice finds the box by its X window title on XWayland's DISPLAY and over AT-SPI,
+    either being enough, closes it with AT-SPI's click on "OK" (no keyboard focus needed, which
+    Weston would not give), else with Escape, else with a close request, and never touches
+    "Report an issue…" (the default button, which would launch a browser). On failure it
+    writes linux-notice-* diagnostics to this compositor's log folder.
+    """
+    def owns(pid):
+        try:
+            return os.getsid(pid) == session.app.pid
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    linux_notice.dismiss_linux_notice(session.main_pid, session.logs, owns, session.alive, Atspi)
 
 
 def open_settings_toolbar(Atspi, pid):
@@ -1089,10 +1122,17 @@ def main(bundle, package, logs, compositor):
             session.launch()
             document = wait_for(lambda: session.document_window(),
                                 "No ChemDraft document window appeared", seconds=60, interval=1)
+            Atspi = atspi()
+            # Close the first-launch notice before anything else. It is modal and hides the
+            # floating toolbars while open (the Drawn Structure Settings window would never
+            # appear), so the Main Toolbar is awaited only after it closes. The focus report
+            # below and every later focus check (require_document_focus, click_document, the
+            # field click) therefore start from the state a user is in once the notice is
+            # gone, never from focus held by the box.
+            dismiss_linux_notice(session, Atspi)
             wait_for(lambda: session.window("ChemDraft Main Toolbar"),
                      "The Main Toolbar window did not appear", seconds=30, interval=1)
-            Atspi = atspi()
-            report_focus(Atspi, session.main_pid, "after startup")
+            report_focus(Atspi, session.main_pid, "after startup and the Linux notice")
             session.report_input_path("after startup")
             before = paste_propane(session, Atspi, document)
             print(f"Document before typing: {before[0].decode()} {before[1]}", flush=True)

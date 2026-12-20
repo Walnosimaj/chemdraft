@@ -42,6 +42,17 @@ function windowsFileAssociations() {
   return read("tauri.windows.conf.json").bundle?.fileAssociations ?? read("tauri.conf.json").bundle?.fileAssociations ?? [];
 }
 
+// Linux never asks Tauri for updater artifacts at bundle time. CI (linux-build.yml) changes the AppImage
+// after Tauri writes it (the host-runtime repack), so a signature Tauri made would not match the
+// published bytes; CI signs each package itself after its last change. Forcing the setting off here,
+// for every Linux `build`, also overrides any createUpdaterArtifacts a checked-in config sets, so no
+// stale `.sig` can sit beside a package. Other platforms and commands get nothing.
+export function linuxUpdaterArtifactsArgs(platform, command) {
+  return platform === "linux" && command === "build"
+    ? ["--config", JSON.stringify({ bundle: { createUpdaterArtifacts: false } })]
+    : [];
+}
+
 export function buildMacosDesktop(args, { env, stable, isPackageBuild }, {
   run = spawnSync, preflight = preflightReleaseOpsinRuntime, preparePlist = macosReleasePlist, warn = console.warn
 } = {}) {
@@ -105,6 +116,12 @@ function main() {
     prependToPath(env, cargoBin);
   }
 
+  const linuxUpdaterArgs = linuxUpdaterArtifactsArgs(process.platform, args[0]);
+  if (linuxUpdaterArgs.length) {
+    args.splice(1, 0, ...linuxUpdaterArgs);
+    console.log("Linux build: no updater artifacts at bundle time; CI signs each package after its last change.");
+  }
+
   // A release build from any branch but main is a different application (AGENTS.md §15.2): the shared
   // dev identifier, app_data_dir and single-instance lock, separate from stable, and a product name which
   // gives the installer its own install directory and uninstall entry. Without this, installing a branch
@@ -149,6 +166,8 @@ function main() {
   // Branch builds never sign — they must not be publishable as an update to the released app.
   // CI defers updater signing until AFTER Authenticode, which changes the installer bytes. The
   // explicit opt-out also overrides createUpdaterArtifacts in a checked-in config; VM defaults stay.
+  // The bundler's signature carries the app version in its trusted comment (Tauri CLI 2.11.5, pinned
+  // in apps/desktop/package.json), as requireSignedVersion in tauri.windows.conf.json requires.
   if (args[0] === "build" && !isBranchBuild && process.platform === "win32") {
     const keyPath = env.CHEMDRAFT_UPDATER_KEY_PATH ?? join(homedir(), ".tauri", "chemdraft-updater.key");
     if (env.CHEMDRAFT_SKIP_UPDATER_SIGNING === "1") {

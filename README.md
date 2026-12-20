@@ -5,7 +5,7 @@
 <h1 align="center">ChemDraft</h1>
 
 <p align="center">
-  <b>A free, open-source chemical drawing app for macOS and Windows, with a beta for Linux.</b>
+  <b>A free, open-source chemical drawing app for macOS, Windows and Linux.</b>
 </p>
 
 <p align="center">
@@ -31,17 +31,18 @@
 ChemDraft is a desktop app for drawing molecules and reactions, checking them, and putting them into
 papers, slides, exams and figures. It opens and saves CDXML and CDX, keeps your documents as ordinary
 files on your own computer, and needs no account. New chemistry goes into plugins, so the core app
-stays small. This README describes ChemDraft 1.2.5.
+stays small. This README describes ChemDraft 1.2.6.
 
 ## Download
 
-Every release ships three builds from the same commit and version number:
+Every release ships four builds from the same commit and version number:
 
 | Platform | Package | Notes |
 |---|---|---|
 | macOS, Apple silicon | `.dmg` | Signed and notarized by Apple. Updates are offered inside the app. |
 | macOS, Intel | `.dmg` | macOS 11 or later. Signed and notarized. Updates inside the app. |
 | Windows x64 | setup `.exe` installer | Installs for the current user. Not code-signed yet, so SmartScreen may warn once: choose "More info", then "Run anyway". Updates inside the app. |
+| Linux x86_64 | `.deb` and AppImage | Ubuntu 22.04+, Debian 12+ and relatives for the `.deb`; glibc 2.35 or later for the AppImage. Updates inside the app. |
 
 Get them from the [latest release](https://github.com/jgassens/ChemDraft/releases/latest), or from
 [chemdraft.ai](https://chemdraft.ai), which links to the same files. Older builds and notes are on the
@@ -49,37 +50,28 @@ Get them from the [latest release](https://github.com/jgassens/ChemDraft/release
 
 For managed or shared Windows machines, the all-users installer installs to `C:\Program Files\ChemDraft` and requires administrator rights for installation and every update. It uses a separate `latest-allusers.json` update feed; installing it alongside the per-user installer gives you two copies. For silent deployment from an elevated prompt, run `ChemDraft_<version>_x64-allusers-setup.exe /S`. The offline all-users installer, `ChemDraft_<version>_x64-allusers-offline-setup.exe`, carries the WebView2 runtime for machines that cannot download it; it has no update feed of its own. Release installers are built only by the GitHub-hosted Windows release workflow. See the [Windows release guide](docs/releasing/windows-updates.md).
 
-**Linux (beta).** Linux is a community-tested beta. Each Linux beta is named after the release it
-comes from, plus β, and is attached to that release as a `.deb` and an AppImage; for example
-ChemDraft 1.2.3β ships as `ChemDraft_1.2.3-beta_amd64.deb` and
-`ChemDraft_1.2.3-beta_amd64.AppImage`. Not every release has a Linux beta; the
-[releases page](https://github.com/jgassens/ChemDraft/releases) lists those that do. It offers a `.deb`
-(Ubuntu 22.04+, Linux Mint 21+, Debian 12+ and relatives) and an x86-64 AppImage
-(glibc 2.35 or later). How it differs from the macOS and Windows builds:
+**Linux.** Linux is a supported platform and ships with every release, from the same commit and
+version as the other builds, as a `.deb` and an AppImage for x86_64 only. For example, ChemDraft 1.2.6
+ships as `ChemDraft_1.2.6_amd64.deb` and `ChemDraft_1.2.6_amd64.AppImage`. The `.deb` suits Ubuntu 22.04+,
+Linux Mint 21+, Debian 12+ and relatives; the AppImage suits x86-64 distributions with glibc 2.35 or
+later. Both update themselves from inside the app. The `.deb` registers `.chemdraft`, `.cdxml` and
+`.cdx` files. See [docs/releasing/linux.md](docs/releasing/linux.md).
 
-- macOS and Windows releases never wait for Linux, so the Linux beta may lag behind.
-- There is no built-in updater on Linux yet; download new versions by hand.
-- It leaves beta once it passes testing on real desktops (GNOME, KDE and Cinnamon, on X11 and
-  Wayland) and has its own update system. See the [roadmap](ROADMAP.md#linux) and
-  [docs/releasing/linux.md](docs/releasing/linux.md).
-
-To install the Linux beta:
+To install on Linux:
 
 1. Open the [latest release](https://github.com/jgassens/ChemDraft/releases/latest) and look for
-   the files that end in `_amd64.deb` and `_amd64.AppImage`. Not every release has them, because
-   macOS and Windows releases do not wait for Linux. If the latest release has none, take the
-   newest release that has them from the [releases page](https://github.com/jgassens/ChemDraft/releases).
+   the files that end in `_amd64.deb` and `_amd64.AppImage`.
 2. Download the `.deb` or the AppImage, and `SHA256SUMS-linux.txt`. To check the download, run
    `sha256sum --ignore-missing -c SHA256SUMS-linux.txt` in the same folder, and make sure the
    `OK` line names the file you are about to install. If your browser renamed the download (for
-   example `ChemDraft_<version>-beta_amd64(1).deb`), the check skips it; give it its original name
+   example `ChemDraft_<version>_amd64(1).deb`), the check skips it; give it its original name
    first.
 3. Install it. Use the name of the file you downloaded; replace `<version>` with the version in it, such as 1.2.3.
-   - `.deb`: `sudo apt install ./ChemDraft_<version>-beta_amd64.deb`, then start ChemDraft from your
+   - `.deb`: `sudo apt install ./ChemDraft_<version>_amd64.deb`, then start ChemDraft from your
      app menu or with `chemdraft`. To remove it: `sudo apt remove chem-draft`.
-   - AppImage: `chmod +x ChemDraft_<version>-beta_amd64.AppImage`, then
-     `./ChemDraft_<version>-beta_amd64.AppImage`. If it stops with "Cannot mount AppImage, please
-     check your FUSE setup", run `./ChemDraft_<version>-beta_amd64.AppImage --appimage-extract-and-run`
+   - AppImage: `chmod +x ChemDraft_<version>_amd64.AppImage`, then
+     `./ChemDraft_<version>_amd64.AppImage`. If it stops with "Cannot mount AppImage, please
+     check your FUSE setup", run `./ChemDraft_<version>_amd64.AppImage --appimage-extract-and-run`
      instead, or install your distribution's FUSE 2 package (`libfuse2t64` on Ubuntu 24.04,
      `libfuse2` on Ubuntu 22.04).
 
@@ -235,7 +227,7 @@ node scripts/build-opsin-runtime.mjs   # once per machine; never copy it between
   `./run-app -t x86_64-apple-darwin` builds the Intel app; `./run-app --dev` runs with hot reload.
 - **Windows:** `pnpm dev`, or `pnpm --filter @chemdraft/desktop build --bundles nsis` for an
   installer.
-- **Linux (beta):** on Ubuntu 22.04 or later, Debian 12 or later and their relatives, first install
+- **Linux:** on Ubuntu 22.04 or later, Debian 12 or later and their relatives, first install
   the system libraries:
   `sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libsoup-3.0-dev libssl-dev libxdo-dev patchelf`.
   Then `pnpm dev` runs with hot reload. Building the `.deb` and AppImage is described in
@@ -257,7 +249,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
 [AGENTS.md](AGENTS.md) has the full development rules, platform notes and verification guidance.
-Release builds are documented in [docs/releasing/](docs/releasing/three-builds.md).
+Release builds are documented in [docs/releasing/](docs/releasing/four-builds.md).
 
 ## Contributing
 

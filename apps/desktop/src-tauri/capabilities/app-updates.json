@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "app-updates",
-  "description": "Allow only the main ChemDraft window to check for, download, and install app updates (it reports results through the document window's message boxes, granted in document-dialogs.json). Windows only: the updater plugin exists only in Windows builds, and Tauri skips a capability for another platform before resolving its permissions, so no other build ever looks up updater:default.",
+  "description": "Allow only the main ChemDraft window to check for, download, and install app updates (it reports results through the document window's message boxes, granted in document-dialogs.json). Windows and Linux only: the updater plugin exists only in those builds (macOS uses Sparkle), and Tauri skips a capability for another platform before resolving its permissions, so the macOS build never looks up updater:default.",
   "windows": ["main"],
-  "platforms": ["windows"],
+  "platforms": ["windows", "linux"],
   "permissions": ["updater:default"]
 }

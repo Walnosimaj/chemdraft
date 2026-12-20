@@ -19,13 +19,11 @@ export const BUILD_TARGETS = {
   "x86_64-pc-windows-msvc": ["x64-setup.exe", "x64-allusers-setup.exe", "x64-allusers-offline-setup.exe"],
   [LINUX_BUILD_TARGET]: ["amd64.deb", "amd64.AppImage"]
 };
-// A Linux build is the beta of its parent version, "<version>β", released under the same v<version>
-// tag: ChemDraft_<version>-beta_amd64.deb and ChemDraft_<version>-beta_amd64.AppImage. macOS and
-// Windows files are ChemDraft_<version>_<suffix>.
-export const LINUX_VERSION_SUFFIX = "-beta";
-
-export function buildFileName(version, target, suffix) {
-  return `ChemDraft_${version}${target === LINUX_BUILD_TARGET ? LINUX_VERSION_SUFFIX : ""}_${suffix}`;
+// Every release file is ChemDraft_<version>_<suffix>, Linux included: the .deb and AppImage are the
+// files Tauri writes (ChemDraft_<version>_amd64.deb / .AppImage), which the updater signatures cover.
+// The target is kept in the signature so callers stay platform-neutral.
+export function buildFileName(version, _target, suffix) {
+  return `ChemDraft_${version}_${suffix}`;
 }
 
 // Hash in bounded chunks: release installers and DMGs can be hundreds of MB.

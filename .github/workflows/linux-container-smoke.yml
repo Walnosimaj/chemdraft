@@ -169,27 +169,28 @@ jobs:
                 ;;
               fedora)
                 dnf install -y at-spi2-core python3-gobject-base dejavu-sans-fonts ImageMagick \
-                  openbox /usr/bin/xdpyinfo /usr/bin/xprop xclip xdotool
+                  openbox /usr/bin/xdpyinfo /usr/bin/xprop /usr/bin/xwininfo xclip xdotool
                 ;;
               arch)
                 pacman -S --noconfirm --needed at-spi2-core python-gobject ttf-dejavu imagemagick \
-                  openbox xorg-xdpyinfo xorg-xprop xclip
+                  openbox xorg-xdpyinfo xorg-xprop xorg-xwininfo xclip
                 ;;
             esac
           elif [[ "$NATIVE_WAYLAND" != 1 ]]; then
             # The toolbar field checks drive ChemDraft's XWayland windows in a Weston session and
             # in a virtual KWin session (Plasma's compositor, whose X window manager honors a
-            # client's own focus request).
+            # client's own focus request). xwininfo and ImageMagick's import record the X windows
+            # and the screen if the first-launch notice step fails (linux_notice.py).
             case "$DISTRO" in
               debian)
                 apt-get install -y --no-install-recommends at-spi2-core gir1.2-atspi-2.0 python3-gi \
-                  fonts-dejavu-core x11-utils xclip xdotool kwin-wayland
+                  fonts-dejavu-core imagemagick x11-utils xclip xdotool kwin-wayland
                 ;;
               fedora)
                 # KWin pulls in systemd, which conflicts with the image's
                 # systemd-standalone-tmpfiles; --allowerasing lets dnf swap them.
-                dnf install -y --allowerasing at-spi2-core python3-gobject-base dejavu-sans-fonts /usr/bin/xprop \
-                  xclip xdotool /usr/bin/kwin_wayland
+                dnf install -y --allowerasing at-spi2-core python3-gobject-base dejavu-sans-fonts ImageMagick \
+                  /usr/bin/xprop /usr/bin/xwininfo xclip xdotool /usr/bin/kwin_wayland
                 ;;
             esac
             if ! command -v kwin_wayland >/dev/null; then

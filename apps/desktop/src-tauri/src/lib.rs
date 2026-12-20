@@ -1,5 +1,7 @@
 mod app_handoff;
 mod app_update_install;
+/// The administrator side of the Linux `.deb` update; `main.rs` calls it before the app starts.
+pub mod app_update_root;
 #[cfg(target_os = "linux")]
 mod appimage_dialogs;
 #[cfg(target_os = "linux")]
@@ -1523,10 +1525,12 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(webview_recovery::plugin());
 
-    // Windows app updates: a signed manifest on main (`plugins.updater` in tauri.windows.conf.json)
-    // and a signed NSIS installer. The webview drives the flow, and only a stable build ever checks;
-    // see docs/releasing/windows-updates.md. Wrapped so a cancelled UAC prompt leaves the window.
-    #[cfg(windows)]
+    // Windows and Linux app updates: an update manifest on main (`plugins.updater` in
+    // tauri.windows.conf.json / tauri.linux.conf.json) and a signed NSIS installer, .deb or AppImage.
+    // The webview drives the flow, and only a stable build ever checks; see
+    // docs/releasing/windows-updates.md and docs/releasing/linux.md. Wrapped so a cancelled UAC
+    // prompt leaves the window, and so Linux installs only its own package, with specific errors.
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.plugin(app_update_install::updater_plugin());
 
     // Only macOS has an app-wide menu bar. Elsewhere an app-wide Tauri menu is attached to EVERY
@@ -2014,6 +2018,7 @@ pub fn run() {
             dialog_windows::dialog_publish,
             dialog_windows::dialog_close,
             problem_reports::open_problem_report_email,
+            problem_reports::open_issue_tracker,
             structure_search::open_structure_search,
             structure_search::set_structure_search_enabled,
             problem_reports::take_pending_crash_report,
@@ -2302,12 +2307,14 @@ fn setup_primary_app(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-// Must match appUpdateChannelNotice in apps/desktop/src/appUpdates.ts.
+// Must match appUpdateChannelNotice in apps/desktop/src/appUpdates.ts. Also the native refusal of
+// every updater command on such a build (app_update_install::route).
 const DEVELOPMENT_UPDATES_MESSAGE: &str =
     "Updates are off in development builds. Install the released ChemDraft to get updates.";
 
 fn update_channel_available(identifier: &str, feed_url: Option<&str>) -> bool {
-    identifier == "org.chemdraft.desktop" && feed_url.is_some_and(|url| !url.trim().is_empty())
+    app_update_install::is_stable_build(identifier)
+        && feed_url.is_some_and(|url| !url.trim().is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2388,7 +2395,7 @@ fn check_for_updates<R: Runtime>(app: &tauri::AppHandle<R>) {
             eprintln!("Could not check for a ChemDraft update: {error}");
         }
     }
-    // Windows keeps the existing webview flow, including saving before the installer takes over.
+    // Windows and Linux run the webview flow, including saving before the installer takes over.
     #[cfg(not(target_os = "macos"))]
     if let Err(error) = emit_command_to_main(app, CHECK_FOR_UPDATES_COMMAND_ID) {
         eprintln!("Could not route the update check: {error}");
@@ -2811,24 +2818,10 @@ fn focus_native_document_window<R: Runtime>(
     Ok(())
 }
 
-/// Owner rule: a Linux beta is named after its parent version plus β ("1.2.3β"). macOS and
-/// Windows show the version unchanged. Mirrors `versionLabel` in src/appVersionLabel.ts.
-#[cfg(target_os = "linux")]
-const LINUX_BETA_BUILD: bool = true;
-#[cfg(not(target_os = "linux"))]
-const LINUX_BETA_BUILD: bool = false;
-
-/// The running build's version as the About box and the window title show it.
+/// The running build's plain version as the About box and the window title show it.
+/// Mirrors `versionLabel` in src/appVersionLabel.ts.
 pub(crate) fn display_version(version: &str) -> String {
-    version_label_for(version, LINUX_BETA_BUILD)
-}
-
-fn version_label_for(version: &str, linux: bool) -> String {
-    if linux {
-        format!("{version}β")
-    } else {
-        version.to_string()
-    }
+    version.to_string()
 }
 
 /// The main window title, suffixed with the worktree label baked in at build time by `run-app` or
@@ -2836,11 +2829,11 @@ fn version_label_for(version: &str, linux: bool) -> String {
 /// several ChemDraft worktrees building an identically-named app, this is what tells the running
 /// windows apart in the title bar, Mission Control, and cmd-tab. A stable package build bakes in an
 /// empty label and gets plain "ChemDraft"; there is no git fallback here. See AGENTS.md §21.1.
-/// The Linux build also names its version ("ChemDraft 1.2.3β"), as the document title does.
+/// The Linux build also names its version ("ChemDraft 1.2.3"), as the document title does.
 fn main_window_title() -> String {
     window_title_for(
         option_env!("CHEMDRAFT_WORKTREE_LABEL"),
-        LINUX_BETA_BUILD.then(|| display_version(env!("CARGO_PKG_VERSION"))),
+        cfg!(target_os = "linux").then(|| display_version(env!("CARGO_PKG_VERSION"))),
     )
 }
 
@@ -2870,8 +2863,7 @@ fn window_title_for(label: Option<&str>, version: Option<String>) -> String {
 #[cfg(test)]
 mod window_title_tests {
     use super::{
-        display_version, main_window_title, needs_initial_main_window_title, version_label_for,
-        window_title_for,
+        display_version, main_window_title, needs_initial_main_window_title, window_title_for,
     };
 
     #[test]
@@ -2891,29 +2883,32 @@ mod window_title_tests {
     }
 
     #[test]
-    fn linux_names_its_beta_after_the_parent_version_plus_beta() {
-        assert_eq!(version_label_for("1.2.3", true), "1.2.3β");
-        assert_eq!(version_label_for("1.2.3", false), "1.2.3");
+    fn linux_titles_name_the_plain_version() {
+        assert_eq!(display_version("1.2.3"), "1.2.3");
         assert_eq!(
-            window_title_for(None, Some(version_label_for("1.2.3", true))),
-            "ChemDraft 1.2.3β"
+            window_title_for(None, Some(display_version("1.2.3"))),
+            "ChemDraft 1.2.3"
         );
         assert_eq!(
-            window_title_for(Some(" a [b] "), Some(version_label_for("1.2.3", true))),
-            "ChemDraft 1.2.3β — a [b]"
+            window_title_for(Some(" a [b] "), Some(display_version("1.2.3"))),
+            "ChemDraft 1.2.3 — a [b]"
         );
     }
 
     #[test]
-    fn only_the_linux_build_shows_the_beta_mark() {
+    fn only_the_linux_build_names_the_plain_version_in_its_title() {
         let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(display_version(version), version);
         let plain = window_title_for(option_env!("CHEMDRAFT_WORKTREE_LABEL"), None);
         if cfg!(target_os = "linux") {
-            assert_eq!(display_version(version), format!("{version}β"));
+            let with_version = window_title_for(
+                option_env!("CHEMDRAFT_WORKTREE_LABEL"),
+                Some(version.to_string()),
+            );
+            assert_eq!(main_window_title(), with_version);
             assert_ne!(main_window_title(), plain);
-            assert!(main_window_title().starts_with(&format!("ChemDraft {version}β")));
+            assert!(main_window_title().starts_with(&format!("ChemDraft {version}")));
         } else {
-            assert_eq!(display_version(version), version);
             assert_eq!(main_window_title(), plain);
         }
     }
@@ -11561,9 +11556,9 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                     &preferences_menu_item(app)?,
                     #[cfg(not(target_os = "macos"))]
                     &PredefinedMenuItem::separator(app)?,
-                    // macOS: Sparkle's check. Windows: the Tauri updater flow in the webview
-                    // (appUpdates.ts). Linux has no update channel yet, so no item there.
-                    #[cfg(any(target_os = "macos", windows))]
+                    // macOS: Sparkle's check. Windows and Linux: the Tauri updater flow in the
+                    // webview (appUpdates.ts), which on Linux also tells a run that cannot update
+                    // itself (no .deb or AppImage) to use the releases page.
                     &MenuItem::with_id(
                         app,
                         CHECK_FOR_UPDATES_COMMAND_ID,
@@ -11571,7 +11566,6 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                         true,
                         None::<&str>,
                     )?,
-                    #[cfg(any(target_os = "macos", windows))]
                     &PredefinedMenuItem::separator(app)?,
                     #[cfg(target_os = "macos")]
                     &close_window_menu_item(
@@ -15945,6 +15939,92 @@ mod tests {
             .find(|url| !url.trim().is_empty())
             .expect("tauri.windows.conf.json must contain a non-empty updater endpoint");
         assert_routes("tauri.windows.conf.json", feed);
+
+        // Linux reads its own feed, only from main (test feeds come only through a test-workflow
+        // input, never from shipped config), verified with the same key as Windows.
+        let linux_config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join("tauri.linux.conf.json"))
+                .expect("read tauri.linux.conf.json"),
+        )
+        .expect("parse tauri.linux.conf.json");
+        let linux_updater = &linux_config["plugins"]["updater"];
+        assert_eq!(
+            linux_updater["endpoints"],
+            serde_json::json!([
+                "https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-linux.json"
+            ]),
+            "tauri.linux.conf.json must read exactly main's latest-linux.json"
+        );
+        let windows_pubkey = windows_config["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("tauri.windows.conf.json must carry the updater pubkey");
+        assert!(!windows_pubkey.trim().is_empty());
+        assert_eq!(
+            linux_updater["pubkey"].as_str(),
+            Some(windows_pubkey),
+            "Linux and Windows updates are signed with one key"
+        );
+        assert_routes(
+            "tauri.linux.conf.json",
+            linux_updater["endpoints"][0].as_str().unwrap(),
+        );
+
+        // Every updater signature must carry its release version, and Windows and Linux accept an
+        // update only when it equals the feed's: requireSignedVersion, read here through the plugin's
+        // own config type. The all-users build merges tauri.allusers.conf.json over the Windows file
+        // (a JSON merge patch), so the merged block is the one checked for it.
+        fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+            match (target, patch) {
+                (serde_json::Value::Object(target), serde_json::Value::Object(patch)) => {
+                    for (key, value) in patch {
+                        if value.is_null() {
+                            target.remove(key);
+                        } else {
+                            merge_patch(
+                                target.entry(key.clone()).or_insert(serde_json::Value::Null),
+                                value,
+                            );
+                        }
+                    }
+                }
+                (target, patch) => *target = patch.clone(),
+            }
+        }
+        let allusers_config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join("tauri.allusers.conf.json"))
+                .expect("read tauri.allusers.conf.json"),
+        )
+        .expect("parse tauri.allusers.conf.json");
+        let mut allusers_merged = windows_config.clone();
+        merge_patch(&mut allusers_merged, &allusers_config);
+        for (file, config) in [
+            ("tauri.windows.conf.json", &windows_config),
+            ("tauri.linux.conf.json", &linux_config),
+            (
+                "tauri.allusers.conf.json over tauri.windows.conf.json",
+                &allusers_merged,
+            ),
+        ] {
+            assert_eq!(
+                config["plugins"]["updater"]["requireSignedVersion"],
+                serde_json::json!(true),
+                "{file} must turn on plugins.updater.requireSignedVersion"
+            );
+            let updater: tauri_plugin_updater::Config =
+                serde_json::from_value(config["plugins"]["updater"].clone())
+                    .unwrap_or_else(|error| panic!("{file}: plugins.updater: {error}"));
+            assert!(
+                updater.require_signed_version,
+                "{file}: the updater plugin must read requireSignedVersion as on"
+            );
+            assert_eq!(updater.pubkey, windows_pubkey, "{file}: one updater key");
+        }
+        assert_eq!(
+            allusers_merged["plugins"]["updater"]["endpoints"],
+            serde_json::json!([
+                "https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-allusers.json"
+            ])
+        );
     }
 
     #[test]

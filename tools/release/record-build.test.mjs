@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { artifactDigest, buildFileName, recordBuild } from "./record-build.mjs";
 import { macosReleasePlist } from "./macos-build-plist.mjs";
-import { allusersInstaller, appImage, arm, deb, fakeReleaseRunner, installer, intel, offlineInstaller } from "./release-test-fixtures.mjs";
+import { allusersInstaller, arm, fakeReleaseRunner, installer, intel, offlineInstaller } from "./release-test-fixtures.mjs";
+
+// Linux files are the ones Tauri writes, named like every other platform's: no beta suffix.
+const deb = "ChemDraft_1.2.3_amd64.deb";
+const appImage = "ChemDraft_1.2.3_amd64.AppImage";
 
 const recordRunner = (options) => {
   const native = fakeReleaseRunner(options);
@@ -51,20 +55,21 @@ test("every release artifact records the checked-out full commit, version, targe
   }
 });
 
-test("only Linux file names carry the beta suffix; macOS and Windows names are unchanged", () => {
-  assert.equal(deb, "ChemDraft_1.2.3-beta_amd64.deb");
-  assert.equal(appImage, "ChemDraft_1.2.3-beta_amd64.AppImage");
+test("every platform's file names are ChemDraft_<version>_<suffix>, Linux included", async () => {
   assert.equal(buildFileName("1.2.3", "x86_64-unknown-linux-gnu", "amd64.deb"), deb);
+  assert.equal(buildFileName("1.2.3", "x86_64-unknown-linux-gnu", "amd64.AppImage"), appImage);
+  assert.equal("LINUX_VERSION_SUFFIX" in await import("./record-build.mjs"), false);
   assert.equal(buildFileName("1.2.3", "aarch64-apple-darwin", "aarch64.dmg"), "ChemDraft_1.2.3_aarch64.dmg");
   assert.equal(buildFileName("1.2.3", "x86_64-pc-windows-msvc", "x64-setup.exe"), "ChemDraft_1.2.3_x64-setup.exe");
 });
 
 test("Linux records require an exact package name for the checked-out version", (t) => {
   const { rootDir } = fixture(t);
-  // The Linux build is the beta of 1.2.3: the pre-beta name ChemDraft_1.2.3_amd64.* is no longer accepted.
+  // Linux is no longer a beta: the old beta names, another version, arch or case, and RPM are refused.
   for (const name of [
-    "ChemDraft_1.2.2-beta_amd64.deb", "ChemDraft_1.2.3-beta_arm64.deb", "ChemDraft_1.2.3-beta_amd64.appimage",
-    "ChemDraft_1.2.3_amd64.deb", "ChemDraft_1.2.3_amd64.AppImage", "ChemDraft_1.2.3_beta_amd64.deb", "ChemDraft_1.2.3~beta_amd64.deb"
+    "ChemDraft_1.2.3-beta_amd64.deb", "ChemDraft_1.2.3-beta_amd64.AppImage", "ChemDraft_1.2.2_amd64.deb",
+    "ChemDraft_1.2.3_arm64.deb", "ChemDraft_1.2.3_amd64.appimage", "ChemDraft_1.2.3_beta_amd64.deb",
+    "ChemDraft_1.2.3~beta_amd64.deb", "ChemDraft_1.2.3_amd64.rpm", "ChemDraft-1.2.3-1.x86_64.rpm"
   ]) {
     const artifact = join(rootDir, "assets", name);
     writeFileSync(artifact, "fixture");

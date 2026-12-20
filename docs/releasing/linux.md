@@ -1,29 +1,26 @@
 # Linux release
 
-Linux is an optional, community-tested beta indefinitely. A Linux build is named after its parent
-version plus β: the Linux build of 1.2.3 is ChemDraft 1.2.3β (in general, `<version>β`). It ships
-under the same release tag, `v<version>`, as the macOS and Windows builds. It is released only when the owner
-decides to, on its own schedule, and is not tied to the macOS and Windows releases (owner rule,
-2026-11-25): those never wait on Linux and never include it by default. Linux has no assigned
-maintainer; a contributor who wants to take it on is welcome. Run the workflow below with
-`upload_to_release` only when the owner has asked for Linux on that release: the release tools
-validate any Linux files attached to the draft, and add the `## Linux` section whenever a
-verified `.deb` is there, so attaching them is what includes Linux. When Linux packages are included, both packages
-and their `.build.json` records must be attached. The release checker validates their names,
-version, hashes, sizes and commit against the same release tag as the macOS DMGs and Windows
-installer. The GitHub-hosted Ubuntu 22.04 runner builds both packages in `linux-release.yml`.
+Linux is one of the four required builds of every release ([four-builds.md](four-builds.md)),
+beside the Apple-silicon DMG, the Intel DMG and the Windows installers. It is built from the same
+commit, under the same version and the same release tag, `v<version>`, and a release is not
+published without it. The Linux build of 1.2.3 is ChemDraft 1.2.3, with no suffix. The release
+requires both packages, each with its `.build.json` record and updater `.sig`, plus
+`latest-linux.json`. The release checker validates their names, version, hashes, sizes, commit and
+updater signatures against the same release tag as the macOS DMGs and Windows installers. The
+GitHub-hosted Ubuntu 22.04 runner builds both packages in `linux-release.yml`.
 
 | Package | For | Install |
 | --- | --- | --- |
-| `ChemDraft_<version>-beta_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>-beta_amd64.deb` |
-| `ChemDraft_<version>-beta_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>-beta_amd64.AppImage && ./ChemDraft_<version>-beta_amd64.AppImage` |
+| `ChemDraft_<version>_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>_amd64.deb` |
+| `ChemDraft_<version>_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>_amd64.AppImage && ./ChemDraft_<version>_amd64.AppImage` |
 
-For 1.2.3 these are `ChemDraft_1.2.3-beta_amd64.deb` and `ChemDraft_1.2.3-beta_amd64.AppImage`.
-The `.deb`'s package version is `<version>~beta` (`1.2.3~beta`). Debian sorts `~` before the plain
-release, so a later `<version>` final installs over the beta as an upgrade.
+For 1.2.3 these are `ChemDraft_1.2.3_amd64.deb` and `ChemDraft_1.2.3_amd64.AppImage`, the files
+Tauri writes, unrenamed. The `.deb`'s package version is `<version>` (`1.2.3`). No release file has
+`-beta` in its name and no `.rpm` is ever released: the release checks refuse both.
 
 `SHA256SUMS-linux.txt` lists both package checksums. The combined `SHA256SUMS.txt` covers all
-other attached release assets, including the Linux packages and records when supplied.
+other attached release assets, including the Linux packages, their records and `.sig` files, and
+`latest-linux.json`.
 
 ## Why Ubuntu 22.04
 
@@ -50,13 +47,13 @@ The workflow:
    footer's build stamp says `+dirty` otherwise. It builds a stable `.deb` and AppImage
    (`CHEMDRAFT_STABLE_BUILD=1`, no worktree label) and fails if the bundle build left the tree
    dirty. Any failure fails the job.
-3. Names the packages for the beta. Tauri writes `ChemDraft_<version>_amd64.*`; the workflow renames
-   the AppImage to `ChemDraft_<version>-beta_amd64.AppImage` and rebuilds the `.deb` with
-   `dpkg-deb` as `ChemDraft_<version>-beta_amd64.deb`, changing only its control `Version` to
-   `<version>~beta` (Tauri has no setting for it short of changing the shared app version).
-   Then it checks the bundle identity and that the `.deb` carries `chemdraft`, the OPSIN runtime and
-   the bundled licences. Interactive 3D's engine is the WebAssembly module inside the app's web
-   assets, so there is no separate 3D binary to check.
+3. Keeps Tauri's own file names, `ChemDraft_<version>_amd64.deb` and
+   `ChemDraft_<version>_amd64.AppImage`, and checks that the `.deb`'s control `Version` is
+   `<version>`. Then it checks the bundle identity and that the `.deb` carries `chemdraft`, the
+   OPSIN runtime and the bundled licences, is the `chem-draft` package with a `control.tar.gz`
+   control member, and names the app ChemDraft in its desktop entry. Interactive 3D's engine is the
+   WebAssembly module inside the app's web assets, so there is no separate 3D binary to check. The
+   `.deb` is final as Tauri wrote it, so the workflow signs it for the updater here.
 4. Repacks the AppImage after Tauri bundles it, then re-extracts the repacked AppImage to check it.
    It uses the host's Wayland and compiler runtime libraries and the host's `libgpg-error.so.0`. It also removes the bundled copies of libraries
    that host Mesa (`libEGL_mesa`, `libgallium`, `libgbm`, the DRI drivers) depends on, so the
@@ -72,9 +69,11 @@ The workflow:
    `libglapi*`, `*_dri.so`, `libvulkan*`, and any `dri` directory or symlink.
    The repack lets ChemDraft select the GTK backend and sets absolute paths for the WebKit injected
    bundle and bundled GIO modules in the AppRun hook. WebKitGTK starts its helpers relative to the
-   working folder set by AppRun.
-5. Records the source commit and final bytes of each package, then stages the packages, records,
-   and checksums as the `linux-release-amd64` workflow artifact.
+   working folder set by AppRun. The workflow signs the AppImage for the updater after the repack.
+5. Records the source commit and final bytes of each package, writes `latest-linux.json` from the
+   two `.sig` files and the release download URLs, and verifies every signature over the exact
+   bytes it stages. It stages the packages, records, `.sig` files, `latest-linux.json` and
+   checksums as the `linux-release-amd64` workflow artifact.
 6. Runs independent smoke jobs on **Ubuntu 22.04 and 24.04**. Each downloads and verifies the same
    22.04-built packages against `SHA256SUMS-linux.txt`. The jobs run both package checks, even
    when the AppImage or the other runner fails.
@@ -84,9 +83,14 @@ The workflow:
    commit. It uploads to the existing draft, validates the attached builds, and refreshes the
    combined checksums.
 
-The [release body generator](three-builds.md#draft-the-body-on-macos) adds `## Linux` when both
-packages and their records are present and verified. Passing `--include-linux` requires that complete
-verified set in the assets directory.
+Write the Linux release notes in `release-notes/linux-<version>.md`. The
+[release body generator](four-builds.md#draft-the-body-on-macos) always writes the `## Linux`
+section from that file, after the macOS and Windows sections, and lists both packages; a missing
+notes file fails the command. It also requires the complete verified Linux set in the assets
+directory (both packages, their records and `.sig` files, and `latest-linux.json`) and fails,
+naming what is missing, without it. Use `--gap "linux:feature and reason"` for any Linux feature
+gap. After the release is published, commit `latest-linux.json` to `main` with the other feeds
+through the normal PR flow.
 
 ## Ubuntu smoke diagnostics
 
@@ -258,9 +262,158 @@ applies.
 
 ## Updates
 
-Linux has no in-app updater yet: the `.deb` and AppImage are updated by downloading the new
-release. Options for later, in order of effort: an AppImage `.zsync` update file, a signed APT
-repository on GitHub Pages, or a Flathub listing.
+ChemDraft on Linux updates itself with the same Tauri updater as Windows
+([`windows-updates.md`](windows-updates.md)), and behaves the same way: a released build checks at
+most once a day, 15 seconds after launch; it asks before installing and never installs silently;
+**File > Check for Updates…** checks on demand and reports every result. A branch build or a
+`pnpm dev` session never checks.
+
+**Feed and key.** `https://raw.githubusercontent.com/jgassens/ChemDraft/main/latest-linux.json`, on
+`main` next to `latest.json` and `latest-allusers.json`, set in
+`apps/desktop/src-tauri/tauri.linux.conf.json` (Tauri merges it on Linux only). A stable build reads
+its feed only from `main`; a test feed is set only through a test-workflow input, never in shipped
+config. The feed has exactly two keys, `linux-x86_64-deb` and `linux-x86_64-appimage` (no RPM, ever),
+and each `signature` is the minisign signature of the exact published file, made with the same key
+as Windows (`TAURI_SIGNING_PRIVATE_KEY`; the public key in `tauri.linux.conf.json` equals the one in
+`tauri.windows.conf.json`, which a Rust test checks).
+
+**Signed version.** `plugins.updater.requireSignedVersion` is `true` in `tauri.linux.conf.json`, as
+on Windows. Each `.sig` must carry the version it is released as, `version:<version>` in its trusted
+comment, which the signature covers; the app installs a package only when that version equals the
+feed's `version`. `linux-build.yml` signs each final package with
+`tauri signer sign --app-version "$VERSION"` (Tauri CLI 2.11.5, pinned in `apps/desktop/package.json`;
+`$VERSION` is the `tauri.conf.json` version the packages were built with). `updater-signature.mjs
+--version`, `linux-update-manifest.ts` and the release asset checker refuse a signature whose signed
+version is missing or differs from the feed's. Every Linux release signed this way is accepted by
+every ChemDraft that updates on Linux, since the setting ships with the first Linux updater.
+
+**Which package updates.** Tauri's bundler writes the package type into the binary, and ChemDraft
+reads it natively (`linux_update_package` in `apps/desktop/src-tauri/src/app_update_install.rs`). On
+Linux ChemDraft answers all four of the updater plugin's commands itself (`download_and_install`
+included), and each refuses a run that is neither package before doing anything else:
+
+| Run | Update |
+| --- | --- |
+| `.deb`: the running binary is exactly `/usr/bin/chemdraft` **and** `dpkg-query -S /usr/bin/chemdraft` (run unprivileged, by absolute path) names this build's own package (`chem-draft`; `chem-draft-dev` for a branch build) | reads `linux-x86_64-deb`, downloads and verifies it, then installs it through pkexec and ChemDraft's own administrator side (below); the system asks for the administrator password |
+| AppImage (`$APPIMAGE` set to an absolute path) | reads `linux-x86_64-appimage`, downloads and verifies it, then replaces the file at `$APPIMAGE` in one atomic rename (below) |
+| anything else: `cargo run`, `./run-app --dev`, a binary copied or renamed out of a package, a repack owned by another package, an RPM, a failed `dpkg-query` | File > Check for Updates… says to get new versions from the releases page (`https://github.com/jgassens/ChemDraft/releases`); nothing is ever checked or downloaded, and the native side refuses too |
+
+`chem-draft` is the `.deb`'s control `Package:` name: Tauri's deb bundler writes the product name
+in kebab case. A branch build is "ChemDraft (dev)" (`scripts/desktop-tauri.mjs` overlays it with
+`--config` unless `CHEMDRAFT_STABLE_BUILD=1`), so its package is `chem-draft-dev`. Each build
+expects its own name and no other: `build.rs` reads the effective product name the way tauri-build
+does (the config files, then the CLI's `--config` overlays from `TAURI_CONFIG`) and compiles it in,
+and `expected_deb_package_name` in `apps/desktop/src-tauri/src/app_update_root.rs` takes its kebab
+case. A dev build never installs or detects the stable package, nor the other way round; a build
+with no product name compiled in refuses every `.deb` update. The release and test-tag builds of
+`linux-build.yml` set `CHEMDRAFT_STABLE_BUILD=1`, so they are stable builds (`chem-draft`).
+
+**The `.deb` install, and why root re-verifies.** The plugin's download checks the signature, but
+the package then sits in a folder the user owns. The root step reads the package once into memory,
+checks its signature and version there, and installs a copy in a root-owned folder. The app stages the verified bytes in a private folder under
+`$TMPDIR` and runs, once:
+
+```text
+/usr/bin/pkexec --disable-internal-agent /usr/bin/chemdraft --chemdraft-install-update <staged .deb> <base64 minisign signature from the feed>
+```
+
+`main.rs` hands that argument to `app_update_root.rs` before any Tauri, GTK or webview code runs
+(on Linux only; elsewhere the flag means nothing). As root, that side:
+
+1. refuses unless the arguments are exactly the flag, an absolute path and a base64 signature, and
+   unless it is root started by pkexec (effective uid 0, `PKEXEC_UID` set);
+2. opens the staged file without following a final symlink (and non-blocking, for a FIFO), requires a regular file of at most 1 GiB, and reads it into memory once;
+3. verifies the minisign signature over **those in-memory bytes** against the updater public key
+   compiled into the binary (`UPDATER_PUBLIC_KEY`, kept equal to `tauri.linux.conf.json` and
+   `tauri.windows.conf.json` by a Rust test);
+4. reads the control file from the same bytes and requires `Package:` to be this build's own name
+   (`chem-draft`, or `chem-draft-dev` for a branch build), and a `Version:` strictly newer than the
+   installed one (`/usr/bin/dpkg-query -W -f='${Version}' chem-draft`, compared with
+   `/usr/bin/dpkg --compare-versions <new> gt <installed>`): only a version newer than the
+   installed one is installed. The control member must be `control.tar.gz`
+   (what Tauri's deb bundler writes) or an uncompressed `control.tar`, at most 1 MiB both packed
+   and unpacked; `control.tar.xz` and `control.tar.zst` are refused, since the administrator side
+   carries no decompressor but gzip;
+5. writes the bytes into a fresh root-owned 0700 folder (`mkdtemp` of
+   `/var/cache/chemdraft-update-XXXXXX`) and runs
+   `/usr/bin/dpkg --refuse-downgrade --skip-same-version -i` on that copy, with stdin closed and only
+   `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and
+   `DEBIAN_FRONTEND=noninteractive` in its environment; the folder is removed afterwards. dpkg
+   also checks the version itself, with those flags. dpkg skips a package that is not newer and still exits 0, so the
+   installed version is read again and must equal the package's (`dpkg --compare-versions
+   <installed> eq <new>`); otherwise the update reads as "not newer" (exit 69).
+
+The password prompt is the `org.chemdraft.update` polkit action
+(`apps/desktop/src-tauri/linux/org.chemdraft.update.policy`, installed by the `.deb` as
+`/usr/share/polkit-1/actions/org.chemdraft.update.policy`): "ChemDraft needs your password to
+install the update.", `auth_admin` for every session kind, for `/usr/bin/chemdraft` with first
+argument `--chemdraft-install-update`. ChemDraft never falls back to a password box of its own, to
+`sudo` or to a terminal.
+
+**The AppImage install.** `$APPIMAGE` is resolved first, so when it is a symlink the real file is
+replaced and the symlink keeps pointing at it. The new bytes go to a new file with a random name in
+the same folder (created exclusively, no symlink followed), which gets the old file's permission
+bits (the executable bit included), is fsynced, and is renamed over the real file in one step; the
+folder is then fsynced. On any failure before the rename the temporary file is removed and the
+original is left byte for byte as it was, so a crash never leaves the app missing or half written.
+The running copy keeps the old image open; the restart starts the new one.
+
+After a successful install the app does not exit by itself (unlike Windows): ChemDraft saves the
+document session again and restarts into the new version (`relaunch_app`). If the save fails it does
+not restart, and says to save, quit and reopen. After a failed install the downloaded package stays
+in memory until the webview releases the update, which frees both.
+
+**Failure messages.** Each is one sentence; the detail goes to the log. `<version>` is the update's
+version, and "the releases page" links to `…/releases/tag/v<version>`.
+
+| Failure | Message |
+| --- | --- |
+| password prompt cancelled (pkexec exit 126) | "Update canceled." Nothing ran as root; ChemDraft keeps running |
+| no `pkexec`, no polkit agent, not authorized (pkexec exit 127) | "ChemDraft couldn't ask for the administrator password on this desktop, so ChemDraft <version> wasn't installed. Install the .deb by hand from the releases page: …" |
+| signature check failed, on download or as root (exit 67) | "ChemDraft <version> wasn't installed: the download failed its signature check, so it may be damaged or not from ChemDraft. Nothing was installed." |
+| the signature carries no version, or another version than the feed's (`requireSignedVersion`) | "This update's signature doesn't match its version. Nothing was installed." |
+| signed, but not this build's Debian package (`chem-draft`, or `chem-draft-dev` for a branch build), or its control member is not `control.tar.gz`/`control.tar` within 1 MiB (exit 68) | "ChemDraft <version> wasn't installed: the download isn't ChemDraft's Debian package. Nothing was installed." |
+| not newer than the installed version, or dpkg skipped it because the same or a newer version was installed meanwhile (exit 69) | "ChemDraft <version> wasn't installed: it isn't newer than the ChemDraft already installed. Nothing was installed." |
+| installed version unreadable (exit 72) | "ChemDraft <version> wasn't installed: dpkg couldn't say which version of ChemDraft is installed. Install the .deb by hand from the releases page: …" |
+| wrong arguments (exit 64) | "ChemDraft <version> couldn't be installed: ChemDraft's installer was started with the wrong arguments. Nothing was installed." |
+| not root through pkexec (exit 65) | "ChemDraft <version> couldn't be installed: ChemDraft's installer runs only as administrator, through pkexec. Nothing was installed." |
+| staged package missing, not a regular file, a symlink or over 1 GiB (exit 66) | "ChemDraft <version> couldn't be installed: ChemDraft's installer couldn't read the downloaded package. Nothing was installed." |
+| root-owned copy failed (exit 70) | "ChemDraft <version> couldn't be installed: ChemDraft's installer couldn't copy the package to /var/cache. Nothing was installed." |
+| `dpkg -i` failed (its own exit code, 1-63, passed through) or did not finish (exit 71) | "dpkg couldn't install ChemDraft <version> (it exited with code N / it was stopped). Install the .deb by hand from the releases page: …" |
+| the download is not a Debian package (checked before pkexec) | "ChemDraft <version> wasn't installed: the download isn't a Debian package." |
+| AppImage folder not writable (no permission, read-only file system) | "ChemDraft couldn't replace <path>: the folder isn't writable. Download <version> from the releases page: …" (`<path>` is the real file, after any symlink) |
+| no network, timeout, 404 on the feed, malformed feed, no key for this package | "Couldn't check for updates: <reason>." |
+| download failed | "Couldn't download ChemDraft <version>: <reason>. Nothing was installed." |
+| `download_and_install` called on a supported run | "ChemDraft installs updates in two steps; download first, then install." |
+
+The exit codes 64-72 are the administrator side's own (`RootRefusal` in `app_update_root.rs`);
+none is 0 or one of pkexec's.
+
+**Not supported:** RPM packages, distro repacks, ARM builds (their key is not in the feed, so the
+check says the feed has no download for this package), delta updates, and any AppImage update
+mechanism other than replacing the file (`.zsync`, AppImageUpdate).
+
+**Checked only on Linux.** The unit tests run every decision on macOS and Windows too (argument
+parsing, the signature, control and version checks over real signed fixture packages, the exit
+codes and messages, the pkexec and dpkg command lines, the AppImage replacement in temporary
+folders). What needs an Ubuntu machine with the `.deb` installed: that the polkit prompt shows the
+ChemDraft message; cancel gives "Update canceled."; a real update installs and restarts; a
+`pkexec /usr/bin/chemdraft --chemdraft-install-update` with an altered, unsigned, older or
+same-version package is refused with the matching message and exit code; `dpkg-query -S
+/usr/bin/chemdraft` names `chem-draft` (`chem-draft-dev` for a branch build); two updates approved
+at once install only once; and an AppImage updates in place, through a symlink and
+not in a read-only folder.
+
+**What the release job must provide.** The published `.deb` must keep the control member Tauri's
+deb bundler writes, `control.tar.gz`: the administrator side refuses `control.tar.xz` and
+`control.tar.zst`, which `dpkg-deb --build` can write (its default compressor is xz, and zstd on
+Ubuntu), so a `.deb` rebuilt without `-Zgzip` could make every update to it fail. The release
+publishes the `.deb` as Tauri wrote it, and `linux-build.yml` checks its control member on the final
+`.deb` before signing. The AppImage is repacked after Tauri bundles it, so a `.sig` from the bundler would
+not match the published bytes. Sign the final `.deb` and AppImage after the last step that changes
+them, as the Windows job does after Authenticode: `node apps/desktop/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version
+"$VERSION" <file>` with `TAURI_SIGNING_PRIVATE_KEY` set, then write `latest-linux.json` from those
+`.sig` files and the final download URLs.
 
 ## Platform notes
 
@@ -311,3 +464,11 @@ repository on GitHub Pages, or a Flathub listing.
   `LD_LIBRARY_PATH=$PWD/apps/desktop/src-tauri/resources/opsin/jre/lib/server APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true pnpm --filter @chemdraft/desktop build --bundles deb,appimage`.
   The `LD_LIBRARY_PATH` lets linuxdeploy find `libjvm.so` for the bundled OPSIN runtime. Apply the
   repack step in `linux-build.yml` before launching the AppImage.
+
+## File types
+
+The `.deb` registers `.chemdraft` (`application/x-chemdraft`), `.cdxml` (`chemical/x-cdxml`) and
+`.cdx` (`chemical/x-cdx`): it installs `apps/desktop/src-tauri/linux/chemdraft-mime.xml` as
+`/usr/share/mime/packages/chemdraft.xml`, and dpkg's shared-mime-info trigger updates the MIME
+database on install and removal. The AppImage registers nothing by itself; its file types appear
+only through an integration tool such as AppImageLauncher or appimaged.

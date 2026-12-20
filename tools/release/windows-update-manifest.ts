@@ -9,14 +9,17 @@
  *     --installer "apps/desktop/src-tauri/target/release/bundle/nsis/ChemDraft_0.3.6_x64-setup.exe" \
  *     [--notes notes.md] [--out latest.json]
  *
- * `--installer` must have the `.sig` file the stable build wrote beside it (createUpdaterArtifacts).
+ * `--installer` must have the `.sig` file signed over its final bytes (windows-release.yml signs after
+ * Authenticode). Before anything is written, the CLI verifies that signature against the checked-in
+ * public key and requires its signed version (`version:` in the trusted comment, written by
+ * `tauri signer sign --app-version`) to be `--version`: the app has `requireSignedVersion` on.
  * The URL points at the GitHub release `v<version>`, so upload that exact file there before
  * committing the manifest to main — an app that sees the manifest first would fail its download.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { RELEASE_DOWNLOAD_BASE, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
+import { loadUpdaterPublicKey, RELEASE_DOWNLOAD_BASE, verifyUpdaterSignatureVersion, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
 
 export { RELEASE_DOWNLOAD_BASE, WINDOWS_PLATFORM_KEY } from "./windows-updater.mjs";
 
@@ -29,6 +32,8 @@ export interface UpdateManifest {
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
+/** The feed's shape from its inputs. It does not read the signature: `main` verifies it, and its
+ *  signed version, over the installer bytes before calling this. */
 export function buildWindowsUpdateManifest(input: {
   version: string;
   installerFileName: string;
@@ -72,7 +77,7 @@ function option(args: readonly string[], name: string): string | undefined {
   return index >= 0 ? args[index + 1] : undefined;
 }
 
-export function main(args: readonly string[]): void {
+export function main(args: readonly string[], { publicKey = () => loadUpdaterPublicKey() } = {}): void {
   const version = option(args, "version");
   const installer = option(args, "installer");
   if (!version || !installer) {
@@ -96,6 +101,12 @@ export function main(args: readonly string[]): void {
     notes: notesPath ? readFileSync(resolve(notesPath), "utf8") : undefined,
     publishedAt: new Date()
   });
+  // Nothing is written until the signature verifies over these bytes and is bound to this version.
+  try {
+    verifyUpdaterSignatureVersion(readFileSync(installerPath), manifest.platforms[WINDOWS_PLATFORM_KEY].signature, publicKey(), version);
+  } catch (error) {
+    throw new Error(`The updater signature for "${basename(installerPath)}" is not usable: ${error instanceof Error ? error.message : String(error)}`);
+  }
   const out = resolve(option(args, "out") ?? "latest.json");
   writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(`Wrote ${out}: ChemDraft ${version} → ${manifest.platforms[WINDOWS_PLATFORM_KEY].url}`);

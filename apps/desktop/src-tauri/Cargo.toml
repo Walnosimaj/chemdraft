@@ -11,6 +11,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# Already locked through tauri-build. build.rs reads the effective product name the way
+# tauri-build does (the config files for the target, then the CLI's `--config` overlays from
+# TAURI_CONFIG), for the Linux updater's expected `.deb` package name (app_update_root.rs).
+tauri-utils = "=2.9.2"
+json-patch = "=3.0.1"
+serde_json = "1"
 
 [dependencies]
 # Already locked through Tauri; permanent, opt-in native activation diagnostics.
@@ -42,6 +48,13 @@ regex = "=1.12.3"
 # Verifies every OCSR engine download before use; also the test-only check that the vendored OPSIN
 # jar's bytes match the SHA-256 in its BUILD.md. Pinned to the version already in Cargo.lock.
 sha2 = "0.10"
+# The Linux .deb update's administrator side re-verifies the package's minisign signature over its
+# own copy (app_update_root.rs). The same version tauri-plugin-updater already locks; tested on
+# every host.
+minisign-verify = "=0.2.5"
+# Already locked through Tauri. The `.deb` package name is the kebab case of the product name, as
+# Tauri's deb bundler writes `Package:` (app_update_root.rs).
+heck = "=0.5.0"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
@@ -92,6 +105,10 @@ tauri = { version = "2", features = ["test"] }
 # Same crate and version Tauri's fs scope matches patterns with (already locked); the capability
 # scope test uses it so its matching cannot drift from the runtime's.
 glob = "=0.3.3"
+# The Linux updater's error classifiers are tested with the plugin's real `Error` values on every
+# host (macOS ships Sparkle and never links the plugin outside tests). Versions already locked.
+tauri-plugin-updater = "2.12.0"
+semver = "1"
 
 # The dialog template is data only and its encoding is tested on all hosts.
 [target.'cfg(not(windows))'.dev-dependencies]
@@ -114,9 +131,9 @@ futures-lite = "2"
 # Match Tauri's locked platform webview type for the web-process-terminated signal.
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
 
-# App updates on Windows (macOS keeps Sparkle; Linux has no release yet): signed manifest +
-# NSIS installer, see docs/releasing/windows-updates.md.
-[target.'cfg(windows)'.dependencies.tauri-plugin-updater]
+# App updates on Windows and Linux (macOS keeps Sparkle): a signed manifest on main and a signed
+# NSIS installer, .deb or AppImage. See docs/releasing/windows-updates.md and docs/releasing/linux.md.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies.tauri-plugin-updater]
 version = "2.12.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]

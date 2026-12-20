@@ -81,13 +81,13 @@ test("selects the three 1.2 release installers and displays the version", async 
 });
 
 const linuxRelease = [
-  "ChemDraft_1.2.4-beta_amd64.AppImage", "ChemDraft_1.2.4-beta_amd64.deb", "ChemDraft_1.2.4-beta_amd64.build.json",
+  "ChemDraft_1.2.6_amd64.AppImage", "ChemDraft_1.2.6_amd64.deb", "ChemDraft_1.2.6_amd64.build.json",
   "SHA256SUMS-linux.txt", "SHA256SUMS.txt", "ChemDraft_1.2.4_x64-setup.exe",
 ].map((name) => ({ name, browser_download_url: `https://example.test/${name}` }));
 
 test("finds the Linux AppImage and .deb in a 1.2.4-like release", () => {
-  assert.equal(findLinuxAppImage(linuxRelease)?.name, "ChemDraft_1.2.4-beta_amd64.AppImage");
-  assert.equal(findLinuxDeb(linuxRelease)?.name, "ChemDraft_1.2.4-beta_amd64.deb");
+  assert.equal(findLinuxAppImage(linuxRelease)?.name, "ChemDraft_1.2.6_amd64.AppImage");
+  assert.equal(findLinuxDeb(linuxRelease)?.name, "ChemDraft_1.2.6_amd64.deb");
 });
 
 test("Linux finders return nothing without Linux files and ignore metadata files", () => {
@@ -142,12 +142,12 @@ const linuxVersion = (version, date) => ({ tag_name: `v${version}`, published_at
 ] });
 
 test("latest Linux release uses one fetch and both links", async () => {
-  const { elements, calls } = await runLinuxPage({ tag_name: "v1.2.4", assets: linuxRelease }, [], "linux-present");
+  const { elements, calls } = await runLinuxPage({ tag_name: "v1.2.6", assets: linuxRelease }, [], "linux-present");
   assert.deepEqual(calls, ["https://api.github.com/repos/jgassens/ChemDraft/releases/latest"]);
-  assert.equal(elements["#download-linux"].href, "https://example.test/ChemDraft_1.2.4-beta_amd64.AppImage");
-  assert.equal(elements["#download-linux-deb"].href, "https://example.test/ChemDraft_1.2.4-beta_amd64.deb");
+  assert.equal(elements["#download-linux"].href, "https://example.test/ChemDraft_1.2.6_amd64.AppImage");
+  assert.equal(elements["#download-linux-deb"].href, "https://example.test/ChemDraft_1.2.6_amd64.deb");
   assert.equal(elements["#download-linux"].option.hidden, false);
-  assert.match(elements["#release-meta-linux"].textContent, /v1\.2\.4/);
+  assert.match(elements["#release-meta-linux"].textContent, /v1\.2\.6/);
 });
 
 test("uses newest published stable Linux release and keeps latest Mac and Windows", async () => {

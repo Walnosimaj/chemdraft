@@ -89,6 +89,48 @@ describe("desktop updater signing", () => {
   });
 });
 
+describe("Linux updater artifacts", () => {
+  const optOut = JSON.stringify({ bundle: { createUpdaterArtifacts: false } });
+
+  it("is a pure decision: only a Linux `build` turns bundle-time updater artifacts off", async () => {
+    const { linuxUpdaterArtifactsArgs } = await import("./desktop-tauri.mjs");
+    expect(linuxUpdaterArtifactsArgs("linux", "build")).toEqual(["--config", optOut]);
+    for (const [platform, command] of [["linux", "dev"], ["linux", "bundle"], ["linux", undefined], ["win32", "build"], ["darwin", "build"]]) {
+      expect(linuxUpdaterArtifactsArgs(platform, command)).toEqual([]);
+    }
+  });
+
+  // CI repacks the AppImage after Tauri writes it, so a Tauri signature would be stale. Even with a
+  // key in the environment or on disk, a Linux build never asks Tauri to sign.
+  it.each([[true, "1"], [true, undefined], [false, undefined]])(
+    "turns them off for a Linux package build (stable %s, CHEMDRAFT_SKIP_UPDATER_SIGNING %s) and never reads a key",
+    async (stable, skip) => {
+      vi.stubEnv("CHEMDRAFT_SKIP_UPDATER_SIGNING", skip);
+      vi.stubEnv("TAURI_SIGNING_PRIVATE_KEY", "test-only-env-key");
+      // A key on disk is only looked for on Windows; a branch build would read configs through the mock.
+      vi.mocked(existsSync).mockImplementation((path) => stable && String(path).endsWith("chemdraft-updater.key"));
+      const { args } = await launch(["--package-build", "--bundles", "deb,appimage"], "linux", stable);
+      expect(args).toContain(optOut);
+      expect(args).not.toContain(JSON.stringify({ bundle: { createUpdaterArtifacts: true } }));
+      expect(args.slice(-2)).toEqual(["--bundles", "deb,appimage"]);
+      expect(readFileSync).not.toHaveBeenCalled();
+    }
+  );
+
+  it("keeps a test-feed --config passed by CI after its own", async () => {
+    const { args } = await launch(["--package-build", "--bundles", "deb,appimage", "--config", "/tmp/updater-test-feed.conf.json"], "linux", true);
+    expect(args.indexOf(optOut)).toBeLessThan(args.indexOf("/tmp/updater-test-feed.conf.json"));
+  });
+
+  it("leaves the Windows build unchanged", async () => {
+    vi.stubEnv("CHEMDRAFT_SKIP_UPDATER_SIGNING", undefined);
+    vi.stubEnv("TAURI_SIGNING_PRIVATE_KEY", undefined);
+    vi.mocked(existsSync).mockReturnValue(false);
+    const { args } = await build("win32", true);
+    expect(args).not.toContain(optOut);
+  });
+});
+
 describe("branch build identity", () => {
   it.each(["win32", "linux"])("uses the shared dev id and keeps the worktree label on %s", async (platform) => {
     vi.mocked(existsSync).mockReturnValue(false);
@@ -178,5 +220,20 @@ describe("Windows App Paths registration", () => {
       const { env } = await launch(["bundle", "--bundles", "nsis", "--config", devConfig], "win32", stable);
       expect(appPathsNames(env)).toEqual([]);
     }
+  });
+});
+
+describe("the Tauri CLI that signs updates", () => {
+  it("is pinned to an exact version that writes the app version into updater signatures (2.11.5 or later)", async () => {
+    // node:fs is mocked above; read the real manifest.
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    const desktop = JSON.parse(fs.readFileSync(new URL("../apps/desktop/package.json", import.meta.url), "utf8")) as {
+      devDependencies?: Record<string, string>;
+    };
+    const pin = desktop.devDependencies?.["@tauri-apps/cli"] ?? "";
+    const exact = /^(\d+)\.(\d+)\.(\d+)$/.exec(pin);
+    expect(exact, `@tauri-apps/cli must be an exact version, not "${pin}"`).not.toBeNull();
+    const [major, minor, patch] = exact!.slice(1).map(Number);
+    expect(major * 1_000_000 + minor * 1_000 + patch).toBeGreaterThanOrEqual(2_011_005);
   });
 });
