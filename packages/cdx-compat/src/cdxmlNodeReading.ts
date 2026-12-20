@@ -25,6 +25,7 @@ const nodeTypeValues: ReadonlyMap<string, number> = new Map(nodeTypeEntry[3].spl
 /** The NodeType values the import treats specially. */
 export const CdxmlNodeType = {
   Unspecified: 0,
+  Element: 1,
   Nickname: 4,
   Fragment: 5,
   Formula: 6,

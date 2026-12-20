@@ -132,7 +132,7 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
 });
 
 describe("a sign over its own atom's bond leaving up and to the right, in the exported SVG", () => {
-  it.each([20, 30, 40, 50])("keeps an O-'s - raised after it toward a labelled N+ at %d degrees, and clips the bond at it", (degrees) => {
+  it.each([20, 30, 40, 50])("keeps an O-'s - raised after it toward a labelled N+ at %d degrees, the bond clearly drawn its margin from every glyph", (degrees) => {
     const o = { x: 200, y: 200 };
     const document = documentOf([
       { id: "o", element: "O", ...o, formalCharge: -1, hydrogenCount: 0 },
@@ -145,7 +145,9 @@ describe("a sign over its own atom's bond leaving up and to the right, in the ex
     expect(signByLetter(nitrogen).raisedAfter).toBe(true);
     const bond = lines.filter((line) => line.bondId === "b");
     expect(bond).toHaveLength(1);
-    expect(lengthPt(bond[0]!)).toBeGreaterThan(0);
+    // Clearly drawn (#655 b r15): at least 1 pt, or two line widths where that is more (two 0.6 pt lines here), not
+    // the 0.15 pt hair a bond between two labels shrinks to at the least.
+    expect(lengthPt(bond[0]!), `${degrees} degrees`).toBeGreaterThanOrEqual(Math.max(2 * acs.bondStrokeWidthPx / pt, 1) - 0.005);
     // The margin from both signs and both letters (a hair under it where the sampling falls).
     for (const [label, character] of [[oxide, "O"], [oxide, "-"], [nitrogen, "N"], [nitrogen, "+"]] as const) {
       expect(lineGap(bond, label, character), `${degrees} degrees, ${character}`).toBeGreaterThanOrEqual(marginPt - 0.005);

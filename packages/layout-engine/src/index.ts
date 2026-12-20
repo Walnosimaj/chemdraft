@@ -7335,7 +7335,7 @@ function joinCenteredDoubleBondSegments(
  * (`atomLabelBondEndClearance`) plus the bond's margin (`atomLabelBondMarginPx`: `bondMarginWidthPx`, at
  * most 0.2 em of the label), with no outline needed
  * to hide what would otherwise run under the letters. A bond between two labels keeps both margins and its
- * drawn line shrinks as far as that takes, down to a hair (`atomLabelBondMinimumVisibleLength`, at most 0.2 pt),
+ * drawn line shrinks as far as that takes, down to a hair (`atomLabelBondMinimumVisibleLength`, at most 0.2 units: 0.15 pt),
  * so it is never removed: only where even the hair does not fit between the margins do they give way, in
  * proportion, so the bond still stops at the ink; only where the ink itself leaves no room (labels that overlap
  * along the bond) are the clearances scaled down together.
@@ -7512,11 +7512,12 @@ function bondLineInkOffsets(
 /**
  * How far along `direction` one end of a bond stops short of its atom for `label`: `ink`, just clear of
  * the label's drawn ink (every glyph run, charge and isotope included: `atomLabelRunInkBoxes`) that
- * `band` runs into, and `full`, a further `marginPx` clear of each of those glyphs all round. A letter the band
- * passes beside does not shorten it. A charge sign's glyph does wherever the band comes within `marginPx` of it, so a
- * sign kept raised after its symbol over the atom's own bond leaving up and to the right
- * (`elementChargeRunClearOfBonds`) keeps the margin from the line; a sign moved clear of the bond is beyond the
- * margin and shortens nothing. Each includes the cap's reach. Zero where the band meets no ink.
+ * `band` runs into, and `full`, a further `marginPx` clear of every glyph the band comes within `marginPx` of. So a
+ * bond passing beside a letter it does not run into (one leaving "Ca" at 45 degrees, past the top of the "a") keeps
+ * the margin from it too (#655 b r15), and a sign kept raised after its symbol over the atom's own bond leaving up
+ * and to the right (`elementChargeRunClearOfBonds`) keeps the margin from the line; a glyph farther than the margin
+ * from the band, such as a sign moved clear of the bond, shortens nothing. Each includes the cap's reach. Zero where
+ * the band comes within the margin of no ink.
  */
 function atomLabelBondEndClearance(
   atom: MoleculeAtom,
@@ -7535,9 +7536,10 @@ function atomLabelBondEndClearance(
   let full = 0;
   for (const shape of atomLabelBondClipShapesRelativeToAtom(atom, label, drawingStyle, layout)) {
     const inkReach = bandReachIntoClipShape(shape, direction, band.low, band.high);
-    if (inkReach === Number.NEGATIVE_INFINITY && !shape.sign) continue;
+    const fullReach = bandReachIntoClipShape(shape, direction, band.low, band.high, marginPx);
+    if (fullReach === Number.NEGATIVE_INFINITY) continue;
     ink = Math.max(ink, inkReach);
-    full = Math.max(full, bandReachIntoClipShape(shape, direction, band.low, band.high, marginPx));
+    full = Math.max(full, fullReach);
   }
   const cap = (reach: number) => reach > 0 ? reach + band.capPx : 0;
   return { ink: cap(ink), full: Math.max(cap(ink), cap(full)) };
@@ -9745,6 +9747,14 @@ export interface AtomLabelBondDirection {
   /** How far the path runs from `from`; left out, without end. */
   length?: number;
   /**
+   * For a bond at the label's atom, how far short of its other atom the bond's drawn line stops: past that atom's
+   * label letters (its charge sign left out) plus the bond's margin there, as `labelEndpointClearance` clips that
+   * end, the line's cap included. A sign kept raised after its symbol over the bond (`elementChargeRunClearOfBonds`)
+   * reads it to tell how much of the bond stays drawn. Left out, read from the molecule when first needed where
+   * `atomLabelBondDirections` read the bond from one, else 0 (as for an atom without a label).
+   */
+  endClearancePx?: number;
+  /**
    * The least gap the sign's ink keeps from the band: the label's bond gap (`atomLabelBondGapPx`), what a
    * bond end keeps from the label's letters. Left out, that gap at the label's own style.
    */
@@ -9906,6 +9916,10 @@ interface SignBondIndex {
   bondIndex: () => AtomLabelBondIndex;
   /** By atom id: the bonds its charged label's sign keeps clear of in the page plan, read at that label font size. */
   directions: Map<string, { fontSizePx: number; directions: AtomLabelBondDirection[] }>;
+  /** By atom id: its label's letters as a bond to it is clipped at them (`signBondFarEndClearance`); null, no label. */
+  farLabels: Map<string, { style: NativeDrawingStyle; shapes: readonly AtomLabelClipShape[] } | null>;
+  /** The molecule's bond order resolution, worked out on the first far label read. */
+  resolution: () => NativeBondOrderResolution;
 }
 
 const signBondIndices = new WeakMap<readonly CoreMoleculeBond[], SignBondIndex>();
@@ -9915,11 +9929,14 @@ function signBondIndex(molecule: MoleculeObject): SignBondIndex {
   if (!index || index.atoms !== molecule.atoms || index.style !== molecule.style) {
     const moleculeStyle = nativeDrawingStyleFromObjectStyle(molecule.style);
     let bondIndex: AtomLabelBondIndex | undefined;
+    let resolution: NativeBondOrderResolution | undefined;
     index = {
       atoms: molecule.atoms, style: molecule.style, moleculeStyle, bondStyles: new Map(), centred: new Map(),
       bondIndex: () => bondIndex ??= atomLabelBondIndex(molecule.bonds,
         new Map(molecule.atoms.map((atom) => [atom.id, atom])), moleculeStyle),
-      directions: new Map()
+      directions: new Map(),
+      farLabels: new Map(),
+      resolution: () => resolution ??= nativeBondOrderResolution(molecule.atoms, molecule.bonds)
     };
     signBondIndices.set(molecule.bonds, index);
   }
@@ -10013,19 +10030,75 @@ export function atomLabelBondDirections(
     const gapPx = atomLabelBondGapPx(bondStyle, drawingStyle, clearance);
     const direction: AtomLabelBondDirection = { x: unitX, y: unitY, halfWidth, from: { x: fromX, y: fromY }, length, gapPx };
     if (!own) direction.passing = true;
+    else if (index && molecule) {
+      // Its far end, read from the molecule only if a sign comes to need it (`signBondFarEndClearances`).
+      const otherId = atFrom ? bond.toAtomId : bond.fromAtomId;
+      const style = bondStyle;
+      let endClearancePx: number | undefined;
+      signBondFarEndClearances.set(direction, () => endClearancePx
+        ??= signBondFarEndClearance(index, molecule, otherId, { x: -unitX, y: -unitY }, halfWidth, style));
+    }
     directions.push(direction);
   }
   return directions;
 }
 
 /**
+ * For a bond at a label's atom read from a molecule (`atomLabelBondDirections` given one), how far short of its other
+ * atom its drawn line stops (`signBondFarEndClearance`), worked out on first asking: only a sign kept raised over its
+ * own bond reads it (`signOwnBondDrawnLength`), so the far label is not laid out for every bond. Kept beside the
+ * direction, which stays plain data.
+ */
+const signBondFarEndClearances = new WeakMap<AtomLabelBondDirection, () => number>();
+
+/**
+ * How far short of `atomId` a bond to it, leaving it along `direction` (a unit vector, from that atom back toward the
+ * label), stops (`AtomLabelBondDirection.endClearancePx`, `signBondFarEndClearances`): past that atom's label letters
+ * plus the bond's margin there, the line's cap included, as `labelEndpointClearance` clips it with full margins. The
+ * label is the one the molecule draws there (`atomDisplayLabelPlacement`, laid out without bonds, at the molecule's
+ * own atom positions), its charge sign left out: a sign placed clear of its own bonds keeps beyond their margin and
+ * shortens none of them. 0 where the atom draws no label.
+ */
+function signBondFarEndClearance(
+  index: SignBondIndex,
+  molecule: MoleculeObject,
+  atomId: string,
+  direction: LayoutPoint,
+  halfWidth: number,
+  bondStyle: NativeDrawingStyle
+): number {
+  let far = index.farLabels.get(atomId);
+  if (far === undefined) {
+    far = null;
+    const atom = molecule.atoms.find((candidate) => candidate.id === atomId);
+    if (atom) {
+      const style = nativeMoleculeAtomLabelStyle(molecule, atomId, index.moleculeStyle);
+      const placement = atomDisplayLabelPlacement(atom, molecule.bonds, style, molecule.atoms, index.resolution());
+      if (placement) {
+        const layout = atomLabelLayout(placement.label, style, placement.anchor);
+        const shapes = atomLabelBondClipShapesRelativeToAtom(atom, placement.label, style, layout).filter((shape) => !shape.sign);
+        far = { style, shapes };
+      }
+    }
+    index.farLabels.set(atomId, far);
+  }
+  if (!far) return 0;
+  const gap = atomLabelBondGapPx(bondStyle, far.style, atomLabelSetBondClearancePx(molecule, atomId));
+  let reach = 0;
+  for (const shape of far.shapes) reach = Math.max(reach, bandReachIntoClipShape(shape, direction, -halfWidth, halfWidth, gap));
+  return reach > 0 ? reach + bondLineCapReach(bondStyle) : 0;
+}
+
+/**
  * Where a bare element's charge sign goes ("N+", "O-", "B-"). It stays raised after the symbol, where it always
  * went, when the only bonds within their gap of it there are the atom's own bonds leaving up and to the right
- * (#655 b r14): each such bond is clipped at the sign's ink plus its margin instead (`atomLabelBondEndClearance`),
- * however short that leaves it, so an "O-" bonded up and to the right toward an "N+" keeps its sign raised after
- * the O. Otherwise it has four places, tried in this order: raised after the symbol, lowered after it (mirrored
- * about the symbol's middle line), raised before it, and lowered before it, with every bond read, so another
- * atom's bond passing by moves the sign as before. A sign's ink here is its glyphs' own (`atomLabelSignGlyphInkBox`)
+ * (#655 b r14): it rises clear of them if a rise alone does (up to 0.4 em, as it would over such a bond leaving level),
+ * and otherwise stays unmoved if each such bond, clipped at the sign's ink plus its margin instead
+ * (`atomLabelBondEndClearance`), stays clearly drawn: at least 1 pt or two line widths (`signOwnBondDrawnLength`,
+ * #655 b r15; in r14 a bond from a wide label such as "Ca2+" leaving just above the right shrank to a hair across the
+ * sign, and one from an "O-" just above level to a third of its length level). Otherwise it has four places, tried
+ * in this order: raised after the symbol, lowered after it (mirrored about the symbol's middle line), raised before
+ * it, and lowered before it, with every bond read, so another atom's bond passing by moves the sign as before. A sign's ink here is its glyphs' own (`atomLabelSignGlyphInkBox`)
  * where the label's font is the regular upright Arial/Helvetica stack. A place is clear of the bonds where the sign's ink keeps each bond's gap
  * (`AtomLabelBondDirection.gapPx`, the label's bond gap) from that bond's band (its path, as wide as its lines
  * draw) wherever the bond can draw ink, and never meets the band at all (`signBondBands`). A bond at the
@@ -10083,13 +10156,20 @@ function elementChargeRunClearOfBonds(
     };
     let ink: LayoutBounds | undefined;
     let bondInk: LayoutBounds | undefined;
+    let shapes: readonly AtomLabelClipShape[] | null | undefined;
+    // The shapes a bond is clipped at (`atomLabelRunClipShapes`, through `signLabelLetterShapes`' cache, which holds
+    // none where the run's ink is unknown); null where it is unknown.
+    const shapesOf = () => shapes ??= (() => {
+      const read = signLabelLetterShapes([run], drawingStyle);
+      return read.length ? read : null;
+    })();
     // What a bond keeps its gap from: the glyphs' own ink where known, as bond ends are clipped at it.
-    const bondInkOf = () => bondInk ??= atomLabelSignGlyphInkBox(run, drawingStyle) ?? inkOf();
+    const bondInkOf = () => bondInk ??= atomLabelSignGlyphInkBox(shapesOf()) ?? inkOf();
     const inkOf = () => ink ??= atomLabelSingleRunInkBox(run, drawingStyle) ?? (() => {
       const width = atomLabelRunWidth(run, drawingStyle);
       return { x: run.textAnchor === "end" ? run.x - width : run.x, y: run.y - size * 0.52, width, height: size * 1.04 };
     })();
-    return { place, run, inkOf, bondInkOf, outer: handwriting ? undefined : atomLabelRunInkEnvelope(run, drawingStyle) };
+    return { place, run, inkOf, bondInkOf, shapesOf, outer: handwriting ? undefined : atomLabelRunInkEnvelope(run, drawingStyle) };
   });
   // Every place's ink, moved as far as any move takes it: a band not within its gap of this blocks no place.
   let reachLeft = Number.POSITIVE_INFINITY;
@@ -10103,10 +10183,13 @@ function elementChargeRunClearOfBonds(
     reachRight = Math.max(reachRight, box.x + box.width);
     reachBottom = Math.max(reachBottom, box.y + box.height);
   }
-  const bands = signBondBands(bonds ?? [], bodyRuns, drawingStyle, {
+  // The letters' clip shapes (`signLabelLetterShapes`), read once for the bands and the bonds kept under the sign.
+  let letters: readonly AtomLabelClipShape[] | undefined;
+  const lettersOf = () => letters ??= signLabelLetterShapes(bodyRuns, drawingStyle);
+  const bands = signBondBands(bonds ?? [], lettersOf, {
     x: reachLeft - largestMove, y: reachTop - largestAway,
     width: reachRight - reachLeft + 2 * largestMove, height: reachBottom - reachTop + 2 * largestAway
-  });
+  }, drawingStyle);
   type Place = (typeof places)[number];
   // The least margin by which a place's ink, moved by (`dx`, `dy`), keeps every band's gap: at least 0 where clear.
   // A box apart from the band's box by its gap keeps it (a band kept at no gap, by any distance at all).
@@ -10114,15 +10197,16 @@ function elementChargeRunClearOfBonds(
     const apart = layoutBoundsGap(band.bounds, box, dx, dy);
     return apart > 0 && apart >= band.gap;
   };
-  const marginAt = ({ bondInkOf, outer }: Place, dx: number, dy: number, skipOwnRising = false): number => {
+  // One band's part of that: infinite where the place keeps its gap.
+  const bandMarginAt = ({ bondInkOf, outer }: Place, band: SignBondBand, dx: number, dy: number): number => {
+    if (outer && keeps(outer, band, dx, dy)) return Number.POSITIVE_INFINITY;
+    const ink = bondInkOf();
+    if (keeps(ink, band, dx, dy)) return Number.POSITIVE_INFINITY;
+    return boxSignBondBandDistance(ink.x + dx, ink.y + dy, ink.width, ink.height, band) - band.gap;
+  };
+  const marginAt = (place: Place, dx: number, dy: number): number => {
     let margin = Number.POSITIVE_INFINITY;
-    for (const band of bands) {
-      if (skipOwnRising && band.ownRising) continue;
-      if (outer && keeps(outer, band, dx, dy)) continue;
-      const ink = bondInkOf();
-      if (keeps(ink, band, dx, dy)) continue;
-      margin = Math.min(margin, boxSignBondBandDistance(ink.x + dx, ink.y + dy, ink.width, ink.height, band) - band.gap);
-    }
+    for (const band of bands) margin = Math.min(margin, bandMarginAt(place, band, dx, dy));
     return margin;
   };
   const moved = ({ run }: Place, dx: number, dy: number): AtomLabelLayoutRun =>
@@ -10146,13 +10230,50 @@ function elementChargeRunClearOfBonds(
       leastBad = candidate;
     }
   };
-  // The sign stays raised after its symbol where only its own atom's bonds leaving up and to its right reach that place:
-  // each such bond is clipped at the sign's ink instead (`labelEndpointClearance`), however short that leaves it.
+  // Where only its own atom's bonds leaving up and to its right reach the raised place after the symbol, the sign rises
+  // clear of them if a rise alone does, as the places below raise it over such a bond leaving level to the right, so a
+  // bond just above level is read as a level one is. Otherwise it stays there unmoved if each such bond, clipped at the
+  // sign's ink plus its margin (`labelEndpointClearance`), stays clearly drawn (`signOwnRisingBondMinimumDrawnPx`).
+  // Otherwise the places are tried in turn below, with those bonds read.
   {
     const raised = places[0]!;
-    if (bands.some((band) => band.ownRising) && marginAt(raised, 0, 0, true) >= 0) {
-      const ink = raised.inkOf();
-      if (neighbourInk.every((other) => layoutBoundsGap(other, ink, 0, 0) >= neighbourGap)) return raised.run;
+    // The bonds (a bond kept at its gap only past the letters is two bands), and the place's margin from the others.
+    const rising: AtomLabelBondDirection[] = [];
+    let others = Number.POSITIVE_INFINITY;
+    for (const band of bands) {
+      if (!band.ownRising) others = Math.min(others, bandMarginAt(raised, band, 0, 0));
+      else if (!rising.includes(band.ownRising)) rising.push(band.ownRising);
+    }
+    if (rising.length && others >= 0) {
+      // The margin from every band, and whether a rise is worth trying. A band a box moving straight up meets, it
+      // meets over one stretch of the way (both are convex): one blocking the place both unmoved and risen the most
+      // blocks every rise between, and no rise is tried.
+      let margin = others;
+      let blockedThroughout = false;
+      for (const band of bands) {
+        if (!band.ownRising) continue;
+        const bandMargin = bandMarginAt(raised, band, 0, 0);
+        margin = Math.min(margin, bandMargin);
+        if (!blockedThroughout && bandMargin < 0 && bandMarginAt(raised, band, 0, -awaySteps * step) < 0) blockedThroughout = true;
+      }
+      const clearOfNeighbours = (dy: number) => {
+        const ink = raised.inkOf();
+        return neighbourInk.every((other) => layoutBoundsGap(other, ink, 0, dy) >= neighbourGap);
+      };
+      for (let k = Math.max(1, Math.ceil(-margin / step - 1e-9)); !blockedThroughout && margin < 0 && k <= awaySteps; k++) {
+        if (marginAt(raised, 0, -k * step) < 0) continue;
+        if (clearOfNeighbours(-k * step)) return moved(raised, 0, -k * step);
+        break;
+      }
+      // Each bond's drawn line past the letters and the sign. Where the letters' ink or the sign's is unknown (no
+      // shapes), no bond is taken to stay drawn.
+      const sign = raised.shapesOf();
+      const known = (!bodyRuns.length || lettersOf().length > 0) && !!sign?.length;
+      if (known && rising.every((bond) => signOwnBondDrawnLength(bond,
+        Math.max(signOwnBondDrawnStart(bond, lettersOf(), drawingStyle), signOwnBondDrawnStart(bond, sign!, drawingStyle)))
+        >= signOwnRisingBondMinimumDrawnPx(drawingStyle)) && clearOfNeighbours(0)) {
+        return raised.run;
+      }
     }
   }
   // Both places after the symbol, raised then lowered, before either place before it.
@@ -10193,13 +10314,48 @@ function elementChargeRunClearOfBonds(
   return clearOfBondsOnly ?? (fallback ? moved(fallback.place, fallback.dx, fallback.dy) : ordinary);
 }
 
+/** The least a bond of a label's own atom keeps drawn where its sign stays raised after its symbol over the bond
+ * (`elementChargeRunClearOfBonds`, `signOwnBondDrawnLength`): 1 pt (4/3 document units), or twice the label style's
+ * bond line width where that is more. */
+function signOwnRisingBondMinimumDrawnPx(drawingStyle: NativeDrawingStyle): number {
+  return Math.max(2 * drawingStyle.bondStrokeWidthPx, 4 / 3);
+}
+
 /**
- * A sign run's ink as its glyphs' own ink boxes enclose it, where they are known (a regular upright Arial/Helvetica
- * label: `atomLabelRunClipShapes`, the shapes a bond is clipped at): the sign is kept from a bond by the ink the
- * bond ends are clipped at, not by its run's taller advance box. Undefined elsewhere.
+ * How far along a bond of the label's own atom (`SignBondBand.ownRising`) its drawn line starts, clipped at `shapes`
+ * (the label's letters' or its sign's `atomLabelRunClipShapes`, relative to the label's origin) as
+ * `labelEndpointClearance` clips it with full margins: past each shape the bond's band comes within its gap
+ * (`AtomLabelBondDirection.gapPx`) of, its cap included; 0 where it comes within the gap of none.
  */
-function atomLabelSignGlyphInkBox(run: AtomLabelLayoutRun, drawingStyle: NativeDrawingStyle): LayoutBounds | undefined {
-  const shapes = atomLabelRunClipShapes([run], drawingStyle);
+function signOwnBondDrawnStart(bond: AtomLabelBondDirection, shapes: readonly AtomLabelClipShape[], drawingStyle: NativeDrawingStyle): number {
+  const gap = bond.gapPx ?? atomLabelBondGapPx(drawingStyle, drawingStyle);
+  const from = bond.from ?? { x: 0, y: 0 };
+  let reach = 0;
+  for (const shape of shapes) {
+    const relative = { ...shape, box: { ...shape.box, x: shape.box.x - from.x, y: shape.box.y - from.y } };
+    reach = Math.max(reach, bandReachIntoClipShape(relative, bond, -bond.halfWidth, bond.halfWidth, gap));
+  }
+  return reach > 0 ? reach + bondLineCapReach(drawingStyle) : 0;
+}
+
+/**
+ * What of a bond of the label's own atom stays drawn, its line starting `start` along it (`signOwnBondDrawnStart`)
+ * and stopping its far end's clearance short of its other atom (`AtomLabelBondDirection.endClearancePx`, else
+ * `signBondFarEndClearances`). Kept at least `signOwnRisingBondMinimumDrawnPx`, no margin gives way
+ * (`labelEndpointClearance`), so the drawn line keeps its gap from every glyph's ink. Without end, endless.
+ */
+function signOwnBondDrawnLength(bond: AtomLabelBondDirection, start: number): number {
+  if (bond.length === undefined) return Number.POSITIVE_INFINITY;
+  return bond.length - start - (bond.endClearancePx ?? signBondFarEndClearances.get(bond)?.() ?? 0);
+}
+
+/**
+ * A sign run's ink as its glyphs' own ink boxes enclose it, from its clip shapes (`shapes`, its
+ * `atomLabelRunClipShapes`, null where unknown), where those are its glyphs' (a regular upright Arial/Helvetica
+ * label): the sign is kept from a bond by the ink the bond ends are clipped at, not by its run's taller advance box.
+ * Undefined elsewhere.
+ */
+function atomLabelSignGlyphInkBox(shapes: readonly AtomLabelClipShape[] | null): LayoutBounds | undefined {
   return shapes?.some((shape) => shape.radii) ? enclosingBounds(shapes.map((shape) => shape.box)) : undefined;
 }
 
@@ -10213,19 +10369,19 @@ function atomLabelSignGlyphInkBox(run: AtomLabelLayoutRun, drawingStyle: NativeD
  */
 function signBondBands(
   bonds: readonly AtomLabelBondDirection[],
-  bodyRuns: readonly AtomLabelLayoutRun[],
-  drawingStyle: NativeDrawingStyle,
+  /** The label's letters' clip shapes (`signLabelLetterShapes` of `bodyRuns`), read where a bond is at its atom. */
+  lettersOf: () => readonly AtomLabelClipShape[],
   /** Where every place the sign may take lies: a band not within its gap of this is left out. */
-  reach: LayoutBounds
+  reach: LayoutBounds,
+  drawingStyle: NativeDrawingStyle
 ): SignBondBand[] {
   const defaultGap = atomLabelBondGapPx(drawingStyle, drawingStyle);
-  let letters: readonly AtomLabelClipShape[] | undefined;
   const bands: SignBondBand[] = [];
   const add = (bond: AtomLabelBondDirection, from: LayoutPoint, length: number, gap: number) => {
     const band = signBondBand(bond, from, length, gap, reach);
     if (!band) return;
     // A bond of the label's own atom leaving up and to the right, through the sign's raised place after its symbol.
-    if (!bond.passing && bond.x > 0 && bond.y < 0) band.ownRising = true;
+    if (!bond.passing && bond.x > 0 && bond.y < 0) band.ownRising = bond;
     bands.push(band);
   };
   for (const bond of bonds) {
@@ -10236,8 +10392,7 @@ function signBondBands(
     if (!signBondBandWithin(bond, from, length, gap, reach)) continue;
     let inkFrom = 0;
     if (!bond.passing) {
-      letters ??= signLabelLetterShapes(bodyRuns, drawingStyle);
-      for (const shape of letters) {
+      for (const shape of lettersOf()) {
         const relative = { ...shape, box: { ...shape.box, x: shape.box.x - from.x, y: shape.box.y - from.y } };
         inkFrom = Math.max(inkFrom, bandReachIntoClipShape(relative, bond, -bond.halfWidth, bond.halfWidth));
       }
@@ -10263,13 +10418,13 @@ interface SignBondBand {
   halfWidth: number;
   bounds: LayoutBounds;
   gap: number;
-  /** A bond of the label's own atom leaving up and to the right (`elementChargeRunClearOfBonds` keeps the sign raised
-   * after its symbol over it). */
-  ownRising?: boolean;
+  /** The bond, where it is one of the label's own atom leaving up and to the right (`elementChargeRunClearOfBonds` keeps
+   * the sign raised after its symbol over it while it stays clearly drawn: `signOwnBondDrawnLength`). */
+  ownRising?: AtomLabelBondDirection;
 }
 
-/** Letters' clip shapes (`atomLabelRunClipShapes`) by font and runs, worked out once each: a label's sign reads
- * them for every charged label, and most of those are the same few letters at one style. */
+/** Runs' clip shapes (`atomLabelRunClipShapes`) by font and runs, worked out once each: a label's sign reads its
+ * letters' and its own for every charged label, and most of those are the same few glyphs at one style. */
 const signLetterShapes = new Map<string, readonly AtomLabelClipShape[]>();
 
 function signLabelLetterShapes(runs: readonly AtomLabelLayoutRun[], drawingStyle: NativeDrawingStyle): readonly AtomLabelClipShape[] {

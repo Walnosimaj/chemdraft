@@ -289,7 +289,8 @@ describe("(4) a charge sign is 0.75 of its label, its ink centred 0.93 pt (+) or
     const minus = signDrop("O-", 10, "O", "-");
     expect(Math.abs(plus - targets.plus)).toBeLessThanOrEqual(0.1);
     expect(Math.abs(minus - targets.minus)).toBeLessThanOrEqual(0.1);
-    // A count rides on its sign's baseline; a minus sign (U+2212) is placed as a hyphen.
+    // A count rides on its sign's baseline: "Fe2+" and "S2-" place their "2+" and "2-" by the sign's own ink, as "N+"
+    // and "O-" do (each measured against a capital's top, N's and O's).
     expect(Math.abs(signDrop("Fe2+", 10, "N", "+") - targets.plus)).toBeLessThanOrEqual(0.1);
     expect(Math.abs(signDrop("S2-", 10, "O", "-") - targets.minus)).toBeLessThanOrEqual(0.1);
     // Not one baseline for both: a "-" sits lower on its baseline than a "+" would put it.

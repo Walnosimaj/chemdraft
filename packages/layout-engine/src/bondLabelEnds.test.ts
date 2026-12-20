@@ -455,24 +455,32 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     }
   });
 
-  it("keeps N's sign raised after it over its own N-O bond through that place, and ends the bond its margin short of the sign", () => {
-    // Turned 45 degrees, the N-O single bond leaves N at 15 degrees above the right: through the "+". Before #655 b
-    // r14 the sign moved off it; now it stays, the bond being N's own, and the bond is clipped at its ink.
+  it("moves N's sign off its own N-O bond through that place where keeping it would leave that bond a hair", () => {
+    // Turned 45 degrees, the N-O single bond leaves N at 15 degrees above the right: through the "+". In #655 b r14
+    // the sign stayed there and the bond, clipped past it at both labels' margins, kept only its 0.15 pt hair. Since
+    // r15 the sign stays over its own bond only while that bond stays clearly drawn (1 pt, or two line widths), so
+    // here it goes to the lowered place after the N, as before r14, and the bond keeps both margins.
     const object = nitrobenzene(45);
-    const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "n")!;
+    const plans = planMoleculeAtomLabels(object);
+    const plan = plans.find((candidate) => candidate.atom.id === "n")!;
+    const oxide = plans.find((candidate) => candidate.atom.id === "o1")!;
     const ordinary = atomLabelLayout(plan.label, plan.drawingStyle);
     expect(ordinary.runs.at(-1)).toMatchObject({ text: "+", textAnchor: "start" });
-    expect(plan.layout.runs).toEqual(ordinary.runs);
+    const sign = plan.layout.runs.at(-1)!;
+    expect(sign).toMatchObject({ text: "+", textAnchor: "start", x: ordinary.runs.at(-1)!.x });
+    expect(sign.y).toBeGreaterThan(0);
+    expect(plan.layout.runs.slice(0, -1)).toEqual(ordinary.runs.slice(0, -1));
     const fragments = rendered(object);
     const [line] = bondLines(fragments, "no1");
-    expect(lineLength(line!)).toBeGreaterThan(0);
     const [from, to] = ends(line!);
     const stroke = { bondId: "no1", x1: from.x, y1: from.y, x2: to.x, y2: to.y, width: Number(line!.attrs["stroke-width"]) };
-    // Clipped past the sign at both labels' margins the line has less than its hair left, so it keeps the hair
-    // (`atomLabelBondMinimumVisibleLength`) and the margins give way equally: it still meets no ink.
-    expect(lineLength(line!)).toBeCloseTo(atomLabelBondMinimumVisibleLength(bondLength), 6);
-    expect(strokeShapesGap(stroke, chargeSignShapesOnPage(plan))).toBeGreaterThan(0.5 * gap);
-    expect(strokeShapesGap(stroke, labelInkShapesOnPage(plan).slice(0, -1))).toBeGreaterThan(0.5 * gap);
+    // Drawn 4.55 pt, well past the least a kept bond draws (two 0.6 pt lines, 1.2 pt), not the hair.
+    expect(lineLength(line!)).toBeGreaterThan(Math.max(2 * acs.bondStrokeWidthPx, 4 / 3));
+    expect(lineLength(line!)).toBeGreaterThan(10 * atomLabelBondMinimumVisibleLength(bondLength));
+    for (const shapes of [chargeSignShapesOnPage(plan), labelInkShapesOnPage(plan).slice(0, -1),
+      chargeSignShapesOnPage(oxide), labelInkShapesOnPage(oxide).slice(0, -1)]) {
+      expect(strokeShapesGap(stroke, shapes)).toBeGreaterThanOrEqual(gap - 1e-3);
+    }
   });
 });
 

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { XMLParser } from "fast-xml-parser";
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { cdxElementFromOrderedTree, writeCdx } from "./cdxBinary";
-import { cdxmlNodeLabelAnchorOffsetPt } from "./cdxmlNodeLabelAnchor";
+import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement } from "./cdxmlNodeLabelAnchor";
 import { exportDocumentToCdxml, importCdx, openChemDraftPayload } from "./index";
 
 const pt = 4 / 3;
@@ -114,6 +114,37 @@ const moleculeOf = (contents: string): MoleculeObject => {
 
 const oxygenOffset = (contents: string) => moleculeOf(contents).atoms.find((atom) => atom.element === "O")!.labelOffset;
 
+describe("cdxmlNodeLabelIsBareElement", () => {
+  const runs = (text: string) => [{ text, size: "10", face: "96" }];
+
+  it("is one element symbol, charged or not, on a plain element node of that element", () => {
+    expect(cdxmlNodeLabelIsBareElement(runs("O-"), { Element: "8" })).toBe(true);
+    expect(cdxmlNodeLabelIsBareElement(runs("N+"), { Element: "7", NodeType: "Element" })).toBe(true);
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), { Element: "17" })).toBe(true);
+    expect(cdxmlNodeLabelIsBareElement(runs("Fe3+"), { Element: "26", NodeType: "1" })).toBe(true);
+    // No Element: carbon.
+    expect(cdxmlNodeLabelIsBareElement(runs("C-"), {})).toBe(true);
+  });
+
+  it("is not a nickname, fragment or other node spelled like a symbol, nor a symbol naming another element", () => {
+    // "Ac" spells actinium, but a nickname so spelled is acetyl.
+    expect(cdxmlNodeLabelIsBareElement(runs("Ac"), { NodeType: "Nickname" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), { Element: "17", NodeType: "Nickname" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), { NodeType: "Fragment" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), { NodeType: "GenericNickname" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), { NodeType: "Unspecified" })).toBe(false);
+    // The symbol is not its node's element (no Element: carbon).
+    expect(cdxmlNodeLabelIsBareElement(runs("Cl"), {})).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("O-"), { Element: "7" })).toBe(false);
+  });
+
+  it("is not a label with hydrogens, a count or a second line", () => {
+    expect(cdxmlNodeLabelIsBareElement(runs("OH"), { Element: "8" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("NH3+"), { Element: "7" })).toBe(false);
+    expect(cdxmlNodeLabelIsBareElement(runs("O\nH"), { Element: "8" })).toBe(false);
+  });
+});
+
 describe("CDXML import of a node label's text position", () => {
   it("opens a Left or Right label with its O where the file draws it, centred on its atom", () => {
     // The file centres the O's cap height on the atom; the label's origin is the line the renderer centres a run
@@ -138,6 +169,29 @@ describe("CDXML import of a node label's text position", () => {
     const plain = oxygenOffset(hydroxy(`<t p="22 13"><s>OH</s></t>`))!;
     expect(plain.x).toBeCloseTo((22 - 24.4) * pt, 9);
     expect(plain.y).toBeCloseTo(3 * pt, 9);
+  });
+
+  it("centres a bare element symbol on its atom, but keeps a nickname's or a hydrogen-bearing label's file offset", () => {
+    // #655 b r14 centres a label that is one element symbol on a plain node of that element whatever its text position
+    // says; r15 keeps that to such nodes: one spelled like a symbol but a nickname keeps the place its file gives it.
+    const offsetOf = (node: string, text: string) => {
+      const molecule = moleculeOf(`<CDXML><page id="1"><fragment id="2">`
+        + `<n id="3" p="24.4 10" ${node}><t p="20 12" BoundingBox="20 3 32 14" LabelJustification="Left"><s>${text}</s></t></n>`
+        + `<n id="4" p="38.8 10"/><b id="5" B="3" E="4"/></fragment></page></CDXML>`);
+      // The labelled atom is the left one.
+      return molecule.atoms.reduce((left, atom) => atom.x < left.x ? atom : left).labelOffset;
+    };
+    expect(offsetOf(`Element="8" Charge="-1"`, "O-")).toBeUndefined();
+    expect(offsetOf(`Element="17"`, "Cl")).toBeUndefined();
+    // A nickname "Ac" (acetyl, spelled like actinium) keeps its text position, read through its justification with
+    // "Ac" centred; in r14 it was centred on its atom as if it were the element.
+    const nickname = offsetOf(`NodeType="Nickname" NickName="Ac"`, "Ac")!;
+    expect(nickname.x).toBeCloseTo((20 + (advance.A + 0.5) * 5 - 24.4) * pt, 9);
+    expect(nickname.y).toBeCloseTo((12 - runCentre - 10) * pt, 9);
+    // The same text position read through its justification, as for "OH".
+    const hydroxyOffset = offsetOf(`Element="8" NumHydrogens="1"`, "OH")!;
+    expect(hydroxyOffset.x).toBeCloseTo((20 + advance.O * 5 - 24.4) * pt, 9);
+    expect(hydroxyOffset.y).toBeCloseTo((12 - runCentre - 10) * pt, 9);
   });
 
   it("reads the same from binary CDX", () => {

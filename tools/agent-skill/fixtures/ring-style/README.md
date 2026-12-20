@@ -26,7 +26,8 @@ third hash each. The repeated `data-structure` attributes are stripped as before
 They were regenerated the same way once more on 2026-12-19 (#655 b round 13), when the label glyph
 ink table was read from Liberation Sans Regular and the Core14 AFM boxes in place of Arial's and
 Helvetica's outlines: glyph corners round differently, so only line ends, wedge points and hash
-positions at labels moved, each by under 0.2 units. No hash count changed.
+positions at labels moved, the largest coordinate change measured being 0.25 units (in both strychnine
+SVGs; at most 0.23 units in the cholesterol and morphine ones). No hash count changed.
 They were regenerated the same way on 2026-12-19 (#655 b round 14), when that table was read from
 Liberation Sans Regular 2.1.5: a few glyph corners round by 0.001 to 0.002 em more or less, so only
 two wedge points in `cholesterol-picture.svg` moved, each by under 0.01 units. Nothing else changed.

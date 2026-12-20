@@ -1,4 +1,5 @@
 import { measureTextRun, nativeLabelWords } from "@chemdraft/layout-engine";
+import { CdxmlNodeType, cdxmlNodeTypeValue, elementFromCdxmlAtom } from "./cdxmlNodeReading";
 
 /** One styled run of a node label's `<t>`: its text and its `<s>` size (points) and face bits, as written. */
 export interface CdxmlNodeLabelRun {
@@ -95,18 +96,26 @@ export function cdxmlNodeLabelAnchorOffsetPt(
 }
 
 /**
- * Whether a node label is one element symbol and nothing else but a charge after it ("O", "O-", "N+", "Fe3+",
- * "Cl\u2212"): no hydrogens, no count, no other word, one line. ChemDraft centres such a label's symbol on its atom
- * whatever the file's `LabelJustification` and text position say (#655 b r14). A file drew it with its own sign
- * (smaller, nearer the letter, or on the other side), so the symbol's place read back from the text position through
- * ChemDraft's sign width is off the atom by the difference: a Right-justified "O-" read so opened 0.81 pt left of its
- * atom.
+ * Whether a node's label is one element symbol and nothing else but a charge after it ("O", "O-", "N+", "Fe3+",
+ * "Cl\u2212"): no hydrogens, no count, no other word, one line, on a plain element node (`node`, the `<n>`'s
+ * attributes: no NodeType, or Element) whose Element is that symbol (absent, carbon). ChemDraft centres such a
+ * label's symbol on its atom whatever the file's `LabelJustification` and text position say (#655 b r14). A file drew
+ * it with its own sign (smaller, nearer the letter, or on the other side), so the symbol's place read back from the
+ * text position through ChemDraft's sign width is off the atom by the difference: a Right-justified "O-" read so
+ * opened 0.81 pt left of its atom. A nickname, fragment or any other kind of node spelled like a symbol ("Ac" for
+ * acetyl), or a label naming another element than its node's, is not one: it keeps the place its file gives it
+ * (#655 b r15).
  */
-export function cdxmlNodeLabelIsBareElement(runs: readonly CdxmlNodeLabelRun[]): boolean {
+export function cdxmlNodeLabelIsBareElement(
+  runs: readonly CdxmlNodeLabelRun[],
+  node: Readonly<Record<string, string | undefined>>
+): boolean {
+  const nodeType = cdxmlNodeTypeValue(node.NodeType);
+  if (nodeType !== undefined && nodeType !== CdxmlNodeType.Element) return false;
   const text = runs.map((run) => run.text).join("");
   if (/[\r\n]/.test(text)) return false;
   const match = /^([A-Z][a-z]?)(?:\d*[+\-\u2212]|[+\-\u2212]\d*)?$/.exec(text.trim());
-  if (!match) return false;
+  if (!match || elementFromCdxmlAtom(node.Element) !== match[1]) return false;
   const words = nativeLabelWords(match[1]!);
   return words.length === 1 && words[0]!.element;
 }
