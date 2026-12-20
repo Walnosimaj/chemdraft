@@ -228,7 +228,10 @@ and bond length, another is kept).
 The root states one drawing style for the whole file, and a fragment carries only its margin, so a structure in
 another style than the document's opens in the document style when the file is read without the embedded ChemDraft
 document. When the root states the document's own style, export names each such structure in `cdxml.molecule_style_not_document_style` (one warning, up to 20 ids
-and a count of the rest) instead of restyling it silently; its chemistry and positions do not change. Per-fragment
+and a count of the rest) instead of restyling it silently; its chemistry and positions do not change. Only the
+settings the root states are compared (`sameCdxmlDrawingStyle`, #655 b round 24): bond length, line, bold and hash
+widths, margin, bond spacing, chain angle, and label font, size and face. A structure that differs only in colours
+(its own or some bonds'), display indicators or effects (a Sketch document) is not named. Per-fragment
 styles are neither written nor read. A caller's explicit `documentStyle` (the CLI's `--style-reference`) is not
 checked: the caller styles its structures to match.
 

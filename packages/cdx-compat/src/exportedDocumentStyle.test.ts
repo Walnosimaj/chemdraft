@@ -7,7 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  Acs1996StylePreset, CdxmlImportedStylePresetId, DefaultNativeDrawingStyle, DocumentStylePreset, createEmptyDocument, moleculeToMolfileV2000,
+  Acs1996StylePreset, CdxmlImportedStylePresetId, DefaultNativeDrawingStyle, DocumentStylePreset, SketchStylePreset, createEmptyDocument, moleculeToMolfileV2000,
   nativeDrawingStyleFromObjectStyle, stylePresetToObjectStyle, type ChemDraftDocument, type GraphicObject, type MoleculeObject
 } from "@chemdraft/chem-core";
 import { nativeBondOrderResolution, planPageSvgRender } from "@chemdraft/layout-engine";
@@ -270,6 +270,56 @@ describe("a structure in a style other than the document's is named on export", 
     // A document whose drawing style is Document style, its structures too: nothing to name.
     const documentStyled = { ...allDocument, styles: { ...allDocument.styles, drawing: nativeDrawingStyleFromObjectStyle({ ...DocumentStylePreset.drawing }) } };
     expect(exportDocumentToCdxml(documentStyled).warnings.map((entry) => entry.code)).not.toContain("cdxml.molecule_style_not_document_style");
+  });
+});
+
+// #655 b round 24 (review of round 23, M1): the warning compares only what the root states (bond length, line, bold and
+// hash widths, margin, bond spacing, chain angle, label font, size and face). Colours, display indicators and effects
+// are not on the root, so a reader of the root's settings does not change them, and they never make a structure "restyled".
+describe("the restyle warning compares only the settings the root states", () => {
+  const restyledCode = "cdxml.molecule_style_not_document_style";
+  const codes = (document: ChemDraftDocument) => [
+    ...exportDocumentToCdxml(document, { embedNativePayload: false }).warnings, ...exportDocumentToCdx(document).warnings
+  ].map((warning) => warning.code);
+  const withMoleculeStyle = (document: ChemDraftDocument, change: (molecule: MoleculeObject) => Record<string, unknown>): ChemDraftDocument =>
+    ({ ...document, pages: document.pages.map((page) => ({ ...page, objects: page.objects.map((object) =>
+      object.type === "molecule" ? { ...object, style: change(object) } : object) })) });
+
+  it("recolouring a structure, or some of its bonds, in an ACS 1996 document does not warn", () => {
+    const source = open(cdxml(acsRoot));
+    expect(codes(source)).not.toContain(restyledCode);
+    const recoloured = withMoleculeStyle(source, (molecule) => ({ ...molecule.style, bondColor: "#c00000", atomLabelColor: "#0000c0",
+      atomLabelBackgroundColor: "#ffff00" }));
+    expect(codes(recoloured)).not.toContain(restyledCode);
+    const bondsRecoloured = withMoleculeStyle(source, (molecule) => ({ ...molecule.style,
+      bondColors: Object.fromEntries(molecule.bonds.slice(0, 3).map((bond) => [bond.id, "#00a000"])) }));
+    expect(codes(bondsRecoloured)).not.toContain(restyledCode);
+    // Display indicators and line caps are not root settings either.
+    const indicators = withMoleculeStyle(source, (molecule) => ({ ...molecule.style, atomIndicatorShowAtomNumbers: true,
+      bondIndicatorShowStereochemistry: true, bondLineCap: "butt" }));
+    expect(codes(indicators)).not.toContain(restyledCode);
+  });
+
+  it("a Sketch-style document whose structures are all in Sketch style does not warn", () => {
+    const source = open(cdxml(acsRoot));
+    const sketch: ChemDraftDocument = {
+      ...withMoleculeStyle(source, () => stylePresetToObjectStyle(SketchStylePreset)),
+      styles: { ...source.styles, drawing: nativeDrawingStyleFromObjectStyle({ ...SketchStylePreset.drawing }) }
+    };
+    expect(molecules(sketch).every((molecule) => (molecule.style as { visualEffects?: unknown[] }).visualEffects?.length)).toBe(true);
+    expect(codes(sketch)).not.toContain(restyledCode);
+  });
+
+  it.each([
+    ["a longer bond", { bondLengthPx: Acs1996StylePreset.drawing.bondLengthPx * 1.5 }],
+    ["a larger label size", { atomLabelFontSizePx: Acs1996StylePreset.drawing.atomLabelFontSizePx * 1.4 }],
+    ["a bold label face", { atomLabelFontWeight: 700 }],
+    ["another label font", { atomLabelFontFamily: "Times New Roman, serif" }],
+    ["a wider line", { bondStrokeWidthPx: Acs1996StylePreset.drawing.bondStrokeWidthPx * 2 }]
+  ] as const)("a structure whose root setting differs from the document's (%s) still warns", (_name, change) => {
+    const source = open(cdxml(acsRoot));
+    const changed = withMoleculeStyle(source, (molecule) => ({ ...molecule.style, ...change }));
+    expect(codes(changed).filter((code) => code === restyledCode)).toHaveLength(2);
   });
 });
 

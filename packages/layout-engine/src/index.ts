@@ -6,7 +6,7 @@ import { boldBondWidth, boldBondPolygonPoints, boldBondEdgeOffsets,
   type BoldBondNeighbor, type BoldBondJoin, type BoldBondJointCache } from "./boldBonds";
 import { nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "./electronMarkPlacement";
 import { carriedElectronMarkInkRadius, carriedMarkLabelDepth, carryElectronMarksWithAtoms, type CarriedMarkLabelBox } from "./electronMarkCarry";
-export { rotatedGraphicLocalBounds } from "./graphicBounds";
+export { graphicObjectVisualBounds, rotatedGraphicLocalBounds } from "./graphicBounds";
 import type { LayoutLabelBox } from "./layoutQuality";
 import { bondsOverlap } from "./layoutQuality";
 export * from "./layoutRepair";

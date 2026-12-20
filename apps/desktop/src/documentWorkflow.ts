@@ -36,13 +36,19 @@ import { planObjectArrangement, moleculeAnchorForArrangement, moleculeVisualBoun
 import { combinedLayoutBounds, planObjectAlignment, planObjectDistribution, type ObjectAlignMode, type ObjectDistributeAxis, type ObjectDistributeMode } from "@chemdraft/layout-engine";
 import { nativeFormattedTextObjectSize, reconcileReactionArrowAttachments } from "@chemdraft/document-workflow-core";
 import { objectFrameBoundsForPageFit, withArrowAttachmentIds } from "@chemdraft/layout-engine";
+import {
+  copyAsPagePaddingPx, documentObjectInteractionBounds, documentObjectVisualBounds, expectedPageTranslation, mechanismArrowFrameBounds,
+  transformGraphicFreehandPoints, transformGraphicPathNodes, translateGraphicObjectData
+} from "@chemdraft/document-workflow-core";
+// Moved to document-workflow-core (#655 b round 24) so a page export measures and moves content as the CLI does.
+export { documentObjectInteractionBounds, documentObjectVisualBounds, expectedPageTranslation };
 import { snapRotationDegrees } from "./rotationSnap";
 import { snapPlacementDegrees } from "./placementSnap";
 import { sizeOrbitalToolForBondLength } from "./orbitalSize";
 import { nativeTemplateForToolCommand as sharedTemplateForToolCommand } from "./ringTemplates";
 import { projectedDoubleBondSides } from "./interaction/projectedDoubleBondSides";
 import { assertNoNewCleanupMoleculeOverlaps, buildTableObject, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, pageConstrainedShift, type CleanupMoleculeSelection, type ConstrainedCleanupEngines } from "@chemdraft/document-workflow-core";
-import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, inverseTransformPointForObject, rotatedGraphicLocalBounds } from "@chemdraft/layout-engine";
+import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, inverseTransformPointForObject } from "@chemdraft/layout-engine";
 import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
 import { doubleBondStereoState, perceivedSpecifiedDoubleBondIds } from "./interaction/doubleBondStereo";
@@ -10722,22 +10728,6 @@ function mechanismEndpointAnchor(endpoint: MechanismArrowEndpoint): MechanismArr
     : { kind: "object", objectId: endpoint.objectId };
 }
 
-function mechanismArrowBounds(
-  points: readonly PagePoint[]
-): { x: number; y: number; width: number; height: number } {
-  const paddingPx = 12;
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  const minX = Math.min(...xs) - paddingPx;
-  const minY = Math.min(...ys) - paddingPx;
-  return {
-    x: minX,
-    y: minY,
-    width: Math.max(...xs) + paddingPx - minX,
-    height: Math.max(...ys) + paddingPx - minY
-  };
-}
-
 /**
  * The electron-pushing tool commits here on release: an arrow anchored to chemistry at both ends.
  * The default Bezier controls are materialized immediately (one for a short hop, two for a long
@@ -10768,7 +10758,7 @@ export function createMechanismArrowBetween(
   const arrow = {
     id: nextObjectId(document, "mech"),
     type: "mechanism-arrow",
-    ...mechanismArrowBounds([sourcePoint, targetPoint, ...controlPoints]),
+    ...mechanismArrowFrameBounds([sourcePoint, targetPoint, ...controlPoints]),
     rotation: 0,
     style: {
       source: "chemdraft-native-mechanism"
@@ -10829,7 +10819,7 @@ export function applyMechanismArrowControlPoint(
       objectId,
       changes: {
         controlPoints,
-        ...mechanismArrowBounds([geometry.source, geometry.target, ...controlPoints])
+        ...mechanismArrowFrameBounds([geometry.source, geometry.target, ...controlPoints])
       }
     },
     { now: phase4Timestamp }
@@ -15029,27 +15019,6 @@ function moveDocumentObjectPatches(
   return [{ op: "moveObject", objectId, x: nextX, y: nextY }];
 }
 
-function translateGraphicObjectData(
-  data: GraphicObjectData,
-  dx: number,
-  dy: number
-): GraphicObjectData {
-  const translatePoint = (point: PagePoint | undefined): PagePoint | undefined =>
-    point ? { x: point.x + dx, y: point.y + dy } : undefined;
-  const nextData: GraphicObjectData = {
-    ...data,
-    lineStart: translatePoint(data.lineStart),
-    lineEnd: translatePoint(data.lineEnd),
-    pathControlPoint: translatePoint(data.pathControlPoint),
-    arcCenter: translatePoint(data.arcCenter),
-    pathNodes: transformGraphicPathNodes(data.pathNodes, translatePoint),
-    freehandPoints: transformGraphicFreehandPoints(data.freehandPoints, translatePoint)
-  };
-  delete nextData.cachedFreehandPathD;
-  delete nextData.cachedFreehandPathRevision;
-  return nextData;
-}
-
 function resizeGraphicObjectDataForFrame(
   data: GraphicObjectData,
   oldCenter: PagePoint,
@@ -15151,31 +15120,6 @@ function scaleGraphicMarker(
     return marker;
   }
   return { ...marker, sizePx: roundFreehandNumber(Math.max(2, marker.sizePx * scale)) };
-}
-
-function transformGraphicPathNodes(
-  nodes: GraphicObjectData["pathNodes"],
-  transformPoint: (point: PagePoint | undefined) => PagePoint | undefined
-): GraphicObjectData["pathNodes"] {
-  return nodes?.map((node) => ({
-    point: transformPoint(node.point) ?? node.point,
-    ...(node.inControl ? { inControl: transformPoint(node.inControl) ?? node.inControl } : {}),
-    ...(node.outControl ? { outControl: transformPoint(node.outControl) ?? node.outControl } : {})
-  }));
-}
-
-function transformGraphicFreehandPoints(
-  points: GraphicObjectData["freehandPoints"],
-  transformPoint: (point: PagePoint | undefined) => PagePoint | undefined
-): GraphicObjectData["freehandPoints"] {
-  return points?.map((point) => {
-    const transformed = transformPoint(point);
-    return {
-      x: transformed?.x ?? point.x,
-      y: transformed?.y ?? point.y,
-      ...(typeof point.pressure === "number" ? { pressure: point.pressure } : {})
-    };
-  });
 }
 
 /** The selected atom through which a partial selection meets the unselected remainder, when
@@ -16063,70 +16007,9 @@ interface ObjectBounds {
   height: number;
 }
 
-// Anchor resolution only uses objects; retain valid page metadata for array-based callers.
-const mechanismBoundsPage = createPhase4Document().pages[0];
-// Page object arrays are immutable snapshots. A move replaces the array, invalidating both
-// the resolved bounds and anchor indexes; repeated marquee/lasso evaluations reuse them.
-const mechanismBoundsSnapshots = new WeakMap<readonly DocumentObject[], {
-  bounds: Map<MechanismArrowObject, ObjectBounds>;
-  atoms: Map<MoleculeObject, ReadonlyMap<string, PagePoint>>;
-}>();
-
 /** Stored SVG rotation pivot expressed in the live interaction frame's local coordinates. */
 export function documentObjectInteractionRotationOrigin(object: DocumentObject, bounds: ObjectBounds): PagePoint {
   return { x: object.x + object.width / 2 - bounds.x, y: object.y + object.height / 2 - bounds.y };
-}
-
-/** Live interaction frame; anchored arrows have no independent stored position. */
-export function documentObjectInteractionBounds(
-  object: DocumentObject,
-  objects: readonly DocumentObject[]
-): ObjectBounds {
-  if (object.type === "table") {
-    return tableVisualBoundsForArrangement(object);
-  }
-  if (object.type === "mechanism-arrow") {
-    let snapshot = mechanismBoundsSnapshots.get(objects);
-    if (!snapshot) {
-      snapshot = { bounds: new Map(), atoms: new Map() };
-      mechanismBoundsSnapshots.set(objects, snapshot);
-    }
-    const cached = snapshot.bounds.get(object);
-    if (cached) {
-      return cached;
-    }
-    const byId = objectByIdIndex(objects);
-    const resolve = (anchor: MechanismArrowObject["source"]): PagePoint | undefined => {
-      if (anchor.kind === "point") return anchor.point;
-      if (!anchor.objectId) return undefined;
-      const anchored = byId.get(anchor.objectId);
-      if (!anchored) return undefined;
-      if (anchor.kind === "object") return objectCenter(anchored);
-      if (anchored.type !== "molecule" || !anchor.atomId) return undefined;
-      let atoms = snapshot.atoms.get(anchored);
-      if (!atoms) {
-        const byAtomId = new Map<string, PagePoint>();
-        for (const atom of anchored.atoms) {
-          if (!byAtomId.has(atom.id)) byAtomId.set(atom.id, atom);
-        }
-        atoms = byAtomId;
-        snapshot.atoms.set(anchored, atoms);
-      }
-      return atoms.get(anchor.atomId);
-    };
-    const source = resolve(object.source);
-    const target = resolve(object.target);
-    // Point anchors avoid linear searches inside the shared geometry implementation.
-    const geometry = source && target ? mechanismArrowGeometry(mechanismBoundsPage, {
-      ...object, source: { kind: "point", point: source }, target: { kind: "point", point: target }
-    }) : undefined;
-    const bounds = geometry
-      ? mechanismArrowBounds([geometry.source, geometry.target, ...geometry.controls])
-      : { x: object.x, y: object.y, width: object.width, height: object.height };
-    snapshot.bounds.set(object, bounds);
-    return bounds;
-  }
-  return { x: object.x, y: object.y, width: object.width, height: object.height };
 }
 
 /** Union axis-aligned bounding box (and center) of the selected objects, in page coords. */
@@ -16393,24 +16276,6 @@ export function ungroupSelectedDocumentObjects(document: ChemDraftDocument): Che
     ],
     { now: phase4Timestamp }
   );
-}
-
-export function documentObjectVisualBounds(
-  object: DocumentObject,
-  objects: readonly DocumentObject[] = [object]
-): ObjectBounds {
-  if (object.type !== "graphic") {
-    return documentObjectInteractionBounds(object, objects);
-  }
-
-  const plan = planNativeArtVisual(object, { coordinateSpace: "local" });
-  const localBounds = rotatedGraphicLocalBounds(object, plan.frameBounds, object.rotation);
-  return {
-    x: object.x + localBounds.x,
-    y: object.y + localBounds.y,
-    width: localBounds.width,
-    height: localBounds.height
-  };
 }
 
 /**
@@ -17387,35 +17252,6 @@ export function translateDocumentPage(
   }, object));
   const moved = applyPatches(local, patches, { now: phase4Timestamp });
   return adoptDerivedDocument(document, { ...document, pages: document.pages.map(p => p === page ? moved.pages[0]! : p) });
-}
-
-/** The page-fit grant covers only these absolute coordinates. Project them from each original
- * object without running the mover or accepting any patch fields from it. */
-export function expectedPageTranslation(object: DocumentObject, dx: number, dy: number): DocumentObject {
-  if (!dx && !dy) return object;
-  const position = (point: PagePoint) => ({ x: point.x + dx, y: point.y + dy });
-  const anchor = (value: Anchor): Anchor => value.point ? { ...value, point: position(value.point) } : value;
-  const attachments = <T extends { attachmentPoints: Anchor[] }>(value: T): T =>
-    ({ ...value, attachmentPoints: value.attachmentPoints.map(anchor) });
-  const frame = position(object);
-  switch (object.type) {
-    case "molecule": return { ...object, ...frame, atoms: object.atoms.map(atom => ({ ...atom, ...position(atom) })),
-      superatoms: object.superatoms.map(attachments), rGroups: object.rGroups.map(attachments) };
-    case "electron-mark": return { ...object, ...frame, anchor: anchor(object.anchor) };
-    case "reaction-arrow": return { ...object, ...frame, start: anchor(object.start), end: anchor(object.end) };
-    case "mechanism-arrow": return { ...object, ...frame, source: anchor(object.source), target: anchor(object.target),
-      controlPoints: object.controlPoints.map(position) };
-    case "graphic": return { ...object, ...frame, data: translateGraphicObjectData(object.data, dx, dy) };
-    case "superatom": return { ...object, ...frame, metadata: attachments(object.metadata) };
-    case "r-group-label": return { ...object, ...frame, display: attachments(object.display) };
-    case "text": {
-      const attachment = object.arrowAttachment;
-      if (attachment) return { ...object, ...frame, arrowAttachment: { ...attachment,
-        frame: { ...attachment.frame, origin: position(attachment.frame.origin) } } };
-      return { ...object, ...frame };
-    }
-    default: return { ...object, ...frame };
-  }
 }
 
 export type DocumentAlignMode = ObjectAlignMode;
@@ -24966,10 +24802,6 @@ export async function copyAsMolfileForExport(
   await assertMolfileExportIdentity(source, contents, engine, flavor === "v2000" ? "Copy as MOL V2000" : "Copy as MOL");
   return verifiedContents;
 }
-
-/** The margin an export frame keeps around its content: Copy As and Content crop fit the page to the content with
- *  it, and a page export whose content has outgrown the page grows by it (`exportPageGrownToContent`). */
-export const copyAsPagePaddingPx = 16;
 
 function refusePreservedChemistryCopy(document: ChemDraftDocument, format: string, warningsOut?: string[]): boolean {
   const scope = copyAsScopeObjects(document);

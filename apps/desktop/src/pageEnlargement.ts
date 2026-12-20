@@ -1,11 +1,11 @@
 import { applyPatch, createCustomPageLayout, cssPxToPageSize, pageMarginFromLayout, pageLayoutSourceUnit, type ChemDraftDocument } from "@chemdraft/chem-core";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import type { RequestPageSpaceProvider } from "@chemdraft/plugin-host";
-import { moleculeVisualBoundsForArrangement, objectFrameBoundsForPageFit, tableVisualBoundsForArrangement,
-  textVisualBoundsForPageFit, unionLayoutBounds, type LayoutBounds } from "@chemdraft/layout-engine";
+import { unionLayoutBounds, type LayoutBounds } from "@chemdraft/layout-engine";
+import { expectedPageTranslation, pageFitObjectVisualBounds as visualBounds } from "@chemdraft/document-workflow-core";
 import { nativePrompt } from "./nativePrompt";
 import { PAGE_ENLARGEMENT_MESSAGE } from "./dialogs/dialogProtocol";
-import { copyAsPagePaddingPx, documentObjectVisualBounds, expectedPageTranslation, translateDocumentPage } from "./documentWorkflow";
+import { translateDocumentPage } from "./documentWorkflow";
 
 export type PageEnlargementDecision = "enlarge" | "keep" | "unanswered";
 
@@ -45,45 +45,6 @@ export class PageEnlargementConsent {
 export interface PageFitPlan {
   keep: ChemDraftDocument;
   growth: { pageId: string; width: number; height: number; shiftX?: number; shiftY?: number; objectIds?: string[] }[];
-}
-
-const visualBounds = (object: ChemDraftDocument["pages"][number]["objects"][number],
-  objects: ChemDraftDocument["pages"][number]["objects"]) =>
-  object.type === "table" ? tableVisualBoundsForArrangement(object)
-    : object.type === "text" ? textVisualBoundsForPageFit(object)
-    : object.type === "graphic" || object.type === "mechanism-arrow" ? documentObjectVisualBounds(object, objects)
-      : object.type === "molecule" ? moleculeVisualBoundsForArrangement(object) : objectFrameBoundsForPageFit(object);
-
-/**
- * The document an SVG, PDF or raster export of whole pages draws: each page whose content reaches past it grows to hold
- * that content with the export frame's margin (`copyAsPagePaddingPx`, the Content crop's), so an export never crops a
- * drawing. A page's content can outgrow it without any edit to the page: a CDXML file saves its page around the
- * drawing, and choosing another style for the document draws the same structures larger (#655 b round 23). The page
- * grows only on the sides the content reaches past, and the content moves only when it reaches past the left or top
- * edge. Measured as a page fit measures it (`visualBounds`: drawn labels, text lines, art ink). A document whose
- * content fits every page is returned as it is, so it exports at exactly its page size. Only the exported copy
- * changes: the document, its page and its undo history do not.
- */
-export function exportPageGrownToContent(document: ChemDraftDocument): ChemDraftDocument {
-  let grown = document;
-  for (const page of document.pages) {
-    const content = unionLayoutBounds(page.objects.filter(object => object.type !== "group" && object.type !== "reaction")
-      .map(object => visualBounds(object, page.objects)));
-    if (!content || (content.x >= -1e-6 && content.y >= -1e-6 && content.x + content.width <= page.width + 1e-6
-      && content.y + content.height <= page.height + 1e-6)) continue;
-    const outside = { left: content.x < -1e-6, top: content.y < -1e-6,
-      right: content.x + content.width > page.width + 1e-6, bottom: content.y + content.height > page.height + 1e-6 };
-    const left = outside.left ? content.x - copyAsPagePaddingPx : 0;
-    const top = outside.top ? content.y - copyAsPagePaddingPx : 0;
-    const right = outside.right ? content.x + content.width + copyAsPagePaddingPx : page.width;
-    const bottom = outside.bottom ? content.y + content.height + copyAsPagePaddingPx : page.height;
-    const width = right - left, height = bottom - top;
-    const unit = pageLayoutSourceUnit(page.layout);
-    const resized = applyPatch(grown, { op: "updatePageLayout", pageId: page.id,
-      layout: createCustomPageLayout(cssPxToPageSize(width, unit), cssPxToPageSize(height, unit), unit, page.margin) });
-    grown = translateDocumentPage(resized, page.id, -left, -top);
-  }
-  return grown;
 }
 
 /** Inspect only added or geometrically changed objects. Existing off-page content and explicit

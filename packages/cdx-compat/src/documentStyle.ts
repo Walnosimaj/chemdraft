@@ -227,16 +227,27 @@ export function cdxmlReopenedMoleculeStyle(style: CdxmlDocumentStyle, fragmentMa
   };
 }
 
-/** Whether two structure styles draw alike: the same drawing settings (`nativeDrawingStyleFromObjectStyle`), lengths
- *  within the 0.001 px a CDXML round trip of four-decimal points can move them. */
+/** The CDXML root settings `cdxmlDocumentStyleFromNativeDrawing` writes, in writing order: the only ones a reader of
+ *  the file takes from the root, so the only ones `sameCdxmlDrawingStyle` compares. */
+const rootWrittenStyleFields = [
+  "bondLengthPt", "lineWidthPt", "boldWidthPt", "hashSpacingPt", "marginWidthPt", "bondSpacingPercent", "chainAngleDegrees",
+  "labelFontName", "labelSizePt", "labelFace"
+] as const satisfies readonly (keyof CdxmlDocumentStyle)[];
+
+/**
+ * Whether two structure styles state the same CDXML root settings (`cdxmlDocumentStyleFromNativeDrawing`): bond
+ * length, line, bold and hash widths, margin, bond spacing, chain angle, and label font, size and face. Numbers agree
+ * within 0.001 (points, percent or degrees), the precision a CDXML round trip of four-decimal points keeps. Colours,
+ * display indicators, effects and other settings the root does not state are not compared (#655 b round 24): the
+ * file does not carry them on the root, so they are not what a reader of the root's settings would change.
+ */
 export function sameCdxmlDrawingStyle(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
-  const a: Record<string, unknown> = { ...nativeDrawingStyleFromObjectStyle(left) };
-  const b: Record<string, unknown> = { ...nativeDrawingStyleFromObjectStyle(right) };
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-  return [...keys].every((key) => {
-    const [x, y] = [a[key], b[key]];
+  const a = cdxmlDocumentStyleFromNativeDrawing(left) ?? {};
+  const b = cdxmlDocumentStyleFromNativeDrawing(right) ?? {};
+  return rootWrittenStyleFields.every((field) => {
+    const [x, y] = [a[field], b[field]];
     if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) <= 1e-3;
-    return JSON.stringify(x) === JSON.stringify(y);
+    return x === y;
   });
 }
 

@@ -163,7 +163,11 @@ pnpm -s chemdraft render-document --document figure.chemdraft --out reopened.png
 `--format svg|png|pdf|chemdraft|both` normally infers the extension; `both` writes SVG and PNG.
 `--width <px>` (16–4000, default 600), `--background white|transparent` (default white), and
 `--padding <px>` (default 24) control SVG/PNG output. PDF uses the native first-page size;
-width, background and padding do not change PDF or native saves. SVG, PNG and PDF render only
+width, background and padding do not change PDF or native saves. SVG, PNG and PDF draw the page
+grown where its content reaches past it (a CDXML page saved around its drawing, then drawn in a larger
+style), by the 16 px export-frame margin, with the same `exportPageGrownToContent` from
+`@chemdraft/document-workflow-core` the app's Page export uses, so no glyph or bond is cut off; a
+document whose content fits renders exactly as before. `.chemdraft` saves keep the page as it is. SVG, PNG and PDF render only
 the first page and warn when more pages exist. `.chemdraft` retains the complete native document
 using the desktop's CDXML envelope codec, including style data the visible compatibility layer
 may approximate.

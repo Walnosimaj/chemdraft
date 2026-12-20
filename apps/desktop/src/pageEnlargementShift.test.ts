@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Molecule } from "openchemlib";
 import { applyPatch, createDocumentHistory, createEmptyDocument, DocumentObjectSchema, undo, redo, type DocumentObject, type MoleculeObject } from "@chemdraft/chem-core";
-import { createSmilesMolecule, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { createSmilesMolecule, exportPageGrownToContent, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { applyPageFitDecision, commitWithPageFit, PageEnlargementConsent, planDocumentPageFit } from "./pageEnlargement";
 import { applyChargeToolAtNativeAtom, insertTableIntoDocument, normalizeCommittedDocument, setDocumentCustomPageSize, translateDocumentPage } from "./documentWorkflow";
@@ -193,4 +193,33 @@ it("keeps an anchored charge's canonical chemistry and association through deskt
   expect(Molecule.fromMolfile(stereoPerceptionMolfile(shifted)).toIsomericSmiles())
     .toBe(Molecule.fromMolfile(stereoPerceptionMolfile(original)).toIsomericSmiles());
   expect(shifted.atoms).toEqual(original.atoms.map(atom => ({ ...atom, x: atom.x + 24, y: atom.y + 32 })));
+});
+
+// #655 b round 24: the page export's growth moved to document-workflow-core so the CLI uses it too. It moves content
+// with the pure projection `expectedPageTranslation` where round 23 ran `translateDocumentPage`; the two agree.
+it("a page export grown to the left and top moves its content exactly as translateDocumentPage does", () => {
+  const document = createEmptyDocument(), page = document.pages[0]!;
+  const smiles = "C[N+](=O)[O-]";
+  const molecule = createSmilesMolecule(document, { x: -6, y: -4 }, depictSmiles2D(smiles), smiles);
+  const point = { kind: "point" as const, point: { x: -30, y: 20 } };
+  const atom = { kind: "atom" as const, objectId: molecule.id, atomId: molecule.atoms[0]!.id };
+  const make = (id: string, data: object): DocumentObject => DocumentObjectSchema.parse({ id, x: -40, y: -20, width: 20, height: 30, ...data });
+  const objects = [molecule,
+    make("arrow", { type: "reaction-arrow", arrowKind: "forward", start: point, end: atom }),
+    make("mechanism", { type: "mechanism-arrow", arrowKind: "full-headed", source: atom, target: point, controlPoints: [{ x: -20, y: -50 }] }),
+    make("charge", { type: "electron-mark", markKind: "charge", anchor: point, charge: 1 }),
+    make("text", { type: "text", text: "Caption" }),
+    make("path", { type: "graphic", graphicKind: "path", data: { lineStart: { x: -40, y: -20 }, lineEnd: { x: -10, y: 10 },
+      pathNodes: [{ point: { x: -40, y: -20 }, outControl: { x: -10, y: 10 } }], freehandPoints: [{ x: -40, y: -20 }] } }),
+    plus("plus", 300, 300)
+  ];
+  const before = { ...document, pages: [{ ...page, objects }] };
+  const grown = exportPageGrownToContent(before);
+  const grownPage = grown.pages[0]!;
+  const dx = grownPage.objects[0]!.x - molecule.x, dy = grownPage.objects[0]!.y - molecule.y;
+  expect(dx).toBeGreaterThan(0); expect(dy).toBeGreaterThan(0);
+  const resized = applyPatch(before, { op: "updatePageLayout", pageId: page.id, layout: grownPage.layout });
+  const reference = translateDocumentPage(resized, page.id, dx, dy).pages[0]!;
+  expect(grownPage).toStrictEqual(reference);
+  expect(before.pages[0]!.objects).toBe(objects);
 });

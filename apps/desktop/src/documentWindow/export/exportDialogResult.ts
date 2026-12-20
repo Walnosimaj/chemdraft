@@ -1,6 +1,7 @@
 import { DOCUMENT_SAVE_EXTENSIONS, collapseRepeatedFileExtension } from "../../repeatedSaveExtension";
 import { CSS_PX_PER_INCH, type ChemDraftDocument } from "@chemdraft/chem-core";
 import type { ExportFormatId, ExportResult } from "@chemdraft/export-engine";
+import { exportPageGrownToContent } from "@chemdraft/document-workflow-core";
 import { copyAsScopedDocument, exportPhase4Cdxml, exportPhase4Pdf, exportPhase4Svg } from "../../documentWorkflow";
 import { exportStructureListSdf, exportStructureListSmi } from "../../structureListExport";
 import { isDesktopRuntime } from "../../window-manager";
@@ -14,7 +15,6 @@ import { exportDialogHeight, exportDialogSizeError } from "../../dialogs/exportP
 import { rasterizeSvgNative } from "../../nativeRasterExport";
 import { clamp } from "../canvasPrimitives";
 import { nativePathBasename, nativePathJoin } from "../files/nativePaths";
-import { exportPageGrownToContent } from "../../pageEnlargement";
 
 export function createDefaultExportDialogState(
   document: ChemDraftDocument,
