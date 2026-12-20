@@ -25,6 +25,7 @@ export {
 export * from "./labelGroups";
 export * from "./labelOnBondedAtom";
 export * from "./molecule";
+export * from "./liveStereoPerception";
 export * from "./pageConstraint";
 export * from "./moleculeSmiles";
 export * from "./radicalRepresentation";
