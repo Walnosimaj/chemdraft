@@ -14603,6 +14603,7 @@ export function MainWindow({
     onWriteRefused: setStatus,
     listenForAppHandoff,
     onPluginUpdateStatus: setStatus,
+    flushSessionBeforeLargePackage: () => writeDocumentSessionNow({ strict: true }),
     onAppHandoffStatus: (message, feedback, replaceOwnStatus) => {
       const previous = lastAppHandoffStatus.current;
       if (replaceOwnStatus && (!previous || previous.feedback !== feedback)) return;

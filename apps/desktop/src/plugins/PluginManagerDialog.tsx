@@ -16,6 +16,7 @@ import type { ExternalToolConsent } from "../externalTools/externalToolsEngine";
 import { AppHandoffConsentSection } from "../appHandoff/AppHandoffConsentSection";
 import {
   type PluginInstallError,
+  discardPluginPackageInspection,
   isCommittedUninstallError,
   isUnloadableInstalledPlugin,
   type InstalledPluginCatalogEntry,
@@ -203,6 +204,34 @@ export function PluginManagerDialog({
     onShown?.();
   }, [onShown]);
 
+  // A reviewed package holds every unpacked file in memory (up to 256 MiB) until it is installed or
+  // dropped, so every way a review ends must give it back: Cancel, picking or preparing another, the
+  // installed catalog changing under a prepared update, closing the dialog, and a download that
+  // finishes after the dialog closed. `latestReviews` is what the dialog holds right now, readable from
+  // an unmount cleanup; `takenByOperation` is what an install or update is using at this moment, which
+  // a close, a replacement or a catalog change must never empty from under it.
+  const latestReviews = useRef<{ pending?: PluginPackageInspection; update?: PluginPackageInspection }>({});
+  const takenByOperation = useRef(new Set<PluginPackageInspection>());
+  const mountedRef = useRef(false);
+  const discardReview = (inspection: PluginPackageInspection | undefined): void => {
+    if (inspection && !takenByOperation.current.has(inspection)) discardPluginPackageInspection(inspection);
+  };
+  const discardHeldReviews = (): void => {
+    discardReview(latestReviews.current.pending);
+    discardReview(latestReviews.current.update);
+  };
+  useEffect(() => {
+    latestReviews.current = { pending: pending?.inspection, update: pendingUpdateState?.prepared.inspection };
+  });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      discardHeldReviews();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads refs only, and must run once.
+  }, []);
+
   // Unloadable records are listed on their own (reason and Uninstall): they have no descriptor to toggle,
   // update, or shadow a bundled copy with, so everything else below works on the installs that loaded.
   const installedPlugins = installedRecords.filter(
@@ -210,6 +239,15 @@ export function PluginManagerDialog({
   );
   const unloadablePlugins = installedRecords.filter(isUnloadableInstalledPlugin);
   const installedCatalogKey = installedPluginCatalogKey(installedPlugins);
+  useEffect(() => {
+    // A prepared update is only shown while the installed catalog is the one it was prepared against.
+    // Once that stops being true it can never be shown again, so its files go back now.
+    if (pendingUpdateState && pendingUpdateState.catalogKey !== installedCatalogKey) {
+      discardReview(pendingUpdateState.prepared.inspection);
+      setPendingUpdateState(undefined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- discardReview reads refs only.
+  }, [pendingUpdateState, installedCatalogKey]);
   // The update checks above key on the loaded installs only. The consent list also covers unloadable
   // installs, so it reloads whenever any installed record, loaded or not, is added or removed.
   const consentCatalogKey = JSON.stringify([
@@ -370,6 +408,12 @@ export function PluginManagerDialog({
       const picked = await onPickPackage!();
       // A cancelled picker is not a failure; leave the dialog exactly as it was.
       if (picked) {
+        if (!mountedRef.current) {
+          // The dialog was closed while the package was being read: nothing will ever show it.
+          discardPluginPackageInspection(picked.inspection);
+          return;
+        }
+        discardHeldReviews();
         setPendingUpdateState(undefined);
         setPendingOfficialPluginId(undefined);
         setPending(picked);
@@ -399,12 +443,23 @@ export function PluginManagerDialog({
   const installPending = (): Promise<void> =>
     run({ kind: "installPackage" }, async () => {
       if (!pending) return;
-      await onInstallPackage!(pending.inspection);
-      setPending(undefined);
+      const { inspection } = pending;
+      // The install is using the package from here and empties it on every outcome. Closing the dialog
+      // while it runs must not take the files out from under it.
+      takenByOperation.current.add(inspection);
+      try {
+        await onInstallPackage!(inspection);
+      } finally {
+        takenByOperation.current.delete(inspection);
+        // Installed, refused or failed, the review is over: a consumed package cannot be installed
+        // again, so the card goes either way (a failure still shows its error in the dialog).
+        discardPluginPackageInspection(inspection);
+        setPending(undefined);
+        setPendingOfficialPluginId(undefined);
+      }
       if (pendingOfficialPluginId) {
         setOfficialInstallErrors((current) => withoutMapKey(current, pendingOfficialPluginId));
       }
-      setPendingOfficialPluginId(undefined);
       onPluginsChanged?.();
       // One click: the review already said the engine comes too, so start it now. Its progress
       // shows in the plugin's row; a failure leaves the plugin installed with an Install engine
@@ -427,6 +482,12 @@ export function PluginManagerDialog({
     setOfficialInstallErrors((current) => withoutMapKey(current, pluginId));
     return onPrepareOfficialPluginInstall!(pluginId)
       .then((prepared) => {
+        if (!mountedRef.current) {
+          // The dialog was closed during the download: nothing will ever show this review.
+          discardPluginPackageInspection(prepared.inspection);
+          return;
+        }
+        discardHeldReviews();
         setPendingUpdateState(undefined);
         setPendingOfficialPluginId(pluginId);
         setPending(prepared);
@@ -518,6 +579,11 @@ export function PluginManagerDialog({
       { kind: "prepareUpdate", pluginId: offer.pluginId, pluginName: offer.pluginName },
       async () => {
         const prepared = await onPreparePluginUpdate!(offer);
+        if (!mountedRef.current) {
+          discardPluginPackageInspection(prepared.inspection);
+          return;
+        }
+        discardHeldReviews();
         setPending(undefined);
         setPendingUpdateState({ catalogKey: installedCatalogKey, prepared });
         setNoticeState(undefined);
@@ -527,7 +593,19 @@ export function PluginManagerDialog({
   const applyPendingUpdate = (): Promise<void> =>
     run({ kind: "applyUpdate", pluginName: pendingUpdate?.offer.pluginName ?? "plugin" }, async () => {
       if (!pendingUpdate) return;
-      await onUpdatePlugin!(pendingUpdate);
+      const { inspection } = pendingUpdate;
+      // As for an install: the update is using the package and empties it on every outcome.
+      takenByOperation.current.add(inspection);
+      try {
+        await onUpdatePlugin!(pendingUpdate);
+      } catch (error) {
+        // A failed update consumed its package too, so the review cannot be offered again.
+        setPendingUpdateState(undefined);
+        throw error;
+      } finally {
+        takenByOperation.current.delete(inspection);
+        discardPluginPackageInspection(inspection);
+      }
       const { offer } = pendingUpdate;
       // The parent replaces the catalog entry. Discard the old catalog-bound offer immediately instead
       // of synthesizing a result for state whose new checksum/path has not reached this render yet.
@@ -849,7 +927,10 @@ export function PluginManagerDialog({
             currentVersion={pendingUpdate.offer.installedVersion}
             mode="update"
             subject={pendingUpdate}
-            onCancel={() => setPendingUpdateState(undefined)}
+            onCancel={() => {
+              discardHeldReviews();
+              setPendingUpdateState(undefined);
+            }}
             onConfirm={() => void applyPendingUpdate()}
           />
         ) : pending ? (
@@ -859,6 +940,7 @@ export function PluginManagerDialog({
             mode="install"
             subject={pending}
             onCancel={() => {
+              discardHeldReviews();
               setPending(undefined);
               setPendingOfficialPluginId(undefined);
             }}
@@ -1261,7 +1343,13 @@ function PackageReview({
         ) : null}
       </div>
       <div className="plugin-manager-actions">
-        <button className="plugin-manager-button" disabled={busy} onClick={onCancel} type="button">
+        <button
+          className="plugin-manager-button"
+          data-action={mode === "update" ? "cancel-plugin-update" : "cancel-install-package"}
+          disabled={busy}
+          onClick={onCancel}
+          type="button"
+        >
           Cancel
         </button>
         <button

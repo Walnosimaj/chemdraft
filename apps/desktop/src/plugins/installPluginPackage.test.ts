@@ -40,6 +40,7 @@ import {
   MAX_PLUGIN_MANIFEST_BYTES,
   PluginInstallError,
   PluginInstallErrorCodes,
+  discardPluginPackageInspection,
   inspectPluginPackage,
   installPluginPackage,
   isCommittedUninstallError,
@@ -48,7 +49,12 @@ import {
   uninstallPlugin,
   updateInstalledPluginPackage
 } from "./installPluginPackage";
-import { PluginPackageError, PluginPackageErrorCodes } from "./pluginPackageArchive";
+import {
+  DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS,
+  PluginPackageError,
+  PluginPackageErrorCodes,
+  sha256Hex
+} from "./pluginPackageArchive";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { createPersistentPluginStorage, deletePersistentPluginStorage } from "./pluginStorage";
 import { applyEnabledPlugins } from "./registerBundledPlugins";
@@ -58,13 +64,47 @@ const PLUGIN_ID = "org.chemdraft.test.installable";
 const COMMAND_ID = "plugin.installable.run";
 
 /** In-memory {@link PluginStagingFs}. Records writes so staging can be asserted, including its absence. */
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(a.byteLength + b.byteLength);
+  joined.set(a);
+  joined.set(b, a.byteLength);
+  return joined;
+}
+
 class MemoryStagingFs implements PluginStagingFs {
   readonly files = new Map<string, Uint8Array>();
   failNextRename = false;
   readonly refusedRemovals = new Set<string>();
+  /** Every file write and append, in order, so piece-wise staging can be asserted. */
+  readonly writeLog: Array<{ kind: "write" | "append"; path: string; length: number }> = [];
+  /** Throw on the Nth append (1-based) since this was set to a number. */
+  failOnAppend: number | undefined;
+  private appendCount = 0;
 
   async writeFile(path: string, bytes: Uint8Array): Promise<void> {
+    this.writeLog.push({ kind: "write", path, length: bytes.byteLength });
     this.files.set(path, bytes.slice());
+  }
+  /** Append the Nth piece (1-based) twice, as a resent IPC request would. */
+  duplicateOnAppend: number | undefined;
+  async fileSize(path: string): Promise<number> {
+    return this.files.get(path)?.byteLength ?? 0;
+  }
+  async appendFile(path: string, bytes: Uint8Array): Promise<void> {
+    this.appendCount += 1;
+    if (this.duplicateOnAppend === this.appendCount) {
+      this.files.set(path, concatBytes(this.files.get(path)!, bytes));
+    }
+    if (this.failOnAppend === this.appendCount) {
+      throw new Error(`Simulated append failure on piece ${this.appendCount}`);
+    }
+    this.writeLog.push({ kind: "append", path, length: bytes.byteLength });
+    const existing = this.files.get(path);
+    if (!existing) throw new Error(`Append to missing file ${path}`);
+    const joined = new Uint8Array(existing.byteLength + bytes.byteLength);
+    joined.set(existing);
+    joined.set(bytes, existing.byteLength);
+    this.files.set(path, joined);
   }
   async readTextFile(path: string): Promise<string | undefined> {
     const bytes = this.files.get(path);
@@ -338,6 +378,57 @@ describe("inspectPluginPackage", () => {
     const zip = await createPackage();
     const sidecar = await sidecarFor(zip);
     await expect(inspectPluginPackage({ zipBytes: tamperByte(zip, 45), sidecar })).rejects.toThrow(PluginPackageError);
+  });
+
+  it("hashes the package once when a sidecar is present, and still refuses a mismatch with the same error", async () => {
+    const zip = await createPackage();
+    const sidecar = await sidecarFor(zip);
+    const subtle = globalThis.crypto.subtle;
+    const realDigest = subtle.digest.bind(subtle);
+    let digests = 0;
+    subtle.digest = ((...args: Parameters<typeof realDigest>) => { digests += 1; return realDigest(...args); }) as typeof subtle.digest;
+    try {
+      const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar });
+      expect(digests).toBe(1);
+      expect(inspection.sourceChecksum).toBe(sidecar.slice(0, 64));
+
+      digests = 0;
+      const wrong = `${"0".repeat(64)}  package.zip\n`;
+      const error = await inspectPluginPackage({ zipBytes: zip, sidecar: wrong }).then(() => undefined, (cause: unknown) => cause);
+      expect(digests).toBe(1);
+      expect(error).toBeInstanceOf(PluginPackageError);
+      expect((error as PluginPackageError).code).toBe(PluginPackageErrorCodes.ChecksumMismatch);
+      expect((error as PluginPackageError).message).toBe(
+        "This plugin package does not match its .sha256 checksum, so it is corrupted or was modified after " +
+          `packaging. Expected ${"0".repeat(64)}, got ${inspection.sourceChecksum}. Refusing to install it.`
+      );
+    } finally {
+      subtle.digest = realDigest;
+    }
+  });
+
+  it("only tightens the archive limits: a looser `limits` value is ignored", async () => {
+    const zip = await createPackage();
+    const d = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    const loose = {
+      maxCompressedBytes: d.maxCompressedBytes * 4,
+      maxEntryCount: d.maxEntryCount * 4,
+      maxEntryUncompressedBytes: d.maxEntryUncompressedBytes * 4,
+      maxTotalUncompressedBytes: d.maxTotalUncompressedBytes * 4,
+      maxCompressionRatio: d.maxCompressionRatio * 4
+    };
+    // Loose values cannot raise the defaults, which a small package already satisfies...
+    await expect(inspectPluginPackage({ zipBytes: zip, limits: loose })).resolves.toMatchObject({ manifest: { id: PLUGIN_ID } });
+    // ...and a tighter value still applies.
+    await expect(inspectPluginPackage({ zipBytes: zip, limits: { ...loose, maxCompressedBytes: zip.byteLength - 1 } }))
+      .rejects.toMatchObject({ code: PluginPackageErrorCodes.ResourceLimitExceeded });
+    // A looser ratio cannot admit a package the default ratio refuses.
+    const bomb = await createZipFixture([
+      { path: "manifest.json", content: "{}" },
+      { path: "pad.txt", content: "A".repeat(200_000), deflate: true }
+    ]);
+    await expect(inspectPluginPackage({ zipBytes: bomb, limits: { ...d, maxCompressionRatio: 1_000_000 } }))
+      .rejects.toMatchObject({ code: PluginPackageErrorCodes.ResourceLimitExceeded });
   });
 
   it("refuses a package with no manifest.json", async () => {
@@ -633,6 +724,140 @@ describe("installPluginPackage", () => {
     ).rejects.toThrow(/unsafe installed-plugin id/i);
 
     expect(fs.files.has(sentinelPath)).toBe(true);
+  });
+});
+
+describe("staging large files in pieces", () => {
+  const PIECE = 8 * 1024 * 1024;
+  // One piece and a bit: the smallest file that is written in two calls at the real piece size.
+  const LARGE = PIECE + 1024 * 1024;
+  const MODEL_PATH = "assets/model.bin";
+
+  function largeContent(): string {
+    return "0123456789abcdef".repeat(LARGE / 16);
+  }
+
+  it("installs a file over 8 MiB as a write plus an append, byte-identical, and small files in one write", async () => {
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const { fs, result } = await installFixture({ zip });
+    const staged = `installed-plugins/${PLUGIN_ID}`;
+
+    expect(fs.writeLog.filter((op) => op.path === `${staged}/${MODEL_PATH}`)).toEqual([
+      { kind: "write", path: `${staged}/${MODEL_PATH}`, length: PIECE },
+      { kind: "append", path: `${staged}/${MODEL_PATH}`, length: LARGE - PIECE }
+    ]);
+    expect(fs.writeLog.filter((op) => op.path === `${staged}/entry.js`)).toEqual([
+      { kind: "write", path: `${staged}/entry.js`, length: "export const entry = true;".length }
+    ]);
+    expect(await sha256Hex(fs.files.get(`${staged}/${MODEL_PATH}`)!)).toBe(
+      await sha256Hex(new TextEncoder().encode(largeContent()))
+    );
+    expect(result.record.id).toBe(PLUGIN_ID);
+  });
+
+  it("fails an install on a failed append, removes the staging folder, and records nothing", async () => {
+    const fs = new MemoryStagingFs();
+    fs.failOnAppend = 1;
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const runtime = createRuntime();
+    let workerStarts = 0;
+
+    await expect(
+      installPluginPackage({
+        runtime,
+        fs,
+        inspection,
+        origin: ORIGIN,
+        createWorker: () => {
+          workerStarts += 1;
+          return createFakeWorker().handle;
+        }
+      })
+    ).rejects.toThrow(/Simulated append failure/);
+
+    expect(workerStarts).toBe(0);
+    // No partial model file, and nothing else left of the staged package either.
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
+    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+  });
+
+  it("refuses an install whose piece was appended twice, with the same rollback", async () => {
+    const fs = new MemoryStagingFs();
+    fs.duplicateOnAppend = 1;
+    const zip = await createPackage({ extraEntries: [{ path: MODEL_PATH, content: largeContent() }] });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const runtime = createRuntime();
+
+    await expect(
+      installPluginPackage({ runtime, fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toThrow(/bytes on disk but/);
+
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)).toBeUndefined();
+    expect(await loadInstalledPluginRecords(fs)).toEqual([]);
+  });
+
+  it("keeps the installed version untouched when an update's piece is duplicated", async () => {
+    const { fs, runtime, result: installed } = await installFixture();
+    const before = new Map(fs.files);
+    const zip = await createPackage({
+      manifest: manifestDocument({ version: "2.1.0" }),
+      extraEntries: [{ path: MODEL_PATH, content: largeContent() }]
+    });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    fs.duplicateOnAppend = 1;
+
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker().handle
+      })
+    ).rejects.toThrow(/kept the installed version/i);
+
+    expect(fs.pathsUnder("installed-plugins/packages/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.0.1");
+    for (const [path, bytes] of before) expect(fs.files.get(path)).toEqual(bytes);
+  });
+
+  it("keeps the installed version untouched when an update's append fails", async () => {
+    const { fs, runtime, result: installed, worker: oldWorker } = await installFixture();
+    const before = new Map(fs.files);
+    const zip = await createPackage({
+      manifest: manifestDocument({ version: "2.1.0" }),
+      extraEntries: [{ path: MODEL_PATH, content: largeContent() }]
+    });
+    const inspection = await inspectPluginPackage({ zipBytes: zip, sidecar: await sidecarFor(zip) });
+    const candidateWorker = createFakeWorker();
+    fs.failOnAppend = 1;
+
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => candidateWorker.handle
+      })
+    ).rejects.toThrow(/kept the installed version/i);
+
+    expect(fs.pathsUnder("installed-plugins/packages/")).toEqual([]);
+    expect(runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe("2.0.1");
+    expect(oldWorker.terminated()).toBe(false);
+    expect(await loadInstalledPluginRecords(fs)).toEqual([installed.record]);
+    // Every file that existed before the failed update is still there, byte for byte.
+    for (const [path, bytes] of before) {
+      expect(fs.files.get(path)).toEqual(bytes);
+    }
+    expect(fs.files.size).toBe(before.size);
   });
 });
 
@@ -2207,5 +2432,150 @@ describe("loadInstalledPlugins (persistence across restart)", () => {
     expect(raw).toBeDefined();
     expect(raw).not.toContain("disabled");
     expect(JSON.parse(raw!).plugins[0]).toMatchObject({ id: PLUGIN_ID, version: "2.0.1" });
+  });
+});
+
+describe("releasing a package's buffers", () => {
+  const hasTransfer = typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
+  const originalTransfer = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer");
+
+  afterEach(() => {
+    if (originalTransfer) Object.defineProperty(ArrayBuffer.prototype, "transfer", originalTransfer);
+    else delete (ArrayBuffer.prototype as { transfer?: unknown }).transfer;
+    vi.restoreAllMocks();
+  });
+
+  async function inspected(zip?: Uint8Array) {
+    const bytes = zip ?? (await createPackage());
+    return inspectPluginPackage({ zipBytes: bytes, sidecar: await sidecarFor(bytes) });
+  }
+
+  const totalBytes = (inspection: Awaited<ReturnType<typeof inspected>>): number =>
+    inspection.entries.reduce((sum, entry) => sum + entry.bytes.byteLength, 0);
+
+  it.skipIf(!hasTransfer)("empties every unpacked file once an install succeeds, after staging them intact", async () => {
+    const fs = new MemoryStagingFs();
+    const inspection = await inspected();
+    expect(totalBytes(inspection)).toBeGreaterThan(0);
+    await installPluginPackage({
+      runtime: createRuntime(),
+      fs,
+      inspection,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    expect(totalBytes(inspection)).toBe(0);
+    expect(inspection.entries.every((entry) => entry.bytes.buffer.byteLength === 0)).toBe(true);
+    // What was staged is what was in the package, not the emptied buffers.
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/entry.js`)).toBe("export const entry = true;");
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/LICENSE`)).toBe("Not finalized.");
+    // The number shown in the review survives.
+    expect(inspection.unpackedBytes).toBeGreaterThan(0);
+  });
+
+  it.skipIf(!hasTransfer)("empties the files when the install is refused or fails", async () => {
+    const fs = new MemoryStagingFs();
+    const runtime = createRuntime();
+    await installFixture({ fs, runtime });
+
+    const duplicate = await inspected();
+    await expect(
+      installPluginPackage({ runtime, fs, inspection: duplicate, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.DuplicateId });
+    expect(totalBytes(duplicate)).toBe(0);
+
+    const failing = await inspected();
+    const otherRuntime = createRuntime();
+    await expect(
+      installPluginPackage({
+        runtime: otherRuntime,
+        fs: new MemoryStagingFs(),
+        inspection: failing,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker({ protocolVersion: 99 }).handle
+      })
+    ).rejects.toThrow(/protocol/i);
+    expect(totalBytes(failing)).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("refuses to install a package whose files were already released, and stages nothing", async () => {
+    const fs = new MemoryStagingFs();
+    const inspection = await inspected();
+    discardPluginPackageInspection(inspection);
+    discardPluginPackageInspection(inspection); // idempotent
+    discardPluginPackageInspection(undefined);
+    await expect(
+      installPluginPackage({ runtime: createRuntime(), fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.Unsupported, message: expect.stringContaining("Choose the package again") });
+    expect(fs.pathsUnder("installed-plugins/")).toEqual([]);
+  });
+
+  it.skipIf(!hasTransfer)("empties the unpacked files when the review refuses the package", async () => {
+    const transfer = vi.spyOn(ArrayBuffer.prototype as unknown as { transfer: () => ArrayBuffer }, "transfer");
+    // No manifest.json: refused after every other file was unpacked (entry.js, worker.js, LICENSE).
+    const zip = await createPackage({ omitManifest: true });
+    await expect(inspected(zip)).rejects.toMatchObject({ code: PluginInstallErrorCodes.ManifestMissing });
+    expect(transfer).toHaveBeenCalledTimes(3);
+    transfer.mockClear();
+
+    const incompatible = await createPackage({ manifest: manifestDocument({ apiVersion: "^9.0.0" }) });
+    await expect(inspectPluginPackage({ zipBytes: incompatible, hostApiVersion: PluginApiVersion })).rejects.toMatchObject({
+      code: PluginInstallErrorCodes.IncompatibleApiVersion
+    });
+    expect(transfer).toHaveBeenCalledTimes(4);
+  });
+
+  it.skipIf(!hasTransfer)("empties the files of an update, whether it commits or is refused", async () => {
+    const { fs, runtime, result: installed } = await installFixture();
+    const refused = await updateInspection("2.0.0");
+    await expect(
+      updateInstalledPluginPackage({
+        runtime,
+        fs,
+        current: installedCatalogEntry(installed),
+        inspection: refused,
+        disabled: false,
+        origin: ORIGIN,
+        createWorker: () => createFakeWorker().handle
+      })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.UpdateVersionNotNewer });
+    expect(totalBytes(refused)).toBe(0);
+
+    const committed = await updateInspection("2.1.0");
+    await updateInstalledPluginPackage({
+      runtime,
+      fs,
+      current: installedCatalogEntry(installed),
+      inspection: committed,
+      disabled: false,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    expect(totalBytes(committed)).toBe(0);
+    expect(await fs.readTextFile(`installed-plugins/packages/${committed.sourceChecksum}/entry.js`)).toBe(
+      "export const entry = true;"
+    );
+  });
+
+  it("installs, and still refuses a used package, where ArrayBuffer.prototype.transfer is missing", async () => {
+    Object.defineProperty(ArrayBuffer.prototype, "transfer", { value: undefined, configurable: true, writable: true });
+    const fs = new MemoryStagingFs();
+    const runtime = createRuntime();
+    const inspection = await inspected();
+    const before = totalBytes(inspection);
+    await installPluginPackage({
+      runtime,
+      fs,
+      inspection,
+      origin: ORIGIN,
+      createWorker: () => createFakeWorker().handle
+    });
+    // Nothing could be emptied early, nothing broke, and the staged files are the package's.
+    expect(totalBytes(inspection)).toBe(before);
+    expect(await fs.readTextFile(`installed-plugins/${PLUGIN_ID}/entry.js`)).toBe("export const entry = true;");
+    // A package that was used is used on every engine, so the answer does not depend on the webview.
+    await expect(
+      installPluginPackage({ runtime, fs, inspection, origin: ORIGIN, createWorker: () => createFakeWorker().handle })
+    ).rejects.toMatchObject({ code: PluginInstallErrorCodes.Unsupported });
   });
 });
