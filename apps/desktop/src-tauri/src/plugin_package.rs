@@ -10,25 +10,41 @@ use std::path::{Component, Path, PathBuf};
 use sha2::{Digest, Sha256};
 use tauri_plugin_fs::FsExt;
 
-// Match the archive reader's compressed-byte limit. A checksum should be one short text line.
-const MAX_ZIP_BYTES: u64 = 32 * 1024 * 1024;
+// Match the archive reader's compressed-byte limit (`maxCompressedBytes` in
+// `pluginPackageArchive.ts`; `pluginPackageLimits.test.ts` fails if the two differ). A checksum
+// should be one short text line.
+const MAX_ZIP_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 4096;
+// Room kept in front of the ZIP for the response header: u32 length plus the longest checksum.
+const FRAME_RESERVE: usize = 4 + MAX_CHECKSUM_BYTES as usize;
 
 #[derive(Debug)]
 pub struct LocalPluginPackage {
-    zip_bytes: Vec<u8>,
+    // `FRAME_RESERVE` bytes of header room, then the ZIP. The ZIP is read straight into this buffer
+    // so framing never needs a second copy of a package of up to `MAX_ZIP_BYTES`.
+    buffer: Vec<u8>,
     sidecar: Option<String>,
 }
 
 impl LocalPluginPackage {
+    #[cfg(test)]
+    fn zip_bytes(&self) -> &[u8] {
+        &self.buffer[FRAME_RESERVE..]
+    }
+
     // One binary response: u32 little-endian UTF-8 checksum length, checksum, then ZIP bytes.
     // Zero means absent; a present empty checksum is refused during validation before framing.
+    // The checksum is at most `MAX_CHECKSUM_BYTES`, so the ZIP only ever moves down within the
+    // existing allocation (an in-place move, not a second copy).
     fn into_binary(self) -> Vec<u8> {
         let checksum = self.sidecar.unwrap_or_default().into_bytes();
-        let mut bytes = Vec::with_capacity(4 + checksum.len() + self.zip_bytes.len());
-        bytes.extend_from_slice(&(checksum.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&checksum);
-        bytes.extend_from_slice(&self.zip_bytes);
+        let mut bytes = self.buffer;
+        let zip_len = bytes.len() - FRAME_RESERVE;
+        let zip_start = 4 + checksum.len();
+        bytes.copy_within(FRAME_RESERVE.., zip_start);
+        bytes.truncate(zip_start + zip_len);
+        bytes[..4].copy_from_slice(&(checksum.len() as u32).to_le_bytes());
+        bytes[4..zip_start].copy_from_slice(&checksum);
         bytes
     }
 }
@@ -89,7 +105,7 @@ fn read_chosen_package_with_open(
     // Use the opened handle's long basename, never a caller's case/8.3 alias. The sibling receives
     // no additional fs scope grant; only its exact final location beside this ZIP is permitted.
     let sibling = sibling_checksum_path(&zip)?;
-    let zip_bytes = read_bounded(&mut archive, MAX_ZIP_BYTES, "Plugin package")?;
+    let buffer = read_bounded_framed(&mut archive, MAX_ZIP_BYTES, "Plugin package", FRAME_RESERVE)?;
     let sidecar = match open(&sibling) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("Cannot open Plugin package checksum: {error}")),
@@ -104,11 +120,11 @@ fn read_chosen_package_with_open(
                 "Plugin package checksum",
             )?)
             .map_err(|_| "Plugin package checksum is not UTF-8 text.".to_string())?;
-            verify_checksum(&zip_bytes, &text, &zip)?;
+            verify_checksum(&buffer[FRAME_RESERVE..], &text, &zip)?;
             Some(text)
         }
     };
-    Ok(LocalPluginPackage { zip_bytes, sidecar })
+    Ok(LocalPluginPackage { buffer, sidecar })
 }
 
 fn require_exact_sibling(expected: &Path, opened: &Path) -> Result<(), String> {
@@ -255,12 +271,38 @@ fn regular_file_error() -> io::Error {
 }
 
 fn read_bounded(file: &mut File, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    read_bounded_framed(file, limit, label, 0)
+}
+
+// Read at most `limit` bytes into a buffer pre-sized for `prefix` zeroed bytes plus the file, so a
+// large file costs one allocation. A file longer than `limit` is refused, by its reported length
+// before reading and by the capped read if it grows or reports no length.
+fn read_bounded_framed(
+    file: &mut File,
+    limit: u64,
+    label: &str,
+    prefix: usize,
+) -> Result<Vec<u8>, String> {
+    let too_large = || format!("{label} exceeds the {limit}-byte limit.");
+    let reported = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if reported > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::new();
+    // One spare byte lets the capped read see end-of-file without growing the allocation.
+    let capacity = usize::try_from(reported)
+        .ok()
+        .and_then(|reported| reported.checked_add(prefix)?.checked_add(1))
+        .ok_or_else(&too_large)?;
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| format!("Cannot allocate memory to read {label}."))?;
+    bytes.resize(prefix, 0);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Cannot read {label}: {error}"))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{label} exceeds the {limit}-byte limit."));
+    if (bytes.len() - prefix) as u64 > limit {
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -372,7 +414,7 @@ mod tests {
         // The reported Windows failure: the selected ZIP is granted, the sibling is not. Only the
         // ZIP is checked against the dialog scope, and no additional scope is requested or granted.
         let result = read_chosen_package(&zip, |path| path == zip).unwrap();
-        assert_eq!(result.zip_bytes, b"archive bytes");
+        assert_eq!(result.zip_bytes(), b"archive bytes");
         assert_eq!(result.sidecar, Some(fixture.checksum()));
         let binary = result.into_binary();
         let checksum_length = u32::from_le_bytes(binary[..4].try_into().unwrap()) as usize;
@@ -462,7 +504,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(package.zip_bytes, b"picked bytes");
+        assert_eq!(package.zip_bytes(), b"picked bytes");
         assert_eq!(calls.get(), 1);
     }
 
@@ -559,7 +601,7 @@ mod tests {
         let package =
             read_chosen_package(alias, |path| path == zip.canonicalize().unwrap()).unwrap();
         assert_eq!(package.sidecar.as_deref(), Some(checksum.as_str()));
-        assert_eq!(package.zip_bytes, b"archive bytes");
+        assert_eq!(package.zip_bytes(), b"archive bytes");
     }
 
     #[test]
@@ -600,7 +642,7 @@ mod tests {
         .unwrap();
         let package = read_chosen_package(&zip, |_| true).unwrap();
         assert!(package.sidecar.is_none());
-        assert_eq!(package.zip_bytes, b"archive bytes");
+        assert_eq!(package.zip_bytes(), b"archive bytes");
         assert_eq!(
             package.into_binary(),
             [b"\0\0\0\0".as_slice(), b"archive bytes"].concat()
@@ -688,6 +730,53 @@ mod tests {
         assert!(read_chosen_package(&zip, |_| true)
             .unwrap_err()
             .contains("Plugin package exceeds"));
+    }
+
+    #[test]
+    fn bounded_read_accepts_exactly_the_limit_and_refuses_one_more() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("bounded.bin");
+        fs::write(&path, [7u8; 16]).unwrap();
+        let read = |limit: u64, prefix: usize| {
+            read_bounded_framed(&mut File::open(&path).unwrap(), limit, "Test file", prefix)
+        };
+        let at_limit = read(16, 5).unwrap();
+        assert_eq!(&at_limit[..5], &[0u8; 5]);
+        assert_eq!(&at_limit[5..], &[7u8; 16]);
+        assert_eq!(read(17, 0).unwrap().len(), 16);
+        assert_eq!(
+            read(15, 5).unwrap_err(),
+            "Test file exceeds the 15-byte limit."
+        );
+        // The pre-sized buffer needs no growth, so the framing never reallocates the package.
+        assert_eq!(at_limit.capacity(), 5 + 16 + 1);
+    }
+
+    #[test]
+    fn framing_moves_the_zip_in_place_for_every_checksum_length() {
+        let zip = b"zip body".to_vec();
+        for checksum in [
+            None,
+            Some("a".repeat(64)),
+            Some("b".repeat(MAX_CHECKSUM_BYTES as usize)),
+        ] {
+            let mut buffer = vec![0u8; FRAME_RESERVE];
+            buffer.extend_from_slice(&zip);
+            let capacity = buffer.capacity();
+            let framed = LocalPluginPackage {
+                buffer,
+                sidecar: checksum.clone(),
+            }
+            .into_binary();
+            let text = checksum.unwrap_or_default();
+            assert_eq!(
+                u32::from_le_bytes(framed[..4].try_into().unwrap()) as usize,
+                text.len()
+            );
+            assert_eq!(&framed[4..4 + text.len()], text.as_bytes());
+            assert_eq!(&framed[4 + text.len()..], zip.as_slice());
+            assert_eq!(framed.capacity(), capacity);
+        }
     }
 
     #[cfg(unix)]

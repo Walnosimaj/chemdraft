@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ZIP64_SENTINEL_16, ZIP64_SENTINEL_32, createZipFixture, sidecarFor, tamperByte } from "../testSupport/zipFixture";
 import {
@@ -12,6 +12,7 @@ import {
   readPluginPackageArchive,
   safeEntryPath,
   sha256Hex,
+  tightenPluginPackageLimits,
   verifyPackageChecksum
 } from "./pluginPackageArchive";
 
@@ -60,12 +61,128 @@ describe("readPluginPackageArchive", () => {
     await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
   });
 
+  it.skipIf(typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer !== "function")(
+    "empties the entries it had unpacked, and the buffer it was filling, when a later entry is refused",
+    async () => {
+      const sizes: number[] = [];
+      const proto = ArrayBuffer.prototype as unknown as { transfer: (this: ArrayBuffer, length?: number) => ArrayBuffer };
+      const real = proto.transfer;
+      const spy = vi.spyOn(proto, "transfer").mockImplementation(function (this: ArrayBuffer, length?: number) {
+        sizes.push(this.byteLength);
+        return real.call(this, length);
+      });
+      try {
+        const zip = await createZipFixture([
+          { path: "a.bin", content: "A".repeat(1000) },
+          { path: "b.bin", content: "B".repeat(2000), deflate: true },
+          { path: "c.bin", content: "C".repeat(3000), crcOverride: 0x12345678 }
+        ]);
+        await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
+        // The two good entries and the refused one (3000 bytes unpacked before its CRC failed).
+        expect(sizes.sort((x, y) => x - y)).toEqual([1000, 2000, 3000]);
+        // The archive the caller passed in is the caller's to release, not the reader's.
+        expect(zip.byteLength).toBeGreaterThan(0);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  );
+
   it("stops a deflate stream that expands beyond its declared size", async () => {
     const zip = await createZipFixture([
       { path: "entry.js", content: "A".repeat(100_000), deflate: true, sizeOverride: 1 }
     ]);
     const error = await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
     expect(error.message).toContain("expands beyond its declared 1-byte size");
+  });
+
+  it("inflates an entry larger than one write slice, straight from the archive view", async () => {
+    // 3.5 MiB of incompressible bytes deflates to far more than one 64 KiB slice of compressed input.
+    const content = new Uint8Array(3.5 * 1024 * 1024);
+    for (let at = 0; at < content.length; at += 65_536) crypto.getRandomValues(content.subarray(at, at + 65_536));
+    const zip = await createZipFixture([
+      { path: "small.txt", content: "tiny" },
+      { path: "big.bin", content, deflate: true }
+    ]);
+    // Read from a view into a larger buffer: no assumption that the archive starts at offset 0.
+    const padded = new Uint8Array(zip.byteLength + 16);
+    padded.set(zip, 8);
+    const entries = await readPluginPackageArchive(padded.subarray(8, 8 + zip.byteLength));
+    const big = entries.find((entry) => entry.path === "big.bin");
+    expect(big?.bytes.byteLength).toBe(content.byteLength);
+    expect(crc32(big!.bytes)).toBe(crc32(content));
+  });
+
+  describe("a bad deflate stream spanning several write slices", () => {
+    // 400 KiB of incompressible bytes deflates to about 400 KiB: more than six 64 KiB write slices.
+    const randomBytes = (length: number): Uint8Array => {
+      const bytes = new Uint8Array(length);
+      for (let at = 0; at < length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, Math.min(at + 65_536, length)));
+      return bytes;
+    };
+    /** Rejections nobody handled while `run` and a short settle period went by. */
+    async function unhandledDuring(run: () => Promise<unknown>): Promise<unknown[]> {
+      const seen: unknown[] = [];
+      const listener = (reason: unknown) => seen.push(reason);
+      process.on("unhandledRejection", listener);
+      try {
+        await run().catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      } finally {
+        process.off("unhandledRejection", listener);
+      }
+      return seen;
+    }
+
+    it("refuses a truncated stream with a clear error and leaves no stray rejection", async () => {
+      const content = randomBytes(400 * 1024);
+      const whole = await createZipFixture([{ path: "big.bin", content, deflate: true }]);
+      // The compressed size the directory declares, cut well past five slices and short of the end.
+      const compressed = new DataView(whole.buffer, whole.byteOffset).getUint32(
+        whole.byteLength - 22 - 46 - "big.bin".length + 20, true);
+      expect(compressed).toBeGreaterThan(6 * 64 * 1024);
+      const zip = await createZipFixture([
+        { path: "big.bin", content, deflate: true, compressedSizeOverride: 5 * 64 * 1024 + 123 }
+      ]);
+      let error: unknown;
+      const stray = await unhandledDuring(() => readPluginPackageArchive(zip).catch((cause: unknown) => { error = cause; }));
+      expect(error).toBeInstanceOf(PluginPackageError);
+      expect((error as PluginPackageError).code).toBe(PluginPackageErrorCodes.CorruptEntry);
+      expect((error as PluginPackageError).message).toMatch(/"big\.bin" could not be decompressed, so the package is corrupted/);
+      expect(stray).toEqual([]);
+    });
+
+    it("stops one that expands past its declared size without reading the rest", async () => {
+      const content = randomBytes(400 * 1024);
+      const zip = await createZipFixture([{ path: "big.bin", content, deflate: true, sizeOverride: 70 * 1024 }]);
+      let error: unknown;
+      const stray = await unhandledDuring(() => readPluginPackageArchive(zip).catch((cause: unknown) => { error = cause; }));
+      expect(error).toBeInstanceOf(PluginPackageError);
+      expect((error as PluginPackageError).code).toBe(PluginPackageErrorCodes.CorruptEntry);
+      expect((error as PluginPackageError).message).toContain(`expands beyond its declared ${70 * 1024}-byte size`);
+      expect(stray).toEqual([]);
+    });
+  });
+
+  it("clamps limits inside readPluginPackageArchive: larger caller limits cannot loosen the defaults", async () => {
+    const zip = await createZipFixture([{ path: "entry.js", content: "abc" }]);
+    const loose = { ...DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS, maxEntryUncompressedBytes: Infinity,
+      maxCompressionRatio: Number.MAX_VALUE, maxCompressedBytes: Infinity };
+    // Declared 600 MiB is over the 200 MiB per-entry default, whatever the caller claims to allow.
+    const oversized = await createZipFixture([{ path: "entry.js", content: "abc", sizeOverride: 600 * 1024 * 1024 }]);
+    await expectPackageError(readPluginPackageArchive(oversized, loose), PluginPackageErrorCodes.ResourceLimitExceeded);
+    // And a tighter limit still applies.
+    await expectPackageError(
+      readPluginPackageArchive(zip, { ...loose, maxCompressedBytes: zip.byteLength - 1 }),
+      PluginPackageErrorCodes.ResourceLimitExceeded
+    );
+    expect(await readPluginPackageArchive(zip, loose)).toHaveLength(1);
+  });
+
+  it("refuses a deflate stream that ends before its declared size", async () => {
+    const content = crypto.getRandomValues(new Uint8Array(2_000));
+    const zip = await createZipFixture([{ path: "entry.bin", content, deflate: true, sizeOverride: 3_000 }]);
+    await expectPackageError(readPluginPackageArchive(zip), PluginPackageErrorCodes.CorruptEntry);
   });
 
   it("enforces the compressed archive byte limit before parsing", async () => {
@@ -77,6 +194,39 @@ describe("readPluginPackageArchive", () => {
       PluginPackageErrorCodes.ResourceLimitExceeded
     );
     expect(error.message).toContain("compressed bytes");
+  });
+
+  it("accepts an archive exactly at each limit and refuses one past it", async () => {
+    const zip = await createZipFixture([
+      { path: "one.js", content: "1234" },
+      { path: "two.js", content: "5678" }
+    ]);
+    const base = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    const cases: Array<[string, Partial<typeof base>, Partial<typeof base>, RegExp]> = [
+      ["compressed", { maxCompressedBytes: zip.byteLength }, { maxCompressedBytes: zip.byteLength - 1 }, /compressed bytes/],
+      ["per-entry", { maxEntryUncompressedBytes: 4 }, { maxEntryUncompressedBytes: 3 }, /per-entry limit/],
+      ["total", { maxTotalUncompressedBytes: 8 }, { maxTotalUncompressedBytes: 7 }, /total limit/],
+      ["entry-count", { maxEntryCount: 2 }, { maxEntryCount: 1 }, /2 archive entries/]
+    ];
+    for (const [, atLimit, pastLimit, message] of cases) {
+      await expect(readPluginPackageArchive(zip, { ...base, ...atLimit })).resolves.toHaveLength(2);
+      const error = await expectPackageError(
+        readPluginPackageArchive(zip, { ...base, ...pastLimit }),
+        PluginPackageErrorCodes.ResourceLimitExceeded
+      );
+      expect(error.message).toMatch(message);
+    }
+  });
+
+  it("ships the documented default limits", () => {
+    const mebibyte = 1024 * 1024;
+    expect(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS).toEqual({
+      maxCompressedBytes: 200 * mebibyte,
+      maxEntryCount: 1024,
+      maxEntryUncompressedBytes: 200 * mebibyte,
+      maxTotalUncompressedBytes: 256 * mebibyte,
+      maxCompressionRatio: 200
+    });
   });
 
   it("enforces the central-directory entry-count limit", async () => {
@@ -278,9 +428,43 @@ describe("checksums", () => {
     expect(parseChecksumSidecar(`${digest.toUpperCase()}  x.zip`)).toBe(digest);
   });
 
+  it("hashes exactly a view's window without needing a copy of the larger buffer", async () => {
+    const backing = new TextEncoder().encode("xxabcxx");
+    const view = backing.subarray(2, 5);
+    expect(await sha256Hex(view)).toBe(await sha256Hex(new TextEncoder().encode("abc")));
+  });
+
   it("computes a known SHA-256", async () => {
     // The canonical empty-string digest: proves the hex encoding, not just self-consistency.
     expect(await sha256Hex(new Uint8Array(0))).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+});
+
+describe("tightenPluginPackageLimits", () => {
+  it("returns the defaults when nothing is given", () => {
+    expect(tightenPluginPackageLimits(undefined)).toEqual(DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS);
+  });
+
+  it("keeps a tighter value in every field", () => {
+    const tight = {
+      maxCompressedBytes: 10, maxEntryCount: 2, maxEntryUncompressedBytes: 5,
+      maxTotalUncompressedBytes: 7, maxCompressionRatio: 3
+    };
+    expect(tightenPluginPackageLimits(tight)).toEqual(tight);
+  });
+
+  it("ignores a looser value in every field, including entry count and ratio", () => {
+    const d = DEFAULT_PLUGIN_PACKAGE_ARCHIVE_LIMITS;
+    const loose = {
+      maxCompressedBytes: d.maxCompressedBytes * 2,
+      maxEntryCount: d.maxEntryCount * 2,
+      maxEntryUncompressedBytes: d.maxEntryUncompressedBytes * 2,
+      maxTotalUncompressedBytes: d.maxTotalUncompressedBytes * 2,
+      maxCompressionRatio: d.maxCompressionRatio * 2
+    };
+    expect(tightenPluginPackageLimits(loose)).toEqual(d);
+    expect(tightenPluginPackageLimits({ ...loose, maxEntryCount: Number.NaN, maxCompressionRatio: Number.POSITIVE_INFINITY }))
+      .toEqual(d);
   });
 });
 
