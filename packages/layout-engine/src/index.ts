@@ -114,6 +114,7 @@ import { planTextObjectPlacement } from "./textPlacement";
 import { formatNumber } from "./formatNumber";
 import { atomLabelPlanningWork, atomLabelSignRelocationEnabled } from "./atomLabelSignRelocation";
 import { atomLabelOvalClippingEnabled } from "./atomLabelOvalClipping";
+import { bondEndsFastPathEnabled } from "./bondEndsFastPath";
 import { sansSerifLabelFontInk, sansSerifLabelGlyphInk } from "./labelGlyphInk.generated";
 export { sansSerifLabelFontInk, sansSerifLabelGlyphInk } from "./labelGlyphInk.generated";
 import {
@@ -3377,6 +3378,7 @@ function nativeCarbonJunctionPlans(
     }))] as const];
   }));
   const segmentsByBondId = new Map(bondSegmentGroups.map(group => [group.bond.id, group]));
+  const incidentIndex = bondEndsFastPathEnabled() ? incidentBondsByAtomId(object.bonds) : undefined;
   return object.atoms.flatMap((atom) => {
     if (
       nativeElementFromAtomLabel(atom.element) !== "C" ||
@@ -3385,7 +3387,7 @@ function nativeCarbonJunctionPlans(
       return [];
     }
 
-    const incidentBonds = object.bonds.filter((bond) =>
+    const incidentBonds = incidentIndex ? incidentIndex.get(atom.id) ?? [] : object.bonds.filter((bond) =>
       bond.fromAtomId === atom.id || bond.toAtomId === atom.id
     );
     const continuousBonds = incidentBonds.filter((bond) => {
@@ -3431,6 +3433,29 @@ function nativeCarbonJunctionPlans(
       fill: nativeMoleculeBondColor(object, topmost.bond, topmost.drawingStyle)
     }];
   });
+}
+
+const incidentBondIndices = new WeakMap<readonly CoreMoleculeBond[], ReadonlyMap<string, readonly CoreMoleculeBond[]>>();
+
+/**
+ * By atom id, the bonds that start or end at it, in the list's order, each once: what filtering the whole list
+ * for one atom returns, built once per bond list rather than once per atom.
+ */
+function incidentBondsByAtomId(bonds: readonly CoreMoleculeBond[]): ReadonlyMap<string, readonly CoreMoleculeBond[]> {
+  let index = incidentBondIndices.get(bonds);
+  if (!index) {
+    const byAtomId = new Map<string, CoreMoleculeBond[]>();
+    const add = (atomId: string, bond: CoreMoleculeBond) => {
+      const list = byAtomId.get(atomId);
+      if (list) list.push(bond); else byAtomId.set(atomId, [bond]);
+    };
+    for (const bond of bonds) {
+      add(bond.fromAtomId, bond);
+      if (bond.toAtomId !== bond.fromAtomId) add(bond.toAtomId, bond);
+    }
+    incidentBondIndices.set(bonds, index = byAtomId);
+  }
+  return index;
 }
 
 /**
@@ -12868,8 +12893,9 @@ export function isDefaultCenteredDoubleBond(
   bond: CoreMoleculeBond
 ): boolean {
   if (bond.order !== "double") return false;
-  const from = object.atoms.find((atom) => atom.id === bond.fromAtomId);
-  const to = object.atoms.find((atom) => atom.id === bond.toAtomId);
+  const atomsById = bondEndsFastPathEnabled() ? firstAtomsById(object.atoms) : undefined;
+  const from = atomsById ? atomsById.get(bond.fromAtomId) : object.atoms.find((atom) => atom.id === bond.fromAtomId);
+  const to = atomsById ? atomsById.get(bond.toAtomId) : object.atoms.find((atom) => atom.id === bond.toAtomId);
   if (!from || !to) return false;
   const a = nativeElementFromAtomLabel(from.element);
   const b = nativeElementFromAtomLabel(to.element);
@@ -12877,6 +12903,10 @@ export function isDefaultCenteredDoubleBond(
   if (!carbonHeteroatom && !isTerminalHeteroatomDoubleBond(from, to, object, bond)) {
     return false;
   }
+  // Whether no other path joins the bond's atoms is whether the bond is a bridge of its bond graph: one
+  // search per bond list answers every bond, where the walk below is a search of the molecule per bond.
+  const bridges = bondEndsFastPathEnabled() ? bondGraphBridges(object.bonds) : undefined;
+  if (bridges) return bridges.has(bond.id);
   const adjacency = new Map<string, string[]>();
   for (const edge of object.bonds) {
     if (edge.id === bond.id) continue;
@@ -12892,6 +12922,50 @@ export function isDefaultCenteredDoubleBond(
     }
   }
   return true;
+}
+
+const firstAtomIndices = new WeakMap<readonly MoleculeAtom[], ReadonlyMap<string, MoleculeAtom>>();
+
+/** By id, the first atom of the list with it: what `atoms.find` by id returns, built once per atom list. */
+function firstAtomsById(atoms: readonly MoleculeAtom[]): ReadonlyMap<string, MoleculeAtom> {
+  let index = firstAtomIndices.get(atoms);
+  if (!index) {
+    const byId = new Map<string, MoleculeAtom>();
+    for (const atom of atoms) if (!byId.has(atom.id)) byId.set(atom.id, atom);
+    firstAtomIndices.set(atoms, index = byId);
+  }
+  return index;
+}
+
+const bondGraphBridgeSets = new WeakMap<readonly CoreMoleculeBond[], ReadonlySet<string> | null>();
+
+/**
+ * The ids of the bonds no other path of bonds joins the atoms of (bridges, `moleculeBridgeBondIds`), shared per
+ * bond list: what `isDefaultCenteredDoubleBond` walks the molecule to learn, bond by bond. Undefined for a list
+ * with a repeated bond id or a bond from an atom to itself, where a bridge is not the walk's answer; those take
+ * the walk.
+ */
+function bondGraphBridges(bonds: readonly CoreMoleculeBond[]): ReadonlySet<string> | undefined {
+  let bridges = bondGraphBridgeSets.get(bonds);
+  if (bridges === undefined) {
+    bridges = null;
+    const ids = new Set<string>();
+    const adjacency = new Map<string, MoleculeFillAdjacencyEdge[]>();
+    let plain = true;
+    for (const bond of bonds) {
+      if (ids.has(bond.id) || bond.fromAtomId === bond.toAtomId) { plain = false; break; }
+      ids.add(bond.id);
+      let fromEdges = adjacency.get(bond.fromAtomId);
+      if (!fromEdges) adjacency.set(bond.fromAtomId, fromEdges = []);
+      fromEdges.push({ atomId: bond.toAtomId, bondId: bond.id });
+      let toEdges = adjacency.get(bond.toAtomId);
+      if (!toEdges) adjacency.set(bond.toAtomId, toEdges = []);
+      toEdges.push({ atomId: bond.fromAtomId, bondId: bond.id });
+    }
+    if (plain) bridges = moleculeBridgeBondIds(adjacency);
+    bondGraphBridgeSets.set(bonds, bridges);
+  }
+  return bridges ?? undefined;
 }
 
 /** The same symmetric rule used by the canvas, exports, joins and Spin 3D. Automatic is
