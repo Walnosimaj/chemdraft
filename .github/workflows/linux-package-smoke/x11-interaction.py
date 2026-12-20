@@ -1,7 +1,16 @@
-"""Check the packaged app's native menu and clipboard on the smoke job's private X server."""
+"""Check the packaged app's native menu and clipboard on the smoke job's private X server.
+
+Usage:
+  x11-interaction.py --linux-notice <pid>         wait for and dismiss the first-launch notice
+  x11-interaction.py <pid> <document window> <log directory>   menu and clipboard checks
+
+action.yml runs the --linux-notice form first, right after the document window appears and
+before its readiness screenshot, then this script's menu and clipboard checks.
+"""
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -86,6 +95,103 @@ def check_toolbars_menu(pid, window):
 
     Atspi.set_timeout(1000, 1000)
     wait_for(check, "View > Toolbars was not populated")
+
+
+# The one-time Linux notice (apps/desktop/src/linuxUntestedNotice.ts): a native GTK message box,
+# shown on the first launch of a profile, and every smoke launch uses a fresh profile. It is modal
+# and, while open, hides the floating toolbars, so the checks below cannot run until it is closed.
+NOTICE_TITLE = "ChemDraft on Linux"  # LINUX_UNTESTED_NOTICE_TITLE
+NOTICE_OK = "OK"  # LINUX_UNTESTED_NOTICE_OK_LABEL, the cancel slot: only closes the box
+NOTICE_REPORT = "Report an issue\u2026"  # LINUX_UNTESTED_NOTICE_REPORT_LABEL; opens a browser
+# The box opens 2 s after the first document is restored, which follows WebKit's page load. Under
+# software rendering in a container that load can trail the mapped document window by tens of
+# seconds (the readiness screenshot allows 30 s), so the wait is longer than that.
+NOTICE_SECONDS = 45
+
+
+def notice_windows(pid):
+    """The visible X windows titled like the notice that belong to the ChemDraft process."""
+    found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name",
+                            f"^{re.escape(NOTICE_TITLE)}$"], capture_output=True, text=True, timeout=5)
+    windows = []
+    for window in found.stdout.split():
+        owner = subprocess.run(["xdotool", "getwindowpid", window], capture_output=True, text=True,
+                               timeout=5)
+        if owner.stdout.strip() == str(pid):
+            windows.append(window)
+    return windows
+
+
+def dismiss_linux_notice(pid):
+    """Wait for the first-launch notice, then close it with OK, as a user would.
+
+    The box is found two ways: its X window by title (xdotool, as the readiness checks find
+    windows) and its buttons over AT-SPI (as the Toolbars menu check finds the menu). It is
+    closed by AT-SPI's click action on its "OK" button, which needs no keyboard focus and never
+    touches "Report an issue…" (the default button, which would launch a browser).
+    """
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+
+    Atspi.set_timeout(1000, 1000)
+
+    def children(node):
+        for index in range(node.get_child_count()):
+            child = node.get_child_at_index(index)
+            if child is not None:
+                yield child
+
+    def shown():
+        windows = notice_windows(pid)
+        if not windows:
+            raise SmokeFailure(f"no visible X window titled {NOTICE_TITLE!r}")
+        try:
+            desktop = Atspi.get_desktop(0)
+            if desktop is None:
+                raise SmokeFailure("the AT-SPI desktop is unavailable")
+            app = next((child for child in children(desktop) if child.get_process_id() == pid), None)
+            if app is None:
+                raise SmokeFailure(f"process {pid} never registered with AT-SPI")
+            boxes = [child for child in children(app) if child.get_name() == NOTICE_TITLE]
+            if not boxes:
+                raise SmokeFailure(f"no {NOTICE_TITLE!r} window in the GTK accessibility tree")
+            buttons = {}
+            stack = list(boxes)
+            while stack:
+                node = stack.pop()
+                if node.get_role() == Atspi.Role.PUSH_BUTTON:
+                    buttons.setdefault(node.get_name(), node)
+                stack.extend(children(node))
+            role = boxes[0].get_role_name()
+        except GLib.Error as error:
+            raise SmokeFailure(str(error)) from error
+        if NOTICE_OK not in buttons or NOTICE_REPORT not in buttons:
+            raise SmokeFailure(f"expected buttons {NOTICE_REPORT!r} and {NOTICE_OK!r}, found {sorted(buttons)!r}")
+        return windows, role, buttons[NOTICE_OK]
+
+    windows, role, ok = wait_for(
+        shown, f"The {NOTICE_TITLE!r} notice did not appear within {NOTICE_SECONDS} s of the "
+        "document window on this fresh profile; the first-launch Linux notice may have regressed",
+        seconds=NOTICE_SECONDS)
+    print(f"First-launch notice {NOTICE_TITLE!r} is up (X window {', '.join(windows)}, "
+          f"AT-SPI {role}); choosing {NOTICE_OK!r}", flush=True)
+    # Act once. The box may close before the action's D-Bus reply arrives, so a timed-out reply
+    # is not a failure by itself; the box having closed is the check.
+    try:
+        if not Atspi.Action.do_action(ok, 0):
+            raise SmokeFailure(f"the notice's {NOTICE_OK!r} button refused its click action")
+    except GLib.Error as error:
+        print(f"The {NOTICE_OK!r} click action did not reply ({error}); checking that the box closed",
+              flush=True)
+
+    def gone():
+        if notice_windows(pid):
+            raise SmokeFailure(f"the {NOTICE_TITLE!r} window is still visible")
+
+    wait_for(gone, f"The {NOTICE_TITLE!r} notice did not close after {NOTICE_OK!r}", seconds=10)
+    print(f"First-launch notice closed with {NOTICE_OK!r}", flush=True)
 
 
 TEXT = "UTF8_STRING"
@@ -173,6 +279,13 @@ def check_clipboard(window, logs):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--linux-notice"]:
+        try:
+            dismiss_linux_notice(int(sys.argv[2]))
+        except (ImportError, IndexError, ValueError, OSError, subprocess.SubprocessError,
+                SmokeFailure) as error:
+            sys.exit(f"::error::Linux first-launch notice check failed: {error}")
+        sys.exit(0)
     try:
         check_toolbars_menu(int(sys.argv[1]), sys.argv[2])
     except (ImportError, ValueError, SmokeFailure) as error:

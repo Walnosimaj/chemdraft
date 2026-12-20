@@ -265,13 +265,16 @@ runs:
           return 1
         }
         # The document title follows the active tab ("Untitled — ChemDraft"), so find the document
-        # by WM_CLASS and by not being a transient palette, never by its title.
+        # by WM_CLASS and by not being a transient palette, never by its title. The first-launch
+        # "ChemDraft on Linux" notice is the one exception: GTK3 ignores its owner, so it is a
+        # chemdraft-class window with no WM_TRANSIENT_FOR, and only its title tells it apart.
         document_window() {
           local window owner
           for window in $(xdotool search --onlyvisible --class chemdraft 2>/dev/null || true); do
             owner=$(xdotool getwindowpid "$window" 2>/dev/null) || continue
             belongs_to_launch "$owner" || continue
             xprop -id "$window" WM_TRANSIENT_FOR 2>/dev/null | grep -q 'window id' && continue
+            [[ "$(xdotool getwindowname "$window" 2>/dev/null)" == 'ChemDraft on Linux' ]] && continue
             printf '%s\n' "$window"
             return 0
           done
@@ -358,6 +361,12 @@ runs:
         web_process_running || fail 'No WebKitWebProcess stayed alive during startup'
         window_ready || fail 'No ChemDraft window appeared within 60 seconds'
         if [[ "$check_window" == true ]]; then
+          # Every launch here has a fresh profile, so ChemDraft opens its one-time "ChemDraft on
+          # Linux" notice. While it is open it is modal and hides the floating toolbars, so close
+          # it with OK, as a user would, before the screenshot looks for the Main Toolbar and
+          # before any menu or clipboard check. A missing notice fails: it means it regressed.
+          /usr/bin/python3 "$action_path/x11-interaction.py" --linux-notice "$main_pid" \
+            || fail 'The first-launch Linux notice check failed. See the preceding check output'
           # Exclude the native menu bar: a blank WebKit surface has few colors. A rendered
           # document includes antialiased rulers, page edges and canvas controls.
           capture=(import)

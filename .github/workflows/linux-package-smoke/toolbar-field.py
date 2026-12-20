@@ -22,6 +22,10 @@ The check:
    KWin accepts XWayland's emulated (XTEST) input without its "Remote Control" prompt
    (Session.preauthorize_kwin_input cites the KWin source), and it logs the input path and
    whether that prompt (kwin_eis_prompter) appeared;
+   then waits for the one-time "ChemDraft on Linux" notice that a fresh profile shows on Linux
+   (apps/desktop/src/linuxUntestedNotice.ts), fails if it never appears, and closes it with its
+   "OK" button over AT-SPI, as a user would. While it is open it is modal and hides the floating
+   toolbars, so nothing below runs, and no focus is reported, until it has closed;
 2. pastes propane with Edit > Paste and records the document's chemistry with Edit > Select All,
    Edit > Copy As > SMILES and Edit > Copy (the native selection JSON);
 3. opens Drawn Structure Settings from View > Toolbars, whose number fields are enabled only
@@ -86,6 +90,14 @@ FIELD_LABELS = ("Chain angle", "Target bond length", "Line width", "Bold width",
 LOGGED_STATES = ("enabled", "sensitive", "showing", "visible", "editable", "focusable", "focused")
 TYPED = "30"
 COMPOSITORS = ("weston", "kwin")
+# The one-time Linux notice (apps/desktop/src/linuxUntestedNotice.ts): a native GTK message box
+# that every fresh profile shows once, as this session's does.
+NOTICE_TITLE = "ChemDraft on Linux"  # LINUX_UNTESTED_NOTICE_TITLE
+NOTICE_OK = "OK"  # LINUX_UNTESTED_NOTICE_OK_LABEL, the cancel slot: only closes the box
+NOTICE_REPORT = "Report an issue\u2026"  # LINUX_UNTESTED_NOTICE_REPORT_LABEL; opens a browser
+# The box opens 2 s after the first document is restored, which follows WebKit's page load and
+# can trail the mapped document window by tens of seconds under software rendering.
+NOTICE_SECONDS = 45
 
 
 class SmokeFailure(Exception):
@@ -421,6 +433,11 @@ class Session:
             transient = run("xprop", "-id", window, "WM_TRANSIENT_FOR", check=False)
             if "window id" in transient.stdout.decode(errors="replace"):
                 continue
+            # GTK3 ignores the notice's owner, so it is not transient either; only its title
+            # tells it apart from the document.
+            name = run("xdotool", "getwindowname", window, check=False)
+            if name.stdout.decode(errors="replace").strip() == NOTICE_TITLE:
+                continue
             return window
         raise SmokeFailure("no visible ChemDraft document window")
 
@@ -692,6 +709,64 @@ def click_document(session, Atspi, document):
     report_focus(Atspi, session.main_pid, f"after focusing the document by {how}")
     # The click on empty canvas cleared the selection that enables the settings fields.
     choose(Atspi, session.main_pid, "Edit", "Select All")
+
+
+def dismiss_linux_notice(session, Atspi):
+    """Wait for the first-launch notice, then close it with OK, as a user would.
+
+    The box is found two ways: its X window by title (Session.window, as the palettes are
+    found) and its buttons over AT-SPI (as the menus are). It is closed by AT-SPI's click
+    action on its "OK" button, like every menu command here: no keyboard focus is needed, which
+    Weston would not give, and "Report an issue…" (the default button, which would launch a
+    browser) is never touched.
+    """
+    pid = session.main_pid
+
+    def shown():
+        window = session.window(NOTICE_TITLE)
+        boxes = [child for child in children(application(Atspi, pid))
+                 if child.get_name() == NOTICE_TITLE]
+        if not boxes:
+            raise SmokeFailure(f"no {NOTICE_TITLE!r} window in the accessibility tree")
+        buttons = {}
+        stack = list(boxes)
+        while stack:
+            node = stack.pop()
+            if node.get_role() == Atspi.Role.PUSH_BUTTON:
+                buttons.setdefault(node.get_name(), node)
+            stack.extend(children(node))
+        if NOTICE_OK not in buttons or NOTICE_REPORT not in buttons:
+            raise SmokeFailure(f"expected buttons {NOTICE_REPORT!r} and {NOTICE_OK!r}, "
+                               f"found {sorted(buttons)!r}")
+        return window, boxes[0].get_role_name(), buttons[NOTICE_OK]
+
+    window, role, ok = wait_for(
+        shown, f"The {NOTICE_TITLE!r} notice did not appear within {NOTICE_SECONDS} s of the "
+        "document window on this fresh profile; the first-launch Linux notice may have regressed",
+        seconds=NOTICE_SECONDS)
+    print(f"First-launch notice {NOTICE_TITLE!r} is up (X window {window}, AT-SPI {role}); "
+          f"choosing {NOTICE_OK!r}", flush=True)
+    # Act once. The box may close before the action's D-Bus reply arrives, so a timed-out reply
+    # is not a failure by itself; the box having closed is the check.
+    try:
+        if not Atspi.Action.do_action(ok, 0):
+            raise SmokeFailure(f"the notice's {NOTICE_OK!r} button refused its click action")
+    except RETRY as error:
+        if isinstance(error, SmokeFailure):
+            raise
+        print(f"The {NOTICE_OK!r} click action did not reply ({error}); checking that the box "
+              "closed", flush=True)
+
+    def gone():
+        try:
+            session.window(NOTICE_TITLE)
+        except SmokeFailure:
+            session.alive()
+            return
+        raise SmokeFailure(f"the {NOTICE_TITLE!r} window is still visible")
+
+    wait_for(gone, f"The {NOTICE_TITLE!r} notice did not close after {NOTICE_OK!r}", seconds=10)
+    print(f"First-launch notice closed with {NOTICE_OK!r}", flush=True)
 
 
 def open_settings_toolbar(Atspi, pid):
@@ -1089,10 +1164,17 @@ def main(bundle, package, logs, compositor):
             session.launch()
             document = wait_for(lambda: session.document_window(),
                                 "No ChemDraft document window appeared", seconds=60, interval=1)
+            Atspi = atspi()
+            # Close the first-launch notice before anything else. It is modal and hides the
+            # floating toolbars while open (the Drawn Structure Settings window would never
+            # appear), so the Main Toolbar is awaited only after it closes. The focus report
+            # below and every later focus check (require_document_focus, click_document, the
+            # field click) therefore start from the state a user is in once the notice is
+            # gone, never from focus held by the box.
+            dismiss_linux_notice(session, Atspi)
             wait_for(lambda: session.window("ChemDraft Main Toolbar"),
                      "The Main Toolbar window did not appear", seconds=30, interval=1)
-            Atspi = atspi()
-            report_focus(Atspi, session.main_pid, "after startup")
+            report_focus(Atspi, session.main_pid, "after startup and the Linux notice")
             session.report_input_path("after startup")
             before = paste_propane(session, Atspi, document)
             print(f"Document before typing: {before[0].decode()} {before[1]}", flush=True)
