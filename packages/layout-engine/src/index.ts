@@ -35,6 +35,7 @@ import {
   DocumentStylePreset,
   Acs1996StylePreset,
   RscJournalStylePreset,
+  isCdxmlImportedStylePresetId,
   atomImpliedRadicalCount,
   atomStatedHydrogenCount,
   drawnLabelBondSide,
@@ -7385,9 +7386,14 @@ function bondLinesAtClearance(
     const flushEnds = doubleBondSecondaryFlushEnds(fromAtom, toAtom, object, bond);
     let secondaryFromInset: number;
     let secondaryToInset: number;
-    if (drawingStyle.stylePresetId === Acs1996StylePreset.id || drawingStyle.stylePresetId === RscJournalStylePreset.id) {
+    if (drawingStyle.stylePresetId === Acs1996StylePreset.id || drawingStyle.stylePresetId === RscJournalStylePreset.id
+      || isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
       const secondaryNormal = { x: Math.sign(offset) * normal.x, y: Math.sign(offset) * normal.y };
-      const presetInset = NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing.doubleBondInsetPx;
+      // A file's own style (`isCdxmlImportedStylePresetId`) is drawn as the publisher presets are; its stored inset is
+      // its base preset's, which every core preset shares with Document style.
+      const presetInset = isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)
+        ? DocumentStylePreset.drawing.doubleBondInsetPx
+        : NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing.doubleBondInsetPx;
       const moleculeInset = object.style.doubleBondInsetPx;
       const explicitInset = styleNumberMapValue(object.style.bondDoubleBondInsets, bond.id)
         ?? (typeof moleculeInset === "number" && presetInset !== undefined && Math.abs(moleculeInset - presetInset) > 1e-6
@@ -12211,9 +12217,12 @@ function nativeDashedBondDashes(
 }
 
 function nativeWedgeWidth(drawingStyle: NativeDrawingStyle, visibleLength?: number): number {
-  // The physical preset specifies its broad wedge end explicitly, like its bold bonds.
+  // The physical preset specifies its broad wedge end explicitly, like its bold bonds; so does a file's own style
+  // (its BoldWidth, `isCdxmlImportedStylePresetId`).
   if ([DocumentStylePreset.id, Acs1996StylePreset.id, RscJournalStylePreset.id]
-    .some(id => drawingStyle.stylePresetId === id)) return drawingStyle.bondBoldWidthPx;
+    .some(id => drawingStyle.stylePresetId === id) || isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
+    return drawingStyle.bondBoldWidthPx;
+  }
   // Keep the wide end proportional to the document's bond length. This matters for pasted SMILES,
   // which use a 28 px bond instead of the 22 px drawing default: a fixed 5.04 px base shrank from
   // 23% to 18% of a bond. The 24% profile matches the ruler-normalized reference while remaining
@@ -13079,8 +13088,11 @@ export function nativeMoleculeBondDrawingStyle(
     drawingBondIndices.set(object.bonds, byId);
   }
   const bond = byId.get(bondId);
+  // A file's own style states its BoldWidth (`isCdxmlImportedStylePresetId`), which its bold bonds keep: no core
+  // preset holds that width, so comparing it with the default preset's would resize it by coincidence alone.
   if (bond && bond.order !== "unknown" && nativeBondDisplayStyle(bond) === "bold"
-    && styleNumberMapValue(object.style.bondBoldWidths, bondId) === undefined) {
+    && styleNumberMapValue(object.style.bondBoldWidths, bondId) === undefined
+    && !isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
     const preset = NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing ?? DefaultNativeDrawingStyle;
     // Presets store the historical bold/wedge width in one field. Keep wedge dimensions
     // intact, but size bold ink against both line width and bond length.

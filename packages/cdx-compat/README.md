@@ -182,8 +182,8 @@ margin and its label clearance (`bondMarginWidthPx`, `atomLabelBondClearancePx`)
 alike. A value that is not a number from 0 to 50 is not imported: `cdxml.margin_width_invalid` names the
 element and its value, and the enclosing margin (or ChemDraft's own, where none is) applies. CDXML export
 writes a molecule's bond margin back as its fragment's `MarginWidth`, so opening and saving a file keeps it; a
-molecule whose style states no margin writes none, and a document style passed to the export writes its own on
-the root.
+molecule whose style states no margin writes none, and one whose margin is the root's (the document style's, below)
+inherits it rather than repeating it on its fragment.
 
 ### Document drawing settings on the root (`BondLength`, `LineWidth`, `LabelSize`, …)
 
@@ -209,6 +209,18 @@ stores them. Opening never moves an atom, and never changes chemistry; captions 
 Before #655 b round 21 these settings were read only by the CLI's `--style-reference`, and an opened file's
 structures took the base style (15 px labels, 2 px lines) at the file's own bond length, so an ACS 1996 drawing's
 bonds beside labels had no room.
+
+CDXML and CDX export write the document's own drawing style back on the root (`cdxmlDocumentStyleFromNativeDrawing`,
+from `document.styles.drawing`, which opening a file or choosing a preset for the whole document stores):
+`BondLength`, `LineWidth`, `BoldWidth`, `HashSpacing`, `MarginWidth`, `BondSpacing`, `ChainAngle`, `LabelFont` (the
+font stack's first, plain family), `LabelSize` and `LabelFace` (the formula face, 96, with the style's bold and
+italic bits). So a file exported without the embedded native document reopens in the same style: an ACS 1996
+drawing in ACS 1996, a file's own style as that style. A setting outside the range the reader accepts is left out.
+A document with no drawing style writes none, as before; a `documentStyle` passed to the export is written instead
+of the document's. A curve stating no width of its own writes its width where the root's `LineWidth` or `BoldWidth`
+would otherwise give it another on reopening. Layout-engine draws a file's own style (`imported.cdxml`) as it draws
+the physical presets: wedges at its `BoldWidth`, the publisher presets' double-bond inner lines, and bold bonds at
+its `BoldWidth` (#655 b round 22).
 
 ### Stated hydrogen counts (`NumHydrogens`)
 

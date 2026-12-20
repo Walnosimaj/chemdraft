@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { Acs1996StylePreset, RscJournalStylePreset, createEmptyDocument,
+import { Acs1996StylePreset, CdxmlImportedStylePresetId, DocumentStylePreset, RscJournalStylePreset, createEmptyDocument,
   readDocument, readSerializedDocument, serializeDocument,
-  stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
-import { nativeMultipleBondGapPx, planPageSvgRender } from "./index";
+  stylePresetToObjectStyle, type ChemDraftStylePreset, type MoleculeObject } from "@chemdraft/chem-core";
+import { nativeMoleculeBondDrawingStyle, nativeMultipleBondGapPx, planPageSvgRender } from "./index";
 import { elementFragments } from "./testing";
 
-describe.each([Acs1996StylePreset, RscJournalStylePreset])("$name geometry", preset => {
+/** A style opened from a CDXML file that matches no core preset (#655 b round 22): BondLength 30, LineWidth 1,
+ *  BoldWidth 4, HashSpacing 2.7 and BondSpacing 12 % over Document style, as cdx-compat opens it. */
+const OpenedFileStyle: ChemDraftStylePreset = {
+  id: CdxmlImportedStylePresetId, name: "Opened file's style", source: "imported", sourceFormat: "CDXML",
+  drawing: { ...DocumentStylePreset.drawing, stylePresetId: CdxmlImportedStylePresetId, bondLengthPx: 40, bondStrokeWidthPx: 1.3333,
+    bondBoldWidthPx: 5.3333, bondHashSpacingPx: 3.6, bondSpacingMode: "percent", bondSpacingPercent: 12, multipleBondGapPx: 4.8 }
+};
+
+describe.each([Acs1996StylePreset, RscJournalStylePreset, OpenedFileStyle])("$name geometry", preset => {
   function render(bondStyle: "wedge" | "hashed" | undefined, order: "single" | "double" = "single",
     forwardCompatibleRoundTrip = false) {
     const document = createEmptyDocument();
@@ -59,5 +67,20 @@ describe.each([Acs1996StylePreset, RscJournalStylePreset])("$name geometry", pre
     const gap = Math.abs(Number(lines[0]!.attrs.y1) - Number(lines[1]!.attrs.y1));
     expect(gap).toBeCloseTo(preset.drawing.bondLengthPx * preset.drawing.bondSpacingPercent / 100, 2);
     expect(gap).toBeCloseTo(nativeMultipleBondGapPx(preset.drawing), 2);
+  });
+});
+
+describe("a file's own style keeps the file's BoldWidth for bold bonds", () => {
+  it("even where it equals the default preset's width scaled to the line width", () => {
+    // 2.4 px bold at a 1 px line is the default preset's 4.8 px at its 2 px line: a core-preset comparison once
+    // replaced it with the computed bold width.
+    const molecule: MoleculeObject = {
+      id: "m", type: "molecule", x: 100, y: 100, width: 40, height: 10, rotation: 0,
+      style: { ...stylePresetToObjectStyle(OpenedFileStyle), bondStrokeWidthPx: 1, bondBoldWidthPx: 2.4 },
+      structure: "CC", structureFormat: "smiles", superatoms: [], rGroups: [],
+      atoms: [{ id: "a", element: "C", x: 100, y: 100, formalCharge: 0 }, { id: "b", element: "C", x: 140, y: 100, formalCharge: 0 }],
+      bonds: [{ id: "ab", fromAtomId: "a", toAtomId: "b", order: "single", display: { bondStyle: "bold" } }]
+    };
+    expect(nativeMoleculeBondDrawingStyle(molecule, "ab").bondBoldWidthPx).toBe(2.4);
   });
 });

@@ -224,6 +224,16 @@ export const SketchStylePreset = {
   }
 } as const satisfies ChemDraftStylePreset;
 
+/** `stylePresetId` of a drawing style taken from a CDXML or CDX file's own root settings that match no core preset
+ *  (cdx-compat `readCdxmlOpenedDocumentStyle`). It is a physical style like Document style, ACS 1996 and RSC journal:
+ *  its bold width, hash spacing and bond spacing are the file's stated values, and layout-engine draws it so. */
+export const CdxmlImportedStylePresetId = "imported.cdxml";
+
+/** Whether a `stylePresetId` names a drawing style taken from a CDXML or CDX file (`CdxmlImportedStylePresetId`). */
+export function isCdxmlImportedStylePresetId(id: string): boolean {
+  return id === CdxmlImportedStylePresetId;
+}
+
 /** Native presets shared by drawing workflows and command/menu surfaces. */
 export const NativeStylePresets = [
   ChemDraftSyntheticStylePreset, DocumentStylePreset, Acs1996StylePreset, RscJournalStylePreset, SketchStylePreset

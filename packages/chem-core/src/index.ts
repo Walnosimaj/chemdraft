@@ -259,6 +259,8 @@ export {
   DocumentMoleculeSizeStyle,
   DocumentStylePreset,
   DocumentTextStyle,
+  CdxmlImportedStylePresetId,
+  isCdxmlImportedStylePresetId,
   DefaultNativeTextStyle,
   DefaultNativeDrawingStyle,
   nativeDrawingStyleFromObjectStyle,

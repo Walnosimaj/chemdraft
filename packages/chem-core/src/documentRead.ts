@@ -3,7 +3,7 @@ import { ChemDraftDocumentSchema, type ChemDraftDocument } from "./schemas";
 import { normalizeBracketPairs } from "./brackets";
 import { nativeSchemaInventory, NativeDocumentBaselineAppVersion, NativeDocumentFeatureVersions, NativeDocumentForwardReadVersion, NativeDocumentFormatVersion } from "./documentFeatures";
 import { NativeFieldPatternSchema, nativeFieldPatternMatches, nativeFieldPatternsOverlap, nativeFieldPatternValues } from "./nativeFieldPatterns";
-import { DefaultNativeDrawingStyle, NativeStylePresets } from "./styles";
+import { CdxmlImportedStylePresetId, DefaultNativeDrawingStyle, NativeStylePresets } from "./styles";
 import {
   compareNativeVersions, isNativeRecord, NativeVersionSchema, ownNativeValue,
   setNativeValue, stableExtensionPath, type NativeExtension
@@ -376,7 +376,8 @@ function normalizeStylePresetIds(
   preserve: (path: (string | number)[], kind: NativeExtension["kind"], code: NativeDocumentWarningCode,
     originalValue: unknown, fallbackValue?: unknown) => void
 ): void {
-  const known = new Set<string>(NativeStylePresets.map(preset => preset.id));
+  // A file's own style (opened from CDXML or CDX) is a style this version draws, like the core presets.
+  const known = new Set<string>([...NativeStylePresets.map(preset => preset.id), CdxmlImportedStylePresetId]);
   // Metadata is deliberately open. Recognize this particular rendering setting, without walking
   // arbitrary plugin payloads or converting an unrelated property with the same name.
   const inspect = (style: unknown, path: (string | number)[]) => {

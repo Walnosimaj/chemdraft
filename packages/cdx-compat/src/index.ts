@@ -94,8 +94,8 @@ import {
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
 } from "./cdxmlFontIndex";
 import {
-  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt, cdxmlMarginWidthFromMoleculeStyle,
-  nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
+  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleFromNativeDrawing, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt,
+  cdxmlMarginWidthFromMoleculeStyle, nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
   type CdxmlDocumentStyle, type CdxmlOpenedDocumentStyle
 } from "./documentStyle";
 import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
@@ -107,6 +107,7 @@ import {
 export {
   CdxmlOpenedDocumentStylePresetId,
   cdxmlDocumentStyleFontNames,
+  cdxmlDocumentStyleFromNativeDrawing,
   cdxmlDocumentStyleHeader,
   cdxmlPresetMatchTolerance,
   cdxmlStyleMatchesPreset,
@@ -141,7 +142,8 @@ export interface CdxmlExportOptions {
    * case, and without a map, the link is written as stored. */
   electronMarkOwners?: ReadonlyArray<ElectronMarkOwners>;
   /** Document-level drawing settings to declare on the root element. They describe the drawing
-   *  for a reader; they do not restyle it, so the caller styles the molecules to match. */
+   *  for a reader; they do not restyle it, so the caller styles the molecules to match. Without them the
+   *  document's own drawing style is declared (`cdxmlDocumentStyleFromNativeDrawing`), when it states one. */
   documentStyle?: CdxmlDocumentStyle;
 }
 
@@ -384,6 +386,10 @@ interface VisibleExportContext {
   atomIdSets?: Map<MoleculeObject, Set<string>>;
   /** This page's commit owners, when the caller supplied them (CdxmlExportOptions.electronMarkOwners). */
   electronMarkOwners?: ElectronMarkOwners;
+  /** The `MarginWidth` the root element states, as written; a fragment whose margin it is inherits it. */
+  rootMarginWidth?: string;
+  /** The `LineWidth` and `BoldWidth` the root element states, which a reader gives a curve stating none. */
+  rootCurveLineDefaults?: Record<string, string>;
 }
 
 interface UnknownObjectExportDiagnostics {
@@ -660,7 +666,9 @@ function exportCdxml(
   }
   const nativeJson = JSON.stringify(nativeSave.value);
   const nativePayloadHash = sha256Utf8Hex(nativeJson);
-  const styleFontNames = options.documentStyle === undefined ? [] : cdxmlDocumentStyleFontNames(options.documentStyle);
+  // The root declares the document's drawing style, so a file without the embedded document reopens in it.
+  const documentStyle = options.documentStyle ?? cdxmlDocumentStyleFromNativeDrawing(parsedDocument.styles.drawing);
+  const styleFontNames = documentStyle === undefined ? [] : cdxmlDocumentStyleFontNames(documentStyle);
   const fonts = exportCdxmlFonts(parsedDocument, warnings, styleFontNames);
   // Source compatibility graphics retain their color indices as well as their other attributes.
   const colors: ExportColorTable = [...standardCdxmlColorTable];
@@ -743,6 +751,9 @@ function exportCdxml(
   const unknownObjects: UnknownObjectExportDiagnostics = { embedNativePayload, format, droppedOriginalIds: [], hasDroppedNativeObjects: false };
   const documentBackgroundColor = normalizeRectangleColor(parsedDocument.styles.backgroundColor) ?? defaultCdxmlBackgroundColor;
   let sharedPrintMargins = pagePrintMargins(parsedDocument.pages[0]);
+  // The root's numeric style settings exactly as the header writes them: a fragment's MarginWidth and a curve's
+  // LineWidth and BoldWidth are compared with what a reader takes from the root.
+  const rootStyleNumbers = documentStyle === undefined ? {} : cdxmlDocumentStyleHeader(documentStyle, () => undefined).attributes;
   const fittedPages = parsedDocument.pages.map((page, pageIndex) => {
     // The page layout schema contains dimensions and margins. Explicit page colors can
     // travel in page compatibility metadata and override the document's style metadata.
@@ -750,7 +761,7 @@ function exportCdxml(
     const fitted = fitVisiblePage(page,
       buildVisiblePageChildren(page, pageBackgroundColor, warnings, fonts, colors,
         preserveReferenceIds ? reactionAllocator : createIdAllocator(pageIndex), unknownObjects,
-        options.electronMarkOwners?.[pageIndex]), warnings,
+        options.electronMarkOwners?.[pageIndex], rootStyleNumbers), warnings,
       parsedDocument.pages.length === 1, sharedPrintMargins);
     // Retain an equivalent source root spelling, and use its exact numbers for later grids.
     if (pageIndex === 0 && equalPrintMargins(fitted.setup.rootAttributes.PrintMargins, sharedPrintMargins)) {
@@ -797,8 +808,8 @@ function exportCdxml(
   // A document style's settings join the page setup on the one root element. The two sets of names
   // are disjoint (pageSetup.ts keeps only page attributes on the root), so neither overrides the other.
   const styleFontId = (name: string) => lookupCdxmlFont(fonts.byName, name)?.id;
-  const styleRoot = options.documentStyle === undefined ? {}
-    : cdxmlDocumentStyleHeader(options.documentStyle, styleFontId).attributes;
+  const styleRoot = documentStyle === undefined ? {}
+    : cdxmlDocumentStyleHeader(documentStyle, styleFontId).attributes;
   const unlistedStyleFonts = styleFontNames.filter(name => styleFontId(name) === undefined);
   if (unlistedStyleFonts.length) warnings.push(warning("cdxml.document_style_font_not_written",
     `${format.toUpperCase()} export: the document style's ${unlistedStyleFonts.map(name => `"${name}"`).join(" and ")} font ` +
@@ -1422,8 +1433,10 @@ function restorePageOffset(page: XmlElementView, warnings: CompatibilityConversi
   }
 }
 
-function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners): string {
+function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners, rootStyleNumbers: Readonly<Record<string, string>> = {}): string {
   const context = createVisibleExportContext(page, pageBackgroundColor, colors, unknownObjects.format === "cdx" ? "CDX" : "CDXML", unknownObjects.embedNativePayload, electronMarkOwners);
+  context.rootMarginWidth = rootStyleNumbers.MarginWidth;
+  context.rootCurveLineDefaults = cdxmlCurveLineDefaults(rootStyleNumbers);
   const objectsById = new Map(page.objects.map((object) => [object.id, object]));
   const preserveSourceIds = page.objects.some(needsSourceGraphicIds);
   for (const object of page.objects) {
@@ -2701,8 +2714,10 @@ function exportMoleculeObject(
   };
 
   // The molecule's own bond margin, as import read it from the file's MarginWidth (root, page, group or
-  // fragment), goes back on its fragment, so opening and saving a file keeps it.
-  const marginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
+  // fragment), goes back on its fragment, so opening and saving a file keeps it. The root's margin, which
+  // the document style declares, is inherited rather than repeated on every fragment.
+  const ownMarginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
+  const marginWidth = ownMarginWidth === context.rootMarginWidth ? undefined : ownMarginWidth;
   const contents = [
     `<fragment id="${fragmentId}" BoundingBox="${formatBoundingBox(molecule)}"${marginWidth === undefined ? "" : ` MarginWidth="${marginWidth}"`}>`,
     ...atomLines.map((line) => indent(line, 2)),
@@ -3098,7 +3113,7 @@ function exportReactionArrowObject(
 
 function exportGraphicObject(
   graphic: GraphicObject,
-  { ids, colors, pageBackgroundColor, format, embedNativePayload }: VisibleExportContext,
+  { ids, colors, pageBackgroundColor, format, embedNativePayload, rootCurveLineDefaults }: VisibleExportContext,
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[]
 ): string {
@@ -3146,7 +3161,7 @@ function exportGraphicObject(
     }
   }
   if (graphic.compatibility?.unknown.cdxmlElementName === "curve") {
-    return exportGraphicAsCdxmlCurve(graphic, graphicId, warnings, colors);
+    return exportGraphicAsCdxmlCurve(graphic, graphicId, warnings, colors, false, rootCurveLineDefaults);
   }
   // Both imported and newly authored arrows use directed Arrow objects. Legacy Graphic lines
   // have readers that ignore Tail3D/Head3D and reverse leftward/upward arrows.
@@ -3154,7 +3169,7 @@ function exportGraphicObject(
     return exportGraphicAsCdxmlArrow(graphic, graphicId, warnings, colors);
   }
   if (curve) return exportGraphicAsCdxmlCurve(curve, graphicId, warnings, colors,
-    graphic.data.artPathKind === "arc" && !graphic.data.pathControlPoint);
+    graphic.data.artPathKind === "arc" && !graphic.data.pathControlPoint, rootCurveLineDefaults);
   if (isSemanticReactionArrowGraphic(graphic)) {
     return exportGraphicAsCdxmlArrow(graphic, graphicId, warnings, colors);
   }
@@ -3681,7 +3696,8 @@ function exportGraphicAsCdxmlCurve(
   graphicId: string,
   warnings: CompatibilityConversionWarning[],
   colors: ExportColorTable,
-  approximateArc = false
+  approximateArc = false,
+  rootLineDefaults: Readonly<Record<string, string>> = {}
 ): string {
   const attributes = preservedCurveAttributes(graphic.compatibility?.unknown.cdxmlCurveAttributes);
   const nativeCurve = graphic.compatibility?.unknown.cdxmlElementName !== "curve";
@@ -3753,7 +3769,10 @@ function exportGraphicAsCdxmlCurve(
       message: `Curve color "${graphic.style.strokeColor}" cannot be represented in the CDXML color table.`, sourceObjectId: graphic.id });
   }
   const sourceStyle = graphicStyleFromCdxmlCurve({ name: "curve", attributes, children: [] }, { colorByIndex: new Map(), warnings: [] });
-  if (graphic.style.strokeWidth !== sourceStyle.strokeWidth) {
+  // The width a reader gives this curve: its own, or the root's LineWidth and BoldWidth when it states none.
+  const readStrokeWidth = graphicStyleFromCdxmlCurve({ name: "curve", attributes: { ...rootLineDefaults, ...attributes }, children: [] },
+    { colorByIndex: new Map(), warnings: [] }).strokeWidth;
+  if (graphic.style.strokeWidth !== readStrokeWidth) {
     attributes.LineWidth = formatNumber(cssPxToCdxml(graphic.style.strokeWidth ?? defaultCdxmlLineWidthPx));
     // Explicit widths take precedence over a Bold line's inherited BoldWidth.
     if (normalizedCdxmlToken(attributes.LineType) === "bold") attributes.BoldWidth = attributes.LineWidth;

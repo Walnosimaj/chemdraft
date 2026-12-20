@@ -483,17 +483,18 @@ const widestPair = { centred: { difference: 0, where: "", why: "" }, oneSided: {
 
 /**
  * Asserts the lines of each double or triple bond stay a pair (#655 b r20): no line is longer than the floor or its
- * shortest neighbour, whichever is more, by 0.01 units, unless that neighbour is held short at both ends by ink and the
- * line itself is at the floor. A one-sided double's edge line is held to that only where its inner line falls short of
- * the floor (beside an inner line that keeps the floor, the edge line is longer by the inner line's usual inset, which
- * `expectInnerWithinEdge` checks). Returns whether any bond's lines differ in length by more than 0.01 units.
+ * shortest neighbour, whichever is more, by 0.01 units. (Through r21 this also excused a line at the floor beside a
+ * neighbour held short at both ends by ink; a line past that bound is never at the floor, so the excuse never applied,
+ * and r22 removed it.) A one-sided double's edge line is held to that only where its inner line falls short of the
+ * floor (beside an inner line that keeps the floor, the edge line is longer by the inner line's usual inset at each
+ * end, no more and no less, which `expectInnerWithinEdge` checks). Returns whether any bond's lines differ in length
+ * by more than 0.01 units.
  */
 function expectPairedLines(name: string, measured: readonly MeasuredBond[]): boolean {
   let unequal = false;
   for (const { bond: { id }, floor, drawn, lines, edge, inner } of measured) {
     if (lines.length < 2) continue;
     const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
-    const crowdedAtBothEnds = (line: MeasuredLine) => line.gaps.length === 2 && line.gaps.every(({ gap }) => gap <= halfWidth + slack);
     const lengths = lines.map((line) => line.length);
     const difference = Math.max(...lengths) - Math.min(...lengths);
     if (difference > 0.01) unequal = true;
@@ -508,9 +509,8 @@ function expectPairedLines(name: string, measured: readonly MeasuredBond[]): boo
       if (edge !== undefined && (index === inner || lines[inner!]!.length >= floor - 0.01)) continue;
       const neighbours = lines.filter((_, other) => other !== index);
       const shortest = neighbours.reduce((least, next) => next.length < least.length ? next : least);
-      if (line.length <= Math.max(floor, shortest.length) + 0.01) continue;
-      expect(crowdedAtBothEnds(shortest) && Math.abs(line.length - floor) <= 0.01,
-        `${name} ${id}: line ${index} ${line.length.toFixed(3)} beside ${shortest.length.toFixed(3)}, floor ${floor.toFixed(3)}`).toBe(true);
+      expect(line.length, `${name} ${id}: line ${index} ${line.length.toFixed(3)} beside ${shortest.length.toFixed(3)}, floor ${floor.toFixed(3)}`)
+        .toBeLessThanOrEqual(Math.max(floor, shortest.length) + 0.01);
     }
   }
   return unequal;
@@ -521,13 +521,15 @@ function expectPairedLines(name: string, measured: readonly MeasuredBond[]): boo
  * and keeps at each end at least its usual inset from them: the inset `bondLinesAtClearance` gives it beside an edge
  * line that long, written out here for a ring's interior side at these two presets (ACS 1996: none at a labelled end,
  * the ring corner's mitre, the gap over tan 60 degrees, at a carbon; the default: the style's inset at both ends; each
- * giving way as far as keeps the inner line the floor). Returns whether any inner line ended inside its usual place
- * (held there by ink, or by the edge line's ink).
+ * giving way as far as keeps the inner line the floor). At an end where ink does not hold the inner line (`heldByInk`),
+ * the edge line also reaches no further past it than that usual inset (r22): an edge line beside a free inner line is
+ * longer by the usual insets and no more. Returns whether any inner line ended inside its usual place, which only ink
+ * may make it do.
  */
 function expectInnerWithinEdge(name: string, preset: ChemDraftStylePreset, measured: readonly MeasuredBond[]): boolean {
   let held = false;
   const labelled = new Set(measured.flatMap(({ lines }) => lines.flatMap((line) => line.gaps.map(({ atomId }) => atomId))));
-  for (const { bond: candidate, bondLength, floor, lines, edge, inner } of measured) {
+  for (const { bond: candidate, bondLength, floor, drawn, lines, edge, inner } of measured) {
     if (edge === undefined || inner === undefined) continue;
     const edgeLine = lines[edge]!;
     const innerLine = lines[inner]!;
@@ -545,9 +547,14 @@ function expectInnerWithinEdge(name: string, preset: ChemDraftStylePreset, measu
       usual = [inset, inset];
     }
     const insets = [innerLine.fromEnd - edgeLine.fromEnd, innerLine.toEnd - edgeLine.toEnd];
+    const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
     for (const [end, inset] of insets.entries()) {
-      expect(inset, `${name} ${candidate.id}: inner line's ${end ? "to" : "from"} end inside the edge line's`).toBeGreaterThanOrEqual(-0.01);
-      expect(inset, `${name} ${candidate.id}: inner line's ${end ? "to" : "from"} end keeps its usual inset`).toBeGreaterThanOrEqual(usual[end]! - 0.01);
+      const label = `${name} ${candidate.id}: inner line's ${end ? "to" : "from"} end`;
+      expect(inset, `${label} inside the edge line's`).toBeGreaterThanOrEqual(-0.01);
+      expect(inset, `${label} keeps its usual inset`).toBeGreaterThanOrEqual(usual[end]! - 0.01);
+      const atomId = end ? candidate.toAtomId : candidate.fromAtomId;
+      const inkHolds = heldByInk(lines, halfWidth, inner, atomId, end === 0, inner, edge);
+      if (!inkHolds) expect(inset, `${label} free, so the edge line reaches past it by its usual inset, no more`).toBeLessThanOrEqual(usual[end]! + 0.01);
       if (inset > usual[end]! + 0.01) held = true;
     }
   }
@@ -574,11 +581,18 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
       if (moleculeName === "methyldiazonium") expect(unequal).toBeGreaterThan(0);
     });
 
+    // Each ring is one whose sweep reaches the per-line ends (`pairedBondLineEnds`): at some turns ink holds an inner
+    // line inside its usual place, which the sweep asserts (r22). Through r21 the rows were pyridine (C=N), pyridazine
+    // (N=N), pyridinium (C=N+) and pyridazinium (N=N+); measured over every degree, pyridine and pyridinium never held
+    // an inner line at either preset, nor pyridazine at ACS 1996 (nor do pyrimidine, pyrazine, the triazines or
+    // tetrazine there: at ACS 1996 only an N=N+ double's inner line is ever held), so those sweeps checked the usual
+    // inset alone. The charged rings carry C=N and N=N doubles too.
     const rings: [string, (degrees: number) => MoleculeObject][] = [
-      ["pyridine (C=N)", (degrees) => azine(preset, degrees, [0])],
-      ["pyridazine (N=N)", (degrees) => azine(preset, degrees, [0, 5])],
-      ["pyridinium (C=N+)", (degrees) => azine(preset, degrees, [0], [0])],
-      ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0])]
+      ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0])],
+      ["pyridazinium, the charge on the other nitrogen (N+=N)", (degrees) => azine(preset, degrees, [0, 5], [5])],
+      ["1,2,3-triazinium (N=N+, and C=N)", (degrees) => azine(preset, degrees, [5, 0, 1], [0])],
+      ...(preset.id === Acs1996StylePreset.id ? []
+        : [["pyridazine (N=N)", (degrees: number) => azine(preset, degrees, [0, 5])] as [string, (degrees: number) => MoleculeObject]])
     ];
     it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build) => {
       let held = 0;
@@ -591,6 +605,8 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
         expectPairedLines(name, measured);
       }
       if (report) console.log(`${presetName} ${ringName}: an inner line held inside its usual place at ${held} of 360 turns`);
+      // The sweep reaches the per-line ends: ink holds an inner line inside its usual place at some turn.
+      expect(held, `${presetName} ${ringName}: turns with an inner line held by ink`).toBeGreaterThan(0);
     });
 
     it("methyl azide with crossed N=N bonds, turned 0 to 359 degrees: the two lines cross at their shared midpoint", () => {
@@ -610,8 +626,10 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
           expect(Math.hypot(crossing.x - middle(first).x, crossing.y - middle(first).y), `${name} ${id}: crossing at the midpoint`)
             .toBeLessThanOrEqual(0.01);
           // Clear of the ink. Not yet half a line width at every turn: each end is clipped as if its line ran along the
-          // bond at its offset, and a crossed line's slant brings its stroke's corner nearer (as in r19, at the same
-          // turns: 0.81 of 1 unit at the default preset, 0.38 of 0.4 at ACS 1996).
+          // bond at its offset, and a crossed line's slant brings its stroke's corner nearer. Measured over every degree
+          // in r22: least 0.432 of 1 unit at the default preset (95 degrees), 0.219 of 0.4 at ACS 1996 (248 degrees);
+          // and both lines take the larger clearance at each end, so a line free at both ends can fall short of the
+          // floor (8.377 of 8.8 units at the default preset, 7.615 of 7.68 at ACS 1996). Neither is asserted here.
           for (const line of lines) {
             for (const { atomId, gap } of line.gaps) expect(gap, `${name} ${id} at ${atomId}`).toBeGreaterThan(0);
           }
