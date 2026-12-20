@@ -976,13 +976,382 @@ double maxAnchoredAtomMovement(
   return maxMovement;
 }
 
+bool isHydrogenElement(const std::string& element) {
+  return element == "H" || element == "D" || element == "T";
+}
+
+// The shape the molecule had before the current pull: the drag's reference coordinates, taken at
+// beginDrag. A step that starts from a reset optimizer is measured against it as well as against the
+// shape the step started from, to tell a recovery from the pull apart from a collapse
+// (collapseIsStretchRecovery).
+// It is not where `restLengths` come from. Those are the bond lengths of the session's seed coordinates
+// (the drawing as sent, at about 1.45 A a bond), neither this shape's lengths nor the force field's
+// equilibrium lengths: a hydrogen drawn with the bond tool seeds its bond near 1.45 A, where UFF puts an
+// X-H bond near 1.0-1.1 A.
+// It is built once per request (a drag frame, or the settle) with what stays the same for every step
+// of the pull, so that the O(n^2) checks of each step (foldsAgainstPrePullShape,
+// prePullRadiusCreditingDragFolds) read it instead of comparing element strings or rebuilding the bond
+// graph inside their loops: which atoms are heavy (not H, D or T), each atom's bonded atoms, and the
+// shape's radius of gyration. `usable` is false when the shape cannot be measured (elements missing, or
+// a coordinate that is not finite); no recovery is let through then.
+struct PrePullShape {
+  PrePullShape(
+      const std::vector<Coordinate>& shapeCoordinates,
+      const std::vector<std::string>& elements,
+      const std::vector<Bond>& bonds)
+      : coordinates(shapeCoordinates),
+        heavy(shapeCoordinates.size(), false),
+        neighbors(shapeCoordinates.size()) {
+    const std::size_t atomCount = shapeCoordinates.size();
+    if (elements.size() < atomCount || !allCoordinatesFinite(shapeCoordinates)) {
+      return;
+    }
+    for (std::size_t index = 0; index < atomCount; ++index) {
+      heavy[index] = !isHydrogenElement(elements[index]);
+    }
+    for (const Bond& bond : bonds) {
+      if (bond.from < 0 || bond.to < 0 ||
+          static_cast<std::size_t>(bond.from) >= atomCount ||
+          static_cast<std::size_t>(bond.to) >= atomCount) {
+        continue;
+      }
+      neighbors[static_cast<std::size_t>(bond.from)].push_back(static_cast<std::size_t>(bond.to));
+      neighbors[static_cast<std::size_t>(bond.to)].push_back(static_cast<std::size_t>(bond.from));
+    }
+    radius = radiusOfGyration(shapeCoordinates);
+    usable = true;
+  }
+
+  const std::vector<Coordinate>& coordinates;
+  std::vector<bool> heavy;
+  std::vector<std::vector<std::size_t>> neighbors;
+  double radius = 0.0;
+  bool usable = false;
+};
+
+// How stretched the bonds are as a whole, against their seed lengths (restLengths): the sum over bonds
+// of the longer of each bond's length and its seed length, over the sum of the seed lengths. It is 1
+// when no bond is longer than its seed length. A bond shorter than its seed length counts at its seed
+// length, so compressing a bond never lowers it.
+double bondStretchScale(
+    const std::vector<Coordinate>& coordinates,
+    const std::vector<Bond>& bonds,
+    const std::vector<double>& restLengths) {
+  double stretchedSum = 0.0;
+  double restSum = 0.0;
+  for (std::size_t bondIndex = 0; bondIndex < bonds.size(); ++bondIndex) {
+    const Bond& bond = bonds[bondIndex];
+    if (bond.from < 0 || bond.to < 0 ||
+        static_cast<std::size_t>(bond.from) >= coordinates.size() ||
+        static_cast<std::size_t>(bond.to) >= coordinates.size()) {
+      continue;
+    }
+    const double restLength = bondIndex < restLengths.size() ? restLengths[bondIndex] : 0.0;
+    if (restLength <= 0.001) {
+      continue;
+    }
+    const double currentLength = coordinateDistance(
+        coordinates[static_cast<std::size_t>(bond.from)],
+        coordinates[static_cast<std::size_t>(bond.to)]);
+    stretchedSum += std::max(currentLength, restLength);
+    restSum += restLength;
+  }
+  return restSum > 0.0 ? stretchedSum / restSum : 1.0;
+}
+
+// The shortest a bond may end in a step let through as a recovery from a pull, as a fraction of the
+// shorter of its seed length and its length before the pull. The length before the pull is where the
+// force field had relaxed the bond, so a bond going back to its natural length clears the floor even
+// when its seed length is far longer (an X-H bond, natural near 0.68-0.76 of its seed length). A bond
+// that starts the step below its floor may end below it too, but no shorter than it started.
+constexpr double kRecoveryMinBondCompression = 0.75;
+
+// In a step let through only thanks to a recovery chance, two heavy atoms bonded to the same atom (a
+// 1-3 pair) may end at most this many angstroms closer than the same two atoms were before the pull
+// (foldsAgainstPrePullShape). A recovery may bend angles on the way back: closing a 109.5 degree angle
+// between 1.5 A bonds to 90 degrees brings its end atoms 0.33 A closer, and closing it to about 80
+// degrees brings them 0.5 A closer. An atom that folds onto another, or passes through it, comes far
+// closer: the steps this refuses in a pull of propyne's middle carbon would have taken its end
+// carbons from 2.67 A apart before the pull to 1.26-1.44 A. Heavy atoms further apart in the bond
+// graph are held to this margin only down to kRecoveryContactFloorAngstroms.
+constexpr double kRecoveryNonbondedMarginAngstroms = 0.5;
+
+// Two heavy atoms that share neither a bond nor a bonded atom (three or more bonds apart, or not
+// connected) may end a recovery step as close as the smaller of their distance before the pull less
+// kRecoveryNonbondedMarginAngstroms and this many angstroms (foldsAgainstPrePullShape). Turning about a
+// bond moves such a pair much further than bending an angle moves a 1-3 pair: anti to gauche takes
+// butane's end carbons from 3.84 A to about 3.1 A. Measured on native builds in a direction sweep (every
+// heavy atom pulled 4 A along each of the 26 directions of a cube, both drag modes, as
+// smoke-engine3d-hard-pull.mjs pulls) of butane, pentane, hexane, cyclohexane and diethyl ether drawn
+// as heavy atoms, and butane with its hydrogens drawn in:
+//  - held to the 0.5 A margin alone, ordinary turns were refused: the settle was refused in 23 of
+//    butane's 208 pulls, 16 of pentane's 260, 16 of hexane's 312 and 29 of diethyl ether's 260,
+//    against 2, 0, 0 and 0 with this floor (butane's 2 are refused by a 1-3 pair);
+//  - real conformers keep such pairs further apart. Relaxed by the engine's UFF, heavy atoms only:
+//    gauche butane 3.11 A, syn-pentane (seeded g+g-, relaxed to dihedrals of -84 and 84 degrees)
+//    3.23 A from C1 to C5, cyclohexane 2.92 A across the ring as a chair and 2.79 A as a twist-boat;
+//  - with no contact floor, the closest such pair at the end of any recovery step in the sweep was
+//    2.61 A apart (opening), and no step that brought one closer ended under 2.50 A: 566 steps there,
+//    1736 more in 2-6 A pulls of pentane, hexane, 2-methylpentane, methylcyclohexane and butane, and
+//    75 after drags of a carbon onto or past another three to five bonds away in pentane, hexane or
+//    cyclohexane, where in every step the closest such pair moved apart. UFF's van der Waals term
+//    pushes these pairs apart, so the floor is a backstop: it refused no step in any of these pulls;
+//  - the same pulls of the sweep fail for every floor from 0 to 2.6 A; from 2.65 A diethyl ether (C-O
+//    bonds, so shorter 1-4 contacts) loses pulls, and from 2.75 A butane does.
+// 2.3 A sits below all of these and well above two atoms on top of each other (a C-C bond is 1.54 A).
+// A pair closer than 2.8 A before the pull keeps the lower floor of its own distance less 0.5 A.
+constexpr double kRecoveryContactFloorAngstroms = 2.3;
+
+// True when a step from `before` to `after` folds the molecule against the shape before the pull:
+// some two heavy atoms that share no bond end below their floor, and closer than they started the step.
+// Each pair has its own floor, by how the two are bonded:
+//  - bonded to the same atom (a 1-3 pair): their distance before the pull less
+//    kRecoveryNonbondedMarginAngstroms;
+//  - any other two: the smaller of that and kRecoveryContactFloorAngstroms.
+// A pair that the pull itself already brought below its floor may stay below it while the step moves
+// it apart, so a recovery can open a fold the drag frames made; no such step may make a fold or
+// deepen one.
+// A 1-3 pair is held to its distance, not to its angle. After a hard pull a recovery step often
+// shortens a stretched bond faster than it opens the angle the drag closed, so the pair comes closer
+// while its angle opens, and the step is refused. That keeps the settle of a pull of propyne's middle
+// carbon refused (its end carbons from 1.61 to 1.43 A, the angle at the middle carbon from 28.5 to 64
+// degrees, continuous drag), and refuses the same kind of step in pulls of isopropanol and butane:
+// isopropanol's C1 and C3 from 1.98 to 1.41 A, the angle at C2 from 27.0 to 56.3 degrees (continuous
+// drag of C3 along (1,-1,0)). Measured by the angle instead (the pair's distance at its bond lengths
+// before the pull), every butane pull of the sweep relaxes, and every isopropanol pull but one whose
+// settle the guard accepted before any recovery existed, but propyne's settle relaxes to a straight
+// line.
+// Hydrogens are left out because, held to the same rule, they refuse ordinary recoveries. Measured on
+// native builds with smoke-engine3d-hard-pull.mjs, in its outward pulls of ethanol and ethylamine with
+// every hydrogen drawn in (both drag modes):
+//  - with hydrogens in, the settle of 44 of the 76 hard pulls was refused as a collapse, and the
+//    molecule stayed stretched (bonds up to 1.87x relaxed), the failure this recovery exists to fix;
+//  - with heavy atoms only, every one of the 60 steps that reached this check passed it, and every
+//    settle relaxed. In 42 of those steps some hydrogen pair ends more than 0.5 A closer than before
+//    the pull: 81 pairs of hydrogens on different atoms (0.50-1.32 A closer, still 1.96-3.52 A apart),
+//    21 pairs of a heavy atom and a hydrogen (0.52-0.82 A closer, 1.45-2.92 A apart), and 29 pairs of
+//    hydrogens on one atom, which the drag frames had already pressed together (0.49-1.51 A apart when
+//    the step starts, 0.41-1.49 A after it; the original guard accepts such frames).
+// The cost: a step let through by a recovery chance is not checked for a hydrogen coming down onto an
+// atom it is not bonded to; only the hydrogen's own bond is checked, by the recovery's bond floor and
+// by the guard's bond checks.
+// It fails closed: shapes of different sizes, or a shape before the pull that cannot be measured
+// (PrePullShape::usable), count as a fold, and so does a distance that is not a number, so a step is
+// never let through on data that cannot be measured. One pass over the pairs, O(n^2), reading each
+// pair's distance before the pull from that shape directly, and which atoms are heavy and bonded from
+// the PrePullShape built once for the request.
+bool foldsAgainstPrePullShape(
+    const std::vector<Coordinate>& before,
+    const std::vector<Coordinate>& after,
+    const PrePullShape& prePull) {
+  const std::vector<Coordinate>& prePullCoordinates = prePull.coordinates;
+  const std::size_t atomCount = after.size();
+  if (!prePull.usable || before.size() != atomCount || prePullCoordinates.size() != atomCount) {
+    return true;
+  }
+  // How each atom j relates to the heavy atom i of the outer loop, marked from i's bonds before its
+  // pairs are read and cleared after: bonded to i, bonded to an atom bonded to i (a 1-3 pair), or
+  // neither. Marking and clearing cost the degrees of i's neighbours, O(n + bonds * degree) in all.
+  constexpr unsigned char kFartherPair = 0;
+  constexpr unsigned char kSharedNeighborPair = 1;
+  constexpr unsigned char kBondedPair = 2;
+  std::vector<unsigned char> pairClass(atomCount, kFartherPair);
+  for (std::size_t i = 0; i < atomCount; ++i) {
+    if (!prePull.heavy[i]) {
+      continue;
+    }
+    for (const std::size_t neighbor : prePull.neighbors[i]) {
+      for (const std::size_t second : prePull.neighbors[neighbor]) {
+        if (second != i) {
+          pairClass[second] = kSharedNeighborPair;
+        }
+      }
+    }
+    // Bonded wins over a shared neighbour (two atoms of a three-membered ring are both).
+    for (const std::size_t neighbor : prePull.neighbors[i]) {
+      pairClass[neighbor] = kBondedPair;
+    }
+    for (std::size_t j = i + 1; j < atomCount; ++j) {
+      if (!prePull.heavy[j] || pairClass[j] == kBondedPair) {
+        continue;
+      }
+      const double relativeFloor =
+          coordinateDistance(prePullCoordinates[i], prePullCoordinates[j]) - kRecoveryNonbondedMarginAngstroms;
+      const double floorDistance = pairClass[j] == kSharedNeighborPair
+          ? relativeFloor
+          : std::min(relativeFloor, kRecoveryContactFloorAngstroms);
+      const double afterDistance = coordinateDistance(after[i], after[j]);
+      // Negated comparisons, so a distance that is not a number counts as below the floor and closer.
+      if (!(afterDistance >= floorDistance) && !(afterDistance >= coordinateDistance(before[i], before[j]))) {
+        return true;
+      }
+    }
+    for (const std::size_t neighbor : prePull.neighbors[i]) {
+      pairClass[neighbor] = kFartherPair;
+      for (const std::size_t second : prePull.neighbors[neighbor]) {
+        pairClass[second] = kFartherPair;
+      }
+    }
+  }
+  return false;
+}
+
+// The radius of gyration a recovery step is measured against (collapseIsStretchRecovery): the shape
+// before the pull, less the folds the drag frames have made among heavy atoms and the recovery has not
+// yet undone. Each pair of heavy atoms counts at the shorter of its distance before the pull and its
+// distance where the step starts. A pair that the pull pressed together therefore counts as close as
+// it is now, and a pair that the pull stretched counts at its length before the pull. Every pair
+// with a hydrogen counts at its distance before the pull. A radius of gyration squared is the sum of
+// its pairs' squared distances over n^2, so this is sqrt(prePullRadius^2 - deficit / n^2), where the
+// deficit is the sum, over the heavy pairs that start the step closer than before the pull, of how much
+// their squared distance has dropped. The pre-pull pair sum is n^2 * prePullRadius^2, kept in the
+// PrePullShape, so the loop reads only heavy pairs. With no heavy pair closer than before the pull, the
+// deficit is 0 and this is prePullRadius exactly.
+// Why: the drag frames are accepted by the guard as they always were, and a hard pull can fold the
+// molecule while it stretches the bonds. The two atoms bonded to the pulled one trail behind it and
+// close the angle between them. A recovery first brings the bonds back and opens such an angle more
+// slowly, because a force field's angle term pushes weakly near 0 degrees. The molecule is therefore
+// smaller than before the pull partway through a recovery, and measured against the whole pre-pull
+// radius such a step was refused. Measured on native builds, 4 A pulls of the middle carbon of
+// ethanol drawn without hydrogens (CCO), seeded as the app seeds it:
+//  - pulled along +x (deterministic drag), the drag frames take C1-O3 from 2.38 A apart to 0.83 A
+//    (C-C-O about 17 degrees). The first settle step brings the bonds from 2.83 and 2.84 A back to
+//    1.46 and 1.35 A and opens C1-O3 to 1.53 A, but ends at radius 0.837 A, under 0.82 of the
+//    pre-pull 1.049 A (0.860), because the angle is still about 66 degrees. Its 3-iteration retry
+//    shrinks the bonds before the angle opens, so it takes C1-O3 from 0.83 to 0.77 A and the fold
+//    check refuses it. The settle stopped there, C1 and O3 0.83 A apart. Two other directions failed
+//    the same way (radius 0.859 and 0.856 A against 0.860; C1-O3 left 1.25 and 1.10 A apart). Here
+//    the radius is 0.740 A, so the floor is 0.607 A, and the first step is let through; the settle
+//    then ends with C1-O3 2.37 A apart;
+//  - for isopropanol (CC(C)O) pulled at its middle carbon along +x (continuous drag), the drag frames
+//    stretch the bonds to 2.17-2.92 A and fold C1-O4 and C3-O4 to 0.92 and 1.04 A apart, so the
+//    molecule starts the step at radius 1.240 A, under the pre-pull 1.277 A, and no step counted as a
+//    recovery. This radius is 0.879 A.
+// The fold check (foldsAgainstPrePullShape) holds every pair of heavy atoms to its own floor.
+// Lowering the radius floor for heavy pairs therefore lets through no step that brings two heavy atoms
+// closer while they are below their floor. Hydrogens are outside the fold check, so for them this
+// radius is the only check on the whole shape, and they earn no credit. With the credit for every
+// pair, a sweep of 4 A pulls of methanol drawn with its hydrogens (CO, 26 directions, both drag modes)
+// let through 27 steps that only the hydrogens' credit allowed, and none was needed: the settles all
+// relax without them. One took the two hydrogens on the carbon from 0.536 A to 0.080 A apart. Later
+// passes of the same settles part such hydrogens again: with the credit or without it, every settle of
+// that sweep ends with any two atoms bonded to one atom at least 1.4 A apart, but for the two pulls
+// whose drag frames press two hydrogens on the carbon to 0.10-0.13 A apart, which the guard accepted
+// before any recovery existed and which end 0.01 A apart either way. So the outcome does not show the
+// credit; leaving hydrogens out rests on the argument above.
+// The credit is taken afresh from the shape each step starts from, so it shrinks as the recovery
+// reopens what the pull folded. It fails closed: a shape before the pull that cannot be measured
+// (PrePullShape::usable), or a distance that is not a number, earns no credit.
+double prePullRadiusCreditingDragFolds(
+    const std::vector<Coordinate>& before,
+    const PrePullShape& prePull) {
+  const std::vector<Coordinate>& prePullCoordinates = prePull.coordinates;
+  const std::size_t atomCount = prePullCoordinates.size();
+  if (!prePull.usable || before.size() != atomCount) {
+    return prePull.radius;
+  }
+  double deficit = 0.0;
+  for (std::size_t i = 0; i < atomCount; ++i) {
+    if (!prePull.heavy[i]) {
+      continue;
+    }
+    for (std::size_t j = i + 1; j < atomCount; ++j) {
+      if (!prePull.heavy[j]) {
+        continue;
+      }
+      const double prePullDistance = coordinateDistance(prePullCoordinates[i], prePullCoordinates[j]);
+      const double startDistance = coordinateDistance(before[i], before[j]);
+      if (startDistance < prePullDistance) {
+        deficit += prePullDistance * prePullDistance - startDistance * startDistance;
+      }
+    }
+  }
+  if (!(deficit > 0.0)) {
+    return prePull.radius;
+  }
+  const double count = static_cast<double>(atomCount);
+  return std::sqrt(std::max(0.0, prePull.radius * prePull.radius - deficit / (count * count)));
+}
+
+// The collapse check measures a step against the shape the step started from. After a pull that shape
+// is stretched: its bonds are longer than they were, so the molecule is larger than it was before the
+// pull, and a step that brings the bonds back shrinks it faster than the check allows. Measured that
+// way, every relaxation step after a hard pull of a small molecule (ethanol) is refused, and the
+// molecule stays stretched. Such a step is a recovery, not a collapse, when all of these hold:
+//  - prePull, the shape before the pull, is given;
+//  - the step brings the bonds back: the bond stretch scale falls, no bond ends more stretched than the
+//    most stretched bond started, and no bond ends shorter than its floor (kRecoveryMinBondCompression)
+//    unless it started the step shorter and did not get shorter;
+//  - the pre-pull radius, less the heavy-atom folds the drag frames made
+//    (prePullRadiusCreditingDragFolds), is smaller than the radius the step started from, and the
+//    molecule ends at least 0.82 of it: the collapse check's own margin, measured against the shape
+//    before the pull instead of the stretched one;
+//  - nothing folds: no two heavy atoms that share no bond end below their floor (two bonded to the
+//    same atom: kRecoveryNonbondedMarginAngstroms closer than the same two were before the pull; any
+//    other two: no closer than the smaller of that and kRecoveryContactFloorAngstroms), unless they
+//    started the step below it and end no closer than they started (foldsAgainstPrePullShape).
+// It fails closed: a shape before the pull of another size, or one that cannot be measured
+// (PrePullShape::usable), is no recovery, and every comparison is written so that a value that is not
+// a number refuses.
+// The checks are ordered cheapest first; the last two are O(n^2). Only a step the collapse check
+// refuses comes here, so none of this runs for a step the guard accepted before.
+bool collapseIsStretchRecovery(
+    const std::vector<Coordinate>& before,
+    const std::vector<Coordinate>& after,
+    const std::vector<Bond>& bonds,
+    const std::vector<double>& restLengths,
+    double beforeRadius,
+    double afterRadius,
+    const PrePullShape* prePull) {
+  if (prePull == nullptr || !prePull->usable || prePull->coordinates.size() != after.size() ||
+      before.size() != after.size()) {
+    return false;
+  }
+  const std::vector<Coordinate>& prePullCoordinates = prePull->coordinates;
+  if (!(bondStretchScale(after, bonds, restLengths) < bondStretchScale(before, bonds, restLengths))) {
+    return false;
+  }
+  if (!(maxBondStretch(after, bonds, restLengths) <= maxBondStretch(before, bonds, restLengths))) {
+    return false;
+  }
+  for (std::size_t bondIndex = 0; bondIndex < bonds.size(); ++bondIndex) {
+    const Bond& bond = bonds[bondIndex];
+    if (bond.from < 0 || bond.to < 0 ||
+        static_cast<std::size_t>(bond.from) >= after.size() ||
+        static_cast<std::size_t>(bond.to) >= after.size()) {
+      continue;
+    }
+    const double seedLength = bondIndex < restLengths.size() ? restLengths[bondIndex] : 0.0;
+    if (seedLength <= 0.001) {
+      continue;
+    }
+    const std::size_t from = static_cast<std::size_t>(bond.from);
+    const std::size_t to = static_cast<std::size_t>(bond.to);
+    const double prePullLength = coordinateDistance(prePullCoordinates[from], prePullCoordinates[to]);
+    const double floorLength = kRecoveryMinBondCompression * std::min(seedLength, prePullLength);
+    const double afterLength = coordinateDistance(after[from], after[to]);
+    if (!(afterLength >= floorLength) && !(afterLength >= coordinateDistance(before[from], before[to]))) {
+      return false;
+    }
+  }
+  const double prePullRadius = prePullRadiusCreditingDragFolds(before, *prePull);
+  if (!(prePullRadius < beforeRadius) || !(afterRadius >= prePullRadius * 0.82)) {
+    return false;
+  }
+  return !foldsAgainstPrePullShape(before, after, *prePull);
+}
+
+// prePull is the shape before the current pull, or null (the default). Only the collapse check reads
+// it, and only to let a recovery from the pull through (collapseIsStretchRecovery); with null every
+// check is measured against `before` alone, exactly as before prePull existed.
 bool geometryChangeIsUnsafe(
     const std::vector<Coordinate>& before,
     const std::vector<Coordinate>& after,
     const std::vector<Bond>& bonds,
     const std::vector<double>& restLengths,
     const std::vector<bool>& mobileAtoms,
-    std::string& reason) {
+    std::string& reason,
+    const PrePullShape* prePull = nullptr) {
   if (before.size() != after.size()) {
     reason = "Rejected UFF step because atom coordinates changed shape.";
     return true;
@@ -996,7 +1365,8 @@ bool geometryChangeIsUnsafe(
 
   const double beforeRadius = radiusOfGyration(before);
   const double afterRadius = radiusOfGyration(after);
-  if (beforeRadius > 1.0 && afterRadius < beforeRadius * 0.82) {
+  if (beforeRadius > 1.0 && afterRadius < beforeRadius * 0.82 &&
+      !collapseIsStretchRecovery(before, after, bonds, restLengths, beforeRadius, afterRadius, prePull)) {
     reason = "Rejected UFF step because it collapsed the molecule too quickly.";
     return true;
   }
@@ -1187,6 +1557,7 @@ public:
 
   void reset() {
     m_state = Avogadro::Calc::OptimizerState{};
+    m_optimizerCold = true;
     // A new session means new topology; drop the cached molecule + force field so the next
     // optimize rebuilds them (see prepareForceField).
     m_uff.reset();
@@ -1198,6 +1569,23 @@ public:
 
   void resetOptimizer() {
     m_state = Avogadro::Calc::OptimizerState{};
+    m_optimizerCold = true;
+  }
+
+  // True from a reset until optimize next runs the optimizer. A step taken then carries no momentum
+  // or history from earlier steps: it depends on the shape it starts from and the atoms it may move,
+  // and on one thing the force field keeps between steps, UFF's van der Waals pair list. avogadrolibs
+  // rebuilds that list (checking every tenth evaluation, once an atom has moved 2 A since the last
+  // build) with every pair of atoms closer than 10 A, so two cold steps from the same shape can differ
+  // only through a pair of atoms about 10 A or more apart.
+  bool optimizerIsCold() const {
+    return m_optimizerCold;
+  }
+
+  // Puts back the report of an earlier optimize as the last one, after a later optimize whose result
+  // was thrown away (optimizeWithGeometryGuard's refused retry).
+  void restoreLastReport(const ForceFieldReport& report) {
+    m_lastReport = report;
   }
 
   const ForceFieldReport& lastReport() const {
@@ -1267,6 +1655,7 @@ public:
     options.lbfgs.maxStep = 0.18;
 
     const bool optimized = Avogadro::Calc::optimizeSteps(*m_uff, positions, options, &m_state);
+    m_optimizerCold = false;
     if (!optimized || !positions.allFinite()) {
       m_lastReport = {
           true,
@@ -1396,6 +1785,7 @@ private:
   }
 
   Avogadro::Calc::OptimizerState m_state;
+  bool m_optimizerCold = true;
   std::unique_ptr<Avogadro::Core::Molecule> m_molecule;
   std::unique_ptr<Avogadro::Calc::UFF> m_uff;
   bool m_forceFieldReady = false;
@@ -1404,6 +1794,23 @@ private:
   ForceFieldReport m_lastReport = notRunForceFieldReport();
 };
 
+// One optimizer step under the geometry guard. A refused step is undone and the optimizer reset, so
+// the next step starts cold from the same shape.
+// prePull, the shape before the current pull (null, the default, for none), gives a step that starts
+// cold, and only such a step, two more chances before it is refused: the collapse check may accept its
+// shrink as a recovery from the pull (collapseIsStretchRecovery), and, refused anyway, it is tried once
+// more from the same shape with max(1, chunkIterations / 4) iterations (3 for a settle pass's 12, 1 for
+// a drag frame's 3; with 1 iteration there is nothing shorter to retry). The retry must pass the same
+// guard and must not fold the molecule against the pre-pull shape (foldsAgainstPrePullShape): a
+// shorter step can pass the collapse check where the full one did not and still bring two atoms
+// together, as it does in a deterministic pull of propyne's middle carbon, deepening the fold the
+// earlier frames made. Neither chance touches a step the guard accepts, and with no prePull the step is
+// judged exactly as before.
+// A step refused with those chances spent sets *refusalRepeats: its next pass would start cold again,
+// from the same shape, with the same atoms free, and be refused the same way (optimizeMobileAtoms).
+// After a refused retry the mechanics' last report is put back to the first refused step's, the one it
+// holds when there is no retry, so a caller that reads it (the annealed settle takes its energy as the
+// baseline its trials must beat) sees the step the guard judged, not the retry's shorter one.
 ForceFieldReport optimizeWithGeometryGuard(
     AvogadroMechanics& mechanics,
     const std::vector<std::string>& elements,
@@ -1413,8 +1820,11 @@ ForceFieldReport optimizeWithGeometryGuard(
     const std::vector<double>& restLengths,
     int frozenAtomIndex,
     std::size_t chunkIterations,
-    const std::vector<bool>& mobileAtoms) {
+    const std::vector<bool>& mobileAtoms,
+    const PrePullShape* prePull = nullptr,
+    bool* refusalRepeats = nullptr) {
   const std::vector<Coordinate> before = coordinates;
+  const PrePullShape* stepPrePull = mechanics.optimizerIsCold() ? prePull : nullptr;
   ForceFieldReport report = mechanics.optimize(
       elements,
       bonds,
@@ -1428,15 +1838,57 @@ ForceFieldReport optimizeWithGeometryGuard(
   }
 
   std::string reason;
-  if (geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, reason)) {
-    coordinates = before;
-    mechanics.resetOptimizer();
-    report.status = "guarded";
-    report.warning = reason;
+  if (!geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, reason, stepPrePull)) {
+    return report;
   }
+  coordinates = before;
+  mechanics.resetOptimizer();
+
+  if (stepPrePull != nullptr) {
+    // One retry, cold, from the same shape: fewer iterations move each atom less (the optimizer caps
+    // every iteration's move), so the retry cannot overshoot as far as the refused step did.
+    if (chunkIterations > 1) {
+      const std::size_t retryIterations = std::max<std::size_t>(1, chunkIterations / 4);
+      const ForceFieldReport retry = mechanics.optimize(
+          elements,
+          bonds,
+          formalCharges,
+          coordinates,
+          frozenAtomIndex,
+          retryIterations,
+          &mobileAtoms);
+      std::string retryReason;
+      if (retry.ok &&
+          !geometryChangeIsUnsafe(before, coordinates, bonds, restLengths, mobileAtoms, retryReason, stepPrePull) &&
+          !foldsAgainstPrePullShape(before, coordinates, *stepPrePull)) {
+        return retry;
+      }
+      coordinates = before;
+      mechanics.resetOptimizer();
+      mechanics.restoreLastReport(report);
+    }
+    if (refusalRepeats != nullptr) {
+      *refusalRepeats = true;
+    }
+  }
+
+  report.status = "guarded";
+  report.warning = reason;
   return report;
 }
 
+// Up to maxPasses guarded steps. It stops early when a step fails, or when a step is refused with its
+// recovery chances spent (refusalRepeats). Every pass after that would start cold from the same shape,
+// with the same atoms free and the same pre-pull shape, and repeat that step and its retry, so stopping
+// leaves the coordinates (the shape the step started from), the optimizer (reset) and the refusal (its
+// status and reason) as running them does. A repeated pass can differ from the first only through UFF's
+// van der Waals pair list (AvogadroMechanics::optimizerIsCold), so only for a molecule with atoms about
+// 10 A or more apart, and then in the energy reported with the refusal, which is the energy of the
+// discarded step: in a refused settle of octa-2,4,6-triyne the eighth pass reports 2817.755949 kJ/mol
+// where the first, and so stopping, reports 2817.755835. Such a pass could in principle also come out
+// on the other side of a guard threshold; stopping removes that dependence on the pair list's timing.
+// A step refused without a pre-pull shape (the annealed settle's, and any warm step) does not stop
+// the loop, as before.
 ForceFieldReport optimizeMobileAtoms(
     AvogadroMechanics& mechanics,
     const std::vector<std::string>& elements,
@@ -1447,12 +1899,14 @@ ForceFieldReport optimizeMobileAtoms(
     int frozenAtomIndex,
     const std::vector<bool>& mobileAtoms,
     std::size_t maxPasses,
-    std::size_t chunkIterations) {
+    std::size_t chunkIterations,
+    const PrePullShape* prePull = nullptr) {
   ForceFieldReport report = mechanics.lastReport();
   if (!mechanics.usesAvogadro() || !hasMobileAtoms(mobileAtoms)) {
     return report;
   }
   for (std::size_t pass = 0; pass < maxPasses; ++pass) {
+    bool refusalRepeats = false;
     report = optimizeWithGeometryGuard(
         mechanics,
         elements,
@@ -1462,8 +1916,10 @@ ForceFieldReport optimizeMobileAtoms(
         restLengths,
         frozenAtomIndex,
         chunkIterations,
-        mobileAtoms);
-    if (!report.ok) {
+        mobileAtoms,
+        prePull,
+        &refusalRepeats);
+    if (!report.ok || refusalRepeats) {
       break;
     }
   }
@@ -1856,10 +2312,12 @@ public:
         // Continuous mode: preserve optimizer state (FIRE momentum) across updates so the
         // molecule flows viscously around the moving constraint instead of cold-restarting
         // each frame. Legacy mode cold-resets per update. Either way the geometry guard still
-        // resets the optimizer when it reverts an unsafe step.
+        // resets the optimizer when it reverts an unsafe step. The shape before the drag is the
+        // pre-pull shape a recovery from the pull is measured against (optimizeWithGeometryGuard).
         if (!continuousDragEnabled) {
           mechanics.resetOptimizer();
         }
+        const PrePullShape prePull(reference, elements, bonds);
         const std::vector<bool> mobileAtoms = localDragMobileAtoms(
             coordinates.size(),
             bonds,
@@ -1876,7 +2334,8 @@ public:
             restBondLengths,
             draggedAtomIndex,
             3,
-            mobileAtoms);
+            mobileAtoms,
+            &prePull);
         emitEngine3dTiming(
             diagnostics,
             timingEnabled,
@@ -1925,6 +2384,11 @@ public:
             5,
             true);
         const auto settleStart = std::chrono::steady_clock::now();
+        // The settle relaxes the pulled shape back toward the shape before the drag, the pre-pull
+        // shape its steps are measured against when they recover from the pull
+        // (optimizeWithGeometryGuard). The annealed settle below passes none, so its trials are
+        // judged, and its passes run, as before.
+        const PrePullShape prePull(reference, elements, bonds);
         forceField = optimizeMobileAtoms(
             mechanics,
             elements,
@@ -1935,7 +2399,8 @@ public:
             -1,
             mobileAtoms,
             8,
-            12);
+            12,
+            &prePull);
         emitEngine3dTiming(
             diagnostics,
             timingEnabled,
