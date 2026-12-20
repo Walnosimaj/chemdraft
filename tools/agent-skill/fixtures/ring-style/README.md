@@ -23,6 +23,10 @@ the margin before each glyph's own ink (its ink box, corners rounded to its outl
 its advance box or the oval inscribed in it. Only bond ends at labels moved: line ends and wedge
 points in all six, and in both morphine SVGs two hashed wedges to labels grew long enough for a
 third hash each. The repeated `data-structure` attributes are stripped as before.
+They were regenerated the same way once more on 2026-12-19 (#655 b round 13), when the label glyph
+ink table was read from Liberation Sans Regular and the Core14 AFM boxes in place of Arial's and
+Helvetica's outlines: glyph corners round differently, so only line ends, wedge points and hash
+positions at labels moved, each by under 0.2 units. No hash count changed.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

@@ -1,17 +1,35 @@
-// Offline only. Reads the licensed fonts on the author's machine and emits numbers, never font outlines or
-// binaries. Usage: node <this script> /System/Library/Fonts
+// Offline only. Reads one font file, Liberation Sans Regular, and the Core14 Helvetica AFM boxes already in this
+// repository, and emits numbers, never font outlines or binaries. It looks up no system font and runs on any OS.
+// Usage: node packages/layout-engine/scripts/generate-label-glyph-ink.mjs <path to LiberationSans-Regular.ttf>
 //
-// For each label character (A-Z, a-z, 0-9, "+", "-") of the regular upright Arial/Helvetica stack it writes the
+// For each label character (A-Z, a-z, 0-9, "+", "-") of the regular upright sans-serif label stack it writes the
 // glyph's ink box, in em from its pen position and baseline (y up), and a radius for each corner of that box: the
 // largest quarter circle the corner can be rounded by with every point of the glyph's outline still inside. The
-// box is the union of Arial's and Helvetica's outlines and the Core14 Helvetica AFM box (the transcription in
-// `src/atomLabelInk.fixture.ts`), rounded outward to 0.001 em; each radius is rounded down to 0.001 em, so the
-// rounded box holds the ink of whichever of the two fonts draws the label.
+// box is the union of Liberation Sans Regular's outline extents and the Core14 Helvetica AFM box (the
+// transcription in `src/atomLabelInk.fixture.ts`), rounded outward to 0.001 em; each radius is rounded down to
+// 0.001 em. Liberation Sans is metric-compatible with Arial and Helvetica (the same advance widths). It also writes
+// Liberation Sans's own ink box for each label character (no AFM merged), rounded to 0.0001 em: what a charge sign
+// is placed by (`atomLabelChargeSignRaiseEm`).
+//
+// The font is pinned by SHA-256: any other file is refused, so the table is reproducible from exactly one source.
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const labelCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+
+/** The one font this table is read from, and where that file comes from. */
+const sourceFont = {
+  sha256: "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+  postScriptName: "LiberationSans",
+  distribution: "LiberationSans-Regular.ttf as distributed in pdfjs-dist 5.4.530 (standard_fonts/)",
+  licence: "SIL Open Font License, Version 1.1 (standard_fonts/LICENSE_LIBERATION in that distribution)",
+  licenceCopyright: [
+    "Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine.",
+    "Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation."
+  ]
+};
 
 /** The faces of a TrueType font or collection, each with its PostScript names and a glyph outline reader. */
 function readFaces(path) {
@@ -125,17 +143,27 @@ function readFaces(path) {
       }
       return points;
     };
-    return { names, points: (codePoint) => {
+    /** A name-table string by name ID (Windows Unicode, else Macintosh Roman), or undefined. */
+    const nameString = (nameId) => {
+      let found;
+      for (let i = 0; i < data.readUInt16BE(tables.name + 2); i++) {
+        const record = tables.name + 6 + i * 12;
+        if (data.readUInt16BE(record + 6) !== nameId) continue;
+        const platform = data.readUInt16BE(record);
+        const start = tables.name + data.readUInt16BE(tables.name + 4) + data.readUInt16BE(record + 10);
+        const bytes = data.subarray(start, start + data.readUInt16BE(record + 8));
+        const text = [0, 3].includes(platform)
+          ? Array.from({ length: bytes.length / 2 }, (_, j) => String.fromCharCode(bytes.readUInt16BE(j * 2))).join("")
+          : bytes.toString("latin1");
+        if (found === undefined || platform === 3) found = text;
+      }
+      return found;
+    };
+    return { names, nameString, points: (codePoint) => {
       const glyph = glyphIndex(codePoint);
       return glyph === undefined ? undefined : outline(glyph).map(({ x, y }) => ({ x: x / units, y: y / units }));
     } };
   });
-}
-
-function namedFace(path, name) {
-  const faces = readFaces(path).filter((face) => face.names.includes(name));
-  if (faces.length !== 1) throw new Error(`Expected exactly one ${name} face in ${path}, found ${faces.length}`);
-  return faces[0];
 }
 
 /** Core14 Helvetica's AFM boxes as `src/atomLabelInk.fixture.ts` transcribes them: llx, lly, urx, ury in em. */
@@ -168,28 +196,38 @@ function cornerRadius(points, corner, inward, limit) {
   return low;
 }
 
-function generateLabelGlyphInk(directory) {
-  if (!directory) throw new Error("Supply the source font directory (see README.md)");
-  const faces = [
-    namedFace(join(directory, "Supplemental", "Arial.ttf"), "ArialMT"),
-    namedFace(join(directory, "Helvetica.ttc"), "Helvetica")
-  ];
+function generateLabelGlyphInk(fontPath) {
+  if (!fontPath) throw new Error("Supply the path of LiberationSans-Regular.ttf (see README.md, Label glyph ink)");
+  const bytes = readFileSync(fontPath);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (sha256 !== sourceFont.sha256) throw new Error(`${fontPath} is not the pinned Liberation Sans Regular (SHA-256 ${sha256})`);
+  const faces = readFaces(fontPath);
+  if (faces.length !== 1 || !faces[0].names.includes(sourceFont.postScriptName)) {
+    throw new Error(`Expected one ${sourceFont.postScriptName} face in ${fontPath}`);
+  }
+  const [face] = faces;
+  const version = face.nameString(5);
+  const nameCopyright = face.nameString(0);
+  const nameLicence = face.nameString(13);
+  if (!version || !nameCopyright) throw new Error(`No version or copyright in ${fontPath}'s name table`);
   const core14 = core14HelveticaBoxes();
   const floorEm = (value) => Math.floor(value * 1000 + 1e-9) / 1000;
   const ceilEm = (value) => Math.ceil(value * 1000 - 1e-9) / 1000;
+  const roundFine = (value) => Math.round(value * 10000) / 10000 + 0;
   const table = {};
+  const fontInk = {};
   for (const character of labelCharacters) {
-    const points = faces.flatMap((face) => {
-      const outline = face.points(character.codePointAt(0));
-      if (!outline?.length) throw new Error(`No outline for ${JSON.stringify(character)}`);
-      return outline;
-    });
+    const points = face.points(character.codePointAt(0));
+    if (!points?.length) throw new Error(`No outline for ${JSON.stringify(character)}`);
     const afm = core14.get(character);
     if (!afm) throw new Error(`No Core14 AFM box for ${JSON.stringify(character)}`);
-    const left = floorEm(Math.min(afm[0], ...points.map(({ x }) => x)));
-    const bottom = floorEm(Math.min(afm[1], ...points.map(({ y }) => y)));
-    const right = ceilEm(Math.max(afm[2], ...points.map(({ x }) => x)));
-    const top = ceilEm(Math.max(afm[3], ...points.map(({ y }) => y)));
+    const xs = points.map(({ x }) => x);
+    const ys = points.map(({ y }) => y);
+    fontInk[character] = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map(roundFine);
+    const left = floorEm(Math.min(afm[0], ...xs));
+    const bottom = floorEm(Math.min(afm[1], ...ys));
+    const right = ceilEm(Math.max(afm[2], ...xs));
+    const top = ceilEm(Math.max(afm[3], ...ys));
     const limit = Math.min(right - left, top - bottom) / 2;
     // Top-left, top-right, bottom-right, bottom-left; a hair (0.0005 em) off each for the sampling.
     const radii = [
@@ -202,14 +240,28 @@ function generateLabelGlyphInk(directory) {
   const notice = readFileSync(new URL("../src/textMetrics.generated.ts", import.meta.url), "utf8").match(/^\/\*\n([\s\S]*?)\n\nModified:/)?.[1];
   if (!notice) throw new Error("No Adobe notice in textMetrics.generated.ts");
   const output = `/*\n${notice}\n\nModified: reduced to the ink boxes of the label characters of Helvetica's AFM, each merged with the\n`
-    + "Arial and Helvetica outline extents and given corner radii read offline from the author's fonts, by\n"
-    + "scripts/generate-label-glyph-ink.mjs. No AFM files or font outlines are included. Sources and scope: README.md.\n"
-    + "Generated file; do not edit.\n*/\n\n"
-    + "// Regular upright Arial/Helvetica label glyphs: [left, bottom, right, top] ink in em from the pen position and\n"
+    + "outline extents of Liberation Sans Regular and given corner radii read from its outlines, by\n"
+    + "scripts/generate-label-glyph-ink.mjs. No AFM files, font files or font outlines are included; numbers only.\n"
+    + "Sources and scope: README.md (Label glyph ink). Generated file; do not edit.\n\n"
+    + "Liberation Sans Regular, the one font read:\n"
+    + `  File: ${sourceFont.distribution}\n`
+    + `  SHA-256: ${sha256}\n`
+    + `  Name-table version: ${version}\n`
+    + `  Name-table copyright: ${nameCopyright}\n`
+    + (nameLicence ? `  Name-table licence description: ${nameLicence}\n` : "")
+    + `  Licence of the distribution: ${sourceFont.licence}\n`
+    + sourceFont.licenceCopyright.map((line) => `  ${line}\n`).join("")
+    + "*/\n\n"
+    + "// Regular upright sans-serif label glyphs: [left, bottom, right, top] ink in em from the pen position and\n"
     + "// baseline (y up), then the radius each corner of that box may be rounded by (top-left, top-right,\n"
-    + "// bottom-right, bottom-left), the rounded box holding both fonts' ink and the Core14 AFM box.\n\n"
+    + "// bottom-right, bottom-left), the rounded box holding Liberation Sans's ink and the Core14 AFM box.\n\n"
     + "export const sansSerifLabelGlyphInk: Readonly<Record<string, readonly [number, number, number, number, number, number, number, number]>> = {\n"
     + Object.entries(table).map(([character, values]) => `  ${JSON.stringify(character)}: [${values.join(", ")}]`).join(",\n")
+    + "\n};\n\n"
+    + "// Liberation Sans Regular's own ink for each label character, [left, bottom, right, top] in em (y up), no AFM\n"
+    + "// box merged: where the drawn glyph's ink is, for placing one glyph by another's (a charge sign by its letter).\n\n"
+    + "export const sansSerifLabelFontInk: Readonly<Record<string, readonly [number, number, number, number]>> = {\n"
+    + Object.entries(fontInk).map(([character, values]) => `  ${JSON.stringify(character)}: [${values.join(", ")}]`).join(",\n")
     + "\n};\n";
   writeFileSync(new URL("../src/labelGlyphInk.generated.ts", import.meta.url), output);
 }

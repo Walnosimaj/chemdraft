@@ -271,20 +271,34 @@ Bonds to an atom label end the style's margin before each glyph's own ink (#655 
 advance box. For a regular upright label in the Arial/Helvetica stack, `labelGlyphInk.generated.ts`
 gives every label character (A-Z, a-z, 0-9, `+`, `-`) an ink box in em from its pen position and
 baseline, and a radius for each corner: the largest quarter circle that corner can be rounded by with
-every point of the glyph's outline still inside. The box is the union of Arial's and Helvetica's
-outline extents and the Core14 Helvetica AFM box (as `src/atomLabelInk.fixture.ts` transcribes it),
-rounded outward to 0.001 em; each radius is rounded down to 0.001 em, so the rounded box holds the ink
-of either font. `atomLabelRunClipShapes` places these at the renderer's pen positions and baseline, and
+every point of the glyph's outline still inside. It is read from exactly two sources: the Core14
+Helvetica AFM box (as `src/atomLabelInk.fixture.ts` transcribes it) and the outline of Liberation Sans
+Regular (SIL Open Font License 1.1; metric-compatible with Arial and Helvetica, the same advance widths).
+The box is the union of the two, rounded outward to 0.001 em; each radius is read from Liberation's
+outline and rounded down to 0.001 em, so the rounded box holds Liberation's ink, and the AFM box within
+its sides. Where the AFM box reaches past Liberation's ink (a capital's top: Helvetica's cap height is
+0.718 em, Liberation's 0.688), that corner rounds a little (N's top corners by about 0.05 em).
+`atomLabelRunClipShapes` places these at the renderer's pen positions and baseline, and
 `bandReachIntoRoundedBox` clips a bond's band against them. A rounded box cannot follow a letter's
-inner shape: a bond straight down into N's open middle still stops at the box (about 0.65 pt farther
-from Arial's ink than the margin at a 10 pt label), and S, whose waist is narrower than its box, keeps
-up to about 0.27 pt more than the margin at its sides. Bold, italic, monospace, handwritten and
-unknown families keep their run boxes (a round glyph in a bold label keeps the oval in its advance).
+inner shape: a bond straight down into N's open middle still stops at the box, and S, whose waist is
+narrower than its box, keeps a little more than the margin at its sides. Bold, italic, monospace,
+handwritten and unknown families keep their run boxes (a round glyph in a bold label keeps the oval in
+its advance).
+
+The same file also gives `sansSerifLabelFontInk`: Liberation Sans's own ink box for each label
+character, no AFM box merged. A charge sign is placed by it (`atomLabelChargeSignRaiseEm`): a `+`'s
+ink centred 0.093 em below a capital N's ink top, a `-`'s 0.176 em below an O's (0.93 pt and 1.76 pt
+at a 10 pt label), each by its own ink rather than one shared baseline.
 
 Reproduce the table with
-`node packages/layout-engine/scripts/generate-label-glyph-ink.mjs /System/Library/Fonts` (faces chosen by
-PostScript name: `Supplemental/Arial.ttf` ArialMT and `Helvetica.ttc` Helvetica, read offline). It
-emits numbers only, never outlines or font files, and keeps the Adobe notice of the AFM boxes it uses.
+`node packages/layout-engine/scripts/generate-label-glyph-ink.mjs <path to LiberationSans-Regular.ttf>`.
+The generator reads only that file and the AFM data in this package, looks up no system font, and runs
+on any OS. It accepts exactly one file, pinned by SHA-256
+(`f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f`: `LiberationSans-Regular.ttf` as
+distributed in pdfjs-dist 5.4.530, `standard_fonts/`, name-table version 1.07.4), and refuses any other.
+The font is not in this repository. The generator emits numbers only, never outlines or font files,
+keeps the Adobe notice of the AFM boxes, and records the font's version, SHA-256 and licence in the
+generated header.
 
 ### Editor allowance and alignment
 

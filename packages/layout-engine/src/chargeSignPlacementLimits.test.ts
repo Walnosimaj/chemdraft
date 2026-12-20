@@ -77,9 +77,9 @@ describe("the bonds near a label are looked up in bounded work", () => {
   }
 
   it("finishes fast and places the sign as a pass over every bond does, the passing bond included", () => {
-    // The passing bond 0.5 em above the atom (0.6 em before #655 b drew the sign smaller and lower), where it
-    // blocks the sign's ordinary place.
-    const object = farApart(-0.005);
+    // The passing bond 0.46 em above the atom (0.6 em before #655 b drew the sign smaller and lower, 0.5 em before
+    // r13 placed a "-" by its own ink, 0.037 em lower still), where it blocks the sign's ordinary place.
+    const object = farApart(-0.0046);
     const started = performance.now();
     const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "o")!;
     expect(performance.now() - started).toBeLessThan(2000);
@@ -167,9 +167,10 @@ describe("a bond ending inside the label's letters", () => {
 });
 
 describe("a wedge, hashed or bold bond blocks the sign at the width it draws", () => {
-  /** An O- bonded left, and a bond 50 px long passing `passY` px above it (8.6: 12 before #655 b lowered the sign
-   * to keep its thicker drawings within reach), drawn `display`. */
-  const passY = -8.6;
+  /** An O- bonded left, and a bond 50 px long passing `passY` px above it (8.1: 12 before #655 b lowered the sign,
+   * 8.6 before r13 placed a "-" by its own ink, 0.55 px lower, to keep its thicker drawings within reach), drawn
+   * `display`. */
+  const passY = -8.1;
   function passingAbove(display?: MoleculeBond["display"]): MoleculeObject {
     return moleculeOf([
       { id: "o", element: "O", x: 0, y: 0, formalCharge: -1 },

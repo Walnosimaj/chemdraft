@@ -2178,7 +2178,7 @@ describe("layout-engine page SVG planner", () => {
         "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.75|160",
         "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|151.25|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-4.0874999999999995|start",
+        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-3.5319374999999997|start",
         "text|text_snapshot|text|220|178|start",
         "tspan|text_snapshot|text|220|178|start",
         "circle|charge_snapshot|electron-mark",
@@ -2475,20 +2475,20 @@ describe("layout-engine page SVG planner", () => {
         "NH3+": {
           "anchor": {
             "x": 0,
-            "y": -17.57675,
+            "y": -17.468937500000003,
           },
           "layout": {
             "bounds": {
-              "height": 24.6535,
+              "height": 24.437875000000002,
               "width": 34.675,
               "x": -11.3,
-              "y": -11.9375,
+              "y": -11.721875,
             },
             "chargeHitBounds": {
               "height": 11.700000000000001,
               "width": 6.569999999999999,
               "x": 15.75,
-              "y": -9.9375,
+              "y": -9.721875,
             },
             "runs": [
               {
@@ -2510,7 +2510,7 @@ describe("layout-engine page SVG planner", () => {
                 "text": "+",
                 "textAnchor": "start",
                 "x": 15.75,
-                "y": -4.0874999999999995,
+                "y": -3.871875,
               },
             ],
           },
@@ -2541,20 +2541,20 @@ describe("layout-engine page SVG planner", () => {
         "OH-": {
           "anchor": {
             "x": 0,
-            "y": -16.26875,
+            "y": -15.99096875,
           },
           "layout": {
             "bounds": {
-              "height": 22.0375,
+              "height": 21.4819375,
               "width": 29.425,
               "x": -11.3,
-              "y": -11.9375,
+              "y": -11.3819375,
             },
             "chargeHitBounds": {
               "height": 11.700000000000001,
               "width": 3.7462500000000003,
               "x": 10.5,
-              "y": -9.9375,
+              "y": -9.3819375,
             },
             "runs": [
               {
@@ -2569,7 +2569,7 @@ describe("layout-engine page SVG planner", () => {
                 "text": "-",
                 "textAnchor": "start",
                 "x": 10.5,
-                "y": -4.0874999999999995,
+                "y": -3.5319374999999997,
               },
             ],
           },

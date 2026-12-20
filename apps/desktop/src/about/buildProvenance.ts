@@ -157,6 +157,7 @@ const noticeAliases: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Octet Draw /, "Octet Draw"],
   [/^Adobe Core 14 font metrics/, "Adobe Core 14 AFM metrics (Helvetica and Symbol, 1997)"],
   [/^Patrick Hand Regular/, "Patrick Hand Regular 1.003"],
+  [/^Liberation Sans Regular/, "Liberation Sans Regular (name-table version 1.07.4)"],
   [/^Noto Sans/, "Noto Sans 2.015"],
   [/^DejaVu Sans/, "DejaVu Sans 2.35"],
   [/^RDKit MinimalLib/, "RDKit MinimalLib WASM (vendored)"],

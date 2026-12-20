@@ -25,8 +25,9 @@ interface LabelPiece {
  * Where a node label's anchor symbol is drawn, relative to its `<t>` text position `p`, in points: the middle of the
  * symbol's advance across, and down the line the label renderer centres a run on (0.35 em above its baseline, as it
  * draws every run with `dy="0.35em"`), so a label opened with its offset at this point draws that symbol's glyphs
- * where the file draws them. Undefined when the label does not say (no text, or a `LabelJustification` other than
- * Left, Right or Center).
+ * where the file draws them. Undefined when the label does not say: no text, no `LabelJustification`, or one other
+ * than Left, Right or Center (Auto, Best, Above, Below, Full) on a label without exactly one element symbol to stand
+ * over the atom.
  *
  * A CDXML text position is the baseline point of the text's first line at its own `Justification` (the start for
  * Left, the default; the middle for Center; the end for Right), as captions read it. `LabelJustification` says
@@ -38,7 +39,11 @@ interface LabelPiece {
  * takes its first or last capitalised word instead, and one with no capitalised word its whole text. A file that
  * centres the element letter's ink on its atom (an "O" in 10 pt Arial has its text position 3.89 pt left of and
  * 3.58 pt below its atom) so opens with that letter's ink centred on the atom, whatever follows it (a charge sign,
- * hydrogens). The advances are layout-engine's text metrics (`measureTextRun`), the native Arial/Helvetica
+ * hydrogens). Any other stated justification (Auto, Best, Above, Below, Full) leaves the choice to the program that
+ * drew the file, which stands a label's one element symbol over its atom: it is read as Center is where the label
+ * has exactly that one symbol, so "O-" opens with its O on the atom whichever side of it the file or ChemDraft draws
+ * the sign. Before #655 b r13 such a label fell back to the centre of its `BoundingBox`, which a sign pulls half its
+ * width off the element. The advances are layout-engine's text metrics (`measureTextRun`), the native Arial/Helvetica
  * estimates it draws labels with.
  *
  * A label of several lines is read by its first line alone: the text position is that line's, and where later
@@ -49,7 +54,8 @@ export function cdxmlNodeLabelAnchorOffsetPt(
   runs: readonly CdxmlNodeLabelRun[]
 ): { x: number; y: number } | undefined {
   const justification = attributes.LabelJustification?.trim();
-  if (justification !== "Left" && justification !== "Right" && justification !== "Center") return undefined;
+  if (!justification) return undefined;
+  const read = justification === "Left" || justification === "Right" || justification === "Center";
   const pieces = firstLinePieces(runs);
   const text = pieces.map((piece) => piece.text).join("");
   if (text.length === 0) return undefined;
@@ -60,7 +66,9 @@ export function cdxmlNodeLabelAnchorOffsetPt(
   const symbols = words.filter((word) => word.element);
   const heavySymbols = symbols.filter((word) => text.slice(word.start, word.end) !== "H");
   const centreSymbol = heavySymbols.length === 1 ? heavySymbols[0] : heavySymbols.length === 0 && symbols.length === 1 ? symbols[0] : undefined;
-  const range = justification === "Center"
+  // A justification read no other way stands the label's one element symbol over the atom, or says nothing.
+  if (!read && !centreSymbol) return undefined;
+  const range = justification === "Center" || !read
     ? (centreSymbol ?? { start: 0, end: text.length })
     : words.length === 0
       ? { start: 0, end: text.length }

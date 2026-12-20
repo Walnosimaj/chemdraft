@@ -79,10 +79,25 @@ describe("cdxmlNodeLabelAnchorOffsetPt", () => {
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("\nO"))).toBeUndefined();
   });
 
-  it("says nothing for a justification it does not read that way, or an empty label", () => {
+  it("says nothing for a label stating no justification, or an empty label", () => {
     expect(cdxmlNodeLabelAnchorOffsetPt({}, formula("O"))).toBeUndefined();
-    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Auto" }, formula("O"))).toBeUndefined();
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula(""))).toBeUndefined();
+  });
+
+  it("reads any other stated justification as Center where the label has one element symbol, else says nothing", () => {
+    // #655 b r13: Auto, Best, Above, Below and Full leave the choice to the program that drew the file, which stands
+    // the label's one element symbol over its atom. Before, they said nothing, and the import fell back to the
+    // centre of the label's BoundingBox, which a charge sign pulls half its width off the element.
+    for (const justification of ["Auto", "Best", "Above", "Below", "Full"]) {
+      for (const text of ["O", "O-", "OH", "HO", "N+", "NH2", "Ag+"]) {
+        expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: justification }, formula(text)), `${justification} ${text}`)
+          .toEqual(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula(text)));
+      }
+      // Two element symbols other than hydrogen, or none: no one symbol to stand over the atom.
+      expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: justification }, formula("CN"))).toBeUndefined();
+      expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: justification }, formula("Me"))).toBeUndefined();
+    }
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Auto" }, formula("O-"))!.x).toBeCloseTo(advance.O * 5, 6);
   });
 });
 

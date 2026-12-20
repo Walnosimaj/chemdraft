@@ -1,7 +1,7 @@
-// #655 b, round 12: bonds end a margin before each glyph's own ink, a bond between two labels keeps both margins and
-// shrinks to a hair, and a charge sign is drawn at 0.75 of its label with its baseline 0.36 em above the label's.
-// Every molecule here is built in the test at ChemDraft's own geometry (14.4 pt bonds, 120-degree angles, the ACS
-// 1996 preset: 0.6 pt lines, 10 pt Arial labels, a 1.6 pt margin). 1 pt is 4/3 document units.
+// #655 b, rounds 12 and 13: bonds end a margin before each glyph's own ink, a bond between two labels keeps both
+// margins and shrinks to a hair, and a charge sign is drawn at 0.75 of its label, a "+" and a "-" each placed by its
+// own ink. Every molecule here is built in the test at ChemDraft's own geometry (14.4 pt bonds, 120-degree angles,
+// the ACS 1996 preset: 0.6 pt lines, 10 pt Arial labels, a 1.6 pt margin). 1 pt is 4/3 document units.
 
 import {
   Acs1996StylePreset,
@@ -13,7 +13,7 @@ import {
 } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import {
-  ATOM_LABEL_CHARGE_SIGN_RAISE_EM,
+  ATOM_LABEL_CHARGE_SIGN_INK_DROP_EM,
   ATOM_LABEL_CHARGE_SIGN_SCALE,
   atomLabelBondMinimumVisibleLength,
   atomLabelLayout,
@@ -25,6 +25,7 @@ import {
 } from "./index";
 import { elementFragments } from "./testing";
 import { bondEndLabelInkGaps, plannedBondStrokes } from "./chargeSignBondInk.fixture";
+import { sansSerifLabelFontInk } from "./labelGlyphInk.generated";
 
 const pt = 4 / 3;
 const acs = Acs1996StylePreset.drawing;
@@ -119,11 +120,12 @@ describe("(1) a bond ends its margin before the glyph's ink, not its advance box
 });
 
 describe("(2) a bond between two labels keeps both margins and shrinks its line to a hair at the least", () => {
-  it("keeps a positive hair of at most 0.2 pt, never the old two strokes or 15%", () => {
+  it("keeps a positive hair of at most 0.2 px (0.15 pt), never the old two strokes or 15%", () => {
     for (const length of [L, 12.7 * pt, 6 * pt]) {
-      const hair = atomLabelBondMinimumVisibleLength(length, acs) / pt;
+      const hair = atomLabelBondMinimumVisibleLength(length);
       expect(hair).toBeGreaterThan(0);
       expect(hair).toBeLessThanOrEqual(0.2);
+      expect(hair / pt).toBeCloseTo(0.15, 9);
     }
   });
 
@@ -230,7 +232,7 @@ describe("(2) a bond between two labels keeps both margins and shrinks its line 
     const object = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + 9.65 * pt, 200, { hydrogenCount: 0 })],
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);
     const [length] = strokeLengths(object, "b");
-    expect(length!).toBeCloseTo(atomLabelBondMinimumVisibleLength(9.65 * pt, acs) / pt, 6);
+    expect(length!).toBeCloseTo(atomLabelBondMinimumVisibleLength(9.65 * pt) / pt, 6);
     keepsBothMargins(object, "b");
     // Labels that overlap along the bond still leave a hair drawn.
     const crowded = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + 5 * pt, 200, { hydrogenCount: 0 })],
@@ -239,22 +241,33 @@ describe("(2) a bond between two labels keeps both margins and shrinks its line 
   });
 });
 
-describe("(4) a charge sign is 0.75 of its label, centred about 0.9 pt (+) or 1.8 pt (-) below its letter's top", () => {
-  // Arial's ink, read from the font on the authoring host (em above the baseline): a capital N reaches 0.716, an O
-  // 0.729; a "+" spans 0.116 to 0.589 (its middle 0.3525), a hyphen 0.215 to 0.303 (its middle 0.259).
-  const arial = { capitalTop: 0.716, oTop: 0.729, plusMiddle: 0.3525, hyphenMiddle: 0.259 };
+describe("(4) a charge sign is 0.75 of its label, its ink centred 0.93 pt (+) or 1.76 pt (-) below its letter's top", () => {
+  // The targets at a 10 pt label (#655 b r13), each sign's ink centre below its letter's ink top: these are fixed
+  // here, not read from the layout. Ink is Liberation Sans Regular's outline (`sansSerifLabelFontInk`, em above the
+  // baseline), the one font the label ink table is read from.
+  const targets = { plus: 0.93, minus: 1.76 };
+  const middle = (character: string) => (sansSerifLabelFontInk[character]![1] + sansSerifLabelFontInk[character]![3]) / 2;
+  const top = (character: string) => sansSerifLabelFontInk[character]![3];
 
-  /** The sign's ink middle below the letter's top, in pt, for a bare `label` at `fontPt` points. */
-  function signDrop(label: string, fontPt: number, letterTop: number, signMiddle: number): number {
+  /** The sign's ink middle below the letter's ink top, in pt, for a bare `label` at `fontPt` points. */
+  function signDrop(label: string, fontPt: number, letter: string, sign: string): number {
     const style = { ...acs, atomLabelFontSizePx: fontPt * pt };
     const layout = atomLabelLayout(label, style);
-    const sign = layout.runs.at(-1)!;
-    const signSize = atomLabelRunFontSize(sign, style)!;
+    const run = layout.runs.at(-1)!;
+    const signSize = atomLabelRunFontSize(run, style)!;
     // Every run is drawn with dy = 0.35 em of its own size: its baseline that far below its y.
     const labelBaseline = layout.runs[0]!.y + 0.35 * style.atomLabelFontSizePx;
-    const signBaseline = sign.y + 0.35 * signSize;
-    return ((signBaseline - signMiddle * signSize) - (labelBaseline - letterTop * style.atomLabelFontSizePx)) / pt;
+    const signBaseline = run.y + 0.35 * signSize;
+    return ((signBaseline - middle(sign) * signSize) - (labelBaseline - top(letter) * style.atomLabelFontSizePx)) / pt;
   }
+
+  it("reads the ink it places by from the table: a + stands far higher on its baseline than a - is thick", () => {
+    // Liberation Sans: N's top 0.688 em, O's 0.698; a "+" from 0.088 to 0.577 em, a hyphen from 0.227 to 0.305.
+    expect(top("N")).toBeCloseTo(0.688, 3);
+    expect(top("O")).toBeCloseTo(0.698, 3);
+    expect(middle("+")).toBeCloseTo(0.3325, 3);
+    expect(middle("-")).toBeCloseTo(0.2656, 3);
+  });
 
   it("draws the sign at 0.75 of the label, a mass number still at 0.88", () => {
     expect(ATOM_LABEL_CHARGE_SIGN_SCALE).toBe(0.75);
@@ -270,17 +283,20 @@ describe("(4) a charge sign is 0.75 of its label, centred about 0.9 pt (+) or 1.
     expect(atomLabelRunFontSize(isotope, acs)).toBeCloseTo(0.88 * acs.atomLabelFontSizePx, 9);
   });
 
-  it("raises its baseline 0.36 em above the label's: + about 0.93 pt below N's top, - about 1.75 pt below O's", () => {
-    expect(ATOM_LABEL_CHARGE_SIGN_RAISE_EM).toBe(0.36);
-    const plus = signDrop("N+", 10, arial.capitalTop, arial.plusMiddle);
-    const minus = signDrop("O-", 10, arial.oTop, arial.hyphenMiddle);
-    expect(plus).toBeGreaterThan(0.85);
-    expect(plus).toBeLessThan(1.0);
-    expect(minus).toBeGreaterThan(1.7);
-    expect(minus).toBeLessThan(1.85);
+  it("centres a + 0.93 pt below N's top and a - 1.76 pt below O's at 10 pt, each by its own ink", () => {
+    expect(ATOM_LABEL_CHARGE_SIGN_INK_DROP_EM).toEqual({ "+": 0.093, "-": 0.176 });
+    const plus = signDrop("N+", 10, "N", "+");
+    const minus = signDrop("O-", 10, "O", "-");
+    expect(Math.abs(plus - targets.plus)).toBeLessThanOrEqual(0.1);
+    expect(Math.abs(minus - targets.minus)).toBeLessThanOrEqual(0.1);
+    // A count rides on its sign's baseline; a minus sign (U+2212) is placed as a hyphen.
+    expect(Math.abs(signDrop("Fe2+", 10, "N", "+") - targets.plus)).toBeLessThanOrEqual(0.1);
+    expect(Math.abs(signDrop("S2-", 10, "O", "-") - targets.minus)).toBeLessThanOrEqual(0.1);
+    // Not one baseline for both: a "-" sits lower on its baseline than a "+" would put it.
+    expect(atomLabelLayout("O-", acs).runs.at(-1)!.y).toBeGreaterThan(atomLabelLayout("O+", acs).runs.at(-1)!.y);
     // Fractions of the font: twice the font, twice the drop.
-    expect(signDrop("N+", 20, arial.capitalTop, arial.plusMiddle)).toBeCloseTo(2 * plus, 9);
-    expect(signDrop("O-", 20, arial.oTop, arial.hyphenMiddle)).toBeCloseTo(2 * minus, 9);
+    expect(signDrop("N+", 20, "N", "+")).toBeCloseTo(2 * plus, 9);
+    expect(signDrop("O-", 20, "O", "-")).toBeCloseTo(2 * minus, 9);
   });
 
   it("still moves a sign off a bond through its place, its click box with it", () => {

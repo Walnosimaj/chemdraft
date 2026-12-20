@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
-// Nitrobenzene's O- sign moves off its N-O bond to the far side of the O (#655 b). A click on the sign as it is
-// now drawn still picks the oxide (#748's `chargeHitBounds`, read from the sign's run as placed), and a click on
-// the spot the sign would have had, now empty, does not. Both through the real Select tool on the canvas, in the
-// default style and after applying ACS 1996, on both platforms.
+// Nitrobenzene's O- sign moves off its N-O bond (#655 b): since r13 to its lowered place after the O, under the
+// bond on the same side, where it went to the far side of the O before. A click on the sign as it is now drawn
+// still picks the oxide (#748's `chargeHitBounds`, read from the sign's run as placed). The spot the sign would have
+// had lies straight above it, inside that click box (1.04 em of the sign tall, as every sign's is), so a click there
+// picks the oxide too, and the click box is not the old place's. All through the real Select tool on the canvas, in
+// the default style and after applying ACS 1996, on both platforms.
 
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -196,15 +198,21 @@ describe.each(["macos", "windows"] as const)("nitrobenzene's moved O- sign is cl
     const probe = grid(moved).filter(point => inside(pageHitBox, point))
       .sort((a, b) => nearestAtomDistance(b) - nearestAtomDistance(a))[0]!;
     expect(inside(moved, probe)).toBe(true);
-    const oldProbe = grid(old).filter(point => !inside(moved, point, 1) && !inside(pageHitBox, point, 1))
+    // The sign moved straight down, on the bond's side: its old ink lies above its ink now, and inside its click box.
+    expect(sign.textAnchor).toBe(unmovedSign.textAnchor);
+    expect(sign.x).toBeCloseTo(unmovedSign.x, 9);
+    expect(moved.y).toBeGreaterThan(old.y + old.height);
+    const oldProbe = grid(old).filter(point => !inside(moved, point, 1))
       .sort((a, b) => nearestAtomDistance(b) - nearestAtomDistance(a))[0]!;
     // Both points lie outside every atom's own hit circle, so only the sign's box can pick the oxide.
     expect(nearestAtomDistance(probe)).toBeGreaterThan(nativeAtomHitRadiusPx);
     expect(nearestAtomDistance(oldProbe)).toBeGreaterThan(nativeAtomHitRadiusPx);
-    // The old spot is clear of the sign where it is now drawn, and of its click box.
     expect(inside(pageHitBox, probe)).toBe(true);
-    expect(inside(pageHitBox, oldProbe, 1)).toBe(false);
-    expect(inside(moved, oldProbe, 1)).toBe(false);
+    expect(inside(pageHitBox, oldProbe)).toBe(true);
+    // The click box is the sign's as it is drawn now, not its old place's: it reaches as far below the moved
+    // sign's run as above it.
+    const unmovedHit = unmoved.chargeHitBounds!;
+    expect(hitBox.y - unmovedHit.y).toBeCloseTo(sign.y - unmovedSign.y, 9);
 
     // The editor-only target the canvas draws over the oxide's sign covers the sign as drawn.
     const target = wrapper().querySelector(`rect.native-atom-hit-target[data-atom-id="${oxide.id}"]`);
@@ -214,17 +222,18 @@ describe.each(["macos", "windows"] as const)("nitrobenzene's moved O- sign is cl
       width: Number(target!.getAttribute("width")), height: Number(target!.getAttribute("height"))
     };
     expect(inside(targetBox, probe)).toBe(true);
-    expect(inside(targetBox, oldProbe)).toBe(false);
+    expect(targetBox.y).toBeCloseTo(pageHitBox.y, 3);
+    expect(targetBox.height).toBeCloseTo(pageHitBox.height, 3);
 
     // A click on the moved sign selects the oxide that carries the charge.
     await clearSelection();
     await click(probe);
     expect(snapshot().selectedNativeMoleculePart).toEqual({ objectId: molecule().id, kind: "atom", atomId: oxide.id });
 
-    // A click on the sign's old, now empty, spot does not.
+    // A click on the sign's old spot, just above it and inside its click box, picks the oxide too.
     await clearSelection();
     await click(oldProbe);
-    expect(snapshot().selectedNativeMoleculePart).not.toEqual({ objectId: molecule().id, kind: "atom", atomId: oxide.id });
+    expect(snapshot().selectedNativeMoleculePart).toEqual({ objectId: molecule().id, kind: "atom", atomId: oxide.id });
 
     // The oxide's own circle still picks it, as before.
     await clearSelection();

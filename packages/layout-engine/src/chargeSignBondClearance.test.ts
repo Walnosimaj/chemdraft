@@ -5,7 +5,14 @@
 // molecules here are built from those files' atom and label coordinates (points, at the import's 4/3 scale),
 // not read from them; the measurements are plain geometry (`chargeSignBondInk.fixture`).
 
-import { DefaultNativeDrawingStyle, type MoleculeAtom, type MoleculeBond, type MoleculeObject } from "@chemdraft/chem-core";
+import {
+  Acs1996StylePreset,
+  DefaultNativeDrawingStyle,
+  stylePresetToObjectStyle,
+  type MoleculeAtom,
+  type MoleculeBond,
+  type MoleculeObject
+} from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import {
   atomLabelBondGapPx,
@@ -180,7 +187,7 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
       const bond = object.bonds.find((candidate) => candidate.id === bondId)!;
       const from = atomById.get(bond.fromAtomId)!;
       const to = atomById.get(bond.toAtomId)!;
-      const minimum = atomLabelBondMinimumVisibleLength(Math.hypot(to.x - from.x, to.y - from.y), style);
+      const minimum = atomLabelBondMinimumVisibleLength(Math.hypot(to.x - from.x, to.y - from.y));
       const lines = strokes.filter((stroke) => stroke.bondId === bondId);
       const shortest = Math.min(...lines.map((line) => Math.hypot(line.x2 - line.x1, line.y2 - line.y1)));
       if (shortest > minimum + 1e-6) {
@@ -214,7 +221,7 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     const [line] = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "bond_9");
     const room = bondLineRoomBetweenLabels(object, line!);
     const style = planMoleculeAtomLabels(object)[0]!.drawingStyle;
-    const minimum = atomLabelBondMinimumVisibleLength(17, style);
+    const minimum = atomLabelBondMinimumVisibleLength(17);
     expect(minimum).toBe(0.2);
     expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + minimum);
     expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(minimum, 6);
@@ -242,6 +249,9 @@ describe("where a sign goes when a bond blocks its places", () => {
       { x: 0.5, y: Math.sqrt(3) / 2, halfWidth: 1 + 4.8 }
     ];
     const sign = signOf(bonds);
+    // Before N. Since #655 b r13 a sign blocked raised after its symbol tries the lowered place after it before
+    // either place before it; here that is blocked too (the wide lower-right band runs through it), so the sign
+    // still crosses to the raised place before N, as it did.
     expect(sign.textAnchor).toBe("end");
     expect(sign.x).toBeCloseTo(-ordinary.x, 6);
     // Raised further than the ordinary sign. Since #655 b round 12 the sign sits lower (its baseline 0.36 em above
@@ -249,6 +259,40 @@ describe("where a sign goes when a bond blocks its places", () => {
     expect(sign.y).toBeLessThan(ordinary.y);
     expect(ordinary.y - sign.y).toBeGreaterThan(0.2 * style.atomLabelFontSizePx);
     expect(ordinary.y - sign.y).toBeLessThanOrEqual(0.4 * style.atomLabelFontSizePx + 1e-9);
+  });
+
+  it("tries the lowered place on the bond's side before crossing over: an O- whose bond leaves up-right keeps its sign after it", () => {
+    // #655 b r13: the places were raised after, raised before, then the lowered two, so a bond leaving up and to
+    // the right at 25 to 50 degrees sent the "-" over to the left of the O. Now the lowered place after the O, under
+    // the bond, comes before either place on the other side.
+    const acs = Acs1996StylePreset.drawing;
+    const places = [20, 30, 40, 50].map((degrees) => {
+      const radians = (degrees * Math.PI) / 180;
+      const object: MoleculeObject = {
+        id: "m", type: "molecule", x: 0, y: 0, width: 400, height: 400, rotation: 0,
+        structureFormat: "smiles", structure: "", superatoms: [], rGroups: [], style: stylePresetToObjectStyle(Acs1996StylePreset),
+        atoms: [
+          { id: "o", element: "O", x: 200, y: 200, formalCharge: -1, hydrogenCount: 0 },
+          { id: "c", element: "C", x: 200 + acs.bondLengthPx * Math.cos(radians), y: 200 - acs.bondLengthPx * Math.sin(radians), formalCharge: 0 }
+        ],
+        bonds: [{ id: "b", fromAtomId: "o", toAtomId: "c", order: "single" }]
+      };
+      const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "o")!;
+      expect(plan.label).toBe("O-");
+      const sign = plan.layout.runs.at(-1)!;
+      // After the O, on the bond's side, at every angle.
+      expect(sign.textAnchor, `${degrees} degrees`).toBe("start");
+      expect(sign.x, `${degrees} degrees`).toBeGreaterThan(0);
+      return { degrees, lowered: sign.y > 0 };
+    });
+    // The bond blocks the raised place at 30 degrees, where the sign goes under it rather than across.
+    expect(places.find((place) => place.degrees === 30)!.lowered).toBe(true);
+    // The same with the bare directions, at the default style.
+    for (const degrees of [20, 30, 40, 50]) {
+      const radians = (degrees * Math.PI) / 180;
+      const sign = atomLabelLayout("O-", style, undefined, [{ x: Math.cos(radians), y: -Math.sin(radians), halfWidth: 1 }]).runs.at(-1)!;
+      expect(sign.textAnchor, `${degrees} degrees, default style`).toBe("start");
+    }
   });
 
   it("reads each bond from where it leaves: a label drawn off its atom does not take the bonds with it", () => {

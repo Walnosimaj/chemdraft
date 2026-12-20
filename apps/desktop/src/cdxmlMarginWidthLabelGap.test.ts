@@ -110,7 +110,7 @@ describe("an imported MarginWidth is the gap between bond ends and label letters
     const strokes = plannedBondStrokes(molecule);
     for (const { end, bondId, gap } of gaps.filter((candidate) => candidate.betweenLabels)) {
       expect(gap, end).toBeGreaterThanOrEqual(0);
-      const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt, planMoleculeAtomLabels(molecule)[0]!.drawingStyle);
+      const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt);
       for (const stroke of strokes.filter((candidate) => candidate.bondId === bondId)) {
         expect(Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1), end).toBeGreaterThanOrEqual(minimum - 1e-6);
       }
@@ -159,7 +159,7 @@ describe("a CDXML label placed by its text position and LabelJustification opens
     // where the letters leave less than that hair.
     const molecule = moleculeOf(opened(cdxml(rotatedAtoms, nitroBonds)));
     const strokes = plannedBondStrokes(molecule);
-    const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt, planMoleculeAtomLabels(molecule)[0]!.drawingStyle);
+    const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt);
     for (const { end, bondId, gap } of gapsPt(molecule)) {
       if (gap >= 0) continue;
       expect(gap, end).toBeGreaterThan(-0.25);

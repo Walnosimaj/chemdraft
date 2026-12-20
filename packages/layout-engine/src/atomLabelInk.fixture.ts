@@ -1,4 +1,6 @@
-// Test-only reference ink, independent of production layout metrics and host fonts.
+// Test-only reference ink: Adobe's Core14 AFM boxes, read from no host font. Not independent of production: the
+// label glyph ink table (`labelGlyphInk.generated.ts`, by `scripts/generate-label-glyph-ink.mjs`) merges these same
+// Helvetica boxes with Liberation Sans's outlines, so a test checking that table against them checks the merge.
 // Adobe core-14 AFM entries: char:advance,llx,lly,urx,ury in 1/1000 em.
 import type { AtomLabelPlan } from "./index";
 
@@ -96,6 +98,14 @@ const AFM = Object.fromEntries(Object.entries(AFM_SOURCE).map(([font, lines]) =>
   }))])) as Record<keyof typeof AFM_SOURCE, Map<string, Glyph>>;
 
 export type AtomLabelReferenceFont = keyof typeof AFM_SOURCE;
+
+/** A character's AFM glyph box in `font`, in 1/1000 em from its pen position and baseline (y up); undefined where
+ * the transcription has none. */
+export function atomLabelReferenceGlyphBox(font: AtomLabelReferenceFont, character: string):
+  { llx: number; lly: number; urx: number; ury: number } | undefined {
+  const glyph = AFM[font].get(character);
+  return glyph && { llx: glyph.llx, lly: glyph.lly, urx: glyph.urx, ury: glyph.ury };
+}
 
 /** The union of the ink every run draws, in the label's own coordinates (y down), from the AFM boxes. */
 export function atomLabelReferenceInk(plan: AtomLabelPlan, font: AtomLabelReferenceFont, shear = 0): { left: number; right: number; top: number; bottom: number } {
