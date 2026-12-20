@@ -7171,8 +7171,14 @@ export function bondLineSegments(
     return lines({ from: 0, to: 0 });
   }
   // Each end is clipped against the label's ink across the whole band its lines draw: every line of a
-  // double or triple bond and a bold, wedge or wavy band at its width, so they all end on one plane.
-  const clearance = labelEndpointClearance(
+  // double or triple bond and a bold, wedge or wavy band at its width, so they all end on one plane (unless that
+  // plane leaves the bond short of its floor, below).
+  const bands = bondLineEndBands(lines({ from: 0, to: 0 }), fromAtom, toAtom, object, bond, drawingStyle, length);
+  const explicitClearance = {
+    from: atomLabelSetBondClearancePx(object, fromAtom.id),
+    to: atomLabelSetBondClearancePx(object, toAtom.id)
+  };
+  const clearanceFor = (ends: { from: BondLineBand; to: BondLineBand }) => labelEndpointClearance(
     fromAtom,
     toAtom,
     fromLabel,
@@ -7184,15 +7190,37 @@ export function bondLineSegments(
     toLabelStyle,
     fromLabelLayout,
     toLabelLayout,
-    {
-      bands: bondLineEndBands(lines({ from: 0, to: 0 }), fromAtom, toAtom, object, bond, drawingStyle, length),
-      explicitClearance: {
-        from: atomLabelSetBondClearancePx(object, fromAtom.id),
-        to: atomLabelSetBondClearancePx(object, toAtom.id)
-      }
-    }
+    { bands: ends, explicitClearance }
   );
-  return lines(clearance);
+  const clearance = clearanceFor(bands);
+  const drawn = lines(clearance);
+  // Where that one plane leaves the bond short of its floor, a double or triple bond's lines end each at its own
+  // place instead (#655 b r19), each clear of its own nearest ink only: a line the letters crowd draws what they leave,
+  // and the others keep the floor (or their whole margins) rather than stop where it does. Through r18 a glyph near
+  // one line of methyl azide's N=N held both short (at ACS 1996, one line 4.87 pt with 1.6 pt free at either end).
+  const fromLines = bands.from.lines;
+  const toLines = bands.to.lines;
+  if (!fromLines || !toLines || fromLines.length !== drawn.length || toLines.length !== drawn.length
+    || clearance.from + clearance.to <= length - atomLabelBondMinimumDrawnLength(length) + 1e-9) {
+    return drawn;
+  }
+  return drawn.map((line, index) => {
+    const own = clearanceFor({
+      from: { low: fromLines[index]!.low, high: fromLines[index]!.high, capPx: bands.from.capPx },
+      to: { low: toLines[index]!.low, high: toLines[index]!.high, capPx: bands.to.capPx }
+    });
+    // Its own ink lies within the band's, so it only ever ends nearer its atoms than the shared plane.
+    const fromShift = Math.max(0, clearance.from - own.from);
+    const toShift = Math.max(0, clearance.to - own.to);
+    if (fromShift === 0 && toShift === 0) return line;
+    return {
+      ...line,
+      x1: line.x1 - unit.x * fromShift,
+      y1: line.y1 - unit.y * fromShift,
+      x2: line.x2 + unit.x * toShift,
+      y2: line.y2 + unit.y * toShift
+    };
+  });
 }
 
 /**
@@ -7590,13 +7618,16 @@ export function labelEndpointClearance(
   if (least.from + least.to <= budget) {
     return least;
   }
-  const ink = from.ink + to.ink;
+  // Just clear of the ink: each line of a double or triple bond of its own nearest ink (`atomLabelBondEndClearance`).
+  const fromInk = from.at(0);
+  const toInk = to.at(0);
+  const ink = fromInk + toInk;
   if (ink <= budget) {
-    const share = (budget - ink) / (least.from - from.ink + least.to - to.ink);
-    return { from: from.ink + (least.from - from.ink) * share, to: to.ink + (least.to - to.ink) * share };
+    const share = (budget - ink) / (least.from - fromInk + least.to - toInk);
+    return { from: fromInk + (least.from - fromInk) * share, to: toInk + (least.to - toInk) * share };
   }
   const scale = budget / ink;
-  return { from: from.ink * scale, to: to.ink * scale };
+  return { from: fromInk * scale, to: toInk * scale };
 }
 
 /**
@@ -7753,14 +7784,15 @@ function bondLineInkOffsets(
 }
 
 /**
- * How far along `direction` one end of a bond stops short of its atom for `label`: `ink`, just clear of
+ * How far along `direction` one end of a bond stops short of its atom for `label`: `at(0)`, just clear of
  * the label's drawn ink (every glyph run, charge and isotope included: `atomLabelRunInkBoxes`) that
- * `band` runs into, and `full`, a further `marginPx` clear of every glyph the band comes within `marginPx` of. So a
- * bond passing beside a letter it does not run into (one leaving "Ca" at 45 degrees, past the top of the "a") keeps
- * the margin from it too (#655 b r15), and a sign kept raised after its symbol over the atom's own bond leaving up
- * and to the right (`elementChargeRunClearOfBonds`) keeps the margin from the line; a glyph farther than the margin
- * from the band, such as a sign moved clear of the bond, shortens nothing. Each includes the cap's reach. Zero where
- * the band comes within the margin of no ink.
+ * `band` runs into (each line of a double or triple bond clear of its own nearest ink), and `full`, a further
+ * `marginPx` clear of every glyph the band comes within `marginPx` of. So a bond passing beside a letter it does not
+ * run into (one leaving "Ca" at 45 degrees, past the top of the "a") keeps the margin from it too (#655 b r15), and
+ * a sign kept raised after its symbol over the atom's own bond leaving up and to the right
+ * (`elementChargeRunClearOfBonds`) keeps the margin from the line; a glyph farther than the margin from the band, such
+ * as a sign moved clear of the bond, shortens nothing. Each includes the cap's reach. Zero where the band comes within
+ * the margin of no ink.
  */
 function atomLabelBondEndClearance(
   atom: MoleculeAtom,
@@ -7770,9 +7802,9 @@ function atomLabelBondEndClearance(
   layout: AtomLabelLayout | undefined,
   band: BondLineBand,
   marginPx: number
-): { ink: number; full: number; at: (marginPx: number) => number } {
+): { full: number; at: (marginPx: number) => number } {
   if (!label) {
-    return { ink: 0, full: 0, at: () => 0 };
+    return { full: 0, at: () => 0 };
   }
 
   let ink = 0;
@@ -7794,8 +7826,11 @@ function atomLabelBondEndClearance(
   // drawn as several lines then keeps that margin from each line's own ink, and the letters only out of the band
   // between them (#655 b r18): read as one band, a glyph bulging toward the space between a double bond's lines held
   // both lines short of the floor (nitrobenzene's N=O at 5.53 pt of its 5.76 pt floor, each line 0.4 pt from the ink).
+  // Each line is held only by its own nearest ink (#655 b r19): r18 still kept the whole band clear of the ink, so a
+  // glyph corner between methyl azide's N=N lines held both short of the floor at ACS 1996 (7.12 pt of 7.68 pt at 75
+  // degrees). A line's reach at any margin is at least its reach into the ink, so it never runs into a letter.
   const at = (margin: number) => {
-    if (margin >= marginPx) return Math.max(inkClearance, cap(full));
+    if (margin >= marginPx && margin > 0) return Math.max(inkClearance, cap(full));
     let reach = 0;
     for (const shape of reached) {
       if (!band.lines) {
@@ -7804,9 +7839,9 @@ function atomLabelBondEndClearance(
       }
       for (const line of band.lines) reach = Math.max(reach, bandReachIntoClipShape(shape, direction, line.low, line.high, margin));
     }
-    return Math.max(inkClearance, cap(reach));
+    return band.lines ? cap(reach) : Math.max(inkClearance, cap(reach));
   };
-  return { ink: inkClearance, full: Math.max(inkClearance, cap(full)), at };
+  return { full: Math.max(inkClearance, cap(full)), at };
 }
 
 /**
@@ -11972,7 +12007,9 @@ function joinBoldBondNeighbors(object: MoleculeObject, groups: readonly PageMole
  * Unlike dashed coordination bonds or hashed wedges, it cannot be mistaken for a known order.
  * Zero-length round-capped dashes are shared SVG/PDF geometry, independent of optional indicators.
  * A dashed line's pattern is fitted to the whole drawn line `line` (`nativeDashedBondFit`); where a crossing gap
- * splits it, `piece` is the part this element draws, which continues the pattern from where it starts along `line`. */
+ * splits it, `piece` is the part this element draws, which continues the pattern from where it starts along `line`:
+ * its dasharray lists that piece's own dashes and gaps from its start (`nativeDashedPieceDasharray`), never a
+ * `stroke-dashoffset`, which the PDF writer (svg2pdf.js 2.7.0) reads as a whole number (#655 b r19). */
 function nativeBondStrokePattern(
   bond: CoreMoleculeBond,
   drawingStyle: NativeDrawingStyle,
@@ -11988,13 +12025,37 @@ function nativeBondStrokePattern(
   const dashed = nativeBondDisplayStyle(bond) === "dashed";
   if (!dashed) return { "stroke-linecap": drawingStyle.bondLineCap, "stroke-dasharray": undefined };
   const length = line ? Math.hypot(line.x2 - line.x1, line.y2 - line.y1) : undefined;
-  const offset = line && piece ? Math.hypot(piece.x1 - line.x1, piece.y1 - line.y1) : 0;
   const { dash, gap } = length === undefined ? nativeDashedBondPattern(drawingStyle) : nativeDashedBondFit(length, drawingStyle);
+  const pattern = line && piece
+    ? nativeDashedPieceDasharray(dash, gap, Math.hypot(piece.x1 - line.x1, piece.y1 - line.y1),
+      Math.hypot(piece.x2 - piece.x1, piece.y2 - piece.y1))
+    : [dash, gap];
   return {
     "stroke-linecap": "butt",
-    "stroke-dasharray": `${formatNumber(dash)} ${formatNumber(gap)}`,
-    ...(offset > 1e-9 ? { "stroke-dashoffset": formatNumber(offset) } : {})
+    "stroke-dasharray": pattern.map(formatNumber).join(" ")
   };
+}
+
+/**
+ * The dasharray of one piece of a dashed line (`nativeBondStrokePattern`) that starts `offset` along the whole line its
+ * `dash` and `gap` were fitted to, and runs `pieceLength`: the plain `[dash, gap]` where the piece starts the pattern,
+ * otherwise the pattern rotated to the piece's start (the rest of the dash it starts in, or a zero-length dash and the
+ * rest of the gap) and then written out whole dash and gap at a time until it covers the piece, so no renderer has to
+ * repeat it or shift it by a dashoffset, and every dash lies where the uncut line draws it. Even in length, so SVG
+ * and PDF read it alike.
+ */
+function nativeDashedPieceDasharray(dash: number, gap: number, offset: number, pieceLength: number): number[] {
+  const period = dash + gap;
+  if (!(period > 0) || !(offset > 1e-9)) return [dash, gap];
+  const phase = offset % period;
+  if (phase < 1e-9 || period - phase < 1e-9) return [dash, gap];
+  const pattern = phase < dash ? [dash - phase, gap] : [0, period - phase];
+  let covered = pattern[0]! + pattern[1]!;
+  while (covered < pieceLength) {
+    pattern.push(dash, gap);
+    covered += period;
+  }
+  return pattern;
 }
 
 /**

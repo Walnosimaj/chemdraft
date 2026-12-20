@@ -7,7 +7,9 @@
 // (1) Every line of a bond that ends at a label keeps its floor, 3 pt or 40% of the bond, whichever is more
 // (`atomLabelBondMinimumDrawnLength`; 30% in r17); the margins give way first, never closer than half a line width
 // to the letters' ink. Only where the labels' own ink leaves less than the floor with half a line width at both
-// ends does a line draw what is left, its gaps at that least at both ends.
+// ends does a line draw what is left, its gaps at that least at both ends; each line of a double or triple bond by its
+// own nearest ink, never its neighbour's (r19), checked at every turn in 5-degree steps for methyl azide, nitrobenzene
+// and methanesulfonate.
 // (2) A dashed (dative) bond shows at least three whole dashes, its pattern fitted to its drawn length (dash and gap
 // shrunk together, in their ratio) rather than cut at its end (r18).
 // (3) A charge sign lies outside every bond corridor at its atom, to an unlabelled carbon as to a label (r18: through
@@ -84,14 +86,17 @@ function exported(object: MoleculeObject) {
   const dashes = [...svg.matchAll(/<line\b([^>]*\bdata-bond-id="[^"]*"[^>]*)\/?>/g)].flatMap(([, attributes]) => {
     const pattern = attribute(attributes!, "stroke-dasharray");
     if (!pattern || pattern === "none") return [];
-    const [dash, gap] = pattern.split(/[\s,]+/).map(Number);
+    const entries = pattern.split(/[\s,]+/).map(Number);
     const line = {
       bondId: attribute(attributes!, "data-bond-id")!,
       x1: Number(attribute(attributes!, "x1")), y1: Number(attribute(attributes!, "y1")),
       x2: Number(attribute(attributes!, "x2")), y2: Number(attribute(attributes!, "y2")),
       width: Number(attribute(attributes!, "stroke-width"))
     };
-    return [{ line, dash: dash!, gap: gap!, offset: Number(attribute(attributes!, "stroke-dashoffset") ?? 0) }];
+    // The dash and gap of the pattern: a line split by a crossing writes its own dashes from its start, then these.
+    const [dash, gap] = entries.length > 2 ? entries.slice(2, 4) : entries;
+    expect(attribute(attributes!, "stroke-dashoffset"), "no dashoffset (#655 b r19)").toBeUndefined();
+    return [{ line, dash: dash!, gap: gap!, pattern: entries }];
   });
   return { svg, labels: exportedLabels(svg), lines: exportedLines(svg), junctions, dashes };
 }
@@ -167,17 +172,22 @@ const labelGap = (line: ExportedLine, label: ExportedLabel) => Math.min(...glyph
 const inkGap = (a: PageGlyphInk, b: PageGlyphInk) =>
   Math.hypot(Math.max(0, a.left - b.right, b.left - a.right), Math.max(0, a.top - b.bottom, b.top - a.bottom));
 
-/** The whole dashes a dashed line draws, and whether a cut one follows them (SVG restarts the pattern per element). */
-function dashCount({ line, dash, gap, offset }: { line: ExportedLine; dash: number; gap: number; offset: number }) {
+/** The whole dashes a dashed line draws, and whether a cut one is among them: its dasharray from the line's start,
+ * repeated, as SVG and PDF draw it with no dashoffset (each piece of a line a crossing splits lists its own dashes from
+ * its start, #655 b r19). A dash is whole where it is the pattern's full `dash` and ends on the line. */
+function dashCount({ line, dash, pattern }: { line: ExportedLine; dash: number; pattern: readonly number[] }) {
   const length = lengthOf(line);
+  const cycle = pattern.length % 2 ? [...pattern, ...pattern] : pattern;
   let whole = 0;
   let cut = false;
-  for (let start = -offset; start < length - 1e-6; start += dash + gap) {
-    const from = Math.max(0, start);
-    const to = start + dash;
-    if (to <= 1e-6) continue;
-    if (from <= start + 1e-9 && to <= length + 1e-3) whole++;
-    else cut = true;
+  let start = 0;
+  for (let index = 0; start < length - 1e-6; index = (index + 1) % cycle.length) {
+    const to = start + cycle[index]!;
+    if (index % 2 === 0 && to > start) {
+      if (Math.abs(to - start - dash) <= 1e-3 && to <= length + 1e-3) whole++;
+      else cut = true;
+    }
+    start = to;
   }
   return { whole, cut, length };
 }
@@ -215,9 +225,10 @@ function measureLabelBonds(object: MoleculeObject) {
 }
 
 /**
- * Asserts, on every bond with a labelled end: each line keeps the floor, or, where the labels' ink leaves less (each
- * labelled end's nearest line at the least gap, half a line width), is no longer than it; every gap at least half a
- * line width; every dashed line at least three whole dashes and no cut one. Returns the measurements.
+ * Asserts, on every bond with a labelled end: each line keeps the floor, or, where the labels' ink leaves it less (the
+ * line itself at the least gap, half a line width, from the ink at every labelled end), is no longer than it; every
+ * gap at least half a line width; every dashed line at least three whole dashes and no cut one. Returns the
+ * measurements.
  */
 function expectFloorAndGaps(name: string, object: MoleculeObject) {
   const measured = measureLabelBonds(object);
@@ -226,12 +237,14 @@ function expectFloorAndGaps(name: string, object: MoleculeObject) {
     // A wedge or hashed wedge is a polygon or hashes, measured on its own.
     if (display?.bondStyle === "wedge" || display?.bondStyle === "hashed") continue;
     expect(drawn.length, `${name} ${id}`).toBe(order === "double" ? 2 : order === "triple" ? 3 : 1);
-    const least = (atomId: string) => Math.min(...lines.flatMap((line) => line.gaps.filter((gap) => gap.atomId === atomId).map((gap) => gap.gap)));
     const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
-    const crowded = lines[0]!.gaps.length > 0 && lines[0]!.gaps.every(({ atomId }) => least(atomId) <= halfWidth + 0.01);
     for (const line of lines) {
-      if (crowded) expect(line.length, `${name} ${id}: crowded, so short of its floor`).toBeLessThanOrEqual(floor + slack);
-      else expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - slack);
+      // Each line on its own (#655 b r19): only a line its own nearest ink holds at the least gap at every labelled
+      // end may fall short; its neighbour's ink never holds it. And a line at the least gaps gave them up only for
+      // its floor, so is no longer than it.
+      const crowded = (tolerance: number) => line.gaps.length > 0 && line.gaps.every(({ gap }) => gap <= halfWidth + tolerance);
+      if (!crowded(0.01)) expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - slack);
+      if (crowded(slack)) expect(line.length, `${name} ${id}: crowded, so short of its floor`).toBeLessThanOrEqual(floor + slack);
       for (const { atomId, gap } of line.gaps) {
         expect(gap, `${name} ${id} at ${atomId}: gap to the label's ink`).toBeGreaterThanOrEqual(halfWidth - slack);
       }
@@ -288,6 +301,9 @@ function expectSignOffBonds(name: string, object: MoleculeObject, atomId: string
   return nearest;
 }
 
+/** Every turn in 5-degree steps, 0 to 355 (#655 b r19: r18 checked a handful, and methyl azide fell short between them). */
+const fiveDegreeTurns = Array.from({ length: 72 }, (_, step) => step * 5);
+
 describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, and a dashed one three whole dashes, in the exported SVG", () => {
   it("states the floor", () => {
     expect(atomLabelBondMinimumDrawnLength(ChemDraftSyntheticStylePreset.drawing.bondLengthPx)).toBeCloseTo(0.4 * 22, 9);
@@ -298,7 +314,7 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, 
   });
 
   describe.each(presets)("at the %s preset", (presetName, preset) => {
-    it.each([0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330])(
+    it.each(fiveDegreeTurns)(
       "nitrobenzene, the nitro group at %d degrees: both N=O lines and the N-O- at least the floor where the ink leaves room",
       (degrees) => {
         const name = `${presetName} nitrobenzene ${degrees}`;
@@ -307,7 +323,7 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, 
       }
     );
 
-    it.each([0, 30, 45, 90])("methanesulfonate turned %d degrees: every S=O line and the S-O- at least the floor", (degrees) => {
+    it.each(fiveDegreeTurns)("methanesulfonate turned %d degrees: every S=O line and the S-O- at least the floor", (degrees) => {
       expectFloorAndGaps(`${presetName} sulfonate ${degrees}`, sulfonate(preset, degrees));
     });
 
@@ -321,7 +337,7 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, 
       }
     );
 
-    it.each([0, 30, 60, 90])("methyl azide turned %d degrees: both N=N bonds at least the floor, the signs off their bonds", (degrees) => {
+    it.each(fiveDegreeTurns)("methyl azide turned %d degrees: both N=N bonds at least the floor, the signs off their bonds", (degrees) => {
       const name = `${presetName} azide ${degrees}`;
       const object = azide(preset, degrees);
       expectFloorAndGaps(name, object);
@@ -540,36 +556,49 @@ const inJoin = (point: Point, pieces: readonly (readonly Point[])[], tolerance =
   pieces.some((piece) => convexDistance(point, piece) <= tolerance);
 
 /**
- * Asserts a junction path at `centre`: no ink more than `limit` units outside the lines' clean outline, every miter
- * filled, every bevel left unmitered, and the atom covered, and every line's corners at it (the seams) covered by the
- * join or inside another line's ink, where no seam can show.
+ * What is wrong with a junction path at `centre`, as the names of the checks it fails (none for a clean join): no ink
+ * more than `limit` units outside the lines' clean outline, every miter filled, every bevel left unmitered, and the
+ * atom covered, and every line's corners at it (the seams) covered by the join or inside another line's ink, where no
+ * seam can show. Also the farthest its ink lies outside the outline.
  */
-function expectCleanJoin(name: string, centre: Point, pieces: readonly (readonly Point[])[], meeting: readonly ExportedLine[], limit = 0.05) {
+function cleanJoinFaults(centre: Point, pieces: readonly (readonly Point[])[], meeting: readonly ExportedLine[], limit = 0.05) {
   const outline = cleanJoinOutline(centre, meeting);
+  const faults: string[] = [];
   let worst = 0;
   for (const piece of pieces) {
     for (const point of samplePolygon(piece)) {
       worst = Math.max(worst, Math.min(...outline.pieces.map((part) => convexDistance(point, part))));
     }
   }
-  expect(worst, `${name}: ink outside the clean outline`).toBeLessThanOrEqual(limit);
-  for (const miter of outline.miters) expect(inJoin(miter, pieces), `${name}: miter filled`).toBe(true);
+  if (worst > limit) faults.push("ink outside the clean outline");
+  if (!outline.miters.every((miter) => inJoin(miter, pieces))) faults.push("miter filled");
   for (const { first, second } of outline.bevels) {
-    expect(inJoin(first, pieces) && inJoin(second, pieces), `${name}: bevel corners`).toBe(true);
+    if (!(inJoin(first, pieces) && inJoin(second, pieces))) faults.push("bevel corners");
     // Nothing past the bevel's chord on the outer side.
     const chord = { x: second.x - first.x, y: second.y - first.y };
     const outward = { x: chord.y, y: -chord.x };
     const toCentre = (centre.x - first.x) * outward.x + (centre.y - first.y) * outward.y;
     const beyond = Math.max(...pieces.flat().map((point) => ((point.x - first.x) * outward.x + (point.y - first.y) * outward.y) * -Math.sign(toCentre)));
-    expect(beyond / Math.hypot(chord.x, chord.y), `${name}: past the bevel`).toBeLessThanOrEqual(1e-3);
+    if (beyond / Math.hypot(chord.x, chord.y) > 1e-3) faults.push("past the bevel");
   }
-  expect(inJoin(centre, pieces), `${name}: the atom`).toBe(true);
+  if (!inJoin(centre, pieces)) faults.push("the atom");
   for (const { line, point } of outline.seams) {
     const inOtherLine = meeting.some((other) => other !== line && convexDistance(point, lineRectangle(other)) === 0);
-    expect(inJoin(point, pieces) || inOtherLine, `${name}: a line's corner at the atom`).toBe(true);
+    if (!(inJoin(point, pieces) || inOtherLine)) faults.push("a line's corner at the atom");
   }
+  return { faults: [...new Set(faults)], worst };
+}
+
+/** Asserts a junction path at `centre` is clean (`cleanJoinFaults`); returns the farthest its ink lies outside. */
+function expectCleanJoin(name: string, centre: Point, pieces: readonly (readonly Point[])[], meeting: readonly ExportedLine[], limit = 0.05) {
+  const { faults, worst } = cleanJoinFaults(centre, pieces, meeting, limit);
+  expect(faults, `${name}: worst ${worst.toFixed(4)} units outside the clean outline`).toEqual([]);
   return worst;
 }
+
+/** A disc of `radius` about `centre`, as the polygon of 96 sides inscribed in it. */
+const discPiece = (centre: Point, radius: number): Point[] => Array.from({ length: 96 }, (_, index) =>
+  ({ x: centre.x + radius * Math.cos((index * Math.PI) / 48), y: centre.y + radius * Math.sin((index * Math.PI) / 48) }));
 
 /** A zigzag chain of `count` carbons at 120 degrees. */
 function zigzag(preset: ChemDraftStylePreset, count: number): MoleculeObject {
@@ -624,7 +653,19 @@ describe("(4) ring corners, chain bends and branch points join cleanly by the li
         // line's own corner half a width along it.
         const reach = Math.max(...junction.pieces!.flat().map((point) => Math.hypot(point.x - centre.x, point.y - centre.y)));
         expect(reach).toBeLessThanOrEqual(Math.max(Math.hypot(miters[0]!.x - centre.x, miters[0]!.y - centre.y), Math.SQRT2 * strokeWidth / 2) + 2e-3);
-        expect(strokeWidth / 2 + Math.max(0.15, strokeWidth * 0.08)).toBeGreaterThan(strokeWidth / 2 + 0.05);
+        // The checks above reject a wrong join at this very corner (#655 b r19; r18 compared two constants here): the
+        // r16 disc stands past the outline; a round dot of half the line width (the round caps' join, drawn at butt
+        // caps) leaves the notch to the miter open; and this join with its corners at the miter pulled halfway to the
+        // atom, a deliberately broken join, leaves it open too.
+        const miterPoint = miters[0]!;
+        const broken = junction.pieces!.map((piece) => piece.map((point) =>
+          Math.hypot(point.x - miterPoint.x, point.y - miterPoint.y) < 0.01
+            ? { x: (point.x + centre.x) / 2, y: (point.y + centre.y) / 2 } : point));
+        expect(broken.flat().some((point, index) => point !== junction.pieces!.flat()[index]), "the join has a corner at its miter").toBe(true);
+        expect(cleanJoinFaults(centre, [discPiece(centre, strokeWidth / 2 + Math.max(0.15, strokeWidth * 0.08))], meeting).faults)
+          .toContain("ink outside the clean outline");
+        expect(cleanJoinFaults(centre, [discPiece(centre, strokeWidth / 2)], meeting).faults).toContain("miter filled");
+        expect(cleanJoinFaults(centre, broken, meeting).faults).toContain("miter filled");
         if (report) console.log(`${presetName} ${name} ${junction.atomId}: ${junction.pieces!.length} pieces, worst outside ${worst.toFixed(4)} units`);
       }
     });
