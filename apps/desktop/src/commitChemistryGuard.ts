@@ -1,7 +1,7 @@
 import type { ChemDraftDocument, DocumentPage, ElectronMarkObject, MoleculeAtom, MoleculeBond, MoleculeObject } from "@chemdraft/chem-core";
 import { isDativeBond } from "@chemdraft/chem-core";
-import { committedElectronMarkAssignments, electronMarkAtomContribution, nativeElementFromAtomLabel, nativeLabelBondSide,
-  nativeLabelReadingDependsOnBondSide, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { committedElectronMarkAssignments, electronMarkAtomContribution, liveStereoPerceptionMolfile, nativeElementFromAtomLabel,
+  nativeLabelBondSide, nativeLabelReadingDependsOnBondSide, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { moleculeGroupChanges } from "./commitChemistryGroups";
 import { loadStereoEngine, type StereoEngine } from "./stereoReadout";
 
@@ -1179,7 +1179,7 @@ function visitEntry(scan: StereoScan): boolean {
  * or an axis. True when the scan reaches its limit.
  *
  * Depth (`z`) alone is not such an element here: the read-back this stands in for writes z = 0 for
- * every atom (`stereoPerceptionMolfile`), so it judges the drawing, never depth, and a molecule whose
+ * every atom (`liveStereoPerceptionMolfile`, `stereoPerceptionMolfile`), so it judges the drawing, never depth, and a molecule whose
  * only stereo hint is depth reads back the same after any layout. Counting depth made a tilt
  * ("3D rotate selected molecules", which gives atoms depth) of a molecule the engine cannot read,
  * such as one with unknown bond orders, a refusal although nothing the read-back judges could change.
@@ -1421,40 +1421,77 @@ function layoutKeepsStereo(before: MoleculeObject, after: MoleculeObject, before
 
 type StereoReading = {
   molfile: string;
+  /** Stereocentres on drawn atoms, keyed by atom id (a centre inside an expanded group label is not one). */
   centres: Map<string, string>;
+  /** Specified double bonds between two drawn atoms, keyed by their sorted ids. */
   doubleBonds: Map<string, string>;
-  /** The atropisomer axes OpenChemLib perceives, as bonds of the molecule (`perceiveUnrepresentableStereo`). */
+  /**
+   * The atropisomer axes OpenChemLib perceives (`perceiveUnrepresentableStereo`), as bonds of the
+   * molecule the molfile spells: a drawn bond, or one inside an expanded group label (`groupOwners`).
+   */
   axes: MoleculeBond[];
   /**
-   * The allene (cumulene) centres OpenChemLib perceives, as atoms of the molecule
-   * (`perceiveUnrepresentableStereo`). Their hand is carried by the axis, so the centre perceiver
+   * The allene (cumulene) centres OpenChemLib perceives (`perceiveUnrepresentableStereo`), as atoms
+   * of the molecule the molfile spells. Their hand is carried by the axis, so the centre perceiver
    * reports them as unspecified whatever the drawing says; only the canonical identity compares them.
    */
   allenes: MoleculeAtom[];
+  /** The drawn atom whose group label holds each perceived axis or allene centre that lies inside one. */
+  groupOwners: Map<string, string>;
 };
 
 /**
- * The molecule's stereo as the app's perceivers read it back (`stereoPerceptionMolfile`, as the
- * flatten and layout guards do), or why it cannot be read: the end of "cannot be checked because
- * …", naming the step that failed and which drawing (`which`: "before" or "after" the edit).
+ * How the read-back spells the molecule for OpenChemLib. `live`: as its atoms mean it
+ * (`liveStereoPerceptionMolfile`: groups written out, one-element labels spelled, R-groups only for
+ * labels that are neither), so "CH3" and "Me" are the same ligand. `rgroup`: every label that is not
+ * an element symbol an R-group numbered by its text (`stereoPerceptionMolfile`), the spelling used
+ * before; the fallback for both drawings when the live one cannot be read.
  */
-function readStereo(scan: StereoScan, engine: CommitStereoEngine, which: string): StereoReading | { unreadable: string } {
+type StereoSpelling = "live" | "rgroup";
+
+/** Whether drawn atom `atomId` has a drawn neighbour other than `otherEnd`. */
+function hasDrawnLigand(scan: StereoScan, atomId: string, otherEnd: string): boolean {
+  return (scanNeighbours(scan).get(atomId) ?? []).some((entry) => entry.atomId !== otherEnd);
+}
+
+/** The molfile the read-back perceives, the molecule it spells, and how many of its atoms and bonds are drawn. */
+function stereoPerceptionInput(molecule: MoleculeObject, spelling: StereoSpelling) {
+  if (spelling === "rgroup") {
+    return { molfile: stereoPerceptionMolfile(molecule), written: molecule, drawnAtomCount: molecule.atoms.length,
+      drawnBondCount: molecule.bonds.length, groupOwnerByAtomId: new Map<string, string>() as ReadonlyMap<string, string> };
+  }
+  return liveStereoPerceptionMolfile(molecule);
+}
+
+/**
+ * The molecule's stereo as the app's perceivers read it back, spelled as `spelling` says, or why it
+ * cannot be read: the end of "cannot be checked because …", naming the step that failed and which
+ * drawing (`which`: "before" or "after" the edit). The perceivers answer for every atom of the molfile;
+ * the atoms and bonds an expanded group adds come after the drawn ones, so each answer maps back to
+ * the drawn atom (bond) at its index. A centre or double bond inside a group is the group's own, which
+ * the label states and the atom comparison already holds, so it is not compared; an axis or allene
+ * centre inside one still triggers the canonical-identity comparison. An index the molfile does not
+ * have makes the drawing unreadable, never skipped.
+ */
+function readStereo(scan: StereoScan, engine: CommitStereoEngine, which: string, spelling: StereoSpelling):
+  StereoReading | { unreadable: string } {
   const { molecule } = scan;
   const drawing = `the drawing ${which} the edit`;
-  let molfile: string;
+  let input: ReturnType<typeof stereoPerceptionInput>;
   try {
-    molfile = stereoPerceptionMolfile(molecule);
+    input = stereoPerceptionInput(molecule, spelling);
   } catch (error) {
     return { unreadable: `the stereo perception molfile could not be written for ${drawing} (${errorText(error)})` };
   }
+  const { molfile, written, drawnAtomCount, drawnBondCount, groupOwnerByAtomId } = input;
   const centres = new Map<string, string>();
   try {
     const perceived = engine.perceiveStereoCentersFromMolfile(molfile);
-    if (perceived.length !== molecule.atoms.length) {
-      return { unreadable: `the stereocentre perceiver read ${perceived.length} of the ${molecule.atoms.length} atoms of ${drawing}` };
+    if (perceived.length !== written.atoms.length) {
+      return { unreadable: `the stereocentre perceiver read ${perceived.length} of the ${written.atoms.length} atoms of ${drawing}` };
     }
     perceived.forEach((centre, index) => {
-      if (centre.isStereoCenter) centres.set(molecule.atoms[index].id, centre.descriptor);
+      if (centre.isStereoCenter && index < drawnAtomCount) centres.set(molecule.atoms[index].id, centre.descriptor);
     });
   } catch (error) {
     return { unreadable: `the stereocentre perceiver failed on ${drawing} (${errorText(error)})` };
@@ -1462,11 +1499,17 @@ function readStereo(scan: StereoScan, engine: CommitStereoEngine, which: string)
   const doubleBonds = new Map<string, string>();
   try {
     for (const bond of engine.perceiveDoubleBondStereoFromMolfile(molfile)) {
-      const from = molecule.atoms[bond.from]?.id;
-      const to = molecule.atoms[bond.to]?.id;
-      if (from === undefined || to === undefined) {
+      const from = written.atoms[bond.from]?.id;
+      const to = written.atoms[bond.to]?.id;
+      if (from === undefined || to === undefined || !Number.isInteger(bond.from) || !Number.isInteger(bond.to)) {
         return { unreadable: `the double-bond stereo perceiver named an atom ${drawing} does not have` };
       }
+      // A double bond with an end inside an expanded group: placed by the expansion, not drawn.
+      if (bond.from >= drawnAtomCount || bond.to >= drawnAtomCount) continue;
+      // A drawn double bond whose end carries only atoms its group label adds ("=CHMe"): the
+      // expansion chose which side they sit on, the drawing did not, and the label states no E/Z.
+      // (The R-group spelling reads such an end as a lone pseudo-atom with no E/Z at all.)
+      if (written !== molecule && (!hasDrawnLigand(scan, from, to) || !hasDrawnLigand(scan, to, from))) continue;
       doubleBonds.set(JSON.stringify([from, to].sort()), bond.descriptor);
     }
   } catch (error) {
@@ -1474,14 +1517,16 @@ function readStereo(scan: StereoScan, engine: CommitStereoEngine, which: string)
   }
   const axes: MoleculeBond[] = [];
   const allenes: MoleculeAtom[] = [];
+  const groupOwners = new Map<string, string>();
   if (!engine.perceiveUnrepresentableStereo || !engine.assertConstrainedLayoutIdentity) {
-    if (scanMayHaveAxis(scan)) {
+    // An expanded group can add an axis the drawing alone does not show, so the written molecule is scanned too.
+    if (scanMayHaveAxis(scan) || (written !== molecule && scanMayHaveAxis(newStereoScan(written)))) {
       return { unreadable: "the stereo engine cannot read atropisomer axes" };
     }
     // An atom with two double bonds may be an allene (or cumulene) centre, whose axis only the
     // perceivers this engine lacks can read.
     const doubleCounts = new Map<string, number>();
-    for (const bond of molecule.bonds) {
+    for (const bond of written.bonds) {
       if (bond.order !== "double") continue;
       for (const atomId of new Set([bond.fromAtomId, bond.toAtomId])) {
         const count = (doubleCounts.get(atomId) ?? 0) + 1;
@@ -1489,26 +1534,36 @@ function readStereo(scan: StereoScan, engine: CommitStereoEngine, which: string)
         doubleCounts.set(atomId, count);
       }
     }
-    return { molfile, centres, doubleBonds, axes, allenes };
+    return { molfile, centres, doubleBonds, axes, allenes, groupOwners };
   }
   try {
     const unrepresentable = engine.perceiveUnrepresentableStereo(molfile);
-    // V2000 input bond order: the perception molfile writes the molecule's bonds in order.
+    // V2000 input bond order: the perception molfile writes the drawn bonds in order, then each group's.
     for (const index of unrepresentable.atropisomerBonds) {
-      const bond = molecule.bonds[index];
+      const bond = written.bonds[index];
       if (!bond) return { unreadable: `the atropisomer perceiver named a bond ${drawing} does not have` };
       axes.push(bond);
+      if (index >= drawnBondCount) {
+        const owner = groupOwnerByAtomId.get(bond.fromAtomId) ?? groupOwnerByAtomId.get(bond.toAtomId);
+        if (owner === undefined) return { unreadable: `the atropisomer perceiver named a bond ${drawing} does not have` };
+        groupOwners.set(bond.id, owner);
+      }
     }
     // Input atom order, as the centre perceiver's.
     for (const index of unrepresentable.alleneAtoms) {
-      const atom = molecule.atoms[index];
+      const atom = written.atoms[index];
       if (!atom) return { unreadable: `the allene perceiver named an atom ${drawing} does not have` };
       allenes.push(atom);
+      if (index >= drawnAtomCount) {
+        const owner = groupOwnerByAtomId.get(atom.id);
+        if (owner === undefined) return { unreadable: `the allene perceiver named an atom ${drawing} does not have` };
+        groupOwners.set(atom.id, owner);
+      }
     }
   } catch (error) {
     return { unreadable: `the atropisomer perceiver failed on ${drawing} (${errorText(error)})` };
   }
-  return { molfile, centres, doubleBonds, axes, allenes };
+  return { molfile, centres, doubleBonds, axes, allenes, groupOwners };
 }
 
 const centreReading = (value: string | undefined) => value === undefined ? "no stereocentre"
@@ -1522,7 +1577,12 @@ const doubleBondReading = (value: string | undefined) => value === undefined ? "
  * reads as unspecified), every specified double bond's E/Z, and, on a molecule with an atropisomer
  * axis or an allene centre, the axial configuration. A centre inverted, gained or lost, E turned Z, or an axis mirrored
  * or made undefined is a change; a wedge re-placed on another bond that keeps every centre and axis
- * is not. The adapter reports axes and allene centres but not their configuration one by one (an
+ * is not. Both drawings are read as their live atoms mean them (`liveStereoPerceptionMolfile`), so
+ * two labels naming the same group ("CH3", "Me", a drawn methyl) are the same ligand and an alkene
+ * end or a centre carrying two of them has no E/Z or R/S to change; when either drawing cannot be
+ * read that way, both are read in the R-group spelling instead (`stereoPerceptionMolfile`), which
+ * ranks every distinct label apart: never "unchanged" by default. The adapter reports axes and allene
+ * centres but not their configuration one by one (an
  * allene centre always reads as an unspecified stereocentre), so axial stereo is
  * compared as OpenChemLib's canonical identity (idcode, which carries every stereo parity) of the
  * two drawings, once no centre or double bond has changed: the graph is the same (checked first),
@@ -1533,10 +1593,17 @@ const doubleBondReading = (value: string | undefined) => value === undefined ? "
 function stereoReadBackChanges(scanBefore: StereoScan, scanAfter: StereoScan, engine: CommitStereoEngine):
   MoleculeInvariantChange[] | { unreadable: string } {
   const before = scanBefore.molecule;
-  const readBefore = readStereo(scanBefore, engine, "before");
-  if ("unreadable" in readBefore) return readBefore;
-  const readAfter = readStereo(scanAfter, engine, "after");
-  if ("unreadable" in readAfter) return readAfter;
+  const read = (spelling: StereoSpelling) => {
+    const readBefore = readStereo(scanBefore, engine, "before", spelling);
+    if ("unreadable" in readBefore) return readBefore;
+    const readAfter = readStereo(scanAfter, engine, "after", spelling);
+    if ("unreadable" in readAfter) return readAfter;
+    return { readBefore, readAfter };
+  };
+  let readings = read("live");
+  if ("unreadable" in readings) readings = read("rgroup");
+  if ("unreadable" in readings) return readings;
+  const { readBefore, readAfter } = readings;
   const changes: MoleculeInvariantChange[] = [];
   for (const atom of before.atoms) {
     const was = readBefore.centres.get(atom.id);
@@ -1556,8 +1623,14 @@ function stereoReadBackChanges(scanBefore: StereoScan, scanAfter: StereoScan, en
   // so, like an atropisomer axis, it is compared only by canonical identity.
   const alleneIds = new Set([...readBefore.allenes, ...readAfter.allenes].map((atom) => atom.id));
   const allenes = before.atoms.filter((atom) => alleneIds.has(atom.id));
-  if (changes.length > 0 || (axes.length === 0 && allenes.length === 0)) return changes;
-  const kinds = axes.length === 0 ? "allene axes" : allenes.length === 0 ? "atropisomer axes" : "atropisomer and allene axes";
+  // Axes and allene centres inside an expanded group label, named by the drawn atom whose label holds them.
+  const groupOwners = new Map([...readBefore.groupOwners, ...readAfter.groupOwners]);
+  const groupLabels = [...new Set([...axisIds, ...alleneIds].flatMap((id) => {
+    const owner = groupOwners.get(id);
+    return owner === undefined ? [] : [owner];
+  }))];
+  if (changes.length > 0 || (axes.length === 0 && allenes.length === 0 && groupLabels.length === 0)) return changes;
+  const kinds = axisIds.size === 0 ? "allene axes" : alleneIds.size === 0 ? "atropisomer axes" : "atropisomer and allene axes";
   const sameIdentity = engine.assertConstrainedLayoutIdentity;
   if (!sameIdentity) return { unreadable: `the stereo engine cannot read ${kinds}` };
   try {
@@ -1574,6 +1647,10 @@ function stereoReadBackChanges(scanBefore: StereoScan, scanAfter: StereoScan, en
     if (allenes.length > 0) {
       named.push(`the allene ${allenes.length === 1 ? "centre at atom" : "centres at atoms"} ` +
         allenes.map((atom) => `"${atom.id}"`).join(", "));
+    }
+    if (groupLabels.length > 0) {
+      named.push(`the axial stereo inside the group ${groupLabels.length === 1 ? "label of atom" : "labels of atoms"} ` +
+        groupLabels.map((atomId) => `"${atomId}"`).join(", "));
     }
     changes.push({ detail: `its axial stereochemistry would read differently (${named.join("; ")})` });
   }

@@ -128,7 +128,7 @@ describe("flattenSpunMolecule — commit mechanics", () => {
     );
   });
 
-  it("keeps a typed NH3+ label and its chemistry, and reports its lossy stored structure", async () => {
+  it("keeps a typed NH3+ label and its chemistry, and stores it as the ammonium it names", async () => {
     const typed = insertNativeTextObject(createPhase4Document("Typed NH3+ spin"), { x: 300, y: 300 }, "NH3+");
     const converted = convertNativeTextObjectToAtomLabel(typed, typed.selection.objectIds[0]!);
     const objectId = converted.target!.objectId;
@@ -147,7 +147,10 @@ describe("flattenSpunMolecule — commit mechanics", () => {
     expect(after.atoms[0]!.x).toBeCloseTo(placement.centerX, 6);
     expect(after.atoms[0]!.y).toBeCloseTo(placement.centerY, 6);
     expect(await canonical(after)).toBe(beforeSmiles);
-    expect(outcome.warnings.filter(warning => warning.code === "stored-structure-lossy")).toHaveLength(1);
+    // The stored molfile spells "NH3" as N with three hydrogens, so it names the same [NH3+] the atoms
+    // do and nothing is lost. (Before the storage spelling it was a dummy "*" with a lossy warning.)
+    expect((await computeStructureIdentifiers(after.structure))?.smiles).toBe(beforeSmiles);
+    expect(outcome.warnings.filter(warning => warning.code === "stored-structure-lossy")).toEqual([]);
   });
 
   it("refuses without touching the document when the conformer length is wrong", () => {

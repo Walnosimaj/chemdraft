@@ -165,7 +165,6 @@ import {
   toEngineDocument,
   createDocumentHistory,
   isDativeBond,
-  moleculeToMolfileV2000,
   UnknownBondOrderError,
   nativeDrawingStyleFromObjectStyle,
   nativeTextStyleFromObjectStyle,
@@ -496,6 +495,8 @@ import {
   beginEngine3dWorkspaceDrag,
   closeEngine3dWorkspaceSession,
   createEngine3dSessionInputFromMolecule,
+  serializeEngine3dMolfile,
+  engine3dMoleculeSizeLimitReason,
   describeEngine3dWorkspaceSession,
   endEngine3dWorkspaceDrag,
   endEngine3dWorkspaceHeldDrag,
@@ -1674,17 +1675,44 @@ function createShellCommandMap(commands: readonly CommandSpec[]): ReadonlyMap<st
 // it would be ~45 s and uninterruptible), so this generous cap is safe under either engine.
 const SPIN_PREFETCH_MAX_ATOMS = 200;
 
+/**
+ * Interactive 3D's status for a molecule past the 999 atoms or bonds the 3D engine molfile holds, in plain
+ * words (no file-format name). `reason` is `engine3dMoleculeSizeLimitReason`'s text, whose "(got N atoms, M
+ * bonds)" counts it carries over; Spin 3D keeps that text as it is.
+ */
+function interactive3dSizeLimitStatus(reason: string): string {
+  const counts = /\(got (\d+) atoms, (\d+) bonds\)/.exec(reason);
+  return "Interactive 3D unavailable: Interactive 3D handles at most 999 atoms and 999 bonds" +
+    (counts ? ` (this structure has ${counts[1]} atoms and ${counts[2]} bonds).` : ".");
+}
+
+/**
+ * The molfile Spin 3D sends the conformer engine, written by the speculative prefetch and the
+ * explicit request alike: the worker caches conformers by molfile text, so the two must agree
+ * character for character or the prefetch never hits.
+ *
+ * It is the molfile Interactive 3D sends too (`serializeEngine3dMolfile`), the storage spelling a
+ * flatten keeps (`serializeSpin3dStoredMolfile`): a typed label naming one heavy element and its
+ * hydrogens ("OH", "NH2", "CH3") goes as that element with an explicit valence, and a group the live
+ * atoms write out as one atom ("Me") as that atom, so the engine places them exactly as the same atoms
+ * drawn with the hotkey and the status does not call them dummy atoms. A label standing for a larger
+ * group ("Et", "Ph", "OMe"; a bonded typed "Ac", "Pr" or "Ts", which is a group there, never the
+ * element), or a one-element label whose hydrogens overfill its element, still goes as the dummy "*",
+ * with a warning naming it. Spelling never adds an atom: molfile atom i is molecule.atoms[i], so the
+ * conformer's `coords3dByOriginalAtom` maps back unchanged. Unknown-order bonds are refused, never written,
+ * and so is a molecule past 999 atoms or bonds (`engine3dMoleculeSizeLimitReason`; both views decline it first).
+ */
+function spin3dConformerMolfile(molecule: MoleculeObject, warnings?: string[]): string {
+  return serializeEngine3dMolfile(molecule, warnings);
+}
+
 /** Speculation is safe only when the aromatic interpretation is settled. Routine writer losses
  * (dative V2000 spelling, abbreviation placeholders) are reported by the explicit Spin action. */
 export function spin3dPrefetchMolfile(molecule: MoleculeObject): string | undefined {
   if (molecule.bonds.some((bond) => bond.order === "unknown")) return undefined;
   const resolution = nativeBondOrderResolution(molecule.atoms, molecule.bonds);
   if (resolution.unresolvedAtomIds.size > 0 || resolution.guessedHydrogenAtomIds.size > 0) return undefined;
-  return moleculeToMolfileV2000(molecule, {
-    unknownBondOrders: "refuse",
-    fromDocFrame: true,
-    kekuleBondOrders: resolution.kekuleOrders
-  }).contents;
+  return spin3dConformerMolfile(molecule);
 }
 
 /** Unique inferred N–H keeps its canvas badge without a guessed-tautomer Spin status. */
@@ -4087,11 +4115,26 @@ export function MainWindow({
   // A refused commit's reason goes on the status line. Many callers report their own outcome right
   // after committing ("Grouped selection", "Select a group"), so it is set again once the current
   // task has finished, where it is the last word.
+  // While Spin 3D or Interactive 3D is open its own message is drawn ahead of the plain status (and the
+  // Interactive 3D workspace status hides it), so the refusal also goes there, as the overlay's error. It
+  // clears as the overlay's other errors do (its next press, or the overlay closing), and on the next
+  // change to the document, so it never stands over a later commit.
+  const overlayRefusalRef = useRef<string | undefined>(undefined);
   const reportChemistryRefusal = useCallback((message: string) => {
     lastReportedCommitRefusalRef.current = message;
     setStatus(message);
     queueMicrotask(() => setStatus(message));
+    if (spin3dStateRef.current) {
+      overlayRefusalRef.current = message;
+      setSpin3dErrorMessage(message);
+    }
   }, []);
+  useEffect(() => {
+    const refusal = overlayRefusalRef.current;
+    if (refusal === undefined) return;
+    overlayRefusalRef.current = undefined;
+    setSpin3dErrorMessage(current => current === refusal ? undefined : current);
+  }, [document]);
   // Ordinary edits and assistant history pushes/amendments share commit preparation.
   // Given the document the edit started from, every mark associated with an atom the edit moved
   // follows it first (owner ruling 2026-11-21, charge always follows): Clean Up, relayout, Spin 3D
@@ -6482,7 +6525,13 @@ export function MainWindow({
     return { bondPairs, atomLabels, atomLabelStyles, atoms: molecule.atoms, placement: { centerX, centerY, scale } };
   }, []);
 
-  const startSpin3d = useCallback(async () => {
+  const startSpin3d = useCallback(async (requestedView: "Spin 3D" | "Interactive 3D" = "Spin 3D") => {
+    // Interactive 3D opens on Spin 3D's overlay (`openInteractive3dWorkspace` arms it and calls this), so
+    // every refusal here names the view the user asked for. Late refusals also read the arm: a Spin 3D
+    // request already pending absorbs an Interactive 3D click on the same molecule, and a plain Spin 3D
+    // clears a stale arm before it calls this.
+    const interactive = requestedView === "Interactive 3D";
+    const unavailable = interactive ? "Interactive 3D unavailable" : "3D spin unavailable";
     const plannedRequestId = spin3dRequestRef.current + 1;
     const sessionId = `spin3d:${plannedRequestId}:${Date.now()}`;
     const emitTrace = (event: Spin3dTraceEvent): void => {
@@ -6514,13 +6563,13 @@ export function MainWindow({
     if (selection.uncarriedMarkIds.length > 0) {
       traceInfo("spin.selection", { message: `${selection.uncarriedMarkIds.length} selected marks not carried` });
       commandSpan.complete({ message: "selection rejected" });
-      setStatus(uncarriedMarksRefusal("Spin 3D", selection.uncarriedMarkIds.length));
+      setStatus(uncarriedMarksRefusal(requestedView, selection.uncarriedMarkIds.length));
       return;
     }
     if (selectedIds.length !== 1) {
       traceInfo("spin.selection", { message: `selected ${selectedIds.length}` });
       commandSpan.complete({ message: "selection rejected" });
-      setStatus("Select a single molecule to spin in 3D");
+      setStatus(interactive ? "Select a single structure for Interactive 3D" : "Select a single molecule to spin in 3D");
       return;
     }
     const objectId = selectedIds[0];
@@ -6530,14 +6579,16 @@ export function MainWindow({
     if (!molecule || !isNativeMoleculeGraph(molecule) || molecule.atoms.length < 2) {
       traceInfo("spin.selection", { message: "not an editable molecule" });
       commandSpan.complete({ message: "molecule rejected" });
-      setStatus("Spin 3D needs an editable molecule");
+      setStatus(interactive ? "Interactive 3D needs an editable native molecule" : "Spin 3D needs an editable molecule");
       return;
     }
+    const viewNow = (): "Spin 3D" | "Interactive 3D" =>
+      interactive || interactive3dArmRef.current?.objectId === objectId ? "Interactive 3D" : "Spin 3D";
     const unknownBondIds = molecule.bonds.filter((bond) => bond.order === "unknown").map((bond) => bond.id);
     if (unknownBondIds.length > 0) {
       const error = new UnknownBondOrderError(unknownBondIds);
       commandSpan.fail(error);
-      setStatus(`3D spin unavailable: ${error.message}`);
+      setStatus(`${unavailable}: ${error.message}`);
       return;
     }
     const activeSpin = spin3dStateRef.current;
@@ -6563,9 +6614,18 @@ export function MainWindow({
       traceInfo("spin.unmodeled-metal", { message: unmodeledMetals.join(",") });
       commandSpan.complete({ message: "metal rejected" });
       setStatus(
-        `Spin 3D can't model ${formatElementList(unmodeledMetals)}: the built-in force fields have ` +
+        `${requestedView} can't model ${formatElementList(unmodeledMetals)}: the built-in force fields have ` +
         "no usable parameters for coordination geometry"
       );
+      return;
+    }
+    // The engine molfile is V2000 (999 atoms and 999 bonds at most): decline a larger molecule here,
+    // before stereo perception or an embed starts, as the writer's refusal did when it came last.
+    const tooLarge = engine3dMoleculeSizeLimitReason(molecule);
+    if (tooLarge) {
+      traceInfo("spin.too-large", { atomCount: molecule.atoms.length, message: tooLarge });
+      commandSpan.complete({ message: "too large" });
+      setStatus(interactive ? interactive3dSizeLimitStatus(tooLarge) : `${unavailable}: ${tooLarge}`);
       return;
     }
 
@@ -6587,7 +6647,7 @@ export function MainWindow({
         if (spin3dRequestRef.current !== requestToken) return;
         spin3dPendingRef.current = undefined;
         commandSpan.fail(error);
-        setStatus(`Spin 3D couldn't verify stereochemistry: ${errorStatusText(error)}`);
+        setStatus(`${viewNow()} couldn't verify stereochemistry: ${errorStatusText(error)}`);
         return;
       }
     } else {
@@ -6598,7 +6658,7 @@ export function MainWindow({
     if (spin3dRequestRef.current !== requestToken) return;
     if (documentRef.current.pages[0]?.objects.find(object => object.id === objectId) !== molecule) {
       spin3dPendingRef.current = undefined;
-      setStatus("Selection changed; spin canceled");
+      setStatus(viewNow() === "Interactive 3D" ? "Selection changed; Interactive 3D canceled" : "Selection changed; spin canceled");
       return;
     }
 
@@ -6662,21 +6722,20 @@ export function MainWindow({
     const molfileWarnings = spin3dHydrogenWarnings(molecule);
     let molfile: string;
     try {
-      // Geometry spelling: the conformer engine needs an atom it can place, so an abbreviated
-      // label goes as the dummy "*" here. Only CIP perception uses the R-group spelling
-      // (stereoPerceptionMolfile); the two never meet — this molfile is not perceived.
-      molfile = moleculeToMolfileV2000(molecule, {
-        unknownBondOrders: "refuse",
-        fromDocFrame: true,
-        warnings: molfileWarnings,
-        kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
-      }).contents;
+      // Geometry spelling (spin3dConformerMolfile; the prefetch writes the same text, when it writes
+      // one): a one-element label goes as its element, "Me" as its carbon, a larger group or an
+      // overfilled one-element label as a numbered dummy "*" the engine can place, each named in
+      // molfileWarnings. The conformer engine reads this text's stereo (RDKit takes E/Z and R/S from
+      // its 2D coordinates, and ETKDG keeps them); the open checks never read it: they compare the
+      // conformer with the drawing written out (Spin3dStereoReference), and CIP labels come from
+      // the R-group spelling (stereoPerceptionMolfile).
+      molfile = spin3dConformerMolfile(molecule, molfileWarnings);
       molfileSpan.complete({ atomCount: molecule.atoms.length });
     } catch (error) {
       spin3dPendingRef.current = undefined;
       molfileSpan.fail(error, { atomCount: molecule.atoms.length });
       commandSpan.fail(error);
-      setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
+      setStatus(`${viewNow() === "Interactive 3D" ? "Interactive 3D unavailable" : "3D spin unavailable"}: ${errorStatusText(error)}`);
       return;
     }
     commandSpan.complete({ atomCount: molecule.atoms.length });
@@ -6711,13 +6770,14 @@ export function MainWindow({
         message: conformer.embed.status
       });
       if (conformer.embed.status !== "ok") {
-        setStatus(`Could not generate a 3D conformer: ${conformer.embed.failureReason ?? "unknown"}`);
+        setStatus(`${viewNow() === "Interactive 3D" ? "Interactive 3D could not" : "Could not"} generate a 3D conformer: ` +
+          `${conformer.embed.failureReason ?? "unknown"}`);
         return;
       }
       // Spin may only begin if the molecule is still selected and unchanged.
       if (documentRef.current.pages[0]?.objects.find((object) => object.id === objectId) !== molecule) {
         traceInfo("spin.cancelled", { message: "selection changed" });
-        setStatus("Selection changed; spin canceled");
+        setStatus(viewNow() === "Interactive 3D" ? "Selection changed; Interactive 3D canceled" : "Selection changed; spin canceled");
         return;
       }
       const embeddedCoords = conformer.mapping.coords3dByOriginalAtom;
@@ -6727,7 +6787,8 @@ export function MainWindow({
       const coords3d = fragmentArrangement ? applySpinFragmentArrangement(embeddedCoords, fragmentArrangement, placement.scale) : embeddedCoords;
       const issue = stereoReference?.checkGeometry(coords3d);
       if (issue) {
-        setStatus(`Couldn't open Spin 3D: ${issue} in the generated conformer.`);
+        // Interactive 3D opens on Spin 3D's conformer, so its refusal lands here too: name the view asked for.
+        setStatus(`Couldn't open ${viewNow()}: ${issue} in the generated conformer.`);
         return;
       }
       applySpin({
@@ -6852,7 +6913,7 @@ export function MainWindow({
           path,
           error: (error as Error).message
         });
-        setStatus(`3D spin unavailable: ${errorStatusText(error)}`);
+        setStatus(`${viewNow() === "Interactive 3D" ? "Interactive 3D unavailable" : "3D spin unavailable"}: ${errorStatusText(error)}`);
       }
     };
 
@@ -6896,7 +6957,8 @@ export function MainWindow({
               return;
             }
             setSpin3dGenerating(undefined);
-            setStatus(`Could not generate a 3D conformer: ${withoutRawEngineWording(message)}`);
+            setStatus(`${viewNow() === "Interactive 3D" ? "Interactive 3D could not" : "Could not"} generate a 3D conformer: ` +
+              withoutRawEngineWording(message));
           }
         }, { sessionId });
         spin3dPendingRef.current = { molecule, objectId, cancel };
@@ -6913,7 +6975,7 @@ export function MainWindow({
       clearSlowTimer();
       spin3dPendingRef.current = undefined;
       setSpin3dGenerating(undefined);
-      setStatus("Spin 3D is unavailable for structures this large without background worker support");
+      setStatus(`${viewNow()} is unavailable for structures this large without background worker support`);
       return;
     }
     await runInPage();
@@ -6973,7 +7035,14 @@ export function MainWindow({
       const client = getConformerWorkerClient();
       if (!client) return;
       // Same geometry spelling as the conformer request (the prefetch must key on the same text).
-      const molfile = spin3dPrefetchMolfile(molecule);
+      // Speculative work: a molecule the writer cannot spell is skipped here, never thrown out of the
+      // timer; the explicit Spin 3D action writes it again and reports why.
+      let molfile: string | undefined;
+      try {
+        molfile = spin3dPrefetchMolfile(molecule);
+      } catch {
+        return;
+      }
       if (!molfile) return;
       if (lastSpinPrefetchRef.current === molfile) return;
       lastSpinPrefetchRef.current = molfile;
@@ -7489,6 +7558,12 @@ export function MainWindow({
       );
       return;
     }
+    // Same limit as Spin 3D, whose conformer it opens on: the engine molfile is V2000.
+    const tooLarge = engine3dMoleculeSizeLimitReason(object);
+    if (tooLarge) {
+      setStatus(interactive3dSizeLimitStatus(tooLarge));
+      return;
+    }
 
     const status = await readEngine3dSidecarStatus();
     if (!status?.available) {
@@ -7506,7 +7581,7 @@ export function MainWindow({
     interactive3dArmRef.current = { objectId };
     setInteractive3dArmToken((token) => token + 1);
     if (spin3dStateRef.current?.objectId !== objectId) {
-      await startSpin3d();
+      await startSpin3d("Interactive 3D");
     }
   }, [selectedNativeMoleculePart, startSpin3d]);
 
@@ -14096,6 +14171,14 @@ export function MainWindow({
         }
 
         if (tool.id === structureSpin3dCommandId) {
+          // A plain Spin 3D never inherits an Interactive 3D request that did not open (its conformer was
+          // refused, or it was abandoned): with no overlay and no workspace up for the armed molecule, the
+          // arm is stale and would attach a session the user did not ask for.
+          const arm = interactive3dArmRef.current;
+          if (arm && spin3dStateRef.current?.objectId !== arm.objectId &&
+            interactive3dWorkspaceRef.current?.objectId !== arm.objectId) {
+            interactive3dArmRef.current = undefined;
+          }
           void startSpin3d();
           return;
         }

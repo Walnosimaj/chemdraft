@@ -4407,6 +4407,58 @@ describe("Phase 4 document workflow", () => {
       expect(formatElementList(["Fe", "Zn", "Au"])).toBe("Fe, Zn and Au");
     });
 
+    it("reads a bonded typed Ac, Pr or Ts as the group, not the metal; a lone typed Ac and an Ac from a file stay metals", () => {
+      // The bond tool's ethane, a third atom grown from atom_002, and `label` typed on it through the
+      // Text tool's commit (`commitNativeAtomLabelTarget`, literal).
+      const typedOn = (document: ChemDraftDocument, atomId: string, label: string) => {
+        const molecule = selectedMolecule(document);
+        const result = commitNativeAtomLabelTarget(document, { kind: "atom", objectId: molecule.id, atomId, distanceToPointer: 0 }, label, { literal: true });
+        expect(result.refusal, `typing ${label}`).toBeUndefined();
+        const typed = normalizeCommittedDocument(result.document);
+        expect(selectedMolecule(typed).atoms.find(atom => atom.id === atomId)).toMatchObject({ element: label, labelLiteral: true });
+        return typed;
+      };
+      const ethane = normalizeCommittedDocument(insertNativeSingleBondMolecule(createPhase4Document("Groups"), { x: 300, y: 300 }));
+      const end = selectedMolecule(ethane).atoms.find(atom => atom.id === "atom_002")!;
+      const grown = normalizeCommittedDocument(nativeSingleBondToolAtPoint(
+        selectDocumentObject(ethane, selectedMolecule(ethane).id), { x: end.x, y: end.y }).document);
+      const third = selectedMolecule(grown).atoms.find(atom => atom.id !== "atom_001" && atom.id !== "atom_002")!.id;
+      for (const label of ["Ac", "Pr", "Ts"]) {
+        // Terminal: the group expands (acetyl, propyl, tosyl).
+        const typed = selectedMolecule(typedOn(grown, third, label));
+        expect(workflowCore.expandNativeMoleculeLabelGroups(typed).expansions.map(({ atomId }) => atomId)).toEqual([third]);
+        expect(nativeMoleculeUnmodeledMetalElements(typed), label).toEqual([]);
+        // Its bond made double, it no longer fits the group: a flagged placeholder, still never the metal.
+        const overfilled: MoleculeObject = { ...typed, bonds: typed.bonds.map(bond =>
+          bond.fromAtomId === third || bond.toAtomId === third ? { ...bond, order: "double" as const } : bond) };
+        expect(workflowCore.expandNativeMoleculeLabelGroups(overfilled).placeholderAtoms.has(third)).toBe(true);
+        expect(nativeMoleculeUnmodeledMetalElements(overfilled), `${label} on a double bond`).toEqual([]);
+      }
+
+      // The same letters from a structure file (no labelLiteral) are the element, bonded or not.
+      const fromFile = (atomLines: string[], bondLines: string[]) => selectedMolecule(insertNativeMolfileMolecule(createPhase4Document("File"), { x: 300, y: 300 }, [
+        "", "  ChemDraft", "",
+        `${String(atomLines.length).padStart(3)}${String(bondLines.length).padStart(3)}  0  0  0  0  0  0  0  0999 V2000`,
+        ...atomLines, ...bondLines, "M  END"
+      ].join("\n"), "molfile-v2000"));
+      const atomLine = (x: number, symbol: string) => `${x.toFixed(4).padStart(10)}${(0).toFixed(4).padStart(10)}${(0).toFixed(4).padStart(10)} ${symbol.padEnd(3)} 0  0  0  0  0  0  0  0  0  0  0  0`;
+      const ethylActinium = fromFile([atomLine(0, "C"), atomLine(1.5, "C"), atomLine(3, "Ac")], ["  1  2  1  0", "  2  3  1  0"]);
+      expect(ethylActinium.atoms.map(atom => [atom.element, atom.labelLiteral === true])).toEqual([["C", false], ["C", false], ["Ac", false]]);
+      expect(nativeMoleculeUnmodeledMetalElements(ethylActinium)).toEqual(["Ac"]);
+      for (const symbol of ["Pr", "Ts"]) {
+        expect(nativeMoleculeUnmodeledMetalElements(fromFile([atomLine(0, "C"), atomLine(1.5, "C"), atomLine(3, symbol)], ["  1  2  1  0", "  2  3  1  0"]))).toEqual([symbol]);
+      }
+
+      // A lone typed Ac (no bond, no group marker) is the element: ethane from a file with a separate Ac, typed.
+      const loneDocument = insertNativeMolfileMolecule(createPhase4Document("Lone"), { x: 300, y: 300 }, [
+        "", "  ChemDraft", "", "  3  1  0  0  0  0  0  0  0  0999 V2000",
+        atomLine(0, "C"), atomLine(1.5, "C"), atomLine(4, "C"), "  1  2  1  0", "M  END"
+      ].join("\n"), "molfile-v2000");
+      const loneId = selectedMolecule(loneDocument).atoms[2]!.id;
+      const lone = selectedMolecule(typedOn(loneDocument, loneId, "Ac"));
+      expect(nativeMoleculeUnmodeledMetalElements(lone)).toEqual(["Ac"]);
+    });
+
   // Heavy fused-ring cleanup regression can exceed Vitest's default on busy CI hosts.
   it("keeps a dative-bridged polymer's dendrons where they were drawn instead of packing them together", () => {
       // The engine is handed the ligand skeleton with the metals taken out. For a polymer that is
