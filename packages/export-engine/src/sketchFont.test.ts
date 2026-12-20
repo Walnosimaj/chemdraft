@@ -37,9 +37,10 @@ describe("locally bundled Sketch handwriting", () => {
     const document = fixture(false);
     // Captured from the writer at 068b692b; also compared byte-for-byte during this change. Recaptured once for
     // #655 b round 12, whose only change here is the C-O bond ending a margin from the O's own ink, and again for r18,
-    // whose only change is that bond keeping its floor of 40% of its length (8.8 units of 22; it drew 8.335).
+    // whose only change is that bond keeping its floor of 40% of its length (8.8 units of 22; it drew 8.335). Since
+    // r27 the floor is 20% (4.4 units), the bond draws its 8.335 units again, and the bytes are round 12's once more.
     expect(createHash("sha256").update(exportDocumentToSvg(document).contents).digest("hex"))
-      .toBe("7fd5f7f5ce14a324d92ec99d2ce11e965736808c4b367691a0b4924dc8101548");
+      .toBe("5a88c49457dc03895467b71f9360bf8a409aafa351361146703196b972cf356c");
   });
   it("uses the reviewed 1.003 TTF and OFL verbatim for canvas and exports", async () => {
     expect(readFileSync(appFont)).toEqual(font);

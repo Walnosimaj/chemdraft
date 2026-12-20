@@ -6,8 +6,8 @@
 // and a bond passing near a neighbouring label that is not its own. One case falls short, a hashed wedge widening
 // to a label (half a hash stroke): it is pinned below as a known shortfall until its fix may change a golden. Each case is drawn at every 5 degrees of a
 // half turn, so the label's letters meet the bond from every side. ACS 1996 preset: 14.4 pt bonds, 0.6 pt lines,
-// 10 pt Arial labels, a 1.6 pt margin; 1 pt is 4/3 document units. Since r17 a line held at its floor (3 pt or, since
-// r18, 40% of the bond) may come nearer than the margin, never nearer than half a line width (`expectTrimmed`): a ring
+// 10 pt Arial labels, a 1.6 pt margin; 1 pt is 4/3 document units. Since r17 a line held at its floor (3 pt or 20% of
+// the bond since r27; 40% in r18 to r26) may come nearer than the margin, never nearer than half a line width (`expectTrimmed`): a ring
 // bond beside a wide "NH" does at r18's floor.
 
 import {
@@ -125,8 +125,8 @@ function measure(object: MoleculeObject, bondIds: readonly string[]) {
 
 /**
  * Asserts each bond is drawn (at least `drawnAtLeast`) and keeps the margin, less the tolerance, from every label.
- * Since #655 b r17 a stroked line held at its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or, since r18, 40% of
- * the bond) may come nearer, its margin giving way down to half a line width: there each such line is asserted at
+ * Since #655 b r17 a stroked line held at its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 20% of the bond since
+ * r27, 40% in r18 to r26) may come nearer, its margin giving way down to half a line width: there each such line is asserted at
  * no more than the floor, and at least half a line width from the label.
  */
 function expectTrimmed(object: MoleculeObject, bondIds: readonly string[], context: string, drawnAtLeast = 1 * pt, pieces?: Record<string, number>) {

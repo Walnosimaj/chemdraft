@@ -236,12 +236,13 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     // O's ink, less than the two 3 px gaps. Through #655 b r16 the gaps gave way just enough for a 0.2 px hair. Since
     // r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: since r18 40% of its 17 px, 6.8 px) where it can; here
     // the ink alone leaves less than that, so both ends keep only the least gap, half a line width
-    // (`atomLabelBondMinimumGapPx`), and the line draws what is left. Neither end reaches a letter.
+    // (`atomLabelBondMinimumGapPx`), and the line draws what is left. Neither end reaches a letter. (At r27's floor, 3 pt
+    // or 20%: 4 px here, the ink still leaves less.)
     const [line] = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "bond_9");
     const room = bondLineRoomBetweenLabels(object, line!);
     const floor = atomLabelBondMinimumDrawnLength(17);
     const leastGap = atomLabelBondMinimumGapPx(nativeDrawingStyleFromObjectStyle(object.style));
-    expect(floor).toBeCloseTo(6.8, 9);
+    expect(floor).toBeCloseTo(4, 9);
     expect(room).toBeLessThan(floor + 2 * leastGap);
     expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + floor);
     expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(room - 2 * leastGap, 1);
@@ -287,7 +288,9 @@ describe("where a sign goes when a bond blocks its places", () => {
     // after the O); before that it crossed to the left of the O. From r14 to r17 the sign stayed raised after the O over
     // such a bond while the bond, clipped past it, stayed clearly drawn. Since r18 it is never left over its own bond:
     // it rises clear of the bond where a rise alone does (at 20 degrees, as over a level bond), and otherwise takes
-    // the first of its other places clear of every bond, as for a bond to a label.
+    // the first of its other places clear of every bond, as for a bond to a label. Since r27 it stays where it is,
+    // beside the O, where its ink keeps half a line width from the bond (at 40 and 50 degrees, the bond passing above
+    // it), as the owner's ACS 1996 drawing sets a sign; the bond is then clipped past it (its gap from the sign kept).
     const acs = Acs1996StylePreset.drawing;
     const places = [20, 30, 40, 50].map((degrees) => {
       const radians = (degrees * Math.PI) / 180;
@@ -314,9 +317,10 @@ describe("where a sign goes when a bond blocks its places", () => {
       const raised = sign.textAnchor === "start" && sign.x === ordinary.x && sign.y <= ordinary.y;
       return { degrees, risen: raised && sign.y < ordinary.y, raisedUnmoved: raised && sign.y === ordinary.y };
     });
-    // Risen clear at 20 degrees; from 30 degrees a rise alone no longer clears the bond, and the sign goes elsewhere.
+    // Risen clear at 20 degrees; at 30 degrees a rise alone no longer clears the bond, and the sign goes elsewhere; at
+    // 40 and 50 degrees the bond passes clear of it beside the O (r27; through r26 it moved off by the whole gap).
     expect(places.map((place) => place.risen)).toEqual([true, false, false, false]);
-    expect(places.some((place) => place.raisedUnmoved)).toBe(false);
+    expect(places.map((place) => place.raisedUnmoved)).toEqual([false, false, true, true]);
     // The same with the bare directions, at the default style.
     for (const degrees of [20, 30, 40, 50]) {
       const radians = (degrees * Math.PI) / 180;

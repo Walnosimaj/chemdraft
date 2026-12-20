@@ -88,8 +88,8 @@ const labelGapsPt = (line: ExportedLine, labels: readonly ExportedLabel[]) =>
   labels.map((label) => Math.min(...label.runs.flatMap((run) => run.clip.map((ink) => lineInkGap(line, ink) / pt))));
 
 /**
- * Asserts a line between two labels keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or, since #655 b r18,
- * 40% of the bond), or, where the labels' own ink leaves less (both ends at the least gap, half a line width), is no
+ * Asserts a line between two labels keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 20% of the bond since
+ * #655 b r27, 40% in r18 to r26), or, where the labels' own ink leaves less (both ends at the least gap, half a line width), is no
  * longer than it.
  */
 function expectFloorOrCrowded(line: ExportedLine, labels: readonly ExportedLabel[], context: string) {
@@ -130,10 +130,10 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
 
   // Until #655 b r17 these signs stayed raised after their letters over their own atom's bond leaving up and to the
   // right: the N+'s "+" between N and the O- above it right, and in the other orientation the O-'s "-" between O and
-  // the N+. Kept there, either bond would be drawn shorter than its floor (3 pt or, since r18, 40% of the bond,
+  // the N+. Kept there, either bond would be drawn shorter than its floor (3 pt or, in r18 to r26, 40% of the bond,
   // `atomLabelBondMinimumDrawnLength`), so each sign moves to a place off both N-O bonds' corridors. (Since r18 no
-  // sign is left over its own bond at all.) At 40% the N+ and O- ink alone leaves the N-O- less than its floor: it
-  // keeps half a line width at both ends and draws what is left.
+  // sign is left over its own bond at all.) At r18's 40% the N+ and O- ink alone left the N-O- less than its floor,
+  // which then kept half a line width at both ends and drew what was left; at r27's 3 pt it keeps its floor.
   it.each([
     ["N+", "the ring's right", nitrobenzene(0, 60, -60)],
     ["O-", "the ring's upper left", nitrobenzene(150, 210, 90)]
@@ -177,7 +177,7 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
 });
 
 describe("a sign over its own atom's bond leaving up and to the right, in the exported SVG", () => {
-  it.each([20, 30, 40, 50])("an O-'s - toward a labelled N+ at %d degrees moves off the bond, which keeps its floor", (degrees) => {
+  it.each([20, 30, 40, 50])("an O-'s - toward a labelled N+ at %d degrees is off the bond, which keeps its floor", (degrees) => {
     const o = { x: 200, y: 200 };
     const document = documentOf([
       { id: "o", element: "O", ...o, formalCharge: -1, hydrogenCount: 0 },
@@ -189,19 +189,29 @@ describe("a sign over its own atom's bond leaving up and to the right, in the ex
     expect(signByLetter(nitrogen).raisedAfter).toBe(true);
     const bond = lines.filter((line) => line.bondId === "b");
     expect(bond).toHaveLength(1);
-    // Clearly drawn: since #655 b r17 at least the floor every label bond keeps (3 pt or, since r18, 40% of the bond,
-    // 5.76 pt here; 4.32 pt in r17; r15 asked 1.2 pt), the "-" moving off the bond. The ink of O and N alone leaves this
+    // Clearly drawn: since #655 b r17 at least the floor every label bond keeps (3 pt or 20% of the bond since r27, 3 pt
+    // here; 40%, 5.76 pt, in r18 to r26; 4.32 pt in r17; r15 asked 1.2 pt), the "-" off the bond. The ink of O and N alone leaves this
     // bond about its floor, so the margins give way, and where even half a line width at both ends leaves less the
     // line draws what is left.
     const floorPt = atomLabelBondMinimumDrawnLength(L) / pt;
     expectFloorOrCrowded(bond[0]!, [oxide, nitrogen], `${degrees} degrees`);
     // Off the bond's whole path from atom to atom: risen clear of it after the O at 20 degrees, lowered after it at
-    // 30, moved out from it at 40 and 50 (r16 kept it in place over the bond at 30 to 50 degrees).
+    // 30. At 40 and 50 degrees, since r27, it stays beside the O where it always goes, the bond passing above it with
+    // at least half a line width to spare, as the owner's ACS 1996 drawing sets a sign (through r26 it moved out from
+    // the bond by its whole 1.6 pt margin; r16 kept it in place over the bond at 30 to 50 degrees).
     const n = at(o, degrees);
     const corridor: ExportedLine = { bondId: "b", x1: o.x, y1: o.y, x2: n.x, y2: n.y, width: acs.bondStrokeWidthPx };
     const minus = oxide.runs.flatMap((run) => run.clip.filter((ink) => ink.character === "-"));
     expect(minus).toHaveLength(1);
-    expect(lineInkGap(corridor, minus[0]!) / pt, `${degrees} degrees: the "-" to the bond's path`).toBeGreaterThan(1);
+    if (degrees >= 40) {
+      const { drop, gap } = signByLetter(oxide);
+      expect(drop, `${degrees} degrees`).toBeCloseTo(1.76, 1);
+      expect(gap, `${degrees} degrees`).toBeCloseTo(0.69, 1);
+      expect(lineInkGap(corridor, minus[0]!) / pt, `${degrees} degrees: the "-" to the bond's path`)
+        .toBeGreaterThanOrEqual(acs.bondStrokeWidthPx / 2 / pt - 0.005);
+    } else {
+      expect(lineInkGap(corridor, minus[0]!) / pt, `${degrees} degrees: the "-" to the bond's path`).toBeGreaterThan(1);
+    }
     // The margin from both signs and both letters (a hair under it where the sampling falls), or, where the floor
     // takes it, at least half a line width.
     for (const [label, character] of [[oxide, "O"], [oxide, "-"], [nitrogen, "N"], [nitrogen, "+"]] as const) {

@@ -2,7 +2,7 @@
 // outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, and a 1.6 pt = 2.133-unit
 // margin that the preset also stores as its molecule-wide bond clearance) a bond keeps the 1.6 pt margin
 // from each glyph's own ink (its ink box, corners rounded to its outline: `atomLabelRunClipShapes`); a bond at a
-// label keeps 3 pt or 40% of itself drawn (r18; 30% in r17), its margins giving way first down to half a line width, and only
+// label keeps 3 pt or 20% of itself drawn (r27; 40% in r18 to r26, 30% in r17), its margins giving way first down to half a line width, and only
 // where the ink itself crowds it does its line shrink further, down to a 0.2-unit hair, never removed.
 
 import {
@@ -114,11 +114,12 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(plans.map((plan) => plan.label)).toEqual(["N", "N"]);
     const [line] = bondLines(rendered(object), "b");
     const [start, end] = ends(line!);
-    // Since #655 b r17 the line keeps its floor (3 pt or, since r18, 40% of the bond: 7.68 units here; 30% and 5.76
-    // units in r17), the margins giving way first, each down to half a line width. Level, at 0 degrees, both margins
-    // whole left 7.33 units: more than r17's floor, so they stayed whole then; at r18's they give way just to it.
+    // Since #655 b r17 the line keeps its floor (3 pt or, since r27, 20% of the bond, whichever is more: 4 units, 3 pt,
+    // here; 40% and 7.68 units in r18 to r26; 30% and 5.76 units in r17), the margins giving way first, each down to
+    // half a line width. Level, at 0 degrees, both margins whole leave 7.33 units: more than r17's floor and r27's, so
+    // they stay whole (at r18's they gave way just to it).
     const floor = atomLabelBondMinimumDrawnLength(bondLength);
-    expect(floor).toBeCloseTo(0.4 * bondLength, 9);
+    expect(floor).toBeCloseTo(4, 9);
     expect(lineLength(line!)).toBeGreaterThanOrEqual(floor - 1e-3);
     for (const plan of plans) {
       const gap = endGlyphGap(line!, plan);
@@ -131,8 +132,9 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
       }
     }
     if (degrees === 0) {
-      expect(lineLength(line!)).toBeCloseTo(floor, 3);
-      for (const plan of plans) expect(endGlyphGap(line!, plan)).toBeGreaterThan(acs.bondStrokeWidthPx / 2 + 0.5);
+      // Both margins whole (r27; held at r18's floor through r26, 7.68 units).
+      expect(lineLength(line!)).toBeGreaterThan(floor + 1);
+      for (const plan of plans) expect(endGlyphGap(line!, plan)).toBeGreaterThanOrEqual(margin - 1e-3);
     }
   });
 
@@ -477,7 +479,8 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     // the sign stayed there and the bond, clipped past it at both labels' margins, kept only its 0.15 pt hair. Since
     // r15 the sign stays over its own bond only while that bond stays clearly drawn (1 pt, or two line widths), so
     // here it goes to the lowered place after the N, as before r14, and the bond keeps its gaps from both labels: its
-    // margins whole, or, where they would leave less than its floor (40% of the bond since r18), given way to it.
+    // margins whole, or, where they would leave less than its floor, given way to it. At r18's floor (40% of the bond)
+    // they gave way; at r27's (3 pt here) they stay whole.
     const object = nitrobenzene(45);
     const plans = planMoleculeAtomLabels(object);
     const plan = plans.find((candidate) => candidate.atom.id === "n")!;
@@ -496,7 +499,8 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     expect(lineLength(line!)).toBeGreaterThan(Math.max(2 * acs.bondStrokeWidthPx, 4 / 3));
     expect(lineLength(line!)).toBeGreaterThan(10 * atomLabelBondMinimumVisibleLength(bondLength));
     const atFloor = Math.abs(lineLength(line!) - atomLabelBondMinimumDrawnLength(bondLength)) < 1e-3;
-    expect(atFloor).toBe(true);
+    expect(lineLength(line!)).toBeGreaterThanOrEqual(atomLabelBondMinimumDrawnLength(bondLength) - 1e-3);
+    expect(atFloor).toBe(false);
     for (const shapes of [chargeSignShapesOnPage(plan), labelInkShapesOnPage(plan).slice(0, -1),
       chargeSignShapesOnPage(oxide), labelInkShapesOnPage(oxide).slice(0, -1)]) {
       expect(strokeShapesGap(stroke, shapes)).toBeGreaterThanOrEqual((atFloor ? acs.bondStrokeWidthPx / 2 : gap) - 1e-3);

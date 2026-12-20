@@ -114,7 +114,7 @@ import { planTextObjectPlacement } from "./textPlacement";
 import { formatNumber } from "./formatNumber";
 import { atomLabelPlanningWork, atomLabelSignRelocationEnabled } from "./atomLabelSignRelocation";
 import { atomLabelOvalClippingEnabled } from "./atomLabelOvalClipping";
-import { bondEndsFastPathEnabled } from "./bondEndsFastPath";
+import { bondEndsFastPathEnabled, bondEndsFastPathWork } from "./bondEndsFastPath";
 import { sansSerifLabelFontInk, sansSerifLabelGlyphInk } from "./labelGlyphInk.generated";
 export { sansSerifLabelFontInk, sansSerifLabelGlyphInk } from "./labelGlyphInk.generated";
 import {
@@ -7629,7 +7629,8 @@ function joinCenteredDoubleBondSegments(
  * (`atomLabelBondEndClearance`) plus the bond's margin (`atomLabelBondMarginPx`: `bondMarginWidthPx`, at
  * most 0.2 em of the label), with no outline needed to hide what would otherwise run under the letters.
  *
- * The drawn line keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 40% of the bond, #655 b r18; 30% in r17;
+ * The drawn line keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 20% of the bond, #655 b r27; 40% in r18
+ * to r26, 30% in r17;
  * through r16 both margins held and the line shrank to a hair, leaving crowded bonds as stubs). Where both margins whole
  * would leave less, they give way together, each toward its least (`atomLabelBondMinimumGapPx`, half the line width
  * from the ink), just as far as the floor takes. Only where even the least gaps leave less than the floor, the
@@ -7741,12 +7742,14 @@ export function labelEndpointClearance(
 }
 
 /**
- * The least a bond that ends at one or two atom labels keeps drawn (#655 b r17; 40% since r18, 30% in r17): 3 pt (4
- * document units; a page unit is 0.75 pt), or 40% of the bond's length where that is more, and never more than the bond. Every line the bond is
- * drawn with keeps it, the offset line of a double bond included (`bondLinesAtClearance`). To keep it the margins
- * between the bond's ends and the labels' ink give way first, down to `atomLabelBondMinimumGapPx`
- * (`labelEndpointClearance`), and a charge sign moves off the bond rather than shorten it
- * (`elementChargeRunClearOfBonds`). Only labels whose ink itself leaves less room draw it shorter.
+ * The least a bond that ends at one or two atom labels keeps drawn (#655 b r17; 20% since r27, 40% in r18 to r26, 30%
+ * in r17): 3 pt (4 document units; a page unit is 0.75 pt), or 20% of the bond's length where that is more, and never
+ * more than the bond. The owner's own ACS 1996 nitrobenzene draws its N-O lines 3.05 to 4.27 pt at a 14.4 pt bond:
+ * r18's 40% (5.76 pt) held such lines longer than that; r27's floor (3 pt there) still lifts true slivers. Every line
+ * the bond is drawn with keeps it, the offset line of a double bond included (`bondLinesAtClearance`). To keep it the
+ * margins between the bond's ends and the labels' ink give way first, down to `atomLabelBondMinimumGapPx`
+ * (`labelEndpointClearance`), and a charge sign that would touch the bond moves off it (`elementChargeRunClearOfBonds`).
+ * Only labels whose ink itself leaves less room draw it shorter.
  */
 export function atomLabelBondMinimumDrawnLength(bondLength: number): number {
   return Math.min(Math.max(0, bondLength), Math.max(ATOM_LABEL_BOND_FLOOR_PT * 4 / 3, ATOM_LABEL_BOND_FLOOR_FRACTION * bondLength));
@@ -7755,7 +7758,7 @@ export function atomLabelBondMinimumDrawnLength(bondLength: number): number {
 /** The fixed part of a label bond's floor (`atomLabelBondMinimumDrawnLength`), in points. */
 export const ATOM_LABEL_BOND_FLOOR_PT = 3;
 /** The share of its own length a label bond keeps drawn at least (`atomLabelBondMinimumDrawnLength`). */
-export const ATOM_LABEL_BOND_FLOOR_FRACTION = 0.4;
+export const ATOM_LABEL_BOND_FLOOR_FRACTION = 0.2;
 
 /**
  * The least gap a bond end keeps from a label's letter ink where its margin gives way to the bond's floor
@@ -10472,8 +10475,12 @@ function moleculeSignBondDirections(
 }
 
 /**
- * Where a bare element's charge sign goes ("N+", "O-", "B-"). It stays raised after the symbol, where it always
- * went, when the only bonds within their gap of it there are the atom's own bonds leaving up and to the right
+ * Where a bare element's charge sign goes ("N+", "O-", "B-"). It stays raised after the symbol, beside its upper right
+ * where it always went, wherever its ink there keeps half a line width (`atomLabelBondMinimumGapPx`) from each of its own
+ * atom's bonds, the whole gap from every other atom's bond, and 0.06 em from the other labels' ink (#655 b r27, after
+ * the owner's ACS 1996 drawing: through r26 it moved off its own bonds by their whole gap); a bond it then sits within
+ * the gap of is clipped past it, keeping its floor. Otherwise it stays raised after the symbol
+ * when the only bonds within their gap of it there are the atom's own bonds leaving up and to the right
  * (#655 b r14) and a rise alone clears them (up to 0.4 em, as it would over such a bond leaving level). It is never
  * left over one of its own bonds, to a label or to an unlabelled carbon alike (#655 b r18: through r17 it stayed
  * unmoved over such a bond while the bond, clipped past it, kept its floor, as nitro's "+" over its C-N at 210
@@ -10654,6 +10661,32 @@ function elementChargeRunClearOfBonds(
     }
     return undefined;
   };
+  // Beside the symbol (#655 b r27): the raised place after it, unmoved, is kept wherever its ink clears each of its own
+  // atom's bonds by half a line width (`atomLabelBondMinimumGapPx`, the least gap a bond end keeps from the letters)
+  // and every other atom's bond by its whole gap, and keeps 0.06 em from the other labels' ink. The owner's
+  // own ACS 1996 nitrobenzene sets N's "+" there, beside the letter at its upper right, a little nearer its rising N-O
+  // than the label's whole bond gap: through r26 the sign moved out or up from such a bond by that whole gap. Where the
+  // place would touch a bond it is never kept: the rules below move the sign as before.
+  {
+    const raised = places[0]!;
+    const least = atomLabelBondMinimumGapPx(drawingStyle);
+    let beside = true;
+    for (const band of bands) {
+      const gap = band.passing ? band.gap : Math.min(band.gap, least);
+      atomLabelPlanningWork.signBandReads++;
+      const ink = raised.bondInkOf();
+      const apart = layoutBoundsGap(band.bounds, ink, 0, 0);
+      if (apart > 0 && apart >= gap) continue;
+      if (boxSignBondBandDistance(ink.x, ink.y, ink.width, ink.height, band) - gap < 0) {
+        beside = false;
+        break;
+      }
+    }
+    if (beside) {
+      const ink = raised.inkOf();
+      if (neighbourInk.every((other) => layoutBoundsGap(other, ink, 0, 0) >= neighbourGap)) return ordinary;
+    }
+  }
   // Where only its own atom's bonds leaving up and to its right reach the raised place after the symbol, the sign rises
   // clear of them if a rise alone does, as the places below raise it over such a bond leaving level to the right, so a
   // bond just above level is read as a level one is. Otherwise the places are tried in turn below, with those bonds
@@ -10804,6 +10837,7 @@ function signBondBands(
     atomLabelPlanningWork.signBands++;
     // A bond of the label's own atom leaving up and to the right, through the sign's raised place after its symbol.
     if (!bond.passing && bond.x > 0 && bond.y < 0) band.ownRising = bond;
+    if (bond.passing) band.passing = true;
     bands.push(band);
   };
   for (const bond of bonds) {
@@ -10843,6 +10877,8 @@ interface SignBondBand {
   /** The bond, where it is one of the label's own atom leaving up and to the right (`elementChargeRunClearOfBonds` first
    * tries raising the sign clear of it alone). */
   ownRising?: AtomLabelBondDirection;
+  /** Set for a bond not at the label's atom (`AtomLabelBondDirection.passing`). */
+  passing?: boolean;
 }
 
 /** Runs' clip shapes (`atomLabelRunClipShapes`) by font and runs, worked out once each: a label's sign reads its
@@ -12904,9 +12940,17 @@ export function isDefaultCenteredDoubleBond(
     return false;
   }
   // Whether no other path joins the bond's atoms is whether the bond is a bridge of its bond graph: one
-  // search per bond list answers every bond, where the walk below is a search of the molecule per bond.
-  const bridges = bondEndsFastPathEnabled() ? bondGraphBridges(object.bonds) : undefined;
-  if (bridges) return bridges.has(bond.id);
+  // search per bond list answers every bond, where the walk below is a search of the molecule per bond. The set
+  // answers only for the list's own bond: the list's bond with this id must join the same two atoms (a copy with
+  // another order, as a caller converting a single bond passes, does). A bond not in the list, or one whose id the
+  // list gives to a bond between other atoms, takes the walk, which reads it against the list as it is.
+  const graph = bondEndsFastPathEnabled() ? bondGraphBridges(object.bonds) : undefined;
+  const listed = graph?.byId.get(bond.id);
+  if (graph && listed && ((listed.fromAtomId === bond.fromAtomId && listed.toAtomId === bond.toAtomId)
+    || (listed.fromAtomId === bond.toAtomId && listed.toAtomId === bond.fromAtomId))) {
+    bondEndsFastPathWork.centredByBridgeSet++;
+    return graph.bridges.has(bond.id);
+  }
   const adjacency = new Map<string, string[]>();
   for (const edge of object.bonds) {
     if (edge.id === bond.id) continue;
@@ -12937,24 +12981,30 @@ function firstAtomsById(atoms: readonly MoleculeAtom[]): ReadonlyMap<string, Mol
   return index;
 }
 
-const bondGraphBridgeSets = new WeakMap<readonly CoreMoleculeBond[], ReadonlySet<string> | null>();
+/** A bond list's bridges (`bondGraphBridges`), and its bonds by id. */
+interface BondGraphBridges {
+  bridges: ReadonlySet<string>;
+  byId: ReadonlyMap<string, CoreMoleculeBond>;
+}
+
+const bondGraphBridgeSets = new WeakMap<readonly CoreMoleculeBond[], BondGraphBridges | null>();
 
 /**
  * The ids of the bonds no other path of bonds joins the atoms of (bridges, `moleculeBridgeBondIds`), shared per
- * bond list: what `isDefaultCenteredDoubleBond` walks the molecule to learn, bond by bond. Undefined for a list
- * with a repeated bond id or a bond from an atom to itself, where a bridge is not the walk's answer; those take
- * the walk.
+ * bond list, with the list's bonds by id: what `isDefaultCenteredDoubleBond` walks the molecule to learn, bond by
+ * bond, for the list's own bonds. Undefined for a list with a repeated bond id or a bond from an atom to itself,
+ * where a bridge is not the walk's answer; those take the walk.
  */
-function bondGraphBridges(bonds: readonly CoreMoleculeBond[]): ReadonlySet<string> | undefined {
+function bondGraphBridges(bonds: readonly CoreMoleculeBond[]): BondGraphBridges | undefined {
   let bridges = bondGraphBridgeSets.get(bonds);
   if (bridges === undefined) {
     bridges = null;
-    const ids = new Set<string>();
+    const ids = new Map<string, CoreMoleculeBond>();
     const adjacency = new Map<string, MoleculeFillAdjacencyEdge[]>();
     let plain = true;
     for (const bond of bonds) {
       if (ids.has(bond.id) || bond.fromAtomId === bond.toAtomId) { plain = false; break; }
-      ids.add(bond.id);
+      ids.set(bond.id, bond);
       let fromEdges = adjacency.get(bond.fromAtomId);
       if (!fromEdges) adjacency.set(bond.fromAtomId, fromEdges = []);
       fromEdges.push({ atomId: bond.toAtomId, bondId: bond.id });
@@ -12962,7 +13012,7 @@ function bondGraphBridges(bonds: readonly CoreMoleculeBond[]): ReadonlySet<strin
       if (!toEdges) adjacency.set(bond.toAtomId, toEdges = []);
       toEdges.push({ atomId: bond.fromAtomId, bondId: bond.id });
     }
-    if (plain) bridges = moleculeBridgeBondIds(adjacency);
+    if (plain) bridges = { bridges: moleculeBridgeBondIds(adjacency), byId: ids };
     bondGraphBridgeSets.set(bonds, bridges);
   }
   return bridges ?? undefined;

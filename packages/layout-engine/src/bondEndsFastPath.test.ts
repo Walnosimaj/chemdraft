@@ -20,7 +20,7 @@ import {
   type PageSvgFragment,
   type PageSvgRenderPlan
 } from "./index";
-import { plannedBondStrokes, setBondEndsFastPathForTesting } from "./testing";
+import { bondEndsFastPathWorkForTesting, plannedBondStrokes, setBondEndsFastPathForTesting } from "./testing";
 
 // The drawing's exact fast paths (`bondEndsFastPath.ts`) must draw byte for byte what the full computation
 // draws: every case below is planned both ways, from fresh copies so no plan cache answers either, and compared
@@ -70,7 +70,8 @@ function expectSameDrawing(page: DocumentPage): Drawn {
   expect(fast.strokes).toEqual(full.strokes);
   expect(fast.sides).toEqual(full.sides);
   expect(fast.centred).toEqual(full.centred);
-  // And the fast path is stable: a second fast drawing (indices now cached) is the same again.
+  // And the fast path is stable: a second fast drawing is the same again. It is drawn from another fresh copy, so
+  // it builds its indices anew rather than reading the first drawing's (they are keyed by object identity).
   expect(draw(page, true).svg).toBe(full.svg);
   return full;
 }
@@ -237,5 +238,83 @@ describe("the drawing's exact fast paths", () => {
     const after = expectSameDrawing(pageOf(closed));
     expect(before.centred[0]![0]).toBe(true);
     expect(after.centred[0]![0]).toBe(false);
+  });
+
+  // #655 b r27 review: the shared bridge set answers `isDefaultCenteredDoubleBond` only for the list's own bond (the
+  // bond with that id in the list joining the same two atoms); any other bond takes the walk, both ways alike.
+  describe("isDefaultCenteredDoubleBond's bridge set", () => {
+    /** Each bond's answer both ways, and how many the bridge set gave in the fast way. */
+    const answers = (object: MoleculeObject, bonds: MoleculeObject["bonds"]) => {
+      const both = [false, true].map((fast) => {
+        const restore = setBondEndsFastPathForTesting(fast);
+        try {
+          // A fresh copy, so no index built for another list answers.
+          const copy = structuredClone(object);
+          const before = bondEndsFastPathWorkForTesting().centredByBridgeSet;
+          const centred = bonds.map((bond) => isDefaultCenteredDoubleBond(copy, bond));
+          return { centred, bySet: bondEndsFastPathWorkForTesting().centredByBridgeSet - before };
+        } finally {
+          restore();
+        }
+      });
+      return { full: both[0]!, fast: both[1]! };
+    };
+
+    /** Two fused six-membered rings sharing the bond a0-a1, drawn double, with `shared` at a1 (C=N or C=O there). */
+    const fused = (shared: "N" | "O") => {
+      const left = hexagon(100, 100);
+      const right = hexagon(100 + 2 * h, 100);
+      // The right ring shares the left ring's a1 (its corner 5) and a2 (its corner 4).
+      const atoms: AtomSpec[] = [
+        ...left.map(([x, y], index): AtomSpec => [index === 1 ? shared : "C", x, y]),
+        ...[right[0]!, right[1]!, right[2]!, right[3]!].map(([x, y]): AtomSpec => ["C", x, y])
+      ];
+      return molecule(`fused-${shared}`, atoms, [
+        [1, 2, "double"], [2, 3], [3, 4, "double"], [4, 5], [5, 0, "double"], [0, 1],
+        [1, 6], [6, 7, "double"], [7, 8], [8, 9, "double"], [9, 2]
+      ]);
+    };
+
+    it.each(["N", "O"] as const)("draws a C=%s double on the bond two fused rings share as the walk does: not centred, from the set", (shared) => {
+      const object = fused(shared);
+      const sharedBond = object.bonds[0]!;
+      expect([sharedBond.fromAtomId, sharedBond.toAtomId]).toEqual(["a1", "a2"]);
+      expectSameDrawing(pageOf(object));
+      const { full, fast } = answers(object, object.bonds);
+      expect(fast.centred).toEqual(full.centred);
+      // On both rings: another path joins its atoms, so it is not drawn centred.
+      expect(full.centred[0]).toBe(false);
+      // The fast way answered the C=X double from the set (the shortcut ran; a C=C double is decided before it); the
+      // full way never did.
+      expect(fast.bySet).toBe(1);
+      expect(full.bySet).toBe(0);
+    });
+
+    it("answers a bond not in the list, or one whose id the list gives to other atoms, by the walk, as the full way does", () => {
+      // Each of the first two is a bond the set, read by id alone, once answered wrongly.
+      const fragments = labelledMolecules().fragments;
+      const ketoPyridine = labelledMolecules().ketoPyridine;
+      const carbonyl = ketoPyridine.bonds.find((bond) => bond.fromAtomId === "a0" && bond.toAtomId === "a6")!;
+      expect(carbonyl.order).toBe("double");
+      const cases: [MoleculeObject, MoleculeObject["bonds"][number], boolean, number][] = [
+        // Not in the list: a C=O from one fragment's carbon to the other's oxygen. No path joins them, so the walk
+        // centres it; an unknown id is no bridge in the set, which would not.
+        [fragments, { id: "b-not-listed", fromAtomId: "a0", toAtomId: "a6", order: "double" }, true, 0],
+        // The ring's C=N between a2 and a3, under the exocyclic carbonyl's id: the ring joins its atoms, so the walk
+        // does not centre it; the carbonyl's id is a bridge in the set, which would.
+        [ketoPyridine, { ...carbonyl, fromAtomId: "a3", toAtomId: "a2" }, false, 0],
+        // Not in the list: the carbonyl again under a new id, beside the listed one, which joins its atoms.
+        [ketoPyridine, { ...carbonyl, id: "b-again" }, false, 0],
+        // The list's own carbonyl, its ends written the other way round: the same bond, which the set answers.
+        [ketoPyridine, { ...carbonyl, fromAtomId: carbonyl.toAtomId, toAtomId: carbonyl.fromAtomId }, true, 1]
+      ];
+      for (const [object, bond, centred, bySet] of cases) {
+        const { full, fast } = answers(object, [bond]);
+        expect(full.centred, bond.id).toEqual([centred]);
+        expect(fast.centred, bond.id).toEqual([centred]);
+        expect(fast.bySet, `${bond.id}: answered by the set`).toBe(bySet);
+        expect(full.bySet, bond.id).toBe(0);
+      }
+    });
   });
 });

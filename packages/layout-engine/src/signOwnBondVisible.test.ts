@@ -4,7 +4,8 @@
 // carbon, leaving 0.5 to 20 degrees above the right, shrank to the 0.15 pt hair and crossed the sign's ink by up to
 // 1.5 pt, though at exactly 0 degrees the same bond drew 6.4 pt. Measured at the ACS 1996 preset (10 pt labels,
 // 14.4 pt bonds, 0.6 pt lines, a 1.6 pt margin), on the planned bond strokes and each glyph's own ink. Since r17 the
-// least is every label bond's floor (`atomLabelBondMinimumDrawnLength`: 3 pt or, since r18, 40% of the bond), and
+// least is every label bond's floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 40% of the bond in r18 to r26, 20%
+// since r27, so 3 pt at this preset), and
 // since r18 the sign is never left over its own bond at all (it rises clear of it, or takes another place clear of
 // every bond), so these bonds keep their floor and their margin from every glyph.
 
@@ -24,7 +25,8 @@ const acs = Acs1996StylePreset.drawing;
 const pt = 4 / 3;
 /** The least a bond kept under a raised sign stays drawn: 1 pt, or two line widths where that is more. */
 const visible = Math.max(2 * acs.bondStrokeWidthPx, 1 * pt);
-/** Since #655 b r17 every bond at a label keeps 3 pt or (since r18) 40% of itself (`atomLabelBondMinimumDrawnLength`): 5.76 pt here. */
+/** Since #655 b r17 every bond at a label keeps 3 pt or a share of itself (`atomLabelBondMinimumDrawnLength`; 40% in
+ * r18 to r26, 20% since r27): 3 pt here (5.76 pt through r26). */
 const bondFloor = atomLabelBondMinimumDrawnLength(acs.bondLengthPx);
 const margin = atomLabelBondGapPx(acs, acs, acs.atomLabelBondClearancePx);
 
@@ -67,11 +69,11 @@ describe("a charge sign is never left over its own bond leaving up and to the ri
     expect(margin).toBeCloseTo(1.6 * pt, 9);
     // Two 0.6 pt line widths, 1.2 pt, are more than 1 pt.
     expect(visible).toBeCloseTo(1.2 * pt, 9);
-    expect(bondFloor).toBeCloseTo(0.4 * 14.4 * pt, 9);
+    expect(bondFloor).toBeCloseTo(3 * pt, 9);
   });
 
   describe.each(ions)("%s%s+ (%s) to a carbon", (element, charge, label) => {
-    it.each(angles)("at %d degrees: off the bond's path, drawn at least its 5.76 pt floor (r18), and its margin from every glyph", (degrees) => {
+    it.each(angles)("at %d degrees: off the bond's path, drawn at least its floor (3 pt since r27; 5.76 pt in r18), and its margin from every glyph", (degrees) => {
       const object = ionToCarbon(element, charge, degrees);
       const { plan, sign, length, signGap, letterGap } = measured(object);
       expect(plan.label).toBe(label);
@@ -184,8 +186,8 @@ describe("a bond to another charged label whose sign falls back beside it (ACS 1
     }
   });
 
-  // Since #655 b r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: since r18 40% of its 25.6 pt,
-  // 10.24 pt): the Ca2+'s sign is off it, and where the far Na+'s sign, with no place clear of its own bonds, still
+  // Since #655 b r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: since r27 20% of its 28.8 pt,
+  // 5.76 pt; 40%, 11.52 pt, in r18 to r26): the Ca2+'s sign is off it, and where the far Na+'s sign, with no place clear of its own bonds, still
   // crowds it, the margins give way toward half a line width only until the floor is kept. That sign leaves the band's
   // margin all at once as its margin shrinks, so the line may then be longer than the floor (18.8 units at 13
   // degrees). Where even half a line width at both ends leaves less (from 19.5 degrees), the line keeps those least

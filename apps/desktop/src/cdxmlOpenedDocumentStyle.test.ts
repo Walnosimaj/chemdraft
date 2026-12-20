@@ -145,7 +145,7 @@ describe("PICTURES: opened fresh it draws as ACS 1996 draws it, switched to Docu
     expect(least(opened_)).toBeGreaterThan(least(before));
   });
 
-  it("the nitrobenzenes' and the sulfonate's lines between labels, stubs before, keep a quarter of their bond or more", () => {
+  it("the nitrobenzenes' and the sulfonate's lines between labels, stubs before, keep a fifth of their bond or more", () => {
     const betweenLabels: Record<string, string[]> = {
       "rotated nitrobenzene": ["bond_008", "bond_009"], "flat nitrobenzene": ["bond_008", "bond_009"],
       "silver sulfonate": ["bond_002", "bond_003", "bond_004", "bond_005"]
@@ -156,9 +156,13 @@ describe("PICTURES: opened fresh it draws as ACS 1996 draws it, switched to Docu
       const least = (fractions: Map<string, number[]>) => Math.min(...bondIds.flatMap((id) => fractions.get(id)!));
       measured[name] = [least(labelBondLineFractions({ ...molecule, style: {} })), least(labelBondLineFractions(molecule))];
     }
-    // The least fraction of its bond any such line kept: [before round 21, now].
+    // The least fraction of its bond any such line kept: [before round 21, now]. Through #655 b r26 the bond floor was
+    // 40% of the bond and the nitrobenzenes kept [0.17, 0.32] and [0.26, 0.4]; since r27 it is 3 pt or 20% (4 units
+    // here, 0.21 of the 19.2-unit bond), after the owner's own ACS 1996 nitrobenzene, whose N-O lines are 3.05 to
+    // 4.27 pt (0.21 to 0.30 of its bond), and its N+'s sign stays beside the letter, clipping the N-O- it sits near.
     expect(Object.fromEntries(Object.entries(measured).map(([name, [before, now]]) => [name, [Number(before.toFixed(2)), Number(now.toFixed(2))]])))
-      .toEqual({ "rotated nitrobenzene": [0.17, 0.32], "flat nitrobenzene": [0.26, 0.4], "silver sulfonate": [0.08, 0.25] });
+      .toEqual({ "rotated nitrobenzene": [0.17, 0.24], "flat nitrobenzene": [0.21, 0.21], "silver sulfonate": [0.08, 0.25] });
+    for (const [, now] of Object.values(measured)) expect(now).toBeGreaterThanOrEqual(0.2);
   });
 });
 

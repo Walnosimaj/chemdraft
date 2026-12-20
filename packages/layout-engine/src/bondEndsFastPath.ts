@@ -20,3 +20,17 @@ export function setBondEndsFastPathForTesting(enabled: boolean): () => void {
   bondEndsFastPath = enabled;
   return () => { bondEndsFastPath = previous; };
 }
+
+/**
+ * What the fast paths have answered since the process started, counted where they answer, so a test can tell that
+ * a shortcut ran rather than only that both ways agree. Each is a plain increment; nothing reads them but tests.
+ */
+export const bondEndsFastPathWork = {
+  /** Double bonds `isDefaultCenteredDoubleBond` answered from its bond list's shared bridge set, not its walk. */
+  centredByBridgeSet: 0
+};
+
+/** Testing only: a copy of the counts (`bondEndsFastPathWork`) as they stand. */
+export function bondEndsFastPathWorkForTesting(): Readonly<typeof bondEndsFastPathWork> {
+  return { ...bondEndsFastPathWork };
+}

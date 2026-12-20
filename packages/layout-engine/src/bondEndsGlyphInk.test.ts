@@ -1,5 +1,5 @@
 // #655 b, rounds 12 and 13: bonds end a margin before each glyph's own ink, a bond between two labels keeps its
-// floor (3 pt or 40% of the bond since r18, 30% in r17, its margins giving way first), and a charge sign is drawn at 0.75 of its label, a "+" and a "-" each placed by its
+// floor (3 pt or 20% of the bond since r27, 40% in r18 to r26, 30% in r17, its margins giving way first), and a charge sign is drawn at 0.75 of its label, a "+" and a "-" each placed by its
 // own ink. Every molecule here is built in the test at ChemDraft's own geometry (14.4 pt bonds, 120-degree angles,
 // the ACS 1996 preset: 0.6 pt lines, 10 pt Arial labels, a 1.6 pt margin). 1 pt is 4/3 document units.
 
@@ -120,17 +120,21 @@ describe("(1) a bond ends its margin before the glyph's ink, not its advance box
   });
 });
 
-describe("(2) a bond at a label keeps its floor, its margins giving way first down to half a line width (r17, r18)", () => {
+describe("(2) a bond at a label keeps its floor, its margins giving way first down to half a line width (r17, r18, r27)", () => {
   // Until #655 b r17 a bond between two labels kept both margins whole and shrank to a 0.2-unit hair; the owner
-  // rejected the stubs that left (nitrobenzene's N=O as two dashes). Now every line keeps 3 pt or 40% of its bond
-  // (30% in r17), wherever the labels' own ink leaves that much with half a line width at each end; where it does not,
+  // rejected the stubs that left (nitrobenzene's N=O as two dashes). Now every line keeps 3 pt or 20% of its bond
+  // (r27, measured against the owner's own ACS 1996 nitrobenzene, whose N-O lines are 3.05 to 4.27 pt; 40% in r18 to
+  // r26, 30% in r17), wherever the labels' own ink leaves that much with half a line width at each end; where it does not,
   // the line keeps those least gaps and draws what is left.
   const floor = (length: number) => atomLabelBondMinimumDrawnLength(length) / pt;
   const leastGap = acs.bondStrokeWidthPx / 2 / pt;
 
-  it("keeps 3 pt or 40% of the bond, whichever is more, and still a positive hair where the ink leaves no room", () => {
-    expect(floor(L)).toBeCloseTo(0.4 * 14.4, 9);
-    expect(floor(12.7 * pt)).toBeCloseTo(0.4 * 12.7, 9);
+  it("keeps 3 pt or 20% of the bond, whichever is more, and still a positive hair where the ink leaves no room", () => {
+    // At ACS 1996's 14.4 pt bond 20% is 2.88 pt, so the 3 pt part holds; 20% passes it only past a 15 pt bond.
+    expect(floor(L)).toBeCloseTo(3, 9);
+    expect(floor(12.7 * pt)).toBeCloseTo(3, 9);
+    expect(floor(20 * pt)).toBeCloseTo(0.2 * 20, 9);
+    expect(floor(30 * pt)).toBeCloseTo(0.2 * 30, 9);
     expect(floor(7.5 * pt)).toBeCloseTo(3, 9);
     expect(floor(6 * pt)).toBeCloseTo(3, 9);
     expect(floor(2 * pt)).toBeCloseTo(2, 9);
@@ -215,9 +219,13 @@ describe("(2) a bond at a label keeps its floor, its margins giving way first do
     expect(lengths).toHaveLength(bond.order === "double" ? 2 : 1);
     const ends = endGaps(object, bondId);
     expect(ends.length).toBeGreaterThanOrEqual(2);
-    for (const end of ends) {
-      expect(end.gap, `${bondId} at ${end.atomId}`).toBeGreaterThanOrEqual(leastGap - 2e-3);
-      expect(end.gap, `${bondId} at ${end.atomId}`).toBeLessThanOrEqual(1.75);
+    for (const end of ends) expect(end.gap, `${bondId} at ${end.atomId}`).toBeGreaterThanOrEqual(leastGap - 2e-3);
+    // At most its margin at each labelled end's nearest line. A double bond's other line may stand farther: its lines
+    // draw no longer than the floor or their shortest's own length (#655 b r20), which at r27's floor is often the
+    // shortest's.
+    for (const atomId of new Set(ends.map((end) => end.atomId))) {
+      expect(Math.min(...ends.filter((end) => end.atomId === atomId).map((end) => end.gap)), `${bondId} at ${atomId}`)
+        .toBeLessThanOrEqual(1.75);
     }
     const bondFloor = floor(Math.hypot(to.x - from.x, to.y - from.y));
     // Crowded where, at each labelled end, the nearest of its lines keeps only the least gap (a double bond's lines are
@@ -235,8 +243,9 @@ describe("(2) a bond at a label keeps its floor, its margins giving way first do
     const object = methanesulfonanilide();
     expect(planMoleculeAtomLabels(object).map((plan) => plan.label).sort()).toEqual(["NH", "O", "O", "S"]);
     for (const bondId of ["so1", "so2", "sn"]) keepsFloor(object, bondId);
-    // At 40% the S-N's floor (5.76 pt) is more than the "S" and "NH" ink leaves with half a line width at each end.
-    expect(keepsFloor(object, "sn").crowded).toBe(true);
+    // At r18's 40% the S-N's floor (5.76 pt) was more than the "S" and "NH" ink leaves with half a line width at each
+    // end; r27's 3 pt is not.
+    expect(keepsFloor(object, "sn").crowded).toBe(false);
   });
 
   it("keeps the floor on the sulfonate's S=O and S-O- bonds", () => {
@@ -256,28 +265,28 @@ describe("(2) a bond at a label keeps its floor, its margins giving way first do
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);
     keepsFloor(object, "b");
     // r16 kept both 1.6 pt margins and drew 1.2 pt at 60 degrees; r17's margins gave way to 3.81 pt (30%), r18's to
-    // 5.08 pt (40%) where the ink leaves that much.
-    if (degrees === 60 && !keepsFloor(object, "b").crowded) expect(strokeLengths(object, "b")[0]!).toBeCloseTo(0.4 * 12.7, 3);
+    // 5.08 pt (40%), r27's to 3 pt, where the ink leaves that much.
+    if (degrees === 60 && !keepsFloor(object, "b").crowded) expect(strokeLengths(object, "b")[0]!).toBeCloseTo(3, 3);
   });
 
   it("gives the margins way only as far as the floor takes, and keeps half a line width where the ink crowds the bond", () => {
     // Horizontal N-O at 18 pt: 2.85 pt of N's ink, 3.5 pt of O's and two 1.6 pt margins leave 8.45 pt, more
-    // than the 7.2 pt floor: both margins stay whole.
+    // than the 3.6 pt floor (7.2 pt at r18's 40%): both margins stay whole.
     const roomy = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + 18 * pt, 200, { hydrogenCount: 0 })],
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);
     expect(strokeLengths(roomy, "b")[0]!).toBeCloseTo(18 - 6.35 - 3.2, 2);
-    // At 14.4 pt they would leave 4.85 pt, under the 5.76 pt floor (r17's 4.32 pt kept the margins whole here): the
-    // margins give way together, just to the floor.
+    // At 14.4 pt they leave 4.85 pt, more than the 3 pt floor (r27): both margins stay whole. (Under r18 to r26's
+    // 5.76 pt floor they gave way to it; r17's 4.32 pt kept them whole too.)
     const standard = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + L, 200, { hydrogenCount: 0 })],
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);
-    expect(strokeLengths(standard, "b")[0]!).toBeCloseTo(0.4 * 14.4, 3);
-    for (const end of endGaps(standard, "b")) expect(end.gap).toBeCloseTo(1.6 - (5.76 - 4.85) / 2, 2);
-    // At 12 pt they would leave 2.45 pt: the margins give way together, just to the 4.8 pt floor.
+    expect(strokeLengths(standard, "b")[0]!).toBeCloseTo(14.4 - 6.35 - 3.2, 2);
+    for (const end of endGaps(standard, "b")) expect(end.gap).toBeCloseTo(1.6, 2);
+    // At 12 pt they would leave 2.45 pt: the margins give way together, just to the 3 pt floor (4.8 pt at 40%).
     const short = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + 12 * pt, 200, { hydrogenCount: 0 })],
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);
-    expect(strokeLengths(short, "b")[0]!).toBeCloseTo(4.8, 3);
-    for (const end of endGaps(short, "b")) expect(end.gap).toBeCloseTo(1.6 - (4.8 - 2.45) / 2, 2);
-    // At 9.65 pt the ink leaves 3.3 pt: less than the 3.86 pt floor and two 0.3 pt least gaps, so the gaps stay at
+    expect(strokeLengths(short, "b")[0]!).toBeCloseTo(3, 3);
+    for (const end of endGaps(short, "b")) expect(end.gap).toBeCloseTo(1.6 - (3 - 2.45) / 2, 2);
+    // At 9.65 pt the ink leaves 3.3 pt: less than the 3 pt floor and two 0.3 pt least gaps, so the gaps stay at
     // 0.3 pt and the line draws the 2.7 pt left.
     const crowded = molecule([atom("n", "N", 200, 200, { hydrogenCount: 0 }), atom("o", "O", 200 + 9.65 * pt, 200, { hydrogenCount: 0 })],
       [{ id: "b", fromAtomId: "n", toAtomId: "o", order: "single" }]);

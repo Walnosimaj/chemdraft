@@ -11,7 +11,13 @@ import { describe, expect, it } from "vitest";
 import { Acs1996StylePreset, applyPatches, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
-import { atomLabelBondGapPx, atomLabelBondMinimumVisibleLength, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
+import {
+  atomLabelBondGapPx,
+  atomLabelBondMinimumDrawnLength,
+  atomLabelBondMinimumGapPx,
+  atomLabelBondMinimumVisibleLength,
+  planMoleculeAtomLabels
+} from "@chemdraft/layout-engine";
 import { boxSegmentDistance, chargeSignInkOnPage, chargeSignShapesOnPage, strokeShapesGap, type DrawnBondStroke } from "@chemdraft/layout-engine/testing";
 import { createPhase4Document, exportPhase4Svg, openNativeDocument } from "./documentWorkflow";
 import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
@@ -146,8 +152,17 @@ async function checkSigns(document: ChemDraftDocument) {
     // its gaps giving way equally; it still meets no ink.
     const nearestLength = Math.min(...strokes.filter((stroke) => stroke.bondId === nearest)
       .map((stroke) => Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1)));
+    const nearestBond = molecule.bonds.find((bond) => bond.id === nearest)!;
+    const [nearestFrom, nearestTo] = [atomById.get(nearestBond.fromAtomId)!, atomById.get(nearestBond.toAtomId)!];
+    const nearestFloor = atomLabelBondMinimumDrawnLength(Math.hypot(nearestTo.x - nearestFrom.x, nearestTo.y - nearestFrom.y));
     if (nearestLength <= atomLabelBondMinimumVisibleLength(Number.POSITIVE_INFINITY) + 2e-3) {
       expect(leastGap, `${plan.label} sign to ${nearest}, a hair`).toBeGreaterThan(0);
+    } else if (nearestLength <= nearestFloor + 2e-3) {
+      // Since #655 b r27 a sign stays beside its letter where it keeps half a line width from its own bonds, and a
+      // bond it sits within the gap of is clipped past it only as far as keeps the bond's floor: a line held at its
+      // floor keeps at least half a line width from the sign (the rotated nitrobenzene's N-O-, 1.17 pt from the "+").
+      expect(leastGap, `${plan.label} sign to ${nearest}, held at its floor`).toBeGreaterThanOrEqual(
+        atomLabelBondMinimumGapPx(plan.drawingStyle) - 1e-3);
     } else {
       expect(leastGap, `${plan.label} sign to ${nearest} (${nearestLength} long)`).toBeGreaterThanOrEqual(gap - 1e-3);
     }

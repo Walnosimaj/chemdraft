@@ -4,7 +4,7 @@ export { kekuleSearchWorkForTesting } from "./valence";
 export { atomLabelReferenceInk } from "./atomLabelInk.fixture";
 export { atomLabelPlanningWorkForTesting, setAtomLabelSignRelocationForTesting } from "./atomLabelSignRelocation";
 export { setAtomLabelOvalClippingForTesting } from "./atomLabelOvalClipping";
-export { setBondEndsFastPathForTesting } from "./bondEndsFastPath";
+export { bondEndsFastPathWorkForTesting, setBondEndsFastPathForTesting } from "./bondEndsFastPath";
 export {
   bondEndLabelInkGaps,
   bondLineRoomBetweenLabels,

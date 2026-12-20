@@ -4,8 +4,8 @@
 // every number is read from the exported text (`exportedLabelInk.testUtils`: bond lines, label runs, and glyph ink
 // from layout-engine's generated table; dash patterns and junction paths parsed here), so these grade the export.
 //
-// (1) Every line of a bond that ends at a label keeps its floor, 3 pt or 40% of the bond, whichever is more
-// (`atomLabelBondMinimumDrawnLength`; 30% in r17); the margins give way first, never closer than half a line width
+// (1) Every line of a bond that ends at a label keeps its floor, 3 pt or 20% of the bond, whichever is more
+// (`atomLabelBondMinimumDrawnLength`; 40% in r18 to r26, 30% in r17); the margins give way first, never closer than half a line width
 // to the letters' ink. Only where the labels' own ink leaves less than the floor with half a line width at both
 // ends does a line draw what is left, its gaps at that least at both ends; each line of a double or triple bond by its
 // own nearest ink, never its neighbour's (r19), checked at every turn in 5-degree steps for methyl azide, nitrobenzene
@@ -349,10 +349,13 @@ function expectSignOffBonds(name: string, object: MoleculeObject, atomId: string
 /** Every turn in 5-degree steps, 0 to 355 (#655 b r19: r18 checked a handful, and methyl azide fell short between them). */
 const fiveDegreeTurns = Array.from({ length: 72 }, (_, step) => step * 5);
 
-describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, and a dashed one three whole dashes, in the exported SVG", () => {
+describe("(1, 2) every line of a bond at a label keeps 3 pt or 20% of the bond, and a dashed one three whole dashes, in the exported SVG", () => {
   it("states the floor", () => {
-    expect(atomLabelBondMinimumDrawnLength(ChemDraftSyntheticStylePreset.drawing.bondLengthPx)).toBeCloseTo(0.4 * 22, 9);
-    expect(atomLabelBondMinimumDrawnLength(Acs1996StylePreset.drawing.bondLengthPx) / pt).toBeCloseTo(0.4 * 14.4, 9);
+    // 3 pt (4 units) or 20% of the bond (r27; 40% in r18 to r26): 4.4 units at the default's 22, 3 pt at ACS 1996's
+    // 14.4 pt (20% is 2.88 pt).
+    expect(atomLabelBondMinimumDrawnLength(ChemDraftSyntheticStylePreset.drawing.bondLengthPx)).toBeCloseTo(0.2 * 22, 9);
+    expect(atomLabelBondMinimumDrawnLength(Acs1996StylePreset.drawing.bondLengthPx) / pt).toBeCloseTo(3, 9);
+    expect(atomLabelBondMinimumDrawnLength(30 * pt) / pt).toBeCloseTo(0.2 * 30, 9);
     expect(atomLabelBondMinimumDrawnLength(7.5 * pt) / pt).toBeCloseTo(3, 9);
     expect(atomLabelBondMinimumDrawnLength(6 * pt) / pt).toBeCloseTo(3, 9);
     expect(DASHED_BOND_MINIMUM_DASHES).toBe(3);
@@ -451,12 +454,12 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, 
 /** Every turn in 1-degree steps, 0 to 359 (#655 b r20). */
 const everyDegree = Array.from({ length: 360 }, (_, step) => step);
 
-/** Methyldiazonium, C[N+]#N, straight on from its methyl, turned by `degrees`. */
-function methylDiazonium(preset: ChemDraftStylePreset, degrees: number): MoleculeObject {
+/** Methyldiazonium, C[N+]#N, straight on from its methyl, turned by `degrees`; its N#N drawn `share` of the bond length. */
+function methylDiazonium(preset: ChemDraftStylePreset, degrees: number, share = 1): MoleculeObject {
   const L = preset.drawing.bondLengthPx;
   const c = { x: 200, y: 200 };
   const n1 = at(c, degrees, L);
-  return moleculeOf(preset, [atom("c", "C", c), atom("n1", "N", n1, 1), atom("n2", "N", at(n1, degrees, L))],
+  return moleculeOf(preset, [atom("c", "C", c), atom("n1", "N", n1, 1), atom("n2", "N", at(n1, degrees, share * L))],
     [bond("cn", "c", "n1"), bond("nn", "n1", "n2", "triple")]);
 }
 
@@ -567,7 +570,8 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
       ["methyl azide", (degrees) => azide(preset, degrees)],
       ["nitrobenzene", (degrees) => nitrobenzene(preset, degrees)],
       ["methanesulfonate", (degrees) => sulfonate(preset, degrees)],
-      ["methyldiazonium", (degrees) => methylDiazonium(preset, degrees)]
+      ["methyldiazonium", (degrees) => methylDiazonium(preset, degrees)],
+      ["methyldiazonium, its N#N drawn at 0.8 of the bond", (degrees) => methylDiazonium(preset, degrees, 0.8)]
     ];
     it.each(molecules)("%s, turned 0 to 359 degrees: no line longer than the floor or its shortest neighbour unless ink forces it", (moleculeName, build) => {
       let unequal = 0;
@@ -577,8 +581,10 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
         if (expectPairedLines(name, measured)) unequal++;
       }
       if (report) console.log(`${presetName} ${moleculeName}: lines of one bond unequal by more than 0.01 units at ${unequal} of 360 turns`);
-      // The triple bond reaches the per-line ends: at some turns its lines differ, ink holding one short.
-      if (moleculeName === "methyldiazonium") expect(unequal).toBeGreaterThan(0);
+      // The triple bond reaches the per-line ends: at some turns its lines differ, ink holding one short. Through r26 the
+      // whole-length N#N did; at r27's floor (3 pt or 20%) its lines always keep the floor in step, so the row with the
+      // N#N drawn shorter carries this (at 124 of 360 turns at ACS 1996, 180 at the default).
+      if (moleculeName.startsWith("methyldiazonium, its N#N")) expect(unequal).toBeGreaterThan(0);
     });
 
     // Each ring is one whose sweep reaches the per-line ends (`pairedBondLineEnds`): at some turns ink holds an inner
@@ -586,13 +592,12 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
     // (N=N), pyridinium (C=N+) and pyridazinium (N=N+); measured over every degree, pyridine and pyridinium never held
     // an inner line at either preset, nor pyridazine at ACS 1996 (nor do pyrimidine, pyrazine, the triazines or
     // tetrazine there: at ACS 1996 only an N=N+ double's inner line is ever held), so those sweeps checked the usual
-    // inset alone. The charged rings carry C=N and N=N doubles too.
+    // inset alone. The charged rings carry C=N and N=N doubles too. Through r26 the default preset's pyridazine (N=N)
+    // was a row too; at r27's floor (3 pt or 20%) it never holds an inner line at either preset, and is left out.
     const rings: [string, (degrees: number) => MoleculeObject][] = [
       ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0])],
       ["pyridazinium, the charge on the other nitrogen (N+=N)", (degrees) => azine(preset, degrees, [0, 5], [5])],
-      ["1,2,3-triazinium (N=N+, and C=N)", (degrees) => azine(preset, degrees, [5, 0, 1], [0])],
-      ...(preset.id === Acs1996StylePreset.id ? []
-        : [["pyridazine (N=N)", (degrees: number) => azine(preset, degrees, [0, 5])] as [string, (degrees: number) => MoleculeObject]])
+      ["1,2,3-triazinium (N=N+, and C=N)", (degrees) => azine(preset, degrees, [5, 0, 1], [0])]
     ];
     it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build) => {
       let held = 0;
