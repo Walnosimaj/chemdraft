@@ -11,7 +11,9 @@
 import { applyPatch, DocumentObjectSchema, type ChemDraftDocument, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
 import type { ClipboardReadPayload } from "@chemdraft/clipboard-adapter";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
+import { moleculeSmiles } from "@chemdraft/document-workflow-core";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
+import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -104,6 +106,16 @@ function bentButane(dx = 0, pageWidth?: number): ChemDraftDocument {
   return attachSpin3dModelFromConformer(bent, molecule.id, { coords3d, orientation: quatFromAxisAngle([0, 0, 1], 0) });
 }
 
+/** The bent butane's engine exact mass as Validate stored it before the record kept its own precision. */
+const STALE_BUTANE_EXACT_MASS = 58.0782503223;
+
+/** `document` with its butane's record as an earlier Validate left it: the exact mass at full precision. */
+function withStaleButaneRecord(document: ChemDraftDocument): ChemDraftDocument {
+  const molecule = onlyMolecule(document)!;
+  return applyPatch(document, { op: "updateObject", objectId: molecule.id,
+    changes: { chemistry: { ...molecule.chemistry!, exactMass: STALE_BUTANE_EXACT_MASS } } });
+}
+
 /** Flatten keeps a molecule on a page it fits on, so the page-size question needs a page narrower than the
  *  molecule: 70 wide, with the bent butane (85 wide) across its right edge and its first carbon inside. */
 const EDGE_DX = -240;
@@ -120,6 +132,8 @@ function pointer(target: Element, type: string, x: number, y: number) {
   Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true }, pointerType: { value: "mouse" } });
   target.dispatchEvent(event);
 }
+
+const canonicalSmiles = (molecule: MoleculeObject) => moleculeSmiles(molecule, 0, [], computeStructureIdentifiers);
 
 function onlyMolecule(document: ChemDraftDocument): MoleculeObject | undefined {
   return document.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule");
@@ -189,6 +203,8 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
   const closeStatuses = () => vi.mocked(spin3dViewClosedByEditStatus).mock.results.map(result => result.value as string);
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
+  /** Whether the document has unsaved changes. */
+  const dirty = () => window.__CHEMDRAFT_AGENT__!.snapshot().file.dirty;
   const canvas = () => container.querySelector<HTMLElement>(".canvas-region")!;
   const command = (commandId: string) => act(async () =>
     window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })));
@@ -696,22 +712,60 @@ describe.each(["macos", "windows"] as const)("edits while Spin 3D is open on %s"
     await expectFlattens(svg);
   });
 
-  // Validate Selection is not a non-edit: a valid structure gets its analysis written onto the molecule as an
-  // Undo step (`applyAnalysisToSelectedMolecule`), which flatten would refuse as stale. So it runs, lands, and
-  // closes Spin 3D, and its own result replaces the closed message on the status line.
-  it("Validate Selection runs, writes its analysis and closes Spin 3D, keeping its own status", async () => {
-    await mount();
+  // Validate Selection is not a non-edit: when its record differs from the stored one (here a record from before
+  // Validate kept masses at the record's precision), it writes the analysis onto the molecule as one Undo step
+  // (`applyAnalysisToSelectedMolecule`), which flatten would refuse as stale. So it runs, lands, and closes Spin 3D,
+  // and its own result replaces the closed message on the status line.
+  it("Validate Selection runs, writes a changed analysis as one Undo entry and closes Spin 3D, keeping its own status", async () => {
+    await mount(withStaleButaneRecord(bentButane()));
     const svg = await openSpin();
     const before = snapshot();
+    expect(onlyMolecule(before)!.chemistry?.exactMass).toBe(STALE_BUTANE_EXACT_MASS);
+    expect(canUndoRedo()).toEqual(["false", "false"]);
     await command("chemistry.validateSelection");
     await changedFrom(before);
     await settle();
+    const validated = onlyMolecule(snapshot())!;
+    // The record now states the engine's mass at the record's precision; the chemistry is the drawn butane's.
+    expect(validated.chemistry).toMatchObject({ formula: "C4H10", exactMass: 58.07825, atomCount: 4, bondCount: 3 });
+    expect(await canonicalSmiles(validated)).toBe("CCCC");
+    expect(validated.atoms).toEqual(onlyMolecule(before)!.atoms);
     expect(svg.isConnected).toBe(false);
     expect(closeStatuses()).toContain(CLOSED);
     expect(status().trim().length).toBeGreaterThan(0);
     expect(statusLog.some(text => text.includes(STALE))).toBe(false);
+    expect(dirty()).toBe(true);
+    // Exactly one Undo entry.
+    expect(canUndoRedo()).toEqual(["true", "false"]);
     await command("edit.undo");
     expect(snapshot().pages).toEqual(before.pages);
+    expect(canUndoRedo()).toEqual(["false", "true"]);
+  });
+
+  // A record that already states what Validate computes is no write: the same document comes back, so nothing is
+  // recorded, the document stays saved, and Spin 3D stays open (nothing it shows changed) and still flattens.
+  it("Validate Selection on a record that is already correct records nothing, keeps the document saved and Spin 3D open", async () => {
+    await mount();
+    const svg = await openSpin();
+    const before = snapshot();
+    const history = canUndoRedo();
+    expect(history).toEqual(["false", "false"]);
+    expect(dirty()).toBe(false);
+    const statusBefore = status();
+    await command("chemistry.validateSelection");
+    await vi.waitFor(async () => {
+      await act(async () => { await Promise.resolve(); });
+      expect(status()).not.toBe(statusBefore);
+    });
+    await settle();
+    expect(status()).not.toContain(CLOSED);
+    expect(status()).toMatch(/^Validated C4H10/);
+    expect(snapshot().pages).toEqual(before.pages);
+    expect(dirty()).toBe(false);
+    expect(canUndoRedo()).toEqual(history);
+    expect(closeStatuses()).not.toContain(CLOSED);
+    expect(overlay()).toBe(svg);
+    await expectFlattens(svg);
   });
 
   // Kept from round 3: a focused text field's own Paste, Cut and Select All are the field's, never the drawing's.

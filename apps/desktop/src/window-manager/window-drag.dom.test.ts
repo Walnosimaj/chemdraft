@@ -235,17 +235,19 @@ describe.each(["macos", "windows"] as const)("native title dragging (%s)", platf
     expectOneCompensatedDrag();
   });
 
-  // A floating tool palette scrolls (overflow-y: auto) with its scrollbars hidden by App.css, so
-  // nothing on its own box is a scrollbar: a blank-area press there must still drag the window.
+  // A fixed vertical toolbar strip never scrolls its content (owner rule): App.css gives it
+  // `overflow: clip` (after a `hidden` fallback) under [data-fixed-toolbar], so it is no scroll
+  // container, and `.tool-palette.floating` still hides its scrollbars. Nothing on its own box is a
+  // scrollbar: a blank-area press there must still drag the window.
   it.each([true, false])("still drags from the blank background of a floating tool palette with hidden scrollbars (pointer: %s)", async (pointer) => {
     loadAppCss();
     await mount("palette", false, { toolsetId: "core.structure" });
     const palette = container.querySelector<HTMLElement>(".tool-palette.floating.vertical")!;
     expect(palette).not.toBeNull();
     const style = getComputedStyle(palette);
-    expect(style.overflowY).toBe("auto");
+    expect(style.overflowY).toBe("clip");
     expect(style.getPropertyValue("scrollbar-width")).toBe("none");
-    // Really overflowing: only the hidden scrollbar keeps this from being a scroll owner.
+    // Even with content forced to overflow, a clipped strip is not a scroll owner.
     overflow(palette);
     expect(isScrollOwnerPress(palette)).toBe(false);
     await press(palette, pointer);

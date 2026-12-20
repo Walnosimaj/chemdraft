@@ -56,8 +56,18 @@ it("makes retained Preferences key as well as frontmost on macOS, keeping Window
   // The command -> retained window -> show_on_main path is covered above; its final native
   // raise must explicitly activate Preferences without activating other restored utilities.
   expect(macos).toMatch(/if window\.label\(\) == super::PREFERENCES_WINDOW_LABEL \{\s*native\.makeKeyAndOrderFront\(None\);\s*\} else \{\s*native\.orderFront\(None\);/);
-  const windows = raise.split("#[cfg(windows)]")[1]!.split("#[cfg(not(any")[0]!;
-  expect(windows).toContain("SetWindowPos(");
+  // Windows still raises the dialog with SetWindowPos and no activation. Since a47cdf73 the
+  // dialog path delegates to the shared raise_among_owned_windows helper with
+  // RaiseMode::AboveSiblings, which holds the single SetWindowPos call, so check the delegation
+  // (still failing the reveal on error) and the helper's nonactivating SetWindowPos.
+  const windows = raise.split("#[cfg(windows)]")[1]!.split('#[cfg(target_os = "linux")]')[0]!;
+  expect(windows).toContain("raise_among_owned_windows(window, RaiseMode::AboveSiblings)?;");
+  const helper = dialogs.split("pub(crate) fn raise_among_owned_windows<R: Runtime>(")[1]!.split("\n}\n")[0]!;
+  const windowsRaise = helper.split("#[cfg(windows)]")[1]!.split('#[cfg(target_os = "linux")]')[0]!;
+  expect(windowsRaise).toContain("RaiseMode::AboveSiblings => {");
+  expect(windowsRaise.split("SetWindowPos(").length).toBe(2); // exactly one SetWindowPos call
+  expect(windowsRaise).toMatch(/SetWindowPos\(\s*hwnd,\s*insert_after,[\s\S]*?SWP_NOACTIVATE \| SWP_NOMOVE \| SWP_NOSIZE \| SWP_NOOWNERZORDER,/);
+  expect(windowsRaise).not.toMatch(/HWND_TOPMOST|SetForegroundWindow|SetActiveWindow|SetFocus\(/);
   // Windows activation remains in the shared path before its sibling z-order adjustment.
   // 06ab47372 / 2e872572e added true for an explicit reveal during owner restoration.
   const show = dialogs.split("fn show_on_main<R: Runtime>")[1]!.split("pub(crate) fn configure_on_main")[0]!;

@@ -36,9 +36,17 @@ export function engineLine() {
 
 // Build atoms/bonds/coordinates from a SMILES via OCL 2D layout plus deterministic depth
 // jitter, mirroring how the desktop app seeds an interactive 3D session from the drawing.
-export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber) {
+// The engine adds no hydrogens, and OCL folds a SMILES's [H] atoms back into implicit ones, so
+// `explicitHydrogens: true` draws every hydrogen in as an atom of its own (after the heavy atoms):
+// OCL places it beside its atom, and it is moved out along that direction to the layout's ordinary
+// bond length, as a hydrogen drawn with the bond tool is. Its bond then starts as long as a C-C bond,
+// well above the force field's X-H length.
+export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber, { explicitHydrogens = false } = {}) {
   const mol = OCL.Molecule.fromSmiles(inputSmiles);
   mol.inventCoordinates();
+  if (explicitHydrogens) {
+    drawHydrogensIn(mol);
+  }
   const atomIds = [];
   const atoms = [];
   const coordinates = [];
@@ -79,6 +87,27 @@ export function createFixtureFromSmiles(inputSmiles, selectedAtomNumber) {
     bondSignature: createBondSignature(bonds),
     selectedAtomId
   };
+}
+
+// Adds every implicit hydrogen of a laid-out molecule as an atom, each at the layout's ordinary bond
+// length (1 in OCL's units) from its atom, in the direction OCL placed it.
+function drawHydrogensIn(mol) {
+  const heavyAtomCount = mol.getAllAtoms();
+  mol.ensureHelperArrays(OCL.Molecule.cHelperNeighbours);
+  mol.addImplicitHydrogens();
+  for (let bond = 0; bond < mol.getAllBonds(); bond += 1) {
+    const [first, second] = [mol.getBondAtom(0, bond), mol.getBondAtom(1, bond)];
+    if (first < heavyAtomCount && second < heavyAtomCount) continue;
+    const [parent, hydrogen] = first < heavyAtomCount ? [first, second] : [second, first];
+    const dx = mol.getAtomX(hydrogen) - mol.getAtomX(parent);
+    const dy = mol.getAtomY(hydrogen) - mol.getAtomY(parent);
+    const length = Math.hypot(dx, dy);
+    if (!(length > 1e-6)) {
+      fail(`OCL placed a hydrogen on top of atom ${parent + 1}.`);
+    }
+    mol.setAtomX(hydrogen, mol.getAtomX(parent) + dx / length);
+    mol.setAtomY(hydrogen, mol.getAtomY(parent) + dy / length);
+  }
 }
 
 // Outward-from-centroid drag target, matching the real-structure smoke's tug direction.
@@ -150,12 +179,10 @@ export function createTranscript(fixture, targetCoord, { approachFrames = 5, hol
   ];
 }
 
-// Run messages through the module's `handle`, with explicit control over the Engine 3D switches. They
-// come from this process's environment, then `envOverrides`: a value of undefined DELETES the
-// switch so flags leaking in from the caller's shell cannot skew an A/B run, a string is set as
-// given. The adapter is TypeScript, so it is imported here only (run under `--import tsx`).
-export async function runModule(messages, envOverrides = {}) {
-  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+// The Engine 3D switches a module session gets. They come from this process's environment, then
+// `envOverrides`: a value of undefined DELETES the switch so flags leaking in from the caller's shell
+// cannot skew an A/B run, a string is set as given.
+async function moduleSwitches(envOverrides) {
   const { AVOGADRO3D_SWITCH_NAMES } = await import("../packages/avogadro3d-adapter/src/index.ts");
   const switches = {};
   for (const name of AVOGADRO3D_SWITCH_NAMES) {
@@ -168,6 +195,14 @@ export async function runModule(messages, envOverrides = {}) {
       switches[key] = value;
     }
   }
+  return switches;
+}
+
+// Run messages through the module's `handle`, with explicit control over the Engine 3D switches
+// (moduleSwitches). The adapter is TypeScript, so it is imported here only (run under `--import tsx`).
+export async function runModule(messages, envOverrides = {}) {
+  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+  const switches = await moduleSwitches(envOverrides);
 
   let stdout = "";
   let stderr = "";
@@ -193,6 +228,62 @@ export async function runModule(messages, envOverrides = {}) {
   }
 
   return { stdout, stderr, code, signal: null };
+}
+
+// A live module session, for a smoke whose next request depends on the last answer (a pull aimed from
+// where the atoms are now). send() returns the parsed lines that one request printed. Switches as
+// for runModule.
+export async function openModuleSession(envOverrides = {}) {
+  const { createNodeAvogadro3dSession } = await import("../packages/avogadro3d-adapter/src/node.ts");
+  const session = await createNodeAvogadro3dSession(await moduleSwitches(envOverrides));
+  return {
+    send(message) {
+      return session.handle(JSON.stringify(message)).map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          fail(`Invalid NDJSON line: ${line}`);
+        }
+      });
+    },
+    dispose() {
+      session.dispose();
+    }
+  };
+}
+
+// The fixture seeded the way the app seeds a session from a drawing
+// (initialEngine3dCoordsFromMolecule2d in apps/desktop/src/engine3dSidecar.ts): centred, scaled so
+// the median 2D bond is `bondLength` angstroms, with depth jitter ((index % 7) - 3) * 0.045. The
+// engine takes its bond rest lengths from these seed coordinates.
+export function appSeededFixture(fixture, bondLength = 1.45) {
+  const points = fixture.atomIds.map((atomId) => fixture.coords3dByAtomId[atomId]);
+  const centroid = points.reduce((acc, point) => ({
+    x: acc.x + point.x / points.length,
+    y: acc.y + point.y / points.length
+  }), { x: 0, y: 0 });
+  const lengths = fixture.bonds
+    .map((bond) => {
+      const from = fixture.coords3dByAtomId[bond.fromAtomId];
+      const to = fixture.coords3dByAtomId[bond.toAtomId];
+      return Math.hypot(from.x - to.x, from.y - to.y);
+    })
+    .filter((length) => Number.isFinite(length) && length > 1e-6)
+    .sort((left, right) => left - right);
+  const middle = Math.floor(lengths.length / 2);
+  const median = lengths.length === 0
+    ? 1
+    : lengths.length % 2 === 0 ? (lengths[middle - 1] + lengths[middle]) / 2 : lengths[middle];
+  const scale = median > 1e-6 ? bondLength / median : 1;
+  const coords3dByAtomId = Object.fromEntries(fixture.atomIds.map((atomId, index) => {
+    const point = fixture.coords3dByAtomId[atomId];
+    return [atomId, {
+      x: (point.x - centroid.x) * scale,
+      y: (point.y - centroid.y) * scale,
+      z: ((index % 7) - 3) * 0.045
+    }];
+  }));
+  return { ...fixture, coords3dByAtomId };
 }
 
 // How far the module may sit from a release native: the `module` entry of the conformance bounds.json,

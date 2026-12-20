@@ -26,7 +26,7 @@ use tauri::{Manager, Runtime};
 use install::{InstallPaths, RunningChild, SystemInstallIo};
 use platform::EnginePlatform;
 use process::{KillSwitch, LaunchPaths, ProcessError, ProcessManager, RecognitionProgress};
-use protocol::{RecognitionAgreement, RecognizedAtom, RecognizedBond};
+use protocol::{RecognitionAgreement, RecognitionWarning, RecognizedAtom, RecognizedBond};
 use receipt::{LegacyReceiptV1, ReceiptRead};
 use upgrade::{ModelPin, UpgradeError};
 
@@ -126,7 +126,11 @@ pub enum RecognitionResponse {
         bonds: Vec<RecognizedBond>,
         agreement: RecognitionAgreement,
         elapsed_ms: u64,
-        engine: RecognitionEngine,
+        /// What the reviewer must be told about this reading (validated sidecar warnings, such as
+        /// a stereo mark dropped at an abbreviation). Empty when there is nothing to say.
+        warnings: Vec<RecognitionWarning>,
+        /// Boxed to keep the enum small (`clippy::large_enum_variant`); serializes as the value.
+        engine: Box<RecognitionEngine>,
     },
     NotInstalled,
     Failed {
@@ -661,11 +665,12 @@ fn run_recognition(
             bonds: payload.bonds,
             agreement: payload.agreement,
             elapsed_ms: payload.elapsed_ms,
-            engine: RecognitionEngine {
+            warnings: payload.warnings,
+            engine: Box::new(RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
                 model_sha256: launch.model.sha256,
-            },
+            }),
         },
         Err(ProcessError::InvalidImage(message)) => {
             failed(RecognitionErrorCode::InvalidImage, message)
@@ -1568,6 +1573,7 @@ mod tests {
                     scales_px: vec![800],
                 },
                 elapsed_ms: 1,
+                warnings: Vec::new(),
             })
         }
 
@@ -1934,11 +1940,15 @@ mod tests {
                 scales_px: vec![800, 1000, 1200],
             },
             elapsed_ms: 12,
-            engine: RecognitionEngine {
+            warnings: vec![RecognitionWarning {
+                code: "ez_dropped_at_abbreviation".to_string(),
+                message: "An E/Z mark could not be kept.".to_string(),
+            }],
+            engine: Box::new(RecognitionEngine {
                 name: "MolScribe",
                 molscribe_commit: pins::MOLSCRIBE_COMMIT,
                 model_sha256: pins::MODEL.sha256,
-            },
+            }),
         };
         let value = serde_json::to_value(response).expect("serialize response");
         assert_eq!(value["status"], "recognized");
@@ -1948,6 +1958,10 @@ mod tests {
             serde_json::json!({"runs": 3, "agreeing": 2, "invalidRuns": 1, "scalesPx": [800, 1000, 1200]})
         );
         assert_eq!(value["confidence"], serde_json::Value::Null);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([{"code": "ez_dropped_at_abbreviation", "message": "An E/Z mark could not be kept."}])
+        );
         assert_eq!(value["engine"]["name"], "MolScribe");
         assert_eq!(
             serde_json::to_value(RecognitionResponse::Cancelled).expect("cancelled"),
