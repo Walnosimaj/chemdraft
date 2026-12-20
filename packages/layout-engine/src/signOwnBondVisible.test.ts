@@ -8,7 +8,7 @@
 import { Acs1996StylePreset, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import { atomLabelBondGapPx, planMoleculeAtomLabels, type AtomLabelPlan } from "./index";
-import { chargeSignShapesOnPage, labelInkShapesOnPage, strokeShapesGap } from "./chargeSignBondInk.fixture";
+import { chargeSignShapesOnPage, labelInkShapesOnPage, strokeShapesGap, type DrawnBondStroke } from "./chargeSignBondInk.fixture";
 import { plannedBondStrokes } from "./testing";
 
 const acs = Acs1996StylePreset.drawing;
@@ -91,6 +91,97 @@ describe("a charge sign over its own bond leaving up and to the right keeps that
     for (const { length, signGap, letterGap } of [level, rising]) {
       expect(length).toBeGreaterThanOrEqual(visible);
       expect(Math.min(signGap, letterGap)).toBeGreaterThanOrEqual(margin - 0.05 * pt);
+    }
+  });
+});
+
+// #655 b r16: the sweep the r15 angles sample, at every degree from level to straight up.
+describe("a charged label's single bond to a carbon, at every degree from 0 to 90 (ACS 1996)", () => {
+  const swept: [string, number, string][] = [["Ca", 2, "Ca2+"], ["Na", 1, "Na+"], ["Fe", 3, "Fe3+"], ["O", -1, "O-"]];
+  const degrees = Array.from({ length: 91 }, (_, degree) => degree);
+  it.each(swept)("%s%s (%s): drawn at least 1.2 pt and its margin from every glyph at each degree", (element, charge, label) => {
+    for (const degree of degrees) {
+      const { plan, length, signGap, letterGap } = measured(ionToCarbon(element, charge, degree));
+      expect(plan.label).toBe(label);
+      expect(length, `${label} at ${degree}: drawn length`).toBeGreaterThanOrEqual(visible - 1e-9);
+      expect(signGap, `${label} at ${degree}: gap to the sign`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
+      expect(letterGap, `${label} at ${degree}: gap to the letters`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
+    }
+  });
+});
+
+// #655 b r16: whether a sign stays raised over its own bond leaving up and to the right reads how far short of its
+// other atom the bond stops. Where that atom is a charged label too, its own sign counts: crowded by its bonds, it may
+// find no place clear of them and fall back beside this bond, which it then shortens. Read without it (r15), a Ca2+'s
+// sign stayed over this bond while the far Na+'s sign cut it to the 0.15 pt hair; here the estimate includes it.
+describe("a sign kept over a bond to another charged label reads that label's sign too (ACS 1996)", () => {
+  /** Ca2+ bonded `degrees` above the right, two bond lengths off, to an Na+ carrying nine carbons every 30 degrees
+   * (but the three toward the Ca2+): the Na+'s sign has no place clear of its bonds and falls back. */
+  function ionPair(degrees: number): MoleculeObject {
+    const radians = (degrees * Math.PI) / 180;
+    const far = { x: 200 + 2 * acs.bondLengthPx * Math.cos(radians), y: 200 - 2 * acs.bondLengthPx * Math.sin(radians) };
+    const arms = [0, 30, 60, 90, 120, 150, 270, 300, 330].map((arm) => ((arm + degrees) * Math.PI) / 180);
+    return {
+      id: "m", type: "molecule", x: 0, y: 0, width: 400, height: 400, rotation: 0,
+      structureFormat: "smiles", structure: "", superatoms: [], rGroups: [], style: stylePresetToObjectStyle(Acs1996StylePreset),
+      atoms: [
+        { id: "a", element: "Ca", x: 200, y: 200, formalCharge: 2, hydrogenCount: 0 },
+        { id: "f", element: "Na", ...far, formalCharge: 1, hydrogenCount: 0 },
+        ...arms.map((arm, index) => ({
+          id: `c${index}`, element: "C", x: far.x + acs.bondLengthPx * Math.cos(arm), y: far.y - acs.bondLengthPx * Math.sin(arm), formalCharge: 0
+        }))
+      ],
+      bonds: [
+        { id: "b", fromAtomId: "a", toAtomId: "f", order: "single" },
+        ...arms.map((_, index) => ({ id: `d${index}`, fromAtomId: "f", toAtomId: `c${index}`, order: "single" as const }))
+      ]
+    };
+  }
+  function pair(degrees: number) {
+    const object = ionPair(degrees);
+    const plans = planMoleculeAtomLabels(object);
+    const near = plans.find((plan) => plan.atom.id === "a")!;
+    const far = plans.find((plan) => plan.atom.id === "f")!;
+    const strokes = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "b");
+    expect(strokes).toHaveLength(1);
+    const stroke = strokes[0]!;
+    // The bond's whole path, atom to atom, as wide as its line: what a sign beside it is measured against.
+    const path: DrawnBondStroke = { ...stroke, x1: 200, y1: 200, x2: object.atoms[1]!.x, y2: object.atoms[1]!.y };
+    const sign = near.layout.runs.at(-1)!;
+    return {
+      near, far, length: Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1),
+      /** Whether the Ca2+'s sign is still raised after its symbol, over the bond. */
+      kept: sign.textAnchor === "start" && sign.y < 0 && strokeShapesGap(path, chargeSignShapesOnPage(near)) < margin,
+      farSignToPath: strokeShapesGap(path, chargeSignShapesOnPage(far)),
+      gaps: [near, far].map((plan) => strokeShapesGap(stroke, labelInkShapesOnPage(plan)))
+    };
+  }
+  const angles = Array.from({ length: 21 }, (_, step) => 10 + step * 0.5);
+
+  it("the far Na+'s sign falls back within the margin of the bond's path", () => {
+    for (const degrees of [12.5, 13, 15, 17]) {
+      const { far, farSignToPath } = pair(degrees);
+      expect(far.label).toBe("Na+");
+      expect(farSignToPath, `at ${degrees}`).toBeLessThan(margin);
+    }
+  });
+
+  it.each(angles)("at %d degrees the bond is drawn at least 1.2 pt and keeps its margin from both labels", (degrees) => {
+    const { near, length, gaps } = pair(degrees);
+    expect(near.label).toBe("Ca2+");
+    expect(length, `at ${degrees}: drawn length`).toBeGreaterThanOrEqual(visible - 1e-9);
+    for (const gap of gaps) expect(gap, `at ${degrees}`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
+  });
+
+  it("keeps the sign raised where the far sign leaves the bond clearly drawn, and moves it where it would not", () => {
+    // At 12 degrees the far sign leaves room; from 12.5 it would cut the bond to a hair under the raised sign.
+    const room = pair(12);
+    expect(room.kept).toBe(true);
+    expect(room.length).toBeGreaterThanOrEqual(visible);
+    for (const degrees of [12.5, 13]) {
+      const crowded = pair(degrees);
+      expect(crowded.kept, `at ${degrees}`).toBe(false);
+      expect(crowded.length, `at ${degrees}`).toBeGreaterThanOrEqual(visible);
     }
   });
 });
