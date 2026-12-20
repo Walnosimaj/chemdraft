@@ -35,8 +35,8 @@ ${figureStyleHelp}
   --width <px>                       PNG width, 16–4000 (default 600)
   --background white|transparent     SVG/PNG background (default white)
   --padding <px>                     SVG/PNG crop padding (default 24)
-SVG/PNG/PDF render the first page. PDF retains native page size, grown where content reaches past it
-as the app's Page export grows it. ChemDraft retains every page.
+SVG/PNG/PDF render the first page. SVG/PNG crop to content; PDF draws the page, grown where content
+reaches past it as the app's Page export grows it. ChemDraft retains every page.
 Input limit: 5 MB, 100 pages, 2000 objects/page, 500 heavy atoms/molecule, 2000 atoms/molecule, 4000 bonds/molecule.
 Result: canonical SMILES and stereo counts per molecule, minAppVersion, documentWarnings and every export warning.
 Unparseable invalid drawings still write; chemistryStatus is unverified and SMILES/stereo counts are null.
@@ -110,7 +110,7 @@ export async function runRenderDocumentCommand(
     }
     validateFigureDpi(figure, format === "png" || format === "both");
     if (figure.style === "document" && (format === "pdf" || format === "chemdraft")) {
-      throw new CliUsageError("--style document requires --format svg, png or both; PDF and ChemDraft exports retain native page size.");
+      throw new CliUsageError("--style document requires --format svg, png or both; PDF draws the document's page and ChemDraft saves keep it.");
     }
     if (requested && format !== "both" && ["svg", "png", "pdf", "chemdraft"].includes(extension) && extension !== format) {
       throw new CliUsageError(`--format ${format} conflicts with the --out extension .${extension}.`);

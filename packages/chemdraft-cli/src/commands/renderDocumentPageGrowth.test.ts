@@ -78,10 +78,6 @@ const mediaBox = (bytes: Uint8Array): Box => {
   const [width, height] = Buffer.from(bytes).toString("latin1").match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/)!.slice(1).map(Number) as [number, number];
   return { x: 0, y: 0, width: width / 0.75, height: height / 0.75 };
 };
-const svgViewBox = (svg: string): Box => {
-  const [x, y, width, height] = /<svg\b[^>]*\sviewBox="([^"]+)"/.exec(svg)![1]!.trim().split(/\s+/).map(Number) as [number, number, number, number];
-  return { x, y, width, height };
-};
 
 let directory: string;
 beforeAll(async () => { directory = await mkdtemp(join(tmpdir(), "chemdraft-render-page-growth-")); });
@@ -99,7 +95,7 @@ async function render(document: ChemDraftDocument, name: string, extension: "svg
 }
 
 describe("render-document grows a page whose content has outgrown it, as the app's Page export does", { timeout: 60_000 }, () => {
-  it("the switched flat nitrobenzene: SVG and PDF bounds hold every letter, sign (the O−'s '−' included) and bond", async () => {
+  it("the switched flat nitrobenzene: the PDF's page holds every letter, sign (the O−'s '−' included) and bond", async () => {
     const document = switched(openedTight(), DocumentStylePreset.id);
     const page = document.pages[0]!;
     // The switch keeps the file's page: 86 × 62 pt.
@@ -124,10 +120,8 @@ describe("render-document grows a page whose content has outgrown it, as the app
     const boxes = inkBoxes(loaded);
     expect(boxes.length).toBeGreaterThan(molecule.bonds.length);
     for (const box of [...boxes, sign]) expect(inside(box, pdfBounds), JSON.stringify(box)).toBe(true);
-
-    const svg = await render(document, "switched", "svg");
-    const svgBounds = svgViewBox(svg.bytes.toString("utf8"));
-    for (const box of [...boxes, sign]) expect(inside(box, svgBounds), JSON.stringify(box)).toBe(true);
+    // SVG and PNG are cropped to their content with --padding, never drawn at the page, so the page's size could not
+    // cut them off before round 24 either; there is nothing to assert for them here.
   });
 
   it("a drawing that fits its page renders byte for byte as before", async () => {
@@ -142,10 +136,15 @@ describe("render-document grows a page whose content has outgrown it, as the app
     expect(mediaBox(pdf.bytes).height).toBeCloseTo(62 / 0.75, 3);
     // The PDF and SVG render-document wrote before round 24: the loaded document, exported without the helper.
     const before = await withPdfDom((domParser) => exportDocumentToPdf(loaded, { domParser, rasterizeSvgPicture: rasterizeSvgPictureWithResvg }));
-    // jsPDF writes a random file /ID per export, so two exports of one document differ there and nowhere else.
-    const withoutFileId = (bytes: Uint8Array) => Buffer.from(bytes).toString("latin1").replace(/\/ID \[ <[0-9A-F]+> <[0-9A-F]+> \]/, "/ID");
-    expect(withoutFileId(pdf.bytes)).toBe(withoutFileId(before.bytes));
-    expect(withoutFileId(pdf.bytes)).not.toBe(Buffer.from(pdf.bytes).toString("latin1"));
+    // jsPDF writes a random file /ID and the clock's /CreationDate (and /ModDate, if any) per export, so two exports
+    // of one document differ there and nowhere else; the export options pin neither, so both are stripped.
+    const withoutIdAndDates = (bytes: Uint8Array) => Buffer.from(bytes).toString("latin1")
+      .replace(/\/ID \[ <[0-9A-F]+> <[0-9A-F]+> \]/g, "/ID")
+      .replace(/\/(CreationDate|ModDate) \([^)]*\)/g, "/$1");
+    const written = Buffer.from(pdf.bytes).toString("latin1");
+    expect(written).toMatch(/\/ID \[ <[0-9A-F]+> <[0-9A-F]+> \]/);
+    expect(written).toMatch(/\/CreationDate \(D:\d{14}/);
+    expect(withoutIdAndDates(pdf.bytes)).toBe(withoutIdAndDates(before.bytes));
 
     const svg = await render(document, "fits", "svg");
     await ensureSvgFontsLoaded(loaded);

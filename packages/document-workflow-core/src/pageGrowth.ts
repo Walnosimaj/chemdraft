@@ -190,7 +190,9 @@ export function expectedPageTranslation(object: DocumentObject, dx: number, dy: 
  * edge, every object by the same amount (`expectedPageTranslation`). Measured as a page fit measures it
  * (`pageFitObjectVisualBounds`: drawn labels, text lines, art ink). A document whose content fits every page is
  * returned as it is, so it exports at exactly its page size. Only the exported copy changes: the document, its page
- * and its undo history do not. The desktop Export dialog and the CLI's render-document both use it (round 24).
+ * and its undo history do not. The desktop Export dialog and the CLI's render-document both use it (round 24). A page
+ * that must grow but shares its id with another page is refused with an error, since the resize could not tell them
+ * apart.
  */
 export function exportPageGrownToContent(document: ChemDraftDocument): ChemDraftDocument {
   let grown = document;
@@ -206,6 +208,9 @@ export function exportPageGrownToContent(document: ChemDraftDocument): ChemDraft
     const right = outside.right ? content.x + content.width + copyAsPagePaddingPx : page.width;
     const bottom = outside.bottom ? content.y + content.height + copyAsPagePaddingPx : page.height;
     const width = right - left, height = bottom - top;
+    // The layout patch addresses a page by id; with two pages sharing it, it would size the first, not this one.
+    const sharing = document.pages.filter(candidate => candidate.id === page.id).length;
+    if (sharing > 1) throw new Error(`Cannot grow page "${page.id}" for export: ${sharing} pages share that id.`);
     const unit = pageLayoutSourceUnit(page.layout);
     const resized = applyPatch(grown, { op: "updatePageLayout", pageId: page.id,
       layout: createCustomPageLayout(cssPxToPageSize(width, unit), cssPxToPageSize(height, unit), unit, page.margin) });

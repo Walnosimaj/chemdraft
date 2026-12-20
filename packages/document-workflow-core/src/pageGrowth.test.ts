@@ -20,7 +20,16 @@ describe("exportPageGrownToContent", () => {
   it("returns a document whose content fits every page as it is", () => {
     const document = pageWith([plus("a", 20, 20)]);
     expect(exportPageGrownToContent(document)).toBe(document);
-    expect(exportPageGrownToContent(pageWith([]))).toBeDefined();
+    const empty = pageWith([]);
+    expect(exportPageGrownToContent(empty)).toBe(empty);
+  });
+
+  it("refuses a page to grow whose id another page shares, rather than sizing the wrong page", () => {
+    const fits = pageWith([plus("a", 20, 20)]);
+    const page = fits.pages[0]!;
+    const outgrown = { ...page, objects: [plus("far", page.width + 10, page.height + 30)] };
+    const ambiguous: ChemDraftDocument = { ...fits, pages: [page, outgrown] };
+    expect(() => exportPageGrownToContent(ambiguous)).toThrow(`Cannot grow page "${page.id}" for export: 2 pages share that id.`);
   });
 
   it("grows only the sides the content reaches past, by the export frame's margin, and moves nothing for right and bottom", () => {
