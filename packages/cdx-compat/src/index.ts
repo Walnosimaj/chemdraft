@@ -95,8 +95,8 @@ import {
 } from "./cdxmlFontIndex";
 import {
   cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt, cdxmlMarginWidthFromMoleculeStyle,
-  nativeBondMarginStyleFromCdxmlMarginWidth,
-  type CdxmlDocumentStyle
+  nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
+  type CdxmlDocumentStyle, type CdxmlOpenedDocumentStyle
 } from "./documentStyle";
 import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
 import {
@@ -105,12 +105,17 @@ import {
 } from "./cdxmlXml";
 
 export {
+  CdxmlOpenedDocumentStylePresetId,
   cdxmlDocumentStyleFontNames,
   cdxmlDocumentStyleHeader,
+  cdxmlPresetMatchTolerance,
+  cdxmlStyleMatchesPreset,
   nativeDrawingStyleFromCdxmlStyle,
   readCdxmlDocumentStyle,
+  readCdxmlOpenedDocumentStyle,
   type CdxmlDocumentStyle,
-  type CdxmlDocumentStyleReadResult
+  type CdxmlDocumentStyleReadResult,
+  type CdxmlOpenedDocumentStyle
 } from "./documentStyle";
 
 export interface CompatibilityConversionWarning {
@@ -592,6 +597,9 @@ interface ImportPageContext {
   /** The `MarginWidth` (points) in force where the importer is: the root's, overridden by the page's and each
    *  enclosing group's (`inheritedCdxmlMarginWidthPt`); a fragment's own overrides it for that molecule. */
   marginWidthPt: number | undefined;
+  /** The drawing style the file's root settings give the document (`readCdxmlOpenedDocumentStyle`), which
+   *  every structure takes; undefined when the file states none and structures keep the base style. */
+  documentStyle: CdxmlOpenedDocumentStyle | undefined;
   preserveReactionIds: boolean;
   /** Every node id a lone pair may reference, abbreviation aliases included; undefined when ambiguous. */
   atomAnchorsBySourceId: Map<string, Anchor | undefined>;
@@ -4318,6 +4326,9 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   const isChemDraftSource = root?.attributes.CreationProgram === chemDraftCreationProgram;
   const curveLineDefaults = cdxmlCurveLineDefaults(root?.attributes ?? {});
   const rootMarginWidthPt = root ? inheritedCdxmlMarginWidthPt(root, undefined, sourceFormat, warnings) : undefined;
+  // The file's own drawing settings become the document's style, as choosing the matching preset would make
+  // them; the drawing's coordinates stay as the file has them.
+  const documentStyle = root ? readCdxmlOpenedDocumentStyle(root.attributes, fonts.byId, sourceFormat, warnings) : undefined;
   const base = createEmptyDocument({ title: `Imported ${sourceFormat}.chemdraft`, now: nativeImportTimestamp });
   let importedPages: DocumentPage[];
   // One budget for the root page setup every page stores (cdxmlLimits.rootPageAttributeCopyChars).
@@ -4331,7 +4342,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
       const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
-        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, rootMarginWidthPt, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
+        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, rootMarginWidthPt, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget, documentStyle),
         importTransform
       );
       // Preserve page-local tags on their owning page; document-level tags use the first page.
@@ -4379,6 +4390,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   // a refusal naming the problem, not as an exception dumping the validator's JSON.
   const parsed = ChemDraftDocumentSchema.safeParse({
     ...base,
+    ...(documentStyle ? { styles: { ...base.styles, drawing: { ...documentStyle.drawing }, text: { ...documentStyle.text } } } : {}),
     pages: importedPages,
     selection: { objectIds: [] },
     compatibility: {
@@ -4449,7 +4461,8 @@ function importPageObjects(
   sourceFormat: "CDXML" | "CDX",
   isChemDraftSource: boolean,
   pictureBudget: EmbeddedPictureCheckBudget,
-  bioshapeBudget: BioshapeDrawingBudget
+  bioshapeBudget: BioshapeDrawingBudget,
+  documentStyle?: CdxmlOpenedDocumentStyle
 ): { objects: DocumentObject[]; crossings: CrossingOverride[] } {
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
@@ -4466,6 +4479,7 @@ function importPageObjects(
     fonts,
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
     marginWidthPt: inheritedCdxmlMarginWidthPt(pageElement, rootMarginWidthPt, sourceFormat, warnings),
+    documentStyle,
     preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
     atomAnchorsBySourceId: new Map(),
     nodeCountBySourceId: new Map(),
@@ -5740,7 +5754,10 @@ function importFragment(
     height: bounds.height,
     rotation: 0,
     style: {
-      ...(marginWidthPt !== undefined ? nativeBondMarginStyleFromCdxmlMarginWidth(marginWidthPt) : {}),
+      ...context.documentStyle?.moleculeStyle,
+      // A margin the document style does not carry (a page, group or fragment states its own) is this molecule's.
+      ...(marginWidthPt !== undefined && marginWidthPt !== context.documentStyle?.rootMarginWidthPt
+        ? nativeBondMarginStyleFromCdxmlMarginWidth(marginWidthPt) : {}),
       ...(Object.keys(atomLabelColors).length ? { atomLabelColors } : {}),
       ...(Object.keys(bondColors).length ? { bondColors } : {})
     },

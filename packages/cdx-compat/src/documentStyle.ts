@@ -1,4 +1,7 @@
-import type { NativeDrawingStyle } from "@chemdraft/chem-core";
+import {
+  DocumentStylePreset, NativeStylePresets, nativeDrawingStyleFromObjectStyle, nativeTextStyleFromObjectStyle, stylePresetToObjectStyle,
+  type ChemDraftStylePreset, type NativeDrawingStyle, type NativeTextStyle
+} from "@chemdraft/chem-core";
 import { cdxmlFontEntryTooLong, indexCdxmlFonts, lookupCdxmlFont, type CdxmlFont } from "./cdxmlFontIndex";
 import { cdxmlLimits } from "./cdxmlLimits";
 import { childElements, parseCdxml, xmlRootElement, type XmlElementView } from "./cdxmlXml";
@@ -197,6 +200,172 @@ export function cdxmlDocumentStyleHeader(
   number("BondSpacing", style.bondSpacingPercent);
   number("ChainAngle", style.chainAngleDegrees);
   return { attributes };
+}
+
+/** The structure-drawing attributes of a CDXML root, the ones opening a file applies as the document's style. */
+const openedDrawingAttributes = [
+  "BondLength", "LineWidth", "BoldWidth", "HashSpacing", "MarginWidth", "BondSpacing", "ChainAngle", "LabelFont", "LabelSize", "LabelFace"
+] as const;
+
+/** `stylePresetId` of a document style a file states that matches no core preset. */
+export const CdxmlOpenedDocumentStylePresetId = "imported.cdxml";
+
+/**
+ * How near a file's stated setting must be to a core preset's for the file to open in that preset. Lengths
+ * (bond length, line, bold and hash widths, margin, label size) compare in points, within the larger of
+ * `lengthPt` and `lengthRelative` of the preset's value: CDXML writes four decimals, and a file saved by
+ * another program rounds 2.1333 px or 14.4 pt to its own precision. Bond spacing compares in percent of bond
+ * length, chain angle in degrees. A label font matches when it is one of the preset's font-stack names; a label
+ * face when its bold and italic bits are the preset's weight and slant.
+ */
+export const cdxmlPresetMatchTolerance = { lengthPt: 0.01, lengthRelative: 0.005, bondSpacingPercent: 0.5, chainAngleDegrees: 0.5 } as const;
+
+/** The core presets a file can open in, in the order a tie is decided: those with an art effect never match. */
+const openablePresets: readonly ChemDraftStylePreset[] = ["chemdraft.acs1996", "chemdraft.rscjournal", "chemdraft.document", "chemdraft.synthetic"]
+  .map(id => NativeStylePresets.find(preset => preset.id === id)!);
+
+/** What opening a CDXML or CDX file takes from the drawing settings on its root element. */
+export interface CdxmlOpenedDocumentStyle {
+  /** The core preset the file's stated settings all match (`cdxmlPresetMatchTolerance`), when one does. */
+  presetId?: string;
+  /** The style each structure takes, as choosing the preset writes it (`stylePresetToObjectStyle`). */
+  moleculeStyle: Record<string, unknown>;
+  /** The document's drawing and text defaults, as choosing the preset for the document stores them. */
+  drawing: NativeDrawingStyle;
+  text: NativeTextStyle;
+  /** The root's MarginWidth (points) the molecule style carries; a page, group or fragment stating another keeps its own. */
+  rootMarginWidthPt?: number;
+}
+
+/**
+ * The document style a file's root drawing settings give it, read leniently: a value that is not a usable
+ * setting is named in a warning and left out, and the rest still apply. A file whose stated settings all match a
+ * core preset (`cdxmlPresetMatchTolerance`) opens in that preset exactly, as choosing it would style the
+ * drawing; otherwise its stated values apply over the preset with its bond length (Document style when none
+ * has it), under `CdxmlOpenedDocumentStylePresetId`. Undefined when the file states no BondLength, the scale
+ * every other setting is drawn at: the file then opens as it did before files' settings were read, and a
+ * warning names any drawing setting it stated that was not applied. Coordinates are never touched here.
+ */
+export function readCdxmlOpenedDocumentStyle(
+  attributes: Readonly<Record<string, string>>,
+  fontsById: ReadonlyMap<string | undefined, CdxmlFont>,
+  sourceFormat: "CDXML" | "CDX",
+  warnings: { code: string; message: string }[]
+): CdxmlOpenedDocumentStyle | undefined {
+  const style: CdxmlDocumentStyle = {};
+  for (const { field, attribute, min, max, integer } of numericAttributes) {
+    const raw = attributes[attribute];
+    if (typeof raw !== "string" || raw.trim() === "") continue;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+      // The importer already names an unusable root MarginWidth (`inheritedCdxmlMarginWidthPt`).
+      if (attribute !== "MarginWidth") {
+        warnings.push({ code: "cdxml.document_style_value_invalid",
+          message: `${sourceFormat} document setting ${attribute}="${raw}" is not usable (expected ${integer ? "an integer" : "a number"} from ${min} to ${max}); it was not applied to the document's drawing style.` });
+      }
+      continue;
+    }
+    style[field] = value;
+  }
+  for (const [attribute, field] of [["LabelFont", "labelFontName"], ["CaptionFont", "captionFontName"]] as const) {
+    const id = attributes[attribute];
+    if (id === undefined) continue;
+    const name = lookupCdxmlFont(fontsById, id)?.name;
+    if (name !== undefined && safeFontName.test(name)) style[field] = name;
+    else {
+      warnings.push({ code: "cdxml.document_style_value_invalid",
+        message: `${sourceFormat} document setting ${attribute}="${id}" ${name === undefined ? "names no usable font in the font table" : "names a font that is not a plain font name"}; it was not applied to the document's drawing style.` });
+    }
+  }
+  if (style.bondLengthPt === undefined) {
+    const stated = openedDrawingAttributes.filter(attribute => attributes[attribute] !== undefined && attribute !== "MarginWidth");
+    if (stated.length) {
+      warnings.push({ code: "cdxml.document_style_without_bond_length",
+        message: `${sourceFormat} document states ${stated.join(", ")} but no usable BondLength, so its drawing settings were not applied as the document's style.` });
+    }
+    return undefined;
+  }
+  const matched = openablePresets.find(preset => cdxmlStyleMatchesPreset(style, preset));
+  const scaleBase = openablePresets.find(preset => pointsMatch(style.bondLengthPt, preset.drawing.bondLengthPx)) ?? DocumentStylePreset;
+  const preset: ChemDraftStylePreset = matched ?? { id: CdxmlOpenedDocumentStylePresetId, name: "Opened file's style", source: "imported",
+    sourceFormat, drawing: openedCustomDrawing(style, scaleBase) };
+  const drawing = nativeDrawingStyleFromObjectStyle({ ...preset.drawing });
+  // Text takes the label font, as choosing a preset gives it, unless the file's caption settings differ from it.
+  const captionPx = style.captionSizePt === undefined || pointsMatch(style.captionSizePt, drawing.atomLabelFontSizePx)
+    ? undefined : roundStyleNumber(style.captionSizePt * cssPxPerPoint);
+  const captionFontIsLabelFont = style.captionFontName !== undefined && fontFamilyNames(drawing.atomLabelFontFamily)
+    .includes(style.captionFontName.toLowerCase());
+  const text = nativeTextStyleFromObjectStyle({
+    fontFamily: style.captionFontName === undefined || captionFontIsLabelFont ? drawing.atomLabelFontFamily : fontStack(style.captionFontName),
+    fontSizePx: captionPx ?? drawing.atomLabelFontSizePx,
+    fontWeight: style.captionFace === undefined ? drawing.atomLabelFontWeight : (style.captionFace & 1) !== 0 ? 700 : 400,
+    ...(style.captionFace === undefined ? {} : { fontStyle: (style.captionFace & 2) !== 0 ? "italic" : "normal" })
+  });
+  return {
+    ...(matched ? { presetId: matched.id } : {}),
+    moleculeStyle: stylePresetToObjectStyle(preset),
+    drawing,
+    text,
+    ...(style.marginWidthPt !== undefined ? { rootMarginWidthPt: style.marginWidthPt } : {})
+  };
+}
+
+/** The base preset's drawing with the file's stated settings over it. A stated setting that is the base's
+ *  (`cdxmlStyleMatchesPreset`, field by field) keeps the base's exact value, as choosing the preset would. */
+function openedCustomDrawing(style: CdxmlDocumentStyle, base: ChemDraftStylePreset): NativeDrawingStyle {
+  const differing: CdxmlDocumentStyle = {};
+  for (const [field, value] of Object.entries(style) as [keyof CdxmlDocumentStyle, never][]) {
+    if (field === "bondLengthPt") continue;
+    if (!cdxmlStyleMatchesPreset({ bondLengthPt: base.drawing.bondLengthPx / cssPxPerPoint, [field]: value }, base)) {
+      differing[field] = value;
+    }
+  }
+  if (!pointsMatch(style.bondLengthPt, base.drawing.bondLengthPx)) differing.bondLengthPt = style.bondLengthPt;
+  const drawing = nativeDrawingStyleFromObjectStyle({ ...base.drawing, ...nativeDrawingStyleFromCdxmlStyle(differing),
+    stylePresetId: CdxmlOpenedDocumentStylePresetId });
+  // Percent spacing is the gap; keep the stored absolute gap equal to it, as the presets do.
+  if (drawing.bondSpacingMode === "percent" && (differing.bondLengthPt !== undefined || differing.bondSpacingPercent !== undefined)) {
+    drawing.multipleBondGapPx = roundStyleNumber(drawing.bondLengthPx * drawing.bondSpacingPercent / 100);
+  }
+  return drawing;
+}
+
+/** The lower-case font names of a CSS font stack, quotes removed. */
+function fontFamilyNames(stack: string): string[] {
+  return stack.split(",").map(name => name.trim().replace(/^['"]|['"]$/g, "").toLowerCase());
+}
+
+function pointsMatch(statedPt: number | undefined, presetPx: number): boolean {
+  if (statedPt === undefined) return false;
+  const presetPt = presetPx / cssPxPerPoint;
+  return Math.abs(statedPt - presetPt)
+    <= Math.max(cdxmlPresetMatchTolerance.lengthPt, cdxmlPresetMatchTolerance.lengthRelative * presetPt) + 1e-9;
+}
+
+/** Whether every setting the file states is the preset's, within `cdxmlPresetMatchTolerance`. */
+export function cdxmlStyleMatchesPreset(style: CdxmlDocumentStyle, preset: ChemDraftStylePreset): boolean {
+  const drawing = preset.drawing;
+  if (drawing.visualEffects?.length || style.bondLengthPt === undefined) return false;
+  const lengths: [number | undefined, number][] = [
+    [style.bondLengthPt, drawing.bondLengthPx], [style.lineWidthPt, drawing.bondStrokeWidthPx],
+    [style.boldWidthPt, drawing.bondBoldWidthPx], [style.hashSpacingPt, drawing.bondHashSpacingPx],
+    [style.marginWidthPt, drawing.bondMarginWidthPx], [style.labelSizePt, drawing.atomLabelFontSizePx]
+  ];
+  if (lengths.some(([stated, presetPx]) => stated !== undefined && !pointsMatch(stated, presetPx))) return false;
+  if (style.bondSpacingPercent !== undefined) {
+    const presetPercent = drawing.bondSpacingMode === "percent" ? drawing.bondSpacingPercent : drawing.multipleBondGapPx / drawing.bondLengthPx * 100;
+    if (Math.abs(style.bondSpacingPercent - presetPercent) > cdxmlPresetMatchTolerance.bondSpacingPercent) return false;
+  }
+  if (style.chainAngleDegrees !== undefined
+    && Math.abs(style.chainAngleDegrees - drawing.chainAngleDegrees) > cdxmlPresetMatchTolerance.chainAngleDegrees) return false;
+  if (style.labelFontName !== undefined) {
+    if (!fontFamilyNames(drawing.atomLabelFontFamily).includes(style.labelFontName.toLowerCase())) return false;
+  }
+  if (style.labelFace !== undefined) {
+    if (((style.labelFace & 1) !== 0) !== (drawing.atomLabelFontWeight >= 600)) return false;
+    if (((style.labelFace & 2) !== 0) !== (drawing.atomLabelFontStyle === "italic")) return false;
+  }
+  return true;
 }
 
 function fontTable(root: XmlElementView): ReadonlyMap<string | undefined, CdxmlFont> {

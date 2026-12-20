@@ -185,6 +185,31 @@ writes a molecule's bond margin back as its fragment's `MarginWidth`, so opening
 molecule whose style states no margin writes none, and a document style passed to the export writes its own on
 the root.
 
+### Document drawing settings on the root (`BondLength`, `LineWidth`, `LabelSize`, …)
+
+A file's root drawing settings are the opened document's drawing style (`readCdxmlOpenedDocumentStyle`), from CDXML
+and binary CDX alike: `BondLength`, `LineWidth`, `BoldWidth`, `HashSpacing`, `MarginWidth`, `BondSpacing`,
+`ChainAngle`, `LabelFont`, `LabelSize` and `LabelFace` style the structures, and `CaptionFont`, `CaptionSize` and
+`CaptionFace` the document's text default. They apply as choosing a preset applies them: every structure takes the
+style (`stylePresetToObjectStyle`), and the document's drawing and text defaults are set as `setDrawingDefaults`
+stores them. Opening never moves an atom, and never changes chemistry; captions keep the fonts their runs state.
+
+- When every setting the file states matches a core preset (ACS 1996, RSC journal, Document style, ChemDraft
+  Synthetic; `cdxmlPresetMatchTolerance`: lengths within the larger of 0.01 pt and 0.5 % of the preset's value,
+  bond spacing within 0.5 percent points, chain angle within 0.5°, a label font among the preset's font-stack names,
+  the label face's bold and italic bits the preset's), the document gets that preset exactly. A file drawn with ACS
+  1996 settings (14.4 pt bonds, 0.6 pt lines, 10 pt Arial labels) opens in ACS 1996.
+- Otherwise its stated settings apply over the preset with its bond length (Document style when none has it),
+  under the preset id `imported.cdxml`; a stated setting equal to that preset's keeps the preset's exact value.
+- A page, group or fragment `MarginWidth` that differs from the root's stays that molecule's (see above).
+- A file that states no usable `BondLength` opens as it did before: the scale every other setting is drawn at is
+  missing, and `cdxml.document_style_without_bond_length` names the settings it stated. An unusable value is named
+  by `cdxml.document_style_value_invalid` and left out; the others still apply.
+
+Before #655 b round 21 these settings were read only by the CLI's `--style-reference`, and an opened file's
+structures took the base style (15 px labels, 2 px lines) at the file's own bond length, so an ACS 1996 drawing's
+bonds beside labels had no room.
+
 ### Stated hydrogen counts (`NumHydrogens`)
 
 `NumHydrogens` is kept as the atom field `hydrogenCount` where it carries information:

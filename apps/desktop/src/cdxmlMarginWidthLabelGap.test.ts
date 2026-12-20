@@ -8,9 +8,13 @@
 // The CDXML is written here from the reporter's atom and label coordinates (points); no file is read. Each file
 // opens through the app's own open path (`openNativeDocument`), and every gap is measured from layout-engine's
 // plan: each drawn bond line's end against its label's letter shapes (`bondEndLabelInkGaps`).
+//
+// Since #655 b round 21 a file's root drawing settings are its document style (`readCdxmlOpenedDocumentStyle`):
+// these files state ACS 1996 geometry (14.4 pt bonds, 10 pt Arial labels), so they open in that preset, and a
+// MarginWidth that differs from the preset's keeps the file's value over the preset's other settings.
 
 import { describe, expect, it } from "vitest";
-import { serializeDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { Acs1996StylePreset, serializeDocument, stylePresetToObjectStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { atomLabelBondGapPx, atomLabelBondMinimumVisibleLength, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
 import { bondEndLabelInkGaps, bondLineRoomBetweenLabels, plannedBondStrokes } from "@chemdraft/layout-engine/testing";
 import { createNativeSavePayload, openNativeDocument } from "./documentWorkflow";
@@ -91,8 +95,12 @@ describe("an imported MarginWidth is the gap between bond ends and label letters
     const molecule = moleculeOf(opened(cdxml(flatAtoms, nitroBonds, marginWidth)));
     expect(molecule.style.bondMarginWidthPx).toBeCloseTo(marginPt * pt, 4);
     expect(molecule.style.atomLabelBondClearancePx).toBeCloseTo(marginPt * pt, 4);
-    // Nothing else of the style changes.
-    expect(Object.keys(molecule.style).sort()).toEqual(["atomLabelBondClearancePx", "bondMarginWidthPx"]);
+    // Every other setting is the ACS 1996 preset's, which the file's other settings match; a margin the preset
+    // does not have marks the style as the file's own.
+    const acs = stylePresetToObjectStyle(Acs1996StylePreset);
+    expect(molecule.style).toEqual(marginWidth === "1.6" ? acs : { ...acs, stylePresetId: "imported.cdxml",
+      // The file's margin in pixels, to the four decimals every imported style length keeps.
+      bondMarginWidthPx: Number((marginPt * pt).toFixed(4)), atomLabelBondClearancePx: Number((marginPt * pt).toFixed(4)) });
     for (const plan of planMoleculeAtomLabels(molecule).filter((candidate) => labelled(molecule).has(candidate.atom.id))) {
       expect(atomLabelBondGapPx(plan.drawingStyle, plan.drawingStyle, molecule.style.atomLabelBondClearancePx as number) / pt).toBeCloseTo(marginPt, 4);
     }
@@ -117,16 +125,17 @@ describe("an imported MarginWidth is the gap between bond ends and label letters
     }
   });
 
-  it("with no MarginWidth the base style stays in force, and the C-N bond keeps its 0.2 em gap", () => {
-    const molecule = moleculeOf(opened(cdxml(flatAtoms, nitroBonds)));
-    expect(molecule.style.bondMarginWidthPx).toBeUndefined();
-    expect(molecule.style.atomLabelBondClearancePx).toBeUndefined();
-    for (const { end, gap } of gapsPt(molecule).filter((candidate) => !candidate.betweenLabels)) expect(gap, end).toBeCloseTo(baseCapPt, 6);
+  it("with no MarginWidth the file's other settings are ACS 1996's, so it opens in that preset and its 1.6 pt margin", () => {
+    const document = opened(cdxml(flatAtoms, nitroBonds));
+    const molecule = moleculeOf(document);
+    expect(molecule.style).toEqual(stylePresetToObjectStyle(Acs1996StylePreset));
+    expect((document.styles.drawing as { stylePresetId?: string }).stylePresetId).toBe(Acs1996StylePreset.id);
+    for (const { end, gap } of gapsPt(molecule).filter((candidate) => !candidate.betweenLabels)) expect(gap, end).toBeCloseTo(1.6, 1);
   });
 
-  it("an unusable MarginWidth is reported and not imported", () => {
+  it("an unusable MarginWidth is reported and not imported: the preset's margin stays", () => {
     const result = openNativeDocument(cdxml(flatAtoms, nitroBonds, "-3"));
-    expect(moleculeOf(result.document!).style.bondMarginWidthPx).toBeUndefined();
+    expect(moleculeOf(result.document!).style.bondMarginWidthPx).toBe(Acs1996StylePreset.drawing.bondMarginWidthPx);
     expect(result.warnings.map((warning) => warning.code)).toContain("cdxml.margin_width_invalid");
   });
 });
@@ -147,8 +156,9 @@ describe("a CDXML label placed by its text position and LabelJustification opens
     });
 
   it("in the rotated nitrobenzene no bond end reaches into a letter at the file's 10 pt label size", () => {
+    // The file's 10 pt labels are its document style now; before round 21 this test had to set them.
     const molecule = moleculeOf(opened(cdxml(rotatedAtoms, nitroBonds)));
-    molecule.style = { ...molecule.style, atomLabelFontSizePx: 10 * pt };
+    expect(molecule.style.atomLabelFontSizePx).toBeCloseTo(10 * pt, 9);
     const gaps = gapsPt(molecule);
     expect(gaps.length).toBe(7);
     for (const { end, gap } of gaps) expect(gap, end).toBeGreaterThan(0.25);
@@ -159,7 +169,9 @@ describe("a CDXML label placed by its text position and LabelJustification opens
     // them. Layout-engine used to keep 4 px of such a bond drawn, its ends pushed into the letters; since #655 b
     // round 12 the line shrinks to a 0.2 px hair and both ends keep clear, so an end could reach a letter only
     // where the letters leave less than that hair.
+    // Files open in their own style since round 21, so the base style is set here, as such a file opened before.
     const molecule = moleculeOf(opened(cdxml(rotatedAtoms, nitroBonds)));
+    molecule.style = {};
     const strokes = plannedBondStrokes(molecule);
     const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt);
     for (const { end, bondId, gap } of gapsPt(molecule)) {
