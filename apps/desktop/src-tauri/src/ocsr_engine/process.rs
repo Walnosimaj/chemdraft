@@ -363,6 +363,7 @@ mod tests {
                 scales_px: vec![800],
             },
             elapsed_ms: 1,
+            warnings: Vec::new(),
         }
     }
 
