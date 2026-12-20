@@ -15,9 +15,9 @@ PNG and PDF share:
   margin, widened to a clearance the style stores, never more than 0.2 em of the label's font). The
   gap is measured across the whole band the bond draws: both lines of a double, all three of a
   triple, a bold band or a wedge at its width.
-- Every line of a bond that ends at a label keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or
-  40% of the bond, whichever is more, since #655 b r18, 30% before; the offset line of a double bond
-  too). Where the gaps would leave less, they give way first, each down to half the line width from the
+- Every line of a bond that ends at a label keeps its floor (`atomLabelBondMinimumDrawnLength`:
+  max(3 pt, 20% of the bond length) since #655 b r27; 40% from r18 to r26 and 30% before; the offset line
+  of a double bond too). At ACS 1996's 14.4 pt bond that is 3 pt. Where the gaps would leave less, they give way first, each down to half the line width from the
   ink (`atomLabelBondMinimumGapPx`); a bond drawn as several lines then keeps that gap from each line's
   own ink, the letters still kept out of the band between them. Only where the letters themselves leave
   less room than the floor and those least gaps is the line shorter, down to a hair
@@ -60,9 +60,21 @@ A transparent background draws none. A ring fill under a label is never composit
 
 A bare charged element's sign ("N+", "O-") is placed by `elementChargeRunClearOfBonds`. Raised after
 the symbol, its ink starts 0.124 em (a `+`) or 0.069 em (a `-`) past the letter's ink and is centred
-0.093 em below an N's ink top (a `+`) or 0.176 em below an O's (a `-`). Where the only bonds reaching
-that place are the atom's own bonds leaving up and to the right, it rises clear of them if a rise alone
-does. It is never left over one of its own bonds, to a label or to an unlabelled carbon alike (#655 b
+0.093 em below an N's ink top (a `+`) or 0.176 em below an O's (a `-`).
+
+The sign stays in that usual place, beside the letter's upper right, whenever its ink there keeps at
+least half a line width (`atomLabelBondMinimumGapPx`) from each of its own atom's bonds, the full bond
+gap from every other atom's bond, and 0.06 em from other labels' ink (#655 b r27, after the owner's
+ACS 1996 nitrobenzene; through r26 it moved off its own bonds by the full bond gap). A bond it then sits
+nearer than the bond gap is cut back past it, keeping its floor. Against its own atom's bonds that do not
+leave up and to the right, this check reads the sign's own rounded glyph ink rather than the box around
+it, whose corners a `+` leaves empty (r28: with the =O leaving at -24 degrees, the O- at 96 and the ring
+at -144, that box's lower-left corner met the =O's path, and the `+` was lifted above the N). Against a
+bond leaving up and to the right, which runs toward the place, and against other atoms' bonds, the box
+is read, so a sign that would sit at the end of such a line still moves.
+
+Otherwise, where the only bonds reaching that place are the atom's own bonds leaving up and to the
+right, it rises clear of them if a rise alone does. It is never left over one of its own bonds, to a label or to an unlabelled carbon alike (#655 b
 r18: through r17 it stayed over such a bond while the bond, clipped past it, kept its floor, as
 nitro's `+` over its C-N bond at 210 degrees). Otherwise its four
 places, in order, are raised after the symbol, lowered after it, raised before it, and lowered before

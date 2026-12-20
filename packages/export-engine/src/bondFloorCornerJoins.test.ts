@@ -592,15 +592,21 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
     // (N=N), pyridinium (C=N+) and pyridazinium (N=N+); measured over every degree, pyridine and pyridinium never held
     // an inner line at either preset, nor pyridazine at ACS 1996 (nor do pyrimidine, pyrazine, the triazines or
     // tetrazine there: at ACS 1996 only an N=N+ double's inner line is ever held), so those sweeps checked the usual
-    // inset alone. The charged rings carry C=N and N=N doubles too. Through r26 the default preset's pyridazine (N=N)
-    // was a row too; at r27's floor (3 pt or 20%) it never holds an inner line at either preset, and is left out.
-    const rings: [string, (degrees: number) => MoleculeObject][] = [
-      ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0])],
-      ["pyridazinium, the charge on the other nitrogen (N+=N)", (degrees) => azine(preset, degrees, [0, 5], [5])],
-      ["1,2,3-triazinium (N=N+, and C=N)", (degrees) => azine(preset, degrees, [5, 0, 1], [0])]
+    // inset alone. The charged rings carry C=N and N=N doubles too. The default preset's pyridazine (N=N) stays a row
+    // (r28). Ink holds an inner line inside its usual place only where a ring double's margins gave way to its floor
+    // all the way to the least gap from the ink (`atFloor` below); at r27's lower floor (3 pt or 20%) pyridazine's may
+    // never do so, so its held-by-ink check applies only where the sweep reaches that; the floor, gap, inset and pairing
+    // checks run at every turn regardless. The charged rows must still reach it, so their check never turns itself off.
+    const rings: [string, (degrees: number) => MoleculeObject, boolean][] = [
+      ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0]), true],
+      ["pyridazinium, the charge on the other nitrogen (N+=N)", (degrees) => azine(preset, degrees, [0, 5], [5]), true],
+      ["1,2,3-triazinium (N=N+, and C=N)", (degrees) => azine(preset, degrees, [5, 0, 1], [0]), true],
+      ...(preset.id === Acs1996StylePreset.id ? []
+        : [["pyridazine (N=N)", (degrees: number) => azine(preset, degrees, [0, 5]), false] as [string, (degrees: number) => MoleculeObject, boolean]])
     ];
-    it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build) => {
+    it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build, reachesFloor) => {
       let held = 0;
+      let atFloor = 0;
       for (const degrees of everyDegree) {
         const name = `${presetName} ${ringName} ${degrees}`;
         const object = build(degrees);
@@ -608,10 +614,20 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
         expect(measured.some(({ edge }) => edge !== undefined), `${name}: a one-sided double at a label`).toBe(true);
         if (expectInnerWithinEdge(name, preset, measured)) held++;
         expectPairedLines(name, measured);
+        // A ring double at a label with a line drawn at its floor (or under it) whose margins gave way all the way, to the
+        // least gap (half a line width) from the ink at its every labelled end: the floor reached the ink there.
+        if (measured.some(({ edge, floor, drawn, lines }) => {
+          if (edge === undefined) return false;
+          const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
+          return lines.some((line) => line.length <= floor + slack && line.gaps.length > 0
+            && line.gaps.every(({ gap }) => gap <= halfWidth + slack));
+        })) atFloor++;
       }
-      if (report) console.log(`${presetName} ${ringName}: an inner line held inside its usual place at ${held} of 360 turns`);
-      // The sweep reaches the per-line ends: ink holds an inner line inside its usual place at some turn.
-      expect(held, `${presetName} ${ringName}: turns with an inner line held by ink`).toBeGreaterThan(0);
+      if (report) console.log(`${presetName} ${ringName}: a ring double's line at its floor and least gaps at ${atFloor}, an inner line held inside its usual place at ${held} of 360 turns`);
+      if (reachesFloor) expect(atFloor, `${presetName} ${ringName}: turns with a ring double's line at its floor and least gaps`).toBeGreaterThan(0);
+      // Where the sweep reaches the floor, it reaches the per-line ends: ink holds an inner line inside its usual place
+      // at some turn.
+      if (atFloor > 0) expect(held, `${presetName} ${ringName}: turns with an inner line held by ink`).toBeGreaterThan(0);
     });
 
     it("methyl azide with crossed N=N bonds, turned 0 to 359 degrees: the two lines cross at their shared midpoint", () => {

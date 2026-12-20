@@ -10478,7 +10478,8 @@ function moleculeSignBondDirections(
  * Where a bare element's charge sign goes ("N+", "O-", "B-"). It stays raised after the symbol, beside its upper right
  * where it always went, wherever its ink there keeps half a line width (`atomLabelBondMinimumGapPx`) from each of its own
  * atom's bonds, the whole gap from every other atom's bond, and 0.06 em from the other labels' ink (#655 b r27, after
- * the owner's ACS 1996 drawing: through r26 it moved off its own bonds by their whole gap); a bond it then sits within
+ * the owner's ACS 1996 drawing: through r26 it moved off its own bonds by their whole gap; against its own bonds that do
+ * not leave up and to the right, read by its rounded glyph ink rather than the box enclosing it, #655 b r28); a bond it then sits within
  * the gap of is clipped past it, keeping its floor. Otherwise it stays raised after the symbol
  * when the only bonds within their gap of it there are the atom's own bonds leaving up and to the right
  * (#655 b r14) and a rise alone clears them (up to 0.4 em, as it would over such a bond leaving level). It is never
@@ -10666,10 +10667,18 @@ function elementChargeRunClearOfBonds(
   // and every other atom's bond by its whole gap, and keeps 0.06 em from the other labels' ink. The owner's
   // own ACS 1996 nitrobenzene sets N's "+" there, beside the letter at its upper right, a little nearer its rising N-O
   // than the label's whole bond gap: through r26 the sign moved out or up from such a bond by that whole gap. Where the
-  // place would touch a bond it is never kept: the rules below move the sign as before.
+  // place would touch a bond it is never kept: the rules below move the sign as before. Against its own atom's bonds
+  // that do not leave up and to the right, which pass the place only by its lower or left side near the letters, the
+  // place is read by the sign's own rounded glyph ink (`signGlyphShapesMeetBand`) where that is known, not by the box
+  // enclosing it, whose corners a "+" leaves empty (#655 b r28: a nitro N's "+" with its =O leaving down and to the
+  // right at -24 degrees was lifted only because that box's lower left corner met the =O's path). A bond leaving up and
+  // to the right runs toward the place, and another atom's bond may pass it anywhere: against those the box is read as
+  // before, so a sign at the end of such a line, on its course, still moves.
   {
     const raised = places[0]!;
     const least = atomLabelBondMinimumGapPx(drawingStyle);
+    const shapes = raised.shapesOf();
+    const glyphs = shapes?.some((shape) => shape.radii) ? shapes : undefined;
     let beside = true;
     for (const band of bands) {
       const gap = band.passing ? band.gap : Math.min(band.gap, least);
@@ -10677,7 +10686,8 @@ function elementChargeRunClearOfBonds(
       const ink = raised.bondInkOf();
       const apart = layoutBoundsGap(band.bounds, ink, 0, 0);
       if (apart > 0 && apart >= gap) continue;
-      if (boxSignBondBandDistance(ink.x, ink.y, ink.width, ink.height, band) - gap < 0) {
+      if (glyphs && !band.passing && !band.ownRising ? signGlyphShapesMeetBand(glyphs, band, gap)
+        : boxSignBondBandDistance(ink.x, ink.y, ink.width, ink.height, band) - gap < 0) {
         beside = false;
         break;
       }
@@ -10971,6 +10981,27 @@ function boxSignBondBandDistance(left: number, top: number, width: number, heigh
   return least;
 }
 
+/**
+ * Whether a sign's glyph shapes (`atomLabelRunClipShapes`: rounded boxes for a regular upright Arial/Helvetica sign),
+ * each grown by `gap` all round, meet a band (`SignBondBand`: its path from its start for its length, `halfWidth`
+ * either side), that is whether the sign's own ink comes nearer the band than `gap`. Read through
+ * `bandReachIntoClipShape` both ways along the band: a convex shape meets the band where it meets the band's strip
+ * between its two ends. `boxSignBondBandDistance` reads the box enclosing the shapes instead, whose corners a rounded
+ * glyph leaves empty.
+ */
+function signGlyphShapesMeetBand(shapes: readonly AtomLabelClipShape[], band: SignBondBand, gap: number): boolean {
+  const forward = { x: band.ux, y: band.uy };
+  const back = { x: -band.ux, y: -band.uy };
+  for (const shape of shapes) {
+    const relative = { ...shape, box: { ...shape.box, x: shape.box.x - band.fromX, y: shape.box.y - band.fromY } };
+    const far = bandReachIntoClipShape(relative, forward, -band.halfWidth, band.halfWidth, gap);
+    if (!(far > 0)) continue;
+    // Back along the band its left normal is reversed; the band's strip is symmetric about its path.
+    const near = -bandReachIntoClipShape(relative, back, -band.halfWidth, band.halfWidth, gap);
+    if (near < band.length) return true;
+  }
+  return false;
+}
 
 /**
  * "HO", "H2N", "H3C": a hydrogen count drawn before its element, as `atomDisplayLabelPlacement`

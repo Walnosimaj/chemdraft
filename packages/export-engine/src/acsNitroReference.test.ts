@@ -149,6 +149,47 @@ describe("(c) N's + beside the letter, as the owner's ACS 1996 nitrobenzene sets
     expect(plus.x).toBeLessThan(6.3);
   });
 
+  it("keeps the + beside the letter with the =O down and to the right at -24 degrees, the O- at 96, the ring at -144", () => {
+    // #655 b r28: through r27 this + was lifted to about (5.85, -4.26) pt: the box enclosing it met the =O's path by
+    // its lower left corner, which the "+" glyph leaves empty. Its own rounded ink keeps clear of that path.
+    const document = nitrobenzene(36, 96, -24);
+    const atoms = (document.pages[0]!.objects[0] as MoleculeObject).atoms;
+    const nitrogen = atoms.find((atom) => atom.id === "n")!;
+    const degreesTo = (id: string) => {
+      const atom = atoms.find((candidate) => candidate.id === id)!;
+      return (Math.atan2(nitrogen.y - atom.y, atom.x - nitrogen.x) * 180) / Math.PI;
+    };
+    expect(degreesTo("o2")).toBeCloseTo(-24, 9);
+    expect(degreesTo("o1")).toBeCloseTo(96, 9);
+    expect(degreesTo("c0")).toBeCloseTo(-144, 9);
+    const { labels, lines } = exported(document);
+    const plus = signFromLetter(labels.find((label) => label.label === "N+")!);
+    expect(Math.hypot(plus.x - 5.8, plus.y - -2.6), `the + at (${plus.x.toFixed(2)}, ${plus.y.toFixed(2)}) pt`).toBeLessThanOrEqual(0.5);
+    for (const line of lines) {
+      expect(lineInkGap(line, plus.clip) / pt, `the + to ${line.bondId}`).toBeGreaterThanOrEqual(acs.bondStrokeWidthPx / 2 / pt - 0.005);
+    }
+    // The =O's lines, which the + now sits within the label's bond gap of, keep the floor.
+    for (const line of lines.filter((candidate) => candidate.bondId === "no2")) {
+      expect(lengthPt(line)).toBeGreaterThanOrEqual(3 - 0.005);
+    }
+  });
+
+  it("keeps every charge sign at least half a line width from every bond line, the nitro group turned in 3 degree steps", () => {
+    for (const [ring, oxide, oxo] of [[36, 96, -24], [0, 60, -60], [0, -60, 60]] as const) {
+      for (let turn = 0; turn < 360; turn += 3) {
+        const { labels, lines } = exported(nitrobenzene(ring + turn, oxide + turn, oxo + turn));
+        for (const label of labels) {
+          const sign = label.runs.find((run) => /[+\-]/.test(run.text));
+          if (!sign) continue;
+          for (const line of lines) {
+            expect(lineInkGap(line, sign.clip[0]!) / pt, `${label.label} to ${line.bondId} at ${ring + turn}`)
+              .toBeGreaterThanOrEqual(acs.bondStrokeWidthPx / 2 / pt - 0.005);
+          }
+        }
+      }
+    }
+  });
+
   it("leaves the O-'s - where it was (within 0.3 pt of r26's place, 5.02 pt right of and 1.78 pt above the O)", () => {
     const { labels } = exported(ownersNitrobenzene());
     const minus = signFromLetter(labels.find((label) => label.label === "O-")!);

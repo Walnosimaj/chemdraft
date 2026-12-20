@@ -47,6 +47,10 @@ point the polygon through the lines' corners at the atom. In all six SVGs each j
 picture bounds are unchanged (the CLI reads a junction path's corners as it read the polygon's). One bond end
 moved: in both morphine SVGs `b20`, the short bond to a label, keeps the floor every bond at a label now keeps,
 3 pt or 40% of the bond (30% in r17), growing from 4.00 to 5.13 units. Nothing else changed.
+They were regenerated the same way on 2026-12-20 (#655 b round 28), when that floor became max(3 pt, 20% of
+the bond's length). Only one bond end moved: in both morphine SVGs `b20`, the short bond to a label, draws
+4.00 units again (its 3 pt floor, which 20% of the bond does not pass), its end at the label moving back from
+(440.254, 486.617) to (441.071, 485.843). The other four SVGs did not change.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

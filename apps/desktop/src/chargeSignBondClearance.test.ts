@@ -141,30 +141,37 @@ async function checkSigns(document: ChemDraftDocument) {
     const gap = atomLabelBondGapPx(plan.drawingStyle, plan.drawingStyle, molecule.style.atomLabelBondClearancePx as number | undefined);
     let leastGap = Number.POSITIVE_INFINITY;
     let nearest = "";
+    // Each bond line by line: its least gap to the sign and its shortest line.
+    const byBond = new Map<string, { gap: number; shortest: number }>();
     for (const stroke of strokes) {
       const between = strokeShapesGap(stroke, shapes);
+      const length = Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1);
+      const seen = byBond.get(stroke.bondId);
+      byBond.set(stroke.bondId, { gap: Math.min(seen?.gap ?? Number.POSITIVE_INFINITY, between), shortest: Math.min(seen?.shortest ?? Number.POSITIVE_INFINITY, length) });
       if (between < leastGap) {
         leastGap = between;
         nearest = stroke.bondId;
       }
     }
-    // A line between two labels with no room for both gaps keeps only its hair (`atomLabelBondMinimumVisibleLength`),
-    // its gaps giving way equally; it still meets no ink.
-    const nearestLength = Math.min(...strokes.filter((stroke) => stroke.bondId === nearest)
-      .map((stroke) => Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1)));
-    const nearestBond = molecule.bonds.find((bond) => bond.id === nearest)!;
-    const [nearestFrom, nearestTo] = [atomById.get(nearestBond.fromAtomId)!, atomById.get(nearestBond.toAtomId)!];
-    const nearestFloor = atomLabelBondMinimumDrawnLength(Math.hypot(nearestTo.x - nearestFrom.x, nearestTo.y - nearestFrom.y));
-    if (nearestLength <= atomLabelBondMinimumVisibleLength(Number.POSITIVE_INFINITY) + 2e-3) {
-      expect(leastGap, `${plan.label} sign to ${nearest}, a hair`).toBeGreaterThan(0);
-    } else if (nearestLength <= nearestFloor + 2e-3) {
-      // Since #655 b r27 a sign stays beside its letter where it keeps half a line width from its own bonds, and a
-      // bond it sits within the gap of is clipped past it only as far as keeps the bond's floor: a line held at its
-      // floor keeps at least half a line width from the sign (the rotated nitrobenzene's N-O-, 1.17 pt from the "+").
-      expect(leastGap, `${plan.label} sign to ${nearest}, held at its floor`).toBeGreaterThanOrEqual(
-        atomLabelBondMinimumGapPx(plan.drawingStyle) - 1e-3);
-    } else {
-      expect(leastGap, `${plan.label} sign to ${nearest} (${nearestLength} long)`).toBeGreaterThanOrEqual(gap - 1e-3);
+    for (const [bondId, { gap: bondGap, shortest }] of byBond) {
+      const bond = molecule.bonds.find((candidate) => candidate.id === bondId)!;
+      const [from, to] = [atomById.get(bond.fromAtomId)!, atomById.get(bond.toAtomId)!];
+      const floor = atomLabelBondMinimumDrawnLength(Math.hypot(to.x - from.x, to.y - from.y));
+      const own = bond.fromAtomId === plan.atom.id || bond.toAtomId === plan.atom.id;
+      if (shortest <= atomLabelBondMinimumVisibleLength(Number.POSITIVE_INFINITY) + 2e-3) {
+        // A line between two labels with no room for both gaps keeps only its hair
+        // (`atomLabelBondMinimumVisibleLength`), its gaps giving way equally; it still meets no ink.
+        expect(bondGap, `${plan.label} sign to ${bondId}, a hair`).toBeGreaterThan(0);
+      } else if (own && shortest <= floor + 2e-3) {
+        // Since #655 b r27 a sign stays beside its letter where it keeps half a line width from its own atom's bonds,
+        // and such a bond it sits within the gap of is clipped past it only as far as keeps the bond's floor: a line
+        // of its own atom held at its floor keeps at least half a line width from the sign (the rotated
+        // nitrobenzene's N-O-, 1.17 pt from the "+"). Only its own atom's bonds: every other bond keeps the whole gap.
+        expect(bondGap, `${plan.label} sign to its own ${bondId}, held at its floor`).toBeGreaterThanOrEqual(
+          atomLabelBondMinimumGapPx(plan.drawingStyle) - 1e-3);
+      } else {
+        expect(bondGap, `${plan.label} sign to ${bondId} (${shortest} long)`).toBeGreaterThanOrEqual(gap - 1e-3);
+      }
     }
     // Nowhere on the path from its atom to a bonded neighbour, but a bond leaving the atom up and to the right, over
     // which a sign raised after its symbol stays since #655 b r14 (the bond clipped at the sign instead).

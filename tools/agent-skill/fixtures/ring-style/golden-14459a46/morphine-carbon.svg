@@ -78,7 +78,7 @@
     <polygon data-bond-id="b19" data-bond-order="single" data-bond-segment="primary" data-bond-style="wedge" points="357.638,483.09 337.109,480.216 337.109,485.964" fill="#000000" stroke="none" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="1" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="24" data-bond-count="28" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b20">
-    <line data-bond-id="b20" data-bond-order="single" data-bond-segment="primary" x1="443.973" y1="483.09" x2="440.254" y2="486.617" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b20" data-bond-order="single" data-bond-segment="primary" x1="443.973" y1="483.09" x2="441.071" y2="485.843" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="1" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="24" data-bond-count="28" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b21">
     <line data-bond-id="b21" data-bond-order="single" data-bond-segment="primary" x1="409.698" y1="535.383" x2="400.805" y2="508.012" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
