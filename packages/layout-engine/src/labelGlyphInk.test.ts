@@ -115,7 +115,7 @@ describe("the label glyph ink table", () => {
     for (const name of ["notice", "inventory", "readme"] as const) expect(sections[name], name).toContain("SIL Open Font License 1.1");
     // NOTICE and the inventory point to the OFL 1.1 text, and say what is passed on with the same verb.
     for (const name of ["notice", "inventory"] as const) {
-      expect(sections[name], name).toContain("Full licence text: the OFL 1.1 in the Liberation Fonts licence file");
+      expect(sections[name], name).toContain("The OFL 1.1 text is in the Liberation Fonts licence file");
       expect(sections[name], name).toContain("https://openfontlicense.org");
       expect(sections[name], name).toMatch(/Only numbers[^.]* are redistributed/);
       expect(sections[name], name).not.toMatch(/are shipped/);
