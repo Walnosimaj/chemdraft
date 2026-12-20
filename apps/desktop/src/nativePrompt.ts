@@ -76,6 +76,22 @@ export function nativePromptButtons(prompt: NativePromptOptions,
   return { yes: safe.label, no: other.label, cancel: cancel.label };
 }
 
+/**
+ * A native message box with caller-chosen button slots, held open through the shared utility
+ * suspension, resolving with the label of the pressed button. This is not a prompt: there is no
+ * choice model, cancel mapping or fallback, and the slots are passed to the dialog plugin exactly as
+ * given (the first slot is the default button). It exists so that code with its own fixed layout, such
+ * as the one-time Linux notice, reaches the dialog runtime through this module, the only one allowed
+ * to import it for message boxes. Use `nativePrompt` for anything that asks the user a question.
+ */
+export function nativeMessageBox(
+  text: string,
+  options: { title: string; kind: "info" | "warning" | "error"; buttons: MessageDialogCustomButtons }
+): Promise<string> {
+  const { title, kind, buttons } = options;
+  return withNativeUtilitySuspension(() => message(text, { title, kind, buttons }));
+}
+
 export async function nativePrompt(
   prompt: NativePromptOptions,
   fallback: NativePromptFallback = renderPromptFallback,

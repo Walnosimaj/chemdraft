@@ -4,24 +4,58 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { checkReleaseAssets } from "./check-release-assets.mjs";
 import { artifactDigest } from "./record-build.mjs";
-import { expectedReleaseCommit } from "./release-assets.mjs";
+import { expectedReleaseCommit, verifyLinuxUpdateAssets } from "./release-assets.mjs";
 import { loadUpdaterPublicKey } from "./windows-updater.mjs";
 import { processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
-import { allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
+import { addLinuxUpdater, allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
 
 const check = (args, options = {}) => checkReleaseAssets({ tag: `v${version}`, ...args }, { run: fakeReleaseRunner(), platform: "darwin", updaterPublicKey, ...options });
 
-const requiredBuilds = [arm, intel, installer, allusersInstaller, offlineInstaller];
-const buildNames = [...requiredBuilds, deb, appImage];
+const buildNames = [arm, intel, installer, allusersInstaller, offlineInstaller, deb, appImage];
+// Every Linux file a published release carries, in the order the checker names them.
+const linuxFiles = [deb, `${deb}.build.json`, `${deb}.sig`, appImage, `${appImage}.build.json`, `${appImage}.sig`, "latest-linux.json"];
 
-test("the three required builds pass without Linux and produce combined checksums", (t) => {
-  const args = releaseFixture(t, { withLinux: false });
+test("the four required builds pass and produce combined checksums", (t) => {
+  const args = releaseFixture(t);
   const checksumOutput = join(args.rootDir, "SHA256SUMS.txt");
-  const expected = { complete: true, commit, builds: requiredBuilds };
+  const expected = { complete: true, commit, builds: buildNames };
   assert.deepEqual(check({ ...args, checksumOutput }), expected);
   assert.deepEqual(check({ ...args, allowIncomplete: true }), expected);
   assert.equal(readFileSync(checksumOutput, "utf8"), readFileSync(join(args.assets, SUMS_FILE), "utf8"));
 });
+
+test("publishing requires Linux: a release without it fails, naming every missing Linux file", (t) => {
+  const args = releaseFixture(t, { withLinux: false });
+  assert.throws(() => check(args), ({ message }) =>
+    message.includes(`The release has no Linux build: missing ${linuxFiles.join(", ")}. Every release includes Linux; run linux-release.yml with upload_to_release=v${version}.`));
+  // While the draft fills up, a wholly absent Linux build is deferred, and is not a publishing pass.
+  assert.deepEqual(check({ ...args, allowIncomplete: true }), {
+    complete: false,
+    missing: [deb, `${deb}.build.json`, appImage, `${appImage}.build.json`, `${deb}.sig`, `${appImage}.sig`, "latest-linux.json"]
+  });
+});
+
+test("publishing requires the Linux updater set: packages without .sig files or latest-linux.json fail", (t) => {
+  const args = releaseFixture(t, { linuxUpdater: false });
+  assert.throws(() => check(args), ({ message }) =>
+    message.includes(`The Linux build is incomplete: missing ${deb}.sig, ${appImage}.sig, latest-linux.json.`));
+  // An unsigned dry-run upload is checked in incomplete mode, and is not a publishing pass either.
+  assert.deepEqual(check({ ...args, allowIncomplete: true }), { complete: false, missing: [`${deb}.sig`, `${appImage}.sig`, "latest-linux.json"] });
+  for (const name of [`${deb}.sig`, `${appImage}.sig`, "latest-linux.json"]) {
+    const partial = releaseFixture(t, { linuxUpdater: { skip: [name] } });
+    assert.throws(() => check(partial), ({ message }) => message.includes(`The Linux build is incomplete: missing ${name}.`));
+  }
+});
+
+for (const name of [deb, appImage]) {
+  test(`publishing names a missing ${name} and its record`, (t) => {
+    const args = releaseFixture(t);
+    unlinkSync(join(args.assets, name));
+    unlinkSync(join(args.assets, `${name}.build.json`));
+    assert.throws(() => check(args), ({ message }) =>
+      message.includes(`The Linux build is incomplete: missing ${name}, ${name}.build.json.`) && message.includes(`${name}: missing release file`));
+  });
+}
 
 test("folder gate accepts exactly the release builds, including all three Windows installers, from the tag's commit", (t) => {
   const args = releaseFixture(t);
@@ -53,13 +87,13 @@ for (const name of [...buildNames, ...buildNames.map((name) => `${name}.build.js
 }
 
 test("a release missing only the offline installer fails, and an offline .sig is still refused", (t) => {
-  const args = releaseFixture(t, { withLinux: false });
+  const args = releaseFixture(t);
   unlinkSync(join(args.assets, offlineInstaller));
   unlinkSync(join(args.assets, `${offlineInstaller}.build.json`));
   writeReleaseChecksums(args.assets);
   assert.deepEqual(check({ ...args, allowIncomplete: true }), { complete: false, missing: [offlineInstaller, `${offlineInstaller}.build.json`] });
   assert.throws(() => check(args), ({ message }) => message.includes(`${offlineInstaller}.build.json: missing build record`));
-  const signed = releaseFixture(t, { withLinux: false });
+  const signed = releaseFixture(t);
   writeFileSync(join(signed.assets, `${offlineInstaller}.sig`), "offline signature");
   assert.throws(() => check(signed), ({ message }) => message.includes(`Unexpected release build: ${offlineInstaller}.sig`));
 });
@@ -72,13 +106,41 @@ for (const extra of ["ChemDraft_1.2.2_aarch64.dmg", "ChemDraft_1.2.3_x64.dmg", "
   });
 }
 
-for (const extra of ["other.deb", "OTHER.APPIMAGE", "ChemDraft_1.2.2_amd64.deb", "ChemDraft_1.2.2_amd64.AppImage.build.json",
-  "ChemDraft_1.2.2-beta_amd64.deb", "ChemDraft_1.2.3_amd64.deb", "ChemDraft_1.2.3_amd64.AppImage", "ChemDraft_1.2.3_amd64.deb.build.json"]) {
-  test(`unexpected Linux file ${extra} is refused with or without the beta packages`, (t) => {
+for (const extra of ["other.deb", "OTHER.APPIMAGE", "ChemDraft_1.2.2_amd64.deb", "ChemDraft_1.2.2_amd64.AppImage.build.json"]) {
+  test(`unexpected Linux file ${extra} is refused with or without the Linux packages`, (t) => {
     for (const withLinux of [false, true]) {
       const args = releaseFixture(t, { withLinux });
       writeFileSync(join(args.assets, extra), "stale build");
-      assert.throws(() => check(args), (error) => error.message.includes(`Unexpected release build: ${extra}`));
+      for (const allowIncomplete of [false, true]) {
+        assert.throws(() => check({ ...args, allowIncomplete }), (error) => error.message.includes(`Unexpected release build: ${extra}`));
+      }
+    }
+  });
+}
+
+for (const extra of ["ChemDraft_1.2.3_x86_64.rpm", "ChemDraft-1.2.3-1.x86_64.rpm", "chemdraft.RPM", "ChemDraft_1.2.3_x86_64.rpm.sig", "ChemDraft_1.2.3_x86_64.rpm.build.json"]) {
+  test(`an RPM file ${extra} is refused in both modes, saying no RPM is released`, (t) => {
+    for (const withLinux of [false, true]) {
+      const args = releaseFixture(t, { withLinux });
+      writeFileSync(join(args.assets, extra), "stale build");
+      for (const allowIncomplete of [false, true]) {
+        assert.throws(() => check({ ...args, allowIncomplete }), (error) => error.message.includes(
+          `Unexpected release build: ${extra}: RPM packages are never released; Linux ships only ${deb} and ${appImage}`));
+      }
+    }
+  });
+}
+
+for (const extra of ["ChemDraft_1.2.2-beta_amd64.deb", "ChemDraft_1.2.3-beta_amd64.deb", "ChemDraft_1.2.3-beta_amd64.AppImage", "ChemDraft_1.2.3-beta_amd64.deb.build.json",
+  "ChemDraft_1.2.3-beta_amd64.deb.sig", "ChemDraft_1.2.3-beta_amd64.AppImage.sig", "ChemDraft_1.2.3-BETA_amd64.deb", "latest-linux-beta.json", "release-notes-beta.md"]) {
+  test(`a "-beta" file ${extra} is refused in both modes, saying Linux is no longer a beta`, (t) => {
+    for (const withLinux of [false, true]) {
+      const args = releaseFixture(t, { withLinux });
+      writeFileSync(join(args.assets, extra), "stale build");
+      for (const allowIncomplete of [false, true]) {
+        assert.throws(() => check({ ...args, allowIncomplete }), (error) => error.message.includes(
+          `Unexpected release file: ${extra}: Linux is no longer a beta, so no release file has "-beta" in its name (the Linux packages are ${deb} and ${appImage})`));
+      }
     }
   });
 }
@@ -94,9 +156,9 @@ for (const name of [deb, appImage]) {
     }
   });
 
-  test(`asset checker rejects tampered ${name} bytes`, (t) => {
+  test(`asset checker rejects changed ${name} bytes`, (t) => {
     const args = releaseFixture(t);
-    writeFileSync(join(args.assets, name), "tampered");
+    writeFileSync(join(args.assets, name), "changed");
     for (const allowIncomplete of [false, true]) {
       assert.throws(() => check({ ...args, allowIncomplete }), (error) =>
         error.message.includes(`SHA-256 mismatch for ${name}`));
@@ -132,6 +194,8 @@ test("combined checksums refresh from the attached assets after a Linux rebuild"
   writeFileSync(artifact, "rebuilt AppImage");
   const record = JSON.parse(readFileSync(`${artifact}.build.json`, "utf8"));
   writeFileSync(`${artifact}.build.json`, JSON.stringify({ ...record, ...artifactDigest(artifact) }));
+  // A rebuild is signed again, with a new feed.
+  addLinuxUpdater(assets);
   const after = refresh();
   assert.notEqual(before, after);
   copyFileSync(checksumOutput, join(assets, SUMS_FILE));
@@ -144,14 +208,16 @@ test("the expected Windows signatures, latest.json and latest-allusers.json veri
   assert.equal(check(args).complete, true);
 });
 
-test("Windows updater gate defaults to the checked-in config key and refuses the throwaway test key", (t) => {
+test("Windows and Linux updater gates default to the checked-in config key and refuse the throwaway test key", (t) => {
   const config = JSON.parse(readFileSync(new URL("../../apps/desktop/src-tauri/tauri.windows.conf.json", import.meta.url), "utf8"));
   assert.equal(loadUpdaterPublicKey(), config.plugins.updater.pubkey);
-  assert.throws(() => check(releaseFixture(t), { updaterPublicKey: undefined }), /x64-setup\.exe\.sig: Updater signature key ID mismatch/);
+  assert.throws(() => check(releaseFixture(t), { updaterPublicKey: undefined }), /amd64\.deb\.sig: Updater signature key ID mismatch/);
+  assert.throws(() => check({ ...releaseFixture(t, { withLinux: false }), allowIncomplete: true }, { updaterPublicKey: undefined }),
+    /x64-setup\.exe\.sig: Updater signature key ID mismatch/);
 });
 
 test("incomplete mode defers a wholly absent Windows build, but refuses orphaned updater metadata", (t) => {
-  const args = releaseFixture(t, { withLinux: false });
+  const args = releaseFixture(t);
   const signatures = windowsUpdates.map(({ installer: name }) => readFileSync(join(args.assets, `${name}.sig`), "utf8"));
   for (const name of windowsFiles) unlinkSync(join(args.assets, name));
   writeReleaseChecksums(args.assets);
@@ -196,6 +262,27 @@ for (const { installer: name, feed: feedName } of windowsUpdates) {
     assert.throws(() => check(args), (error) => error.message.includes(`${name}.sig: Updater signature verification failed`));
   });
 
+  // The app has requireSignedVersion on: a .sig must carry the feed's version, even when the feed
+  // repeats that very .sig.
+  for (const [label, signedVersion, expected] of [
+    ["no signed version", null, "Updater signature has no signed version"],
+    ["a different signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+    ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
+  ]) {
+    test(`Windows updater gate rejects ${label} in ${name}.sig, even when ${feedName} matches it`, (t) => {
+      const args = releaseFixture(t);
+      const signature = updaterSignature(readFileSync(join(args.assets, name)), name, signedVersion);
+      writeFileSync(join(args.assets, `${name}.sig`), signature);
+      const file = join(args.assets, feedName);
+      const feed = JSON.parse(readFileSync(file, "utf8"));
+      feed.platforms[windowsPlatformKey].signature = signature;
+      writeFileSync(file, JSON.stringify(feed));
+      assert.throws(() => check(args), (error) => error.message.includes(`${name}.sig: ${expected}`));
+      // Incomplete mode checks the Windows feeds too.
+      assert.throws(() => check({ ...args, allowIncomplete: true }), (error) => error.message.includes(`${name}.sig: ${expected}`));
+    });
+  }
+
   for (const missing of [`${name}.sig`, feedName]) {
     test(`Windows updater gate requires ${missing}, including incomplete mode`, (t) => {
       const args = releaseFixture(t);
@@ -226,7 +313,7 @@ test("incomplete mode verifies all supplied builds, records, bytes, DMG commits 
     assert.throws(() => check(incomplete), message);
   }
   writeFileSync(recordPath, JSON.stringify(record));
-  writeFileSync(file, "tampered");
+  writeFileSync(file, "changed");
   assert.throws(() => check(incomplete), /SHA-256 mismatch/);
   writeFileSync(file, bytes);
   assert.throws(() => check(incomplete, { run: fakeReleaseRunner({ embeddedCommit: "b".repeat(40) }) }), /ChemDraftSourceCommit.*expected/);
@@ -429,7 +516,8 @@ test("Linux records the smoke-tested packages before staging and checks the dest
     assert.ok(packageBuild.includes(`"$${variable}.build.json"`));
   }
   const jobs = [...workflow.matchAll(/^  ([\w-]+):\n([\s\S]*?)(?=^  [\w-]+:\n|$(?![\s\S]))/gm)];
-  assert.match(packageBuild, /uses: actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name: linux-release-\$\{\{ matrix\.arch \}\}\n\s+path: release-assets\/\*/);
+  // A release build's artifact is linux-release-<arch>; a test-feed build's has its own name.
+  assert.match(packageBuild, /uses: actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name: \$\{\{ inputs\.updater_test_feed_url != '' && 'linux-test-feed' \|\| 'linux-release' \}\}-\$\{\{ matrix\.arch \}\}\n\s+path: release-assets\/\*/);
   assert.match(packageBuild, /arch: amd64/);
   const smokeJobs = jobs.filter(([, , body]) => body.includes("uses: ./.github/workflows/linux-package-smoke"));
   assert.ok(smokeJobs.length > 0);
@@ -450,7 +538,7 @@ test("Linux records the smoke-tested packages before staging and checks the dest
 });
 
 test("the final publishing checklist requires Mac verification of both DMGs without bypass flags", () => {
-  const guide = readFileSync(new URL("../../docs/releasing/three-builds.md", import.meta.url), "utf8");
+  const guide = readFileSync(new URL("../../docs/releasing/four-builds.md", import.meta.url), "utf8");
   const final = guide.split("## Last step before un-drafting")[1];
   assert.match(final, /\*\*on a Mac\*\*/);
   const commands = final.match(/^   node .+$/gm);
@@ -463,6 +551,19 @@ test("the final publishing checklist requires Mac verification of both DMGs with
   assert.ok(commands[3].includes("check-release-assets.mjs --tag vX.Y.Z --commit <full-sha>"));
   assert.doesNotMatch(commands.join("\n"), /--skip-dmg-provenance|--allow-incomplete/);
   assert.match(final, /needs macOS, `hdiutil` and `plutil`/);
+  // Linux is one of the four required builds, with its updater set, in the guide and its checklist.
+  assert.ok(guide.startsWith("# Check and publish four required builds\n"));
+  // "-beta" appears only as the name the checkers refuse.
+  assert.doesNotMatch(guide.replaceAll("`-beta`", ""), /optional|β|beta/i);
+  assert.match(final, /both Linux packages, and their records/);
+  assert.match(final, /For Linux it requires both package `\.sig` files and `latest-linux\.json`/);
+  assert.match(final, /every `\.rpm`, and every file with `-beta` in its name/);
+  for (const name of ["ChemDraft_X.Y.Z_amd64.deb.sig", "ChemDraft_X.Y.Z_amd64.AppImage.sig", "latest-linux.json", "release-notes/linux-X.Y.Z.md"]) {
+    assert.ok(guide.includes(`\`${name}\``), `four-builds.md lacks ${name}`);
+  }
+  for (const doc of ["README.md", "docs/releasing/linux.md", "docs/releasing/macos-updates.md", "docs/releasing/windows-signing.md", "docs/releasing/windows-updates.md"]) {
+    assert.doesNotMatch(readFileSync(new URL(`../../${doc}`, import.meta.url), "utf8"), /three-builds\.md/, `${doc} still links three-builds.md`);
+  }
   const mac = readFileSync(new URL("../../docs/releasing/macos-updates.md", import.meta.url), "utf8");
   assert.match(mac, /staple and validate \*\*the DMG only\*\*/);
   assert.match(mac, /sets\n`CHEMDRAFT_RELEASE_BUILD=1` automatically/);
@@ -501,3 +602,75 @@ test("CI runs on pull requests and on main and release/** pushes, and only other
   assert.equal(evaluate(cancel[1], "refs/heads/release/1.2.4"), false);
   assert.equal(evaluate(cancel[1], "refs/heads/feature/x"), true);
 });
+
+test("the signed Linux updater set (.sig files and latest-linux.json) is accepted in both modes", (t) => {
+  const args = releaseFixture(t);
+  assert.deepEqual(check(args), { complete: true, commit, builds: buildNames });
+  assert.deepEqual(check({ ...args, allowIncomplete: true }), { complete: true, commit, builds: buildNames });
+  assert.equal(verifyLinuxUpdateAssets({ assets: args.assets, version, required: true }, { updaterPublicKey }), true);
+});
+
+test("the Linux updater check fails an absent set only when it is required", (t) => {
+  const args = releaseFixture(t, { linuxUpdater: false });
+  assert.equal(verifyLinuxUpdateAssets({ assets: args.assets, version }, { updaterPublicKey }), false);
+  assert.throws(() => verifyLinuxUpdateAssets({ assets: args.assets, version, required: true }, { updaterPublicKey }),
+    new RegExp(`Linux updater files are missing: ${deb.replaceAll(".", "\\.")}\\.sig, ${appImage.replaceAll(".", "\\.")}\\.sig, latest-linux\\.json\\.`));
+});
+
+for (const name of [`${deb}.sig`, `${appImage}.sig`, "latest-linux.json"]) {
+  test(`a Linux updater set without ${name} is refused in both modes`, (t) => {
+    const args = releaseFixture(t, { linuxUpdater: { skip: [name] } });
+    assert.throws(() => check(args), ({ message }) => message.includes(`The Linux build is incomplete: missing ${name}.`));
+    assert.throws(() => check({ ...args, allowIncomplete: true }), ({ message }) =>
+      message.includes("Linux updater files are incomplete") && message.includes(`missing ${name}`));
+  });
+}
+
+test("Linux updater signatures without the Linux packages are refused", (t) => {
+  const args = releaseFixture(t);
+  for (const name of [deb, appImage]) {
+    unlinkSync(join(args.assets, name));
+    unlinkSync(join(args.assets, `${name}.build.json`));
+  }
+  writeReleaseChecksums(args.assets);
+  assert.throws(() => check({ ...args, allowIncomplete: true }), /amd64\.deb: missing release file/);
+});
+
+for (const [label, signedVersion, expected] of [
+  ["no signed version", null, "Updater signature has no signed version"],
+  ["a different signed version", "1.2.2", "Updater signature is for version 1.2.2, not 1.2.3."],
+  ["a newer signed version", "1.2.4", "Updater signature is for version 1.2.4, not 1.2.3."]
+]) {
+  test(`a Linux .sig with ${label} is refused in both modes, though latest-linux.json repeats it`, (t) => {
+    const args = releaseFixture(t, { linuxUpdater: { signedVersion } });
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, allowIncomplete }), (error) => error.message.includes(`${appImage}.sig: ${expected}`));
+    }
+    assert.throws(() => verifyLinuxUpdateAssets({ assets: args.assets, version }, { updaterPublicKey }),
+      (error) => error.message.includes(`${appImage}.sig: ${expected}`));
+  });
+}
+
+test("a Linux .sig that does not verify over the package bytes is refused", (t) => {
+  const args = releaseFixture(t);
+  const other = updaterSignature(Buffer.from("other bytes"), deb);
+  writeFileSync(join(args.assets, `${deb}.sig`), `${other}\n`);
+  const feed = JSON.parse(readFileSync(join(args.assets, "latest-linux.json"), "utf8"));
+  feed.platforms["linux-x86_64-deb"].signature = other;
+  writeFileSync(join(args.assets, "latest-linux.json"), JSON.stringify(feed));
+  writeReleaseChecksums(args.assets);
+  assert.throws(() => check(args), new RegExp(`${deb.replaceAll(".", "\\.")}\\.sig: Updater signature verification failed`));
+});
+
+for (const [label, edit, pattern] of [
+  ["a wrong version", (feed) => ({ ...feed, version: "1.2.2" }), /latest-linux\.json: version: expected 1\.2\.3, found 1\.2\.2/],
+  ["an RPM platform", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-rpm": feed.platforms["linux-x86_64-deb"] } }), /latest-linux\.json: platforms: expected linux-x86_64-appimage, linux-x86_64-deb, found /],
+  ["a missing AppImage platform", (feed) => ({ ...feed, platforms: { "linux-x86_64-deb": feed.platforms["linux-x86_64-deb"] } }), /latest-linux\.json: platforms: expected/],
+  ["a beta URL", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-deb": { ...feed.platforms["linux-x86_64-deb"], url: `https://github.com/jgassens/ChemDraft/releases/download/v${version}/ChemDraft_${version}-beta_amd64.deb` } } }), /platforms\.linux-x86_64-deb\.url: expected/],
+  ["a signature that is not the .sig file's", (feed) => ({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-appimage": { ...feed.platforms["linux-x86_64-appimage"], signature: feed.platforms["linux-x86_64-deb"].signature } } }), /platforms\.linux-x86_64-appimage\.signature: expected/]
+]) {
+  test(`latest-linux.json with ${label} is refused`, (t) => {
+    const args = releaseFixture(t, { linuxUpdater: { feed: edit } });
+    for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, allowIncomplete }), pattern);
+  });
+}

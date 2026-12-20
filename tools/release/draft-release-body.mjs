@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { spawnSync } from "node:child_process";
 import { dmgArchitecture, parseAppcast } from "./macos-appcast.mjs";
-import { expectedReleaseCommit, releaseBuildFiles, verifyBuildAssets, windowsUpdateFiles } from "./release-assets.mjs";
-import { BUILD_TARGETS, LINUX_BUILD_TARGET, buildFileName } from "./record-build.mjs";
+import { expectedReleaseCommit, verifyBuildAssets, windowsUpdateFiles } from "./release-assets.mjs";
+import { BUILD_TARGETS, LINUX_BUILD_TARGET } from "./record-build.mjs";
 import { verifyDmgCommit } from "./verify-macos-feed.mjs";
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -27,7 +27,21 @@ export function windowsInstallerLines(version) {
   });
 }
 
-export function draftReleaseBody({ version, commit, tag = `v${version}`, assets = process.cwd(), rootDir = ROOT, gaps = [], noGaps = false, includeLinux = false }, {
+// The release page's label for each Linux package, in download order.
+export const LINUX_PACKAGE_LABELS = {
+  "amd64.deb": "Ubuntu 22.04 or later, Linux Mint 21 or later, Debian 12 or later",
+  "amd64.AppImage": "other x86-64 distributions with glibc 2.35 or later"
+};
+
+export function linuxPackageLines(version) {
+  return BUILD_TARGETS[LINUX_BUILD_TARGET].map((suffix) => {
+    const label = LINUX_PACKAGE_LABELS[suffix];
+    if (!label) throw new Error(`No release-page label for Linux package ${suffix}`);
+    return `- \`ChemDraft_${version}_${suffix}\`: ${label}`;
+  });
+}
+
+export function draftReleaseBody({ version, commit, tag = `v${version}`, assets = process.cwd(), rootDir = ROOT, gaps = [], noGaps = false }, {
   run = spawnSync, checkDmgCommit = (dmg, target, expected) => verifyDmgCommit(dmg, target, expected, { run }),
   updaterPublicKey
 } = {}) {
@@ -39,15 +53,13 @@ export function draftReleaseBody({ version, commit, tag = `v${version}`, assets 
   const platforms = [
     { key: "macos", heading: "macOS (Apple silicon)", dmg: `ChemDraft_${version}_aarch64.dmg`, feed: "appcast.xml", arch: "arm64", notes: join("release-notes", "macos", `ChemDraft_${version}_aarch64.md`) },
     { key: "macos-intel", heading: "macOS (Intel)", dmg: `ChemDraft_${version}_x86_64.dmg`, feed: "appcast-intel.xml", arch: "x86_64", notes: join("release-notes", "macos-intel", `ChemDraft_${version}_x86_64.md`) },
-    { key: "windows", heading: "Windows", notes: join("release-notes", `windows-${version}.md`), downloads: windowsInstallerLines(version) }
+    { key: "windows", heading: "Windows", notes: join("release-notes", `windows-${version}.md`), downloads: { label: "Installers", lines: windowsInstallerLines(version) } },
+    { key: "linux", heading: "Linux", notes: join("release-notes", `linux-${version}.md`), downloads: { label: "Packages", lines: linuxPackageLines(version) } }
   ];
   const errors = [];
-  let builds = [];
-  try { builds = verifyBuildAssets({ assets, version, expectedCommit }, { checkDmgCommit, updaterPublicKey }); }
+  // Strict: every build, Linux included, with its record and updater files.
+  try { verifyBuildAssets({ assets, version, expectedCommit }, { checkDmgCommit, updaterPublicKey }); }
   catch (error) { errors.push(error.message); }
-  if (includeLinux && !errors.length && releaseBuildFiles(version).filter(({ target }) => target === LINUX_BUILD_TARGET).some(({ name }) => !builds.includes(name))) {
-    errors.push("--include-linux requires both verified Linux packages (.deb and AppImage) and their .build.json records");
-  }
   const windowsUpdates = windowsUpdateFiles(version).flatMap(({ installer, signature, feed }) => [installer, signature, feed]);
   for (const name of [platforms[0].dmg, platforms[1].dmg, ...windowsUpdates]) {
     try { if (!statSync(join(assets, name)).isFile()) throw new Error(); }
@@ -71,10 +83,6 @@ export function draftReleaseBody({ version, commit, tag = `v${version}`, assets 
     } catch (error) { errors.push(`Release notes ${platform.notes}: ${error.message}`); }
   }
   if (errors.length) throw new Error(errors.join("\n"));
-  if (includeLinux || builds.some((name) => name.endsWith(".deb"))) {
-    const linuxFiles = BUILD_TARGETS[LINUX_BUILD_TARGET].map((suffix) => `- ${buildFileName(version, LINUX_BUILD_TARGET, suffix)}`).join("\n");
-    platforms.push({ key: "linux", heading: "Linux", content: `The Linux build is ChemDraft ${version}β, a beta.\n\nFiles:\n${linuxFiles}` });
-  }
   const gapMap = new Map(platforms.map(({ key }) => [key, []]));
   for (const gap of gaps) {
     const match = /^([^:]+):([^\r\n]+)$/.exec(gap);
@@ -85,7 +93,7 @@ export function draftReleaseBody({ version, commit, tag = `v${version}`, assets 
   }
   const sections = platforms.map((platform) => {
     const lines = gapMap.get(platform.key).map((gap) => `Not in this build: ${gap}`);
-    const downloads = platform.downloads ? [`Installers:\n\n${platform.downloads.join("\n")}`] : [];
+    const downloads = platform.downloads ? [`${platform.downloads.label}:\n\n${platform.downloads.lines.join("\n")}`] : [];
     return [`## ${platform.heading}`, platform.content, ...downloads, ...lines].join("\n\n");
   });
   return `${sections.join("\n\n")}\n\nPlatform differences: ${gaps.length ? "See the feature gaps and reasons above." : "None."}\n`;
@@ -100,10 +108,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       assets: { type: "string" },
       out: { type: "string" },
       gap: { type: "string", multiple: true },
-      "no-gaps": { type: "boolean", default: false },
-      "include-linux": { type: "boolean", default: false }
+      "no-gaps": { type: "boolean", default: false }
     } });
-    const body = draftReleaseBody({ ...values, gaps: values.gap, noGaps: values["no-gaps"], includeLinux: values["include-linux"] });
+    const body = draftReleaseBody({ ...values, gaps: values.gap, noGaps: values["no-gaps"] });
     if (values.out) writeFileSync(values.out, body);
     else process.stdout.write(body);
   } catch (error) { console.error(`Release body: ${error.message}`); process.exitCode = 1; }

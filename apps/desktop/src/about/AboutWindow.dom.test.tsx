@@ -103,7 +103,7 @@ it("lists only the components the chosen platform ships, from one test host", as
   }
 });
 
-it("shows the Linux beta version as 1.2.3β and macOS and Windows versions unchanged", async () => {
+it("shows the plain version on Linux, macOS and Windows", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("__ABOUT_PROVENANCE__", { components: [], licenseTexts: { LICENSE: "Apache License" } });
   const versionLine = async (platform: "macos" | "windows" | "linux") => {
@@ -117,7 +117,7 @@ it("shows the Linux beta version as 1.2.3β and macOS and Windows versions uncha
     return text;
   };
   try {
-    expect(await versionLine("linux")).toBe("Version 1.2.3β Build test");
+    expect(await versionLine("linux")).toBe("Version 1.2.3 Build test");
     expect(await versionLine("macos")).toBe("Version 1.2.3 Build test");
     expect(await versionLine("windows")).toBe("Version 1.2.3 Build test");
   } finally {
@@ -238,7 +238,7 @@ it("keeps every link target; standalone links and @handles underline only on hov
 it.each([
   ["Linux desktop browser", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"],
   ["iPhone", "iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"]
-])("the browser About on a %s shows and copies the plain version, never the Linux beta label", async (_name, platform, userAgent) => {
+])("the browser About on a %s shows and copies the plain version", async (_name, platform, userAgent) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("__ABOUT_PROVENANCE__", { components: [], licenseTexts: { LICENSE: "Apache License" } });
   vi.stubGlobal("__BUILD_STAMP__", "web-stamp");

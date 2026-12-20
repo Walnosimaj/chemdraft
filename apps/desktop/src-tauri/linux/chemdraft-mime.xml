@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ChemDraft's file types for Linux desktops (shared-mime-info package).
+
+  The .deb installs this file as /usr/share/mime/packages/chemdraft.xml
+  (bundle.linux.deb.files in tauri.linux.conf.json). dpkg's file trigger on
+  /usr/share/mime/packages then runs update-mime-database, on install and on
+  removal, so no maintainer script is needed.
+
+  Linux file managers decide a file's type from this database, not from the
+  .desktop file. The .desktop file's MimeType= line (written by Tauri from
+  bundle.fileAssociations in tauri.linux.conf.json) only says which of these
+  types ChemDraft opens, so every type defined here must also be listed there.
+
+  - application/x-chemdraft (*.chemdraft): ChemDraft's own documents. Its own
+    type, so ChemDraft can be the default for .chemdraft without becoming the
+    default for every CDXML file, and a user's choice of CDXML program never
+    takes over .chemdraft. Current files are a CDXML envelope, older ones are
+    JSON, so it is a sub-class of application/xml only, like the macOS
+    exported type (org.chemdraft.document conforms to public.xml).
+  - chemical/x-cdxml (*.cdxml) and chemical/x-cdx (*.cdx): the ChemDraw
+    formats. freedesktop.org's shared-mime-info does not define either; only
+    the optional chemical-mime-data package does. Defining them here as well is
+    safe: update-mime-database merges definitions of the same type from
+    several packages.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-chemdraft">
+    <comment>ChemDraft document</comment>
+    <sub-class-of type="application/xml"/>
+    <generic-icon name="x-office-drawing"/>
+    <glob pattern="*.chemdraft"/>
+  </mime-type>
+  <mime-type type="chemical/x-cdxml">
+    <comment>CDXML chemical drawing</comment>
+    <sub-class-of type="application/xml"/>
+    <generic-icon name="x-office-drawing"/>
+    <glob pattern="*.cdxml"/>
+  </mime-type>
+  <mime-type type="chemical/x-cdx">
+    <comment>CDX chemical drawing</comment>
+    <generic-icon name="x-office-drawing"/>
+    <!-- Every CDX file starts with these eight bytes. -->
+    <magic priority="50">
+      <match type="string" offset="0" value="VjCD0100"/>
+    </magic>
+    <glob pattern="*.cdx"/>
+  </mime-type>
+</mime-info>

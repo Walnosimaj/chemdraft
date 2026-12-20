@@ -1,0 +1,4 @@
+# Signed fixtures: the bytes must stay exactly as the CLI signed them on every checkout.
+package.bin -text
+*.sig -text
+*.pub -text

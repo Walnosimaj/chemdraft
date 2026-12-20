@@ -1,10 +1,21 @@
-"""Check the packaged app's native menu and clipboard on the smoke job's private X server."""
+"""Check the packaged app's native menu and clipboard on the smoke job's private X server.
+
+Usage:
+  x11-interaction.py --linux-notice <pid> <log directory>      close the first-launch notice
+  x11-interaction.py <pid> <document window> <log directory>   menu and clipboard checks
+
+action.yml runs the --linux-notice form first, right after the document window appears and
+before its readiness screenshot, then this script's menu and clipboard checks.
+"""
 
 import json
 from pathlib import Path
 import subprocess
 import sys
 import time
+
+# The first-launch notice handling shared with toolbar-field.py, from this script's folder.
+import linux_notice
 
 
 class SmokeFailure(Exception):
@@ -86,6 +97,27 @@ def check_toolbars_menu(pid, window):
 
     Atspi.set_timeout(1000, 1000)
     wait_for(check, "View > Toolbars was not populated")
+
+
+def dismiss_linux_notice(pid, logs):
+    """Wait for the one-time "ChemDraft on Linux" notice, then close it with OK, as a user would.
+
+    Every smoke launch uses a fresh profile, so ChemDraft shows the notice
+    (apps/desktop/src/linuxUntestedNotice.ts). It is modal and, while open, hides the floating
+    toolbars, so the checks below cannot run until it is closed. linux_notice finds it by its X
+    window title on this Xvfb display or over AT-SPI, either being enough, and closes it with
+    AT-SPI's click on "OK", else Escape, else a close request (all answer "OK"), never touching
+    "Report an issue…". On failure it writes linux-notice-* diagnostics to logs.
+    """
+    def alive():
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            state = "gone"
+        if state in ("gone", "Z", "X"):
+            raise SmokeFailure(f"ChemDraft (pid {pid}) exited while the notice was awaited")
+
+    linux_notice.dismiss_linux_notice(pid, logs, lambda owner: owner == pid, alive)
 
 
 TEXT = "UTF8_STRING"
@@ -173,6 +205,15 @@ def check_clipboard(window, logs):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--linux-notice"]:
+        try:
+            if len(sys.argv) != 4:
+                raise SmokeFailure("usage: x11-interaction.py --linux-notice <pid> <log directory>")
+            dismiss_linux_notice(int(sys.argv[2]), Path(sys.argv[3]))
+        except (ImportError, ValueError, OSError, subprocess.SubprocessError, SmokeFailure,
+                linux_notice.NoticeFailure) as error:
+            sys.exit(f"::error::Linux first-launch notice check failed: {error}")
+        sys.exit(0)
     try:
         check_toolbars_menu(int(sys.argv[1]), sys.argv[2])
     except (ImportError, ValueError, SmokeFailure) as error:
