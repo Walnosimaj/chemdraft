@@ -7195,24 +7195,91 @@ export function bondLineSegments(
   const clearance = clearanceFor(bands);
   const drawn = lines(clearance);
   // Where that one plane leaves the bond short of its floor, a double or triple bond's lines end each at its own
-  // place instead (#655 b r19), each clear of its own nearest ink only: a line the letters crowd draws what they leave,
-  // and the others keep the floor (or their whole margins) rather than stop where it does. Through r18 a glyph near
-  // one line of methyl azide's N=N held both short (at ACS 1996, one line 4.87 pt with 1.6 pt free at either end).
+  // place instead (#655 b r19), each clear of its own nearest ink only: a line the letters crowd draws what they leave.
+  // Through r18 a glyph near one line of methyl azide's N=N held both short (at ACS 1996, one line 4.87 pt with 1.6 pt
+  // free at either end). The lines stay a pair (#655 b r20): a line its own ink does not hold short draws no more than
+  // the floor or its shortest neighbour, whichever is longer (in r19 it went out to its whole margins beside a
+  // neighbour held short), a one-sided double's inner line never passes the edge line's ends, and a crossed double's
+  // lines keep their shared midpoint.
   const fromLines = bands.from.lines;
   const toLines = bands.to.lines;
   if (!fromLines || !toLines || fromLines.length !== drawn.length || toLines.length !== drawn.length
     || clearance.from + clearance.to <= length - atomLabelBondMinimumDrawnLength(length) + 1e-9) {
     return drawn;
   }
+  return pairedBondLineEnds(drawn, fromAtom, length, unit, clearance, (index) => clearanceFor({
+    from: { low: fromLines[index]!.low, high: fromLines[index]!.high, capPx: bands.from.capPx },
+    to: { low: toLines[index]!.low, high: toLines[index]!.high, capPx: bands.to.capPx }
+  }), bond.stereo === "either", (edge) => lines(edge)[1]);
+}
+
+/**
+ * Where the shared plane `clearance` leaves a double or triple bond short of its floor, each of its `drawn` lines'
+ * ends (#655 b r19, r20), as clearances from each atom along the bond. First each line's own (`own(index)`: clear of
+ * its own nearest ink, the margins giving way to its floor as `labelEndpointClearance` does; never farther from its
+ * atom than the shared plane). A line its own ink holds short of the floor draws what that leaves. Every other line
+ * draws the floor or the shortest line's own length, whichever is more, and never more than its own: it gives back
+ * what it would draw beyond that at each end in proportion to how far that end moved off the shared plane, so its ends
+ * stay between the shared plane and its own ends, clear of the ink. So the lines of one bond differ in length only by
+ * what ink forces, where r19 let a line its ink left free go out to its whole margins beside a neighbour held short.
+ *
+ * A one-sided double's inner line (`drawn[1]`, the "secondary") lies within its edge line (`drawn[0]`): its own ends
+ * are first taken no nearer either atom than the edge line's own, it is paired as above, and the edge line then runs
+ * from the inner line's ends out toward its own, sharing what it draws beyond the inner line between its ends in
+ * proportion to how far each could go; last the inner line keeps the inset it has beside the edge line's ends on any
+ * other bond (`inner(edge)`, which gives way to the floor). So it never passes the edge line's ends (in r19 its own ends
+ * could run past them). A crossed ("either") double's two lines end together at each end, the larger of their two
+ * clearances there, so they still cross at their shared midpoint.
+ */
+function pairedBondLineEnds(
+  drawn: readonly PageBondLineSegment[],
+  origin: LayoutPoint,
+  length: number,
+  unit: LayoutPoint,
+  clearance: { from: number; to: number },
+  own: (index: number) => { from: number; to: number },
+  crossed: boolean,
+  inner: (edge: { from: number; to: number }) => PageBondLineSegment | undefined
+): PageBondLineSegment[] {
+  type Ends = { from: number; to: number };
+  const floor = atomLabelBondMinimumDrawnLength(length);
+  const drawnLength = (ends: Ends) => length - ends.from - ends.to;
+  const owned: Ends[] = drawn.map((_, index) => {
+    const ends = own(index);
+    return { from: Math.min(clearance.from, ends.from), to: Math.min(clearance.to, ends.to) };
+  });
+  const oneSided = !crossed && drawn.length === 2 && drawn[1]!.segment === "secondary"
+    && drawn[1]!.doubleBondSide !== "center";
+  if (oneSided) {
+    owned[1] = { from: Math.max(owned[1]!.from, owned[0]!.from), to: Math.max(owned[1]!.to, owned[0]!.to) };
+  }
+  const pair = Math.max(floor, Math.min(...owned.map(drawnLength)));
+  // `ends` shortened to `target` (at most its own length), its ends moving back toward `toward` (each no nearer its
+  // atom than `ends`), each by its share of how far it lies from there.
+  const shortened = (ends: Ends, toward: Ends, target: number): Ends => {
+    const free = (toward.from - ends.from) + (toward.to - ends.to);
+    const giveBack = drawnLength(ends) - Math.min(drawnLength(ends), target);
+    if (!(free > 1e-12) || !(giveBack > 0)) return ends;
+    const keep = Math.max(0, (free - giveBack) / free);
+    return { from: toward.from - (toward.from - ends.from) * keep, to: toward.to - (toward.to - ends.to) * keep };
+  };
+  const ends = owned.map((line) => shortened(line, clearance, pair));
+  if (crossed) {
+    const together = { from: Math.max(...ends.map((end) => end.from)), to: Math.max(...ends.map((end) => end.to)) };
+    ends.fill(together);
+  } else if (oneSided) {
+    ends[0] = shortened(owned[0]!, ends[1]!, pair);
+    const beside = inner(ends[0]);
+    if (beside) {
+      const besideEnds = lineEndClearances(beside, origin, length, unit);
+      ends[1] = { from: Math.max(ends[1]!.from, besideEnds.from), to: Math.max(ends[1]!.to, besideEnds.to) };
+    }
+  }
   return drawn.map((line, index) => {
-    const own = clearanceFor({
-      from: { low: fromLines[index]!.low, high: fromLines[index]!.high, capPx: bands.from.capPx },
-      to: { low: toLines[index]!.low, high: toLines[index]!.high, capPx: bands.to.capPx }
-    });
-    // Its own ink lies within the band's, so it only ever ends nearer its atoms than the shared plane.
-    const fromShift = Math.max(0, clearance.from - own.from);
-    const toShift = Math.max(0, clearance.to - own.to);
-    if (fromShift === 0 && toShift === 0) return line;
+    const at = lineEndClearances(line, origin, length, unit);
+    const fromShift = at.from - ends[index]!.from;
+    const toShift = at.to - ends[index]!.to;
+    if (Math.abs(fromShift) < 1e-12 && Math.abs(toShift) < 1e-12) return line;
     return {
       ...line,
       x1: line.x1 - unit.x * fromShift,
@@ -7221,6 +7288,20 @@ export function bondLineSegments(
       y2: line.y2 + unit.y * toShift
     };
   });
+}
+
+/** How far each end of `line` lies from its atom along the bond, from `origin` (the bond's from atom) along `unit`
+ * toward its to atom `length` away. */
+function lineEndClearances(
+  line: PageBondLineSegment,
+  origin: LayoutPoint,
+  length: number,
+  unit: LayoutPoint
+): { from: number; to: number } {
+  return {
+    from: (line.x1 - origin.x) * unit.x + (line.y1 - origin.y) * unit.y,
+    to: length - ((line.x2 - origin.x) * unit.x + (line.y2 - origin.y) * unit.y)
+  };
 }
 
 /**

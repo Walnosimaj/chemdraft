@@ -9,7 +9,10 @@
 // to the letters' ink. Only where the labels' own ink leaves less than the floor with half a line width at both
 // ends does a line draw what is left, its gaps at that least at both ends; each line of a double or triple bond by its
 // own nearest ink, never its neighbour's (r19), checked at every turn in 5-degree steps for methyl azide, nitrobenzene
-// and methanesulfonate.
+// and methanesulfonate. (1b, r20) The lines of one bond stay a pair: a line its own ink leaves free draws no more than
+// the floor or its shortest neighbour, a one-sided double's inner line stays within its edge line's ends at its usual
+// inset, and a crossed double's lines cross at their shared midpoint; checked at every degree, triples and ring
+// doubles at labels included.
 // (2) A dashed (dative) bond shows at least three whole dashes, its pattern fitted to its drawn length (dash and gap
 // shrunk together, in their ratio) rather than cut at its end (r18).
 // (3) A charge sign lies outside every bond corridor at its atom, to an unlabelled carbon as to a label (r18: through
@@ -192,6 +195,26 @@ function dashCount({ line, dash, pattern }: { line: ExportedLine; dash: number; 
   return { whole, cut, length };
 }
 
+/** A drawn line of the bond from `from` to `to`, read along and across it: its offset from the line through both atoms
+ * (along the left normal), and how far each of its ends lies from its own atom, along the bond. */
+function alongBond(from: Point, to: Point, line: ExportedLine) {
+  const length = Math.hypot(to.x - from.x, to.y - from.y);
+  const unit = { x: (to.x - from.x) / length, y: (to.y - from.y) / length };
+  return {
+    offset: ((line.x1 + line.x2) / 2 - from.x) * -unit.y + ((line.y1 + line.y2) / 2 - from.y) * unit.x,
+    fromEnd: (line.x1 - from.x) * unit.x + (line.y1 - from.y) * unit.y,
+    toEnd: length - ((line.x2 - from.x) * unit.x + (line.y2 - from.y) * unit.y)
+  };
+}
+
+/** Which line of a one-sided double is its edge line (on the line through both atoms) and which its inner (offset)
+ * line; neither for a centred or crossed double, a triple or a single bond. */
+function lineRoles(candidate: MoleculeBond, lines: readonly { offset: number }[]): { edge?: number; inner?: number } {
+  if (candidate.order !== "double" || candidate.stereo === "either" || lines.length !== 2) return {};
+  const edge = lines.findIndex((line) => Math.abs(line.offset) < 0.05);
+  return edge < 0 ? {} : { edge, inner: 1 - edge };
+}
+
 /**
  * Every bond with a labelled end, measured: each of its lines' drawn lengths, the floor, and each line's gap to each
  * labelled end's glyphs. Labels are matched to atoms by their position (a bare label is centred on its atom).
@@ -213,15 +236,32 @@ function measureLabelBonds(object: MoleculeObject) {
     const to = atomById.get(candidate.toAtomId)!;
     const bondLength = Math.hypot(to.x - from.x, to.y - from.y);
     const drawn = lines.filter((line) => line.bondId === candidate.id);
+    const measuredLines = drawn.map((line) => ({
+      length: lengthOf(line),
+      ...alongBond(from, to, line),
+      gaps: ends.map(({ atomId, label }) => ({ atomId, label: label.label, gap: labelGap(line, label) }))
+    }));
     return [{
       bond: candidate, bondLength, floor: atomLabelBondMinimumDrawnLength(bondLength), drawn,
       dashes: dashes.filter((entry) => entry.line.bondId === candidate.id).map((entry) => ({ ...dashCount(entry), dash: entry.dash, gap: entry.gap })),
-      lines: drawn.map((line) => ({
-        length: lengthOf(line),
-        gaps: ends.map(({ atomId, label }) => ({ atomId, label: label.label, gap: labelGap(line, label) }))
-      }))
+      lines: measuredLines, ...lineRoles(candidate, measuredLines)
     }];
   });
+}
+
+type MeasuredLine = ReturnType<typeof measureLabelBonds>[number]["lines"][number];
+
+/** Whether ink holds line `index` of a bond at its end at `atomId` (`atFrom`: the bond's from atom): the line at the
+ * least gap (half a line width) from the label's ink there, or, for a one-sided double's inner line, its end flush with
+ * the edge line's end there and that end at the least gap (the inner line never passes the edge line's ends, #655 b
+ * r20). */
+function heldByInk(lines: readonly MeasuredLine[], halfWidth: number, index: number, atomId: string, atFrom: boolean,
+  inner?: number, edge?: number): boolean {
+  const atLeast = (line: MeasuredLine) => line.gaps.some((end) => end.atomId === atomId && end.gap <= halfWidth + slack);
+  if (atLeast(lines[index]!)) return true;
+  if (index !== inner || edge === undefined) return false;
+  const end = atFrom ? "fromEnd" : "toEnd";
+  return atLeast(lines[edge]!) && Math.abs(lines[index]![end] - lines[edge]![end]) <= slack;
 }
 
 /**
@@ -233,18 +273,23 @@ function measureLabelBonds(object: MoleculeObject) {
 function expectFloorAndGaps(name: string, object: MoleculeObject) {
   const measured = measureLabelBonds(object);
   expect(measured.length, name).toBeGreaterThan(0);
-  for (const { bond: { id, order, display }, floor, drawn, lines, dashes } of measured) {
+  for (const { bond: { id, order, display, fromAtomId }, floor, drawn, lines, dashes, edge, inner } of measured) {
     // A wedge or hashed wedge is a polygon or hashes, measured on its own.
     if (display?.bondStyle === "wedge" || display?.bondStyle === "hashed") continue;
     expect(drawn.length, `${name} ${id}`).toBe(order === "double" ? 2 : order === "triple" ? 3 : 1);
     const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
-    for (const line of lines) {
+    for (const [index, line] of lines.entries()) {
       // Each line on its own (#655 b r19): only a line its own nearest ink holds at the least gap at every labelled
-      // end may fall short; its neighbour's ink never holds it. And a line at the least gaps gave them up only for
-      // its floor, so is no longer than it.
-      const crowded = (tolerance: number) => line.gaps.length > 0 && line.gaps.every(({ gap }) => gap <= halfWidth + tolerance);
-      if (!crowded(0.01)) expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - slack);
-      if (crowded(slack)) expect(line.length, `${name} ${id}: crowded, so short of its floor`).toBeLessThanOrEqual(floor + slack);
+      // end may fall short; its neighbour's ink never holds it, except that a one-sided double's inner line never
+      // passes its edge line's ends (r20), so an end of it flush with an edge line's end that ink holds is held too.
+      // And a line at the least gaps gave them up only for its floor, so is no longer than it. One tolerance for both
+      // (r20: through r19 a line whose gaps lay between 0.002 and 0.01 units of the least was checked by neither, so
+      // it could fall short unforced).
+      const forced = line.gaps.length > 0 && line.gaps.every((end) => heldByInk(lines, halfWidth, index, end.atomId, end.atomId === fromAtomId, inner, edge));
+      if (!forced) expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - slack);
+      if (line.gaps.length > 0 && line.gaps.every(({ gap }) => gap <= halfWidth + slack)) {
+        expect(line.length, `${name} ${id}: crowded, so short of its floor`).toBeLessThanOrEqual(floor + slack);
+      }
       for (const { atomId, gap } of line.gaps) {
         expect(gap, `${name} ${id} at ${atomId}: gap to the label's ink`).toBeGreaterThanOrEqual(halfWidth - slack);
       }
@@ -400,6 +445,185 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, 
         expect(whole * entry!.dash + (whole - 1) * entry!.gap).toBeGreaterThan(lengthOf(entry!.line) - entry!.gap);
       }
     });
+  });
+});
+
+/** Every turn in 1-degree steps, 0 to 359 (#655 b r20). */
+const everyDegree = Array.from({ length: 360 }, (_, step) => step);
+
+/** Methyldiazonium, C[N+]#N, straight on from its methyl, turned by `degrees`. */
+function methylDiazonium(preset: ChemDraftStylePreset, degrees: number): MoleculeObject {
+  const L = preset.drawing.bondLengthPx;
+  const c = { x: 200, y: 200 };
+  const n1 = at(c, degrees, L);
+  return moleculeOf(preset, [atom("c", "C", c), atom("n1", "N", n1, 1), atom("n2", "N", at(n1, degrees, L))],
+    [bond("cn", "c", "n1"), bond("nn", "n1", "n2", "triple")]);
+}
+
+/** A six-membered aromatic ring, Kekulé, with nitrogen at each of `nitrogens` (`charged`: those carrying +1) and the
+ * first at `degrees` round the ring: its doubles `rb1`, `rb3` and `rb5` (`rb5` from `r5` to `r0`). */
+function azine(preset: ChemDraftStylePreset, degrees: number, nitrogens: number[], charged: number[] = []): MoleculeObject {
+  const elements = Array.from({ length: 6 }, (_, index) => nitrogens.includes(index) ? "N" : "C");
+  const shape = ring("r", { x: 200, y: 200 }, degrees, preset.drawing.bondLengthPx, elements);
+  return moleculeOf(preset, shape.atoms.map((entry, index) => charged.includes(index) ? { ...entry, formalCharge: 1 } : entry),
+    shape.bonds);
+}
+
+/** Methyl azide (`azide`) with its N=N bonds drawn crossed (stereo "either"). */
+function crossedAzide(preset: ChemDraftStylePreset, degrees: number): MoleculeObject {
+  const object = azide(preset, degrees);
+  return { ...object, bonds: object.bonds.map((entry) => entry.order === "double" ? { ...entry, stereo: "either" as const } : entry) };
+}
+
+type MeasuredBond = ReturnType<typeof measureLabelBonds>[number];
+
+/** The largest difference in length between the lines of one bond seen so far, and where, for centred doubles and
+ * triples and for one-sided doubles: for the report. */
+const widestPair = { centred: { difference: 0, where: "", why: "" }, oneSided: { difference: 0, where: "", why: "" } };
+
+/**
+ * Asserts the lines of each double or triple bond stay a pair (#655 b r20): no line is longer than the floor or its
+ * shortest neighbour, whichever is more, by 0.01 units, unless that neighbour is held short at both ends by ink and the
+ * line itself is at the floor. A one-sided double's edge line is held to that only where its inner line falls short of
+ * the floor (beside an inner line that keeps the floor, the edge line is longer by the inner line's usual inset, which
+ * `expectInnerWithinEdge` checks). Returns whether any bond's lines differ in length by more than 0.01 units.
+ */
+function expectPairedLines(name: string, measured: readonly MeasuredBond[]): boolean {
+  let unequal = false;
+  for (const { bond: { id }, floor, drawn, lines, edge, inner } of measured) {
+    if (lines.length < 2) continue;
+    const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
+    const crowdedAtBothEnds = (line: MeasuredLine) => line.gaps.length === 2 && line.gaps.every(({ gap }) => gap <= halfWidth + slack);
+    const lengths = lines.map((line) => line.length);
+    const difference = Math.max(...lengths) - Math.min(...lengths);
+    if (difference > 0.01) unequal = true;
+    const widest = edge !== undefined ? widestPair.oneSided : widestPair.centred;
+    if (difference > widest.difference) {
+      const shortest = lines[lengths.indexOf(Math.min(...lengths))]!;
+      Object.assign(widest, { difference, where: `${name} ${id}`,
+        why: `lengths ${lengths.map((length) => length.toFixed(3)).join(", ")}, floor ${floor.toFixed(3)}, shortest line's gaps ${
+          shortest.gaps.map(({ gap }) => gap.toFixed(3)).join(", ")} (least ${halfWidth.toFixed(3)})` });
+    }
+    for (const [index, line] of lines.entries()) {
+      if (edge !== undefined && (index === inner || lines[inner!]!.length >= floor - 0.01)) continue;
+      const neighbours = lines.filter((_, other) => other !== index);
+      const shortest = neighbours.reduce((least, next) => next.length < least.length ? next : least);
+      if (line.length <= Math.max(floor, shortest.length) + 0.01) continue;
+      expect(crowdedAtBothEnds(shortest) && Math.abs(line.length - floor) <= 0.01,
+        `${name} ${id}: line ${index} ${line.length.toFixed(3)} beside ${shortest.length.toFixed(3)}, floor ${floor.toFixed(3)}`).toBe(true);
+    }
+  }
+  return unequal;
+}
+
+/**
+ * Asserts a one-sided double's inner line never passes its edge line's ends, projected along the bond (#655 b r20),
+ * and keeps at each end at least its usual inset from them: the inset `bondLinesAtClearance` gives it beside an edge
+ * line that long, written out here for a ring's interior side at these two presets (ACS 1996: none at a labelled end,
+ * the ring corner's mitre, the gap over tan 60 degrees, at a carbon; the default: the style's inset at both ends; each
+ * giving way as far as keeps the inner line the floor). Returns whether any inner line ended inside its usual place
+ * (held there by ink, or by the edge line's ink).
+ */
+function expectInnerWithinEdge(name: string, preset: ChemDraftStylePreset, measured: readonly MeasuredBond[]): boolean {
+  let held = false;
+  const labelled = new Set(measured.flatMap(({ lines }) => lines.flatMap((line) => line.gaps.map(({ atomId }) => atomId))));
+  for (const { bond: candidate, bondLength, floor, lines, edge, inner } of measured) {
+    if (edge === undefined || inner === undefined) continue;
+    const edgeLine = lines[edge]!;
+    const innerLine = lines[inner]!;
+    const edgeLength = bondLength - edgeLine.fromEnd - edgeLine.toEnd;
+    const gap = Math.abs(innerLine.offset - edgeLine.offset);
+    const ends = [candidate.fromAtomId, candidate.toAtomId].map((atomId) => labelled.has(atomId));
+    let usual: number[];
+    if (preset.id === Acs1996StylePreset.id) {
+      usual = ends.map((isLabelled) => isLabelled ? 0 : gap / Math.tan(Math.PI / 3));
+      const available = Math.max(0, edgeLength - Math.min(Math.max(0.25 * bondLength, floor), edgeLength));
+      const total = usual[0]! + usual[1]!;
+      if (total > available) usual = usual.map((inset) => inset * available / total);
+    } else {
+      const inset = Math.min(preset.drawing.doubleBondInsetPx, Math.max(0, (edgeLength - Math.min(Math.max(13, floor), edgeLength)) / 2));
+      usual = [inset, inset];
+    }
+    const insets = [innerLine.fromEnd - edgeLine.fromEnd, innerLine.toEnd - edgeLine.toEnd];
+    for (const [end, inset] of insets.entries()) {
+      expect(inset, `${name} ${candidate.id}: inner line's ${end ? "to" : "from"} end inside the edge line's`).toBeGreaterThanOrEqual(-0.01);
+      expect(inset, `${name} ${candidate.id}: inner line's ${end ? "to" : "from"} end keeps its usual inset`).toBeGreaterThanOrEqual(usual[end]! - 0.01);
+      if (inset > usual[end]! + 0.01) held = true;
+    }
+  }
+  return held;
+}
+
+describe("(1b) the lines of one bond stay a pair, and a ring's inner line within its edge line, at every degree (#655 b r20)", () => {
+  describe.each(presets)("at the %s preset", (presetName, preset) => {
+    const molecules: [string, (degrees: number) => MoleculeObject][] = [
+      ["methyl azide", (degrees) => azide(preset, degrees)],
+      ["nitrobenzene", (degrees) => nitrobenzene(preset, degrees)],
+      ["methanesulfonate", (degrees) => sulfonate(preset, degrees)],
+      ["methyldiazonium", (degrees) => methylDiazonium(preset, degrees)]
+    ];
+    it.each(molecules)("%s, turned 0 to 359 degrees: no line longer than the floor or its shortest neighbour unless ink forces it", (moleculeName, build) => {
+      let unequal = 0;
+      for (const degrees of everyDegree) {
+        const name = `${presetName} ${moleculeName} ${degrees}`;
+        const measured = expectFloorAndGaps(name, build(degrees));
+        if (expectPairedLines(name, measured)) unequal++;
+      }
+      if (report) console.log(`${presetName} ${moleculeName}: lines of one bond unequal by more than 0.01 units at ${unequal} of 360 turns`);
+      // The triple bond reaches the per-line ends: at some turns its lines differ, ink holding one short.
+      if (moleculeName === "methyldiazonium") expect(unequal).toBeGreaterThan(0);
+    });
+
+    const rings: [string, (degrees: number) => MoleculeObject][] = [
+      ["pyridine (C=N)", (degrees) => azine(preset, degrees, [0])],
+      ["pyridazine (N=N)", (degrees) => azine(preset, degrees, [0, 5])],
+      ["pyridinium (C=N+)", (degrees) => azine(preset, degrees, [0], [0])],
+      ["pyridazinium (N=N+)", (degrees) => azine(preset, degrees, [0, 5], [0])]
+    ];
+    it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build) => {
+      let held = 0;
+      for (const degrees of everyDegree) {
+        const name = `${presetName} ${ringName} ${degrees}`;
+        const object = build(degrees);
+        const measured = expectFloorAndGaps(name, object);
+        expect(measured.some(({ edge }) => edge !== undefined), `${name}: a one-sided double at a label`).toBe(true);
+        if (expectInnerWithinEdge(name, preset, measured)) held++;
+        expectPairedLines(name, measured);
+      }
+      if (report) console.log(`${presetName} ${ringName}: an inner line held inside its usual place at ${held} of 360 turns`);
+    });
+
+    it("methyl azide with crossed N=N bonds, turned 0 to 359 degrees: the two lines cross at their shared midpoint", () => {
+      for (const degrees of everyDegree) {
+        const name = `${presetName} crossed azide ${degrees}`;
+        for (const { bond: { id }, drawn, lines } of measureLabelBonds(crossedAzide(preset, degrees))) {
+          if (drawn.length !== 2) continue;
+          const [first, second] = drawn as [ExportedLine, ExportedLine];
+          const middle = (line: ExportedLine) => ({ x: (line.x1 + line.x2) / 2, y: (line.y1 + line.y2) / 2 });
+          expect(Math.hypot(middle(first).x - middle(second).x, middle(first).y - middle(second).y), `${name} ${id}: shared midpoint`)
+            .toBeLessThanOrEqual(0.01);
+          // Where the two lines cross: on both, at that midpoint.
+          const d1 = { x: first.x2 - first.x1, y: first.y2 - first.y1 };
+          const d2 = { x: second.x2 - second.x1, y: second.y2 - second.y1 };
+          const t = ((second.x1 - first.x1) * d2.y - (second.y1 - first.y1) * d2.x) / (d1.x * d2.y - d1.y * d2.x);
+          const crossing = { x: first.x1 + d1.x * t, y: first.y1 + d1.y * t };
+          expect(Math.hypot(crossing.x - middle(first).x, crossing.y - middle(first).y), `${name} ${id}: crossing at the midpoint`)
+            .toBeLessThanOrEqual(0.01);
+          // Clear of the ink. Not yet half a line width at every turn: each end is clipped as if its line ran along the
+          // bond at its offset, and a crossed line's slant brings its stroke's corner nearer (as in r19, at the same
+          // turns: 0.81 of 1 unit at the default preset, 0.38 of 0.4 at ACS 1996).
+          for (const line of lines) {
+            for (const { atomId, gap } of line.gaps) expect(gap, `${name} ${id} at ${atomId}`).toBeGreaterThan(0);
+          }
+        }
+      }
+    });
+  });
+
+  it.runIf(report)("reports the widest pair", () => {
+    for (const [kind, widest] of Object.entries(widestPair)) {
+      console.log(`widest difference between the lines of one ${kind} bond: ${widest.difference.toFixed(3)} units at ${widest.where}: ${widest.why}`);
+    }
   });
 });
 
