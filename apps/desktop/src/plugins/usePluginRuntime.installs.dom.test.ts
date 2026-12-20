@@ -13,6 +13,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { strictSessionFlushRefusal } from "../documentSession";
 import { MemoryStorage } from "../testSupport/memoryStorage";
 import { deferred } from "../testSupport/deferred";
 import { createZipFixture, sidecarFor } from "../testSupport/zipFixture";
@@ -27,7 +28,20 @@ const hookMocks = vi.hoisted(() => ({
   loadInstalledPlugins: vi.fn(),
   installPluginPackage: vi.fn(),
   uninstallPlugin: vi.fn(),
-  updateInstalledPluginPackage: vi.fn()
+  updateInstalledPluginPackage: vi.fn(),
+  pickPluginPackage: vi.fn(),
+  prepareOfficialPluginInstall: vi.fn(),
+  httpFetch: vi.fn()
+}));
+// The update path runs for real so a refused session write is proven to stop it before any request.
+vi.mock("@tauri-apps/plugin-http", () => ({ fetch: hookMocks.httpFetch }));
+vi.mock("./pickPluginPackage", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./pickPluginPackage")>(),
+  pickPluginPackage: hookMocks.pickPluginPackage
+}));
+vi.mock("./pluginUpdates", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./pluginUpdates")>(),
+  prepareOfficialPluginInstall: hookMocks.prepareOfficialPluginInstall
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: hookMocks.getVersion }));
 
@@ -63,6 +77,7 @@ import { loadInstalledPluginRecords } from "./installedPluginStore";
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { PluginManagerDialog } from "./PluginManagerDialog";
 import { loadDisabledPluginIds, saveDisabledPluginIds } from "./pluginPreferences";
+import { LARGE_PLUGIN_PACKAGE_BYTES } from "./pickPluginPackage";
 import type { PreparedPluginUpdate } from "./pluginUpdates";
 import { usePluginRuntime, type PluginRuntimeView } from "./usePluginRuntime";
 
@@ -159,6 +174,9 @@ beforeEach(() => {
   hookMocks.installPluginPackage.mockReset();
   hookMocks.uninstallPlugin.mockReset();
   hookMocks.updateInstalledPluginPackage.mockReset();
+  hookMocks.pickPluginPackage.mockReset();
+  hookMocks.prepareOfficialPluginInstall.mockReset();
+  hookMocks.httpFetch.mockReset().mockRejectedValue(new Error("network is not available in this test"));
   vi.stubGlobal("localStorage", new MemoryStorage());
 });
 
@@ -838,7 +856,8 @@ describe("usePluginRuntime installed catalog readiness", () => {
         actual.installPluginPackage({ ...options, origin, createWorker: () => fakeWorker(workerApiVersion) }));
       hookMocks.uninstallPlugin.mockImplementation(actual.uninstallPlugin);
 
-      const replacement = await packageInspection("^0.1.0");
+      // Package buffers are released after each install or refusal, so every pick gets a fresh inspection.
+      let nextPick: Awaited<ReturnType<typeof packageInspection>> | undefined;
       let view: PluginRuntimeView | undefined;
       function Probe() {
         view = usePluginRuntime({
@@ -850,7 +869,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
           bundledPlugins: view.bundledPlugins,
           installedPlugins: view.installedPlugins,
           installedPluginCatalogReady: view.installedPluginCatalogReady,
-          onPickPackage: async () => ({ inspection: replacement, sourcePath: "newer-api-3.0.0.zip", checksumVerified: true }),
+          onPickPackage: async () => ({ inspection: nextPick!, sourcePath: "newer-api-3.0.0.zip", checksumVerified: true }),
           onInstallPackage: view.installPackage,
           onUninstallPlugin: view.uninstallInstalledPlugin,
           onClose: () => {}
@@ -886,6 +905,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       // Installing the same id is still refused while the record exists, and says where to go.
       workerApiVersion = "^0.1.0";
       const button = (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+      nextPick = await packageInspection("^0.1.0");
       await act(async () => button("add-plugin-package")!.click());
       await act(async () => button("confirm-install-package")!.click());
       expect(document.querySelector(".plugin-manager-error")?.textContent).toContain(
@@ -903,6 +923,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       expect([...fs.files.keys()].some((key) => key.includes("installed-plugins/packages/"))).toBe(false);
       expect(document.querySelector(".plugin-manager-error")).toBeNull();
 
+      nextPick = await packageInspection("^0.1.0");
       if (!button("confirm-install-package")) await act(async () => button("add-plugin-package")!.click());
       await act(async () => button("confirm-install-package")!.click());
       expect(document.querySelector(".plugin-manager-error")).toBeNull();
@@ -912,5 +933,103 @@ describe("usePluginRuntime installed catalog readiness", () => {
       expect(view!.runtime.host.commands.has(commandId)).toBe(true);
       expect((await loadInstalledPluginRecords(fs)).map((record) => record.id)).toEqual([failedId]);
     });
+  });
+});
+
+describe("usePluginRuntime saves open documents before a large package", () => {
+  async function mountHook(flushSessionBeforeLargePackage?: () => Promise<void>): Promise<() => PluginRuntimeView> {
+    hookMocks.loadInstalledPlugins.mockResolvedValue({ installed: [catalogEntry("1.0.0", "a".repeat(64))], failures: [] });
+    let view: PluginRuntimeView | undefined;
+    function Probe() {
+      view = usePluginRuntime({
+        getActiveDocument: () => undefined,
+        getSelection: () => ({ objectIds: [], molecules: [] }),
+        flushSessionBeforeLargePackage
+      });
+      return null;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(Probe));
+      await Promise.resolve();
+    });
+    return () => view!;
+  }
+
+  /** An offer the trusted-catalog check accepts, so a download that is allowed really starts. */
+  function offerOf(compressedBytes: number) {
+    return {
+      ...preparedUpdate().offer,
+      pluginId: "org.chemdraft.nmr.predictor",
+      pluginName: "NMR Shift Predictor",
+      installedVersion: "0.0.9",
+      version: "0.1.0",
+      packageName: "nmr-predictor-0.1.0.zip",
+      packageUrl: "https://github.com/jgassens/ChemDraft-NMR-Plugin/releases/download/v0.1.0/nmr-predictor-0.1.0.zip",
+      compressedBytes
+    };
+  }
+
+  it("hands the hook to the file picker", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    hookMocks.pickPluginPackage.mockResolvedValue(undefined);
+    await view().pickPackage!();
+    expect(hookMocks.pickPluginPackage).toHaveBeenCalledExactlyOnceWith({ flushSessionBeforeLargePackage: flush });
+  });
+
+  it("hands the hook to an official install", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    hookMocks.prepareOfficialPluginInstall.mockResolvedValue(undefined);
+    await view().prepareOfficialPluginInstall!("org.chemdraft.nmr.predictor");
+    expect(hookMocks.prepareOfficialPluginInstall).toHaveBeenCalledExactlyOnceWith(
+      "org.chemdraft.nmr.predictor", { flushSessionBeforeLargePackage: flush });
+  });
+
+  it("writes the session before downloading an update of 100 MiB or more", async () => {
+    const flush = vi.fn(async () => { expect(hookMocks.httpFetch).not.toHaveBeenCalled(); });
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(LARGE_PLUGIN_PACKAGE_BYTES))).rejects.toThrow();
+    expect(flush).toHaveBeenCalledOnce();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
+  });
+
+  it("does not write the session before downloading a small update", async () => {
+    const flush = vi.fn(async () => undefined);
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(LARGE_PLUGIN_PACKAGE_BYTES - 1))).rejects.toThrow();
+    expect(flush).not.toHaveBeenCalled();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
+  });
+
+  it("refuses a large update without any request when the session cannot be written", async () => {
+    const flush = vi.fn().mockRejectedValue(new Error("disk is full"));
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow(
+      "Could not save your open documents before installing NMR Shift Predictor: disk is full. Nothing was installed."
+    );
+    expect(hookMocks.httpFetch).not.toHaveBeenCalled();
+    expect(hookMocks.updateInstalledPluginPackage).not.toHaveBeenCalled();
+  });
+
+  it("words the real strict-write refusal for a plugin update, without updater advice", async () => {
+    const reason = strictSessionFlushRefusal({ hydrated: true, saveEnabled: false, blank: false, fileState: { dirty: true } });
+    if (!reason) throw new Error("the fixture state must be refused");
+    const flush = vi.fn().mockRejectedValue(new Error(reason));
+    const view = await mountHook(flush);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow(
+      "Could not save your open documents before installing NMR Shift Predictor: autosave is off for this session, " +
+        "so the drawing could not be saved automatically. Save it with File ▸ Save. Nothing was installed."
+    );
+    expect(hookMocks.httpFetch).not.toHaveBeenCalled();
+  });
+
+  it("downloads a large update when no hook is provided", async () => {
+    const view = await mountHook(undefined);
+    await expect(view().prepareInstalledPluginUpdate!(offerOf(200 * 1024 * 1024))).rejects.toThrow();
+    expect(hookMocks.httpFetch).toHaveBeenCalled();
   });
 });

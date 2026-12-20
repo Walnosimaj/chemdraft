@@ -8,12 +8,24 @@
 //!
 //! Both commands run on the main thread (they are sync Tauri commands off Windows), which GTK
 //! requires. `wait_for_*` spins a nested main loop there, as every GTK application's paste does.
+//!
+//! A clipboard manager that saves pictures (GPaste 51, as reported in GitHub #304) can replace a
+//! ChemDraft copy with its own picture-only copy within milliseconds, so a paste gives a picture.
+//! After a copy, ChemDraft watches the clipboard owner for a moment and publishes its offer again,
+//! once, when a picture-only offer replaced it. The decision is `clipboard_formats::linux_retake`;
+//! this file only records writes, watches `owner-change`, and re-publishes. Qt-based managers
+//! (Klipper) keep every format of a copy and are out of scope.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr};
+use std::panic::{self, AssertUnwindSafe};
+use std::rc::Rc;
+use std::time::Instant;
 
 use gtk::gdk;
-use gtk::glib::prelude::ObjectType;
+use gtk::glib::prelude::{ObjectExt, ObjectType};
 
+use crate::clipboard_formats::linux_retake::{self, OwnerChangeQuery, RetakeWatch};
 use crate::clipboard_formats::{ClipboardWriteResult, ValidatedClipboardItem};
 use crate::clipboard_images::{self, ClipboardImageItem, SkippedClipboardImageItem};
 use crate::clipboard_limits;
@@ -51,45 +63,91 @@ const PLAIN_TEXT_ALIASES: [&str; 5] = [
 ];
 
 /// X11 bookkeeping targets; never pasteable content.
-const META_TARGETS: [&str; 6] = [
-    "TARGETS",
-    "TIMESTAMP",
-    "MULTIPLE",
-    "SAVE_TARGETS",
-    "DELETE",
-    "INSERT_PROPERTY",
-];
+const META_TARGETS: [&str; 6] = linux_retake::BOOKKEEPING_TARGETS;
 
 fn clipboard() -> gtk::Clipboard {
     gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD)
 }
 
-pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteResult {
-    // `info` indexes into `payloads`; a target alias shares its item's index.
-    let mut targets = Vec::new();
-    let mut payloads: Vec<(bool, Vec<u8>)> = Vec::new();
-    for item in items {
-        let index = payloads.len() as u32;
-        let plain = item.r#type == "text/plain";
-        payloads.push((plain, item.data.bytes().to_vec()));
-        targets.push(gtk::TargetEntry::new(
-            &item.r#type,
-            gtk::TargetFlags::empty(),
-            index,
-        ));
-        if plain {
-            for alias in PLAIN_TEXT_ALIASES {
-                targets.push(gtk::TargetEntry::new(
-                    alias,
-                    gtk::TargetFlags::empty(),
-                    index,
-                ));
+/// One clipboard offer: its targets and the bytes behind them. The live GTK offer and the retake
+/// watch share it, so keeping it for a re-publish costs no second copy of the bytes.
+struct PreparedOffer {
+    /// Each target name with the index into `payloads` it is served from; an alias shares its
+    /// item's index.
+    targets: Vec<(String, u32)>,
+    /// Whether the payload is plain text, and its bytes.
+    payloads: Vec<(bool, Vec<u8>)>,
+}
+
+impl PreparedOffer {
+    fn new(items: &[ValidatedClipboardItem]) -> Self {
+        let mut targets = Vec::new();
+        let mut payloads: Vec<(bool, Vec<u8>)> = Vec::new();
+        for item in items {
+            let index = payloads.len() as u32;
+            let plain = item.r#type == "text/plain";
+            payloads.push((plain, item.data.bytes().to_vec()));
+            targets.push((item.r#type.clone(), index));
+            if plain {
+                for alias in PLAIN_TEXT_ALIASES {
+                    targets.push((alias.to_string(), index));
+                }
             }
         }
+        Self { targets, payloads }
     }
+}
 
-    let owned = clipboard().set_with_data(&targets, move |_, selection, info| {
-        let Some((plain, bytes)) = payloads.get(info as usize) else {
+/// The offer as GTK holds it while ChemDraft owns the clipboard. GTK drops it when another owner
+/// takes the clipboard or ChemDraft publishes again, and the drop is how [`owns_clipboard`] knows.
+struct PublishedOffer {
+    offer: Rc<PreparedOffer>,
+    publish: u64,
+}
+
+impl Drop for PublishedOffer {
+    fn drop(&mut self) {
+        // `try_with`: GTK may drop the last offer while thread-locals are being torn down.
+        let _ = OWNING_PUBLISH.try_with(|owner| {
+            if owner.get() == self.publish {
+                owner.set(0);
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// The last ChemDraft copy and its offer, for one re-publish (`linux_retake`).
+    static RETAKE: RefCell<RetakeWatch<Rc<PreparedOffer>>> =
+        const { RefCell::new(RetakeWatch::new()) };
+    /// The publish GTK currently holds for ChemDraft, or 0 when another owner has the clipboard.
+    static OWNING_PUBLISH: Cell<u64> = const { Cell::new(0) };
+    static LAST_PUBLISH: Cell<u64> = const { Cell::new(0) };
+    static WATCHING_OWNER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn owns_clipboard() -> bool {
+    OWNING_PUBLISH.with(Cell::get) != 0
+}
+
+/// Put `offer` on the clipboard. Returns whether GTK took ownership.
+fn publish(offer: &Rc<PreparedOffer>) -> bool {
+    let entries = offer
+        .targets
+        .iter()
+        .map(|(name, index)| gtk::TargetEntry::new(name, gtk::TargetFlags::empty(), *index))
+        .collect::<Vec<_>>();
+    let publish = LAST_PUBLISH.with(|last| {
+        last.set(last.get() + 1);
+        last.get()
+    });
+    // `PublishedOffer` has a destructor, so the closure owns all of it, not only the field read.
+    let published = PublishedOffer {
+        offer: Rc::clone(offer),
+        publish,
+    };
+    let owned = clipboard().set_with_data(&entries, move |_, selection, info| {
+        let Some((plain, bytes)) = published.offer.payloads.get(info as usize) else {
             return;
         };
         if *plain {
@@ -99,6 +157,19 @@ pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteRes
             selection.set(&selection.target(), 8, bytes);
         }
     });
+    if owned {
+        OWNING_PUBLISH.with(|owner| owner.set(publish));
+    }
+    owned
+}
+
+pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteResult {
+    watch_owner_changes();
+    let offer = Rc::new(PreparedOffer::new(items));
+    // The copy's write time, the start of its retake window: taken as it is published.
+    let written_at = Instant::now();
+    let owned = publish(&offer);
+    record_copy(owned, written_at, items, offer);
 
     let mut result = ClipboardWriteResult::new();
     for item in items {
@@ -115,10 +186,139 @@ pub(crate) fn write_items(items: &[ValidatedClipboardItem]) -> ClipboardWriteRes
         );
     }
     if owned {
-        // Hand the data to the clipboard manager, so a copy survives ChemDraft quitting.
+        // Hand the data to the clipboard manager, so a copy survives ChemDraft quitting. The copy
+        // is recorded first: this may spin a main loop in which a manager replaces it.
         clipboard().store();
     }
     result
+}
+
+/// Start a fresh retake window for this copy, and drop its offer when its time is up.
+fn record_copy(
+    owned: bool,
+    written_at: Instant,
+    items: &[ValidatedClipboardItem],
+    offer: Rc<PreparedOffer>,
+) {
+    let copy = RETAKE.with(|watch| {
+        let mut watch = watch.try_borrow_mut().ok()?;
+        if !owned {
+            watch.forget();
+            return None;
+        }
+        watch.record_copy(
+            written_at,
+            items.iter().map(|item| item.r#type.as_str()),
+            offer,
+        )
+    });
+    if let Some(copy) = copy {
+        gtk::glib::timeout_add_local_once(linux_retake::KEEP_OFFER_FOR, move || {
+            RETAKE.with(|watch| {
+                if let Ok(mut watch) = watch.try_borrow_mut() {
+                    watch.expire(copy);
+                }
+            });
+        });
+    }
+}
+
+/// Connect `owner-change` once per process. The clipboard object is a per-display singleton and
+/// every write runs on the main thread, so a thread-local flag is the process-wide one.
+fn watch_owner_changes() {
+    if WATCHING_OWNER.with(|watching| watching.replace(true)) {
+        return;
+    }
+    clipboard().connect_local("owner-change", false, |_| {
+        // First, before anything else: the window is judged from when the signal fired, not from
+        // when the targets reply is handled.
+        let changed_at = Instant::now();
+        // GTK calls this from C. Nothing below should panic; if it does, the panic stops here
+        // instead of unwinding into GTK.
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| owner_changed(changed_at)));
+        None
+    });
+}
+
+fn owner_changed(changed_at: Instant) {
+    let Some(query) = RETAKE.with(|watch| {
+        watch
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut watch| watch.owner_changed(changed_at))
+    }) else {
+        return;
+    };
+    // Asynchronous on purpose: the reply comes from the main loop later, so this signal handler
+    // never spins a nested main loop the way `wait_for_targets` would. This is what
+    // `gtk_clipboard_request_targets` (not wrapped by gtk-rs 0.18) does inside GTK.
+    clipboard().request_contents(&gdk::Atom::intern("TARGETS"), move |_, selection| {
+        let replied_at = Instant::now();
+        // Also called from C: contain any panic here too.
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            let targets = target_names(selection.targets().unwrap_or_default());
+            retake_if_replaced(query, replied_at, &targets);
+        }));
+    });
+}
+
+/// The names of `atoms`, skipping a null atom (`GDK_NONE`) and any atom GDK cannot name.
+fn target_names(atoms: Vec<gdk::Atom>) -> Vec<String> {
+    atoms.into_iter().filter_map(target_name).collect()
+}
+
+/// One target's name, or `None` for a null atom or one without a name. Read through
+/// `gdk_atom_name` directly: gtk-rs's `Atom::name` assumes a non-null UTF-8 name, and a foreign
+/// owner's target names are neither guaranteed (a non-UTF-8 name is decoded lossily here).
+fn target_name(atom: gdk::Atom) -> Option<String> {
+    use gtk::glib::translate::ToGlibPtr;
+    let raw: gdk::ffi::GdkAtom = atom.to_glib_none().0;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a non-null atom from GTK's TARGETS reply, used on the main thread.
+    // `gdk_atom_name` returns a newly allocated, nul-terminated string or null; it is read before
+    // being freed once with `g_free`.
+    unsafe {
+        let name = gdk::ffi::gdk_atom_name(raw);
+        if name.is_null() {
+            return None;
+        }
+        let text = CStr::from_ptr(name).to_string_lossy().into_owned();
+        gtk::glib::ffi::g_free(name.cast());
+        Some(text)
+    }
+}
+
+/// Publish the copy again if `linux_retake` says a picture-only offer replaced it.
+///
+/// The retake does not call `store()`. `store()` spins a nested main loop until the clipboard
+/// manager has read the data, and running one inside this clipboard reply callback is the stall to
+/// avoid. So the manager is not handed the data here: it takes the content again from ChemDraft
+/// the next time it asks for it.
+///
+/// If GTK refuses the publish (on X11, a timestamp older than the new owner's), the failure is
+/// logged once and the copy's one retake is used up: there is no retry.
+fn retake_if_replaced(query: OwnerChangeQuery, replied_at: Instant, targets: &[String]) {
+    let retake = RETAKE.with(|watch| {
+        watch.try_borrow_mut().ok().and_then(|mut watch| {
+            watch.offer_replaced(query, replied_at, owns_clipboard(), targets)
+        })
+    });
+    let Some(retake) = retake else {
+        return;
+    };
+    let owned = publish(&retake.offer);
+    eprintln!(
+        "[clipboard] a picture-only offer {} replaced ChemDraft's copy {} ms after it; {}",
+        linux_retake::describe_targets(targets),
+        retake.replaced_after.as_millis(),
+        if owned {
+            "published the copy again (once for this copy)"
+        } else {
+            "publishing the copy again failed; not retrying"
+        }
+    );
 }
 
 fn read_bytes(clipboard: &gtk::Clipboard, target: &str) -> Option<Vec<u8>> {

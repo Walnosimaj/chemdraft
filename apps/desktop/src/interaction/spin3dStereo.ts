@@ -1,6 +1,7 @@
 import { moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
 import { nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
+import { bondedElementLabelMeaning } from "@chemdraft/template-library";
 import type { RdkitJsMol, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
 import { parity, stereoGraph, stereoNeighbors } from "../chemistry3d/stereo";
 import { projectPoint, type Vec3 } from "./rotation3d";
@@ -38,14 +39,70 @@ export function hasSpin3dStereoCandidates(molecule: MoleculeObject): boolean {
     (bond.order === "double" && bond.stereo !== "either"));
 }
 
-export function serializeSpin3dMolfile(molecule: MoleculeObject, warnings?: string[], abbreviations?: "rgroup"): string {
+/**
+ * The 1.2.4 spelling: every label that is not an element symbol is the dummy "*", typed "OH" and
+ * "CH3" included. A flatten by 1.2.4 stored this, so `checkStoredCopy` accepts it as a stored copy
+ * of the graph just verified. It is never a stereo reading: RDKit reads "*" as an atom of its own,
+ * so a typed "CH3" or "Me" beside a drawn methyl carbon would be a different ligand there and a bond
+ * with no E/Z would look stereogenic. Spin3dStereoReference reads stereo on the live reading instead
+ * (`spin3dExportGraph`: groups written out, one-element labels spelled), written from the atoms on
+ * both sides. What a flatten stores is `serializeSpin3dStoredMolfile`, written once the checks have passed.
+ */
+export function serializeSpin3dMolfile(molecule: MoleculeObject): string {
   const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
   return write(molecule, {
     fromDocFrame: true,
-    warnings,
-    abbreviations,
     kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders
+  }).contents;
+}
+
+/**
+ * The storage spelling: the molfile a committed flatten keeps in `MoleculeObject.structure` and
+ * the .chemdraft file. A label naming one heavy element and its hydrogens ("OH", "NH2", "CH3",
+ * a radical "CH2") is written as that element with an explicit valence, as the hotkey atom is
+ * read, its isotope, charge and radical record kept, so the stored copy and the live atoms
+ * describe the same molecule. A group the live reading writes out as one atom and nothing more
+ * ("Me": `expandNativeMoleculeLabelGroups` adds no atom for it) is written as that atom, exactly as
+ * the live reading writes it, so a "Me" and a "CH3" are the same methyl here too. Every other atom
+ * the live reading expands into a group stays the dummy "*": a bonded typed "Ac", "Pr" or "Ts" is
+ * acetyl, propyl or tosyl there, never actinium, praseodymium or tennessine. So do the
+ * element-symbol labels that reading marks as placeholders, and any label the writer cannot
+ * spell ("Ph", "OMe", an unknown "Xyz"). The writer says so in `warnings` for each, and for nothing
+ * it writes as an atom. One molfile atom per drawn atom, in order. Never used for a stereo
+ * comparison: the stereo checks read the fully written-out live graph (`spin3dExportGraph`).
+ */
+export function serializeSpin3dStoredMolfile(molecule: MoleculeObject, warnings?: string[]): string {
+  const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
+    ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
+  const { molecule: expanded, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+  const atomsById = new Map(molecule.atoms.map(atom => [atom.id, atom]));
+  const indexById = new Map(molecule.atoms.map((atom, index) => [atom.id, index]));
+  /** One-atom groups, written as the live reading's own atom. */
+  const asAtom = new Map<string, MoleculeObject["atoms"][number]>();
+  for (const { atomId, atomIds } of expansions) {
+    const index = indexById.get(atomId);
+    const live = index === undefined ? undefined : expanded.atoms[index];
+    if (atomIds.length === 1 && atomIds[0] === atomId && live?.id === atomId && !placeholderAtoms.has(atomId) &&
+        nativeElementFromAtomLabel(live.element) === live.element) {
+      asAtom.set(atomId, live);
+      continue;
+    }
+    const label = atomsById.get(atomId)?.element.trim();
+    // A label the writer cannot spell is already a "*" with its own warning; one it would write as an
+    // element (an element symbol, or one heavy element with its hydrogens) would name the wrong atom.
+    if (label === undefined || placeholderAtoms.has(atomId) ||
+        (nativeElementFromAtomLabel(label) === undefined && !nativeSingleHeavyElementLabelValence(label))) continue;
+    const meaning = bondedElementLabelMeaning(label);
+    placeholderAtoms.set(atomId, `the live structure reads it as the ${meaning ?? `"${label}"`} group, not the element ${label}`);
+  }
+  const stored = asAtom.size === 0 ? molecule : { ...molecule, atoms: molecule.atoms.map(atom => asAtom.get(atom.id) ?? atom) };
+  return write(stored, {
+    fromDocFrame: true,
+    warnings,
+    spellLabel: nativeSingleHeavyElementLabelValence,
+    placeholderAtoms,
+    kekuleBondOrders: nativeBondOrderResolution(stored.atoms, stored.bonds).kekuleOrders
   }).contents;
 }
 
@@ -62,9 +119,16 @@ function spin3dExportGraph(source: MoleculeObject) {
   return { molecule, expansions, options, molfile: write(molecule, options).contents };
 }
 
-/** RDKit reads the export graph with the drawn atoms still in their original order. */
+/** RDKit reads the export graph with the drawn atoms still in their original order. Every
+ * snapshot is written from a molecule's atoms and bonds; `MoleculeObject.structure` is read only
+ * by `checkIdentity`, and only to confirm it is the storage spelling of the verified graph.
+ *
+ * Stereo is read on the live reading of the atoms (`spin3dExportGraph`: groups written out,
+ * one-element labels spelled), and on its R-group spelling when labels neither can be written out
+ * nor spelled (`labeled`), both sides alike. So a typed "CH3", a typed "Me" and a drawn methyl carbon
+ * are one ligand: an alkene end or a centre carrying two of them has no E/Z or R/S to hold. */
 export class Spin3dStereoReference {
-  private readonly stored: StereoSnapshot;
+  /** The live reading (`spin3dExportGraph`) of the source. */
   private readonly exported: StereoSnapshot;
   private readonly labeled?: StereoSnapshot;
   private readonly geometry: StereoSnapshot;
@@ -76,10 +140,10 @@ export class Spin3dStereoReference {
   readonly specifiedDoubleBondIds: ReadonlySet<string>;
 
   constructor(private readonly rdkit: RdkitMinimalModule, readonly source: MoleculeObject) {
-    const storedMolfile = serializeSpin3dMolfile(source);
+    // Written from the atoms, never read from `source.structure`: a document saved by 1.2.4 holds a
+    // "*" molfile for a typed label, a later one the spelled storage molfile, and both must check alike.
     const { molecule, expansions, options, molfile } = spin3dExportGraph(source);
-    this.stored = this.read(storedMolfile);
-    this.exported = molfile === storedMolfile ? this.stored : this.read(molfile, molecule);
+    this.exported = this.read(molfile, molecule);
     // Remaining placeholders can be distinguished by the existing perception spelling.
     if (molecule.atoms.some(atom => nativeElementFromAtomLabel(atom.element) === undefined &&
         !nativeSingleHeavyElementLabelValence(atom.element))) {
@@ -169,24 +233,37 @@ export class Spin3dStereoReference {
   }
 
   checkIdentity(molecule: MoleculeObject): string | undefined {
-    const actual = this.read(molecule.structure);
+    const exported = spin3dExportGraph(molecule);
+    const actual = this.read(exported.molfile, exported.molecule);
     const issue = this.compare(molecule, actual)[0];
     if (issue) return issue.message;
-    const exported = spin3dExportGraph(molecule);
-    if (this.read(exported.molfile, exported.molecule).canonicalSmiles !== this.exported.canonicalSmiles) {
-      return "the expanded export's canonical SMILES would change";
-    }
-    const serialized = serializeSpin3dMolfile(molecule);
-    if (serialized !== molecule.structure) {
-      const native = this.read(serialized);
-      const nativeIssue = this.compareSnapshots(this.stored, native)[0];
-      if (nativeIssue) return nativeIssue.message;
-      if (native.canonicalSmiles !== this.stored.canonicalSmiles) return "the canonical SMILES would change";
-    }
-    return actual.canonicalSmiles !== this.stored.canonicalSmiles ? "the canonical SMILES would change" : undefined;
+    if (actual.canonicalSmiles !== this.exported.canonicalSmiles) return "the expanded export's canonical SMILES would change";
+    return this.checkStoredCopy(molecule, serializeSpin3dMolfile(molecule));
   }
 
-  compare(molecule: MoleculeObject, actual = this.read(molecule.structure)): Spin3dStereoIssue[] {
+  /**
+   * The stored molfile must be the storage spelling of the graph just verified (or, for a molecule
+   * no flatten has rewritten yet, the 1.2.4 "*" spelling of it, `legacyMolfile`). It is never
+   * compared with the source's stereo: the storage spelling leaves a multi-atom group ("Et", "Ph") a
+   * "*", which ranks apart from the carbon chain it stands for, so that comparison would refuse an
+   * unchanged molecule. Any other stored copy is read and must name the same molecule as the
+   * storage spelling, or the stored and drawn copies would disagree.
+   */
+  private checkStoredCopy(molecule: MoleculeObject, legacyMolfile: string): string | undefined {
+    const storage = serializeSpin3dStoredMolfile(molecule);
+    if (molecule.structure === storage || molecule.structure === legacyMolfile) return undefined;
+    let stored: StereoSnapshot;
+    try {
+      stored = this.read(molecule.structure, molecule);
+    } catch {
+      return "the stored structure would not match the drawing";
+    }
+    return stored.canonicalSmiles !== this.read(storage, molecule).canonicalSmiles
+      ? "the stored structure would not match the drawing" : undefined;
+  }
+
+  /** `actual` is the live reading (`spin3dExportGraph`) of `molecule`, from its atoms, never its stored copy. */
+  compare(molecule: MoleculeObject, actual?: StereoSnapshot): Spin3dStereoIssue[] {
     const exported = spin3dExportGraph(molecule);
     if (exported.molecule.atoms.length !== this.geometryGraph.atoms.length ||
         exported.molecule.atoms.some((atom, i) => atom.id !== this.geometryGraph.atoms[i].id ||
@@ -196,13 +273,11 @@ export class Spin3dStereoReference {
           bond.order !== this.geometryGraph.bonds[i].order)) {
       throw new Error("the atom-label expansion would change during stereo verification");
     }
-    const stored = this.compareSnapshots(this.stored, actual);
-    const expanded = this.compareSnapshots(this.exported, exported.molfile === molecule.structure
-      ? actual : this.read(exported.molfile, exported.molecule));
+    const expanded = this.compareSnapshots(this.exported, actual ?? this.read(exported.molfile, exported.molecule));
     const labeled = this.labeled ? this.compareSnapshots(this.labeled, this.read(
       moleculeToMolfileV3000(exported.molecule, { ...exported.options, abbreviations: "rgroup" }).contents, exported.molecule
     )) : [];
-    return [...expanded, ...labeled, ...stored].filter((issue, index, issues) => !issues.slice(0, index).some(other =>
+    return [...expanded, ...labeled].filter((issue, index, issues) => !issues.slice(0, index).some(other =>
       issue.kind === other.kind && issue.centerIndex === other.centerIndex && issue.bond?.id === other.bond?.id));
   }
 

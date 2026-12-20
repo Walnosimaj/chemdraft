@@ -2484,6 +2484,12 @@ describe("layout-engine page SVG planner", () => {
               "x": -11.3,
               "y": -16.064,
             },
+            "chargeHitBounds": {
+              "height": 13.728,
+              "width": 7.708799999999999,
+              "x": 15.75,
+              "y": -14.064,
+            },
             "runs": [
               {
                 "script": "normal",
@@ -2543,6 +2549,12 @@ describe("layout-engine page SVG planner", () => {
               "width": 30.400000000000002,
               "x": -11.3,
               "y": -16.064,
+            },
+            "chargeHitBounds": {
+              "height": 13.728,
+              "width": 4.3956,
+              "x": 10.5,
+              "y": -14.064,
             },
             "runs": [
               {

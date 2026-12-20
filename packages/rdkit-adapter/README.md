@@ -137,6 +137,90 @@ becomes one method's `failed` result, a parse failure, or an empty identity. Cac
 engine-derived values or handles are keyed with `rdkitEngineInstanceKey`, so a
 replacement starts with empty caches.
 
+**Recovering from a stack overflow in the analysis worker**
+([`src/engineCallSkips.ts`](src/engineCallSkips.ts)). WebKit (macOS, and the Linux
+webview) gives a worker thread a smaller JavaScript stack than the main thread, so in the
+Molecular Inspector's worker one engine call can throw `RangeError` on a big structure
+far below the measured limit below: `get_inchi` on graphene-like sheets of about 240
+carbons and up (the 306-carbon sheet, C306H354), `get_smiles` on chains of about 275
+carbons and up. The guard still retires the instance, because the call was abandoned
+midway. A run that asks for it (`recoverFromStackOverflow: true`; only the analysis worker
+does) then waits for the replacement and runs again with that call skipped: through a
+view of the engine (`withSkippedRdkitCalls`) the call throws `RdkitCallStackExceededError`
+before entering the engine. That error is a size refusal (a subclass of
+`RdkitStructureTooLargeError`), so every method that needs the call declines as
+`unsupported`, with the warning code `engine.structure_too_large` and the sentence "This
+structure is too large for InChI on this computer, so it was not calculated." (InChI,
+SMILES, the canonical tautomer, a substructure search, and so on). Every other line of the
+report is computed as usual. No fallback or estimated value replaces the declined line.
+Unlike its parent, `RdkitCallStackExceededError` also escapes `throwIfRdkitEngineError`,
+so a catch block that turns a refusal into "found nothing" (a SMARTS pattern that matched
+no atom) cannot turn a skipped call into an empty answer. It never leaves the analysis: a
+skipped call the report cannot lack ends the recovery as described below. Only a `RangeError` cause,
+judged by class, is recovered. A WebAssembly trap or exception keeps the plain failure
+and is never remembered. Validation, the CLI and every other caller of the guard are
+unchanged.
+
+The replacement budget is the reason for what the worker remembers. Without it, each
+click on a big sheet cost a replacement, and after five in a minute the engine paused and
+refused benzene. Two memories, both bounded and both kept for the life of the worker:
+
+- **A size ceiling per engine call.** When a call overflows, the run records the
+  structure's heavy-atom count N (RDKit's own composition, measured right after the parse
+  and before any call that has been seen to overflow). The ceiling it learns is
+  max(`RDKIT_STACK_OVERFLOW_CEILING_FLOOR`, floor(N × `RDKIT_STACK_OVERFLOW_CEILING_MARGIN`)),
+  that is a 10% margin (0.9) under the structure and never below 150 heavy atoms. A later
+  structure with at least that many heavy atoms skips the call up front, with the same "too
+  large" decline. So editing a big sheet (each edit is new text) costs one replacement in
+  all, not one per edit, and the margin covers the usual shrinking edits too: deleting an
+  atom or a ring from a structure that overflowed lands at or above the ceiling instead of
+  spending another replacement and lowering the ceiling by one atom each time. A ceiling
+  only falls, and at most `RDKIT_STACK_OVERFLOW_MAX_CEILINGS` (32) calls carry one.
+- **The floor (150 heavy atoms).** The smallest overflows measured in the Inspector's worker
+  on Apple silicon were InChI on graphene-like sheets of about 240 carbons and SMILES on
+  chains of about 275 carbons, and 218-carbon sheets work there. Recovery judges a
+  `RangeError` by class, not by its message, so a `RangeError` that is not a stack overflow
+  is recovered too. The floor keeps such an error on a small structure from teaching a
+  ceiling that would decline every mid-size molecule for the rest of the session. An
+  overflow on a structure under the floor still recovers that run (the call is skipped and
+  its lines decline) and is remembered by its exact text below, but it teaches no ceiling.
+- **What the ceilings cost.** The heavy-atom count is used rather than the chain bound of
+  `RDKIT_CHAIN_ATOM_LIMIT` because that bound is calibrated only for the depth-first
+  writers, while what drives InChI's recursion on a fused sheet was never measured. It is
+  never smaller than the chain bound, so a structure with fewer heavy atoms than every
+  ceiling is never affected. Above a ceiling the decline is conservative. A molecule
+  between the ceiling and its own real limit is declined as too large rather than tried:
+  the 10% margin under a 240-carbon sheet declines InChI from 216 heavy atoms up, although
+  a 218-carbon sheet would have worked. So is a structure at or above a ceiling that would
+  not have overflowed at all (many small fragments). These declines last until the worker
+  restarts.
+- **A memo of the last 32 inputs**, keyed on the exact input (format and text). Analysing
+  the same structure again skips its calls up front. A structure that cannot recover (past
+  the bound below, or the skipped call is one no report can lack, such as the parse or the
+  structure's JSON) is remembered too. Later runs refuse it without entering the engine, with
+  `RdkitStackOverflowRefusedError`, whose sentence says a structure this size stopped the
+  engine earlier and was not tried again. It does not claim the engine restarted on that
+  attempt; only the attempt that did restart it reports the guard's failure.
+
+One request recovers from at most `RDKIT_STACK_OVERFLOW_MAX_SKIPPED_CALLS` (3) overflows.
+Each costs one replacement, so the worst case for one new structure is four replacements:
+three recovered overflows and a fourth that ends the recovery with the plain failure. That
+is one short of the pause, so a second such structure within the minute does pause the
+engine. The ceilings make that unlikely in practice, because a later structure as large
+skips every call already seen to overflow.
+
+The worker passes `isCancelled` with each request. The recovery asks it before every
+further pass, so a request the Inspector has superseded starts no further pass and spends
+no more replacements; what it learned is kept for the next request. Requests overlap in the
+worker at their awaits, so one request's overflow can retire the instance under another.
+The recovering run then waits for the replacement (`ensureRdkit()`) and runs again, once
+(`RDKIT_STACK_OVERFLOW_ENGINE_WAITS`), for `RdkitEngineRetiredError` and
+`RdkitEngineRestartingError` only. A paused engine (`RdkitEngineUnavailableError`) is never
+waited for. The pause itself is unchanged. It still guards against an engine that keeps
+crashing, which recovery cannot fix. Calls are skipped by name across the whole run, so a
+call that overflowed on a derived form (the canonical tautomer) is also skipped for the
+structure as drawn.
+
 Two deliberate C++ exceptions are now avoided before the call, because an exception that
 escapes the engine retires it. The V2000 writer is not asked to write more than 999 atoms
 or bonds (the derived interpretations decline instead). The JSON writer is not asked to

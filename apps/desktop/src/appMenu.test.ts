@@ -29,6 +29,7 @@ const EMPTY_CONTEXT: AppMenuContext = {
   hasSelection: false,
   hasSelectedMolecule: false,
   canConvertTextToAtomLabel: true,
+  canClearIsotope: true,
   platform: "macos",
   toolbars: []
 };
@@ -97,6 +98,26 @@ describe("Linux Window menu", () => {
       expect(ids).not.toContain(id);
       expect(parseNativeMenuCommandIds()).not.toContain(id);
     }
+  });
+});
+
+describe("Structure ▸ Clear Isotope", () => {
+  const item = (context: AppMenuContext) => flattenAppMenuCommands(buildAppMenuModel(context))
+    .find(command => command.commandId === "atom.clearIsotope");
+
+  it("is a Structure menu item for the atom.clearIsotope command, enabled only when a selected atom has an isotope", () => {
+    const structure = buildAppMenuModel({ ...EMPTY_CONTEXT, canClearIsotope: false }).find(section => section.id === "structure")!;
+    expect(structure.items.some(entry => entry.kind === "command" && entry.commandId === "atom.clearIsotope")).toBe(true);
+    expect(item({ ...EMPTY_CONTEXT, canClearIsotope: false })).toMatchObject({ label: "Clear Isotope", enabled: false });
+    expect(item({ ...EMPTY_CONTEXT, canClearIsotope: true })).toMatchObject({ label: "Clear Isotope", enabled: true });
+  });
+
+  it.each(["macos", "windows", "linux"] as const)("is the same item on %s", platform => {
+    expect(item({ ...EMPTY_CONTEXT, platform, canClearIsotope: true })).toMatchObject({ label: "Clear Isotope", enabled: true });
+  });
+
+  it("is routed through the shared registry by MainWindow", () => {
+    expect(readMainWindowSources()).toContain("id: clearIsotopeCommandId");
   });
 });
 

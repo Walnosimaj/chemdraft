@@ -61,13 +61,17 @@ import type { BundledPluginDescriptor } from "./registerBundledPlugins";
 import {
   PluginPackageError,
   PluginPackageErrorCodes,
+  assertDigestMatchesChecksum,
+  parseChecksumSidecar,
   readPluginPackageArchive,
   sha256Hex,
-  verifyPackageChecksum,
+  tightenPluginPackageLimits,
+  type PluginPackageArchiveLimits,
   type PluginPackageEntry
 } from "./pluginPackageArchive";
-import type { PluginStagingFs } from "./pluginStagingFs";
+import { writeFileInPieces, type PluginStagingFs } from "./pluginStagingFs";
 import { comparePluginVersions } from "./pluginVersion";
+import { releaseBytes } from "./releasePackageBuffers";
 import { deletePersistentPluginStorage } from "./pluginStorage";
 import { runInstalledPluginSetup } from "./pluginSetup";
 
@@ -137,6 +141,35 @@ export interface PluginPackageInspection {
   unpackedBytes: number;
 }
 
+const discardedInspections = new WeakSet<PluginPackageInspection>();
+
+/**
+ * Give back the memory a package inspection holds: every unpacked file, emptied at once where the
+ * engine can (`releasePackageBuffers.ts`), and the inspection marked used up. Idempotent and never
+ * throws. Call it on every way a review can end: Cancel, a replaced or closed dialog, a refusal, a
+ * failure and a finished install. Install and update call it themselves when they return or throw, so
+ * a caller that handed a package to one of them need not.
+ *
+ * A discarded inspection can no longer be installed: its files are gone, and writing the emptied
+ * buffers would stage empty files, so install refuses it by name instead. Where the engine cannot
+ * empty buffers the inspection is still marked used, so the behavior does not depend on the webview.
+ */
+export function discardPluginPackageInspection(inspection: PluginPackageInspection | null | undefined): void {
+  if (!inspection) return;
+  discardedInspections.add(inspection);
+  for (const entry of inspection.entries) releaseBytes(entry.bytes);
+}
+
+function assertInspectionUsable(inspection: PluginPackageInspection): void {
+  if (discardedInspections.has(inspection)) {
+    throw new PluginInstallError(
+      PluginInstallErrorCodes.Unsupported,
+      `The package for "${inspection.manifest.id}" was already used or closed, so its files are no longer held. ` +
+        "Choose the package again."
+    );
+  }
+}
+
 export const PACKAGE_MANIFEST_FILE = "manifest.json";
 
 /**
@@ -157,17 +190,36 @@ export async function inspectPluginPackage(options: {
   /** Contents of the adjacent `.sha256`, when the picker found one. Integrity only (ADR-0029 §4). */
   sidecar?: string;
   hostApiVersion?: string;
+  /** Tests only: small injected archive limits. They can only tighten the defaults, never loosen them. */
+  limits?: Readonly<PluginPackageArchiveLimits>;
 }): Promise<PluginPackageInspection> {
   const { zipBytes, sidecar, hostApiVersion = PluginApiVersion } = options;
+  const limits = tightenPluginPackageLimits(options.limits);
 
   // 1. Integrity. The sidecar covers the whole archive when present; `readPluginPackageArchive` then
   //    proves every entry against the archive's own CRC-32 regardless of whether a sidecar existed.
-  if (sidecar !== undefined) {
-    await verifyPackageChecksum(zipBytes, sidecar);
-  }
+  //    The package is hashed once; that digest is both compared with the sidecar and recorded.
+  const expectedChecksum = sidecar === undefined ? undefined : parseChecksumSidecar(sidecar);
   const sourceChecksum = await sha256Hex(zipBytes);
-  const entries = await readPluginPackageArchive(zipBytes);
+  if (expectedChecksum !== undefined) {
+    assertDigestMatchesChecksum(sourceChecksum, expectedChecksum);
+  }
+  const entries = await readPluginPackageArchive(zipBytes, limits);
+  try {
+    return reviewUnpackedPackage(entries, sourceChecksum, hostApiVersion);
+  } catch (error: unknown) {
+    // Refused after unpacking (no manifest, bad manifest, missing entry, incompatible API): nothing
+    // will ever stage these files, so give them back now.
+    for (const entry of entries) releaseBytes(entry.bytes);
+    throw error;
+  }
+}
 
+function reviewUnpackedPackage(
+  entries: readonly PluginPackageEntry[],
+  sourceChecksum: string,
+  hostApiVersion: string
+): PluginPackageInspection {
   // 2. The manifest, held to exactly the schema a bundled plugin faces.
   const manifestEntry = entries.find((entry) => entry.path === PACKAGE_MANIFEST_FILE);
   if (!manifestEntry) {
@@ -268,6 +320,16 @@ export interface UpdateInstalledPluginPackageOptions {
  * happened.
  */
 export async function installPluginPackage(options: InstallPluginPackageOptions): Promise<InstalledPlugin> {
+  assertInspectionUsable(options.inspection);
+  try {
+    return await installInspectedPackage(options);
+  } finally {
+    // Installed, refused or failed, the package's files are not needed again: a retry picks it again.
+    discardPluginPackageInspection(options.inspection);
+  }
+}
+
+async function installInspectedPackage(options: InstallPluginPackageOptions): Promise<InstalledPlugin> {
   const { runtime, fs, inspection, hostApiVersion = PluginApiVersion, createWorker, installedAt } = options;
   const pluginId = inspection.manifest.id;
 
@@ -344,6 +406,15 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
 export async function updateInstalledPluginPackage(
   options: UpdateInstalledPluginPackageOptions
 ): Promise<InstalledPlugin> {
+  assertInspectionUsable(options.inspection);
+  try {
+    return await updateInspectedPackage(options);
+  } finally {
+    discardPluginPackageInspection(options.inspection);
+  }
+}
+
+async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptions): Promise<InstalledPlugin> {
   const {
     runtime,
     fs,
@@ -1140,15 +1211,18 @@ function assertStagedPath(path: string): string {
   return path;
 }
 
-async function stagePluginEntries(
+/** Write every unpacked entry under `stagingDir`. Exported so the memory test can run staging alone. */
+export async function stagePluginEntries(
   fs: PluginStagingFs,
   stagingDir: string,
-  entries: readonly PluginPackageEntry[]
+  entries: readonly PluginPackageEntry[],
+  pieceBytes?: number
 ): Promise<void> {
   for (const entry of entries) {
     // The archive reader already refused traversal. Restate it at the write boundary so a future
     // inspection source cannot quietly bypass the invariant.
-    await fs.writeFile(`${stagingDir}/${assertStagedPath(entry.path)}`, entry.bytes);
+    // Written in 8 MiB pieces so a large file never crosses the webview boundary as one payload.
+    await writeFileInPieces(fs, `${stagingDir}/${assertStagedPath(entry.path)}`, entry.bytes, pieceBytes);
   }
 }
 

@@ -46,7 +46,9 @@ import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangeme
 import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
 import { doubleBondStereoState, perceivedSpecifiedDoubleBondIds } from "./interaction/doubleBondStereo";
-import { separateProjectedStereoLigands, serializeSpin3dMolfile, type Spin3dStereoIssue, type Spin3dStereoReference } from "./interaction/spin3dStereo";
+import {
+  separateProjectedStereoLigands, serializeSpin3dStoredMolfile, type Spin3dStereoIssue, type Spin3dStereoReference
+} from "./interaction/spin3dStereo";
 import { projectPoint } from "./interaction/rotation3d";
 import { pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadDrawingSettings } from "./drawingSettings";
@@ -341,6 +343,7 @@ import {
   phase4Timestamp,
   scaleParsedMolfileAtoms,
   SMILES_PASTE_SOURCE,
+  liveStereoPerceptionMolfile,
   stereoPerceptionMolfile,
   unverifiableStereoReason
 } from "@chemdraft/document-workflow-core";
@@ -9481,6 +9484,28 @@ export function applyChargeToolAtNativeAtom(
     );
   }
 
+  // An atom whose charge is its OWN (drawn or imported: a typed "N+", a group label "Ar" with a
+  // charge, a charged element) shows that charge in its label and carries no charge mark. For the +
+  // and - key and the charge-tool click, a press of EITHER sign on such an atom moves that own
+  // charge by the pressed amount within the ±9 limit and adds no mark, so + and - undo each other
+  // (- on +1 gives 0 and + then gives +1 again; + on +1 gives +2). Palette drops of a charge mark
+  // and the radical-ion variants are not covered: they still add a mark over an own charge, by
+  // design. An atom with no own charge and no marks, or one that already carries a mark, is
+  // handled by the mark paths above and below, unchanged.
+  const ownChargePlan = nativeOwnChargePressPlan(page, molecule, target.atomId, normalized);
+  if (ownChargePlan) {
+    if (ownChargePlan.refusal) {
+      return document;
+    }
+    const atoms = molecule.atoms.map((candidate) =>
+      candidate.id === target.atomId ? { ...candidate, formalCharge: ownChargePlan.next } : candidate);
+    return applyPatch(
+      document,
+      { op: "updateObject", objectId: molecule.id, changes: refreshNativeSingleBondGraph(molecule, atoms, molecule.bonds) },
+      { now: phase4Timestamp }
+    );
+  }
+
   const placement = normalized.kind === "lone-pair"
     ? lonePairPlacementPlanForAtom(molecule, target.atomId, page.objects, page.width, page.height, directionRadians)
     : undefined;
@@ -9496,6 +9521,66 @@ export function applyChargeToolAtNativeAtom(
         explicit: molecule.rotation !== 0
       }, placement?.rotation)
     : document;
+}
+
+/**
+ * What a + or - key / charge-tool click does to an atom whose charge is its own (nonzero formal
+ * charge, no mark share, no owned mark): the own charge moves by the pressed amount. Undefined for
+ * every other press (radical-ion variants, lone pairs and radical dots, a neutral atom, an atom
+ * with a mark). A refusal carries the message naming what actually stopped the press:
+ * - the result would pass the ±9 limit (`nativeChargeMarkMaxMagnitude`);
+ * - the atom is the typed acylium ion "Ac+" (`labelAsGroup`): at any other charge the label editor
+ *   reads "Ac" as actinium, a different species, so a press cannot move its charge (AGENTS.md §7).
+ */
+function nativeOwnChargePressPlan(
+  page: DocumentPage,
+  molecule: MoleculeObject,
+  atomId: string,
+  spec: NativeElectronMarkSpec
+): { next: number; refusal?: string } | undefined {
+  if (spec.kind !== "charge" || spec.radical) {
+    return undefined;
+  }
+  const atom = molecule.atoms.find((candidate) => candidate.id === atomId);
+  if (!atom || atom.formalCharge === 0 || (atom.markCharge ?? 0) !== 0 || atomOwnsChargeMark(page, molecule.id, atom.id)) {
+    return undefined;
+  }
+  const next = atom.formalCharge + spec.charge;
+  if (atom.labelAsGroup === true) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}${atom.formalCharge > 0 ? "+" : "-"}: ` +
+      "it is the acylium ion, and any other charge would read as actinium; retype the label instead" };
+  }
+  // A charge already past the limit (imported) may still move toward zero; only a press that goes further out is refused.
+  if (Math.abs(next) > nativeChargeMarkMaxMagnitude && Math.abs(next) > Math.abs(atom.formalCharge)) {
+    return { next, refusal: `Cannot change the charge of ${atom.element}: it would go beyond ±${nativeChargeMarkMaxMagnitude}` };
+  }
+  return { next };
+}
+
+/**
+ * Why a charge press on an atom with its own charge was refused (`nativeOwnChargePressPlan`), as a
+ * message ready for the status line; undefined when the press is not refused on that ground.
+ */
+export function nativeOwnChargePressRefusal(
+  document: ChemDraftDocument,
+  spec: NativeElectronMarkSpec | NativeChargeValue,
+  target: NativeMoleculeDeleteTarget
+): string | undefined {
+  if (target.kind !== "atom") {
+    return undefined;
+  }
+  const page = firstPage(document);
+  const molecule = page.objects.find((object): object is MoleculeObject =>
+    object.id === target.objectId && object.type === "molecule" && isEditableNativeMoleculeGraph(object)
+  );
+  if (!molecule) {
+    return undefined;
+  }
+  const normalized = normalizeElectronMarkSpec(spec);
+  if (nativeChargeStackPlan(page, molecule, target.atomId, normalized)) {
+    return undefined;
+  }
+  return nativeOwnChargePressPlan(page, molecule, target.atomId, normalized)?.refusal;
 }
 
 /**
@@ -10969,9 +11054,9 @@ export function findNativeMoleculeDeleteHit(
 }
 
 /**
- * A terminal ammonium's sign drawn clear of its bond (H3N+ on a left end) can lie outside its atom's hit
- * circle. It is still that atom's label, so a point on it picks the atom, before any bond: the same box the
- * canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
+ * The sign of any charged atom label (H3N+, NH3+, O-, a ring N+ and the like), when drawn outside its atom's
+ * hit circle, has no atom circle under it. It is still that atom's label, so a point on it picks the atom,
+ * before any bond: the same box the canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
  * the pointer's to the atom itself, so a nearer part of another molecule still wins the cross-molecule sort.
  * The boxes are measured in the label font the canvas paints (`nativeMoleculeAsPainted`).
  */
@@ -11744,6 +11829,92 @@ export function applyNativeAtomWarningSuppression(
     { op: "updateObject", objectId: molecule.id, changes: nextMolecule },
     { now: phase4Timestamp }
   );
+}
+
+/** The command that clears an atom's isotope; the relabel refusal names its menu path. */
+export const clearIsotopeCommandId = "atom.clearIsotope";
+
+interface SelectedIsotopeAtom { objectId: string; atom: MoleculeAtom }
+
+/**
+ * The atoms Clear Isotope acts on, with an isotope each. A molecule with atoms selected in it
+ * (`fragments`: its selected atom parts) contributes only those atoms; a molecule selected as a
+ * whole object contributes all of its atoms. A selection with no isotope atom yields none.
+ */
+function selectedIsotopeAtoms(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[]
+): SelectedIsotopeAtom[] {
+  const selectedObjectIds = new Set(document.selection.objectIds);
+  return document.pages.flatMap(page => page.objects.flatMap(object => {
+    if (object.type !== "molecule" || !isEditableNativeMoleculeGraph(object)) return [];
+    const parts = fragments.filter(fragment => fragment.objectId === object.id);
+    if (parts.length === 0 && !selectedObjectIds.has(object.id)) return [];
+    const partAtomIds = new Set(parts.flatMap(fragment => fragment.atomIds));
+    return object.atoms
+      .filter(atom => atom.isotope !== undefined && (parts.length === 0 || partAtomIds.has(atom.id)))
+      .map(atom => ({ objectId: object.id, atom }));
+  }));
+}
+
+/** Why Clear Isotope cannot run on the current selection; undefined when it can. */
+export function clearSelectedAtomIsotopesDisabledReason(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string | undefined {
+  return selectedIsotopeAtoms(document, fragments).length > 0 ? undefined : "Select an atom with an isotope";
+}
+
+/** What Clear Isotope did, for the status line: "Cleared isotope 141 from Pr". */
+export function clearSelectedAtomIsotopesStatus(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): string {
+  const atoms = selectedIsotopeAtoms(document, fragments).map(entry => entry.atom);
+  if (atoms.length === 0) return clearSelectedAtomIsotopesDisabledReason(document, fragments)!;
+  if (atoms.length === 1) return `Cleared isotope ${atoms[0]!.isotope} from ${atoms[0]!.element}`;
+  return `Cleared isotopes from ${atoms.length} atoms`;
+}
+
+/**
+ * Removes the isotope from every selected atom that has one, in one patch set (one undo step), and
+ * changes nothing else: the graph refresh re-derives only what the isotope feeds (labels, formula,
+ * masses, SMILES). The label is drawn from element + isotope, so no label text is stored to edit.
+ * Returns the same document when nothing would change.
+ */
+export function clearSelectedAtomIsotopes(
+  document: ChemDraftDocument,
+  fragments: readonly { objectId: string; atomIds: readonly string[] }[] = []
+): ChemDraftDocument {
+  const clearedByObject = new Map<string, Set<string>>();
+  for (const { objectId, atom } of selectedIsotopeAtoms(document, fragments)) {
+    const ids = clearedByObject.get(objectId) ?? new Set<string>();
+    ids.add(atom.id);
+    clearedByObject.set(objectId, ids);
+  }
+  if (clearedByObject.size === 0) return document;
+  const patches = document.pages.flatMap(page => page.objects.flatMap(object => {
+    const ids = clearedByObject.get(object.id);
+    if (object.type !== "molecule" || !ids) return [];
+    const atoms = object.atoms.map(atom => {
+      if (!ids.has(atom.id)) return atom;
+      const { isotope: _isotope, ...rest } = atom;
+      return rest;
+    });
+    // Compare against the molecule with the isotopes already removed: the refresh treats any
+    // isotope difference as a chemistry edit and drops the atom's imported hydrogenCount, but
+    // clearing an isotope must keep every stated hydrogen count (and an aromatic [15nH] position).
+    const refreshed = refreshNativeSingleBondGraph({ ...object, atoms }, atoms, object.bonds);
+    const updates = [{ op: "updateObject" as const, objectId: object.id, changes: refreshed }];
+    // The patch layer diffs an update against the STORED atoms, which still carry the isotope, so
+    // it drops the count of every cleared atom again. Put those counts back in the same patch set
+    // (still one undo step): the atoms are unchanged but for the isotope, so the count stays true.
+    if (refreshed.atoms.some(atom => ids.has(atom.id) && atom.hydrogenCount !== undefined)) {
+      updates.push({ op: "updateObject" as const, objectId: object.id, changes: { atoms: refreshed.atoms } as typeof refreshed });
+    }
+    return updates;
+  }));
+  return applyPatches(document, patches, { now: phase4Timestamp });
 }
 
 export function applyNativeAtomLabelClearTarget(
@@ -21343,9 +21514,17 @@ function arrangeNativeMonodentateLigands(
  * before it runs and says so, rather than handing back a shape that looks authoritative.
  */
 export function nativeMoleculeUnmodeledMetalElements(molecule: MoleculeObject): string[] {
+  // A label the live reading treats as a group is that group, never the element its letters spell:
+  // a bonded typed "Ac", "Pr" or "Ts" is acetyl, propyl or tosyl (written out by
+  // `expandNativeMoleculeLabelGroups`, or a placeholder when its bonds don't fit), and both 3D views
+  // send it as the group's spelling (`serializeSpin3dStoredMolfile`), not as actinium,
+  // praseodymium or tennessine. The same expansion decides here, so no second rule list can drift.
+  // A lone typed "Ac", or an Ac from a structure file (no `labelLiteral`), is the element still.
+  const { expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+  const groupAtomIds = new Set([...placeholderAtoms.keys(), ...expansions.map(({ atomId }) => atomId)]);
   const elements = new Set<string>();
   for (const atom of molecule.atoms) {
-    if (isNativeMetalAtom(atom)) {
+    if (!groupAtomIds.has(atom.id) && isNativeMetalAtom(atom)) {
       elements.add(nativeElementFromAtomLabel(atom.element) ?? atom.element);
     }
   }
@@ -22203,7 +22382,6 @@ export function flattenSpunMolecule(
           ...candidate.molecule,
           bonds: candidate.molecule.bonds.map(bond => open.has(bond.id) ? { ...bond, stereo: "either" as const } : bond)
         };
-        next.structure = serializeSpin3dMolfile(next);
         candidate.molecule = next;
         issues = stereo.compare(next);
       }
@@ -22248,8 +22426,17 @@ export function flattenSpunMolecule(
       refusalReasons: [`${issues[0].message} from this view. Rotate slightly and try again.`]
     };
   }
-  const { molecule: flattened, crossings, ...outcome } = result;
-  if (!flattened || result.status !== "committed") return { document, ...outcome };
+  const { molecule: verified, crossings, ...outcome } = result;
+  if (!verified || result.status !== "committed") return { document, ...outcome };
+  // The stereo read-back may have changed bonds after flattenNativeMolecule3d stored its molfile
+  // (an open "either" made explicit, a repaired marker). Store the final graph, now that every check
+  // has passed, and report only what that storage write could not keep.
+  let flattened = verified;
+  if (stereo) {
+    const stored = storedFlattenStructure(verified);
+    flattened = { ...verified, structure: stored.structure, structureFormat: stored.structureFormat };
+    outcome.warnings = [...outcome.warnings.filter(warning => warning.code !== "stored-structure-lossy"), ...stored.warnings];
+  }
   const committed = {
     atoms: flattened.atoms, bonds: flattened.bonds, x: flattened.x, y: flattened.y,
     width: flattened.width, height: flattened.height, structure: flattened.structure,
@@ -22605,7 +22792,6 @@ function repairSpin3dStereoMarkers(
   const search = (i: number): MoleculeObject | undefined => {
     if (i === choices.length) {
       const trial = { ...projected, bonds: bonds.slice() };
-      trial.structure = serializeSpin3dMolfile(trial);
       return !stereo.compare(trial).some(issue => issue.centerIndex !== undefined) ? trial : undefined;
     }
     for (const choice of choices[i]) {
@@ -22704,13 +22890,42 @@ export interface FlattenNative3DOutcome extends Omit<FlattenSpunOutcome, "docume
 }
 
 /** Snapshot perceived E/Z once for repeated projections. Undefined keeps the conservative
- * drawn-geometry guard when the caller has no reader or the drawing cannot be perceived. */
+ * drawn-geometry guard when the caller has no reader or the drawing cannot be perceived.
+ *
+ * Perceived on the live reading (`liveStereoPerceptionMolfile`: groups written out, one-element
+ * labels spelled), as the commit chemistry guard reads it, so an alkene end carrying a typed "CH3"
+ * and a typed "Me" (or a drawn methyl) has no E/Z to hold, where the R-group spelling ranked the two
+ * labels apart. Drawn atoms keep their indices there, so the perceived bonds map onto the drawn
+ * ones; a bond inside an expanded group never matches one. When the live reading cannot be written
+ * (over 999 atoms once the groups are written out), the R-group spelling is read instead, which
+ * holds every drawn double bond it ranks as stereogenic: stricter, never looser. */
 export function specifiedDoubleBondIdsForFlatten(
   molecule: MoleculeObject, reader?: DoubleBondStereoReader
 ): ReadonlySet<string> | undefined {
   if (!reader || skipUnknownBondStereoGuard(molecule)) return undefined;
   if (!molecule.bonds.some(bond => bond.order === "double" && bond.stereo !== "either")) return new Set<string>();
-  return perceivedSpecifiedDoubleBondIds(molecule, stereoPerceptionMolfile(molecule), reader);
+  let molfile: string;
+  try {
+    molfile = liveStereoPerceptionMolfile(molecule).molfile;
+  } catch {
+    molfile = stereoPerceptionMolfile(molecule);
+  }
+  return perceivedSpecifiedDoubleBondIds(molecule, molfile, reader);
+}
+
+/** What a committed flatten stores: the storage spelling (`serializeSpin3dStoredMolfile`) of
+ * `molecule`, and one stored-structure-lossy warning per thing that write could not keep. */
+function storedFlattenStructure(molecule: MoleculeObject): {
+  structure: string; structureFormat: "molfile-v2000" | "molfile-v3000"; warnings: FlattenWarning[];
+} {
+  const warnings: string[] = [];
+  const structure = serializeSpin3dStoredMolfile(molecule, warnings);
+  const useV3000 = molecule.atoms.length > 999 || molecule.bonds.length > 999;
+  return {
+    structure,
+    structureFormat: useV3000 ? "molfile-v3000" : "molfile-v2000",
+    warnings: [...new Set(warnings)].map((message): FlattenWarning => ({ code: "stored-structure-lossy", message }))
+  };
 }
 
 export function flattenNativeMolecule3d(
@@ -22756,9 +22971,12 @@ export function flattenNativeMolecule3d(
     };
   }
 
-  const structureWarnings: string[] = [];
+  // The R-group spelling below is for OpenChemLib's CIP perception only and is never stored, so its
+  // placeholder notes ("written as R-group placeholder R1") are not losses and are not collected:
+  // both reads use the same spelling, and the one blind spot (more labels than OpenChemLib ranks)
+  // is refused above. Only the storage write's warnings become stored-structure-lossy.
   const perceive = !skipUnknownBondStereoGuard(molecule) ? options.perceiveStereo : undefined;
-  const referenceStereo = perceive?.(stereoPerceptionMolfile(molecule, structureWarnings));
+  const referenceStereo = perceive?.(stereoPerceptionMolfile(molecule));
   const specifiedCenterIds = options.stereoCenterAtomIds ?? (referenceStereo
     ? new Set(molecule.atoms.flatMap((atom, i) =>
       referenceStereo[i]?.descriptor === "R" || referenceStereo[i]?.descriptor === "S" ? [atom.id] : []))
@@ -22912,7 +23130,7 @@ export function flattenNativeMolecule3d(
       nextBonds,
       reference,
       perceive,
-      { depthByAtomId, warnings: structureWarnings }
+      { depthByAtomId }
     );
     if (!reconciled.ok) {
       return {
@@ -22929,7 +23147,7 @@ export function flattenNativeMolecule3d(
     committedBonds = reconciled.bonds;
     // Reconciliation validates assigned centres. Also read every originally open atom:
     // a neighbouring wedge must never introduce a new assignment there.
-    const actual = perceive(stereoPerceptionMolfile({ ...molecule, atoms: nextAtoms, bonds: committedBonds }, structureWarnings));
+    const actual = perceive(stereoPerceptionMolfile({ ...molecule, atoms: nextAtoms, bonds: committedBonds }));
     const gained = molecule.atoms.filter((_, i) => referenceStereo[i]?.descriptor === "unspecified" &&
       (actual[i]?.descriptor === "R" || actual[i]?.descriptor === "S"));
     if (gained.length) return {
@@ -22968,22 +23186,19 @@ export function flattenNativeMolecule3d(
       refusalReasons: [`flatten would change ${expected === "either" ? "unspecified" : "specified E/Z"} stereo at bond ${id}; re-orient and try again`]
     };
   }
-  // Stored-structure spelling (dummy "*" for an abbreviated label), not the perception one —
-  // see the note where a new molecule's structure is first written. Aromatic bonds pass their Kekulé
-  // orders so a literal atom keeps its valence, and anything the writer could not keep is reported
-  // with the flatten rather than stored silently.
-  const useV3000 = stagedMolecule.atoms.length > 999 || stagedMolecule.bonds.length > 999;
-  const structure = serializeSpin3dMolfile(stagedMolecule, structureWarnings);
+  // The storage spelling, written after every check above has passed: a typed "OH" or "NH2" is
+  // stored as O or N with its hydrogens, as the hotkey atom is, and a group label ("Ph", "OMe") or
+  // an unknown one stays the dummy "*". Aromatic bonds pass their Kekulé orders so a literal atom
+  // keeps its valence, and anything the writer could not keep is reported with the flatten rather
+  // than stored silently.
+  const stored = storedFlattenStructure(stagedMolecule);
   mark("flatten.serialize");
 
   return {
-    molecule: { ...stagedMolecule, structure, structureFormat: useV3000 ? "molfile-v3000" : "molfile-v2000" },
+    molecule: { ...stagedMolecule, structure: stored.structure, structureFormat: stored.structureFormat },
     crossings: result.crossings,
     status: "committed",
-    warnings: [
-      ...result.warnings,
-      ...[...new Set(structureWarnings)].map((message): FlattenWarning => ({ code: "stored-structure-lossy", message }))
-    ],
+    warnings: [...result.warnings, ...stored.warnings],
     refusalReasons: [],
     stereoCenters: result.stereoCenters
   };
@@ -23733,17 +23948,37 @@ export function applyAnalysisToSelectedMolecule(
     return document;
   }
 
-  return applyPatch(
+  const next = applyPatch(
     document,
     {
       op: "updateObject",
       objectId: selectedMolecule.id,
       changes: {
-        chemistry: chemistryMetadataFromAnalysis(analysis)
+        chemistry: chemistryMetadataFromAnalysis(analysis, selectedMolecule)
       }
     },
     { now: phase4Timestamp }
   );
+  // A record that already states what Validate computes is no write: the same document comes back, so
+  // the commit records no Undo entry and the document stays saved. Compared as stored (after the
+  // schema's defaults), field by field, never by reference.
+  const stored = findMoleculeObject(next, selectedMolecule.id)?.chemistry;
+  return sameRecordValue(stored, selectedMolecule.chemistry) ? document : next;
+}
+
+/** A stable deep compare of plain record data: key order and keys holding `undefined` do not count. */
+function sameRecordValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => sameRecordValue(item, b[index]));
+  }
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left).filter((key) => left[key] !== undefined);
+  const other = Object.keys(right).filter((key) => right[key] !== undefined);
+  return keys.length === other.length && keys.every((key) => sameRecordValue(left[key], right[key]));
 }
 
 export function applyEditorSaveResultToSelectedObject(
@@ -24562,9 +24797,10 @@ export function analysisFacingStructure(molecule: MoleculeObject, document?: Che
  * What Validate hands the engine for `molecule`. A drawn graph is read from its live atoms through
  * `analysisFacingStructure`, so a valid group is analysed as the atoms it stands for. The stored
  * `structure` is never trusted for a graph: after a 3D flatten it is a molfile with a dummy "*" for
- * every label, and an engine result for that placeholder graph would overwrite the correct formula
- * (once a valid group no longer counts as a placeholder, nothing else would stop it). A molecule with
- * no graph keeps its stored structure, as before.
+ * every group label ("OMe", "Ph"; for every label at all in a file a 1.2.4 flatten saved), and an
+ * engine result for that placeholder graph would overwrite the correct formula (once a valid group no
+ * longer counts as a placeholder, nothing else would stop it). A molecule with no graph keeps its
+ * stored structure, as before.
  */
 export function validationFacingStructure(
   molecule: MoleculeObject
@@ -24849,27 +25085,52 @@ export async function exportPhase4Pdf(
       (await import("./svgPicture/svgPictureRaster")).rasterizeSvgPicture(picture)) });
 }
 
-export function chemistryMetadataFromAnalysis(result: StructureAnalysisResult): ChemicalMetadata {
+/**
+ * The chemistry record an engine analysis (Validate) stores for a molecule drawn as `drawn`.
+ *
+ * - Formula, masses, atom and bond counts, total charge and stereochemistry are the engine's. The
+ *   masses are stored to the record's precision (average 3 decimals, exact 5), the precision the
+ *   drawn record (`nativeSingleBondGraphMetadata`) stores them at, so validating a molecule whose
+ *   record already states the engine's numbers leaves the record exactly as it was: an open plugin
+ *   report keyed on it stays current, and a lone H• the open refresh compares field by field reads
+ *   as today's record. Every display shows fewer decimals than that.
+ * - Radicals and isotope labels are the drawing's, read by `nativeSingleBondGraphMetadata`, the one
+ *   implementation of those counts: the engine result carries neither, and writing 0 and [] here
+ *   would make the saved record deny the radicals and isotopes the atoms keep.
+ * - Warnings are the drawing's own diagnostics (`nativeSingleBondGraphMetadata`: an atom's valence,
+ *   an unknown bond, a nuclide with no tabulated mass), facts about the molecule that every edit
+ *   writes. The engine's notes are not stored: they describe the analysis run (a method that
+ *   declined or was not computed, such as the isotope envelope or a neutral loss, or a derived
+ *   interpretation), not the molecule, and the Validation Result window shows them. A drawn note
+ *   that the masses were not calculated is dropped when the engine supplied both.
+ *
+ * With no drawn atoms (an atomless fallback molecule) nothing is read from atoms: the radical count
+ * is left unstated and the isotope labels are the schema's empty default.
+ */
+export function chemistryMetadataFromAnalysis(
+  result: StructureAnalysisResult,
+  drawn?: Pick<MoleculeObject, "atoms" | "bonds">
+): ChemicalMetadata {
+  const drawnRecord = drawn && drawn.atoms.length > 0 ? nativeSingleBondGraphMetadata(drawn.atoms, drawn.bonds) : undefined;
+  const { averageMass, exactMass } = result.properties;
+  const enginePriced = averageMass !== undefined && exactMass !== undefined;
   return {
     formula: result.properties.formula,
-    averageMass: result.properties.averageMass,
-    exactMass: result.properties.exactMass,
+    averageMass: averageMass === undefined ? undefined : Number(averageMass.toFixed(3)),
+    exactMass: exactMass === undefined ? undefined : Number(exactMass.toFixed(5)),
     atomCount: result.properties.atomCount,
     bondCount: result.properties.bondCount,
     totalCharge: result.properties.totalCharge,
-    radicalCount: 0,
-    isotopeLabels: [],
+    radicalCount: drawnRecord?.radicalCount,
+    isotopeLabels: drawnRecord?.isotopeLabels ?? [],
     stereochemistry: result.properties.stereochemistry,
-    warnings: chemistryWarningsToCompatibilityWarnings(result.warnings)
+    warnings: (drawnRecord?.warnings ?? []).filter((warning) =>
+      !(enginePriced && warning.code === NATIVE_ISOTOPE_MASS_UNKNOWN_CODE))
   };
 }
 
-function chemistryWarningsToCompatibilityWarnings(warnings: StructureAnalysisResult["warnings"]): CompatibilityWarning[] {
-  return warnings.map((warning) => ({
-    code: warning.code,
-    message: warning.message
-  }));
-}
+/** The drawn record's note that a labelled nuclide has no tabulated mass, so no mass was calculated. */
+const NATIVE_ISOTOPE_MASS_UNKNOWN_CODE = "native.isotope_mass_unknown";
 
 function findTextObject(document: ChemDraftDocument, objectId: string): TextObject | undefined {
   return findTextObjectLocation(document, objectId)?.object;
@@ -25565,7 +25826,7 @@ function atomLabelIsotopeRefusal(
     bonded, typed: literal, labelAsGroup: literal && nativeTypedLabelIsAcylium(label, ownCharge)
   });
   if (reading.kind === "element" || reading.kind === "heavy-hydrogen") return undefined;
-  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; clear the isotope first to relabel`;
+  return `Cannot relabel ${atom.isotope}${atom.element} as ${label}: the label cannot keep isotope ${atom.isotope}; use Structure > Clear Isotope first to relabel`;
 }
 
 function nativeAtomWithElement(

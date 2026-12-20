@@ -34,6 +34,10 @@ pub struct LaunchPaths {
     pub interpreter_args: Vec<OsString>,
     pub sidecar: PathBuf,
     pub model: PathBuf,
+    /// The SHA-256 of the accepted artifact `model` is, when the caller knows it. With the
+    /// checkpoint's path it is what a warm sidecar is matched on before it is reused (see
+    /// [`SidecarProtocol::loaded_artifact`]).
+    pub model_sha256: Option<&'static str>,
 }
 
 impl LaunchPaths {
@@ -43,7 +47,25 @@ impl LaunchPaths {
             interpreter_args: vec![OsString::from("-I")],
             sidecar,
             model,
+            model_sha256: None,
         }
+    }
+
+    /// The same launch, recorded as loading the artifact whose SHA-256 is `sha256`.
+    pub fn with_model_sha256(mut self, sha256: &'static str) -> Self {
+        self.model_sha256 = Some(sha256);
+        self
+    }
+
+    /// What a sidecar started from these paths loads: the checkpoint's full path and, when known,
+    /// its SHA-256. The path alone already differs between the float16 and float32 files; the hash
+    /// also tells apart two artifacts stored under one name.
+    pub fn loaded_artifact(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.model.display(),
+            self.model_sha256.unwrap_or("")
+        )
     }
 }
 
@@ -224,6 +246,9 @@ impl SidecarProtocol for OcsrProtocol {
     fn shutdown_line() -> Result<String, ProcessError> {
         protocol::encode_request(&SidecarRequest::Shutdown).map_err(ProcessError::Crashed)
     }
+    fn loaded_artifact(paths: &LaunchPaths) -> Option<String> {
+        Some(paths.loaded_artifact())
+    }
     fn messages() -> ProcessMessages {
         ProcessMessages {
             stopped: "The OCSR engine was stopped while recognizing the image.",
@@ -338,6 +363,7 @@ mod tests {
                 scales_px: vec![800],
             },
             elapsed_ms: 1,
+            warnings: Vec::new(),
         }
     }
 
@@ -581,6 +607,7 @@ done
                 interpreter_args: Vec::new(),
                 sidecar: script,
                 model: root.join(model),
+                model_sha256: None,
             };
             Self { root, paths }
         }

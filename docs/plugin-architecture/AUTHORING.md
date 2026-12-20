@@ -1779,6 +1779,39 @@ the `.zip.sha256` beside it: ChemDraft reads it automatically and refuses the in
 present but wrong. Without it the package still installs, unverified by checksum. See
 `docs/architecture/plugin-package-reading.md`.
 
+**Package limits.** ChemDraft refuses a package that exceeds any of these, from a file and from an
+update alike:
+
+| Limit | Value |
+| --- | --- |
+| Package (`.zip`) size | 200 MiB |
+| Size of one file, unpacked | 200 MiB |
+| Total unpacked size | 256 MiB |
+| Files in the archive | 1024 |
+| Compression ratio of one file | 200:1 |
+
+Anything larger than these (for example a model above 200 MiB) must be downloaded separately and
+cannot ride in the package. A package over 200 MiB is refused with a message naming the limit,
+before any of it is unpacked. Check the size of your `dist/plugin-packages/` output before
+publishing.
+
+A large package is read into memory whole. Measured with a 190 MiB package of incompressible files, 10 MiB
+under the 200 MiB limit (Node measurements, so an estimate for the app's webview), installing one holds about
+2 times its size in buffers (the package plus its unpacked files; 2.00x stored, 2.09x deflated) and peaks at
+about 3.0 times (stored) to 3.4 times (deflated) its size in process memory. Plan for that much free memory when you
+publish a package near the 200 MiB limit. ChemDraft saves the user's open documents before it installs or
+updates to a package of 100 MiB or more, and refuses the install if that save fails.
+
+ChemDraft empties the package's buffers as soon as it no longer needs them (the downloaded or read ZIP once
+its files are unpacked; the unpacked files once the install finishes, fails, is refused or is cancelled), so a
+large package does not stay in the webview's memory after the install. This uses
+`ArrayBuffer.prototype.transfer`; on a webview without it nothing is emptied early and the memory is
+returned at a later garbage collection, but the install works the same.
+
+An update download is not cut off by a fixed total time. It fails only when no data arrives for 60
+seconds, or when it has taken longer than 2 hours in all, so a slow but steady connection can finish
+a large package.
+
 ## Official catalog, installs, and updates
 
 Plugins do not advertise themselves to ChemDraft, self-update, or carry install/update URLs in their

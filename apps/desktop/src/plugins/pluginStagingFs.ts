@@ -20,6 +20,7 @@ import {
   readTextFile,
   remove,
   rename,
+  stat,
   writeFile,
   writeTextFile
 } from "@tauri-apps/plugin-fs";
@@ -27,6 +28,17 @@ import {
 export interface PluginStagingFs {
   /** Write a file, creating parent directories as needed. */
   writeFile(path: string, bytes: Uint8Array): Promise<void>;
+  /**
+   * Append bytes to a file {@link writeFile} already created. Optional so a double that cannot append
+   * still works: {@link writeFileInPieces} then falls back to one `writeFile`.
+   */
+  appendFile?(path: string, bytes: Uint8Array): Promise<void>;
+  /**
+   * Size in bytes of a file on disk. Required by {@link writeFileInPieces} whenever `appendFile` exists:
+   * an append is not repeat-safe (Tauri's IPC may resend a request whose reply failed), so the written
+   * size is verified.
+   */
+  fileSize?(path: string): Promise<number>;
   /** Read a UTF-8 file, or `undefined` when it does not exist. */
   readTextFile(path: string): Promise<string | undefined>;
   writeTextFile(path: string, text: string): Promise<void>;
@@ -38,6 +50,50 @@ export interface PluginStagingFs {
   readDirNames(path: string): Promise<readonly string[]>;
   mkdir(path: string): Promise<void>;
   exists(path: string): Promise<boolean>;
+}
+
+/**
+ * Largest single webview-to-native write. On WebView2 one payload costs roughly 14x its size in the browser
+ * process and 8x in the app process for a few seconds, so a 190 MiB model written in one call peaked at
+ * gigabytes. Eight-MiB pieces bound that to a small constant.
+ */
+export const STAGING_WRITE_PIECE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Write `bytes` to `path`: one `writeFile` when it fits in a piece (or the port cannot append), otherwise
+ * the first piece with `writeFile` (creating or truncating the file) and each later piece with
+ * `appendFile`, in order. The pieces are views over `bytes`, not copies. A failed piece rejects and leaves
+ * the partial file for the caller to remove with the staging folder, as for any failed write. Pieces are
+ * awaited one at a time. After the last piece the size on disk must equal `bytes.byteLength`, or this
+ * rejects (a resent append would otherwise leave a silently corrupt file).
+ */
+export async function writeFileInPieces(
+  fs: PluginStagingFs,
+  path: string,
+  bytes: Uint8Array,
+  pieceBytes: number = STAGING_WRITE_PIECE_BYTES
+): Promise<void> {
+  if (!Number.isInteger(pieceBytes) || pieceBytes < 1) {
+    throw new RangeError(`Staging piece size must be a positive integer, got ${pieceBytes}.`);
+  }
+  if (bytes.byteLength <= pieceBytes || !fs.appendFile) {
+    await fs.writeFile(path, bytes);
+    return;
+  }
+  await fs.writeFile(path, bytes.subarray(0, pieceBytes));
+  for (let offset = pieceBytes; offset < bytes.byteLength; offset += pieceBytes) {
+    await fs.appendFile(path, bytes.subarray(offset, Math.min(offset + pieceBytes, bytes.byteLength)));
+  }
+  if (!fs.fileSize) {
+    throw new Error(`Cannot verify the size of staged file "${path}": the staging port has no fileSize.`);
+  }
+  const onDisk = await fs.fileSize(path);
+  if (onDisk !== bytes.byteLength) {
+    throw new Error(
+      `Staged file "${path}" is ${onDisk} bytes on disk but ${bytes.byteLength} were written in pieces; ` +
+        `a piece was lost or repeated, so the install was refused.`
+    );
+  }
 }
 
 /** Whether this build can stage packages at all (i.e. is running inside the Tauri webview). */
@@ -56,6 +112,12 @@ export function createTauriPluginStagingFs(): PluginStagingFs {
         await mkdir(parent, { baseDir, recursive: true });
       }
       await writeFile(path, bytes, { baseDir });
+    },
+    async appendFile(path: string, bytes: Uint8Array): Promise<void> {
+      await writeFile(path, bytes, { baseDir, append: true });
+    },
+    async fileSize(path: string): Promise<number> {
+      return Number((await stat(path, { baseDir })).size);
     },
     async readTextFile(path: string): Promise<string | undefined> {
       // `exists`-then-read rather than catching: a read error we did not cause (permissions, a corrupt

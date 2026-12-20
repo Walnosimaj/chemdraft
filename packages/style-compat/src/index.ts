@@ -1,4 +1,5 @@
 import {
+  Acs1996StylePreset,
   ChemDraftSyntheticStylePreset,
   type ChemDraftStylePreset,
   type CompatibilityWarning,
@@ -37,7 +38,7 @@ export function importChemDrawStyleSheet(input: Uint8Array | ArrayBuffer | strin
   );
   const decoded = decodeChemDrawStyleProperties(bytes);
   const drawing = {
-    ...ChemDraftSyntheticStylePreset.drawing,
+    ...Acs1996StylePreset.drawing,
     ...decoded.patch,
     atomLabelFontFamily: fontStackFromStyleSheet(fontFamily)
   };
@@ -108,38 +109,38 @@ const cdxStylePropertyTags = {
   chainAngleDegrees: 0x0803,
   bondSpacingPercentTenths: 0x0804,
   bondLengthPoints: 0x0805,
-  bondBoldWidthInternal: 0x0806,
-  bondStrokeWidthInternal: 0x0807,
+  bondBoldWidthPoints: 0x0806,
+  bondStrokeWidthPoints: 0x0807,
   bondMarginWidthPoints: 0x0808,
   bondHashSpacingPoints: 0x0809,
-  multipleBondGapTenths: 0x0816
+  multipleBondGapPoints: 0x0822
 } as const;
 
 const supportedCdxStyleLengths = new Map<number, readonly number[]>([
   [cdxStylePropertyTags.chainAngleDegrees, [4]],
   [cdxStylePropertyTags.bondSpacingPercentTenths, [2]],
   [cdxStylePropertyTags.bondLengthPoints, [4]],
-  [cdxStylePropertyTags.bondBoldWidthInternal, [4]],
-  [cdxStylePropertyTags.bondStrokeWidthInternal, [4]],
+  [cdxStylePropertyTags.bondBoldWidthPoints, [4]],
+  [cdxStylePropertyTags.bondStrokeWidthPoints, [4]],
   [cdxStylePropertyTags.bondMarginWidthPoints, [4]],
   [cdxStylePropertyTags.bondHashSpacingPoints, [4]],
-  [cdxStylePropertyTags.multipleBondGapTenths, [4]]
+  [cdxStylePropertyTags.multipleBondGapPoints, [4]]
 ]);
 
-const drawingDefaults = ChemDraftSyntheticStylePreset.drawing;
+const importedCdxStyleFields: ReadonlyArray<readonly [keyof NativeDrawingStyleImportPatch, number, string]> = [
+  ["chainAngleDegrees", cdxStylePropertyTags.chainAngleDegrees, "chain angle"],
+  ["bondLengthPx", cdxStylePropertyTags.bondLengthPoints, "bond length"],
+  ["bondStrokeWidthPx", cdxStylePropertyTags.bondStrokeWidthPoints, "line width"],
+  ["bondBoldWidthPx", cdxStylePropertyTags.bondBoldWidthPoints, "bold width"],
+  ["bondMarginWidthPx", cdxStylePropertyTags.bondMarginWidthPoints, "margin"],
+  ["bondHashSpacingPx", cdxStylePropertyTags.bondHashSpacingPoints, "hash spacing"],
+  ["bondSpacingPercent", cdxStylePropertyTags.bondSpacingPercentTenths, "bond spacing"],
+  ["multipleBondGapPx", cdxStylePropertyTags.multipleBondGapPoints, "bond spacing"]
+];
 
-// ChemDraw 10 .cds stores several drawing values in fixed-point point-like
-// units. The ChemDraft model stores CSS-pixel drawing values, so imported
-// values are scaled against the default ChemDraw style sheet values that
-// ChemDraft's synthetic preset mirrors.
-const chemDrawStyleScales = {
-  bondLengthPx: drawingDefaults.bondLengthPx / 14.4,
-  bondStrokeWidthPx: drawingDefaults.bondStrokeWidthPx / 1.13385009765625,
-  bondBoldWidthPx: drawingDefaults.bondBoldWidthPx / 2.2677154541015625,
-  multipleBondGapPx: drawingDefaults.multipleBondGapPx / 35.99998474121094,
-  bondMarginWidthPx: drawingDefaults.bondMarginWidthPx / 1.5999908447265625,
-  bondHashSpacingPx: drawingDefaults.bondHashSpacingPx / 2.5
-} as const;
+// The .cds coordinate fields are 16.16 fixed-point values in points. One native
+// page unit is 0.75 pt; this matches pagePointUnits in chem-core/src/styles.ts.
+const pagePointUnits = (points: number | undefined) => points === undefined ? undefined : points * 4 / 3;
 
 function decodeChemDrawStyleProperties(bytes: Uint8Array): {
   patch: NativeDrawingStyleImportPatch;
@@ -159,54 +160,61 @@ function decodeChemDrawStyleProperties(bytes: Uint8Array): {
     patch[key] = roundStyleNumber(value) as NativeDrawingStyleImportPatch[TKey];
     decodedFields.push(key);
   };
+  // A zero (or zero-rounding) bond spacing is not a usable setting and must not
+  // select a spacing mode, so it counts as not decoded.
+  const setPositiveNumber = <TKey extends keyof NativeDrawingStyleImportPatch>(
+    key: TKey,
+    value: number | undefined
+  ) => {
+    if (value === undefined || !Number.isFinite(value) || roundStyleNumber(value) <= 0) {
+      return;
+    }
+    setNumber(key, value);
+  };
 
   setNumber(
     "chainAngleDegrees",
     fixed16Property(properties, cdxStylePropertyTags.chainAngleDegrees)
   );
-  setNumber(
+  setPositiveNumber(
     "bondLengthPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondLengthPoints), chemDrawStyleScales.bondLengthPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondLengthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondStrokeWidthPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.bondStrokeWidthInternal),
-      chemDrawStyleScales.bondStrokeWidthPx
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondStrokeWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondBoldWidthPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthInternal),
-      chemDrawStyleScales.bondBoldWidthPx
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondBoldWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondSpacingPercent",
-    scaleValue(uint16Property(properties, cdxStylePropertyTags.bondSpacingPercentTenths), 0.1)
+    scaleValue(
+      signedInt16(uint16Property(properties, cdxStylePropertyTags.bondSpacingPercentTenths)),
+      0.1
+    )
   );
   if (patch.bondSpacingPercent !== undefined) {
-    // ChemDraw's BondSpacing (tag 0x0804) is a percent of bond length. Without also
-    // selecting percent mode, nativeMultipleBondGapPx keeps the "absolute" default and
-    // silently ignores the value we just decoded.
+    // A decoded BondSpacing percentage takes precedence when BondSpacingAbs is also present.
     patch.bondSpacingMode = "percent";
     decodedFields.push("bondSpacingMode");
   }
-  setNumber(
+  setPositiveNumber(
     "multipleBondGapPx",
-    scaleValue(
-      fixed16Property(properties, cdxStylePropertyTags.multipleBondGapTenths),
-      chemDrawStyleScales.multipleBondGapPx
-    )
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.multipleBondGapPoints))
   );
+  if (patch.multipleBondGapPx !== undefined && patch.bondSpacingPercent === undefined) {
+    patch.bondSpacingMode = "absolute";
+    decodedFields.push("bondSpacingMode");
+  }
   setNumber(
     "bondMarginWidthPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondMarginWidthPoints), chemDrawStyleScales.bondMarginWidthPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondMarginWidthPoints))
   );
-  setNumber(
+  setPositiveNumber(
     "bondHashSpacingPx",
-    scaleValue(fixed16Property(properties, cdxStylePropertyTags.bondHashSpacingPoints), chemDrawStyleScales.bondHashSpacingPx)
+    pagePointUnits(fixed16Property(properties, cdxStylePropertyTags.bondHashSpacingPoints))
   );
 
   return {
@@ -241,12 +249,16 @@ function fixed16Property(properties: readonly CdxProperty[], tag: number): numbe
   if (!property) {
     return undefined;
   }
-  return uint32At(property.data, 0) / 65536;
+  return int32At(property.data, 0) / 65536;
 }
 
 function uint16Property(properties: readonly CdxProperty[], tag: number): number | undefined {
   const property = properties.find((candidate) => candidate.tag === tag && candidate.data.length === 2);
   return property ? uint16At(property.data, 0) : undefined;
+}
+
+function signedInt16(value: number | undefined): number | undefined {
+  return value === undefined ? undefined : value >= 0x8000 ? value - 0x10000 : value;
 }
 
 function scaleValue(value: number | undefined, scale: number): number | undefined {
@@ -261,22 +273,36 @@ function uint16At(bytes: Uint8Array, offset: number): number {
   return bytes[offset] | ((bytes[offset + 1] ?? 0) << 8);
 }
 
-function uint32At(bytes: Uint8Array, offset: number): number {
+function int32At(bytes: Uint8Array, offset: number): number {
   return (
     (bytes[offset] ?? 0) |
     ((bytes[offset + 1] ?? 0) << 8) |
     ((bytes[offset + 2] ?? 0) << 16) |
     ((bytes[offset + 3] ?? 0) << 24)
-  ) >>> 0;
+  );
 }
 
 function chemDrawStyleSheetWarnings(decodedFields: readonly string[]): CompatibilityWarning[] {
+  const imported = importedCdxStyleFields.filter(([field]) => decodedFields.includes(field));
+  const importedSettings = [...new Set(imported.map(([, , name]) => name))];
+  const hasDecodedFields = decodedFields.length > 0;
+  const importedDescription = hasDecodedFields
+    ? `Imported ${formatSettingList(importedSettings)}`
+    : "Imported .cds style-sheet identity/font metadata and applied ChemDraft-supported drawing defaults";
   return [{
-    code: decodedFields.length > 0 ? "style.cds.binary_subset_decode" : "style.cds.partial_binary_decode",
-    message: decodedFields.length > 0
-      ? "Imported supported .cds style-sheet drawing fields; unsupported binary .cds settings were ignored."
-      : "Imported .cds style-sheet identity/font metadata and applied ChemDraft-supported drawing defaults; unsupported binary .cds settings were not decoded."
+    code: hasDecodedFields ? "style.cds.binary_subset_decode" : "style.cds.partial_binary_decode",
+    message: `${importedDescription}; other settings in the file were not read.`
   }];
+}
+
+function formatSettingList(settings: readonly string[]): string {
+  if (settings.length < 2) {
+    return settings[0] ?? "";
+  }
+  if (settings.length === 2) {
+    return `${settings[0]} and ${settings[1]}`;
+  }
+  return `${settings.slice(0, -1).join(", ")}, and ${settings[settings.length - 1]}`;
 }
 
 function printableStrings(bytes: Uint8Array): readonly string[] {

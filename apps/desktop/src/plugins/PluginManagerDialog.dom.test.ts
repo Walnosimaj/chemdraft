@@ -1106,7 +1106,7 @@ describe("PluginManagerDialog", () => {
       "Recognition engine: not installed"
     );
     expect(document.querySelector('[data-testid="molscribe-engine-install-note"]')?.textContent).toContain(
-      "Downloads about 2.5 GB and uses about 2.4 GB once installed. Needs about 2.0 GB free while installing. Free now: 8.0 GB. It runs entirely on this computer."
+      "Downloads about 1.5 GB and uses about 1.5 GB once installed. Needs about 2.0 GB free while installing. Free now: 8.0 GB. It runs entirely on this computer."
     );
     const install = document.querySelector<HTMLButtonElement>('[data-action="install-recognition-engine"]')!;
     // A full-size button, never a small text link.
@@ -2489,7 +2489,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     await reviewAndConfirmMolscribe();
     const disclosure = document.querySelector('[data-testid="plugin-package-engine-disclosure"]');
     expect(disclosure?.textContent).toContain("Also installs the local recognition engine");
-    expect(disclosure?.textContent).toContain("downloads about 2.5 GB and uses about 2.4 GB once installed");
+    expect(disclosure?.textContent).toContain("downloads about 1.5 GB and uses about 1.5 GB once installed");
     // 3,000,000,000 bytes is 3 GB, as every other size in the flow is stated (not 2.8 "GB" of 1024³).
     expect(disclosure?.textContent).toContain("Needs about 3.0 GB free while installing. Free now: 8.0 GB.");
     expect(fake.engine.install).not.toHaveBeenCalled();
@@ -2542,7 +2542,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-action="confirm-install-package"]')!.click();
     });
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 10e6, bytesTotal: 194_273_060 });
 
     await fake.fail({ code: "network", message: "Download interrupted for https://huggingface.co/…" });
 
@@ -2618,7 +2618,7 @@ describe("PluginManagerDialog one-click engine install", () => {
     expect(document.querySelector('[data-action="cancel-recognition-engine-install"]')).not.toBeNull();
     expect(fake.engine.install).toHaveBeenCalledOnce();
 
-    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 500e6, bytesTotal: 1134.9e6 });
+    fake.progress({ phase: "downloadingModel", message: "m", bytesDone: 100e6, bytesTotal: 194_273_060 });
     expect(stepText()).toBe("Step 4 of 5: Downloading the recognition model");
   });
 
@@ -2712,5 +2712,192 @@ describe("PluginManagerDialog one-click engine install", () => {
       "Recognition engine: checking…"
     );
     expect(document.querySelector('[data-action="install-recognition-engine"]')).toBeNull();
+  });
+});
+
+describe("PluginManagerDialog releases a held package review", () => {
+  const hasTransfer = typeof (ArrayBuffer.prototype as { transfer?: unknown }).transfer === "function";
+
+  /** A reviewed package whose files are real buffers, so "released" can be seen as byteLength 0. */
+  function heldPackage(packageManifest: PluginManifest = installedManifest): PickedPluginPackage {
+    const picked = pickedPackage(packageManifest);
+    return {
+      ...picked,
+      inspection: {
+        ...picked.inspection,
+        entries: [
+          { path: "manifest.json", bytes: new Uint8Array(2048).fill(1) },
+          { path: "entry.js", bytes: new Uint8Array(4096).fill(2) }
+        ]
+      }
+    };
+  }
+  const heldBytes = (inspection: PluginPackageInspection): number =>
+    inspection.entries.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+
+  function mountPicker(options: {
+    pick: () => Promise<PickedPluginPackage | undefined>;
+    install?: (inspection: PluginPackageInspection) => Promise<void>;
+    extra?: Record<string, unknown>;
+  }): DesktopPluginRuntime {
+    const runtime = createRuntime();
+    applyEnabledPlugins(runtime, new Set(), descriptors);
+    mount(
+      createElement(Harness, {
+        runtime,
+        onClose: vi.fn(),
+        onPluginsChanged: vi.fn(),
+        onPickPackage: options.pick,
+        onInstallPackage: options.install ?? (async () => {}),
+        ...options.extra
+      })
+    );
+    return runtime;
+  }
+
+  const click = async (selector: string): Promise<void> => {
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(selector)!.click();
+    });
+  };
+  const unmountDialog = (): void => act(() => root!.render(null));
+
+  it.skipIf(!hasTransfer)("empties the package on Cancel", async () => {
+    const held = heldPackage();
+    mountPicker({ pick: async () => held });
+    await click('[data-action="add-plugin-package"]');
+    expect(heldBytes(held.inspection)).toBe(6144);
+    await click('[data-action="cancel-install-package"]');
+    expect(heldBytes(held.inspection)).toBe(0);
+    expect(document.querySelector('[data-testid="plugin-package-review"]')).toBeNull();
+  });
+
+  it.skipIf(!hasTransfer)("empties the package after an install, even if the installer did not", async () => {
+    const held = heldPackage();
+    const install = vi.fn(async (inspection: PluginPackageInspection) => {
+      // Still whole while the install is using it.
+      expect(heldBytes(inspection)).toBe(6144);
+    });
+    mountPicker({ pick: async () => held, install });
+    await click('[data-action="add-plugin-package"]');
+    await click('[data-action="confirm-install-package"]');
+    expect(install).toHaveBeenCalledOnce();
+    expect(heldBytes(held.inspection)).toBe(0);
+    expect(document.querySelector('[data-testid="plugin-package-review"]')).toBeNull();
+  });
+
+  it.skipIf(!hasTransfer)("empties the package and drops the review when the install fails or is refused", async () => {
+    const held = heldPackage();
+    mountPicker({
+      pick: async () => held,
+      install: async () => {
+        throw new PluginInstallError(PluginInstallErrorCodes.DuplicateId, "already installed");
+      }
+    });
+    await click('[data-action="add-plugin-package"]');
+    await click('[data-action="confirm-install-package"]');
+    expect(heldBytes(held.inspection)).toBe(0);
+    expect(document.querySelector('[data-testid="plugin-package-review"]')).toBeNull();
+    expect(document.body.textContent).toContain("already installed");
+  });
+
+  it.skipIf(!hasTransfer)("empties the package when the dialog closes while it is under review", async () => {
+    const held = heldPackage();
+    mountPicker({ pick: async () => held });
+    await click('[data-action="add-plugin-package"]');
+    expect(heldBytes(held.inspection)).toBe(6144);
+    unmountDialog();
+    expect(heldBytes(held.inspection)).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("leaves the package whole while an install is using it, even if the dialog closes", async () => {
+    const held = heldPackage();
+    const finish = deferred<void>();
+    mountPicker({ pick: async () => held, install: () => finish.promise });
+    await click('[data-action="add-plugin-package"]');
+    await click('[data-action="confirm-install-package"]');
+    unmountDialog();
+    expect(heldBytes(held.inspection)).toBe(6144);
+    await act(async () => {
+      finish.resolve();
+      await finish.promise;
+    });
+    expect(heldBytes(held.inspection)).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("empties a package that arrives after the dialog closed", async () => {
+    const held = heldPackage();
+    const picking = deferred<PickedPluginPackage | undefined>();
+    mountPicker({ pick: () => picking.promise });
+    await click('[data-action="add-plugin-package"]');
+    unmountDialog();
+    await act(async () => {
+      picking.resolve(held);
+      await picking.promise;
+    });
+    expect(heldBytes(held.inspection)).toBe(0);
+  });
+
+  it.skipIf(!hasTransfer)("empties a prepared update on Cancel, and when the installed catalog changes under it", async () => {
+    const entry = installedEntry();
+    const offer = updateOffer();
+    const runtime = createRuntime();
+    applyEnabledPlugins(runtime, new Set(), [
+      ...descriptors,
+      { manifest: entry.manifest, options: entry.descriptor!.options }
+    ]);
+    const prepared = (): PreparedPluginUpdate => {
+      const held = heldPackage({ ...installedManifest, version: "2.1.0" });
+      return { offer, inspection: held.inspection, sourcePath: offer.packageUrl, checksumVerified: true };
+    };
+    const first = prepared();
+    const second = prepared();
+    const queue = [first, second];
+    const renderDialog = (installedPlugins: readonly InstalledPluginCatalogEntry[]) =>
+      createElement(Harness, {
+        runtime,
+        onClose: vi.fn(),
+        onPluginsChanged: vi.fn(),
+        installedPlugins,
+        onUninstallPlugin: vi.fn(async () => {}),
+        onCheckPluginUpdates: vi.fn(async (): Promise<readonly PluginUpdateCheckResult[]> => [
+          { status: "available", pluginId: installedPluginId, installedVersion: installedManifest.version,
+            latestVersion: offer.version, offer }
+        ]),
+        onPreparePluginUpdate: vi.fn(async () => queue.shift()!),
+        onUpdatePlugin: vi.fn(async () => {})
+      });
+    mount(renderDialog([entry]));
+    await click('[data-action="check-plugin-updates"]');
+    await click(`[data-action="review-plugin-update"][data-plugin-id="${installedPluginId}"]`);
+    expect(heldBytes(first.inspection)).toBe(6144);
+    await click('[data-action="cancel-plugin-update"]');
+    expect(heldBytes(first.inspection)).toBe(0);
+
+    await click(`[data-action="review-plugin-update"][data-plugin-id="${installedPluginId}"]`);
+    expect(heldBytes(second.inspection)).toBe(6144);
+    act(() => root!.render(renderDialog([])));
+    expect(heldBytes(second.inspection)).toBe(0);
+  });
+
+  it("still installs and cancels where ArrayBuffer.prototype.transfer is missing", async () => {
+    const original = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "transfer");
+    Object.defineProperty(ArrayBuffer.prototype, "transfer", { value: undefined, configurable: true, writable: true });
+    try {
+      const held = heldPackage();
+      const install = vi.fn(async () => {});
+      mountPicker({ pick: async () => held, install });
+      await click('[data-action="add-plugin-package"]');
+      await click('[data-action="cancel-install-package"]');
+      expect(heldBytes(held.inspection)).toBe(6144);
+      expect(document.querySelector('[data-testid="plugin-package-review"]')).toBeNull();
+      await click('[data-action="add-plugin-package"]');
+      await click('[data-action="confirm-install-package"]');
+      expect(install).toHaveBeenCalledOnce();
+      expect(document.querySelector('[data-testid="plugin-package-review"]')).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(ArrayBuffer.prototype, "transfer", original);
+      else delete (ArrayBuffer.prototype as { transfer?: unknown }).transfer;
+    }
   });
 });

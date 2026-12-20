@@ -1383,6 +1383,8 @@ function fitVisiblePage(page: DocumentPage, children: string, warnings: Compatib
       message: `Page ${page.id} cannot be fitted within finite coordinate limits; original visible coordinates were retained and the finite page may not cover all content.` });
     return { page, children, setup };
   }
+  if (setup.marginsExceedPage) warnings.push({ code: "cdxml.page_margins_exceed_page", sourceObjectId: page.id,
+    message: `Page ${page.id}: its print margins are larger than the page; it was written as a single page at least as large as its content.` });
   const offset = setup.offset;
   if (offset) visitVisibleCoordinates(content, (x, y) => ({ x: x + offset.x, y: y + offset.y }));
   return {
@@ -3914,8 +3916,10 @@ function cdxmlRectangleStyle(
     graphic.style.strokeDasharray && "Dashed",
     filled && "Filled"
   ].filter(Boolean).join(" ");
+  const strokeWidth = graphic.style.strokeWidth ?? defaultCdxmlLineWidthPx;
   const attributes = [
     ...(subtype ? [`RectangleType="${subtype}"`] : []),
+    ...(Number.isFinite(strokeWidth) && strokeWidth > 0 ? [`LineWidth="${formatNumber(cssPxToCdxml(strokeWidth))}"`] : []),
     ...(radius !== undefined ? [`CornerRadius="${formatNumber(cssPxToCdxml(radius) * defaultCdxmlCornerRadiusFactor)}"`] : []),
     // Shadow implies a white interior unless FillType explicitly turns it off.
     ...(shadow && !filled && fill !== defaultCdxmlBackgroundColor ? ['FillType="None"'] : [])
@@ -6849,7 +6853,6 @@ function graphicStyleFromCdxmlShape(
       style.fillColor = rectangleType.includes("shadow") ? "#ffffff" : defaultCdxmlFillColor;
     }
   }
-
   return style;
 }
 

@@ -64,6 +64,7 @@ jobs:
           pnpm smoke:engine3d-real-structure --engine module
           pnpm smoke:engine3d-hold-steady --engine module
           pnpm smoke:engine3d-anneal-energy --engine module
+          pnpm smoke:engine3d-hard-pull --engine module
           pnpm check:engine3d-module
       - name: Build unsigned Intel app only (no DMG)
         env:

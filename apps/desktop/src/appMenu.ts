@@ -142,6 +142,8 @@ export interface AppMenuContext {
   hasSelectedMolecule: boolean;
   /** Frontend text-label command availability; supplied by the document window. */
   canConvertTextToAtomLabel?: boolean;
+  /** Whether a selected atom has an isotope to clear (`atom.clearIsotope`); supplied by the document window. */
+  canClearIsotope?: boolean;
   /** Dynamic View ▸ Toolbars entries, e.g. from `getToolbarsMenuModel(visibleToolsetIds, registry)`. */
   toolbars: readonly AppMenuToolbarToggle[];
   /**
@@ -367,6 +369,9 @@ export function buildAppMenuModel(context: AppMenuContext): AppMenuSection[] {
           command(convertTextToAtomLabelCommandId, "Convert Text to Atom Label", {
             enabled: context.canConvertTextToAtomLabel
           })
+        ]),
+        ...(context.canClearIsotope === undefined ? [] : [
+          command("atom.clearIsotope", "Clear Isotope", { enabled: context.canClearIsotope })
         ]),
         ...(context.unavailableCommandIds?.has(structureInteractive3dCommandId) ? [] : [
           separator(),

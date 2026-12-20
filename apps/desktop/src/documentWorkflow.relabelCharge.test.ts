@@ -315,7 +315,7 @@ describe("a charged label the atom cannot hold is refused and changes nothing", 
   it("the menu and the commit refuse an NH3+ over a 13C atom with the same text, naming the stored NH3", () => {
     const { document, atom, target } = ethane();
     const labelled = withAtom(document, atom.id, { isotope: 13 });
-    const expected = "Cannot relabel 13C as NH3: the label cannot keep isotope 13; clear the isotope first to relabel";
+    const expected = "Cannot relabel 13C as NH3: the label cannot keep isotope 13; use Structure > Clear Isotope first to relabel";
     const typed = insertNativeTextObject(labelled, atomIn(labelled, atom.id), "NH3+");
     expect(selectedTextToAtomLabelDisabledReason(typed)).toBe(expected);
     expect(commitNativeAtomLabelTarget(labelled, target, "NH3+", { literal: true, replaceElement: true }).refusal).toBe(expected);
@@ -537,7 +537,7 @@ describe("a charged label the atom cannot hold is refused and changes nothing", 
 
   it("the menu and the commit refuse Ac+ over a lone 13C atom with the same text", () => {
     const { document, atom, target } = loneCarbon();
-    const expected = "Cannot relabel 13C as Ac: the label cannot keep isotope 13; clear the isotope first to relabel";
+    const expected = "Cannot relabel 13C as Ac: the label cannot keep isotope 13; use Structure > Clear Isotope first to relabel";
     const labelled = withAtom(document, atom.id, { isotope: 13 });
     expect(commitNativeAtomLabelTarget(labelled, target, "Ac+", { literal: true, replaceElement: true }).refusal).toBe(expected);
     const typed = insertNativeTextObject(labelled, atomIn(labelled, atom.id), "Ac+");

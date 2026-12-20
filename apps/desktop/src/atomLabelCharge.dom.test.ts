@@ -911,11 +911,15 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     expect(svg).not.toContain("native-atom-hit-target");
   });
 
-  it("keeps a terminal NH3+ with its bond on the left on the ordinary path, with no extra hit target", async () => {
+  it("keeps a terminal NH3+ with its bond on the left on the ordinary path, and hits its drawn plus", async () => {
     const nitrogen = await typeAmmonium(singleBond("upper right"), 1);
     expect(wrapper().querySelector('g.native-atom-label[data-atom-label="NH3+"]')).not.toBeNull();
     expect(planMoleculeAtomLabels(molecule()).find(plan => plan.atom.id === nitrogen.id)?.layout.chargeBounds).toBeUndefined();
-    expect(wrapper().querySelectorAll("rect.native-atom-hit-target")).toHaveLength(0);
+    // The + sits outside the atom's hit circle, so it gets exactly one hit target, and that covers the drawn sign.
+    const targets = wrapper().querySelectorAll("rect.native-atom-hit-target");
+    expect(targets).toHaveLength(1);
+    expect(targets[0]!.getAttribute("data-atom-id")).toBe(nitrogen.id);
+    expect(encloses(pageRect(targets[0]!), paintedPlus("NH3+"))).toBe(true);
   });
 
   // The two stored terminal forms, a literal "NH3+" with no charge and "NH3" with charge +1, after a spin:

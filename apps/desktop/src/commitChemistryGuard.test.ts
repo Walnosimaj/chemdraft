@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { applyPatch, applyPatches, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { beforeAll, describe, expect, it } from "vitest";
+import { applyPatch, applyPatches, createEmptyDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { testMoleculeFromSmiles } from "@chemdraft/layout-engine/testing";
-import { createNativeTextObject, nativeSingleBondGraphMetadata, nativeSingleBondGraphSmiles, phase4Timestamp } from "@chemdraft/document-workflow-core";
+import { createNativeTextObject, liveStereoPerceptionMolfile, nativeSingleBondGraphMetadata, nativeSingleBondGraphSmiles, phase4Timestamp,
+  stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import {
   CHEMISTRY_EDIT, atomChemistry, chemistryEditOf, chemistryRefusalStatus, commitChemistryRefusals, describeMoleculeChemistryChange,
-  moleculeAtomChemistryChanges, moleculeKey, policyChemistryRefusals, preexistingMoleculeChemistryChanges,
-  marksFollowAtoms, structureEditChemistry, structureEditorChemistry, structurallyEditedMoleculeKeys
+  loadCommitStereoEngine, moleculeAtomChemistryChanges, moleculeKey, policyChemistryRefusals, preexistingMoleculeChemistryChanges,
+  marksFollowAtoms, structureEditChemistry, structureEditorChemistry, structurallyEditedMoleculeKeys, type CommitStereoEngine
 } from "./commitChemistryGuard";
 import * as workflow from "./documentWorkflow";
 import { ammoniumElectronMarkDropFixture, dropMark, dropMolecule, electronMarkDropFixture } from "./testSupport/electronMarkDropFixture";
@@ -468,5 +469,135 @@ describe("scoped chemistry edits", () => {
     expect(check(document, rechargedA, chemistryEditOf([b.id]))).toHaveLength(1);
     expect(check(document, charge(rechargedA, B_ID, b.atoms[0].id, 1), chemistryEditOf([a.id]))).toEqual([
       expect.stringMatching(new RegExp(`molecule "${B_ID}"`))]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Typed labels in the stereo read-back (round 7 of job-3d-spelled-labels). The read-back perceives
+// the live reading (`liveStereoPerceptionMolfile`): groups written out after the drawn atoms, one-
+// element labels spelled. Labels that name the same group are one ligand; real stereo is still
+// compared on the drawn atoms; and a live reading that cannot be perceived falls back to the R-group
+// spelling for both drawings, or is refused, never passed as unchanged.
+// ---------------------------------------------------------------------------------------------
+
+describe("typed labels in the stereo read-back", () => {
+  const LABELLED = "labelled_mol";
+  const typed = (id: string, element: string, x: number, y: number) =>
+    ({ id, element, x, y, formalCharge: 0, labelLiteral: true }) as MoleculeObject["atoms"][number];
+  const carbon = (id: string, x: number, y: number) => ({ id, element: "C", x, y, formalCharge: 0 }) as MoleculeObject["atoms"][number];
+  const single = (id: string, fromAtomId: string, toAtomId: string, extra: Partial<MoleculeObject["bonds"][number]> = {}) =>
+    ({ id, fromAtomId, toAtomId, order: "single", ...extra }) as MoleculeObject["bonds"][number];
+
+  function documentOf(atoms: MoleculeObject["atoms"], bonds: MoleculeObject["bonds"]): ChemDraftDocument {
+    const molecule = { id: LABELLED, type: "molecule", x: 260, y: 260, width: 80, height: 80, rotation: 0, style: {}, atoms, bonds,
+      structureFormat: "smiles", structure: "", superatoms: [], rGroups: [] } as MoleculeObject;
+    const empty = createEmptyDocument();
+    return applyPatches(empty, [{ op: "addObject", pageId: empty.pages[0].id, object: molecule }], { now: phase4Timestamp });
+  }
+
+  /** The reported alkene: Me above and CH3 below on c1, CH3 on c2. Equivalent methyls: no E/Z. */
+  const alkene = () => documentOf([
+    carbon("c1", 300, 300), carbon("c2", 322, 300), typed("me", "Me", 289, 281), typed("ch3", "CH3", 289, 319), typed("r", "CH3", 333, 281)
+  ], [single("b1", "c1", "c2", { order: "double" }), single("b2", "c1", "me"), single("b3", "c1", "ch3"), single("b4", "c2", "r")]);
+
+  /** A real stereocentre with four typed ligands: Et (wedged), Me, OH and H, butan-2-ol. */
+  const butanol = () => documentOf([
+    carbon("c", 300, 300), typed("et", "Et", 300, 278), typed("me", "Me", 281, 311), typed("oh", "OH", 319, 311), typed("h", "H", 310, 294)
+  ], [single("b1", "c", "et"), single("b2", "c", "me"), single("b3", "c", "oh"), single("b4", "c", "h", { display: { bondStyle: "wedge" } })]);
+
+  /** `document` with atoms `a` and `b` exchanging their places (a re-layout, as a flatten makes). */
+  function exchanged(document: ChemDraftDocument, a: string, b: string): ChemDraftDocument {
+    const atoms = moleculeById(document, LABELLED).atoms;
+    const first = atoms.find(atom => atom.id === a)!, second = atoms.find(atom => atom.id === b)!;
+    return withAtomChanges(document, LABELLED, list => list.map(atom => atom.id === a ? { ...atom, x: second.x, y: second.y }
+      : atom.id === b ? { ...atom, x: first.x, y: first.y } : atom));
+  }
+
+  const flatten = (before: ChemDraftDocument, after: ChemDraftDocument, stereoEngine: CommitStereoEngine) => commitChemistryRefusals(
+    { before, next: after, after, normalize: identity, markAtoms, operation: 'apply "Flatten Spin 3D"', stereoEngine });
+
+  let engine: CommitStereoEngine;
+  beforeAll(async () => {
+    engine = (await loadCommitStereoEngine())!;
+    expect(engine).toBeDefined();
+  });
+
+  /** `engine`, except that every perceiver throws on the live spelling (a molfile with no R-group line). */
+  const liveUnreadable = (): CommitStereoEngine => {
+    const live = (molfile: string) => { if (!molfile.includes("M  RGP")) throw new Error("live reading refused"); };
+    return {
+      ...engine,
+      perceiveStereoCentersFromMolfile: molfile => { live(molfile); return engine.perceiveStereoCentersFromMolfile(molfile); },
+      perceiveDoubleBondStereoFromMolfile: molfile => { live(molfile); return engine.perceiveDoubleBondStereoFromMolfile(molfile); }
+    };
+  };
+
+  it("reads Me and CH3 on one alkene end as one ligand: exchanging them is no change", () => {
+    const before = alkene();
+    // The R-group spelling (CH3 as R1, Me as R2) read a specified E/Z here.
+    expect(engine.perceiveDoubleBondStereoFromMolfile(stereoPerceptionMolfile(moleculeById(before, LABELLED)))).toHaveLength(1);
+    expect(engine.perceiveDoubleBondStereoFromMolfile(liveStereoPerceptionMolfile(moleculeById(before, LABELLED)).molfile)).toEqual([]);
+    expect(flatten(before, exchanged(before, "me", "ch3"), engine)).toEqual([]);
+  });
+
+  it("falls back to the R-group reading for both drawings when the live one cannot be perceived (today's refusal, never a pass)", () => {
+    const before = alkene();
+    const after = exchanged(before, "me", "ch3");
+    // What the R-group spelling reads: an E/Z that flips (the refusal this round fixes on the live reading).
+    const [was] = engine.perceiveDoubleBondStereoFromMolfile(stereoPerceptionMolfile(moleculeById(before, LABELLED)));
+    const [now] = engine.perceiveDoubleBondStereoFromMolfile(stereoPerceptionMolfile(moleculeById(after, LABELLED)));
+    expect([was!.descriptor, now!.descriptor].sort()).toEqual(["E", "Z"]);
+    expect(flatten(before, after, liveUnreadable())).toEqual([
+      `Cannot apply "Flatten Spin 3D" without changing the chemistry of molecule "${LABELLED}": ` +
+      `its double bond between atoms "c1" and "c2" would read ${now!.descriptor} instead of ${was!.descriptor}.`
+    ]);
+  });
+
+  it("refuses, naming the failure, when neither reading can be perceived", () => {
+    const before = alkene();
+    const failing: CommitStereoEngine = { ...engine,
+      perceiveStereoCentersFromMolfile: () => { throw new Error("unreadable"); },
+      perceiveDoubleBondStereoFromMolfile: () => { throw new Error("unreadable"); } };
+    expect(flatten(before, exchanged(before, "me", "ch3"), failing)).toEqual([
+      `Cannot apply "Flatten Spin 3D": the stereochemistry of molecule "${LABELLED}" cannot be checked because ` +
+      "the stereocentre perceiver failed on the drawing before the edit (unreadable)."]);
+  });
+
+  it("refuses an answer for an atom or a bond the written molecule does not have, in either spelling (never skipped)", () => {
+    const before = alkene();
+    const wrongCount: CommitStereoEngine = { ...engine,
+      perceiveStereoCentersFromMolfile: molfile => engine.perceiveStereoCentersFromMolfile(molfile).slice(1) };
+    expect(flatten(before, exchanged(before, "me", "ch3"), wrongCount)).toEqual([
+      `Cannot apply "Flatten Spin 3D": the stereochemistry of molecule "${LABELLED}" cannot be checked because ` +
+      "the stereocentre perceiver read 4 of the 5 atoms of the drawing before the edit."]);
+    const strayBond: CommitStereoEngine = { ...engine,
+      perceiveDoubleBondStereoFromMolfile: () => [{ from: 0, to: 99, descriptor: "E" }] };
+    expect(flatten(before, exchanged(before, "me", "ch3"), strayBond)).toEqual([
+      `Cannot apply "Flatten Spin 3D": the stereochemistry of molecule "${LABELLED}" cannot be checked because ` +
+      "the double-bond stereo perceiver named an atom the drawing before the edit does not have."]);
+  });
+
+  it("still refuses a real stereocentre of typed Et, Me, H and OH that would invert, mapping past the atoms Et adds", () => {
+    const before = butanol();
+    const live = liveStereoPerceptionMolfile(moleculeById(before, LABELLED));
+    // Et is written out after the drawn atoms: one more atom than was drawn, the drawn ones first.
+    expect(live.written.atoms.map(atom => atom.id).slice(0, 5)).toEqual(["c", "et", "me", "oh", "h"]);
+    expect(live.written.atoms).toHaveLength(6);
+    expect(live.groupOwnerByAtomId.get(live.written.atoms[5]!.id)).toBe("et");
+    const centres = engine.perceiveStereoCentersFromMolfile(live.molfile);
+    expect(centres).toHaveLength(6);
+    expect(centres[0]).toMatchObject({ isStereoCenter: true });
+    const was = centres[0]!.descriptor;
+    expect(["R", "S"]).toContain(was);
+    const inverted = exchanged(before, "me", "oh");
+    const now = engine.perceiveStereoCentersFromMolfile(liveStereoPerceptionMolfile(moleculeById(inverted, LABELLED)).molfile)[0]!.descriptor;
+    expect(now).toBe(was === "R" ? "S" : "R");
+    expect(flatten(before, inverted, engine)).toEqual([`Cannot apply "Flatten Spin 3D" without changing the chemistry of molecule ` +
+      `"${LABELLED}": its atom "c" would read as stereocentre ${now} instead of stereocentre ${was}.`]);
+    // A re-layout that keeps the hand (the OH bond stretched: not a similarity, so it is read back) is no change.
+    const stretched = withAtomChanges(before, LABELLED, atoms => atoms.map(atom => atom.id === "oh" ? { ...atom, x: 330, y: 317 } : atom));
+    expect(engine.perceiveStereoCentersFromMolfile(liveStereoPerceptionMolfile(moleculeById(stretched, LABELLED)).molfile)[0])
+      .toMatchObject({ isStereoCenter: true, descriptor: was });
+    expect(flatten(before, stretched, engine)).toEqual([]);
   });
 });

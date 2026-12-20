@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 
+from engine_model import ModelError, find_model
 from sidecar_reply import read_result
 
 from PIL import Image
@@ -38,7 +39,6 @@ from rdkit import Chem, RDLogger
 RDLogger.DisableLog("rdApp.*")
 
 PROTOCOL_VERSION = 2
-MODEL_FILENAME = "swin_base_char_aux_1m.pth"
 REQUEST_TIMEOUT_S = 300  # the app's own per-request timeout (process.rs REQUEST_TIMEOUT)
 EXPECTATIONS = ("majority", "exactLowOrFailed")
 DISPLAY_LONG_SIDE_PT = 700  # how large the simulated screenshots show the drawing, in screen points
@@ -118,11 +118,11 @@ def size_table(vote, expected, all_sizes):
 
 
 class Sidecar:
-    def __init__(self, engine, sidecar, log_path):
+    def __init__(self, engine, sidecar, model, log_path):
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         self.log = open(log_path, "w", encoding="utf-8")
         self.process = subprocess.Popen(
-            [sys.executable, "-I", sidecar, "--checkpoint", os.path.join(engine, MODEL_FILENAME)],
+            [sys.executable, "-I", sidecar, "--checkpoint", model],
             cwd=engine,
             env=env,
             stdin=subprocess.PIPE,
@@ -167,6 +167,14 @@ def main():
     parser.add_argument("--sidecar", required=True, help="path to molscribe_sidecar.py")
     parser.add_argument("--fixtures", required=True, help="directory holding expected.json")
     args = parser.parse_args()
+    # Absolute before anything uses them: the sidecar runs with the engine as its working directory
+    # and would resolve a relative checkpoint path against it again.
+    args.engine = os.path.abspath(args.engine)
+    args.sidecar = os.path.abspath(args.sidecar)
+    try:
+        model = find_model(args.engine)
+    except ModelError as error:
+        raise SystemExit("the engine's model cannot be used: {}".format(error))
 
     with open(os.path.join(args.fixtures, "expected.json"), encoding="utf-8") as handle:
         fixtures = json.load(handle)["fixtures"]
@@ -174,13 +182,14 @@ def main():
     failures = []
     with tempfile.TemporaryDirectory(prefix="chemdraft-ocsr-real-") as directory:
         log_path = os.path.join(directory, "sidecar.log")
-        sidecar = Sidecar(args.engine, args.sidecar, log_path)
+        sidecar = Sidecar(args.engine, args.sidecar, model, log_path)
         try:
             started = time.monotonic()
             ready = sidecar.read(REQUEST_TIMEOUT_S)
             if ready.get("type") != "ready" or ready.get("protocol") != PROTOCOL_VERSION:
                 raise SystemExit("unexpected first message from the sidecar: {}".format(ready))
             print("engine   {}".format(args.engine))
+            print("model    {} (verified size and SHA-256)".format(model))
             print("legend   Y expected structure · . another valid structure · x unparsable · - not run")
             print("sidecar  protocol {} · MolScribe {} · torch {} · model loaded in {:.1f} s".format(
                 ready["protocol"], ready["molscribeVersion"], ready["torchVersion"], time.monotonic() - started))

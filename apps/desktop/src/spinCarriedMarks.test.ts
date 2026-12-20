@@ -507,7 +507,11 @@ describe("3D clean-up carries a molecule's marks with its atoms", () => {
     const bentPlain = applyPatch(insertNativeMolfileMolecule(createPhase4Document("Bent"), { x: 300, y: 300 },
       depictSmiles2D(aspirin).molfile, "molfile-v2000"), {
       op: "updateObject", objectId: session.molecule.id, changes: {
-        atoms: session.molecule.atoms.map((atom, index) => ({ ...atom, formalCharge: 0, x: atom.x + (index % 3) * 7, y: atom.y - (index % 2) * 9 }))
+        // A truly neutral skeleton: the session's atoms carry the mark's share (`markCharge`), and a share
+        // with no mark behind it is undone by normalization (formalCharge 0 - -1 = +1), which would hand the
+        // press an O+ with its own charge and edit that charge instead of placing a mark.
+        atoms: session.molecule.atoms.map(({ markCharge: _markCharge, markRadicals: _markRadicals, ...atom }, index) =>
+          ({ ...atom, formalCharge: 0, x: atom.x + (index % 3) * 7, y: atom.y - (index % 2) * 9 }))
       }
     });
     const bent = normalizeCommittedDocument(applyChargeToolAtNativeAtom(normalizeCommittedDocument(bentPlain), spec,
