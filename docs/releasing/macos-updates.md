@@ -264,6 +264,7 @@ obtain the pinned JDK automatically unless `JAVA_HOME` explicitly supplies one.
    pnpm smoke:engine3d-real-structure
    pnpm smoke:engine3d-hold-steady
    pnpm smoke:engine3d-anneal-energy
+   pnpm smoke:engine3d-hard-pull
    pnpm check:engine3d-module
    ```
 

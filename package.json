@@ -22,6 +22,7 @@
     "smoke:engine3d-real-structure": "node --import tsx scripts/smoke-engine3d-real-structure.mjs",
     "smoke:engine3d-hold-steady": "node --import tsx scripts/smoke-engine3d-hold-steady.mjs",
     "smoke:engine3d-anneal-energy": "node --import tsx scripts/smoke-engine3d-anneal-energy.mjs",
+    "smoke:engine3d-hard-pull": "node --import tsx scripts/smoke-engine3d-hard-pull.mjs",
     "contract:engine3d": "node --import tsx scripts/engine3d-conformance.mjs",
     "smoke:windows-menu-churn": "node scripts/smoke-windows-menu-churn.mjs",
     "release:windows-manifest": "tsx tools/release/windows-update-manifest.ts",
