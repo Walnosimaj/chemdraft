@@ -23,9 +23,11 @@ The check:
    (Session.preauthorize_kwin_input cites the KWin source), and it logs the input path and
    whether that prompt (kwin_eis_prompter) appeared;
    then waits for the one-time "ChemDraft on Linux" notice that a fresh profile shows on Linux
-   (apps/desktop/src/linuxUntestedNotice.ts), fails if it never appears, and closes it with its
-   "OK" button over AT-SPI, as a user would. While it is open it is modal and hides the floating
-   toolbars, so nothing below runs, and no focus is reported, until it has closed;
+   (apps/desktop/src/linuxUntestedNotice.ts), found by its X window title on XWayland or over
+   AT-SPI (linux_notice.py), fails if it never appears, and closes it with the "OK" answer: its
+   "OK" button over AT-SPI when AT-SPI lists it, else Escape, else a window close request, all
+   of which answer "OK". While it is open it is modal and hides the floating toolbars, so
+   nothing below runs, and no focus is reported, until it has closed;
 2. pastes propane with Edit > Paste and records the document's chemistry with Edit > Select All,
    Edit > Copy As > SMILES and Edit > Copy (the native selection JSON);
 3. opens Drawn Structure Settings from View > Toolbars, whose number fields are enabled only
@@ -76,6 +78,10 @@ import sys
 import tempfile
 import time
 
+# The first-launch notice handling shared with x11-interaction.py, from this script's folder.
+import linux_notice
+from linux_notice import NOTICE_TITLE
+
 SOCKET = "chemdraft-field-smoke"
 TEXT = "UTF8_STRING"
 SELECTION = "application/x-chemdraft-selection+json"
@@ -90,14 +96,6 @@ FIELD_LABELS = ("Chain angle", "Target bond length", "Line width", "Bold width",
 LOGGED_STATES = ("enabled", "sensitive", "showing", "visible", "editable", "focusable", "focused")
 TYPED = "30"
 COMPOSITORS = ("weston", "kwin")
-# The one-time Linux notice (apps/desktop/src/linuxUntestedNotice.ts): a native GTK message box
-# that every fresh profile shows once, as this session's does.
-NOTICE_TITLE = "ChemDraft on Linux"  # LINUX_UNTESTED_NOTICE_TITLE
-NOTICE_OK = "OK"  # LINUX_UNTESTED_NOTICE_OK_LABEL, the cancel slot: only closes the box
-NOTICE_REPORT = "Report an issue\u2026"  # LINUX_UNTESTED_NOTICE_REPORT_LABEL; opens a browser
-# The box opens 2 s after the first document is restored, which follows WebKit's page load and
-# can trail the mapped document window by tens of seconds under software rendering.
-NOTICE_SECONDS = 45
 
 
 class SmokeFailure(Exception):
@@ -714,59 +712,19 @@ def click_document(session, Atspi, document):
 def dismiss_linux_notice(session, Atspi):
     """Wait for the first-launch notice, then close it with OK, as a user would.
 
-    The box is found two ways: its X window by title (Session.window, as the palettes are
-    found) and its buttons over AT-SPI (as the menus are). It is closed by AT-SPI's click
-    action on its "OK" button, like every menu command here: no keyboard focus is needed, which
-    Weston would not give, and "Report an issue…" (the default button, which would launch a
-    browser) is never touched.
+    linux_notice finds the box by its X window title on XWayland's DISPLAY and over AT-SPI,
+    either being enough, closes it with AT-SPI's click on "OK" (no keyboard focus needed, which
+    Weston would not give), else with Escape, else with a close request, and never touches
+    "Report an issue…" (the default button, which would launch a browser). On failure it
+    writes linux-notice-* diagnostics to this compositor's log folder.
     """
-    pid = session.main_pid
-
-    def shown():
-        window = session.window(NOTICE_TITLE)
-        boxes = [child for child in children(application(Atspi, pid))
-                 if child.get_name() == NOTICE_TITLE]
-        if not boxes:
-            raise SmokeFailure(f"no {NOTICE_TITLE!r} window in the accessibility tree")
-        buttons = {}
-        stack = list(boxes)
-        while stack:
-            node = stack.pop()
-            if node.get_role() == Atspi.Role.PUSH_BUTTON:
-                buttons.setdefault(node.get_name(), node)
-            stack.extend(children(node))
-        if NOTICE_OK not in buttons or NOTICE_REPORT not in buttons:
-            raise SmokeFailure(f"expected buttons {NOTICE_REPORT!r} and {NOTICE_OK!r}, "
-                               f"found {sorted(buttons)!r}")
-        return window, boxes[0].get_role_name(), buttons[NOTICE_OK]
-
-    window, role, ok = wait_for(
-        shown, f"The {NOTICE_TITLE!r} notice did not appear within {NOTICE_SECONDS} s of the "
-        "document window on this fresh profile; the first-launch Linux notice may have regressed",
-        seconds=NOTICE_SECONDS)
-    print(f"First-launch notice {NOTICE_TITLE!r} is up (X window {window}, AT-SPI {role}); "
-          f"choosing {NOTICE_OK!r}", flush=True)
-    # Act once. The box may close before the action's D-Bus reply arrives, so a timed-out reply
-    # is not a failure by itself; the box having closed is the check.
-    try:
-        if not Atspi.Action.do_action(ok, 0):
-            raise SmokeFailure(f"the notice's {NOTICE_OK!r} button refused its click action")
-    except RETRY as error:
-        if isinstance(error, SmokeFailure):
-            raise
-        print(f"The {NOTICE_OK!r} click action did not reply ({error}); checking that the box "
-              "closed", flush=True)
-
-    def gone():
+    def owns(pid):
         try:
-            session.window(NOTICE_TITLE)
-        except SmokeFailure:
-            session.alive()
-            return
-        raise SmokeFailure(f"the {NOTICE_TITLE!r} window is still visible")
+            return os.getsid(pid) == session.app.pid
+        except (ProcessLookupError, PermissionError):
+            return False
 
-    wait_for(gone, f"The {NOTICE_TITLE!r} notice did not close after {NOTICE_OK!r}", seconds=10)
-    print(f"First-launch notice closed with {NOTICE_OK!r}", flush=True)
+    linux_notice.dismiss_linux_notice(session.main_pid, session.logs, owns, session.alive, Atspi)
 
 
 def open_settings_toolbar(Atspi, pid):

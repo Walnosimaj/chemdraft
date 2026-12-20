@@ -365,7 +365,9 @@ runs:
           # Linux" notice. While it is open it is modal and hides the floating toolbars, so close
           # it with OK, as a user would, before the screenshot looks for the Main Toolbar and
           # before any menu or clipboard check. A missing notice fails: it means it regressed.
-          /usr/bin/python3 "$action_path/x11-interaction.py" --linux-notice "$main_pid" \
+          # linux_notice.py finds it by X window title or over AT-SPI; on failure it writes
+          # linux-notice-* files into $logs, which the calling workflow uploads.
+          /usr/bin/python3 "$action_path/x11-interaction.py" --linux-notice "$main_pid" "$logs" \
             || fail 'The first-launch Linux notice check failed. See the preceding check output'
           # Exclude the native menu bar: a blank WebKit surface has few colors. A rendered
           # document includes antialiased rulers, page edges and canvas controls.
