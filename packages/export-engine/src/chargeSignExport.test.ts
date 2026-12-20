@@ -15,6 +15,7 @@ import {
   type MoleculeObject
 } from "@chemdraft/chem-core";
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
+import { atomLabelBondMinimumDrawnLength } from "@chemdraft/layout-engine";
 import { describe, expect, it } from "vitest";
 import { exportedLabels, exportedLines, lineInkGap, pt, type ExportedLabel, type ExportedLine } from "./exportedLabelInk.testUtils";
 import { exportDocumentToSvg } from "./svg";
@@ -86,7 +87,6 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
   it.each([
     ["N+ with its bond on the left", documentOf([{ id: "n", element: "N", x: 200, y: 200, formalCharge: 1, hydrogenCount: 0 },
       { id: "c", element: "C", ...at({ x: 200, y: 200 }, 180), formalCharge: 0 }], [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }])],
-    ["nitrobenzene, the nitro group on the ring's right", nitrobenzene(0, 60, -60)],
     ["nitrobenzene, the nitro group on the ring's upper left", nitrobenzene(150, 210, 90)]
   ])("sets a + 0.93 pt below N's top and 1.24 pt after its ink: %s", (_name, document) => {
     const nitrogen = exported(document).labels.find((label) => label.label === "N+")!;
@@ -101,8 +101,7 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
   it.each([
     ["O- with its bond on the left", documentOf([{ id: "o", element: "O", x: 200, y: 200, formalCharge: -1, hydrogenCount: 0 },
       { id: "c", element: "C", ...at({ x: 200, y: 200 }, 180), formalCharge: 0 }], [{ id: "b", fromAtomId: "c", toAtomId: "o", order: "single" }])],
-    ["nitrobenzene, the nitro group on the ring's right", nitrobenzene(0, 60, -60)],
-    ["nitrobenzene, the nitro group on the ring's upper left", nitrobenzene(150, 210, 90)]
+    ["nitrobenzene, the nitro group on the ring's right", nitrobenzene(0, 60, -60)]
   ])("sets a - 1.76 pt below O's top and 0.69 pt after its ink: %s", (_name, document) => {
     const oxide = exported(document).labels.find((label) => label.label === "O-")!;
     const { drop, gap, raisedAfter } = signByLetter(oxide);
@@ -111,6 +110,32 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
     expect(drop).toBeLessThanOrEqual(1.76 + 0.1);
     expect(gap).toBeGreaterThanOrEqual(0.69 - 0.15);
     expect(gap).toBeLessThanOrEqual(0.69 + 0.15);
+  });
+
+  // Until #655 b r17 these signs stayed raised after their letters over their own atom's bond leaving up and to the
+  // right: the N+'s "+" between N and the O- above it right, and in the other orientation the O-'s "-" between O and
+  // the N+. Kept there, either bond would be drawn shorter than its floor (3 pt or 30% of the bond,
+  // `atomLabelBondMinimumDrawnLength`), so each sign moves to a place off both N-O bonds' corridors.
+  it.each([
+    ["N+", "the ring's right", nitrobenzene(0, 60, -60)],
+    ["O-", "the ring's upper left", nitrobenzene(150, 210, 90)]
+  ])("moves the %s sign off its rising N-O bond in nitrobenzene, the nitro group on %s", (label, _side, document) => {
+    const { labels, lines } = exported(document);
+    const charged = labels.find((candidate) => candidate.label === label)!;
+    const atoms = new Map(document.pages[0]!.objects.flatMap((object) => object.type === "molecule" ? object.atoms : []).map((atom) => [atom.id, atom]));
+    const sign = charged.runs.flatMap((run) => run.clip.filter((ink) => /[+\-]/.test(ink.character)));
+    expect(sign.length).toBe(1);
+    for (const bondId of ["no1", "no2"]) {
+      const drawn = lines.filter((line) => line.bondId === bondId);
+      const n = atoms.get("n")!;
+      const o = atoms.get(bondId === "no1" ? "o1" : "o2")!;
+      // The bond's corridor: its whole path from atom to atom, as wide as its lines are drawn across it.
+      const offsets = drawn.map((line) => ((line.x1 - n.x) * -(o.y - n.y) + (line.y1 - n.y) * (o.x - n.x)) / L);
+      const half = Math.max(...offsets.map(Math.abs)) + acs.bondStrokeWidthPx / 2;
+      const corridor: ExportedLine = { bondId, x1: n.x, y1: n.y, x2: o.x, y2: o.y, width: 2 * half };
+      expect(lineInkGap(corridor, sign[0]!), `${label} to ${bondId}'s corridor`).toBeGreaterThan(0);
+      for (const line of drawn) expect(lengthPt(line), bondId).toBeGreaterThanOrEqual(atomLabelBondMinimumDrawnLength(L) / pt - 0.005);
+    }
   });
 
   it("scales both with the label's font size", () => {
@@ -132,7 +157,7 @@ describe("a charge sign's place by its letter, in the exported SVG", () => {
 });
 
 describe("a sign over its own atom's bond leaving up and to the right, in the exported SVG", () => {
-  it.each([20, 30, 40, 50])("keeps an O-'s - raised after it toward a labelled N+ at %d degrees, the bond clearly drawn its margin from every glyph", (degrees) => {
+  it.each([20, 30, 40, 50])("an O-'s - toward a labelled N+ at %d degrees moves off the bond, which keeps its floor", (degrees) => {
     const o = { x: 200, y: 200 };
     const document = documentOf([
       { id: "o", element: "O", ...o, formalCharge: -1, hydrogenCount: 0 },
@@ -141,16 +166,27 @@ describe("a sign over its own atom's bond leaving up and to the right, in the ex
     const { labels, lines } = exported(document);
     const oxide = labels.find((label) => label.label === "O-")!;
     const nitrogen = labels.find((label) => label.label === "N+")!;
-    expect(signByLetter(oxide).raisedAfter).toBe(true);
     expect(signByLetter(nitrogen).raisedAfter).toBe(true);
     const bond = lines.filter((line) => line.bondId === "b");
     expect(bond).toHaveLength(1);
-    // Clearly drawn (#655 b r15): at least 1 pt, or two line widths where that is more (two 0.6 pt lines here), not
-    // the 0.15 pt hair a bond between two labels shrinks to at the least.
-    expect(lengthPt(bond[0]!), `${degrees} degrees`).toBeGreaterThanOrEqual(Math.max(2 * acs.bondStrokeWidthPx / pt, 1) - 0.005);
-    // The margin from both signs and both letters (a hair under it where the sampling falls).
+    // Clearly drawn: since #655 b r17 at least the floor every label bond keeps (3 pt or 30% of the bond, 4.32 pt
+    // here; r15 asked 1.2 pt), the "-" moving off the bond where staying would leave less. The ink of O and N alone
+    // leaves this bond little more than its floor, so from 40 degrees the margins give way a little.
+    const floorPt = atomLabelBondMinimumDrawnLength(L) / pt;
+    expect(lengthPt(bond[0]!), `${degrees} degrees`).toBeGreaterThanOrEqual(floorPt - 0.005);
+    // Off the bond's whole path from atom to atom: risen clear of it after the O at 20 degrees, lowered after it at
+    // 30, moved out from it at 40 and 50 (r16 kept it in place over the bond at 30 to 50 degrees).
+    const n = at(o, degrees);
+    const corridor: ExportedLine = { bondId: "b", x1: o.x, y1: o.y, x2: n.x, y2: n.y, width: acs.bondStrokeWidthPx };
+    const minus = oxide.runs.flatMap((run) => run.clip.filter((ink) => ink.character === "-"));
+    expect(minus).toHaveLength(1);
+    expect(lineInkGap(corridor, minus[0]!) / pt, `${degrees} degrees: the "-" to the bond's path`).toBeGreaterThan(1);
+    // The margin from both signs and both letters (a hair under it where the sampling falls), or, where the floor
+    // takes it, at least half a line width.
     for (const [label, character] of [[oxide, "O"], [oxide, "-"], [nitrogen, "N"], [nitrogen, "+"]] as const) {
-      expect(lineGap(bond, label, character), `${degrees} degrees, ${character}`).toBeGreaterThanOrEqual(marginPt - 0.005);
+      const gap = lineGap(bond, label, character);
+      expect(gap, `${degrees} degrees, ${character}`).toBeGreaterThanOrEqual(acs.bondStrokeWidthPx / 2 / pt - 0.005);
+      if (gap < marginPt - 0.005) expect(lengthPt(bond[0]!), `${degrees} degrees, ${character}`).toBeLessThanOrEqual(floorPt + 0.005);
     }
   });
 

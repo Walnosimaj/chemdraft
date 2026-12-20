@@ -1,8 +1,9 @@
 // Bonds end a margin short of a label's drawn ink (GitHub #655), not at its box, and no label draws an
 // outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, and a 1.6 pt = 2.133-unit
 // margin that the preset also stores as its molecule-wide bond clearance) a bond keeps the 1.6 pt margin
-// from each glyph's own ink (its ink box, corners rounded to its outline: `atomLabelRunClipShapes`); a bond
-// between two labels keeps both margins and its line shrinks, down to a 0.2-unit hair, never removed.
+// from each glyph's own ink (its ink box, corners rounded to its outline: `atomLabelRunClipShapes`); a bond at a
+// label keeps 3 pt or 30% of itself drawn (r17), its margins giving way first down to half a line width, and only
+// where the ink itself crowds it does its line shrink further, down to a 0.2-unit hair, never removed.
 
 import {
   Acs1996StylePreset,
@@ -22,6 +23,7 @@ import {
   atomLabelBondDirections,
   atomLabelBondGapPx,
   atomLabelBondMarginPx,
+  atomLabelBondMinimumDrawnLength,
   atomLabelBondMinimumVisibleLength,
   atomLabelInkBoxes,
   atomLabelLayout,
@@ -100,7 +102,7 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
   const atom = (id: string, element: string, x: number, y: number, formalCharge = 0): MoleculeAtom =>
     ({ id, element, x, y, formalCharge });
 
-  it.each([0, 30, 90, 150])("a bond between two N labels at %d degrees keeps both margins from each glyph and stays drawn", (degrees) => {
+  it.each([0, 30, 90, 150])("a bond between two N labels at %d degrees keeps its floor, and each glyph at least half a line width", (degrees) => {
     const radians = (degrees * Math.PI) / 180;
     const object = molecule([
       atom("n1", "N", 200, 200),
@@ -112,14 +114,18 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(plans.map((plan) => plan.label)).toEqual(["N", "N"]);
     const [line] = bondLines(rendered(object), "b");
     const [start, end] = ends(line!);
-    // Before #655 b's final round the line kept max(2 strokes, 15%) of itself and pushed its ends into the margins;
-    // now both margins hold and only the line shrinks (here it still has room).
-    expect(lineLength(line!)).toBeGreaterThan(atomLabelBondMinimumVisibleLength(bondLength));
+    // Since #655 b r17 the line keeps its floor (3 pt or 30% of the bond: 5.76 units here), the margins giving way
+    // first, each down to half a line width; where it has room (level, at 0 degrees) both margins stay whole.
+    const floor = atomLabelBondMinimumDrawnLength(bondLength);
+    expect(floor).toBeCloseTo(0.3 * bondLength, 9);
+    expect(lineLength(line!)).toBeGreaterThanOrEqual(floor - 1e-3);
     for (const plan of plans) {
-      expect(endGlyphGap(line!, plan)).toBeGreaterThanOrEqual(margin - 1e-3);
+      const gap = endGlyphGap(line!, plan);
+      expect(gap).toBeGreaterThanOrEqual(acs.bondStrokeWidthPx / 2 - 1e-3);
+      if (lineLength(line!) > floor + 1e-3) expect(gap).toBeGreaterThanOrEqual(margin - 1e-3);
       for (const box of pageInk(plan)) expect(segmentBoxDistance(start, end, box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
     }
-    expect(atomLabelBondMinimumVisibleLength(bondLength)).toBe(0.2);
+    if (degrees === 0) expect(lineLength(line!)).toBeGreaterThan(floor + 1e-3);
   });
 
   it("ends a C-N bond the 1.6 pt margin past the N's ink, not at its label box", () => {
@@ -198,17 +204,20 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
   });
 
   it("lets the margins give way before the ink on a crowded bond, and never lets a bond vanish", () => {
-    // Two "O-" labels on a bond of 13 units: ink and margins do not fit with the floor.
+    // Two "O-" labels on a bond of 13 units: their ink leaves less than the 4-unit floor and two least gaps (half a
+    // line width each), so both ends keep the least gap and the line draws what is left (r17; a 0.2-unit hair before).
     const short = 13;
     const object = molecule([atom("a", "O", 200, 200, -1), atom("b", "O", 200 + short, 200, -1)],
       [{ id: "b", fromAtomId: "a", toAtomId: "b", order: "single" }]);
     const plans = planMoleculeAtomLabels(object);
     const [line] = bondLines(rendered(object), "b");
     const [start, end] = ends(line!);
-    expect(lineLength(line!)).toBeCloseTo(atomLabelBondMinimumVisibleLength(short), 6);
-    for (const plan of plans) {
-      for (const box of pageInk(plan)) expect(segmentBoxDistance(start, end, box)).toBeGreaterThan(0);
-    }
+    expect(lineLength(line!)).toBeLessThan(atomLabelBondMinimumDrawnLength(short));
+    expect(lineLength(line!)).toBeGreaterThan(10 * atomLabelBondMinimumVisibleLength(short));
+    // Measured from each glyph's own ink (`labelInkShapesOnPage`): the run's coarser ink box (`atomLabelInkBoxes`)
+    // stands 0.5 units past the O's outline here, nearer than the least gap.
+    for (const plan of plans) expect(endGlyphGap(line!, plan)).toBeCloseTo(acs.bondStrokeWidthPx / 2, 3);
+    expect(Math.hypot(end.x - start.x, end.y - start.y)).toBeCloseTo(lineLength(line!), 9);
     // Shorter than the two glyphs' own ink: the bond still keeps its floor.
     const tiny = molecule([atom("a", "N", 200, 200), atom("b", "N", 206, 200)],
       [{ id: "b", fromAtomId: "a", toAtomId: "b", order: "single" }]);

@@ -278,11 +278,13 @@ describe("seeded sketch hash/dash ink", () => {
   });
 
   it("matches render digests with original default Sketch ink and preserves seeded stroke geometry", () => {
-    // #655 b changed these three digests: the N and O labels' bonds end a margin from each glyph's own ink.
-    expect(digest(render(sketchRegressionMolecule(false)))).toBe("434658f2bd8d4acd65a4ac3d613173dc42869fe63d3ead2d3d52af8eed9b53f6");
+    // #655 b changed these three digests: the N and O labels' bonds end a margin from each glyph's own ink. In
+    // r17 the first changed again, only in its unlabelled carbons' joins (a miter or bevel polygon, not a disc).
+    expect(digest(render(sketchRegressionMolecule(false)))).toBe("2392c959560a8bcd5000f64bdd4b682466d961931062b382618c4216998fab59");
     const noTicks = sketchRegressionMolecule(true); noTicks.bonds = noTicks.bonds.slice(2);
-    // With no per-bond recolouring, retain the original #111111 Sketch render byte for byte.
-    expect(digest(render(noTicks))).toBe("c0b1cb677fe587b1e3d1089e7caafb736bd2b9bd1ab39266ced4466f693acd65");
+    // With no per-bond recolouring, retain the original #111111 Sketch render byte for byte (in r17 its carbon joins
+    // alone changed, from discs to miter or bevel polygons).
+    expect(digest(render(noTicks))).toBe("0ecb89f835cb5198bcf4c41f0164219a592310579371bb83541cbe68b36b11ea");
     // Ordinary/wedge/double/triple/ring strokes AFTER hashes/dashes retain their random stream.
     const mixed = marks(sketchRegressionMolecule(true)).flatMap((f) => String(f.attrs.d).split("M")
       .filter((p) => p.trim() && Number(p.trim().split(/\s+/)[1]) >= 100).map((p) => "M" + p));

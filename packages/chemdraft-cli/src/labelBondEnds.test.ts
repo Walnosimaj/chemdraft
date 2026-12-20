@@ -6,6 +6,8 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { Acs1996StylePreset, nativeDrawingStyleFromObjectStyle, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
 import {
   atomLabelBondMarginPx,
+  atomLabelBondMinimumDrawnLength,
+  atomLabelBondMinimumGapPx,
   atomLabelBondMinimumVisibleLength,
   atomLabelRunClipShapes,
   planMoleculeAtomLabels,
@@ -122,7 +124,7 @@ describe("CLI bonds to labels at the default style", () => {
     }
   }, 20_000);
 
-  it("at ACS 1996 leaves no bond to a label shorter than the glyph boxes left it, and every end a margin clear", async () => {
+  it("at ACS 1996 keeps every bond to a label at its floor or longer, and every end a margin clear unless the floor took it", async () => {
     const built = await buildSmilesDocument("CS(=O)(=O)Nc1ccccc1");
     const scale = Acs1996StylePreset.drawing.bondLengthPx / 28;
     const molecule: MoleculeObject = {
@@ -154,11 +156,16 @@ describe("CLI bonds to labels at the default style", () => {
     // terminal does). Since r13 the corners are rounded to Liberation Sans Regular's outline (the boxes still hold
     // the Core14 AFM boxes): S=O 5.26, S-N 3.98, N-C 8.45, and C-S 11.84 (0.22 shorter: Liberation's S fills its
     // lower left corner more than Arial's and Helvetica's did, so that corner rounds by 0.196 em, not 0.248).
+    // Since #655 b r17 every bond at a label keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 30% of the
+    // bond, 5.76 of 19.2), the margins giving way first: the S-N, 3.98 with both margins whole, is drawn at the
+    // floor; the S=O lines (5.26) too. The C-S and N-C, long enough, are unchanged.
     expect(molecule.style.atomLabelBondClearancePx).toBe(Acs1996StylePreset.drawing.bondMarginWidthPx);
+    const floor = atomLabelBondMinimumDrawnLength(Acs1996StylePreset.drawing.bondLengthPx);
+    expect(floor).toBeCloseTo(5.76, 9);
     const sulfonyl = shortest["S-O"] ?? shortest["O-S"]!;
     const sulfurNitrogen = shortest["S-N"] ?? shortest["N-S"]!;
-    expect(sulfonyl).toBeGreaterThanOrEqual(5.25);
-    expect(sulfurNitrogen).toBeGreaterThanOrEqual(3.98);
+    expect(sulfonyl).toBeCloseTo(floor, 2);
+    expect(sulfurNitrogen).toBeCloseTo(floor, 2);
     expect(sulfurNitrogen).toBeGreaterThan(atomLabelBondMinimumVisibleLength(Acs1996StylePreset.drawing.bondLengthPx));
     expect(shortest["C-S"] ?? shortest["S-C"]!).toBeGreaterThanOrEqual(11.83);
     expect(shortest["N-C"] ?? shortest["C-N"]!).toBeGreaterThanOrEqual(8.45);
@@ -195,7 +202,9 @@ describe("CLI bonds to labels at the default style", () => {
               const box = { ...shape.box, x: plan.anchor.x + shape.box.x, y: plan.anchor.y + shape.box.y };
               const distance = shape.radii ? roundedBoxDistance(edge, box, shape.radii)
                 : shape.round ? ellipseDistance(edge, box) : boxDistance(edge, box);
-              expect(distance, `${plan.label} ${bond.id}`).toBeGreaterThanOrEqual(margin - 2e-3);
+              // The margin, or where the bond's floor took some of it, at least half a line width.
+              expect(distance, `${plan.label} ${bond.id}`).toBeGreaterThanOrEqual(
+                length <= floor + 2e-3 ? atomLabelBondMinimumGapPx(drawingStyle) - 2e-3 : margin - 2e-3);
             }
             checked += 1;
           }

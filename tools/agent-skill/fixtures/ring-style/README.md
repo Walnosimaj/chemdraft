@@ -31,6 +31,13 @@ SVGs; at most 0.23 units in the cholesterol and morphine ones). No hash count ch
 They were regenerated the same way on 2026-12-19 (#655 b round 14), when that table was read from
 Liberation Sans Regular 2.1.5: a few glyph corners round by 0.001 to 0.002 em more or less, so only
 two wedge points in `cholesterol-picture.svg` moved, each by under 0.01 units. Nothing else changed.
+They were regenerated the same way on 2026-12-20 (#655 b round 17). Every unlabelled carbon's join, a
+disc of 1.16 units that stood 0.16 past the lines' outer edges, is now a polygon that meets the lines'
+outer edges at their miter (or a bevel under 30 degrees) and adds no ink past them: in all six SVGs each
+`circle` join became a `polygon`. Strychnine's picture bounds follow its ink (0.16 units lower at the top,
+0.08 wider at the right, where the miter of a five-membered ring corner reaches 1.24 units from its atom). One bond end moved: in both
+morphine SVGs `b20`, a short bond to a label, keeps the new 3 pt floor every bond at a label keeps,
+growing from 3.24 to 4.00 units. Nothing else changed.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

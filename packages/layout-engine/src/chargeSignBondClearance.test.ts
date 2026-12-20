@@ -8,6 +8,7 @@
 import {
   Acs1996StylePreset,
   DefaultNativeDrawingStyle,
+  nativeDrawingStyleFromObjectStyle,
   stylePresetToObjectStyle,
   type MoleculeAtom,
   type MoleculeBond,
@@ -16,6 +17,8 @@ import {
 import { describe, expect, it } from "vitest";
 import {
   atomLabelBondGapPx,
+  atomLabelBondMinimumDrawnLength,
+  atomLabelBondMinimumGapPx,
   atomLabelBondMinimumVisibleLength,
   atomLabelLayout,
   planMoleculeAtomLabels,
@@ -190,36 +193,39 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     ["the flat nitrobenzene (c-ideal-flat)", flatNitrobenzene],
     ["the silver sulfonate (d-sulfonate)", silverSulfonate],
     ["default-style nitrobenzene", defaultNitrobenzene]
-  ])("ends no bond inside a label's ink in %s, unless its letters leave the bond less room than it keeps", (_name, build) => {
+  ])("ends no bond inside a label's ink in %s, its margins giving way only to keep the bond's floor", (_name, build) => {
     const object = build();
     const strokes = plannedBondStrokes(object);
-    const style = planMoleculeAtomLabels(object)[0]!.drawingStyle;
     const atomById = new Map(object.atoms.map((atom) => [atom.id, atom]));
     for (const { bondId, atomId, gap } of bondEndLabelInkGaps(object)) {
       const bond = object.bonds.find((candidate) => candidate.id === bondId)!;
       const from = atomById.get(bond.fromAtomId)!;
       const to = atomById.get(bond.toAtomId)!;
-      const minimum = atomLabelBondMinimumVisibleLength(Math.hypot(to.x - from.x, to.y - from.y));
+      const floor = atomLabelBondMinimumDrawnLength(Math.hypot(to.x - from.x, to.y - from.y));
+      const leastGap = atomLabelBondMinimumGapPx(nativeDrawingStyleFromObjectStyle(object.style));
       const lines = strokes.filter((stroke) => stroke.bondId === bondId);
       const shortest = Math.min(...lines.map((line) => Math.hypot(line.x2 - line.x1, line.y2 - line.y1)));
-      if (shortest > minimum + 1e-6) {
-        // Room to spare: each end keeps the label's bond gap from its ink, sign included (a hair under it where
-        // the ink is an oval, sampled at 1440 points).
-        expect(gap, `${bondId} end at ${atomId}`).toBeGreaterThanOrEqual(labelBondGap(object, atomId) - 0.01);
-      } else if (gap <= 0) {
-        // A bond between two labels keeps its least visible length (`atomLabelBondMinimumVisibleLength`), so
-        // its gaps give way. An end reaches inside a label's ink only where the two labels' letters leave the
-        // line less room between them than that: then the minimum-visible rule forces it.
-        for (const line of lines) {
-          expect(bondLineRoomBetweenLabels(object, line), `${bondId} end at ${atomId}, ${gap.toFixed(3)} px inside`).toBeLessThan(minimum);
-        }
-      } else {
+      if (gap >= labelBondGap(object, atomId) - 0.01) {
+        // Room to spare: the end keeps the label's bond gap from its ink, sign included (a hair under it where the
+        // ink is an oval, sampled at 1440 points).
+        continue;
+      }
+      // Since #655 b r17 a margin gives way only to keep the bond's floor (`atomLabelBondMinimumDrawnLength`), and
+      // never past half a line width (`atomLabelBondMinimumGapPx`) from the ink: the line is then no longer than
+      // its floor.
+      expect(shortest, `${bondId} at ${atomId}: a margin given way`).toBeLessThanOrEqual(floor + 1e-3);
+      if (gap < leastGap - 0.01) {
+        // Nearer than that only where the two labels' ink leaves the line less room than its floor and both least
+        // gaps; never inside the ink.
         expect(gap, `${bondId} end at ${atomId}`).toBeGreaterThan(0);
+        for (const line of lines) {
+          expect(bondLineRoomBetweenLabels(object, line), `${bondId} end at ${atomId}`).toBeLessThan(floor + 2 * leastGap);
+        }
       }
     }
   });
 
-  it("no longer drives the rotated nitro group's N-O(-) bond into its O: the line shrinks between the two margins", () => {
+  it("no longer drives the rotated nitro group's N-O(-) bond into its O: the line keeps the least gap at both ends", () => {
     const object = rotatedNitrobenzene();
     const ends = bondEndLabelInkGaps(object).filter((end) => end.bondId === "bond_9");
     // Before, the N+ sign on the bond clipped its N end back past the sign (11.8 px from N), and the least
@@ -227,19 +233,22 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     const oxygenEnd = ends.find((end) => end.atomId === "ox")!;
     const nitrogenEnd = ends.find((end) => end.atomId === "n")!;
     // The file's geometry (each label drawn at its text position) leaves the line 4.28 px between the N's and the
-    // O's ink, less than the two 3 px gaps. Since #655 b a bond between two labels keeps no 4 px (two strokes or
-    // 15%) of itself, only a hair (`atomLabelBondMinimumVisibleLength`, 0.2 px): the gaps give way just enough for
-    // that hair, equally, and neither end reaches a letter.
+    // O's ink, less than the two 3 px gaps. Through #655 b r16 the gaps gave way just enough for a 0.2 px hair. Since
+    // r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: 30% of its 17 px, 5.1 px) where it can; here
+    // the ink alone leaves less than that, so both ends keep only the least gap, half a line width
+    // (`atomLabelBondMinimumGapPx`), and the line draws what is left. Neither end reaches a letter.
     const [line] = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "bond_9");
     const room = bondLineRoomBetweenLabels(object, line!);
-    const style = planMoleculeAtomLabels(object)[0]!.drawingStyle;
-    const minimum = atomLabelBondMinimumVisibleLength(17);
-    expect(minimum).toBe(0.2);
-    expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + minimum);
-    expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(minimum, 6);
+    const floor = atomLabelBondMinimumDrawnLength(17);
+    const leastGap = atomLabelBondMinimumGapPx(nativeDrawingStyleFromObjectStyle(object.style));
+    expect(floor).toBeCloseTo(5.1, 9);
+    expect(room).toBeLessThan(floor + 2 * leastGap);
+    expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + floor);
+    expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(room - 2 * leastGap, 1);
+    expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeGreaterThan(10 * atomLabelBondMinimumVisibleLength(17));
     for (const end of [oxygenEnd, nitrogenEnd]) {
       expect(end.gap).toBeGreaterThan(0);
-      expect(end.gap).toBeGreaterThanOrEqual((room - minimum) / 2 - 0.05);
+      expect(end.gap).toBeGreaterThanOrEqual(leastGap - 0.05);
     }
   });
 });

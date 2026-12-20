@@ -545,7 +545,17 @@ At every angle no bond runs under a letter or a charge sign, every sign keeps a 
 bond line and never sits on a bond, and a sign whose usual upper-right place is taken moves to another
 corner (moved a little where that clears it). Click each moved sign: it selects its atom,
 and its old place selects nothing. Spin it in Spin 3D and release: the signs stay where the overlay
-showed them. Export SVG, PNG and PDF and compare each with the canvas.
+showed them. Export SVG, PNG and PDF and compare each with the canvas. At every angle both lines of the
+N=O and the N-O- line stay clearly drawn (at least 3 pt or 30% of the bond), never a dash or a dot, and
+the N's "+" never sits between the N and either O. Repeat with a sulfonate, methyl azide (N=N+=N-) and
+Ca2+ bonded to a carbon at 0, 30 and 60 degrees.
+
+Ring corners and chain bends (macOS and Windows): draw benzene, cyclopentane and a zigzag chain in the
+default style and in ACS 1996, export PNG at the largest scale and SVG, and zoom the canvas to its
+maximum. Every corner of an unlabelled carbon is a clean point (or a short flat bevel at very sharp
+bends) where the lines' outer edges meet: no round knob past the edges, no notch, no light seam between
+the lines. Wedge and hashed bonds, ring double bonds' inner lines and bonds ending at labels keep their
+ends.
 
 Document window placement (macOS and Windows): move/resize, quit, and relaunch; the window must
 reopen where it was left, without flashing at the OS cascade position. With no saved frame it

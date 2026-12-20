@@ -3925,11 +3925,19 @@ describe("layout-engine page SVG planner", () => {
 
     expect(junctions.map((fragment) => fragment.attrs["data-atom-id"]))
       .toEqual(["atom_internal_left", "atom_internal_right"]);
-    expect(junctions.every((fragment) =>
-      fragment.tag === "circle" &&
-      fragment.attrs.fill === "#000000" &&
-      Number(fragment.attrs.r) > 1
-    )).toBe(true);
+    // Since #655 b r17 each is the lines' clean join, a polygon reaching the miter of their outer edges (2 units wide
+    // here, so 1 / sin 60 degrees from the atom), where it was a disc standing past those edges.
+    const atoms = new Map([["atom_internal_left", { x: 122, y: 148 }], ["atom_internal_right", { x: 144, y: 160 }]]);
+    for (const fragment of junctions) {
+      expect(fragment.tag).toBe("polygon");
+      expect(fragment.attrs.fill).toBe("#000000");
+      const atom = atoms.get(String(fragment.attrs["data-atom-id"]))!;
+      const reach = Math.max(...String(fragment.attrs.points).split(/\s+/).map((point) => {
+        const [x, y] = point.split(",").map(Number);
+        return Math.hypot(x! - atom.x, y! - atom.y);
+      }));
+      expect(reach).toBeGreaterThan(1 / Math.sin(Math.PI / 3) - 0.1);
+    }
   });
 
   it("draws an automatic aldehyde with both centered lines joined to the backbone", () => {

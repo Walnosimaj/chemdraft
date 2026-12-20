@@ -1377,6 +1377,12 @@ interface NativeCarbonJunctionPlan {
   atomId: string;
   x: number;
   y: number;
+  /** The clean join (`carbonJunctionJoinPolygon`): where every bond meeting here is a plain stroked line ending at
+   * the atom, the convex polygon that fills the notch between their butt ends out to the miter (or bevel) of their
+   * outer edges and covers the seam between them, with no ink past their joined outline. */
+  points?: readonly LayoutPoint[];
+  /** Otherwise (a wedge, wavy or bold bond, or a line moved off the atom by a centred double's join) the disc that
+   * covers the seam, as before. */
   radius: number;
   fill: string;
 }
@@ -3367,6 +3373,7 @@ function nativeCarbonJunctionPlans(
       return { x: x!, y: y! };
     }))] as const];
   }));
+  const segmentsByBondId = new Map(bondSegmentGroups.map(group => [group.bond.id, group]));
   return object.atoms.flatMap((atom) => {
     if (
       nativeElementFromAtomLabel(atom.element) !== "C" ||
@@ -3403,11 +3410,13 @@ function nativeCarbonJunctionPlans(
     });
     const topmost = incidentStyles[incidentStyles.length - 1]!;
     const maximumStrokeWidth = Math.max(...incidentStyles.map(({ strokeWidth }) => strokeWidth));
+    const points = carbonJunctionJoinPolygon(atom, continuousBonds, segmentsByBondId);
 
     return [{
       atomId: atom.id,
       x: atom.x,
       y: atom.y,
+      ...(points ? { points } : {}),
       // SVG paints every bond as an independent flat-ended stroke. A small overlap at the
       // unlabeled carbon center removes the antialiasing slit without changing any exposed bond
       // terminal. The extra fraction of a pixel keeps the overlap solid at high canvas zoom.
@@ -3420,6 +3429,106 @@ function nativeCarbonJunctionPlans(
   });
 }
 
+/**
+ * The clean join at an unlabelled carbon where two or more bonds meet as plain stroked lines (#655 b r17). Each bond
+ * is a butt-ended line, so on the outer side of a bend their square ends leave a notch, and where they meet a seam.
+ * This polygon fills both and adds no ink past the joined outline: the convex hull of each line's corners at the atom
+ * and a little way along it (half its width, never past its far end, and on a side facing a neighbour less than a half
+ * turn away no farther than their facing edges cross), and, across each gap between neighbouring lines
+ * wider than a half turn, the miter point where their outer edges meet, where the lines meet at 30 degrees or more;
+ * nearer than that the corners alone close it with a bevel. Every point lies on or inside the lines' outline joined
+ * that way, so their hull does too. A disc of more than half a line's width, drawn here before, stood past the outer
+ * edges as a small round knob at every ring corner and chain bend at thick line widths.
+ *
+ * Undefined, for the disc, where any bond meeting here is not a plain line ending at the atom: a wedge, hashed, wavy or
+ * bold bond, or a line moved off the atom by a centred double bond's join.
+ */
+function carbonJunctionJoinPolygon(
+  atom: LayoutPoint,
+  bonds: readonly CoreMoleculeBond[],
+  groups: ReadonlyMap<string, PageMoleculeBondSegmentGroup>
+): LayoutPoint[] | undefined {
+  const arms: { unit: LayoutPoint; half: number; reach: number; angle: number }[] = [];
+  for (const bond of bonds) {
+    const style = nativeBondDisplayStyle(bond);
+    if (bond.order !== "unknown" && (style === "bold" || style === "wedge" || style === "wavy" || style === "hashed")) return undefined;
+    if (bond.stereo === "either") return undefined;
+    const group = groups.get(bond.id);
+    if (!group) return undefined;
+    let found = false;
+    for (const segment of group.segments) {
+      const atStart = Math.hypot(segment.x1 - atom.x, segment.y1 - atom.y) <= 1e-6;
+      const atEnd = Math.hypot(segment.x2 - atom.x, segment.y2 - atom.y) <= 1e-6;
+      if (atStart === atEnd) continue;
+      const far = atStart ? { x: segment.x2, y: segment.y2 } : { x: segment.x1, y: segment.y1 };
+      const length = Math.hypot(far.x - atom.x, far.y - atom.y);
+      if (!(length > 0)) continue;
+      const unit = { x: (far.x - atom.x) / length, y: (far.y - atom.y) / length };
+      const half = nativeBondSegmentStrokeWidth(segment, group.drawingStyle) / 2;
+      arms.push({ unit, half, reach: Math.min(half, length), angle: Math.atan2(unit.y, unit.x) });
+      found = true;
+    }
+    if (!found) return undefined;
+  }
+  if (arms.length < 2) return undefined;
+  arms.sort((left, right) => left.angle - right.angle);
+  const gapTo = (from: number, to: number) => {
+    const gap = to - from;
+    return gap <= 0 ? gap + 2 * Math.PI : gap;
+  };
+  const points: LayoutPoint[] = [];
+  arms.forEach(({ unit, half, reach, angle }, index) => {
+    const normal = { x: -unit.y, y: unit.x };
+    // Each side of the line faces its neighbour that way round. Facing one less than a half turn away, its edge runs
+    // inside that neighbour's ink only as far as the two facing edges cross, (h' + h cos a) / sin a along it: a corner
+    // taken past that would close the hull across the empty gap between them. Facing more, its edge is the outline.
+    const next = arms[(index + 1) % arms.length]!;
+    const previous = arms[(index + arms.length - 1) % arms.length]!;
+    for (const [side, neighbour, gap] of [[1, next, gapTo(angle, next.angle)], [-1, previous, gapTo(previous.angle, angle)]] as const) {
+      const along = gap < Math.PI - 1e-9
+        ? Math.max(0, Math.min(reach, (neighbour.half + half * Math.cos(gap)) / Math.sin(gap)))
+        : reach;
+      for (const distance of [0, along]) {
+        points.push({ x: atom.x + unit.x * distance + normal.x * half * side, y: atom.y + unit.y * distance + normal.y * half * side });
+      }
+    }
+  });
+  const minimumMiterAngle = (30 * Math.PI) / 180;
+  arms.forEach((first, index) => {
+    const second = arms[(index + 1) % arms.length]!;
+    let gap = second.angle - first.angle;
+    if (gap <= 0) gap += 2 * Math.PI;
+    if (gap <= Math.PI + 1e-9 || 2 * Math.PI - gap < minimumMiterAngle) return;
+    // Across the gap: the first line's edge on its turning side and the second's on the other.
+    const firstEdge = { x: atom.x - first.unit.y * first.half, y: atom.y + first.unit.x * first.half };
+    const secondEdge = { x: atom.x + second.unit.y * second.half, y: atom.y - second.unit.x * second.half };
+    const miter = infiniteLineIntersection(
+      firstEdge, { x: firstEdge.x + first.unit.x, y: firstEdge.y + first.unit.y },
+      secondEdge, { x: secondEdge.x + second.unit.x, y: secondEdge.y + second.unit.y }
+    );
+    if (miter) points.push(miter);
+  });
+  return convexHullPoints(points);
+}
+
+/** The convex hull of a set of points, counter-clockwise in the plane's own angle (Andrew's monotone chain). */
+function convexHullPoints(points: readonly LayoutPoint[]): LayoutPoint[] {
+  const sorted = [...points].sort((left, right) => left.x - right.x || left.y - right.y);
+  const turn = (o: LayoutPoint, a: LayoutPoint, b: LayoutPoint) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: LayoutPoint[] = [];
+  for (const point of sorted) {
+    while (lower.length >= 2 && turn(lower[lower.length - 2]!, lower[lower.length - 1]!, point) <= 1e-12) lower.pop();
+    lower.push(point);
+  }
+  const upper: LayoutPoint[] = [];
+  for (let index = sorted.length - 1; index >= 0; index--) {
+    const point = sorted[index]!;
+    while (upper.length >= 2 && turn(upper[upper.length - 2]!, upper[upper.length - 1]!, point) <= 1e-12) upper.pop();
+    upper.push(point);
+  }
+  return [...lower.slice(0, -1), ...upper.slice(0, -1)];
+}
+
 function nativeCarbonJunctionFragments(
   objectId: string,
   plans: readonly NativeCarbonJunctionPlan[],
@@ -3428,16 +3537,16 @@ function nativeCarbonJunctionFragments(
 ): PageSvgElementFragment[] {
   return plans.map((plan) =>
     elementFragment(
-      "circle",
+      plan.points ? "polygon" : "circle",
       `${effectSource ? "molecule-effect-source-" : ""}carbon-junction-${objectId}-${plan.atomId}`,
       {
         class: effectSource
           ? "native-carbon-junction-effect-source"
           : "native-carbon-junction",
         "data-atom-id": plan.atomId,
-        cx: plan.x,
-        cy: plan.y,
-        r: formatNumber(plan.radius),
+        ...(plan.points
+          ? { points: plan.points.map((point) => `${formatNumber(point.x)},${formatNumber(point.y)}`).join(" ") }
+          : { cx: plan.x, cy: plan.y, r: formatNumber(plan.radius) }),
         fill: effectSource ? "#000000" : plan.fill,
         "fill-opacity": moleculeStrokeOpacity === 1 ? undefined : moleculeStrokeOpacity,
         stroke: "none",
@@ -7014,8 +7123,9 @@ export function bondLineSegments(
   }
 
   const unit = { x: dx / length, y: dy / length };
+  const labelled = !!fromLabel || !!toLabel;
   const lines = (clearance: { from: number; to: number }) =>
-    bondLinesAtClearance(fromAtom, toAtom, object, bond, drawingStyle, ringInteriorSide, length, unit, clearance);
+    bondLinesAtClearance(fromAtom, toAtom, object, bond, drawingStyle, ringInteriorSide, length, unit, clearance, labelled);
   if (!fromLabel && !toLabel) {
     return lines({ from: 0, to: 0 });
   }
@@ -7068,7 +7178,10 @@ function bondLinesAtClearance(
   ringInteriorSide: DoubleBondSide | undefined,
   length: number,
   unit: LayoutPoint,
-  clearance: { from: number; to: number }
+  clearance: { from: number; to: number },
+  /** Whether either atom draws a label: then the offset line of a double bond keeps the label bond's floor too
+   * (`atomLabelBondMinimumDrawnLength`), its insets at unlabelled ends giving way as far as that takes. */
+  labelled = false
 ): PageBondLineSegment[] {
   const bold = nativeBondDisplayStyle(bond) === "bold" && bond.order !== "unknown";
   const x1 = fromAtom.x + unit.x * clearance.from;
@@ -7136,7 +7249,8 @@ function bondLinesAtClearance(
       secondaryToInset = flushEnds.to || clearance.to > 0 ? 0 : explicitInset ?? geometricDoubleBondEndInset(
         toAtom, fromAtom, object, bond, gap, secondaryNormal
       );
-      const minimumSecondaryLength = Math.min(length * 0.25, trimmedLength);
+      const minimumSecondaryLength = Math.min(
+        Math.max(length * 0.25, labelled ? atomLabelBondMinimumDrawnLength(length) : 0), trimmedLength);
       const availableInset = Math.max(0, trimmedLength - minimumSecondaryLength);
       const totalInset = secondaryFromInset + secondaryToInset;
       if (totalInset > availableInset) {
@@ -7145,7 +7259,8 @@ function bondLinesAtClearance(
         secondaryToInset *= scale;
       }
     } else {
-      const minimumSecondaryLength = Math.min(doubleBondMinimumVisibleSegmentPx, trimmedLength);
+      const minimumSecondaryLength = Math.min(
+        Math.max(doubleBondMinimumVisibleSegmentPx, labelled ? atomLabelBondMinimumDrawnLength(length) : 0), trimmedLength);
       const inset = Math.min(
         drawingStyle.doubleBondInsetPx,
         Math.max(0, (trimmedLength - minimumSecondaryLength) / 2)
@@ -7333,12 +7448,16 @@ function joinCenteredDoubleBondSegments(
 /**
  * How far each end of a bond between two atoms stops short of its atom: past the label's drawn ink
  * (`atomLabelBondEndClearance`) plus the bond's margin (`atomLabelBondMarginPx`: `bondMarginWidthPx`, at
- * most 0.2 em of the label), with no outline needed
- * to hide what would otherwise run under the letters. A bond between two labels keeps both margins and its
- * drawn line shrinks as far as that takes, down to a hair (`atomLabelBondMinimumVisibleLength`, at most 0.2 units: 0.15 pt),
- * so it is never removed: only where even the hair does not fit between the margins do they give way, in
- * proportion, so the bond still stops at the ink; only where the ink itself leaves no room (labels that overlap
- * along the bond) are the clearances scaled down together.
+ * most 0.2 em of the label), with no outline needed to hide what would otherwise run under the letters.
+ *
+ * The drawn line keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 30% of the bond, #655 b r17; through
+ * r16 both margins held and the line shrank to a hair, leaving crowded bonds as stubs). Where both margins whole
+ * would leave less, they give way together, each toward its least (`atomLabelBondMinimumGapPx`, half the line width
+ * from the ink), just as far as the floor takes. Only where even the least gaps leave less than the floor, the
+ * labels' own ink crowding the bond, does the line keep the least gaps and draw what is left, down to a hair
+ * (`atomLabelBondMinimumVisibleLength`, 0.2 units: 0.15 pt), so it is never removed; only where even the hair does
+ * not fit do the least gaps give way, in proportion, so the bond still stops at the ink; and only where the ink
+ * itself leaves no room (labels that overlap along the bond) are the clearances scaled down together.
  *
  * `drawingStyle` is the bond's own style (its stroke, cap and margin). `options.bands` is the band
  * each end's lines draw across the bond, as offsets along its left normal (`bondLineEndBands`); left
@@ -7368,23 +7487,83 @@ export function labelEndpointClearance(
   const halfStroke = drawingStyle.bondStrokeWidthPx / 2;
   const fromBand = options.bands?.from ?? { low: -halfStroke, high: halfStroke, capPx: bondLineCapReach(drawingStyle) };
   const toBand = options.bands?.to ?? fromBand;
-  const from = atomLabelBondEndClearance(fromAtom, fromLabel, fromLabelStyle, unit, fromLabelLayout,
-    fromBand, atomLabelBondGapPx(drawingStyle, fromLabelStyle, options.explicitClearance?.from));
+  const fromGap = atomLabelBondGapPx(drawingStyle, fromLabelStyle, options.explicitClearance?.from);
+  const toGap = atomLabelBondGapPx(drawingStyle, toLabelStyle, options.explicitClearance?.to);
+  const from = atomLabelBondEndClearance(fromAtom, fromLabel, fromLabelStyle, unit, fromLabelLayout, fromBand, fromGap);
   // At the far end the bond runs the other way, so its left normal, and the band's sides, turn over.
   const to = atomLabelBondEndClearance(toAtom, toLabel, toLabelStyle, { x: -unit.x, y: -unit.y }, toLabelLayout,
-    { low: -toBand.high, high: -toBand.low, capPx: toBand.capPx },
-    atomLabelBondGapPx(drawingStyle, toLabelStyle, options.explicitClearance?.to));
-  const budget = bondLength - atomLabelBondMinimumVisibleLength(bondLength);
-  if (from.full + to.full <= budget) {
+    { low: -toBand.high, high: -toBand.low, capPx: toBand.capPx }, toGap);
+  // Clear of the floor with both gaps whole: as drawn before the floor.
+  const floorBudget = bondLength - atomLabelBondMinimumDrawnLength(bondLength);
+  if (from.full + to.full <= floorBudget) {
     return { from: from.full, to: to.full };
+  }
+  // Otherwise the gaps give way first, together, each toward its least (`atomLabelBondMinimumGapPx`), as little as
+  // keeps the floor: the least share `t` of the way that does, found by halving (each end's clearance only shrinks
+  // as its gap does).
+  const fromLeast = Math.min(fromGap, atomLabelBondMinimumGapPx(drawingStyle));
+  const toLeast = Math.min(toGap, atomLabelBondMinimumGapPx(drawingStyle));
+  const at = (t: number) => ({
+    from: from.at(fromGap - (fromGap - fromLeast) * t),
+    to: to.at(toGap - (toGap - toLeast) * t)
+  });
+  const least = at(1);
+  if (least.from + least.to <= floorBudget) {
+    let low = 0;
+    let high = 1;
+    let kept = least;
+    for (let step = 0; step < 30 && high - low > 1e-6; step++) {
+      const middle = (low + high) / 2;
+      const tried = at(middle);
+      if (tried.from + tried.to <= floorBudget) {
+        high = middle;
+        kept = tried;
+      } else {
+        low = middle;
+      }
+    }
+    return kept;
+  }
+  // Where even the least gaps leave less than the floor, the labels' ink itself crowds the bond: it keeps the least
+  // gaps and draws what is left, down to a hair (`atomLabelBondMinimumVisibleLength`); only where even the hair does
+  // not fit do the least gaps give way, in proportion, so the bond still stops at the ink; and only where the ink
+  // leaves no room (labels that overlap along the bond) are the clearances scaled down together.
+  const budget = bondLength - atomLabelBondMinimumVisibleLength(bondLength);
+  if (least.from + least.to <= budget) {
+    return least;
   }
   const ink = from.ink + to.ink;
   if (ink <= budget) {
-    const share = (budget - ink) / (from.full - from.ink + to.full - to.ink);
-    return { from: from.ink + (from.full - from.ink) * share, to: to.ink + (to.full - to.ink) * share };
+    const share = (budget - ink) / (least.from - from.ink + least.to - to.ink);
+    return { from: from.ink + (least.from - from.ink) * share, to: to.ink + (least.to - to.ink) * share };
   }
   const scale = budget / ink;
   return { from: from.ink * scale, to: to.ink * scale };
+}
+
+/**
+ * The least a bond that ends at one or two atom labels keeps drawn (#655 b r17): 3 pt (4 document units; a page unit
+ * is 0.75 pt), or 30% of the bond's length where that is more, and never more than the bond. Every line the bond is
+ * drawn with keeps it, the offset line of a double bond included (`bondLinesAtClearance`). To keep it the margins
+ * between the bond's ends and the labels' ink give way first, down to `atomLabelBondMinimumGapPx`
+ * (`labelEndpointClearance`), and a charge sign moves off the bond rather than shorten it
+ * (`elementChargeRunClearOfBonds`). Only labels whose ink itself leaves less room draw it shorter.
+ */
+export function atomLabelBondMinimumDrawnLength(bondLength: number): number {
+  return Math.min(Math.max(0, bondLength), Math.max(ATOM_LABEL_BOND_FLOOR_PT * 4 / 3, ATOM_LABEL_BOND_FLOOR_FRACTION * bondLength));
+}
+
+/** The fixed part of a label bond's floor (`atomLabelBondMinimumDrawnLength`), in points. */
+export const ATOM_LABEL_BOND_FLOOR_PT = 3;
+/** The share of its own length a label bond keeps drawn at least (`atomLabelBondMinimumDrawnLength`). */
+export const ATOM_LABEL_BOND_FLOOR_FRACTION = 0.3;
+
+/**
+ * The least gap a bond end keeps from a label's letter ink where its margin gives way to the bond's floor
+ * (`atomLabelBondMinimumDrawnLength`): half the bond's line width, so the line never touches the ink.
+ */
+export function atomLabelBondMinimumGapPx(bondStyle: NativeDrawingStyle): number {
+  return bondStyle.bondStrokeWidthPx / 2;
 }
 
 /** The fraction of a label's font size (em) that caps how far a bond keeps from its ink. */
@@ -7527,14 +7706,15 @@ function atomLabelBondEndClearance(
   layout: AtomLabelLayout | undefined,
   band: BondLineBand,
   marginPx: number
-): { ink: number; full: number } {
+): { ink: number; full: number; at: (marginPx: number) => number } {
   if (!label) {
-    return { ink: 0, full: 0 };
+    return { ink: 0, full: 0, at: () => 0 };
   }
 
   let ink = 0;
   let full = 0;
-  for (const shape of atomLabelBondClipShapesRelativeToAtom(atom, label, drawingStyle, layout)) {
+  const shapes = atomLabelBondClipShapesRelativeToAtom(atom, label, drawingStyle, layout);
+  for (const shape of shapes) {
     const inkReach = bandReachIntoClipShape(shape, direction, band.low, band.high);
     const fullReach = bandReachIntoClipShape(shape, direction, band.low, band.high, marginPx);
     if (fullReach === Number.NEGATIVE_INFINITY) continue;
@@ -7542,7 +7722,15 @@ function atomLabelBondEndClearance(
     full = Math.max(full, fullReach);
   }
   const cap = (reach: number) => reach > 0 ? reach + band.capPx : 0;
-  return { ink: cap(ink), full: Math.max(cap(ink), cap(full)) };
+  const inkClearance = cap(ink);
+  // The same at a smaller margin, where the bond's floor asks the margin to give way (`labelEndpointClearance`).
+  const at = (margin: number) => {
+    if (margin >= marginPx) return Math.max(inkClearance, cap(full));
+    let reach = 0;
+    for (const shape of shapes) reach = Math.max(reach, bandReachIntoClipShape(shape, direction, band.low, band.high, margin));
+    return Math.max(inkClearance, cap(reach));
+  };
+  return { ink: inkClearance, full: Math.max(inkClearance, cap(full)), at };
 }
 
 /**
@@ -10464,7 +10652,7 @@ function elementChargeRunClearOfBonds(
       const known = (!bodyRuns.length || lettersOf().length > 0) && !!sign?.length;
       if (known && rising.every((bond) => signOwnBondDrawnLength(bond,
         Math.max(signOwnBondDrawnStart(bond, lettersOf(), drawingStyle), signOwnBondDrawnStart(bond, sign!, drawingStyle)))
-        >= signOwnRisingBondMinimumDrawnPx(drawingStyle)) && clearOfNeighbours(0)) {
+        >= signOwnRisingBondMinimumDrawnPx(drawingStyle, bond)) && clearOfNeighbours(0)) {
         return kept(raised.run);
       }
     }
@@ -10472,8 +10660,80 @@ function elementChargeRunClearOfBonds(
   const placed = placeInTurn();
   if (report) report.clearOfBonds = clearedAny;
   if (placed) return placed;
+  // Where none of the four places clears the bonds even moved (#655 b r17: an "N+" between two level bonds, as in an
+  // azide, whose sign fell back into one of them and cut it under its floor), the sign tries two more free sides of its
+  // letters: centred over them, its ink the sign's own gap above their ink, then under them, each moved away from them
+  // or across by the same steps. Tried only here, so a sign any of the four places clears goes where it always went.
+  if (!clearedAny && bonds?.length) {
+    const over = signPlaceOverOrUnderLetters(ordinary, places[0]!.bondInkOf(), lettersOf(), bonds, lettersOf, neighbourInk,
+      neighbourGap, drawingStyle, { step, moveSteps, awaySteps });
+    if (over) {
+      if (report) report.clearOfBonds = true;
+      return over;
+    }
+  }
   const fallback = leastBad as LeastBad | undefined;
   return clearOfBondsOnly ?? (fallback ? moved(fallback.place, fallback.dx, fallback.dy) : ordinary);
+}
+
+/**
+ * A sign's place centred over its label's letters (then under them), for `elementChargeRunClearOfBonds` where none of
+ * its four places beside the letters clears the bonds: `ink` is the sign's glyph ink at its ordinary place, which the
+ * place moves; its ink keeps the sign's own gap from the letters (`ATOM_LABEL_CHARGE_SIGN_INK_GAP_EM`, as after them).
+ * Each place may move away from the letters by up to `awaySteps` steps, or across by up to `moveSteps`, and is taken at
+ * the least move whose ink keeps every bond band's gap (`signBondBands`, read over these places' reach): the first so
+ * clear that keeps 0.06 em (`neighbourGap`) from the other labels' ink, else the first clear of the bonds alone.
+ * Undefined where neither clears the bonds, or the letters' ink is unknown.
+ */
+function signPlaceOverOrUnderLetters(
+  ordinary: AtomLabelLayoutRun,
+  ink: LayoutBounds,
+  letters: readonly AtomLabelClipShape[],
+  bonds: readonly AtomLabelBondDirection[],
+  lettersOf: () => readonly AtomLabelClipShape[],
+  neighbourInk: readonly LayoutBounds[],
+  neighbourGap: number,
+  drawingStyle: NativeDrawingStyle,
+  moves: { step: number; moveSteps: number; awaySteps: number }
+): AtomLabelLayoutRun | undefined {
+  if (!letters.length) return undefined;
+  const letterBox = enclosingBounds(letters.map((shape) => shape.box));
+  const gap = ATOM_LABEL_CHARGE_SIGN_INK_GAP_EM[atomLabelChargeSignOf(ordinary.text)] * drawingStyle.atomLabelFontSizePx;
+  const dx = letterBox.x + letterBox.width / 2 - (ink.x + ink.width / 2);
+  const sides = [-1, 1].map((side) => ({
+    side,
+    dx,
+    dy: side < 0 ? letterBox.y - gap - (ink.y + ink.height) : letterBox.y + letterBox.height + gap - ink.y
+  }));
+  const across = moves.moveSteps * moves.step;
+  const away = moves.awaySteps * moves.step;
+  const reachTop = Math.min(...sides.map(({ dy }) => ink.y + dy)) - away;
+  const reachBottom = Math.max(...sides.map(({ dy }) => ink.y + ink.height + dy)) + away;
+  const bands = signBondBands(bonds, lettersOf, {
+    x: ink.x + dx - across, y: reachTop, width: ink.width + 2 * across, height: reachBottom - reachTop
+  }, drawingStyle);
+  const clear = (moveX: number, moveY: number) => bands.every((band) => {
+    const apart = layoutBoundsGap(band.bounds, ink, moveX, moveY);
+    if (apart > 0 && apart >= band.gap) return true;
+    return boxSignBondBandDistance(ink.x + moveX, ink.y + moveY, ink.width, ink.height, band) - band.gap >= 0;
+  });
+  let clearOfBondsOnly: AtomLabelLayoutRun | undefined;
+  for (const { side, dx: placeX, dy: placeY } of sides) {
+    for (let k = 0; k <= moves.awaySteps; k++) {
+      const length = k * moves.step;
+      const tries: (readonly [number, number])[] = k === 0 ? [[0, 0]]
+        : k <= moves.moveSteps ? [[0, side * length], [length, 0], [-length, 0]] : [[0, side * length]];
+      const found = tries.find(([tryX, tryY]) => clear(placeX + tryX, placeY + tryY));
+      if (!found) continue;
+      const moveX = placeX + found[0];
+      const moveY = placeY + found[1];
+      const run = { ...ordinary, x: ordinary.x + moveX, y: ordinary.y + moveY };
+      if (neighbourInk.every((other) => layoutBoundsGap(other, ink, moveX, moveY) >= neighbourGap)) return run;
+      clearOfBondsOnly ??= run;
+      break;
+    }
+  }
+  return clearOfBondsOnly;
 }
 
 /**
@@ -10490,10 +10750,13 @@ interface SignPlacementReport {
 let signPlacementReport: SignPlacementReport | undefined;
 
 /** The least a bond of a label's own atom keeps drawn where its sign stays raised after its symbol over the bond
- * (`elementChargeRunClearOfBonds`, `signOwnBondDrawnLength`): 1 pt (4/3 document units), or twice the label style's
- * bond line width where that is more. */
-function signOwnRisingBondMinimumDrawnPx(drawingStyle: NativeDrawingStyle): number {
-  return Math.max(2 * drawingStyle.bondStrokeWidthPx, 4 / 3);
+ * (`elementChargeRunClearOfBonds`, `signOwnBondDrawnLength`), its margins whole: the floor every bond at a label
+ * keeps (`atomLabelBondMinimumDrawnLength`: 3 pt, or 30% of the bond where that is more; #655 b r17), and never
+ * less than 1 pt (4/3 document units) or twice the label style's bond line width (r15). Short of that the sign
+ * moves off the bond to another place rather than shorten it. */
+function signOwnRisingBondMinimumDrawnPx(drawingStyle: NativeDrawingStyle, bond: AtomLabelBondDirection): number {
+  const floor = bond.length === undefined ? 0 : atomLabelBondMinimumDrawnLength(bond.length);
+  return Math.max(2 * drawingStyle.bondStrokeWidthPx, 4 / 3, floor);
 }
 
 /**

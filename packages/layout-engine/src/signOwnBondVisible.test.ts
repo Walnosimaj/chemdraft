@@ -3,11 +3,19 @@
 // or two line widths, whichever is more. In r14 a single bond from a wide charged label ("Ca2+", "Fe3+") to a plain
 // carbon, leaving 0.5 to 20 degrees above the right, shrank to the 0.15 pt hair and crossed the sign's ink by up to
 // 1.5 pt, though at exactly 0 degrees the same bond drew 6.4 pt. Measured at the ACS 1996 preset (10 pt labels,
-// 14.4 pt bonds, 0.6 pt lines, a 1.6 pt margin), on the planned bond strokes and each glyph's own ink.
+// 14.4 pt bonds, 0.6 pt lines, a 1.6 pt margin), on the planned bond strokes and each glyph's own ink. Since r17 the
+// least is every label bond's floor (`atomLabelBondMinimumDrawnLength`: 3 pt or 30% of the bond), and short of it
+// the sign moves off the bond.
 
 import { Acs1996StylePreset, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
-import { atomLabelBondGapPx, planMoleculeAtomLabels, type AtomLabelPlan } from "./index";
+import {
+  atomLabelBondGapPx,
+  atomLabelBondMinimumDrawnLength,
+  atomLabelBondMinimumGapPx,
+  planMoleculeAtomLabels,
+  type AtomLabelPlan
+} from "./index";
 import { chargeSignShapesOnPage, labelInkShapesOnPage, strokeShapesGap, type DrawnBondStroke } from "./chargeSignBondInk.fixture";
 import { plannedBondStrokes } from "./testing";
 
@@ -15,6 +23,8 @@ const acs = Acs1996StylePreset.drawing;
 const pt = 4 / 3;
 /** The least a bond kept under a raised sign stays drawn: 1 pt, or two line widths where that is more. */
 const visible = Math.max(2 * acs.bondStrokeWidthPx, 1 * pt);
+/** Since #655 b r17 every bond at a label keeps 3 pt or 30% of itself (`atomLabelBondMinimumDrawnLength`): 4.32 pt here. */
+const bondFloor = atomLabelBondMinimumDrawnLength(acs.bondLengthPx);
 const margin = atomLabelBondGapPx(acs, acs, acs.atomLabelBondClearancePx);
 
 /** A single bond from a charged `element` label to an unlabelled carbon `degrees` above the right. */
@@ -56,15 +66,16 @@ describe("a charge sign over its own bond leaving up and to the right keeps that
     expect(margin).toBeCloseTo(1.6 * pt, 9);
     // Two 0.6 pt line widths, 1.2 pt, are more than 1 pt.
     expect(visible).toBeCloseTo(1.2 * pt, 9);
+    expect(bondFloor).toBeCloseTo(0.3 * 14.4 * pt, 9);
   });
 
   describe.each(ions)("%s%s+ (%s) to a carbon", (element, charge, label) => {
-    it.each(angles)("at %d degrees: drawn at least 1.2 pt, and its margin from every glyph", (degrees) => {
+    it.each(angles)("at %d degrees: drawn at least its 4.32 pt floor (r17), and its margin from every glyph", (degrees) => {
       const { plan, sign, length, signGap, letterGap } = measured(ionToCarbon(element, charge, degrees));
       expect(plan.label).toBe(label);
       // Still after the symbol and above its middle line.
       expect(sign.textAnchor, `${label} at ${degrees}`).toBe("start");
-      expect(length, `${label} at ${degrees}: drawn length`).toBeGreaterThanOrEqual(visible - 1e-9);
+      expect(length, `${label} at ${degrees}: drawn length`).toBeGreaterThanOrEqual(bondFloor - 1e-9);
       expect(signGap, `${label} at ${degrees}: gap to the sign`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
       expect(letterGap, `${label} at ${degrees}: gap to the letters`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
     });
@@ -89,7 +100,7 @@ describe("a charge sign over its own bond leaving up and to the right keeps that
     expect(rising.sign).toMatchObject({ textAnchor: "start", x: level.sign.x });
     expect(Math.abs(rising.length - level.length)).toBeLessThan(0.1 * pt);
     for (const { length, signGap, letterGap } of [level, rising]) {
-      expect(length).toBeGreaterThanOrEqual(visible);
+      expect(length).toBeGreaterThanOrEqual(bondFloor);
       expect(Math.min(signGap, letterGap)).toBeGreaterThanOrEqual(margin - 0.05 * pt);
     }
   });
@@ -99,11 +110,11 @@ describe("a charge sign over its own bond leaving up and to the right keeps that
 describe("a charged label's single bond to a carbon, at every degree from 0 to 90 (ACS 1996)", () => {
   const swept: [string, number, string][] = [["Ca", 2, "Ca2+"], ["Na", 1, "Na+"], ["Fe", 3, "Fe3+"], ["O", -1, "O-"]];
   const degrees = Array.from({ length: 91 }, (_, degree) => degree);
-  it.each(swept)("%s%s (%s): drawn at least 1.2 pt and its margin from every glyph at each degree", (element, charge, label) => {
+  it.each(swept)("%s%s (%s): drawn at least its 4.32 pt floor (r17) and its margin from every glyph at each degree", (element, charge, label) => {
     for (const degree of degrees) {
       const { plan, length, signGap, letterGap } = measured(ionToCarbon(element, charge, degree));
       expect(plan.label).toBe(label);
-      expect(length, `${label} at ${degree}: drawn length`).toBeGreaterThanOrEqual(visible - 1e-9);
+      expect(length, `${label} at ${degree}: drawn length`).toBeGreaterThanOrEqual(bondFloor - 1e-9);
       expect(signGap, `${label} at ${degree}: gap to the sign`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
       expect(letterGap, `${label} at ${degree}: gap to the letters`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
     }
@@ -166,22 +177,33 @@ describe("a sign kept over a bond to another charged label reads that label's si
     }
   });
 
-  it.each(angles)("at %d degrees the bond is drawn at least 1.2 pt and keeps its margin from both labels", (degrees) => {
+  // Since #655 b r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: 30% of its 25.6 pt, 7.68 pt): the
+  // Ca2+'s sign moves off it wherever staying would leave less, and where the far Na+'s sign, with no place clear of
+  // its own bonds, still crowds it, the margins give way just enough to keep the floor, never past half a line width.
+  const floor = atomLabelBondMinimumDrawnLength(2 * acs.bondLengthPx);
+  const leastGap = atomLabelBondMinimumGapPx(acs);
+
+  it.each(angles)("at %d degrees the bond keeps its floor, and its margin from both labels unless the floor takes it", (degrees) => {
     const { near, length, gaps } = pair(degrees);
     expect(near.label).toBe("Ca2+");
-    expect(length, `at ${degrees}: drawn length`).toBeGreaterThanOrEqual(visible - 1e-9);
-    for (const gap of gaps) expect(gap, `at ${degrees}`).toBeGreaterThanOrEqual(margin - 0.05 * pt);
+    expect(length, `at ${degrees}: drawn length`).toBeGreaterThanOrEqual(floor - 1e-3);
+    for (const gap of gaps) {
+      expect(gap, `at ${degrees}`).toBeGreaterThanOrEqual(leastGap - 0.05 * pt);
+      if (gap < margin - 0.05 * pt) expect(length, `at ${degrees}: a margin given way`).toBeLessThanOrEqual(floor + 1e-3);
+    }
   });
 
-  it("keeps the sign raised where the far sign leaves the bond clearly drawn, and moves it where it would not", () => {
-    // At 12 degrees the far sign leaves room; from 12.5 it would cut the bond to a hair under the raised sign.
+  it("moves the sign off the bond where staying would leave less than the floor", () => {
+    // In r16 the sign stayed raised over the bond at 12 degrees, the bond then drawn at least 1.2 pt; that is under
+    // the floor now, so it moves, and the bond is drawn its whole way between the two labels' margins (18.33 units).
     const room = pair(12);
-    expect(room.kept).toBe(true);
-    expect(room.length).toBeGreaterThanOrEqual(visible);
-    for (const degrees of [12.5, 13]) {
+    expect(room.kept).toBe(false);
+    expect(room.length).toBeGreaterThan(1.5 * floor);
+    for (const gap of room.gaps) expect(gap).toBeCloseTo(margin, 2);
+    for (const degrees of [10, 12.5, 13, 15, 20]) {
       const crowded = pair(degrees);
       expect(crowded.kept, `at ${degrees}`).toBe(false);
-      expect(crowded.length, `at ${degrees}`).toBeGreaterThanOrEqual(visible);
+      expect(crowded.length, `at ${degrees}`).toBeGreaterThanOrEqual(floor - 1e-3);
     }
   });
 });
