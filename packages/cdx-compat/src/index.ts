@@ -48,7 +48,7 @@ import {
   type UnknownCompatibilityObject,
   statedHydrogenCountNotCountedText
 } from "@chemdraft/chem-core";
-import { importedRingDoubleBondPlacements, measureTextRun, offsetDoubleBondSideTowardPoint, planTableLayout,
+import { importedRingDoubleBondPlacements, measureTextRun, nativeChargeMarkSizePx, offsetDoubleBondSideTowardPoint, planTableLayout,
   textObjectSpansForRendering, transformPointForObject } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning, isGenericAtomLabel } from "@chemdraft/template-library";
 import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
@@ -382,8 +382,8 @@ interface VisibleExportContext {
   crossingFrontKeysByRefKey: Map<string, { front: number; back: number }>;
   /** Built on the page's first radical-dot check (isStandardAtomRadicalMark), then reused. */
   radicalMarks?: StandardRadicalMarkPageIndex;
-  /** Atom ids of each molecule, built on a molecule's first lone-pair check (moleculeHasAtom). */
-  atomIdSets?: Map<MoleculeObject, Set<string>>;
+  /** Atoms of each molecule by id, built on a molecule's first lone-pair or charge-sign check (moleculeAtom). */
+  atomsById?: Map<MoleculeObject, Map<string, MoleculeAtom>>;
   /** This page's commit owners, when the caller supplied them (CdxmlExportOptions.electronMarkOwners). */
   electronMarkOwners?: ElectronMarkOwners;
   /** The `MarginWidth` the root element states, as written; a fragment whose margin it is inherits it. */
@@ -1858,13 +1858,16 @@ function exportReactionSchemes(
   });
 }
 
-/** Whether a molecule has an atom with this id, from a per-molecule id set built once per export
+/** A molecule's (first) atom with this id, from a per-molecule map built once per export
  * (a scan of `molecule.atoms` per lone pair made a fragment of many lone-pair atoms quadratic). */
-function moleculeHasAtom(molecule: MoleculeObject, atomId: string, context: VisibleExportContext): boolean {
-  const cache = context.atomIdSets ??= new Map();
-  let ids = cache.get(molecule);
-  if (!ids) cache.set(molecule, ids = new Set(molecule.atoms.map(atom => atom.id)));
-  return ids.has(atomId);
+function moleculeAtom(molecule: MoleculeObject, atomId: string, context: VisibleExportContext): MoleculeAtom | undefined {
+  const cache = context.atomsById ??= new Map();
+  let atoms = cache.get(molecule);
+  if (!atoms) {
+    cache.set(molecule, atoms = new Map());
+    for (const atom of molecule.atoms) if (!atoms.has(atom.id)) atoms.set(atom.id, atom);
+  }
+  return atoms.get(atomId);
 }
 
 function exportLonePair(
@@ -1877,16 +1880,9 @@ function exportLonePair(
       (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
   let attachment = "";
   if (mark.anchor.kind === "atom") {
-    // An explicit link is written for its commit owner when the caller's owner confirms it. Every other
-    // case (no map, no owner, a different atom) keeps the stored link: today the commit owner of an
-    // explicit link to a live atom is that atom, so the bytes are the same either way.
-    const owner = mark.atomAssociation === "explicit" ? context.electronMarkOwners?.get(mark.id) : undefined;
-    const confirmed = owner && owner.objectId === mark.anchor.objectId && owner.atomId === mark.anchor.atomId;
-    const { objectId, atomId } = confirmed ? owner : mark.anchor;
-    const molecule = objectId && objects.get(objectId);
-    if (!atomId || !molecule || molecule.type !== "molecule" || !moleculeHasAtom(molecule, atomId, context)) return undefined;
-    const nodeId = idFor(atomIdsForMolecule(molecule, context, allocator), atomId, allocator);
-    attachment = `<represent object="${nodeId}" attribute="Radical"/>`;
+    const linked = exportedMarkAtom(mark, context, allocator, objects);
+    if (!linked) return undefined;
+    attachment = `<represent object="${linked.nodeId}" attribute="Radical"/>`;
   } else if (mark.anchor.kind !== "point") return undefined;
   // A symbol's BoundingBox stores the center and a size/orientation handle, in that order.
   // Writing a graphic does not change the atom's count of unpaired electrons.
@@ -1897,6 +1893,44 @@ function exportLonePair(
   const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', 'SymbolType="LonePair"',
     `BoundingBox="${formatPoint(center)} ${formatPoint(handle)}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
   return `<graphic ${attrs.join(" ")}>${attachment}</graphic>`;
+}
+
+/** The atom an atom-anchored mark is written against, and its CDXML node id. */
+function exportedMarkAtom(
+  mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
+  objects: ReadonlyMap<string, DocumentObject>
+): { atom: MoleculeAtom; nodeId: string } | undefined {
+  if (mark.anchor.kind !== "atom") return undefined;
+  // An explicit link is written for its commit owner when the caller's owner confirms it. Every other
+  // case (no map, no owner, a different atom) keeps the stored link: today the commit owner of an
+  // explicit link to a live atom is that atom, so the bytes are the same either way.
+  const owner = mark.atomAssociation === "explicit" ? context.electronMarkOwners?.get(mark.id) : undefined;
+  const confirmed = owner && owner.objectId === mark.anchor.objectId && owner.atomId === mark.anchor.atomId;
+  const { objectId, atomId } = confirmed ? owner : mark.anchor;
+  const molecule = objectId && objects.get(objectId);
+  const atom = atomId && molecule && molecule.type === "molecule" ? moleculeAtom(molecule, atomId, context) : undefined;
+  if (!atom || !molecule || molecule.type !== "molecule") return undefined;
+  return { atom, nodeId: idFor(atomIdsForMolecule(molecule, context, allocator), atom.id, allocator) };
+}
+
+/** A charge mark that shows its atom's whole charge is written as the sign symbol linked to that
+ * atom's Charge (the atom still carries Charge=, so the symbol adds no chemistry). Any other charge
+ * mark keeps the payload-only path. */
+function exportChargeSymbol(
+  mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
+  objects: ReadonlyMap<string, DocumentObject>
+): string | undefined {
+  if (mark.markKind !== "charge" || mark.radical || !mark.charge || mark.rotation !== 0 || mark.width <= 0 ||
+      mark.width !== mark.height || Object.entries(mark.style).some(([key, value]) => value !== undefined && !["color", "source"].includes(key)) ||
+      (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
+  const linked = exportedMarkAtom(mark, context, allocator, objects);
+  if (!linked || linked.atom.formalCharge !== mark.charge || (linked.atom.markCharge ?? 0) !== mark.charge) return undefined;
+  const radius = mark.width / 2;
+  const center = { x: mark.x + radius, y: mark.y + radius };
+  const symbol = `${mark.chargeStyle === "plain" ? "" : "Circle"}${mark.charge > 0 ? "Plus" : "Minus"}`;
+  const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', `SymbolType="${symbol}"`,
+    `BoundingBox="${formatPoint(center)} ${formatPoint({ x: center.x - radius, y: center.y })}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
+  return `<graphic ${attrs.join(" ")}><represent object="${linked.nodeId}" attribute="Charge"/></graphic>`;
 }
 
 function exportVisibleObject(
@@ -1966,8 +2000,8 @@ function exportVisibleObject(
   }
   if (object.type === "electron-mark") {
     if (isStandardAtomRadicalMark(object, context.page, objectsById, () => context.radicalMarks ??= standardRadicalMarkPageIndex(context.page))) return "";
-    const lonePair = exportLonePair(object, context, allocator, objectsById);
-    if (lonePair) return lonePair;
+    const symbol = exportLonePair(object, context, allocator, objectsById) ?? exportChargeSymbol(object, context, allocator, objectsById);
+    if (symbol) return symbol;
     warnings.push({
       code: "cdxml.electron_mark_appearance_payload_only",
       message: `${unknownObjects.format.toUpperCase()} export: electron mark ${object.compatibility?.originalId ?? object.id}, including its position, size (${object.width} × ${object.height}), thickness (${object.style.strokeWidth ?? 1.5}) and rotation (${object.rotation}°), ${unknownObjects.embedNativePayload
@@ -4526,6 +4560,7 @@ function importPageObjects(
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
   const lonePairRefs = new Map<ElectronMarkObject, string>();
+  const chargeSigns: PendingChargeSign[] = [];
   const context: ImportPageContext = {
     sourceFormat,
     isChemDraftSource,
@@ -4562,7 +4597,7 @@ function importPageObjects(
   // whose own position and BoundingBox are both missing or malformed.
   const fragmentFrameForCaption = new Map<XmlElementView, { x: number; y: number; width: number; height: number }>();
   context.preserveReactionIds ||= findElements(pageElement.children, "bracketedgroup").length > 0 ||
-    findElements(pageElement.children, "represent").some(ref => ref.attributes.attribute === "Radical");
+    findElements(pageElement.children, "represent").some(ref => ref.attributes.attribute === "Radical" || ref.attributes.attribute === "Charge");
   if (context.preserveReactionIds) {
     // Lone-pair references are decided over the whole page before any of them resolves: an id
     // carried by two nodes anywhere (another fragment, a skipped one, an abbreviation node) is ambiguous.
@@ -4630,7 +4665,10 @@ function importPageObjects(
         if (ref) lonePairRefs.set(mark, ref);
         return single(mark);
       }
-      return single(importGraphic(element, pageIndex, objectIndex, context));
+      const sign = chargeSignOf(element);
+      const graphic = importGraphic(element, pageIndex, objectIndex, context, sign?.ref !== undefined);
+      if (sign && graphic) chargeSigns.push({ ...sign, object: graphic });
+      return single(graphic);
     }
     if (element.name === "bracketedgroup") {
       bracketGroups.push(element);
@@ -4756,6 +4794,7 @@ function importPageObjects(
         message: `Lone-pair symbol has no unique atom with id "${ref}"; imported at its drawn position without an atom attachment.` });
     }
   }
+  if (chargeSigns.length) importChargeSigns(chargeSigns, objects, context);
   const objectsById = new Map(objects.map(object => [object.id, object]));
   // Visible export puts standalone steps in standard scheme containers. This supplies no
   // invented links: the same resolver and source step metadata serve both source forms.
@@ -6358,7 +6397,9 @@ function importGraphic(
   element: XmlElementView,
   pageIndex: number,
   objectIndex: number,
-  context: ImportPageContext
+  context: ImportPageContext,
+  /** A linked charge sign: its placeholder warning waits until its atom link is checked (importChargeSigns). */
+  chargeSign = false
 ): GraphicObject | ArrowObject | BracketObject | UnknownCompatibilityObject | undefined {
   for (const caption of findElements(element.children, "t")) {
     context.warnings.push({ code: "cdxml.graphic_text_not_imported", sourceObjectId: element.attributes.id,
@@ -6450,14 +6491,98 @@ function importGraphic(
   }
 
   const graphicType = element.attributes.GraphicType;
-  if (graphicType === "Symbol" || graphicType === "Orbital") {
-    // Lone pairs were taken natively before this point; every other symbol, and every orbital, has
+  if ((graphicType === "Symbol" || graphicType === "Orbital") && !chargeSign) {
+    // Lone pairs were taken natively before this point, and charge signs linked to their atom's charge
+    // become charge marks after it (importChargeSigns); every other symbol, and every orbital, has
     // no native shape and is drawn as a labelled placeholder box. Said at import, not only on SVG export.
-    const subtype = graphicType === "Symbol" ? element.attributes.SymbolType : element.attributes.OrbitalType;
-    context.warnings.push({ code: "cdxml.graphic_placeholder", sourceObjectId: element.attributes.id,
-      message: `${context.sourceFormat} ${graphicType} graphic ${element.attributes.id ?? "(unknown)"}${subtype ? ` (${graphicType === "Symbol" ? "SymbolType" : "OrbitalType"} "${subtype}")` : ""} has no native shape; it is shown as a placeholder, and its source attributes are retained for ${context.sourceFormat} export.` });
+    context.warnings.push(graphicPlaceholderWarning(element, context.sourceFormat));
   }
   return importShapeGraphic(element, pageIndex, objectIndex, context, "graphic");
+}
+
+function graphicPlaceholderWarning(element: XmlElementView, sourceFormat: string): CompatibilityConversionWarning {
+  const graphicType = element.attributes.GraphicType;
+  const subtype = graphicType === "Symbol" ? element.attributes.SymbolType : element.attributes.OrbitalType;
+  return { code: "cdxml.graphic_placeholder", sourceObjectId: element.attributes.id,
+    message: `${sourceFormat} ${graphicType} graphic ${element.attributes.id ?? "(unknown)"}${subtype ? ` (${graphicType === "Symbol" ? "SymbolType" : "OrbitalType"} "${subtype}")` : ""} has no native shape; it is shown as a placeholder, and its source attributes are retained for ${sourceFormat} export.` };
+}
+
+const chargeSignSymbols: Readonly<Record<string, { sign: 1 | -1; circled: boolean }>> = {
+  Plus: { sign: 1, circled: false }, Minus: { sign: -1, circled: false },
+  CirclePlus: { sign: 1, circled: true }, CircleMinus: { sign: -1, circled: true }
+};
+
+type PendingChargeSign = { element: XmlElementView; object: DocumentObject; sign: 1 | -1; circled: boolean; ref?: string };
+
+/** A charge-sign symbol (Plus, Minus, CirclePlus, CircleMinus), with the atom its represent link names. */
+function chargeSignOf(element: XmlElementView): Omit<PendingChargeSign, "object"> | undefined {
+  const type = element.attributes.SymbolType;
+  if (element.attributes.GraphicType !== "Symbol" || element.attributes.SupersededBy || type === undefined ||
+      !Object.hasOwn(chargeSignSymbols, type)) return undefined;
+  const symbol = chargeSignSymbols[type];
+  const refs = childElements(element, "represent");
+  const ref = refs.length === 1 && refs[0].attributes.attribute === "Charge" ? refs[0].attributes.object : undefined;
+  return { element, ...symbol, ...(ref ? { ref } : {}) };
+}
+
+/**
+ * A charge sign whose represent link names an atom carrying a charge of the same sign is that atom's
+ * charge drawn: it becomes the charge tool's own attached mark at the sign's centre, and the atom's
+ * charge, which stays the chemistry, is credited to it (`markCharge`) without being counted twice.
+ * Every other sign keeps its placeholder and says why.
+ */
+function importChargeSigns(signs: readonly PendingChargeSign[], objects: DocumentObject[], context: ImportPageContext): void {
+  const molecules = new Map<string, { molecule: MoleculeObject; atoms: Map<string, MoleculeAtom> }>();
+  for (const object of objects) if (object.type === "molecule" && !molecules.has(object.id)) {
+    const atoms = new Map<string, MoleculeAtom>();
+    for (const atom of object.atoms) if (!atoms.has(atom.id)) atoms.set(atom.id, atom);
+    molecules.set(object.id, { molecule: object, atoms });
+  }
+  const positions = new Map<DocumentObject, number>();
+  objects.forEach((object, index) => { if (!positions.has(object)) positions.set(object, index); });
+  const credited = new Set<MoleculeAtom>();
+  const signed = (value: number) => value > 0 ? `+${value}` : String(value);
+  for (const pending of signs) {
+    const { element, object, sign, circled, ref } = pending;
+    const anchor = ref === undefined ? undefined : context.atomAnchorsBySourceId.get(ref);
+    const entry = anchor?.objectId ? molecules.get(anchor.objectId) : undefined;
+    const molecule = entry?.molecule;
+    const atom = anchor?.atomId ? entry?.atoms.get(anchor.atomId) : undefined;
+    const charge = atom?.formalCharge ?? 0;
+    const points = element.attributes.BoundingBox?.trim().split(/\s+/).map(Number);
+    const index = positions.get(object);
+    const placeable = points?.length === 4 && points.every(Number.isFinite) && index !== undefined && Math.abs(charge) <= 9;
+    if (molecule && atom && Math.sign(charge) === sign && !credited.has(atom) && (atom.markCharge ?? 0) === 0 && placeable) {
+      credited.add(atom);
+      atom.markCharge = charge;
+      const size = nativeChargeMarkSizePx;
+      const color = colorForCdxmlIndex(element.attributes.color, context.colorTable);
+      const mark: ElectronMarkObject = { id: object.id, type: "electron-mark", markKind: "charge", charge,
+        chargeStyle: circled ? "circled" : "plain",
+        x: cdxmlToCssPx(points[0]) - size / 2, y: cdxmlToCssPx(points[1]) - size / 2, width: size, height: size, rotation: 0,
+        style: { source: "chemdraft-native-charge", ...(color ? { color } : {}) },
+        anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id }, atomAssociation: "explicit",
+        compatibility: { sourceFormat: "cdxml", originalId: element.attributes.id, warnings: [], unknown: { cdxmlCoordinateSpace: "xy" } } };
+      objects[index!] = mark;
+      continue;
+    }
+    const symbolId = element.attributes.id ?? "(unknown)";
+    const reason = ref === undefined
+      ? "is not linked to any atom's charge"
+      : !atom
+        ? `is linked to atom ${ref}, which is not one atom of this page`
+        : Math.sign(charge) !== sign
+          ? `is ${sign > 0 ? "+" : "-"} but atom ${ref} has charge ${signed(charge)}`
+          : placeable
+            ? `is a second sign for atom ${ref}, whose charge ${signed(charge)} another sign already shows`
+            : `cannot be placed as atom ${ref}'s charge ${signed(charge)} (no usable position, or a charge beyond ±9)`;
+    // An unlinked sign said it was a placeholder on import (importGraphic); a linked one says it here.
+    if (ref !== undefined) context.warnings.push(graphicPlaceholderWarning(element, context.sourceFormat));
+    context.warnings.push({ code: "cdxml.charge_symbol_mismatch",
+      sourceObjectId: element.attributes.id,
+      message: `${context.sourceFormat} charge sign ${symbolId} (${element.attributes.SymbolType}, ${sign > 0 ? "+" : "-"}) ${reason}; ` +
+        "it is kept as a placeholder and no atom's charge was changed." });
+  }
 }
 
 /** Import a CDXML reaction/resonance arrow as an editable art-arrow graphic (the reverse of
