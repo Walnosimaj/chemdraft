@@ -18,6 +18,11 @@ wedges end a gap before each label's letters, and the picture's bounds no longer
 the halo's stroke. One more change follows from the bond ends: strychnine's hashed wedge
 `b_h_a8` draws 2 hashes instead of 3 in both strychnine SVGs, because its end moved back
 from the label and the shorter wedge fits one hash fewer. Nothing else in them changed.
+They were regenerated the same way again on 2026-12-19 (#655 b round 12), when bonds began to end
+the margin before each glyph's own ink (its ink box, corners rounded to its outline) rather than
+its advance box or the oval inscribed in it. Only bond ends at labels moved: line ends and wedge
+points in all six, and in both morphine SVGs two hashed wedges to labels grew long enough for a
+third hash each. The repeated `data-structure` attributes are stripped as before.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

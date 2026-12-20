@@ -200,23 +200,28 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     }
   });
 
-  it("no longer drives the rotated nitro group's N-O(-) bond deep into its O: the sign stopped shortening it", () => {
+  it("no longer drives the rotated nitro group's N-O(-) bond into its O: the line shrinks between the two margins", () => {
     const object = rotatedNitrobenzene();
     const ends = bondEndLabelInkGaps(object).filter((end) => end.bondId === "bond_9");
     // Before, the N+ sign on the bond clipped its N end back past the sign (11.8 px from N), and the least
     // visible length then pushed its O end 4.5 px inside the O's outline, 1.8 px from the letter's centre.
     const oxygenEnd = ends.find((end) => end.atomId === "ox")!;
     const nitrogenEnd = ends.find((end) => end.atomId === "n")!;
-    expect(oxygenEnd.gap).toBeGreaterThan(-1);
-    expect(nitrogenEnd.gap).toBeGreaterThan(-0.1);
-    // What is left is the file's geometry: the import draws each label at its text position, which puts the
-    // O on the N-O(-) path, leaving the line about 3 px between the N and the O, less than the 4 px it keeps.
+    // The file's geometry (each label drawn at its text position) leaves the line 4.28 px between the N's and the
+    // O's ink, less than the two 3 px gaps. Since #655 b a bond between two labels keeps no 4 px (two strokes or
+    // 15%) of itself, only a hair (`atomLabelBondMinimumVisibleLength`, 0.2 px): the gaps give way just enough for
+    // that hair, equally, and neither end reaches a letter.
     const [line] = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "bond_9");
     const room = bondLineRoomBetweenLabels(object, line!);
     const style = planMoleculeAtomLabels(object)[0]!.drawingStyle;
-    expect(room).toBeGreaterThan(0);
-    expect(room).toBeLessThan(atomLabelBondMinimumVisibleLength(17, style));
-    expect(atomLabelBondMinimumVisibleLength(17, style)).toBe(4);
+    const minimum = atomLabelBondMinimumVisibleLength(17, style);
+    expect(minimum).toBe(0.2);
+    expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + minimum);
+    expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(minimum, 6);
+    for (const end of [oxygenEnd, nitrogenEnd]) {
+      expect(end.gap).toBeGreaterThan(0);
+      expect(end.gap).toBeGreaterThanOrEqual((room - minimum) / 2 - 0.05);
+    }
   });
 });
 
@@ -239,9 +244,11 @@ describe("where a sign goes when a bond blocks its places", () => {
     const sign = signOf(bonds);
     expect(sign.textAnchor).toBe("end");
     expect(sign.x).toBeCloseTo(-ordinary.x, 6);
-    // Raised further than the ordinary sign, by no more than 0.2 em.
+    // Raised further than the ordinary sign. Since #655 b round 12 the sign sits lower (its baseline 0.36 em above
+    // the label's), so the lift is 0.3 em, within the 0.4 em a sign may rise; it was at most 0.2 em before.
     expect(sign.y).toBeLessThan(ordinary.y);
-    expect(ordinary.y - sign.y).toBeLessThanOrEqual(0.2 * style.atomLabelFontSizePx + 1e-9);
+    expect(ordinary.y - sign.y).toBeGreaterThan(0.2 * style.atomLabelFontSizePx);
+    expect(ordinary.y - sign.y).toBeLessThanOrEqual(0.4 * style.atomLabelFontSizePx + 1e-9);
   });
 
   it("reads each bond from where it leaves: a label drawn off its atom does not take the bonds with it", () => {

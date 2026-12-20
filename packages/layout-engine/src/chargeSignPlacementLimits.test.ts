@@ -77,7 +77,9 @@ describe("the bonds near a label are looked up in bounded work", () => {
   }
 
   it("finishes fast and places the sign as a pass over every bond does, the passing bond included", () => {
-    const object = farApart(-0.006);
+    // The passing bond 0.5 em above the atom (0.6 em before #655 b drew the sign smaller and lower), where it
+    // blocks the sign's ordinary place.
+    const object = farApart(-0.005);
     const started = performance.now();
     const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "o")!;
     expect(performance.now() - started).toBeLessThan(2000);
@@ -165,13 +167,15 @@ describe("a bond ending inside the label's letters", () => {
 });
 
 describe("a wedge, hashed or bold bond blocks the sign at the width it draws", () => {
-  /** An O- bonded left, and a bond 50 px long passing 12 px above it, drawn `display`. */
+  /** An O- bonded left, and a bond 50 px long passing `passY` px above it (8.6: 12 before #655 b lowered the sign
+   * to keep its thicker drawings within reach), drawn `display`. */
+  const passY = -8.6;
   function passingAbove(display?: MoleculeBond["display"]): MoleculeObject {
     return moleculeOf([
       { id: "o", element: "O", x: 0, y: 0, formalCharge: -1 },
       { id: "c", element: "C", x: -style.bondLengthPx, y: 0, formalCharge: 0 },
-      { id: "p1", element: "C", x: -25, y: -12, formalCharge: 0 },
-      { id: "p2", element: "C", x: 25, y: -12, formalCharge: 0 }
+      { id: "p1", element: "C", x: -25, y: passY, formalCharge: 0 },
+      { id: "p2", element: "C", x: 25, y: passY, formalCharge: 0 }
     ], [
       { id: "co", fromAtomId: "c", toAtomId: "o", order: "single" },
       { id: "pp", fromAtomId: "p1", toAtomId: "p2", order: "single", ...(display ? { display } : {}) }
@@ -203,7 +207,7 @@ describe("a wedge, hashed or bold bond blocks the sign at the width it draws", (
     const sign = plan.layout.runs.at(-1)!;
     expect(sign.y).toBeGreaterThan(0);
     const ink = signInk(plan.label, plan.layout, plan.drawingStyle);
-    const bandBottom = -12 + halfWidth;
+    const bandBottom = passY + halfWidth;
     expect(ink.y - bandBottom).toBeGreaterThanOrEqual(atomLabelBondGapPx(plan.drawingStyle, plan.drawingStyle) - 1e-9);
   });
 

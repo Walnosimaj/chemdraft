@@ -106,18 +106,36 @@ export function chargeSignInkOnPage(plan: AtomLabelPlan): LayoutBounds {
   return { x: plan.anchor.x + box.x, y: plan.anchor.y + box.y, width: box.width, height: box.height };
 }
 
-/** A label's ink shapes on the page (`atomLabelRunClipShapes`, every run, its sign included): boxes and ovals. */
+/** A label's ink shapes on the page (`atomLabelRunClipShapes`, every run, its sign included): boxes, ovals and
+ * glyph ink boxes with rounded corners. */
 export function labelInkShapesOnPage(plan: AtomLabelPlan): AtomLabelClipShape[] {
   const shapes = atomLabelRunClipShapes(plan.layout.runs, plan.drawingStyle) ?? [{ round: false, box: plan.layout.bounds }];
-  return shapes.map(({ round, box }) => ({ round, box: { ...box, x: box.x + plan.anchor.x, y: box.y + plan.anchor.y } }));
+  return shapes.map((shape) => ({ ...shape, box: { ...shape.box, x: shape.box.x + plan.anchor.x, y: shape.box.y + plan.anchor.y } }));
 }
 
 /**
  * How far a point lies outside a letter's shape: positive outside, negative inside (by how deep). An oval is
- * the ellipse inscribed in its box, measured against 1440 points along its outline.
+ * the ellipse inscribed in its box, measured against 1440 points along its outline. A box with rounded corners
+ * (`radii`) is measured from each corner's circle where the point lies in that corner's square.
  */
 export function pointShapeGap(point: LayoutPoint, shape: AtomLabelClipShape): number {
   const { box } = shape;
+  if (shape.radii) {
+    const [topLeft, topRight, bottomRight, bottomLeft] = shape.radii;
+    const right = box.x + box.width;
+    const bottom = box.y + box.height;
+    const corners = [
+      { r: topLeft, x: box.x + topLeft, y: box.y + topLeft, sx: -1, sy: -1 },
+      { r: topRight, x: right - topRight, y: box.y + topRight, sx: 1, sy: -1 },
+      { r: bottomRight, x: right - bottomRight, y: bottom - bottomRight, sx: 1, sy: 1 },
+      { r: bottomLeft, x: box.x + bottomLeft, y: bottom - bottomLeft, sx: -1, sy: 1 }
+    ];
+    for (const corner of corners) {
+      if (corner.r > 0 && (point.x - corner.x) * corner.sx > 0 && (point.y - corner.y) * corner.sy > 0) {
+        return Math.hypot(point.x - corner.x, point.y - corner.y) - corner.r;
+      }
+    }
+  }
   if (!shape.round) {
     const outside = pointBoxDistance(point, box);
     if (outside > 0) return outside;

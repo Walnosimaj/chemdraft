@@ -265,6 +265,27 @@ measured advance is claimed for them. A named face uses its own covered advances
 chemistry table, then 1 em. The unknown-family maximum uses the same fallback for uncovered characters.
 These numeric tables are shared by desktop, CLI and MCP sizing, with no load/reopen remeasurement.
 
+### Label glyph ink
+
+Bonds to an atom label end the style's margin before each glyph's own ink (#655 b), not before its
+advance box. For a regular upright label in the Arial/Helvetica stack, `labelGlyphInk.generated.ts`
+gives every label character (A-Z, a-z, 0-9, `+`, `-`) an ink box in em from its pen position and
+baseline, and a radius for each corner: the largest quarter circle that corner can be rounded by with
+every point of the glyph's outline still inside. The box is the union of Arial's and Helvetica's
+outline extents and the Core14 Helvetica AFM box (as `src/atomLabelInk.fixture.ts` transcribes it),
+rounded outward to 0.001 em; each radius is rounded down to 0.001 em, so the rounded box holds the ink
+of either font. `atomLabelRunClipShapes` places these at the renderer's pen positions and baseline, and
+`bandReachIntoRoundedBox` clips a bond's band against them. A rounded box cannot follow a letter's
+inner shape: a bond straight down into N's open middle still stops at the box (about 0.65 pt farther
+from Arial's ink than the margin at a 10 pt label), and S, whose waist is narrower than its box, keeps
+up to about 0.27 pt more than the margin at its sides. Bold, italic, monospace, handwritten and
+unknown families keep their run boxes (a round glyph in a bold label keeps the oval in its advance).
+
+Reproduce the table with
+`node packages/layout-engine/scripts/generate-label-glyph-ink.mjs /System/Library/Fonts` (faces chosen by
+PostScript name: `Supplemental/Arial.ttf` ArialMT and `Helvetica.ttc` Helvetica, read offline). It
+emits numbers only, never outlines or font files, and keeps the Adobe notice of the AFM boxes it uses.
+
 ### Editor allowance and alignment
 
 Automatic editor chrome uses `max(stored width × scale, (measured content + 0.5) × scale + 4)` CSS px.

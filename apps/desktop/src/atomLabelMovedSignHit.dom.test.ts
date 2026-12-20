@@ -45,10 +45,6 @@ function nitrobenzeneDocument(style: "default" | "ACS 1996"): ChemDraftDocument 
   return selectDocumentObjects(document, document.pages[0]!.id, []);
 }
 
-function centre(box: Box): Point {
-  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-}
-
 function inside(box: Box, point: Point, margin = 0): boolean {
   return point.x >= box.x - margin && point.x <= box.x + box.width + margin
     && point.y >= box.y - margin && point.y <= box.y + box.height + margin;
@@ -188,15 +184,24 @@ describe.each(["macos", "windows"] as const)("nitrobenzene's moved O- sign is cl
 
     const moved = signInk(plan);
     const old = signInk(plan, unmoved);
-    const probe = centre(moved);
-    const oldProbe = centre(old);
+    const hitBox = plan.layout.chargeHitBounds!;
+    expect(hitBox).toBeDefined();
+    const pageHitBox = { x: plan.anchor.x + hitBox.x, y: plan.anchor.y + hitBox.y, width: hitBox.width, height: hitBox.height };
+    // The probes: the point of the sign's ink farthest from every atom, and the same of its old ink, clear of the
+    // sign and its click box where they are now. (Each sign's centre served until #655 b round 12 drew signs
+    // smaller and lower: at ACS 1996 the moved sign's centre now lies inside an atom's own hit circle.)
+    const grid = (box: Box) => [0, 0.25, 0.5, 0.75, 1].flatMap(u => [0, 0.25, 0.5, 0.75, 1].map(v => ({
+      x: box.x + box.width * u, y: box.y + box.height * v
+    })));
+    const probe = grid(moved).filter(point => inside(pageHitBox, point))
+      .sort((a, b) => nearestAtomDistance(b) - nearestAtomDistance(a))[0]!;
+    expect(inside(moved, probe)).toBe(true);
+    const oldProbe = grid(old).filter(point => !inside(moved, point, 1) && !inside(pageHitBox, point, 1))
+      .sort((a, b) => nearestAtomDistance(b) - nearestAtomDistance(a))[0]!;
     // Both points lie outside every atom's own hit circle, so only the sign's box can pick the oxide.
     expect(nearestAtomDistance(probe)).toBeGreaterThan(nativeAtomHitRadiusPx);
     expect(nearestAtomDistance(oldProbe)).toBeGreaterThan(nativeAtomHitRadiusPx);
     // The old spot is clear of the sign where it is now drawn, and of its click box.
-    const hitBox = plan.layout.chargeHitBounds!;
-    expect(hitBox).toBeDefined();
-    const pageHitBox = { x: plan.anchor.x + hitBox.x, y: plan.anchor.y + hitBox.y, width: hitBox.width, height: hitBox.height };
     expect(inside(pageHitBox, probe)).toBe(true);
     expect(inside(pageHitBox, oldProbe, 1)).toBe(false);
     expect(inside(moved, oldProbe, 1)).toBe(false);

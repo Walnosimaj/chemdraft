@@ -187,7 +187,7 @@ export function SpinOverlay({
               y={run.y}
               textAnchor={run.textAnchor}
               dominantBaseline="central"
-              fontSize={atomLabelRunFontSize(run.script, labelStyle) ?? labelStyle.atomLabelFontSizePx}
+              fontSize={atomLabelRunFontSize(run, labelStyle) ?? labelStyle.atomLabelFontSizePx}
             >
               {run.text}
             </text>

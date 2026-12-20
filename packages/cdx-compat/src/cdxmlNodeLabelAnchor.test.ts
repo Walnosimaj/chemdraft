@@ -11,13 +11,15 @@ const pt = 4 / 3;
 // Arial/Helvetica advances (em) and cap height the import measures with.
 const advance = { H: 0.722, O: 0.778, A: 0.667, g: 0.556, N: 0.722, C: 0.722 };
 const capHalf = (0.716 * 10) / 2;
+/** Where the label renderer centres a run, above its baseline: it draws each with dy="0.35em" (#655 b r12; it was capHalf). */
+const runCentre = 0.35 * 10;
 
 const formula = (text: string) => [{ text, size: "10", face: "96" }];
 
 describe("cdxmlNodeLabelAnchorOffsetPt", () => {
   it("centres the first element symbol for Left: the text position is its left baseline end", () => {
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("O"))!.x).toBeCloseTo(advance.O * 5, 6);
-    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("O"))!.y).toBeCloseTo(-capHalf, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("O"))!.y).toBeCloseTo(-runCentre, 6);
     // A two-letter symbol is centred whole; "OH" centres its O.
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("Ag"))!.x).toBeCloseTo((advance.A + advance.g) * 5, 6);
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left" }, formula("OH"))!.x).toBeCloseTo(advance.O * 5, 6);
@@ -31,10 +33,23 @@ describe("cdxmlNodeLabelAnchorOffsetPt", () => {
   });
 
   it("centres the whole text for Center, and reads the text's own Justification as where its position stands", () => {
+    // Two element symbols: the whole text.
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("CN"))!.x).toBeCloseTo((advance.C + advance.N) * 5, 6);
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Left", Justification: "Right" }, formula("OH"))!.x)
       .toBeCloseTo((advance.O / 2 - advance.O - advance.H) * 10, 6);
     expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center", Justification: "Center" }, formula("CN"))!.x).toBeCloseTo(0, 6);
+  });
+
+  it("centres a Center label's one element symbol other than hydrogen, so a sign or hydrogens do not move it off", () => {
+    // #655 b r12: "N+", "NH2" and "Ag+" set Center used to centre their whole text, the element off its atom.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("N+"))!.x).toBeCloseTo(advance.N * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("NH2"))!.x).toBeCloseTo(advance.N * 5, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("H2N"))!.x)
+      .toBeCloseTo((advance.H + 0.556 * 0.72 + advance.N / 2) * 10, 6);
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" },
+      [{ text: "Ag", size: "10", face: "96" }, { text: "+", size: "7.5", face: "64" }])!.x).toBeCloseTo((advance.A + advance.g) * 5, 6);
+    // A lone H is its own symbol.
+    expect(cdxmlNodeLabelAnchorOffsetPt({ LabelJustification: "Center" }, formula("H"))!.x).toBeCloseTo(advance.H * 5, 6);
   });
 
   it("reads element symbols by the label grammar: a name no element spells is passed over for one that is", () => {
@@ -85,17 +100,26 @@ const moleculeOf = (contents: string): MoleculeObject => {
 const oxygenOffset = (contents: string) => moleculeOf(contents).atoms.find((atom) => atom.element === "O")!.labelOffset;
 
 describe("CDXML import of a node label's text position", () => {
-  it("opens a Left or Right label centred on its atom, as the file places it", () => {
+  it("opens a Left or Right label with its O where the file draws it, centred on its atom", () => {
+    // The file centres the O's cap height on the atom; the label's origin is the line the renderer centres a run
+    // on, 0.35 em above the baseline, so the drawn O sits where the file's does: 0.08 pt below a cap-height middle.
     const left = oxygenOffset(hydroxy(`<t p="${24.4 - advance.O * 5} ${10 + capHalf}" LabelJustification="Left"><s font="3" size="10" face="96">OH</s></t>`))!;
-    expect(Math.hypot(left.x, left.y)).toBeLessThan(1e-9);
+    expect(Math.abs(left.x)).toBeLessThan(1e-9);
+    expect(left.y).toBeCloseTo((capHalf - runCentre) * pt, 9);
     const right = oxygenOffset(hydroxy(`<t p="${24.4 - (advance.H + advance.O / 2) * 10} ${10 + capHalf}" LabelJustification="Right"><s font="3" size="10" face="96">HO</s></t>`))!;
-    expect(Math.hypot(right.x, right.y)).toBeLessThan(1e-9);
+    expect(Math.abs(right.x)).toBeLessThan(1e-9);
+    expect(right.y).toBeCloseTo((capHalf - runCentre) * pt, 9);
   });
 
-  it("keeps a BoundingBox centre first, and a position with no justification as the label's centre", () => {
-    const boxed = oxygenOffset(hydroxy(`<t p="1 2" BoundingBox="20 6 28 12" LabelJustification="Left"><s>OH</s></t>`))!;
-    expect(boxed.x).toBeCloseTo((24 - 24.4) * pt, 9);
-    expect(boxed.y).toBeCloseTo((9 - 10) * pt, 9);
+  it("reads the text position through its justification before a BoundingBox, a box alone by its centre, a bare position as itself", () => {
+    // #655 b r12: a whole-label box's centre is not where the element symbol is (a sign or hydrogens pull it off),
+    // so a position with a justification is read first; before, the box came first.
+    const boxed = oxygenOffset(hydroxy(`<t p="20 12" BoundingBox="20 3 32 14" LabelJustification="Left"><s>OH</s></t>`))!;
+    expect(boxed.x).toBeCloseTo((20 + advance.O * 5 - 24.4) * pt, 9);
+    expect(boxed.y).toBeCloseTo((12 - runCentre - 10) * pt, 9);
+    const boxOnly = oxygenOffset(hydroxy(`<t p="1 2" BoundingBox="20 6 28 12"><s>OH</s></t>`))!;
+    expect(boxOnly.x).toBeCloseTo((24 - 24.4) * pt, 9);
+    expect(boxOnly.y).toBeCloseTo((9 - 10) * pt, 9);
     const plain = oxygenOffset(hydroxy(`<t p="22 13"><s>OH</s></t>`))!;
     expect(plain.x).toBeCloseTo((22 - 24.4) * pt, 9);
     expect(plain.y).toBeCloseTo(3 * pt, 9);
@@ -108,7 +132,8 @@ describe("CDXML import of a node label's text position", () => {
     const molecule = opened.document!.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
     const offset = molecule.atoms.find((atom) => atom.element === "O")!.labelOffset!;
     // Binary CDX stores coordinates in 1/65536 pt.
-    expect(Math.hypot(offset.x, offset.y)).toBeLessThan(1e-3);
+    expect(Math.abs(offset.x)).toBeLessThan(1e-3);
+    expect(Math.abs(offset.y - (capHalf - runCentre) * pt)).toBeLessThan(1e-3);
   });
 });
 

@@ -138,8 +138,10 @@ describe("a CDXML label placed by its text position and LabelJustification opens
       const labels = molecule.atoms.filter((atom) => labelled(molecule).has(atom.id));
       expect(labels).toHaveLength(3);
       // Each text position is its letter's left baseline end: half the letter's advance left of the atom and
-      // half its cap height below it. (The flat file rounds its O positions to 0.1 pt.)
-      for (const atom of labels) expect(Math.hypot(atom.labelOffset!.x, atom.labelOffset!.y), atom.id).toBeLessThan(within);
+      // half its cap height below it. (The flat file rounds its O positions to 0.1 pt.) The label opens with its
+      // letter where the file draws it: its origin is the line the renderer centres a run on, 0.35 em above the
+      // baseline (#655 b round 12; it was half the cap height, 0.358 em), so 0.08 pt below the atom.
+      for (const atom of labels) expect(Math.hypot(atom.labelOffset!.x, atom.labelOffset!.y - 0.08 * pt), atom.id).toBeLessThan(within);
     });
 
   it("in the rotated nitrobenzene no bond end reaches into a letter at the file's 10 pt label size", () => {
@@ -152,7 +154,9 @@ describe("a CDXML label placed by its text position and LabelJustification opens
 
   it("in the rotated nitrobenzene at the base style's 15 px labels, a bond end reaches a letter only where the letters leave less than the least a bond keeps drawn", () => {
     // The N-O bonds are a 3D model's projection, 12.7 pt long: at 15 px the letters leave 3.3 to 3.9 px between
-    // them, under the 4 px layout-engine keeps drawn, and its bond-end rule (unchanged here) keeps the 4 px.
+    // them. Layout-engine used to keep 4 px of such a bond drawn, its ends pushed into the letters; since #655 b
+    // round 12 the line shrinks to a 0.2 px hair and both ends keep clear, so an end could reach a letter only
+    // where the letters leave less than that hair.
     const molecule = moleculeOf(opened(cdxml(rotatedAtoms, nitroBonds)));
     const strokes = plannedBondStrokes(molecule);
     const minimum = atomLabelBondMinimumVisibleLength(14.4 * pt, planMoleculeAtomLabels(molecule)[0]!.drawingStyle);

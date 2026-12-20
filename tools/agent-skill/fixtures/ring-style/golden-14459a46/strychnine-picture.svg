@@ -18,10 +18,10 @@
     <line data-bond-id="b0" data-bond-order="single" data-bond-segment="primary" x1="468.393" y1="541.439" x2="483.135" y2="562.676" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b1">
-    <line data-bond-id="b1" data-bond-order="single" data-bond-segment="primary" x1="483.135" y1="562.676" x2="474.18" y2="574.46" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b1" data-bond-order="single" data-bond-segment="primary" x1="483.135" y1="562.676" x2="473.527" y2="575.318" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b2">
-    <line data-bond-id="b2" data-bond-order="single" data-bond-segment="primary" x1="459.337" y1="590.385" x2="448.023" y2="600.27" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b2" data-bond-order="single" data-bond-segment="primary" x1="460.209" y1="589.623" x2="448.023" y2="600.27" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b3">
     <line data-bond-id="b3" data-bond-order="single" data-bond-segment="primary" x1="448.023" y1="600.27" x2="423.557" y2="591.914" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
@@ -34,10 +34,10 @@
     <line data-bond-id="b5" data-bond-order="single" data-bond-segment="primary" x1="406.84" y1="611.635" x2="380.997" y2="610.861" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b6">
-    <line data-bond-id="b6" data-bond-order="single" data-bond-segment="primary" x1="380.997" y1="610.861" x2="370.723" y2="597.156" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b6" data-bond-order="single" data-bond-segment="primary" x1="380.997" y1="610.861" x2="370.626" y2="597.026" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b7">
-    <line data-bond-id="b7" data-bond-order="single" data-bond-segment="primary" x1="367.753" y1="581.47" x2="371.995" y2="565.155" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b7" data-bond-order="single" data-bond-segment="primary" x1="367.725" y1="581.582" x2="371.995" y2="565.155" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b8">
     <line data-bond-id="b8" data-bond-order="single" data-bond-segment="primary" x1="371.995" y1="565.155" x2="351.08" y2="549.958" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
@@ -46,17 +46,17 @@
     <line data-bond-id="b9" data-bond-order="single" data-bond-segment="primary" x1="351.08" y1="549.958" x2="353.782" y2="524.246" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b10">
-    <line data-bond-id="b10" data-bond-order="double" data-bond-segment="primary" data-double-bond-side="right" x1="353.782" y1="524.246" x2="339.946" y2="514.194" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
-    <line data-bond-id="b10" data-bond-order="double" data-bond-segment="secondary" data-double-bond-side="right" x1="349.302" y1="526.924" x2="338.784" y2="519.283" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b10" data-bond-order="double" data-bond-segment="primary" data-double-bond-side="right" x1="353.782" y1="524.246" x2="339.738" y2="514.043" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b10" data-bond-order="double" data-bond-segment="secondary" data-double-bond-side="right" x1="349.197" y1="526.848" x2="338.68" y2="519.207" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b11">
-    <line data-bond-id="b11" data-bond-order="single" data-bond-segment="primary" x1="353.782" y1="524.246" x2="368.578" y2="517.658" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b11" data-bond-order="single" data-bond-segment="primary" x1="353.782" y1="524.246" x2="369.718" y2="517.151" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b12">
     <g data-bond-id="b12" data-bond-order="single" data-bond-segment="primary" data-bond-style="hashed">
-      <line data-bond-hash-index="0" x1="395.288" y1="524.519" x2="393.187" y2="527.41" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
-      <line data-bond-hash-index="1" x1="391.672" y1="520.92" x2="388.647" y2="525.083" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
-      <line data-bond-hash-index="2" x1="388.057" y1="517.32" x2="384.107" y2="522.757" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+      <line data-bond-hash-index="0" x1="394.968" y1="524.286" x2="392.867" y2="527.177" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+      <line data-bond-hash-index="1" x1="391.032" y1="520.455" x2="388.007" y2="524.618" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+      <line data-bond-hash-index="2" x1="387.097" y1="516.623" x2="383.147" y2="522.059" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
     </g>
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b13">
@@ -105,7 +105,7 @@
     <polygon data-bond-id="b24" data-bond-order="single" data-bond-segment="primary" data-bond-style="wedge" points="419.231,513.731 471.204,547.242 471.774,548.063 473.417,546.923 466.318,536.695" fill="#000000" stroke="none" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b25">
-    <line data-bond-id="b25" data-bond-order="single" data-bond-segment="primary" x1="462.495" y1="557.895" x2="465.681" y2="574.067" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b25" data-bond-order="single" data-bond-segment="primary" x1="462.495" y1="557.895" x2="465.775" y2="574.547" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b26">
     <line data-bond-id="b26" data-bond-order="single" data-bond-segment="primary" x1="418.56" y1="566.547" x2="423.557" y2="591.914" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
@@ -114,7 +114,7 @@
     <polygon data-bond-id="b27" data-bond-order="single" data-bond-segment="primary" data-bond-style="wedge" points="395.613,554.639 370.628,562.085 373.362,568.224" fill="#000000" stroke="none" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b28">
-    <line data-bond-id="b28" data-bond-order="single" data-bond-segment="primary" x1="385.389" y1="489.143" x2="380.425" y2="504.422" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+    <line data-bond-id="b28" data-bond-order="single" data-bond-segment="primary" x1="385.389" y1="489.143" x2="380.269" y2="504.902" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b29">
     <line data-bond-id="b29" data-bond-order="single" data-bond-segment="primary" x1="419.231" y1="513.731" x2="398.315" y2="528.927" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
@@ -124,8 +124,8 @@
   </g>
   <g data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-bond-layer-id="b_h_a8">
     <g data-bond-id="b_h_a8" data-bond-order="single" data-bond-segment="primary" data-bond-style="hashed">
-      <line data-bond-hash-index="0" x1="365.665" y1="565.709" x2="367.348" y2="569.487" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
-      <line data-bond-hash-index="1" x1="359.742" y1="567.177" x2="362.293" y2="572.907" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+      <line data-bond-hash-index="0" x1="365.113" y1="565.955" x2="366.795" y2="569.733" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
+      <line data-bond-hash-index="1" x1="358.637" y1="567.669" x2="361.188" y2="573.399" stroke="#000000" stroke-width="2" stroke-linecap="butt" />
     </g>
   </g>
   <circle data-object-id="mol_clipboard_001" data-layer-index="0" data-object-type="molecule" data-chem-primitive="connected-carbon-chain" data-atom-count="26" data-bond-count="32" data-style-preset-id="chemdraft.synthetic" data-atom-id="a0" cx="468.393" cy="541.439" r="1.16" fill="#000000" stroke="none" pointer-events="none" />

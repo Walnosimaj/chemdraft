@@ -67,15 +67,19 @@ MPL-2.0 Eigen) say so in their own entries. Full terms are
 vendored alongside each artifact; the complete inventory, including build provenance
 and artifact hashes, is in docs/architecture/dependency-inventory.md.
 
-Adobe Core 14 font metrics (derived Helvetica and Symbol advance widths)
+Adobe Core 14 font metrics (derived Helvetica and Symbol advance widths, and
+Helvetica glyph ink boxes for atom-label characters)
   Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.
   Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated. All rights reserved.
-  Used by layout-engine for headless table text measurement and atom-label layout.
-  Only derived advance widths per Unicode code point are redistributed; no AFM
-  files or font outlines are bundled. Modified by
-  packages/layout-engine/scripts/generate-text-metrics.mjs. The original notices
+  Used by layout-engine for headless table text measurement, atom-label layout and
+  where bonds to atom labels end. Only derived advance widths per Unicode code point,
+  and for the label characters glyph ink boxes merged with other measured extents,
+  are redistributed; no AFM files or font outlines are bundled. Modified by
+  packages/layout-engine/scripts/generate-text-metrics.mjs and
+  packages/layout-engine/scripts/generate-label-glyph-ink.mjs. The original notices
   and unmodified Adobe permission paragraph are retained in
-  packages/layout-engine/src/textMetrics.generated.ts.
+  packages/layout-engine/src/textMetrics.generated.ts and
+  packages/layout-engine/src/labelGlyphInk.generated.ts.
 
 This file and the 14 PostScript(R) AFM files it accompanies may be used, copied,
 and distributed for any purpose and without charge, with or without modification,

@@ -319,16 +319,26 @@ describe("bold band geometry", () => {
     const oldCut = Math.min(...[box.x, box.x + box.width].flatMap(x => [box.y, box.y + box.height]
       .map(y => along({ x: to.x + x, y: to.y + y }))));
     expect(bandEnd).toBeGreaterThan(oldCut + 0.5);
-    // And still a full margin from the O's own clip shape (the ellipse inscribed in its box).
+    // And still a full margin from the O's own clip shape: since #655 b its ink box with each corner rounded as
+    // far as the glyph's outline allows (`atomLabelRunClipShapes`), no longer the ellipse inscribed in its advance box.
     const shapes = atomLabelRunClipShapes(label!.layout.runs, label!.drawingStyle)!;
-    expect(shapes.map(shape => shape.round)).toEqual([true]);
+    expect(shapes).toHaveLength(1);
+    expect(shapes[0]!.radii).toBeDefined();
     const margin = atomLabelBondMarginPx(nativeMoleculeBondDrawingStyle(object, "b1"), label!.drawingStyle);
     const shape = shapes[0]!.box;
-    const centre = { x: label!.anchor.x + shape.x + shape.width / 2, y: label!.anchor.y + shape.y + shape.height / 2 };
-    const outline = Array.from({ length: 4000 }, (_, i) => ({
-      x: centre.x + (shape.width / 2) * Math.cos((2 * Math.PI * i) / 4000),
-      y: centre.y + (shape.height / 2) * Math.sin((2 * Math.PI * i) / 4000)
-    }));
+    const [topLeft, topRight, bottomRight, bottomLeft] = shapes[0]!.radii!;
+    const left = label!.anchor.x + shape.x, top = label!.anchor.y + shape.y;
+    const right = left + shape.width, bottom = top + shape.height;
+    // The rounded box's outline: a quarter circle at each corner, joined by its straight sides.
+    const arc = (cx: number, cy: number, r: number, from: number) => Array.from({ length: 1001 }, (_, i) => ({
+      x: cx + r * Math.cos(from + (Math.PI / 2) * (i / 1000)), y: cy + r * Math.sin(from + (Math.PI / 2) * (i / 1000)) }));
+    const side = (a: Point, b: Point) => Array.from({ length: 1001 }, (_, i) => ({ x: a.x + (b.x - a.x) * i / 1000, y: a.y + (b.y - a.y) * i / 1000 }));
+    const outline = [
+      ...arc(left + topLeft, top + topLeft, topLeft, Math.PI), ...side({ x: left + topLeft, y: top }, { x: right - topRight, y: top }),
+      ...arc(right - topRight, top + topRight, topRight, -Math.PI / 2), ...side({ x: right, y: top + topRight }, { x: right, y: bottom - bottomRight }),
+      ...arc(right - bottomRight, bottom - bottomRight, bottomRight, 0), ...side({ x: right - bottomRight, y: bottom }, { x: left + bottomLeft, y: bottom }),
+      ...arc(left + bottomLeft, bottom - bottomLeft, bottomLeft, Math.PI / 2), ...side({ x: left, y: bottom - bottomLeft }, { x: left, y: top + topLeft })
+    ];
     const end = points.filter(p => Math.abs(along(p) - bandEnd) < 1e-3);
     for (let step = 0; step <= 200; step++) {
       const p = { x: end[0]!.x + (end[1]!.x - end[0]!.x) * step / 200, y: end[0]!.y + (end[1]!.y - end[0]!.y) * step / 200 };

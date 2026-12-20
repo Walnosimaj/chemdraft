@@ -21,6 +21,8 @@ import {
   atomLabelGlyphBounds,
   atomLabelInkBoxes,
   atomLabelLayout,
+  atomLabelRunClipShapes,
+  bandReachIntoClipShape,
   bondLineSegments,
   nativeGroupLabelDisplay,
   nonElementAtomLabelPlacement,
@@ -251,17 +253,23 @@ describe("label anchoring stress: OMe, CO2Me, NHBoc, Ph and TMS at four bond dir
       { x: Number(bondLine.attrs.x2), y: Number(bondLine.attrs.y2) }
     ];
     const bondEnd = Math.min(...ends.map((end) => Math.hypot(end.x - 300, end.y - 300)));
-    // The bond stops one margin past the ink of the glyph it leaves from (`atomLabelInkBoxes`: each drawn
-    // run), not at the padded label box, and never runs into any glyph's ink. The margin is at most 0.2 em
-    // of the label (`atomLabelBondMarginPx`): 3 units here, not the default style's 6.
+    // The bond stops one margin past the ink of the glyphs it leaves from (each glyph's own ink,
+    // `atomLabelRunClipShapes`, #655 b), not at the padded label box or the run's advance box, and never runs
+    // into any glyph's ink. The margin is at most 0.2 em of the label (`atomLabelBondMarginPx`): 3 units here,
+    // not the default style's 6. A glyph's rounded corner may hold the end a hair further out than the margin.
     const inkBoxes = atomLabelInkBoxes(plan).map((ink) => ({ ...ink, x: plan.anchorOffset.x + ink.x, y: plan.anchorOffset.y + ink.y }));
     const anchorRunIndex = plan.labelAnchor?.side === "end"
       ? plan.layout.runs.map((run) => run.script).lastIndexOf("normal")
       : 0;
-    const anchorInkReach = boxReach(inkBoxes[anchorRunIndex]!, direction);
-    expect(atomLabelBondMarginPx(drawingStyle, plan.drawingStyle)).toBeCloseTo(0.2 * drawingStyle.atomLabelFontSizePx, 9);
-    expect(bondEnd).toBeCloseTo(anchorInkReach + atomLabelBondMarginPx(drawingStyle, plan.drawingStyle), 3);
     const halfStroke = drawingStyle.bondStrokeWidthPx / 2;
+    const anchorInkReach = Math.max(...atomLabelRunClipShapes([plan.layout.runs[anchorRunIndex]!], plan.drawingStyle)!
+      .map((shape) => bandReachIntoClipShape({ ...shape, box: { ...shape.box, x: plan.anchorOffset.x + shape.box.x, y: plan.anchorOffset.y + shape.box.y } },
+        direction, -halfStroke, halfStroke)));
+    expect(anchorInkReach).toBeLessThanOrEqual(boxReach(inkBoxes[anchorRunIndex]!, direction) + 1e-9);
+    const margin = atomLabelBondMarginPx(drawingStyle, plan.drawingStyle);
+    expect(margin).toBeCloseTo(0.2 * drawingStyle.atomLabelFontSizePx, 9);
+    expect(bondEnd).toBeGreaterThanOrEqual(anchorInkReach + margin - 1e-3);
+    expect(bondEnd).toBeLessThanOrEqual(anchorInkReach + margin + 0.05);
     for (const ink of inkBoxes) {
       // Distance from the drawn centre line (the atom's ray past bondEnd) to the box, less the half stroke.
       const nearest = Array.from({ length: 201 }, (_, step) => bondEnd + (step / 200) * (bondLength - bondEnd)).map((t) => {
@@ -450,8 +458,10 @@ describe("a terminal NH3+ draws N on its atom with its plus clear of the bond", 
       expect(nitrogen.x + nitrogen.width / 2).toBeCloseTo(300, 6);
       expect(hydrogen.x + hydrogen.width).toBeLessThanOrEqual(count.x + 1e-6);
       expect(count.x + count.width).toBeLessThanOrEqual(nitrogen.x + 1e-6);
-      // The sign is raised: its ink ends above the bond's start on the atom.
-      expect(plus.y + plus.height).toBeLessThan(300);
+      // The sign is raised: its ink ends at the bond's start on the atom or above. Since #655 b the sign is drawn at
+      // 0.75 em with its baseline 0.36 em above the label's, so the glyph-extent box (whose 0.03 em descent is
+      // Courier's; an Arial or Helvetica "+" sits on its baseline) ends 0.0125 em below the atom's line.
+      expect(plus.y + plus.height).toBeLessThan(300 + 0.02 * plan.drawingStyle.atomLabelFontSizePx);
 
       // No bond ink between the 3 and the plus, or through any glyph: the plus clears the drawn bond.
       expect(bondInk.length).toBeGreaterThan(0);

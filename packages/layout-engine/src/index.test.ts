@@ -112,7 +112,9 @@ describe("preset colour and handwriting regression coverage", () => {
           const drawing = { ...SketchStylePreset.drawing, atomLabelPaddingPx: 0, atomLabelAlignment: alignment };
           const layout = atomLabelLayout(label, drawing, anchor);
           for (const run of layout.runs) {
-            const size = drawing.atomLabelFontSizePx * (run.script === "normal" ? 1 : run.script === "superscript" ? 0.88 : 0.72);
+            // A charge sign is drawn at 0.75 of the label (#655 b), a mass number at 0.88, a subscript at 0.72.
+            const size = drawing.atomLabelFontSizePx * (run.script === "normal" ? 1
+              : run.script === "superscript" ? (/[+-]/.test(run.text) ? 0.75 : 0.88) : 0.72);
             const advance = [...run.text].reduce((sum, ch) => sum + patrickHandAdvances[ch.codePointAt(0)!]!, 0) * size;
             let cursor = run.x - (run.textAnchor === "middle" ? advance / 2 : run.textAnchor === "end" ? advance : 0);
             for (const ch of run.text) {
@@ -2173,10 +2175,10 @@ describe("layout-engine page SVG planner", () => {
 
     expect(visiblePrimitiveSignature(planPageSvgRender(page).fragments)).toMatchInlineSnapshot(`
       [
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.165|160",
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|150.665|164.8",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.75|160",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|151.25|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-7.199999999999999|start",
+        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-4.0874999999999995|start",
         "text|text_snapshot|text|220|178|start",
         "tspan|text_snapshot|text|220|178|start",
         "circle|charge_snapshot|electron-mark",
@@ -2473,20 +2475,20 @@ describe("layout-engine page SVG planner", () => {
         "NH3+": {
           "anchor": {
             "x": 0,
-            "y": -19.64,
+            "y": -17.57675,
           },
           "layout": {
             "bounds": {
-              "height": 28.78,
-              "width": 35.650000000000006,
+              "height": 24.6535,
+              "width": 34.675,
               "x": -11.3,
-              "y": -16.064,
+              "y": -11.9375,
             },
             "chargeHitBounds": {
-              "height": 13.728,
-              "width": 7.708799999999999,
+              "height": 11.700000000000001,
+              "width": 6.569999999999999,
               "x": 15.75,
-              "y": -14.064,
+              "y": -9.9375,
             },
             "runs": [
               {
@@ -2508,7 +2510,7 @@ describe("layout-engine page SVG planner", () => {
                 "text": "+",
                 "textAnchor": "start",
                 "x": 15.75,
-                "y": -7.199999999999999,
+                "y": -4.0874999999999995,
               },
             ],
           },
@@ -2539,20 +2541,20 @@ describe("layout-engine page SVG planner", () => {
         "OH-": {
           "anchor": {
             "x": 0,
-            "y": -18.332,
+            "y": -16.26875,
           },
           "layout": {
             "bounds": {
-              "height": 26.164,
-              "width": 30.400000000000002,
+              "height": 22.0375,
+              "width": 29.425,
               "x": -11.3,
-              "y": -16.064,
+              "y": -11.9375,
             },
             "chargeHitBounds": {
-              "height": 13.728,
-              "width": 4.3956,
+              "height": 11.700000000000001,
+              "width": 3.7462500000000003,
               "x": 10.5,
-              "y": -14.064,
+              "y": -9.9375,
             },
             "runs": [
               {
@@ -2567,7 +2569,7 @@ describe("layout-engine page SVG planner", () => {
                 "text": "-",
                 "textAnchor": "start",
                 "x": 10.5,
-                "y": -7.199999999999999,
+                "y": -4.0874999999999995,
               },
             ],
           },

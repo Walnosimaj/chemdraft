@@ -35,9 +35,10 @@ describe("locally bundled Sketch handwriting", () => {
   beforeAll(async () => { await ensureSvgFontsLoaded(fixture()); });
   it("preserves pre-Sketch SVG bytes for a document without handwriting", () => {
     const document = fixture(false);
-    // Captured from the writer at 068b692b; also compared byte-for-byte during this change.
+    // Captured from the writer at 068b692b; also compared byte-for-byte during this change. Recaptured once for
+    // #655 b round 12, whose only change here is the C-O bond ending a margin from the O's own ink.
     expect(createHash("sha256").update(exportDocumentToSvg(document).contents).digest("hex"))
-      .toBe("63100989f7bb104ab6003f386bf582faa68ac288d7e297e3c80516d1c4996c65");
+      .toBe("5a88c49457dc03895467b71f9360bf8a409aafa351361146703196b972cf356c");
   });
   it("uses the reviewed 1.003 TTF and OFL verbatim for canvas and exports", async () => {
     expect(readFileSync(appFont)).toEqual(font);

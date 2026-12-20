@@ -877,8 +877,10 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     // NH3 on the bond side. A point there clear of the new sign and of every atom circle is the normal
     // bond or page hit, never a synthetic hit on the nitrogen.
     const plan = planMoleculeAtomLabels(molecule()).find(candidate => candidate.atom.id === nitrogen.id)!;
+    // Where it was drawn then: 0.88 em of the label at y -0.48 em. (#655 b round 12 has since drawn every sign at
+    // 0.75 em, its baseline 0.36 em above the label's; the old place is the one the canvas used to paint.)
     const old = atomLabelLayout("NH3+", plan.drawingStyle);
-    const oldRun = old.runs.find(run => run.script === "superscript")!;
+    const oldRun = { ...old.runs.find(run => run.script === "superscript")!, y: -0.48 * plan.drawingStyle.atomLabelFontSizePx };
     expect(oldRun.text).toBe("+");
     const [oldGlyph] = atomLabelGlyphBoxes([oldRun], plan.drawingStyle);
     const oldSize = plan.drawingStyle.atomLabelFontSizePx * 0.88;
@@ -897,7 +899,10 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     await click(wrapper(), oldProbe);
     expect(snapshot().selectedNativeMoleculePart).not.toEqual({ objectId: molecule().id, kind: "atom", atomId: nitrogen.id });
 
-    // Atom-first, then bond, as before: the nitrogen's own circle, the carbon, and the bond's middle.
+    // Atom-first, then bond, as before: the nitrogen's own circle, the carbon, and the bond's middle. (The old
+    // place's probe may have picked the bond, 2 px under it on a bond heading right since the new sign no longer
+    // covers that part of the old place, #655 b round 12; start from nothing selected.)
+    await clearSelection();
     await click(wrapper(), nitrogen);
     expect(snapshot().selectedNativeMoleculePart).toEqual({ objectId: molecule().id, kind: "atom", atomId: nitrogen.id });
     await click(wrapper(), carbon);

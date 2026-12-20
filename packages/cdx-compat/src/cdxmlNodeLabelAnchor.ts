@@ -1,4 +1,4 @@
-import { measureTextRun, nativeLabelWords, nativeTextMetrics } from "@chemdraft/layout-engine";
+import { measureTextRun, nativeLabelWords } from "@chemdraft/layout-engine";
 
 /** One styled run of a node label's `<t>`: its text and its `<s>` size (points) and face bits, as written. */
 export interface CdxmlNodeLabelRun {
@@ -10,6 +10,9 @@ export interface CdxmlNodeLabelRun {
 /** The label size CDXML assumes for a run that states none, in points. */
 const defaultLabelSizePt = 10;
 
+/** How far above its baseline the label renderer centres a run, in em: it draws each with `dy="0.35em"`. */
+const labelRunCentreEm = 0.35;
+
 /** A piece of a label's first line in one size, weight and script, measured as one text run. */
 interface LabelPiece {
   text: string;
@@ -19,19 +22,24 @@ interface LabelPiece {
 }
 
 /**
- * Where a node label's anchor symbol is centred, relative to its `<t>` text position `p`, in points; undefined when
- * the label does not say (no text, or a `LabelJustification` other than Left, Right or Center).
+ * Where a node label's anchor symbol is drawn, relative to its `<t>` text position `p`, in points: the middle of the
+ * symbol's advance across, and down the line the label renderer centres a run on (0.35 em above its baseline, as it
+ * draws every run with `dy="0.35em"`), so a label opened with its offset at this point draws that symbol's glyphs
+ * where the file draws them. Undefined when the label does not say (no text, or a `LabelJustification` other than
+ * Left, Right or Center).
  *
  * A CDXML text position is the baseline point of the text's first line at its own `Justification` (the start for
  * Left, the default; the middle for Center; the end for Right), as captions read it. `LabelJustification` says
  * which part of the label stands over the atom: the first element symbol for Left ("O" of "OH", all of "Ag"), the
- * last for Right ("O" of "HO"), the whole text for Center. The symbols are the label grammar's
+ * last for Right ("O" of "HO"). For Center it is the label's one element symbol other than hydrogen where it has
+ * exactly one ("N" of "N+" or "NH2", "Ag" of "Ag+"), so a charged or hydrogen-bearing label keeps its element on the
+ * atom; a label with several ("CN") or none is centred whole. The symbols are the label grammar's
  * (`nativeLabelWords`): upright capitalised words that spell one element; a label that spells none ("Me", "Ph")
- * takes its first or last capitalised word instead, and one with no capitalised word its whole text. That symbol
- * is centred on the atom across its advance and down its cap height, which is what ChemDraw writes: an "O" in
- * 10 pt Arial has its text position 3.89 pt left of and 3.58 pt below its atom. The advances and cap height are
- * layout-engine's text metrics (`measureTextRun`, `nativeTextMetrics`), the native Arial/Helvetica estimates it
- * draws labels with, so a label whose file centres it on its atom opens centred on it.
+ * takes its first or last capitalised word instead, and one with no capitalised word its whole text. A file that
+ * centres the element letter's ink on its atom (an "O" in 10 pt Arial has its text position 3.89 pt left of and
+ * 3.58 pt below its atom) so opens with that letter's ink centred on the atom, whatever follows it (a charge sign,
+ * hydrogens). The advances are layout-engine's text metrics (`measureTextRun`), the native Arial/Helvetica
+ * estimates it draws labels with.
  *
  * A label of several lines is read by its first line alone: the text position is that line's, and where later
  * lines sit depends on line spacing the file does not state.
@@ -50,9 +58,13 @@ export function cdxmlNodeLabelAnchorOffsetPt(
   const pieceAt: LabelPiece[] = pieces.flatMap((piece) => Array.from({ length: piece.text.length }, () => piece));
   const words = nativeLabelWords(text, (index) => pieceAt[index]!.script === "normal");
   const symbols = words.filter((word) => word.element);
-  const range = justification === "Center" || words.length === 0
-    ? { start: 0, end: text.length }
-    : justification === "Left" ? (symbols[0] ?? words[0]!) : (symbols[symbols.length - 1] ?? words[words.length - 1]!);
+  const heavySymbols = symbols.filter((word) => text.slice(word.start, word.end) !== "H");
+  const centreSymbol = heavySymbols.length === 1 ? heavySymbols[0] : heavySymbols.length === 0 && symbols.length === 1 ? symbols[0] : undefined;
+  const range = justification === "Center"
+    ? (centreSymbol ?? { start: 0, end: text.length })
+    : words.length === 0
+      ? { start: 0, end: text.length }
+      : justification === "Left" ? (symbols[0] ?? words[0]!) : (symbols[symbols.length - 1] ?? words[words.length - 1]!);
   // The advance from the line's start to `index`: each piece measured as one run up to there.
   const advanceTo = (index: number) => {
     let advance = 0;
@@ -70,7 +82,7 @@ export function cdxmlNodeLabelAnchorOffsetPt(
   const origin = textJustification === "Center" ? -width / 2 : textJustification === "Right" ? -width : 0;
   return {
     x: origin + (advanceTo(range.start) + advanceTo(range.end)) / 2,
-    y: -nativeTextMetrics.capHeightEm * pieceAt[range.start]!.sizePt / 2
+    y: -labelRunCentreEm * pieceAt[range.start]!.sizePt
   };
 }
 

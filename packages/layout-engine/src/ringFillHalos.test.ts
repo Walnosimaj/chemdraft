@@ -129,10 +129,12 @@ describe("ring fills and label backgrounds", () => {
     expect(createHash("sha256").update(JSON.stringify(planPageSvgRender(document.pages[0]!))).digest("hex"))
       .toBe("9639b8f78f402df25723215602f3343e9d6a333067c19d1e8287adcda25f9d7e");
   });
+  // The digest changed once, in #655 b: the molecule's N and O labels (Arial) now end their bonds a margin from
+  // each glyph's own ink rather than its advance box.
   it("leaves the unfilled renderer byte-identical", () => {
     const plan = planPageSvgRender({ ...createEmptyDocument({ now: "2026-01-01T00:00:00.000Z" }).pages[0]!,
       objects: [sketchRegressionMolecule(false)] });
     expect(createHash("sha256").update(JSON.stringify(plan)).digest("hex"))
-      .toBe("390a532e023c5f7f3dc6e0834511cd6e4076544ac6c345931a566cb80b0edd8b");
+      .toBe("434658f2bd8d4acd65a4ac3d613173dc42869fe63d3ead2d3d52af8eed9b53f6");
   });
 });

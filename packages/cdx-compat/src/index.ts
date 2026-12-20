@@ -5797,11 +5797,9 @@ function positionRetainedAtomLabel(source: CdxElement, atom: MoleculeAtom): void
   const text = source.kids.find(child => child.name === "t");
   if (!text) return;
   const target = { x: atom.x + (atom.labelOffset?.x ?? 0), y: atom.y + (atom.labelOffset?.y ?? 0) };
-  const box = text.attrs.BoundingBox ? parseBoundingBox(text.attrs.BoundingBox) : undefined;
-  // Match cdxmlAtomLabelPoint: bounds centre takes precedence over the text position p, which is read
-  // through its justification where the label states one.
-  const anchor = box ? { x: box.x + box.width / 2, y: box.y + box.height / 2 }
-    : text.attrs.p ? cdxmlLabelTextAnchor(text.attrs, cdxLabelRuns(text)) : undefined;
+  // Match cdxmlAtomLabelPoint: the text position read through its justification, else the bounds centre,
+  // else the text position itself.
+  const anchor = cdxmlLabelAnchorPoint(text.attrs, () => cdxLabelRuns(text));
   if (!anchor) {
     if (atom.labelOffset) text.attrs.p = formatPoint(target);
     return;
@@ -5821,12 +5819,27 @@ function cdxmlAtomLabelPoint(atomElement: XmlElementView): Point | undefined {
     return undefined;
   }
 
-  if (labelElement.attributes.BoundingBox) {
-    const box = parseBoundingBox(labelElement.attributes.BoundingBox);
+  return cdxmlLabelAnchorPoint(labelElement.attributes, () => xmlLabelRuns(labelElement));
+}
+
+/**
+ * Where a node label's anchor lies (`cdxmlAtomLabelPoint`, and the export of a kept label): its text position read
+ * through a `LabelJustification` (`cdxmlNodeLabelAnchorOffsetPt`) first, so the label's element symbol opens where the
+ * file draws it, as the file intends, and not the centre of a box around the whole label (which a charge sign or
+ * hydrogens pull off the element); else the centre of its `BoundingBox`; else its text position itself.
+ */
+function cdxmlLabelAnchorPoint(
+  attributes: Readonly<Record<string, string | undefined>>,
+  runs: () => readonly CdxmlNodeLabelRun[]
+): Point | undefined {
+  const point = attributes.p && parseCdxmlXyPoint(attributes.p) ? parseCdxmlPoint(attributes.p) : undefined;
+  const offset = point ? cdxmlNodeLabelAnchorOffsetPt(attributes, runs()) : undefined;
+  if (point && offset) return { x: point.x + cdxmlToCssPx(offset.x), y: point.y + cdxmlToCssPx(offset.y) };
+  if (attributes.BoundingBox) {
+    const box = parseBoundingBox(attributes.BoundingBox);
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   }
-
-  return labelElement.attributes.p ? cdxmlLabelTextAnchor(labelElement.attributes, xmlLabelRuns(labelElement)) : undefined;
+  return attributes.p ? cdxmlLabelTextAnchor(attributes, runs()) : undefined;
 }
 
 /**

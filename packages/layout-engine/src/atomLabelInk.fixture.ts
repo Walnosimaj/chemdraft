@@ -102,7 +102,7 @@ export function atomLabelReferenceInk(plan: AtomLabelPlan, font: AtomLabelRefere
   const glyphs = AFM[font];
   let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
   for (const run of plan.layout.runs) {
-    const size = atomLabelRunSize(plan, run.script);
+    const size = atomLabelRunSize(plan, run);
     const total = [...run.text].reduce((sum, ch) => sum + glyphs.get(ch)!.advance, 0) / 1000 * size;
     let pen = run.x - (run.textAnchor === "middle" ? total / 2 : run.textAnchor === "end" ? total : 0);
     const baseline = run.y + 0.35 * size;
@@ -122,7 +122,10 @@ export function atomLabelReferenceInk(plan: AtomLabelPlan, font: AtomLabelRefere
   return { left, right, top, bottom };
 }
 
-function atomLabelRunSize(plan: AtomLabelPlan, script: "normal" | "subscript" | "superscript"): number {
+/** A run's drawn size: a charge sign (a superscript holding "+" or "-") at 0.75 of the label, a mass number at
+ * 0.88, a subscript at 0.72. */
+function atomLabelRunSize(plan: AtomLabelPlan, run: { text: string; script: "normal" | "subscript" | "superscript" }): number {
   const base = plan.drawingStyle.atomLabelFontSizePx;
-  return script === "normal" ? base : base * (script === "superscript" ? 0.88 : 0.72);
+  if (run.script === "superscript" && /[+-]/.test(run.text)) return base * 0.75;
+  return run.script === "normal" ? base : base * (run.script === "superscript" ? 0.88 : 0.72);
 }

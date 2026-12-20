@@ -1,7 +1,8 @@
 // Bonds end a margin short of a label's drawn ink (GitHub #655), not at its box, and no label draws an
 // outline by default. At the ACS 1996 preset (19.2-unit bonds, 13.33-unit labels, and a 1.6 pt = 2.133-unit
 // margin that the preset also stores as its molecule-wide bond clearance) a bond keeps the 1.6 pt margin
-// from the ink; a bond between two labels may get short, but never shorter than max(2 strokes, 15%).
+// from each glyph's own ink (its ink box, corners rounded to its outline: `atomLabelRunClipShapes`); a bond
+// between two labels keeps both margins and its line shrinks, down to a 0.2-unit hair, never removed.
 
 import {
   Acs1996StylePreset,
@@ -34,6 +35,7 @@ import {
   type PageSvgElementFragment
 } from "./index";
 import { elementFragments } from "./testing";
+import { labelInkShapesOnPage, pointShapeGap, strokeEndLetterGap } from "./chargeSignBondInk.fixture";
 
 type Point = { x: number; y: number };
 type Box = { x: number; y: number; width: number; height: number };
@@ -83,6 +85,14 @@ const boxDistance = (a: Box, b: Box) => Math.hypot(
   Math.max(0, a.x - (b.x + b.width), b.x - (a.x + a.width)),
   Math.max(0, a.y - (b.y + b.height), b.y - (a.y + a.height))
 );
+/** The least gap between a drawn line's square end near `atom` and the label's glyphs (`labelInkShapesOnPage`). */
+const endGlyphGap = (line: PageSvgElementFragment, plan: AtomLabelPlan) => {
+  const [a, b] = ends(line);
+  return strokeEndLetterGap({ bondId: String(line.attrs["data-bond-id"]), x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+    width: Number(line.attrs["stroke-width"]) }, plan.atom, labelInkShapesOnPage(plan));
+};
+/** The page x of the left edge of a label's first glyph's ink. */
+const glyphInkLeft = (plan: AtomLabelPlan) => labelInkShapesOnPage(plan)[0]!.box.x;
 const boxesOverlap = (a: Box, b: Box) =>
   a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
@@ -90,7 +100,7 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
   const atom = (id: string, element: string, x: number, y: number, formalCharge = 0): MoleculeAtom =>
     ({ id, element, x, y, formalCharge });
 
-  it.each([0, 30, 90, 150])("a bond between two N labels at %d degrees ends a margin from each glyph and keeps the floor, not 45%%", (degrees) => {
+  it.each([0, 30, 90, 150])("a bond between two N labels at %d degrees keeps both margins from each glyph and stays drawn", (degrees) => {
     const radians = (degrees * Math.PI) / 180;
     const object = molecule([
       atom("n1", "N", 200, 200),
@@ -102,19 +112,14 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     expect(plans.map((plan) => plan.label)).toEqual(["N", "N"]);
     const [line] = bondLines(rendered(object), "b");
     const [start, end] = ends(line!);
-    const visible = lineLength(line!);
-    const floor = Math.max(2 * acs.bondStrokeWidthPx, bondLength * 0.15);
-    expect(visible).toBeGreaterThanOrEqual(floor - 1e-6);
-    expect(visible).toBeLessThan(bondLength * 0.45);
+    // Before #655 b's final round the line kept max(2 strokes, 15%) of itself and pushed its ends into the margins;
+    // now both margins hold and only the line shrinks (here it still has room).
+    expect(lineLength(line!)).toBeGreaterThan(atomLabelBondMinimumVisibleLength(bondLength, acs));
     for (const plan of plans) {
-      for (const box of pageInk(plan)) {
-        // Each end at least a margin from every glyph (on this short bond the gap gives way toward
-        // the floor at some angles); the stroke never meets one.
-        expect(Math.min(pointBoxDistance(start, box), pointBoxDistance(end, box))).toBeGreaterThanOrEqual(margin - 1e-6);
-        expect(segmentBoxDistance(start, end, box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
-      }
+      expect(endGlyphGap(line!, plan)).toBeGreaterThanOrEqual(margin - 1e-3);
+      for (const box of pageInk(plan)) expect(segmentBoxDistance(start, end, box) - acs.bondStrokeWidthPx / 2).toBeGreaterThan(0);
     }
-    expect(atomLabelBondMinimumVisibleLength(bondLength, acs)).toBeCloseTo(floor, 9);
+    expect(atomLabelBondMinimumVisibleLength(bondLength, acs)).toBe(0.2);
   });
 
   it("ends a C-N bond the 1.6 pt margin past the N's ink, not at its label box", () => {
@@ -127,13 +132,15 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     const [line] = bondLines(rendered(object), "b");
     const [, end] = ends(line!);
     expect(end.y).toBeCloseTo(200, 9);
-    // The preset's 1.6 pt margin (its stored clearance is the same), short of N's left ink edge.
+    // The preset's 1.6 pt margin (its stored clearance is the same), short of N's left ink edge: the glyph's own
+    // ink, 0.076 em inside its advance (the run's box, which bonds were clipped at before).
     expect(gap).toBe(margin);
     expect(gap).toBeCloseTo(1.6 * 4 / 3, 9);
-    expect(ink!.x - end.x).toBeCloseTo(gap, 6);
+    expect(glyphInkLeft(plan!) - end.x).toBeCloseTo(gap, 6);
+    expect(glyphInkLeft(plan!) - ink!.x).toBeCloseTo(0.076 * acs.atomLabelFontSizePx, 6);
     // Not at the padded layout box.
     const boxLeft = plan!.anchor.x + plan!.layout.bounds.x;
-    expect(Math.abs(end.x - boxLeft)).toBeGreaterThan(0.5);
+    expect(Math.abs(end.x - boxLeft)).toBeGreaterThan(0.1);
   });
 
   // A stored clearance (per atom or molecule-wide) is a minimum gap from the ink, never more than 0.2 em of the label.
@@ -142,9 +149,8 @@ describe("bond ends against label ink at the ACS 1996 preset", () => {
     const object = molecule([atom("c", "C", 200, 200), atom("n", "N", 200 + bondLength, 200, 0)],
       [{ id: "b", fromAtomId: "c", toAtomId: "n", order: "single" }], style);
     object.atoms[1] = { ...object.atoms[1]!, hydrogenCount: 0 };
-    const [ink] = pageInk(planMoleculeAtomLabels(object)[0]!);
     const [line] = bondLines(rendered(object), "b");
-    return ink!.x - ends(line!)[1].x;
+    return glyphInkLeft(planMoleculeAtomLabels(object)[0]!) - ends(line!)[1].x;
   };
 
   it("keeps an explicit per-atom bond clearance as a minimum gap from the ink, under the 0.2 em cap", () => {
@@ -273,13 +279,12 @@ describe("the margin a bond keeps from label ink is at most 0.2 em", () => {
     expect(plan.label).toBe("O");
     const [line] = bondLines(rendered(object), "b");
     const [, end] = ends(line!);
-    // 13.16 visible: 22 less O's ink (5.84 from the atom) and 0.2 em (3).
+    // 13.75 visible: 22 less O's ink (5.25 from the atom: the glyph's own, 0.039 em inside its advance) and 0.2 em (3).
     expect(lineLength(line!)).toBeGreaterThanOrEqual(13);
-    expect(lineLength(line!)).toBeCloseTo(13.165, 2);
-    const [ink] = pageInk(plan);
+    expect(lineLength(line!)).toBeCloseTo(13.75, 2);
     // Butt caps: the line's end is the stroke's end, 0.2 em short of O's ink.
     expect(synthetic.bondLineCap).toBe("butt");
-    expect(ink!.x - end.x).toBeCloseTo(0.2 * synthetic.atomLabelFontSizePx, 6);
+    expect(glyphInkLeft(plan) - end.x).toBeCloseTo(0.2 * synthetic.atomLabelFontSizePx, 6);
   });
 
   it("clips a document that stored the 6-unit margin per molecule the same way", () => {
@@ -300,11 +305,14 @@ describe("the margin a bond keeps from label ink is at most 0.2 em", () => {
     const length = Math.hypot(end.x - start.x, end.y - start.y);
     const half = { x: -(end.y - start.y) / length * acs.bondStrokeWidthPx / 2, y: (end.x - start.x) / length * acs.bondStrokeWidthPx / 2 };
     // Butt caps: the stroke ends in a flat edge across the bond, which sits the 1.6 pt margin (the preset's
-    // stored clearance is the same) from N's ink.
+    // stored clearance is the same) from N's own ink.
     expect(acs.bondLineCap).toBe("butt");
     const edge: [Point, Point] = [{ x: end.x + half.x, y: end.y + half.y }, { x: end.x - half.x, y: end.y - half.y }];
-    const distance = Math.min(...pageInk(plan!).map((box) => segmentBoxDistance(...edge, box)));
-    expect(distance).toBeCloseTo(gap, 4);
+    expect(endGlyphGap(line!, plan!)).toBeCloseTo(gap, 3);
+    // Against the glyph's ink box itself (its corners rounded by at most 0.003 em), to 0.01 units.
+    const distance = Math.min(...labelInkShapesOnPage(plan!).map((shape) => segmentBoxDistance(...edge, shape.box)));
+    expect(distance).toBeCloseTo(gap, 1);
+    expect(Math.abs(distance - gap)).toBeLessThan(0.01);
   });
 });
 
@@ -420,10 +428,12 @@ describe("nitrobenzene at the ACS preset, turned", () => {
 
   // This scenario was at 225 degrees until signs kept the label's bond gap from every bond's drawn ink, own and
   // passing bonds at their real widths (#655 b, r8). Since then, at 225 degrees each sign placed against its bonds
-  // alone already lands about 16.6 px (1.2 em) from the other, so the neighbour pass has nothing to move there. At
-  // 230 degrees the bonds alone still put the two signs on each other, which is the case this test is for.
-  it("at 230 degrees keeps the two signs 0.06 em apart, where placing each against its bonds alone made them meet", () => {
-    const object = nitrobenzene(230);
+  // alone already lands about 16.6 px (1.2 em) from the other, so the neighbour pass has nothing to move there. It
+  // was then at 230 degrees, until the signs were drawn at 0.75 em with their baseline 0.36 em above the label's
+  // (#655 b, r12): at 230 degrees they no longer meet. From 237 to 239 degrees the bonds alone still put the two
+  // signs on each other, which is the case this test is for.
+  it("at 238 degrees keeps the two signs 0.06 em apart, where placing each against its bonds alone made them meet", () => {
+    const object = nitrobenzene(238);
     const atomById = new Map(object.atoms.map((candidate) => [candidate.id, candidate]));
     const plans = planMoleculeAtomLabels(object);
     const nitrogen = plans.find((plan) => plan.atom.id === "n")!;
@@ -434,14 +444,15 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     const signGap = (a: AtomLabelPlan, b: AtomLabelPlan) => boxDistance(pageInk(a).at(-1)!, pageInk(b).at(-1)!);
     const before = signGap(bondsOnly(nitrogen), bondsOnly(oxide));
     const after = signGap(nitrogen, oxide);
-    console.info(JSON.stringify({ nitrobenzene: 230, signGapBefore: before, signGapAfter: after, em }));
+    console.info(JSON.stringify({ nitrobenzene: 238, signGapBefore: before, signGapAfter: after, em }));
     // Each sign kept its bond gap from the bonds alone, and they met.
     expect(before).toBe(0);
     expect(after).toBeGreaterThanOrEqual(0.06 * em);
-    // N+ is taken first and keeps its place; O-'s sign, placed after it, moves off it. Only the sign moves.
-    expect(nitrogen.layout).toEqual(bondsOnly(nitrogen).layout);
-    expect(oxide.layout.runs.at(-1)).not.toEqual(bondsOnly(oxide).layout.runs.at(-1));
-    expect(oxide.layout.runs.slice(0, -1)).toEqual(bondsOnly(oxide).layout.runs.slice(0, -1));
+    // N+ is taken first, against O- as its bonds place it, and its sign moves off O-'s; O-, taken after it, is
+    // then clear and keeps its place. Only the sign moves.
+    expect(oxide.layout).toEqual(bondsOnly(oxide).layout);
+    expect(nitrogen.layout.runs.at(-1)).not.toEqual(bondsOnly(nitrogen).layout.runs.at(-1));
+    expect(nitrogen.layout.runs.slice(0, -1)).toEqual(bondsOnly(nitrogen).layout.runs.slice(0, -1));
   });
 
   it("moves N's sign off the N-O bond that runs through its usual place, keeping it raised on the other side", () => {
@@ -515,26 +526,46 @@ describe("bandReachIntoEllipse", () => {
   });
 });
 
-describe("round glyphs clip bonds as ellipses", () => {
+describe("each glyph clips bonds at its own ink", () => {
   const synthetic = ChemDraftSyntheticStylePreset.drawing;
   const shapesOf = (label: string, style: NativeDrawingStyle = synthetic) => atomLabelRunClipShapes(atomLabelLayout(label, style).runs, style)!;
 
-  it("gives O, S, C and e, o, s, c and their round digits ellipses, and straight letters boxes", () => {
-    expect(shapesOf("O").map((shape) => shape.round)).toEqual([true]);
-    expect(shapesOf("S").map((shape) => shape.round)).toEqual([true]);
-    expect(shapesOf("NH").map((shape) => shape.round)).toEqual([false]);
-    expect(shapesOf("N").map((shape) => shape.round)).toEqual([false]);
-    // "OH": the O an ellipse, the H a box beside it; together they span the run's own box.
+  it("gives every glyph of a regular Arial/Helvetica label its ink box, a round letter's corners rounded to its outline", () => {
+    // Until #655 b's last round a run was clipped at its advance box, a round glyph at the ellipse inscribed in its
+    // advance's share of it. Now each glyph has its own ink box, from both fonts' outlines and the AFM box.
+    const size = synthetic.atomLabelFontSizePx;
+    for (const label of ["O", "S", "C"]) {
+      const [shape] = shapesOf(label);
+      expect(shapesOf(label)).toHaveLength(1);
+      // Every corner rounded by most of the half-width: nearly a stadium.
+      for (const radius of shape!.radii!) expect(radius).toBeGreaterThan(0.2 * size);
+    }
+    // N fills its box's corners: no rounding to speak of.
+    const [n] = shapesOf("N");
+    expect(Math.max(...(n!.radii ?? [0]))).toBeLessThan(0.005 * size);
+    // Its ink is narrower than its advance: 0.076 em in from the left, 0.076 em in from the right.
+    expect(n!.box.width).toBeCloseTo(0.57 * size, 6);
+    expect(n!.box.x).toBeCloseTo(-0.361 * size + 0.076 * size, 6);
+    // Its height is the capital's (0.718 em above the baseline, 0.35 em below the run's middle), not 0.75 em.
+    expect(n!.box.y).toBeCloseTo((0.35 - 0.718) * size, 6);
+    expect(n!.box.height).toBeCloseTo(0.718 * size, 6);
+    // "OH": the O and the H, each its own ink, the gap between them left open.
     const oh = shapesOf("OH");
-    expect(oh.map((shape) => shape.round)).toEqual([true, false]);
+    expect(oh).toHaveLength(2);
+    expect(oh[0]!.radii).toBeDefined();
     const [ohInk] = atomLabelInkBoxes({ layout: atomLabelLayout("OH", synthetic), drawingStyle: synthetic, fontFamily: synthetic.atomLabelFontFamily } as AtomLabelPlan);
-    expect(oh[0]!.box.x).toBeCloseTo(ohInk!.x, 9);
-    expect(oh[1]!.box.x + oh[1]!.box.width).toBeCloseTo(ohInk!.x + ohInk!.width, 9);
-    expect(oh[0]!.box.x + oh[0]!.box.width).toBeCloseTo(oh[1]!.box.x, 9);
-    expect(oh[0]!.box.width).toBeCloseTo(0.778 * synthetic.atomLabelFontSizePx, 6);
-    // "SO3": S and O ellipses, and the subscript 3 too.
-    expect(shapesOf("SO3").map((shape) => shape.round)).toEqual([true, true, true]);
-    expect(shapesOf("Cl").map((shape) => shape.round)).toEqual([true, false]);
+    expect(oh[0]!.box.x).toBeGreaterThan(ohInk!.x);
+    expect(oh[1]!.box.x + oh[1]!.box.width).toBeLessThan(ohInk!.x + ohInk!.width);
+    expect(oh[0]!.box.x + oh[0]!.box.width).toBeLessThan(oh[1]!.box.x);
+    expect(oh[0]!.box.width).toBeCloseTo(0.7 * size, 6);
+    // "SO3": S, O and the subscript 3, each its own.
+    expect(shapesOf("SO3")).toHaveLength(3);
+    expect(shapesOf("Cl")).toHaveLength(2);
+  });
+
+  it("keeps the ellipse in the advance box for a bold label, whose glyph ink is not tabulated", () => {
+    expect(shapesOf("O", { ...synthetic, atomLabelFontWeight: 700 }).map((shape) => shape.round)).toEqual([true]);
+    expect(shapesOf("N", { ...synthetic, atomLabelFontWeight: 700 }).map((shape) => shape.round)).toEqual([false]);
   });
 
   it("keeps boxes for italic, monospace and handwritten labels, whose outlines an ellipse does not follow", () => {
@@ -544,24 +575,12 @@ describe("round glyphs clip bonds as ellipses", () => {
       .map((shape) => shape.round)).toEqual([false]);
   });
 
-  /** The distance from a point to the outline of the ellipse inscribed in `box`, finely sampled. */
-  const ellipseDistance = (point: Point, box: Box) => {
-    const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-    let best = Number.POSITIVE_INFINITY;
-    for (let step = 0; step < 3000; step++) {
-      const angle = (2 * Math.PI * step) / 3000;
-      best = Math.min(best, Math.hypot(centre.x + (box.width / 2) * Math.cos(angle) - point.x,
-        centre.y + (box.height / 2) * Math.sin(angle) - point.y));
-    }
-    return best;
-  };
-
   it.each([["ACS 1996", stylePresetToObjectStyle(Acs1996StylePreset)], ["ChemDraft Synthetic", stylePresetToObjectStyle(ChemDraftSyntheticStylePreset)]] as const)(
-    "at %s ends single and double bonds into O and S a full gap from the ellipse, at every angle, never shorter than at the box",
+    "at %s ends single and double bonds into N, O and S a full gap from the glyph's ink, at every angle, never shorter than at its box",
     (_, style) => {
       const drawing = { ...Acs1996StylePreset.drawing, ...style } as typeof acs;
       const length = drawing.bondLengthPx;
-      for (const element of ["O", "S"]) {
+      for (const element of ["N", "O", "S"]) {
         for (const order of ["single", "double"] as const) {
           for (let degrees = 0; degrees < 360; degrees += 15) {
             const radians = (degrees * Math.PI) / 180;
@@ -571,9 +590,8 @@ describe("round glyphs clip bonds as ellipses", () => {
             ], [{ id: "b", fromAtomId: "c", toAtomId: "x", order }], style);
             const [plan] = planMoleculeAtomLabels(object);
             expect(plan!.label).toBe(element);
-            const [shape] = atomLabelRunClipShapes(plan!.layout.runs, plan!.drawingStyle)!;
-            expect(shape!.round).toBe(true);
-            const page = { ...shape!.box, x: plan!.anchor.x + shape!.box.x, y: plan!.anchor.y + shape!.box.y };
+            const [shape] = labelInkShapesOnPage(plan!);
+            const page = shape!.box;
             const gap = atomLabelBondGapPx(drawing, plan!.drawingStyle, drawing.atomLabelBondClearancePx);
             const unit = { x: Math.cos(radians), y: -Math.sin(radians) };
             const lines = bondLines(rendered(object), "b");
@@ -584,9 +602,9 @@ describe("round glyphs clip bonds as ellipses", () => {
                 ? first : second;
               const half = Number(line.attrs["stroke-width"]) / 2;
               // Butt caps: the stroke's end is a flat edge across the line; every point of it keeps the gap.
-              for (const side of [-1, 0, 1]) {
+              for (const side of [-1, -0.5, 0, 0.5, 1]) {
                 const edge = { x: end.x - unit.y * half * side, y: end.y + unit.x * half * side };
-                expect(ellipseDistance(edge, page), `${element} ${order} ${degrees}`).toBeGreaterThanOrEqual(gap - 2e-3);
+                expect(pointShapeGap(edge, shape!), `${element} ${order} ${degrees}`).toBeGreaterThanOrEqual(gap - 2e-3);
               }
               // Never shorter than the box would leave: the end is no nearer the C than the box's gap plane.
               const boxBand = { low: -half, high: half };
