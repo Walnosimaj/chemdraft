@@ -35,7 +35,7 @@ import {
   type PageSvgElementFragment
 } from "./index";
 import { elementFragments } from "./testing";
-import { labelInkShapesOnPage, pointShapeGap, strokeEndLetterGap } from "./chargeSignBondInk.fixture";
+import { chargeSignShapesOnPage, labelInkShapesOnPage, pointShapeGap, strokeEndLetterGap, strokeShapesGap } from "./chargeSignBondInk.fixture";
 
 type Point = { x: number; y: number };
 type Box = { x: number; y: number; width: number; height: number };
@@ -455,13 +455,24 @@ describe("nitrobenzene at the ACS preset, turned", () => {
     }
   });
 
-  it("moves N's sign off the N-O bond that runs through its usual place, keeping it raised on the other side", () => {
-    // Turned 45 degrees, the N-O single bond leaves N at 15 degrees above the right: through the "+".
-    const plan = planMoleculeAtomLabels(nitrobenzene(45)).find((candidate) => candidate.atom.id === "n")!;
+  it("keeps N's sign raised after it over its own N-O bond through that place, and ends the bond its margin short of the sign", () => {
+    // Turned 45 degrees, the N-O single bond leaves N at 15 degrees above the right: through the "+". Before #655 b
+    // r14 the sign moved off it; now it stays, the bond being N's own, and the bond is clipped at its ink.
+    const object = nitrobenzene(45);
+    const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "n")!;
     const ordinary = atomLabelLayout(plan.label, plan.drawingStyle);
     expect(ordinary.runs.at(-1)).toMatchObject({ text: "+", textAnchor: "start" });
-    expect(plan.layout.runs.at(-1)).not.toEqual(ordinary.runs.at(-1));
-    expect(plan.layout.runs.slice(0, -1)).toEqual(ordinary.runs.slice(0, -1));
+    expect(plan.layout.runs).toEqual(ordinary.runs);
+    const fragments = rendered(object);
+    const [line] = bondLines(fragments, "no1");
+    expect(lineLength(line!)).toBeGreaterThan(0);
+    const [from, to] = ends(line!);
+    const stroke = { bondId: "no1", x1: from.x, y1: from.y, x2: to.x, y2: to.y, width: Number(line!.attrs["stroke-width"]) };
+    // Clipped past the sign at both labels' margins the line has less than its hair left, so it keeps the hair
+    // (`atomLabelBondMinimumVisibleLength`) and the margins give way equally: it still meets no ink.
+    expect(lineLength(line!)).toBeCloseTo(atomLabelBondMinimumVisibleLength(bondLength), 6);
+    expect(strokeShapesGap(stroke, chargeSignShapesOnPage(plan))).toBeGreaterThan(0.5 * gap);
+    expect(strokeShapesGap(stroke, labelInkShapesOnPage(plan).slice(0, -1))).toBeGreaterThan(0.5 * gap);
   });
 });
 

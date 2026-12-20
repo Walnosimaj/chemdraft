@@ -10,7 +10,6 @@ import { describe, expect, it } from "vitest";
 import {
   atomLabelBondDirections,
   atomLabelBondGapPx,
-  atomLabelInkBoxes,
   atomLabelLayout,
   planMoleculeAtomLabels,
   type AtomLabelBondDirection,
@@ -18,6 +17,7 @@ import {
   type AtomLabelPlan,
   type LayoutBounds
 } from "./index";
+import { chargeSignGlyphInk } from "./chargeSignBondInk.fixture";
 
 const style = DefaultNativeDrawingStyle;
 
@@ -28,9 +28,10 @@ function moleculeOf(atoms: MoleculeObject["atoms"], bonds: MoleculeObject["bonds
   };
 }
 
-/** The sign's ink box relative to its label's anchor, for a layout of `label` at `drawingStyle`. */
-function signInk(label: string, layout: AtomLabelPlan["layout"], drawingStyle = style): LayoutBounds {
-  return atomLabelInkBoxes({ label, drawingStyle, layout } as AtomLabelPlan).at(-1)!;
+/** The sign's ink box relative to its label's anchor, for a layout of `label` at `drawingStyle`: its glyphs' own ink
+ * (`chargeSignGlyphInk`), which bonds keep their gap from since #655 b r14. */
+function signInk(_label: string, layout: AtomLabelPlan["layout"], drawingStyle = style): LayoutBounds {
+  return chargeSignGlyphInk(layout, drawingStyle);
 }
 
 function boxGap(a: LayoutBounds, b: LayoutBounds): number {
@@ -77,9 +78,10 @@ describe("the bonds near a label are looked up in bounded work", () => {
   }
 
   it("finishes fast and places the sign as a pass over every bond does, the passing bond included", () => {
-    // The passing bond 0.46 em above the atom (0.6 em before #655 b drew the sign smaller and lower, 0.5 em before
-    // r13 placed a "-" by its own ink, 0.037 em lower still), where it blocks the sign's ordinary place.
-    const object = farApart(-0.0046);
+    // The passing bond 0.34 em above the atom (0.6 em before #655 b drew the sign smaller and lower, 0.5 em before
+    // r13 placed a "-" by its own ink, 0.037 em lower still, 0.46 em before r14 kept bonds from the sign's glyph ink
+    // rather than its run's taller box), where it blocks the sign's ordinary place.
+    const object = farApart(-0.0034);
     const started = performance.now();
     const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "o")!;
     expect(performance.now() - started).toBeLessThan(2000);
@@ -167,10 +169,10 @@ describe("a bond ending inside the label's letters", () => {
 });
 
 describe("a wedge, hashed or bold bond blocks the sign at the width it draws", () => {
-  /** An O- bonded left, and a bond 50 px long passing `passY` px above it (8.1: 12 before #655 b lowered the sign,
-   * 8.6 before r13 placed a "-" by its own ink, 0.55 px lower, to keep its thicker drawings within reach), drawn
-   * `display`. */
-  const passY = -8.1;
+  /** An O- bonded left, and a bond 50 px long passing `passY` px above it (7.5: 12 before #655 b lowered the sign,
+   * 8.6 before r13 placed a "-" by its own ink, 0.55 px lower, 8.1 before r14 kept bonds from the sign's glyph ink, to
+   * keep its thicker drawings within reach and its plain line out of it), drawn `display`. */
+  const passY = -7.5;
   function passingAbove(display?: MoleculeBond["display"]): MoleculeObject {
     return moleculeOf([
       { id: "o", element: "O", x: 0, y: 0, formalCharge: -1 },

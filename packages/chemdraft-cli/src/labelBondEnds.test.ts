@@ -101,12 +101,13 @@ describe("CLI bonds to labels at the default style", () => {
     // (its ink box, corners rounded to its outline: `atomLabelRunClipShapes`), and a bond between two labels keeps
     // both margins whole, its line shrinking to a 0.2-unit hair at the least instead of keeping a floor. So the
     // rule pinned here is that each end keeps the margin from both labels' glyphs and the line stays drawn; the
-    // lengths that leaves are 11.12 and 11.53 for the two S=O (39.7% and 41.2%: the S's outline is not
-    // symmetric, so its corners round differently) and 9.26 for the S-N (33.1%: the bond meets the N of the
+    // lengths that leaves are 11.11 and 11.53 for the two S=O (39.7% and 41.2%: the S's outline is not
+    // symmetric, so its corners round differently) and 9.28 for the S-N (33.1%: the bond meets the N of the
     // centred NH run beside its H). They were 11.03, 11.33 and 9.14 until r13 read the glyph ink from Liberation
-    // Sans Regular in place of Arial's and Helvetica's outlines, whose corners round differently.
-    expect(doubleLengths.flat().map((length) => Number(length.toFixed(2)))).toEqual([11.12, 11.12, 11.53, 11.53]);
-    expect(Number(snLengths[0]!.toFixed(2))).toBe(9.26);
+    // Sans Regular in place of Arial's and Helvetica's outlines, whose corners round differently, and the first
+    // 11.12 and 9.26 until r14 read it from Liberation Sans Regular 2.1.5 (an S corner 0.002 em rounder).
+    expect(doubleLengths.flat().map((length) => Number(length.toFixed(2)))).toEqual([11.11, 11.11, 11.53, 11.53]);
+    expect(Number(snLengths[0]!.toFixed(2))).toBe(9.28);
     const plans = new Map(planMoleculeAtomLabels(molecule).map((plan) => [plan.atom.id, plan]));
     const margin = atomLabelBondMarginPx(drawingStyle, drawingStyle);
     for (const bond of [...sulfonyl, sn!]) {

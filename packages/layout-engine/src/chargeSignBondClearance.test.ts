@@ -146,9 +146,21 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     expect(reports.length).toBeGreaterThan(0);
     for (const report of reports) {
       const gap = labelBondGap(object, report.atomId);
-      // Off every bond's path from its atom, and at least the label's bond gap from every bond line's ink.
-      expect(report.onOwnBondPath, `${report.label} on its own bond's path`).toBe(false);
-      expect(report.leastGap, `${report.label} sign to ${report.nearestBondId}`).toBeGreaterThanOrEqual(gap - 1e-6);
+      // Off every bond's path from its atom, but for its own bond leaving up and to the right, over which a sign
+      // raised after its symbol stays (#655 b r14); and at least the label's bond gap from every bond line's ink.
+      for (const bondId of report.onOwnBondPathIds) {
+        expect(report.risingBondIds, `${report.label} on its own bond ${bondId}'s path`).toContain(bondId);
+        expect(report.raisedAfter, `${report.label} on its own bond ${bondId}'s path`).toBe(true);
+      }
+      // A bond between two labels whose letters and sign leave it no room for both gaps shrinks to the hair it
+      // keeps (`atomLabelBondMinimumVisibleLength`), and its gaps give way equally: it still meets no ink.
+      const lines = plannedBondStrokes(object).filter((stroke) => stroke.bondId === report.nearestBondId);
+      const shortest = Math.min(...lines.map((line) => Math.hypot(line.x2 - line.x1, line.y2 - line.y1)));
+      if (shortest <= atomLabelBondMinimumVisibleLength(Number.POSITIVE_INFINITY) + 1e-6) {
+        expect(report.leastGap, `${report.label} sign to ${report.nearestBondId}, a hair`).toBeGreaterThan(0);
+      } else {
+        expect(report.leastGap, `${report.label} sign to ${report.nearestBondId}`).toBeGreaterThanOrEqual(gap - 1e-6);
+      }
     }
   });
 
@@ -261,10 +273,10 @@ describe("where a sign goes when a bond blocks its places", () => {
     expect(ordinary.y - sign.y).toBeLessThanOrEqual(0.4 * style.atomLabelFontSizePx + 1e-9);
   });
 
-  it("tries the lowered place on the bond's side before crossing over: an O- whose bond leaves up-right keeps its sign after it", () => {
-    // #655 b r13: the places were raised after, raised before, then the lowered two, so a bond leaving up and to
-    // the right at 25 to 50 degrees sent the "-" over to the left of the O. Now the lowered place after the O, under
-    // the bond, comes before either place on the other side.
+  it("keeps an O-'s sign raised after it over its own bond leaving up-right, and clips that bond at the sign", () => {
+    // #655 b r13 moved the "-" under a bond leaving up and to the right at 25 to 50 degrees (the lowered place
+    // after the O); before that it crossed to the left of the O. Since r14 the sign stays raised after the O, where
+    // it always went, and the bond, the atom's own, ends its margin short of the sign's ink instead.
     const acs = Acs1996StylePreset.drawing;
     const places = [20, 30, 40, 50].map((degrees) => {
       const radians = (degrees * Math.PI) / 180;
@@ -280,13 +292,14 @@ describe("where a sign goes when a bond blocks its places", () => {
       const plan = planMoleculeAtomLabels(object).find((candidate) => candidate.atom.id === "o")!;
       expect(plan.label).toBe("O-");
       const sign = plan.layout.runs.at(-1)!;
-      // After the O, on the bond's side, at every angle.
-      expect(sign.textAnchor, `${degrees} degrees`).toBe("start");
-      expect(sign.x, `${degrees} degrees`).toBeGreaterThan(0);
-      return { degrees, lowered: sign.y > 0 };
+      // Raised after the O, unmoved, at every angle.
+      expect(sign, `${degrees} degrees`).toEqual(atomLabelLayout("O-", plan.drawingStyle).runs.at(-1));
+      const [report] = chargeSignBondReports(object);
+      expect(report!.leastGap, `${degrees} degrees`).toBeGreaterThanOrEqual(labelBondGap(object, "o") - 0.01);
+      const [line] = plannedBondStrokes(object);
+      return { degrees, length: Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1) };
     });
-    // The bond blocks the raised place at 30 degrees, where the sign goes under it rather than across.
-    expect(places.find((place) => place.degrees === 30)!.lowered).toBe(true);
+    for (const { degrees, length } of places) expect(length, `${degrees} degrees`).toBeGreaterThan(0);
     // The same with the bare directions, at the default style.
     for (const degrees of [20, 30, 40, 50]) {
       const radians = (degrees * Math.PI) / 180;

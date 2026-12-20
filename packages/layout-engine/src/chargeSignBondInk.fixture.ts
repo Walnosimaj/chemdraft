@@ -106,6 +106,52 @@ export function chargeSignInkOnPage(plan: AtomLabelPlan): LayoutBounds {
   return { x: plan.anchor.x + box.x, y: plan.anchor.y + box.y, width: box.width, height: box.height };
 }
 
+/** A charged label's sign as its glyphs' ink on the page (`atomLabelRunClipShapes` of its last run: in a regular
+ * upright Arial/Helvetica label each glyph's rounded ink box from the generated table, else the run's ink box). */
+export function chargeSignShapesOnPage(plan: AtomLabelPlan): AtomLabelClipShape[] {
+  const run = plan.layout.runs.at(-1)!;
+  const shapes = atomLabelRunClipShapes([run], plan.drawingStyle) ?? [{ round: false, box: atomLabelInkBoxes(plan).at(-1)! }];
+  return shapes.map((shape) => ({ ...shape, box: { ...shape.box, x: shape.box.x + plan.anchor.x, y: shape.box.y + plan.anchor.y } }));
+}
+
+/** A charge sign's glyph ink relative to its label's anchor, for a layout of `label` at `drawingStyle`: the box
+ * enclosing its last run's `atomLabelRunClipShapes` (each glyph's ink box from the generated table in a regular
+ * upright Arial/Helvetica label), what a bond keeps its gap from. */
+export function chargeSignGlyphInk(layout: AtomLabelPlan["layout"], drawingStyle: AtomLabelPlan["drawingStyle"]): LayoutBounds {
+  const run = layout.runs.at(-1)!;
+  const shapes = atomLabelRunClipShapes([run], drawingStyle)!;
+  const left = Math.min(...shapes.map((shape) => shape.box.x));
+  const top = Math.min(...shapes.map((shape) => shape.box.y));
+  return {
+    x: left, y: top,
+    width: Math.max(...shapes.map((shape) => shape.box.x + shape.box.width)) - left,
+    height: Math.max(...shapes.map((shape) => shape.box.y + shape.box.height)) - top
+  };
+}
+
+/** The gap between a stroked line's ink (a rectangle: butt ends, its stroke width across) and a set of shapes: the
+ * least `pointShapeGap` over the rectangle's outline, sampled every 0.01 px or finer. Negative where they overlap. */
+export function strokeShapesGap(stroke: DrawnBondStroke, shapes: readonly AtomLabelClipShape[]): number {
+  const length = Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1) || 1;
+  const unit = { x: (stroke.x2 - stroke.x1) / length, y: (stroke.y2 - stroke.y1) / length };
+  const half = { x: -unit.y * stroke.width / 2, y: unit.x * stroke.width / 2 };
+  const corners = [
+    { x: stroke.x1 + half.x, y: stroke.y1 + half.y }, { x: stroke.x2 + half.x, y: stroke.y2 + half.y },
+    { x: stroke.x2 - half.x, y: stroke.y2 - half.y }, { x: stroke.x1 - half.x, y: stroke.y1 - half.y }
+  ];
+  let least = Number.POSITIVE_INFINITY;
+  for (let side = 0; side < 4; side++) {
+    const a = corners[side]!;
+    const b = corners[(side + 1) % 4]!;
+    const steps = Math.max(8, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 0.01));
+    for (let step = 0; step <= steps; step++) {
+      const point = { x: a.x + ((b.x - a.x) * step) / steps, y: a.y + ((b.y - a.y) * step) / steps };
+      for (const shape of shapes) least = Math.min(least, pointShapeGap(point, shape));
+    }
+  }
+  return least;
+}
+
 /** A label's ink shapes on the page (`atomLabelRunClipShapes`, every run, its sign included): boxes, ovals and
  * glyph ink boxes with rounded corners. */
 export function labelInkShapesOnPage(plan: AtomLabelPlan): AtomLabelClipShape[] {
@@ -178,11 +224,17 @@ export interface ChargeSignBondReport {
   atomId: string;
   label: string;
   sign: LayoutBounds;
-  /** The least gap between the sign's ink and any bond line's ink, and that bond. */
+  /** The least gap between the sign's glyph ink (`chargeSignShapesOnPage`) and any bond line's ink, and that bond. */
   leastGap: number;
   nearestBondId: string;
   /** Whether the sign's ink meets the straight path from its atom to a bonded neighbour (atom centre to centre). */
   onOwnBondPath: boolean;
+  /** Those bonds, and of them the ones leaving the atom up and to the right, over which a sign raised after its
+   * symbol stays (#655 b r14). */
+  onOwnBondPathIds: string[];
+  risingBondIds: string[];
+  /** Whether the sign is raised after its symbol: its ink right of the atom and its middle above the atom's. */
+  raisedAfter: boolean;
 }
 
 /** Every charged single-element label's sign ("N+", "O-") in a molecule, measured against every drawn bond. */
@@ -192,21 +244,28 @@ export function chargeSignBondReports(object: MoleculeObject): ChargeSignBondRep
   return planMoleculeAtomLabels(object).flatMap((plan) => {
     if (plan.labelAnchor || !/^[A-Z][a-z]?[0-9]*[+-]$/.test(plan.label)) return [];
     const sign = chargeSignInkOnPage(plan);
+    const shapes = chargeSignShapesOnPage(plan);
     let leastGap = Number.POSITIVE_INFINITY;
     let nearestBondId = "";
     for (const stroke of strokes) {
-      const gap = boxStrokeGap(sign, stroke);
+      const gap = strokeShapesGap(stroke, shapes);
       if (gap < leastGap) {
         leastGap = gap;
         nearestBondId = stroke.bondId;
       }
     }
-    const onOwnBondPath = object.bonds.some((bond) => {
+    const onOwnBondPathIds: string[] = [];
+    const risingBondIds: string[] = [];
+    for (const bond of object.bonds) {
       const otherId = bond.fromAtomId === plan.atom.id ? bond.toAtomId : bond.toAtomId === plan.atom.id ? bond.fromAtomId : undefined;
       const other = otherId === undefined ? undefined : atomById.get(otherId);
-      return !!other && boxSegmentDistance(sign, plan.atom, other) === 0;
-    });
-    return [{ atomId: plan.atom.id, label: plan.label, sign, leastGap, nearestBondId, onOwnBondPath }];
+      if (!other) continue;
+      if (other.x > plan.atom.x && other.y < plan.atom.y) risingBondIds.push(bond.id);
+      if (boxSegmentDistance(sign, plan.atom, other) === 0) onOwnBondPathIds.push(bond.id);
+    }
+    const raisedAfter = sign.x > plan.anchor.x && sign.y + sign.height / 2 < plan.anchor.y;
+    return [{ atomId: plan.atom.id, label: plan.label, sign, leastGap, nearestBondId, onOwnBondPath: onOwnBondPathIds.length > 0,
+      onOwnBondPathIds, risingBondIds, raisedAfter }];
   });
 }
 

@@ -128,14 +128,15 @@ describe("a click on an ammonium's + picks its nitrogen", () => {
     return document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
   }
 
-  /** The centre of the ink of the last run of `atomId`'s label (its sign), on the page. */
-  function paintedSign(molecule: MoleculeObject, atomId: string, sign: string): Point {
+  /** A point on the ink of the `sign` run of `atomId`'s label, on the page: across it at `across` (0 its left, 1 its
+   * right; its centre by default), half way down. */
+  function paintedSign(molecule: MoleculeObject, atomId: string, sign: string, across = 0.5): Point {
     const plan = planMoleculeAtomLabels(molecule).find((candidate) => candidate.atom.id === atomId)!;
     const run = plan.layout.runs.find((candidate) => candidate.text === sign)!;
     expect(run).toBeDefined();
     const ink = atomLabelGlyphBounds({ ...plan, layout: { ...plan.layout, runs: [run] } });
     return transformPointForObject(molecule, {
-      x: plan.anchor.x + ink.x + ink.width / 2, y: plan.anchor.y + ink.y + ink.height / 2
+      x: plan.anchor.x + ink.x + ink.width * across, y: plan.anchor.y + ink.y + ink.height / 2
     });
   }
 
@@ -149,7 +150,9 @@ describe("a click on an ammonium's + picks its nitrogen", () => {
     const molecule = await pasteSmiles("C(=O)[O-]");
     const oxide = molecule.atoms.find((atom) => atom.element === "O" && atom.formalCharge === -1)!;
     expect(oxide).toBeDefined();
-    const minus = paintedSign(molecule, oxide.id, "-");
+    // Near the minus's far end: since #655 b r14 the sign starts 0.069 em past the O's ink, so its centre falls just
+    // inside the oxygen's own hit circle, where any click picks the oxygen anyway.
+    const minus = paintedSign(molecule, oxide.id, "-", 0.9);
     const centre = transformPointForObject(molecule, oxide);
     expect(Math.hypot(minus.x - centre.x, minus.y - centre.y)).toBeGreaterThan(nativeAtomHitRadiusPx);
     for (const atom of molecule.atoms) {

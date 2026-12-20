@@ -11,8 +11,8 @@ import { describe, expect, it } from "vitest";
 import { Acs1996StylePreset, applyPatches, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
-import { atomLabelBondGapPx, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
-import { boxSegmentDistance, boxStrokeGap, chargeSignInkOnPage, type DrawnBondStroke } from "@chemdraft/layout-engine/testing";
+import { atomLabelBondGapPx, atomLabelBondMinimumVisibleLength, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
+import { boxSegmentDistance, chargeSignInkOnPage, chargeSignShapesOnPage, strokeShapesGap, type DrawnBondStroke } from "@chemdraft/layout-engine/testing";
 import { createPhase4Document, exportPhase4Svg, openNativeDocument } from "./documentWorkflow";
 import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 
@@ -125,26 +125,40 @@ async function checkSigns(document: ChemDraftDocument) {
     const sign = plan.layout.runs.at(-1)!;
     const written = runs.find((run) => run.label === plan.label && Math.abs(run.dx - plan.anchor.x) < 1e-3 && Math.abs(run.dy - plan.anchor.y) < 1e-3)!;
     expect(written, plan.label).toBeDefined();
-    expect(written.x).toBeCloseTo(sign.x, 3);
-    expect(written.y).toBeCloseTo(sign.y, 3);
+    // Written to 0.001 units.
+    expect(Math.abs(written.x - sign.x)).toBeLessThanOrEqual(0.0005 + 1e-9);
+    expect(Math.abs(written.y - sign.y)).toBeLessThanOrEqual(0.0005 + 1e-9);
     expect(written.anchor).toBe(sign.textAnchor);
     const ink = chargeSignInkOnPage(plan);
+    // The gap is kept from the sign's glyph ink (the rounded boxes bonds are clipped at, #655 b r14).
+    const shapes = chargeSignShapesOnPage(plan);
     const gap = atomLabelBondGapPx(plan.drawingStyle, plan.drawingStyle, molecule.style.atomLabelBondClearancePx as number | undefined);
     let leastGap = Number.POSITIVE_INFINITY;
     let nearest = "";
     for (const stroke of strokes) {
-      const between = boxStrokeGap(ink, stroke);
+      const between = strokeShapesGap(stroke, shapes);
       if (between < leastGap) {
         leastGap = between;
         nearest = stroke.bondId;
       }
     }
-    expect(leastGap, `${plan.label} sign to ${nearest}`).toBeGreaterThanOrEqual(gap - 1e-3);
-    // Nowhere on the path from its atom to a bonded neighbour.
+    // A line between two labels with no room for both gaps keeps only its hair (`atomLabelBondMinimumVisibleLength`),
+    // its gaps giving way equally; it still meets no ink.
+    const nearestLength = Math.min(...strokes.filter((stroke) => stroke.bondId === nearest)
+      .map((stroke) => Math.hypot(stroke.x2 - stroke.x1, stroke.y2 - stroke.y1)));
+    if (nearestLength <= atomLabelBondMinimumVisibleLength(Number.POSITIVE_INFINITY) + 2e-3) {
+      expect(leastGap, `${plan.label} sign to ${nearest}, a hair`).toBeGreaterThan(0);
+    } else {
+      expect(leastGap, `${plan.label} sign to ${nearest} (${nearestLength} long)`).toBeGreaterThanOrEqual(gap - 1e-3);
+    }
+    // Nowhere on the path from its atom to a bonded neighbour, but a bond leaving the atom up and to the right, over
+    // which a sign raised after its symbol stays since #655 b r14 (the bond clipped at the sign instead).
+    const raisedAfter = ink.x > plan.anchor.x && ink.y + ink.height / 2 < plan.anchor.y;
     for (const bond of molecule.bonds) {
       const otherId = bond.fromAtomId === plan.atom.id ? bond.toAtomId : bond.toAtomId === plan.atom.id ? bond.fromAtomId : undefined;
       const other = otherId === undefined ? undefined : atomById.get(otherId);
-      if (other) expect(boxSegmentDistance(ink, plan.atom, other), `${plan.label} on ${bond.id}`).toBeGreaterThan(0);
+      if (!other || (raisedAfter && other.x > plan.atom.x && other.y < plan.atom.y)) continue;
+      expect(boxSegmentDistance(ink, plan.atom, other), `${plan.label} on ${bond.id}`).toBeGreaterThan(0);
     }
     measured[`${plan.label} ${plan.atom.id}`] = { leastGap, nearest };
   }
@@ -159,11 +173,11 @@ describe("charge signs keep the label's bond gap from every exported bond line",
   ])("in %s, opened from CDXML", async (_name, contents) => {
     const document = opened(contents);
     const molecule = document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
-    // Each file's text position and LabelJustification centre its label's symbol on the atom, and the import reads
-    // them so: no label opens off its atom (it used to, by the text position's 4.8 px from the symbol's centre).
-    const labelled = molecule.atoms.filter((atom) => atom.labelOffset);
-    expect(labelled.length).toBeGreaterThan(0);
-    for (const atom of labelled) expect(Math.hypot(atom.labelOffset!.x, atom.labelOffset!.y), atom.id).toBeLessThan(0.5);
+    // Each file's text position and LabelJustification centre its label's symbol on the atom. No label opens off its
+    // atom (it used to, by the text position's 4.8 px from the symbol's centre): since #655 b r14 a label of one
+    // element symbol, charged or not, is centred on its atom whatever the file says, with no offset at all.
+    expect(molecule.atoms.some((atom) => atom.element !== "C")).toBe(true);
+    for (const atom of molecule.atoms) expect(atom.labelOffset, atom.id).toBeUndefined();
     await checkSigns(document);
   });
 

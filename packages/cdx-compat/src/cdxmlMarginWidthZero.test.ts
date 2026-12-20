@@ -4,7 +4,8 @@
 
 import { describe, expect, it } from "vitest";
 import { Acs1996StylePreset, stylePresetToObjectStyle, type MoleculeObject } from "@chemdraft/chem-core";
-import { atomLabelBondDirections, atomLabelInkBoxes, planMoleculeAtomLabels, type LayoutBounds } from "@chemdraft/layout-engine";
+import { atomLabelBondDirections, planMoleculeAtomLabels, type LayoutBounds } from "@chemdraft/layout-engine";
+import { chargeSignGlyphInk } from "@chemdraft/layout-engine/testing";
 import { cdxmlMarginWidthFromMoleculeStyle } from "./documentStyle";
 import { exportDocumentToCdxml, openChemDraftPayload } from "./index";
 
@@ -27,7 +28,8 @@ const oxygenPlan = (molecule: MoleculeObject) => {
   return planMoleculeAtomLabels(molecule).find((plan) => plan.atom.id === oxygen.id)!;
 };
 
-const signInk = (plan: ReturnType<typeof oxygenPlan>): LayoutBounds => atomLabelInkBoxes(plan).at(-1)!;
+/** The sign's glyph ink, relative to its label's anchor: what bonds keep their gap from (#655 b r14). */
+const signInk = (plan: ReturnType<typeof oxygenPlan>): LayoutBounds => chargeSignGlyphInk(plan.layout, plan.drawingStyle);
 
 describe("CDXML MarginWidth=\"0\": a charge sign keeps off a bond with no gap", () => {
   it("opens with a margin of 0, and moves the sign off a bond through its ordinary place", () => {

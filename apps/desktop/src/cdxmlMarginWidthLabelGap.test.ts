@@ -138,10 +138,12 @@ describe("a CDXML label placed by its text position and LabelJustification opens
       const labels = molecule.atoms.filter((atom) => labelled(molecule).has(atom.id));
       expect(labels).toHaveLength(3);
       // Each text position is its letter's left baseline end: half the letter's advance left of the atom and
-      // half its cap height below it. (The flat file rounds its O positions to 0.1 pt.) The label opens with its
-      // letter where the file draws it: its origin is the line the renderer centres a run on, 0.35 em above the
-      // baseline (#655 b round 12; it was half the cap height, 0.358 em), so 0.08 pt below the atom.
-      for (const atom of labels) expect(Math.hypot(atom.labelOffset!.x, atom.labelOffset!.y - 0.08 * pt), atom.id).toBeLessThan(within);
+      // half its cap height below it. (The flat file rounds its O positions to 0.1 pt.) Until #655 b r14 the label
+      // opened with its letter where the file draws it, read back through that text position, within `within` of
+      // the atom. Since r14 a label of one element symbol, with or without a charge, is centred on its atom
+      // whatever the file's text position and justification say: no offset at all.
+      expect(within).toBeGreaterThan(0);
+      for (const atom of labels) expect(atom.labelOffset, atom.id).toBeUndefined();
     });
 
   it("in the rotated nitrobenzene no bond end reaches into a letter at the file's 10 pt label size", () => {

@@ -28,12 +28,14 @@ const oInk = { left: 0.0474, right: 0.73 };
 
 type Place = "raised after" | "lowered after" | "raised before" | "lowered before";
 
-/** The directions (degrees counter-clockwise from the right) of O-'s bonds that put its "-" in each place. */
+/** The directions (degrees counter-clockwise from the right) of O-'s bonds that put its "-" in each place. Since
+ * #655 b r14 a bond leaving up and to the right alone (30) keeps the sign raised after the O, so each other place
+ * needs a bond that is not rising (0, -30, 150) in the raised place's way as well. */
 const placeBonds: Record<Place, number[]> = {
   "raised after": [180],
-  "lowered after": [30],
-  "raised before": [30, -30],
-  "lowered before": [30, -30, 150]
+  "lowered after": [0, 30],
+  "raised before": [-30, 0, 30],
+  "lowered before": [-30, 0, 30, 150]
 };
 
 const at = (x: number, y: number, degrees: number, length = acs.bondLengthPx) =>
@@ -130,10 +132,11 @@ describe("the O stays on its atom whichever place its sign takes", () => {
     return opened.document!;
   }
 
-  it.each(["Left", "Center", "Auto", "Best"])("opened from CDXML with LabelJustification %s, wherever ChemDraft puts the sign", (justification) => {
+  it.each(["Left", "Right", "Center", "Auto", "Best"])("opened from CDXML with LabelJustification %s, wherever ChemDraft puts the sign", (justification) => {
     // Before #655 b r13 a justification other than Left, Right or Center fell back to the centre of the label's box,
     // which the file's "-" pulls 1.85 pt right of the O here: the O was drawn that far off its atom, to whichever
-    // side the file's sign is on.
+    // side the file's sign is on. Since r14 a label of one element symbol and a charge is centred on its atom
+    // whatever its justification says (`cdxmlNodeLabelIsBareElement`).
     const xs = (Object.keys(placeBonds) as Place[]).map((place) => {
       const document = importedDocument(placeBonds[place], justification);
       const molecule = document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;

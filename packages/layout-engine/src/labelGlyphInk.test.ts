@@ -74,11 +74,44 @@ describe("the label glyph ink table", () => {
 
   it("names its one font, by version, SHA-256 and licence, and no other", () => {
     expect(header).toContain("Liberation Sans Regular");
-    expect(header).toContain("SHA-256: f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f");
-    expect(header).toMatch(/Name-table version: Version \d+\.\d+/);
-    expect(header).toContain("SIL Open Font License, Version 1.1");
+    expect(header).toContain("SHA-256: 76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8");
+    expect(header).toContain("Name-table version: Version 2.1.5\n");
+    expect(header).toContain("Name-table licence description: Licensed under the SIL Open Font License, Version 1.1\n");
+    expect(header).toContain("Licence: SIL Open Font License, Version 1.1\n");
+    // Only 2.1.5, under the OFL: no other release, licence or file.
+    expect(header).toContain("File: LiberationSans-Regular.ttf, Liberation Fonts 2.1.5\n");
+    expect([...header.matchAll(/\b\d+\.\d+\.\d+\b/g)].map((match) => match[0])).toEqual(["2.1.5", "2.1.5"]);
+    expect(header).not.toMatch(/GPL|exception/i);
     expect(header).toContain("Copyright (c) 2012 Red Hat, Inc.");
     expect(header).toContain("Digitized data copyright (c) 2010 Google Corporation");
     expect(header).not.toMatch(/Arial|Apple|Helvetica\.ttc/);
+  });
+
+  it("is generated from Liberation Sans Regular 2.1.5 alone, pinned, and every notice names that release and licence", () => {
+    const generator = readFileSync(new URL("../scripts/generate-label-glyph-ink.mjs", import.meta.url), "utf8");
+    expect(generator).toContain('sha256: "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8"');
+    expect(generator).toContain('version: "Version 2.1.5"');
+    const notices = {
+      generator,
+      notice: readFileSync(new URL("../../../NOTICE", import.meta.url), "utf8"),
+      inventory: readFileSync(new URL("../../../docs/architecture/dependency-inventory.md", import.meta.url), "utf8"),
+      readme: readFileSync(new URL("../README.md", import.meta.url), "utf8")
+    };
+    // Where each names the font: NOTICE's paragraph, the inventory's row, the README's section, the generator.
+    const sections = {
+      generator,
+      notice: notices.notice.slice(notices.notice.indexOf("\nLiberation Sans Regular")).split("\n\n")[0]!,
+      inventory: notices.inventory.split("\n").find((line) => line.startsWith("| Liberation Sans Regular"))!,
+      readme: notices.readme.slice(notices.readme.indexOf("### Label glyph ink"), notices.readme.indexOf("### Editor allowance"))
+    };
+    for (const [name, text] of Object.entries(sections)) {
+      expect(text, name).toMatch(/Liberation Sans Regular[^\n]*2\.1\.5|Version 2\.1\.5/);
+      // No other release, file or licence of it: every version is 2.1.5, every SHA-256 the pinned one.
+      for (const [version] of text.matchAll(/\b\d+\.\d+\.\d+\b/g)) expect(version, name).toBe("2.1.5");
+      for (const [hash] of text.matchAll(/\b[0-9a-f]{64}\b/g)) expect(hash, name).toBe("76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8");
+      expect(text, name).toContain("76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8");
+      expect(text, name).not.toMatch(/GPL|font exception|Liberation Fonts license/i);
+    }
+    for (const name of ["notice", "inventory", "readme"] as const) expect(sections[name], name).toContain("SIL Open Font License 1.1");
   });
 });

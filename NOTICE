@@ -89,17 +89,17 @@ the AFM files are prominently noted in the modified file(s); and that this
 paragraph is not modified. Adobe Systems has no responsibility or obligation
 to support the use of the AFM files.
 
-Liberation Sans Regular (glyph ink extents and corner radii of atom-label characters)
+Liberation Sans Regular 2.1.5 (glyph ink extents and corner radii of atom-label characters)
   SIL Open Font License 1.1.
   Digitized data copyright (c) 2010 Google Corporation, with Reserved Font Arimo, Tinos and Cousine.
   Copyright (c) 2012 Red Hat, Inc., with Reserved Font Name Liberation.
-  The file read, LiberationSans-Regular.ttf as distributed in pdfjs-dist 5.4.530
-  (standard_fonts/, with the OFL 1.1 text as LICENSE_LIBERATION), has name-table version
-  1.07.4 and SHA-256 f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f;
-  its name table also reads "Copyright (c) 2007 Red Hat, Inc.". Used by layout-engine for
-  where bonds to atom labels end. Only numbers derived from it are redistributed (ink
-  extents in em and corner radii, in packages/layout-engine/src/labelGlyphInk.generated.ts,
-  by packages/layout-engine/scripts/generate-label-glyph-ink.mjs); no font file or glyph
+  The file read is LiberationSans-Regular.ttf of Liberation Fonts 2.1.5 (name-table version
+  "Version 2.1.5", licence "Licensed under the SIL Open Font License, Version 1.1"), SHA-256
+  76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8. Used by layout-engine for
+  where bonds to atom labels end and where a charge sign sits by its letter. Only numbers
+  derived from it are redistributed (ink extents in em and corner radii, in
+  packages/layout-engine/src/labelGlyphInk.generated.ts, by
+  packages/layout-engine/scripts/generate-label-glyph-ink.mjs); no font file or glyph
   outline is bundled.
 
 Patrick Hand Regular 1.003 (Sketch handwriting for canvas, SVG and PDF)

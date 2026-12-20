@@ -6,13 +6,13 @@ import { describe, expect, it } from "vitest";
 import {
   atomLabelBondDirections,
   atomLabelBondIndex,
-  atomLabelInkBoxes,
   atomLabelLayout,
   planMoleculeAtomLabels,
   type AtomLabelBondDirection,
   type AtomLabelPlan,
   type LayoutBounds
 } from "./index";
+import { chargeSignGlyphInk } from "./chargeSignBondInk.fixture";
 
 const style = DefaultNativeDrawingStyle;
 
@@ -23,8 +23,9 @@ function moleculeOf(atoms: MoleculeObject["atoms"], bonds: MoleculeObject["bonds
   };
 }
 
-const signInk = (label: string, layout: AtomLabelPlan["layout"], drawingStyle = style): LayoutBounds =>
-  atomLabelInkBoxes({ label, drawingStyle, layout } as AtomLabelPlan).at(-1)!;
+/** The sign's glyph ink (`chargeSignGlyphInk`), which bonds keep their gap from since #655 b r14. */
+const signInk = (_label: string, layout: AtomLabelPlan["layout"], drawingStyle = style): LayoutBounds =>
+  chargeSignGlyphInk(layout, drawingStyle);
 
 /** Whether the box meets a horizontal band at `y`, `halfWidth` either side. */
 const meetsHorizontalBand = (box: LayoutBounds, y: number, halfWidth: number) =>

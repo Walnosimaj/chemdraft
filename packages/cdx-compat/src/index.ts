@@ -98,7 +98,7 @@ import {
   nativeBondMarginStyleFromCdxmlMarginWidth,
   type CdxmlDocumentStyle
 } from "./documentStyle";
-import { cdxmlNodeLabelAnchorOffsetPt, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
+import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
 import {
   childElements, elementView, parseCdxml, stripByteOrderMark, xmlRootElement,
   type OrderedXmlNode, type OrderedXmlTree, type XmlElementView
@@ -5823,7 +5823,8 @@ function cdxmlAtomLabelPoint(atomElement: XmlElementView): Point | undefined {
 }
 
 /**
- * Where a node label's anchor lies (`cdxmlAtomLabelPoint`, and the export of a kept label): its text position read
+ * Where a node label's anchor lies (`cdxmlAtomLabelPoint`, and the export of a kept label): none for a label that is
+ * one element symbol with at most a charge (`cdxmlNodeLabelIsBareElement`), which is centred on its atom; else its text position read
  * through a `LabelJustification` (`cdxmlNodeLabelAnchorOffsetPt`) first, so the label's element symbol opens where the
  * file draws it, as the file intends, and not the centre of a box around the whole label (which a charge sign or
  * hydrogens pull off the element); else the centre of its `BoundingBox`; else its text position itself.
@@ -5832,6 +5833,8 @@ function cdxmlLabelAnchorPoint(
   attributes: Readonly<Record<string, string | undefined>>,
   runs: () => readonly CdxmlNodeLabelRun[]
 ): Point | undefined {
+  // One element symbol, charged or not, stands on its atom whatever the file justified it by (#655 b r14).
+  if (cdxmlNodeLabelIsBareElement(runs())) return undefined;
   const point = attributes.p && parseCdxmlXyPoint(attributes.p) ? parseCdxmlPoint(attributes.p) : undefined;
   const offset = point ? cdxmlNodeLabelAnchorOffsetPt(attributes, runs()) : undefined;
   if (point && offset) return { x: point.x + cdxmlToCssPx(offset.x), y: point.y + cdxmlToCssPx(offset.y) };

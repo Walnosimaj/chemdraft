@@ -27,10 +27,14 @@ A transparent background draws none. A ring fill under a label is never composit
 
 ## Charge signs
 
-A bare charged element's sign ("N+", "O-") is placed by `elementChargeRunClearOfBonds`. Its four
-places, in order, are raised after the symbol (its usual place), lowered after it, raised before it,
-and lowered before it: a sign kept from its raised place by a bond leaving up and to the right goes
-under that bond on the same side before it crosses to the other side of the letter. A place is clear where the sign's ink keeps the label's bond gap from every bond's drawn band
+A bare charged element's sign ("N+", "O-") is placed by `elementChargeRunClearOfBonds`. Raised after
+the symbol, its ink starts 0.124 em (a `+`) or 0.069 em (a `-`) past the letter's ink and is centred
+0.093 em below an N's ink top (a `+`) or 0.176 em below an O's (a `-`). It stays there when the only
+bonds reaching that place are the atom's own bonds leaving up and to the right: each such bond is
+clipped at the sign's ink plus the margin instead, down to a hair, never removed. Otherwise its four
+places, in order, are raised after the symbol, lowered after it, raised before it, and lowered before
+it, with every bond read, so another atom's bond passing by still moves it. A place is clear where the
+sign's glyph ink keeps the label's bond gap from every bond's drawn band
 (the atom's own bonds and any other bond passing near the label, each at its own stroke, bold, wedge
 and multiple-line width) and never meets a bond's path. A bond at the label's atom draws no ink
 within the label's letters, so there the sign only keeps off its path. Bonds are read from the atom,

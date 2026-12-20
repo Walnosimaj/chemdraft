@@ -1738,7 +1738,7 @@ describe("CDXML-compatible ChemDraft envelope", () => {
 <CDXML CreationProgram="ChemDraw 26.0.0.6599">
   <page id="p1" BoundingBox="0 0 540 720">
     <fragment id="vertical" BoundingBox="100 120 100 156">
-      <n id="a1" p="100 120" Element="17"><t p="96 118" BoundingBox="94 112 102 124">Cl</t></n>
+      <n id="a1" p="100 120" Element="8" NumHydrogens="1"><t p="96 118" BoundingBox="94 112 102 124">OH</t></n>
       <n id="a2" p="100 156"/>
       <b id="b1" B="a1" E="a2" Order="1"/>
     </fragment>
@@ -1752,8 +1752,9 @@ describe("CDXML-compatible ChemDraft envelope", () => {
     expect(molecule?.atoms[0]?.y).toBeCloseTo(160);
     expect(molecule?.atoms[1]?.x).toBeCloseTo(133.33333333333334);
     expect(molecule?.atoms[1]?.y).toBeCloseTo(208);
-    // The Cl label box "94 112 102 124" centres at (98, 118), up-and-LEFT of its atom at (100, 120).
-    // The old CCW-90 compensation turned that into +x — the mirror, baked into the expectation.
+    // The OH label box "94 112 102 124" centres at (98, 118), up-and-LEFT of its atom at (100, 120).
+    // The old CCW-90 compensation turned that into +x — the mirror, baked into the expectation. (A bare element
+    // symbol such as "Cl" is centred on its atom whatever its box says since #655 b r14, so this reads "OH".)
     expect(molecule?.atoms[0]?.labelOffset?.x).toBeCloseTo(-2.666666666666657);
     expect(molecule?.atoms[0]?.labelOffset?.y).toBeCloseTo(-2.666666666666657);
     expect((molecule?.height ?? 0)).toBeGreaterThan(molecule?.width ?? 0);

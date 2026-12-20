@@ -2178,7 +2178,7 @@ describe("layout-engine page SVG planner", () => {
         "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.75|160",
         "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|151.25|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-3.5319374999999997|start",
+        "text|mol_snapshot|molecule|native-atom-label-run|5.650499999999999|-3.5319374999999997|start",
         "text|text_snapshot|text|220|178|start",
         "tspan|text_snapshot|text|220|178|start",
         "circle|charge_snapshot|electron-mark",
@@ -2546,14 +2546,14 @@ describe("layout-engine page SVG planner", () => {
           "layout": {
             "bounds": {
               "height": 21.4819375,
-              "width": 29.425,
+              "width": 29.489500000000003,
               "x": -11.3,
               "y": -11.3819375,
             },
             "chargeHitBounds": {
               "height": 11.700000000000001,
               "width": 3.7462500000000003,
-              "x": 10.5,
+              "x": 10.5645,
               "y": -9.3819375,
             },
             "runs": [
@@ -2568,7 +2568,7 @@ describe("layout-engine page SVG planner", () => {
                 "script": "superscript",
                 "text": "-",
                 "textAnchor": "start",
-                "x": 10.5,
+                "x": 10.5645,
                 "y": -3.5319374999999997,
               },
             ],

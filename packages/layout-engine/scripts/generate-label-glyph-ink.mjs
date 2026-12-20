@@ -1,4 +1,4 @@
-// Offline only. Reads one font file, Liberation Sans Regular, and the Core14 Helvetica AFM boxes already in this
+// Offline only. Reads one font file, Liberation Sans Regular 2.1.5 (SIL Open Font License 1.1), and the Core14 Helvetica AFM boxes already in this
 // repository, and emits numbers, never font outlines or binaries. It looks up no system font and runs on any OS.
 // Usage: node packages/layout-engine/scripts/generate-label-glyph-ink.mjs <path to LiberationSans-Regular.ttf>
 //
@@ -11,7 +11,7 @@
 // Liberation Sans's own ink box for each label character (no AFM merged), rounded to 0.0001 em: what a charge sign
 // is placed by (`atomLabelChargeSignRaiseEm`).
 //
-// The font is pinned by SHA-256: any other file is refused, so the table is reproducible from exactly one source.
+// The font is pinned by SHA-256 and name-table version: any other file is refused, so the table is reproducible from exactly one source.
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -19,16 +19,13 @@ import { fileURLToPath } from "node:url";
 
 const labelCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
 
-/** The one font this table is read from, and where that file comes from. */
+/** The one font this table is read from: Liberation Sans Regular 2.1.5, under the SIL Open Font License 1.1. */
 const sourceFont = {
-  sha256: "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+  sha256: "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8",
   postScriptName: "LiberationSans",
-  distribution: "LiberationSans-Regular.ttf as distributed in pdfjs-dist 5.4.530 (standard_fonts/)",
-  licence: "SIL Open Font License, Version 1.1 (standard_fonts/LICENSE_LIBERATION in that distribution)",
-  licenceCopyright: [
-    "Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine.",
-    "Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation."
-  ]
+  version: "Version 2.1.5",
+  distribution: "LiberationSans-Regular.ttf, Liberation Fonts 2.1.5",
+  licence: "SIL Open Font License, Version 1.1"
 };
 
 /** The faces of a TrueType font or collection, each with its PostScript names and a glyph outline reader. */
@@ -206,10 +203,14 @@ function generateLabelGlyphInk(fontPath) {
     throw new Error(`Expected one ${sourceFont.postScriptName} face in ${fontPath}`);
   }
   const [face] = faces;
-  const version = face.nameString(5);
-  const nameCopyright = face.nameString(0);
-  const nameLicence = face.nameString(13);
-  if (!version || !nameCopyright) throw new Error(`No version or copyright in ${fontPath}'s name table`);
+  const version = face.nameString(5)?.trim();
+  const nameCopyright = face.nameString(0)?.replace(/\s+/g, " ").trim();
+  const nameLicence = face.nameString(13)?.trim();
+  if (version !== sourceFont.version) throw new Error(`${fontPath}'s name table reads ${version}, not ${sourceFont.version}`);
+  if (!nameCopyright) throw new Error(`No copyright in ${fontPath}'s name table`);
+  if (!nameLicence?.includes("SIL Open Font License, Version 1.1")) {
+    throw new Error(`${fontPath}'s name table does not state the SIL Open Font License 1.1 (${nameLicence})`);
+  }
   const core14 = core14HelveticaBoxes();
   const floorEm = (value) => Math.floor(value * 1000 + 1e-9) / 1000;
   const ceilEm = (value) => Math.ceil(value * 1000 - 1e-9) / 1000;
@@ -248,9 +249,8 @@ function generateLabelGlyphInk(fontPath) {
     + `  SHA-256: ${sha256}\n`
     + `  Name-table version: ${version}\n`
     + `  Name-table copyright: ${nameCopyright}\n`
-    + (nameLicence ? `  Name-table licence description: ${nameLicence}\n` : "")
-    + `  Licence of the distribution: ${sourceFont.licence}\n`
-    + sourceFont.licenceCopyright.map((line) => `  ${line}\n`).join("")
+    + `  Name-table licence description: ${nameLicence}\n`
+    + `  Licence: ${sourceFont.licence}\n`
     + "*/\n\n"
     + "// Regular upright sans-serif label glyphs: [left, bottom, right, top] ink in em from the pen position and\n"
     + "// baseline (y up), then the radius each corner of that box may be rounded by (top-left, top-right,\n"

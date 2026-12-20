@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
-// Nitrobenzene's O- sign moves off its N-O bond (#655 b): since r13 to its lowered place after the O, under the
-// bond on the same side, where it went to the far side of the O before. A click on the sign as it is now drawn
-// still picks the oxide (#748's `chargeHitBounds`, read from the sign's run as placed). The spot the sign would have
-// had lies straight above it, inside that click box (1.04 em of the sign tall, as every sign's is), so a click there
-// picks the oxide too, and the click box is not the old place's. All through the real Select tool on the canvas, in
-// the default style and after applying ACS 1996, on both platforms.
+// Nitrobenzene's O- sign moves off a bond (#655 b) to its lowered place after the O, straight down. Since r14 the
+// O-'s own N-O bond, leaving it up and to the right, no longer moves it (that bond is clipped at the sign instead),
+// so the bond that moves it here is another's: a C=C added to the drawing, falling gently to the right just above
+// the sign's raised place, too wide for the sign to rise past and clear of its lowered place. A click on the sign as it is now drawn still picks the oxide (#748's
+// `chargeHitBounds`, read from the sign's run as placed). The spot the sign would have had lies straight above it,
+// inside that click box (1.04 em of the sign tall, as every sign's is), so a click there picks the oxide too, and
+// the click box is not the old place's. All through the real Select tool on the canvas, in the default style and
+// after applying ACS 1996, on both platforms.
 
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -44,6 +46,18 @@ function nitrobenzeneDocument(style: "default" | "ACS 1996"): ChemDraftDocument 
     document = applyPatches(document, patch.patches);
     expect((document.pages[0]!.objects[0] as MoleculeObject).style.stylePresetId).toBe(Acs1996StylePreset.id);
   }
+  // A C=C over the O-'s raised sign: its path through the point 0.49 em right of and 0.52 em above the O, falling
+  // 0.3 em for each em to the right, its atoms 1.5 em left of the O and 2.5 em right of it, away from both places.
+  const molecule = document.pages[0]!.objects[0] as MoleculeObject;
+  const oxide = molecule.atoms.find(atom => atom.element === "O" && atom.formalCharge === -1)!;
+  const em = planMoleculeAtomLabels(molecule).find(plan => plan.atom.id === oxide.id)!.drawingStyle.atomLabelFontSizePx;
+  const passAt = (across: number) => ({ x: oxide.x + across * em, y: oxide.y + (-0.52 + 0.3 * (across - 0.49)) * em });
+  document = applyPatches(document, [{ op: "updateObject", objectId: molecule.id, changes: {
+    atoms: [...molecule.atoms,
+      { id: "pass_1", element: "C", ...passAt(-1.5), formalCharge: 0 },
+      { id: "pass_2", element: "C", ...passAt(2.5), formalCharge: 0 }],
+    bonds: [...molecule.bonds, { id: "pass_b", fromAtomId: "pass_1", toAtomId: "pass_2", order: "double" }]
+  } as Partial<MoleculeObject> }]);
   return selectDocumentObjects(document, document.pages[0]!.id, []);
 }
 

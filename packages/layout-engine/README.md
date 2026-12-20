@@ -272,8 +272,9 @@ advance box. For a regular upright label in the Arial/Helvetica stack, `labelGly
 gives every label character (A-Z, a-z, 0-9, `+`, `-`) an ink box in em from its pen position and
 baseline, and a radius for each corner: the largest quarter circle that corner can be rounded by with
 every point of the glyph's outline still inside. It is read from exactly two sources: the Core14
-Helvetica AFM box (as `src/atomLabelInk.fixture.ts` transcribes it) and the outline of Liberation Sans
-Regular (SIL Open Font License 1.1; metric-compatible with Arial and Helvetica, the same advance widths).
+Helvetica AFM box (as `src/atomLabelInk.fixture.ts` transcribes it) and the outline of
+Liberation Sans Regular 2.1.5 (SIL Open Font License 1.1; metric-compatible with Arial and Helvetica, the same
+advance widths).
 The box is the union of the two, rounded outward to 0.001 em; each radius is read from Liberation's
 outline and rounded down to 0.001 em, so the rounded box holds Liberation's ink, and the AFM box within
 its sides. Where the AFM box reaches past Liberation's ink (a capital's top: Helvetica's cap height is
@@ -288,14 +289,20 @@ its advance).
 The same file also gives `sansSerifLabelFontInk`: Liberation Sans's own ink box for each label
 character, no AFM box merged. A charge sign is placed by it (`atomLabelChargeSignRaiseEm`): a `+`'s
 ink centred 0.093 em below a capital N's ink top, a `-`'s 0.176 em below an O's (0.93 pt and 1.76 pt
-at a 10 pt label), each by its own ink rather than one shared baseline.
+at a 10 pt label), each by its own ink rather than one shared baseline. Across, a bare element's sign
+("N+", "O-") starts its ink 0.124 em (`+`) or 0.069 em (`-`) past the right of its letter's ink
+(`ATOM_LABEL_CHARGE_SIGN_INK_GAP_EM`: 1.24 pt and 0.69 pt at 10 pt). The sign stays in that raised place
+after its letter where the only bonds reaching it are the atom's own bonds leaving up and to the right:
+each such bond is clipped at the sign's ink plus the margin instead, down to the hair a bond between two
+labels keeps (`ATOM_LABEL_BOND_MINIMUM_VISIBLE_PX`), never removed. Any other bond there, such as another
+atom's bond passing by, still moves the sign by its place order (`elementChargeRunClearOfBonds`).
 
 Reproduce the table with
 `node packages/layout-engine/scripts/generate-label-glyph-ink.mjs <path to LiberationSans-Regular.ttf>`.
 The generator reads only that file and the AFM data in this package, looks up no system font, and runs
-on any OS. It accepts exactly one file, pinned by SHA-256
-(`f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f`: `LiberationSans-Regular.ttf` as
-distributed in pdfjs-dist 5.4.530, `standard_fonts/`, name-table version 1.07.4), and refuses any other.
+on any OS. It accepts exactly one file, pinned by SHA-256 and name-table version
+(`76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8`: `LiberationSans-Regular.ttf` of
+Liberation Fonts 2.1.5, name-table version "Version 2.1.5", SIL Open Font License 1.1), and refuses any other.
 The font is not in this repository. The generator emits numbers only, never outlines or font files,
 keeps the Adobe notice of the AFM boxes, and records the font's version, SHA-256 and licence in the
 generated header.

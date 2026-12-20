@@ -94,6 +94,23 @@ export function cdxmlNodeLabelAnchorOffsetPt(
   };
 }
 
+/**
+ * Whether a node label is one element symbol and nothing else but a charge after it ("O", "O-", "N+", "Fe3+",
+ * "Cl\u2212"): no hydrogens, no count, no other word, one line. ChemDraft centres such a label's symbol on its atom
+ * whatever the file's `LabelJustification` and text position say (#655 b r14). A file drew it with its own sign
+ * (smaller, nearer the letter, or on the other side), so the symbol's place read back from the text position through
+ * ChemDraft's sign width is off the atom by the difference: a Right-justified "O-" read so opened 0.81 pt left of its
+ * atom.
+ */
+export function cdxmlNodeLabelIsBareElement(runs: readonly CdxmlNodeLabelRun[]): boolean {
+  const text = runs.map((run) => run.text).join("");
+  if (/[\r\n]/.test(text)) return false;
+  const match = /^([A-Z][a-z]?)(?:\d*[+\-\u2212]|[+\-\u2212]\d*)?$/.exec(text.trim());
+  if (!match) return false;
+  const words = nativeLabelWords(match[1]!);
+  return words.length === 1 && words[0]!.element;
+}
+
 /** The label's first line as pieces of one size, weight and script each, in order. */
 function firstLinePieces(runs: readonly CdxmlNodeLabelRun[]): LabelPiece[] {
   const pieces: LabelPiece[] = [];

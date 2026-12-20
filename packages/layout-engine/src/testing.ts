@@ -10,11 +10,14 @@ export {
   boxSegmentDistance,
   boxStrokeGap,
   chargeSignBondReports,
+  chargeSignGlyphInk,
   chargeSignInkOnPage,
+  chargeSignShapesOnPage,
   labelInkShapesOnPage,
   plannedBondStrokes,
   pointShapeGap,
   strokeEndLetterGap,
+  strokeShapesGap,
   type ChargeSignBondReport,
   type DrawnBondStroke
 } from "./chargeSignBondInk.fixture";
