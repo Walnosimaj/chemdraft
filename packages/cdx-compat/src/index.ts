@@ -1913,23 +1913,34 @@ function exportedMarkAtom(
   return { atom, nodeId: idFor(atomIdsForMolecule(molecule, context, allocator), atom.id, allocator) };
 }
 
-/** A charge mark that shows its atom's whole charge is written as the sign symbol linked to that
- * atom's Charge (the atom still carries Charge=, so the symbol adds no chemistry). Any other charge
- * mark keeps the payload-only path. */
+/** The stroke an imported charge sign draws with: the charge tool's default 1.5 px stroke at its default
+ * size, scaled with the mark, so a small source sign keeps its thin strokes. */
+function chargeSignStrokeWidthPx(sizePx: number): number {
+  return 1.5 * sizePx / nativeChargeMarkSizePx;
+}
+
+/** A charge mark that shows its atom's whole charge of exactly +1 or -1 is written as the sign symbol
+ * linked to that atom's Charge (the atom still carries Charge=, so the symbol adds no chemistry). The
+ * symbol's BoundingBox handle sits one mark size from its centre, the size import reads back. Any other
+ * charge mark (a larger charge, part of a charge, a thickness the size does not give) keeps the
+ * payload-only path. */
 function exportChargeSymbol(
   mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
   objects: ReadonlyMap<string, DocumentObject>
 ): string | undefined {
-  if (mark.markKind !== "charge" || mark.radical || !mark.charge || mark.rotation !== 0 || mark.width <= 0 ||
-      mark.width !== mark.height || Object.entries(mark.style).some(([key, value]) => value !== undefined && !["color", "source"].includes(key)) ||
+  if (mark.markKind !== "charge" || mark.radical || (mark.charge !== 1 && mark.charge !== -1) || mark.rotation !== 0 ||
+      !(mark.width > 0) || !Number.isFinite(mark.width) || mark.width !== mark.height ||
+      Object.entries(mark.style).some(([key, value]) => value !== undefined && !["color", "source", "strokeWidth"].includes(key)) ||
       (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
+  const stroke = mark.style.strokeWidth ?? 1.5;
+  if (typeof stroke !== "number" || Math.abs(stroke - chargeSignStrokeWidthPx(mark.width)) > 1e-6 * Math.max(1, stroke)) return undefined;
   const linked = exportedMarkAtom(mark, context, allocator, objects);
   if (!linked || linked.atom.formalCharge !== mark.charge || (linked.atom.markCharge ?? 0) !== mark.charge) return undefined;
-  const radius = mark.width / 2;
-  const center = { x: mark.x + radius, y: mark.y + radius };
+  const half = mark.width / 2;
+  const center = { x: mark.x + half, y: mark.y + half };
   const symbol = `${mark.chargeStyle === "plain" ? "" : "Circle"}${mark.charge > 0 ? "Plus" : "Minus"}`;
   const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', `SymbolType="${symbol}"`,
-    `BoundingBox="${formatPoint(center)} ${formatPoint({ x: center.x - radius, y: center.y })}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
+    `BoundingBox="${formatPoint(center)} ${formatPoint({ x: center.x - mark.width, y: center.y })}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
   return `<graphic ${attrs.join(" ")}><represent object="${linked.nodeId}" attribute="Charge"/></graphic>`;
 }
 
@@ -6525,11 +6536,38 @@ function chargeSignOf(element: XmlElementView): Omit<PendingChargeSign, "object"
   return { element, ...symbol, ...(ref ? { ref } : {}) };
 }
 
+/** The attributes a charge-sign symbol may carry and still be imported whole as a charge mark. */
+const chargeSignAttributes = new Set(["id", "BoundingBox", "Z", "GraphicType", "SymbolType", "color"]);
+
+/** What a linked charge sign carries beyond its kept attributes and one represent link: these are
+ * not part of the imported mark. */
+function chargeSignDroppedData(element: XmlElementView): string[] {
+  const dropped = Object.keys(element.attributes).filter(key => !chargeSignAttributes.has(key)).map(key => `attribute ${key}`);
+  for (const child of element.children) {
+    const view = elementView(child);
+    if (!view) {
+      if (String(child["#text"] ?? "").trim().length > 0) dropped.push("text content");
+      continue;
+    }
+    // A linked sign has exactly one represent child (chargeSignOf); it is the link.
+    if (view.name === "represent") {
+      for (const key of Object.keys(view.attributes)) if (key !== "attribute" && key !== "object") dropped.push(`represent attribute ${key}`);
+      if (view.children.some(grandchild => elementView(grandchild) || String(grandchild["#text"] ?? "").trim().length > 0)) {
+        dropped.push("represent content");
+      }
+      continue;
+    }
+    dropped.push(`<${view.name}> element`);
+  }
+  return [...new Set(dropped)];
+}
+
 /**
- * A charge sign whose represent link names an atom carrying a charge of the same sign is that atom's
- * charge drawn: it becomes the charge tool's own attached mark at the sign's centre, and the atom's
- * charge, which stays the chemistry, is credited to it (`markCharge`) without being counted twice.
- * Every other sign keeps its placeholder and says why.
+ * A charge sign whose represent link names an atom carrying a charge of exactly that sign (+1 for a
+ * plus, -1 for a minus) is that atom's charge drawn: it becomes the charge tool's own attached mark at
+ * the sign's centre, sized from the sign's BoundingBox handle, and the atom's charge, which stays the
+ * chemistry, is credited to it (`markCharge`) without being counted twice. A larger charge is not
+ * what one sign shows, so it is not credited. Every other sign keeps its placeholder and says why.
  */
 function importChargeSigns(signs: readonly PendingChargeSign[], objects: DocumentObject[], context: ImportPageContext): void {
   const molecules = new Map<string, { molecule: MoleculeObject; atoms: Map<string, MoleculeAtom> }>();
@@ -6538,9 +6576,7 @@ function importChargeSigns(signs: readonly PendingChargeSign[], objects: Documen
     for (const atom of object.atoms) if (!atoms.has(atom.id)) atoms.set(atom.id, atom);
     molecules.set(object.id, { molecule: object, atoms });
   }
-  const positions = new Map<DocumentObject, number>();
-  objects.forEach((object, index) => { if (!positions.has(object)) positions.set(object, index); });
-  const credited = new Set<MoleculeAtom>();
+  const positions = new Map(objects.map((object, index) => [object, index]));
   const signed = (value: number) => value > 0 ? `+${value}` : String(value);
   for (const pending of signs) {
     const { element, object, sign, circled, ref } = pending;
@@ -6550,20 +6586,31 @@ function importChargeSigns(signs: readonly PendingChargeSign[], objects: Documen
     const atom = anchor?.atomId ? entry?.atoms.get(anchor.atomId) : undefined;
     const charge = atom?.formalCharge ?? 0;
     const points = element.attributes.BoundingBox?.trim().split(/\s+/).map(Number);
+    const [cx, cy, hx, hy] = points?.length === 4 && points.every(Number.isFinite) ? points.map(cdxmlToCssPx) : [];
+    // The handle's distance from the centre is the sign's size: the source draws a sign about 0.53 of
+    // that distance wide, and a plain charge mark draws its bar 0.54 of its size wide, so a mark that
+    // size draws about as wide as the source sign (a 7.5 pt handle draws a 4 pt sign).
+    // Rounded to a thousandth of a pixel, so the 4-decimal points a save writes read back as the same size.
+    const size = cx === undefined ? NaN : Math.round(Math.hypot(cx - hx, cy - hy) * 1000) / 1000;
     const index = positions.get(object);
-    const placeable = points?.length === 4 && points.every(Number.isFinite) && index !== undefined && Math.abs(charge) <= 9;
-    if (molecule && atom && Math.sign(charge) === sign && !credited.has(atom) && (atom.markCharge ?? 0) === 0 && placeable) {
-      credited.add(atom);
+    const placeable = size > 0 && Number.isFinite(size) && index !== undefined;
+    if (molecule && atom && charge === sign && (atom.markCharge ?? 0) === 0 && placeable) {
       atom.markCharge = charge;
-      const size = nativeChargeMarkSizePx;
       const color = colorForCdxmlIndex(element.attributes.color, context.colorTable);
+      // At the charge tool's own size the stroke is its default, which the tool leaves unstated.
+      const stroke = chargeSignStrokeWidthPx(size);
       const mark: ElectronMarkObject = { id: object.id, type: "electron-mark", markKind: "charge", charge,
         chargeStyle: circled ? "circled" : "plain",
-        x: cdxmlToCssPx(points[0]) - size / 2, y: cdxmlToCssPx(points[1]) - size / 2, width: size, height: size, rotation: 0,
-        style: { source: "chemdraft-native-charge", ...(color ? { color } : {}) },
+        x: cx - size / 2, y: cy - size / 2, width: size, height: size, rotation: 0,
+        style: { source: "chemdraft-native-charge", ...(stroke === 1.5 ? {} : { strokeWidth: stroke }), ...(color ? { color } : {}) },
         anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id }, atomAssociation: "explicit",
         compatibility: { sourceFormat: "cdxml", originalId: element.attributes.id, warnings: [], unknown: { cdxmlCoordinateSpace: "xy" } } };
-      objects[index!] = mark;
+      objects[index] = mark;
+      const dropped = chargeSignDroppedData(element);
+      if (dropped.length) context.warnings.push({ code: "cdxml.charge_symbol_data_dropped", sourceObjectId: element.attributes.id,
+        message: `${context.sourceFormat} charge sign ${element.attributes.id ?? "(unknown)"} (${element.attributes.SymbolType}) was imported as atom ${ref}'s ` +
+          `charge mark, but its ${dropped.join(", ")} ${dropped.length === 1 ? "has" : "have"} no place on a charge mark; ` +
+          `${dropped.length === 1 ? "it was" : "they were"} not imported and will not be saved. No atom's charge was changed.` });
       continue;
     }
     const symbolId = element.attributes.id ?? "(unknown)";
@@ -6573,9 +6620,11 @@ function importChargeSigns(signs: readonly PendingChargeSign[], objects: Documen
         ? `is linked to atom ${ref}, which is not one atom of this page`
         : Math.sign(charge) !== sign
           ? `is ${sign > 0 ? "+" : "-"} but atom ${ref} has charge ${signed(charge)}`
-          : placeable
-            ? `is a second sign for atom ${ref}, whose charge ${signed(charge)} another sign already shows`
-            : `cannot be placed as atom ${ref}'s charge ${signed(charge)} (no usable position, or a charge beyond ±9)`;
+          : charge !== sign
+            ? `cannot show atom ${ref}'s whole charge ${signed(charge)}: only a charge of exactly +1 or -1 is imported as a sign's charge mark`
+            : placeable
+              ? `is a second sign for atom ${ref}, whose charge ${signed(charge)} another sign already shows`
+              : `cannot be placed as atom ${ref}'s charge ${signed(charge)} (no usable position or size)`;
     // An unlinked sign said it was a placeholder on import (importGraphic); a linked one says it here.
     if (ref !== undefined) context.warnings.push(graphicPlaceholderWarning(element, context.sourceFormat));
     context.warnings.push({ code: "cdxml.charge_symbol_mismatch",
