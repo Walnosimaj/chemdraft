@@ -138,6 +138,9 @@ describe("sketch effect on stereo bonds", () => {
       }
     }
     const dashed = render("dashed", false).find((fragment) => fragment.attrs["data-bond-style"] === "dashed");
-    expect(dashed?.attrs["stroke-dasharray"]).toBe("4.4 3.6");
+    // The style's 4.4/3.6 pattern, fitted to the line so its last dash is whole (#655 b r18): a fixed ratio.
+    const [dash, gap] = String(dashed?.attrs["stroke-dasharray"]).split(" ").map(Number);
+    expect(dash! / gap!).toBeCloseTo(4.4 / 3.6, 2);
+    expect(dash!).toBeLessThanOrEqual(4.4);
   });
 });

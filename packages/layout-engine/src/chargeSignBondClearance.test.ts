@@ -234,14 +234,14 @@ describe("a charge sign keeps the label's bond gap from every bond's drawn ink",
     const nitrogenEnd = ends.find((end) => end.atomId === "n")!;
     // The file's geometry (each label drawn at its text position) leaves the line 4.28 px between the N's and the
     // O's ink, less than the two 3 px gaps. Through #655 b r16 the gaps gave way just enough for a 0.2 px hair. Since
-    // r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: 30% of its 17 px, 5.1 px) where it can; here
+    // r17 the bond keeps its floor (`atomLabelBondMinimumDrawnLength`: since r18 40% of its 17 px, 6.8 px) where it can; here
     // the ink alone leaves less than that, so both ends keep only the least gap, half a line width
     // (`atomLabelBondMinimumGapPx`), and the line draws what is left. Neither end reaches a letter.
     const [line] = plannedBondStrokes(object).filter((stroke) => stroke.bondId === "bond_9");
     const room = bondLineRoomBetweenLabels(object, line!);
     const floor = atomLabelBondMinimumDrawnLength(17);
     const leastGap = atomLabelBondMinimumGapPx(nativeDrawingStyleFromObjectStyle(object.style));
-    expect(floor).toBeCloseTo(5.1, 9);
+    expect(floor).toBeCloseTo(6.8, 9);
     expect(room).toBeLessThan(floor + 2 * leastGap);
     expect(room).toBeLessThan(labelBondGap(object, "n") + labelBondGap(object, "ox") + floor);
     expect(Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1)).toBeCloseTo(room - 2 * leastGap, 1);
@@ -282,13 +282,13 @@ describe("where a sign goes when a bond blocks its places", () => {
     expect(ordinary.y - sign.y).toBeLessThanOrEqual(0.4 * style.atomLabelFontSizePx + 1e-9);
   });
 
-  it("keeps an O-'s sign raised after it over its own bond leaving up-right, and keeps that bond clearly drawn", () => {
+  it("raises an O-'s sign clear of its own bond leaving up-right where a rise alone does, and never leaves it over that bond", () => {
     // #655 b r13 moved the "-" under a bond leaving up and to the right at 25 to 50 degrees (the lowered place
-    // after the O); before that it crossed to the left of the O. Since r14 the sign stays raised after the O, and since
-    // r15 it first rises clear of the bond where a rise alone does (at 20 degrees, as over a level bond), and otherwise
-    // stays unmoved only while the bond, clipped at its ink, stays clearly drawn (1 pt, or two line widths).
+    // after the O); before that it crossed to the left of the O. From r14 to r17 the sign stayed raised after the O over
+    // such a bond while the bond, clipped past it, stayed clearly drawn. Since r18 it is never left over its own bond:
+    // it rises clear of the bond where a rise alone does (at 20 degrees, as over a level bond), and otherwise takes
+    // the first of its other places clear of every bond, as for a bond to a label.
     const acs = Acs1996StylePreset.drawing;
-    const visible = Math.max(2 * acs.bondStrokeWidthPx, pt);
     const places = [20, 30, 40, 50].map((degrees) => {
       const radians = (degrees * Math.PI) / 180;
       const object: MoleculeObject = {
@@ -304,19 +304,19 @@ describe("where a sign goes when a bond blocks its places", () => {
       expect(plan.label).toBe("O-");
       const sign = plan.layout.runs.at(-1)!;
       const ordinary = atomLabelLayout("O-", plan.drawingStyle).runs.at(-1)!;
-      // Raised after the O at every angle: unmoved, or risen straight up by at most 0.4 em.
-      expect(sign, `${degrees} degrees`).toMatchObject({ textAnchor: "start", x: ordinary.x });
-      expect(sign.y, `${degrees} degrees`).toBeLessThanOrEqual(ordinary.y);
-      expect(ordinary.y - sign.y, `${degrees} degrees`).toBeLessThanOrEqual(0.4 * acs.atomLabelFontSizePx + 1e-9);
       const [report] = chargeSignBondReports(object);
+      // Off the bond's path, and its gap from the bond's ink kept.
+      expect(report!.onOwnBondPath, `${degrees} degrees`).toBe(false);
       expect(report!.leastGap, `${degrees} degrees`).toBeGreaterThanOrEqual(labelBondGap(object, "o") - 0.01);
       const [line] = plannedBondStrokes(object);
       const length = Math.hypot(line!.x2 - line!.x1, line!.y2 - line!.y1);
-      expect(length, `${degrees} degrees`).toBeGreaterThanOrEqual(visible);
-      return { degrees, risen: sign.y < ordinary.y };
+      expect(length, `${degrees} degrees`).toBeGreaterThanOrEqual(atomLabelBondMinimumDrawnLength(acs.bondLengthPx) - 1e-3);
+      const raised = sign.textAnchor === "start" && sign.x === ordinary.x && sign.y <= ordinary.y;
+      return { degrees, risen: raised && sign.y < ordinary.y, raisedUnmoved: raised && sign.y === ordinary.y };
     });
-    // Risen clear at 20 degrees; from 30 degrees a rise alone no longer clears the bond, and the sign stays unmoved.
+    // Risen clear at 20 degrees; from 30 degrees a rise alone no longer clears the bond, and the sign goes elsewhere.
     expect(places.map((place) => place.risen)).toEqual([true, false, false, false]);
+    expect(places.some((place) => place.raisedUnmoved)).toBe(false);
     // The same with the bare directions, at the default style.
     for (const degrees of [20, 30, 40, 50]) {
       const radians = (degrees * Math.PI) / 180;

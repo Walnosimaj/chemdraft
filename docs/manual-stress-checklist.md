@@ -546,16 +546,22 @@ bond line and never sits on a bond, and a sign whose usual upper-right place is 
 corner (moved a little where that clears it). Click each moved sign: it selects its atom,
 and its old place selects nothing. Spin it in Spin 3D and release: the signs stay where the overlay
 showed them. Export SVG, PNG and PDF and compare each with the canvas. At every angle both lines of the
-N=O and the N-O- line stay clearly drawn (at least 3 pt or 30% of the bond), never a dash or a dot, and
-the N's "+" never sits between the N and either O. Repeat with a sulfonate, methyl azide (N=N+=N-) and
-Ca2+ bonded to a carbon at 0, 30 and 60 degrees.
+N=O and the N-O- line stay clearly drawn (at least 3 pt or 40% of the bond, or, where the letters crowd
+it, everything between them but half a line width at each end), never a dash or a dot, and the N's "+"
+never sits on any of its bonds, the C-N included (turn it to 210 degrees). Repeat with a sulfonate,
+methyl azide (N=N+=N-) and Ca2+ bonded to a carbon at 0, 30 and 60 degrees. Draw a sulfonate whose O-
+carries an Ag+ by a dashed (dative) bond, turn it in 45-degree steps in both styles: the dashed bond
+always shows at least three whole dashes and no cut one, in the canvas and in SVG, PNG and PDF.
 
 Ring corners and chain bends (macOS and Windows): draw benzene, cyclopentane and a zigzag chain in the
 default style and in ACS 1996, export PNG at the largest scale and SVG, and zoom the canvas to its
 maximum. Every corner of an unlabelled carbon is a clean point (or a short flat bevel at very sharp
 bends) where the lines' outer edges meet: no round knob past the edges, no notch, no light seam between
 the lines. Wedge and hashed bonds, ring double bonds' inner lines and bonds ending at labels keep their
-ends.
+ends. Check a branch point (isobutane, neopentane) the same way. Set the bond line cap to round, then
+square, and look again: round corners stay round with no knob past them, square ones come to a point.
+Spin a chain in Spin 3D and release on a tilted pose, so the bonds' widths differ: no join ink stands
+past the thinner line at any bend.
 
 Document window placement (macOS and Windows): move/resize, quit, and relaunch; the window must
 reopen where it was left, without flashing at the OS cascade position. With no saved frame it

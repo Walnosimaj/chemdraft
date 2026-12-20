@@ -6,7 +6,9 @@
 // and a bond passing near a neighbouring label that is not its own. One case falls short, a hashed wedge widening
 // to a label (half a hash stroke): it is pinned below as a known shortfall until its fix may change a golden. Each case is drawn at every 5 degrees of a
 // half turn, so the label's letters meet the bond from every side. ACS 1996 preset: 14.4 pt bonds, 0.6 pt lines,
-// 10 pt Arial labels, a 1.6 pt margin; 1 pt is 4/3 document units.
+// 10 pt Arial labels, a 1.6 pt margin; 1 pt is 4/3 document units. Since r17 a line held at its floor (3 pt or, since
+// r18, 40% of the bond) may come nearer than the margin, never nearer than half a line width (`expectTrimmed`): a ring
+// bond beside a wide "NH" does at r18's floor.
 
 import {
   Acs1996StylePreset,
@@ -19,6 +21,7 @@ import {
 import { describe, expect, it } from "vitest";
 import {
   atomLabelBondGapPx,
+  atomLabelBondMinimumDrawnLength,
   planMoleculeAtomLabels,
   planPageSvgRender,
   type AtomLabelClipShape,
@@ -52,7 +55,7 @@ const at = (point: LayoutPoint, degrees: number, length = L): LayoutPoint =>
 const centre = { x: 200, y: 200 };
 
 /** One piece of a bond's drawn ink: a stroked line (butt ends) or a filled polygon. */
-type DrawnInk = { bondId: string; stroke: DrawnBondStroke } | { bondId: string; polygon: LayoutPoint[] };
+type DrawnInk = { bondId: string; stroke: DrawnBondStroke; hash: boolean } | { bondId: string; polygon: LayoutPoint[] };
 
 /** Every piece of ink the page plan draws for each bond: its lines, wedge polygons, and hashes. */
 function drawnBondInk(object: MoleculeObject): DrawnInk[] {
@@ -65,7 +68,7 @@ function drawnBondInk(object: MoleculeObject): DrawnInk[] {
     const drawn = classes.includes("native-bond-line") || classes.includes("native-bond-hash");
     const bondId = attrs["data-bond-id"] !== undefined ? String(attrs["data-bond-id"]) : owner;
     if (drawn && bondId !== undefined && fragment.tag === "line") {
-      ink.push({ bondId, stroke: {
+      ink.push({ bondId, hash: classes.includes("native-bond-hash"), stroke: {
         bondId, x1: Number(attrs.x1), y1: Number(attrs.y1), x2: Number(attrs.x2), y2: Number(attrs.y2), width: Number(attrs["stroke-width"])
       } });
     } else if (drawn && bondId !== undefined && fragment.tag === "polygon") {
@@ -120,14 +123,40 @@ function measure(object: MoleculeObject, bondIds: readonly string[]) {
   });
 }
 
-/** Asserts each bond is drawn (at least `drawnAtLeast`) and keeps the margin, less the tolerance, from every label. */
+/**
+ * Asserts each bond is drawn (at least `drawnAtLeast`) and keeps the margin, less the tolerance, from every label.
+ * Since #655 b r17 a stroked line held at its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or, since r18, 40% of
+ * the bond) may come nearer, its margin giving way down to half a line width: there each such line is asserted at
+ * no more than the floor, and at least half a line width from the label.
+ */
 function expectTrimmed(object: MoleculeObject, bondIds: readonly string[], context: string, drawnAtLeast = 1 * pt, pieces?: Record<string, number>) {
+  const ink = drawnBondInk(object);
+  const labels = planMoleculeAtomLabels(object).map((plan) => ({ atomId: plan.atom.id, shapes: labelInkShapesOnPage(plan) }));
+  const atomById = new Map(object.atoms.map((item) => [item.id, item]));
   for (const result of measure(object, bondIds)) {
     expect(result.pieces, `${context}: ${result.bondId} drawn`).toBeGreaterThan(0);
     if (pieces?.[result.bondId] !== undefined) expect(result.pieces, `${context}: ${result.bondId} pieces`).toBe(pieces[result.bondId]);
     expect(result.drawn, `${context}: ${result.bondId} drawn length`).toBeGreaterThanOrEqual(drawnAtLeast);
+    const drawnBond = object.bonds.find((item) => item.id === result.bondId)!;
+    const from = atomById.get(drawnBond.fromAtomId)!;
+    const to = atomById.get(drawnBond.toAtomId)!;
+    const floor = atomLabelBondMinimumDrawnLength(Math.hypot(to.x - from.x, to.y - from.y));
     for (const { atomId, gap } of result.gaps) {
-      expect(gap, `${context}: ${result.bondId} to the label at ${atomId}`).toBeGreaterThanOrEqual(margin - tolerance);
+      if (gap >= margin - tolerance) continue;
+      const { shapes } = labels.find((label) => label.atomId === atomId)!;
+      for (const piece of ink.filter((item) => item.bondId === result.bondId)) {
+        if (!("stroke" in piece) || piece.hash) {
+          expect("stroke" in piece ? strokeShapesGap(piece.stroke, shapes) : polygonShapesGap(piece.polygon, shapes),
+            `${context}: ${result.bondId}'s ${"stroke" in piece ? "hash" : "polygon"} to the label at ${atomId}`)
+            .toBeGreaterThanOrEqual(margin - tolerance);
+          continue;
+        }
+        const pieceGap = strokeShapesGap(piece.stroke, shapes);
+        if (pieceGap >= margin - tolerance) continue;
+        expect(inkLength(piece), `${context}: ${result.bondId} nearer the label at ${atomId} than its margin, so at its floor`)
+          .toBeLessThanOrEqual(floor + tolerance);
+        expect(pieceGap, `${context}: ${result.bondId} to the label at ${atomId}`).toBeGreaterThanOrEqual(piece.stroke.width / 2 - tolerance);
+      }
     }
   }
 }

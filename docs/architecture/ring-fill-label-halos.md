@@ -16,20 +16,39 @@ PNG and PDF share:
   gap is measured across the whole band the bond draws: both lines of a double, all three of a
   triple, a bold band or a wedge at its width.
 - Every line of a bond that ends at a label keeps its floor (`atomLabelBondMinimumDrawnLength`: 3 pt or
-  30% of the bond, whichever is more; the offset line of a double bond too). Where the gaps would leave
-  less, they give way first, each down to half the line width from the ink
-  (`atomLabelBondMinimumGapPx`). Only where the letters themselves leave less room than the floor and
-  those least gaps is the line shorter, down to a hair (`atomLabelBondMinimumVisibleLength`), and only
-  where even that does not fit does it reach toward the ink.
+  40% of the bond, whichever is more, since #655 b r18, 30% before; the offset line of a double bond
+  too). Where the gaps would leave less, they give way first, each down to half the line width from the
+  ink (`atomLabelBondMinimumGapPx`); a bond drawn as several lines then keeps that gap from each line's
+  own ink, the letters still kept out of the band between them. Only where the letters themselves leave
+  less room than the floor and those least gaps is the line shorter, down to a hair
+  (`atomLabelBondMinimumVisibleLength`), and only where even that does not fit does it reach toward the
+  ink.
+- A dashed (dative) bond's dash pattern is fitted to each drawn line (`nativeDashedBondFit`): dash and
+  gap shrink together, in the style's ratio, so the line starts and ends with a whole dash and shows at
+  least three (`DASHED_BOND_MINIMUM_DASHES`), however short label trimming leaves it. Before r18 the
+  pattern was cut at the line's end, so an Ag+ to O- bond beside a sulfonate showed one dash and a stub.
 
 ## Ring corners and chain bends
 
-Bonds are butt-ended lines. Where two or more plain lines meet at an unlabelled carbon, their join is a
-polygon (`carbonJunctionJoinPolygon`): it fills the notch between their square ends out to the point
-where their outer edges meet (a miter), or a bevel where they meet at under 30 degrees, and covers the
-seam between them, with no ink past that outline. A disc half a line wide plus 8% stood here before
-and showed as a small round knob past the outer edges at thick widths. Where a wedge, hashed, wavy or
-bold bond meets the carbon, or a centred double bond's join has moved a line off it, the disc remains.
+Where two or more plain lines meet at an unlabelled carbon, their join follows the lines' cap
+(`carbonJunctionJoin`, #655 b r17 and r18):
+
+- Butt and square caps: a miter. The join is a path that fills the notch between the lines' ends out to
+  the point where their outer edges meet, or a bevel where they meet at under 30 degrees, and covers the
+  seam between them, with no ink past that outline at equal or unequal (Spin 3D depth) widths. At a ring
+  corner or chain bend it is one pentagon (from each line's axis half a width in, out to its outer edge
+  and along it to the miter); at a branch point whose lines leave no gap of a half turn, the polygon
+  through the lines' corners at the atom; otherwise each line's first half-width and, across each gap
+  wider than a half turn, the region out to the miter (where unequal widths put the miter on one line's
+  own edge, the triangle to it). r17 drew the convex hull of the lines' corners, which could reach across
+  the empty inner side of a bend at unequal widths.
+- Round caps: a disc of exactly half the widest line's width, the round join the caps already make
+  (r17 drew the disc 8% larger, standing past the round outline).
+
+A disc half a line wide plus 8% stood at every junction before r17 and showed as a small round knob
+past the outer edges at thick widths. Where a wedge, hashed, wavy or bold bond or a dotted bond of
+unknown order meets the carbon, or a centred double bond's join has moved a line off it, that disc
+remains (a dotted bond's round dots keep their old end).
 
 A label background the user sets is still drawn: an atom's own colour (`atomLabelBackgroundColors`,
 paper white included) or a molecule-wide `atomLabelBackgroundColor` other than paper white, which
@@ -41,9 +60,11 @@ A transparent background draws none. A ring fill under a label is never composit
 
 A bare charged element's sign ("N+", "O-") is placed by `elementChargeRunClearOfBonds`. Raised after
 the symbol, its ink starts 0.124 em (a `+`) or 0.069 em (a `-`) past the letter's ink and is centred
-0.093 em below an N's ink top (a `+`) or 0.176 em below an O's (a `-`). It stays there when the only
-bonds reaching that place are the atom's own bonds leaving up and to the right and each such bond,
-clipped at the sign's ink plus the margin instead, still keeps its floor. Otherwise its four
+0.093 em below an N's ink top (a `+`) or 0.176 em below an O's (a `-`). Where the only bonds reaching
+that place are the atom's own bonds leaving up and to the right, it rises clear of them if a rise alone
+does. It is never left over one of its own bonds, to a label or to an unlabelled carbon alike (#655 b
+r18: through r17 it stayed over such a bond while the bond, clipped past it, kept its floor, as
+nitro's `+` over its C-N bond at 210 degrees). Otherwise its four
 places, in order, are raised after the symbol, lowered after it, raised before it, and lowered before
 it, with every bond read, so another atom's bond passing by still moves it. A place is clear where the
 sign's glyph ink keeps the label's bond gap from every bond's drawn band
@@ -57,8 +78,10 @@ its centred width. The sign takes the first place in order that is clear of the 
 labels' ink, else the first clear of the bonds.
 Where none of the four clears the bonds (an "N+" with level bonds both ways, as in an azide), it tries
 two more places, centred over the letters and then under them, its ink its own gap from theirs, each
-moved by the same steps.
-Where none is, it takes the least-bad place: the one whose ink comes nearest to keeping every bond's
+moved by the same steps: the first clear of the bonds and of other labels' ink, else the first clear of
+the bonds whose ink does not meet another label's (r18: r17 took the first clear of the bonds even on
+another label).
+Where none is, it takes the least-bad place, off every other label's ink where any such is: the one whose ink comes nearest to keeping every bond's
 gap (ink inside a band counts by how deep it reaches), the earlier place and the smaller move on a tie.
 
 ## SVG, PNG and PDF
@@ -75,9 +98,13 @@ mask, and a set background's outline is ordinary stroked text. Ring fills are PD
   against every bond's drawn ink, including nitrobenzenes opened from CDXML with their labels off
   their atoms, and bond ends against the letters).
 - export-engine: `bondFloorCornerJoins.test.ts` (in the exported SVG at the default and ACS 1996 presets:
-  every line of a bond at a label keeps its floor and half a line width from the ink in nitrobenzene,
-  methanesulfonate, methyl azide, pyridine N-oxide and Ca2+-C at many angles, each sign off the bonds to
-  other labels; benzene and zigzag corners with no ink 0.05 pt past the mitered outline),
+  every line of a bond at a label keeps its floor, or where the ink crowds it its least gaps, and half a
+  line width from the ink in nitrobenzene, methanesulfonate (with an Ag+ dative bond to its O-), methyl
+  azide, pyridine N-oxide, Ca2+-C, a dashed, wedge and triple bond and H2N-NH2 at many angles; every
+  dashed line at least three whole dashes; nitro's signs off every bond at their atoms and clear of other
+  labels at every 15 degrees; the over/under fallback never on another label; butt, square and round
+  caps at 60, 90, 108, 120 and 20 degrees, branch points, unequal widths, and the disc fallbacks, with no
+  ink 0.05 units past the joined outline),
   `labelBondEnds.test.ts` (the export draws the canvas's bond ends and no outline) and
   `pdf.test.ts` (actual PDF polygon fills, no stroked glyphs or masks for unset backgrounds).
 - tools/agent-skill: `ringStyle.test.ts` compares the skill's ring-style figures with golden SVGs

@@ -127,16 +127,19 @@ describe("ring fills and label backgrounds", () => {
   it("leaves a carbon-only toluene ring byte-identical to the previous renderer", () => {
     const { document } = ringHaloDocument("toluene", "solid");
     expect(createHash("sha256").update(JSON.stringify(planPageSvgRender(document.pages[0]!))).digest("hex"))
-      .toBe("198f384fa14b8b3b1f4fd1410d5a1cc332b8b64f5c659e01c8bb4066b7d5342c");
+      .toBe("5b269f59fae88ff73ff00173b696d2f7d1fa98489ade008b49ab4f255d073124");
   });
   // The digest changed once, in #655 b: the molecule's N and O labels (Arial) now end their bonds a margin from
   // each glyph's own ink rather than its advance box. Both digests changed again in #655 b r17, and only in the
   // ring corners and chain bends: each unlabelled carbon's join is a miter (or bevel) polygon where it was a disc
-  // standing past the lines' outer edges; every other element is unchanged.
+  // standing past the lines' outer edges; every other element is unchanged. Both changed again in #655 b r18: each
+  // join is a path (a ring corner's or chain bend's one pentagon out to the miter; a branch point's polygon through
+  // the lines' corners; else convex pieces), inside the joined outline at any widths, and the unfilled molecule's
+  // dashed bond is fitted to whole dashes; every other element is unchanged.
   it("leaves the unfilled renderer byte-identical", () => {
     const plan = planPageSvgRender({ ...createEmptyDocument({ now: "2026-01-01T00:00:00.000Z" }).pages[0]!,
       objects: [sketchRegressionMolecule(false)] });
     expect(createHash("sha256").update(JSON.stringify(plan)).digest("hex"))
-      .toBe("2392c959560a8bcd5000f64bdd4b682466d961931062b382618c4216998fab59");
+      .toBe("71d80feda2d8e697126486741609e06c0d783ea1a07c6f86458fe1f4f3b12329");
   });
 });

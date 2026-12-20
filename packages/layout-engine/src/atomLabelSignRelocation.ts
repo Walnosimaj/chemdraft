@@ -34,9 +34,7 @@ export const atomLabelPlanningWork = {
   /** One band read against one place of the sign, at one move (`bandMarginAt`). */
   signBandReads: 0,
   /** A bond's band measured into one clip shape of a label (`bandReachIntoClipShape`): bond ends and signs alike. */
-  clipReaches: 0,
-  /** A far label laid out to tell how far short of it a bond under a kept sign stops (`signBondFarEndClearance`). */
-  farLabelLayouts: 0
+  clipReaches: 0
 };
 
 /** Testing only: a copy of the counts (`atomLabelPlanningWork`) as they stand. */

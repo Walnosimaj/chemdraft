@@ -38,6 +38,15 @@ outer edges at their miter (or a bevel under 30 degrees) and adds no ink past th
 0.08 wider at the right, where the miter of a five-membered ring corner reaches 1.24 units from its atom). One bond end moved: in both
 morphine SVGs `b20`, a short bond to a label, keeps the new 3 pt floor every bond at a label keeps,
 growing from 3.24 to 4.00 units. Nothing else changed.
+They were regenerated the same way on 2026-12-20 (#655 b round 18). Every unlabelled carbon's join is
+drawn as a `path` where it was the `polygon` hull of the lines' corners, which could reach across the empty
+inner side of a bend where line widths differ: at a ring corner or chain bend one pentagon, from each line's
+axis half a width in, out to its outer edge and along it to the miter (a bevel under 30 degrees); at a branch
+point the polygon through the lines' corners at the atom. In all six SVGs each junction `polygon` became a
+`path`; with the bond lines it fills the same miter-joined outline at these equal widths. The
+picture bounds are unchanged (the CLI reads a junction path's corners as it read the polygon's). One bond end
+moved: in both morphine SVGs `b20`, the short bond to a label, keeps the floor every bond at a label now keeps,
+3 pt or 40% of the bond (30% in r17), growing from 4.00 to 5.13 units. Nothing else changed.
 
 Only repeated `data-structure` CTAB attributes are stripped from captured SVGs.
 Tests compare all artwork attributes except molecule-specific decoration IDs, and

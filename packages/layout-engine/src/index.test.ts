@@ -3925,18 +3925,19 @@ describe("layout-engine page SVG planner", () => {
 
     expect(junctions.map((fragment) => fragment.attrs["data-atom-id"]))
       .toEqual(["atom_internal_left", "atom_internal_right"]);
-    // Since #655 b r17 each is the lines' clean join, a polygon reaching the miter of their outer edges (2 units wide
-    // here, so 1 / sin 60 degrees from the atom), where it was a disc standing past those edges.
+    // Since #655 b r17 each is the lines' clean join reaching the miter of their outer edges (2 units wide here, so
+    // 1 / sin 60 degrees from the atom), where it was a disc standing past those edges; since r18 one path of convex
+    // pieces (each line's first half-width and the miter quadrilateral), so it stays inside at any widths.
     const atoms = new Map([["atom_internal_left", { x: 122, y: 148 }], ["atom_internal_right", { x: 144, y: 160 }]]);
     for (const fragment of junctions) {
-      expect(fragment.tag).toBe("polygon");
+      expect(fragment.tag).toBe("path");
       expect(fragment.attrs.fill).toBe("#000000");
       const atom = atoms.get(String(fragment.attrs["data-atom-id"]))!;
-      const reach = Math.max(...String(fragment.attrs.points).split(/\s+/).map((point) => {
-        const [x, y] = point.split(",").map(Number);
-        return Math.hypot(x! - atom.x, y! - atom.y);
-      }));
+      const numbers = String(fragment.attrs.d).replace(/[MLZ]/g, " ").trim().split(/\s+/).map(Number);
+      const reach = Math.max(...numbers.flatMap((value, index) => index % 2 ? [] : [Math.hypot(value - atom.x, numbers[index + 1]! - atom.y)]));
       expect(reach).toBeGreaterThan(1 / Math.sin(Math.PI / 3) - 0.1);
+      // Each line's piece reaches half its width along it: its far corners Math.SQRT2 half-widths out.
+      expect(reach).toBeLessThan(Math.SQRT2 + 1e-3);
     }
   });
 

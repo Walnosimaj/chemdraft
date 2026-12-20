@@ -1,18 +1,23 @@
-// #655 b r17, measured in the SVG that Export SVG writes (`exportDocumentToSvg`), at the default style (ChemDraft
-// Synthetic: 22-unit bonds, 2-unit lines, 15-unit labels) and at ACS 1996 (14.4 pt bonds, 0.6 pt lines, 10 pt labels).
-// Every molecule is built here from coordinates written in the test, at ordinary 120-degree geometry; every number is
-// read from the exported text (`exportedLabelInk.testUtils`: bond lines, label runs, and glyph ink from layout-engine's
-// generated table; junction polygons parsed here), so these grade the export itself.
+// #655 b r17 and r18, measured in the SVG that Export SVG writes (`exportDocumentToSvg`), at the default style
+// (ChemDraft Synthetic: 22-unit bonds, 2-unit lines, 15-unit labels) and at ACS 1996 (14.4 pt bonds, 0.6 pt lines,
+// 10 pt labels). Every molecule is built here from coordinates written in the test, at ordinary 120-degree geometry;
+// every number is read from the exported text (`exportedLabelInk.testUtils`: bond lines, label runs, and glyph ink
+// from layout-engine's generated table; dash patterns and junction paths parsed here), so these grade the export.
 //
-// (1) The owner rejected bonds next to crowded labels drawn as stubs (nitrobenzene's N=O as two dashes, its N-O- barely
-// there, the N's "+" between N and the upper O). Every line of a bond that ends at a label keeps its floor, 3 pt or 30%
-// of the bond, whichever is more (`atomLabelBondMinimumDrawnLength`); the margins give way first, never closer than half
-// a line width to the letters' ink, and a charge sign moves off the bond rather than shorten it.
-// (2) The owner rejected small round knobs at ring corners at thick widths: each unlabelled carbon's join was a disc
-// half a line wide plus 8%, standing past the butt-ended lines' outer edges. The join is now the lines' miter (a bevel
-// under 30 degrees), and no ink lies more than 0.05 pt outside the two lines' outline joined that way.
+// (1) Every line of a bond that ends at a label keeps its floor, 3 pt or 40% of the bond, whichever is more
+// (`atomLabelBondMinimumDrawnLength`; 30% in r17); the margins give way first, never closer than half a line width
+// to the letters' ink. Only where the labels' own ink leaves less than the floor with half a line width at both
+// ends does a line draw what is left, its gaps at that least at both ends.
+// (2) A dashed (dative) bond shows at least three whole dashes, its pattern fitted to its drawn length (dash and gap
+// shrunk together, in their ratio) rather than cut at its end (r18).
+// (3) A charge sign lies outside every bond corridor at its atom, to an unlabelled carbon as to a label (r18: through
+// r17 nitro's "+" stayed over its C-N bond at 210 degrees), and clear of every other label.
+// (4) An unlabelled carbon's join follows the bond lines' cap (r18): butt and square caps a miter (a bevel under 30
+// degrees), round caps a disc of exactly half the line width; its ink stays within 0.05 units of the lines' outline
+// joined that way, at equal and unequal (Spin 3D depth) widths, at branch points too. A dotted unknown-order bond,
+// a wedge or a wavy bond keeps the disc it had before r17.
 //
-// Set CHEMDRAFT_REPORT_BOND_ENDS=1 to print every measured length, floor and gap.
+// Set CHEMDRAFT_REPORT_BOND_ENDS=1 to print every measured length, floor, gap and dash count.
 
 import {
   Acs1996StylePreset,
@@ -25,42 +30,70 @@ import {
   type MoleculeBond,
   type MoleculeObject
 } from "@chemdraft/chem-core";
-import { atomLabelBondMinimumDrawnLength } from "@chemdraft/layout-engine";
+import { DASHED_BOND_MINIMUM_DASHES, atomLabelBondMinimumDrawnLength } from "@chemdraft/layout-engine";
 import { describe, expect, it } from "vitest";
-import { exportedLabels, exportedLines, lineInkGap, pt, type ExportedLabel, type ExportedLine } from "./exportedLabelInk.testUtils";
+import { exportedLabels, exportedLines, lineInkGap, pt, type ExportedLabel, type ExportedLine, type PageGlyphInk } from "./exportedLabelInk.testUtils";
 import { exportDocumentToSvg } from "./svg";
 
 type Point = { x: number; y: number };
 const presets: [string, ChemDraftStylePreset][] = [["default", ChemDraftSyntheticStylePreset], ["acs1996", Acs1996StylePreset]];
 const report = process.env.CHEMDRAFT_REPORT_BOND_ENDS === "1";
 const timestamp = "2026-12-20T00:00:00.000Z";
+/** How far a measured gap or length may fall short: rounding to the 0.001 units the SVG carries, and sampling. */
+const slack = 2e-3;
 
 /** A point `length` from `from` at `degrees` (counter-clockwise from the right; the page's y runs down). */
 const at = (from: Point, degrees: number, length: number): Point =>
   ({ x: from.x + length * Math.cos((degrees * Math.PI) / 180), y: from.y - length * Math.sin((degrees * Math.PI) / 180) });
 const atom = (id: string, element: string, point: Point, formalCharge = 0, extra: Partial<MoleculeAtom> = {}): MoleculeAtom =>
   ({ id, element, x: point.x, y: point.y, formalCharge, ...extra });
-const bond = (id: string, fromAtomId: string, toAtomId: string, order: MoleculeBond["order"] = "single"): MoleculeBond =>
-  ({ id, fromAtomId, toAtomId, order });
+const bond = (id: string, fromAtomId: string, toAtomId: string, order: MoleculeBond["order"] = "single", extra: Partial<MoleculeBond> = {}): MoleculeBond =>
+  ({ id, fromAtomId, toAtomId, order, ...extra });
+const dative = (id: string, fromAtomId: string, toAtomId: string): MoleculeBond =>
+  bond(id, fromAtomId, toAtomId, "single", { display: { bondStyle: "dashed" } });
 
-function moleculeOf(preset: ChemDraftStylePreset, atoms: MoleculeAtom[], bonds: MoleculeBond[]): MoleculeObject {
+function moleculeOf(preset: ChemDraftStylePreset, atoms: MoleculeAtom[], bonds: MoleculeBond[], style: Record<string, unknown> = {}): MoleculeObject {
   return {
     id: "m", type: "molecule", x: 0, y: 0, width: 400, height: 400, rotation: 0,
-    structureFormat: "smiles", structure: "", superatoms: [], rGroups: [], style: stylePresetToObjectStyle(preset), atoms, bonds
+    structureFormat: "smiles", structure: "", superatoms: [], rGroups: [],
+    style: { ...stylePresetToObjectStyle(preset), ...style }, atoms, bonds
   };
 }
+
+const attribute = (attributes: string, name: string) => attributes.match(new RegExp(`(?:^|\\s)${name}="([^"]*)"`))?.[1];
+
+/** A junction as exported: a `path` of convex pieces ("M x y L x y ... Z" each), or a `circle`. */
+interface ExportedJunction { atomId: string; pieces?: Point[][]; circle?: { x: number; y: number; r: number } }
 
 function exported(object: MoleculeObject) {
   const document = applyPatch(createEmptyDocument({ now: timestamp }), { op: "addObject", pageId: "page_001", object }, { now: timestamp });
   const svg = exportDocumentToSvg(document).contents;
-  const junctions = [...svg.matchAll(/<polygon\b([^>]*\bdata-atom-id="([^"]*)"[^>]*)\/?>/g)].map(([, attributes, atomId]) => ({
-    atomId: atomId!,
-    points: attributes!.match(/\bpoints="([^"]*)"/)![1]!.trim().split(/\s+/).map((pair) => {
-      const [x, y] = pair.split(",").map(Number);
-      return { x: x!, y: y! };
-    })
-  }));
-  return { svg, labels: exportedLabels(svg), lines: exportedLines(svg), junctions };
+  const junctions: ExportedJunction[] = [...svg.matchAll(/<(path|circle|polygon)\b([^>]*)\/?>/g)].flatMap(([, tag, attributes]) => {
+    const atomId = attribute(attributes!, "data-atom-id");
+    if (!atomId || attribute(attributes!, "data-bond-id") !== undefined) return [];
+    if (tag === "circle") {
+      return [{ atomId, circle: { x: Number(attribute(attributes!, "cx")), y: Number(attribute(attributes!, "cy")), r: Number(attribute(attributes!, "r")) } }];
+    }
+    if (tag !== "path") return [{ atomId }];
+    const pieces = attribute(attributes!, "d")!.split("M").filter((part) => part.trim()).map((part) => {
+      const numbers = part.replace(/[LZ]/g, " ").trim().split(/\s+/).map(Number);
+      return Array.from({ length: numbers.length / 2 }, (_, index) => ({ x: numbers[2 * index]!, y: numbers[2 * index + 1]! }));
+    });
+    return [{ atomId, pieces }];
+  });
+  const dashes = [...svg.matchAll(/<line\b([^>]*\bdata-bond-id="[^"]*"[^>]*)\/?>/g)].flatMap(([, attributes]) => {
+    const pattern = attribute(attributes!, "stroke-dasharray");
+    if (!pattern || pattern === "none") return [];
+    const [dash, gap] = pattern.split(/[\s,]+/).map(Number);
+    const line = {
+      bondId: attribute(attributes!, "data-bond-id")!,
+      x1: Number(attribute(attributes!, "x1")), y1: Number(attribute(attributes!, "y1")),
+      x2: Number(attribute(attributes!, "x2")), y2: Number(attribute(attributes!, "y2")),
+      width: Number(attribute(attributes!, "stroke-width"))
+    };
+    return [{ line, dash: dash!, gap: gap!, offset: Number(attribute(attributes!, "stroke-dashoffset") ?? 0) }];
+  });
+  return { svg, labels: exportedLabels(svg), lines: exportedLines(svg), junctions, dashes };
 }
 
 /** A benzene ring around `centre`, atom `c0` at `startDegrees`, Kekulé bonds. */
@@ -83,24 +116,30 @@ function nitrobenzene(preset: ChemDraftStylePreset, degrees: number): MoleculeOb
   ], [...benzene.bonds, bond("cn", "c0", "n"), bond("no1", "n", "o1", "double"), bond("no2", "n", "o2")]);
 }
 
-/** Methanesulfonate, CS(=O)(=O)[O-], drawn flat with S's bonds at right angles, turned by `degrees`. */
-function sulfonate(preset: ChemDraftStylePreset, degrees: number): MoleculeObject {
+/** Methanesulfonate, CS(=O)(=O)[O-], drawn flat with S's bonds at right angles, turned by `degrees`; with `silver`,
+ * an Ag+ bound to its O- by a dative (dashed) bond, straight on from the S-O-. */
+function sulfonate(preset: ChemDraftStylePreset, degrees: number, silver = false): MoleculeObject {
   const L = preset.drawing.bondLengthPx;
   const s = { x: 200, y: 200 };
+  const ox = at(s, degrees, L);
   return moleculeOf(preset, [
     atom("s", "S", s), atom("me", "C", at(s, degrees + 180, L)),
-    atom("o1", "O", at(s, degrees + 90, L)), atom("o2", "O", at(s, degrees + 270, L)), atom("ox", "O", at(s, degrees, L), -1)
-  ], [bond("sme", "s", "me"), bond("so1", "s", "o1", "double"), bond("so2", "s", "o2", "double"), bond("sox", "s", "ox")]);
+    atom("o1", "O", at(s, degrees + 90, L)), atom("o2", "O", at(s, degrees + 270, L)), atom("ox", "O", ox, -1),
+    ...(silver ? [atom("ag", "Ag", at(ox, degrees, L), 1, { hydrogenCount: 0 })] : [])
+  ], [
+    bond("sme", "s", "me"), bond("so1", "s", "o1", "double"), bond("so2", "s", "o2", "double"), bond("sox", "s", "ox"),
+    ...(silver ? [dative("agox", "ox", "ag")] : [])
+  ]);
 }
 
 /** Methyl azide, CN=[N+]=[N-]: the azide straight, the methyl at 120 degrees, turned by `degrees`. */
-function azide(preset: ChemDraftStylePreset, degrees: number): MoleculeObject {
+function azide(preset: ChemDraftStylePreset, degrees: number, extra: MoleculeAtom[] = []): MoleculeObject {
   const L = preset.drawing.bondLengthPx;
   const c = { x: 200, y: 200 };
   const n1 = at(c, degrees + 30, L);
   const n2 = at(n1, degrees - 30, L);
   return moleculeOf(preset, [
-    atom("c", "C", c), atom("n1", "N", n1), atom("n2", "N", n2, 1), atom("n3", "N", at(n2, degrees - 30, L), -1)
+    atom("c", "C", c), atom("n1", "N", n1), atom("n2", "N", n2, 1), atom("n3", "N", at(n2, degrees - 30, L), -1), ...extra
   ], [bond("cn", "c", "n1"), bond("nn1", "n1", "n2", "double"), bond("nn2", "n2", "n3", "double")]);
 }
 
@@ -121,16 +160,34 @@ function calciumCarbon(preset: ChemDraftStylePreset, degrees: number): MoleculeO
 }
 
 const lengthOf = (line: ExportedLine) => Math.hypot(line.x2 - line.x1, line.y2 - line.y1);
+const glyphs = (label: ExportedLabel) => label.runs.flatMap((run) => run.clip);
 /** The least gap between a drawn line and any glyph of a label (its letters and its sign), in document units. */
-const labelGap = (line: ExportedLine, label: ExportedLabel) =>
-  Math.min(...label.runs.flatMap((run) => run.clip.map((ink) => lineInkGap(line, ink))));
+const labelGap = (line: ExportedLine, label: ExportedLabel) => Math.min(...glyphs(label).map((ink) => lineInkGap(line, ink)));
+/** The gap between two glyphs' ink boxes (0 where they meet or overlap). */
+const inkGap = (a: PageGlyphInk, b: PageGlyphInk) =>
+  Math.hypot(Math.max(0, a.left - b.right, b.left - a.right), Math.max(0, a.top - b.bottom, b.top - a.bottom));
+
+/** The whole dashes a dashed line draws, and whether a cut one follows them (SVG restarts the pattern per element). */
+function dashCount({ line, dash, gap, offset }: { line: ExportedLine; dash: number; gap: number; offset: number }) {
+  const length = lengthOf(line);
+  let whole = 0;
+  let cut = false;
+  for (let start = -offset; start < length - 1e-6; start += dash + gap) {
+    const from = Math.max(0, start);
+    const to = start + dash;
+    if (to <= 1e-6) continue;
+    if (from <= start + 1e-9 && to <= length + 1e-3) whole++;
+    else cut = true;
+  }
+  return { whole, cut, length };
+}
 
 /**
  * Every bond with a labelled end, measured: each of its lines' drawn lengths, the floor, and each line's gap to each
  * labelled end's glyphs. Labels are matched to atoms by their position (a bare label is centred on its atom).
  */
 function measureLabelBonds(object: MoleculeObject) {
-  const { labels, lines } = exported(object);
+  const { labels, lines, dashes } = exported(object);
   const atomById = new Map(object.atoms.map((candidate) => [candidate.id, candidate]));
   const labelAt = (atomId: string) => {
     const point = atomById.get(atomId)!;
@@ -148,6 +205,7 @@ function measureLabelBonds(object: MoleculeObject) {
     const drawn = lines.filter((line) => line.bondId === candidate.id);
     return [{
       bond: candidate, bondLength, floor: atomLabelBondMinimumDrawnLength(bondLength), drawn,
+      dashes: dashes.filter((entry) => entry.line.bondId === candidate.id).map((entry) => ({ ...dashCount(entry), dash: entry.dash, gap: entry.gap })),
       lines: drawn.map((line) => ({
         length: lengthOf(line),
         gaps: ends.map(({ atomId, label }) => ({ atomId, label: label.label, gap: labelGap(line, label) }))
@@ -156,82 +214,112 @@ function measureLabelBonds(object: MoleculeObject) {
   });
 }
 
-/** Asserts the floor and the least gap on every bond with a labelled end, and returns the measurements. */
+/**
+ * Asserts, on every bond with a labelled end: each line keeps the floor, or, where the labels' ink leaves less (each
+ * labelled end's nearest line at the least gap, half a line width), is no longer than it; every gap at least half a
+ * line width; every dashed line at least three whole dashes and no cut one. Returns the measurements.
+ */
 function expectFloorAndGaps(name: string, object: MoleculeObject) {
-  const lineWidth = object.style.bondStrokeWidthPx as number;
   const measured = measureLabelBonds(object);
   expect(measured.length, name).toBeGreaterThan(0);
-  for (const { bond: { id, order }, floor, drawn, lines } of measured) {
+  for (const { bond: { id, order, display }, floor, drawn, lines, dashes } of measured) {
+    // A wedge or hashed wedge is a polygon or hashes, measured on its own.
+    if (display?.bondStyle === "wedge" || display?.bondStyle === "hashed") continue;
     expect(drawn.length, `${name} ${id}`).toBe(order === "double" ? 2 : order === "triple" ? 3 : 1);
+    const least = (atomId: string) => Math.min(...lines.flatMap((line) => line.gaps.filter((gap) => gap.atomId === atomId).map((gap) => gap.gap)));
+    const halfWidth = Math.max(...drawn.map((line) => line.width)) / 2;
+    const crowded = lines[0]!.gaps.length > 0 && lines[0]!.gaps.every(({ atomId }) => least(atomId) <= halfWidth + 0.01);
     for (const line of lines) {
-      expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - 2e-3);
+      if (crowded) expect(line.length, `${name} ${id}: crowded, so short of its floor`).toBeLessThanOrEqual(floor + slack);
+      else expect(line.length, `${name} ${id}: drawn length`).toBeGreaterThanOrEqual(floor - slack);
       for (const { atomId, gap } of line.gaps) {
-        expect(gap, `${name} ${id} at ${atomId}: gap to the label's ink`).toBeGreaterThanOrEqual(0.5 * lineWidth - 2e-3);
+        expect(gap, `${name} ${id} at ${atomId}: gap to the label's ink`).toBeGreaterThanOrEqual(halfWidth - slack);
+      }
+    }
+    if (display?.bondStyle === "dashed") {
+      expect(dashes, `${name} ${id}: dashed lines`).toHaveLength(drawn.length);
+      for (const { whole, cut } of dashes) {
+        expect(whole, `${name} ${id}: whole dashes`).toBeGreaterThanOrEqual(DASHED_BOND_MINIMUM_DASHES);
+        expect(cut, `${name} ${id}: a cut dash`).toBe(false);
       }
     }
   }
   if (report) {
-    for (const { bond: { id }, bondLength, floor, lines } of measured) {
+    for (const { bond: { id }, bondLength, floor, lines, dashes } of measured) {
       console.log(`${name} ${id}: bond ${(bondLength / pt).toFixed(2)} pt, floor ${(floor / pt).toFixed(2)} pt; ` + lines.map((line) =>
-        `line ${(line.length / pt).toFixed(2)} pt [${line.gaps.map(({ label, gap }) => `${label} gap ${(gap / pt).toFixed(2)} pt`).join(", ")}]`).join("; "));
+        `line ${(line.length / pt).toFixed(2)} pt [${line.gaps.map(({ label, gap }) => `${label} gap ${(gap / pt).toFixed(2)} pt`).join(", ")}]`).join("; ") +
+        (dashes.length ? `; ${dashes.map(({ whole, dash, gap }) => `${whole} whole dashes of ${(dash / pt).toFixed(3)} pt, gaps ${(gap / pt).toFixed(3)} pt`).join(", ")}` : ""));
     }
   }
   return measured;
 }
 
 /**
- * Asserts a charged label's sign lies outside the corridor of every bond from its atom to another label (nitrobenzene's
- * N-O bonds): the bond's whole path from atom to atom, as wide as its lines are drawn across it. A sign may still stay
- * raised over its own bond to a plain carbon leaving up and to the right (#655 b r14), which keeps its floor.
+ * Asserts a charged label's sign lies outside the corridor of every bond at its atom (the bond's whole path from atom
+ * to atom, as wide as its lines are drawn across it, a plain line's half width at the least), to a label or to an
+ * unlabelled carbon alike, and that its ink does not meet any other label's. Returns the sign's least gap to another
+ * label's ink.
  */
-function expectSignOffBonds(name: string, object: MoleculeObject, atomId: string) {
+function expectSignOffBonds(name: string, object: MoleculeObject, atomId: string): number {
   const { labels, lines } = exported(object);
   const centre = object.atoms.find((candidate) => candidate.id === atomId)!;
   const label = labels.find((candidate) => Math.hypot(candidate.x - centre.x, candidate.y - centre.y) < 0.5)!;
   const sign = label.runs.flatMap((run) => run.clip.filter((ink) => /[+\-]/.test(ink.character)));
   expect(sign.length, `${name}: ${label.label}'s sign`).toBeGreaterThan(0);
-  let checked = 0;
-  for (const candidate of object.bonds.filter((item) => item.fromAtomId === atomId || item.toAtomId === atomId)) {
+  const own = object.bonds.filter((item) => item.fromAtomId === atomId || item.toAtomId === atomId);
+  expect(own.length, name).toBeGreaterThan(0);
+  for (const candidate of own) {
     const other = object.atoms.find((item) => item.id === (candidate.fromAtomId === atomId ? candidate.toAtomId : candidate.fromAtomId))!;
-    if (!labels.some((item) => Math.hypot(item.x - other.x, item.y - other.y) < 0.5)) continue;
-    checked++;
     const length = Math.hypot(other.x - centre.x, other.y - centre.y);
     const drawn = lines.filter((line) => line.bondId === candidate.id);
     const offsets = drawn.map((line) => ((line.x1 - centre.x) * -(other.y - centre.y) + (line.y1 - centre.y) * (other.x - centre.x)) / length);
-    const half = Math.max(...offsets.map(Math.abs)) + Math.max(...drawn.map((line) => line.width)) / 2;
+    const half = Math.max(0, ...offsets.map(Math.abs)) + Math.max(object.style.bondStrokeWidthPx as number, ...drawn.map((line) => line.width)) / 2;
     const corridor: ExportedLine = { bondId: candidate.id, x1: centre.x, y1: centre.y, x2: other.x, y2: other.y, width: 2 * half };
     for (const ink of sign) {
       expect(lineInkGap(corridor, ink), `${name}: ${label.label}'s sign to ${candidate.id}'s corridor`).toBeGreaterThan(0);
     }
   }
-  expect(checked, `${name}: bonds from ${label.label} to another label`).toBeGreaterThan(0);
+  let nearest = Number.POSITIVE_INFINITY;
+  for (const other of labels) {
+    if (other === label) continue;
+    for (const ink of sign) for (const glyph of glyphs(other)) nearest = Math.min(nearest, inkGap(ink, glyph));
+  }
+  expect(nearest, `${name}: ${label.label}'s sign to another label's ink`).toBeGreaterThan(0);
+  return nearest;
 }
 
-describe("(1) every line of a bond at a label keeps 3 pt or 30% of the bond, in the exported SVG", () => {
+describe("(1, 2) every line of a bond at a label keeps 3 pt or 40% of the bond, and a dashed one three whole dashes, in the exported SVG", () => {
   it("states the floor", () => {
-    expect(atomLabelBondMinimumDrawnLength(ChemDraftSyntheticStylePreset.drawing.bondLengthPx)).toBeCloseTo(0.3 * 22, 9);
-    expect(atomLabelBondMinimumDrawnLength(Acs1996StylePreset.drawing.bondLengthPx) / pt).toBeCloseTo(0.3 * 14.4, 9);
-    expect(atomLabelBondMinimumDrawnLength(10 * pt) / pt).toBeCloseTo(3, 9);
+    expect(atomLabelBondMinimumDrawnLength(ChemDraftSyntheticStylePreset.drawing.bondLengthPx)).toBeCloseTo(0.4 * 22, 9);
+    expect(atomLabelBondMinimumDrawnLength(Acs1996StylePreset.drawing.bondLengthPx) / pt).toBeCloseTo(0.4 * 14.4, 9);
+    expect(atomLabelBondMinimumDrawnLength(7.5 * pt) / pt).toBeCloseTo(3, 9);
+    expect(atomLabelBondMinimumDrawnLength(6 * pt) / pt).toBeCloseTo(3, 9);
+    expect(DASHED_BOND_MINIMUM_DASHES).toBe(3);
   });
 
   describe.each(presets)("at the %s preset", (presetName, preset) => {
     it.each([0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330])(
-      "nitrobenzene, the nitro group at %d degrees: both N=O lines and the N-O- at least the floor, the + off both N-O bonds",
+      "nitrobenzene, the nitro group at %d degrees: both N=O lines and the N-O- at least the floor where the ink leaves room",
       (degrees) => {
         const name = `${presetName} nitrobenzene ${degrees}`;
-        const object = nitrobenzene(preset, degrees);
-        const measured = expectFloorAndGaps(name, object);
+        const measured = expectFloorAndGaps(name, nitrobenzene(preset, degrees));
         expect(measured.find((entry) => entry.bond.id === "no1")!.drawn).toHaveLength(2);
-        expectSignOffBonds(name, object, "n");
       }
     );
 
     it.each([0, 30, 45, 90])("methanesulfonate turned %d degrees: every S=O line and the S-O- at least the floor", (degrees) => {
-      const name = `${presetName} sulfonate ${degrees}`;
-      const object = sulfonate(preset, degrees);
-      expectFloorAndGaps(name, object);
-      expectSignOffBonds(name, object, "ox");
+      expectFloorAndGaps(`${presetName} sulfonate ${degrees}`, sulfonate(preset, degrees));
     });
+
+    it.each([0, 30, 45, 90, 135, 180, 270])(
+      "methanesulfonate with an Ag+ on its O- by a dative bond, turned %d degrees: the dashed bond three whole dashes or more",
+      (degrees) => {
+        const measured = expectFloorAndGaps(`${presetName} silver sulfonate ${degrees}`, sulfonate(preset, degrees, true));
+        const silver = measured.find((entry) => entry.bond.id === "agox")!;
+        expect(silver.dashes).toHaveLength(1);
+        expect(silver.dashes[0]!.whole).toBeGreaterThanOrEqual(3);
+      }
+    );
 
     it.each([0, 30, 60, 90])("methyl azide turned %d degrees: both N=N bonds at least the floor, the signs off their bonds", (degrees) => {
       const name = `${presetName} azide ${degrees}`;
@@ -252,6 +340,104 @@ describe("(1) every line of a bond at a label keeps 3 pt or 30% of the bond, in 
       const object = calciumCarbon(preset, degrees);
       expect(exported(object).labels.map((label) => label.label)).toEqual(["Ca2+"]);
       expectFloorAndGaps(`${presetName} Ca2+-C ${degrees}`, object);
+      expectSignOffBonds(`${presetName} Ca2+-C ${degrees}`, object, "ca");
+    });
+
+    it("a dashed bond, a wedge and a triple bond at a label, and a bond between two wide labels, keep the floor", () => {
+      const L = preset.drawing.bondLengthPx;
+      const c = { x: 200, y: 200 };
+      // A dative C...N (dashed) and a C-O wedge from one carbon; a nitrile C#N; hydrazine H2N-NH2, level.
+      const stereo = moleculeOf(preset, [
+        atom("c", "C", c), atom("n", "N", at(c, 30, L), 0, { hydrogenCount: 0 }), atom("o", "O", at(c, 150, L)), atom("me", "C", at(c, 270, L))
+      ], [dative("cn", "c", "n"), bond("co", "c", "o", "single", { display: { bondStyle: "wedge" } }), bond("cme", "c", "me")]);
+      expectFloorAndGaps(`${presetName} dashed C...N`, stereo);
+      const { svg } = exported(stereo);
+      const wedge = svg.match(/<polygon\b[^>]*\bdata-bond-id="co"[^>]*>/)![0];
+      const points = attribute(wedge, "points")!.trim().split(/\s+/).map((pair) => pair.split(",").map(Number) as [number, number]);
+      const o = at(c, 150, L);
+      const axis = { x: (o.x - c.x) / L, y: (o.y - c.y) / L };
+      const along = points.map(([x, y]) => (x - c.x) * axis.x + (y - c.y) * axis.y);
+      const wedgeDrawn = Math.max(...along) - Math.min(...along);
+      expect(wedgeDrawn, `${presetName} wedge to O: drawn length`).toBeGreaterThanOrEqual(atomLabelBondMinimumDrawnLength(L) - slack);
+      const nitrile = moleculeOf(preset, [atom("c1", "C", c), atom("c2", "C", at(c, 0, L)), atom("n", "N", at(c, 0, 2 * L))],
+        [bond("b1", "c1", "c2"), bond("b2", "c2", "n", "triple")]);
+      expectFloorAndGaps(`${presetName} nitrile`, nitrile);
+      const hydrazine = moleculeOf(preset, [atom("n1", "N", c), atom("n2", "N", at(c, 0, L))], [bond("nn", "n1", "n2")]);
+      expect(exported(hydrazine).labels.map((label) => label.label).sort()).toEqual(["H2N", "NH2"]);
+      expectFloorAndGaps(`${presetName} H2N-NH2`, hydrazine);
+      if (report) console.log(`${presetName} wedge to O: drawn ${(wedgeDrawn / pt).toFixed(2)} pt, floor ${(atomLabelBondMinimumDrawnLength(L) / pt).toFixed(2)} pt`);
+    });
+
+    it("fits a dashed bond's pattern to its line: whole dashes and gaps in the style's ratio, at any length", () => {
+      const L = preset.drawing.bondLengthPx;
+      const w = preset.drawing.bondStrokeWidthPx;
+      const ratio = Math.max(3, 2.2 * w) / Math.max(3, 1.8 * w);
+      for (const length of [0.3 * L, 0.5 * L, L, 1.7 * L, 3 * L]) {
+        const object = moleculeOf(preset, [atom("a", "C", { x: 100, y: 200 }), atom("b", "C", { x: 100 + length, y: 200 })], [dative("d", "a", "b")]);
+        const [entry] = exported(object).dashes;
+        const { whole, cut } = dashCount(entry!);
+        expect(whole, `${presetName} ${length.toFixed(1)}`).toBeGreaterThanOrEqual(3);
+        expect(cut, `${presetName} ${length.toFixed(1)}`).toBe(false);
+        expect(entry!.dash / entry!.gap).toBeCloseTo(ratio, 1);
+        // Shrunk, never stretched: at most the style's pattern; and the dashes fill the line to within a gap.
+        expect(entry!.dash).toBeLessThanOrEqual(Math.max(3, 2.2 * w) + 1e-9);
+        expect(whole * entry!.dash + (whole - 1) * entry!.gap).toBeGreaterThan(lengthOf(entry!.line) - entry!.gap);
+      }
+    });
+  });
+});
+
+describe("(3) a charge sign lies off every bond at its atom and clear of other labels, in the exported SVG", () => {
+  describe.each(presets)("at the %s preset", (presetName, preset) => {
+    const turns = Array.from({ length: 24 }, (_, step) => step * 15);
+    it.each(turns)("nitrobenzene, the nitro group at %d degrees: the N's + off the C-N and both N-O corridors", (degrees) => {
+      const name = `${presetName} nitrobenzene ${degrees}`;
+      const object = nitrobenzene(preset, degrees);
+      const nitrogen = expectSignOffBonds(name, object, "n");
+      const oxide = expectSignOffBonds(name, object, "o2");
+      if (report) console.log(`${name}: N+ sign ${(nitrogen / pt).toFixed(2)} pt and O- sign ${(oxide / pt).toFixed(2)} pt from another label's ink`);
+    });
+
+    /** An N+ with double bonds level either side and single bonds at 30 degrees above and below each: none of its
+     * sign's four places beside the letters clears them, so the sign goes over or under the letters (r17); with a Cl
+     * label `above` and `below` it (in em of the label font) where given. */
+    function crowdedNitrogen(above?: number, below?: number): MoleculeObject {
+      const L = preset.drawing.bondLengthPx;
+      const em = preset.drawing.atomLabelFontSizePx;
+      const n = { x: 200, y: 200 };
+      const directions = [0, 180, 30, 150, 210, 330];
+      return moleculeOf(preset, [
+        atom("n", "N", n, 1, { hydrogenCount: 0 }),
+        ...directions.map((degrees, index) => atom(`c${index}`, "C", at(n, degrees, L))),
+        ...(above === undefined ? [] : [atom("cl1", "Cl", { x: n.x, y: n.y - above * em }, 0, { hydrogenCount: 0 })]),
+        ...(below === undefined ? [] : [atom("cl2", "Cl", { x: n.x, y: n.y + below * em }, 0, { hydrogenCount: 0 })])
+      ], directions.map((_, index) => bond(`b${index}`, "n", `c${index}`, index < 2 ? "double" : "single")));
+    }
+    /** The N+'s sign ink and its least gap to another label's ink. */
+    function signOf(object: MoleculeObject) {
+      const { labels } = exported(object);
+      const label = labels.find((candidate) => Math.hypot(candidate.x - 200, candidate.y - 200) < 0.5)!;
+      const sign = label.runs.flatMap((run) => run.clip.filter((ink) => ink.character === "+"));
+      let nearest = Number.POSITIVE_INFINITY;
+      for (const other of labels) if (other !== label) for (const ink of sign) for (const glyph of glyphs(other)) nearest = Math.min(nearest, inkGap(ink, glyph));
+      return { sign: sign[0]!, nearest };
+    }
+
+    it("the over/under fallback: over the letters, under them where a label is above, and never on another label", () => {
+      // Nothing near: over the N, off every bond.
+      expectSignOffBonds(`${presetName} crowded N+`, crowdedNitrogen(), "n");
+      expect(signOf(crowdedNitrogen()).sign.bottom).toBeLessThan(200);
+      // A Cl just above: under the N, off every bond and clear of the Cl.
+      const underneath = crowdedNitrogen(1.2);
+      expectSignOffBonds(`${presetName} crowded N+, Cl above`, underneath, "n");
+      expect(signOf(underneath).sign.top).toBeGreaterThan(200);
+      // A Cl above and below: over or under if it clears a label, else the least-bad place, never on a Cl (r17 kept the
+      // first place over the letters clear of the bonds, on the Cl above).
+      for (const reach of [1, 1.2, 1.5, 2]) {
+        const { sign, nearest } = signOf(crowdedNitrogen(reach, reach));
+        expect(nearest, `${presetName} Cl at ${reach} em: the + to a Cl`).toBeGreaterThan(0);
+        if (report) console.log(`${presetName} crowded N+, Cl above and below at ${reach} em: the + at ${((sign.top + sign.bottom) / 2 - 200).toFixed(2)} from the N's centre, ${(nearest / pt).toFixed(2)} pt from a Cl`);
+      }
     });
   });
 });
@@ -289,42 +475,46 @@ function lineRectangle(line: ExportedLine): Point[] {
 }
 
 /**
- * The clean outline two lines meeting at `centre` make: both lines' rectangles, and across the outer side of the bend
- * the region out to where their outer edges meet (the miter), or, where they meet at under 30 degrees, the bevel
- * between their outer corners. Returned as convex pieces, and the miter point where there is one.
+ * The clean outline the lines meeting at `centre` make, as convex pieces: every line's rectangle, and across each gap
+ * between neighbouring lines wider than a half turn the region out to where their outer edges meet (the miter), or,
+ * where they meet at under 30 degrees, the bevel between their outer corners. Also each such gap's miter point and
+ * outer corners, and the lines' corners at the atom (the seams a join covers).
  */
-function cleanJoinOutline(centre: Point, first: ExportedLine, second: ExportedLine) {
-  const outward = (line: ExportedLine) => {
+function cleanJoinOutline(centre: Point, meeting: readonly ExportedLine[]) {
+  const arms = meeting.map((line) => {
     const startHere = Math.hypot(line.x1 - centre.x, line.y1 - centre.y) < Math.hypot(line.x2 - centre.x, line.y2 - centre.y);
     const far = startHere ? { x: line.x2, y: line.y2 } : { x: line.x1, y: line.y1 };
     const length = Math.hypot(far.x - centre.x, far.y - centre.y);
-    return { x: (far.x - centre.x) / length, y: (far.y - centre.y) / length, half: line.width / 2 };
-  };
-  const a = outward(first);
-  const b = outward(second);
-  // The outer side is away from the bisector of the two lines' directions.
-  const bisector = { x: a.x + b.x, y: a.y + b.y };
-  const outerNormal = (u: { x: number; y: number }) => {
-    const normal = { x: -u.y, y: u.x };
-    return normal.x * bisector.x + normal.y * bisector.y > 0 ? { x: -normal.x, y: -normal.y } : normal;
-  };
-  const na = outerNormal(a);
-  const nb = outerNormal(b);
-  const cornerA = { x: centre.x + na.x * a.half, y: centre.y + na.y * a.half };
-  const cornerB = { x: centre.x + nb.x * b.half, y: centre.y + nb.y * b.half };
-  const angle = Math.acos(Math.max(-1, Math.min(1, a.x * b.x + a.y * b.y)));
-  const pieces: Point[][] = [lineRectangle(first), lineRectangle(second)];
-  let miter: Point | undefined;
-  if (angle >= (30 * Math.PI) / 180 && angle < Math.PI - 1e-6) {
-    // Where the outer edges meet: cornerA + s * a == cornerB + t * b.
-    const denominator = a.x * b.y - a.y * b.x;
-    const s = ((cornerB.x - cornerA.x) * b.y - (cornerB.y - cornerA.y) * b.x) / denominator;
-    miter = { x: cornerA.x + s * a.x, y: cornerA.y + s * a.y };
-    pieces.push([centre, cornerA, miter, cornerB]);
-  } else {
-    pieces.push([centre, cornerA, cornerB]);
-  }
-  return { pieces, miter, angle };
+    const unit = { x: (far.x - centre.x) / length, y: (far.y - centre.y) / length };
+    return { line, unit, half: line.width / 2, angle: Math.atan2(unit.y, unit.x) };
+  }).sort((a, b) => a.angle - b.angle);
+  const pieces: Point[][] = meeting.map(lineRectangle);
+  const miters: Point[] = [];
+  const bevels: { first: Point; second: Point }[] = [];
+  const seams = arms.flatMap(({ line, unit, half }) =>
+    [-1, 1].map((side) => ({ line, point: { x: centre.x - unit.y * half * side, y: centre.y + unit.x * half * side } })));
+  arms.forEach((first, index) => {
+    const second = arms[(index + 1) % arms.length]!;
+    let gap = second.angle - first.angle;
+    if (gap <= 0) gap += 2 * Math.PI;
+    if (gap <= Math.PI + 1e-9) return;
+    const cornerA = { x: centre.x - first.unit.y * first.half, y: centre.y + first.unit.x * first.half };
+    const cornerB = { x: centre.x + second.unit.y * second.half, y: centre.y - second.unit.x * second.half };
+    if (2 * Math.PI - gap >= (30 * Math.PI) / 180 - 1e-9) {
+      const denominator = first.unit.x * second.unit.y - first.unit.y * second.unit.x;
+      const s = ((cornerB.x - cornerA.x) * second.unit.y - (cornerB.y - cornerA.y) * second.unit.x) / denominator;
+      const miter = { x: cornerA.x + s * first.unit.x, y: cornerA.y + s * first.unit.y };
+      const t = (miter.x - cornerB.x) * second.unit.x + (miter.y - cornerB.y) * second.unit.y;
+      miters.push(miter);
+      // At unequal widths the edges may meet ahead of one line's end, on that line's own edge: the region out to them
+      // is then the triangle to that point and the other line's corner (the rest is the first line's ink).
+      pieces.push(s <= 1e-9 && t <= 1e-9 ? [centre, cornerA, miter, cornerB] : t > 1e-9 ? [centre, cornerA, miter] : [centre, miter, cornerB]);
+    } else {
+      bevels.push({ first: cornerA, second: cornerB });
+      pieces.push([centre, cornerA, cornerB]);
+    }
+  });
+  return { pieces, miters, bevels, seams };
 }
 
 /** Points over a convex polygon: its corners, along its edges every 0.01 units, and a grid across it. */
@@ -345,6 +535,42 @@ function samplePolygon(polygon: readonly Point[]): Point[] {
   return points;
 }
 
+/** Inside the union of a junction's pieces (each convex). */
+const inJoin = (point: Point, pieces: readonly (readonly Point[])[], tolerance = 1e-3) =>
+  pieces.some((piece) => convexDistance(point, piece) <= tolerance);
+
+/**
+ * Asserts a junction path at `centre`: no ink more than `limit` units outside the lines' clean outline, every miter
+ * filled, every bevel left unmitered, and the atom covered, and every line's corners at it (the seams) covered by the
+ * join or inside another line's ink, where no seam can show.
+ */
+function expectCleanJoin(name: string, centre: Point, pieces: readonly (readonly Point[])[], meeting: readonly ExportedLine[], limit = 0.05) {
+  const outline = cleanJoinOutline(centre, meeting);
+  let worst = 0;
+  for (const piece of pieces) {
+    for (const point of samplePolygon(piece)) {
+      worst = Math.max(worst, Math.min(...outline.pieces.map((part) => convexDistance(point, part))));
+    }
+  }
+  expect(worst, `${name}: ink outside the clean outline`).toBeLessThanOrEqual(limit);
+  for (const miter of outline.miters) expect(inJoin(miter, pieces), `${name}: miter filled`).toBe(true);
+  for (const { first, second } of outline.bevels) {
+    expect(inJoin(first, pieces) && inJoin(second, pieces), `${name}: bevel corners`).toBe(true);
+    // Nothing past the bevel's chord on the outer side.
+    const chord = { x: second.x - first.x, y: second.y - first.y };
+    const outward = { x: chord.y, y: -chord.x };
+    const toCentre = (centre.x - first.x) * outward.x + (centre.y - first.y) * outward.y;
+    const beyond = Math.max(...pieces.flat().map((point) => ((point.x - first.x) * outward.x + (point.y - first.y) * outward.y) * -Math.sign(toCentre)));
+    expect(beyond / Math.hypot(chord.x, chord.y), `${name}: past the bevel`).toBeLessThanOrEqual(1e-3);
+  }
+  expect(inJoin(centre, pieces), `${name}: the atom`).toBe(true);
+  for (const { line, point } of outline.seams) {
+    const inOtherLine = meeting.some((other) => other !== line && convexDistance(point, lineRectangle(other)) === 0);
+    expect(inJoin(point, pieces) || inOtherLine, `${name}: a line's corner at the atom`).toBe(true);
+  }
+  return worst;
+}
+
 /** A zigzag chain of `count` carbons at 120 degrees. */
 function zigzag(preset: ChemDraftStylePreset, count: number): MoleculeObject {
   const L = preset.drawing.bondLengthPx;
@@ -357,41 +583,134 @@ function zigzag(preset: ChemDraftStylePreset, count: number): MoleculeObject {
   return moleculeOf(preset, atoms, atoms.slice(1).map((_, index) => bond(`zb${index}`, `z${index}`, `z${index + 1}`)));
 }
 
-describe("(2) ring corners and chain bends join cleanly, in the exported SVG", () => {
+/** Bonds from a carbon at (200, 200) to carbons at each of `directions` (degrees), each with `extra`. */
+function star(preset: ChemDraftStylePreset, directions: readonly number[], style: Record<string, unknown> = {},
+  extra: (index: number) => Partial<MoleculeBond> = () => ({})): MoleculeObject {
+  const c = { x: 200, y: 200 };
+  return moleculeOf(preset, [atom("c", "C", c), ...directions.map((degrees, index) => atom(`a${index}`, "C", at(c, degrees, preset.drawing.bondLengthPx)))],
+    directions.map((_, index) => bond(`b${index}`, "c", `a${index}`, "single", extra(index))), style);
+}
+
+const meetingAt = (lines: readonly ExportedLine[], centre: Point) =>
+  lines.filter((line) => Math.min(Math.hypot(line.x1 - centre.x, line.y1 - centre.y), Math.hypot(line.x2 - centre.x, line.y2 - centre.y)) < 1e-3);
+
+describe("(4) ring corners, chain bends and branch points join cleanly by the line cap, in the exported SVG", () => {
   describe.each(presets)("at the %s preset", (presetName, preset) => {
+    const strokeWidth = preset.drawing.bondStrokeWidthPx;
+
     it.each([
       ["benzene", (style: ChemDraftStylePreset) => {
         const benzene = ring("c", { x: 200, y: 200 }, 30, style.drawing.bondLengthPx);
         return moleculeOf(style, benzene.atoms, benzene.bonds);
       }],
       ["a zigzag chain", (style: ChemDraftStylePreset) => zigzag(style, 7)]
-    ] as const)("%s: no ink more than 0.05 pt outside the lines' outline joined at the miter, and the miter filled", (name, build) => {
+    ] as const)("%s: no ink more than 0.05 units outside the lines' outline joined at the miter, and the miter filled", (name, build) => {
       const object = build(preset);
       const { svg, lines, junctions } = exported(object);
-      // No disc anywhere in the molecule's ink.
       expect(svg).not.toMatch(/<circle\b[^>]*data-atom-id=/);
       const interior = object.atoms.filter((candidate) => object.bonds.filter((item) => item.fromAtomId === candidate.id || item.toAtomId === candidate.id).length === 2);
       expect(junctions.map((junction) => junction.atomId).sort()).toEqual(interior.map((candidate) => candidate.id).sort());
-      const strokeWidth = preset.drawing.bondStrokeWidthPx;
       for (const junction of junctions) {
         const centre = object.atoms.find((candidate) => candidate.id === junction.atomId)!;
-        // The two lines that end at this carbon (a ring double bond's inner line does not).
-        const meeting = lines.filter((line) => Math.min(Math.hypot(line.x1 - centre.x, line.y1 - centre.y), Math.hypot(line.x2 - centre.x, line.y2 - centre.y)) < 1e-3);
+        const meeting = meetingAt(lines, centre);
         expect(meeting, `${presetName} ${name} at ${junction.atomId}`).toHaveLength(2);
         for (const line of meeting) expect(line.width).toBeCloseTo(strokeWidth, 3);
-        const { pieces, miter, angle } = cleanJoinOutline(centre, meeting[0]!, meeting[1]!);
-        expect(angle * 180 / Math.PI).toBeCloseTo(120, 1);
-        let worst = 0;
-        for (const point of samplePolygon(junction.points)) {
-          worst = Math.max(worst, Math.min(...pieces.map((piece) => convexDistance(point, piece))));
-        }
-        expect(worst / pt, `${presetName} ${name} at ${junction.atomId}: ink outside the clean outline`).toBeLessThanOrEqual(0.05);
-        // The notch between the butt ends is filled out to the miter: the join reaches it.
-        expect(convexDistance(miter!, junction.points) / pt, `${presetName} ${name} at ${junction.atomId}: miter`).toBeLessThanOrEqual(0.05);
-        // The disc it replaces stood past the lines' outer edges by 8% of the line width (at least 0.15 units).
-        expect(Math.max(0.15, strokeWidth * 0.08)).toBeGreaterThan(0.05 * pt);
-        if (report) console.log(`${presetName} ${name} ${junction.atomId}: join ${junction.points.length} points, worst outside ${(worst / pt).toFixed(4)} pt, miter ${(Math.hypot(miter!.x - centre.x, miter!.y - centre.y) / pt).toFixed(3)} pt from the atom`);
+        expect(junction.pieces, `${presetName} ${name} at ${junction.atomId}`).toBeDefined();
+        const worst = expectCleanJoin(`${presetName} ${name} at ${junction.atomId}`, centre, junction.pieces!, meeting);
+        const { miters } = cleanJoinOutline(centre, meeting);
+        expect(miters).toHaveLength(1);
+        // The disc r16 drew here, half the line width plus 8% (at least 0.15 units), stood that far past the lines'
+        // outer edges: well outside this outline. The join reaches no farther from the atom than its miter, or a
+        // line's own corner half a width along it.
+        const reach = Math.max(...junction.pieces!.flat().map((point) => Math.hypot(point.x - centre.x, point.y - centre.y)));
+        expect(reach).toBeLessThanOrEqual(Math.max(Math.hypot(miters[0]!.x - centre.x, miters[0]!.y - centre.y), Math.SQRT2 * strokeWidth / 2) + 2e-3);
+        expect(strokeWidth / 2 + Math.max(0.15, strokeWidth * 0.08)).toBeGreaterThan(strokeWidth / 2 + 0.05);
+        if (report) console.log(`${presetName} ${name} ${junction.atomId}: ${junction.pieces!.length} pieces, worst outside ${worst.toFixed(4)} units`);
       }
     });
+
+    describe.each([["butt"], ["square"], ["round"]] as const)("%s caps", (cap) => {
+      it.each([60, 90, 108, 120, 20])("two bonds at %d degrees", (angle) => {
+        const object = star(preset, [0, angle], { bondLineCap: cap });
+        const { lines, junctions } = exported(object);
+        const centre = { x: 200, y: 200 };
+        const [junction] = junctions;
+        expect(junction?.atomId).toBe("c");
+        const meeting = meetingAt(lines, centre);
+        expect(meeting).toHaveLength(2);
+        if (cap === "round") {
+          // The round join the caps already make: a disc of exactly half the line width, nothing past the outline.
+          expect(junction!.pieces).toBeUndefined();
+          expect(junction!.circle).toEqual({ x: centre.x, y: centre.y, r: Number((strokeWidth / 2).toFixed(3)) });
+          return;
+        }
+        expect(junction!.pieces, `${cap} at ${angle}`).toBeDefined();
+        expectCleanJoin(`${presetName} ${cap} at ${angle}`, centre, junction!.pieces!, meeting);
+        const { miters, bevels } = cleanJoinOutline(centre, meeting);
+        expect(angle < 30 ? bevels.length : miters.length, `${cap} at ${angle}`).toBe(1);
+      });
+    });
+
+    it.each([
+      ["three bonds at 120 degrees", [90, 210, 330]],
+      ["three bonds, two 60 degrees apart", [0, 60, 120]],
+      ["a T of three bonds", [0, 90, 180]],
+      ["four bonds at 90 degrees", [0, 90, 180, 270]],
+      ["four bonds, a quaternary carbon drawn 120/90/60/90", [30, 150, 240, 300]]
+    ] as const)("a branch point, %s: the join inside the outline, every seam covered", (name, directions) => {
+      const object = star(preset, directions);
+      const { lines, junctions } = exported(object);
+      const centre = { x: 200, y: 200 };
+      const meeting = meetingAt(lines, centre);
+      expect(meeting).toHaveLength(directions.length);
+      expect(junctions[0]?.pieces, name).toBeDefined();
+      expectCleanJoin(`${presetName} ${name}`, centre, junctions[0]!.pieces!, meeting);
+    });
+
+    it.each([[0, 1], [1, 0], [0.2, 0.9]])("unequal widths (Spin 3D depth weights %d and %d) at 60, 120 and 20 degrees: the join inside the joined outline", (first, second) => {
+      for (const angle of [60, 120, 20]) {
+        const weights = [first, second];
+        const object = star(preset, [0, angle], {}, (index) => ({ display: { depthWeight: weights[index]! } }));
+        const { lines, junctions } = exported(object);
+        const centre = { x: 200, y: 200 };
+        const meeting = meetingAt(lines, centre);
+        expect(new Set(meeting.map((line) => line.width)).size, `${angle}`).toBe(2);
+        expect(junctions[0]?.pieces).toBeDefined();
+        expectCleanJoin(`${presetName} depth ${first}/${second} at ${angle}`, centre, junctions[0]!.pieces!, meeting, 0.05);
+      }
+    });
+
+    it("keeps the disc it drew before r17 at a dotted unknown-order bond, a wedge and a wavy bond, and the dotted line's end", () => {
+      const oldRadius = strokeWidth / 2 + Math.max(0.15, strokeWidth * 0.08);
+      for (const [name, extra] of [
+        ["a dotted unknown-order bond", (index: number): Partial<MoleculeBond> => index === 0 ? { order: "unknown" } : {}],
+        ["a wedge", (index: number): Partial<MoleculeBond> => index === 0 ? { display: { bondStyle: "wedge" } } : {}],
+        ["a wavy bond", (index: number): Partial<MoleculeBond> => index === 0 ? { display: { bondStyle: "wavy" } } : {}]
+      ] as const) {
+        const object = star(preset, [0, 120], {}, extra);
+        const { lines, junctions } = exported(object);
+        expect(junctions, name).toHaveLength(1);
+        expect(junctions[0]!.circle, name).toBeDefined();
+        expect(junctions[0]!.circle!.r, name).toBeCloseTo(oldRadius, 3);
+        if (name === "a dotted unknown-order bond") {
+          // Its round dots still start at the atom, as before.
+          const dotted = lines.find((line) => line.bondId === "b0")!;
+          expect(Math.min(Math.hypot(dotted.x1 - 200, dotted.y1 - 200), Math.hypot(dotted.x2 - 200, dotted.y2 - 200))).toBeLessThan(1e-3);
+        }
+      }
+    });
+  });
+});
+
+describe("the report: nitrobenzene, a methanesulfonate with an Ag+ dative bond to its O-, and Ca2+ to a carbon, at both presets", () => {
+  it.each(presets)("at the %s preset", (presetName, preset) => {
+    const rows = [
+      ...expectFloorAndGaps(`${presetName} nitrobenzene 0`, nitrobenzene(preset, 0)),
+      ...expectFloorAndGaps(`${presetName} silver sulfonate 0`, sulfonate(preset, 0, true)),
+      ...expectFloorAndGaps(`${presetName} Ca2+-C 30`, calciumCarbon(preset, 30))
+    ];
+    expect(rows.length).toBeGreaterThanOrEqual(3 + 5 + 1);
+    const silver = rows.find((row) => row.bond.id === "agox")!;
+    expect(silver.dashes[0]!.whole).toBeGreaterThanOrEqual(3);
   });
 });

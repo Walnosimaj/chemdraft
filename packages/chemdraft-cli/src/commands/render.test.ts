@@ -167,7 +167,21 @@ function expectSvgLabelExtentsInsideViewBox(rendered: RenderedSmiles): void {
   }
   // These fixtures deliberately contain text-only atom labels. If a future renderer emits paths
   // for them, the test must gain equivalent path bounds rather than silently stop checking them.
-  expect(rendered.svg).not.toContain("<path");
+  // Since #655 b r18 an unlabelled carbon's join is a path of straight sides ("M x y L x y ... Z"), never a label:
+  // each is checked here, every corner inside the viewBox.
+  for (const [tag] of rendered.svg.matchAll(/<path\b[^>]*>/g)) {
+    expect(tag, "a path that is not an unlabelled carbon's join").toMatch(/\bdata-atom-id="[^"]+"/);
+    expect(tag).not.toMatch(/\bdata-bond-id=/);
+    const d = tag.match(/\bd="([^"]*)"/)?.[1] ?? "";
+    expect(d, "a join path draws straight sides only").toMatch(/^[MLZ\d\s.-]+$/);
+    const numbers = d.replace(/[MLZ]/g, " ").trim().split(/\s+/).map(Number);
+    for (let index = 0; index + 1 < numbers.length; index += 2) {
+      expect(numbers[index]!).toBeGreaterThanOrEqual(rendered.viewBox.x - 0.001);
+      expect(numbers[index]!).toBeLessThanOrEqual(maxX + 0.001);
+      expect(numbers[index + 1]!).toBeGreaterThanOrEqual(rendered.viewBox.y - 0.001);
+      expect(numbers[index + 1]!).toBeLessThanOrEqual(maxY + 0.001);
+    }
+  }
 }
 
 describe("headless ChemDraft rendering", () => {

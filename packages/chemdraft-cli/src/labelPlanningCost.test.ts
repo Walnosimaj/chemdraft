@@ -2,7 +2,8 @@
 // charged molecule: the whole drawing's plan, the subsets the layout search re-plans for each trial
 // reflection and the label boxes it reads for them. Guarded by counting the work (#655 b r16): how many signs
 // are placed, how many bonds each looks at, how many bond bands it keeps clear of and reads against its places,
-// how many label clip shapes bonds are measured into, and how many far labels are laid out. The counts are the
+// and how many label clip shapes bonds are measured into (r16 also counted far labels laid out to tell how much of a
+// bond under a sign kept over it stayed drawn; since r18 no sign is kept over its own bond, so none is). The counts are the
 // same on every machine and every run, so a bound on them fails only when the work itself grows. The time it
 // takes, against the same code with sign relocation off (as the labels were planned before it), is reported
 // beside its 1.5x design goal, not asserted: on a shared CI machine a ratio of two short batches is noise.
@@ -206,17 +207,14 @@ describe("label planning cost with charge signs kept clear, and render cost with
       }]))
     }));
 
-    // A fresh molecule's plan reads each charged label's bonds once, through the bond index, and lays out each far
-    // label a kept sign reads at most once.
+    // A fresh molecule's plan reads each charged label's bonds once, through the bond index.
     expect(firstPlan.signBondsExamined).toBeGreaterThan(0);
     expect(firstPlan.signBondsExamined).toBeLessThanOrEqual(workBounds.bondsPerSign * signs.length);
-    expect(firstPlan.farLabelLayouts).toBeLessThanOrEqual(signs.length);
     for (const [name, { off, on }] of Object.entries(work)) {
       // Without relocation no sign is placed; with it, none is read anew once the molecule is indexed.
       expect({ signPlacements: off.signPlacements, signBands: off.signBands, signBandReads: off.signBandReads }, name)
         .toEqual({ signPlacements: 0, signBands: 0, signBandReads: 0 });
-      expect({ signBondsExamined: on.signBondsExamined, farLabelLayouts: on.farLabelLayouts }, name)
-        .toEqual({ signBondsExamined: 0, farLabelLayouts: 0 });
+      expect(on.signBondsExamined, name).toBe(0);
       if (name === "renderPage") continue;
       const { signs: signCount } = workloads[name as keyof typeof workloads];
       expect(on.signPlacements, `${name}: placements`).toBeGreaterThan(0);
