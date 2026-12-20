@@ -199,8 +199,9 @@ stores them. Opening never moves an atom, and never changes chemistry; captions 
   bond spacing within 0.5 percent points, chain angle within 0.5°, a label font among the preset's font-stack names,
   the label face's bold and italic bits the preset's), the document gets that preset exactly. A file drawn with ACS
   1996 settings (14.4 pt bonds, 0.6 pt lines, 10 pt Arial labels) opens in ACS 1996.
-- Otherwise its stated settings apply over the preset with its bond length (Document style when none has it),
-  under the preset id `imported.cdxml`; a stated setting equal to that preset's keeps the preset's exact value.
+- Otherwise its stated settings apply over the preset with its bond length (its base; Document style when none has
+  it), under the preset id `imported.cdxml` (over Document style) or `imported.cdxml.<base preset id>`
+  (`cdxmlImportedStylePresetId`); a stated setting equal to that preset's keeps the preset's exact value.
 - A page, group or fragment `MarginWidth` that differs from the root's stays that molecule's (see above).
 - A file that states no usable `BondLength` opens as it did before: the scale every other setting is drawn at is
   missing, and `cdxml.document_style_without_bond_length` names the settings it stated. An unusable value is named
@@ -218,9 +219,18 @@ italic bits). So a file exported without the embedded native document reopens in
 drawing in ACS 1996, a file's own style as that style. A setting outside the range the reader accepts is left out.
 A document with no drawing style writes none, as before; a `documentStyle` passed to the export is written instead
 of the document's. A curve stating no width of its own writes its width where the root's `LineWidth` or `BoldWidth`
-would otherwise give it another on reopening. Layout-engine draws a file's own style (`imported.cdxml`) as it draws
-the physical presets: wedges at its `BoldWidth`, the publisher presets' double-bond inner lines, and bold bonds at
-its `BoldWidth` (#655 b round 22).
+would otherwise give it another on reopening. Layout-engine draws a file's own style by the rules of its base preset
+(#655 b round 23; `cdxmlImportedStyleBasePresetId`): wedges at its `BoldWidth`; double-bond inner lines at Document
+style's fixed inset over Document style, by the publisher presets' geometric rule over ACS 1996 or RSC journal; and
+bold bonds resized exactly as the base preset resizes them (a `BoldWidth` that is the base's follows the line width
+and bond length, another is kept).
+
+The root states one drawing style for the whole file, and a fragment carries only its margin, so a structure in
+another style than the document's opens in the document style when the file is read without the embedded ChemDraft
+document. When the root states the document's own style, export names each such structure in `cdxml.molecule_style_not_document_style` (one warning, up to 20 ids
+and a count of the rest) instead of restyling it silently; its chemistry and positions do not change. Per-fragment
+styles are neither written nor read. A caller's explicit `documentStyle` (the CLI's `--style-reference`) is not
+checked: the caller styles its structures to match.
 
 ### Stated hydrogen counts (`NumHydrogens`)
 

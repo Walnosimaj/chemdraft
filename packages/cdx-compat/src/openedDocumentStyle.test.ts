@@ -11,7 +11,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  Acs1996StylePreset, DefaultNativeTextStyle, DocumentStylePreset, RscJournalStylePreset, moleculeToMolfileV2000,
+  Acs1996StylePreset, DefaultNativeTextStyle, DocumentStylePreset, RscJournalStylePreset, cdxmlImportedStylePresetId, moleculeToMolfileV2000,
   nativeDrawingStyleFromObjectStyle, stylePresetToObjectStyle, type ChemDraftDocument, type MoleculeObject
 } from "@chemdraft/chem-core";
 import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
@@ -157,10 +157,11 @@ describe("a file's root drawing settings are the opened document's style", () =>
 
     const thicker = open(cdxml(acsRoot.replace('LineWidth="0.6"', 'LineWidth="0.65"'), atoms, bonds));
     const style = molecules(thicker)[0]!.style;
-    // ACS 1996 in every other setting, at the file's line width, and named as the file's own style.
-    expect(style).toEqual({ ...stylePresetToObjectStyle(Acs1996StylePreset), stylePresetId: CdxmlOpenedDocumentStylePresetId,
+    // ACS 1996 in every other setting, at the file's line width, and named as the file's own style stated over ACS 1996
+    // (#655 b round 23: drawn by ACS 1996's rules).
+    expect(style).toEqual({ ...stylePresetToObjectStyle(Acs1996StylePreset), stylePresetId: cdxmlImportedStylePresetId(Acs1996StylePreset.id),
       bondStrokeWidthPx: Number((0.65 * pt).toFixed(4)) });
-    expect((thicker.styles.drawing as { stylePresetId: string }).stylePresetId).toBe(CdxmlOpenedDocumentStylePresetId);
+    expect((thicker.styles.drawing as { stylePresetId: string }).stylePresetId).toBe(cdxmlImportedStylePresetId(Acs1996StylePreset.id));
   });
 
   it("a file at another preset's geometry opens in that preset", () => {

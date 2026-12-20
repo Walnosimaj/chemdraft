@@ -7,7 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  Acs1996StylePreset, CdxmlImportedStylePresetId, DocumentStylePreset, createEmptyDocument, moleculeToMolfileV2000,
+  Acs1996StylePreset, CdxmlImportedStylePresetId, DefaultNativeDrawingStyle, DocumentStylePreset, createEmptyDocument, moleculeToMolfileV2000,
   nativeDrawingStyleFromObjectStyle, stylePresetToObjectStyle, type ChemDraftDocument, type GraphicObject, type MoleculeObject
 } from "@chemdraft/chem-core";
 import { nativeBondOrderResolution, planPageSvgRender } from "@chemdraft/layout-engine";
@@ -153,6 +153,9 @@ describe("CDXML export declares the document's drawing style on the root", () =>
     // The margin is the root's, inherited: no fragment repeats it.
     expect(contents).not.toMatch(/<fragment\b[^>]*MarginWidth=/);
 
+    // Every structure is in the document style, so nothing is named as restyled on reopening.
+    expect(exportDocumentToCdxml(source, { embedNativePayload: false }).warnings.map((warning) => warning.code))
+      .not.toContain("cdxml.molecule_style_not_document_style");
     expect(reopened.styles.drawing).toEqual(source.styles.drawing);
     expect(reopened.styles.drawing).toEqual(nativeDrawingStyleFromObjectStyle({ ...Acs1996StylePreset.drawing }));
     for (const molecule of molecules(reopened)) expect(molecule.style).toEqual(stylePresetToObjectStyle(Acs1996StylePreset));
@@ -204,6 +207,12 @@ describe("CDXML export declares the document's drawing style on the root", () =>
     expect(exportDocumentToCdxml(createEmptyDocument({ title: "empty" }), { embedNativePayload: false }).contents)
       .not.toMatch(/<CDXML\b[^>]*\sBondLength=/);
     expect(molecule.style).toEqual({});
+    // The reopened structure (round 22 checked the source here): no preset, so the default style, with only the
+    // margin its fragment states, the default preset's 6 px.
+    const reopenedStyle = molecules(reopened)[0]!.style;
+    expect(reopenedStyle).toEqual({ bondMarginWidthPx: 6, atomLabelBondClearancePx: 6 });
+    expect(nativeDrawingStyleFromObjectStyle(reopenedStyle).stylePresetId).toBe(DefaultNativeDrawingStyle.stylePresetId);
+    expect(nativeDrawingStyleFromObjectStyle(reopenedStyle).bondMarginWidthPx).toBe(nativeDrawingStyleFromObjectStyle(molecules(native)[0]!.style).bondMarginWidthPx);
     await expectSameChemistry(native, reopened);
   }, 60000);
 
@@ -219,6 +228,48 @@ describe("CDXML export declares the document's drawing style on the root", () =>
     expect(rootTag(contents)).toMatch(/\sLineWidth="1.2994"/);
     expect(contents).toMatch(/<curve\b[^>]*\sLineWidth="0.6"/);
     expect(width(reopened)).toBeCloseTo(before!, 9);
+  });
+});
+
+// #655 b round 23 (review of round 22, M2): the root states one style for the whole file and fragments carry only their
+// margin, so a structure in another style reopens in the document style. Export names each such structure in a warning
+// rather than restyling it silently; it does not write per-fragment styles.
+describe("a structure in a style other than the document's is named on export", () => {
+  /** The ACS 1996 drawing, and a second structure (ethanol) beside it in its own fragment. */
+  const twoStructures = () => open(cdxml(acsRoot, '<fragment id="50"><n id="51" p="200 40"/><n id="52" p="212.47 32.8"/>'
+    + '<n id="53" p="224.94 40" Element="8" NumHydrogens="1"><t p="221.34 43.6" LabelJustification="Left"><s font="3" size="10" face="96">OH</s></t></n>'
+    + '<b id="60" B="51" E="52" Order="1"/><b id="61" B="52" E="53" Order="1"/></fragment>'));
+
+  it.each(["CDXML", "CDX"] as const)("%s: a structure switched to Document style in an ACS 1996 document is named, and reopens in ACS 1996", async (format) => {
+    const source = twoStructures();
+    const [first, second] = molecules(source) as [MoleculeObject, MoleculeObject];
+    expect(molecules(source)).toHaveLength(2);
+    const mixed: ChemDraftDocument = { ...source, pages: source.pages.map((page) => ({ ...page, objects: page.objects.map((object) =>
+      object.id === second.id ? { ...second, style: stylePresetToObjectStyle(DocumentStylePreset) } : object) })) };
+    const result = format === "CDXML" ? exportDocumentToCdxml(mixed, { embedNativePayload: false }) : exportDocumentToCdx(mixed);
+    const restyled = result.warnings.filter((warning) => warning.code === "cdxml.molecule_style_not_document_style");
+    expect(restyled).toHaveLength(1);
+    // It names the Document-style structure, and not the one in the document style.
+    expect(restyled[0]!.message).toContain(`"${second.id}"`);
+    expect(restyled[0]!.message).not.toContain(`"${first.id}"`);
+    expect(restyled[0]!.message).toMatch(new RegExp(`^${format} export: structure "${second.id}" is drawn in a style other than the document style`));
+    // What the warning says happens: a reader of the file's settings opens it in ACS 1996; chemistry and positions do not change.
+    const reopened = format === "CDXML" ? open((result as { contents: string }).contents)
+      : importCdx((result as { bytes: Uint8Array }).bytes).document!;
+    expect(molecules(reopened).map((molecule) => molecule.style.stylePresetId)).toEqual([Acs1996StylePreset.id, Acs1996StylePreset.id]);
+    await expectSameChemistry(mixed, reopened);
+  }, 60000);
+
+  it("names every structure in another style, and none when all are in the document style", () => {
+    const source = twoStructures();
+    expect(exportDocumentToCdxml(source).warnings.map((warning) => warning.code)).not.toContain("cdxml.molecule_style_not_document_style");
+    const allDocument: ChemDraftDocument = { ...source, pages: source.pages.map((page) => ({ ...page, objects: page.objects.map((object) =>
+      object.type === "molecule" ? { ...object, style: stylePresetToObjectStyle(DocumentStylePreset) } : object) })) };
+    const [warning] = exportDocumentToCdxml(allDocument).warnings.filter((entry) => entry.code === "cdxml.molecule_style_not_document_style");
+    expect(warning!.message).toContain(`2 structures ${molecules(source).map((molecule) => `"${molecule.id}"`).join(", ")} are drawn`);
+    // A document whose drawing style is Document style, its structures too: nothing to name.
+    const documentStyled = { ...allDocument, styles: { ...allDocument.styles, drawing: nativeDrawingStyleFromObjectStyle({ ...DocumentStylePreset.drawing }) } };
+    expect(exportDocumentToCdxml(documentStyled).warnings.map((entry) => entry.code)).not.toContain("cdxml.molecule_style_not_document_style");
   });
 });
 

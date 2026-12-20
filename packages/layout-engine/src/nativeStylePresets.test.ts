@@ -70,10 +70,11 @@ describe.each([Acs1996StylePreset, RscJournalStylePreset, OpenedFileStyle])("$na
   });
 });
 
-describe("a file's own style keeps the file's BoldWidth for bold bonds", () => {
+describe("a file's own style keeps a BoldWidth the file states for bold bonds", () => {
   it("even where it equals the default preset's width scaled to the line width", () => {
-    // 2.4 px bold at a 1 px line is the default preset's 4.8 px at its 2 px line: a core-preset comparison once
-    // replaced it with the computed bold width.
+    // 2.4 px bold at a 1 px line is the default preset's 4.8 px at its 2 px line: a comparison with the default
+    // preset once replaced it with the computed bold width. The style is stated over Document style, and is compared
+    // with Document style's width as Document style compares it (#655 b round 23): at a 1 px line that is 2.0 px.
     const molecule: MoleculeObject = {
       id: "m", type: "molecule", x: 100, y: 100, width: 40, height: 10, rotation: 0,
       style: { ...stylePresetToObjectStyle(OpenedFileStyle), bondStrokeWidthPx: 1, bondBoldWidthPx: 2.4 },

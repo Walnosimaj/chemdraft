@@ -260,6 +260,8 @@ export {
   DocumentStylePreset,
   DocumentTextStyle,
   CdxmlImportedStylePresetId,
+  cdxmlImportedStyleBasePresetId,
+  cdxmlImportedStylePresetId,
   isCdxmlImportedStylePresetId,
   DefaultNativeTextStyle,
   DefaultNativeDrawingStyle,

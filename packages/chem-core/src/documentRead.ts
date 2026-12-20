@@ -3,7 +3,7 @@ import { ChemDraftDocumentSchema, type ChemDraftDocument } from "./schemas";
 import { normalizeBracketPairs } from "./brackets";
 import { nativeSchemaInventory, NativeDocumentBaselineAppVersion, NativeDocumentFeatureVersions, NativeDocumentForwardReadVersion, NativeDocumentFormatVersion } from "./documentFeatures";
 import { NativeFieldPatternSchema, nativeFieldPatternMatches, nativeFieldPatternsOverlap, nativeFieldPatternValues } from "./nativeFieldPatterns";
-import { CdxmlImportedStylePresetId, DefaultNativeDrawingStyle, NativeStylePresets } from "./styles";
+import { DefaultNativeDrawingStyle, NativeStylePresets, isCdxmlImportedStylePresetId } from "./styles";
 import {
   compareNativeVersions, isNativeRecord, NativeVersionSchema, ownNativeValue,
   setNativeValue, stableExtensionPath, type NativeExtension
@@ -376,8 +376,8 @@ function normalizeStylePresetIds(
   preserve: (path: (string | number)[], kind: NativeExtension["kind"], code: NativeDocumentWarningCode,
     originalValue: unknown, fallbackValue?: unknown) => void
 ): void {
-  // A file's own style (opened from CDXML or CDX) is a style this version draws, like the core presets.
-  const known = new Set<string>([...NativeStylePresets.map(preset => preset.id), CdxmlImportedStylePresetId]);
+  // A file's own style (opened from CDXML or CDX, over any core base) is a style this version draws, like the core presets.
+  const known = new Set<string>(NativeStylePresets.map(preset => preset.id));
   // Metadata is deliberately open. Recognize this particular rendering setting, without walking
   // arbitrary plugin payloads or converting an unrelated property with the same name.
   const inspect = (style: unknown, path: (string | number)[]) => {
@@ -385,7 +385,7 @@ function normalizeStylePresetIds(
     const id = style.stylePresetId;
     if (typeof id !== "string") throw new NativeDocumentReadError("NATIVE_INVALID_DOCUMENT", [...path, "stylePresetId"], id,
       "Style preset id must be a string.");
-    if (known.has(id)) return;
+    if (known.has(id) || isCdxmlImportedStylePresetId(id)) return;
     preserve([...path, "stylePresetId"], "enum", "NATIVE_STYLE_PRESET_FALLBACK", id, DefaultNativeDrawingStyle.stylePresetId);
     style.stylePresetId = DefaultNativeDrawingStyle.stylePresetId;
   };

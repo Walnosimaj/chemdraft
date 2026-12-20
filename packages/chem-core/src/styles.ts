@@ -225,13 +225,36 @@ export const SketchStylePreset = {
 } as const satisfies ChemDraftStylePreset;
 
 /** `stylePresetId` of a drawing style taken from a CDXML or CDX file's own root settings that match no core preset
- *  (cdx-compat `readCdxmlOpenedDocumentStyle`). It is a physical style like Document style, ACS 1996 and RSC journal:
- *  its bold width, hash spacing and bond spacing are the file's stated values, and layout-engine draws it so. */
+ *  (cdx-compat `readCdxmlOpenedDocumentStyle`), stated over Document style. It is a physical style like Document style,
+ *  ACS 1996 and RSC journal: its bold width, hash spacing and bond spacing are the file's stated values. A file's style
+ *  stated over another core preset names that preset (`cdxmlImportedStylePresetId`). */
 export const CdxmlImportedStylePresetId = "imported.cdxml";
 
-/** Whether a `stylePresetId` names a drawing style taken from a CDXML or CDX file (`CdxmlImportedStylePresetId`). */
+/** The core presets a file's own style can be stated over: its base, whose drawing rules it follows. */
+const cdxmlImportedStyleBases: readonly string[] = [
+  DocumentStylePreset.id, Acs1996StylePreset.id, RscJournalStylePreset.id, ChemDraftSyntheticStylePreset.id
+];
+
+/** `stylePresetId` of a file's own style stated over the core preset `basePresetId` (#655 b round 23): over Document
+ *  style `CdxmlImportedStylePresetId` itself, as files opened before have it; over another, that id and the preset's. */
+export function cdxmlImportedStylePresetId(basePresetId: string): string {
+  if (!cdxmlImportedStyleBases.includes(basePresetId)) throw new Error(`"${basePresetId}" is not a core preset a file's style can be stated over.`);
+  return basePresetId === DocumentStylePreset.id ? CdxmlImportedStylePresetId : `${CdxmlImportedStylePresetId}.${basePresetId}`;
+}
+
+/** The core preset a file's own style is stated over (`cdxmlImportedStylePresetId`), whose drawing rules it follows:
+ *  layout-engine draws its double bonds and bold bonds as it draws that preset's. Undefined for any other id. */
+export function cdxmlImportedStyleBasePresetId(id: string): string | undefined {
+  if (id === CdxmlImportedStylePresetId) return DocumentStylePreset.id;
+  const prefix = `${CdxmlImportedStylePresetId}.`;
+  if (!id.startsWith(prefix)) return undefined;
+  const base = id.slice(prefix.length);
+  return base !== DocumentStylePreset.id && cdxmlImportedStyleBases.includes(base) ? base : undefined;
+}
+
+/** Whether a `stylePresetId` names a drawing style taken from a CDXML or CDX file (`cdxmlImportedStylePresetId`). */
 export function isCdxmlImportedStylePresetId(id: string): boolean {
-  return id === CdxmlImportedStylePresetId;
+  return cdxmlImportedStyleBasePresetId(id) !== undefined;
 }
 
 /** Native presets shared by drawing workflows and command/menu surfaces. */

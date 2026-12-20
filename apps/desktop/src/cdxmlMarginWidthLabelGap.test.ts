@@ -96,9 +96,9 @@ describe("an imported MarginWidth is the gap between bond ends and label letters
     expect(molecule.style.bondMarginWidthPx).toBeCloseTo(marginPt * pt, 4);
     expect(molecule.style.atomLabelBondClearancePx).toBeCloseTo(marginPt * pt, 4);
     // Every other setting is the ACS 1996 preset's, which the file's other settings match; a margin the preset
-    // does not have marks the style as the file's own.
+    // does not have marks the style as the file's own, stated over ACS 1996 (#655 b round 23).
     const acs = stylePresetToObjectStyle(Acs1996StylePreset);
-    expect(molecule.style).toEqual(marginWidth === "1.6" ? acs : { ...acs, stylePresetId: "imported.cdxml",
+    expect(molecule.style).toEqual(marginWidth === "1.6" ? acs : { ...acs, stylePresetId: "imported.cdxml.chemdraft.acs1996",
       // The file's margin in pixels, to the four decimals every imported style length keeps.
       bondMarginWidthPx: Number((marginPt * pt).toFixed(4)), atomLabelBondClearancePx: Number((marginPt * pt).toFixed(4)) });
     for (const plan of planMoleculeAtomLabels(molecule).filter((candidate) => labelled(molecule).has(candidate.atom.id))) {

@@ -95,8 +95,8 @@ import {
 } from "./cdxmlFontIndex";
 import {
   cdxmlDocumentStyleFontNames, cdxmlDocumentStyleFromNativeDrawing, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt,
-  cdxmlMarginWidthFromMoleculeStyle, nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
-  type CdxmlDocumentStyle, type CdxmlOpenedDocumentStyle
+  cdxmlMarginWidthFromMoleculeStyle, cdxmlReopenedMoleculeStyle, nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
+  sameCdxmlDrawingStyle, type CdxmlDocumentStyle, type CdxmlOpenedDocumentStyle
 } from "./documentStyle";
 import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
 import {
@@ -754,6 +754,11 @@ function exportCdxml(
   // The root's numeric style settings exactly as the header writes them: a fragment's MarginWidth and a curve's
   // LineWidth and BoldWidth are compared with what a reader takes from the root.
   const rootStyleNumbers = documentStyle === undefined ? {} : cdxmlDocumentStyleHeader(documentStyle, () => undefined).attributes;
+  // The document's own style on the root: name each structure a reader of it would restyle. A caller's explicit
+  // `documentStyle` is stated with molecules it styled to match (CdxmlExportOptions.documentStyle).
+  if (documentStyle !== undefined && options.documentStyle === undefined) {
+    warnings.push(...restyledOnReopenWarnings(parsedDocument, documentStyle, rootStyleNumbers.MarginWidth, format));
+  }
   const fittedPages = parsedDocument.pages.map((page, pageIndex) => {
     // The page layout schema contains dimensions and margins. Explicit page colors can
     // travel in page compatibility metadata and override the document's style metadata.
@@ -1431,6 +1436,41 @@ function restorePageOffset(page: XmlElementView, warnings: CompatibilityConversi
   } catch {
     warnings.push(warning("cdxml.page_offset_invalid", `${sourceFormat} page origin metadata is invalid; visible positions were retained without restoring the original origin.`));
   }
+}
+
+/** How many structures a restyle warning names before it counts the rest. */
+const restyledOnReopenNamedLimit = 20;
+
+/**
+ * A warning naming each structure whose own style is not the one a reader of the document's style on the root gives it
+ * (`cdxmlReopenedMoleculeStyle`, with the fragment margin `exportMoleculeObject` writes): only the margin is written
+ * per fragment, so a file read without ChemDraft's embedded document opens such a structure in the document style
+ * and its look changes. Its chemistry and coordinates do not. None when every structure is in the document style.
+ */
+function restyledOnReopenWarnings(document: ChemDraftDocument, documentStyle: CdxmlDocumentStyle, rootMarginWidth: string | undefined,
+  format: "cdxml" | "cdx"): CompatibilityConversionWarning[] {
+  const reopenedByMargin = new Map<string | undefined, Record<string, unknown> | undefined>();
+  const restyled = document.pages.flatMap((page) => page.objects.filter((object): object is MoleculeObject => object.type === "molecule"))
+    .filter((molecule) => {
+      const ownMarginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
+      const fragmentMarginWidth = ownMarginWidth === rootMarginWidth ? undefined : ownMarginWidth;
+      if (!reopenedByMargin.has(fragmentMarginWidth)) {
+        reopenedByMargin.set(fragmentMarginWidth, cdxmlReopenedMoleculeStyle(documentStyle,
+          fragmentMarginWidth === undefined ? undefined : Number(fragmentMarginWidth)));
+      }
+      const reopened = reopenedByMargin.get(fragmentMarginWidth);
+      return reopened !== undefined && !sameCdxmlDrawingStyle(molecule.style, reopened);
+    });
+  if (!restyled.length) return [];
+  const named = restyled.slice(0, restyledOnReopenNamedLimit).map((molecule) => `"${molecule.id}"`).join(", ");
+  const more = restyled.length > restyledOnReopenNamedLimit ? ` and ${restyled.length - restyledOnReopenNamedLimit} more` : "";
+  const label = format.toUpperCase();
+  return [warning("cdxml.molecule_style_not_document_style",
+    `${label} export: ${restyled.length === 1 ? "structure" : `${restyled.length} structures`} ${named}${more} ` +
+    `${restyled.length === 1 ? "is" : "are"} drawn in a style other than the document style written on the file's root. ` +
+    `${label} states one drawing style for the whole file, so a reader of its settings (another program, or ChemDraft ` +
+    `when the file carries no embedded ChemDraft document) opens ${restyled.length === 1 ? "it" : "them"} in the document ` +
+    "style and their look changes; chemistry and positions do not. Choose one style for the whole document to keep the look.")];
 }
 
 function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners, rootStyleNumbers: Readonly<Record<string, string>> = {}): string {

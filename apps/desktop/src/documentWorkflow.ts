@@ -24967,7 +24967,9 @@ export async function copyAsMolfileForExport(
   return verifiedContents;
 }
 
-const copyAsPagePaddingPx = 16;
+/** The margin an export frame keeps around its content: Copy As and Content crop fit the page to the content with
+ *  it, and a page export whose content has outgrown the page grows by it (`exportPageGrownToContent`). */
+export const copyAsPagePaddingPx = 16;
 
 function refusePreservedChemistryCopy(document: ChemDraftDocument, format: string, warningsOut?: string[]): boolean {
   const scope = copyAsScopeObjects(document);

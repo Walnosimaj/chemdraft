@@ -3,13 +3,23 @@
 // ids, so such a file's wedges took the screen style's proportional width instead of the file's BoldWidth, and its
 // double bonds the screen style's fixed inner-line inset instead of the publisher presets' geometric one.
 //
+// Round 23 (review of round 22, M1): such a style follows the rules of the core preset it is stated over (its base, the
+// preset with its bond length, Document style when none has it). Over Document style its double bonds' inner lines
+// take Document style's fixed inset, not the publisher presets' geometric one; over ACS 1996 or RSC journal the
+// geometric one. Its bold bonds are resized as the base preset resizes them.
+//
 // Every CDXML here is written from this file's own coordinates (points). No file is read.
 
 import { describe, expect, it } from "vitest";
-import { Acs1996StylePreset, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import { planPageSvgRender } from "@chemdraft/layout-engine";
+import {
+  Acs1996StylePreset, DocumentStylePreset, RscJournalStylePreset, cdxmlImportedStylePresetId, stylePresetToObjectStyle,
+  type ChemDraftDocument, type MoleculeObject
+} from "@chemdraft/chem-core";
+import { nativeMoleculeBondDrawingStyle, planPageSvgRender } from "@chemdraft/layout-engine";
 import { elementFragments } from "@chemdraft/layout-engine/testing";
-import { CdxmlOpenedDocumentStylePresetId, openChemDraftPayload } from "./index";
+import {
+  CdxmlOpenedDocumentStylePresetId, cdxmlDocumentStyleFromNativeDrawing, cdxmlDocumentStyleHeader, openChemDraftPayload
+} from "./index";
 
 const pt = 4 / 3;
 
@@ -120,7 +130,8 @@ describe("a file's own drawing style is drawn as the physical presets are", () =
     const acs = open(cdxml(acsRoot, atoms, bonds));
     const near = open(cdxml(nearAcsRoot, atoms, bonds));
     expect(moleculeOf(acs).style.stylePresetId).toBe(Acs1996StylePreset.id);
-    expect(moleculeOf(near).style.stylePresetId).toBe(CdxmlOpenedDocumentStylePresetId);
+    // Stated over ACS 1996 (its bond length is ACS 1996's), so drawn by ACS 1996's rules.
+    expect(moleculeOf(near).style.stylePresetId).toBe(cdxmlImportedStylePresetId(Acs1996StylePreset.id));
     const preset = drawn(acs, 14.4, atoms);
     const own = drawn(near, 14.4, atoms);
     expect(preset.wedgeWidth).toBeCloseTo(Acs1996StylePreset.drawing.bondBoldWidthPx, 2);
@@ -128,4 +139,65 @@ describe("a file's own drawing style is drawn as the physical presets are", () =
     own.innerLines.forEach((fraction, index) => expect(Math.abs(fraction / preset.innerLines[index]! - 1)).toBeLessThanOrEqual(0.02));
     own.doubleGaps.forEach((gap, index) => expect(Math.abs(gap / preset.doubleGaps[index]! - 1)).toBeLessThanOrEqual(0.02));
   });
+});
+
+/** The root a file states for `preset`'s settings, as CDXML export writes them, with `overrides` over them. */
+function presetRoot(preset: typeof DocumentStylePreset | typeof Acs1996StylePreset | typeof RscJournalStylePreset,
+  overrides: Record<string, string>): string {
+  const attributes = { ...cdxmlDocumentStyleHeader(cdxmlDocumentStyleFromNativeDrawing(preset.drawing)!, () => "3").attributes, ...overrides };
+  return Object.entries(attributes).map(([name, value]) => `${name}="${value}"`).join(" ");
+}
+
+/** Each ring double bond's inner line, in px: the unlabelled ring's three. */
+function ringInnerLinesPx(document: ChemDraftDocument, bond: number, atoms: readonly Atom[]): number[] {
+  return drawn(document, bond, atoms).innerLines.slice(0, 3).map((fraction) => Number((fraction * bond * pt).toFixed(3)));
+}
+
+describe("a file's own style follows the rules of the core preset it is stated over (round 23)", () => {
+  it("Document style's settings with LabelSize 12 draw benzene inner lines at Document style's length, 13.000 px", () => {
+    const bond = DocumentStylePreset.drawing.bondLengthPx / pt;
+    const { atoms, bonds } = picture(bond);
+    const exact = open(cdxml(presetRoot(DocumentStylePreset, {}), atoms, bonds));
+    const larger = open(cdxml(presetRoot(DocumentStylePreset, { LabelSize: "12" }), atoms, bonds));
+    expect(moleculeOf(exact).style.stylePresetId).toBe(DocumentStylePreset.id);
+    expect(moleculeOf(larger).style.stylePresetId).toBe(CdxmlOpenedDocumentStylePresetId);
+    expect(moleculeOf(larger).style.stylePresetId).toBe(cdxmlImportedStylePresetId(DocumentStylePreset.id));
+    // Document style's fixed inset at each end: 22 − 2 × 4.5 px. Round 22 drew the publisher presets' geometric line, 17.427 px.
+    expect(ringInnerLinesPx(exact, bond, atoms)).toEqual([13, 13, 13]);
+    expect(ringInnerLinesPx(larger, bond, atoms)).toEqual([13, 13, 13]);
+  });
+
+  it.each([Acs1996StylePreset, RscJournalStylePreset])("%s settings with LabelSize 12 draw its geometric inner lines", (preset) => {
+    const bond = preset.drawing.bondLengthPx / pt;
+    const { atoms, bonds } = picture(bond);
+    const exact = open(cdxml(presetRoot(preset, {}), atoms, bonds));
+    const larger = open(cdxml(presetRoot(preset, { LabelSize: "12" }), atoms, bonds));
+    expect(moleculeOf(exact).style.stylePresetId).toBe(preset.id);
+    expect(moleculeOf(larger).style.stylePresetId).toBe(cdxmlImportedStylePresetId(preset.id));
+    expect(ringInnerLinesPx(larger, bond, atoms)).toEqual(ringInnerLinesPx(exact, bond, atoms));
+    // The geometric rule, not Document style's fixed inset.
+    for (const length of ringInnerLinesPx(larger, bond, atoms)) {
+      expect(length).not.toBeCloseTo(preset.drawing.bondLengthPx - 2 * DocumentStylePreset.drawing.doubleBondInsetPx, 2);
+    }
+  });
+
+  it.each([DocumentStylePreset, Acs1996StylePreset, RscJournalStylePreset])(
+    "a bold bond in %s settings with LabelSize 12 is as wide as the preset draws it", (preset) => {
+      const bond = preset.drawing.bondLengthPx / pt;
+      const { atoms, bonds } = picture(bond);
+      const boldBonds = bonds.map((entry): Bond => entry[0] === "11" && entry[1] === "12" ? ["11", "12", 1, "Bold"] : entry);
+      const opened = moleculeOf(open(cdxml(presetRoot(preset, { LabelSize: "12" }), atoms, boldBonds)));
+      expect(opened.style.stylePresetId).toBe(cdxmlImportedStylePresetId(preset.id));
+      const id = bondId(opened, "11", "12", atoms);
+      expect(opened.bonds.find((candidate) => candidate.id === id)!.display?.bondStyle).toBe("bold");
+      const own = nativeMoleculeBondDrawingStyle(opened, id).bondBoldWidthPx;
+      const core = nativeMoleculeBondDrawingStyle({ ...opened, style: stylePresetToObjectStyle(preset) }, id).bondBoldWidthPx;
+      expect(own).toBe(core);
+      // The core preset resizes its stored bold width to the line width and bond length; so does the file's style.
+      // Round 22 kept the stored width: 3.4650 px where Document style draws 3.1185 px, 2.6667 where ACS 1996 draws
+      // 2.5920, 2.1333 where RSC journal draws 2.1960.
+      expect(own).not.toBe(preset.drawing.bondBoldWidthPx);
+      expect(Number(own.toFixed(4))).toBe({ [DocumentStylePreset.id]: 3.1185, [Acs1996StylePreset.id]: 2.592,
+        [RscJournalStylePreset.id]: 2.196 }[preset.id]);
+    });
 });

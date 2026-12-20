@@ -35,7 +35,7 @@ import {
   DocumentStylePreset,
   Acs1996StylePreset,
   RscJournalStylePreset,
-  isCdxmlImportedStylePresetId,
+  cdxmlImportedStyleBasePresetId,
   atomImpliedRadicalCount,
   atomStatedHydrogenCount,
   drawnLabelBondSide,
@@ -7386,14 +7386,12 @@ function bondLinesAtClearance(
     const flushEnds = doubleBondSecondaryFlushEnds(fromAtom, toAtom, object, bond);
     let secondaryFromInset: number;
     let secondaryToInset: number;
-    if (drawingStyle.stylePresetId === Acs1996StylePreset.id || drawingStyle.stylePresetId === RscJournalStylePreset.id
-      || isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
+    // A file's own style follows its base preset's rule (`drawingRulesPresetId`): over ACS 1996 or RSC journal their
+    // geometric inner lines, over Document style its fixed inset.
+    const rulesPresetId = drawingRulesPresetId(drawingStyle);
+    if (rulesPresetId === Acs1996StylePreset.id || rulesPresetId === RscJournalStylePreset.id) {
       const secondaryNormal = { x: Math.sign(offset) * normal.x, y: Math.sign(offset) * normal.y };
-      // A file's own style (`isCdxmlImportedStylePresetId`) is drawn as the publisher presets are; its stored inset is
-      // its base preset's, which every core preset shares with Document style.
-      const presetInset = isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)
-        ? DocumentStylePreset.drawing.doubleBondInsetPx
-        : NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing.doubleBondInsetPx;
+      const presetInset = NativeStylePresets.find(preset => preset.id === rulesPresetId)?.drawing.doubleBondInsetPx;
       const moleculeInset = object.style.doubleBondInsetPx;
       const explicitInset = styleNumberMapValue(object.style.bondDoubleBondInsets, bond.id)
         ?? (typeof moleculeInset === "number" && presetInset !== undefined && Math.abs(moleculeInset - presetInset) > 1e-6
@@ -12218,9 +12216,9 @@ function nativeDashedBondDashes(
 
 function nativeWedgeWidth(drawingStyle: NativeDrawingStyle, visibleLength?: number): number {
   // The physical preset specifies its broad wedge end explicitly, like its bold bonds; so does a file's own style
-  // (its BoldWidth, `isCdxmlImportedStylePresetId`).
-  if ([DocumentStylePreset.id, Acs1996StylePreset.id, RscJournalStylePreset.id]
-    .some(id => drawingStyle.stylePresetId === id) || isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
+  // stated over one (its BoldWidth, `drawingRulesPresetId`).
+  const rulesPresetId = drawingRulesPresetId(drawingStyle);
+  if ([DocumentStylePreset.id, Acs1996StylePreset.id, RscJournalStylePreset.id].some(id => rulesPresetId === id)) {
     return drawingStyle.bondBoldWidthPx;
   }
   // Keep the wide end proportional to the document's bond length. This matters for pasted SMILES,
@@ -13072,6 +13070,12 @@ const legacyPublisherStyleDimensions: Readonly<Record<string, { boldWidth: numbe
   [RscJournalStylePreset.id]: { boldWidth: 1.6 * 22 / 14.4 }
 };
 
+/** The core preset whose drawing rules a style follows: its own, or for a file's own style the core preset it is
+ *  stated over (`cdxmlImportedStyleBasePresetId`, #655 b round 23). */
+function drawingRulesPresetId(drawingStyle: Pick<NativeDrawingStyle, "stylePresetId">): string {
+  return cdxmlImportedStyleBasePresetId(drawingStyle.stylePresetId) ?? drawingStyle.stylePresetId;
+}
+
 export function nativeMoleculeBondDrawingStyle(
   object: MoleculeObject,
   bondId: string,
@@ -13088,18 +13092,18 @@ export function nativeMoleculeBondDrawingStyle(
     drawingBondIndices.set(object.bonds, byId);
   }
   const bond = byId.get(bondId);
-  // A file's own style states its BoldWidth (`isCdxmlImportedStylePresetId`), which its bold bonds keep: no core
-  // preset holds that width, so comparing it with the default preset's would resize it by coincidence alone.
+  // A file's own style rescales bold bonds exactly as its base preset does (`drawingRulesPresetId`): a BoldWidth that
+  // is the base's is resized with the line width and bond length, one the file states otherwise is kept.
+  const rulesPresetId = drawingRulesPresetId(drawingStyle);
   if (bond && bond.order !== "unknown" && nativeBondDisplayStyle(bond) === "bold"
-    && styleNumberMapValue(object.style.bondBoldWidths, bondId) === undefined
-    && !isCdxmlImportedStylePresetId(drawingStyle.stylePresetId)) {
-    const preset = NativeStylePresets.find(preset => preset.id === drawingStyle.stylePresetId)?.drawing ?? DefaultNativeDrawingStyle;
+    && styleNumberMapValue(object.style.bondBoldWidths, bondId) === undefined) {
+    const preset = NativeStylePresets.find(preset => preset.id === rulesPresetId)?.drawing ?? DefaultNativeDrawingStyle;
     // Presets store the historical bold/wedge width in one field. Keep wedge dimensions
     // intact, but size bold ink against both line width and bond length.
     // A custom molecule width or a per-bond width remains authoritative.
     const presetWidth = preset.bondBoldWidthPx;
     const scaledPresetWidth = presetWidth * drawingStyle.bondStrokeWidthPx / preset.bondStrokeWidthPx;
-    const legacy = legacyPublisherStyleDimensions[drawingStyle.stylePresetId];
+    const legacy = legacyPublisherStyleDimensions[rulesPresetId];
     if (object.style.bondBoldWidthPx === undefined || Math.abs(boldWidth - presetWidth) < 1e-6
       || Math.abs(boldWidth - scaledPresetWidth) < 1e-6
       || (legacy !== undefined && Math.abs(boldWidth - legacy.boldWidth) < 1e-6)) {

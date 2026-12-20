@@ -1,5 +1,5 @@
 import {
-  CdxmlImportedStylePresetId, DocumentStylePreset, NativeStylePresets, nativeDrawingStyleFromObjectStyle, nativeTextStyleFromObjectStyle, stylePresetToObjectStyle,
+  CdxmlImportedStylePresetId, DocumentStylePreset, cdxmlImportedStylePresetId, NativeStylePresets, nativeDrawingStyleFromObjectStyle, nativeTextStyleFromObjectStyle, stylePresetToObjectStyle,
   type ChemDraftStylePreset, type NativeDrawingStyle, type NativeTextStyle
 } from "@chemdraft/chem-core";
 import { cdxmlFontEntryTooLong, indexCdxmlFonts, lookupCdxmlFont, type CdxmlFont } from "./cdxmlFontIndex";
@@ -208,6 +208,38 @@ export function cdxmlDocumentStyleFromNativeDrawing(drawingInput: unknown): Cdxm
   return style.bondLengthPt === undefined ? undefined : style;
 }
 
+/**
+ * The drawing style a reader of a file whose root states `style` gives a structure (`readCdxmlOpenedDocumentStyle`,
+ * as opening the file applies it), with `fragmentMarginWidthPt` when its fragment states its own margin. Undefined
+ * when the root states no style a reader applies. Used to name, on export, the structures whose look a reader of the
+ * root's settings would change (#655 b round 23): per-structure styles are not written on fragments.
+ */
+export function cdxmlReopenedMoleculeStyle(style: CdxmlDocumentStyle, fragmentMarginWidthPt?: number): Record<string, unknown> | undefined {
+  const attributes: Record<string, string> = { ...cdxmlDocumentStyleHeader(style, () => undefined).attributes };
+  if (style.labelFontName !== undefined) attributes.LabelFont = "1";
+  const fonts = new Map<string | undefined, CdxmlFont>(style.labelFontName === undefined ? [] : [["1", { id: "1", name: style.labelFontName }]]);
+  const opened = readCdxmlOpenedDocumentStyle(attributes, fonts, "CDXML", []);
+  if (!opened) return undefined;
+  return {
+    ...opened.moleculeStyle,
+    ...(fragmentMarginWidthPt !== undefined && fragmentMarginWidthPt !== opened.rootMarginWidthPt
+      ? nativeBondMarginStyleFromCdxmlMarginWidth(fragmentMarginWidthPt) : {})
+  };
+}
+
+/** Whether two structure styles draw alike: the same drawing settings (`nativeDrawingStyleFromObjectStyle`), lengths
+ *  within the 0.001 px a CDXML round trip of four-decimal points can move them. */
+export function sameCdxmlDrawingStyle(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const a: Record<string, unknown> = { ...nativeDrawingStyleFromObjectStyle(left) };
+  const b: Record<string, unknown> = { ...nativeDrawingStyleFromObjectStyle(right) };
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => {
+    const [x, y] = [a[key], b[key]];
+    if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) <= 1e-3;
+    return JSON.stringify(x) === JSON.stringify(y);
+  });
+}
+
 /** The fonts a CDXML style names, once each: the writer registers them in its one `<fonttable>`. */
 export function cdxmlDocumentStyleFontNames(style: CdxmlDocumentStyle): string[] {
   return [...new Set([style.labelFontName, style.captionFontName].filter((name): name is string => name !== undefined))];
@@ -249,7 +281,9 @@ const openedDrawingAttributes = [
   "BondLength", "LineWidth", "BoldWidth", "HashSpacing", "MarginWidth", "BondSpacing", "ChainAngle", "LabelFont", "LabelSize", "LabelFace"
 ] as const;
 
-/** `stylePresetId` of a document style a file states that matches no core preset. */
+/** `stylePresetId` of a document style a file states that matches no core preset, stated over Document style. Stated
+ *  over ACS 1996 or RSC journal (the file's bond length is theirs), it is `cdxmlImportedStylePresetId` of that preset,
+ *  and is drawn by that preset's rules. */
 export const CdxmlOpenedDocumentStylePresetId = CdxmlImportedStylePresetId;
 
 /**
@@ -285,8 +319,8 @@ export interface CdxmlOpenedDocumentStyle {
  * setting is named in a warning and left out, and the rest still apply. A file whose stated settings all match a
  * core preset (`cdxmlPresetMatchTolerance`) opens in that preset exactly, as choosing it would style the
  * drawing; otherwise its stated values apply over the preset with its bond length (Document style when none
- * has it), under `CdxmlOpenedDocumentStylePresetId`. Undefined when the file states no BondLength, the scale
- * every other setting is drawn at: the file then opens as it did before files' settings were read, and a
+ * has it), under `cdxmlImportedStylePresetId` of that base preset, whose drawing rules it follows. Undefined when
+ * the file states no BondLength, the scale every other setting is drawn at: the file then opens as it did before files' settings were read, and a
  * warning names any drawing setting it stated that was not applied. Coordinates are never touched here.
  */
 export function readCdxmlOpenedDocumentStyle(
@@ -330,7 +364,7 @@ export function readCdxmlOpenedDocumentStyle(
   }
   const matched = openablePresets.find(preset => cdxmlStyleMatchesPreset(style, preset));
   const scaleBase = openablePresets.find(preset => pointsMatch(style.bondLengthPt, preset.drawing.bondLengthPx)) ?? DocumentStylePreset;
-  const preset: ChemDraftStylePreset = matched ?? { id: CdxmlOpenedDocumentStylePresetId, name: "Opened file's style", source: "imported",
+  const preset: ChemDraftStylePreset = matched ?? { id: cdxmlImportedStylePresetId(scaleBase.id), name: "Opened file's style", source: "imported",
     sourceFormat, drawing: openedCustomDrawing(style, scaleBase) };
   const drawing = nativeDrawingStyleFromObjectStyle({ ...preset.drawing });
   // Text takes the label font, as choosing a preset gives it, unless the file's caption settings differ from it.
@@ -365,7 +399,7 @@ function openedCustomDrawing(style: CdxmlDocumentStyle, base: ChemDraftStylePres
   }
   if (!pointsMatch(style.bondLengthPt, base.drawing.bondLengthPx)) differing.bondLengthPt = style.bondLengthPt;
   const drawing = nativeDrawingStyleFromObjectStyle({ ...base.drawing, ...nativeDrawingStyleFromCdxmlStyle(differing),
-    stylePresetId: CdxmlOpenedDocumentStylePresetId });
+    stylePresetId: cdxmlImportedStylePresetId(base.id) });
   // Percent spacing is the gap; keep the stored absolute gap equal to it, as the presets do.
   if (drawing.bondSpacingMode === "percent" && (differing.bondLengthPt !== undefined || differing.bondSpacingPercent !== undefined)) {
     drawing.multipleBondGapPx = roundStyleNumber(drawing.bondLengthPx * drawing.bondSpacingPercent / 100);
