@@ -46,17 +46,16 @@ async function defaultIsDocumentWindow(): Promise<boolean> {
   return getCurrentWindow().label === "main";
 }
 
-/** Native message box, held open through the shared utility suspension like every other native
- * notice. The dialog plugin asks for the document window as owner; on Linux the GTK3 backend ignores
- * it, so the box is free-standing there. There is no in-window fallback. */
+/** Native message box through `nativeMessageBox` (the one module that reaches the dialog runtime),
+ * held open through the shared utility suspension like every other native notice. The buttons keep
+ * this notice's own layout: Enter picks the first slot, "Report an issue…", and Escape or closing the
+ * box gives the cancel slot, "OK". The dialog plugin asks for the document window as owner; on Linux
+ * the GTK3 backend ignores it, so the box is free-standing there. There is no in-window fallback. */
 async function defaultShowBox(box: LinuxUntestedNoticeBox): Promise<string> {
-  const [{ message }, { withNativeUtilitySuspension }] = await Promise.all([
-    import("@tauri-apps/plugin-dialog"),
-    import("./nativeUtilitySuspension")
-  ]);
-  return withNativeUtilitySuspension(() => message(box.message, {
+  const { nativeMessageBox } = await import("./nativePrompt");
+  return nativeMessageBox(box.message, {
     title: box.title, kind: "info", buttons: { ok: box.reportLabel, cancel: box.okLabel }
-  }));
+  });
 }
 
 function defaultDeps(): LinuxUntestedNoticeDeps {

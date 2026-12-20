@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import type { MessageDialogCustomButtons } from "@tauri-apps/plugin-dialog";
-import { nativePrompt, nativePromptButtons, setNativePromptProvider, useNativePrompt, type NativePromptOptions } from "./nativePrompt";
+import { nativeMessageBox, nativePrompt, nativePromptButtons, setNativePromptProvider, useNativePrompt, type NativePromptOptions } from "./nativePrompt";
 import { save } from "./nativeFileDialog";
 
 const plugin = vi.hoisted(() => ({ native: true, owner: "main", message: vi.fn(), invoke: vi.fn(), save: vi.fn() }));
@@ -108,6 +108,31 @@ const destructivePrompts: { name: string; choices: NativePromptOptions["choices"
   }
 ];
 afterEach(() => { plugin.native = true; plugin.owner = "main"; plugin.message.mockReset(); plugin.invoke.mockReset(); plugin.save.mockReset(); document.body.innerHTML = ""; vi.restoreAllMocks(); });
+
+describe("nativeMessageBox", () => {
+  it.each(["info", "warning", "error"] as const)("passes title, %s kind and buttons through unchanged, inside the suspension", async (kind) => {
+    const calls: string[] = [];
+    plugin.invoke.mockImplementation(async (_command, { suspended }) => { calls.push(suspended ? "suspend" : "restore"); });
+    plugin.message.mockImplementation(async () => { calls.push("box"); return "Report an issue…"; });
+    const buttons = { ok: "Report an issue…", cancel: "OK" };
+    expect(await nativeMessageBox("Body text", { title: "A title", kind, buttons })).toBe("Report an issue…");
+    expect(plugin.message).toHaveBeenCalledExactlyOnceWith("Body text", { title: "A title", kind, buttons });
+    // Same object, not a remapped copy: the slots are the caller's, never rearranged.
+    expect(plugin.message.mock.calls[0]![1].buttons).toBe(buttons);
+    expect(calls).toEqual(["suspend", "box", "restore"]);
+  });
+
+  it("returns the cancel-slot label and restores the windows when the box fails", async () => {
+    const calls: string[] = [];
+    plugin.invoke.mockImplementation(async (_command, { suspended }) => { calls.push(suspended ? "suspend" : "restore"); });
+    plugin.message.mockResolvedValueOnce("OK");
+    expect(await nativeMessageBox("Body", { title: "T", kind: "info", buttons: { ok: "Go", cancel: "OK" } })).toBe("OK");
+    plugin.message.mockRejectedValueOnce(new Error("no display"));
+    await expect(nativeMessageBox("Body", { title: "T", kind: "info", buttons: { ok: "Go", cancel: "OK" } }))
+      .rejects.toThrow("no display");
+    expect(calls).toEqual(["suspend", "restore", "suspend", "restore"]);
+  });
+});
 
 describe("nativePrompt", () => {
   const growth: NativePromptOptions = { title: "ChemDraft Assistant", kind: "info", owner: "document",
