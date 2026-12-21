@@ -372,7 +372,11 @@ function inspectBoundedClipboardPayload(payload: ClipboardReadPayload, options: 
     }
   }
 
-  for (const item of textItems) {
+  const molfileTextItems = [
+    ...textItems.filter((item) => !isMolfileMarkupType(item.type)),
+    ...textItems.filter((item) => isMolfileMarkupType(item.type))
+  ];
+  for (const item of molfileTextItems) {
     const format = detectMolfileFormat(item.text);
     if (format) {
       return {
@@ -1361,6 +1365,10 @@ export function isMarkupType(type: string): boolean {
     normalized.includes("rtf") ||
     /web[\s-]?archive/.test(normalized)
   );
+}
+
+function isMolfileMarkupType(type: string): boolean {
+  return isMarkupType(type) || type.trim().toLowerCase().split(";", 1)[0] === "text/richtext";
 }
 
 export function isVectorArtworkType(type: string): boolean {
