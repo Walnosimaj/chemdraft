@@ -63,42 +63,79 @@ export type InstalledPluginCatalogStatus = "absent" | "loaded" | "unreadable";
 export interface InstalledPluginCatalog {
   status: InstalledPluginCatalogStatus;
   records: readonly InstalledPluginRecord[];
+  /** Why the list could not be trusted. Present only when `status` is `unreadable`. */
+  reason?: string;
 }
 
 export async function readInstalledPluginCatalog(fs: PluginStagingFs): Promise<InstalledPluginCatalog> {
   let raw: string | undefined;
   try {
+    // The port returns `undefined` only for a file that is genuinely not there. A failed existence
+    // check or a failed read throws, and is "unreadable", never "absent": absent would let the next
+    // save rewrite the list without every plugin it could not see.
     raw = await fs.readTextFile(INSTALLED_PLUGINS_RECORD_FILE);
-  } catch {
+  } catch (cause: unknown) {
     // No app-data dir, an unreadable file, a denied scope: startup must survive all of it.
-    return { status: "unreadable", records: [] };
+    return unreadable([], `the file could not be read (${messageOf(cause)})`);
   }
   if (raw === undefined) {
     return { status: "absent", records: [] };
   }
   if (raw.length === 0) {
     // A zero-byte file is a torn write, not an empty catalog.
-    return { status: "unreadable", records: [] };
+    return unreadable([], "the file is empty");
   }
 
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== "object") {
-      return { status: "unreadable", records: [] };
-    }
-    const { version, plugins } = parsed as Partial<RecordsDocument>;
-    if (version !== RECORDS_VERSION || !Array.isArray(plugins)) {
-      return { status: "unreadable", records: [] };
-    }
-    const records = plugins.filter(isInstalledPluginRecord);
-    // Dropping even one record loses the only pointer to that plugin's files.
-    return { status: records.length === plugins.length ? "loaded" : "unreadable", records };
-  } catch {
-    return { status: "unreadable", records: [] };
+    parsed = JSON.parse(raw);
+  } catch (cause: unknown) {
+    return unreadable([], `the file is not valid JSON (${messageOf(cause)})`);
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return unreadable([], "the file does not hold a list of installed plugins");
+  }
+  const { version, plugins } = parsed as Partial<RecordsDocument>;
+  if (version !== RECORDS_VERSION) {
+    return unreadable([], `the file has version ${JSON.stringify(version)}, expected ${RECORDS_VERSION}`);
+  }
+  if (!Array.isArray(plugins)) {
+    return unreadable([], "the file has no plugins list");
+  }
+  const records = plugins.filter(isInstalledPluginRecord);
+  // Dropping even one record loses the only pointer to that plugin's files.
+  if (records.length !== plugins.length) {
+    return unreadable(records, `${plugins.length - records.length} of ${plugins.length} entries are malformed`);
+  }
+  return { status: "loaded", records };
+}
+
+function unreadable(records: readonly InstalledPluginRecord[], reason: string): InstalledPluginCatalog {
+  return { status: "unreadable", records, reason };
+}
+
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * Thrown by every writer when the installed-plugin list exists but cannot be trusted. Nothing has been
+ * written when it is thrown: the list on disk is exactly as it was.
+ */
+export class InstalledPluginCatalogUnreadableError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Cannot read the installed-plugin list: ${reason}; nothing was changed.`);
+    this.name = "InstalledPluginCatalogUnreadableError";
+    this.reason = reason;
   }
 }
 
-/** Read the install records. Never throws: a broken file is treated as "nothing installed". */
+/**
+ * Read the install records for display. Never throws: a broken file is treated as "nothing installed".
+ * Never use this to decide what to write back; use {@link readInstalledPluginRecordsForWrite}.
+ */
 export async function loadInstalledPluginRecords(fs: PluginStagingFs): Promise<readonly InstalledPluginRecord[]> {
   return (await readInstalledPluginCatalog(fs)).records;
 }
@@ -123,16 +160,17 @@ export async function saveInstalledPluginRecords(
  *
  * `loadInstalledPluginRecords` is deliberately lossy so startup survives a broken file, but a writer
  * that reads a partial list and saves it has just deleted every record it could not parse — and
- * those records are the only pointers to their package directories. Refuse instead.
+ * those records are the only pointers to their package directories. Only a list that is genuinely
+ * absent (an empty list) or fully loaded is returned; anything else throws
+ * {@link InstalledPluginCatalogUnreadableError} before any write. Callers that change other state
+ * (staged files, the runtime) call this first, so a refusal leaves everything as it was.
  */
-async function readInstalledPluginRecordsForWrite(
+export async function readInstalledPluginRecordsForWrite(
   fs: PluginStagingFs
 ): Promise<readonly InstalledPluginRecord[]> {
   const catalog = await readInstalledPluginCatalog(fs);
   if (catalog.status === "unreadable") {
-    throw new Error(
-      "The installed-plugin catalog could not be read, so it cannot be rewritten without losing records. Resolve the catalog file first."
-    );
+    throw new InstalledPluginCatalogUnreadableError(catalog.reason ?? "the file could not be trusted");
   }
   return catalog.records;
 }

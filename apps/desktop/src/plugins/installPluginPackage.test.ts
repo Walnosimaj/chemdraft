@@ -1108,7 +1108,7 @@ describe("updateInstalledPluginPackage", () => {
         origin: ORIGIN,
         createWorker: () => createFakeWorker().handle
       })
-    ).rejects.toThrow(/catalog could not be read/i);
+    ).rejects.toThrow(/Cannot read the installed-plugin list: .*; nothing was changed\./);
 
     expect(runtime.host.getPlugin(PLUGIN_ID)?.manifest.version).toBe(installed.record.version);
     expect(fs.pathsUnder(`installed-plugins/packages/${inspection.sourceChecksum}/`)).toEqual([]);

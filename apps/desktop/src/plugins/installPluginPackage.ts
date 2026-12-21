@@ -48,9 +48,10 @@ import {
   installedPluginUpdateStagingDir
 } from "./installedPluginPaths";
 import {
+  InstalledPluginCatalogUnreadableError,
   createInstalledPluginRecord,
-  loadInstalledPluginRecords,
   readInstalledPluginCatalog,
+  readInstalledPluginRecordsForWrite,
   removeInstalledPluginRecord,
   upsertInstalledPluginRecord,
   type InstalledPluginCatalog,
@@ -88,6 +89,8 @@ export const PluginInstallErrorCodes = {
   UpdateVersionNotNewer: "PLUGIN_UPDATE_VERSION_NOT_NEWER",
   UpdateStateChanged: "PLUGIN_UPDATE_STATE_CHANGED",
   UpdateFailed: "PLUGIN_UPDATE_FAILED",
+  /** The installed-plugin list exists but could not be read or trusted; nothing was written. */
+  CatalogUnreadable: "PLUGIN_CATALOG_UNREADABLE",
   UninstallHandoffConsentClearFailed: "PLUGIN_UNINSTALL_HANDOFF_CONSENT_CLEAR_FAILED",
   UninstallExternalToolConsentClearFailed: "PLUGIN_UNINSTALL_EXTERNAL_TOOL_CONSENT_CLEAR_FAILED",
   UninstallStorageDeleteFailed: "PLUGIN_UNINSTALL_STORAGE_DELETE_FAILED",
@@ -454,16 +457,9 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
     );
   }
 
-  const catalog = await readInstalledPluginCatalog(fs);
-  if (catalog.status === "unreadable") {
-    // The commit step rewrites this file. Refuse now rather than after staging and swapping the
-    // runtime, when the failure would leave a live plugin with no record pointing at its files.
-    throw new PluginInstallError(
-      PluginInstallErrorCodes.UpdateStateChanged,
-      "The installed-plugin catalog could not be read, so the update cannot be recorded. Resolve the catalog file first."
-    );
-  }
-  const records = catalog.records;
+  // The commit step rewrites the list. Refuse now rather than after staging and swapping the
+  // runtime, when the failure would leave a live plugin with no record pointing at its files.
+  const records = await readCatalogForWrite(fs);
   const persisted = records.find((record) => record.id === pluginId);
   if (
     !persisted ||
@@ -1014,6 +1010,9 @@ export async function uninstallPlugin(options: {
   neverRegistered?: boolean;
 }): Promise<void> {
   const { runtime, fs, pluginId, descriptor, disabledIds, neverRegistered = false } = options;
+  // The last step rewrites the list. If it cannot be read, refuse before tearing anything down or
+  // deleting files, so a refused uninstall leaves the plugin, its files, and its record as they were.
+  await readCatalogForWrite(fs);
   // A record that never registered took nothing from a bundled plugin, so there is nothing to hand back.
   const restores = neverRegistered ? undefined : options.restores;
   const bundledOwner = neverRegistered
@@ -1059,7 +1058,12 @@ export async function uninstallPlugin(options: {
       console.warn(`Uninstalling "${pluginId}": could not remove ${stagedPath}.`, error);
     }
   }
-  const remainingInstalls = await removeInstalledPluginRecord(fs, pluginId);
+  let remainingInstalls: readonly InstalledPluginRecord[];
+  try {
+    remainingInstalls = await removeInstalledPluginRecord(fs, pluginId);
+  } catch (cause: unknown) {
+    throw asCatalogError(cause);
+  }
 
   // Clear consent after the host and catalog stop exposing the plugin, for every install record —
   // including one that never loaded beside a bundled plugin of the same id. Each grant also names the
@@ -1155,7 +1159,9 @@ export async function uninstallPlugin(options: {
  * restores it.
  */
 async function assertInstallable(fs: PluginStagingFs, pluginId: string): Promise<void> {
-  const records = await loadInstalledPluginRecords(fs);
+  // Strict, not the display read: the install ends by rewriting the list, and it first clears this
+  // id's staging directory, which belongs to an existing install that an unreadable list would hide.
+  const records = await readCatalogForWrite(fs);
   const existing = records.find((record) => record.id === pluginId);
   if (existing) {
     throw new PluginInstallError(
@@ -1245,7 +1251,24 @@ async function safelyRemove(fs: PluginStagingFs, path: string): Promise<void> {
   }
 }
 
+/** Read the installed-plugin list for a caller that will rewrite it; refuse if it cannot be trusted. */
+async function readCatalogForWrite(fs: PluginStagingFs): Promise<readonly InstalledPluginRecord[]> {
+  try {
+    return await readInstalledPluginRecordsForWrite(fs);
+  } catch (cause: unknown) {
+    throw asCatalogError(cause);
+  }
+}
+
+/** Give an unreadable-list refusal its own install error code, keeping its specific message. */
+function asCatalogError(cause: unknown): unknown {
+  return cause instanceof InstalledPluginCatalogUnreadableError
+    ? new PluginInstallError(PluginInstallErrorCodes.CatalogUnreadable, cause.message)
+    : cause;
+}
+
 function asUpdateError(cause: unknown, pluginId: string): Error {
+  cause = asCatalogError(cause);
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }
@@ -1257,6 +1280,7 @@ function asUpdateError(cause: unknown, pluginId: string): Error {
 }
 
 function asInstallError(cause: unknown, pluginId: string): Error {
+  cause = asCatalogError(cause);
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }
