@@ -109,19 +109,43 @@ export function formattingInstalledOnlyItsOwnChanges(
  * the edited box `objectId`; otherwise the close records `installed` as it is. So closing the box never attaches a loose
  * charge sign that its formatting kept loose, nor changes any other object's marks or charges, and the box itself is
  * still the normalized box every step installed.
+ *
+ * The edited box is the one object exempt, at its own place: the object the editor resolves `objectId` to (the first with
+ * that id in page order, as `findDocumentObject` and `updateObject` do), at that page and position, and only while it
+ * is a text object both as installed and as normalized. Object ids are unique per page only, so another page's object
+ * with the same id (a molecule whose atom normalization would charge from a legacy bond-anchored sign) is never exempt
+ * (text-close-exempts-by-id).
  */
 export function textEditClosePresent(
   installed: ChemDraftDocument, normalized: ChemDraftDocument, objectId: string
 ): ChemDraftDocument {
   if (normalized === installed || installed.pages.length !== normalized.pages.length) return installed;
+  const box = editedTextBoxPosition(installed, normalized, objectId);
   const onlyTheBox = normalized.pages.every((page, index) => {
     const before = installed.pages[index]!;
     return before.objects.length === page.objects.length && page.objects.every((object, at) => {
       const previous = before.objects[at]!;
-      return previous.id === object.id && (object.id === objectId || object === previous || sameValue(object, previous));
+      return previous.id === object.id &&
+        (object === previous || sameValue(object, previous) || (box?.page === index && box.at === at));
     });
   });
   return onlyTheBox ? normalized : installed;
+}
+
+/**
+ * Where the edited text box `objectId` is: the page and position of the first object with that id in `installed`, in
+ * page order, when that object is text and `normalized` still has a text object with that id there. Undefined otherwise.
+ */
+function editedTextBoxPosition(
+  installed: ChemDraftDocument, normalized: ChemDraftDocument, objectId: string
+): { page: number; at: number } | undefined {
+  for (const [page, { objects }] of installed.pages.entries()) {
+    const at = objects.findIndex(object => object.id === objectId);
+    if (at < 0) continue;
+    const after = normalized.pages[page]?.objects[at];
+    return objects[at]!.type === "text" && after?.id === objectId && after.type === "text" ? { page, at } : undefined;
+  }
+  return undefined;
 }
 
 /**

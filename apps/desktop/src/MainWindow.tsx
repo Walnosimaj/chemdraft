@@ -967,7 +967,6 @@ import {
   formattingInstalledOnlyItsOwnChanges, onlyTextObjectChanged, recordTextEditStyleStep, restoreTextEditStyleState, sameTextBoxState,
   textEditClosePresent, textEditStyleHistoryAfterInput, textEditStyleHistoryStep, type TextEditStyleHistory
 } from "./textEditStyleHistory";
-import { textBoxCenteredOn } from "./textDragOutAnchor";
 import { PluginManagerDialog } from "./plugins/PluginManagerDialog";
 import { revealRecognitionScreenCaptures } from "./plugins/recognitionScreenCaptures";
 import { PluginPromptTextDialog } from "./plugins/PluginPromptTextDialog";
@@ -2466,8 +2465,10 @@ export function MainWindow({
   // before React observes it. `style` is the text style the box was created with: a typed
   // element converts unless that box was styled differently afterwards. The current text
   // defaults are no baseline, since formatting a selected box updates them too.
-  // `draggedOut`: the box was dragged out from its press (`beginTextDragOut`), so it converts at that press point.
-  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle; draggedOut?: true }>());
+  // `staysText`: the box was dragged out from its press (`beginTextDragOut`). It stays plain text when it closes, never
+  // an atom label, a relabel or an ion (owner decision, J10a), even if the drag came back to the click's frame. Its
+  // entry is kept only so its first edit still belongs to the placement, as a clicked box's does.
+  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle; staysText?: true }>());
   // Only fresh insertions own a placeholder. Synchronous clearing also protects focus retries.
   const pendingTextPlaceholderObjectIdRef = useRef<string | undefined>(undefined);
   const isTextPlaceholderPending = useCallback((objectId: string) =>
@@ -9525,22 +9526,20 @@ export function MainWindow({
   const convertCommittedText = useCallback((objectId: string) => {
     const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(objectId);
     if (!awaiting) return;
-    const { point: placement, style: baselineStyle, draggedOut } = awaiting;
+    const { point: placement, style: baselineStyle, staysText } = awaiting;
     textPlacementsAwaitingAutoConversionRef.current.delete(objectId);
+    // A dragged-out box closes as the plain text it is, whatever was typed and wherever it lies.
+    if (staysText) return;
     // A previous box may convert after a second placement. Its untouched first edit still
     // belongs to that placement, rather than becoming an existing-text edit at conversion.
     textAutoConversionInProgressRef.current = true;
     try {
       const currentDocument = documentRef.current;
-      // A dragged-out box converts at its press point, whose frame the typing and the release leave differently: every
-      // conversion below reads the box centred there, so either order gives the same chemistry (`textBoxCenteredOn`).
-      // The moved box is only read; each conversion removes it, and nothing is committed unless one converts.
-      const source = draggedOut ? textBoxCenteredOn(currentDocument, objectId, placement) : currentDocument;
-      if (!canAutoConvertNativeTextObjectToAtom(source, objectId, baselineStyle)) return;
+      if (!canAutoConvertNativeTextObjectToAtom(currentDocument, objectId, baselineStyle)) return;
       // On an atom the text relabels it; a charged symbol ("Zn2+") sets its element and charge.
-      const labelResult = convertNativeTextObjectToAtomLabel(source, objectId, undefined, placement);
+      const labelResult = convertNativeTextObjectToAtomLabel(currentDocument, objectId, undefined, placement);
       if (labelResult.target) {
-        if (labelResult.document !== source) {
+        if (labelResult.document !== currentDocument) {
           commitDocumentChange(
             labelResult.document,
             atomLabelUndoLabel(
@@ -9562,10 +9561,10 @@ export function MainWindow({
       }
       // The path above already performed the atom hit-test. Only its no-target path without a
       // refusal reaches the open-space element conversion, so do not repeat that hit-test here.
-      const conversion = convertNativeTextObjectToAtomResult(source, objectId, { skipAtomLabel: true, baselineStyle });
+      const conversion = convertNativeTextObjectToAtomResult(currentDocument, objectId, { skipAtomLabel: true, baselineStyle });
       if (conversion.message) setStatus(conversion.message);
       const converted = conversion.document;
-      if (converted !== source) {
+      if (converted !== currentDocument) {
         const placedFrom = documentHistoryRef.current.past.at(-1);
         if (!commitDocumentChange(converted, undefined, false, undefined, CHEMISTRY_EDIT)) return;
         // The new atom belongs to the box's placement entry, as its typing does: one undo removes
@@ -20379,12 +20378,8 @@ export function MainWindow({
       // A box written by anything else since the drag-out's last frame is left as it is.
       const next = textDragOutDocument(drag, point);
       if (!next) return false;
-      replacePresentDocument(next, false, undefined, true);
-      // The box's conversions keep the press point as their one anchor (`applyTextDocumentAtPoint`, `beginTextDragOut`),
-      // as they do when the typing comes before the release: the dragged rectangle's corner can lie over an atom the
-      // press never touched, which a typed "N" must never relabel (text-drag-out-relabels-untouched-atom), and a
-      // stand-alone ion is made at the press, never at the centre of whichever frame the gesture's order left.
-      return Math.hypot(point.x - drag.startPoint.x, point.y - drag.startPoint.y) >= DRAG_THRESHOLDS.placement;
+      // The box stays plain text when it closes (`beginTextDragOut`), so its frame never decides any chemistry.
+      return replacePresentDocument(next, false, undefined, true);
     }
     const resized = resizeTextDocumentFromDrag(drag, point);
     if (resized === drag.startDocument) {
@@ -20606,10 +20601,11 @@ export function MainWindow({
       endTextDragOut();
       return undefined;
     }
-    // From here the box's frame depends on the gesture's order (typing ends the drag-out at its last frame, a release
-    // installs its own), so its conversion keeps the press point, kept even if the drag-out is later cancelled.
+    // A dragged-out box is a text box: it stays plain text when it closes, whatever is typed in it and whatever lies
+    // under it (owner decision, J10a). So does one whose drag came back to the click's frame (released at the press,
+    // or cancelled): once the press crossed the drag threshold, the box is a dragged-out box.
     const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(object.id);
-    if (awaiting) textPlacementsAwaitingAutoConversionRef.current.set(object.id, { ...awaiting, draggedOut: true });
+    if (awaiting) textPlacementsAwaitingAutoConversionRef.current.set(object.id, { ...awaiting, staysText: true });
     const drag: TextResizeState = {
       pointerId: press.pointerId,
       objectId: object.id,

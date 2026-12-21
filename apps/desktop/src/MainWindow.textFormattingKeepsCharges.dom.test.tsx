@@ -8,7 +8,8 @@
 import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
-  applyPatches, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject, type TextObject
+  applyPatches, parseDocument, serializeDocument, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject,
+  type TextObject
 } from "@chemdraft/chem-core";
 import { phase4Timestamp } from "@chemdraft/document-workflow-core";
 import {
@@ -243,5 +244,89 @@ describe.each(SESSION_PLATFORMS)("formatting in an open text box never changes c
       normalization.disturb = false;
       await host.dispose();
     }
+  });
+});
+
+// text-close-exempts-by-id (review of text-close-attaches-charge): object ids are unique per page only, and the close
+// exempted the edited box by id. With a page-two molecule sharing the page-one box's id, and a legacy bond-anchored +
+// sign beside its neutral atom, closing the formatted box let normalization charge that atom (the sign itself unchanged)
+// and recorded it under "Edit Text". Only the edited text object, at its page and position, is exempt now.
+const SHARED_ID = "shared";
+
+/** Page 1: a text box with id `shared`. Page 2: a C-C molecule with the same id and a legacy bond-anchored + sign 18 px
+ *  above its neutral atom c1, as a file stores it. */
+function twoPageFile(): { contents: string; moleculeId: string } {
+  const base = createPhase4Document("Two pages");
+  const page = base.pages[0]!;
+  const note = insertNativeTextObject(base, { x: 480, y: 460 }, "Note").pages[0].objects
+    .find((object): object is TextObject => object.type === "text")!;
+  const molecule: MoleculeObject = {
+    id: SHARED_ID, type: "molecule", x: 290, y: 290, width: 60, height: 20, rotation: 0, style: {},
+    structureFormat: "smiles", structure: "", superatoms: [], rGroups: [],
+    atoms: [
+      { id: "c1", element: "C", x: 300, y: 300, formalCharge: 0 },
+      { id: "c2", element: "C", x: 340, y: 300, formalCharge: 0 }
+    ],
+    bonds: [{ id: "b1", fromAtomId: "c1", toAtomId: "c2", order: "single" }]
+  };
+  const tool = marks(applyChargeToolAtPoint(base, 1, { x: 700, y: 80 }))[0]!;
+  const center = { x: 300, y: 282 };
+  const plus: ElectronMarkObject = {
+    ...tool, x: center.x - tool.width / 2, y: center.y - tool.height / 2,
+    anchor: { kind: "bond", objectId: SHARED_ID, bondId: "b1" }, atomAssociation: undefined
+  };
+  const contents = serializeDocument(parseDocument({
+    ...base,
+    pages: [{ ...page, objects: [{ ...note, id: SHARED_ID }] }, { ...page, id: "page_002", objects: [molecule, plus] }],
+    selection: { pageId: page.id, objectIds: [] }
+  }));
+  return { contents, moleculeId: SHARED_ID };
+}
+
+/** Page two as chemistry: each atom's charges, and the sign's anchor and place. */
+function pageTwoChemistry(document: ChemDraftDocument) {
+  const objects = document.pages[1]?.objects ?? [];
+  const molecule = objects.find((object): object is MoleculeObject => object.type === "molecule");
+  const mark = objects.find((object): object is ElectronMarkObject => object.type === "electron-mark");
+  return {
+    atoms: molecule?.atoms.map(atom => ({ id: atom.id, formalCharge: atom.formalCharge, markCharge: atom.markCharge })),
+    mark: mark && { anchor: mark.anchor, atomAssociation: mark.atomAssociation, x: mark.x, y: mark.y, charge: mark.charge }
+  };
+}
+
+describe.each(SESSION_PLATFORMS)("closing a formatted text box exempts only that box, by page and position (%s)", platform => {
+  it("a page-two molecule sharing the box's id keeps its atom uncharged through the close, Undo and Redo", async () => {
+    const file = twoPageFile();
+    const host = await mountSessionHost({ document: createPhase4Document("Start"), platform, nativePalette: false });
+    try {
+      await openFile(host, platform, file);
+      const opened = host.document();
+      expect(opened.pages).toHaveLength(2);
+      expect(textObject(host).id).toBe(SHARED_ID);
+      const before = pageTwoChemistry(opened);
+      expect(before.atoms).toEqual([
+        { id: "c1", formalCharge: 0, markCharge: undefined }, { id: "c2", formalCharge: 0, markCharge: undefined }
+      ]);
+      expect(before.mark?.anchor).toMatchObject({ kind: "bond", objectId: SHARED_ID });
+
+      await openEditor(host);
+      const original = textObject(host);
+      await host.command(SIZE_24);
+      expect(textObject(host).style.fontSizePx).toBe(SIZE_24_PX);
+      expect(pageTwoChemistry(host.document())).toEqual(before);
+
+      await host.key("Escape");
+      expect(host.container.querySelector(".text-object-editor")).toBeNull();
+      expect(textObject(host).style.fontSizePx).toBe(SIZE_24_PX);
+      expect(pageTwoChemistry(host.document())).toEqual(before);
+      const sized = textObject(host);
+
+      await host.command("edit.undo");
+      expect(textObject(host)).toEqual(original);
+      expect(pageTwoChemistry(host.document())).toEqual(before);
+      await host.command("edit.redo");
+      expect(textObject(host)).toEqual(sized);
+      expect(pageTwoChemistry(host.document())).toEqual(before);
+    } finally { await host.dispose(); }
   });
 });
