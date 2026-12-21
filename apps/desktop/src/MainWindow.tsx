@@ -74,7 +74,7 @@ import {
 } from "./zoomAnchor";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
-import { onFileDialogRefused } from "./fileDialogGuard";
+import { nativeFilePanelOwnsEditCommands, onFileDialogRefused } from "./fileDialogGuard";
 import { loadAskToSaveBeforeQuit } from "./quitSettings";
 import { loadStartWithFreshDocument } from "./startupSettings";
 import { scheduleMacos14Notice } from "./macos14Notice";
@@ -963,6 +963,10 @@ import {
   resolveEditHistoryRoute,
   stripForcedDocumentHistorySuffix
 } from "./editHistoryRouting";
+import {
+  formattingInstalledOnlyItsOwnChanges, onlyTextObjectChanged, recordTextEditStyleStep, restoreTextEditStyleState, sameTextBoxState,
+  textEditClosePresent, textEditStyleHistoryAfterInput, textEditStyleHistoryStep, type TextEditStyleHistory
+} from "./textEditStyleHistory";
 import { PluginManagerDialog } from "./plugins/PluginManagerDialog";
 import { revealRecognitionScreenCaptures } from "./plugins/recognitionScreenCaptures";
 import { PluginPromptTextDialog } from "./plugins/PluginPromptTextDialog";
@@ -1152,8 +1156,8 @@ import {
   artTransformQaSelectionDocument
 } from "./documentWindow/artQaScenes";
 import {
-  type AtomLabelEditOptions, type AtomLabelEditState, type AtomLabelFinishReason, atomLabelEditKeepsStartingText,
-  atomLabelEditWriteStart, atomLabelUndoLabel, documentHasAtomLabelDraft, finishedAtomLabelDraft
+  type AtomLabelEditOptions, type AtomLabelEditState, type AtomLabelFinishReason, atomLabelEditKeepsStartingText, atomLabelEditOpeningText,
+  atomLabelEditUntouched, atomLabelEditWriteStart, atomLabelUndoLabel, documentHasAtomLabelDraft, finishedAtomLabelDraft
 } from "./documentWindow/atomLabelEditSession";
 import { openBrowserUtilityWindow, shouldEnableArtStyleQaLayer, shouldEnableArtTransformQaLayer } from "./documentWindow/browserGates";
 import { DocumentObjectView } from "./documentWindow/canvas/DocumentObjectView";
@@ -1395,6 +1399,11 @@ type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?
 
 /** The status of every edit refused while a gesture is held: Undo and Redo (#553) and owner decision 2. */
 const HELD_GESTURE_EDIT_STATUS = "Finish or cancel the current drag first";
+// Formatting in an open text box, or its in-editor Undo and Redo, that would also change the drawing outside the
+// box (commit normalization attaching a loose charge sign to an atom): refused, nothing changed.
+const TEXT_FORMATTING_REFUSED_STATUS = "Text formatting not applied: it would also change the drawing outside the text box";
+const TEXT_FORMATTING_HISTORY_REFUSED_STATUS =
+  "Text formatting not undone or redone: it would also change the drawing outside the text box";
 // A Cut whose clipboard write finished after its drawing stopped showing (a tab switch, an Open), or after the
 // cut objects changed: the clipboard holds the copy, and nothing is deleted anywhere.
 const CUT_DOCUMENT_CHANGED_STATUS = "Cut copied the selection but deleted nothing: its drawing is no longer showing";
@@ -2127,6 +2136,9 @@ export function MainWindow({
   const objectResizeReadoutTimeoutRef = useRef<number | undefined>(undefined);
   const groupTransformDragRef = useRef<GroupTransformDragState | null>(null);
   const textResizeRef = useRef<TextResizeState | null>(null);
+  // A Text tool press that placed a new box and may still drag it out (`startTextDragOut`). It holds nothing: the
+  // drag-out begins as a `drawn` text resize only once the pointer crosses the drag threshold, as a marquee does.
+  const textDragOutPressRef = useRef<{ pointerId: number; objectId: string; startPoint: ClientPoint } | undefined>(undefined);
   // The start document of the outermost `commitDocumentHistoryFrom` in progress: a drag's own commit
   // records from its `startDocument` and must not disarm that drag.
   const historyCommitStartRef = useRef<ChemDraftDocument | undefined>(undefined);
@@ -2135,6 +2147,27 @@ export function MainWindow({
   // it would be while its drag was armed. Held per pointer: another contact neither ends a hold
   // nor starts one.
   const disarmedGesturePointerIdsRef = useRef(new Set<number>());
+  /**
+   * Ends the Text tool's drag-out of a new box (`startTextDragOut`) where it is, writing nothing: typing or
+   * formatting the box while the press is still held, or anything else writing the document, takes over from it,
+   * so no later preview, release or cancel can put back a frame or text from before that write.
+   */
+  const endTextDragOut = useCallback((objectId?: string) => {
+    // The drag-out's capture is optional (`startTextDragOut`): a host without pointer capture holds none to release.
+    const release = (pointerId: number) => {
+      try { releaseGesturePointer(pointerId); } catch { /* nothing was captured */ }
+    };
+    const press = textDragOutPressRef.current;
+    if (press && (objectId === undefined || press.objectId === objectId)) {
+      textDragOutPressRef.current = undefined;
+      release(press.pointerId);
+    }
+    const drag = textResizeRef.current;
+    if (!drag?.drawn || (objectId !== undefined && drag.objectId !== objectId)) return;
+    textResizeRef.current = null;
+    disarmedGesturePointerIdsRef.current.add(drag.pointerId);
+    release(drag.pointerId);
+  }, [releaseGesturePointer]);
   const artStylePreviewRef = useRef<{ startDocument: ChemDraftDocument; undoLabel: string; commandKey: string; commandId: string } | null>(null);
   // `chemistry` is the commit policy of a preview that changes chemistry on purpose (a bond stereo
   // command's scoped chemistry edit); unset, the preview settles under PRESERVE_CHEMISTRY.
@@ -2404,6 +2437,9 @@ export function MainWindow({
   const textEditHistorySnapshotRef = useRef<{
     objectId: string; document: ChemDraftDocument; documentIdentity: number;
   } | undefined>(undefined);
+  // Formatting made in the open text editor, which Undo and Redo there step through (`stepTextEditStyle`).
+  const textEditStyleHistoryRef = useRef<TextEditStyleHistory | undefined>(undefined);
+  const stepTextEditStyleRef = useRef<(direction: "undo" | "redo") => boolean>(() => false);
   const checkpointTextEditBeforeCommitRef = useRef<(beforePreview?: ChemDraftDocument) => (() => void) | undefined>(() => undefined);
   const prepareTextEditCheckpointRef = useRef<(history: DocumentHistory) => {
     history: DocumentHistory; complete: () => void; resume: () => void;
@@ -2429,7 +2465,10 @@ export function MainWindow({
   // before React observes it. `style` is the text style the box was created with: a typed
   // element converts unless that box was styled differently afterwards. The current text
   // defaults are no baseline, since formatting a selected box updates them too.
-  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle }>());
+  // `staysText`: the box was dragged out from its press (`beginTextDragOut`). It stays plain text when it closes, never
+  // an atom label, a relabel or an ion (owner decision, J10a), even if the drag came back to the click's frame. Its
+  // entry is kept only so its first edit still belongs to the placement, as a clicked box's does.
+  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle; staysText?: true }>());
   // Only fresh insertions own a placeholder. Synchronous clearing also protects focus retries.
   const pendingTextPlaceholderObjectIdRef = useRef<string | undefined>(undefined);
   const isTextPlaceholderPending = useCallback((objectId: string) =>
@@ -2479,6 +2518,8 @@ export function MainWindow({
   const previousAtomLabelEditRef = useRef<AtomLabelEditState | undefined>(undefined);
   const cancelledAtomLabelEditRef = useRef<AtomLabelEditState | undefined>(undefined);
   const finalizedAtomLabelEditRef = useRef<AtomLabelEditState | undefined>(undefined);
+  // The edit whose editor opened showing its atom's label and has not yet selected it (`focusAtomLabelEditorDom`).
+  const atomLabelOpeningSelectionRef = useRef<AtomLabelEditState | undefined>(undefined);
   const [textStyleDefaults, setTextStyleDefaults] = useState<NativeTextStyle>(DefaultNativeTextStyle);
   useEffect(() => {
     // Persisted insertion defaults follow preset application, file reopen and undo/redo.
@@ -2785,6 +2826,30 @@ export function MainWindow({
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
   const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
+  /**
+   * The document a Text tool drag-out of a new box (`startTextDragOut`) shows with its pointer at `point`, from the
+   * present: past the drag threshold the box spans the press and the pointer, its top-left corner the rectangle's,
+   * and it wraps at the rectangle's width through the fixed-width frame an edge drag sets
+   * (`resizeNativeTextObjectBox`); below it, the box as the press placed it. Only the box changes. Undefined when the
+   * box is no longer as the drag-out last left it (typed, formatted or otherwise written since): the drag-out then
+   * ends, writing nothing (`endTextDragOut`).
+   */
+  const textDragOutDocument = useCallback((drag: TextResizeState, point: ClientPoint): ChemDraftDocument | undefined => {
+    const present = documentRef.current;
+    const box = findDocumentObject(present, drag.objectId);
+    const placed = findDocumentObject(drag.startDocument, drag.objectId);
+    const own = drag.drawnBox ?? placed;
+    if (box?.type !== "text" || placed?.type !== "text" || own?.type !== "text" || !sameTextBoxState(box, own)) return undefined;
+    const dx = point.x - drag.startPoint.x;
+    if (Math.hypot(dx, point.y - drag.startPoint.y) < DRAG_THRESHOLDS.placement) {
+      return sameTextBoxState(box, placed) ? present : restoreTextEditStyleState(present, drag.objectId, placed);
+    }
+    return resizeNativeTextObjectBox(present, drag.objectId, {
+      x: Math.min(drag.startPoint.x, point.x),
+      y: Math.min(drag.startPoint.y, point.y),
+      width: Math.abs(dx)
+    });
+  }, []);
   // Identifies the working document for a plugin's `documents.applyPatch` (see
   // `DesktopPluginRuntimeOptions.getActiveDocumentKey`). Bumped only in `resetDocumentHistory` — the
   // single place the document is REPLACED (File > New, every Open path including session restore) —
@@ -4061,11 +4126,16 @@ export function MainWindow({
   // later press of a nudge burst, a hotkey label coalesced into the hotkey's entry, typing and formatting in an
   // open text editor). It is logged as the user's edit (`userEditsRef`) with the objects it changed, so a write
   // based before it that acts on one of them is refused, as it would be after a new entry.
+  // `formatting`: a pure formatting change (an open text box's formatting and its in-editor Undo and Redo). Stored
+  // electron marks are kept where they are, as an opened file keeps them, and the document installed must change
+  // nothing the formatting itself did not (`formattingInstalledOnlyItsOwnChanges`): otherwise nothing is installed
+  // and `refused` is set, so formatting never attaches a loose charge sign to an atom (formatting-undo-attaches-charge).
   const replacePresentDocument = useCallback((
     nextDocumentOrUpdate: ChemDraftDocument | ((current: ChemDraftDocument) => ChemDraftDocument),
     palettePreview = false,
     labelReplacement?: (present: ChemDraftDocument) => string,
-    userEdit = false
+    userEdit = false,
+    formatting?: { refused?: boolean }
   ): boolean => {
     if (quitMutationFrozenRef.current) throw new Error("Quit is completing; the pending edit was not applied.");
     let changed = false;
@@ -4078,10 +4148,17 @@ export function MainWindow({
 
       const tabId = activeDocumentTabIdRef.current;
       const preserved = preservedOpenDocumentsRef.current.get(tabId);
-      const selectionOnly = preserved !== undefined &&
-        documentContentMatchesExceptSelection(preserved, nextDocument);
-      const present = preserved === nextDocument || selectionOnly
-        ? nextDocument : normalizeCommittedDocument(nextDocument);
+      // A selection change of the present (the release of a press that closed a text box, say) installs as it is: the
+      // present was normalized as it was installed, and normalizing it again could attach a loose charge sign that an
+      // opened file or a formatting step kept loose (text-close-attaches-charge).
+      const selectionOnly = documentContentMatchesExceptSelection(currentHistory.present, nextDocument) ||
+        (preserved !== undefined && documentContentMatchesExceptSelection(preserved, nextDocument));
+      const present = preserved === nextDocument || selectionOnly ? nextDocument
+        : normalizeCommittedDocument(nextDocument, formatting ? { preserveElectronMarks: true } : undefined);
+      if (formatting && !formattingInstalledOnlyItsOwnChanges(currentHistory.present, nextDocument, present)) {
+        formatting.refused = true;
+        return currentHistory;
+      }
       // Still the same entry: it keeps the present's label, marked as carried over unless replaced.
       const replacement = labelReplacement?.(present);
       const undoLabel = replacement ?? documentUndoLabelsRef.current.get(currentHistory.present);
@@ -4097,6 +4174,29 @@ export function MainWindow({
     }
     return changed;
   }, [installDocumentHistory]);
+  /**
+   * Cancels the Text tool's drag-out of a new box (`startTextDragOut`), keeping nothing of the drag: a press not yet
+   * past the drag threshold ends as the click it was (its default box stays), and a drag-out puts the box back as its
+   * press placed it, as a pointercancel does, while the box is still the drag-out's own (`textDragOutDocument`).
+   * A lost capture, the window losing focus and Escape in the box's editor end it so, and no later move or release
+   * can drag a box the user let go of (text-drag-out-lifecycle). `objectId`: only the drag-out of that box.
+   */
+  const cancelTextDragOut = useCallback((objectId?: string) => {
+    const press = textDragOutPressRef.current;
+    if (press && (objectId === undefined || press.objectId === objectId)) endTextDragOut(press.objectId);
+    const drag = textResizeRef.current;
+    if (!drag?.drawn || (objectId !== undefined && drag.objectId !== objectId)) return;
+    textResizeRef.current = null;
+    const restored = textDragOutDocument(drag, drag.startPoint);
+    if (restored) replacePresentDocument(restored);
+    try { releaseGesturePointer(drag.pointerId); } catch { /* nothing was captured */ }
+  }, [endTextDragOut, releaseGesturePointer, replacePresentDocument, textDragOutDocument]);
+  useEffect(() => {
+    // Leaving the window (an app switch with the button held) can take the release with it.
+    const cancelOnBlur = () => cancelTextDragOut();
+    window.addEventListener("blur", cancelOnBlur);
+    return () => window.removeEventListener("blur", cancelOnBlur);
+  }, [cancelTextDragOut]);
   // Strip the live draft before normalization, then carry the name across both object changes.
   const atomLabelHistorySnapshot = useCallback((current: ChemDraftDocument): ChemDraftDocument => {
     const edit = activeAtomLabelEditRef.current;
@@ -4581,7 +4681,8 @@ export function MainWindow({
     startDocument: ChemDraftDocument,
     nextDocument: ChemDraftDocument,
     undoLabel?: string,
-    assertFinalDocument?: (document: ChemDraftDocument) => void,
+    // May return the document to record in place of the normalized one (`prepareDocumentCommit`).
+    assertFinalDocument?: (document: ChemDraftDocument) => ChemDraftDocument | void,
     chemistry: CommitChemistryPolicy = PRESERVE_CHEMISTRY
   ): boolean => {
     if (quitMutationFrozenRef.current) throw new Error("Quit is completing; the pending edit was not applied.");
@@ -8062,11 +8163,20 @@ export function MainWindow({
         : (atom.labelBondSide ? { initialLabelBondSide: atom.labelBondSide } : {})),
       documentIdentity: continuing?.documentIdentity ?? documentIdentityRef.current,
       historyNavigation: continuing?.historyNavigation ?? historyNavigationCountRef.current,
-      draft: options.draft ?? (options.clearDraft ? "" : atom.element),
+      // The editor opens showing the atom's current label, all of it selected (owner decision 2026-12-18), or empty on
+      // a plain carbon; restarting the running edit keeps what it shows. A blank opening is recorded too (`openedText`
+      // ""), so a close with nothing typed writes nothing there either (`atomLabelEditUntouched`).
+      ...(() => {
+        if (options.draft !== undefined) return { draft: options.draft };
+        if (continuing) return { draft: continuing.draft, ...(continuing.openedText !== undefined ? { openedText: continuing.openedText } : {}) };
+        const opening = atomLabelEditOpeningText(object, atom);
+        return { draft: opening, openedText: opening };
+      })(),
       selectionBefore
     };
     // Own the keyboard immediately, including before React mounts/focuses the input.
     activeAtomLabelEditRef.current = edit;
+    atomLabelOpeningSelectionRef.current = !continuing && edit.openedText !== undefined ? edit : undefined;
     setActiveAtomLabelEdit(edit);
     setSelectedNativeMoleculePart({ objectId: target.objectId, kind: "atom", atomId: target.atomId });
     setHoveredNativeAtom(undefined);
@@ -8076,9 +8186,10 @@ export function MainWindow({
   }, [replacePresentDocument]);
 
   const updateAtomLabelDraft = useCallback((state: AtomLabelEditState, draft: string) => {
+    // A keystroke is typed text: the label the editor opened showing no longer stands for "no change".
     setActiveAtomLabelEdit((current) =>
       current && current.objectId === state.objectId && current.atomId === state.atomId
-        ? { ...current, draft }
+        ? { ...current, draft, openedText: undefined }
         : current
     );
 
@@ -8125,7 +8236,11 @@ export function MainWindow({
     const { start, draft } = state.escapeRestore ?? {};
     const exact = start !== undefined && draft !== undefined && documentRef.current === draft &&
       state.documentIdentity === documentIdentityRef.current && state.historyNavigation === historyNavigationCountRef.current;
-    const changed = exact ? replacePresentDocument(start) : replacePresentDocument((current) => {
+    // Nothing typed (`atomLabelEditUntouched`): nothing to put back, so nothing is written or normalized. A label
+    // another edit wrote on the atom meanwhile still wins the close, as below.
+    const untouched = atomLabelEditUntouched(state);
+    if (untouched && !documentOwnsAtomLabelDraft(documentRef.current, state)) state.cancellation.superseded = true;
+    const changed = untouched ? false : exact ? replacePresentDocument(start) : replacePresentDocument((current) => {
       if (!documentOwnsAtomLabelDraft(current, state)) {
         state.cancellation.superseded = true;
         return current;
@@ -8169,16 +8284,30 @@ export function MainWindow({
     if (state.documentIdentity !== documentIdentityRef.current ||
       state.historyNavigation !== historyNavigationCountRef.current ||
       (!atomLabelEditKeepsStartingText(state) && !documentHasAtomLabelDraft(documentRef.current, state))) return undefined;
+    // Nothing typed: the close writes, normalizes and records nothing (`atomLabelEditUntouched`).
+    if (atomLabelEditUntouched(state)) {
+      setStatus("");
+      return finishedAtomLabelDraft(documentRef.current, state);
+    }
     const result = finishedAtomLabelDraft(documentRef.current, state);
     const changed = !atomLabelEditKeepsStartingText(state) && result.document !== result.baseline;
+    // The Undo step goes back to the drawing as it was when the edit began, whenever every write since was one of
+    // this edit's own keys (Escape's exact restore). A key's preview commit can attach a loose sign to the atom being
+    // relabelled (the known rule); stripping the label from the present (`result.baseline`) keeps that sign attached
+    // and its charge, so one Undo gave back the old label still charged (label-edit-undo-keeps-loose-charge).
+    // Anything else written meanwhile keeps the stripped present as before.
+    const { start: editStart, draft: lastDraft } = state.escapeRestore ?? {};
+    const undoBefore = editStart !== undefined && lastDraft !== undefined && documentRef.current === lastDraft
+      ? editStart : result.baseline;
     const currentLabel = documentUndoLabelsRef.current.get(documentRef.current);
     if (currentLabel) documentUndoLabelsRef.current.set(result.baseline, currentLabel);
+    if (currentLabel) documentUndoLabelsRef.current.set(undoBefore, currentLabel);
     // Coalesce only with the first key's own entry; a later external commit stays separate.
     if (changed && state.continuesHotkey && documentHistoryRef.current.past.at(-1) === state.hotkeyUndoDocument) {
       replacePresentDocument(result.document, false, undefined, true);
       claimDocumentUndoLabel(documentRef.current, atomLabelUndoLabel(result.baseline, result.target, state.draft));
     } else if (changed) {
-      commitDocumentHistoryFrom(result.baseline, result.document, atomLabelUndoLabel(result.baseline, result.target, state.draft), undefined, CHEMISTRY_EDIT);
+      commitDocumentHistoryFrom(undoBefore, result.document, atomLabelUndoLabel(result.baseline, result.target, state.draft), undefined, CHEMISTRY_EDIT);
       // snapshotDocumentTab finishes drafts before close/quit checks this ref. The history
       // commit queues its dirty-state update; reconcile it now, as the table finisher does.
       // A Save while the editor was open may already have written this exact draft.
@@ -8339,6 +8468,18 @@ export function MainWindow({
     const editor = pageRef.current?.querySelector<HTMLInputElement>(
       `:is([data-object-id="${cssEscapeIdentifier(objectId)}"], [data-object-chrome="${cssEscapeIdentifier(objectId)}"]) [data-atom-label-editor="true"][data-atom-id="${cssEscapeIdentifier(atomId)}"]`
     );
+    // An editor that opened showing the atom's label selects all of it once, so typing replaces it (owner decision
+    // 2026-12-18), the same on every platform. Only while nothing has been typed: never over the user's own text.
+    const opening = atomLabelOpeningSelectionRef.current;
+    if (editor && opening?.objectId === objectId && opening.atomId === atomId) {
+      atomLabelOpeningSelectionRef.current = undefined;
+      const edit = activeAtomLabelEditRef.current;
+      if (edit?.objectId === objectId && edit.atomId === atomId && edit.openedText !== undefined && editor.value === edit.openedText) {
+        if (editor.ownerDocument.activeElement !== editor) editor.focus({ preventScroll: true });
+        editor.select();
+        return;
+      }
+    }
     // Already focused: leave it, so a retry never moves the caret the user is typing at.
     if (!editor || editor.ownerDocument.activeElement === editor) {
       return;
@@ -8419,7 +8560,7 @@ export function MainWindow({
     void broadcastToolsetActiveTool(selectToolState.activeCommandId).catch(() => undefined);
   }, []);
 
-  const applyTextDocumentAtPoint = useCallback((point: PagePoint) => {
+  const applyTextDocumentAtPoint = useCallback((point: PagePoint): string | undefined => {
     // Finish the label and its history entry before the text placement takes its baseline.
     const edit = activeAtomLabelEditRef.current;
     if (edit) {
@@ -8448,6 +8589,7 @@ export function MainWindow({
       focusTextObjectEditor(inserted.id);
     }
     setStatus("Inserted text - type to replace placeholder");
+    return inserted?.id;
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, finalizeAtomLabelDraft, focusTextObjectEditor, restoreToolAfterTextPlacement, textStyleDefaults]);
 
   /** Drop the interaction chrome a stamp invalidates. Every sibling placement path does this; a
@@ -9091,7 +9233,8 @@ export function MainWindow({
     ) {
       return current;
     }
-    if (!atomLabelEditKeepsStartingText(edit) && !documentHasAtomLabelDraft(current, edit)) return current;
+    // An untouched edit (nothing typed) is no draft: the flush writes the document as it is, never normalized here.
+    if (atomLabelEditUntouched(edit) || (!atomLabelEditKeepsStartingText(edit) && !documentHasAtomLabelDraft(current, edit))) return current;
     return includeDraft("atom label", () => normalizeCommittedDocument(finishedAtomLabelDraft(current, edit).document),
       () => restoreAtomLabelDraft(current, edit));
   }, [documentWithPrivateDrafts]);
@@ -9288,6 +9431,12 @@ export function MainWindow({
     refusePasteDuringHeldGesture]);
 
   const updateTextObjectContent = useCallback((objectId: string, text: string, change?: NativeTextEditorChange) => {
+    // Typing into a box still being dragged out ends the drag-out first, so it never writes over the typing.
+    endTextDragOut(objectId);
+    // The textarea's own Undo and Redo steps keep the in-editor formatting history in order with them; any other
+    // change is new typing, which clears formatting Redo and leaves the formatting before it to the edit's document
+    // Undo entry (`textEditStyleHistoryAfterInput`).
+    textEditStyleHistoryRef.current = textEditStyleHistoryAfterInput(textEditStyleHistoryRef.current, objectId, change?.inputType);
     // The editor reports a change before it reports the new selection, so this is still the one the
     // change acted on. Then note the caret the change left: a paste may report no selection after it.
     const selectionBefore = activeTextSelectionRef.current;
@@ -9372,13 +9521,15 @@ export function MainWindow({
       };
       textEditFormattingRef.current = recordTextEditFormatting(timeline, objectId, before, after);
     }
-  }, [reconcileSavedDocumentDirtyState, replacePresentDocument, setPendingTypedScript]);
+  }, [endTextDragOut, reconcileSavedDocumentDirtyState, replacePresentDocument, setPendingTypedScript]);
 
   const convertCommittedText = useCallback((objectId: string) => {
     const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(objectId);
     if (!awaiting) return;
-    const { point: placement, style: baselineStyle } = awaiting;
+    const { point: placement, style: baselineStyle, staysText } = awaiting;
     textPlacementsAwaitingAutoConversionRef.current.delete(objectId);
+    // A dragged-out box closes as the plain text it is, whatever was typed and wherever it lies.
+    if (staysText) return;
     // A previous box may convert after a second placement. Its untouched first edit still
     // belongs to that placement, rather than becoming an existing-text edit at conversion.
     textAutoConversionInProgressRef.current = true;
@@ -9439,8 +9590,12 @@ export function MainWindow({
     if (snapshot.documentIdentity !== documentIdentityRef.current) return;
     if (!assistantDocumentContentUnchanged(snapshot.document, current)) {
       textEditHistoryWritingRef.current = true;
-      try { commitDocumentHistoryFrom(snapshot.document, current, "Edit Text", undefined, TEXT_EDIT); }
-      finally { textEditHistoryWritingRef.current = false; }
+      // The edit is recorded as its steps installed it, never normalized again outside the box (`textEditClosePresent`):
+      // a formatting-only edit never attaches a loose charge sign as the box closes (text-close-attaches-charge).
+      try {
+        commitDocumentHistoryFrom(snapshot.document, current, "Edit Text",
+          normalized => textEditClosePresent(current, normalized, objectId), TEXT_EDIT);
+      } finally { textEditHistoryWritingRef.current = false; }
       // The state updater that marks the file dirty is deferred; the quit prompt reads the ref now.
       fileStateRef.current = { ...fileStateRef.current, dirty: true };
     }
@@ -9450,9 +9605,14 @@ export function MainWindow({
     // Canvas capture can close the editor before its blur arrives; use the owner's id.
     const objectId = finishedObjectId ?? activeTextEditObjectIdRef.current ?? textEditHistorySnapshotRef.current?.objectId;
     if (!objectId) return;
+    // A box still being dragged out stops with its editor: Escape cancels the drag-out (the box as its press placed
+    // it), any other close ends it where it is. No later move or release then reshapes a closed box.
+    if (reason === "escape") cancelTextDragOut(objectId);
+    else endTextDragOut(objectId);
     // Escape keeps the literal text. Disarm conversion before closing so late blur/effects
     // can safely run the same finish path without converting this box.
     if (reason === "escape") textPlacementsAwaitingAutoConversionRef.current.delete(objectId);
+    if (textEditStyleHistoryRef.current?.objectId === objectId) textEditStyleHistoryRef.current = undefined;
     settlePalettePreviewRef.current("finish text edit");
     if (activeTextEditObjectIdRef.current === objectId) activeTextEditObjectIdRef.current = undefined;
     setActiveTextEditObjectId((current) => (current === objectId ? undefined : current));
@@ -9467,7 +9627,7 @@ export function MainWindow({
     // New boxes share placement's undo entry; existing boxes have a snapshot from before typing.
     // Neither history baseline tells us what a mid-edit Save actually wrote.
     reconcileSavedDocumentDirtyState();
-  }, [convertCommittedText, finalizeTextEditHistory, reconcileSavedDocumentDirtyState]);
+  }, [cancelTextDragOut, convertCommittedText, endTextDragOut, finalizeTextEditHistory, reconcileSavedDocumentDirtyState]);
 
   // The guarded commit path needs the same typing entry as finalizeTextEditHistory /
   // commitDocumentHistoryFrom, but must validate against its normalized present before
@@ -9481,7 +9641,9 @@ export function MainWindow({
     let checkpointHistory = history;
     if (snapshot?.objectId === objectId && snapshot.documentIdentity === documentIdentity &&
       !assistantDocumentContentUnchanged(snapshot.document, history.present)) {
-      const present = prepareDocumentCommit(history.present, "Edit Text");
+      // Recorded as the edit's steps installed it, as its close records it (`textEditClosePresent`).
+      const installed = history.present;
+      const present = prepareDocumentCommit(installed, "Edit Text", normalized => textEditClosePresent(installed, normalized, objectId));
       checkpointHistory = recordHistoryEntry(history, atomLabelHistorySnapshot(snapshot.document), present);
     }
     return {
@@ -9707,8 +9869,26 @@ export function MainWindow({
     const currentDocument = documentRef.current;
     // Formatting belongs to the open session, like typing. Outside an editor it is its own entry.
     // Formatting in an open text editor amends its typing, as a keystroke does (`userEdit`).
-    const changeText = activeTextEditObjectIdRef.current
-      ? (next: ChemDraftDocument) => replacePresentDocument(next, false, undefined, true) : commitDocumentChange;
+    // Each such change of the open box is also recorded, so Undo in the editor can take it back
+    // (text-edit-undo-skips-font-size). It is a pure formatting change: one that would also change anything else in
+    // the drawing (a loose charge sign normalized onto an atom) is refused (`replacePresentDocument`'s `formatting`).
+    let formattingRefusal: string | undefined;
+    const amendTextEdit = (next: ChemDraftDocument) => {
+      const objectId = activeTextEditObjectIdRef.current;
+      endTextDragOut();
+      const base = documentRef.current;
+      const before = objectId ? findDocumentObject(base, objectId) : undefined;
+      const formatting: { refused?: boolean } = {};
+      const changed = replacePresentDocument(next, false, undefined, true, formatting);
+      if (formatting.refused) formattingRefusal = TEXT_FORMATTING_REFUSED_STATUS;
+      const after = objectId ? findDocumentObject(documentRef.current, objectId) : undefined;
+      if (changed && objectId && before?.type === "text" && after?.type === "text" && onlyTextObjectChanged(base, next, objectId)) {
+        textEditStyleHistoryRef.current = recordTextEditStyleStep(textEditStyleHistoryRef.current, objectId,
+          documentIdentityRef.current, before, after);
+      }
+      return changed;
+    };
+    const changeText = activeTextEditObjectIdRef.current ? amendTextEdit : commitDocumentChange;
     const toolbarStyleTarget = toolbarStyleTargetRef.current;
     const snapshotTextSelection = toolbarStyleTarget?.textRange;
     const activeTextObject = activeTextEditObjectId
@@ -9850,10 +10030,11 @@ export function MainWindow({
 
       if (colorResult.targetedSelection) {
         const changed = activeTextEditObjectIdRef.current
-          ? replacePresentDocument(colorResult.document, false, undefined, true) : commitDocumentChange(colorResult.document, undoLabel);
+          ? amendTextEdit(colorResult.document) : commitDocumentChange(colorResult.document, undoLabel);
         setActiveTextEditObjectId((current) => selected && current === selected.id ? current : undefined);
         setActiveEditorObjectId(undefined);
-        setStatus(undoLabel && changed ? `Applied ${selectedColor.toUpperCase()} to selection` : changed ? "Updated selected color" : "Selected color unchanged");
+        setStatus(formattingRefusal ?? (undoLabel && changed ? `Applied ${selectedColor.toUpperCase()} to selection`
+          : changed ? "Updated selected color" : "Selected color unchanged"));
         return true;
       }
 
@@ -9872,13 +10053,47 @@ export function MainWindow({
         ));
       setActiveTextEditObjectId((current) => current === selected.id ? current : undefined);
       setActiveEditorObjectId(undefined);
-      setStatus(changed ? "Updated selected text style" : "Selected text style unchanged");
+      setStatus(formattingRefusal ?? (changed ? "Updated selected text style" : "Selected text style unchanged"));
       return true;
     }
 
     setStatus("Updated text defaults");
     return true;
-  }, [activeTextEditObjectId, commitDocumentChange, replacePresentDocument, selectedNativeMoleculePart, setPendingTypedScript, textStyleDefaults]);
+  }, [activeTextEditObjectId, commitDocumentChange, endTextDragOut, replacePresentDocument, selectedNativeMoleculePart, setPendingTypedScript,
+    textStyleDefaults]);
+
+  /**
+   * Undo or Redo in the open text editor: the formatting made there (`applyTextStyleCommand`), when it is the newest
+   * change in that direction, in order with the textarea's own text history (`textEditStyleHistory.ts`). The box stays
+   * open with its text. False when no step applies, and the key goes on to the textarea's own text history as before
+   * (text-edit-undo-skips-font-size); also while a native file panel owns the Edit commands on macOS (its field
+   * gets them, never the drawing). True as well for a step refused because installing it would change the drawing
+   * outside the box (a loose charge sign attached): the key is spent on the refusal, which the status line names.
+   */
+  const stepTextEditStyle = useCallback((direction: "undo" | "redo"): boolean => {
+    const objectId = activeTextEditObjectIdRef.current;
+    if (!objectId || nativeFilePanelOwnsEditCommands(shortcutPlatform ?? detectDesktopShortcutPlatform()) ||
+      heldGestureRefusesEdits()) return false;
+    const present = findDocumentObject(documentRef.current, objectId);
+    const step = textEditStyleHistoryStep(textEditStyleHistoryRef.current, direction, objectId, documentIdentityRef.current,
+      present?.type === "text" ? present : undefined);
+    if (!step) return false;
+    endTextDragOut();
+    // Amends the open edit, as the formatting it takes back did (`userEdit`), validated on the document installed.
+    const formatting: { refused?: boolean } = {};
+    const changed = replacePresentDocument(current => restoreTextEditStyleState(current, objectId, step.restore),
+      false, undefined, true, formatting);
+    if (formatting.refused) {
+      setStatus(TEXT_FORMATTING_HISTORY_REFUSED_STATUS);
+      return true;
+    }
+    if (!changed) return false;
+    textEditStyleHistoryRef.current = step.history;
+    reconcileSavedDocumentDirtyState();
+    setStatus(direction === "undo" ? "Undid text formatting" : "Redid text formatting");
+    return true;
+  }, [endTextDragOut, heldGestureRefusesEdits, reconcileSavedDocumentDirtyState, replacePresentDocument, shortcutPlatform]);
+  stepTextEditStyleRef.current = stepTextEditStyle;
 
   const selectedMoleculeRingTargets = useCallback((): NativeMoleculeRingTarget[] => {
     return currentMoleculeInspector.rings.selectedRings.map((ring) => ({
@@ -11109,6 +11324,18 @@ export function MainWindow({
     if (cancelSpin3dSession(openSpin3dViewCanceledStatus())) {
       return;
     }
+    // An open table cell draft is finished first, as a press outside it finishes it (one labelled Undo entry when its
+    // text changed), whenever history can move: navigating would clear the editor with its text, as a forced Undo or
+    // Redo forwarded from a palette window did. A draft that cannot finish (its validation message shown, or IME
+    // composition) stays open with its text, and history stays where it is (table-draft-press-failed-commit).
+    const pending = documentHistoryRef.current;
+    if (tableCellEditorRef.current && (direction === "undo" ? pending.past.length > 0 : pending.future.length > 0)) {
+      const draftEnded = endTableCellDraftForGesture();
+      if (draftEnded !== true) {
+        if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+        return;
+      }
+    }
 
     // Focused editors retain native typing undo, as atom-label editors do. A document-level
     // navigation (including a forced palette command) records and closes the live session first.
@@ -11203,8 +11430,8 @@ export function MainWindow({
           ? "Undid last document change"
           : "Redid document change"
     );
-  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, finishActiveNativeTextEdit, installDocumentHistory,
-    openSpin3dViewCanceledStatus, snapshotDragRefs, spin3dRotationHeld]);
+  }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, endTableCellDraftForGesture, finishActiveNativeTextEdit,
+    installDocumentHistory, openSpin3dViewCanceledStatus, snapshotDragRefs, spin3dRotationHeld]);
 
   const cancelDocumentTabSessions = useCallback(() => {
     // Whether any preview is in the document now: the dirty rule then settles the flag after the rollback.
@@ -15637,6 +15864,9 @@ export function MainWindow({
         canRedo: history.future.length > 0
       }, { forceDocument: forcedDocumentHistory });
       if (route === "text") {
+        // The open text box's own formatting first, as its Undo and Redo keys do (text-edit-undo-skips-font-size).
+        const field = globalThis.document?.activeElement;
+        if (field instanceof Element && field.matches(".text-object-editor") && stepTextEditStyleRef.current(historyDirection)) return;
         performTextFieldHistory(historyDirection, globalThis.document);
         return;
       }
@@ -16751,7 +16981,9 @@ export function MainWindow({
       const drag = ref.current;
       if (!drag || (pointerId !== undefined && drag.pointerId !== pointerId)) continue;
       ref.current = null;
-      replacePresentDocument(drag.startDocument);
+      // A text drag-out puts back only its box as placed, and only while the box is still its own.
+      const restored = "drawn" in drag && drag.drawn ? textDragOutDocument(drag, drag.startPoint) : drag.startDocument;
+      if (restored) replacePresentDocument(restored);
       clearObjectTransformPreview(drag.pointerId);
       if (pointerId === undefined) {
         objectDragMachineRef.current = initialInteractionState();
@@ -16834,7 +17066,8 @@ export function MainWindow({
       return "Bond canceled";
     }
     return undefined;
-  }, [assignHoveredNativeDeleteTarget, clearObjectTransformPreview, clearObjectTransformReadouts, releaseGesturePointer, replacePresentDocument]);
+  }, [assignHoveredNativeDeleteTarget, clearObjectTransformPreview, clearObjectTransformReadouts, releaseGesturePointer, replacePresentDocument,
+    textDragOutDocument]);
 
   const clearTapeMeasureDrag = useCallback((event?: { pointerId: number; currentTarget?: Element }) => {
     const drag = tapeMeasureDragRef.current;
@@ -16952,6 +17185,9 @@ export function MainWindow({
   const admitCanvasPointerPress = useCallback((event: PointerEvent<HTMLElement>): boolean => {
     const pointerId = event.pointerId;
     if (typeof pointerId !== "number") return true;
+    // A Text tool press whose release never came back to the page (its pointer could not be captured) is a click:
+    // the next press ends it, so its later moves can never be read as dragging that box out (`startTextDragOut`).
+    if (textDragOutPressRef.current) endTextDragOut();
     ignoredCanvasPointerIdsRef.current.delete(pointerId);
     if (event.target instanceof Element && event.target.closest("[data-spin3d-overlay]")) return true;
     const column = tableColumnHoldRef.current;
@@ -17005,7 +17241,7 @@ export function MainWindow({
       return false;
     }
     return true;
-  }, [canvasPressRefusedByHold, cancelPointerGesture, pointerGestures, releaseGesturePointer]);
+  }, [canvasPressRefusedByHold, cancelPointerGesture, endTextDragOut, pointerGestures, releaseGesturePointer]);
 
   useEffect(() => {
     // In window capture, so a release a handle stops (a column edge's) is still seen.
@@ -17035,6 +17271,13 @@ export function MainWindow({
       const stillCaptured = (id: number) => Boolean(pointerCaptureOwnersRef.current.get(id)?.hasPointerCapture?.(id) ||
         pageRef.current?.hasPointerCapture?.(id) || canvasRegionRef.current?.hasPointerCapture?.(id));
       if (stillCaptured(pointerId)) return;
+      // The Text tool's drag-out of a new box, pending or under way, is cancelled whoever else holds a gesture: its press
+      // ends as a click, its drag puts the box back as placed (`cancelTextDragOut`).
+      const dragOut = textResizeRef.current;
+      if (textDragOutPressRef.current?.pointerId === pointerId || (dragOut?.drawn && dragOut.pointerId === pointerId)) {
+        cancelTextDragOut();
+        return;
+      }
       // While another pointer holds a gesture, the loss does nothing: that gesture's preview may sit
       // in this one's start document (or the reverse), so a cancel here could restore the other
       // gesture's preview with no Undo step. This gesture stays armed and ends on its own pointerup,
@@ -17075,7 +17318,7 @@ export function MainWindow({
     };
     window.addEventListener("lostpointercapture", endGestureOnLostCapture, true);
     return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
-  }, [applySpin, cancelPointerGesture, settleSpin3dTug, snapshotDragRefs]);
+  }, [applySpin, cancelPointerGesture, cancelTextDragOut, settleSpin3dTug, snapshotDragRefs]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
@@ -17098,6 +17341,21 @@ export function MainWindow({
         altKey: event.altKey, shiftKey: event.shiftKey
       });
       // A Save or Save As the user assigned to a formatting chord (Preferences > Keyboard) wins.
+      // Undo and Redo in an open text box take back the formatting made there first (`stepTextEditStyle`); handled,
+      // the key is cancelled, so neither the textarea's text undo nor the macOS menu key equivalent runs as well.
+      // The chords are the textarea's own text-history chords (Cmd+Z and Shift+Cmd+Z; Ctrl+Z, Shift+Ctrl+Z and
+      // Ctrl+Y elsewhere), not the registry's, which leaves Undo out while the drawing has nothing to undo.
+      const historyPlatform = shortcutPlatform ?? detectDesktopShortcutPlatform();
+      const historyKey = event.key.toLowerCase();
+      const textHistory = !event.target.matches(".text-object-editor") || event.altKey ||
+        !(historyPlatform === "macos" ? event.metaKey : event.ctrlKey) ? undefined
+        : historyKey === "z" ? event.shiftKey ? "redo" as const : "undo" as const
+        : historyKey === "y" && !event.shiftKey && historyPlatform !== "macos" ? "redo" as const : undefined;
+      if (textHistory && stepTextEditStyleRef.current(textHistory)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (commandId === "document.save" || commandId === "document.saveAs") {
         // Cancel the browser/native accelerator fallback as well, so macOS cannot save twice.
         // Cmd+Q remains the native app.quit accelerator, which requests the shared draft flush;
@@ -20095,12 +20353,34 @@ export function MainWindow({
   }, []);
 
   const previewTextResize = useCallback((drag: TextResizeState, point: ClientPoint) => {
+    if (drag.drawn) {
+      // A drag-out whose box was written by anything else since its own last frame ends there, writing nothing.
+      const next = textDragOutDocument(drag, point);
+      if (!next) {
+        endTextDragOut();
+        return;
+      }
+      drag.latestPoint = point;
+      drag.previewing = true;
+      replacePresentDocument(next);
+      const box = findDocumentObject(documentRef.current, drag.objectId);
+      if (box?.type === "text") drag.drawnBox = box;
+      return;
+    }
     drag.latestPoint = point;
     drag.previewing = true;
     replacePresentDocument(resizeTextDocumentFromDrag(drag, point));
-  }, [replacePresentDocument, resizeTextDocumentFromDrag]);
+  }, [endTextDragOut, replacePresentDocument, resizeTextDocumentFromDrag, textDragOutDocument]);
 
   const commitTextResize = useCallback((drag: TextResizeState, point: ClientPoint): boolean => {
+    if (drag.drawn) {
+      // The dragged frame belongs to the new box's placement entry, as its typing does: one Undo removes the box.
+      // A box written by anything else since the drag-out's last frame is left as it is.
+      const next = textDragOutDocument(drag, point);
+      if (!next) return false;
+      // The box stays plain text when it closes (`beginTextDragOut`), so its frame never decides any chemistry.
+      return replacePresentDocument(next, false, undefined, true);
+    }
     const resized = resizeTextDocumentFromDrag(drag, point);
     if (resized === drag.startDocument) {
       replacePresentDocument(drag.startDocument);
@@ -20109,7 +20389,19 @@ export function MainWindow({
 
     commitDocumentHistoryFrom(drag.startDocument, resized, "Resize text box");
     return true;
-  }, [commitDocumentHistoryFrom, replacePresentDocument, resizeTextDocumentFromDrag]);
+  }, [commitDocumentHistoryFrom, replacePresentDocument, resizeTextDocumentFromDrag, textDragOutDocument]);
+
+  /**
+   * A drag-out move with no button down: the release was missed (made outside the window, say). The move is ignored
+   * and the drag-out ends as that release would have ended it, at its last frame (text-drag-out-lifecycle).
+   */
+  const endTextDragOutMissingRelease = useCallback((drag: TextResizeState, event: { buttons: number }): boolean => {
+    if (!drag.drawn || (event.buttons & 1) !== 0) return false;
+    if (textResizeRef.current === drag) textResizeRef.current = null;
+    commitTextResize(drag, drag.latestPoint);
+    try { releaseGesturePointer(drag.pointerId); } catch { /* nothing was captured */ }
+    return true;
+  }, [commitTextResize, releaseGesturePointer]);
 
   const clearObjectDrag = useCallback((event: ObjectPointerEvent) => {
     const drag = objectDragRef.current;
@@ -20229,7 +20521,8 @@ export function MainWindow({
     if (drag?.pointerId === event.pointerId) {
       textResizeRef.current = null;
       const page = pageRef.current;
-      if (page?.hasPointerCapture(event.pointerId)) {
+      // A host with no pointer capture (the Text tool's drag-out runs without one) has none to release.
+      if (page?.hasPointerCapture?.(event.pointerId)) {
         page.releasePointerCapture(event.pointerId);
       }
     }
@@ -20275,6 +20568,61 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
     captureGesturePointer(pageRef.current, event.pointerId);
   }, [activeTextEditObjectId, assignHoveredNativeDeleteTarget, pagePointFromPointerEvent]);
+
+  /**
+   * The Text tool's press placed today's default box at `point`; while the press is held, a drag from it sets the
+   * box's position and wrap width (text-tool-drag-box-ignored). Until the pointer crosses the drag threshold the press
+   * holds nothing, as a bare marquee press does, and its release leaves the click's box. Past it, it is the
+   * text-resize gesture with a `drawn` frame (`beginTextDragOut`): it previews, cancels and holds like an edge drag,
+   * and its release joins the placement's Undo entry.
+   */
+  const startTextDragOut = useCallback((event: ObjectPointerEvent, objectId: string | undefined, point: ClientPoint) => {
+    const object = objectId ? findDocumentObject(documentRef.current, objectId) : undefined;
+    if (object?.type !== "text") return;
+    textDragOutPressRef.current = { pointerId: event.pointerId, objectId: object.id, startPoint: point };
+    // The capture routes the drag's moves, and its release, to the page. A pointer whose capture fails (one no longer
+    // down, an automation pointer) is a click: it places today's default box, as before, and nothing of it stays
+    // armed. A host with no pointer capture at all still drags over the page; a move with no button down, the next
+    // press, a blur or Escape ends that press.
+    const page = pageRef.current;
+    try {
+      if (typeof page?.setPointerCapture === "function") captureGesturePointer(page, event.pointerId);
+    } catch {
+      textDragOutPressRef.current = undefined;
+    }
+  }, []);
+
+  /** The press's pointer crossed the drag threshold: the drag-out begins, from the document as it is now. */
+  const beginTextDragOut = useCallback((press: { pointerId: number; objectId: string; startPoint: ClientPoint }) => {
+    textDragOutPressRef.current = undefined;
+    const object = findDocumentObject(documentRef.current, press.objectId);
+    if (object?.type !== "text") {
+      textDragOutPressRef.current = press;
+      endTextDragOut();
+      return undefined;
+    }
+    // A dragged-out box is a text box: it stays plain text when it closes, whatever is typed in it and whatever lies
+    // under it (owner decision, J10a). So does one whose drag came back to the click's frame (released at the press,
+    // or cancelled): once the press crossed the drag threshold, the box is a dragged-out box.
+    const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(object.id);
+    if (awaiting) textPlacementsAwaitingAutoConversionRef.current.set(object.id, { ...awaiting, staysText: true });
+    const drag: TextResizeState = {
+      pointerId: press.pointerId,
+      objectId: object.id,
+      edge: "right",
+      drawn: true,
+      startDocument: documentRef.current,
+      previewing: false,
+      startPoint: press.startPoint,
+      latestPoint: press.startPoint,
+      startObjectX: object.x,
+      startObjectY: object.y,
+      startObjectWidth: object.width,
+      startObjectHeight: object.height
+    };
+    textResizeRef.current = drag;
+    return drag;
+  }, [endTextDragOut]);
 
   const groupProjectedPlaneTiltFromDrag = useCallback((
     drag: GroupTransformDragState,
@@ -20721,7 +21069,7 @@ export function MainWindow({
       event.preventDefault();
       event.stopPropagation();
       const hoveredTarget = hoveredNativeDeleteTargetRef.current;
-      if (hoveredTarget?.kind === "atom" && startAtomLabelEdit(hoveredTarget, { clearDraft: true })) {
+      if (hoveredTarget?.kind === "atom" && startAtomLabelEdit(hoveredTarget)) {
         return;
       }
       setStatus("Atom Label Tool: click an atom to edit its label");
@@ -20734,10 +21082,10 @@ export function MainWindow({
       const target = nativeMoleculeCanvasHoverTarget(
         documentRef.current, point, event.target, hitToleranceForScale(viewportRef.current.scale)
       );
-      if (target?.kind === "atom" && startAtomLabelEdit(target, { clearDraft: true })) {
+      if (target?.kind === "atom" && startAtomLabelEdit(target)) {
         return;
       }
-      applyTextDocumentAtPoint(point);
+      startTextDragOut(event, applyTextDocumentAtPoint(point), point);
       return;
     }
 
@@ -20767,6 +21115,7 @@ export function MainWindow({
     applySingleBondDocumentAtPoint,
     applySymbolGlyphAtPoint,
     applyTextDocumentAtPoint,
+    startTextDragOut,
     commitDocumentChange,
     commitDocumentChangeWithPageFit,
     document,
@@ -20849,9 +21198,26 @@ export function MainWindow({
       return;
     }
 
+    const dragOutPress = textDragOutPressRef.current;
+    if (dragOutPress?.pointerId === event.pointerId) {
+      event.stopPropagation();
+      // A move with the button up missed its release: the press ends as a click.
+      if ((event.buttons & 1) === 0) {
+        endTextDragOut();
+        return;
+      }
+      const point = pagePointFromPointerEvent(event);
+      if (point && clientPointDistance(dragOutPress.startPoint, point) >= DRAG_THRESHOLDS.placement) {
+        const drag = beginTextDragOut(dragOutPress);
+        if (drag) previewTextResize(drag, point);
+      }
+      return;
+    }
+
     const textResize = textResizeRef.current;
     if (textResize?.pointerId === event.pointerId) {
       event.stopPropagation();
+      if (endTextDragOutMissingRelease(textResize, event)) return;
       const point = pagePointFromPointerEvent(event);
       if (point) {
         previewTextResize(textResize, point);
@@ -21208,7 +21574,10 @@ export function MainWindow({
     continueNativePlacementDrag,
     previewTextResize,
     replacePresentDocument,
-    updateNativeCanvasHover
+    updateNativeCanvasHover,
+    beginTextDragOut,
+    endTextDragOut,
+    endTextDragOutMissingRelease
   ]);
 
   const handlePagePointerUp = useCallback((event: ObjectPointerEvent) => {
@@ -21298,13 +21667,20 @@ export function MainWindow({
       return;
     }
 
+    // A Text tool press released before it dragged: a click, whose default box is already placed.
+    if (textDragOutPressRef.current?.pointerId === event.pointerId) {
+      event.stopPropagation();
+      endTextDragOut();
+      return;
+    }
+
     const textResize = textResizeRef.current;
     if (textResize?.pointerId === event.pointerId) {
       event.stopPropagation();
       const point = pagePointFromPointerEvent(event) ?? textResize.latestPoint;
       const changed = commitTextResize(textResize, point);
       clearTextResize(event);
-      setStatus(changed ? "Resized text box" : "Text box size unchanged");
+      if (!textResize.drawn) setStatus(changed ? "Resized text box" : "Text box size unchanged");
       return;
     }
 
@@ -21686,7 +22062,8 @@ export function MainWindow({
     pagePointFromPointerEvent,
     replacePresentDocument,
     reportChemistryRefusal,
-    scopedCommitRefusal
+    scopedCommitRefusal,
+    endTextDragOut
   ]);
 
   const handlePagePointerCancel = useCallback((event: ObjectPointerEvent) => {
@@ -21727,9 +22104,12 @@ export function MainWindow({
       }
     }
 
+    if (textDragOutPressRef.current?.pointerId === event.pointerId) endTextDragOut();
     const textResize = textResizeRef.current;
     if (textResize?.pointerId === event.pointerId) {
-      replacePresentDocument(textResize.startDocument);
+      // A drag-out puts back only its box as placed, and only while the box is still its own (`textDragOutDocument`).
+      const restored = textResize.drawn ? textDragOutDocument(textResize, textResize.startPoint) : textResize.startDocument;
+      if (restored) replacePresentDocument(restored);
       clearTextResize(event);
     }
 
@@ -21856,7 +22236,8 @@ export function MainWindow({
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
     }
-  }, [clearObjectDrag, clearGraphicCornerRadiusDrag, clearGraphicGradientDrag, clearGraphicPathEditDrag, clearGraphicMarkerDrag, clearNativeFreehandArtDrag, clearNativePathArtDraw, clearNativePartDrag, clearNativePlacementDrag, clearObjectResizeDrag, clearObjectRotateDrag, clearObjectTransformReadouts, clearProjectedPlaneTiltDrag, clearTapeMeasureDrag, clearTextResize, replacePresentDocument]);
+  }, [clearObjectDrag, clearGraphicCornerRadiusDrag, clearGraphicGradientDrag, clearGraphicPathEditDrag, clearGraphicMarkerDrag, clearNativeFreehandArtDrag, clearNativePathArtDraw, clearNativePartDrag, clearNativePlacementDrag, clearObjectResizeDrag, clearObjectRotateDrag, clearObjectTransformReadouts, clearProjectedPlaneTiltDrag, clearTapeMeasureDrag, clearTextResize, replacePresentDocument,
+    endTextDragOut, textDragOutDocument]);
 
   const handlePagePointerLeave = useCallback(() => {
     cancelPendingCanvasContextMenu();
@@ -22201,7 +22582,7 @@ export function MainWindow({
         // tests never catch this: untrusted events carry no default focus behavior.
         event.preventDefault();
         event.stopPropagation();
-        startAtomLabelEdit({ objectId, ...nativeMoleculeHit }, { clearDraft: true });
+        startAtomLabelEdit({ objectId, ...nativeMoleculeHit });
         return;
       }
       event.stopPropagation();
@@ -22233,7 +22614,7 @@ export function MainWindow({
         // Same mousedown-focus-default hazard as the atom tool branch above.
         event.preventDefault();
         event.stopPropagation();
-        startAtomLabelEdit({ objectId, ...nativeMoleculeHit }, { clearDraft: true });
+        startAtomLabelEdit({ objectId, ...nativeMoleculeHit });
         return;
       }
     }
@@ -22795,7 +23176,7 @@ export function MainWindow({
         restoreToolAfterTextPlacement();
         startTextObjectEdit(text.id);
       } else {
-        applyTextDocumentAtPoint(point);
+        startTextDragOut(event, applyTextDocumentAtPoint(point), point);
       }
       return;
     }
@@ -22842,6 +23223,7 @@ export function MainWindow({
     applySingleBondDocumentAtPoint,
     applySymbolGlyphAtPoint,
     applyTextDocumentAtPoint,
+    startTextDragOut,
     clearTransientInteractionChrome,
     commitDocumentChange,
     commitDocumentChangeWithPageFit,
@@ -23886,6 +24268,15 @@ export function MainWindow({
       setStatus(HELD_GESTURE_EDIT_STATUS);
       return;
     }
+    // An open table cell draft is finished before the menu selects anything, as the press outside it is: after that
+    // press's commit failed (a validation error) the right-click still arrives, and selecting another object
+    // unmounted the editor with its text. A draft that cannot finish stays open with its text, its message shown, and
+    // the right-click does nothing more (table-draft-press-failed-commit).
+    const draftEnded = endTableCellDraftForGesture();
+    if (draftEnded !== true) {
+      if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+      return;
+    }
 
     const currentDocument = documentRef.current;
     const { objects } = currentDocument.pages[0];
@@ -23994,7 +24385,8 @@ export function MainWindow({
           selectionForHit(hitObject, result.hit), async () => result.label);
       } else openFallback();
     });
-  }, [cancelPendingCanvasContextMenu, contextMenuRefusedByHold, pagePointFromPointerEvent, selectedNativeMoleculeParts, showObjectContextMenu]);
+  }, [cancelPendingCanvasContextMenu, contextMenuRefusedByHold, endTableCellDraftForGesture, pagePointFromPointerEvent,
+    selectedNativeMoleculeParts, showObjectContextMenu]);
 
   const handleObjectPointerMove = useCallback((objectId: string, event: ObjectPointerEvent) => {
     event.stopPropagation();
@@ -24054,6 +24446,7 @@ export function MainWindow({
 
     const textResize = textResizeRef.current;
     if (textResize?.pointerId === event.pointerId && textResize.objectId === objectId) {
+      if (endTextDragOutMissingRelease(textResize, event)) return;
       const point = pagePointFromPointerEvent(event);
       if (point) {
         previewTextResize(textResize, point);
@@ -24325,6 +24718,7 @@ export function MainWindow({
     previewNativeDoubleBondSideDrag,
     previewNativePartDrag,
     previewTextResize,
+    endTextDragOutMissingRelease,
     updateFreeformBondPreview,
     updateBezierArtNodeDrag,
     updateNativePathArtPreview,
@@ -24353,7 +24747,7 @@ export function MainWindow({
       const point = pagePointFromPointerEvent(event) ?? textResize.latestPoint;
       const changed = commitTextResize(textResize, point);
       clearTextResize(event);
-      setStatus(changed ? "Resized text box" : "Text box size unchanged");
+      if (!textResize.drawn) setStatus(changed ? "Resized text box" : "Text box size unchanged");
       return;
     }
 
@@ -24547,9 +24941,12 @@ export function MainWindow({
       clearNativePlacementDrag(event);
     }
 
+    if (textDragOutPressRef.current?.pointerId === event.pointerId) endTextDragOut();
     const textResize = textResizeRef.current;
     if (textResize?.pointerId === event.pointerId) {
-      replacePresentDocument(textResize.startDocument);
+      // A drag-out puts back only its box as placed, and only while the box is still its own (`textDragOutDocument`).
+      const restored = textResize.drawn ? textDragOutDocument(textResize, textResize.startPoint) : textResize.startDocument;
+      if (restored) replacePresentDocument(restored);
       clearTextResize(event);
     }
 
@@ -24643,7 +25040,9 @@ export function MainWindow({
     clearObjectRotateDrag,
     clearObjectTransformReadouts,
     clearTextResize,
-    replacePresentDocument
+    endTextDragOut,
+    replacePresentDocument,
+    textDragOutDocument
   ]);
 
   const handleObjectPointerLeave = useCallback((objectId: string, event: ObjectPointerEvent) => {
@@ -25586,6 +25985,19 @@ export function MainWindow({
               event.preventDefault(); event.stopPropagation();
               return;
             }
+            // A double-click while a table cell draft is open finishes the draft first, as each of its presses does:
+            // after those presses' commit failed (a validation error) the double-click still arrives, and it opened
+            // another cell's editor or a text box over the draft, unmounting it with its text. A draft that cannot
+            // finish stays open with its text, its message shown, and the double-click does nothing more
+            // (table-draft-press-failed-commit). Double-clicks in the editor itself stay its own.
+            if (tableCellEditorRef.current && !(event.target instanceof Element && event.target.closest("[data-table-cell-editor]"))) {
+              const draftEnded = endTableCellDraftForGesture();
+              if (draftEnded !== true) {
+                if (draftEnded === "composing") setStatus("Finish typing in the table first.");
+                event.preventDefault(); event.stopPropagation();
+                return;
+              }
+            }
             if (event.button === 0 && bondStereoBadgeAtPointer(event.currentTarget, event)) {
               event.preventDefault(); event.stopPropagation();
             }
@@ -25678,7 +26090,9 @@ export function MainWindow({
                         // (table-column-drag-no-hold-windows) was the `[table]` guard in tableCellEditor.tsx seeing the
                         // drag's own earlier preview. The editor's own commit that follows finds the draft closed.
                         // While composing, `commit` leaves the draft open and the editor defers the commit as before.
-                        endTableCellDraftForGesture();
+                        // A failed commit (its message shown) is returned, so the editor stops the press and the draft
+                        // stays open with its text, as on a marquee release (table-draft-press-failed-commit).
+                        return endTableCellDraftForGesture();
                       }}
                       refusesPress={event => event.target instanceof Node &&
                         Boolean(canvasRegionRef.current?.contains(event.target)) && canvasPressRefusedByHold(event)} /> : null}

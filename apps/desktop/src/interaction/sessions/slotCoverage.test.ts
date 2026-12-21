@@ -39,7 +39,11 @@ const NOT_A_SESSION_SLOT: Readonly<Record<string, string>> = {
   liveInputMarkMovesRef: "marks a typed rotation or stretch preview moved; the two typed entries are the sessions",
   badgePressRef: "a press on a bond stereo badge; it holds no preview and no start document",
   tableColumnHoldRef: "a table column edge press, for the one-gesture gate only; its preview is tableResizePreview, " +
-    "which never enters the document, and TableColumnResizers owns its drag and cancel (R-HD-03a round 5)"
+    "which never enters the document, and TableColumnResizers owns its drag and cancel (R-HD-03a round 5)",
+  textDragOutPressRef: "a Text tool press that may still drag out the box its click already committed; it holds no " +
+    "preview and no start document. Past the drag threshold the drag-out is the text-resize family's drawn slot " +
+    "(beginTextDragOut); before that, endTextDragOut or cancelTextDragOut ends the press on its release, the next " +
+    "press, lost capture, blur, Escape, a write to the box, or the box's editor closing (as a tab switch closes it)"
 };
 
 const FAMILY_REFS: readonly string[] = Object.values(SESSION_FAMILY_REFS);
