@@ -1168,6 +1168,15 @@ function DocumentObjectViewContent({
                   onChange={(event) => {
                     if (!inlineEditorReadOnly) onAtomLabelChange(editingAtomLabel, event.currentTarget.value);
                   }}
+                  // The editor opens showing the atom's label, selected. A key typed over it that leaves the same text
+                  // ("N" over "N") is still typing, as it was in the empty editor: React reports no change for it, so
+                  // the input event passes it on here (a change goes through onChange, which runs after this).
+                  onInput={(event) => {
+                    if (!inlineEditorReadOnly && editingAtomLabel.openedText !== undefined &&
+                      event.currentTarget.value === editingAtomLabel.draft) {
+                      onAtomLabelChange(editingAtomLabel, event.currentTarget.value);
+                    }
+                  }}
                   onKeyDown={(event) => handleAtomLabelKeyDown(editingAtomLabel, event)}
                   onPointerDown={(event) => event.stopPropagation()}
                 />
