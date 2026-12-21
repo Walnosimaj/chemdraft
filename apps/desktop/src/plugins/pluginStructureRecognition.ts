@@ -436,6 +436,20 @@ export async function recognitionStereoLossWarnings(
         const wide = image.rawToMolfile.get(wedge.end);
         if (wide !== undefined && !drawn.centres.has(wide) && drawn.unspecifiedCentres.has(wide)) lostCentres.add(wide);
       }
+      // The wedges could not be restated on the molfile (a stereocentre whose wedge ends at one of
+      // several expanded labels, say), so no configuration was compared. That is said, unless the loss
+      // warning already names every centre the image's wedges define.
+      if (!restated && wedges.some((wedge) => {
+        const narrow = image.rawToMolfile.get(wedge.begin);
+        return narrow !== undefined && possible(narrow) && !lostCentres.has(narrow);
+      })) {
+        warnings.push({
+          code: "recognition.stereo_unchecked",
+          message: "ChemDraft could not compare the configurations the wedges and hashes read in the image define with the " +
+            "structure to insert (the wedges read in the image could not be put on the recognized molfile's atoms); " +
+            "check the stereochemistry."
+        });
+      }
       findings.atom.imageChanged.push(...[...imageChanged].sort((a, b) => a - b).map(named));
     }
     findings.atom.lost.push(...[...lostCentres].sort((a, b) => a - b).map(named));

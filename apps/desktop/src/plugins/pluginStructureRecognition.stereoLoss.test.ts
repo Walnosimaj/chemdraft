@@ -238,6 +238,35 @@ describe("stereo the reading had and the structure to insert lost is named in th
     expect(after.smiles).not.toContain("@");
   }, 60_000);
 
+  it("says the wedges could not be compared when they cannot be restated on the molfile and the centre is kept", async () => {
+    // The same centre as above, but the molfile keeps its wedge (to the Me atom), so the structure to
+    // insert keeps the configuration and nothing is lost. The image's wedge ends at the "[Me]" label, and
+    // the centre has two expanded labels, so the wedge cannot be restated at MolScribe's coordinates and
+    // the configuration it defines cannot be compared: that has to be said, not skipped.
+    const wedgeToMe = v2000("Recognized 2-aminobutan-2-ol", [
+      ["N", 0, 0], ["C", 1.299, 0.75], ["O", 1.299, 2.25], ["C", 2.598, 1.5], ["C", 2.598, 0], ["C", 3.897, 0.75]
+    ], [[1, 2, 1], [2, 3, 1], [2, 4, 1, 1], [2, 5, 1], [5, 6, 1]]);
+    const smiles = await rdkitSmiles(wedgeToMe);
+    expect(smiles).toContain("@");
+    const outcome = recognized(smiles, wedgeToMe, {
+      ...twoLabelRaw,
+      warnings: [{ code: "abbreviation_expanded", message: "Abbreviations expanded into atoms: Me, Et. Check they were read correctly." }]
+    });
+
+    const result = await prepare(outcome);
+
+    const unchecked = result.warnings.filter((entry) => entry.code === "recognition.stereo_unchecked");
+    expect(unchecked).toHaveLength(1);
+    expect(unchecked[0]?.message).toContain("could not compare the configurations the wedges and hashes read in the image define");
+    expect(unchecked[0]?.message).toContain("check the stereochemistry");
+    expect(result.proposedPatch?.warnings).toContainEqual(unchecked[0]);
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_unchecked"]);
+    const before = await chemistry(wedgeToMe);
+    const after = await chemistry(chemicalIdentityMolfile(insertedMolecule(result)));
+    expect(after).toEqual(before);
+    expect(after.smiles).toContain("@");
+  }, 60_000);
+
   it("adds no stereo warning when the structure to insert keeps every defined E/Z and stereocentre", async () => {
     const alkene = await prepare(recognized(await rdkitSmiles(crotylAlcoholEzKept), crotylAlcoholEzKept));
     const centre = await prepare(recognized(await rdkitSmiles(butanolWedgeKept), butanolWedgeKept, {
