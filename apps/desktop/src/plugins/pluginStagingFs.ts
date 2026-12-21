@@ -108,30 +108,43 @@ export function detectStagingFsPlatform(): StagingFsPlatform {
 }
 
 /**
+ * The one rejection the pinned Tauri fs plugin (tauri-plugin-fs 2.5.1, `resolve_file_in_fs` in
+ * `commands.rs`) produces when `readTextFile` cannot *open* the file:
+ *
+ *     failed to open file at path: <resolved path> with error: <io::Error>
+ *
+ * and a Rust `io::Error` from the OS always displays as `<description> (os error <code>)`. The text is
+ * anchored at both ends: the prefix proves the failure was the open itself (not the scope check, which
+ * rejects with `forbidden path: ...` before any open, nor a read after a successful open, which says
+ * `failed to read file as text at path: ...`), and the trailing code is the error that actually
+ * happened, so a path that merely contains "(os error 2)" cannot decide it. The description is not
+ * matched word for word because Windows localizes it (the code is the same in every language).
+ */
+const TAURI_OPEN_FAILURE = /^failed to open file at path: [\s\S]* with error: [^\n]* \(os error (\d+)\)$/;
+
+/**
  * Whether a failed read proves the file is not there, judged only from the error itself.
  *
- * The Tauri fs plugin rejects with the Rust `io::Error` text, which always carries the OS code:
- * `No such file or directory (os error 2)` on macOS and Linux (ENOENT), and on Windows
- * `The system cannot find the file specified. (os error 2)` (ERROR_FILE_NOT_FOUND) or
- * `The system cannot find the path specified. (os error 3)` (ERROR_PATH_NOT_FOUND, a missing parent
- * folder). Code 3 is ESRCH ("no such process") on macOS and Linux, so it counts only on Windows.
- * Anything else (a denied permission, a forbidden scope, an I/O error, a sharing violation) is not
- * proof of absence and returns false.
+ * Only the exact open failure above counts, with ENOENT (`No such file or directory (os error 2)` on
+ * macOS and Linux) or, on Windows, ERROR_FILE_NOT_FOUND (`The system cannot find the file specified.
+ * (os error 2)`) or ERROR_PATH_NOT_FOUND (`The system cannot find the path specified. (os error 3)`, a
+ * missing parent folder). Code 3 is ESRCH ("no such process") on macOS and Linux, so it counts only on
+ * Windows. Anything else (a denied permission, any `forbidden path` scope refusal, a read that failed
+ * after the file opened, an I/O error, a sharing violation, an unrecognized text) is not proof of
+ * absence and returns false. A Node-style error object whose `code` is `ENOENT` also counts, for a
+ * future binding; text that merely mentions ENOENT does not.
  */
 export function isFileNotFoundError(
   cause: unknown,
   platform: StagingFsPlatform = detectStagingFsPlatform()
 ): boolean {
-  const text = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
-  const codes = [...text.matchAll(/\bos\s+error\s+(\d+)\b/gi)].map((match) => Number(match[1]));
-  if (codes.length > 0) {
-    // Judge by the last code: a wrapped message ends with the error that actually happened.
-    const code = codes[codes.length - 1];
+  const text = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+  const match = text === undefined ? null : TAURI_OPEN_FAILURE.exec(text);
+  if (match) {
+    const code = Number(match[1]);
     return code === 2 || (code === 3 && platform === "windows");
   }
-  // Node-style errors (tests, a future binding) name the POSIX code instead.
-  const nodeCode = (cause as { code?: unknown } | null)?.code;
-  return nodeCode === "ENOENT" || /\bENOENT\b/.test(text);
+  return cause instanceof Error && (cause as { code?: unknown }).code === "ENOENT";
 }
 
 /** Whether this build can stage packages at all (i.e. is running inside the Tauri webview). */

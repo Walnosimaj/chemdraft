@@ -39,6 +39,10 @@ const disk = vi.hoisted(() => {
     laterReadFault: "Permission denied (os error 13)",
     /** Fail the rename that commits the list. */
     listRenameFault: undefined as string | undefined,
+    /** Reject every list read with exactly this text (a post-open failure, a scope denial). */
+    listReadRejection: undefined as string | undefined,
+    /** Awaited before a rename that commits the list, so a test can hold one writer mid-save. */
+    listRenameGate: undefined as (() => Promise<void>) | undefined,
     /** Every mutating call, so a refusal can be shown to have written nothing. */
     mutations: [] as string[]
   };
@@ -58,6 +62,7 @@ const disk = vi.hoisted(() => {
       await tick();
       if (path === LIST) {
         state.listReads += 1;
+        if (state.listReadRejection !== undefined) return Promise.reject(state.listReadRejection);
         if (state.failListReadsFrom !== undefined && state.listReads >= state.failListReadsFrom) {
           return reject("open file", path, state.laterReadFault);
         }
@@ -84,6 +89,7 @@ const disk = vi.hoisted(() => {
     },
     async rename(oldPath: string, newPath: string): Promise<void> {
       await tick();
+      if (newPath === LIST && state.listRenameGate) await state.listRenameGate();
       if (newPath === LIST && state.listRenameFault) return reject("rename old path", oldPath, state.listRenameFault);
       state.mutations.push(`rename ${oldPath} -> ${newPath}`);
       const bytes = state.files.get(oldPath);
@@ -157,6 +163,8 @@ beforeEach(() => {
   disk.state.failListReadsFrom = undefined;
   disk.state.laterReadFault = "Permission denied (os error 13)";
   disk.state.listRenameFault = undefined;
+  disk.state.listReadRejection = undefined;
+  disk.state.listRenameGate = undefined;
   disk.state.mutations.length = 0;
   storageInvoke.mockReset();
 });
@@ -533,5 +541,193 @@ describe("list read-modify-writes run one at a time", () => {
     ]);
 
     expect(parsedList()).toEqual({ version: 1, plugins: [installed.record] });
+  });
+});
+
+/**
+ * The pinned plugin's other rejections that end in a not-found code but do not mean "missing": a read
+ * that failed after the file opened (`read_file_inner`), and a scope denial (`resolve_path`) whose
+ * directory name happens to contain the text. Both are "unreadable", so nothing is written or deleted.
+ */
+describe("only the plugin's open failure can mean 'missing'", () => {
+  const appData = "/Users/me/Library/Application Support/org.chemdraft.desktop.dev";
+  const rejections: Array<[label: string, platform: StagingFsPlatform, text: string]> = [
+    [
+      "macOS: read failed after a successful open",
+      "macos",
+      `failed to read file as text at path: ${appData}/${LIST} with error: No such file or directory (os error 2)`
+    ],
+    [
+      "Windows: read failed after a successful open",
+      "windows",
+      `failed to read file as text at path: C:\\Users\\me\\AppData\\Roaming\\org.chemdraft.desktop.dev\\${LIST} ` +
+        "with error: The system cannot find the path specified. (os error 3)"
+    ],
+    ["Linux: scope denial in a directory named like an error", "linux", `forbidden path: /home/me/odd (os error 2)/${LIST}`],
+    [
+      "Windows: scope denial in a directory named like an error",
+      "windows",
+      `forbidden path: C:\\Users\\me\\odd (os error 3)\\${LIST}`
+    ]
+  ];
+
+  it.each(rejections)("%s: install refuses and the list is byte-identical", async (_label, platform, text) => {
+    const fs = await seededFs(platform);
+    const runtime = createRuntime();
+    const before = listBytes();
+    const filesBefore = new Map(disk.state.files);
+    disk.state.listReadRejection = text;
+
+    const refusal = await install(fs, runtime).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+
+    expect((refusal as PluginInstallError | undefined)?.code).toBe(PluginInstallErrorCodes.CatalogUnreadable);
+    expect((refusal as Error).message).toMatch(REFUSAL);
+    expect(listBytes()).toEqual(before);
+    expect(parsedList()).toEqual({ version: 1, plugins: [otherRecord] });
+    expect(disk.state.mutations).toEqual([]);
+    expect(disk.state.files).toEqual(filesBefore);
+    expect(runtime.host.getPlugin(NEW_ID)).toBeUndefined();
+  });
+
+  it.each(rejections)("%s: startup reports it and deletes no live package", async (_label, platform, text) => {
+    const fs = await seededFs(platform);
+    const filesBefore = new Map(disk.state.files);
+    disk.state.listReadRejection = text;
+
+    const loaded = await loadInstalledPlugins({ runtime: createRuntime(), fs, origin: ORIGIN, createWorker: () => readyWorker() });
+
+    expect(loaded.catalogFailure?.message).toMatch(/^Cannot read the installed-plugin list: /);
+    expect(disk.state.mutations).toEqual([]);
+    expect(disk.state.files).toEqual(filesBefore);
+    expect(disk.state.files.has(`${otherRecord.stagedPath}/manifest.json`)).toBe(true);
+  });
+});
+
+/** Two writers, the first held at the rename that commits the list until the second has read it. */
+describe("a writer held mid-save cannot be overtaken", () => {
+  /**
+   * Hold the first list commit until another list read happens, or a bounded number of turns pass.
+   * Unserialized writers read the stale list during the hold and then save it without the first
+   * writer's change; serialized ones cannot read until the first has committed.
+   */
+  function holdFirstCommit(): { overlapped: () => boolean } {
+    let overlapped = false;
+    let held = false;
+    disk.state.listRenameGate = async () => {
+      if (held) return;
+      held = true;
+      const readsAtHold = disk.state.listReads;
+      for (let turn = 0; turn < 50 && disk.state.listReads === readsAtHold; turn += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      overlapped = disk.state.listReads !== readsAtHold;
+    };
+    return { overlapped: () => overlapped };
+  }
+
+  it("two installs both report success and both stay listed", async () => {
+    const fs = await seededFs();
+    const runtime = createRuntime();
+    const hold = holdFirstCommit();
+
+    const [first, second] = await Promise.all([
+      install(fs, runtime),
+      install(fs, runtime, { id: SECOND_ID, name: "Second Read Error Test Plugin" })
+    ]);
+
+    expect(hold.overlapped()).toBe(false);
+    expect(parsedList()).toEqual({ version: 1, plugins: [otherRecord, first.record, second.record] });
+  });
+
+  it("an uninstall and an install both report success and only the uninstalled record goes", async () => {
+    const fs = await seededFs();
+    const runtime = createRuntime();
+    const hold = holdFirstCommit();
+
+    const [, installed] = await Promise.all([
+      uninstallPlugin({ runtime, fs, pluginId: OTHER_ID, record: otherRecord }),
+      install(fs, runtime)
+    ]);
+
+    expect(hold.overlapped()).toBe(false);
+    expect(parsedList()).toEqual({ version: 1, plugins: [installed.record] });
+  });
+});
+
+/**
+ * An uninstall requested while an update of the same plugin is still running (Plugin Manager closed
+ * and reopened) passes the record and descriptor it saw before the update finished. It must remove
+ * what is installed when it runs: the updated record, its directory and its worker.
+ */
+describe("uninstall during an update of the same plugin", () => {
+  function countingWorkers() {
+    const workers: Array<{ terminated: boolean }> = [];
+    const create = (): PluginWorkerHandle => {
+      const state = { terminated: false };
+      workers.push(state);
+      return {
+        postMessage: () => {},
+        terminate: () => {
+          state.terminated = true;
+        },
+        addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
+          if (type !== "message") return;
+          // Answer the handshake a few turns later, so the uninstall is queued mid-update.
+          void (async () => {
+            for (let turn = 0; turn < 3; turn += 1) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            if (!state.terminated) {
+              listener({ data: { kind: "ready", protocolVersion: PLUGIN_WORKER_PROTOCOL_VERSION, apiVersion: "^0.1.0" } });
+            }
+          })();
+        },
+        removeEventListener: () => {}
+      } as unknown as PluginWorkerHandle;
+    };
+    return { workers, create };
+  }
+
+  const filesUnder = (path: string) => [...disk.state.files.keys()].filter((key) => key.startsWith(`${path}/`));
+
+  it("removes the updated record, its directory and its worker, and leaves the other plugin", async () => {
+    const fs = await seededFs();
+    const runtime = createRuntime();
+    const { workers, create } = countingWorkers();
+    const installed = await installPluginPackage({
+      runtime,
+      fs,
+      inspection: await inspection(),
+      origin: ORIGIN,
+      createWorker: create
+    });
+    // What the manager row holds when the user clicks Uninstall: the pre-update entry.
+    const staleEntry = { record: installed.record, descriptor: installed.descriptor };
+
+    const updating = updateInstalledPluginPackage({
+      runtime,
+      fs,
+      current: { record: installed.record, manifest: installed.descriptor.manifest, descriptor: installed.descriptor },
+      inspection: await inspection({ version: "1.1.0" }),
+      disabled: false,
+      origin: ORIGIN,
+      createWorker: create
+    });
+    // Let the update take the queue and start staging before the uninstall is requested.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const uninstalling = uninstallPlugin({ runtime, fs, pluginId: NEW_ID, ...staleEntry });
+
+    const [updated] = await Promise.all([updating, uninstalling]);
+
+    expect(updated.record.version).toBe("1.1.0");
+    expect(updated.record.stagedPath).not.toBe(installed.record.stagedPath);
+    expect(parsedList()).toEqual({ version: 1, plugins: [otherRecord] });
+    expect(runtime.host.getPlugin(NEW_ID)).toBeUndefined();
+    expect(filesUnder(updated.record.stagedPath)).toEqual([]);
+    expect(filesUnder(installed.record.stagedPath)).toEqual([]);
+    expect(workers.length).toBeGreaterThanOrEqual(2);
+    expect(workers.map((worker) => worker.terminated)).toEqual(workers.map(() => true));
+    expect(disk.state.files.has(`${otherRecord.stagedPath}/manifest.json`)).toBe(true);
   });
 });

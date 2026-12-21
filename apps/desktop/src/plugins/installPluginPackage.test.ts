@@ -1465,12 +1465,15 @@ describe("uninstallPlugin path validation", () => {
     // An id like "packages" collides with the update namespace; older builds could install it, and
     // the path validator rejects it. Refusing the whole uninstall on that basis is what makes the
     // entry unremovable: the catalog keeps resurrecting a plugin the user asked to remove, with no
-    // path out from the UI. So the record goes, and only the file deletion is skipped.
+    // path out from the UI. So the record goes, and only the file deletion is skipped. The unsafe path
+    // is the one the list records: uninstall resolves the record from the list, not from its caller.
+    const unsafeRecord = { ...installed.record, stagedPath: "installed-plugins/packages" };
+    await saveInstalledPluginRecords(fs, [unsafeRecord]);
     await uninstallPlugin({
       runtime,
       fs,
       pluginId: PLUGIN_ID,
-      record: { stagedPath: "installed-plugins/packages" },
+      record: unsafeRecord,
       descriptor: installed.descriptor
     });
 

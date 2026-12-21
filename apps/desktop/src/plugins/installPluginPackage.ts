@@ -377,6 +377,7 @@ async function installInspectedPackage(options: InstallPluginPackageOptions): Pr
     replacementRegistered = true;
 
     await saveInstalledPluginRecords(fs, withInstalledPluginRecord(records, record));
+    trackInstalledDescriptor(runtime, descriptor);
   } catch (cause: unknown) {
     // Roll back to "never installed": drop the staged bytes and any registration we managed to make.
     await safelyRemove(fs, stagingDir);
@@ -561,6 +562,9 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
 
     await saveInstalledPluginRecords(fs, withInstalledPluginRecord(records, record));
     committed = true;
+    // From here the candidate is the install: an uninstall queued behind this update must tear down
+    // its worker and directory, not the superseded ones its caller saw.
+    trackInstalledDescriptor(runtime, candidate);
 
     // Everything below is post-commit bookkeeping on an update that has already succeeded. It is
     // fenced off from the failure path because that path deletes `candidatePath` and rolls the
@@ -669,6 +673,51 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
     }
     throw asUpdateError(cause, pluginId);
   }
+}
+
+/**
+ * The descriptor of each id's current install, per runtime: the one the last committed install,
+ * update or startup load produced. An uninstall resolves its worker here, inside the list queue,
+ * rather than trusting the descriptor its caller captured before waiting: an update of the same id
+ * that ran first replaced that descriptor, and tearing down the old one would leave the new worker
+ * running.
+ */
+const currentInstalledDescriptors = new WeakMap<DesktopPluginRuntime, Map<string, PackagedPluginDescriptor>>();
+
+function trackInstalledDescriptor(
+  runtime: DesktopPluginRuntime,
+  descriptor: PackagedPluginDescriptor,
+  options: { unlessSuperseded?: boolean } = {}
+): void {
+  let byId = currentInstalledDescriptors.get(runtime);
+  if (!byId) {
+    byId = new Map();
+    currentInstalledDescriptors.set(runtime, byId);
+  }
+  const id = descriptor.manifest.id;
+  const existing = byId.get(id);
+  // A startup load runs outside the queue; it must not displace a descriptor that a later update
+  // committed for a different package directory. A reload of the same directory (StrictMode's second
+  // effect run) does replace it.
+  if (
+    options.unlessSuperseded &&
+    existing &&
+    existing.installedRecord?.stagedPath !== descriptor.installedRecord?.stagedPath
+  ) {
+    return;
+  }
+  byId.set(id, descriptor);
+}
+
+function currentInstalledDescriptor(
+  runtime: DesktopPluginRuntime,
+  pluginId: string
+): PackagedPluginDescriptor | undefined {
+  return currentInstalledDescriptors.get(runtime)?.get(pluginId);
+}
+
+function forgetInstalledDescriptor(runtime: DesktopPluginRuntime, pluginId: string): void {
+  currentInstalledDescriptors.get(runtime)?.delete(pluginId);
 }
 
 /**
@@ -842,6 +891,7 @@ export async function loadInstalledPlugins(options: {
         void runInstalledPluginSetup(runtime, descriptor, options.signal);
       }
       installed.push({ record, manifest, descriptor });
+      trackInstalledDescriptor(runtime, descriptor, { unlessSuperseded: true });
     } catch (cause: unknown) {
       descriptor?.deactivate?.();
       // One broken install must not stop the others, or the app, from starting. The failure keeps the
@@ -1053,10 +1103,16 @@ export interface UninstallPluginOptions {
 }
 
 async function uninstallPluginLocked(options: UninstallPluginOptions): Promise<void> {
-  const { runtime, fs, pluginId, descriptor, disabledIds, neverRegistered = false } = options;
+  const { runtime, fs, pluginId, disabledIds, neverRegistered = false } = options;
   // The only read of the list. If it cannot be read, refuse before tearing anything down or deleting
   // files, so a refused uninstall leaves the plugin, its files, and its record as they were.
   const records = await readCatalogForWrite(fs);
+  // Re-resolve what to remove now, inside the queue. The caller captured its record and descriptor
+  // before waiting, and an update of this id that ran in between replaced both: the list now names the
+  // new directory, and the current descriptor owns the new worker. The caller's values are only a
+  // fallback for an install this list or runtime no longer knows.
+  const currentRecord = records.find((record) => record.id === pluginId) ?? options.record;
+  const descriptor = currentInstalledDescriptor(runtime, pluginId) ?? options.descriptor;
   // A record that never registered took nothing from a bundled plugin, so there is nothing to hand back.
   const restores = neverRegistered ? undefined : options.restores;
   const bundledOwner = neverRegistered
@@ -1072,7 +1128,7 @@ async function uninstallPluginLocked(options: UninstallPluginOptions): Promise<v
   let stagedPath: string | undefined;
   try {
     stagedPath = assertInstalledPluginStagedPath(
-      options.record?.stagedPath ?? installedPluginStagingDir(pluginId)
+      currentRecord?.stagedPath ?? installedPluginStagingDir(pluginId)
     );
   } catch (error) {
     console.warn(
@@ -1102,11 +1158,15 @@ async function uninstallPluginLocked(options: UninstallPluginOptions): Promise<v
 
     closePluginPanels(runtime, pluginId);
     descriptor?.deactivate?.();
+    // A superseded descriptor the caller still held was already torn down by the update; deactivating
+    // again is a no-op, and covers a descriptor this runtime never tracked.
+    if (options.descriptor !== descriptor) options.descriptor?.deactivate?.();
     runtime.externalTools.cancelAllForPlugin(pluginId);
     if (registered) {
       runtime.unregisterPlugin(pluginId);
     }
   }
+  forgetInstalledDescriptor(runtime, pluginId);
   if (stagedPath !== undefined) {
     try {
       await fs.removeDir(stagedPath);
