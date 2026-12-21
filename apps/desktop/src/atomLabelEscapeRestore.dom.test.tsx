@@ -357,10 +357,18 @@ describe.each(["macos", "windows"] as const)("atom-label Escape restores the sta
       expect(chemistry(host.document(), file).formalCharges[file.oxygenId]).toBe(1);
       expect(await host.historyStacks({ past: before.stacks.past.length + 1, future: 0 }))
         .toMatchObject({ past: [...before.stacks.past, expect.anything()], future: [] });
+      const committed = host.document();
       await host.command("edit.undo");
       expect(atom(host.document(), file, atomId).element).toBe(atom(before.document, file, atomId).element);
-      // As before this fix: the commit's Undo entry is the draft-stripped preview, whose stray mark the
-      // keystroke already attached, so Undo keeps the oxygen charged. Outside Escape's restore.
+      // The commit's Undo entry starts from the document the edit began on whenever only the edit's own keys wrote
+      // since, as Escape's restore does: one Undo puts back the opened chemistry and the stray mark, untied
+      // (label-edit-undo-keeps-loose-charge; it used to keep the draft-stripped preview, the oxygen charged).
+      expect(chemistry(host.document(), file)).toEqual(before.chemistry);
+      expect(marks(host.document())).toEqual(marks(before.document));
+      expect(host.canUndo()).toBe(before.canUndo);
+      // Redo gives back exactly the committed label and its attached charge.
+      await host.command("edit.redo");
+      expect(host.document().pages).toEqual(committed.pages);
       expect(chemistry(host.document(), file).formalCharges[file.oxygenId]).toBe(1);
     });
   });
