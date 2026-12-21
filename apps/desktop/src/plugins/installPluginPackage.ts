@@ -48,11 +48,14 @@ import {
   installedPluginUpdateStagingDir
 } from "./installedPluginPaths";
 import {
+  InstalledPluginCatalogUnreadableError,
   createInstalledPluginRecord,
-  loadInstalledPluginRecords,
   readInstalledPluginCatalog,
-  removeInstalledPluginRecord,
-  upsertInstalledPluginRecord,
+  readInstalledPluginRecordsForWrite,
+  saveInstalledPluginRecords,
+  withInstalledPluginCatalogLock,
+  withInstalledPluginRecord,
+  withoutInstalledPluginRecord,
   type InstalledPluginCatalog,
   type InstalledPluginRecord
 } from "./installedPluginStore";
@@ -88,6 +91,8 @@ export const PluginInstallErrorCodes = {
   UpdateVersionNotNewer: "PLUGIN_UPDATE_VERSION_NOT_NEWER",
   UpdateStateChanged: "PLUGIN_UPDATE_STATE_CHANGED",
   UpdateFailed: "PLUGIN_UPDATE_FAILED",
+  /** The installed-plugin list exists but could not be read or trusted; nothing was written. */
+  CatalogUnreadable: "PLUGIN_CATALOG_UNREADABLE",
   UninstallHandoffConsentClearFailed: "PLUGIN_UNINSTALL_HANDOFF_CONSENT_CLEAR_FAILED",
   UninstallExternalToolConsentClearFailed: "PLUGIN_UNINSTALL_EXTERNAL_TOOL_CONSENT_CLEAR_FAILED",
   UninstallStorageDeleteFailed: "PLUGIN_UNINSTALL_STORAGE_DELETE_FAILED",
@@ -322,7 +327,9 @@ export interface UpdateInstalledPluginPackageOptions {
 export async function installPluginPackage(options: InstallPluginPackageOptions): Promise<InstalledPlugin> {
   assertInspectionUsable(options.inspection);
   try {
-    return await installInspectedPackage(options);
+    // The whole install is one read-modify-write of the list: an overlapping install, update or
+    // uninstall that read the list before this one saved would otherwise drop this record.
+    return await withInstalledPluginCatalogLock(() => installInspectedPackage(options));
   } finally {
     // Installed, refused or failed, the package's files are not needed again: a retry picks it again.
     discardPluginPackageInspection(options.inspection);
@@ -334,7 +341,9 @@ async function installInspectedPackage(options: InstallPluginPackageOptions): Pr
   const pluginId = inspection.manifest.id;
 
   assertInstallPermissionsAvailable(inspection.manifest);
-  await assertInstallable(fs, pluginId);
+  // The only read of the list. The final save writes this snapshot plus the new record, so nothing
+  // after staging can fail on a list read and leave staged files or a live registration behind.
+  const records = await assertInstallable(fs, pluginId);
 
   const stagingDir = installedPluginStagingDir(pluginId);
   // A reinstall of a *failed* install could leave a partial directory behind; start from nothing so the
@@ -367,7 +376,8 @@ async function installInspectedPackage(options: InstallPluginPackageOptions): Pr
     });
     replacementRegistered = true;
 
-    await upsertInstalledPluginRecord(fs, record);
+    await saveInstalledPluginRecords(fs, withInstalledPluginRecord(records, record));
+    trackInstalledDescriptor(runtime, descriptor);
   } catch (cause: unknown) {
     // Roll back to "never installed": drop the staged bytes and any registration we managed to make.
     await safelyRemove(fs, stagingDir);
@@ -408,7 +418,7 @@ export async function updateInstalledPluginPackage(
 ): Promise<InstalledPlugin> {
   assertInspectionUsable(options.inspection);
   try {
-    return await updateInspectedPackage(options);
+    return await withInstalledPluginCatalogLock(() => updateInspectedPackage(options));
   } finally {
     discardPluginPackageInspection(options.inspection);
   }
@@ -454,16 +464,10 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
     );
   }
 
-  const catalog = await readInstalledPluginCatalog(fs);
-  if (catalog.status === "unreadable") {
-    // The commit step rewrites this file. Refuse now rather than after staging and swapping the
-    // runtime, when the failure would leave a live plugin with no record pointing at its files.
-    throw new PluginInstallError(
-      PluginInstallErrorCodes.UpdateStateChanged,
-      "The installed-plugin catalog could not be read, so the update cannot be recorded. Resolve the catalog file first."
-    );
-  }
-  const records = catalog.records;
+  // The commit step rewrites the list. Refuse now rather than after staging and swapping the
+  // runtime, when the failure would leave a live plugin with no record pointing at its files. This is
+  // the only read: the commit saves this snapshot with the new record, under the same lock.
+  const records = await readCatalogForWrite(fs);
   const persisted = records.find((record) => record.id === pluginId);
   if (
     !persisted ||
@@ -556,8 +560,11 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
       candidateRegistered = true;
     }
 
-    await upsertInstalledPluginRecord(fs, record);
+    await saveInstalledPluginRecords(fs, withInstalledPluginRecord(records, record));
     committed = true;
+    // From here the candidate is the install: an uninstall queued behind this update must tear down
+    // its worker and directory, not the superseded ones its caller saw.
+    trackInstalledDescriptor(runtime, candidate);
 
     // Everything below is post-commit bookkeeping on an update that has already succeeded. It is
     // fenced off from the failure path because that path deletes `candidatePath` and rolls the
@@ -669,6 +676,51 @@ async function updateInspectedPackage(options: UpdateInstalledPluginPackageOptio
 }
 
 /**
+ * The descriptor of each id's current install, per runtime: the one the last committed install,
+ * update or startup load produced. An uninstall resolves its worker here, inside the list queue,
+ * rather than trusting the descriptor its caller captured before waiting: an update of the same id
+ * that ran first replaced that descriptor, and tearing down the old one would leave the new worker
+ * running.
+ */
+const currentInstalledDescriptors = new WeakMap<DesktopPluginRuntime, Map<string, PackagedPluginDescriptor>>();
+
+function trackInstalledDescriptor(
+  runtime: DesktopPluginRuntime,
+  descriptor: PackagedPluginDescriptor,
+  options: { unlessSuperseded?: boolean } = {}
+): void {
+  let byId = currentInstalledDescriptors.get(runtime);
+  if (!byId) {
+    byId = new Map();
+    currentInstalledDescriptors.set(runtime, byId);
+  }
+  const id = descriptor.manifest.id;
+  const existing = byId.get(id);
+  // A startup load runs outside the queue; it must not displace a descriptor that a later update
+  // committed for a different package directory. A reload of the same directory (StrictMode's second
+  // effect run) does replace it.
+  if (
+    options.unlessSuperseded &&
+    existing &&
+    existing.installedRecord?.stagedPath !== descriptor.installedRecord?.stagedPath
+  ) {
+    return;
+  }
+  byId.set(id, descriptor);
+}
+
+function currentInstalledDescriptor(
+  runtime: DesktopPluginRuntime,
+  pluginId: string
+): PackagedPluginDescriptor | undefined {
+  return currentInstalledDescriptors.get(runtime)?.get(pluginId);
+}
+
+function forgetInstalledDescriptor(runtime: DesktopPluginRuntime, pluginId: string): void {
+  currentInstalledDescriptors.get(runtime)?.delete(pluginId);
+}
+
+/**
  * Build a descriptor for an already-staged package, pointed at the app's own origin.
  *
  * Cheap and synchronous: the bridge creates its worker lazily, so a plugin that is merely *listed* — or
@@ -769,13 +821,31 @@ export async function loadInstalledPlugins(options: {
 }): Promise<{
   installed: readonly InstalledPluginCatalogEntry[];
   failures: readonly InstalledPluginFailure[];
+  /** Present when the installed-plugin list could not be read or trusted. Nothing was written. */
+  catalogFailure?: InstalledPluginCatalogFailure;
 }> {
   const { runtime, fs, hostApiVersion = PluginApiVersion, disabledIds = new Set<string>(), createWorker } = options;
-  const catalog = await readInstalledPluginCatalog(fs);
+  // Read and sweep under the list lock, so the sweep never runs between an update staging its
+  // candidate directory and saving the record that names it.
+  const catalog = await withInstalledPluginCatalogLock(async () => {
+    const read = await readInstalledPluginCatalog(fs);
+    // Reclaim directories left by a failed update or an incomplete cleanup. Safe before loading: the
+    // catalog just read is what defines "live", and the sweep declines to act on an untrusted one.
+    await pruneOrphanedPluginPackages(fs, read);
+    return read;
+  });
   const records = catalog.records;
-  // Reclaim directories left by a failed update or an incomplete cleanup. Safe before loading: the
-  // catalog just read is what defines "live", and the sweep declines to act on an untrusted one.
-  await pruneOrphanedPluginPackages(fs, catalog);
+  // An unreadable list would otherwise make every installed plugin silently look absent. Report why;
+  // whatever records did parse still load below, and nothing is written.
+  const catalogFailure: InstalledPluginCatalogFailure | undefined =
+    catalog.status === "unreadable"
+      ? {
+          reason: catalog.reason ?? "the file could not be trusted",
+          message:
+            `Cannot read the installed-plugin list: ${catalog.reason ?? "the file could not be trusted"}. ` +
+            "Installed plugins it names may be missing until it can be read; it was left as it is."
+        }
+      : undefined;
 
   const installed: InstalledPluginCatalogEntry[] = [];
   const failures: InstalledPluginFailure[] = [];
@@ -821,6 +891,7 @@ export async function loadInstalledPlugins(options: {
         void runInstalledPluginSetup(runtime, descriptor, options.signal);
       }
       installed.push({ record, manifest, descriptor });
+      trackInstalledDescriptor(runtime, descriptor, { unlessSuperseded: true });
     } catch (cause: unknown) {
       descriptor?.deactivate?.();
       // One broken install must not stop the others, or the app, from starting. The failure keeps the
@@ -836,7 +907,7 @@ export async function loadInstalledPlugins(options: {
     }
   }
 
-  return { installed, failures };
+  return catalogFailure ? { installed, failures, catalogFailure } : { installed, failures };
 }
 
 /**
@@ -971,6 +1042,14 @@ export function isUnloadableInstalledPlugin(entry: InstalledPluginListEntry): en
   return "loadError" in entry && typeof entry.loadError === "string";
 }
 
+/** Why the installed-plugin list itself could not be read at startup. */
+export interface InstalledPluginCatalogFailure {
+  /** The specific cause, e.g. the read error or the parse failure. */
+  reason: string;
+  /** Full message for diagnostics. */
+  message: string;
+}
+
 export interface InstalledPluginFailure {
   record: InstalledPluginRecord;
   /** Full message for diagnostics. */
@@ -982,14 +1061,23 @@ export interface InstalledPluginFailure {
 }
 
 /**
- * Uninstall: terminate, remove, unregister, forget.
+ * Uninstall: forget, then terminate, unregister and remove.
+ *
+ * The record is removed from the list first, from the one strict read the uninstall makes, so a list
+ * that cannot be read or saved stops the uninstall before anything irreversible happens.
  *
  * `bridge.terminate()` is M34's teardown, used rather than reinvented — it stops the worker thread
  * outright, so no capability call, panel push or late command result can arrive afterwards. The panel is
  * closed first, while the plugin is still registered, so its `onPanelClosed` hook can abort in-flight
  * work (the same ordering `applyEnabledPlugins` relies on for disable).
  */
-export async function uninstallPlugin(options: {
+export async function uninstallPlugin(options: UninstallPluginOptions): Promise<void> {
+  // The whole uninstall holds the list lock: an install of the same id that ran between this save and
+  // the teardown below would otherwise have its fresh files removed and its registration dropped.
+  return withInstalledPluginCatalogLock(() => uninstallPluginLocked(options));
+}
+
+export interface UninstallPluginOptions {
   runtime: DesktopPluginRuntime;
   fs: PluginStagingFs;
   pluginId: string;
@@ -1012,8 +1100,19 @@ export async function uninstallPlugin(options: {
    * cleared as usual.
    */
   neverRegistered?: boolean;
-}): Promise<void> {
-  const { runtime, fs, pluginId, descriptor, disabledIds, neverRegistered = false } = options;
+}
+
+async function uninstallPluginLocked(options: UninstallPluginOptions): Promise<void> {
+  const { runtime, fs, pluginId, disabledIds, neverRegistered = false } = options;
+  // The only read of the list. If it cannot be read, refuse before tearing anything down or deleting
+  // files, so a refused uninstall leaves the plugin, its files, and its record as they were.
+  const records = await readCatalogForWrite(fs);
+  // Re-resolve what to remove now, inside the queue. The caller captured its record and descriptor
+  // before waiting, and an update of this id that ran in between replaced both: the list now names the
+  // new directory, and the current descriptor owns the new worker. The caller's values are only a
+  // fallback for an install this list or runtime no longer knows.
+  const currentRecord = records.find((record) => record.id === pluginId) ?? options.record;
+  const descriptor = currentInstalledDescriptor(runtime, pluginId) ?? options.descriptor;
   // A record that never registered took nothing from a bundled plugin, so there is nothing to hand back.
   const restores = neverRegistered ? undefined : options.restores;
   const bundledOwner = neverRegistered
@@ -1029,7 +1128,7 @@ export async function uninstallPlugin(options: {
   let stagedPath: string | undefined;
   try {
     stagedPath = assertInstalledPluginStagedPath(
-      options.record?.stagedPath ?? installedPluginStagingDir(pluginId)
+      currentRecord?.stagedPath ?? installedPluginStagingDir(pluginId)
     );
   } catch (error) {
     console.warn(
@@ -1039,27 +1138,44 @@ export async function uninstallPlugin(options: {
     );
   }
 
+  // Forget the record before any irreversible teardown. If this save fails, nothing else has
+  // happened: the worker, the registration, the staged files and the list are all as they were. Once
+  // it succeeds, a teardown step that fails leaves files the next launch's orphan sweep reclaims,
+  // never a record pointing at deleted files.
+  const remainingInstalls = withoutInstalledPluginRecord(records, pluginId);
+  try {
+    await saveInstalledPluginRecords(fs, remainingInstalls);
+  } catch (cause: unknown) {
+    throw new Error(
+      `Plugin "${pluginId}" was not uninstalled: the installed-plugin list could not be saved, so the ` +
+        `plugin and its files were left as they were (${cause instanceof Error ? cause.message : String(cause)}).`
+    );
+  }
+
   if (!neverRegistered) {
     const registered = runtime.host.getPlugin(pluginId);
     runtime.host.cancelPluginSetup(pluginId);
 
     closePluginPanels(runtime, pluginId);
     descriptor?.deactivate?.();
+    // A superseded descriptor the caller still held was already torn down by the update; deactivating
+    // again is a no-op, and covers a descriptor this runtime never tracked.
+    if (options.descriptor !== descriptor) options.descriptor?.deactivate?.();
     runtime.externalTools.cancelAllForPlugin(pluginId);
     if (registered) {
       runtime.unregisterPlugin(pluginId);
     }
   }
+  forgetInstalledDescriptor(runtime, pluginId);
   if (stagedPath !== undefined) {
     try {
       await fs.removeDir(stagedPath);
     } catch (error) {
-      // A directory that resists removal (a locked file, a denied scope) must not strand the record
-      // either. The next launch's orphan sweep retries it once the record is gone.
+      // A directory that resists removal (a locked file, a denied scope) does not undo the uninstall:
+      // the record is already gone, so the next launch's orphan sweep retries it.
       console.warn(`Uninstalling "${pluginId}": could not remove ${stagedPath}.`, error);
     }
   }
-  const remainingInstalls = await removeInstalledPluginRecord(fs, pluginId);
 
   // Clear consent after the host and catalog stop exposing the plugin, for every install record —
   // including one that never loaded beside a bundled plugin of the same id. Each grant also names the
@@ -1154,8 +1270,10 @@ export async function uninstallPlugin(options: {
  * bundled registration for as long as it is installed (see {@link installPluginPackage}), and uninstall
  * restores it.
  */
-async function assertInstallable(fs: PluginStagingFs, pluginId: string): Promise<void> {
-  const records = await loadInstalledPluginRecords(fs);
+async function assertInstallable(fs: PluginStagingFs, pluginId: string): Promise<readonly InstalledPluginRecord[]> {
+  // Strict, not the display read: the install ends by rewriting the list, and it first clears this
+  // id's staging directory, which belongs to an existing install that an unreadable list would hide.
+  const records = await readCatalogForWrite(fs);
   const existing = records.find((record) => record.id === pluginId);
   if (existing) {
     throw new PluginInstallError(
@@ -1164,6 +1282,7 @@ async function assertInstallable(fs: PluginStagingFs, pluginId: string): Promise
         "this package."
     );
   }
+  return records;
 }
 
 async function readStagedManifest(fs: PluginStagingFs, record: InstalledPluginRecord): Promise<PluginManifest> {
@@ -1245,7 +1364,24 @@ async function safelyRemove(fs: PluginStagingFs, path: string): Promise<void> {
   }
 }
 
+/** Read the installed-plugin list for a caller that will rewrite it; refuse if it cannot be trusted. */
+async function readCatalogForWrite(fs: PluginStagingFs): Promise<readonly InstalledPluginRecord[]> {
+  try {
+    return await readInstalledPluginRecordsForWrite(fs);
+  } catch (cause: unknown) {
+    throw asCatalogError(cause);
+  }
+}
+
+/** Give an unreadable-list refusal its own install error code, keeping its specific message. */
+function asCatalogError(cause: unknown): unknown {
+  return cause instanceof InstalledPluginCatalogUnreadableError
+    ? new PluginInstallError(PluginInstallErrorCodes.CatalogUnreadable, cause.message)
+    : cause;
+}
+
 function asUpdateError(cause: unknown, pluginId: string): Error {
+  cause = asCatalogError(cause);
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }
@@ -1257,6 +1393,7 @@ function asUpdateError(cause: unknown, pluginId: string): Error {
 }
 
 function asInstallError(cause: unknown, pluginId: string): Error {
+  cause = asCatalogError(cause);
   if (cause instanceof PluginInstallError || cause instanceof PluginPackageError) {
     return cause;
   }

@@ -8,7 +8,13 @@ import { describe, expect, it, vi } from "vitest";
 import { createZipFixture } from "../testSupport/zipFixture";
 import { stagePluginEntries } from "./installPluginPackage";
 import { readPluginPackageArchive, sha256Hex } from "./pluginPackageArchive";
-import { STAGING_WRITE_PIECE_BYTES, writeFileInPieces, type PluginStagingFs } from "./pluginStagingFs";
+import {
+  STAGING_WRITE_PIECE_BYTES,
+  isFileNotFoundError,
+  writeFileInPieces,
+  type PluginStagingFs,
+  type StagingFsPlatform
+} from "./pluginStagingFs";
 
 interface Op {
   kind: "write" | "append";
@@ -242,5 +248,90 @@ describe("stagePluginEntries in pieces", () => {
       stagePluginEntries(fs, "installed-plugins/p", [{ path: "../evil", bytes: new Uint8Array(4) }], 2)
     ).rejects.toThrow(/outside the plugin's directory/);
     expect(fs.ops).toEqual([]);
+  });
+});
+
+/**
+ * Only a read error that proves the file is not there may read as "absent"; the installed-plugin list
+ * is rewritten from an absent read, so anything else must stay an error. The texts are the Rust
+ * `io::Error` messages the Tauri fs plugin rejects with, wrapped as it wraps them.
+ */
+describe("isFileNotFoundError", () => {
+  // The exact rejections tauri-plugin-fs 2.5.1 produces (commands.rs): an open failure from
+  // `resolve_file_in_fs`, a read failure after a successful open from `read_file_inner`, and a scope
+  // denial from `resolve_path` (`Error::PathForbidden`, or the debug-build hint).
+  const unixList = "/Users/me/Library/Application Support/org.chemdraft.desktop.dev/installed-plugins.json";
+  const linuxList = "/home/me/.local/share/org.chemdraft.desktop.dev/installed-plugins.json";
+  const windowsList = "C:\\Users\\me\\AppData\\Roaming\\org.chemdraft.desktop.dev\\installed-plugins.json";
+  const openFailure = (path: string, error: string) => `failed to open file at path: ${path} with error: ${error}`;
+  const readFailure = (path: string, error: string) => `failed to read file as text at path: ${path} with error: ${error}`;
+  const forbidden = (path: string) => `forbidden path: ${path}`;
+  const forbiddenDebug = (path: string) =>
+    `forbidden path: ${path}, maybe it is not allowed on the scope for \`allow-read-text-file\` permission in your capability file`;
+
+  const notFound: Array<[StagingFsPlatform, string]> = [
+    ["macos", openFailure(unixList, "No such file or directory (os error 2)")],
+    ["linux", openFailure(linuxList, "No such file or directory (os error 2)")],
+    ["windows", openFailure(windowsList, "The system cannot find the file specified. (os error 2)")],
+    ["windows", openFailure(windowsList, "The system cannot find the path specified. (os error 3)")],
+    // Windows localizes the description; the code is what decides.
+    ["windows", openFailure(windowsList, "Das System kann die angegebene Datei nicht finden. (os error 2)")],
+    // A directory name that looks like an error does not stop a real not-found from counting.
+    ["linux", openFailure("/home/me/x with error: Permission denied (os error 13)/installed-plugins.json", "No such file or directory (os error 2)")]
+  ];
+  const present: Array<[StagingFsPlatform, string]> = [
+    ["macos", openFailure(unixList, "Permission denied (os error 13)")],
+    ["linux", openFailure(linuxList, "Permission denied (os error 13)")],
+    ["macos", openFailure(unixList, "Operation not permitted (os error 1)")],
+    ["linux", openFailure(linuxList, "Input/output error (os error 5)")],
+    ["linux", openFailure(linuxList, "Not a directory (os error 20)")],
+    ["windows", openFailure(windowsList, "Access is denied. (os error 5)")],
+    ["windows", openFailure(windowsList, "The process cannot access the file because it is being used by another process. (os error 32)")],
+    ["windows", openFailure(windowsList, "The device is not ready. (os error 21)")],
+    // ESRCH on macOS and Linux: never a missing file.
+    ["macos", openFailure(unixList, "No such process (os error 3)")],
+    ["linux", openFailure(linuxList, "No such process (os error 3)")],
+    // A read that failed after the file opened: the file is there.
+    ["macos", readFailure(unixList, "No such file or directory (os error 2)")],
+    ["linux", readFailure(linuxList, "No such file or directory (os error 2)")],
+    ["windows", readFailure(windowsList, "The system cannot find the file specified. (os error 2)")],
+    ["windows", readFailure(windowsList, "The system cannot find the path specified. (os error 3)")],
+    // A scope denial, even when a directory name carries a not-found text.
+    ["macos", forbidden(unixList)],
+    ["windows", forbidden(windowsList)],
+    ["macos", forbidden("/Users/me/odd (os error 2)/installed-plugins.json")],
+    ["linux", forbidden("/home/me/x with error: No such file or directory (os error 2)")],
+    ["windows", forbidden("C:\\odd (os error 2)")],
+    ["windows", forbidden("C:\\odd (os error 3)")],
+    ["linux", forbiddenDebug("/home/me/odd (os error 2)/installed-plugins.json")],
+    // A not-found text that is part of the path, with a different real error at the end.
+    ["linux", openFailure("/home/me/No such file or directory (os error 2)/installed-plugins.json", "Permission denied (os error 13)")],
+    // Not the plugin's open-failure form at all: bare or reworded texts, or extra text after the code.
+    ["macos", "No such file or directory (os error 2)"],
+    ["linux", "NO SUCH FILE OR DIRECTORY (OS ERROR 2)"],
+    ["windows", "The system cannot find the file specified. (os error 2)"],
+    ["linux", `${openFailure(linuxList, "No such file or directory (os error 2)")} and then something else`],
+    ["linux", `wrapped: ${openFailure(linuxList, "No such file or directory (os error 2)")}`],
+    ["linux", "ENOENT: no such file or directory"],
+    ["linux", ""]
+  ];
+
+  it.each(notFound)("on %s, %j means the file is not there", (platform, text) => {
+    expect(isFileNotFoundError(text, platform)).toBe(true);
+    expect(isFileNotFoundError(new Error(text), platform)).toBe(true);
+  });
+
+  it.each(present)("on %s, %j does not prove the file is missing", (platform, text) => {
+    expect(isFileNotFoundError(text, platform)).toBe(false);
+    expect(isFileNotFoundError(new Error(text), platform)).toBe(false);
+  });
+
+  it("reads a Node-style ENOENT code and ignores values that are not errors", () => {
+    expect(isFileNotFoundError(Object.assign(new Error("open failed"), { code: "ENOENT" }), "linux")).toBe(true);
+    expect(isFileNotFoundError(Object.assign(new Error("open failed"), { code: "EACCES" }), "linux")).toBe(false);
+    expect(isFileNotFoundError({ code: "ENOENT" }, "linux")).toBe(false);
+    expect(isFileNotFoundError(undefined, "macos")).toBe(false);
+    expect(isFileNotFoundError(null, "windows")).toBe(false);
+    expect(isFileNotFoundError(2, "linux")).toBe(false);
   });
 });
