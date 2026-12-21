@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ChemDraftSyntheticStylePreset, type ChemDraftDocument, type DocumentObject, type ElectronMarkObject, type MoleculeAtom,
+import { ChemDraftSyntheticStylePreset, createEmptyDocument, type ChemDraftDocument, type DocumentObject, type ElectronMarkObject, type MoleculeAtom,
   type MoleculeObject } from "@chemdraft/chem-core";
-import { clamp, distance, electronMarkInkRadius, lonePairPlacementPlanForAtom, transformPointForObject, type LayoutPoint } from "@chemdraft/layout-engine";
+import { clamp, distance, electronMarkAssociationRadiusPx, electronMarkInkRadius, electronMarkPlacementReachPx, lonePairPlacementPlanForAtom,
+  transformPointForObject, type LayoutPoint } from "@chemdraft/layout-engine";
 import { chargedByMark, signLabelGlyphInkGap, signMeetsLabelGlyphInk } from "../../../packages/layout-engine/src/chargeSignLabelGlyphInk.fixture";
-import { nativeSingleBondGraphMetadata, nativeSingleBondGraphSmiles, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { committedElectronMarkAssignments, nativeElectronMarkAtomKey, nativeSingleBondGraphMetadata, nativeSingleBondGraphSmiles,
+  stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { ensureRdkit, resetRdkitForTesting } from "../../../packages/rdkit-adapter/src/conformer";
 import { installRealRdkitModuleLoader } from "../../../packages/rdkit-adapter/src/testing";
 import { inspectStructureInWorker } from "./depiction2d/identityInspect";
@@ -117,18 +119,32 @@ function ownLead(molecule: MoleculeObject, point: LayoutPoint): number {
   return Math.min(...others) - own!;
 }
 
+/** The charge commit normalization gives `atom_0` from the tool's sign shown at `point` (the real commit rule). */
+function committedChargeAt(molecule: MoleculeObject, point: LayoutPoint): number | undefined {
+  const sheet = { ...createEmptyDocument({ title: "reach" }).pages[0]!, width: 792, height: 612,
+    objects: [molecule, { ...chargeMark(molecule, point), id: "sign" }] };
+  return committedElectronMarkAssignments(sheet).assignedChargeByAtomKey.get(nativeElectronMarkAtomKey(molecule.id, "atom_0"));
+}
+
 // Where ee50d782's spot still holds. The tool draws a circled sign whose ink must keep a pixel clear of every
 // label by glyph ink, its own atom's label as drawn with the charge included (an NH3 or H2C drawn in the
 // open slot): a spot whose old sign ink met a label (by glyph ink, not by boxes) moves to a clear one.
 // A crowded atom's old spot that did not lead its own atom by more than 0.5 px (a tie, or nearer a
 // neighbour) moves to the clear spot that leads most where any spot does. Every other spot is
 // ee50d782's, bit for bit. The counts pin how many moved for each reason (of 648 per shape).
+//
+// No spot may leave the association radius (`electronMarkAssociationRadiusPx`, 25.3 px at the 22 px bond),
+// beyond which commit normalization floats the sign and leaves atom_0 neutral. For 165 spots whose old ink
+// met a label (156 ring, 3 saturated, 6 growth-limit, all at page edges and corners) every label-clear spot
+// the charge tool found lay 28.5-34 px out, so taking it would have floated the charge. There the tool now
+// keeps ee50d782's spot, inside the radius, touching the label (`reach`): touching beats a silent change
+// of chemistry (AGENTS.md section 7). Every label move stays inside the radius too.
 const oracleMoves = {
-  isolated: { label: 438, lead: 0 },
-  terminal: { label: 246, lead: 0 },
-  ring: { label: 444, lead: 0 },
-  saturated: { label: 102, lead: 54 },
-  "growth-limit": { label: 81, lead: 0 }
+  isolated: { label: 438, reach: 0, lead: 0 },
+  terminal: { label: 246, reach: 0, lead: 0 },
+  ring: { label: 288, reach: 156, lead: 0 },
+  saturated: { label: 99, reach: 3, lead: 54 },
+  "growth-limit": { label: 75, reach: 6, lead: 0 }
 } as const;
 
 describe("charge-tool placement equivalence with ee50d782", () => {
@@ -137,7 +153,7 @@ describe("charge-tool placement equivalence with ee50d782", () => {
       { x: 300, y: 300 }, { x: 4, y: 300 }, { x: 788, y: 300 }, { x: 300, y: 4 }, { x: 300, y: 608 },
       { x: 4, y: 4 }, { x: 788, y: 4 }, { x: 4, y: 608 }, { x: 788, y: 608 }
     ];
-    const moved = { label: 0, lead: 0 };
+    const moved = { label: 0, reach: 0, lead: 0 };
     for (const element of ["C", "N", "O", "Zn"]) for (const fontSize of [15, 36])
       for (const rotation of [0, Math.PI / 7, Math.PI - 0.00001]) for (const origin of origins) {
         const molecule = placementFixture(shape, element, origin, rotation, fontSize);
@@ -150,9 +166,18 @@ describe("charge-tool placement equivalence with ee50d782", () => {
           // The molecule as drawn once the sign is on atom_0.
           const drawn = chargedByMark(molecule, "atom_0", 1);
           if (signMeetsLabelGlyphInk([drawn], shownAt(legacy), toolSignReach)) {
-            moved.label++;
-            expect(point, context).not.toEqual(legacy);
-            expect(signLabelGlyphInkGap([drawn], shownAt(point), toolSignReach), context).toBeGreaterThanOrEqual(1);
+            const atom = transformPointForObject(molecule, molecule.atoms[0]!);
+            // Inside the radius, by distance and through the real commit rule, whether it moved or not.
+            expect(distance(shownAt(point), atom), context).toBeLessThanOrEqual(electronMarkPlacementReachPx(molecule));
+            expect(electronMarkPlacementReachPx(molecule), context).toBeLessThan(electronMarkAssociationRadiusPx(molecule));
+            expect(committedChargeAt(molecule, shownAt(point)), context).toBe(1);
+            if (JSON.stringify(point) === JSON.stringify(legacy)) {
+              // No label-clear spot within the radius: the old spot stays, touching the label.
+              moved.reach++;
+            } else {
+              moved.label++;
+              expect(signLabelGlyphInkGap([drawn], shownAt(point), toolSignReach), context).toBeGreaterThanOrEqual(1);
+            }
           } else if (ownLead(molecule, legacy) <= 0.5 && JSON.stringify(point) !== JSON.stringify(legacy)) {
             moved.lead++;
             expect(ownLead(molecule, point), context).toBeGreaterThan(0.5);

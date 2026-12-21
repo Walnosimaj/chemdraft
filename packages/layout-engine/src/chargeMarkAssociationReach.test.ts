@@ -7,6 +7,8 @@
 //
 // The commit rule is read from document-workflow-core itself (`committedElectronMarkAssignments`, the
 // function the app's commit normalization calls), so a change to either side fails here.
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createEmptyDocument, type DocumentObject, type ElectronMarkObject, type MoleculeAtom, type MoleculeBond,
   type MoleculeObject } from "@chemdraft/chem-core";
@@ -75,9 +77,12 @@ function expectToolSignStaysWithAtom(target: MoleculeObject, atomId: string, cha
 }
 
 describe("the association radius is the commit rule's", () => {
-  it("matches document-workflow-core's radius, at the default style and for a molecule drawn with longer bonds", () => {
-    expect(electronMarkAssociationRadiusPx()).toBe(nativeChargeAssociationRadiusPx);
-    expect(electronMarkAssociationRadiusPx(molecule([carbon("c", { x: 0, y: 0 })], []))).toBe(nativeChargeAssociationRadiusPx);
+  it("is the one radius commit normalization reads, at the default style and for a molecule drawn with longer bonds", () => {
+    // document-workflow-core imports the radius from here rather than keeping its own factor.
+    const source = readFileSync(fileURLToPath(new URL("../../document-workflow-core/src/electronMarks.ts", import.meta.url)), "utf8");
+    expect(source).toMatch(/import \{[^}]*\belectronMarkAssociationRadiusPx\b[^}]*\} from "@chemdraft\/layout-engine"/);
+    expect(source).not.toMatch(/\*\s*1\.15\b/);
+    expect(nativeChargeAssociationRadiusPx).toBe(electronMarkAssociationRadiusPx());
     expect(electronMarkAssociationRadiusPx()).toBeCloseTo(25.3, 9);
     expect(electronMarkAssociationSafetyMarginPx).toBe(0.5);
     expect(electronMarkPlacementReachPx(molecule([carbon("c", { x: 0, y: 0 })], []))).toBeCloseTo(24.8, 9);
