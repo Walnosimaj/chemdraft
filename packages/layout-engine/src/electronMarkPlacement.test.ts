@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentObject, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
-import { electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
+import { electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
 
 describe("lone-pair drag direction", () => {
   const atom = { x: 210, y: 175 };
@@ -26,7 +26,7 @@ describe("repeated radical placement", () => {
     { name: "terminal atom", element: "C", neighbors: [[178, 200]] },
     { name: "three bonds", element: "C", neighbors: [[178, 200], [211, 181], [211, 219]] },
     { name: "labeled heteroatom", element: "N", neighbors: [[189, 181], [189, 219]] }
-  ])("keeps two and three dots clear on a $name and preserves its first placement", ({ element, neighbors }) => {
+  ])("keeps two and three dots clear on a $name and preserves its first placement", ({ name, element, neighbors }) => {
     const molecule: MoleculeObject = { id: "molecule", type: "molecule", x: 178, y: 181, width: 33, height: 38,
       rotation: 0, style: {}, structureFormat: "smiles", structure: "", atoms: [
         { id: "atom", element, formalCharge: 0, x: 200, y: 200 },
@@ -35,7 +35,20 @@ describe("repeated radical placement", () => {
       superatoms: [], rGroups: [] };
     const objects: DocumentObject[] = [molecule];
     const first = nativeRadicalPlacementPointForAtom(molecule, "atom", objects, 792, 612)!;
-    expect(first).toEqual(nativeChargePlacementPointForAtom(molecule, "atom", objects, 792, 612));
+    const charge = nativeChargePlacementPointForAtom(molecule, "atom", objects, 792, 612)!;
+    if (name === "three bonds") {
+      // Bonds 120° apart leave the tool's slot as near a neighbour as the atom (22.0 / 22.0). A charge
+      // moves in until it leads its own atom by the margin (chargeMarkClearLead.test.ts); a radical
+      // dot's first placement keeps the slot.
+      const distances = (point: { x: number; y: number }) => {
+        const own = Math.hypot(point.x - 200, point.y - 200);
+        return { own, lead: Math.min(...neighbors.map(([x, y]) => Math.hypot(point.x - x, point.y - y))) - own };
+      };
+      expect(Math.abs(distances(first).lead)).toBeLessThan(0.1);
+      expect(distances(charge).lead).toBeGreaterThanOrEqual(electronMarkOwnLeadMarginPx(molecule, "atom"));
+    } else {
+      expect(first).toEqual(charge);
+    }
     // The charge-tool oracle in the desktop suite freezes HEAD's first-dot arithmetic.
     const centers = [first];
     for (let index = 0; index < 3; index++) {
