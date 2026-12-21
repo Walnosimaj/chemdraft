@@ -119,15 +119,22 @@ The caller supplies each molecule and its selected explicit electron marks as on
 
 A charge mark placed beside an atom (the charge tool, `nativeChargePlacementPointForAtom`) or moved
 clear of a new bond (`electronMarksClearingNewNeighbors`) must say which atom it belongs to: its centre
-is nearer its own atom than any other atom by `electronMarkOwnLeadMarginPx`, a quarter of the atom's
+is nearer its own atom than any other atom on the page (every molecule, not only its own) by
+`electronMarkOwnLeadMarginPx`, a quarter of the atom's
 drawn bond length (`electronMarkOwnLeadBondFraction`, 5.5 px at 22 px bonds). Where the usual spot falls
 short (a ring atom that already has a group, where the bond-growth slot is as near the group as the
 atom), the mark moves in between the atom's bonds until it leads by the margin, its drawn ink
 (`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare or
-terminal atom keeps its spot, and a crowded atom where no spot leads keeps the one it had. Clearing
-also tests each new bond's full drawn width, and never moves a mark onto a label or another molecule.
-After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on it, so the marks of
-an atom that gained no bond can be cleared out of the ring too. A radical dot's first placement is
+terminal atom keeps its spot, and a crowded atom where no spot leads keeps the one it had. The charge
+tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
+the same point as the object list, bit for bit. An atom drawn with a label keeps the sign's ink 1 px off
+it, which in a 120° gap can hold the lead short of the margin; clearing then takes the clear spot with
+the largest lead. Clearing also tests each new bond's full drawn width, and never moves a mark onto a label or
+another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
+every smallest ring it closed (a diagonal across a four-membered ring closes two triangles: all four
+atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Label ink is
+planned once per molecule, and only when a label is near; grid cells that cannot be counted exactly
+(coordinates near 1e18 px) are read without the grid, never looped over. A radical dot's first placement is
 unchanged; a radical dot or lone pair moved by clearing keeps its frame off the new bonds as before.
 
 Reaction builders may store explicit editable NaOH, MgBr and H2O atom labels.

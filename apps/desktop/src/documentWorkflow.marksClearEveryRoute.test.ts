@@ -353,7 +353,8 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
 
   it("reads the earlier bonds a number of times in proportion to the molecule, not its square", () => {
     const reads = (length: number) => {
-      // A chain of `length` carbons snaking across the page, its last atom charged; a Bond tool click there.
+      // A chain of `length` carbons snaking across the page, its last atom charged; a Bond tool click there,
+      // with the sign on the new bond (the charge tool's spot keeps clear of where the bond tool grows).
       const { document, molecule } = ring({ x: 60, y: 60 });
       const atoms = Array.from({ length }, (_, index) => {
         const row = Math.floor(index / 25), column = row % 2 ? 24 - index % 25 : index % 25;
@@ -364,8 +365,16 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
       let chain = applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: { atoms, bonds } });
       const last = { objectId: molecule.id, kind: "atom" as const, atomId: atoms.at(-1)!.id, distanceToPointer: 0 };
       chain = selectDocumentObjects(applyChargeToolAtNativeAtom(chain, 1, last), chain.pages[0].id, [molecule.id]);
-      const raw = nativeSingleBondToolAtPoint(chain, atomPoint(moleculesOf(chain)[0]!, last.atomId)).document;
+      let raw = nativeSingleBondToolAtPoint(chain, atomPoint(moleculesOf(chain)[0]!, last.atomId)).document;
       expect(moleculesOf(raw)[0]!.bonds).toHaveLength(length);
+      const grown = moleculesOf(raw)[0]!;
+      const tip = grown.atoms.find(atom => !atoms.some(old => old.id === atom.id))!;
+      const from = atomPoint(grown, last.atomId), to = atomPoint(grown, tip.id);
+      const sign = chain.pages[0].objects.find((object): object is ElectronMarkObject => object.type === "electron-mark")!;
+      const cover = (page: ChemDraftDocument) => applyPatch(page, { op: "updateObject", objectId: sign.id, changes: {
+        x: (from.x + to.x) / 2 - sign.width / 2, y: (from.y + to.y) / 2 - sign.height / 2 } });
+      chain = cover(chain);
+      raw = cover(raw);
       let count = 0;
       const counted = new Proxy(moleculesOf(chain)[0]!.bonds, { get(target, property, receiver) {
         if (typeof property === "string" && /^\d+$/.test(property)) count += 1;

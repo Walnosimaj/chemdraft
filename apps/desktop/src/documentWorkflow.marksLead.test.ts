@@ -1,10 +1,12 @@
 // A mark the structure edits move clear of a new neighbor (`electronMarksClearingNewNeighbors`) goes
 // to the spot with the largest lead: no nearer another atom than its own while a tie or better
-// exists. At a tie its owner is stored, so the tie can never hand it to the neighbor later.
+// exists. A charge leads its own atom by `electronMarkOwnLeadMarginPx` where a spot clear of the
+// drawing allows it, and otherwise by as much as such a spot allows; clearly ahead, it needs no stored
+// owner. At a tie its owner is stored, so the tie can never hand it to the neighbor later.
 import { describe, expect, it } from "vitest";
 import { deserializeDocument, serializeDocument, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { committedElectronMarkAssignments, nativeElectronMarkAtomKey } from "@chemdraft/document-workflow-core";
-import { transformPointForObject } from "@chemdraft/layout-engine";
+import { atomLabelInkBoxes, electronMarkInkRadius, electronMarkOwnLeadMarginPx, planMoleculeAtomLabels, transformPointForObject } from "@chemdraft/layout-engine";
 import { structureEditChemistry } from "./commitChemistryGuard";
 import {
   applyChargeToolAtNativeAtom, applyNativeTemplatePlacementPlan, carryElectronMarksWithMovedAtoms,
@@ -134,33 +136,76 @@ describe("a moved mark keeps the largest lead", () => {
     }
   });
 
-  it("benzene Bond tool moves the sign to a 22 px tie at all six positions", () => {
+  /**
+   * Where the margin cannot be met, by benzene atom: the committed charged carbon is drawn "C", and the
+   * sign's ink keeps 1 px off that label, so in the 120° gaps beside the new bond the best lead is
+   * 4.1 px (15.5 / 19.6 px) or 3.3 px (16.5 / 19.8 px). Atoms 2 and 4 lead by the margin (13.5 / 19.2 px).
+   */
+  const leadShortOfMargin: Readonly<Record<number, { own: number; other: number }>> = {
+    0: { own: 15.5, other: 19.6 }, 1: { own: 16.5, other: 19.8 }, 3: { own: 15.5, other: 19.6 }, 5: { own: 16.5, other: 19.8 }
+  };
+
+  /**
+   * The bond tool's result on benzene atom `index`: the sign has left the 22 / 22 px tie the bond-growth
+   * slot used to give it and leads its own atom: by `electronMarkOwnLeadMarginPx`, or, where its own
+   * label leaves no such spot (`leadShortOfMargin`), by as much as a spot clear of that label allows.
+   */
+  function bondToolLead(index: number) {
+    const fixture = marked("benzene", index);
+    const owner = { objectId: fixture.molecule.id, atomId: fixture.target.atomId };
+    const result = apply("bond tool", fixture);
+    const moved = markById(result, fixture.mark.id);
+    expect(center(moved)).not.toEqual(center(fixture.mark));
+    const { own, other } = distances(result, fixture.mark.id, owner);
+    const molecule = moleculesOf(result)[0]!;
+    const margin = electronMarkOwnLeadMarginPx(molecule, owner.atomId);
+    expect(margin).toBeCloseTo(5.5, 6);
+    const context = `benzene atom ${index}: ${own.toFixed(1)} / ${other.toFixed(1)}`;
+    const label = planMoleculeAtomLabels(molecule).find(plan => plan.atom.id === owner.atomId);
+    const short = leadShortOfMargin[index];
+    if (!short) {
+      expect(other - own, context).toBeGreaterThanOrEqual(margin);
+    } else {
+      expect(own, context).toBeCloseTo(short.own, 1);
+      expect(other, context).toBeCloseTo(short.other, 1);
+    }
+    if (label) {
+      expect(label.label, context).toBe("C");
+      // Clear of its own label's ink, which at atoms 0, 1, 3 and 5 is what holds it short of the margin.
+      const c = center(moved), reach = electronMarkInkRadius(moved);
+      for (const box of atomLabelInkBoxes(label)) {
+        const corners = [0, 1].flatMap(u => [0, 1].map(v => transformPointForObject(molecule,
+          { x: label.anchor.x + box.x + u * box.width, y: label.anchor.y + box.y + v * box.height })));
+        const xs = corners.map(p => p.x), ys = corners.map(p => p.y);
+        expect(Math.hypot(Math.max(Math.min(...xs) - c.x, 0, c.x - Math.max(...xs)), Math.max(Math.min(...ys) - c.y, 0, c.y - Math.max(...ys))),
+          context).toBeGreaterThan(reach);
+      }
+    }
+    // Clearly nearer its own atom than any other (more than the 0.5 px that counts as a tie).
+    expect(other - own, context).toBeGreaterThan(0.5);
+    return { fixture, owner, result };
+  }
+
+  it("benzene Bond tool moves the sign off the tie to lead its own atom at all six positions, with no stored owner", () => {
     for (let index = 0; index < 6; index++) {
-      const fixture = marked("benzene", index);
-      const result = apply("bond tool", fixture);
-      expect(center(markById(result, fixture.mark.id))).not.toEqual(center(fixture.mark));
-      const { own, other } = distances(result, fixture.mark.id, { objectId: fixture.molecule.id, atomId: fixture.target.atomId });
-      expect(own).toBeCloseTo(22, 1);
-      expect(other).toBeCloseTo(22, 1);
+      const { fixture, owner, result } = bondToolLead(index);
+      const moved = markById(result, fixture.mark.id);
+      expect(moved.anchor).toEqual({ kind: "atom", ...owner });
+      // A clear lead needs no stored owner.
+      expect(moved.atomAssociation).toBeUndefined();
     }
   });
 
-  it("stores the owner at a tie, and it survives an unrelated edit and a save and reopen", () => {
-    const fixture = marked("benzene", 3);
-    const owner = { objectId: fixture.molecule.id, atomId: fixture.target.atomId };
-    const result = apply("bond tool", fixture);
-    expect(center(markById(result, fixture.mark.id))).not.toEqual(center(fixture.mark));
-    const tie = distances(result, fixture.mark.id, owner);
-    expect(tie.own).toBeCloseTo(22, 1);
-    expect(tie.other).toBeCloseTo(22, 1);
+  it("keeps the owner of a mark that leads its own atom through an unrelated edit and a save and reopen", () => {
+    const { fixture, owner, result } = bondToolLead(3);
     const moved = markById(result, fixture.mark.id);
     expect(moved.anchor).toEqual({ kind: "atom", ...owner });
-    expect(moved.atomAssociation).toBe("explicit");
-    // The neighbor the spot ties with gets a label.
+    expect(moved.atomAssociation).toBeUndefined();
+    // The neighbor nearest the sign gets a label.
     const c = center(moved);
     const molecule = moleculesOf(result)[0]!;
-    const own = distance(c, atomPoint(molecule, owner.atomId));
-    const neighbour = molecule.atoms.find(atom => atom.id !== owner.atomId && Math.abs(distance(c, atomPoint(molecule, atom.id)) - own) < 0.5)!;
+    const neighbour = molecule.atoms.filter(atom => atom.id !== owner.atomId)
+      .reduce((best, atom) => distance(c, atomPoint(molecule, atom.id)) < distance(c, atomPoint(molecule, best.id)) ? atom : best);
     expect(neighbour).toBeDefined();
     const edited = normalizeCommittedDocument(commitNativeAtomLabelTarget(result,
       { objectId: molecule.id, kind: "atom", atomId: neighbour.id, distanceToPointer: 0 }, "N", { literal: true }).document);
@@ -174,17 +219,13 @@ describe("a moved mark keeps the largest lead", () => {
     }
   });
 
-  it("a mark it stored the owner of is dragged by hand as before", () => {
-    const fixture = marked("benzene", 0);
-    const pinned = apply("bond tool", fixture);
-    expect(center(markById(pinned, fixture.mark.id))).not.toEqual(center(fixture.mark));
-    const tie = distances(pinned, fixture.mark.id, { objectId: fixture.molecule.id, atomId: fixture.target.atomId });
-    expect(tie.own).toBeCloseTo(22, 1);
-    expect(tie.other).toBeCloseTo(22, 1);
+  it("a mark with a stored owner is dragged by hand as one without", () => {
+    const { fixture, result: unpinned } = bondToolLead(0);
+    // The clearing stores no owner here (the sign clearly leads): store one, as it does at a tie.
+    expect(markById(unpinned, fixture.mark.id).atomAssociation).toBeUndefined();
+    const pinned = { ...unpinned, pages: [{ ...unpinned.pages[0], objects: unpinned.pages[0].objects.map(object =>
+      object.id === fixture.mark.id ? { ...object, atomAssociation: "explicit" } : object) }] } as ChemDraftDocument;
     expect(markById(pinned, fixture.mark.id).atomAssociation).toBe("explicit");
-    // The same placement without the stored owner, as the mark was before this change.
-    const unpinned = { ...pinned, pages: [{ ...pinned.pages[0], objects: pinned.pages[0].objects.map(object =>
-      object.id === fixture.mark.id ? { ...object, atomAssociation: undefined } : object) }] } as ChemDraftDocument;
     const molecule = moleculesOf(pinned)[0]!;
     const far = { x: 80, y: 80 };
     const onOther = atomPoint(molecule, molecule.atoms[3]!.id);

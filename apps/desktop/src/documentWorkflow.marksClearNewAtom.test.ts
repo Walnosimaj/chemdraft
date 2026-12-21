@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { applyPatch, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
-import { atomLabelGlyphBounds, planMoleculeAtomLabels, transformPointForObject } from "@chemdraft/layout-engine";
+import { atomLabelGlyphBounds, atomLabelInkBoxes, distanceToSegment, electronMarkInkRadius, electronMarkOwnLeadMarginPx, planMoleculeAtomLabels,
+  planPageSvgRender, transformPointForObject, type PageSvgFragment } from "@chemdraft/layout-engine";
 import { applyChargeToolAtNativeAtom, commitNativeAtomLabelTarget, createPhase4Document, insertNativeSingleBondMolecule, insertNativeTemplateMolecule, nativeAtomSproutHotkeyTarget, nativeCarbonylHotkeyAtAtomTarget, nativeSingleBondHotkeyAtAtomTarget, normalizeCommittedDocument } from "./documentWorkflow";
 import { nativeFragmentSproutTarget } from "./sproutHotkeys";
 
@@ -74,8 +75,13 @@ describe("marks clear new neighbors", () => {
     expect(next.atoms).toHaveLength(molecule.atoms.length + 1);
     expect([mark.x, mark.y]).not.toEqual([before.x, before.y]);
     expect(mark).toMatchObject({ id: before.id, anchor: before.anchor, charge: before.charge, style: before.style });
-    // The best clear spot ties the neighbouring ring atom (22.0 / 22.0), so the owner is stored.
-    expect(mark.atomAssociation).toBe("explicit");
+    // The moved sign leads its own atom by the margin (13.5 / 19.2 px), so no owner is stored.
+    const owner = next.atoms.find(a => a.id === target.atomId)!;
+    const centre = { x: mark.x + mark.width / 2, y: mark.y + mark.height / 2 };
+    const at = (atom: typeof owner) => { const p = transformPointForObject(next, atom); return Math.hypot(p.x - centre.x, p.y - centre.y); };
+    const nearestOther = Math.min(...next.atoms.filter(a => a.id !== owner.id).map(at));
+    expect(nearestOther - at(owner)).toBeGreaterThanOrEqual(electronMarkOwnLeadMarginPx(next, owner.id));
+    expect(mark.atomAssociation).toBeUndefined();
     if (route === "label") {
       const plan = planMoleculeAtomLabels(next).find(p => p.atom.id === next.atoms.at(-1)!.id)!;
       const glyph = atomLabelGlyphBounds(plan);
@@ -200,6 +206,76 @@ function clearOfAdded(before: MoleculeObject, after: MoleculeObject, mark: Elect
   }
 }
 
+/** Distance from `point` to a drawn bond part's ink: below zero inside a filled part. */
+function inkDistance(point: { x: number; y: number }, part: { points: { x: number; y: number }[]; closed: boolean; halfWidth: number }) {
+  const { points } = part;
+  if (part.closed) {
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const a = points[i]!, b = points[j]!;
+      if ((a.y > point.y) !== (b.y > point.y) && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+    }
+    if (inside) return -1;
+  }
+  let least = Infinity;
+  const count = part.closed ? points.length : points.length - 1;
+  for (let i = 0; i < count; i++) least = Math.min(least, distanceToSegment(point, points[i]!, points[(i + 1) % points.length]!));
+  return least - part.halfWidth;
+}
+
+/**
+ * The mark's drawn ink (everything within `electronMarkInkRadius` of its centre) meets no added atom, no
+ * added label's ink, and no added bond's drawn ink: every line the page renderer draws for it, at its
+ * stroke width, read from the render plan (`planPageSvgRender`) of the edited page.
+ */
+function inkClearOfAdded(before: MoleculeObject, document: ChemDraftDocument, mark: ElectronMarkObject) {
+  const after = moleculeOf(document);
+  const centre = { x: mark.x + mark.width / 2, y: mark.y + mark.height / 2 }, reach = electronMarkInkRadius(mark);
+  const old = new Set(before.atoms.map(a => a.id));
+  const added = new Set(after.atoms.filter(a => !old.has(a.id)).map(a => a.id));
+  expect(added.size).toBeGreaterThan(0);
+  for (const atom of after.atoms.filter(a => added.has(a.id))) {
+    const p = transformPointForObject(after, atom);
+    expect(Math.hypot(p.x - centre.x, p.y - centre.y)).toBeGreaterThan(reach);
+  }
+  for (const plan of planMoleculeAtomLabels(after).filter(p => added.has(p.atom.id))) {
+    for (const box of atomLabelInkBoxes(plan)) {
+      const corners = [0, 1].flatMap(u => [0, 1].map(v => transformPointForObject(after,
+        { x: plan.anchor.x + box.x + u * box.width, y: plan.anchor.y + box.y + v * box.height })));
+      const xs = corners.map(p => p.x), ys = corners.map(p => p.y);
+      const dx = Math.max(Math.min(...xs) - centre.x, 0, centre.x - Math.max(...xs));
+      const dy = Math.max(Math.min(...ys) - centre.y, 0, centre.y - Math.max(...ys));
+      expect(Math.hypot(dx, dy), `mark ink meets the label of ${plan.atom.id}`).toBeGreaterThan(reach);
+    }
+  }
+  const newBondIds = new Set(after.bonds.filter(b => added.has(b.fromAtomId) || added.has(b.toAtomId)).map(b => b.id));
+  expect(newBondIds.size).toBeGreaterThan(0);
+  const parts: { bondId: string; points: { x: number; y: number }[]; closed: boolean; halfWidth: number }[] = [];
+  const walk = (fragment: PageSvgFragment) => {
+    if (fragment.kind !== "element") return;
+    const attrs = fragment.attrs;
+    const bondId = String(attrs["data-bond-id"] ?? "");
+    if (String(attrs.class ?? "").split(" ").includes("native-bond-line") && newBondIds.has(bondId)) {
+      const halfWidth = attrs.stroke === undefined || attrs.stroke === "none" ? 0 : Number(attrs["stroke-width"]) / 2;
+      if (fragment.tag === "line") {
+        parts.push({ bondId, closed: false, halfWidth, points: [{ x: Number(attrs.x1), y: Number(attrs.y1) }, { x: Number(attrs.x2), y: Number(attrs.y2) }] });
+      } else if (fragment.tag === "polygon") {
+        parts.push({ bondId, closed: true, halfWidth, points: String(attrs.points).trim().split(/\s+/).map(pair => {
+          const [x, y] = pair.split(",").map(Number);
+          return { x: x!, y: y! };
+        }) });
+      } else {
+        throw new Error(`unexpected bond fragment ${fragment.tag}`);
+      }
+    }
+    fragment.children.forEach(walk);
+  };
+  planPageSvgRender(document.pages[0]).fragments.forEach(walk);
+  // Every new bond is drawn, and the oracle reads each of its lines.
+  expect(new Set(parts.map(part => part.bondId))).toEqual(newBondIds);
+  for (const part of parts) expect(inkDistance(centre, part), `mark ink meets bond ${part.bondId}`).toBeGreaterThan(reach);
+}
+
 describe("new-neighbor mark and chemistry contract", () => {
   it.each((["charge", "radical-dot", "lone-pair"] as const).flatMap(kind => (["label", "single", "methylidene"] as const).map(route => [kind, route] as const)))("preserves %s chemistry and clears geometry for %s", (kind, route) => {
     const { document, molecule, target } = fixture();
@@ -246,7 +322,9 @@ describe("new-neighbor mark and chemistry contract", () => {
     expect(box.top).toBeGreaterThanOrEqual(0);
     expect(box.right).toBeLessThanOrEqual(page.width);
     expect(box.bottom).toBeLessThanOrEqual(page.height);
-    clearOfAdded(molecule, moleculeOf(result), markOf(result));
+    // Its drawn ink clears the new atom, label and bond as drawn (near its atom, a charge's 18 px frame,
+    // unlike its ink, can reach over the new label's glyph box or a bond's centre line).
+    inkClearOfAdded(molecule, result, markOf(result));
   });
 
   it("does not move a mark owned by another atom", () => {

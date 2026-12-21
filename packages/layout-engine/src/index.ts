@@ -4653,6 +4653,8 @@ interface IndexedScoringMark {
 
 interface ElectronMarkPlacementIndexData {
   objectCount: number;
+  /** The page's molecules, in page order, with their index in the object list. */
+  molecules: { molecule: MoleculeObject; position: number }[];
   /** Marks anchored to an atom, by molecule id then atom id, in page order. */
   byAtom: Map<string, Map<string, { mark: ElectronMarkObject; position: number }[]>>;
   chargePositions: number[];
@@ -4700,7 +4702,7 @@ export class ElectronMarkPlacementIndex {
   /** Index a page's objects, in page order. `maxScoredMarks` is lowered only by tests. */
   static of(objects: readonly DocumentObject[], options: { maxScoredMarks?: number } = {}): ElectronMarkPlacementIndex {
     const index = new ElectronMarkPlacementIndex({
-      objectCount: 0, byAtom: new Map(), chargePositions: [], scoringPositions: [],
+      objectCount: 0, molecules: [], byAtom: new Map(), chargePositions: [], scoringPositions: [],
       chargeCells: new Map(), radicalCells: new Map(), ungriddedCharges: [], ungriddedRadicals: [],
       // Wider than the score's reach (1.5 bond lengths) by a pixel of rounding slack.
       cellSize: ChemDraftSyntheticStylePreset.drawing.bondLengthPx * 1.5 + 1,
@@ -4715,6 +4717,7 @@ export class ElectronMarkPlacementIndex {
     if (this.limit !== Infinity) throw new Error("ElectronMarkPlacementIndex.add: a prefix view cannot grow.");
     const data = this.data;
     const position = data.objectCount++;
+    if (object.type === "molecule") data.molecules.push({ molecule: object, position });
     if (object.type !== "electron-mark") return;
     const { anchor } = object;
     // An atom anchor missing either id matches no atom, as in the whole-page filters.
@@ -4748,6 +4751,16 @@ export class ElectronMarkPlacementIndex {
   /** This index as if built from only the first `count` objects (`objects.slice(0, count)`). */
   before(count: number): ElectronMarkPlacementIndex {
     return new ElectronMarkPlacementIndex(this.data, Math.max(0, Math.min(this.limit, count)));
+  }
+
+  /** The page's molecules, in page order. */
+  molecules(): MoleculeObject[] {
+    const molecules: MoleculeObject[] = [];
+    for (const entry of this.data.molecules) {
+      if (entry.position >= this.limit) break;
+      molecules.push(entry.molecule);
+    }
+    return molecules;
   }
 
   /** The marks anchored to the atom, in page order. */
@@ -4850,6 +4863,13 @@ export function addOnesExactly(sum: number, count: number): number {
   return sum;
 }
 
+/** The page's molecules but the one with `excludeId`, in page order (the list form is the reference). */
+function placementMoleculesOtherThan(source: ElectronMarkPlacementSource, excludeId: string): MoleculeObject[] {
+  const molecules = source instanceof ElectronMarkPlacementIndex ? source.molecules()
+    : source.filter((object): object is MoleculeObject => object.type === "molecule");
+  return molecules.filter(molecule => molecule.id !== excludeId);
+}
+
 /** The marks anchored to the atom, in page order. */
 function electronMarksOnAtom(source: ElectronMarkPlacementSource, moleculeId: string, atomId: string): ElectronMarkObject[] {
   if (source instanceof ElectronMarkPlacementIndex) return source.marksOnAtom(moleculeId, atomId);
@@ -4914,6 +4934,22 @@ interface DrawnBondInk {
 }
 
 /**
+ * The grid cells `box` overlaps at `cellSize`, or `undefined` when they cannot be walked: a bound not
+ * finite, a cell index that is not a safe integer (near 1e18 px, `index + 1 === index`, so a loop over
+ * the cells would never end), or more than `maxCells` cells.
+ */
+function electronMarkGridCellRange(
+  box: { left: number; top: number; right: number; bottom: number }, cellSize: number, maxCells: number
+): { low: LayoutPoint; high: LayoutPoint } | undefined {
+  const low = { x: Math.floor(box.left / cellSize), y: Math.floor(box.top / cellSize) };
+  const high = { x: Math.floor(box.right / cellSize), y: Math.floor(box.bottom / cellSize) };
+  if (![low.x, low.y, high.x, high.y].every(Number.isSafeInteger)) return undefined;
+  // Safe integers: the differences are exact, and every step of a walk over them moves on.
+  if (high.x < low.x || high.y < low.y || (high.x - low.x + 1) * (high.y - low.y + 1) > maxCells) return undefined;
+  return { low, high };
+}
+
+/**
  * What a placed mark's ink must stay clear of on one molecule, in page coordinates: its drawn bonds (the
  * renderer's own fragments, at their stroke widths), its label ink boxes, its atom points and its ring
  * interiors. Built lazily and locally: a query renders only the bonds and plans only the labels near it,
@@ -4924,11 +4960,16 @@ class MoleculeInkObstacles {
   /** Atom ids and bond indices by grid cell of their page position (a bond by every cell its padded path box overlaps). */
   private readonly atomCells = new Map<string, string[]>();
   private readonly bondCells = new Map<string, number[]>();
-  /** Bonds too long to grid: every query reads them. */
+  /** Bonds too long to grid, or whose cells cannot be counted exactly: every query reads them. */
   private readonly ungriddedBonds: number[] = [];
+  /** Atoms whose cell cannot be counted exactly (`electronMarkGridCellRange`): every query reads them. */
+  private readonly ungriddedAtoms: string[] = [];
   private readonly atomPoints = new Map<string, LayoutPoint>();
   private readonly atomById = new Map<string, MoleculeAtom>();
-  private readonly labelPlans = new Map<string, AtomLabelPlan | undefined>();
+  /** Every label of the molecule by atom id, planned in one pass on the first label found near a query. */
+  private labelPlans?: Map<string, AtomLabelPlan>;
+  /** Whether each atom is drawn with a label (`atomDisplayLabelPlacement`), decided once per atom without planning it. */
+  private readonly drawsLabel = new Map<string, boolean>();
   private readonly drawnParts = new Map<number, DrawnBondInk[]>();
   private readonly labelBoxes = new Map<string, LayoutBounds[]>();
   private resolution?: NativeBondOrderResolution;
@@ -4937,6 +4978,8 @@ class MoleculeInkObstacles {
   private readonly style: NativeDrawingStyle;
   /** How far from its atom a label's ink is looked for. */
   private readonly labelReach: number;
+  /** The page box nothing of the molecule a query reads lies beyond (undefined: an atom that cannot be boxed). */
+  private readonly reachBox?: { left: number; top: number; right: number; bottom: number };
 
   constructor(private readonly object: MoleculeObject) {
     this.style = nativeDrawingStyleFromObjectStyle(object.style);
@@ -4947,22 +4990,29 @@ class MoleculeInkObstacles {
       this.atomPoints.set(atom.id, point);
       this.atomById.set(atom.id, atom);
       const key = this.cellKey(point.x, point.y);
-      if (key === undefined) continue;
+      if (key === undefined) {
+        this.ungriddedAtoms.push(atom.id);
+        continue;
+      }
       const list = this.atomCells.get(key);
       if (list) list.push(atom.id);
       else this.atomCells.set(key, [atom.id]);
     }
+    let widestPad = 0;
     object.bonds.forEach((bond, index) => {
       const a = this.atomPoints.get(bond.fromAtomId), b = this.atomPoints.get(bond.toAtomId);
       if (!a || !b) return;
       // The farthest a bond's ink reaches off its path (`nativeBondFootprintPx` is its whole width).
       const pad = nativeBondFootprintPx(bond, nativeMoleculeBondDrawingStyle(object, bond.id, this.style)) + this.style.bondLengthPx;
-      const low = { x: Math.floor((Math.min(a.x, b.x) - pad) / this.cellSize), y: Math.floor((Math.min(a.y, b.y) - pad) / this.cellSize) };
-      const high = { x: Math.floor((Math.max(a.x, b.x) + pad) / this.cellSize), y: Math.floor((Math.max(a.y, b.y) + pad) / this.cellSize) };
-      if (![low.x, low.y, high.x, high.y].every(Number.isFinite) || (high.x - low.x + 1) * (high.y - low.y + 1) > 256) {
+      widestPad = Math.max(widestPad, pad);
+      const cells = electronMarkGridCellRange(
+        { left: Math.min(a.x, b.x) - pad, top: Math.min(a.y, b.y) - pad, right: Math.max(a.x, b.x) + pad, bottom: Math.max(a.y, b.y) + pad },
+        this.cellSize, 256);
+      if (!cells) {
         this.ungriddedBonds.push(index);
         return;
       }
+      const { low, high } = cells;
       for (let x = low.x; x <= high.x; x++) for (let y = low.y; y <= high.y; y++) {
         const key = `${x},${y}`;
         const list = this.bondCells.get(key);
@@ -4970,18 +5020,40 @@ class MoleculeInkObstacles {
         else this.bondCells.set(key, [index]);
       }
     });
+    // Labels are read within `labelReach` of their atom, bonds within their pad of their path.
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity, finite = Number.isFinite(widestPad);
+    for (const point of this.atomPoints.values()) {
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) finite = false;
+      left = Math.min(left, point.x); right = Math.max(right, point.x);
+      top = Math.min(top, point.y); bottom = Math.max(bottom, point.y);
+    }
+    if (finite && this.atomPoints.size) {
+      const pad = Math.max(widestPad, this.labelReach);
+      this.reachBox = { left: left - pad, top: top - pad, right: right + pad, bottom: bottom + pad };
+    }
+  }
+
+  /** Whether anything of the molecule (atom, bond ink, label) can lie within `radius` of `center`: false only when provably not. */
+  mayReach(center: LayoutPoint, radius: number): boolean {
+    const box = this.reachBox;
+    if (!box) return this.object.atoms.length > 0;
+    return !(center.x + radius < box.left || center.x - radius > box.right || center.y + radius < box.top || center.y - radius > box.bottom);
   }
 
   private cellKey(x: number, y: number): string | undefined {
-    const cx = Math.floor(x / this.cellSize), cy = Math.floor(y / this.cellSize);
-    return Number.isFinite(cx) && Number.isFinite(cy) ? `${cx},${cy}` : undefined;
+    const cells = electronMarkGridCellRange({ left: x, top: y, right: x, bottom: y }, this.cellSize, 1);
+    return cells && `${cells.low.x},${cells.low.y}`;
   }
 
-  /** The grid cells within `radius` of `center` (none for a point that cannot be gridded). */
-  private cellsNear(center: LayoutPoint, radius: number): string[] {
-    const low = { x: Math.floor((center.x - radius) / this.cellSize), y: Math.floor((center.y - radius) / this.cellSize) };
-    const high = { x: Math.floor((center.x + radius) / this.cellSize), y: Math.floor((center.y + radius) / this.cellSize) };
-    if (![low.x, low.y, high.x, high.y].every(Number.isFinite) || (high.x - low.x + 1) * (high.y - low.y + 1) > 4096) return [];
+  /**
+   * The grid cells within `radius` of `center`, or `undefined` where they cannot be listed (a point or
+   * radius too large to grid exactly, or too many cells): the caller then reads everything.
+   */
+  private cellsNear(center: LayoutPoint, radius: number): string[] | undefined {
+    const cells = electronMarkGridCellRange(
+      { left: center.x - radius, top: center.y - radius, right: center.x + radius, bottom: center.y + radius }, this.cellSize, 4096);
+    if (!cells) return undefined;
+    const { low, high } = cells;
     const keys: string[] = [];
     for (let x = low.x; x <= high.x; x++) for (let y = low.y; y <= high.y; y++) keys.push(`${x},${y}`);
     return keys;
@@ -4991,10 +5063,28 @@ class MoleculeInkObstacles {
     return this.resolution ??= nativeBondOrderResolution(this.object.atoms, this.object.bonds);
   }
 
-  /** The atom's label plan (undefined for an atom drawn without one), planned once. */
-  private labelPlan(atomId: string): AtomLabelPlan | undefined {
-    return this.labelPlans.has(atomId) ? this.labelPlans.get(atomId)
-      : this.labelPlans.set(atomId, planMoleculeAtomLabels(this.object, this.bondOrderResolution(), new Set([atomId]))[0]).get(atomId);
+  /**
+   * The atom's label plan (undefined for an atom drawn without one). Whether an atom draws a label is
+   * decided for it alone, cheaply; the first atom that does plans every label of the molecule in one
+   * `planMoleculeAtomLabels` pass, which later queries share. Planning one atom's label at a time costs a
+   * pass over the molecule each (`planMoleculeAtomLabels` with a subset), so a query beside N labelled
+   * atoms would cost N passes; this costs one per molecule, and none while no label is near.
+   */
+  labelPlan(atomId: string): AtomLabelPlan | undefined {
+    if (!this.atomDrawsLabel(atomId)) return undefined;
+    this.labelPlans ??= new Map(planMoleculeAtomLabels(this.object, this.bondOrderResolution()).map(plan => [plan.atom.id, plan]));
+    return this.labelPlans.get(atomId);
+  }
+
+  /** Whether the atom is drawn with a label, as `planMoleculeAtomLabels` decides it, without planning it. */
+  private atomDrawsLabel(atomId: string): boolean {
+    const known = this.drawsLabel.get(atomId);
+    if (known !== undefined) return known;
+    const atom = this.atomById.get(atomId);
+    const draws = atom !== undefined && atomDisplayLabelPlacement(atom, this.object.bonds,
+      nativeMoleculeAtomLabelStyle(this.object, atomId, this.style), this.object.atoms, this.bondOrderResolution()) !== undefined;
+    this.drawsLabel.set(atomId, draws);
+    return draws;
   }
 
   /** The atom's label ink boxes in page coordinates (none for an atom drawn without a label). */
@@ -5054,15 +5144,19 @@ class MoleculeInkObstacles {
 
   /** The drawn parts of every bond whose padded path passes near `center`. */
   bondsNear(center: LayoutPoint, radius: number): DrawnBondInk[] {
+    const keys = this.cellsNear(center, radius);
+    if (!keys) return this.object.bonds.flatMap((_, index) => this.partsOf(index));
     const indices = new Set(this.ungriddedBonds);
-    for (const key of this.cellsNear(center, radius)) for (const index of this.bondCells.get(key) ?? []) indices.add(index);
+    for (const key of keys) for (const index of this.bondCells.get(key) ?? []) indices.add(index);
     return [...indices].sort((left, right) => left - right).flatMap(index => this.partsOf(index));
   }
 
-  /** The atoms near `center` (within `radius` and a cell), with their page points. */
+  /** The atoms near `center` (within `radius` and a cell, and every atom that cannot be gridded), with their page points. */
   atomsNear(center: LayoutPoint, radius: number): { id: string; point: LayoutPoint }[] {
-    return this.cellsNear(center, radius).flatMap(key => (this.atomCells.get(key) ?? [])
-      .map(id => ({ id, point: this.atomPoints.get(id)! })));
+    const keys = this.cellsNear(center, radius);
+    const ids = keys ? [...keys.flatMap(key => this.atomCells.get(key) ?? []), ...this.ungriddedAtoms]
+      : [...this.atomPoints.keys()];
+    return ids.map(id => ({ id, point: this.atomPoints.get(id)! }));
   }
 
   /** The label boxes of atoms near enough `center` for their label to reach it. */
@@ -5241,25 +5335,103 @@ function electronMarkLeadSpot(input: {
   return fallback && { center: fallback.center, rotation: fallback.rotation, meetsMargin: false };
 }
 
+/** At most this many tied smallest rings are listed through one bond (a crafted lattice can tie very many). */
+const maxSmallestRingsPerBond = 16;
+
 /**
- * The atoms on every ring a bond added between `before` and `after` closed (the smallest ring through
- * each added bond), in `after`'s atom order. A mark one of them owns can lie inside that ring although
- * its atom gained no bond: pass each of these atoms to `electronMarksClearingNewNeighbors` as well as the
- * atoms that gained a bond, and that call moves the mark out of the new ring.
+ * Every smallest ring through each of the bonds `bondIds` names in `object`: where several tie (a
+ * diagonal added across a four-membered ring A-B-C-D closes both A-B-C and A-C-D), each of them. A
+ * ring's atoms are listed in ring order, from the bond's first atom; each ring once. `atomIds` holds
+ * every atom on any of them (counted in full, however many rings tie); `rings` lists at most
+ * `maxSmallestRingsPerBond` rings per bond. A bridge closes none.
+ *
+ * Linear in the molecule per ring-closing bond: one breadth-first search from each end, stopped at the
+ * ring's size; bridges, found in one pass, are skipped without a search.
+ */
+function smallestRingsThroughBonds(
+  object: MoleculeRingGraph, bondIds: ReadonlySet<string>
+): { rings: (readonly string[])[]; atomIds: Set<string> } {
+  const rings: (readonly string[])[] = [];
+  const atomIds = new Set<string>();
+  const bonds = object.bonds.filter(bond => bondIds.has(bond.id) && bond.fromAtomId !== bond.toAtomId);
+  if (!bonds.length || object.atoms.length < 3) return { rings, atomIds };
+  const adjacency = moleculeRingAdjacency(object);
+  const bridges = moleculeBridgeBondIds(adjacency);
+  const seen = new Set<string>();
+  // Distances from `start` along bonds other than `excluded`, out to `limit` (Infinity: until `goal` is met).
+  const distancesFrom = (start: string, excluded: string, goal: string, limit: number) => {
+    const distances = new Map([[start, 0]]);
+    const queue = [start];
+    let reach = limit;
+    for (let index = 0; index < queue.length; index++) {
+      const atomId = queue[index]!;
+      const next = distances.get(atomId)! + 1;
+      if (next > reach) break;
+      for (const edge of adjacency.get(atomId) ?? []) {
+        if (edge.bondId === excluded || distances.has(edge.atomId)) continue;
+        distances.set(edge.atomId, next);
+        if (edge.atomId === goal) reach = Math.min(reach, next);
+        queue.push(edge.atomId);
+      }
+    }
+    return distances;
+  };
+  for (const bond of bonds) {
+    if (bridges.has(bond.id) || !adjacency.has(bond.fromAtomId) || !adjacency.has(bond.toAtomId)) continue;
+    const fromStart = distancesFrom(bond.fromAtomId, bond.id, bond.toAtomId, Infinity);
+    const length = fromStart.get(bond.toAtomId);
+    // A second bond between the same two atoms makes no ring of three or more.
+    if (length === undefined || length < 2) continue;
+    const fromEnd = distancesFrom(bond.toAtomId, bond.id, bond.fromAtomId, length);
+    // An atom lies on a smallest ring through the bond exactly when its distances from the two ends sum to the ring's path length.
+    const onPath = (atomId: string) => {
+      const a = fromStart.get(atomId), b = fromEnd.get(atomId);
+      return a !== undefined && b !== undefined && a + b === length;
+    };
+    for (const atomId of fromStart.keys()) if (onPath(atomId)) atomIds.add(atomId);
+    // Each shortest path from one end to the other, in adjacency order, up to the cap.
+    let listed = 0;
+    const path = [bond.fromAtomId];
+    const walk = (atomId: string) => {
+      if (listed >= maxSmallestRingsPerBond) return;
+      if (atomId === bond.toAtomId) {
+        listed++;
+        const key = [...path].sort().join("|");
+        if (!seen.has(key)) {
+          seen.add(key);
+          rings.push([...path]);
+        }
+        return;
+      }
+      const step = fromStart.get(atomId)! + 1;
+      for (const edge of adjacency.get(atomId) ?? []) {
+        if (edge.bondId === bond.id || fromStart.get(edge.atomId) !== step || !onPath(edge.atomId)) continue;
+        path.push(edge.atomId);
+        walk(edge.atomId);
+        path.pop();
+      }
+    };
+    walk(bond.fromAtomId);
+  }
+  return { rings, atomIds };
+}
+
+/**
+ * The atoms on every ring a bond added between `before` and `after` closed (every smallest ring through
+ * each added bond, ties included: a diagonal across a four-membered ring closes two triangles, and all
+ * four atoms are listed), in `after`'s atom order. A mark one of them owns can lie inside that ring
+ * although its atom gained no bond: pass each of these atoms to `electronMarksClearingNewNeighbors` as
+ * well as the atoms that gained a bond, and that call moves the mark out of the new ring.
  */
 export function atomIdsOnRingsClosedByNewBonds(before: MoleculeObject, after: MoleculeObject): string[] {
   const oldBondIds = new Set(before.bonds.map(bond => bond.id));
-  const ringAtomsByBond = smallestRingAtomIdsByBondId(after);
-  const onRing = new Set<string>();
-  for (const bond of after.bonds) {
-    if (oldBondIds.has(bond.id)) continue;
-    for (const atomId of ringAtomsByBond.get(bond.id) ?? []) onRing.add(atomId);
-  }
+  const { atomIds: onRing } = smallestRingsThroughBonds(after,
+    new Set(after.bonds.filter(bond => !oldBondIds.has(bond.id)).map(bond => bond.id)));
   return after.atoms.filter(atom => onRing.has(atom.id)).map(atom => atom.id);
 }
 
 /** Clear marks covered by atoms, labels and bonds added to the graph, or lying inside a ring that
- * an added bond closed (the smallest ring through each added bond). A mark with no clear place
+ * an added bond closed (every smallest ring through each added bond, ties included). A mark with no clear place
  * keeps its position. Coverage is tested on the mark's frame against each bond's path, and on the
  * mark's drawn ink (`electronMarkInkRadius`) against each bond's drawn ink at its full width (every
  * line of a double or triple bond, a bold band, a wedge) and each label's ink, with
@@ -5292,7 +5464,13 @@ export function electronMarksClearingNewNeighbors(
   const oldBondIds = new Set(before.bonds.map(bond => bond.id));
   const bonds = after.bonds.filter(bond => !oldBondIds.has(bond.id));
   if (!added.length && !bonds.length) return [];
-  const labels = planMoleculeAtomLabels(after).filter(plan => addedIds.has(plan.atom.id)).map(plan => {
+  // The drawn ink of the molecule (every bond at its full drawn width, every label), built on first use.
+  // Its labels are planned in one pass over the molecule, once, and only when a label is near.
+  let obstacles: MoleculeInkObstacles | undefined;
+  const ink = () => obstacles ??= moleculeInkObstacles(after);
+  // The new atoms' label glyph boxes, found on first use.
+  let addedLabels: { left: number; right: number; top: number; bottom: number }[] | undefined;
+  const labelBoxes = () => addedLabels ??= added.flatMap(atom => ink().labelPlan(atom.id) ?? []).map(plan => {
     const glyph = atomLabelGlyphBounds(plan);
     const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => transformPointForObject(after, {
       x: plan.anchor.x + glyph.x + u! * glyph.width, y: plan.anchor.y + glyph.y + v! * glyph.height
@@ -5321,24 +5499,15 @@ export function electronMarksClearingNewNeighbors(
   let rings: LayoutPoint[][] | undefined;
   const newRings = () => {
     if (rings) return rings;
-    const ringAtomsByBond = smallestRingAtomIdsByBondId(after);
     const atomById = new Map(after.atoms.map(atom => [atom.id, atom]));
-    const seen = new Set<string>();
     rings = [];
-    for (const bond of bonds) {
-      const atomIds = ringAtomsByBond.get(bond.id);
-      if (!atomIds || atomIds.length < 3) continue;
-      const key = [...atomIds].sort().join("|");
-      if (seen.has(key)) continue;
-      seen.add(key);
+    // Every smallest ring through each new bond, ties included (a diagonal closes two triangles).
+    for (const atomIds of smallestRingsThroughBonds(after, new Set(bonds.map(bond => bond.id))).rings) {
       const points = atomIds.flatMap(id => { const atom = atomById.get(id); return atom ? [transformPointForObject(after, atom)] : []; });
       if (points.length === atomIds.length) rings.push(points);
     }
     return rings;
   };
-  // The drawn ink of the molecule (every bond at its full drawn width, every label), built on first use.
-  let obstacles: MoleculeInkObstacles | undefined;
-  const ink = () => obstacles ??= moleculeInkObstacles(after);
   const newBondIds = new Set(bonds.map(bond => bond.id));
   const newStructure: MarkInkObstacleFilter = { bondIds: newBondIds, labelAtomIds: addedIds, atomIds: addedIds, rings: false };
   // The mark's drawn ink meets a new bond's drawn ink (an outer line of a double or triple bond, a bold
@@ -5349,11 +5518,11 @@ export function electronMarksClearingNewNeighbors(
   // Its frame meets a new atom, a new label or a new bond's path.
   const frameCovered = (mark: ElectronMarkObject) => {
     const box = frame(mark);
-    if (labels.some(label => intersects(box, label))) return true;
+    if (labelBoxes().some(label => intersects(box, label))) return true;
     if (added.some(atom => { const p = transformPointForObject(after, atom); return p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom; })) return true;
     return bonds.some(bond => {
-      const a = after.atoms.find(atom => atom.id === bond.fromAtomId), b = after.atoms.find(atom => atom.id === bond.toAtomId);
-      return a && b && segmentHits(box, transformPointForObject(after, a), transformPointForObject(after, b));
+      const a = placedById.get(bond.fromAtomId), b = placedById.get(bond.toAtomId);
+      return a && b && segmentHits(box, a, b);
     });
   };
   // Covered by the new structure: by its ink, or by its frame. A charge whose ink is clear and that leads
@@ -5537,7 +5706,8 @@ function chargePlacementPointForAtom(
     occupiedMarks,
     // The charge tool (no mark yet) draws a single sign.
     leadShape: !leadCheck ? undefined : mark ?? { id: "placement", markKind: "charge", charge: 1, x: 0, y: 0,
-      width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx, rotation: 0 }
+      width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx, rotation: 0 },
+    otherMolecules: () => placementMoleculesOtherThan(objects, molecule.id)
   });
   return localPoint && transformPointForObject(molecule, localPoint);
 }
@@ -5934,6 +6104,11 @@ interface ElectronMarkPlacementOptions {
    * by less, a spot that does (`electronMarkLeadSpot`) is taken instead. Absent, the scored spot stands.
    */
   leadShape?: ElectronMarkInkShape & { rotation: number };
+  /**
+   * With `leadShape`: the page's other molecules (`placementMoleculesOtherThan`). The lead is measured
+   * against their atoms as well as the molecule's own, and the mark is kept off their drawing.
+   */
+  otherMolecules?: () => readonly MoleculeObject[];
   avoidLabelOverlap?: boolean;
   /** Page-coordinate frames that must remain clear, including after placement is clamped. */
   occupiedMarks?: readonly Pick<ElectronMarkObject, "x" | "y" | "width" | "height" | "rotation">[];
@@ -5950,33 +6125,71 @@ function placeElectronMarkForAtom(
   const point = scoredElectronMarkPointForAtom(molecule, atomId, chargeScorer, pageWidth, pageHeight, options);
   const shape = options.leadShape;
   if (!point || !shape) return point;
+  const own = molecule.atoms.find(candidate => candidate.id === atomId)!;
+  const ownPoint = transformPointForObject(molecule, own);
+  const margin = electronMarkOwnLeadMarginPx(molecule, atomId);
+  // Every molecule on the page: a separate molecule's atom beside the spot reads as its owner as much
+  // as a bonded neighbour does.
+  const others = options.otherMolecules?.() ?? [];
+  const lead = electronMarkPageLead(molecule, atomId, ownPoint, others, margin);
+  // The scored spot's ink must keep off the other molecules' labels (the scoring reads its own molecule only).
+  const reach = electronMarkInkRadius(shape);
+  const labelsOnly: MarkInkObstacleFilter = { bondIds: new Set(), atomIds: new Set(), rings: false };
+  const meetsOthers = (center: LayoutPoint, filter?: MarkInkObstacleFilter) => others.some(other => {
+    const obstacles = moleculeInkObstacles(other);
+    return obstacles.mayReach(center, reach + electronMarkInkClearancePx) && electronMarkInkMeetsMolecule(obstacles, center, reach, filter);
+  });
+  const scored = transformPointForObject(molecule, point);
+  const onOtherLabel = meetsOthers(scored, labelsOnly);
   // A spot nearer its own atom by less than the margin (on a ring atom that already has a group, the
   // bond-growth slot is as near the group as the atom) does not say which atom is charged.
-  const others = molecule.atoms.filter(candidate => candidate.id !== atomId);
-  const own = molecule.atoms.find(candidate => candidate.id === atomId)!;
-  const leadOf = (center: LayoutPoint) => {
-    let nearest = Infinity;
-    for (const other of others) nearest = Math.min(nearest, distance(center, other));
-    return nearest - distance(center, own);
-  };
-  const margin = electronMarkOwnLeadMarginPx(molecule, atomId);
-  if (leadOf(point) >= margin) return point;
+  if (lead(scored) >= margin && !onOtherLabel) return point;
   const clearance = 2;
   const occupiedFrames = (options.occupiedMarks ?? []).map(mark => ({
     x: mark.x + mark.width / 2, y: mark.y + mark.height / 2, ...electronMarkFrameHalfExtents(mark)
   }));
-  const spot = electronMarkLeadSpot({ molecule, atomId, shape, margin, marginOnly: true,
-    // The search runs in page coordinates; the lead is the same in the molecule's frame.
-    lead: center => leadOf(inverseTransformPointForObject(molecule, center)),
+  const search = (marginOnly: boolean) => electronMarkLeadSpot({ molecule, atomId, shape, margin, marginOnly, lead,
     accept: (center, rotation) => {
       const { halfWidth, halfHeight } = electronMarkFrameHalfExtents({ ...shape, rotation });
       if (center.x - halfWidth < 0 || center.y - halfHeight < 0 || center.x + halfWidth > pageWidth || center.y + halfHeight > pageHeight) return false;
-      return !occupiedFrames.some(frame => Math.abs(center.x - frame.x) < halfWidth + frame.halfWidth + clearance
-        && Math.abs(center.y - frame.y) < halfHeight + frame.halfHeight + clearance);
+      if (occupiedFrames.some(frame => Math.abs(center.x - frame.x) < halfWidth + frame.halfWidth + clearance
+        && Math.abs(center.y - frame.y) < halfHeight + frame.halfHeight + clearance)) return false;
+      // Off every other molecule's drawing: its bonds, labels and atoms.
+      return !meetsOthers(center);
     } });
+  const spot = search(true);
   // Only a spot that leads by the margin replaces the scored one: a crowded atom where no spot clear of
-  // the drawing does (eight bonds round it, say) keeps the spot it always had.
-  return spot?.meetsMargin ? inverseTransformPointForObject(molecule, spot.center) : point;
+  // the drawing does (eight bonds round it, say) keeps the spot it always had, unless that spot lies on
+  // another molecule's label; then the clear spot with the largest lead, where there is one.
+  if (spot?.meetsMargin) return inverseTransformPointForObject(molecule, spot.center);
+  const clear = onOtherLabel ? search(false) : undefined;
+  return clear ? inverseTransformPointForObject(molecule, clear.center) : point;
+}
+
+/**
+ * The own-atom lead of a mark centred on a page point beside `atomId` of `molecule`: the distance to the
+ * nearest other atom on the page (the molecule's own and every one of `others`) less the distance to
+ * the owning atom (`ownPoint`). Only atoms within the own distance plus `margin` (and a pixel) are read,
+ * through each molecule's grid, so a lead that is at least `margin` may read as Infinity; one below
+ * `margin` is exact. The same atoms in any order give the same value, bit for bit.
+ */
+function electronMarkPageLead(
+  molecule: MoleculeObject, atomId: string, ownPoint: LayoutPoint, others: readonly MoleculeObject[], margin: number
+): (center: LayoutPoint) => number {
+  return center => {
+    const ownDistance = distance(center, ownPoint);
+    const radius = ownDistance + Math.max(0, margin) + 1;
+    let nearest = Infinity;
+    for (const { id, point } of moleculeInkObstacles(molecule).atomsNear(center, radius)) {
+      if (id !== atomId) nearest = Math.min(nearest, distance(center, point));
+    }
+    for (const other of others) {
+      const obstacles = moleculeInkObstacles(other);
+      if (!obstacles.mayReach(center, radius)) continue;
+      for (const { point } of obstacles.atomsNear(center, radius)) nearest = Math.min(nearest, distance(center, point));
+    }
+    return nearest - ownDistance;
+  };
 }
 
 /** The placement score's spot (`placeElectronMarkForAtom` before the own-atom lead is checked). */

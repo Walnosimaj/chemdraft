@@ -530,7 +530,9 @@ describe("3D clean-up carries a molecule's marks with its atoms", () => {
 describe("a drawing saved with a stale offset", () => {
   it("is not moved on open, and an explicit re-spin and release puts the mark back beside its atom", async () => {
     const session = await aspirinWithMark({ kind: "charge", charge: -1 }, esterRepro);
-    const flattened = flattenAt(session, session.open);
+    // The charge tool's spot on the acid O keeps its own atom nearer than the opening view's ester O, so
+    // the stale picture is rebuilt from that spot in a view the user drags to (0, -90: one of `drags`).
+    const flattened = flattenAt(session, dragged(session, 0, -90));
     // What 1.2.3 stored: the drawn offset carried unchanged by the atom's move.
     const atom = moleculeOf(flattened).atoms.find(candidate => candidate.id === session.acidOxygen.id)!;
     const stale = normalizeCommittedDocument(applyPatch(flattened, { op: "updateObject", objectId: session.mark.id, changes: {

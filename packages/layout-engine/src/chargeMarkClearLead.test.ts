@@ -376,3 +376,150 @@ describe("a ring closed around a charged atom that gained no bond", () => {
     expect(atomIdsOnRingsClosedByNewBonds(before, opened)).toEqual([]);
   });
 });
+
+describe("the charge tool measures its lead against every molecule on the page", () => {
+  it("methylcyclohexane beside a separate chlorine at its spot: leads every atom on the page, off the chlorine's label", () => {
+    const kind = rings[1]!;
+    const target = withGroup(ring(kind), kind, 0, groups[1]!);
+    for (let index = 0; index < kind.size; index++) {
+      const atomId = `r${index}`;
+      const alone = nativeChargePlacementPointForAtom(target, atomId, [target], page.width, page.height)!;
+      // A chlorine of another molecule drawn exactly where the sign would go (read against its own molecule
+      // only, the spot stayed on the chlorine's centre: lead -13.5 px on r1).
+      const chlorine = molecule([{ id: "cl", element: "Cl", formalCharge: 0, x: alone.x, y: alone.y }], [], "other");
+      const objects: DocumentObject[] = [target, chlorine];
+      const point = nativeChargePlacementPointForAtom(target, atomId, objects, page.width, page.height)!;
+      const context = `methylcyclohexane r${index}`;
+      expect(point, context).toBeDefined();
+      const { own, other } = lead([target, chlorine], target.id, atomId, point);
+      expect(other - own, `${context}: ${own.toFixed(1)} / ${other.toFixed(1)}`).toBeGreaterThanOrEqual(margin);
+      expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId }), objects, context);
+      // The page index gives the same point, bit for bit, in either page order.
+      expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of(objects), page.width, page.height)).toStrictEqual(point);
+      const reversed: DocumentObject[] = [chlorine, target];
+      expect(nativeChargePlacementPointForAtom(target, atomId, reversed, page.width, page.height)).toStrictEqual(point);
+      expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of(reversed), page.width, page.height)).toStrictEqual(point);
+      // An index cut before the chlorine reads the page without it.
+      expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of(objects).before(1), page.width, page.height))
+        .toStrictEqual(alone);
+    }
+  });
+
+  it("keeps the sign off another molecule's label even where the spot already leads by the margin", () => {
+    const kind = rings[1]!;
+    const target = ring(kind);
+    const alone = nativeChargePlacementPointForAtom(target, "r0", [target], page.width, page.height)!;
+    // A long label whose atom, 40 px to the left, is far from the spot (it leads by 18 px) but whose ink,
+    // running right, covers it.
+    const label = molecule([{ id: "far", element: "CH2CH2CH2OH", formalCharge: 0, x: alone.x - 40, y: alone.y }], [], "other");
+    expect(lead([target, label], target.id, "r0", alone).lead).toBeGreaterThanOrEqual(margin);
+    const objects: DocumentObject[] = [target, label];
+    const boxes = labelBoxes([label]);
+    const probe = chargeMark("probe", alone, { objectId: target.id, atomId: "r0" });
+    const covered = boxes.some(box => boxDistance(alone, box) <= electronMarkInkRadius(probe));
+    const point = nativeChargePlacementPointForAtom(target, "r0", objects, page.width, page.height)!;
+    expect(covered, "the long label covers the scored spot").toBe(true);
+    expect(point).not.toEqual(alone);
+    expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId: "r0" }), objects, "beside a long label");
+    expect(nativeChargePlacementPointForAtom(target, "r0", ElectronMarkPlacementIndex.of(objects), page.width, page.height)).toStrictEqual(point);
+  });
+});
+
+describe("every smallest ring a new bond closes", () => {
+  // A square of 66 px bonds a–b–c–d; the diagonal a–c closes two triangles, a–b–c and a–c–d.
+  const side = 66;
+  const corners: MoleculeAtom[] = [
+    { id: "a", element: "C", formalCharge: 0, x: 200, y: 200 },
+    { id: "b", element: "C", formalCharge: 0, x: 200 + side, y: 200 },
+    { id: "c", element: "C", formalCharge: 0, x: 200 + side, y: 200 + side },
+    { id: "d", element: "C", formalCharge: 0, x: 200, y: 200 + side }
+  ];
+  const square = molecule(corners, [["a", "b"], ["b", "c"], ["c", "d"], ["d", "a"]]
+    .map(([from, to]) => ({ id: `${from}${to}`, fromAtomId: from!, toAtomId: to!, order: "single" as const })));
+  const diagonal = molecule(corners, [...square.bonds, { id: "ac", fromAtomId: "a", toAtomId: "c", order: "single" }]);
+
+  it("names the atoms of both triangles", () => {
+    expect(atomIdsOnRingsClosedByNewBonds(square, diagonal)).toEqual(["a", "b", "c", "d"]);
+    // Both diagonals of an open chain a–b–c–d close one triangle each, and together every atom.
+    const chain = molecule(corners, square.bonds.filter(bond => bond.id !== "da"));
+    expect(atomIdsOnRingsClosedByNewBonds(chain, molecule(corners, [...chain.bonds, { id: "ac", fromAtomId: "a", toAtomId: "c", order: "single" }])))
+      .toEqual(["a", "b", "c"]);
+  });
+
+  it.each([["a–b–c", ["a", "b", "c"]], ["a–c–d", ["a", "c", "d"]]] as const)("moves a mark of a out of the new triangle %s", (_, ids) => {
+    const triangle = ids.map(id => corners.find(atom => atom.id === id)!);
+    const centroid = { x: triangle.reduce((sum, atom) => sum + atom.x, 0) / 3, y: triangle.reduce((sum, atom) => sum + atom.y, 0) / 3 };
+    const mark = chargeMark("charge", centroid, { objectId: diagonal.id, atomId: "a" });
+    // Neither the frame nor the ink reaches the new bond: only the new ring covers the mark.
+    expect(frameMeetsPath(mark, corners[0]!, corners[2]!)).toBe(false);
+    for (const part of drawnBonds([diagonal]).filter(part => part.bondId === "ac")) {
+      expect(inkDistance(centroid, part)).toBeGreaterThan(electronMarkInkRadius(mark) + 1);
+    }
+    const { moved, objects } = clear(square, diagonal, "a", mark);
+    expect(moved).toBeDefined();
+    for (const [p, q, r] of [["a", "b", "c"], ["a", "c", "d"]]) {
+      expect(inside(centreOf(moved!), [p, q, r].map(id => corners.find(atom => atom.id === id)!))).toBe(false);
+    }
+    expectInkClear(moved!, objects.filter(object => object.type === "molecule"), `out of ${ids.join("–")}`);
+  });
+});
+
+describe("clearing stays linear in the molecule", () => {
+  /**
+   * A chain of `length` labelled nitrogens packed 1.5 px apart in a block about 75 px across, so every label
+   * is within reach of the mark; its last atom is charged, and a new bond off that atom covers the sign.
+   * Returns how many times the clearing read an atom of the edited molecule.
+   */
+  function atomReads(length: number): number {
+    const columns = 50;
+    const atoms: MoleculeAtom[] = Array.from({ length }, (_, index) => {
+      const row = Math.floor(index / columns), column = row % 2 ? columns - 1 - index % columns : index % columns;
+      return { id: `n${String(index).padStart(5, "0")}`, element: "N", formalCharge: 0, x: 200 + column * 1.5, y: 200 + row * 1.5 };
+    });
+    const bonds: MoleculeBond[] = atoms.slice(1).map((atom, index) => ({ id: `b${index}`, fromAtomId: atoms[index]!.id, toAtomId: atom.id, order: "single" }));
+    const before = molecule(atoms, bonds);
+    const last = atoms[0]!;
+    const tip: MoleculeAtom = { id: "tip", element: "C", formalCharge: 0, x: last.x - 22, y: last.y };
+    let count = 0;
+    const counted = new Proxy([...atoms, tip], { get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) count += 1;
+      return Reflect.get(target, property, receiver);
+    } });
+    const after = { ...molecule([...atoms, tip], [...bonds, { id: "tipBond", fromAtomId: last.id, toAtomId: "tip", order: "single" }]), atoms: counted };
+    const mark = chargeMark("charge", { x: last.x - 11, y: last.y }, { objectId: before.id, atomId: last.id });
+    const moved = electronMarksClearingNewNeighbors(before, after, last.id, [after, mark], page.width, page.height, new Set([mark.id]));
+    expect(moved).toHaveLength(1);
+    return count;
+  }
+
+  it("reads the atoms a number of times in proportion to a compact 2000-atom chain, not its square", () => {
+    const small = atomReads(500), large = atomReads(2000);
+    // Planning one label at a time (a pass over the molecule per label near the mark) read 2000² atoms.
+    expect(large).toBeLessThan(small * 4 * 1.5);
+    expect(large).toBeLessThan(2000 * 400);
+  });
+});
+
+describe("coordinates too large to grid exactly", () => {
+  it("places and clears a charge on a molecule near 1e18 px without looping", () => {
+    // At 1e18 a grid cell index is past 2^53: adding one leaves it unchanged.
+    const base = 1e18, step = 4096;
+    const atoms: MoleculeAtom[] = [
+      { id: "a", element: "C", formalCharge: 0, x: base, y: base },
+      { id: "b", element: "N", formalCharge: 0, x: base + step, y: base },
+      { id: "c", element: "C", formalCharge: 0, x: base, y: base + step }
+    ];
+    const before = molecule(atoms, [{ id: "ab", fromAtomId: "a", toAtomId: "b", order: "single" }]);
+    const after = molecule(atoms, [...before.bonds, { id: "ac", fromAtomId: "a", toAtomId: "c", order: "double" }]);
+    const huge = 4e18;
+    for (const target of [before, after]) {
+      const point = nativeChargePlacementPointForAtom(target, "a", [target], huge, huge);
+      if (point) expect(Number.isFinite(point.x) && Number.isFinite(point.y)).toBe(true);
+      expect(nativeChargePlacementPointForAtom(target, "a", ElectronMarkPlacementIndex.of([target]), huge, huge)).toStrictEqual(point);
+    }
+    const mark = chargeMark("charge", { x: base + step / 2, y: base }, { objectId: before.id, atomId: "a" });
+    const moved = electronMarksClearingNewNeighbors(before, after, "a", [after, mark], huge, huge, new Set([mark.id]));
+    expect(moved.length).toBeLessThanOrEqual(1);
+    expect(atomIdsOnRingsClosedByNewBonds(before, after)).toEqual([]);
+  });
+});
