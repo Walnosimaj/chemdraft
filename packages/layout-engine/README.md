@@ -127,12 +127,21 @@ atom), the mark moves in between the atom's bonds until it leads by the margin, 
 (`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare or
 terminal atom keeps its spot, and a crowded atom where no spot leads keeps the one it had. The charge
 tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
-the same point as the object list, bit for bit. An atom drawn with a label keeps the sign's ink 1 px off
+the same point as the object list, bit for bit, except past the index's scoring cap (a November 2026
+bound that predates this rule): where more than 256 charge or radical marks sit in the cells around one
+candidate, the index scores only the first 256 by distance and counts the rest as far, so its point and
+the list's can differ. An atom drawn with a label keeps the sign's ink 1 px off
 it, which in a 120° gap can hold the lead short of the margin; clearing then takes the clear spot with
 the largest lead. Clearing also tests each new bond's full drawn width, and never moves a mark onto a label or
 another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
 every smallest ring it closed (a diagonal across a four-membered ring closes two triangles: all four
-atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Label ink is
+atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Tied rings can
+number 2^k (k diamonds in a row), so they are never listed: a mark is inside a new ring when a ray from
+its centre crosses some shortest path's ring an odd number of times, carried as a parity over the graph
+of shortest paths, so every tied ring counts, whatever the atom ids, in time linear in that graph and
+without recursion. File import recognises a legacy radical dot at the charge tool's old slot
+(`nativeLegacyChargeSlotPointForAtom`: the scored spot, judged by its own molecule), not the current
+charge-tool spot, so a separate molecule beside the dot does not change its standing. Label ink is
 planned once per molecule, and only when a label is near; grid cells that cannot be counted exactly
 (coordinates near 1e18 px) are read without the grid, never looped over. A radical dot's first placement is
 unchanged; a radical dot or lone pair moved by clearing keeps its frame off the new bonds as before.

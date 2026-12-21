@@ -1,6 +1,6 @@
 import type { DocumentObject, DocumentPage, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
 import {
-  ElectronMarkPlacementIndex, nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom,
+  ElectronMarkPlacementIndex, nativeChargeMarkSizePx, nativeLegacyChargeSlotPointForAtom, nativeRadicalPlacementPointForAtom,
   transformPointForObject
 } from "@chemdraft/layout-engine";
 
@@ -91,8 +91,10 @@ export function isStandardAtomRadicalMark(
   // Legacy imports placed both triplet dots in the charge-tool slot. Keep those untouched
   // payloads warning-free too, but only while that slot still matches the atom's position.
   const point = isRecord(imported)
-    // Reconstruct the legacy slot before mixed-mark collision avoidance existed.
-    ? nativeChargePlacementPointForAtom(molecule, atom.id, index.charges, page.width, page.height)
+    // Reconstruct the legacy slot before mixed-mark collision avoidance existed, judged by the dot's own
+    // molecule: not the charge tool's current spot, which also leads every atom on the page and keeps off
+    // other molecules, so a separate molecule beside the dot would cost it its standing.
+    ? nativeLegacyChargeSlotPointForAtom(molecule, atom.id, index.charges, page.width, page.height)
     // The marks before this one (an object not on the page sees all but the last, as slice(0, -1) did).
     : nativeRadicalPlacementPointForAtom(molecule, atom.id,
       index.marks.before(index.positions.get(mark) ?? page.objects.length - 1), page.width, page.height);

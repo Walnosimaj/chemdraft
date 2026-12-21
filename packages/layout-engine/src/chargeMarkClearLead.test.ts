@@ -464,6 +464,78 @@ describe("every smallest ring a new bond closes", () => {
   });
 });
 
+describe("rings closed by a new bond: every tied smallest ring, whatever the atom ids", () => {
+  /**
+   * Five diamonds in a row along an arc, closed end to end by a new bond j5–j0 across it: the new bond
+   * closes 2^5 = 32 tied smallest rings (each diamond's outer or inner branch). A point inside the first
+   * diamond lies inside exactly the 16 rings that take its outer branch. `outerId`/`innerId` name that
+   * diamond's branches, so swapping them changes which comes first in atom id order.
+   */
+  function diamondChain(outerId: string, innerId: string, reversed: boolean) {
+    const centre = { x: 400, y: 330 }, radius = 150, count = 5;
+    const at = (angle: number, r: number) => ({ x: centre.x + Math.cos(angle) * r, y: centre.y + Math.sin(angle) * r });
+    const joints = Array.from({ length: count + 1 }, (_, k) => ({ id: `j${k}`, element: "C", formalCharge: 0, ...at(Math.PI + k * Math.PI / count, radius) }));
+    const atoms: MoleculeAtom[] = [...joints];
+    const bonds: MoleculeBond[] = [];
+    const outer: string[] = [], inner: string[] = [];
+    for (let k = 1; k <= count; k++) {
+      const middle = Math.PI + (k - 0.5) * Math.PI / count, chordRadius = radius * Math.cos(Math.PI / (2 * count));
+      const o = k === 1 ? outerId : `o${k}`, i = k === 1 ? innerId : `i${k}`;
+      outer.push(o); inner.push(i);
+      atoms.push({ id: o, element: "C", formalCharge: 0, ...at(middle, radius + 30) }, { id: i, element: "C", formalCharge: 0, ...at(middle, chordRadius - 30) });
+      for (const branch of [o, i]) for (const joint of [`j${k - 1}`, `j${k}`]) {
+        bonds.push({ id: `${joint}-${branch}`, fromAtomId: joint, toAtomId: branch, order: "single" });
+      }
+    }
+    const before = molecule(atoms, bonds);
+    const closing: MoleculeBond = reversed ? { id: "close", fromAtomId: "j0", toAtomId: "j5", order: "single" }
+      : { id: "close", fromAtomId: "j5", toAtomId: "j0", order: "single" };
+    const after = molecule(atoms, [...bonds, closing]);
+    const point = (id: string) => atoms.find(atom => atom.id === id)!;
+    // Every one of the 32 rings, as polygons (the test's own oracle).
+    const everyRing = Array.from({ length: 1 << count }, (_, choice) => {
+      const ids = ["j0"];
+      for (let k = 1; k <= count; k++) ids.push((choice >> (k - 1)) & 1 ? outer[k - 1]! : inner[k - 1]!, `j${k}`);
+      return ids.map(point);
+    });
+    const firstDiamond = [point("j0"), point(outerId), point("j1"), point(innerId)];
+    const inFirst = { x: firstDiamond.reduce((sum, p) => sum + p.x, 0) / 4, y: firstDiamond.reduce((sum, p) => sum + p.y, 0) / 4 };
+    return { before, after, everyRing, inFirst, joints };
+  }
+
+  for (const [outerId, innerId] of [["a1", "b1"], ["b1", "a1"]] as const) for (const reversed of [false, true]) {
+    it(`moves a charge out of the first diamond (outer ${outerId}, inner ${innerId}, new bond ${reversed ? "j0→j5" : "j5→j0"})`, () => {
+      const { before, after, everyRing, inFirst, joints } = diamondChain(outerId, innerId, reversed);
+      expect(everyRing.filter(ring => inside(inFirst, ring))).toHaveLength(16);
+      const mark = chargeMark("charge", inFirst, { objectId: before.id, atomId: "j0" });
+      // Nothing of the new bond reaches the mark: only the rings it closed cover it.
+      expect(frameMeetsPath(mark, joints[0]!, joints[5]!)).toBe(false);
+      expect(atomIdsOnRingsClosedByNewBonds(before, after)).toEqual(after.atoms.map(atom => atom.id));
+      const { moved } = clear(before, after, "j0", mark);
+      expect(moved, "the charge inside a ring the new bond closed is moved").toBeDefined();
+      for (const ring of everyRing) expect(inside(centreOf(moved!), ring)).toBe(false);
+    });
+  }
+
+  it("closes a 16,000-atom chain into one ring without recursion, quickly", () => {
+    const length = 16000, radius = length * 22 / (2 * Math.PI), offset = radius + 200;
+    const atoms: MoleculeAtom[] = Array.from({ length }, (_, index) => ({ id: `c${index}`, element: "C", formalCharge: 0,
+      x: offset + Math.cos(2 * Math.PI * index / length) * radius, y: offset + Math.sin(2 * Math.PI * index / length) * radius }));
+    const bonds: MoleculeBond[] = atoms.slice(1).map((atom, index) => ({ id: `b${index}`, fromAtomId: atoms[index]!.id, toAtomId: atom.id, order: "single" }));
+    const before = molecule(atoms, bonds);
+    const after = molecule(atoms, [...bonds, { id: "close", fromAtomId: atoms[length - 1]!.id, toAtomId: atoms[0]!.id, order: "single" }]);
+    const started = performance.now();
+    // The ring's atoms were found by a walk one stack frame per atom, which overflowed here.
+    expect(atomIdsOnRingsClosedByNewBonds(before, after)).toHaveLength(length);
+    // A mark of the atom farthest from the new bond, well outside the ring: judged against the whole new
+    // ring (its parity carried round all 16,000 bonds), it stays.
+    const far = atoms[length / 2]!, bigPage = 2 * offset;
+    const outside = chargeMark("outside", { x: far.x - 120, y: far.y }, { objectId: before.id, atomId: far.id });
+    expect(electronMarksClearingNewNeighbors(before, after, far.id, [after, outside], bigPage, bigPage, new Set([outside.id]))).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe("clearing stays linear in the molecule", () => {
   /**
    * A chain of `length` labelled nitrogens packed 1.5 px apart in a block about 75 px across, so every label

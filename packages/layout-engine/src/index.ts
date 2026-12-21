@@ -5164,10 +5164,15 @@ class MoleculeInkObstacles {
     return this.atomsNear(center, radius + this.labelReach).flatMap(({ id }) => this.labelsOf(id).map(box => ({ atomId: id, box })));
   }
 
-  /** Everything within `radius` of `center` a mark there could meet, gathered once for many nearby tests. */
+  /**
+   * Everything within `radius` of `center` a mark there could meet, gathered once for many nearby tests.
+   * Ring interiors are perceived only when read: a test that skips them (`rings: false`) never pays for
+   * perceiving every ring of the molecule.
+   */
   near(center: LayoutPoint, radius: number): MarkInkObstacleSnapshot {
+    const obstacles = this;
     return { bonds: this.bondsNear(center, radius), atoms: this.atomsNear(center, radius),
-      labels: this.labelsNear(center, radius), rings: this.rings() };
+      labels: this.labelsNear(center, radius), get rings() { return obstacles.rings(); } };
   }
 
   /** The smallest ring through each ring bond, as page polygons (each ring once), perceived on first use. */
@@ -5335,30 +5340,42 @@ function electronMarkLeadSpot(input: {
   return fallback && { center: fallback.center, rotation: fallback.rotation, meetsMargin: false };
 }
 
-/** At most this many tied smallest rings are listed through one bond (a crafted lattice can tie very many). */
-const maxSmallestRingsPerBond = 16;
+/** One ring-closing bond's shortest-path graph: every edge of a shortest path between its two ends. */
+interface SmallestRingPaths {
+  /** The atoms of the shortest-path graph, in breadth-first order from the bond's first atom (index 0). */
+  atomIds: string[];
+  /** Its edges, [from, to] indices into `atomIds`, each from an atom one step nearer the first atom; ordered by `from`. */
+  edges: [number, number][];
+  /** The bond's second atom's index in `atomIds`. */
+  end: number;
+}
 
 /**
- * Every smallest ring through each of the bonds `bondIds` names in `object`: where several tie (a
- * diagonal added across a four-membered ring A-B-C-D closes both A-B-C and A-C-D), each of them. A
- * ring's atoms are listed in ring order, from the bond's first atom; each ring once. `atomIds` holds
- * every atom on any of them (counted in full, however many rings tie); `rings` lists at most
- * `maxSmallestRingsPerBond` rings per bond. A bridge closes none.
+ * Every smallest ring through each of the bonds `bondIds` names in `object`, where several tie (a
+ * diagonal added across a four-membered ring A-B-C-D closes both A-B-C and A-C-D) each of them.
+ * `atomIds` holds every atom on any of them. `contains(point, pointOf)` says whether a point lies inside
+ * (by the even-odd rule `pointInPolygon` uses) any one of them, drawn through `pointOf`; a ring with an
+ * atom `pointOf` cannot place counts as none.
  *
- * Linear in the molecule per ring-closing bond: one breadth-first search from each end, stopped at the
- * ring's size; bridges, found in one pass, are skipped without a search.
+ * The rings are never listed: tied rings can number 2^k (k diamonds in a row), and listing a bounded
+ * few made the answer depend on atom id order. Instead each bond keeps the graph of its shortest paths,
+ * and `contains` carries the parity of a ray's crossings along it (a ring's parity is the sum of its
+ * edges'), so every tied ring is judged, exactly, in time linear in that graph. Nothing recurses: one
+ * breadth-first search from each end per ring-closing bond, stopped at the ring's size; bridges, found
+ * in one pass, are skipped without a search.
  */
 function smallestRingsThroughBonds(
   object: MoleculeRingGraph, bondIds: ReadonlySet<string>
-): { rings: (readonly string[])[]; atomIds: Set<string> } {
-  const rings: (readonly string[])[] = [];
+): { atomIds: Set<string>; contains: (point: LayoutPoint, pointOf: (atomId: string) => LayoutPoint | undefined) => boolean } {
   const atomIds = new Set<string>();
+  const graphs: SmallestRingPaths[] = [];
+  const contains = (point: LayoutPoint, pointOf: (atomId: string) => LayoutPoint | undefined) =>
+    graphs.some(graph => smallestRingPathsContain(graph, point, pointOf));
   const bonds = object.bonds.filter(bond => bondIds.has(bond.id) && bond.fromAtomId !== bond.toAtomId);
-  if (!bonds.length || object.atoms.length < 3) return { rings, atomIds };
+  if (!bonds.length || object.atoms.length < 3) return { atomIds, contains };
   const adjacency = moleculeRingAdjacency(object);
   const bridges = moleculeBridgeBondIds(adjacency);
-  const seen = new Set<string>();
-  // Distances from `start` along bonds other than `excluded`, out to `limit` (Infinity: until `goal` is met).
+  // Distances from `start` along bonds other than `excluded`, out to `limit` (Infinity: until `goal` is met), in breadth-first order.
   const distancesFrom = (start: string, excluded: string, goal: string, limit: number) => {
     const distances = new Map([[start, 0]]);
     const queue = [start];
@@ -5376,44 +5393,69 @@ function smallestRingsThroughBonds(
     }
     return distances;
   };
+  const seen = new Set<string>();
   for (const bond of bonds) {
     if (bridges.has(bond.id) || !adjacency.has(bond.fromAtomId) || !adjacency.has(bond.toAtomId)) continue;
+    // Two new bonds between the same pair of atoms close the same rings.
+    const pair = [bond.fromAtomId, bond.toAtomId].sort().join("|");
     const fromStart = distancesFrom(bond.fromAtomId, bond.id, bond.toAtomId, Infinity);
     const length = fromStart.get(bond.toAtomId);
     // A second bond between the same two atoms makes no ring of three or more.
     if (length === undefined || length < 2) continue;
     const fromEnd = distancesFrom(bond.toAtomId, bond.id, bond.fromAtomId, length);
     // An atom lies on a smallest ring through the bond exactly when its distances from the two ends sum to the ring's path length.
-    const onPath = (atomId: string) => {
-      const a = fromStart.get(atomId), b = fromEnd.get(atomId);
-      return a !== undefined && b !== undefined && a + b === length;
-    };
-    for (const atomId of fromStart.keys()) if (onPath(atomId)) atomIds.add(atomId);
-    // Each shortest path from one end to the other, in adjacency order, up to the cap.
-    let listed = 0;
-    const path = [bond.fromAtomId];
-    const walk = (atomId: string) => {
-      if (listed >= maxSmallestRingsPerBond) return;
-      if (atomId === bond.toAtomId) {
-        listed++;
-        const key = [...path].sort().join("|");
-        if (!seen.has(key)) {
-          seen.add(key);
-          rings.push([...path]);
-        }
-        return;
-      }
+    const graph: SmallestRingPaths = { atomIds: [], edges: [], end: -1 };
+    const index = new Map<string, number>();
+    for (const [atomId, a] of fromStart) {
+      const b = fromEnd.get(atomId);
+      if (b === undefined || a + b !== length) continue;
+      atomIds.add(atomId);
+      index.set(atomId, graph.atomIds.length);
+      graph.atomIds.push(atomId);
+    }
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    graph.end = index.get(bond.toAtomId)!;
+    // `fromStart` is in breadth-first order, so edges leave atoms in order of their distance from the first atom.
+    graph.atomIds.forEach((atomId, from) => {
       const step = fromStart.get(atomId)! + 1;
       for (const edge of adjacency.get(atomId) ?? []) {
-        if (edge.bondId === bond.id || fromStart.get(edge.atomId) !== step || !onPath(edge.atomId)) continue;
-        path.push(edge.atomId);
-        walk(edge.atomId);
-        path.pop();
+        const to = index.get(edge.atomId);
+        if (edge.bondId !== bond.id && to !== undefined && fromStart.get(edge.atomId) === step) graph.edges.push([from, to]);
       }
-    };
-    walk(bond.fromAtomId);
+    });
+    graphs.push(graph);
   }
-  return { rings, atomIds };
+  return { atomIds, contains };
+}
+
+/** Whether `a` to `b`, as the edge from `a` to `b` of a polygon, toggles `pointInPolygon`'s even-odd test for `point`. */
+function polygonEdgeCrossesRay(point: LayoutPoint, a: LayoutPoint, b: LayoutPoint): boolean {
+  // `pointInPolygon` reads each edge as (prior, current): the same arithmetic, so the same answer.
+  return (b.y > point.y) !== (a.y > point.y) && point.x <= ((a.x - b.x) * (point.y - b.y)) / (a.y - b.y) + b.x;
+}
+
+/**
+ * Whether `point` lies inside any ring of `graph`: a shortest path from the first atom to the end, closed
+ * by the bond back from the end to the first atom, read as a polygon in that order. Each atom carries the
+ * parities (bit 1 even, bit 2 odd) of ray crossings along the paths that reach it; linear in the graph.
+ */
+function smallestRingPathsContain(
+  graph: SmallestRingPaths, point: LayoutPoint, pointOf: (atomId: string) => LayoutPoint | undefined
+): boolean {
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return false;
+  const points = graph.atomIds.map(pointOf);
+  const start = points[0], end = points[graph.end];
+  if (!start || !end) return false;
+  const parities = new Uint8Array(points.length);
+  parities[0] = polygonEdgeCrossesRay(point, end, start) ? 2 : 1;
+  for (const [from, to] of graph.edges) {
+    const reached = parities[from]!;
+    const a = points[from], b = points[to];
+    if (!reached || !a || !b) continue;
+    parities[to] = parities[to]! | (polygonEdgeCrossesRay(point, a, b) ? ((reached & 1) << 1) | (reached >> 1) : reached);
+  }
+  return (parities[graph.end]! & 2) !== 0;
 }
 
 /**
@@ -5495,25 +5537,17 @@ export function electronMarksClearingNewNeighbors(
     }
     return true;
   };
-  // Interiors of the rings the new bonds closed, as page polygons; perceived on first use only.
-  let rings: LayoutPoint[][] | undefined;
-  const newRings = () => {
-    if (rings) return rings;
-    const atomById = new Map(after.atoms.map(atom => [atom.id, atom]));
-    rings = [];
-    // Every smallest ring through each new bond, ties included (a diagonal closes two triangles).
-    for (const atomIds of smallestRingsThroughBonds(after, new Set(bonds.map(bond => bond.id))).rings) {
-      const points = atomIds.flatMap(id => { const atom = atomById.get(id); return atom ? [transformPointForObject(after, atom)] : []; });
-      if (points.length === atomIds.length) rings.push(points);
-    }
-    return rings;
-  };
+  // The rings the new bonds closed (every smallest ring through each, ties included: a diagonal closes
+  // two triangles), perceived on first use only.
+  let rings: ReturnType<typeof smallestRingsThroughBonds> | undefined;
+  const newRings = () => rings ??= smallestRingsThroughBonds(after, new Set(bonds.map(bond => bond.id)));
+  const insideNewRing = (center: LayoutPoint) => bonds.length > 0 && newRings().contains(center, id => placedById.get(id));
   const newBondIds = new Set(bonds.map(bond => bond.id));
   const newStructure: MarkInkObstacleFilter = { bondIds: newBondIds, labelAtomIds: addedIds, atomIds: addedIds, rings: false };
   // The mark's drawn ink meets a new bond's drawn ink (an outer line of a double or triple bond, a bold
   // band, a wedge), a new label's ink or a new atom, or its centre lies in a ring a new bond closed.
   const inkCovered = (mark: ElectronMarkObject) =>
-    bonds.length > 0 && newRings().some(ring => pointInPolygon(electronMarkCenter(mark), ring)) ||
+    insideNewRing(electronMarkCenter(mark)) ||
     electronMarkInkMeetsMolecule(ink(), electronMarkCenter(mark), electronMarkInkRadius(mark), newStructure);
   // Its frame meets a new atom, a new label or a new bond's path.
   const frameCovered = (mark: ElectronMarkObject) => {
@@ -5664,6 +5698,22 @@ export function nativeChargePlacementPointForAtom(
   mark?: ElectronMarkObject
 ): LayoutPoint | undefined {
   return chargePlacementPointForAtom(molecule, atomId, objects, pageWidth, pageHeight, mark, true);
+}
+
+/**
+ * The charge tool's slot as it was before the own-atom lead (ChemDraft 1.2.5 and earlier): the scored
+ * spot, judged by `molecule` alone (and the charge marks of `objects`, as the score always read them),
+ * never moved for its lead or for another molecule. Legacy CDXML imports put radical dots there;
+ * recognising such a dot must not depend on what else now sits on the page.
+ */
+export function nativeLegacyChargeSlotPointForAtom(
+  molecule: MoleculeObject,
+  atomId: string,
+  objects: ElectronMarkPlacementSource,
+  pageWidth: number,
+  pageHeight: number
+): LayoutPoint | undefined {
+  return chargePlacementPointForAtom(molecule, atomId, objects, pageWidth, pageHeight, undefined, false);
 }
 
 /**
