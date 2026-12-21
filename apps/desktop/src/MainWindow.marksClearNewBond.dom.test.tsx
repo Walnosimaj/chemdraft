@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { applyPatch, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { committedElectronMarkAssignments } from "@chemdraft/document-workflow-core";
-import { transformPointForObject } from "@chemdraft/layout-engine";
+import { distanceToSegment, electronMarkInkRadius, planPageSvgRender, transformPointForObject, type PageSvgFragment } from "@chemdraft/layout-engine";
 import { applyChargeToolAtNativeAtom, createPhase4Document, insertNativeTemplateMolecule, normalizeCommittedDocument, selectDocumentObjects } from "./documentWorkflow";
 import { withSessionHost } from "./testSupport/sessionAssertions";
 import type { SessionHost } from "./testSupport/sessionDrivers";
@@ -51,12 +51,36 @@ function insidePolygon(point: { x: number; y: number }, polygon: readonly { x: n
   return result;
 }
 
-/** The sign is off every bond, outside every new ring, still on its own atom, and the atom keeps its +1. */
-function expectClearOnItsAtom(document: ChemDraftDocument, moleculeId: string, atomId: string, newRing?: readonly string[]) {
+/**
+ * How far the sign's drawn ink (`electronMarkInkRadius` about its centre) keeps from every bond's drawn ink, as
+ * the page render plan draws each bond line (its stroke at full width).
+ */
+function markInkGapToBonds(document: ChemDraftDocument, mark: ElectronMarkObject): number {
+  const c = center(mark), reach = electronMarkInkRadius(mark);
+  let gap = Infinity;
+  const walk = (fragment: PageSvgFragment) => {
+    if (fragment.kind !== "element") return;
+    const attrs = fragment.attrs;
+    if (fragment.tag === "line" && String(attrs.class ?? "").split(" ").includes("native-bond-line")) {
+      const half = attrs.stroke === undefined || attrs.stroke === "none" ? 0 : Number(attrs["stroke-width"]) / 2;
+      gap = Math.min(gap, distanceToSegment(c, { x: Number(attrs.x1), y: Number(attrs.y1) }, { x: Number(attrs.x2), y: Number(attrs.y2) }) - half - reach);
+    }
+    fragment.children.forEach(walk);
+  };
+  planPageSvgRender(document.pages[0]).fragments.forEach(walk);
+  return gap;
+}
+
+/**
+ * The sign is off every bond (its 18 px frame; with `by: "ink"`, its drawn ink a pixel clear of every bond's
+ * drawn ink), outside every new ring, still on its own atom, and the atom keeps its +1.
+ */
+function expectClearOnItsAtom(document: ChemDraftDocument, moleculeId: string, atomId: string, newRing?: readonly string[], by: "frame" | "ink" = "frame") {
   const molecule = moleculesOf(document).find(candidate => candidate.id === moleculeId)!;
   const mark = markOf(document);
   const at = (id: string) => transformPointForObject(molecule, molecule.atoms.find(atom => atom.id === id)!);
-  expect(molecule.bonds.some(bond => segmentHitsMark(mark, at(bond.fromAtomId), at(bond.toAtomId)))).toBe(false);
+  if (by === "frame") expect(molecule.bonds.some(bond => segmentHitsMark(mark, at(bond.fromAtomId), at(bond.toAtomId)))).toBe(false);
+  else expect(markInkGapToBonds(document, mark)).toBeGreaterThanOrEqual(1);
   if (newRing) expect(insidePolygon(center(mark), newRing.map(at))).toBe(false);
   expect(committedElectronMarkAssignments(document.pages[0]).anchorByMarkId.get(mark.id)).toEqual({ objectId: moleculeId, atomId });
   expect(molecule.atoms.map(atom => [atom.id, atom.formalCharge ?? 0])).toEqual(
@@ -124,7 +148,11 @@ describe.each(PLATFORMS)("a new bond moves the sign clear on %s", platform => {
       const grown = moleculesOf(after)[0];
       expect(grown.atoms).toHaveLength(11);
       const newRing = [atom.id, ...grown.atoms.slice(6).map(candidate => candidate.id)];
-      expectClearOnItsAtom(after, molecule.id, atom.id, newRing);
+      // In a 60° gap between the two rings no spot within the association reach keeps the 18 px frame off both
+      // bonds; the sign goes 17.5 px out, outside both rings, its ink 1.24 px clear of the bonds (J3 round 6).
+      expectClearOnItsAtom(after, molecule.id, atom.id, newRing, "ink");
+      expect(insidePolygon(center(markOf(after)), grown.atoms.slice(0, 6).map(candidate =>
+        transformPointForObject(grown, candidate)))).toBe(false);
       await expectOneUndo(host, before);
     });
   });

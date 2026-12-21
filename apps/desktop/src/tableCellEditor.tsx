@@ -38,8 +38,10 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
   /**
    * A press outside the editor is about to commit the draft: the window rolls back an open hover preview first,
    * so the commit never records it (R-HD-03a finding 4: the New tab button, Open, close, a tab by click).
+   * It may commit the draft itself: `false` says that commit failed (its message is shown), and the press is then
+   * stopped like one whose own commit fails here (table-draft-press-failed-commit).
    */
-  onOutsidePress?(): void;
+  onOutsidePress?(): boolean | "composing" | void;
   /**
    * Whether the window refuses this press outside the editor (its one-gesture gate: another pointer holds a canvas
    * gesture). A refused press neither commits the draft nor rolls anything back: it does nothing (R-HD-03a round 6).
@@ -214,11 +216,16 @@ export const TableCellEditor = forwardRef<TableCellEditorHandle, {
       const editor = editorRef.current;
       if (!editor || editor.readOnly || editor.parentElement?.contains(event.target as Node)) return;
       if (refusesPressRef.current?.(event)) return;
-      outsidePressRef.current?.();
+      const ended = outsidePressRef.current?.();
       if (composing.current) {
         deferredOutside.current = true; event.preventDefault(); event.stopImmediatePropagation(); return;
       }
-      finishLatest.current({ kind: "commit" });
+      // A draft whose commit fails (a validation error, already reported) stays open with its text: the press is
+      // stopped before it reaches the canvas, so it neither changes the selection nor unmounts this editor, as the
+      // marquee release does with a failed commit (table-draft-press-failed-commit).
+      if (ended === false || !finishLatest.current({ kind: "commit" })) {
+        event.preventDefault(); event.stopImmediatePropagation();
+      }
     };
     window.document.addEventListener("pointerdown", outside, true);
     return () => {

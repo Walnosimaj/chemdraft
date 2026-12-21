@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentObject, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
-import { electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
+import { chargedByMark, signLabelGlyphInkGap } from "./chargeSignLabelGlyphInk.fixture";
+import { electronMarkInkRadius, electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, electronMarkPlacementReachPx, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
 
 describe("lone-pair drag direction", () => {
   const atom = { x: 210, y: 175 };
@@ -26,7 +27,7 @@ describe("repeated radical placement", () => {
     { name: "terminal atom", element: "C", neighbors: [[178, 200]] },
     { name: "three bonds", element: "C", neighbors: [[178, 200], [211, 181], [211, 219]] },
     { name: "labeled heteroatom", element: "N", neighbors: [[189, 181], [189, 219]] }
-  ])("keeps two and three dots clear on a $name and preserves its first placement", ({ element, neighbors }) => {
+  ])("keeps two and three dots clear on a $name and preserves its first placement", ({ name, element, neighbors }) => {
     const molecule: MoleculeObject = { id: "molecule", type: "molecule", x: 178, y: 181, width: 33, height: 38,
       rotation: 0, style: {}, structureFormat: "smiles", structure: "", atoms: [
         { id: "atom", element, formalCharge: 0, x: 200, y: 200 },
@@ -35,7 +36,29 @@ describe("repeated radical placement", () => {
       superatoms: [], rGroups: [] };
     const objects: DocumentObject[] = [molecule];
     const first = nativeRadicalPlacementPointForAtom(molecule, "atom", objects, 792, 612)!;
-    expect(first).toEqual(nativeChargePlacementPointForAtom(molecule, "atom", objects, 792, 612));
+    const charge = nativeChargePlacementPointForAtom(molecule, "atom", objects, 792, 612)!;
+    if (name === "three bonds") {
+      // Bonds 120° apart leave the tool's slot as near a neighbour as the atom (22.0 / 22.0). A charge
+      // moves in until it leads its own atom by the margin (chargeMarkClearLead.test.ts); a radical
+      // dot's first placement keeps the slot.
+      const distances = (point: { x: number; y: number }) => {
+        const own = Math.hypot(point.x - 200, point.y - 200);
+        return { own, lead: Math.min(...neighbors.map(([x, y]) => Math.hypot(point.x - x, point.y - y))) - own };
+      };
+      expect(Math.abs(distances(first).lead)).toBeLessThan(0.1);
+      expect(distances(charge).lead).toBeGreaterThanOrEqual(electronMarkOwnLeadMarginPx(molecule, "atom"));
+    } else if (name === "labeled heteroatom") {
+      // Charged, the nitrogen draws "NH2" running right, into the open slot: a sign there (the radical
+      // dot's spot, 22 px out) would put its ink within 1 px of the "2" (0.8 px, by its glyph ink). The charge
+      // moves clear of the label; the radical dot's first placement keeps the slot.
+      const reach = electronMarkInkRadius({ id: "sign", markKind: "charge", charge: 1, x: 0, y: 0, width: 18, height: 18 });
+      const drawn = chargedByMark(molecule, "atom", 1);
+      expect(signLabelGlyphInkGap([drawn], first, reach)).toBeLessThan(1);
+      expect(signLabelGlyphInkGap([drawn], charge, reach)).toBeGreaterThanOrEqual(1);
+      expect(charge).not.toEqual(first);
+    } else {
+      expect(first).toEqual(charge);
+    }
     // The charge-tool oracle in the desktop suite freezes HEAD's first-dot arithmetic.
     const centers = [first];
     for (let index = 0; index < 3; index++) {
@@ -319,9 +342,26 @@ describe("mixed charge and radical placement", () => {
         expect(next).toBeDefined();
         const center = { x: Math.max(9, Math.min(next.x, 783)), y: Math.max(9, Math.min(next.y, 603)) };
         const rotatedHalf = half * (Math.abs(Math.cos(37 * Math.PI / 180)) + Math.abs(Math.sin(37 * Math.PI / 180)));
-        expect(Math.abs(center.x - first.x - half) >= 9 + rotatedHalf + 2 - 1e-8 ||
-          Math.abs(center.y - first.y - half) >= 9 + rotatedHalf + 2 - 1e-8,
-          `${firstKind} first, size ${size}, coordinate ${coordinate}`).toBe(true);
+        const clearOfFirst = (at: { x: number; y: number }) => Math.abs(at.x - first.x - half) >= 9 + rotatedHalf + 2 - 1e-8 ||
+          Math.abs(at.y - first.y - half) >= 9 + rotatedHalf + 2 - 1e-8;
+        const context = `${firstKind} first, size ${size}, coordinate ${coordinate}`;
+        let clearSpotInReach = true;
+        if (firstKind === "radical-dot") {
+          // The charge stays where commit normalization still gives it to the nitrogen, and clears the dot
+          // wherever a spot on the page within that reach does (in the corner none does: it overlaps least).
+          const reach = electronMarkPlacementReachPx(molecule);
+          expect(Math.hypot(center.x - coordinate, center.y - coordinate), context).toBeLessThanOrEqual(reach);
+          clearSpotInReach = false;
+          for (let dx = -reach; dx <= reach && !clearSpotInReach; dx += 0.5) for (let dy = -reach; dy <= reach; dy += 0.5) {
+            const at = { x: coordinate + dx, y: coordinate + dy };
+            if (Math.hypot(dx, dy) > reach || at.x < 9 || at.y < 9 || !clearOfFirst(at)) continue;
+            clearSpotInReach = true;
+            break;
+          }
+          // Away from the corner there always is one.
+          if (coordinate !== 9) expect(clearSpotInReach, context).toBe(true);
+        }
+        if (clearSpotInReach) expect(clearOfFirst(center), context).toBe(true);
         expect(JSON.stringify(objects)).toBe(before);
       }
     }

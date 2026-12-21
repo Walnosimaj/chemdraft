@@ -1,5 +1,5 @@
 import type { createRotationSweep } from "../../interaction/rotationSweep";
-import type { ArrowObject, BracketObject, ChemDraftDocument, DocumentObject, GraphicFreehandPoint } from "@chemdraft/chem-core";
+import type { ArrowObject, BracketObject, ChemDraftDocument, DocumentObject, GraphicFreehandPoint, TextObject } from "@chemdraft/chem-core";
 import type { PageSvgElementFragment } from "@chemdraft/layout-engine";
 import type {
   GraphicStylePaintTarget, NativeBondDisplayStyle, NativeBondOrderTarget, NativeBondOrderValue, NativeChainAnchor, NativeDoubleBondSide,
@@ -386,6 +386,14 @@ export type TextResizeState = {
   pointerId: number;
   objectId: string;
   edge: TextResizeEdge;
+  /**
+   * The Text tool's drag-out of the box its press just placed: the frame spans the press and the pointer (its wrap
+   * width is the dragged width), a press below the drag threshold keeps the default box, and the release joins the
+   * placement's Undo entry instead of recording a resize of its own. `edge` is unused then.
+   */
+  drawn?: true;
+  /** The box as the drag-out last left it (as placed, then each preview): anything else writing it ends the drag-out. */
+  drawnBox?: TextObject;
   startDocument: ChemDraftDocument;
   /** The first move installed its preview; a bare press shows nothing (the preview registry). */
   previewing?: boolean;

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentObject, DocumentPage, ElectronMarkObject } from "@chemdraft/chem-core";
-import { nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "@chemdraft/layout-engine";
+import {
+  nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, nativeLegacyChargeSlotPointForAtom, nativeRadicalPlacementPointForAtom,
+  transformPointForObject
+} from "@chemdraft/layout-engine";
 import { openChemDraftPayload } from "./index";
 import { isStandardAtomRadicalMark, standardRadicalMarkPageIndex } from "./standardRadicalMarks";
 
@@ -77,7 +80,8 @@ function referenceIsStandard(mark: ElectronMarkObject, page: DocumentPage, objec
     && (object.markKind === "radical-dot" || object.markKind === "charge" && object.radical)).length;
   if (!isRecord(imported) && carried !== atom.markRadicals) return false;
   const point = isRecord(imported)
-    ? nativeChargePlacementPointForAtom(molecule, atom.id,
+    // The charge tool's slot as it was then (`nativeChargePlacementPointForAtom` before the own-atom lead).
+    ? nativeLegacyChargeSlotPointForAtom(molecule, atom.id,
       page.objects.filter(object => object.type !== "electron-mark" || object.markKind === "charge"), page.width, page.height)
     : nativeRadicalPlacementPointForAtom(molecule, atom.id,
       page.objects.slice(0, page.objects.indexOf(mark)), page.width, page.height);
@@ -146,5 +150,48 @@ describe("standard radical dots on Save As (#442 follow-up)", () => {
     };
     expect(reads(80, "reference") / reads(40, "reference")).toBeGreaterThan(3.2);
     expect(reads(80, "indexed") / reads(40, "indexed")).toBeLessThan(2.5);
+  });
+});
+
+describe("a legacy radical dot is judged by its own molecule", () => {
+  // A legacy payload (placement metadata without offsets) put the dot in the charge tool's slot. The
+  // charge tool now also leads every atom on the page and keeps off other molecules; recognising the
+  // old dot must not: a separate chlorine dropped on the slot later leaves the dot standard.
+  it("still qualifies when a separate chlorine sits at its slot", () => {
+    const opened = structuredClone(openChemDraftPayload(
+      `<CDXML><page><fragment id="5000"><n id="1000" Element="6" p="200 200" Radical="Doublet"/>` +
+      `<n id="1001" Element="6" p="220 210"/><b id="4000" B="1000" E="1001"/></fragment></page></CDXML>`).document!.pages[0]);
+    const molecule = opened.objects.find(object => object.type === "molecule")!;
+    const dot = opened.objects.find((object): object is ElectronMarkObject => object.type === "electron-mark" && object.markKind === "radical-dot")!;
+    expect(molecule.type === "molecule" && dot.anchor.kind === "atom").toBe(true);
+    if (molecule.type !== "molecule" || dot.anchor.kind !== "atom") return;
+    const placement = dot.compatibility!.unknown.cdxmlRadicalMarkPlacement as Record<string, unknown>;
+    delete placement.offsetX;
+    delete placement.offsetY;
+    // The slot, as the charge tool finds it with the molecule alone on the page (a terminal atom: the
+    // bond-growth spot, which leads its atom by far).
+    const charges = opened.objects.filter(object => object.type !== "electron-mark" || object.markKind === "charge");
+    const slot = nativeChargePlacementPointForAtom(molecule, dot.anchor.atomId!, charges, opened.width, opened.height)!;
+    const size = nativeChargeMarkSizePx;
+    dot.x = Math.max(0, Math.min(slot.x - size / 2, opened.width - size));
+    dot.y = Math.max(0, Math.min(slot.y - size / 2, opened.height - size));
+    const standard = (page: DocumentPage) => {
+      const objectsById = new Map(page.objects.map(object => [object.id, object]));
+      return isStandardAtomRadicalMark(dot, page, objectsById, () => standardRadicalMarkPageIndex(page));
+    };
+    expect(standard(opened), "alone on the page").toBe(true);
+
+    const chlorine: DocumentObject = { id: "chlorine", type: "molecule", x: slot.x, y: slot.y, width: 0, height: 0, rotation: 0, style: {},
+      structureFormat: "smiles", structure: "Cl", atoms: [{ id: "cl", element: "Cl", formalCharge: 0, x: slot.x, y: slot.y }],
+      bonds: [], superatoms: [], rGroups: [] };
+    const crowded: DocumentPage = { ...opened, objects: [...opened.objects, chlorine] };
+    // The charge tool would now place elsewhere: off the chlorine, nearer its own atom than the chlorine's.
+    const now = nativeChargePlacementPointForAtom(molecule, dot.anchor.atomId!,
+      crowded.objects.filter(object => object.type !== "electron-mark" || object.markKind === "charge"), crowded.width, crowded.height)!;
+    expect(Math.hypot(now.x - slot.x, now.y - slot.y)).toBeGreaterThan(1);
+    expect(standard(crowded), "with a separate chlorine at the slot").toBe(true);
+    // Its own molecule still decides: the same dot moved off the slot is not standard.
+    dot.x += 3;
+    expect(standard(crowded)).toBe(false);
   });
 });

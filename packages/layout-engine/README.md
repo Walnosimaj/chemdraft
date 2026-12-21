@@ -117,6 +117,81 @@ Layout must not change chemical identity.
 The caller supplies each molecule and its selected explicit electron marks as one unit;
 `combinedLayoutBounds` includes their annotation offsets without changing molecular geometry.
 
+A charge mark placed beside an atom (the charge tool, `nativeChargePlacementPointForAtom`) or moved
+clear of a new bond (`electronMarksClearingNewNeighbors`) must say which atom it belongs to: its centre
+is nearer its own atom than any other atom on the page (every molecule, not only its own) by
+`electronMarkOwnLeadMarginPx`, a quarter of the atom's
+drawn bond length (`electronMarkOwnLeadBondFraction`, 5.5 px at 22 px bonds). Where the usual spot falls
+short (a ring atom that already has a group, where the bond-growth slot is as near the group as the
+atom), the mark moves in between the atom's bonds until it leads by the margin, its drawn ink
+(`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare atom
+keeps its spot except where the old sign, drawn kept on the page, met its own label: a bare carbon at
+a page edge then moves (one at (300, 4) on a 792 x 612 page moved from (319.05, 9), where its sign
+met the carbon's label, to (316.97, 20.97)). No spot, the charge tool's or clearing's,
+lies farther from its owning atom than `electronMarkPlacementReachPx`: the radius within which commit
+normalization still gives the mark to that atom (`electronMarkAssociationRadiusPx`, 1.15 bond lengths
+and never less than 25.3 px, the larger of the default style's and the molecule's own bond length),
+less a 0.5 px safety margin (`electronMarkAssociationSafetyMarginPx`), 24.8 px at the default style.
+Farther out the mark would float at commit and leave its atom neutral. Where no spot within that reach
+is clear by label ink boxes, the charge tool takes one clear of every label by glyph ink (and of bonds,
+atoms and ring interiors); failing that, the scored spot where it lies within the reach, even on a label
+(a ring atom at a page edge whose open side is off the page: the spots that cleared the label there lay
+28.5 to 34 px out, where the sign floated); failing that (a page corner beside another mark), the best
+spot within the reach by lead, even one that touches the drawing or another mark (the least overlap
+first). Never one beyond it. Clearing never moves a mark past the reach: at a spiro centre, where no spot
+within it keeps an 18 px frame off the new bonds, a charge takes the spot whose ink is clear of the whole
+graph (in a 60° gap between the rings, nearer a neighbour, so anchored explicitly) rather than sit inside
+a ring; a mark with no such place keeps its position. The charge
+tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
+the same point as the object list, bit for bit, except past the index's scoring cap (a November 2026
+bound that predates this rule): where more than 256 scored marks sit in the cells around one candidate,
+the index selects the first 256 of them in page order, scores only those by distance, and counts the
+rest as far, so a nearer mark later in page order can be counted as far and the index's point and the
+list's can differ. Ordinary charge placement scores only charge marks, so only charges count toward
+the cap; radical dots count too only where radical placement scores them. An atom drawn with a label
+keeps the sign's ink 1 px off it, which in a 120° gap can hold the lead short of the margin; the clear
+spot with the largest lead is then taken, never a spot that ties with a neighbour (within 0.5 px). The
+charge tool places its sign before the charge is applied, so it judges labels on the molecule as drawn
+with the charge it applies (the optional `sign` argument: +1 when omitted; a ring carbon with a group then
+draws its "C", a terminal N its NH3, and a radical ion's dot changes the hydrogens), and measures the sign
+at its own size (a circled 2+ reaches 8.31 px, a +1 6.51 px). Every spot, the scored one included, keeps
+the sign's ink 1 px off every label by its glyph ink (each glyph's ink box, its corners rounded to its
+outline), where the sign is drawn (kept on the page). When no spot clear of the drawing leads by the
+margin at the usual radius, a wider search (every 5°, a quarter bond to one and a half bonds, then to
+three where none of those leads, each only within the reach above) takes the clear spot with the largest lead (about 4 to 5 px on a
+benzene or cyclohexane with a group; 5.3 px on Et3NH+). A tie, or a spot nearer a neighbour, is returned
+only when no clear spot round the atom leads, and a spot on a label only when nothing round it is clear.
+A crowded atom's scored spot that leads (by less than the margin) and meets no label stays as scored.
+Clearing also tests each new bond's full
+drawn width, and never moves a mark onto a label or another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
+every smallest ring it closed (a diagonal across a four-membered ring closes two triangles: all four
+atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Tied rings can
+number 2^k (k diamonds in a row), so they are never listed: a mark is inside a new ring when a ray from
+its centre crosses some shortest path's ring an odd number of times, carried as a parity over the graph
+of shortest paths, so every tied ring counts, whatever the atom ids, in time linear in that graph and
+without recursion. Each distinct graph is stored once, keyed by its bonds (never by "|"-joined ids,
+which ids containing "|" could make collide): a ring with many of its bonds added in one edit keeps
+one graph, not one per bond. File import recognises a legacy radical dot at the charge tool's old slot
+(`nativeLegacyChargeSlotPointForAtom`: the scored spot, judged by its own molecule), not the current
+charge-tool spot, so a separate molecule beside the dot does not change its standing. Label ink is
+planned once per molecule, and only when a label is near; grid cells that cannot be counted exactly
+(coordinates near 1e18 px) are read without the grid, never looped over. A radical dot's first placement is
+unchanged; a radical dot or lone pair moved by clearing keeps its frame off the new bonds as before.
+`electronMarksClearingNewStructure` clears several atoms of one edit in one call (each atom's mark ids,
+in order): the new atoms, bonds and rings, the drawn ink and the atom positions are gathered once, and
+the ring perception `atomIdsOnRingsClosedByNewBonds` made is reused, so closing a 160-atom ring with a
+mark on every eighth atom reads each atom a bounded number of times. The reach is checked, and its bound
+searched, with `electronMarkReachRoundingPx` (1e-6 px) to spare, so a bound on the half-pixel grid of a
+turned molecule (25 px read as 25.00000000000003 px) is not refused. With a `mark` (a direct transfer,
+clearing), `nativeChargePlacementPointForAtom` returns the centre read back from the frame clamped onto
+the page (`electronMarkFrameOnPage`), the centre it judged, so a caller storing `point - frame / 2`
+stores that spot; the charge tool and import clamp it themselves. Import drawing a missing charge passes
+`sign.alreadyCounted`: the atom stores the charge, so its label is judged as drawn, never with the charge
+added again. After a relabel, `electronMarksKeptOffRelabelledAtom` turns the relabelled atom's own marks
+that now meet its label, at the same distance, to the nearest spot on the page, within the association
+radius, clear of the drawing and off every other mark; with none, a mark stays. Rotate and Flip carry
+marks rigidly.
+
 Reaction builders may store explicit editable NaOH, MgBr and H2O atom labels.
 The ordinary abbreviation/spelled-label grammar expands them for chemistry; a drawn label is
 one selectable atom, with no invisible atoms or bonds behind it. Only NaOH with explicit

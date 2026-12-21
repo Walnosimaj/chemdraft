@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalVisibleCdxml, openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { createEmptyDocument, moleculeToMolfileV2000, nativeDrawingStyleFromObjectStyle, serializeDocument, type DocumentPage } from "@chemdraft/chem-core";
-import { nativeBondOrderResolution, nativeChargePlacementPointForAtom, nativeRadicalDotNearDistancePx, radicalDotOverlapsAtomText } from "@chemdraft/layout-engine";
+import { nativeBondOrderResolution, nativeRadicalDotNearDistancePx, nativeRadicalPlacementPointForAtom, radicalDotOverlapsAtomText } from "@chemdraft/layout-engine";
 import { nativeSingleHeavyElementLabelValence, RADICAL_MARK_DEFAULT_PLACEMENT_CODE, radicalDotOverlapWarning, verifyRadicalMarks } from "@chemdraft/document-workflow-core";
 import { metalHydrogenLossCases, preservedRadicalExportCases, radicalExportCases, readAtomStates } from "../../../document-workflow-core/test/radicalExportFixtures";
 import { assertCanonicalIdentity, buildSmilesDocument, canonicalSmiles, compareRadicalAtomCounts, currentMoleculeIdentityMolfile, depictSmilesInWorker, renderSmilesToAssets, type BuiltSmilesDocument } from "../document";
@@ -59,8 +59,9 @@ function radicalDots(page: DocumentPage) {
 }
 
 /** The frame of the dot at its default spot beside `atomId`: the open slot a charge would take, with no page edge. */
+/** Where a radical dot is first placed on an atom with no mark (the charge tool's spot before its own-atom lead check). */
 function defaultDotFrame(molecule: BuiltSmilesDocument["molecule"], atomId: string) {
-  const point = nativeChargePlacementPointForAtom(molecule, atomId, [molecule], Infinity, Infinity)!;
+  const point = nativeRadicalPlacementPointForAtom(molecule, atomId, [molecule], Infinity, Infinity)!;
   return { x: point.x - 9, y: point.y - 9 };
 }
 

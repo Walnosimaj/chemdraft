@@ -15,8 +15,11 @@ import { ANALYSIS_WINDOW_OWNER_ID, MOLECULAR_INSPECTOR_WINDOW_ID, PLUGIN_PANEL_W
 const host = vi.hoisted(() => ({ analyze: vi.fn(), open: vi.fn(), publish: vi.fn(), cancel: vi.fn() }));
 vi.mock("./analysisClient", () => ({ analysisClient: () => ({ analyze: host.analyze, cancel: host.cancel }) }));
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
+// With the desktop runtime on, MainWindow reconciles its native toolset windows at startup. Unmocked, the
+// window list has no Tauri to call and rejects; after its retries (~0.4 s) the reconcile posts "Native toolset
+// windows unavailable" over the status line.
 vi.mock("./window-manager", async original => ({ ...await original<typeof import("./window-manager")>(), isDesktopRuntime: () => true,
-  openToolsetWindow: vi.fn(async () => ({ open: true })) }));
+  listToolsetWindowStates: async () => [], openToolsetWindow: vi.fn(async () => ({ open: true })) }));
 vi.mock("./plugins/panelBridge", async original => ({ ...await original<typeof import("./plugins/panelBridge")>(),
   openPluginPanelWindow: host.open, broadcastAnalysisWindowSnapshot: host.publish }));
 

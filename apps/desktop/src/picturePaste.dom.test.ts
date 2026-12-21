@@ -18,6 +18,12 @@ import { pictureSvg } from "./testSupport/imageFixture";
 import { PageEnlargementConsent } from "./pageEnlargement";
 import { damagedDropFixture } from "./imageDrop/pngTestImages";
 
+// When a test spies the desktop runtime on, MainWindow reconciles its native toolset windows at startup. Unmocked, the
+// window list has no Tauri to call and rejects; after its retries (~0.4 s) the reconcile posts "Native toolset
+// windows unavailable" over the status line.
+vi.mock("./window-manager", async original => ({ ...await original<typeof import("./window-manager")>(),
+  listToolsetWindowStates: async () => [] }));
+
 const picturePngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAJAAAABICAYAAAAZK3z6AAAA80lEQVR4nO3OsQkAMBDEsNt/6c8OaYzBhXptu0v+4YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YG44YGYPTnRs7EzXJbBAAAAAElFTkSuQmCC";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
