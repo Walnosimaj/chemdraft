@@ -5,15 +5,20 @@
 // (`nativeChargePlacementPointForAtom`) and for a mark moved clear of a new bond
 // (`electronMarksClearingNewNeighbors`). Placement on a bare atom is unchanged.
 //
+// The charge tool places its sign on the molecule as it is before the charge: the sign then makes a ring
+// carbon draw its "C". The sign's ink keeps clear of that label too, and of every other label. Where no
+// spot both clears it and leads by the margin, the clear spot with the largest lead is taken, never a tie.
+//
 // The oracle for drawn bonds is the page render plan (`planPageSvgRender`), read independently of the
-// placement code; labels are read from their ink boxes (`atomLabelInkBoxes`).
+// placement code; labels are read from their glyph ink boxes (`atomLabelInkBoxes`).
 import { describe, expect, it } from "vitest";
 import { createEmptyDocument, type DocumentObject, type ElectronMarkObject, type MoleculeAtom, type MoleculeBond,
   type MoleculeObject } from "@chemdraft/chem-core";
 import {
   atomIdsOnRingsClosedByNewBonds, atomLabelInkBoxes, distanceToSegment, electronMarkInkRadius, electronMarkOwnLeadBondFraction,
   electronMarkOwnLeadMarginPx, electronMarksClearingNewNeighbors, ElectronMarkPlacementIndex, nativeChargePlacementPointForAtom,
-  nativeRadicalPlacementPointForAtom, planMoleculeAtomLabels, planPageSvgRender, type LayoutBounds, type LayoutPoint, type PageSvgFragment
+  nativeLegacyChargeSlotPointForAtom, nativeRadicalPlacementPointForAtom, planMoleculeAtomLabels, planPageSvgRender,
+  pointInsideRingsClosedByNewBonds, ringsClosedByNewBondsStorage, type LayoutBounds, type LayoutPoint, type PageSvgFragment
 } from "./index";
 
 const bondLength = 22;
@@ -146,6 +151,43 @@ function expectInkClear(mark: ElectronMarkObject, objects: readonly DocumentObje
   for (const box of labelBoxes(molecules)) expect(boxDistance(centre, box), `${context}: mark ink meets a label`).toBeGreaterThan(reach);
 }
 
+/** Leads within this many px count as a tie: the placement never settles on one. */
+const tieTolerance = 0.5;
+
+/** `target` as drawn once the charge tool's sign is on `atomId`: the mark carries the atom's +1 (a ring carbon then draws "C"). */
+function chargedAt(target: MoleculeObject, atomId: string): MoleculeObject {
+  return { ...target, atoms: target.atoms.map(atom => atom.id === atomId ? { ...atom, formalCharge: 1, markCharge: 1 } : atom) };
+}
+
+/**
+ * Whether any spot of the placement's documented search (the bisectors of the gaps between the atom's
+ * bonds and every 15° from straight up; 0.5 px steps from the placement radius, 24 px, in to a quarter
+ * bond) leads `atomId` by the margin among every atom of `page`, with a sign's ink a pixel clear of
+ * every drawn bond, label and atom of `page` and outside the ring `ringIds`.
+ */
+function marginSpotExists(page: readonly MoleculeObject[], ownerId: string, atomId: string, ringIds: readonly string[]): boolean {
+  const owner = page.find(candidate => candidate.id === ownerId)!;
+  const origin = owner.atoms.find(atom => atom.id === atomId)!;
+  const reach = electronMarkInkRadius(chargeMark("probe", origin, { objectId: ownerId, atomId }));
+  const parts = drawnBonds(page), boxes = labelBoxes(page);
+  const ring = ringIds.map(id => owner.atoms.find(atom => atom.id === id)!);
+  const neighbours = owner.bonds.flatMap(bond => bond.fromAtomId === atomId ? [bond.toAtomId] : bond.toAtomId === atomId ? [bond.fromAtomId] : [])
+    .map(id => owner.atoms.find(atom => atom.id === id)!).map(atom => Math.atan2(atom.y - origin.y, atom.x - origin.x)).sort((a, b) => a - b);
+  const bisectors = neighbours.map((angle, index) => {
+    const next = index === neighbours.length - 1 ? neighbours[0]! + 2 * Math.PI : neighbours[index + 1]!;
+    return (angle + next) / 2;
+  });
+  const directions = [...bisectors, ...Array.from({ length: 24 }, (_, index) => -Math.PI / 2 + index * Math.PI / 12)];
+  for (const angle of directions) for (let index = 48; index >= 11; index--) {
+    const centre = { x: origin.x + Math.cos(angle) * index * 0.5, y: origin.y + Math.sin(angle) * index * 0.5 };
+    if (lead(page, ownerId, atomId, centre).lead < margin || inside(centre, ring)) continue;
+    if (parts.some(part => inkDistance(centre, part) < reach + 1) || boxes.some(box => boxDistance(centre, box) < reach + 1)) continue;
+    if (page.some(candidate => candidate.atoms.some(atom => distance(centre, atom) < reach))) continue;
+    return true;
+  }
+  return false;
+}
+
 /** The frame of `mark` crosses the path between two atoms (the contract the clearing always kept, a pixel to spare). */
 function frameMeetsPath(mark: ElectronMarkObject, a: LayoutPoint, b: LayoutPoint): boolean {
   const box = { left: mark.x - 1, right: mark.x + mark.width + 1, top: mark.y - 1, bottom: mark.y + mark.height + 1 };
@@ -168,16 +210,22 @@ function clear(before: MoleculeObject, after: MoleculeObject, atomId: string, ma
 
 describe("charge tool on a ring atom that already has a group", () => {
   for (const kind of rings) for (const group of groups) {
-    it(`${kind.name} with ${group.name}: every position leads its own atom by the margin, clear of bonds and labels`, () => {
+    it(`${kind.name} with ${group.name}: every position leads its own atom (by the margin where a clear spot does), clear of bonds and labels`, () => {
+      const ringIds = Array.from({ length: kind.size }, (_, index) => `r${index}`);
       for (let index = 0; index < kind.size; index++) {
         const target = withGroup(ring(kind), kind, index, group);
         const atomId = `r${index}`;
+        const context = `${kind.name} ${group.name} r${index}`;
         expect(electronMarkOwnLeadMarginPx(target, atomId)).toBeCloseTo(margin, 9);
         const point = nativeChargePlacementPointForAtom(target, atomId, [target], page.width, page.height)!;
+        // Drawn with the sign on it: the charged ring carbon draws its "C".
+        const drawn = chargedAt(target, atomId);
+        expect(planMoleculeAtomLabels(drawn).some(plan => plan.atom.id === atomId)).toBe(true);
         const { own, other } = lead([target], target.id, atomId, point);
-        expect(other - own, `${kind.name} ${group.name} r${index}: ${own.toFixed(1)} / ${other.toFixed(1)}`).toBeGreaterThanOrEqual(margin);
+        expect(other - own, `${context}: ${own.toFixed(1)} / ${other.toFixed(1)}`)
+          .toBeGreaterThanOrEqual(marginSpotExists([drawn], target.id, atomId, ringIds) ? margin : tieTolerance + 1e-9);
         const mark = chargeMark("charge", point, { objectId: target.id, atomId });
-        expectInkClear(mark, [target], `${kind.name} ${group.name} r${index}`);
+        expectInkClear(mark, [drawn], context);
         // The page index gives the same point, bit for bit.
         expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of([target]), page.width, page.height)).toEqual(point);
       }
@@ -204,6 +252,32 @@ describe("charge tool on a ring atom that already has a group", () => {
         .toEqual(nativeRadicalPlacementPointForAtom(target, "a", [target], page.width, page.height));
     }
   });
+});
+
+describe("the charge tool keeps clear of the label its own sign brings", () => {
+  // Benzene, OMe typed on ring atom k, then the charge tool on that carbon: the sign makes it draw "C". The
+  // sign was placed 13.5 px out, leading by the margin, with its ink on that "C" (k = 0, 1, 3, 5).
+  const kind = rings[0]!, group = groups[0]!;
+  for (let index = 0; index < kind.size; index++) {
+    it(`benzene with OMe on r${index}: the circled sign's ink meets no label, and it leads its own atom clearly`, () => {
+      const target = withGroup(ring(kind), kind, index, group);
+      const atomId = `r${index}`;
+      const point = nativeChargePlacementPointForAtom(target, atomId, [target], page.width, page.height)!;
+      const drawn = chargedAt(target, atomId);
+      expect(planMoleculeAtomLabels(drawn).find(plan => plan.atom.id === atomId)?.label).toBe("C");
+      const mark = { ...chargeMark("charge", point, { objectId: target.id, atomId }), chargeStyle: "circled" as const };
+      const reach = electronMarkInkRadius(mark);
+      // Glyph ink of every label as drawn (the "C" and the OMe), each by more than the sign's reach.
+      for (const box of labelBoxes([drawn])) expect(boxDistance(point, box), `r${index}: ink meets a label`).toBeGreaterThan(reach);
+      expectInkClear(mark, [drawn], `r${index}`);
+      expect(lead([target], target.id, atomId, point).lead).toBeGreaterThan(tieTolerance);
+      // The page index gives the same point, bit for bit.
+      expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of([target]), page.width, page.height)).toStrictEqual(point);
+      // A radical dot's first spot is the scored slot, unchanged.
+      expect(nativeRadicalPlacementPointForAtom(target, atomId, [target], page.width, page.height))
+        .toStrictEqual(nativeLegacyChargeSlotPointForAtom(target, atomId, [target], page.width, page.height));
+    });
+  }
 });
 
 describe("a charge placed first, then a group added at its atom", () => {
@@ -392,8 +466,12 @@ describe("the charge tool measures its lead against every molecule on the page",
       const context = `methylcyclohexane r${index}`;
       expect(point, context).toBeDefined();
       const { own, other } = lead([target, chlorine], target.id, atomId, point);
-      expect(other - own, `${context}: ${own.toFixed(1)} / ${other.toFixed(1)}`).toBeGreaterThanOrEqual(margin);
-      expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId }), objects, context);
+      // Drawn with the sign on it, the ring carbon draws its "C": by the margin where a spot clear of it does.
+      const drawn = chargedAt(target, atomId);
+      const ringIds = Array.from({ length: kind.size }, (_, ring) => `r${ring}`);
+      expect(other - own, `${context}: ${own.toFixed(1)} / ${other.toFixed(1)}`)
+        .toBeGreaterThanOrEqual(marginSpotExists([drawn, chlorine], target.id, atomId, ringIds) ? margin : tieTolerance + 1e-9);
+      expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId }), [drawn, chlorine], context);
       // The page index gives the same point, bit for bit, in either page order.
       expect(nativeChargePlacementPointForAtom(target, atomId, ElectronMarkPlacementIndex.of(objects), page.width, page.height)).toStrictEqual(point);
       const reversed: DocumentObject[] = [chlorine, target];
@@ -409,9 +487,10 @@ describe("the charge tool measures its lead against every molecule on the page",
     const kind = rings[1]!;
     const target = ring(kind);
     const alone = nativeChargePlacementPointForAtom(target, "r0", [target], page.width, page.height)!;
-    // A long label whose atom, 40 px to the left, is far from the spot (it leads by 18 px) but whose ink,
-    // running right, covers it.
-    const label = molecule([{ id: "far", element: "CH2CH2CH2OH", formalCharge: 0, x: alone.x - 40, y: alone.y }], [], "other");
+    // A long label whose atom, 40 px to the left and 8 px up, is far from the spot (it leads by 18 px) but
+    // whose ink, running right, covers it. (Level with the spot, it would leave no room between it and the
+    // "CH" the charged carbon draws.)
+    const label = molecule([{ id: "far", element: "CH2CH2CH2OH", formalCharge: 0, x: alone.x - 40, y: alone.y - 8 }], [], "other");
     expect(lead([target, label], target.id, "r0", alone).lead).toBeGreaterThanOrEqual(margin);
     const objects: DocumentObject[] = [target, label];
     const boxes = labelBoxes([label]);
@@ -420,7 +499,8 @@ describe("the charge tool measures its lead against every molecule on the page",
     const point = nativeChargePlacementPointForAtom(target, "r0", objects, page.width, page.height)!;
     expect(covered, "the long label covers the scored spot").toBe(true);
     expect(point).not.toEqual(alone);
-    expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId: "r0" }), objects, "beside a long label");
+    expect(lead([target, label], target.id, "r0", point).lead).toBeGreaterThan(tieTolerance);
+    expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId: "r0" }), [chargedAt(target, "r0"), label], "beside a long label");
     expect(nativeChargePlacementPointForAtom(target, "r0", ElectronMarkPlacementIndex.of(objects), page.width, page.height)).toStrictEqual(point);
   });
 });
@@ -517,22 +597,132 @@ describe("rings closed by a new bond: every tied smallest ring, whatever the ato
     });
   }
 
-  it("closes a 16,000-atom chain into one ring without recursion, quickly", () => {
-    const length = 16000, radius = length * 22 / (2 * Math.PI), offset = radius + 200;
+  /**
+   * Closes a chain of `length` atoms round a circle into one ring with a new bond, and checks the ring is
+   * judged whole: every atom is on it, and a mark of the atom farthest from the new bond, well outside the
+   * ring, stays (its parity carried round every bond). Returns how many times the atoms and bonds of the
+   * edited molecule were read.
+   */
+  function closeChain(length: number): number {
+    const radius = length * 22 / (2 * Math.PI), offset = radius + 200;
     const atoms: MoleculeAtom[] = Array.from({ length }, (_, index) => ({ id: `c${index}`, element: "C", formalCharge: 0,
       x: offset + Math.cos(2 * Math.PI * index / length) * radius, y: offset + Math.sin(2 * Math.PI * index / length) * radius }));
     const bonds: MoleculeBond[] = atoms.slice(1).map((atom, index) => ({ id: `b${index}`, fromAtomId: atoms[index]!.id, toAtomId: atom.id, order: "single" }));
     const before = molecule(atoms, bonds);
-    const after = molecule(atoms, [...bonds, { id: "close", fromAtomId: atoms[length - 1]!.id, toAtomId: atoms[0]!.id, order: "single" }]);
-    const started = performance.now();
-    // The ring's atoms were found by a walk one stack frame per atom, which overflowed here.
+    let reads = 0;
+    const counted = <T extends object>(items: T[]) => new Proxy(items, { get(target, property, receiver) {
+      if (typeof property === "string" && /^\d+$/.test(property)) reads += 1;
+      return Reflect.get(target, property, receiver);
+    } });
+    const closed = molecule(atoms, [...bonds, { id: "close", fromAtomId: atoms[length - 1]!.id, toAtomId: atoms[0]!.id, order: "single" }]);
+    const after = { ...closed, atoms: counted([...closed.atoms]), bonds: counted([...closed.bonds]) };
+    // The ring's atoms were found by a walk one stack frame per atom, which overflowed at 16,000.
     expect(atomIdsOnRingsClosedByNewBonds(before, after)).toHaveLength(length);
-    // A mark of the atom farthest from the new bond, well outside the ring: judged against the whole new
-    // ring (its parity carried round all 16,000 bonds), it stays.
     const far = atoms[length / 2]!, bigPage = 2 * offset;
     const outside = chargeMark("outside", { x: far.x - 120, y: far.y }, { objectId: before.id, atomId: far.id });
     expect(electronMarksClearingNewNeighbors(before, after, far.id, [after, outside], bigPage, bigPage, new Set([outside.id]))).toEqual([]);
-    expect(performance.now() - started).toBeLessThan(2000);
+    return reads;
+  }
+
+  it("closes a 16,000-atom chain into one ring without recursion, in work proportional to the chain", () => {
+    const small = closeChain(8000), large = closeChain(16000);
+    expect(small).toBeGreaterThan(8000);
+    // Twice the chain, about twice the reads (a quadratic pass would read four times as many).
+    expect(large).toBeLessThan(small * 2 * 1.25);
+  });
+});
+
+describe("each distinct ring's shortest-path graph is stored once", () => {
+  /** A ring of `length` atoms whose odd bonds are added in one edit. */
+  function halfClosedRing(length: number) {
+    const radius = length * 22 / (2 * Math.PI), offset = radius + 200;
+    const atoms: MoleculeAtom[] = Array.from({ length }, (_, index) => ({ id: `c${index}`, element: "C", formalCharge: 0,
+      x: offset + Math.cos(2 * Math.PI * index / length) * radius, y: offset + Math.sin(2 * Math.PI * index / length) * radius }));
+    const bonds: MoleculeBond[] = atoms.map((atom, index) => ({ id: `b${index}`, fromAtomId: atom.id,
+      toAtomId: atoms[(index + 1) % length]!.id, order: "single" }));
+    return { before: molecule(atoms, bonds.filter((_, index) => index % 2 === 0)), after: molecule(atoms, bonds), offset };
+  }
+
+  it("a 1,024-atom ring with 512 bonds added keeps one graph of its 1,024 bonds, and twice the ring twice that", () => {
+    const small = halfClosedRing(1024), large = halfClosedRing(2048);
+    // One graph per added bond kept 512 × 1,023 edge entries here, four times as many at twice the ring.
+    expect(ringsClosedByNewBondsStorage(small.before, small.after)).toEqual({ graphs: 1, closings: 1, edges: 1024 });
+    expect(ringsClosedByNewBondsStorage(large.before, large.after)).toEqual({ graphs: 1, closings: 1, edges: 2048 });
+    expect(atomIdsOnRingsClosedByNewBonds(small.before, small.after)).toHaveLength(1024);
+    // Still judged as the ring: its centre is inside, a point beyond it is not.
+    expect(pointInsideRingsClosedByNewBonds(small.before, small.after, { x: small.offset, y: small.offset })).toBe(true);
+    expect(pointInsideRingsClosedByNewBonds(small.before, small.after, { x: 10, y: 10 })).toBe(false);
+  });
+
+  it("ring keys hold any atom id: ids with '|' in them do not make two rings one", () => {
+    // New bonds a|b–c and a–b|c each close a triangle with d. Joined with "|", both pairs read "a|b|c" (and
+    // both triangles "a|b|c|d"), and the second triangle was never judged.
+    const at = (id: string, x: number, y: number): MoleculeAtom => ({ id, element: "C", formalCharge: 0, x, y });
+    const atoms = [at("a|b", 200, 200), at("c", 260, 200), at("a", 340, 200), at("b|c", 400, 200), at("d", 300, 300)];
+    const bond = (id: string, from: string, to: string): MoleculeBond => ({ id, fromAtomId: from, toAtomId: to, order: "single" });
+    const open = [bond("o1", "c", "d"), bond("o2", "d", "a|b"), bond("o3", "b|c", "d"), bond("o4", "d", "a")];
+    const before = molecule(atoms, open);
+    const after = molecule(atoms, [...open, bond("n1", "a|b", "c"), bond("n2", "a", "b|c")]);
+    expect(ringsClosedByNewBondsStorage(before, after)).toEqual({ graphs: 2, closings: 2, edges: 6 });
+    expect(atomIdsOnRingsClosedByNewBonds(before, after)).toEqual(["a|b", "c", "a", "b|c", "d"]);
+    expect(pointInsideRingsClosedByNewBonds(before, after, { x: 253, y: 233 })).toBe(true);
+    expect(pointInsideRingsClosedByNewBonds(before, after, { x: 347, y: 233 })).toBe(true);
+    expect(pointInsideRingsClosedByNewBonds(before, after, { x: 300, y: 210 })).toBe(false);
+  });
+
+  it("judges every smallest ring of every added bond, where bonds share one graph but close different rings of it", () => {
+    // Seeded small graphs at random coordinates, checked against every shortest ring through each added
+    // bond listed outright. Two added bonds can share one graph and close different rings of it.
+    let seed = 12345;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    let shared = 0;
+    for (let trial = 0; trial < 400; trial++) {
+      const count = 4 + Math.floor(random() * 5);
+      const atoms: MoleculeAtom[] = Array.from({ length: count }, (_, index) => ({ id: `v${index}`, element: "C", formalCharge: 0,
+        x: 100 + random() * 300, y: 100 + random() * 300 }));
+      const pairs: [number, number][] = [];
+      for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) pairs.push([i, j]);
+      pairs.sort(() => random() - 0.5);
+      const chosen = pairs.slice(0, Math.min(pairs.length, count + Math.floor(random() * 6)));
+      const bonds: MoleculeBond[] = chosen.map(([i, j], index) => ({ id: `e${index}`, fromAtomId: `v${i}`, toAtomId: `v${j}`, order: "single" }));
+      const added = new Set(bonds.filter(() => random() < 0.5).map(bond => bond.id));
+      const before = molecule(atoms, bonds.filter(bond => !added.has(bond.id)));
+      const after = molecule(atoms, bonds);
+      const storage = ringsClosedByNewBondsStorage(before, after);
+      if (storage.closings > storage.graphs) shared += 1;
+      // Every shortest ring through each added bond, as polygons.
+      const point = (id: string) => atoms.find(atom => atom.id === id)!;
+      const neighbours = (id: string, excluded: string) => bonds.filter(bond => bond.id !== excluded && (bond.fromAtomId === id || bond.toAtomId === id))
+        .map(bond => bond.fromAtomId === id ? bond.toAtomId : bond.fromAtomId);
+      const distancesFrom = (start: string, excluded: string) => {
+        const distances = new Map([[start, 0]]), queue = [start];
+        for (let index = 0; index < queue.length; index++) for (const next of neighbours(queue[index]!, excluded)) {
+          if (!distances.has(next)) { distances.set(next, distances.get(queue[index]!)! + 1); queue.push(next); }
+        }
+        return distances;
+      };
+      const polygons: LayoutPoint[][] = [];
+      for (const bond of bonds.filter(candidate => added.has(candidate.id))) {
+        const fromStart = distancesFrom(bond.fromAtomId, bond.id), fromEnd = distancesFrom(bond.toAtomId, bond.id);
+        const length = fromStart.get(bond.toAtomId);
+        if (length === undefined || length < 2) continue;
+        const walk = (path: string[]) => {
+          const last = path[path.length - 1]!;
+          if (last === bond.toAtomId) { polygons.push(path.map(point)); return; }
+          for (const next of neighbours(last, bond.id)) {
+            if (fromStart.get(next) === path.length && fromStart.get(next)! + (fromEnd.get(next) ?? Infinity) === length) walk([...path, next]);
+          }
+        };
+        walk([bond.fromAtomId]);
+      }
+      for (let probe = 0; probe < 12; probe++) {
+        const at = { x: 100 + random() * 300, y: 100 + random() * 300 };
+        expect(pointInsideRingsClosedByNewBonds(before, after, at), `trial ${trial} probe ${probe}`)
+          .toBe(polygons.some(polygon => inside(at, polygon)));
+      }
+    }
+    // The shared graphs were met, and judged bond by bond.
+    expect(shared).toBeGreaterThan(0);
   });
 });
 

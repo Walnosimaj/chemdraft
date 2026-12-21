@@ -128,18 +128,27 @@ atom), the mark moves in between the atom's bonds until it leads by the margin, 
 terminal atom keeps its spot, and a crowded atom where no spot leads keeps the one it had. The charge
 tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
 the same point as the object list, bit for bit, except past the index's scoring cap (a November 2026
-bound that predates this rule): where more than 256 charge or radical marks sit in the cells around one
-candidate, the index scores only the first 256 by distance and counts the rest as far, so its point and
-the list's can differ. An atom drawn with a label keeps the sign's ink 1 px off
-it, which in a 120° gap can hold the lead short of the margin; clearing then takes the clear spot with
-the largest lead. Clearing also tests each new bond's full drawn width, and never moves a mark onto a label or
-another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
+bound that predates this rule): where more than 256 scored marks sit in the cells around one candidate,
+the index selects the first 256 of them in page order, scores only those by distance, and counts the
+rest as far, so a nearer mark later in page order can be counted as far and the index's point and the
+list's can differ. Ordinary charge placement scores only charge marks, so only charges count toward
+the cap; radical dots count too only where radical placement scores them. An atom drawn with a label
+keeps the sign's ink 1 px off it, which in a 120° gap can hold the lead short of the margin; the clear
+spot with the largest lead is then taken, never a spot that ties with a neighbour (within 0.5 px). The
+charge tool places its sign before the charge is applied, so it judges labels on the molecule as drawn
+with the charge (a ring carbon with a group then draws its "C"): when the only spots that lead by the
+margin touch that label, it takes the clear spot with the largest lead (about 4 to 5 px on a benzene
+or cyclohexane with a group). A spot that already leads by the margin, and a crowded atom's spot where
+no spot would lead even without that label, stay as scored. Clearing also tests each new bond's full
+drawn width, and never moves a mark onto a label or another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
 every smallest ring it closed (a diagonal across a four-membered ring closes two triangles: all four
 atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Tied rings can
 number 2^k (k diamonds in a row), so they are never listed: a mark is inside a new ring when a ray from
 its centre crosses some shortest path's ring an odd number of times, carried as a parity over the graph
 of shortest paths, so every tied ring counts, whatever the atom ids, in time linear in that graph and
-without recursion. File import recognises a legacy radical dot at the charge tool's old slot
+without recursion. Each distinct graph is stored once, keyed by its bonds (never by "|"-joined ids,
+which ids containing "|" could make collide): a ring with many of its bonds added in one edit keeps
+one graph, not one per bond. File import recognises a legacy radical dot at the charge tool's old slot
 (`nativeLegacyChargeSlotPointForAtom`: the scored spot, judged by its own molecule), not the current
 charge-tool spot, so a separate molecule beside the dot does not change its standing. Label ink is
 planned once per molecule, and only when a label is near; grid cells that cannot be counted exactly
