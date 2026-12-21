@@ -421,24 +421,58 @@ as `recognition.<code>` (`ez_dropped_at_abbreviation` as `recognition.stereo_dro
 as `abbreviation_expanded` and `abbreviation_layout_crowded`, as `recognition.<code>`), right after the
 size-agreement warning.
 
-**Stereo lost anywhere** is also caught by the app itself, whatever the reason, so the engine's two
-dropped-mark codes are not the only signal (`recognitionStereoLossWarnings` in
-`apps/desktop/src/plugins/pluginStructureRecognition.ts`). After building the structure to insert, the
-host reads its defined stereo with the app's RDKit (the molfile export and analysis read,
-`chemicalIdentityMolfile`) and compares it with what the recognizer reported, read four ways: the
-returned SMILES (counts), the returned molfile atom by atom (the structure is built from it in the same
-order), the molfile's 2D geometry with its "either" double-bond marks set aside (MolScribe has no
-"either" bond, so one on a double bond the image draws E or Z is a lost E/Z), and MolScribe's raw
-wedge and hash bonds (wedges sharing no atom need one stereocentre each; counted as lost only while
-the structure to insert has that many possible stereocentres left unspecified, so a wedge at an atom
-that cannot be a stereocentre says nothing). Any loss adds `recognition.stereo_dropped.ez` or
-`recognition.stereo_dropped.atom` (naming the atoms when they map one to one), unless the engine
-already sent that code. This covers an E/Z lost away from any abbreviation and a stereocentre
-carrying two abbreviations, which the sidecar cannot see. If RDKit cannot read a side, one
-`recognition.stereo_unchecked` warning says so. The check only reads: it never adds or removes stereo,
-never withholds the result, and the review stays mandatory. Validation and the check share one RDKit
-load per recognition. Tests: `pluginStructureRecognition.stereoLoss.test.ts` (mocked recognitions,
-real RDKit).
+**Stereo lost, changed or gained** between the reading and the structure to insert is also checked by
+the app itself, so the engine's two dropped-mark codes are not the only signal
+(`recognitionStereoLossWarnings` in `apps/desktop/src/plugins/pluginStructureRecognition.ts`). After
+building the structure to insert, the host reads it with the app's RDKit (the molfile export and
+analysis read, `chemicalIdentityMolfile`) and compares configurations, never counts, with what the
+recognizer reported:
+
+- **The returned molfile, atom by atom and double bond by double bond.** The structure is built from
+  the molfile in the same atom order, so each tetrahedral centre's CIP label (R, S, r, s) and each
+  double bond's E/Z is compared at the same atom or bond. A configuration missing from the structure
+  to insert is lost, a different one (R for S, E for Z) is changed, a new one is gained; each is
+  named by atom number.
+- **The E/Z the molfile's 2D geometry shows** once its "either" marks are set aside (MolScribe has no
+  "either" bond, so one on a double bond the image draws E or Z is a lost E/Z), but only on double
+  bonds between two atoms MolScribe drew. The returned molfile lists MolScribe's atoms in order,
+  without each abbreviation the expansion replaced, then the atoms the expansions added (see
+  [The expanded molfile](#the-expanded-molfile)); the host lines MolScribe's raw atoms up with the
+  molfile's elements to find which atoms are drawn, so a double bond inside an expanded label (a
+  condensed `CH=CHCH3`, whose geometry the expansion chose) is never read as image evidence.
+- **Each wedge or hash MolScribe read**, at its own atoms: when neither atom has a configuration in
+  the structure to insert and one of them could be a stereocentre (RDKit's possible-stereocentre
+  perception; the narrow end is tried first), that atom's stereo was lost and is named. A wedge at
+  atoms that cannot be stereocentres says nothing, however many unspecified centres the molecule
+  has elsewhere. Two centres whose wedges end on the same atom (both ring carbons of an epoxide
+  wedged to the oxygen) are judged separately. This is how a stereocentre carrying two
+  abbreviations, whose stereo the model's own conversion drops before any SMILES is written, is
+  caught.
+- **The returned SMILES, as a whole.** Its atom order is not the molfile's, so it is compared as
+  RDKit canonical isomeric SMILES (dummy atoms written as a plain `*`), split into tetrahedral and E/Z
+  stereo. A difference no atom or bond above accounts for (a Z in the SMILES drawn E, a centre on
+  another carbon) is said as a whole: how many stereocentres or E/Z double bonds each side defines,
+  and that they differ.
+
+Findings go under `recognition.stereo_dropped.ez` or `recognition.stereo_dropped.atom`. The review
+keeps one warning per code, so warnings sharing a code (the engine's and the host's, for example) are
+merged into one whose message keeps each of theirs, and every lost item stays named.
+`recognition.stereo_unchecked` says when the check could not run (RDKit could not read a side), when
+the molfile's atoms do not line up with the structure to insert, or when the SMILES and the structure
+to insert differ in more than stereo (so the SMILES's stereo cannot be compared). The check runs for
+every recognition, also when a caller injects its own validator (the app's RDKit then reads the
+stereo). It only reads: it never adds or removes stereo, never withholds the result, and the review
+stays mandatory. Validation and the check share one RDKit load per recognition.
+
+Known limits. When MolScribe's raw atoms are missing or do not line up with the molfile, every
+molfile atom is treated as drawn (an expanded label's E/Z can then be reported falsely, never missed)
+and wedges are counted rather than placed: distinct narrow ends beyond the defined centres, up to the
+number of possible stereocentres left unspecified, reported without atom names. A wedge whose
+stereocentre RDKit does not perceive as possible (for example a ring cis/trans centre that is only
+stereogenic together with another) is not reported. Whole-SMILES differences are not named by atom,
+and one that a named atom or bond already explains is not repeated unless the SMILES and molfile also
+disagree in that kind. Enhanced stereo (stereo groups) is not compared. Tests:
+`pluginStructureRecognition.stereoLoss.test.ts` (mocked recognitions, real RDKit).
 
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
@@ -623,7 +657,7 @@ sidecar) with these changes, and is otherwise unchanged:
    are no longer its neighbours) fall back the same way, and are recorded too. An E/Z label left
    without stereo atoms on a double bond that is not next to an abbreviation was lost before
    expansion (upstream's `_verify_chirality`) and is neither logged nor recorded here; the app's
-   stereo check names it instead (see "Stereo lost anywhere" under the result warnings). No stereo
+   stereo check names it instead (see "Stereo lost, changed or gained" under the result warnings). No stereo
    is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 

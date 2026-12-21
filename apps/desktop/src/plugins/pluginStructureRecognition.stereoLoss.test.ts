@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createPhase4Document } from "../documentWorkflow";
 import { registerRdkitWasmLoader } from "../rdkitWasmLoader";
-import { preparePluginStructureRecognition } from "./pluginStructureRecognition";
+import { molfileWithoutEitherDoubleBonds, preparePluginStructureRecognition } from "./pluginStructureRecognition";
 import type { StructureRecognitionOutcome } from "./structureRecognitionEngine";
 
 /*
@@ -134,11 +134,14 @@ async function prepare(outcome: Recognized) {
   return prepared.result;
 }
 
-/** The same proposal built without the stereo check (an injected validator brings no inspector). */
+/** The same proposal built with a stereo reader that cannot read anything, so the check finds nothing. */
 async function prepareUnchecked(outcome: Recognized) {
-  const prepared = await preparePluginStructureRecognition(outcome, image, createPhase4Document(), async () => ({
-    valid: true, errors: [], warnings: []
-  }));
+  const prepared = await preparePluginStructureRecognition(
+    outcome, image, createPhase4Document(), async () => ({ valid: true, errors: [], warnings: [] }),
+    async () => {
+      throw new Error("no stereo reader");
+    }
+  );
   if (prepared.status !== "recognized") throw new Error(`expected a recognized result, got ${JSON.stringify(prepared)}`);
   return prepared.result;
 }
@@ -225,7 +228,7 @@ describe("stereo the reading had and the structure to insert lost is named in th
     const result = await prepare(outcome);
 
     const warning = result.warnings.find((entry) => entry.code === "recognition.stereo_dropped.atom");
-    expect(warning?.message).toBe("A stereo mark (wedge, hash or chirality) could not be kept; check the stereochemistry.");
+    expect(warning?.message).toBe("A stereo mark (wedge, hash or chirality) at atom 2 (C) could not be kept; check the stereochemistry.");
     expect(result.proposedPatch?.warnings).toContainEqual(warning);
     expect(codes(result.warnings)).toEqual(["recognition.abbreviation_expanded", "recognition.stereo_dropped.atom"]);
     expect(result.proposedPatch?.requiresUserApproval).toBe(true);
@@ -277,16 +280,18 @@ describe("stereo the reading had and the structure to insert lost is named in th
     );
   }, 60_000);
 
-  it("keeps the engine's own dropped-E/Z warning instead of repeating the code", async () => {
+  it("merges the engine's own dropped-E/Z warning with the host's under one code, both kept", async () => {
     const engineMessage =
       "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; check the double-bond geometry.";
     const result = await prepare(recognized("CC=CCO", crotylAlcoholEzLost, {
       warnings: [{ code: "ez_dropped_at_abbreviation", message: engineMessage }]
     }));
 
-    expect(result.warnings.filter((warning) => warning.code === "recognition.stereo_dropped.ez")).toEqual([
-      { code: "recognition.stereo_dropped.ez", message: engineMessage }
-    ]);
+    expect(result.warnings.filter((warning) => warning.code === "recognition.stereo_dropped.ez")).toEqual([{
+      code: "recognition.stereo_dropped.ez",
+      message: `${engineMessage} An E/Z (cis/trans) mark on a double bond (between atom 2 (C) and atom 3 (C)) could not be kept; ` +
+        "check the double-bond geometry."
+    }]);
   }, 60_000);
 
   it("says the stereo could not be checked when the chemistry engine cannot read it, and still proposes the result", async () => {
@@ -309,4 +314,204 @@ describe("stereo the reading had and the structure to insert lost is named in th
     });
     expect(prepared.result.proposedPatch?.requiresUserApproval).toBe(true);
   });
+});
+
+/** MolScribe's raw atoms for a molfile whose atoms are all drawn element atoms, in molfile order. */
+const rawAtoms = (symbols: readonly string[]): Recognized["atoms"] =>
+  symbols.map((symbol, index) => ({ index, symbol, x: 0.1 * index, y: 0.5, confidence: 0.95 }));
+const wedge = (begin: number, end: number): Recognized["bonds"][number] =>
+  ({ begin, end, bondType: "solid wedge", confidence: 0.9 });
+
+// A substituted epoxide, CCC1(C)O[C@@H]1F with both ring carbons wedged to the oxygen: two
+// stereocentres whose wedges end on the same atom. The molfile kept only C6's wedge.
+// Atoms: C1-C2 (Et), C3 (ring, Me and Et), C4 (Me), O5, C6 (ring CH), F7.
+const epoxideOneWedgeKept = v2000("Recognized epoxide", [
+  ["C", -2.598, 0.75], ["C", -1.299, 0], ["C", 0, 0], ["C", 0, -1.5], ["O", 0.75, 1.299], ["C", 1.5, 0], ["F", 2.799, -0.75]
+], [[1, 2, 1], [2, 3, 1], [3, 4, 1], [3, 5, 1], [3, 6, 1], [6, 5, 1, 1], [6, 7, 1]]);
+const epoxideRaw: Pick<Recognized, "atoms" | "bonds"> = {
+  atoms: rawAtoms(["C", "C", "C", "C", "O", "C", "F"]),
+  bonds: [...singleBonds([[0, 1], [1, 2], [2, 3], [2, 5], [5, 6]]), wedge(2, 4), wedge(5, 4)]
+};
+
+// 4-methylhexan-2-ol with a wedge at C5 (the 4-position); the SMILES puts its one centre at C2.
+const methylHexanolWedgeAtC5 = v2000("Recognized 4-methylhexan-2-ol", [
+  ["C", 0, 0], ["C", 1.299, 0.75], ["O", 1.299, 2.25], ["C", 2.598, 0], ["C", 3.897, 0.75], ["C", 3.897, 2.25],
+  ["C", 5.196, 0], ["C", 6.495, 0.75]
+], [[1, 2, 1], [2, 3, 1], [2, 4, 1], [4, 5, 1], [5, 6, 1, 1], [5, 7, 1], [7, 8, 1]]);
+
+// (2E,4E)-hexa-2,4-dien-1-ol drawn trans twice, both double bonds written "either".
+const hexadienolBothLost = v2000("Recognized hexadienol", [
+  ["C", 0, 0], ["C", 1.299, 0.75], ["C", 2.598, 0], ["C", 3.897, 0.75], ["C", 5.196, 0], ["C", 6.495, 0.75], ["O", 7.794, 0]
+], [[1, 2, 1], [2, 3, 2, 3], [3, 4, 1], [4, 5, 2, 3], [5, 6, 1], [6, 7, 1]]);
+
+// 4-methylpentan-2-ol, CC(C)CC(O)C: a needless wedge at the isopropyl CH (C2), and the real
+// possible stereocentre (C5) left unspecified, with no wedge at it.
+const methylPentanolNeedlessWedge = v2000("Recognized 4-methylpentan-2-ol", [
+  ["C", 0, 0], ["C", 1.299, 0.75], ["C", 1.299, 2.25], ["C", 2.598, 0], ["C", 3.897, 0.75], ["O", 3.897, 2.25], ["C", 5.196, 0]
+], [[2, 1, 1, 1], [2, 3, 1], [2, 4, 1], [4, 5, 1], [5, 6, 1], [5, 7, 1]]);
+const methylPentanolRaw: Pick<Recognized, "atoms" | "bonds"> = {
+  atoms: rawAtoms(["C", "C", "C", "C", "C", "O", "C"]),
+  bonds: [wedge(1, 0), ...singleBonds([[1, 2], [1, 3], [3, 4], [4, 5], [4, 6]])]
+};
+
+// A phenyl ring with a condensed "CH=CHCH3" label, expanded by the sidecar: ring atoms 1-6 as drawn,
+// then the label's atoms C7=C8-C9, placed by the expansion (trans, by chance), the double bond
+// written "either" because the SMILES has no E/Z.
+const propenylBenzeneExpanded = v2000("Recognized propenylbenzene", [
+  ["C", 0, 0], ["C", 1.299, -0.75], ["C", 1.299, -2.25], ["C", 0, -3], ["C", -1.299, -2.25], ["C", -1.299, -0.75],
+  ["C", 0, 1.5], ["C", 1.299, 2.25], ["C", 1.299, 3.75]
+], [[1, 2, 2], [2, 3, 1], [3, 4, 2], [4, 5, 1], [5, 6, 2], [6, 1, 1], [1, 7, 1], [7, 8, 2, 3], [8, 9, 1]]);
+const propenylBenzeneRaw: Pick<Recognized, "atoms" | "bonds"> = {
+  atoms: [...rawAtoms(["C", "C", "C", "C", "C", "C"]), { index: 6, symbol: "[CH=CHCH3]", x: 0.5, y: 0.1, confidence: 0.9 }],
+  bonds: [
+    ...singleBonds([[1, 2], [3, 4], [5, 0], [0, 6]]),
+    ...[[0, 1], [2, 3], [4, 5]].map(([begin, end]) => ({ begin: begin!, end: end!, bondType: "double", confidence: 0.95 }))
+  ]
+};
+
+// (E)-but-2-en-1-ol as V3000, its double bond "either" (CFG=2), fields separated by extra blanks.
+const crotylAlcoholEzLostV3000 = [
+  "Recognized crotyl alcohol",
+  "  MolScribe",
+  "",
+  "  0  0  0     0  0            999 V3000",
+  "M  V30 BEGIN CTAB",
+  "M  V30 COUNTS 5 4 0 0 0",
+  "M  V30 BEGIN ATOM",
+  "M  V30 1 C 0 0 0 0",
+  "M  V30 2 C 1.299 0.75 0 0",
+  "M  V30 3 C 2.598 0 0 0",
+  "M  V30 4 C 3.897 0.75 0 0",
+  "M  V30 5 O 5.196 0 0 0",
+  "M  V30 END ATOM",
+  "M  V30 BEGIN BOND",
+  "M  V30 1 1 1 2",
+  "M  V30  2  2  2  3   CFG=2",
+  "M  V30 3 1 3 4",
+  "M  V30 4 1 4 5",
+  "M  V30 END BOND",
+  "M  V30 END CTAB",
+  "M  END"
+].join("\n");
+
+/** The check only reports: the structure to insert reads as the molfile it came from (canonical
+ * SMILES, formal charge, radicals), and is the same as when no stereo could be read at all. */
+async function expectInsertedUnchanged(result: Awaited<ReturnType<typeof prepare>>, outcome: Recognized) {
+  const inserted = insertedMolecule(result);
+  const unchecked = insertedMolecule(await prepareUnchecked(outcome));
+  const before = await chemistry(outcome.molfile);
+  expect(await chemistry(chemicalIdentityMolfile(inserted))).toEqual(before);
+  expect(await chemistry(chemicalIdentityMolfile(unchecked))).toEqual(before);
+  expect({ atoms: inserted.atoms, bonds: inserted.bonds }).toEqual({ atoms: unchecked.atoms, bonds: unchecked.bonds });
+  return before;
+}
+
+const messageOf = (warnings: readonly RecognitionWarning[], code: string) =>
+  warnings.find((warning) => warning.code === code)?.message;
+
+describe("the stereo check compares configurations, atom by atom where it can", () => {
+  it("names a stereocentre whose wedge ends on the same atom as another centre's wedge", async () => {
+    const outcome = recognized(await rdkitSmiles(epoxideOneWedgeKept), epoxideOneWedgeKept, epoxideRaw);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.atom"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.atom")).toBe(
+      "A stereo mark (wedge, hash or chirality) at atom 3 (C) could not be kept; check the stereochemistry."
+    );
+    expect(result.proposedPatch?.requiresUserApproval).toBe(true);
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before.smiles).toMatch(/^CCC1\(C\)O\[C@@?H\]1F$/);
+  }, 60_000);
+
+  it("warns when the SMILES reports a Z alkene and the structure to insert is E", async () => {
+    const outcome = recognized("C/C=C\\CO", crotylAlcoholEzKept);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.ez"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.ez")).toBe(
+      "The recognized SMILES defines 1 E/Z (cis/trans) double bond and the structure to insert 1, with different geometry; " +
+        "check the double-bond geometry."
+    );
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before).toEqual({ smiles: "C/C=C/CO", charge: 0, radicals: 0 });
+  }, 60_000);
+
+  it("warns when the SMILES's stereocentre is on another carbon than the structure to insert's", async () => {
+    const outcome = recognized("C[C@@H](O)CC(C)CC", methylHexanolWedgeAtC5);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.atom"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.atom")).toBe(
+      "The recognized SMILES defines 1 stereocentre and the structure to insert 1, defined differently; check the stereochemistry."
+    );
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before.smiles).toMatch(/@/);
+    expect(before.smiles).not.toBe(await rdkitSmiles("C[C@@H](O)CC(C)CC"));
+  }, 60_000);
+
+  it("names every lost E/Z when the engine already warned about one of them", async () => {
+    const engineMessage =
+      "An E/Z (cis/trans) mark on a double bond next to an abbreviation could not be kept; check the double-bond geometry.";
+    const outcome = recognized("CC=CC=CCO", hexadienolBothLost, {
+      warnings: [{ code: "ez_dropped_at_abbreviation", message: engineMessage }]
+    });
+
+    const result = await prepare(outcome);
+
+    const expected = {
+      code: "recognition.stereo_dropped.ez",
+      message: `${engineMessage} 2 E/Z (cis/trans) marks on double bonds (between atom 2 (C) and atom 3 (C); ` +
+        "between atom 4 (C) and atom 5 (C)) could not be kept; check the double-bond geometry."
+    };
+    expect(result.warnings.filter((warning) => warning.code === expected.code)).toEqual([expected]);
+    expect(result.proposedPatch?.warnings.filter((warning) => warning.code === expected.code)).toEqual([expected]);
+    expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe("CC=CC=CCO");
+  }, 60_000);
+
+  it("says nothing for a needless wedge at an atom that cannot be a stereocentre, beside a distant unspecified one", async () => {
+    const outcome = recognized(await rdkitSmiles(methylPentanolNeedlessWedge), methylPentanolNeedlessWedge, methylPentanolRaw);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual([]);
+    expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe("CC(C)CC(C)O");
+  }, 60_000);
+
+  it("does not read E/Z from atoms an abbreviation expansion placed", async () => {
+    const outcome = recognized("CC=Cc1ccccc1", propenylBenzeneExpanded, {
+      ...propenylBenzeneRaw,
+      warnings: [{ code: "abbreviation_expanded", message: "Abbreviations expanded into atoms: CH=CHCH3. Check they were read correctly." }]
+    });
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual([]);
+    expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe("CC=Cc1ccccc1");
+  }, 60_000);
+
+  it("runs the check when a caller injects only a validator", async () => {
+    const outcome = recognized("CC=CCO", crotylAlcoholEzLost);
+    const validate = vi.fn(async () => ({ valid: true, errors: [], warnings: [] }));
+
+    const prepared = await preparePluginStructureRecognition(outcome, image, createPhase4Document(), validate);
+
+    if (prepared.status !== "recognized") throw new Error("expected a recognized result");
+    expect(validate).toHaveBeenCalledOnce();
+    expect(stereoCodes(prepared.result.warnings)).toEqual(["recognition.stereo_dropped.ez"]);
+    expect((await expectInsertedUnchanged(prepared.result, outcome)).smiles).toBe("CC=CCO");
+  }, 60_000);
+
+  it("reads a V3000 \"either\" mark written with extra blanks", async () => {
+    expect(molfileWithoutEitherDoubleBonds(crotylAlcoholEzLostV3000)).toContain("M  V30  2  2  2  3\n");
+    const outcome = recognized("CC=CCO", crotylAlcoholEzLostV3000);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.ez"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.ez")).toContain("between atom 2 (C) and atom 3 (C)");
+    expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe("CC=CCO");
+  }, 60_000);
 });

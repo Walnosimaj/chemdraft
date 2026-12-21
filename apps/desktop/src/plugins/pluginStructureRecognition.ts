@@ -1,6 +1,6 @@
 import {
-  atomIgnoresStatedHydrogenCount, ignoredHydrogenCountAtomKind, type ChemDraftDocument, type MoleculeAtom,
-  type MoleculeObject
+  atomicNumberForElementSymbol, atomIgnoresStatedHydrogenCount, ignoredHydrogenCountAtomKind, type ChemDraftDocument,
+  type MoleculeAtom, type MoleculeObject
 } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { chemicalIdentityMolfile } from "@chemdraft/document-workflow-core";
@@ -12,7 +12,7 @@ import { createNativeMolfileMolecule } from "../documentWorkflow";
 import { hostRecognitionConfidenceTier, recognitionAgreementWarning } from "./recognitionAgreement";
 import { loadRdkitWithAppLoader } from "./rdkitAppLoader";
 import type {
-  StructureRecognitionBond, StructureRecognitionEngineWarning, StructureRecognitionOutcome
+  StructureRecognitionAtom, StructureRecognitionEngineWarning, StructureRecognitionOutcome
 } from "./structureRecognitionEngine";
 
 export type RecognitionStructureValidator = (input: {
@@ -29,9 +29,9 @@ const RESERVED_RECOGNITION_OBJECT_IDS = new Set<string>();
  * the result.
  *
  * `inspectStereo` reads the defined stereo of the reading and of the structure to insert, so that any
- * stereo lost between them is named (see `recognitionStereoLossWarnings`). Without an injected
- * validator both are the app's RDKit, loaded once for the two. A caller that injects its own validator
- * owns the chemistry engine and passes its own inspector, or none (unit tests of unrelated behaviour). */
+ * stereo lost, changed or gained between them is named (see `recognitionStereoLossWarnings`). The
+ * check always runs: whichever of the two a caller does not inject is the app's RDKit, loaded once,
+ * on first use, for both. */
 export async function preparePluginStructureRecognition(
   outcome: Extract<StructureRecognitionOutcome, { status: "recognized" }>,
   image: PluginProvidedImage,
@@ -39,9 +39,10 @@ export async function preparePluginStructureRecognition(
   validate?: RecognitionStructureValidator,
   inspectStereo?: RecognitionStereoInspector
 ): Promise<HostRecognitionOutcome> {
-  const appChemistry = validate ? undefined : appRecognitionChemistry();
+  // An injected validator never turns the stereo check off (AGENTS.md section 7).
+  const appChemistry = validate && inspectStereo ? undefined : appRecognitionChemistry();
   validate ??= appChemistry!.validate;
-  inspectStereo ??= appChemistry?.inspectStereo;
+  inspectStereo ??= appChemistry!.inspectStereo;
   if (!document?.pages[0]) {
     return { status: "failed", code: "invalidResult", message: "There is no open page for the recognized structure." };
   }
@@ -149,14 +150,11 @@ export async function preparePluginStructureRecognition(
   // What the engine itself could not keep in the returned reading (a stereo mark dropped while an
   // abbreviation was expanded) comes next: chemistry is never changed quietly (AGENTS.md §7, §4.5).
   const engineWarnings = recognitionEngineWarnings(outcome.warnings);
-  // Then any stereo the reading had that the structure to insert lost elsewhere, whatever the reason
-  // (an E/Z mark away from an abbreviation, a stereocentre carrying two of them): the comparison only
-  // reads both sides and never changes what is inserted. A kind the engine already named is not
-  // repeated, since the review keeps one warning per code.
-  const stereoWarnings = inspectStereo
-    ? (await recognitionStereoLossWarnings(outcome, object, inspectStereo))
-        .filter((warning) => !engineWarnings.some((seen) => seen.code === warning.code))
-    : [];
+  // Then any stereo the reading had that the structure to insert lost, changed or gained, whatever
+  // the reason (an E/Z mark away from an abbreviation, a stereocentre carrying two of them): the
+  // comparison only reads both sides and never changes what is inserted. A kind the engine also named
+  // is merged into the engine's warning below, never dropped.
+  const stereoWarnings = await recognitionStereoLossWarnings(outcome, object, inspectStereo);
   // MolScribe may omit a per-atom or per-bond score. A missing score is not a low one, and the SDK
   // schema accepts only real scores, so the points are left out and the reviewer is told (AGENTS.md §8).
   const atomConfidence = confidencePoints(outcome.atoms.map((atom) => [String(atom.index), atom.confidence]));
@@ -175,7 +173,9 @@ export async function preparePluginStructureRecognition(
           }
         ]
       : [];
-  const validationWarnings: RecognitionWarning[] = [
+  // The review keeps one warning per code (`mergeRecognitionWarnings` in plugin-host), so warnings
+  // that share a code are merged here, every message kept, rather than losing the later ones there.
+  const validationWarnings: RecognitionWarning[] = mergeWarningsByCode([
     ...agreementWarnings,
     ...engineWarnings,
     ...stereoWarnings,
@@ -185,7 +185,7 @@ export async function preparePluginStructureRecognition(
       message: warning.message
     })),
     ...importWarnings
-  ];
+  ]);
   const sourceImageRef = imageDataUri(image);
   return {
     status: "recognized",
@@ -208,6 +208,17 @@ export async function preparePluginStructureRecognition(
     },
     hostReview: { confidenceTier: hostRecognitionConfidenceTier(outcome.confidence, outcome.agreement) }
   };
+}
+
+/** One warning per code, at the code's first place, its distinct messages joined in order. */
+function mergeWarningsByCode(warnings: readonly RecognitionWarning[]): RecognitionWarning[] {
+  const messages = new Map<string, string[]>();
+  for (const { code, message } of warnings) {
+    const seen = messages.get(code);
+    if (!seen) messages.set(code, [message]);
+    else if (!seen.includes(message)) seen.push(message);
+  }
+  return [...messages].map(([code, texts]) => ({ code, message: texts.join(" ") }));
 }
 
 /** The engine code each warning is shown under; any other code is kept under `recognition.`. Each kind
@@ -240,15 +251,21 @@ export function recognitionEngineWarnings(
   return mapped;
 }
 
-/** Defined stereo as the chemistry engine reads one SMILES or molfile, by the input's own atom order:
- * the atomic number of each atom, the tetrahedral centres with a defined configuration, the double
- * bonds with a defined E/Z (cis/trans), keyed "i-j" with i < j, and how many possible stereocentres
- * were left unspecified. */
+/** Defined stereo as the chemistry engine reads one SMILES or molfile, by the input's own atom order. */
 export interface RecognitionStereoReading {
+  /** The atomic number of each atom (0 for a dummy or R-group atom). */
   atomicNumbers: readonly number[];
-  centres: ReadonlySet<number>;
-  doubleBonds: ReadonlySet<string>;
-  unspecifiedCentres: number;
+  /** Tetrahedral centres with a defined configuration: atom index → CIP label ("R", "S", "r", "s"),
+   * or "defined" when the engine assigns none. */
+  centres: ReadonlyMap<number, string>;
+  /** Atoms that could be stereocentres but have no configuration. */
+  unspecifiedCentres: ReadonlySet<number>;
+  /** Double bonds with a defined E/Z: "i-j" (i < j) → "E" or "Z", or "defined" when the engine
+   * assigns no label. */
+  doubleBonds: ReadonlyMap<string, string>;
+  /** Canonical SMILES of the whole structure (dummy atoms written as a plain `*`): isomeric, without
+   * its E/Z, without its tetrahedral stereo, and without either. */
+  canonical: { isomeric: string; withoutEz: string; withoutCentres: string; withoutStereo: string };
 }
 
 /** Reads the defined stereo of each SMILES or molfile, in order; rejects when the engine cannot read
@@ -258,29 +275,45 @@ export type RecognitionStereoInspector = (structures: readonly string[]) => Prom
 /** MolScribe's raw bond labels for the two stereo bonds (see `StructureRecognitionBond.bondType`). */
 const WEDGE_BOND_TYPES = new Set(["solid wedge", "dashed wedge"]);
 
+type StereoKind = "atom" | "ez";
+
+/** What one kind of stereo the structure to insert does not keep as the recognizer reported it. */
+interface StereoFindings {
+  lost: string[];
+  /** Losses the image shows that cannot be put on an atom. */
+  unnamedLost: number;
+  changed: string[];
+  gained: string[];
+  /** Whole-structure differences no atom or bond above accounts for. */
+  overall: string[];
+}
+
 /**
- * What stereo the recognizer reported that the structure to insert does not keep, as review warnings
- * under the codes the engine's own dropped-mark warnings use (`recognition.stereo_dropped.ez`,
- * `recognition.stereo_dropped.atom`). Nothing is changed and nothing is invented: the check reads
- * both sides with the chemistry engine and only reports (AGENTS.md section 7).
+ * The stereo the recognizer reported that the structure to insert does not keep exactly, as review
+ * warnings under the codes the engine's own dropped-mark warnings use (`recognition.stereo_dropped.ez`,
+ * `recognition.stereo_dropped.atom`): every configuration lost, changed (inverted, or E for Z) or
+ * gained, named by atom or bond where it can be. Nothing is changed and nothing is invented: the
+ * check reads both sides with the chemistry engine and only reports (AGENTS.md section 7).
  *
- * What the recognizer reported is read four ways, and the largest loss any of them shows is said:
- * - the returned SMILES (counts only: its atom order is not the molfile's);
- * - the returned molfile, atom by atom (the structure to insert is built from it in the same order);
- * - the molfile's 2D geometry with its "either" double-bond marks set aside. MolScribe has no
- *   "either" bond, so such a mark on a double bond whose drawn geometry is E or Z is an E/Z the
- *   conversion lost (for example upstream's `_verify_chirality` leaving an E/Z label without stereo
- *   atoms, which RDKit then writes as "either");
- * - the wedge and hash bonds MolScribe read in the image. Wedges that share no atom need one
- *   stereocentre each, a lower bound on the centres the image marks. That is counted as lost only
- *   while the structure to insert has as many possible stereocentres left unspecified, so a wedge
- *   drawn at an atom that cannot be a stereocentre is not reported. This is how a stereocentre that
- *   carries two abbreviations, whose stereo the model's own conversion drops before the SMILES is
- *   written, is caught.
- * When the engine cannot read one of them, one warning says the stereo could not be checked.
+ * Configurations are compared, never counts:
+ * - the returned molfile against the structure to insert, atom by atom and double bond by double bond
+ *   (CIP labels; the structure is built from the molfile in the same atom order);
+ * - the E/Z the molfile's 2D geometry shows once its "either" double-bond marks are set aside, on
+ *   double bonds between two atoms MolScribe drew in the image (never one an abbreviation expansion
+ *   added and placed). MolScribe has no "either" bond, so such a mark on a drawn E or Z bond is an
+ *   E/Z the conversion lost;
+ * - each wedge or hash MolScribe read: it marks a stereocentre at one of its two atoms. When neither
+ *   atom has a configuration in the structure to insert and one of them could have one (the
+ *   narrow end first), that atom's stereo was lost. A wedge at atoms that cannot be stereocentres
+ *   says nothing;
+ * - the returned SMILES against the structure to insert, as RDKit canonical isomeric SMILES, split
+ *   into tetrahedral and E/Z stereo. Its atom order is not the molfile's, so a difference no atom or
+ *   bond above accounts for is said as a whole.
+ * When the engine cannot read a side, or the sides cannot be matched, a `recognition.stereo_unchecked`
+ * warning says so.
  */
 export async function recognitionStereoLossWarnings(
-  outcome: Pick<Extract<StructureRecognitionOutcome, { status: "recognized" }>, "smiles" | "molfile" | "bonds">,
+  outcome: Pick<Extract<StructureRecognitionOutcome, { status: "recognized" }>, "smiles" | "molfile" | "atoms" | "bonds">,
   inserted: MoleculeObject,
   inspect: RecognitionStereoInspector
 ): Promise<RecognitionWarning[]> {
@@ -313,68 +346,209 @@ export async function recognitionStereoLossWarnings(
   // as the same element; any atoms added after them (an expanded label) do not move them.
   const aligned = molfile.atomicNumbers.length <= drawn.atomicNumbers.length &&
     molfile.atomicNumbers.every((z, index) => drawn.atomicNumbers[index] === z) &&
-    geometry.atomicNumbers.length === molfile.atomicNumbers.length;
+    geometry.atomicNumbers.length === molfile.atomicNumbers.length &&
+    geometry.atomicNumbers.every((z, index) => molfile.atomicNumbers[index] === z);
   const named = (index: number) => {
     const atom = inserted.atoms[index];
     return atom ? `atom ${index + 1} (${atom.element})` : `atom ${index + 1}`;
   };
+  const between = (key: string) => {
+    const [a, b] = key.split("-").map(Number) as [number, number];
+    return `between ${named(a)} and ${named(b)}`;
+  };
+  const image = imageDrawnAtoms(outcome.atoms, molfile.atomicNumbers);
+  // Without a match to MolScribe's atoms every molfile atom is taken as drawn: a false alarm is
+  // possible then, a silent loss is not.
+  const drawnInImage = (index: number) => image ? index < image.drawnCount : index < molfile.atomicNumbers.length;
+  const drawnBond = (key: string) => key.split("-").every((end) => drawnInImage(Number(end)));
+  const differ = (a: string | undefined, b: string | undefined) =>
+    a !== undefined && b !== undefined && a !== "defined" && b !== "defined" && a !== b;
 
-  const reportedBonds = new Set([...molfile.doubleBonds, ...geometry.doubleBonds]);
-  const lostBonds = aligned ? [...reportedBonds].filter((key) => !drawn.doubleBonds.has(key)) : [];
-  const lostEz = Math.max(
-    lostBonds.length,
-    Math.max(smiles?.doubleBonds.size ?? 0, molfile.doubleBonds.size, geometry.doubleBonds.size) - drawn.doubleBonds.size
-  );
-  const lostCentres = aligned ? [...molfile.centres].filter((index) => !drawn.centres.has(index)) : [];
-  const wedgeCentres = disjointWedgeBonds(outcome.bonds);
-  const lostAtom = Math.max(
-    lostCentres.length,
-    Math.max(smiles?.centres.size ?? 0, molfile.centres.size) - drawn.centres.size,
-    Math.min(wedgeCentres - drawn.centres.size, drawn.unspecifiedCentres)
-  );
-
+  const findings: Record<StereoKind, StereoFindings> = {
+    atom: { lost: [], unnamedLost: 0, changed: [], gained: [], overall: [] },
+    ez: { lost: [], unnamedLost: 0, changed: [], gained: [], overall: [] }
+  };
+  const wedges = outcome.bonds.filter((bond) =>
+    WEDGE_BOND_TYPES.has(bond.bondType.trim().toLowerCase()) &&
+    Number.isInteger(bond.begin) && Number.isInteger(bond.end) && bond.begin !== bond.end);
   const warnings: RecognitionWarning[] = [];
-  if (lostEz > 0) {
-    const where = lostBonds.length === lostEz
-      ? ` (${lostBonds.map((key) => {
-          const [a, b] = key.split("-").map(Number) as [number, number];
-          return `between ${named(a)} and ${named(b)}`;
-        }).join("; ")})`
-      : "";
+
+  if (aligned) {
+    // E/Z, double bond by double bond: what the molfile states, else what a drawn bond's geometry shows.
+    const bondKeys = new Set([
+      ...molfile.doubleBonds.keys(), ...drawn.doubleBonds.keys(), ...[...geometry.doubleBonds.keys()].filter(drawnBond)
+    ]);
+    for (const key of [...bondKeys].sort(byAtoms)) {
+      const reported = molfile.doubleBonds.get(key) ?? (drawnBond(key) ? geometry.doubleBonds.get(key) : undefined);
+      const kept = drawn.doubleBonds.get(key);
+      if (reported !== undefined && kept === undefined) findings.ez.lost.push(between(key));
+      else if (reported === undefined && kept !== undefined) findings.ez.gained.push(between(key));
+      else if (differ(reported, kept)) findings.ez.changed.push(between(key));
+    }
+    // Tetrahedral centres, atom by atom.
+    const lostCentres = new Set<number>();
+    for (const index of [...new Set([...molfile.centres.keys(), ...drawn.centres.keys()])].sort((a, b) => a - b)) {
+      const reported = molfile.centres.get(index);
+      const kept = drawn.centres.get(index);
+      if (reported !== undefined && kept === undefined) lostCentres.add(index);
+      else if (reported === undefined && kept !== undefined) findings.atom.gained.push(named(index));
+      else if (differ(reported, kept)) findings.atom.changed.push(named(index));
+    }
+    // The wedges and hashes MolScribe read in the image, each judged at its own atoms.
+    if (image) {
+      for (const wedge of wedges) {
+        const ends = [image.rawToMolfile.get(wedge.begin), image.rawToMolfile.get(wedge.end)]
+          .filter((index): index is number => index !== undefined);
+        if (ends.some((index) => drawn.centres.has(index))) continue;
+        const centre = ends.find((index) => drawn.unspecifiedCentres.has(index));
+        if (centre !== undefined) lostCentres.add(centre);
+      }
+    }
+    findings.atom.lost.push(...[...lostCentres].sort((a, b) => a - b).map(named));
+  } else if (molfile.centres.size + molfile.doubleBonds.size + geometry.doubleBonds.size + wedges.length > 0) {
     warnings.push({
-      code: "recognition.stereo_dropped.ez",
-      message: lostEz === 1
-        ? `An E/Z (cis/trans) mark on a double bond${where} could not be kept; check the double-bond geometry.`
-        : `${lostEz} E/Z (cis/trans) marks on double bonds${where} could not be kept; check the double-bond geometry.`
+      code: "recognition.stereo_unchecked",
+      message: "ChemDraft could not match the recognized molfile's atoms to the structure to insert, so its " +
+        "stereochemistry was compared only as a whole; check the stereochemistry."
     });
   }
-  if (lostAtom > 0) {
-    const where = lostCentres.length === lostAtom ? ` at ${lostCentres.map(named).join(", ")}` : "";
+  if (!aligned || !image) {
+    // Wedges that cannot be put on atoms: each distinct narrow end marks a stereocentre, counted lost
+    // only while the structure to insert leaves that many possible stereocentres unspecified.
+    const marked = new Set(wedges.map((wedge) => wedge.begin)).size;
+    const missing = Math.min(marked - drawn.centres.size, drawn.unspecifiedCentres.size) - findings.atom.lost.length;
+    findings.atom.unnamedLost = Math.max(0, missing);
+  }
+
+  // The whole structure, as canonical isomeric SMILES: the returned SMILES first, then the molfile
+  // when it was not compared atom by atom.
+  const nameless = (kind: StereoKind) => {
+    const found = findings[kind];
+    return found.lost.length + found.unnamedLost + found.changed.length + found.gained.length === 0;
+  };
+  let incomparable = false;
+  for (const kind of ["atom", "ez"] as const) {
+    const count = (reading: RecognitionStereoReading) => kind === "atom" ? reading.centres.size : reading.doubleBonds.size;
+    const overall = (source: string, reading: RecognitionStereoReading) => {
+      const [n, m] = [count(reading), count(drawn)];
+      return kind === "atom"
+        ? `the recognized ${source} defines ${n} stereocentre${n === 1 ? "" : "s"} and the structure to insert ${m}${
+            n === m ? ", defined differently" : ""}`
+        : `the recognized ${source} defines ${n} E/Z (cis/trans) double bond${n === 1 ? "" : "s"} and the structure to insert ${m}${
+            n === m ? ", with different geometry" : ""}`;
+    };
+    const smilesRelation = smiles ? stereoRelation(smiles, drawn, kind) : "same";
+    if (smilesRelation === "incomparable" && count(smiles!) > 0) incomparable = true;
+    if (smilesRelation === "differs" && (nameless(kind) || !aligned || stereoRelation(smiles!, molfile, kind) !== "same")) {
+      findings[kind].overall.push(overall("SMILES", smiles!));
+    } else if (nameless(kind) && stereoRelation(molfile, drawn, kind) === "differs") {
+      findings[kind].overall.push(overall("molfile", molfile));
+    }
+  }
+  if (incomparable) {
     warnings.push({
-      code: "recognition.stereo_dropped.atom",
-      message: lostAtom === 1
-        ? `A stereo mark (wedge, hash or chirality)${where} could not be kept; check the stereochemistry.`
-        : `${lostAtom} stereo marks (wedge, hash or chirality)${where} could not be kept; check the stereochemistry.`
+      code: "recognition.stereo_unchecked",
+      message: "The recognized SMILES and the structure to insert differ in more than stereochemistry, so ChemDraft " +
+        "could not compare the SMILES's stereochemistry with it; check the stereochemistry."
+    });
+  }
+
+  const ez = findings.ez;
+  const ezParts = [
+    ...(ez.lost.length === 1
+      ? [`an E/Z (cis/trans) mark on a double bond (${ez.lost[0]}) could not be kept`]
+      : ez.lost.length > 1 ? [`${ez.lost.length} E/Z (cis/trans) marks on double bonds (${ez.lost.join("; ")}) could not be kept`] : []),
+    ...ez.changed.map((bond) => `the E/Z (cis/trans) geometry of the double bond ${bond} differs from the recognized one`),
+    ...ez.gained.map((bond) => `the double bond ${bond} gains an E/Z (cis/trans) geometry the recognition did not report`),
+    ...ez.overall
+  ];
+  const atom = findings.atom;
+  const marks = (n: number) => (n === 1 ? "a stereo mark" : `${n} stereo marks`);
+  const atomParts = [
+    ...(atom.lost.length > 0 ? [`${marks(atom.lost.length)} (wedge, hash or chirality) at ${atom.lost.join(", ")} could not be kept`] : []),
+    ...(atom.unnamedLost > 0
+      ? [atom.lost.length > 0
+          ? `${atom.unnamedLost} more stereo mark${atom.unnamedLost === 1 ? "" : "s"} could not be kept`
+          : `${marks(atom.unnamedLost)} (wedge, hash or chirality) could not be kept`]
+      : []),
+    ...(atom.changed.length > 0 ? [`the configuration at ${atom.changed.join(", ")} differs from the recognized one`] : []),
+    ...atom.gained.map((where) => `${where} gains a configuration the recognition did not report`),
+    ...atom.overall
+  ];
+  if (ezParts.length > 0) {
+    warnings.unshift({ code: "recognition.stereo_dropped.ez", message: `${sentence(ezParts)}; check the double-bond geometry.` });
+  }
+  if (atomParts.length > 0) {
+    warnings.splice(ezParts.length > 0 ? 1 : 0, 0, {
+      code: "recognition.stereo_dropped.atom", message: `${sentence(atomParts)}; check the stereochemistry.`
     });
   }
   return warnings;
 }
 
-/** How many of MolScribe's wedge and hash bonds share no atom with each other: each needs its own
- * stereocentre, so this is a lower bound on the stereocentres the image marks (two wedges at one
- * centre count once). */
-function disjointWedgeBonds(bonds: readonly StructureRecognitionBond[]): number {
-  const used = new Set<number>();
-  let count = 0;
-  for (const bond of bonds) {
-    if (!WEDGE_BOND_TYPES.has(bond.bondType.trim().toLowerCase())) continue;
-    if (!Number.isInteger(bond.begin) || !Number.isInteger(bond.end) || bond.begin === bond.end) continue;
-    if (used.has(bond.begin) || used.has(bond.end)) continue;
-    used.add(bond.begin);
-    used.add(bond.end);
-    count += 1;
+function sentence(parts: readonly string[]): string {
+  const text = parts.join("; ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function byAtoms(a: string, b: string): number {
+  const [a1, a2] = a.split("-").map(Number) as [number, number];
+  const [b1, b2] = b.split("-").map(Number) as [number, number];
+  return a1 - b1 || a2 - b2;
+}
+
+/** How two readings' stereo of one kind compare as whole structures: "incomparable" when they are not
+ * the same constitution. A difference that only shows with both kinds together counts as tetrahedral. */
+function stereoRelation(a: RecognitionStereoReading, b: RecognitionStereoReading, kind: StereoKind): "same" | "differs" | "incomparable" {
+  if (a.canonical.withoutStereo !== b.canonical.withoutStereo) return "incomparable";
+  const centres = a.canonical.withoutEz !== b.canonical.withoutEz;
+  const ez = a.canonical.withoutCentres !== b.canonical.withoutCentres;
+  if (kind === "ez") return ez ? "differs" : "same";
+  return centres || (!ez && a.canonical.isomeric !== b.canonical.isomeric) ? "differs" : "same";
+}
+
+/** Which of the molfile's atoms MolScribe drew in the image. The returned molfile lists MolScribe's
+ * atoms in order, without each abbreviation the expansion replaced, and then the atoms the expansions
+ * added (see docs/architecture/ocsr-engine.md, "The expanded molfile"): so the first `drawnCount`
+ * molfile atoms are drawn, and `rawToMolfile` maps a MolScribe atom index to its molfile atom.
+ * Undefined when MolScribe's atoms are absent or do not line up with the molfile. */
+function imageDrawnAtoms(
+  atoms: readonly StructureRecognitionAtom[],
+  molfileAtomicNumbers: readonly number[]
+): { drawnCount: number; rawToMolfile: ReadonlyMap<number, number> } | undefined {
+  if (atoms.length === 0) return undefined;
+  const rawToMolfile = new Map<number, number>();
+  let next = 0;
+  let expanded = 0;
+  for (const atom of atoms) {
+    const element = recognitionSymbolElement(atom.symbol);
+    if (element !== undefined && molfileAtomicNumbers[next] === element) {
+      rawToMolfile.set(atom.index, next++);
+      continue;
+    }
+    // An element atom of the organic subset is never an abbreviation: it should have lined up.
+    if (element !== undefined && ORGANIC_ATOMIC_NUMBERS.has(element)) return undefined;
+    if (molfileAtomicNumbers[next] === 0) {
+      rawToMolfile.set(atom.index, next++); // a label kept as a dummy (an R group)
+    } else {
+      expanded += 1; // a label the expansion replaced: its atoms come after the drawn ones
+    }
   }
-  return count;
+  if (expanded === 0 ? next !== molfileAtomicNumbers.length : next >= molfileAtomicNumbers.length) return undefined;
+  return { drawnCount: next, rawToMolfile };
+}
+
+const ORGANIC_ATOMIC_NUMBERS = new Set([1, 5, 6, 7, 8, 9, 15, 16, 17, 35, 53]);
+
+/** The atomic number a MolScribe atom symbol names when it is one atom ("C", "Cl", "[NH]", "[O-]",
+ * "c"), or undefined for an abbreviation or label ("[OMe]", "CH=CHCH3"). */
+function recognitionSymbolElement(symbol: string): number | undefined {
+  const text = symbol.trim().replace(/^\[(.*)\]$/, "$1");
+  const match = /^\d*([A-Z][a-z]?|[bcnops]|se|as)(?:@@|@(?:TH|AL|SP|TB|OH)?\d*)?(?:H\d*)?(?:[+-]\d*|[+-]{2,})?(?::\d+)?$/
+    .exec(text);
+  if (!match) return undefined;
+  const element = match[1]!;
+  return atomicNumberForElementSymbol(element.charAt(0).toUpperCase() + element.slice(1));
 }
 
 /** The molfile with every double bond's "either" mark (V2000 bond stereo 3, V3000 CFG=2) cleared, so
@@ -396,11 +570,12 @@ export function molfileWithoutEitherDoubleBonds(molfile: string): string {
     }
     return lines.join("\n");
   }
+  // V3000 fields are separated by any run of blanks.
   let inBonds = false;
   return lines.map((line) => {
-    if (/^M {2}V30 BEGIN BOND\b/.test(line)) inBonds = true;
-    else if (/^M {2}V30 END BOND\b/.test(line)) inBonds = false;
-    else if (inBonds && /^M {2}V30 \d+ 2 /.test(line)) return line.replace(/ CFG=2\b/, "");
+    if (/^M\s+V30\s+BEGIN\s+BOND\b/.test(line)) inBonds = true;
+    else if (/^M\s+V30\s+END\s+BOND\b/.test(line)) inBonds = false;
+    else if (inBonds && /^M\s+V30\s+\d+\s+2\s/.test(line)) return line.replace(/\s+CFG\s*=\s*2(?=\s|$)/, "");
     return line;
   }).join("\n");
 }
@@ -408,6 +583,17 @@ export function molfileWithoutEitherDoubleBonds(molfile: string): string {
 interface RdkitStereoJson {
   defaults?: { atom?: { z?: number; stereo?: string }; bond?: { stereo?: string } };
   molecules?: { atoms?: { z?: number; stereo?: string }[]; bonds?: { atoms?: number[]; stereo?: string }[] }[];
+}
+
+/** The RDKit MinimalLib calls the stereo reading uses. */
+interface RdkitStereoModule {
+  get_mol(structure: string, detailsJson?: string): RdkitStereoMolecule | null;
+}
+interface RdkitStereoMolecule {
+  get_json?(): string;
+  get_smiles?(): string;
+  get_stereo_tags?(): string;
+  delete(): void;
 }
 
 /** The app's RDKit for one recognition: validation and the stereo check share one load through the
@@ -421,51 +607,90 @@ function appRecognitionChemistry(): { validate: RecognitionStructureValidator; i
       await load();
       const { ensureRdkit } = await import("@chemdraft/rdkit-adapter");
       const module = await ensureRdkit();
-      return structures.map((structure) => readRecognitionStereo(module, structure));
+      return structures.map((structure) => readRecognitionStereo(module as unknown as RdkitStereoModule, structure));
     }
   };
 }
 
 /** Reads `structure` (SMILES or molfile) with an RDKit module: atoms kept in input order, explicit
- * hydrogens kept, stereo as RDKit perceives it on reading (from wedges, tags and 2D geometry). */
-export function readRecognitionStereo(
-  module: { get_mol(structure: string, detailsJson?: string): { get_json?(): string; delete(): void } | null },
-  structure: string
-): RecognitionStereoReading {
-  const molecule = module.get_mol(structure, JSON.stringify({ removeHs: false })) as
-    | ({ get_json?(): string; get_descriptors?(): string; delete(): void })
-    | null;
+ * hydrogens kept, stereo as RDKit perceives it on reading (from wedges, tags and 2D geometry), with
+ * CIP labels so that configurations, not marks, are compared. */
+export function readRecognitionStereo(module: RdkitStereoModule, structure: string): RecognitionStereoReading {
+  const molecule = module.get_mol(structure, JSON.stringify({ removeHs: false }));
   if (!molecule) throw new Error("RDKit could not read the structure");
+  let atomicNumbers: number[];
+  const centres = new Map<number, string>();
+  const unspecifiedCentres = new Set<number>();
+  const doubleBonds = new Map<string, string>();
   try {
     const json = molecule.get_json?.();
-    const descriptors = molecule.get_descriptors?.();
-    if (!json || !descriptors) throw new Error("RDKit could not report the structure's stereo");
+    const tagsJson = molecule.get_stereo_tags?.();
+    if (!json || !tagsJson) throw new Error("RDKit could not report the structure's stereo");
     const graph = JSON.parse(json) as RdkitStereoJson;
-    const unspecified = (JSON.parse(descriptors) as { NumUnspecifiedAtomStereoCenters?: unknown })
-      .NumUnspecifiedAtomStereoCenters;
-    if (typeof unspecified !== "number") throw new Error("RDKit did not count unspecified stereocentres");
-    const atomicNumbers: number[] = [];
-    const centres = new Set<number>();
-    const doubleBonds = new Set<string>();
+    const tags = JSON.parse(tagsJson) as { CIP_atoms?: unknown; CIP_bonds?: unknown };
+    if (!Array.isArray(tags.CIP_atoms) || !Array.isArray(tags.CIP_bonds)) throw new Error("RDKit did not label the structure's stereo");
+    const label = (value: unknown) => (typeof value === "string" ? value.replace(/^\((.*)\)$/, "$1") : "");
+    const atomLabels = new Map<number, string>();
+    for (const entry of tags.CIP_atoms as unknown[]) {
+      if (Array.isArray(entry) && typeof entry[0] === "number") atomLabels.set(entry[0], label(entry[1]));
+    }
+    const bondLabels = new Map<string, string>();
+    for (const entry of tags.CIP_bonds as unknown[]) {
+      if (Array.isArray(entry) && typeof entry[0] === "number" && typeof entry[1] === "number") {
+        bondLabels.set(`${Math.min(entry[0], entry[1])}-${Math.max(entry[0], entry[1])}`, label(entry[2]));
+      }
+    }
+    atomicNumbers = [];
     for (const part of graph.molecules ?? []) {
       const offset = atomicNumbers.length;
       for (const atom of part.atoms ?? []) {
+        const index = atomicNumbers.length;
         const stereo = atom.stereo ?? graph.defaults?.atom?.stereo;
-        if (stereo === "cw" || stereo === "ccw") centres.add(atomicNumbers.length);
+        const cip = atomLabels.get(index);
+        if (stereo === "cw" || stereo === "ccw") centres.set(index, cip && /^[RSrs]$/.test(cip) ? cip : "defined");
+        else if (cip !== undefined) unspecifiedCentres.add(index);
         atomicNumbers.push(atom.z ?? graph.defaults?.atom?.z ?? 6);
       }
       for (const bond of part.bonds ?? []) {
         const stereo = bond.stereo ?? graph.defaults?.bond?.stereo;
         const [a, b] = bond.atoms ?? [];
         if ((stereo === "cis" || stereo === "trans") && a !== undefined && b !== undefined) {
-          doubleBonds.add(`${offset + Math.min(a, b)}-${offset + Math.max(a, b)}`);
+          const key = `${offset + Math.min(a, b)}-${offset + Math.max(a, b)}`;
+          const cip = bondLabels.get(key);
+          doubleBonds.set(key, cip === "E" || cip === "Z" ? cip : "defined");
         }
       }
     }
-    return { atomicNumbers, centres, doubleBonds, unspecifiedCentres: unspecified };
   } finally {
     molecule.delete();
   }
+  return { atomicNumbers, centres, unspecifiedCentres, doubleBonds, canonical: canonicalStereoForms(module, structure) };
+}
+
+/** RDKit canonical SMILES of `structure` with every dummy atom written as a plain `*` (an R group's
+ * number or map is not chemistry the comparison judges), then the same without E/Z, without
+ * tetrahedral marks, and without either. */
+function canonicalStereoForms(module: RdkitStereoModule, structure: string): RecognitionStereoReading["canonical"] {
+  const canonical = (text: string) => {
+    const molecule = module.get_mol(text);
+    if (!molecule) throw new Error("RDKit could not write the structure's canonical SMILES");
+    try {
+      const written = molecule.get_smiles?.();
+      if (written === undefined) throw new Error("RDKit could not write the structure's canonical SMILES");
+      return written;
+    } finally {
+      molecule.delete();
+    }
+  };
+  const isomeric = canonical(canonical(structure).replace(/\[\d*\*(?::\d+)?\]/g, "*"));
+  const withoutEz = isomeric.replace(/[\\/]/g, "");
+  const withoutCentres = isomeric.replace(/@(?:@|(?:TH|AL|SP|TB|OH)\d+)?/g, "");
+  return {
+    isomeric,
+    withoutEz: canonical(withoutEz),
+    withoutCentres: canonical(withoutCentres),
+    withoutStereo: canonical(withoutEz.replace(/@(?:@|(?:TH|AL|SP|TB|OH)\d+)?/g, ""))
+  };
 }
 
 function confidencePoints(entries: readonly (readonly [string, number | null])[]): {
