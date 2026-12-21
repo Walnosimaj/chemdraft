@@ -601,6 +601,23 @@ describe("a mark on a spiro centre leaves the new ring for a gap between the rin
     expect(distance(centreOf(moved!), at)).toBeGreaterThan(24);
   });
 
+  it("a circled 2+ with 6 px bond strokes: the ink-only search reaches the full 24.8 px bound, not the 24.5 px grid point", () => {
+    // With 6 px strokes no spot of the 0.5 px grid within the reach clears the ink of both bonds of a gap; the
+    // bound itself (24.8 px, at (324.8, 300)) does, as (324.75, 300) does by 1.065 px. Searched only to 24.5 px,
+    // the sign stayed inside the old ring at (300, 322).
+    const style = { bondStrokeWidthPx: 6 };
+    const at = { x: 300, y: 300 };
+    const before = { ...molecule(hexagon({ x: 300, y: 322 }, -Math.PI / 2, "c", "l"), closed(["c", "l1", "l2", "l3", "l4", "l5"], "lb")), style };
+    const { after, rings } = spiro(before, "c", at, -Math.PI / 2);
+    const point = nativeChargePlacementPointForAtom(before, "c", [before], page.width, page.height, undefined, { charge: 2, chargeStyle: "circled" })!;
+    const mark: ElectronMarkObject = { ...chargeMark("charge", point, { objectId: before.id, atomId: "c" }), charge: 2, chargeStyle: "circled" };
+    const { moved } = clear(before, after, "c", mark);
+    expectInGap(moved, after, rings, "c", at, "circled 2+, 6 px strokes");
+    const centre = centreOf(moved!);
+    expect(distance(centre, at)).toBeGreaterThan(24.5);
+    expect(Math.abs(centre.x - at.x)).toBeCloseTo(24.8, 4);
+  });
+
   it.each(["radical-dot", "lone-pair"] as const)("a %s on the top atom of a cyclohexane, a spiro ring drawn there", kind => {
     // The app's cyclohexane at (300, 300), its top atom at (300, 278) carrying the mark the tool puts above it;
     // a ring is then attached there (spiro placement or the ring hotkey). Bounded by the reach, the mark once

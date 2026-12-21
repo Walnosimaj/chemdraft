@@ -4515,6 +4515,29 @@ function electronMarkFrameHalfExtents(mark: Pick<ElectronMarkObject, "width" | "
   return rotatedFrameHalfExtents(mark.width, mark.height, degreesToRadians(mark.rotation));
 }
 
+/**
+ * The one page clamp for a mark the app stores (the charge tool, palette drops, import drawing a missing
+ * mark): the frame corner it is stored at (`x`, `y`: the centre less half the frame, kept within
+ * [0, page - frame]), and the centre read back from that corner (corner plus half the frame), which is
+ * where commit normalization (`nativeChargeMarkCenter`) judges which atom the mark belongs to. Placement
+ * judges a spot at this read-back centre, so the spot it accepts is the spot the app stores, bit for
+ * bit: on a page so wide that the corner and the centre round to whole multiples of 4 px, a centre that
+ * reads within the association radius before the clamp can read past it once stored. The frame is the
+ * mark's unrotated `width` x `height` (an 18 px square by default), as the app stores it.
+ */
+export function electronMarkFrameOnPage(
+  center: LayoutPoint, pageWidth: number, pageHeight: number,
+  frame: { width: number; height: number } = { width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx }
+): { x: number; y: number; center: LayoutPoint } {
+  const x = clamp(center.x - frame.width / 2, 0, Math.max(0, pageWidth - frame.width));
+  const y = clamp(center.y - frame.height / 2, 0, Math.max(0, pageHeight - frame.height));
+  return { x, y, center: { x: x + frame.width / 2, y: y + frame.height / 2 } };
+}
+
+/**
+ * A scoring candidate's centre kept on the page by its (rotated) frame, in the coordinates the candidate
+ * is scored in. Placement's own search only; where a mark is stored, and judged, is `electronMarkFrameOnPage`.
+ */
 function clampElectronMarkCenterToPage(
   point: LayoutPoint, pageWidth: number, pageHeight: number, { halfWidth, halfHeight }: ReturnType<typeof electronMarkFrameHalfExtents>
 ): LayoutPoint {
@@ -5376,8 +5399,8 @@ function electronMarkAt<T extends Pick<ElectronMarkObject, "width" | "height">>(
  *
  * Directions are the bisectors of the gaps between the atom's bonds, largest gap first, then every 15°;
  * along each, the farthest radius that qualifies, from the usual placement radius (the larger of 1.35
- * mark sizes and 0.55 bond lengths, or `maxRadius` when given) in to a quarter bond length, in 0.5 px
- * steps. The direction farthest from any bond wins; then the longer radius; then the earlier direction. Where no spot leads
+ * mark sizes and 0.55 bond lengths) in to a quarter bond length, in 0.5 px steps; with `maxRadius`, from
+ * `maxRadius` itself, then each 0.5 px step inside it. The direction farthest from any bond wins; then the longer radius; then the earlier direction. Where no spot leads
  * by `margin` (a crowded atom, or a small bond length), the clear spot with the largest lead instead,
  * for the caller to take only when it beats the spot it has. A lone pair turns to the tangent of its
  * direction; every other mark keeps its rotation.
@@ -5393,7 +5416,8 @@ function electronMarkLeadSpot(input: {
   marginOnly?: boolean;
   /**
    * Search out to this radius (px; the association reach, `electronMarkPlacementReachPx`) instead of the
-   * usual placement radius: clearing's ink-only search, so it reaches as far as placement may.
+   * usual placement radius: clearing's ink-only search, so it reaches as far as placement may. The bound
+   * itself is a candidate (less `electronMarkReachRoundingPx`, for the rounding of the stored frame).
    */
   maxRadius?: number;
 }): { center: LayoutPoint; rotation: number; meetsMargin: boolean } | undefined {
@@ -5419,12 +5443,18 @@ function electronMarkLeadSpot(input: {
     ? Math.min(...neighborAngles.map(neighbor => angularDistance(angle, neighbor))) : Math.PI;
   const step = 0.5;
   // Never farther out than the usual placement radius, so the mark stays as near its atom as ever; or,
-  // with `maxRadius`, than that (a half-step grid point at most `maxRadius` out).
-  const outer = Math.floor((input.maxRadius ?? Math.max(nativeChargeMarkSizePx * 1.35, bondLength * 0.55)) / step),
-    inner = Math.floor(bondLength * 0.25 / step);
+  // with `maxRadius`, than that: `maxRadius` itself first, then every half-step grid point inside it (the
+  // bound is searched in full: 24.8 px at the default style, not the 24.5 px grid point below it).
+  const outerRadius = input.maxRadius ?? Math.max(nativeChargeMarkSizePx * 1.35, bondLength * 0.55);
+  const outer = Math.floor(outerRadius / step), inner = Math.floor(bondLength * 0.25 / step);
+  // The bound itself, less `electronMarkReachRoundingPx`, so a spot there still reads within it once its
+  // frame corner is stored and its centre read back (a few 1e-15 px of rounding).
+  const bound = input.maxRadius === undefined ? undefined : input.maxRadius - electronMarkReachRoundingPx;
+  const radii: number[] = bound !== undefined && outer >= inner && outer * step < bound ? [bound] : [];
+  for (let index = outer; index >= inner; index--) radii.push(index * step);
   // Every candidate lies within the outer radius: gather what it could meet once.
   let nearby: MarkInkObstacleSnapshot | undefined;
-  const obstacles = () => nearby ??= moleculeInkObstacles(molecule).near(origin, outer * step + reach + electronMarkInkClearancePx);
+  const obstacles = () => nearby ??= moleculeInkObstacles(molecule).near(origin, Math.max(outerRadius, outer * step) + reach + electronMarkInkClearancePx);
   let best: { center: LayoutPoint; rotation: number; separation: number; radius: number } | undefined;
   // Where no spot leads by the margin: the clear spot with the largest lead (the earlier on a tie).
   let fallback: { center: LayoutPoint; rotation: number; lead: number } | undefined;
@@ -5432,8 +5462,7 @@ function electronMarkLeadSpot(input: {
     // Rounded, so bisectors of gaps equal but for floating-point noise tie, and the earlier one wins.
     const rounded = Math.round(separation(angle) * 1e9) / 1e9;
     const rotation = shape.markKind === "lone-pair" ? normalizeAngle(angle + Math.PI / 2) * 180 / Math.PI : shape.rotation;
-    for (let index = outer; index >= inner; index--) {
-      const radius = index * step;
+    for (const radius of radii) {
       if (best && (rounded < best.separation || rounded === best.separation && radius <= best.radius)) break;
       const center = { x: origin.x + Math.cos(angle) * radius, y: origin.y + Math.sin(angle) * radius };
       const lead = input.lead(center);
@@ -6445,9 +6474,9 @@ function placeElectronMarkForAtom(
   // The scored spot's ink must keep off the other molecules' labels (the scoring reads its own molecule only).
   const onOtherLabel = meetsOthers(scored, labelsOnly);
   // Where the mark is drawn: a spot past the page edge is drawn clamped onto the page. The charge tool's
-  // sign is an upright 18 px frame (`leadShape`), so this is the clamp the app applies when it commits the
-  // sign (`addChargeMarkAtPoint`: the frame's corner kept within [0, page - 18]), the same arithmetic.
-  const drawnAt = (center: LayoutPoint) => clampElectronMarkCenterToPage(center, pageWidth, pageHeight, electronMarkFrameHalfExtents(shape));
+  // sign is an upright frame (`leadShape`), stored by the app through the same helper
+  // (`electronMarkFrameOnPage`, from `addChargeMarkAtPoint`), and judged where commit reads it back.
+  const drawnAt = (center: LayoutPoint) => electronMarkFrameOnPage(center, pageWidth, pageHeight, shape).center;
   // Whether the mark's ink meets a label by its glyph ink: its own atom's label as drawn with the mark (the
   // charge it applies), every other label of its molecule, and every label of the other molecules.
   const glyphInkAt = (center: LayoutPoint) => moleculeInkObstacles(drawn).labelGlyphInkMeets(center, reach)
@@ -15385,6 +15414,37 @@ export function carryElectronMarksToRedrawnMolecule(
     });
   });
   return placements;
+}
+
+/**
+ * The marks a rigid transform of their molecule (Rotate, Flip, a reflection) carried, kept off the
+ * molecule's labels as it draws them afterwards. A transform turns the mark with its atom, but atom labels
+ * stay upright and can change side (an NH3 drawn H3N once its bond points the other way, an OMe's Me), so
+ * the carried spot can land on a label's letters. Each entry gives the mark as it was (`before`, on
+ * `before`) and as the transform carried it (`carried`, on `after`). A mark whose ink was clear of
+ * `before`'s labels and now meets one of `after`'s by its glyph ink (`labelGlyphInkMeets`) turns about its
+ * atom, at the same distance, to the nearest side clear of every label box, atom and bond
+ * (`carryElectronMarksToRedrawnMolecule`, labels of `others` included); every other mark keeps its carried
+ * spot, exactly, and is left out of the result. The distance
+ * to its atom never changes, so a mark within the association radius stays within it. Positions only: the
+ * caller keeps every chemical fact (anchor atom, association, charge).
+ */
+export function electronMarksKeptOffTransformedLabels(
+  before: MoleculeObject,
+  after: MoleculeObject,
+  entries: readonly { before: ElectronMarkCarryEntry["mark"]; carried: ElectronMarkCarryEntry["mark"]; atomId: string }[],
+  others: readonly MoleculeObject[] = []
+): Map<string, ElectronMarkCarryPlacement> {
+  if (!entries.length) return new Map();
+  // Whether a mark's ink meets a label of `molecule` by its glyph ink (`electronMarkInkClearancePx` to spare).
+  const onLabel = (molecule: MoleculeObject, mark: ElectronMarkCarryEntry["mark"]) =>
+    moleculeInkObstacles(molecule).labelGlyphInkMeets(objectRotationCenter(mark), electronMarkInkRadius(mark));
+  const blocked = entries.filter(entry => onLabel(after, entry.carried) && !onLabel(before, entry.before));
+  if (!blocked.length) return new Map();
+  const afterCarry = electronMarkCarryMolecule(after);
+  // Carried from where the transform put it, with no label depth allowed (`before` drawn without labels).
+  return carryElectronMarksToRedrawnMolecule({ ...afterCarry, labelBoxes: [] }, afterCarry,
+    blocked.map(entry => ({ mark: entry.carried, atomId: entry.atomId })), others.map(electronMarkCarryMolecule));
 }
 
 /**

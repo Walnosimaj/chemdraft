@@ -16,7 +16,7 @@ import {
   committedElectronMarkAssignments, nativeChargeAssociationRadiusPx, nativeElectronMarkAtomKey
 } from "../../document-workflow-core/src/electronMarks";
 import {
-  electronMarkAssociationRadiusPx, electronMarkAssociationSafetyMarginPx, electronMarkInkRadius, electronMarkPlacementReachPx,
+  electronMarkAssociationRadiusPx, electronMarkAssociationSafetyMarginPx, electronMarkFrameOnPage, electronMarkInkRadius, electronMarkPlacementReachPx,
   electronMarksClearingNewNeighbors, nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, transformPointForObject, type LayoutPoint
 } from "./index";
 import { chargedByMark, signMeetsLabelGlyphInk } from "./chargeSignLabelGlyphInk.fixture";
@@ -45,12 +45,13 @@ function cyclohexane(at: LayoutPoint, inward: number): MoleculeObject {
   return molecule(atoms, atoms.map((atom, index) => single(`b${index}`, atom.id, atoms[(index + 1) % 6]!.id)));
 }
 
-/** The charge mark the app's charge tool commits at `point` (`addChargeMarkAtPoint`): its frame kept on the page, anchored to the atom. */
-function toolMark(point: LayoutPoint, charge: number, atomId: string): ElectronMarkObject {
-  const half = nativeChargeMarkSizePx / 2;
-  return { id: "charge", type: "electron-mark", markKind: "charge", charge,
-    x: Math.min(Math.max(point.x - half, 0), Math.max(0, page.width - nativeChargeMarkSizePx)),
-    y: Math.min(Math.max(point.y - half, 0), Math.max(0, page.height - nativeChargeMarkSizePx)),
+/**
+ * The charge mark the app's charge tool commits at `point` (`addChargeMarkAtPoint`): its frame kept on the
+ * page by the one clamp the app stores through (`electronMarkFrameOnPage`), anchored to the atom.
+ */
+function toolMark(point: LayoutPoint, charge: number, atomId: string, sheet: { width: number; height: number } = page): ElectronMarkObject {
+  const { x, y } = electronMarkFrameOnPage(point, sheet.width, sheet.height);
+  return { id: "charge", type: "electron-mark", markKind: "charge", charge, x, y,
     width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx, rotation: 0,
     style: { source: "chemdraft-native-charge" }, anchor: { kind: "atom", objectId: "molecule", atomId } };
 }
@@ -208,6 +209,38 @@ describe("a spot the app's page clamp carries out of reach is never returned", (
       const after = committed(target, point!, sign);
       expect(after.a0).toEqual({ charge: sign.charge, radicals: sign.radical ? 1 : 0 });
       if (after.a1) expect(after.a1).toEqual({ charge: 0, radicals: 0 });
+    });
+  }
+});
+
+describe("one page clamp: placement judges the spot the app stores, on a page so wide it rounds to 4 px", () => {
+  // 18014398509482004 px wide: past 2^54, every page coordinate there is a whole multiple of 4 px. A carbon at
+  // (page width, 300): judged at the clamped centre itself, a spot read 24.52 px from the carbon, but the app
+  // stores the frame corner and commit reads the centre back from it, 26.10 px out, past the 25.3 px radius,
+  // where the sign floated and the carbon was left neutral. Placement now judges the read-back centre
+  // (`electronMarkFrameOnPage`, the clamp the app stores through), so it returns a spot that reads within the
+  // reach once stored, or none.
+  const wide = { width: 18014398509482004, height: 612 };
+  it("the stored corner and the centre commit reads back from it", () => {
+    const stored = electronMarkFrameOnPage({ x: wide.width, y: 300 }, wide.width, wide.height);
+    expect(stored.x).toBe(Math.max(0, wide.width - nativeChargeMarkSizePx));
+    expect(stored.center).toEqual({ x: stored.x + nativeChargeMarkSizePx / 2, y: 300 });
+    // The read-back centre is the stored mark's centre, bit for bit.
+    expect(centreOf(toolMark({ x: wide.width, y: 300 }, 1, "a0", wide))).toEqual(stored.center);
+    // On an ordinary page it is the same clamp as ever: the frame kept within [0, page - 18].
+    expect(electronMarkFrameOnPage({ x: -17, y: 700 }, page.width, page.height)).toEqual({ x: 0, y: page.height - 18, center: { x: 9, y: page.height - 9 } });
+  });
+
+  for (const sign of [{ charge: 1 }, { charge: 2, radical: true }]) for (const bonded of [false, true]) {
+    it(`${bonded ? "bonded" : "isolated"} carbon at (page width, 300), charge ${sign.charge}${sign.radical ? " radical" : ""}: within the reach once stored, or no spot`, () => {
+      const at = { x: wide.width, y: 300 };
+      const target = bonded ? molecule([carbon("a0", at), carbon("a1", { x: wide.width - 22, y: 300 })], [single("b0", "a0", "a1")])
+        : molecule([carbon("a0", at)], []);
+      const point = nativeChargePlacementPointForAtom(target, "a0", [target], wide.width, wide.height, undefined, sign);
+      if (!point) return;
+      const stored = centreOf(toolMark(point, sign.charge, "a0", wide));
+      expect(distance(stored, at)).toBeLessThanOrEqual(electronMarkPlacementReachPx(target) + 1e-6);
+      expect(distance(stored, at)).toBeLessThan(electronMarkAssociationRadiusPx(target));
     });
   }
 });

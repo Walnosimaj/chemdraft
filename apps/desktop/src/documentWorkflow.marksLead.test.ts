@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { deserializeDocument, serializeDocument, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { committedElectronMarkAssignments, nativeElectronMarkAtomKey } from "@chemdraft/document-workflow-core";
 import { atomLabelInkBoxes, electronMarkInkRadius, electronMarkOwnLeadMarginPx, planMoleculeAtomLabels, transformPointForObject } from "@chemdraft/layout-engine";
+import { signLabelGlyphInkGap } from "../../../packages/layout-engine/src/chargeSignLabelGlyphInk.fixture";
 import { structureEditChemistry } from "./commitChemistryGuard";
 import {
   applyChargeToolAtNativeAtom, applyNativeTemplatePlacementPlan, carryElectronMarksWithMovedAtoms,
@@ -111,16 +112,32 @@ describe("a moved mark keeps the largest lead", () => {
     expectKeptOnOwnAtom(result, fixture);
   });
 
-  it("benzene OMe relabels the charged atom without adding atoms or moving its mark", () => {
+  it("benzene OMe relabels the charged atom without adding atoms; its mark moves only off the OMe letters", () => {
+    // J3 round 9: a relabel keeps every mark off the labels it draws (`withElectronMarksKeptOffRelabelledMolecule`).
+    // On the top and bottom atoms the + stays exactly where it was; on the four side atoms "OMe" (or "MeO")
+    // is drawn across the old spot, so the + turns about its atom, at the same distance, off the letters
+    // (atom 1: (338.11, 278) to (335.59, 274.49)), and keeps its owner.
+    const moved: number[] = [];
     for (let index = 0; index < 6; index++) {
       const fixture = marked("benzene", index);
       const result = apply("OMe", fixture);
       expect(moleculesOf(result)[0]!.atoms).toHaveLength(6);
-      expect(center(markById(result, fixture.mark.id))).toEqual(center(fixture.mark));
       for (const atom of moleculesOf(result)[0]!.atoms) {
         expect(atom.formalCharge ?? 0).toBe(atom.id === fixture.target.atomId ? 1 : 0);
       }
+      const mark = markById(result, fixture.mark.id);
+      const molecule = moleculesOf(result)[0]!;
+      const own = atomPoint(molecule, fixture.target.atomId);
+      expect(committedElectronMarkAssignments(result.pages[0]).anchorByMarkId.get(mark.id))
+        .toEqual({ objectId: fixture.molecule.id, atomId: fixture.target.atomId });
+      expect(distance(center(mark), own)).toBeCloseTo(distance(center(fixture.mark), own), 6);
+      const reach = electronMarkInkRadius(mark);
+      expect(signLabelGlyphInkGap([molecule], center(mark), reach), `atom ${index}: ink on the OMe label`).toBeGreaterThanOrEqual(1);
+      const wasClear = signLabelGlyphInkGap([molecule], center(fixture.mark), reach) >= 1;
+      if (wasClear) expect(center(mark)).toEqual(center(fixture.mark));
+      else moved.push(index);
     }
+    expect(moved).toEqual([1, 2, 4, 5]);
   });
 
   it.each(["radical-dot", "lone-pair"] as const)("benzene, every atom and applicable route, with a %s", kind => {

@@ -17,6 +17,7 @@ import {
   type MoleculeObject
 } from "@chemdraft/chem-core";
 import {
+  electronMarkFrameOnPage,
   nativeChargeMarkSizePx,
   nativeChargePlacementPointForAtom,
   nativeRadicalPlacementPointForAtom,
@@ -371,16 +372,18 @@ export function resolveElectronMarkOwners(
     const place = (molecule: MoleculeObject, atom: MoleculeAtom, id: string,
       kind: { markKind: "charge"; charge: number } | { markKind: "radical-dot" }) => {
       const point = (kind.markKind === "charge"
-        ? nativeChargePlacementPointForAtom(molecule, atom.id, objects, page.width, page.height)
+        // Placed for the sign it draws: a 2+ is drawn larger than a +1.
+        ? nativeChargePlacementPointForAtom(molecule, atom.id, objects, page.width, page.height, undefined, { charge: kind.charge })
         : nativeRadicalPlacementPointForAtom(molecule, atom.id, objects, page.width, page.height))
         // A visual fallback only: when placement finds no free slot the mark sits on the atom's drawn
         // position; its explicit atom link, not its position, decides its owner.
         ?? transformPointForObject(molecule, atom);
       const size = nativeChargeMarkSizePx;
+      // The app's one page clamp, as the charge tool stores a mark.
+      const { x, y } = electronMarkFrameOnPage(point, page.width, page.height, { width: size, height: size });
       const mark: ElectronMarkObject = {
         id, type: "electron-mark", ...kind,
-        x: Math.max(0, Math.min(point.x - size / 2, page.width - size)),
-        y: Math.max(0, Math.min(point.y - size / 2, page.height - size)),
+        x, y,
         width: size, height: size, rotation: 0, style: { source: "chemdraft-native-charge" },
         anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id },
         atomAssociation: "explicit"
