@@ -47,86 +47,81 @@ export function cleanUpMoleculeSelection2d(
   if (!movable.size) return molecule;
 
   const source = stereoPerceptionMolfile(molecule);
-  const depiction = engines.relayout(source, {
+  const screen = (layout: PastedStructureDepiction) => {
+    if (layout.atoms.length !== molecule.atoms.length || layout.atoms.some(atom =>
+      !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) throw new Error(INCOMPLETE_LAYOUT);
+    return layout.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+  };
+  const returned = screen(engines.relayout(source, {
     fixedAtomIndices: molecule.atoms.flatMap((_, i) => movable.has(i) ? [] : [i])
-  });
-  if (depiction.atoms.length !== molecule.atoms.length || depiction.atoms.some(atom =>
-    !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
-    throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
-  }
-  const returned = depiction.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
-  // The inventor may return a component as the mirror image of the drawing. Rotation and scale
-  // cannot undo a reflection, so a mirrored ring would fold back over the fixed ring. Reflecting
-  // the generated coordinates is safe: only selected atoms take generated positions, and every
-  // check below (lengths, angles, overlaps, identity and stereo) runs on the final coordinates.
-  const mirrored = returned.map(point => ({ x: -point.x, y: point.y }));
-  const component = molecule.atoms.map(() => -1);
-  for (let seed = 0, id = 0; seed < component.length; seed++) {
-    if (component[seed] !== -1) continue;
-    const stack = [seed];
-    component[seed] = id;
-    while (stack.length) {
-      for (const next of adjacency[stack.pop()!]!) {
-        if (component[next] === -1) { component[next] = id; stack.push(next); }
-      }
-    }
-    id++;
-  }
-  const components = [...new Set([...movable].map(i => component[i]!))];
+  }));
+  // The unconstrained template is mirror-independent: fetch it once, only if a check needs it.
+  let idealBoundary: Point[] | undefined;
+  const ideal = () => (idealBoundary ??= screen(engines.relayout(source, { fixedAtomIndices: [] })));
+  const finish = (generated: readonly Point[], points: Point[]) =>
+    finishSelectionCleanup(molecule, movable, adjacency, edges, generated, points, source, engines, ideal);
+  // A refusal that another image of the same layout might pass: geometry or stereo, never an
+  // incomplete engine result or an unexpected failure.
+  const retryable = (error: unknown) => error instanceof Error &&
+    error.message.startsWith("Clean Up Selection") && error.message !== INCOMPLETE_LAYOUT;
+
+  // The layout exactly as the engine returned it comes first; if accepted, it is final.
   const placedReturned = placeSelectedFragments(molecule, movable, adjacency, edges, returned);
-  const placedMirrored = placeSelectedFragments(molecule, movable, adjacency, edges, mirrored);
-  const handedness = new Map<number, { mirror: boolean; tied: boolean }>();
-  for (const id of components) {
-    // Three or more fixed atoms off one line determine the handedness: use the mirror only
-    // when its fixed atoms fit the drawing clearly better. One fixed atom, two, or a straight
-    // line of them fit both images equally; then keep the re-laid atoms nearest where they were
-    // drawn, which keeps them on the side of the fixed atoms they were drawn on.
-    const fixed = molecule.atoms.flatMap((_, i) => component[i] === id && !movable.has(i) ? [i] : []);
-    const returnedFit = similarityFit(fixed, returned, molecule.atoms);
-    const mirroredFit = similarityFit(fixed, mirrored, molecule.atoms);
-    if (Math.abs(mirroredFit - returnedFit) > CLEAR_HANDEDNESS_MARGIN) {
-      handedness.set(id, { mirror: mirroredFit > returnedFit, tied: false });
-    } else {
-      const members = [...movable].filter(i => component[i] === id);
-      handedness.set(id, { tied: true, mirror: displacement(members, placedMirrored, molecule.atoms) <
-        displacement(members, placedReturned, molecule.atoms) - 1e-9 });
-    }
-  }
-  const attempt = (flipTied: boolean) => {
-    const mirrorAtom = (i: number) => {
-      const choice = handedness.get(component[i]!);
-      return choice !== undefined && choice.mirror !== (flipTied && choice.tied);
-    };
-    const generated = returned.map((point, i) => mirrorAtom(i) ? mirrored[i]! : point);
-    const points = molecule.atoms.map((atom, i) => !movable.has(i) ? { x: atom.x, y: atom.y }
-      : mirrorAtom(i) ? placedMirrored[i]! : placedReturned[i]!);
-    return finishSelectionCleanup(molecule, movable, adjacency, edges, generated, points, source, engines, ideal);
-  };
-  // Cache the unconstrained template: it is mirror-independent and both attempts may need it.
-  let idealBoundary: { x: number; y: number }[] | undefined;
-  const ideal = () => {
-    if (!idealBoundary) {
-      const layout = engines.relayout(source, { fixedAtomIndices: [] });
-      if (layout.atoms.length !== molecule.atoms.length || layout.atoms.some(atom =>
-        !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
-        throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
-      }
-      idealBoundary = layout.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
-    }
-    return idealBoundary;
-  };
+  let firstRefusal: unknown;
   try {
-    return attempt(false);
+    return finish(returned, [...placedReturned]);
   } catch (error) {
-    // A tie is a guess, not a measurement. If the preferred image is refused (for instance a
-    // wedge would no longer mean the same stereocentre), the other image gets the same checks.
-    if (![...handedness.values()].some(choice => choice.tied)) throw error;
-    try { return attempt(true); } catch { throw error; }
+    if (!retryable(error)) throw error;
+    firstRefusal = error;
   }
+
+  // The engine may return a connected component as the mirror image of the drawing; rotation
+  // and scale cannot undo that, so a re-laid ring can fold back over the fixed ring. Reflecting
+  // a component's generated coordinates is safe: every check runs again on the final coordinates.
+  const mirrored = returned.map(point => ({ x: -point.x, y: point.y }));
+  const placedMirrored = placeSelectedFragments(molecule, movable, adjacency, edges, mirrored);
+  const component = molecule.atoms.map(() => -1);
+  for (let seed = 0; seed < component.length; seed++) {
+    for (const stack = component[seed] === -1 ? [seed] : []; stack.length;) {
+      const atom = stack.pop()!;
+      if (component[atom] === -1) { component[atom] = seed; stack.push(...adjacency[atom]!); }
+    }
+  }
+  const ids = [...new Set([...movable].map(i => component[i]!))];
+  // Each component prefers the image whose fixed atoms fit the drawing better. One or two fixed
+  // atoms, or a straight line of them, fit both equally: then prefer the image whose re-laid atoms
+  // stay nearest the drawing. The fit only orders the candidates; none is excluded by it.
+  const preference = ids.map(id => {
+    const fixed = molecule.atoms.flatMap((_, i) => component[i] === id && !movable.has(i) ? [i] : []);
+    const gain = similarityFit(fixed, mirrored, molecule.atoms) - similarityFit(fixed, returned, molecule.atoms);
+    if (Math.abs(gain) > 1e-9) return { mirror: gain > 0, loss: Math.abs(gain) };
+    const members = [...movable].filter(i => component[i] === id);
+    return { mirror: displacement(members, placedMirrored, molecule.atoms) <
+      displacement(members, placedReturned, molecule.atoms), loss: 0 };
+  });
+  const disagreements = (mask: readonly boolean[]) => mask.filter((m, k) => m !== preference[k]!.mirror).length;
+  const loss = (mask: readonly boolean[]) =>
+    mask.reduce((sum, m, k) => sum + (m !== preference[k]!.mirror ? preference[k]!.loss : 0), 0);
+  // Up to four components: every combination (at most 15 more layouts). Beyond that, the
+  // preferred combination and those differing from it in one component. Never more than 16.
+  const masks = ids.length <= 4
+    ? Array.from({ length: 2 ** ids.length }, (_, bits) => ids.map((_, k) => (bits >> k & 1) === 1))
+    : [preference.map(p => p.mirror), ...ids.map((_, j) => preference.map((p, k) => p.mirror !== (k === j)))];
+  const candidates = masks.filter(mask => mask.some(Boolean))
+    .sort((a, b) => disagreements(a) - disagreements(b) || loss(a) - loss(b)).slice(0, 16);
+  for (const mask of candidates) {
+    const mirrorAtom = (i: number) => mask[ids.indexOf(component[i]!)] === true;
+    try {
+      return finish(returned.map((point, i) => mirrorAtom(i) ? mirrored[i]! : point),
+        placedReturned.map((point, i) => mirrorAtom(i) ? placedMirrored[i]! : point));
+    } catch (error) {
+      if (!retryable(error)) throw error;
+    }
+  }
+  throw firstRefusal;
 }
 
-/** Above this difference in normalised fit, the fixed atoms decide the layout's handedness. */
-const CLEAR_HANDEDNESS_MARGIN = 0.05;
+const INCOMPLETE_LAYOUT = "Clean Up Selection refused: the layout engine returned incomplete coordinates.";
 
 type Point = { x: number; y: number };
 

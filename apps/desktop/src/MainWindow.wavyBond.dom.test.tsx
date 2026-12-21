@@ -130,8 +130,10 @@ describe("MainWindow wavy bond undo", () => {
     for (const [tool, order] of [["tool.doubleBond", "double"], ["tool.tripleBond", "triple"]] as const) {
       await command(tool);
       await bondClick();
-      expect(molecule()!.bonds[0]).toMatchObject({ order, display: { bondStyle: "wedge" },
+      // A wedge means a single bond, so a double or triple drops it; Undo brings it back.
+      expect(molecule()!.bonds[0]).toMatchObject({ order,
         fromAtomId: wedge.bonds[0]!.fromAtomId, toAtomId: wedge.bonds[0]!.toAtomId });
+      expect(molecule()!.bonds[0]!.display?.bondStyle).toBeUndefined();
       await command("edit.undo");
       expect(molecule()).toEqual(wedge);
     }

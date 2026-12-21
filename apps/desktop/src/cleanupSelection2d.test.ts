@@ -27,18 +27,6 @@ function distorted(molecule: MoleculeObject, indices: readonly number[]) {
   return { ...molecule, atoms: molecule.atoms.map((atom, i) => indices.includes(i)
     ? { ...atom, x: atom.x + 14 * (indices.indexOf(i) + 1), y: atom.y + 11 * (indices.indexOf(i) + 1) } : atom) };
 }
-/** Reflect the given atoms of an engine layout across the line through atoms `p` and `q`. */
-function reflectAtoms<T extends { atoms: ReadonlyArray<{ x: number; y: number }> }>(
-  depiction: T, indices: readonly number[], p: number, q: number
-): T {
-  const a = depiction.atoms[p]!, b = depiction.atoms[q]!;
-  const ux = b.x - a.x, uy = b.y - a.y, uu = ux * ux + uy * uy;
-  return { ...depiction, atoms: depiction.atoms.map((atom, i) => {
-    if (!indices.includes(i)) return atom;
-    const vx = atom.x - a.x, vy = atom.y - a.y, t = (ux * vx + uy * vy) / uu;
-    return { ...atom, x: a.x + 2 * ux * t - vx, y: a.y + 2 * uy * t - vy };
-  }) };
-}
 function selected(molecule: MoleculeObject, indices: readonly number[]): CleanupMoleculeSelection {
   return { atomIds: indices.map(i => molecule.atoms[i]!.id), bondIds: [] };
 }
@@ -128,8 +116,8 @@ describe("constrained 2D cleanup", () => {
   });
 
   it.each([
-    { smiles: "CC(C)(C)C1=CC=CC=C1", fused: false },
-    { smiles: "CC(C)(C)C1=CC=CC2=CC=CC=C12", fused: true }
+    { smiles: "CC1=CC=CC=C1", fused: false },
+    { smiles: "CC1=CC=CC2=CC=CC=C12", fused: true }
   ])("preserves the ring-relative double strokes after reflecting $smiles", ({ smiles, fused }) => {
     const { document, molecule } = fixture(smiles);
     const beforeSides = ringInteriorDoubleBondSides(molecule);
@@ -144,16 +132,14 @@ describe("constrained 2D cleanup", () => {
         ...(bond.id === outsideId ? { doubleBondSideSource: "user" } : {}) } };
     });
     const before = structuredClone(molecule);
-    // The fixed tert-butyl fixes the handedness, so the ring reflected across its attachment
-    // axis is kept as laid out (a whole-layout mirror would be undone by the handedness fit).
+    const depiction = depictSmiles2D(smiles);
     const afterDocument = cleanUpMoleculeSelections2d(document,
-      [{ objectId: molecule.id, atomIds: molecule.atoms.slice(4).map(atom => atom.id), bondIds: [] }], {
-        ...engines, relayout: (molfile, options) =>
-          reflectAtoms(relayoutMolfile2D(molfile, options), molecule.atoms.slice(4).map((_, i) => i + 4), 1, 4)
+      [{ objectId: molecule.id, atomIds: molecule.atoms.slice(1).map(atom => atom.id), bondIds: [] }], {
+        ...engines, relayout: () => ({ ...depiction, atoms: depiction.atoms.map(atom => ({ ...atom, y: -atom.y })) })
       });
     const after = afterDocument.pages[0]!.objects[0] as MoleculeObject;
     expect(molecule).toEqual(before);
-    expect(after.atoms.slice(0, 4)).toEqual(before.atoms.slice(0, 4));
+    expect(after.atoms[0]).toEqual(before.atoms[0]);
     expect(identity(after)).toEqual(identity(before));
     const afterSides = ringInteriorDoubleBondSides(after);
     const canvas = renderToStaticMarkup(createElement(MainWindow, { initialDocument: afterDocument, initialPaletteMode: "hidden" }));
@@ -441,18 +427,31 @@ describe("constrained 2D cleanup", () => {
     const { molecule, document } = fixture("N[C@@H](F)CCCO");
     const selection = selected(molecule, [0, 1, 2, 3]);
     const before = structuredClone(document);
-    // A hostile engine swaps two ligands of the selected stereocentre, inverting it with standard
-    // lengths and angles; wedges remain native and must fail read-back.
-    const relayout: typeof engines.relayout = (molfile, options) => {
+    // A hostile engine reflects only the selected part; wedges remain native and must fail read-back.
+    // Clean Up then tries the reflection of that layout, which restores the drawn centre: accepted.
+    const relayout = (molfile: string) => {
+      const depiction = relayoutMolfile2D(molfile);
+      return { ...depiction, atoms: depiction.atoms.map(atom => ({ ...atom, x: -atom.x })) };
+    };
+    const after = cleanUpMoleculeSelection2d(molecule, selection, { ...engines, relayout });
+    expectContract(molecule, after, selection);
+    expect(document).toEqual(before);
+    // With two stereocentres, a swap of two ligands at one inverts it in the engine's image and
+    // the other in the reflection: every image is refused and the drawing stays unchanged.
+    const two = fixture("N[C@@H](F)C[C@H](Cl)CCO");
+    const twoBefore = structuredClone(two.document);
+    const swapping: typeof engines.relayout = (molfile, options) => {
       const depiction = relayoutMolfile2D(molfile, options);
       return { ...depiction, atoms: depiction.atoms.map((atom, i) =>
         i === 0 ? { ...atom, x: depiction.atoms[2]!.x, y: depiction.atoms[2]!.y }
           : i === 2 ? { ...atom, x: depiction.atoms[0]!.x, y: depiction.atoms[0]!.y } : atom) };
     };
-    expect(() => cleanUpMoleculeSelections2d(document, [{ ...selection, objectId: molecule.id }],
-      { ...engines, relayout })).toThrow(/stereochemistry/);
-    expect(document).toEqual(before);
+    expect(() => cleanUpMoleculeSelections2d(two.document,
+      [{ ...selected(two.molecule, [0, 1, 2, 3, 4, 5, 6]), objectId: two.molecule.id }],
+      { ...engines, relayout: swapping })).toThrow(/stereochemistry/);
+    expect(two.document).toEqual(twoBefore);
   });
+
 
   it("refuses a layout that flips one selected alkene ligand across its fixed double-bond axis", () => {
     const { molecule } = fixture("F/C=C/CCCO");
@@ -587,17 +586,19 @@ describe("constrained 2D cleanup chooses the layout's handedness", () => {
       }
       return { document, molecule };
     }
-    it.each(orientations)("keeps the bicycle on its drawn side at $degrees degrees (flipped: $flip)", ({ degrees, flip }) => {
+    it.each(orientations)("cleans up at $degrees degrees (flipped: $flip) in either image the engine returns", ({ degrees, flip }) => {
       const { molecule } = arrange(degrees, flip);
-      const benzene = ring(molecule, 6), cycle = ring(molecule, 7);
       const selection = selected(molecule, molecule.atoms.slice(fixed).map((_, i) => i + fixed));
-      const after = cleanUpMoleculeSelection2d(molecule, selection, engines);
-      expectContract(molecule, after, selection);
-      for (const loop of [benzene, cycle]) {
-        expect(Math.sign(signedArea(after, loop))).toBe(Math.sign(signedArea(molecule, loop)));
+      const withoutSides = (bonds: MoleculeObject["bonds"]) =>
+        bonds.map(({ display, ...bond }) => ({ ...bond, display: { ...display, doubleBondSide: undefined } }));
+      for (const relayoutEngines of [engines, mirroredEngines]) {
+        // These fixed atoms cannot tell the two images apart, so the engine's own image is kept
+        // whenever it passes. Turning the bicycle over may move its double strokes to the
+        // reconciled ring side; nothing else about the bonds changes.
+        const after = cleanUpMoleculeSelection2d(molecule, selection, relayoutEngines);
+        expectContract(molecule, { ...after, bonds: molecule.bonds }, selection);
+        expect(withoutSides(after.bonds)).toEqual(withoutSides(molecule.bonds));
       }
-      // The choice follows the drawing, not the engine: a mirrored engine gives the same result.
-      expectSameResult(after, cleanUpMoleculeSelection2d(molecule, selection, mirroredEngines));
     });
   });
 
@@ -648,5 +649,72 @@ describe("constrained 2D cleanup chooses the layout's handedness", () => {
     expect(() => cleanUpMoleculeSelections2d(document, [{ objectId: molecule.id, ...selected(molecule, cycle) }],
       mirror ? mirroredEngines : engines)).toThrow(/Clean Up Selection refused: .*keeping the unselected atoms fixed/);
     expect(document).toEqual(before);
+  });
+});
+
+describe("constrained 2D cleanup tries the engine's own image first", () => {
+  /** Turn the drawing about its centre, then drag one atom by (dx, dy). */
+  function dragged(smiles: string, degrees: number, atom: number, dx: number, dy: number) {
+    const { document, molecule } = fixture(smiles);
+    const cx = molecule.atoms.reduce((sum, a) => sum + a.x, 0) / molecule.atoms.length;
+    const cy = molecule.atoms.reduce((sum, a) => sum + a.y, 0) / molecule.atoms.length;
+    const t = degrees * Math.PI / 180;
+    molecule.atoms = molecule.atoms.map((a, i) => {
+      const x = a.x - cx, y = a.y - cy;
+      return { ...a, x: cx + x * Math.cos(t) - y * Math.sin(t) + (i === atom ? dx : 0),
+        y: cy + x * Math.sin(t) + y * Math.cos(t) + (i === atom ? dy : 0) };
+    });
+    document.pages[0]!.objects = [molecule];
+    return { document, molecule };
+  }
+  const round = (molecule: MoleculeObject) => molecule.atoms.map(atom => [+atom.x.toFixed(3), +atom.y.toFixed(3)]);
+
+  it.each([
+    // Two enantiomeric centres in two components: no single image choice keeps both unless each
+    // component keeps the engine's image.
+    { label: "two enantiomeric components", smiles: "F[C@H](Cl)C.F[C@@H](Cl)C.[He]", degrees: 0, atom: 0, dx: 55, dy: 44, selection: [0, 1, 2, 3, 4, 5, 6, 7],
+      // Coordinates from 83e86cc9, before mirrored images were tried.
+      base: [[316.576, 224.229], [296.15, 232.4], [278.861, 218.795], [293.013, 254.175], [282.4, 300.6],
+        [282.4, 278.6], [301.453, 267.6], [263.347, 267.6], [336.653, 250]] },
+    // A turned meso diol: a reflection keeps the canonical identity but inverts both centres by atom.
+    { label: "a turned meso diol", smiles: "C[C@H](O)[C@H](O)C.[He]", degrees: 60, atom: 0, dx: 70, dy: -55, selection: [0, 1, 2, 3, 4, 5],
+      base: [[310.194, 260.52], [294.91, 244.695], [273.564, 250.019], [300.973, 223.547], [322.319, 218.224],
+        [285.69, 207.723], [313.401, 290.272]] }
+  ])("keeps the result accepted before mirrored images were tried, with $label", ({ smiles, degrees, atom, dx, dy, selection, base }) => {
+    const { document, molecule } = dragged(smiles, degrees, atom, dx, dy);
+    const before = structuredClone(document);
+    const after = cleanUpMoleculeSelections2d(document, [{ objectId: molecule.id, ...selected(molecule, selection) }], engines);
+    expect(document).toEqual(before);
+    const cleaned = cleanUpMoleculeSelection2d(molecule, selected(molecule, selection), engines);
+    expect((after.pages[0]!.objects[0] as MoleculeObject).atoms).toEqual(cleaned.atoms);
+    // expectContract compares stereo tags by atom, so an inverted meso pair is caught too.
+    expectContract(molecule, cleaned, selected(molecule, selection));
+    expect(round(cleaned)).toEqual(base);
+  });
+
+  it("reports the first refusal when every image is refused", () => {
+    const { document, molecule } = dragged("F[C@H](Cl)C.F[C@@H](Cl)C.[He]", 0, 0, 55, 44);
+    const before = structuredClone(document);
+    let calls = 0;
+    const assertIdentity = vi.fn(() => { throw new Error(`Clean Up Selection refused: check ${++calls}.`); });
+    expect(() => cleanUpMoleculeSelections2d(document, [{ objectId: molecule.id, ...selected(molecule, [0, 1, 2, 3, 4, 5, 6, 7]) }],
+      { ...engines, assertIdentity })).toThrow("Clean Up Selection refused: check 1.");
+    // The engine's image was refused first; reflections were tried after it (some of the
+    // three other combinations of the two components' images stop at a geometry check).
+    expect(assertIdentity.mock.calls.length).toBeGreaterThan(1);
+    expect(document).toEqual(before);
+  });
+
+  it("refuses incomplete engine coordinates at once, without trying a reflection", () => {
+    const { document, molecule } = dragged("F[C@H](Cl)C.F[C@@H](Cl)C.[He]", 0, 0, 55, 44);
+    const relayout = vi.fn((molfile: string, options: { fixedAtomIndices: readonly number[] }) => {
+      const depiction = relayoutMolfile2D(molfile, options);
+      return { ...depiction, atoms: depiction.atoms.slice(1) };
+    });
+    const assertIdentity = vi.fn(assertConstrainedLayoutIdentity);
+    expect(() => cleanUpMoleculeSelections2d(document, [{ objectId: molecule.id, ...selected(molecule, [0, 1, 2, 3]) }],
+      { relayout, assertIdentity })).toThrow(/incomplete coordinates/);
+    expect(relayout).toHaveBeenCalledTimes(1);
+    expect(assertIdentity).not.toHaveBeenCalled();
   });
 });
