@@ -936,6 +936,59 @@ describe("usePluginRuntime installed catalog readiness", () => {
   });
 });
 
+describe("usePluginRuntime startup with an unreadable installed-plugin list", () => {
+  it("reports why the list could not be read, writes nothing, and lists nothing as installed", async () => {
+    // What the Tauri binding throws for a list it is not allowed to read: not "not found", so not absent.
+    const denied = "failed to open file at path: /app-data/installed-plugins.json with error: " +
+      "Permission denied (os error 13)";
+    const writes = vi.fn(async () => {
+      throw new Error("startup must not write while the list is unreadable");
+    });
+    const fs = {
+      readTextFile: vi.fn(async (path: string) => {
+        if (path === "installed-plugins.json") throw new Error(denied);
+        return undefined;
+      }),
+      writeFile: writes,
+      writeTextFile: writes,
+      rename: writes,
+      removeDir: writes,
+      mkdir: writes,
+      readDirNames: vi.fn(async () => []),
+      exists: vi.fn(async () => false)
+    };
+    hookMocks.stagingFs = fs as unknown as typeof hookMocks.stagingFs;
+    const actual = await vi.importActual<typeof import("./installPluginPackage")>("./installPluginPackage");
+    hookMocks.loadInstalledPlugins.mockImplementation(actual.loadInstalledPlugins);
+
+    let view: PluginRuntimeView | undefined;
+    function Probe() {
+      view = usePluginRuntime({
+        getActiveDocument: () => undefined,
+        getSelection: () => ({ objectIds: [], molecules: [] })
+      });
+      return null;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Probe)));
+    for (let attempt = 0; attempt < 20 && !view!.installedPluginCatalogReady; attempt += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    expect(view!.installedPluginCatalogReady).toBe(true);
+
+    const reported = view!.runtime.panels.getDiagnostics()
+      .filter((diagnostic) => diagnostic.code === "installed-plugin-catalog-unreadable");
+    expect(reported).toHaveLength(1);
+    expect(reported[0].message).toMatch(/^Cannot read the installed-plugin list: /);
+    expect(reported[0].message).toContain("Permission denied (os error 13)");
+    expect(view!.installedPlugins).toEqual([]);
+    expect(writes).not.toHaveBeenCalled();
+    expect(fs.readDirNames).not.toHaveBeenCalled();
+  });
+});
+
 describe("usePluginRuntime saves open documents before a large package", () => {
   async function mountHook(flushSessionBeforeLargePackage?: () => Promise<void>): Promise<() => PluginRuntimeView> {
     hookMocks.loadInstalledPlugins.mockResolvedValue({ installed: [catalogEntry("1.0.0", "a".repeat(64))], failures: [] });

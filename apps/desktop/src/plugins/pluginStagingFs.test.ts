@@ -8,7 +8,13 @@ import { describe, expect, it, vi } from "vitest";
 import { createZipFixture } from "../testSupport/zipFixture";
 import { stagePluginEntries } from "./installPluginPackage";
 import { readPluginPackageArchive, sha256Hex } from "./pluginPackageArchive";
-import { STAGING_WRITE_PIECE_BYTES, writeFileInPieces, type PluginStagingFs } from "./pluginStagingFs";
+import {
+  STAGING_WRITE_PIECE_BYTES,
+  isFileNotFoundError,
+  writeFileInPieces,
+  type PluginStagingFs,
+  type StagingFsPlatform
+} from "./pluginStagingFs";
 
 interface Op {
   kind: "write" | "append";
@@ -242,5 +248,56 @@ describe("stagePluginEntries in pieces", () => {
       stagePluginEntries(fs, "installed-plugins/p", [{ path: "../evil", bytes: new Uint8Array(4) }], 2)
     ).rejects.toThrow(/outside the plugin's directory/);
     expect(fs.ops).toEqual([]);
+  });
+});
+
+/**
+ * Only a read error that proves the file is not there may read as "absent"; the installed-plugin list
+ * is rewritten from an absent read, so anything else must stay an error. The texts are the Rust
+ * `io::Error` messages the Tauri fs plugin rejects with, wrapped as it wraps them.
+ */
+describe("isFileNotFoundError", () => {
+  const wrap = (error: string) => `failed to open file at path: /app-data/installed-plugins.json with error: ${error}`;
+  const notFound: Array<[StagingFsPlatform, string]> = [
+    ["macos", wrap("No such file or directory (os error 2)")],
+    ["linux", wrap("No such file or directory (os error 2)")],
+    ["windows", wrap("The system cannot find the file specified. (os error 2)")],
+    ["windows", wrap("The system cannot find the path specified. (os error 3)")],
+    ["macos", "NO SUCH FILE OR DIRECTORY (OS ERROR 2)"],
+    ["linux", "no such file or directory (os  error 2)"]
+  ];
+  const present: Array<[StagingFsPlatform, string]> = [
+    ["macos", wrap("Permission denied (os error 13)")],
+    ["linux", wrap("Permission denied (os error 13)")],
+    ["macos", wrap("Operation not permitted (os error 1)")],
+    ["linux", wrap("Input/output error (os error 5)")],
+    ["linux", wrap("Not a directory (os error 20)")],
+    ["windows", wrap("Access is denied. (os error 5)")],
+    ["windows", wrap("The process cannot access the file because it is being used by another process. (os error 32)")],
+    ["windows", wrap("The device is not ready. (os error 21)")],
+    // ESRCH on macOS and Linux: never a missing file.
+    ["macos", wrap("No such process (os error 3)")],
+    ["linux", wrap("No such process (os error 3)")],
+    ["macos", "forbidden path: /app-data/installed-plugins.json"],
+    ["windows", "forbidden path: C:\\Users\\me\\AppData\\Roaming\\installed-plugins.json"],
+    ["linux", ""]
+  ];
+
+  it.each(notFound)("on %s, %j means the file is not there", (platform, text) => {
+    expect(isFileNotFoundError(text, platform)).toBe(true);
+    expect(isFileNotFoundError(new Error(text), platform)).toBe(true);
+  });
+
+  it.each(present)("on %s, %j does not prove the file is missing", (platform, text) => {
+    expect(isFileNotFoundError(text, platform)).toBe(false);
+    expect(isFileNotFoundError(new Error(text), platform)).toBe(false);
+  });
+
+  it("reads a Node-style ENOENT code and ignores values that are not errors", () => {
+    expect(isFileNotFoundError(Object.assign(new Error("open failed"), { code: "ENOENT" }), "linux")).toBe(true);
+    expect(isFileNotFoundError(Object.assign(new Error("open failed"), { code: "EACCES" }), "linux")).toBe(false);
+    expect(isFileNotFoundError(undefined, "macos")).toBe(false);
+    expect(isFileNotFoundError(null, "windows")).toBe(false);
+    expect(isFileNotFoundError(2, "linux")).toBe(false);
   });
 });
