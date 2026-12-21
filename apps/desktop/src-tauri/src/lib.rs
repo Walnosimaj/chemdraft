@@ -1666,14 +1666,7 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        // A New or Open delivered just before this close (Tao drains queued menu
-                        // events first) keeps the window shown, as does the quit's save prompt.
-                        let last_revealing = *LAST_REVEALING_COMMAND_DELIVERY.lock().unwrap();
-                        if main_close_hides_document_window(
-                            last_revealing,
-                            Instant::now(),
-                            &QUIT,
-                        ) {
+                        if !prompt_waits_for_user(&QUIT) {
                             // Hiding keeps the app alive, so end the window's menu clicks here:
                             // running companion work launches and opens nothing more.
                             // Dock reopen reuses this webview and its synchronized menu.
@@ -10449,39 +10442,6 @@ fn menu_command_reveals_document_window(
         && !document_on_screen()
 }
 
-/// How long after a New or Open reaches the document window a close of that window is taken as
-/// part of the same burst and does not hide it. Tao drains a batch of queued menu events before the
-/// `CloseRequested` that Close Window (Cmd+W), the title bar's close button, or File ▸ Close queued
-/// in the same batch, so the two arrive within one event-loop turn: microseconds apart, a few
-/// milliseconds when the main thread is busy. 500 ms leaves room for a stalled turn (a slow webview
-/// or a menu rebuild) while staying shorter than it takes to see the window and close it on
-/// purpose; a close any later hides as before.
-#[cfg(any(target_os = "macos", test))]
-const MAIN_CLOSE_AFTER_REVEALING_COMMAND_GRACE: Duration = Duration::from_millis(500);
-
-/// macOS: when a New or Open that may reveal the document window was last delivered. Only read,
-/// never consumed, so every close in a burst is covered whatever its source, and nothing can be
-/// left pending for a later close to trip over.
-#[cfg(target_os = "macos")]
-static LAST_REVEALING_COMMAND_DELIVERY: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Whether the macOS `CloseRequested` handler hides the document window. Cmd+W (or the red button)
-/// then Cmd+N or Cmd+O in one batch delivered New to a window still on screen (no reveal) and then
-/// hid it, leaving the new tab hidden: a close within
-/// `MAIN_CLOSE_AFTER_REVEALING_COMMAND_GRACE` of a delivered New or Open keeps the window shown. Nor
-/// does the window hide while the quit's save prompt awaits it or shows.
-#[cfg(any(target_os = "macos", test))]
-fn main_close_hides_document_window(
-    last_revealing_command: Option<Instant>,
-    now: Instant,
-    quit: &QuitFlow,
-) -> bool {
-    let follows_revealing_command = last_revealing_command.is_some_and(|delivered| {
-        now.saturating_duration_since(delivered) <= MAIN_CLOSE_AFTER_REVEALING_COMMAND_GRACE
-    });
-    !follows_revealing_command && !prompt_waits_for_user(quit)
-}
-
 fn reveal_document_window_for_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
@@ -10496,11 +10456,6 @@ fn reveal_document_window_for_menu_command<R: Runtime>(
         &QUIT,
     ) {
         return;
-    }
-    // A close queued behind this command must not hide the window it is about to use.
-    #[cfg(target_os = "macos")]
-    {
-        *LAST_REVEALING_COMMAND_DELIVERY.lock().unwrap() = Some(Instant::now());
     }
     let reveal = menu_command_reveals_document_window(
         cfg!(target_os = "macos"),
@@ -22975,138 +22930,6 @@ mod tests {
         expect_true(flow.in_progress());
         expect_false(reveals(flow, "document.new"));
         expect_false(reveals(flow, "document.open"));
-    }
-
-    /// Cmd+W (or the red button, or File ▸ Close) then Cmd+N or Cmd+O in one batch: Tao delivers
-    /// the menu commands before the queued CloseRequested, so New finds the window still on screen
-    /// (no reveal) and every close that follows within the grace must not hide it. Later closes
-    /// hide as before; the record is never consumed.
-    #[test]
-    fn a_close_just_after_a_new_or_open_keeps_the_document_window_shown() {
-        let idle = test_quit_flow(NEVER, NEVER);
-        let start = Instant::now();
-        let later = |millis| start + Duration::from_millis(millis);
-        assert_eq!(
-            MAIN_CLOSE_AFTER_REVEALING_COMMAND_GRACE,
-            Duration::from_millis(500)
-        );
-
-        // No New or Open delivered: an ordinary close hides.
-        expect_true(main_close_hides_document_window(None, start, idle));
-
-        // Within the grace: kept shown, however many closes arrive in the burst (two Cmd+W, a
-        // Cmd+W and the red button), at the boundary included.
-        let delivered = Some(start);
-        for millis in [0, 1, 2, 3, 250, 500] {
-            expect_false(main_close_hides_document_window(
-                delivered,
-                later(millis),
-                idle,
-            ));
-        }
-        // A close timestamped before the delivery it races with is still in the burst.
-        expect_false(main_close_hides_document_window(
-            Some(later(5)),
-            start,
-            idle,
-        ));
-
-        // After the grace: a deliberate close hides again.
-        expect_true(main_close_hides_document_window(
-            delivered,
-            later(501),
-            idle,
-        ));
-        expect_true(main_close_hides_document_window(
-            delivered,
-            later(5_000),
-            idle,
-        ));
-    }
-
-    /// While the quit's save prompt awaits the document window or shows, a close never hides it,
-    /// with or without a recent New or Open; and a New or Open during any quit phase is not
-    /// recorded, since only a command that may reveal reaches the record.
-    #[test]
-    fn a_close_during_the_quit_prompt_never_hides_the_document_window() {
-        let start = Instant::now();
-        let later = start + Duration::from_secs(10);
-        let flow = test_quit_flow(NEVER, NEVER);
-        let host = ControlledQuitHost::new();
-        let id = request_prompted_quit_with(flow, &host).unwrap();
-        for (phase, acknowledge) in [
-            (QuitPromptPhase::AwaitingWindow, false),
-            (QuitPromptPhase::Showing, true),
-        ] {
-            if acknowledge {
-                assert!(acknowledge_quit_prompt(flow, id, true));
-            }
-            assert_eq!(flow.prompt.lock().unwrap().1, phase);
-            expect_false(main_close_hides_document_window(None, later, flow));
-            expect_false(main_close_hides_document_window(Some(start), later, flow));
-            expect_false(main_close_hides_document_window(Some(later), later, flow));
-            // New or Open now would not be recorded.
-            expect_false(menu_command_may_reveal_document_window(
-                true,
-                "document.new",
-                true,
-                flow,
-            ));
-        }
-        // Cancelled: closes hide again, unless a New or Open just came.
-        assert_eq!(cancel_quit_with(flow, id), QuitCancelOutcome::Cancelled);
-        expect_true(main_close_hides_document_window(None, later, flow));
-        expect_false(main_close_hides_document_window(Some(later), later, flow));
-    }
-
-    /// The rule is wired where it needs to be: New and Open record their delivery once they may
-    /// reveal (after the quit and setup gates), Close Window records nothing, and the macOS
-    /// CloseRequested handler consults the decision before hiding anything.
-    #[test]
-    fn the_revealing_command_time_is_recorded_on_delivery_and_consulted_before_hiding() {
-        let source = include_str!("lib.rs");
-        let close_key = source
-            .split("fn close_key_window<R: Runtime>(")
-            .nth(1)
-            .unwrap()
-            .split("fn about_menu_item<R: Runtime>(")
-            .next()
-            .unwrap();
-        assert!(!close_key.contains("LAST_REVEALING_COMMAND_DELIVERY"));
-        assert!(close_key.contains("_ => key_window.performClose(None),"));
-        let helper = source
-            .split("fn reveal_document_window_for_menu_command<R: Runtime>(")
-            .nth(1)
-            .unwrap()
-            .split("fn emit_menu_command<R: Runtime>(")
-            .next()
-            .unwrap();
-        let may = helper
-            .find("menu_command_may_reveal_document_window(")
-            .unwrap();
-        let record = helper
-            .find("*LAST_REVEALING_COMMAND_DELIVERY.lock().unwrap() = Some(Instant::now());")
-            .unwrap();
-        assert!(may < record);
-        assert!(helper.contains("&QUIT,"));
-        assert!(helper[..record].ends_with("#[cfg(target_os = \"macos\")]\n    {\n        "));
-        let handler = source
-            .split("WindowEvent::CloseRequested { api, .. } => {")
-            .nth(1)
-            .unwrap();
-        let hide = handler.find("window.hide()").unwrap();
-        let prevent = handler.find("api.prevent_close();").unwrap();
-        let decide = handler
-            .find("if main_close_hides_document_window(")
-            .unwrap();
-        let read = handler
-            .find("let last_revealing = *LAST_REVEALING_COMMAND_DELIVERY.lock().unwrap();")
-            .unwrap();
-        assert!(prevent < read && read < decide && decide < hide);
-        // The menu-click discard and dialog dismissal run only when hiding.
-        let hiding = &handler[decide..hide];
-        assert!(hiding.contains("discard_menu_invocations(true)"));
-        assert!(hiding.contains("dialog_windows::dismiss_owned("));
     }
 
     /// The moved macOS dot (20-30 px from the top) stays clear of Main: an inspector fitted at y 100
