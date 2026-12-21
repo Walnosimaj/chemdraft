@@ -15535,10 +15535,14 @@ export interface ElectronMarkRelabelPlacement {
  *   it could reach, with `electronMarkInkClearancePx` to spare;
  * - off every other mark on the page (an unaffected radical dot is never covered), the marks moved before it
  *   where they now are.
- * Where no spot meets all of that, the mark stays where it was. The page is read once for the whole call
+ * Where no spot meets all of that, the mark stays where it was. At most
+ * `ELECTRON_MARK_RELABEL_MAX_CORRECTED` marks are corrected per call; any further marks stay where they are. The page is read once for the whole call
  * (the molecules and marks near the atom), never once per mark. Positions only: the caller keeps every
  * chemical fact (anchor atom, association, charge).
  */
+/** How many of the relabelled atom's marks one relabel corrects at most; the rest keep their spots. */
+export const ELECTRON_MARK_RELABEL_MAX_CORRECTED = 64;
+
 export function electronMarksKeptOffRelabelledAtom(input: {
   before: MoleculeObject;
   after: MoleculeObject;
@@ -15553,7 +15557,12 @@ export function electronMarksKeptOffRelabelledAtom(input: {
   const placements = new Map<string, ElectronMarkRelabelPlacement>();
   const onLabel = (molecule: MoleculeObject, mark: ElectronMarkObject) =>
     moleculeInkObstacles(molecule).labelGlyphInkMeets(electronMarkCenter(mark), electronMarkInkRadius(mark));
-  const blocked = input.marks.filter(mark => onLabel(after, mark) && !onLabel(before, mark));
+  // At most ELECTRON_MARK_RELABEL_MAX_CORRECTED marks are corrected; any beyond stay exactly where they are.
+  const blocked: ElectronMarkObject[] = [];
+  for (const mark of input.marks) {
+    if (blocked.length >= ELECTRON_MARK_RELABEL_MAX_CORRECTED) break;
+    if (onLabel(after, mark) && !onLabel(before, mark)) blocked.push(mark);
+  }
   if (!blocked.length) return placements;
   const atom = after.atoms.find(candidate => candidate.id === atomId);
   if (!atom) return placements;
@@ -15599,6 +15608,8 @@ export function electronMarksKeptOffRelabelledAtom(input: {
     return hit;
   };
   for (const mark of blocked) {
+    // Per-mark memo: bounded by one mark's candidate spots, never the whole page's marks.
+    moleculeHits.clear();
     const start = electronMarkCenter(mark), reach = electronMarkInkRadius(mark);
     const radius = distance(start, origin);
     if (!(radius > 0)) continue;
