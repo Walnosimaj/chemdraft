@@ -5440,7 +5440,7 @@ function electronMarkLeadSpot(input: {
   const directions = [...gaps.map(gap => gap.bisector), ...Array.from({ length: 24 }, (_, index) => normalizeAngle(-Math.PI / 2 + index * Math.PI / 12))]
     .filter((angle, index, all) => all.findIndex(other => angularDistance(other, angle) < 1e-9) === index);
   const separation = (angle: number) => neighborAngles.length
-    ? Math.min(...neighborAngles.map(neighbor => angularDistance(angle, neighbor))) : Math.PI;
+    ? minOver(neighborAngles, neighbor => angularDistance(angle, neighbor)) : Math.PI;
   const step = 0.5;
   // Never farther out than the usual placement radius, so the mark stays as near its atom as ever; or,
   // with `maxRadius`, than that: `maxRadius` itself first, then every half-step grid point inside it (the
@@ -5959,7 +5959,7 @@ export function electronMarksClearingNewStructure(
       }
       const tier = clear.length ? clear : crowded;
       const leads = tier.map(lead);
-      const best = Math.max(...leads);
+      const best = maxOver(leads, value => value);
       const index = leads.findIndex(value => value >= best - electronMarkLeadTolerancePx);
       let chosen = tier[index];
       let chosenLead = leads[index] ?? -Infinity;
@@ -6742,7 +6742,7 @@ function electronMarkWideLeadSpot(input: {
   const directions = [...gaps.map(gap => gap.bisector), ...Array.from({ length: 72 }, (_, index) => normalizeAngle(-Math.PI / 2 + index * Math.PI / 36))]
     .filter((angle, index, all) => all.findIndex(other => angularDistance(other, angle) < 1e-9) === index);
   const separation = (angle: number) => neighborAngles.length
-    ? Math.round(Math.min(...neighborAngles.map(neighbor => angularDistance(angle, neighbor))) * 1e9) / 1e9 : Math.PI;
+    ? Math.round(minOver(neighborAngles, neighbor => angularDistance(angle, neighbor)) * 1e9) / 1e9 : Math.PI;
   const step = 0.5;
   const usual = Math.max(nativeChargeMarkSizePx * 1.35, bondLength * 0.55);
   // Every radius within the association reach (a half-step grid point at most `maxRadius` out).
@@ -15565,7 +15565,7 @@ export function electronMarksKeptOffRelabelledAtom(input: {
     const half = electronMarkFrameHalfExtents(mark);
     return distance(electronMarkCenter(mark), origin) + Math.max(electronMarkInkRadius(mark), Math.hypot(half.halfWidth, half.halfHeight));
   };
-  const near = Math.max(...blocked.map(reachOf)) + electronMarkInkClearancePx;
+  const near = maxOver(blocked, reachOf) + electronMarkInkClearancePx;
   // One pass over the page: the other molecules that can reach a candidate, and every other mark's frame
   // that can meet one (a frame's half diagonal at most, beyond `near`).
   const blockedIds = new Set(blocked.map(mark => mark.id));
@@ -15585,6 +15585,19 @@ export function electronMarksKeptOffRelabelledAtom(input: {
   }
   const own = moleculeInkObstacles(after);
   const step = Math.PI / 72;
+  // Whether a spot's ink meets this molecule or another: fixed for the whole call, so read once per
+  // place and reach (many marks of one shape try the same spots).
+  const moleculeHits = new Map<string, boolean>();
+  const meetsMolecules = (at: LayoutPoint, reach: number) => {
+    const key = `${at.x},${at.y},${reach}`;
+    let hit = moleculeHits.get(key);
+    if (hit === undefined) {
+      hit = electronMarkInkMeetsMolecule(own, at, reach)
+        || others.some(other => other.mayReach(at, reach + electronMarkInkClearancePx) && electronMarkInkMeetsMolecule(other, at, reach));
+      moleculeHits.set(key, hit);
+    }
+    return hit;
+  };
   for (const mark of blocked) {
     const start = electronMarkCenter(mark), reach = electronMarkInkRadius(mark);
     const radius = distance(start, origin);
@@ -15603,8 +15616,7 @@ export function electronMarksKeptOffRelabelledAtom(input: {
           pageWidth, pageHeight, mark);
         const at = stored.center;
         if (!(distance(at, origin) <= limit)) continue;
-        if (electronMarkInkMeetsMolecule(own, at, reach)) continue;
-        if (others.some(other => other.mayReach(at, reach + electronMarkInkClearancePx) && electronMarkInkMeetsMolecule(other, at, reach))) continue;
+        if (meetsMolecules(at, reach)) continue;
         const half = electronMarkFrameHalfExtents(shape);
         let covers = false;
         for (const [id, frame] of frames) {
@@ -15665,3 +15677,16 @@ function formatChemistrySummary(chemistry: NonNullable<MoleculeObject["chemistry
 }
 
 export * from "./molfileCoordinateScale";
+
+// Plain loops: spreading a large array into Math.max/Math.min passes one argument per item and throws
+// RangeError past the engine's argument limit (150,000 lone pairs on one atom, for one).
+function maxOver<T>(items: readonly T[], value: (item: T) => number): number {
+  let best = Number.NEGATIVE_INFINITY;
+  for (const item of items) { const v = value(item); if (v > best || Number.isNaN(v)) best = v; if (Number.isNaN(best)) return best; }
+  return best;
+}
+function minOver<T>(items: readonly T[], value: (item: T) => number): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (const item of items) { const v = value(item); if (v < best || Number.isNaN(v)) best = v; if (Number.isNaN(best)) return best; }
+  return best;
+}
