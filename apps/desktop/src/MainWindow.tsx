@@ -4154,7 +4154,7 @@ export function MainWindow({
       const selectionOnly = documentContentMatchesExceptSelection(currentHistory.present, nextDocument) ||
         (preserved !== undefined && documentContentMatchesExceptSelection(preserved, nextDocument));
       const present = preserved === nextDocument || selectionOnly ? nextDocument
-        : formatting ? normalizeCommittedDocument(nextDocument, { preserveElectronMarks: true }) : normalizeCommittedDocument(nextDocument);
+        : normalizeCommittedDocument(nextDocument, formatting ? { preserveElectronMarks: true } : undefined);
       if (formatting && !formattingInstalledOnlyItsOwnChanges(currentHistory.present, nextDocument, present)) {
         formatting.refused = true;
         return currentHistory;
