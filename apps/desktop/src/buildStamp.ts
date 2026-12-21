@@ -15,6 +15,6 @@
  * Nothing else belongs here, so a merge conflict in this file is only ever two stamps: resolve it
  * by writing a new one.
  */
-const CURRENT_BUILD_STAMP = "12.21.11.40-macwindow";
+const CURRENT_BUILD_STAMP = "12.21.16.50-panels";
 
 export { CURRENT_BUILD_STAMP };

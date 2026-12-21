@@ -1206,6 +1206,23 @@ function MoleculeInspectorNumericControl({
 
 const PALETTE_COLOR_ECHO_TIMEOUT_MS = 1000;
 
+/**
+ * Runs `onChange` when the active document changes (`ToolbarWidgetState.documentKey`: a tab switch, New, Open,
+ * a closed tab). Owner decision 4 (1.2.6): every chooser open in a palette closes then, so a pick can never land
+ * on a document it was not opened on (bond-color-chooser-recolors-other-tab).
+ */
+function useDocumentChange(onChange: () => void): void {
+  const { documentKey } = useToolbarWidgetState();
+  const previous = useRef(documentKey);
+  const latest = useRef(onChange);
+  latest.current = onChange;
+  useEffect(() => {
+    if (previous.current === documentKey) return;
+    previous.current = documentKey;
+    latest.current();
+  }, [documentKey]);
+}
+
 /** React's color onChange is a live input notification. Only the native change
  * ends a chooser pick; WebKit's Colors panel need not blur its owning input. */
 function PaletteColorInput({ value, contextKey: explicitContextKey, onPreviewColor, onCommitColor, onKeyDownCapture, ...props }: Omit<
@@ -1259,6 +1276,13 @@ function PaletteColorInput({ value, contextKey: explicitContextKey, onPreviewCol
     followModel();
   }, [value, contextKey]);
   useEffect(() => () => clearTimeout(echoTimer.current), []);
+  // Another document: the open system chooser closes and its uncommitted pick is dropped. A later pick, however
+  // the user opens the chooser again (its label, the input, the keyboard), applies as usual.
+  useDocumentChange(() => {
+    followModel();
+    // A blur ends the system colour chooser's session with this input (WebKit, WebView2, WebKitGTK).
+    if (inputRef.current && inputRef.current.ownerDocument.activeElement === inputRef.current) inputRef.current.blur();
+  });
   const preview = (color: string) => {
     retainUntilEcho(color);
     if (color === (pendingColor.current ?? settledColor.current)) return;
@@ -2255,6 +2279,12 @@ function ArtToolbarStyleControls() {
   const [focusedEffectKind, setFocusedEffectKind] = useState<ArtInspectorEffectKind | undefined>();
   const [selectedGradientStopIndex, setSelectedGradientStopIndex] = useState(0);
   const [gradientStopColorOpen, setGradientStopColorOpen] = useState(false);
+  // Another document: the open choosers close. Their preview was already rolled back by the switch.
+  useDocumentChange(() => {
+    setColorOpen(false);
+    setEffectColorOpen(false);
+    setGradientStopColorOpen(false);
+  });
   const [draftGradientStopColor, setDraftGradientStopColor] = useState("#111111");
   const selectedStyleObjectIdsKey = currentArtStyle?.selectedObjectIds.join("\u0000") ?? "";
   const objectOpacity = currentArtStyle?.values.objectOpacity.value ?? 1;
@@ -3495,6 +3525,7 @@ function ColorPickerControl({
   const [draftHex, setDraftHex] = useState(normalizedCurrentColor);
 
   useEffect(() => open ? registerInlinePopover(() => setOpen(false)) : undefined, [open]);
+  useDocumentChange(() => setOpen(false));
 
   useEffect(() => {
     onOpenChange?.(open);
@@ -3771,6 +3802,8 @@ export function ColorPickerPopoverBody({
                 type="text"
                 value={hexInput}
                 spellCheck={false}
+                // Return commits, then hands the keyboard back to the document (paletteReturnRelease.ts).
+                data-palette-return-releases="true"
                 onChange={(event) => updateHexInput(event.currentTarget.value)}
                 onBlur={settleHexInput}
                 onFocus={() => {
@@ -3778,6 +3811,7 @@ export function ColorPickerPopoverBody({
                 }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
+                    if (!event.nativeEvent.isComposing) event.preventDefault();
                     settleHexInput();
                   } else if (event.key === "Escape") {
                     discardHexOnBlurRef.current = true;
@@ -3848,6 +3882,8 @@ function ColorChannelInput({
       min={0}
       max={max}
       value={draft ?? value}
+      // Return settles the draft, then hands the keyboard back to the document (paletteReturnRelease.ts).
+      data-palette-return-releases="true"
       onChange={(event) => {
         const inputType = (event.nativeEvent as InputEvent).inputType;
         if (typeof inputType === "string" && inputType !== "") {
@@ -3862,8 +3898,9 @@ function ColorChannelInput({
         }
       }}
       onKeyDown={(event) => {
-        if (event.key === "Enter" && draftRef.current !== undefined) {
-          settle(draftRef.current);
+        if (event.key === "Enter") {
+          if (!event.nativeEvent.isComposing) event.preventDefault();
+          if (draftRef.current !== undefined) settle(draftRef.current);
         } else if (event.key === "Escape") {
           setDraft(undefined);
         }
