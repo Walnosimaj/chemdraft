@@ -1703,6 +1703,24 @@ export function PaletteWindow({
   const hidePaletteWindow = (event: ReactMouseEvent<HTMLButtonElement> | PointerEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    // The macOS dot closes on press (pointerdown); the click that ends that same press must not
+    // close a second time. The press is recorded by its time on this button, and a pointer click
+    // (detail > 0) is ignored only within PRESS_CLICK_LIMIT_MS of it: a press whose click never
+    // came (pointercancel, or the window hid first) cannot swallow a later real click. Every click
+    // clears the record. Keyboard activation (Enter or Space) is a click with detail 0, so it
+    // always closes; so does the Windows ×, which closes only on click.
+    const PRESS_CLICK_LIMIT_MS = 1000;
+    const button = event.currentTarget as HTMLButtonElement & { closePressedAt?: number };
+    if (event.type === "pointerdown") {
+      button.closePressedAt = event.timeStamp;
+    } else {
+      const pressedAt = button.closePressedAt;
+      button.closePressedAt = undefined;
+      if (event.detail > 0 && pressedAt !== undefined) {
+        const sincePress = event.timeStamp - pressedAt;
+        if (sincePress >= 0 && sincePress <= PRESS_CLICK_LIMIT_MS) return;
+      }
+    }
     void closeToolsetWindow(toolset.id).catch(() => undefined);
   };
 
@@ -1946,6 +1964,9 @@ export function PaletteWindow({
             type="button"
             title={`Hide ${toolset.title}`}
             aria-label={`Hide ${toolset.title}`}
+            // macOS takes presses in a resizable window's top-left corner for native resizing
+            // (App.css moves this dot clear of it); fixed toolbars and Linux keep the corner dot.
+            data-resize-corner-inset={platform === "macos" && !fixedToolbar ? "macos" : undefined}
             onPointerDown={hidePaletteWindow}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={hidePaletteWindow}
