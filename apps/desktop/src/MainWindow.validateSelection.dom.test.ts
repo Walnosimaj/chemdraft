@@ -62,8 +62,13 @@ vi.mock("@chemdraft/rdkit-adapter/adapter", async original => {
     })
   };
 });
+// With the desktop runtime on, MainWindow reconciles its native toolset windows at startup. Its window
+// list must be mocked too: unmocked, it has no Tauri to call and rejects, so the reconcile retries (3
+// attempts, 200 ms apart) and then posts "Native toolset windows unavailable" over whatever the status
+// line says ~0.4 s after mount, which on a slow host is a later Validate's result.
 vi.mock("./window-manager", async original => ({ ...await original<typeof import("./window-manager")>(),
-  isDesktopRuntime: () => true, openToolsetWindow: vi.fn(async () => ({ open: true })) }));
+  isDesktopRuntime: () => true, listToolsetWindowStates: async () => [],
+  openToolsetWindow: vi.fn(async () => ({ open: true })) }));
 vi.mock("./plugins/panelBridge", async original => ({ ...await original<typeof import("./plugins/panelBridge")>(),
   openPluginPanelWindow: panels.open, broadcastAnalysisWindowSnapshot: panels.publish }));
 

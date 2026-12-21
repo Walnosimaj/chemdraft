@@ -19,7 +19,11 @@ vi.mock("./dialogs/dialogTransport", () => ({ nativeDialogTransport: {
   subscribe: async (receive: typeof native.receive) => { native.receive = receive; return () => { native.receive = undefined; }; },
   open: native.open, publish: native.publish, close: native.close
 } }));
-vi.mock("./window-manager", async original => ({ ...await original<typeof import("./window-manager")>(), isDesktopRuntime: () => true }));
+// The desktop runtime is on, so MainWindow reconciles its native toolset windows at startup. Unmocked, the
+// window list has no Tauri to call and rejects; after its retries (~0.4 s) the reconcile posts "Native toolset
+// windows unavailable" over the status line these tests read.
+vi.mock("./window-manager", async original => ({ ...await original<typeof import("./window-manager")>(), isDesktopRuntime: () => true,
+  listToolsetWindowStates: async () => [] }));
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 
 let root: Root, container: HTMLDivElement;
