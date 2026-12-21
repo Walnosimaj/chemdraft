@@ -2,15 +2,17 @@ import { nativeAtomValidationState } from "@chemdraft/document-workflow-core";
 import { describe, expect, it } from "vitest";
 import { Molecule } from "openchemlib";
 import { exportDocumentToCdxml, openChemDraftPayload } from "@chemdraft/cdx-compat";
-import { moleculeToMolfileV2000, type MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatches, moleculeToMolfileV2000, undo, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
-import { perceiveDoubleBondStereoFromMolfile } from "@chemdraft/ocl-adapter";
+import { depictSmiles2D, perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
 import { bondDrawingToolCommandId } from "./commands";
+import { doubleBondGestureCycle } from "./doubleBondCycle";
 import { applyMoleculeBondStereo, nativeBondStereoForToolCommand } from "./documentWorkflow";
 import {
-  applyFreeformSingleBondToolAtPoint, applyNativeMoleculeBondOrderTarget, applyNativeMoleculeBondOrderValueTarget, applySingleBondToolAtPoint,
+  applyFreeformSingleBondToolAtPoint, applyNativeBondDisplayStyleTarget, applyNativeMoleculeBondOrderTarget, applyNativeMoleculeBondOrderValueTarget, applySingleBondToolAtPoint,
   createPhase4Document, getSelectedMolecule, nativeBondOrderForToolCommand, nativeBondOrderTargetRefusal,
-  nativeBondStyleForToolCommand, createNativeSavePayload, openNativeDocument, type NativeBondOrderTarget
+  nativeBondStyleForToolCommand, createNativeSavePayload, insertNativeMolfileMolecule, normalizeCommittedDocument, openNativeDocument,
+  stereoPerceptionMolfile, type NativeBondOrderTarget
 } from "./documentWorkflow";
 
 /** A full bond-order target for `bond`, with the endpoints and pointer distance the type requires. */
@@ -353,5 +355,113 @@ describe("multiple bond tool warnings and format guards", () => {
       const triple = applyNativeMoleculeBondOrderValueTarget(double, target, "triple");
       expect(getSelectedMolecule(triple)!.bonds[0].order).toBe("triple");
     });
+  });
+});
+
+describe("raising a wedged or hashed bond to double or triple", () => {
+  // Made-up 3-aminopentan-2-ol: stereocentres at atom 1 (bond 1→0 is the target) and atom 3, whose
+  // wedge to N (bond 3→4) is the neighbour that must stay exactly as drawn.
+  const smiles = "CC(O)C(N)CC";
+
+  function bondBetween(molecule: MoleculeObject, fromAtomId: string, toAtomId: string) {
+    return molecule.bonds.find(bond => (bond.fromAtomId === fromAtomId && bond.toAtomId === toAtomId) ||
+      (bond.fromAtomId === toAtomId && bond.toAtomId === fromAtomId))!;
+  }
+
+  /** Point the bond from `from` to `to` (the narrow end at `from`) and give it `style` through the style tool. */
+  function styledBond(document: ChemDraftDocument, from: number, to: number, style: "wedge" | "hashed" | "bold") {
+    const molecule = getSelectedMolecule(document)!;
+    const fromAtomId = molecule.atoms[from]!.id;
+    const toAtomId = molecule.atoms[to]!.id;
+    const bond = bondBetween(molecule, fromAtomId, toAtomId);
+    const directed = applyPatches(document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      bonds: molecule.bonds.map(candidate => candidate.id === bond.id ? { ...candidate, fromAtomId, toAtomId } : candidate) } }]);
+    const target = bondTarget(molecule.id, { id: bond.id, fromAtomId, toAtomId });
+    return { document: normalizeCommittedDocument(applyNativeBondDisplayStyleTarget(directed, target, style, perceiveStereoCentersFromMolfile)), target };
+  }
+
+  function setup(style: "wedge" | "hashed" | "bold") {
+    const inserted = insertNativeMolfileMolecule(createPhase4Document("Raise wedge"), { x: 220, y: 220 },
+      depictSmiles2D(smiles).molfile, "molfile-v2000");
+    const neighbour = styledBond(inserted, 3, 4, "wedge");
+    const { document, target } = styledBond(neighbour.document, 1, 0, style);
+    return { document, target, neighbourBondId: neighbour.target.bondId };
+  }
+
+  const bondIn = (document: ChemDraftDocument, bondId: string) => getSelectedMolecule(document)!.bonds.find(bond => bond.id === bondId)!;
+  const centres = (document: ChemDraftDocument) => perceiveStereoCentersFromMolfile(stereoPerceptionMolfile(getSelectedMolecule(document)!));
+
+  // The hover hotkey (2 or 3) and the Double/Triple Bond tool click both try the display-only side
+  // cycle first and then set the order; the tool passes its stereo (none for the plain tools).
+  const routes = {
+    hotkey: (document: ChemDraftDocument, target: NativeBondOrderTarget, order: "double" | "triple") =>
+      doubleBondGestureCycle(document, target, order)?.document ?? applyNativeMoleculeBondOrderValueTarget(document, target, order),
+    tool: (document: ChemDraftDocument, target: NativeBondOrderTarget, order: "double" | "triple") => {
+      const toolId = bondDrawingToolCommandId(order);
+      const toolOrder = nativeBondOrderForToolCommand(toolId) as "double" | "triple";
+      const stereo = nativeBondStereoForToolCommand(toolId);
+      expect(toolOrder).toBe(order);
+      return doubleBondGestureCycle(document, target, toolOrder, stereo)?.document ??
+        applyNativeMoleculeBondOrderValueTarget(document, target, toolOrder, stereo);
+    }
+  } as const;
+
+  describe.each(["hotkey", "tool"] as const)("through the %s", route => {
+    it.each([
+      ["wedge", "double"], ["wedge", "triple"], ["hashed", "double"], ["hashed", "triple"]
+    ] as const)("drops %s on a %s bond, returns to a plain single bond, and undoes exactly", (style, order) => {
+      const { document, target, neighbourBondId } = setup(style);
+      const original = structuredClone(bondIn(document, target.bondId));
+      const originalNeighbour = structuredClone(bondIn(document, neighbourBondId));
+      const originalCentres = centres(document);
+      expect(original.display?.bondStyle).toBe(style);
+      expect(originalCentres[1]!.descriptor).not.toBe("unspecified");
+      expect(originalCentres[3]!.descriptor).not.toBe("unspecified");
+
+      const raised = normalizeCommittedDocument(routes[route](document, target, order));
+      const bond = bondIn(raised, target.bondId);
+      expect(bond.order).toBe(order);
+      expect(bond.display?.bondStyle).toBeUndefined();
+      expect(bond.stereo).toBeUndefined();
+      expect(bondIn(raised, neighbourBondId)).toEqual(originalNeighbour);
+      expect(centres(raised)[3]!.descriptor).toBe(originalCentres[3]!.descriptor);
+
+      // Back to single (hotkey 1 or the Single Bond tool): a plain bond, the old centre unspecified.
+      const single = normalizeCommittedDocument(applyNativeMoleculeBondOrderValueTarget(raised, target, "single"));
+      expect(bondIn(single, target.bondId)).toMatchObject({ order: "single" });
+      expect(bondIn(single, target.bondId).display?.bondStyle).toBeUndefined();
+      expect(centres(single)[1]).toEqual({ isStereoCenter: true, descriptor: "unspecified" });
+      expect(centres(single)[3]!.descriptor).toBe(originalCentres[3]!.descriptor);
+      expect(bondIn(single, neighbourBondId)).toEqual(originalNeighbour);
+
+      // One undo entry restores the exact original bond.
+      const history = undo({ past: [document], present: raised, future: [] });
+      expect(history.present).toBe(document);
+      expect(bondIn(history.present, target.bondId)).toEqual(original);
+      expect(bondIn(history.present, neighbourBondId)).toEqual(originalNeighbour);
+    });
+
+    it.each(["double", "triple"] as const)("keeps bold on a %s bond", order => {
+      const { document, target, neighbourBondId } = setup("bold");
+      const originalNeighbour = structuredClone(bondIn(document, neighbourBondId));
+      const raised = normalizeCommittedDocument(routes[route](document, target, order));
+      expect(bondIn(raised, target.bondId)).toMatchObject({ order, display: { bondStyle: "bold" } });
+      expect(bondIn(raised, neighbourBondId)).toEqual(originalNeighbour);
+    });
+  });
+
+  it.each(["wedge", "hashed"] as const)("leaves no %s at any step of the Bond-tool cycle", style => {
+    const { document, target, neighbourBondId } = setup(style);
+    const originalNeighbour = structuredClone(bondIn(document, neighbourBondId));
+    let current = document;
+    const seen: string[] = [];
+    for (let step = 0; step < 4; step += 1) {
+      current = normalizeCommittedDocument(applyNativeMoleculeBondOrderTarget(current, target));
+      const bond = bondIn(current, target.bondId);
+      seen.push(bond.order);
+      expect(bond.display?.bondStyle).toBeUndefined();
+      expect(bondIn(current, neighbourBondId)).toEqual(originalNeighbour);
+    }
+    expect(seen).toEqual(["single", "double", "triple", "single"]);
   });
 });

@@ -25833,13 +25833,26 @@ function nextNativeBondOrder(molecule: MoleculeObject, bond: MoleculeBond): Mole
   return nextOrder;
 }
 
+/**
+ * Wedge, hashed wedge and wavy describe a stereocentre at a single bond's narrow end; on a double
+ * or triple bond they mean nothing, and keeping them would draw a wedge beside a line and bring the
+ * old stereocentre back when the bond returns to single. Bold and dashed are line styles, kept here.
+ */
+function nativeBondStyleSurvivesOrder(
+  bondStyle: NativeBondDisplayStyle | undefined,
+  order: MoleculeBond["order"]
+): boolean {
+  return order === "single" || (bondStyle !== "wedge" && bondStyle !== "hashed" && bondStyle !== "wavy");
+}
+
+/** Drawing and order edits only; imported, pasted and opened bonds keep their own display data. */
 function nativeBondWithOrderAndDisplay(
   molecule: MoleculeObject,
   bond: MoleculeBond,
   order: MoleculeBond["order"],
   useDrawingDefault = true
 ): MoleculeBond {
-  const bondStyle = bond.display?.bondStyle === "wavy" && order !== "single" ? undefined : bond.display?.bondStyle;
+  const bondStyle = nativeBondStyleSurvivesOrder(bond.display?.bondStyle, order) ? bond.display?.bondStyle : undefined;
   if (order === "double") {
     // This helper is used only by drawing/order edits. Imported and pasted graphs retain
     // their own display data; ring/template insertion also keeps its explicit placement.
@@ -25847,7 +25860,7 @@ function nativeBondWithOrderAndDisplay(
       (useDrawingDefault && loadDrawingSettings().defaultDoubleBond === "centred"
         ? "center" : defaultDoubleBondSide(molecule, { ...bond, order }));
     const { doubleBondSide: _side, ...restDisplay } = bond.display ?? {};
-    if (restDisplay.bondStyle === "wavy") delete restDisplay.bondStyle;
+    if (!nativeBondStyleSurvivesOrder(restDisplay.bondStyle, order)) delete restDisplay.bondStyle;
     const display = { ...restDisplay, ...(doubleBondSide !== undefined ? { doubleBondSide } : {}) };
     return {
       ...bond,

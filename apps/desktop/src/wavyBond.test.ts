@@ -205,15 +205,16 @@ describe("wavy bond tool", () => {
     expect(perceive).not.toHaveBeenCalled();
   });
 
-  it.each(["wedge", "hashed", "wavy", "bold"] as const)("converts %s to double with the correct document style and no MOL stereo", bondStyle => {
+  it.each(["wedge", "hashed", "wavy", "bold"] as const)("converts %s to double, keeping only a line style, with no MOL stereo", bondStyle => {
     const doc = applySingleBondToolAtPoint(createPhase4Document(), { x: 220, y: 220 }, { bondStyle });
     const mol = getSelectedMolecule(doc)!;
     const bond = mol.bonds[0]!;
     const target: NativeBondOrderTarget = { ...bond, kind: "bond", objectId: mol.id, bondId: bond.id, distanceToPointer: 0 };
     const doubled = getSelectedMolecule(applyNativeMoleculeBondOrderValueTarget(doc, target, "double"))!;
     expect(doubled.bonds[0]!.order).toBe("double");
-    if (bondStyle === "wavy") expect(doubled.bonds[0]!.display).not.toHaveProperty("bondStyle");
-    else expect(doubled.bonds[0]!.display?.bondStyle).toBe(bondStyle);
+    // Wedge, hashed and wavy mark a single bond's stereocentre and are dropped; bold is a line style and stays.
+    if (bondStyle === "bold") expect(doubled.bonds[0]!.display?.bondStyle).toBe("bold");
+    else expect(doubled.bonds[0]!.display).not.toHaveProperty("bondStyle");
     const options = { kekuleBondOrders: new Map<string, number>() };
     const v2000 = moleculeToMolfileV2000(doubled, options).contents.split("\n");
     expect(v2000[4 + doubled.atoms.length]!.slice(6, 12)).toBe("  2  0");
