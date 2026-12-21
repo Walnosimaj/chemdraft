@@ -15,8 +15,12 @@ import { DOM_COMMAND_EVENT } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 
 const runtime = vi.hoisted(() => ({ desktop: false }));
+// When a test turns the desktop runtime on, MainWindow reconciles its native toolset windows at startup. Unmocked, the
+// window list has no Tauri to call and rejects; after its retries (~0.4 s) the reconcile posts "Native toolset
+// windows unavailable" over the status line.
 vi.mock("./window-manager", async original => ({
-  ...await original<typeof import("./window-manager")>(), isDesktopRuntime: () => runtime.desktop
+  ...await original<typeof import("./window-manager")>(), isDesktopRuntime: () => runtime.desktop,
+  listToolsetWindowStates: async () => []
 }));
 vi.mock("./clipboard", async original => ({
   ...await original<typeof import("./clipboard")>(), readClipboardPayload: vi.fn(), writeClipboardItems: vi.fn()
