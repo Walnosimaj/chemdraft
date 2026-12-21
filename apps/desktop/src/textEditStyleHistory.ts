@@ -102,6 +102,29 @@ export function formattingInstalledOnlyItsOwnChanges(
 }
 
 /**
+ * The document the close of an open text box records as its edit, and each checkpoint of that edit
+ * (text-close-attaches-charge). `installed` is the present as the edit's typing and formatting installed it, each step
+ * normalized and validated as it landed (`replacePresentDocument`; a formatting step keeps stored electron marks where
+ * they are). Commit normalization of the whole drawing again (`normalized`) is kept only while it changes nothing but
+ * the edited box `objectId`; otherwise the close records `installed` as it is. So closing the box never attaches a loose
+ * charge sign that its formatting kept loose, nor changes any other object's marks or charges, and the box itself is
+ * still the normalized box every step installed.
+ */
+export function textEditClosePresent(
+  installed: ChemDraftDocument, normalized: ChemDraftDocument, objectId: string
+): ChemDraftDocument {
+  if (normalized === installed || installed.pages.length !== normalized.pages.length) return installed;
+  const onlyTheBox = normalized.pages.every((page, index) => {
+    const before = installed.pages[index]!;
+    return before.objects.length === page.objects.length && page.objects.every((object, at) => {
+      const previous = before.objects[at]!;
+      return previous.id === object.id && (object.id === objectId || object === previous || sameValue(object, previous));
+    });
+  });
+  return onlyTheBox ? normalized : installed;
+}
+
+/**
  * The history with one more formatting step of `objectId`, after the steps now in effect: a new step clears Redo,
  * and the native undo count. An unchanged box records nothing.
  */

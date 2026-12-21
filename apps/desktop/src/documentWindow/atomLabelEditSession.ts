@@ -55,7 +55,8 @@ export type AtomLabelEditState = AtomLabelDraftState & {
    * The atom's label the editor opened showing, selected (`atomLabelEditOpeningText`), while nothing has been typed;
    * the first keystroke clears it. A close with it still set changes nothing, so Enter on the untouched label keeps
    * it exactly as Escape does (owner decision 2026-12-18: the label editor reopens showing the current label,
-   * selected). Typing, even the same text again, is typed text as before.
+   * selected). Typing, even the same text again, is typed text as before. An editor that opened blank (no label shown)
+   * holds "" here until its first keystroke; only an opening that brought a typed draft (a hotkey) has none.
    */
   openedText?: string;
   /**
@@ -106,7 +107,8 @@ export function atomLabelEditOpeningText(molecule: MoleculeObject, atom: Molecul
 }
 
 /**
- * Nothing has been typed: the editor still shows the label it opened showing (`openedText`). Every close of such a
+ * Nothing has been typed: the editor still shows the label it opened showing (`openedText`), or is still blank when it
+ * opened blank (a plain carbon, or a stored label that is hidden). Every close of such a
  * session (Enter, Escape, blur, and a Save or other flush while it is open) leaves the document exactly as it is: no
  * restoration of the starting label, no relabel and no normalization, which could re-record a side-dependent label
  * ("SCN"), attach a loose charge sign to the atom, or rewrite an imported label's stored visibility, with no Undo entry.

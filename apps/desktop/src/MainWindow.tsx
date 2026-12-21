@@ -965,8 +965,9 @@ import {
 } from "./editHistoryRouting";
 import {
   formattingInstalledOnlyItsOwnChanges, onlyTextObjectChanged, recordTextEditStyleStep, restoreTextEditStyleState, sameTextBoxState,
-  textEditStyleHistoryAfterInput, textEditStyleHistoryStep, type TextEditStyleHistory
+  textEditClosePresent, textEditStyleHistoryAfterInput, textEditStyleHistoryStep, type TextEditStyleHistory
 } from "./textEditStyleHistory";
+import { textBoxCenteredOn } from "./textDragOutAnchor";
 import { PluginManagerDialog } from "./plugins/PluginManagerDialog";
 import { revealRecognitionScreenCaptures } from "./plugins/recognitionScreenCaptures";
 import { PluginPromptTextDialog } from "./plugins/PluginPromptTextDialog";
@@ -2465,7 +2466,8 @@ export function MainWindow({
   // before React observes it. `style` is the text style the box was created with: a typed
   // element converts unless that box was styled differently afterwards. The current text
   // defaults are no baseline, since formatting a selected box updates them too.
-  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle }>());
+  // `draggedOut`: the box was dragged out from its press (`beginTextDragOut`), so it converts at that press point.
+  const textPlacementsAwaitingAutoConversionRef = useRef(new Map<string, { point: PagePoint; style: NativeTextStyle; draggedOut?: true }>());
   // Only fresh insertions own a placeholder. Synchronous clearing also protects focus retries.
   const pendingTextPlaceholderObjectIdRef = useRef<string | undefined>(undefined);
   const isTextPlaceholderPending = useCallback((objectId: string) =>
@@ -4145,8 +4147,11 @@ export function MainWindow({
 
       const tabId = activeDocumentTabIdRef.current;
       const preserved = preservedOpenDocumentsRef.current.get(tabId);
-      const selectionOnly = preserved !== undefined &&
-        documentContentMatchesExceptSelection(preserved, nextDocument);
+      // A selection change of the present (the release of a press that closed a text box, say) installs as it is: the
+      // present was normalized as it was installed, and normalizing it again could attach a loose charge sign that an
+      // opened file or a formatting step kept loose (text-close-attaches-charge).
+      const selectionOnly = documentContentMatchesExceptSelection(currentHistory.present, nextDocument) ||
+        (preserved !== undefined && documentContentMatchesExceptSelection(preserved, nextDocument));
       const present = preserved === nextDocument || selectionOnly ? nextDocument
         : formatting ? normalizeCommittedDocument(nextDocument, { preserveElectronMarks: true }) : normalizeCommittedDocument(nextDocument);
       if (formatting && !formattingInstalledOnlyItsOwnChanges(currentHistory.present, nextDocument, present)) {
@@ -4675,7 +4680,8 @@ export function MainWindow({
     startDocument: ChemDraftDocument,
     nextDocument: ChemDraftDocument,
     undoLabel?: string,
-    assertFinalDocument?: (document: ChemDraftDocument) => void,
+    // May return the document to record in place of the normalized one (`prepareDocumentCommit`).
+    assertFinalDocument?: (document: ChemDraftDocument) => ChemDraftDocument | void,
     chemistry: CommitChemistryPolicy = PRESERVE_CHEMISTRY
   ): boolean => {
     if (quitMutationFrozenRef.current) throw new Error("Quit is completing; the pending edit was not applied.");
@@ -8157,12 +8163,13 @@ export function MainWindow({
       documentIdentity: continuing?.documentIdentity ?? documentIdentityRef.current,
       historyNavigation: continuing?.historyNavigation ?? historyNavigationCountRef.current,
       // The editor opens showing the atom's current label, all of it selected (owner decision 2026-12-18), or empty on
-      // a plain carbon; restarting the running edit keeps what it shows.
+      // a plain carbon; restarting the running edit keeps what it shows. A blank opening is recorded too (`openedText`
+      // ""), so a close with nothing typed writes nothing there either (`atomLabelEditUntouched`).
       ...(() => {
         if (options.draft !== undefined) return { draft: options.draft };
         if (continuing) return { draft: continuing.draft, ...(continuing.openedText !== undefined ? { openedText: continuing.openedText } : {}) };
         const opening = atomLabelEditOpeningText(object, atom);
-        return opening ? { draft: opening, openedText: opening } : { draft: "" };
+        return { draft: opening, openedText: opening };
       })(),
       selectionBefore
     };
@@ -9518,18 +9525,22 @@ export function MainWindow({
   const convertCommittedText = useCallback((objectId: string) => {
     const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(objectId);
     if (!awaiting) return;
-    const { point: placement, style: baselineStyle } = awaiting;
+    const { point: placement, style: baselineStyle, draggedOut } = awaiting;
     textPlacementsAwaitingAutoConversionRef.current.delete(objectId);
     // A previous box may convert after a second placement. Its untouched first edit still
     // belongs to that placement, rather than becoming an existing-text edit at conversion.
     textAutoConversionInProgressRef.current = true;
     try {
       const currentDocument = documentRef.current;
-      if (!canAutoConvertNativeTextObjectToAtom(currentDocument, objectId, baselineStyle)) return;
+      // A dragged-out box converts at its press point, whose frame the typing and the release leave differently: every
+      // conversion below reads the box centred there, so either order gives the same chemistry (`textBoxCenteredOn`).
+      // The moved box is only read; each conversion removes it, and nothing is committed unless one converts.
+      const source = draggedOut ? textBoxCenteredOn(currentDocument, objectId, placement) : currentDocument;
+      if (!canAutoConvertNativeTextObjectToAtom(source, objectId, baselineStyle)) return;
       // On an atom the text relabels it; a charged symbol ("Zn2+") sets its element and charge.
-      const labelResult = convertNativeTextObjectToAtomLabel(currentDocument, objectId, undefined, placement);
+      const labelResult = convertNativeTextObjectToAtomLabel(source, objectId, undefined, placement);
       if (labelResult.target) {
-        if (labelResult.document !== currentDocument) {
+        if (labelResult.document !== source) {
           commitDocumentChange(
             labelResult.document,
             atomLabelUndoLabel(
@@ -9551,10 +9562,10 @@ export function MainWindow({
       }
       // The path above already performed the atom hit-test. Only its no-target path without a
       // refusal reaches the open-space element conversion, so do not repeat that hit-test here.
-      const conversion = convertNativeTextObjectToAtomResult(currentDocument, objectId, { skipAtomLabel: true, baselineStyle });
+      const conversion = convertNativeTextObjectToAtomResult(source, objectId, { skipAtomLabel: true, baselineStyle });
       if (conversion.message) setStatus(conversion.message);
       const converted = conversion.document;
-      if (converted !== currentDocument) {
+      if (converted !== source) {
         const placedFrom = documentHistoryRef.current.past.at(-1);
         if (!commitDocumentChange(converted, undefined, false, undefined, CHEMISTRY_EDIT)) return;
         // The new atom belongs to the box's placement entry, as its typing does: one undo removes
@@ -9580,8 +9591,12 @@ export function MainWindow({
     if (snapshot.documentIdentity !== documentIdentityRef.current) return;
     if (!assistantDocumentContentUnchanged(snapshot.document, current)) {
       textEditHistoryWritingRef.current = true;
-      try { commitDocumentHistoryFrom(snapshot.document, current, "Edit Text", undefined, TEXT_EDIT); }
-      finally { textEditHistoryWritingRef.current = false; }
+      // The edit is recorded as its steps installed it, never normalized again outside the box (`textEditClosePresent`):
+      // a formatting-only edit never attaches a loose charge sign as the box closes (text-close-attaches-charge).
+      try {
+        commitDocumentHistoryFrom(snapshot.document, current, "Edit Text",
+          normalized => textEditClosePresent(current, normalized, objectId), TEXT_EDIT);
+      } finally { textEditHistoryWritingRef.current = false; }
       // The state updater that marks the file dirty is deferred; the quit prompt reads the ref now.
       fileStateRef.current = { ...fileStateRef.current, dirty: true };
     }
@@ -9627,7 +9642,9 @@ export function MainWindow({
     let checkpointHistory = history;
     if (snapshot?.objectId === objectId && snapshot.documentIdentity === documentIdentity &&
       !assistantDocumentContentUnchanged(snapshot.document, history.present)) {
-      const present = prepareDocumentCommit(history.present, "Edit Text");
+      // Recorded as the edit's steps installed it, as its close records it (`textEditClosePresent`).
+      const installed = history.present;
+      const present = prepareDocumentCommit(installed, "Edit Text", normalized => textEditClosePresent(installed, normalized, objectId));
       checkpointHistory = recordHistoryEntry(history, atomLabelHistorySnapshot(snapshot.document), present);
     }
     return {
@@ -20363,9 +20380,10 @@ export function MainWindow({
       const next = textDragOutDocument(drag, point);
       if (!next) return false;
       replacePresentDocument(next, false, undefined, true);
-      // The box's typed-element conversion keeps the press point as its one anchor (`applyTextDocumentAtPoint`), as
-      // it does when the typing comes before the release: the dragged rectangle's corner can lie over an atom the
-      // press never touched, which a typed "N" must never relabel (text-drag-out-relabels-untouched-atom).
+      // The box's conversions keep the press point as their one anchor (`applyTextDocumentAtPoint`, `beginTextDragOut`),
+      // as they do when the typing comes before the release: the dragged rectangle's corner can lie over an atom the
+      // press never touched, which a typed "N" must never relabel (text-drag-out-relabels-untouched-atom), and a
+      // stand-alone ion is made at the press, never at the centre of whichever frame the gesture's order left.
       return Math.hypot(point.x - drag.startPoint.x, point.y - drag.startPoint.y) >= DRAG_THRESHOLDS.placement;
     }
     const resized = resizeTextDocumentFromDrag(drag, point);
@@ -20588,6 +20606,10 @@ export function MainWindow({
       endTextDragOut();
       return undefined;
     }
+    // From here the box's frame depends on the gesture's order (typing ends the drag-out at its last frame, a release
+    // installs its own), so its conversion keeps the press point, kept even if the drag-out is later cancelled.
+    const awaiting = textPlacementsAwaitingAutoConversionRef.current.get(object.id);
+    if (awaiting) textPlacementsAwaitingAutoConversionRef.current.set(object.id, { ...awaiting, draggedOut: true });
     const drag: TextResizeState = {
       pointerId: press.pointerId,
       objectId: object.id,

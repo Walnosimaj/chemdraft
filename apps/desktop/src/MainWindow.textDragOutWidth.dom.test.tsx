@@ -14,8 +14,9 @@
 // a missed release (it ends at its last frame). A host with no pointer capture at all still drags over the page.
 import { act } from "react";
 import { describe, expect, it } from "vitest";
-import { applyPatches, type ChemDraftDocument, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
-import { createPhase4Document, insertNativeTextObject } from "./documentWorkflow";
+import { applyPatches, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
+import { phase4Timestamp } from "@chemdraft/document-workflow-core";
+import { applyChargeToolAtPoint, createPhase4Document, insertNativeTextObject } from "./documentWorkflow";
 import { mountSessionHost, SESSION_PLATFORMS, type SessionHost, type SessionPoint } from "./testSupport/sessionDrivers";
 
 const MOUSE = 1;
@@ -270,6 +271,74 @@ describe.each(SESSION_PLATFORMS)("a dragged-out box converts at its press, never
     // The typed N still converts, at the press: a new N atom of its own, not a relabelled carbon.
     expect(before.flat().filter(atom => atom.element === "N")).toHaveLength(1);
     expect(after).toEqual(before);
+  });
+});
+
+// Round 3 (review): a stand-alone ion ("Zn2+" with no atom in reach) was still made at the box's centre, and a release
+// farther out than the last move gives a larger box when it comes before the typing than when it comes after (the typing
+// ends the drag-out at the last move's frame). A loose + sign beside the larger box's centre then refused the ion in one
+// order and not in the other. Every conversion of a dragged-out box now uses the press point.
+describe.each(SESSION_PLATFORMS)("a dragged-out box's ion is made at its press, whichever comes first (%s)", platform => {
+  const press = { x: 100, y: 600 };
+  const lastMove = { x: 300, y: 560 };
+  /** Farther out than the last move: the release-first box spans 100–700, the type-first one 100–300. */
+  const release = { x: 700, y: 560 };
+  /** A loose + sign 18 px above where the release-first box's centre lies, far from the press and the smaller box. */
+  const signCenter = { x: 400, y: 556 };
+
+  function looseSignDocument(): ChemDraftDocument {
+    const placed = applyChargeToolAtPoint(createPhase4Document("Ion beside a loose sign"), 1, { x: 700, y: 80 });
+    const plus = placed.pages[0].objects.find((object): object is ElectronMarkObject => object.type === "electron-mark")!;
+    return applyPatches(placed, [{ op: "updateObject", objectId: plus.id, changes: {
+      x: signCenter.x - plus.width / 2, y: signCenter.y - plus.height / 2, anchor: { kind: "point", point: signCenter },
+      atomAssociation: undefined
+    } }], { now: phase4Timestamp });
+  }
+
+  function ions(host: SessionHost) {
+    return host.document().pages[0].objects.flatMap(object => object.type === "molecule"
+      ? object.atoms.map(atom => ({ element: atom.element, formalCharge: atom.formalCharge, x: atom.x, y: atom.y })) : []);
+  }
+
+  function sign(host: SessionHost) {
+    const mark = host.document().pages[0].objects.find((object): object is ElectronMarkObject => object.type === "electron-mark");
+    return { anchor: mark?.anchor.kind, atomAssociation: mark?.atomAssociation, x: mark?.x, y: mark?.y };
+  }
+
+  async function dragOutAndTypeZinc(order: "release-then-type" | "type-then-release") {
+    const host = await mountSessionHost({ document: looseSignDocument(), platform });
+    try {
+      await host.command("tool.text");
+      host.separatePresses();
+      await host.pointer(host.page(), "pointerdown", press, MOUSE);
+      await host.pointerToOwner("pointermove", { x: 200, y: 580 }, MOUSE);
+      await host.pointerToOwner("pointermove", lastMove, MOUSE);
+      await host.flushFrames();
+      if (order === "release-then-type") {
+        await host.pointerToOwner("pointerup", release, MOUSE);
+        await host.flushFrames();
+        expect(onlyText(host)).toMatchObject({ x: press.x, width: release.x - press.x });
+        await type(host, "Zn2+");
+      } else {
+        await type(host, "Zn2+");
+        await host.pointerToOwner("pointerup", release, MOUSE);
+        await host.flushFrames();
+        expect(onlyText(host)).toMatchObject({ x: press.x, width: lastMove.x - press.x });
+      }
+      // Leaving the box (a tool switch) finishes it, and the typed ion converts.
+      await host.command("tool.select");
+      expect(editor(host)).toBeNull();
+      return { ions: ions(host), texts: texts(host).length, sign: sign(host), status: host.status() };
+    } finally { await host.dispose(); }
+  }
+
+  it("Zn2+ becomes the same ion, at the press, with the loose sign left loose, whether the release or the typing comes first", async () => {
+    const typedFirst = await dragOutAndTypeZinc("type-then-release");
+    const releasedFirst = await dragOutAndTypeZinc("release-then-type");
+    expect(typedFirst.texts).toBe(0);
+    expect(typedFirst.ions).toEqual([{ element: "Zn", formalCharge: 2, x: press.x, y: press.y }]);
+    expect(typedFirst.sign).toMatchObject({ anchor: "point", atomAssociation: undefined });
+    expect(releasedFirst).toEqual(typedFirst);
   });
 });
 

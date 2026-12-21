@@ -148,6 +148,63 @@ describe.each(SESSION_PLATFORMS)("formatting in an open text box never changes c
     } finally { await host.dispose(); }
   });
 
+  // text-close-attaches-charge (review of formatting-undo-attaches-charge): the box's close recorded its edit by
+  // normalizing the whole drawing again, which attached the loose sign the formatting kept loose. The close now records
+  // the drawing the formatting already installed and validated: no close, and neither document Undo nor Redo of the
+  // edit, changes a charge or an electron mark.
+  it.each(["Escape", "tool switch", "click-away", "new tab"] as const)(
+    "closing the box by %s after a font size, then document Undo and Redo, keep the sign loose and the ring uncharged",
+    async ending => {
+      const file = looseSignFile();
+      const host = await mountSessionHost({ document: createPhase4Document("Start"), platform, nativePalette: false });
+      try {
+        await openFile(host, platform, file);
+        const opened = host.document();
+        const openedTab = host.activeTabId();
+        await openEditor(host);
+        const original = textObject(host);
+        await host.command(SIZE_24);
+        expect(textObject(host).style.fontSizePx).toBe(SIZE_24_PX);
+        const objectIds = host.document().pages[0].objects.map(object => object.id);
+        const unchangedOutside = (step: string) => {
+          const document = host.document();
+          expect(document.pages[0].objects.map(object => object.id), step).toEqual(objectIds);
+          expect(outsideTheBox(document), step).toEqual(outsideTheBox(opened));
+          expect(ring(document).atoms.every(atom => atom.formalCharge === 0), step).toBe(true);
+          expect(marks(document)[0], step).toMatchObject({ markKind: "charge", charge: 1, anchor: { kind: "point" } });
+          expect(marks(document)[0]?.atomAssociation, step).toBeUndefined();
+        };
+
+        if (ending === "Escape") await host.key("Escape");
+        else if (ending === "tool switch") await host.command("tool.select");
+        else if (ending === "click-away") {
+          // A press on bare page, far from the box, the ring and the sign, with the Text tool still active.
+          await host.pointer(host.page(), "pointerdown", { x: 60, y: 900 }, MOUSE);
+          await host.pointerToOwner("pointerup", { x: 60, y: 900 }, MOUSE);
+        } else {
+          await host.command("document.new");
+          expect(host.activeTabId()).not.toBe(openedTab);
+          const tab = host.container.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${openedTab}"]`) ??
+            Array.from(host.container.querySelectorAll<HTMLElement>('[role="tab"]'))[0]!;
+          await act(async () => { tab.click(); });
+          expect(host.activeTabId()).toBe(openedTab);
+        }
+        expect(host.container.querySelector(".text-object-editor")).toBeNull();
+        expect(textObject(host).style.fontSizePx).toBe(SIZE_24_PX);
+        unchangedOutside(`closed by ${ending}`);
+        const sized = textObject(host);
+
+        await host.command("edit.undo");
+        expect(textObject(host)).toEqual(original);
+        unchangedOutside("document Undo");
+
+        await host.command("edit.redo");
+        expect(textObject(host)).toEqual(sized);
+        unchangedOutside("document Redo");
+      } finally { await host.dispose(); }
+    }
+  );
+
   it("formatting, or its in-editor Undo, that would change the drawing outside the box is refused, and nothing changes", async () => {
     const file = looseSignFile();
     const host = await mountSessionHost({ document: createPhase4Document("Start"), platform, nativePalette: false });
