@@ -56,7 +56,9 @@ root, with `gh` authenticated for the draft, run (replace the tag and commit and
 node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha> --skip-dmg-provenance --write-checksums path/to/SHA256SUMS.txt && gh release upload vX.Y.Z path/to/SHA256SUMS.txt --clobber
 ```
 
-The combined `SHA256SUMS.txt` covers all other attached assets. Run the final Mac gate below after refreshing it.
+The output's directory must already exist. The checksums are written to a new temporary file in
+that directory and renamed over the output, so an existing file, hard link or symbolic link at the
+output path is replaced, never written through. The combined `SHA256SUMS.txt` covers all other attached assets. Run the final Mac gate below after refreshing it.
 The Windows workflow records source identity in the clean checkout and updates the hash and size
 **after Authenticode signing**, retaining the recorded source identity. The Linux workflow records
 each package after its last change and signs it after that. Any later byte change requires a new
@@ -136,7 +138,7 @@ record can substitute for an expected commit. Complete the production signature 
    gh release download vX.Y.Z --dir path/to/final-download
    node tools/release/verify-macos-app.mjs --target aarch64-apple-darwin --release --dmg path/to/final-download/ChemDraft_X.Y.Z_aarch64.dmg --commit <full-sha>
    node tools/release/verify-macos-app.mjs --target x86_64-apple-darwin --release --dmg path/to/final-download/ChemDraft_X.Y.Z_x86_64.dmg --commit <full-sha>
-   node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha>
+   node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha> --feeds path/to/staging
    ```
 
    The checksum command uploads `SHA256SUMS.txt` covering every attached asset before the final
@@ -161,9 +163,44 @@ record can substitute for an expected commit. Complete the production signature 
    (Windows and Linux use one signing key).
    These updater checks run offline on every platform. It recomputes hashes and sizes, mounts
    every DMG to compare its embedded commit with its record and the expected commit, and checks common
-   source identity against the freshly fetched origin tag. It needs macOS, `hdiutil` and `plutil`, but
-   no npm dependencies. For an already-downloaded complete folder, add `--assets path/to/downloaded`; without
+   source identity against the freshly fetched origin tag. It needs macOS, `hdiutil` and `plutil`.
+   Without `--feeds` it needs no npm dependencies (the Windows and Linux upload jobs run it with none
+   installed); with `--feeds` it needs the repository's dependencies installed (`pnpm install`), since
+   the appcast checks use `jsdom`. For an already-downloaded complete folder, add `--assets path/to/downloaded`; without
    a tag, folder checks require `--version X.Y.Z --commit <full-sha>` and cannot attest tag identity.
+
+   `--feeds path/to/staging` also checks the five update feeds in the staging directory from
+   [Record the final bytes](#record-the-final-bytes). The two appcasts are not release assets; the
+   three JSON feeds are also attached to the release, and the staged copies must match them. The
+   staging path is resolved by the filesystem (symbolic links and `..` followed in order). It
+   requires all five (`appcast.xml`, `appcast-intel.xml`, `latest.json`, `latest-allusers.json` and
+   `latest-linux.json`), each a regular file with exactly that name, not a symbolic link, a
+   directory or a name differing only in case. Each appcast must pass the macOS appcast checks and
+   hold exactly one item for `X.Y.Z`, read as Sparkle reads it. Sparkle takes an item's version from
+   a `<sparkle:version>` directly in the item or, the legacy way, from the `sparkle:version`
+   attribute of its direct `<enclosure>`, so exactly one item in the whole appcast may claim `X.Y.Z`
+   by either (an older item whose enclosure says `sparkle:version="X.Y.Z"` fails). That item needs
+   exactly one `<sparkle:version>` of `X.Y.Z` directly in it (not inside `<description>` or
+   elsewhere), an enclosure `sparkle:version`, when present, that agrees with it, and exactly one full
+   `<enclosure>` directly in the item (not inside `<sparkle:deltas>`) whose URL is that version's
+   release download of the DMG for its architecture (Apple silicon in `appcast.xml`, Intel in
+   `appcast-intel.xml`), so a swapped pair fails. Each JSON feed is checked in full on its own, by the
+   same manifest check the asset gate uses: version `X.Y.Z`, exactly its platform keys, and each
+   platform entry an object with that version's release download URL of its own file (the per-user
+   installer in `latest.json`, the all-users installer in `latest-allusers.json`, each Linux package
+   in `latest-linux.json`) and a non-empty signature. It must also be byte-identical to the attached
+   copy when there is one. With `--allow-incomplete` the feeds are still all required and fully
+   checked, even when the matching installers are not attached yet. Every missing or bad feed is
+   reported in one run.
+
+   With `--feeds`, the checker also refuses, before writing anything, a `--write-checksums` output
+   that could replace or write through a staged feed. The output is taken as the filesystem resolves
+   its directory as given (each symbolic link followed before `..`, so `alias/../appcast.xml` lands
+   where `alias` really points) plus its file name, and is refused when that is the staging
+   directory itself, anywhere inside it, or one of the five feeds (compared case-insensitively on
+   macOS and Windows). An output that already exists is refused when it is a symbolic link (to
+   anything), or when it is the same file as a staged feed (same device and inode: a hard link to it,
+   wherever it is). Without `--feeds`, the gate behaves as before and checks no staged feed.
 3. **Un-draft only after both release verifiers succeed and the strict attached-asset command reports PASS.** Do not change assets
    between that pass and publishing; regenerate and upload sums and rerun verification after any
    replacement. Then land generated feeds (`appcast.xml`, `appcast-intel.xml`, `latest.json`,

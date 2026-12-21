@@ -33,7 +33,9 @@ Every code change must work on all four. A change that works on only one build i
   - Updates: Sparkle and `appcast.xml` on macOS; `tauri-plugin-updater` with `latest.json` on
     Windows, plus `latest-allusers.json` for the all-users installer.
   - Clipboard: Windows formats are handled in `windows_clipboard.rs` (UTF-16, CRLF, Office formats).
-  - Files: Windows registers `.chemdraft` only; it must never take over `.cdxml`.
+  - Files: Linux registers both `.chemdraft` and `.cdxml` (the `.deb` installs the MIME types; the
+    AppImage registers nothing by itself). Windows registers `.chemdraft` only and must never take
+    over `.cdxml`.
   - Paths and tools: backslashes, 8.3 temp paths, no bash, no `zip`, symlinks need privileges. Use
     `path` APIs, never hard-coded `/`. New repo scripts are Node (`scripts/*.mjs`), not bash, unless the
     job is macOS-only by nature (signing, notarizing, Sparkle, `./run-app`).
