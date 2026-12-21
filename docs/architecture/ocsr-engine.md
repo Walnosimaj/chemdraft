@@ -421,6 +421,25 @@ as `recognition.<code>` (`ez_dropped_at_abbreviation` as `recognition.stereo_dro
 as `abbreviation_expanded` and `abbreviation_layout_crowded`, as `recognition.<code>`), right after the
 size-agreement warning.
 
+**Stereo lost anywhere** is also caught by the app itself, whatever the reason, so the engine's two
+dropped-mark codes are not the only signal (`recognitionStereoLossWarnings` in
+`apps/desktop/src/plugins/pluginStructureRecognition.ts`). After building the structure to insert, the
+host reads its defined stereo with the app's RDKit (the molfile export and analysis read,
+`chemicalIdentityMolfile`) and compares it with what the recognizer reported, read four ways: the
+returned SMILES (counts), the returned molfile atom by atom (the structure is built from it in the same
+order), the molfile's 2D geometry with its "either" double-bond marks set aside (MolScribe has no
+"either" bond, so one on a double bond the image draws E or Z is a lost E/Z), and MolScribe's raw
+wedge and hash bonds (wedges sharing no atom need one stereocentre each; counted as lost only while
+the structure to insert has that many possible stereocentres left unspecified, so a wedge at an atom
+that cannot be a stereocentre says nothing). Any loss adds `recognition.stereo_dropped.ez` or
+`recognition.stereo_dropped.atom` (naming the atoms when they map one to one), unless the engine
+already sent that code. This covers an E/Z lost away from any abbreviation and a stereocentre
+carrying two abbreviations, which the sidecar cannot see. If RDKit cannot read a side, one
+`recognition.stereo_unchecked` warning says so. The check only reads: it never adds or removes stereo,
+never withholds the result, and the review stays mandatory. Validation and the check share one RDKit
+load per recognition. Tests: `pluginStructureRecognition.stereoLoss.test.ts` (mocked recognitions,
+real RDKit).
+
 **Progress lines** were also added within protocol 2, and are purely additive: the final `result` or
 `error` line is unchanged, and a sidecar that sends none is still read correctly. Before each reading
 the sidecar sends `{"id", "type": "progress", "stage": "reading", "run", "runsPlanned"}`, always before
@@ -603,7 +622,8 @@ sidecar) with these changes, and is otherwise unchanged:
    Two internal checks (a stereocentre whose neighbours changed, a double bond whose stereo atoms
    are no longer its neighbours) fall back the same way, and are recorded too. An E/Z label left
    without stereo atoms on a double bond that is not next to an abbreviation was lost before
-   expansion (upstream's `_verify_chirality`) and is neither logged nor recorded here. No stereo
+   expansion (upstream's `_verify_chirality`) and is neither logged nor recorded here; the app's
+   stereo check names it instead (see "Stereo lost anywhere" under the result warnings). No stereo
    is invented, and a result stays a proposal the user reviews. Only the bond orders in item 1 raise (`ExpansionError`; MolScribe
    reports the run invalid and it loses the vote), where upstream raises `KeyError` too.
 
@@ -740,7 +760,9 @@ condensed-formula parser would be a separate change to upstream behaviour.
 
 A known upstream limit, unchanged here: two labels on the same stereocentre (for example `Ph` and
 `CO2Me` both on the mandelate carbon) are two alike `*` neighbours to `_verify_chirality`, which
-therefore assigns that centre no stereo before expansion; the reading has none, and no warning says so.
+therefore assigns that centre no stereo before expansion; the reading has none. The sidecar does not
+warn, but the app's stereo check does, from MolScribe's wedge on that centre (see "Stereo lost
+anywhere" under the result warnings).
 
 **Tests.** `packages/fixtures/ocsr/abbreviation_expansion_check.py` runs without a model or torch
 against a MolScribe source tree (see that folder's README). It has the two ledger cases and their
