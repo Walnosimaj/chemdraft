@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { test } from "node:test";
-import { processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
+import { canonicalOutputPath, processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "chemdraft-checksums-"));
@@ -89,3 +89,49 @@ for (const operation of ["download", "upload"]) {
     assert.equal(existsSync(dir), false);
   });
 }
+
+test("an output that is a hard link is replaced by rename, never written through", (t) => {
+  const dir = fixture(t);
+  const out = mkdtempSync(join(tmpdir(), "chemdraft-checksums-out-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const precious = join(out, "precious.txt");
+  writeFileSync(precious, "keep me");
+  const output = join(out, SUMS_FILE);
+  linkSync(precious, output);
+  const sums = writeReleaseChecksums(dir, output);
+  assert.equal(readFileSync(output, "utf8"), sums);
+  assert.equal(readFileSync(precious, "utf8"), "keep me");
+  assert.deepEqual(readdirSync(out).sort(), [SUMS_FILE, "precious.txt"].sort());
+});
+
+test("an output that is a symbolic link is replaced by a regular file, and its target is untouched", (t) => {
+  const dir = fixture(t);
+  const out = mkdtempSync(join(tmpdir(), "chemdraft-checksums-out-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const precious = join(out, "precious.txt");
+  writeFileSync(precious, "keep me");
+  const output = join(out, SUMS_FILE);
+  try { symlinkSync(precious, output, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") { t.skip("creating symbolic links needs a privilege on this Windows host"); return; }
+    throw error;
+  }
+  const sums = writeReleaseChecksums(dir, output);
+  assert.ok(lstatSync(output).isFile());
+  assert.equal(readFileSync(output, "utf8"), sums);
+  assert.equal(readFileSync(precious, "utf8"), "keep me");
+});
+
+test("the output path is canonical: its directory as the filesystem resolves it, plus its name", (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chemdraft-checksums-canon-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "target", "child"), { recursive: true });
+  assert.equal(canonicalOutputPath(join(root, "target", SUMS_FILE)), join(root, "target", SUMS_FILE));
+  // A missing directory, and a name that is not a file name, are refused.
+  assert.throws(() => canonicalOutputPath(join(root, "absent", SUMS_FILE)), /its directory .*absent cannot be resolved \(ENOENT\)$/);
+  for (const output of ["", `${root}${sep}..`, `${root}${sep}.`]) assert.throws(() => canonicalOutputPath(output), /expected a file path/);
+  // alias/../name follows alias first, as the filesystem does (Windows collapses .. by string itself).
+  if (process.platform === "win32") return;
+  symlinkSync(join(root, "target", "child"), join(root, "alias"), "dir");
+  assert.equal(canonicalOutputPath([root, "alias", "..", SUMS_FILE].join(sep)), join(root, "target", SUMS_FILE));
+});

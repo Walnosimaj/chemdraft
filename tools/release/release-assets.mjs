@@ -16,6 +16,45 @@ export const WINDOWS_UPDATE_FEEDS = [
   { suffix: "x64-allusers-setup.exe", feed: "latest-allusers.json" }
 ];
 
+/** The file each platform key of an updater feed must download, by platform key. */
+export function updateFeedFiles(feedName, version) {
+  const windows = WINDOWS_UPDATE_FEEDS.find(({ feed }) => feed === feedName);
+  if (windows) return { [WINDOWS_PLATFORM_KEY]: `ChemDraft_${version}_${windows.suffix}` };
+  if (feedName === LINUX_UPDATE_FEED) return Object.fromEntries(linuxUpdateFiles(version).map(({ package: name, platform }) => [platform, name]));
+  throw new Error(`Unknown updater feed: ${feedName}`);
+}
+
+/**
+ * The checks a Tauri updater feed passes on its own, wherever it sits (release assets or the
+ * staging directory): valid JSON, the release version, exactly its platform keys, and each platform
+ * entry an object holding this release's download URL for its own file and a non-empty signature.
+ * Whether the signature verifies is the asset gate's job, which needs the file's bytes. Returns the
+ * parsed feed.
+ */
+export function verifyUpdateFeedManifest(feedName, text, version) {
+  const expectedKeys = UPDATE_FEED_PLATFORM_KEYS[feedName];
+  if (!expectedKeys) throw new Error(`Unknown updater feed: ${feedName}`);
+  let feed;
+  try { feed = JSON.parse(text); }
+  catch (error) { throw new Error(`${feedName}: ${error.message}`); }
+  if (feed?.version !== version) throw new Error(`${feedName}: version: expected ${version}, found ${feed?.version}`);
+  const platforms = feed.platforms;
+  const keys = platforms && typeof platforms === "object" && !Array.isArray(platforms) ? Object.keys(platforms).sort() : [];
+  if (JSON.stringify(keys) !== JSON.stringify(expectedKeys)) {
+    throw new Error(`${feedName}: platforms: expected ${expectedKeys.join(", ")}, found ${keys.join(", ") || JSON.stringify(platforms)}`);
+  }
+  for (const [key, file] of Object.entries(updateFeedFiles(feedName, version))) {
+    const entry = platforms[key];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${feedName}: platforms.${key}: expected an object, found ${JSON.stringify(entry)}`);
+    const expectedUrl = `${RELEASE_DOWNLOAD_BASE}/v${version}/${encodeURIComponent(file)}`;
+    if (entry.url !== expectedUrl) throw new Error(`${feedName}: platforms.${key}.url: expected ${expectedUrl}, found ${JSON.stringify(entry.url)}`);
+    if (typeof entry.signature !== "string" || !entry.signature.trim()) {
+      throw new Error(`${feedName}: platforms.${key}.signature: expected a non-empty string, found ${JSON.stringify(entry.signature)}`);
+    }
+  }
+  return feed;
+}
+
 export function windowsUpdateFiles(version) {
   return WINDOWS_UPDATE_FEEDS.map(({ suffix, feed }) => {
     const installer = `ChemDraft_${version}_${suffix}`;
@@ -33,16 +72,7 @@ export function verifyWindowsUpdateAssets({ assets, version, allowIncomplete = f
     // An absent Windows build may be deferred, but a partial updater package must fail closed.
     if (allowIncomplete && ![installer, signatureName, feedName].some((name) => present.has(name))) continue;
     const signature = read(signatureName, "utf8").trim();
-    const manifest = read(feedName, "utf8");
-    let feed;
-    try { feed = JSON.parse(manifest); }
-    catch (error) { throw new Error(`${feedName}: ${error.message}`); }
-    if (feed?.version !== version) throw new Error(`${feedName}: version: expected ${version}, found ${feed?.version}`);
-    const platforms = feed.platforms;
-    const keys = platforms && typeof platforms === "object" && !Array.isArray(platforms) ? Object.keys(platforms) : [];
-    if (keys.length !== 1 || keys[0] !== WINDOWS_PLATFORM_KEY) {
-      throw new Error(`${feedName}: platforms: expected ${WINDOWS_PLATFORM_KEY}, found ${keys.join(", ") || JSON.stringify(platforms)}`);
-    }
+    const { platforms } = verifyUpdateFeedManifest(feedName, read(feedName, "utf8"), version);
     const entry = platforms[WINDOWS_PLATFORM_KEY];
     const expectedUrl = `${RELEASE_DOWNLOAD_BASE}/v${version}/${encodeURIComponent(installer)}`;
     if (entry?.url !== expectedUrl) throw new Error(`${feedName}: platforms.${WINDOWS_PLATFORM_KEY}.url: expected ${expectedUrl}, found ${JSON.stringify(entry?.url)}`);
@@ -58,6 +88,11 @@ export function verifyWindowsUpdateAssets({ assets, version, allowIncomplete = f
 // The Linux updater set: a .sig per package and one feed with exactly these two platform keys.
 export const LINUX_UPDATE_FEED = "latest-linux.json";
 const LINUX_PLATFORM_KEYS = [["amd64.deb", "linux-x86_64-deb"], ["amd64.AppImage", "linux-x86_64-appimage"]];
+/** The platform keys each Tauri updater feed must carry, exactly (sorted). */
+export const UPDATE_FEED_PLATFORM_KEYS = {
+  ...Object.fromEntries(WINDOWS_UPDATE_FEEDS.map(({ feed }) => [feed, [WINDOWS_PLATFORM_KEY]])),
+  [LINUX_UPDATE_FEED]: LINUX_PLATFORM_KEYS.map(([, platform]) => platform).sort()
+};
 
 export function linuxUpdateFiles(version) {
   return LINUX_PLATFORM_KEYS.map(([suffix, platform]) => {
@@ -96,16 +131,7 @@ export function verifyLinuxUpdateAssets({ assets, version, required = false }, {
     try { return readFileSync(join(assets, name), encoding); }
     catch (error) { throw new Error(`${name}: ${error.code === "ENOENT" ? "missing release file" : error.message}`); }
   };
-  let feed;
-  try { feed = JSON.parse(read(LINUX_UPDATE_FEED, "utf8")); }
-  catch (error) { throw new Error(error.message.startsWith(`${LINUX_UPDATE_FEED}:`) ? error.message : `${LINUX_UPDATE_FEED}: ${error.message}`); }
-  if (feed?.version !== version) throw new Error(`${LINUX_UPDATE_FEED}: version: expected ${version}, found ${feed?.version}`);
-  const platforms = feed.platforms;
-  const keys = platforms && typeof platforms === "object" && !Array.isArray(platforms) ? Object.keys(platforms).sort() : [];
-  const expectedKeys = files.map(({ platform }) => platform).sort();
-  if (JSON.stringify(keys) !== JSON.stringify(expectedKeys)) {
-    throw new Error(`${LINUX_UPDATE_FEED}: platforms: expected ${expectedKeys.join(", ")}, found ${keys.join(", ") || JSON.stringify(platforms)}`);
-  }
+  const { platforms } = verifyUpdateFeedManifest(LINUX_UPDATE_FEED, read(LINUX_UPDATE_FEED, "utf8"), version);
   const publicKey = updaterPublicKey ?? loadLinuxUpdaterPublicKey();
   for (const { package: name, signature: signatureName, platform } of files) {
     const signature = read(signatureName, "utf8").trim();

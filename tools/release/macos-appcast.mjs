@@ -52,10 +52,17 @@ export function parseAppcast(xml) {
       const enclosures = [...element.getElementsByTagName("enclosure")];
       if (!sparkle("version") || enclosures.length !== 1) throw new Error("Each appcast item needs a version and exactly one DMG enclosure (no deltas)");
       const enclosure = enclosures[0];
+      const children = [...element.children];
       return {
         raw: raw[index], version: sparkle("version"), url: enclosure.getAttribute("url"),
         length: enclosure.getAttribute("length"), edSignature: enclosure.getAttributeNS(SPARKLE, "edSignature"),
-        notes: sparkle("releaseNotesLink"), hardware: sparkle("hardwareRequirements")
+        notes: sparkle("releaseNotesLink"), hardware: sparkle("hardwareRequirements"),
+        // What Sparkle itself reads: the item's own <sparkle:version> children and its own full
+        // <enclosure> children (not ones nested in <sparkle:deltas>, <description> or elsewhere).
+        directVersions: children.filter((child) => child.namespaceURI === SPARKLE && child.localName === "version")
+          .map((child) => child.textContent.trim()),
+        directEnclosures: children.filter((child) => child.namespaceURI === null && child.localName === "enclosure")
+          .map((child) => ({ url: child.getAttribute("url"), version: child.getAttributeNS(SPARKLE, "version") ?? undefined }))
       };
     });
   } finally { dom.window.close(); }
