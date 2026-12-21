@@ -618,6 +618,37 @@ describe("a mark on a spiro centre leaves the new ring for a gap between the rin
     expect(Math.abs(centre.x - at.x)).toBeCloseTo(24.8, 4);
   });
 
+  it("the 6 px case turned 7.5° with bondLengthPx 25.5 / 1.15: a bound on the half-pixel grid is searched, out of both rings", () => {
+    // J3 round 10. The association radius is 25.5 px, the reach 25 px: on the half-pixel grid. Turned 7.5°, a spot
+    // searched at 25 px reads 25.00000000000003 px from the spiro centre, and a strict check refused every spot in
+    // the gaps: the sign stayed inside the old ring. The bound is searched less `electronMarkReachRoundingPx`
+    // (1e-6 px), and the reach is checked with that tolerance, well under the 0.5 px safety margin.
+    const style = { bondStrokeWidthPx: 6, bondLengthPx: 25.5 / 1.15 };
+    const at = { x: 300, y: 300 };
+    const turn = 7.5 * Math.PI / 180;
+    const turned = (point: LayoutPoint) => ({ x: at.x + (point.x - at.x) * Math.cos(turn) - (point.y - at.y) * Math.sin(turn),
+      y: at.y + (point.x - at.x) * Math.sin(turn) + (point.y - at.y) * Math.cos(turn) });
+    const turnAtoms = (object: MoleculeObject): MoleculeObject => ({ ...object, atoms: object.atoms.map(atom => ({ ...atom, ...turned(atom) })) });
+    const upright = { ...molecule(hexagon({ x: 300, y: 322 }, -Math.PI / 2, "c", "l"), closed(["c", "l1", "l2", "l3", "l4", "l5"], "lb")), style };
+    const { after: uprightAfter, rings: uprightRings } = spiro(upright, "c", at, -Math.PI / 2);
+    const before = turnAtoms(upright), after = turnAtoms(uprightAfter);
+    const rings = uprightRings.map(ring => ring.map(turned));
+    expect(electronMarkPlacementReachPx(after)).toBeCloseTo(25, 12);
+    const point = nativeChargePlacementPointForAtom(before, "c", [before], page.width, page.height, undefined, { charge: 2, chargeStyle: "circled" })!;
+    expect(inside(point, rings[1]!)).toBe(true);
+    const mark: ElectronMarkObject = { ...chargeMark("charge", point, { objectId: before.id, atomId: "c" }), charge: 2, chargeStyle: "circled" };
+    const { moved } = clear(before, after, "c", mark);
+    expect(moved).toBeDefined();
+    const centre = centreOf(moved!);
+    for (const ring of rings) expect(inside(centre, ring), "inside a ring").toBe(false);
+    // At the bound, less the tolerance: within the reach, and well within the radius commit reads.
+    expect(distance(centre, at)).toBeGreaterThan(24.5);
+    expect(distance(centre, at)).toBeLessThanOrEqual(electronMarkPlacementReachPx(after));
+    expectInkClear(moved!, [after], "turned 7.5°");
+    expect(moved!.anchor).toEqual({ kind: "atom", objectId: after.id, atomId: "c" });
+    expect(moved!.atomAssociation).toBe("explicit");
+  });
+
   it.each(["radical-dot", "lone-pair"] as const)("a %s on the top atom of a cyclohexane, a spiro ring drawn there", kind => {
     // The app's cyclohexane at (300, 300), its top atom at (300, 278) carrying the mark the tool puts above it;
     // a ring is then attached there (spiro placement or the ring hotkey). Bounded by the reach, the mark once

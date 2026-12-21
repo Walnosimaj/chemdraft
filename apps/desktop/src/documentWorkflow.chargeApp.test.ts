@@ -16,7 +16,7 @@ import { structureEditChemistry } from "./commitChemistryGuard";
 import {
   applyChargeToolAtNativeAtom, carryElectronMarksWithMovedAtoms, clearElectronMarksOfNewBonds, clearElectronMarksOfNewBondsForCommit,
   commitNativeAtomLabelTarget, createPhase4Document, flipSelectedDocumentObjects, insertNativeMolfileMolecule,
-  nativeSingleBondHotkeyAtAtomTarget, normalizeCommittedDocument, rotateDocumentObjectsAroundPoint, rotateSelectedDocumentObjects90,
+  insertNativeTemplateMolecule, nativeSingleBondHotkeyAtAtomTarget, newNeighborMarkPatches, normalizeCommittedDocument, rotateSelectedDocumentObjects90,
   selectDocumentObjects, type NativeElectronMarkSpec
 } from "./documentWorkflow";
 
@@ -194,30 +194,37 @@ describe("carried marks stay owned and clear of the labels", () => {
   const labelGap = (document: ChemDraftDocument, mark: ElectronMarkObject) =>
     signLabelGlyphInkGap([moleculeOf(document)], center(mark), electronMarkInkRadius(mark));
 
-  it("Rotate 90, 180 and 270 of a wedged NH3+ group: the + keeps its N and keeps off the NH3 label", () => {
+  it("4 x Rotate 90 of a wedged NH3+ group carries every atom and the + rigidly, back exactly to the start", () => {
+    // J3 round 10: Rotate, Flip and a bond flip's reflection carry marks rigidly, as at 08dede40. Round 9 turned a
+    // carried mark off the label letters after each turn, and four quarter turns no longer came back to the start.
+    // A rigid turn that puts the sign on a label is accepted for now (release ledger).
     const pasted = paste("C[C@@H](N)C(=O)O");
     const drawn = moleculeOf(pasted);
     const nitrogen = drawn.atoms.find(atom => atom.element === "N")!;
     expect(drawn.bonds.some(bond => (bond.fromAtomId === nitrogen.id || bond.toAtomId === nitrogen.id) && bond.display?.bondStyle === "wedge"),
       "the C-N bond is wedged").toBe(true);
     const document = normalizeCommittedDocument(applyChargeToolAtNativeAtom(pasted, 1, atomTarget(drawn, nitrogen.id)));
+    const start = atomPoint(moleculeOf(document), nitrogen.id);
+    expect(start.x).toBeCloseTo(309.53, 2);
+    expect(start.y).toBeCloseTo(327.50, 2);
     const mark = marksOf(document)[0]!;
-    const drawnDistance = distance(center(mark), atomPoint(moleculeOf(document), nitrogen.id));
-    expect(labelGap(document, mark)).toBeGreaterThanOrEqual(signLabelInkClearancePx);
+    const drawnDistance = distance(center(mark), start);
+    const pagePoints = (current: ChemDraftDocument) => moleculeOf(current).atoms.map(atom => atomPoint(moleculeOf(current), atom.id));
     let stepped = document;
-    for (const degrees of [90, 180, 270]) {
+    for (let turn = 1; turn <= 4; turn++) {
       stepped = normalizeCommittedDocument(rotateSelectedDocumentObjects90(selectAll(stepped)));
-      const direct = normalizeCommittedDocument(rotateDocumentObjectsAroundPoint(selectAll(document),
-        [moleculeOf(document).id, mark.id], { x: 300, y: 300 }, degrees));
-      for (const [how, rotated] of [["Rotate 90 commands", stepped], ["one turn", direct]] as const) {
-        const context = `${degrees}° by ${how}`;
-        const carried = marksOf(rotated).find(candidate => candidate.id === mark.id)!;
-        expect(ownerOf(rotated, mark.id), context).toEqual({ objectId: drawn.id, atomId: nitrogen.id });
-        expect(moleculeOf(rotated).atoms.find(atom => atom.id === nitrogen.id)!.formalCharge, context).toBe(1);
-        expect(distance(center(carried), atomPoint(moleculeOf(rotated), nitrogen.id)), context).toBeCloseTo(drawnDistance, 6);
-        expect(labelGap(rotated, carried), `${context}: ink on the NH3 label`).toBeGreaterThanOrEqual(signLabelInkClearancePx);
-      }
+      const context = `${turn * 90}°`;
+      const carried = marksOf(stepped).find(candidate => candidate.id === mark.id)!;
+      // Rigid: the + keeps its distance to N, its owner and its charge at every step.
+      expect(ownerOf(stepped, mark.id), context).toEqual({ objectId: drawn.id, atomId: nitrogen.id });
+      expect(moleculeOf(stepped).atoms.find(atom => atom.id === nitrogen.id)!.formalCharge, context).toBe(1);
+      expect(distance(center(carried), atomPoint(moleculeOf(stepped), nitrogen.id)), context).toBeCloseTo(drawnDistance, 9);
     }
+    // Back to the start: every atom where it was drawn, and the + exactly where it was stored.
+    expect(pagePoints(stepped)).toEqual(pagePoints(document));
+    const back = marksOf(stepped).find(candidate => candidate.id === mark.id)!;
+    expect({ x: back.x, y: back.y, width: back.width, height: back.height, rotation: back.rotation })
+      .toEqual({ x: mark.x, y: mark.y, width: mark.width, height: mark.height, rotation: mark.rotation });
   });
 
   it("an O carrying a lone pair relabelled OMe: the pair keeps its O and its ink keeps off the OMe label", () => {
@@ -261,6 +268,185 @@ describe("carried marks stay owned and clear of the labels", () => {
       expect(atom.formalCharge, context).toBe(1);
       expect(atom.markCharge ?? 0, context).toBe(0);
       expect(labelOf(document), context).toBe(drawnLabel);
+    }
+  });
+});
+
+describe("a relabel moves only its own atom's marks, on the page, within the radius, off every other mark (J3 round 10)", () => {
+  const ownerKeys = (document: ChemDraftDocument) => [...committedElectronMarkAssignments(document.pages[0]).anchorByMarkId]
+    .map(([markId, owner]) => [markId, owner?.atomId ?? null]);
+  /** A benzene inserted at `at` with a + the charge tool put on atom `index`. */
+  function chargedBenzene(at: Point, index: number) {
+    const seeded = normalizeCommittedDocument(insertNativeTemplateMolecule(createPhase4Document(), at, "benzene"));
+    const target = atomTarget(moleculeOf(seeded), moleculeOf(seeded).atoms[index]!.id);
+    const document = normalizeCommittedDocument(applyChargeToolAtNativeAtom(seeded, 1, target));
+    return { document, target, mark: marksOf(document)[0]! };
+  }
+  const overlaps = (a: ElectronMarkObject, b: ElectronMarkObject) =>
+    Math.abs(center(a).x - center(b).x) < (a.width + b.width) / 2 && Math.abs(center(a).y - center(b).y) < (a.height + b.height) / 2;
+  const relabel = (document: ChemDraftDocument, target: ReturnType<typeof atomTarget>) =>
+    normalizeCommittedDocument(commitNativeAtomLabelTarget(document, target, "OMe", { literal: true }).document);
+  const labelGap = (document: ChemDraftDocument, mark: ElectronMarkObject) =>
+    signLabelGlyphInkGap([moleculeOf(document)], center(mark), electronMarkInkRadius(mark));
+
+  it("benzene inserted at (300, 24), every atom relabelled OMe: the + stays on the page, within the radius, on its atom", () => {
+    // The review case: atom 1's + sat at (338.11, 9), its frame against the top of the page; round 9 turned it to
+    // y = -0.91, off the page. It turns, at the same 19.47 px, to (333.26, 26.31), off the OMe letters.
+    for (let index = 0; index < 6; index++) {
+      const { document, target, mark } = chargedBenzene({ x: 300, y: 24 }, index);
+      const result = relabel(document, target);
+      const context = `atom ${index}`;
+      const moved = marksOf(result).find(candidate => candidate.id === mark.id)!;
+      const own = atomPoint(moleculeOf(result), target.atomId);
+      expect(moved.x, context).toBeGreaterThanOrEqual(0);
+      expect(moved.y, context).toBeGreaterThanOrEqual(0);
+      expect(distance(center(moved), own), context).toBeLessThanOrEqual(electronMarkAssociationRadiusPx(moleculeOf(result)));
+      expect(distance(center(moved), own), context).toBeCloseTo(distance(center(mark), own), 6);
+      expect(ownerOf(result, mark.id), context).toEqual({ objectId: target.objectId, atomId: target.atomId });
+      expect(moleculeOf(result).atoms.find(atom => atom.id === target.atomId)!.formalCharge, context).toBe(1);
+      // A + clear of the labels before the relabel is clear of the OMe after it.
+      if (labelGap(document, mark) >= signLabelInkClearancePx) expect(labelGap(result, moved), context).toBeGreaterThanOrEqual(signLabelInkClearancePx);
+      if (index === 1) {
+        expect(center(mark)).toEqual({ x: 338.10511776651526, y: 9 });
+        expect(center(moved).x).toBeCloseTo(333.26, 2);
+        expect(center(moved).y).toBeCloseTo(26.31, 2);
+      }
+    }
+  });
+
+  /** Benzene at (300, 300) with a + on atom 1 (at (338.11, 278)) and radical dots `ids` of other atoms. */
+  function withRadicals(ids: readonly ("r0" | "r2")[]) {
+    const { document: charged, target, mark } = chargedBenzene({ x: 300, y: 300 }, 1);
+    const molecule = moleculeOf(charged);
+    // r0: atom 0's dot at (318, 264), where the + would turn to first (it is 22.8 px from atom 0, 25.0 px from atom 1).
+    // r2: atom 2's dot at (335, 296), stored with atom 2 explicitly, where the OMe of atom 1 is drawn.
+    const radicals = { r0: { at: { x: 318, y: 264 }, atom: 0, explicit: false }, r2: { at: { x: 335, y: 296 }, atom: 2, explicit: true } };
+    let document = charged;
+    for (const id of ids) {
+      const { at, atom, explicit } = radicals[id];
+      const dot: ElectronMarkObject = { id, type: "electron-mark", markKind: "radical-dot", x: at.x - 9, y: at.y - 9, width: 18, height: 18,
+        rotation: 0, style: {}, anchor: { kind: "atom", objectId: molecule.id, atomId: molecule.atoms[atom]!.id },
+        ...(explicit ? { atomAssociation: "explicit" as const } : {}) };
+      document = applyPatch(document, { op: "addObject", pageId: document.pages[0].id, object: dot });
+    }
+    document = normalizeCommittedDocument(document);
+    for (const id of ids) expect(ownerOf(document, id)).toEqual({ objectId: molecule.id, atomId: molecule.atoms[radicals[id].atom]!.id });
+    return { document, target, mark };
+  }
+
+  it.each([
+    [["r0"], { x: 336.51, y: 302.39 }],
+    [["r2"], { x: 335.91, y: 274.86 }],
+    [["r0", "r2"], undefined]
+  ] as const)("benzene at (300, 300), + on atom 1, radical dots %j of other atoms: no dot is covered or moved", (ids, expected) => {
+    const { document, target, mark } = withRadicals(ids);
+    const result = relabel(document, target);
+    // Every other atom's mark is exactly where it was, owned as it was; so is every atom's chemistry.
+    for (const id of ids) expect(marksOf(result).find(candidate => candidate.id === id)).toEqual(marksOf(document).find(candidate => candidate.id === id));
+    expect(ownerKeys(result)).toEqual(ownerKeys(document));
+    expect(moleculeOf(result).atoms.map(atom => [atom.formalCharge, atom.markRadicals ?? 0]))
+      .toEqual(moleculeOf(document).atoms.map(atom => [atom.formalCharge, atom.markRadicals ?? 0]));
+    const moved = marksOf(result).find(candidate => candidate.id === mark.id)!;
+    for (const id of ids) expect(overlaps(moved, marksOf(result).find(candidate => candidate.id === id)!), `the + covers ${id}`).toBe(false);
+    if (!expected) {
+      // No spot at its distance is clear of both dots and the OMe: the + stays where it was.
+      expect(moved).toEqual(mark);
+      return;
+    }
+    expect(center(moved).x).toBeCloseTo(expected.x, 2);
+    expect(center(moved).y).toBeCloseTo(expected.y, 2);
+    expect(labelGap(result, moved)).toBeGreaterThanOrEqual(signLabelInkClearancePx);
+    expect(distance(center(moved), atomPoint(moleculeOf(result), target.atomId)))
+      .toBeLessThanOrEqual(electronMarkAssociationRadiusPx(moleculeOf(result)));
+  });
+
+  it("reads the page a number of times in proportion to its molecules, not once per mark", () => {
+    // A benzene at (400, 450) and `count` more in rows from the top of the page, each with a + on atom 1; the first
+    // one's atom 1 is relabelled OMe. Round 9 looked each mark up in the whole page (a pass over the page per mark on it).
+    const reads = (count: number) => {
+      let document = insertNativeTemplateMolecule(createPhase4Document(), { x: 400, y: 450 }, "benzene");
+      for (let index = 0; index < count; index++) {
+        document = insertNativeTemplateMolecule(document, { x: 40 + (index % 12) * 62, y: 40 + Math.floor(index / 12) * 62 }, "benzene");
+      }
+      const molecules = document.pages[0].objects.filter((object): object is MoleculeObject => object.type === "molecule");
+      for (const molecule of molecules) document = applyChargeToolAtNativeAtom(document, 1, atomTarget(molecule, molecule.atoms[1]!.id));
+      document = normalizeCommittedDocument(document);
+      const first = molecules[0]!;
+      const target = atomTarget(first, first.atoms[1]!.id);
+      const sign = marksOf(document).find(mark => ownerOf(document, mark.id)?.atomId === target.atomId && ownerOf(document, mark.id)?.objectId === first.id)!;
+      let total = 0;
+      const objects = new Proxy([...document.pages[0].objects], { get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) total += 1;
+        return Reflect.get(target, property, receiver);
+      } });
+      const counted = { ...document, pages: [{ ...document.pages[0], objects }] };
+      const relabelled = commitNativeAtomLabelTarget(counted, target, "OMe", { literal: true }).document;
+      // The + of the relabelled atom met the new letters and moved; no other mark moved.
+      const moved = marksOf(relabelled).filter(mark => JSON.stringify(mark) !== JSON.stringify(marksOf(document).find(old => old.id === mark.id)));
+      expect(moved.map(mark => mark.id)).toEqual([sign.id]);
+      return total;
+    };
+    const small = reads(24), large = reads(48);
+    expect(large).toBeLessThan(small * 2 * 1.5);
+    expect(large).toBeLessThan(48 * 20);
+  });
+});
+
+describe("closing a ring re-clears its atoms' marks with one perception of the ring (J3 round 10)", () => {
+  /**
+   * A chain of `length` carbons, 22 px apart, on a regular `length`-gon (a page sized to fit it), a + stored
+   * 14 px outside every eighth atom, and the bond that closes it into the ring.
+   */
+  function closingChain(length: number) {
+    const radius = 22 / (2 * Math.sin(Math.PI / length)), size = 2 * radius + 200;
+    const middle = { x: size / 2, y: size / 2 };
+    const atoms = Array.from({ length }, (_, index) => carbon(`a${String(index).padStart(4, "0")}`, {
+      x: middle.x + radius * Math.cos(2 * Math.PI * index / length), y: middle.y + radius * Math.sin(2 * Math.PI * index / length) }));
+    let document = withMolecule(molecule(atoms, atoms.slice(1).map((atom, index) => single(`b${index}`, atoms[index]!.id, atom.id))),
+      { width: size, height: size });
+    atoms.forEach((atom, index) => {
+      if (index % 8 !== 4) return;
+      const out = { x: atom.x + (atom.x - middle.x) / radius * 14, y: atom.y + (atom.y - middle.y) / radius * 14 };
+      document = applyPatch(document, { op: "addObject", pageId: document.pages[0].id, object: { id: `m${index}`, type: "electron-mark",
+        markKind: "charge", charge: 1, x: out.x - 9, y: out.y - 9, width: 18, height: 18, rotation: 0, style: {},
+        anchor: { kind: "atom", objectId: "molecule", atomId: atom.id } } });
+    });
+    document = normalizeCommittedDocument(document);
+    const chain = moleculeOf(document);
+    expect(chain.atoms.filter(atom => atom.formalCharge === 1)).toHaveLength(length / 8);
+    const bonds = [...chain.bonds, single("close", atoms.at(-1)!.id, atoms[0]!.id)];
+    return { document, chain, bonds, last: atoms.at(-1)!.id };
+  }
+  /** `molecule` with every atom's id reads counted. */
+  function counting(object: MoleculeObject) {
+    const counter = { reads: 0 };
+    const atoms = object.atoms.map(atom => new Proxy(atom, { get(target, property, receiver) {
+      if (property === "id") counter.reads += 1;
+      return Reflect.get(target, property, receiver);
+    } }));
+    return { molecule: { ...object, atoms }, counter };
+  }
+  const reads = (length: number) => {
+    const { document, chain, bonds, last } = closingChain(length);
+    // The bond hotkey's path.
+    const hotkey = counting({ ...chain, bonds });
+    const patches = newNeighborMarkPatches(document.pages[0], chain, hotkey.molecule, last);
+    // Every + lies outside the new ring and clear of the new bond: none moves, none changes owner.
+    expect(patches).toEqual([]);
+    // The commit path (`prepareDocumentCommit`'s clearing).
+    const closed = applyPatch(document, { op: "updateObject", objectId: chain.id, changes: { bonds } });
+    const commit = counting(moleculeOf(closed));
+    const counted = { ...closed, pages: [{ ...closed.pages[0], objects: closed.pages[0].objects.map(object => object.id === chain.id ? commit.molecule : object) }] };
+    expect(clearElectronMarksOfNewBonds(document, counted)).toBe(counted);
+    return { hotkey: hotkey.counter.reads, commit: commit.counter.reads };
+  };
+
+  it("160 and 320 atoms, a + on every eighth: the atom reads grow with the chain, not with its square", () => {
+    // Round 9 perceived the ring and set up the clearing once per marked atom: 343,963 atom-id reads at 160 atoms.
+    const small = reads(160), large = reads(320);
+    for (const path of ["hotkey", "commit"] as const) {
+      expect(large[path], path).toBeLessThan(small[path] * 2 * 1.5);
+      expect(small[path], path).toBeLessThan(160 * 100);
     }
   });
 });

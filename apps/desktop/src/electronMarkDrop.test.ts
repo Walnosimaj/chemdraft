@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyPatch, deserializeDocument, serializeDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
-import { atomDisplayLabel, moleculeLayoutLabelBoxes, transformPointForObject } from "@chemdraft/layout-engine";
-import { documentDrawingDefaults, nativeAtomBondOrderUsage, nativeChargeAssociationRadiusPx, nativeImplicitHydrogenCount, phase4Timestamp,
-  stereoPerceptionMolfile, type PagePoint } from "@chemdraft/document-workflow-core";
+import { atomDisplayLabel, electronMarkAssociationRadiusPx, moleculeLayoutLabelBoxes, transformPointForObject } from "@chemdraft/layout-engine";
+import { testMoleculeFromSmiles } from "@chemdraft/layout-engine/testing";
+import { documentDrawingDefaults, nativeAtomBondOrderUsage, nativeChargeAssociationRadiusPx, nativeImplicitHydrogenCount, nativeSingleBondGraphMetadata,
+  nativeSingleBondGraphSmiles, phase4Timestamp, stereoPerceptionMolfile, type PagePoint } from "@chemdraft/document-workflow-core";
 import * as workflow from "./documentWorkflow";
 import { dropElectronMark, dropElectronMarksInSelection, electronMarkDropTarget, ELECTRON_MARK_DROP_CAPTURE_BOND_LENGTHS,
   resolveElectronMarksInSelectionTransform } from "./electronMarkDrop";
@@ -322,6 +323,40 @@ describe.each([false, true])("electron-mark drops with direct editing %s", enabl
     if (action === "text insertion") expect(next.pages[0].objects.some(object => object.type === "text")).toBe(true);
     expect(dropMolecule(next)).toEqual(molecule);
     expect(dropMark(next)).toEqual(mark);
+  });
+
+  it("stores a direct transfer where placement judged it: a turned 24 px + dropped on a carbon near the top of the page", () => {
+    // J3 round 10. A single carbon stored at (50, 6) in a normalized 32 x 0 frame turned 210°: drawn at (79.86, 14).
+    // A 24 px + turned 45° is dropped on it. Placement judged its spot with the frame clamped onto the page, but the
+    // drop stored the raw spot, centred at (55.14, -12.94): 36.56 px from the carbon and off the page. It stores
+    // the clamped spot, (55.14, 12), on the page and within the association radius, on the carbon.
+    const fixture = electronMarkDropFixture();
+    const floating = workflow.normalizeCommittedDocument(workflow.moveDocumentObject(fixture.document, dropMark(fixture.document).id, { x: 591, y: 491 }));
+    const graph = testMoleculeFromSmiles("C");
+    const atoms = graph.atoms.map(atom => ({ ...atom, x: 50, y: 6 }));
+    let document = workflow.normalizeCommittedDocument(applyPatch(floating, { op: "updateObject", objectId: dropMolecule(floating).id, changes: {
+      x: 50, y: 6, width: 32, height: 0, rotation: 210, atoms, bonds: graph.bonds,
+      structure: nativeSingleBondGraphSmiles(atoms, graph.bonds), chemistry: nativeSingleBondGraphMetadata(atoms, graph.bonds)
+    } }, { now: phase4Timestamp }));
+    document = workflow.normalizeCommittedDocument(applyPatch(document, { op: "updateObject", objectId: dropMark(document).id,
+      changes: { width: 24, height: 24, rotation: 45 } }, { now: phase4Timestamp }));
+    const molecule = dropMolecule(document);
+    const carbon = transformPointForObject(molecule, molecule.atoms[0]!);
+    expect(carbon.x).toBeCloseTo(79.86, 2);
+    expect(carbon.y).toBeCloseTo(14, 9);
+    const result = drop(document, carbon);
+    expect(result.refused).toBeUndefined();
+    const committed = workflow.normalizeCommittedDocument(result.document);
+    const stored = dropMark(committed);
+    expect(stored).toMatchObject({ width: 24, height: 24, rotation: 45 });
+    expect(stored.x).toBeGreaterThanOrEqual(0);
+    expect(stored.y).toBeGreaterThanOrEqual(0);
+    const center = workflow.nativeChargeMarkCenter(stored);
+    expect(center.x).toBeCloseTo(55.14, 2);
+    expect(center.y).toBeCloseTo(12, 9);
+    expect(Math.hypot(center.x - carbon.x, center.y - carbon.y)).toBeLessThanOrEqual(electronMarkAssociationRadiusPx(molecule));
+    expect(stored.anchor).toMatchObject({ kind: "atom", objectId: molecule.id, atomId: molecule.atoms[0]!.id });
+    expect(dropMolecule(committed).atoms.map(atom => atom.formalCharge)).toEqual([1]);
   });
 
   it.each([0, 180])("targets rendered O rather than N with molecule rotation %s", rotation => {

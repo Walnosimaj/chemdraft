@@ -372,8 +372,10 @@ export function resolveElectronMarkOwners(
     const place = (molecule: MoleculeObject, atom: MoleculeAtom, id: string,
       kind: { markKind: "charge"; charge: number } | { markKind: "radical-dot" }) => {
       const point = (kind.markKind === "charge"
-        // Placed for the sign it draws: a 2+ is drawn larger than a +1.
-        ? nativeChargePlacementPointForAtom(molecule, atom.id, objects, page.width, page.height, undefined, { charge: kind.charge })
+        // Placed for the sign it draws (a 2+ is drawn larger than a +1), on the molecule as it is drawn: the
+        // stored chemistry (formalCharge, markCharge) already counts this charge, so it is not added again.
+        ? nativeChargePlacementPointForAtom(molecule, atom.id, objects, page.width, page.height, undefined,
+          { charge: kind.charge, alreadyCounted: true })
         : nativeRadicalPlacementPointForAtom(molecule, atom.id, objects, page.width, page.height))
         // A visual fallback only: when placement finds no free slot the mark sits on the atom's drawn
         // position; its explicit atom link, not its position, decides its owner.

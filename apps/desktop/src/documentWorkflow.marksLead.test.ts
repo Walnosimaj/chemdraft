@@ -113,10 +113,10 @@ describe("a moved mark keeps the largest lead", () => {
   });
 
   it("benzene OMe relabels the charged atom without adding atoms; its mark moves only off the OMe letters", () => {
-    // J3 round 9: a relabel keeps every mark off the labels it draws (`withElectronMarksKeptOffRelabelledMolecule`).
+    // J3 rounds 9 and 10: a relabel keeps its own atom's marks off the label it draws (`withElectronMarksKeptOffRelabelledAtom`).
     // On the top and bottom atoms the + stays exactly where it was; on the four side atoms "OMe" (or "MeO")
     // is drawn across the old spot, so the + turns about its atom, at the same distance, off the letters
-    // (atom 1: (338.11, 278) to (335.59, 274.49)), and keeps its owner.
+    // (atom 1: (338.11, 278) to (335.91, 274.86)), and keeps its owner.
     const moved: number[] = [];
     for (let index = 0; index < 6; index++) {
       const fixture = marked("benzene", index);

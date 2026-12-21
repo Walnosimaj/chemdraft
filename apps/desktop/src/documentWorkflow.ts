@@ -1,6 +1,6 @@
 import { bondDrawingToolCommandId } from "./bondToolCommands";
 import { canvasFontFallback } from "./canvasHandwritingFont";
-import { atomIdsOnRingsClosedByNewBonds, electronMarkAssociationRadiusPx, electronMarkFrameOnPage, electronMarksClearingNewNeighbors, lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
+import { atomIdsOnRingsClosedByNewBonds, electronMarkAssociationRadiusPx, electronMarkFrameOnPage, electronMarksClearingNewStructure, lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
@@ -49,7 +49,7 @@ import { nativeTemplateForToolCommand as sharedTemplateForToolCommand } from "./
 import { projectedDoubleBondSides } from "./interaction/projectedDoubleBondSides";
 import { assertNoNewCleanupMoleculeOverlaps, buildTableObject, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, pageConstrainedShift, type CleanupMoleculeSelection, type ConstrainedCleanupEngines } from "@chemdraft/document-workflow-core";
 import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, inverseTransformPointForObject } from "@chemdraft/layout-engine";
-import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, electronMarksKeptOffTransformedLabels, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
+import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, electronMarksKeptOffRelabelledAtom, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
 import { doubleBondStereoState, perceivedSpecifiedDoubleBondIds } from "./interaction/doubleBondStereo";
 import {
@@ -9746,31 +9746,41 @@ export function applySingleBondToolAtNativeAtom(
  * The mark patches of an edit of one molecule (`molecule` -> `next`) started from `atomId`: the marks of
  * `atomId`, of every other atom that gained a bond, and of every atom on a ring a new bond closed
  * (`atomIdsOnRingsClosedByNewBonds`: a charged atom elsewhere on that ring can find its sign inside it)
- * are moved clear of the new structure (`electronMarksClearingNewNeighbors`). Every mark keeps the owner it
+ * are moved clear of the new structure, in one pass (`electronMarksClearingNewStructure`: the edit's new atoms,
+ * bonds and rings are gathered once, not once per atom). Every mark keeps the owner it
  * had: one the new geometry would hand to another atom, or to nothing, is pinned back to it.
  */
 export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number], molecule: MoleculeObject, next: MoleculeObject, atomId: string): DocumentPatch[] {
   const owners = committedElectronMarkAssignments(page).anchorByMarkId;
   if (!owners.size) return [];
   const nextPage = { ...page, objects: page.objects.map(object => object.id === molecule.id ? next : object) };
-  const oldAtomIds = new Set(molecule.atoms.map(atom => atom.id));
-  const oldBondKeys = new Set(molecule.bonds.map(bond => bondEndsKey(bond.fromAtomId, bond.toAtomId)));
-  const clearing = new Set<string>([atomId]);
-  for (const bond of next.bonds) {
-    if (oldBondKeys.has(bondEndsKey(bond.fromAtomId, bond.toAtomId))) continue;
-    for (const end of [bond.fromAtomId, bond.toAtomId]) if (oldAtomIds.has(end)) clearing.add(end);
+  // The marks this molecule's atoms own, by atom: one pass over the owners.
+  const ownedByAtom = new Map<string, Set<string>>();
+  for (const [markId, owner] of owners) {
+    if (owner?.objectId !== molecule.id) continue;
+    const owned = ownedByAtom.get(owner.atomId) ?? new Set<string>();
+    owned.add(markId);
+    ownedByAtom.set(owner.atomId, owned);
   }
-  for (const id of atomIdsOnRingsClosedByNewBonds(molecule, next)) if (oldAtomIds.has(id)) clearing.add(id);
-  let objects: readonly DocumentObject[] = page.objects;
   const movedById = new Map<string, ElectronMarkObject>();
-  for (const clearedAtomId of [atomId, ...next.atoms.map(atom => atom.id).filter(id => id !== atomId && clearing.has(id))]) {
-    const owned = new Set([...owners].filter(([, owner]) => owner?.objectId === molecule.id && owner.atomId === clearedAtomId).map(([id]) => id));
-    if (!owned.size) continue;
-    const moved = electronMarksClearingNewNeighbors(molecule, next, clearedAtomId, objects, page.width, page.height, owned);
-    if (!moved.length) continue;
-    for (const mark of moved) movedById.set(mark.id, mark);
-    const byId = new Map(moved.map(mark => [mark.id, mark]));
-    objects = objects.map(object => byId.get(object.id) ?? object);
+  if (ownedByAtom.size) {
+    const oldAtomIds = new Set(molecule.atoms.map(atom => atom.id));
+    const oldBondKeys = new Set(molecule.bonds.map(bond => bondEndsKey(bond.fromAtomId, bond.toAtomId)));
+    const clearing = new Set<string>([atomId]);
+    for (const bond of next.bonds) {
+      if (oldBondKeys.has(bondEndsKey(bond.fromAtomId, bond.toAtomId))) continue;
+      for (const end of [bond.fromAtomId, bond.toAtomId]) if (oldAtomIds.has(end)) clearing.add(end);
+    }
+    // The rings are perceived once, here, and the clearing below reads the same perception.
+    for (const id of atomIdsOnRingsClosedByNewBonds(molecule, next)) if (oldAtomIds.has(id)) clearing.add(id);
+    // `atomId` first, then the rest in atom order; only atoms that own a mark.
+    const ordered = new Map<string, ReadonlySet<string>>();
+    if (ownedByAtom.has(atomId)) ordered.set(atomId, ownedByAtom.get(atomId)!);
+    for (const atom of next.atoms) {
+      const owned = atom.id !== atomId && clearing.has(atom.id) ? ownedByAtom.get(atom.id) : undefined;
+      if (owned) ordered.set(atom.id, owned);
+    }
+    for (const mark of electronMarksClearingNewStructure(molecule, next, ordered, page.objects, page.width, page.height)) movedById.set(mark.id, mark);
   }
   const finalPage = { ...nextPage, objects: nextPage.objects.map(object => movedById.get(object.id) ?? object) };
   const afterOwners = committedElectronMarkAssignments(finalPage).anchorByMarkId;
@@ -9796,47 +9806,46 @@ export function newNeighborMarkPatches(page: ChemDraftDocument["pages"][number],
 }
 
 /**
- * After a relabel of one atom (`before` -> `after`, the same molecule, the same atom positions): every
- * mark an atom of that molecule owns whose ink was clear of the labels and now meets one by its glyph ink
- * (an O relabelled OMe draws its "Me", or "MeO", where a lone pair sat) turns about its atom, at the same
- * distance, to the nearest side clear of the labels, atoms and bonds (`electronMarksKeptOffTransformedLabels`).
- * Every mark keeps its owner: one whose association the new spot would change is pinned to it explicitly.
- * The document comes back unchanged when no mark is touched.
+ * After a relabel of one atom (`atomId` of `moleculeId`, `before` -> `after`: the same atom positions): the
+ * marks that atom owns whose ink was clear of the labels and now meets one by its glyph ink (an O relabelled
+ * OMe draws its "Me", or "MeO", where a lone pair sat) turn about the atom, at the same distance, to the
+ * nearest spot on the page, within the association radius, clear of the drawing and off every other mark
+ * (`electronMarksKeptOffRelabelledAtom`); where there is none a mark stays where it was. No other atom's
+ * mark moves. Every mark keeps its owner: one whose association the new spot would change is pinned to it
+ * explicitly. The page is read a fixed number of times per commit, never once per mark. The document comes
+ * back unchanged when no mark is touched.
  */
-export function withElectronMarksKeptOffRelabelledMolecule(
-  before: ChemDraftDocument, after: ChemDraftDocument, moleculeId: string
+export function withElectronMarksKeptOffRelabelledAtom(
+  before: ChemDraftDocument, after: ChemDraftDocument, moleculeId: string, atomId: string
 ): ChemDraftDocument {
   const page = firstPage(before), nextPage = firstPage(after);
   if (page.id !== nextPage.id || page === nextPage) return after;
+  if (!nextPage.objects.some(object => object.type === "electron-mark")) return after;
   const prior = page.objects.find((object): object is MoleculeObject => object.type === "molecule" && object.id === moleculeId);
   const next = nextPage.objects.find((object): object is MoleculeObject => object.type === "molecule" && object.id === moleculeId);
   if (!prior || !next || prior === next) return after;
   const owners = committedElectronMarkAssignments(page).anchorByMarkId;
-  const nextAtomIds = new Set(next.atoms.map(atom => atom.id));
-  const entries = nextPage.objects.flatMap(object => {
-    if (object.type !== "electron-mark") return [];
+  const marks = nextPage.objects.filter((object): object is ElectronMarkObject => {
+    if (object.type !== "electron-mark") return false;
     const owner = owners.get(object.id);
-    const was = page.objects.find((candidate): candidate is ElectronMarkObject => candidate.id === object.id && candidate.type === "electron-mark");
-    return owner && owner.objectId === moleculeId && nextAtomIds.has(owner.atomId) && was
-      ? [{ before: was, carried: object, atomId: owner.atomId }] : [];
+    return owner?.objectId === moleculeId && owner.atomId === atomId;
   });
-  const others = nextPage.objects.filter((object): object is MoleculeObject => object.type === "molecule" && object.id !== moleculeId);
-  const turned = electronMarksKeptOffTransformedLabels(prior, next, entries, others);
-  if (!turned.size) return after;
+  if (!marks.length) return after;
+  const placements = electronMarksKeptOffRelabelledAtom({ before: prior, after: next, atomId, marks,
+    objects: nextPage.objects, pageWidth: nextPage.width, pageHeight: nextPage.height });
+  if (!placements.size) return after;
   const moved = nextPage.objects.map(object => {
-    const placement = turned.get(object.id);
-    return placement && object.type === "electron-mark" ? { ...object, x: placement.x, y: placement.y, rotation: placement.rotation } : object;
+    const placement = placements.get(object.id);
+    return placement && object.type === "electron-mark" ? { ...object, ...placement } : object;
   });
   const afterOwners = committedElectronMarkAssignments({ ...nextPage, objects: moved }).anchorByMarkId;
   const patches: DocumentPatch[] = [];
-  for (const object of moved) {
-    const placement = turned.get(object.id);
-    if (!placement || object.type !== "electron-mark") continue;
-    const owner = owners.get(object.id)!, now = afterOwners.get(object.id);
-    const keeps = now?.objectId === owner.objectId && now.atomId === owner.atomId;
-    patches.push({ op: "updateObject", objectId: object.id, changes: {
-      x: placement.x, y: placement.y, rotation: placement.rotation,
-      ...(keeps ? {} : { anchor: { kind: "atom" as const, objectId: owner.objectId, atomId: owner.atomId }, atomAssociation: "explicit" as const })
+  for (const [markId, placement] of placements) {
+    const now = afterOwners.get(markId);
+    const keeps = now?.objectId === moleculeId && now.atomId === atomId;
+    patches.push({ op: "updateObject", objectId: markId, changes: {
+      ...placement,
+      ...(keeps ? {} : { anchor: { kind: "atom" as const, objectId: moleculeId, atomId }, atomAssociation: "explicit" as const })
     } });
   }
   return applyPatches(after, patches, { now: phase4Timestamp });
@@ -9852,7 +9861,8 @@ const bondEndsKey = (a: string, b: string) => a < b ? `${a}\u0000${b}` : `${b}\u
  * template drawn onto existing atoms, by click, drag or hotkey). Compares the document before the
  * edit with the edit's result and, for every atom that existed before and gained a bond, or lies on a
  * ring a new bond closed (`atomIdsOnRingsClosedByNewBonds`), moves the marks it owns clear of the new
- * atoms, labels and bonds and out of any ring a new bond closed (`electronMarksClearingNewNeighbors`).
+ * atoms, labels and bonds and out of any ring a new bond closed (`electronMarksClearingNewStructure`, one
+ * call per molecule, with the ring perception `atomIdsOnRingsClosedByNewBonds` made).
  * Both ends of a bond joining two existing atoms count.
  *
  * Atoms are paired by id. A molecule the edit absorbed (a bond drawn to another molecule re-mints
@@ -9999,14 +10009,29 @@ function electronMarksClearedOfNewBondsOnPage(page: DocumentPage, nextPage: Docu
     if (!next) return undefined;
     return next === beforeMolecules.get(owner.objectId) || atomIdsOf(next).has(owner.atomId) ? owner : undefined;
   };
+  // Where each mark belongs now: its old atom's partner, `null` for a mark that floated before, or
+  // `undefined` when its atom has no partner (removed, or no accepted pairing): leave that mark alone.
+  const expected = new Map<string, MarkOwner | null>();
+  const marksByOwner = new Map<string, Set<string>>();
+  const moleculesWithMarks = new Set<string>();
+  for (const [markId, owner] of beforeOwners) {
+    const now = owner ? pairOf(owner) : null;
+    if (now === undefined) continue;
+    expected.set(markId, now);
+    if (!now) continue;
+    const owned = marksByOwner.get(markOwnerKey(now)) ?? new Set<string>();
+    owned.add(markId);
+    marksByOwner.set(markOwnerKey(now), owned);
+    moleculesWithMarks.add(now.objectId);
+  }
   // Each grown molecule's atoms that existed before and gained a bond, and its graph as it was
   // before (those atoms, under their new ids, and the bonds they already had).
-  const work: { molecule: MoleculeObject; sourceOf: ReadonlyMap<string, MarkOwner>; oldBonds: MoleculeBond[]; atomIds: string[] }[] = [];
+  const work: { molecule: MoleculeObject; prior: MoleculeObject; atomIds: string[] }[] = [];
   for (const molecule of grown) {
-    const prior = beforeMolecules.get(molecule.id);
+    const earlier = beforeMolecules.get(molecule.id);
     const sourceOf = new Map<string, MarkOwner>();
-    if (prior) {
-      const priorIds = atomIdsOf(prior);
+    if (earlier) {
+      const priorIds = atomIdsOf(earlier);
       for (const atom of molecule.atoms) if (priorIds.has(atom.id)) sourceOf.set(atom.id, { objectId: molecule.id, atomId: atom.id });
     }
     for (const [absorbedId, { hostId, pairing }] of absorbedPairs) {
@@ -10025,41 +10050,30 @@ function electronMarksClearedOfNewBondsOnPage(page: DocumentPage, nextPage: Docu
       if (to) gained.add(bond.toAtomId);
     }
     if (!gained.size) continue;
+    // The graph as it was before: those atoms, under their new ids, and the bonds they already had.
+    const prior = { ...molecule, atoms: molecule.atoms.filter(atom => sourceOf.has(atom.id)), bonds: oldBonds };
     // And every atom on a ring a new bond closed: a charged atom elsewhere on that ring (a chain closed
     // into a ring at its other end) can find its sign inside the new ring although it gained no bond.
-    const before = { ...molecule, atoms: molecule.atoms.filter(atom => sourceOf.has(atom.id)), bonds: oldBonds };
-    for (const id of atomIdsOnRingsClosedByNewBonds(before, molecule)) if (sourceOf.has(id)) gained.add(id);
-    work.push({ molecule, sourceOf, oldBonds, atomIds: molecule.atoms.filter(atom => gained.has(atom.id)).map(atom => atom.id) });
+    // Perceived once per molecule (the clearing below reads the same perception), and only where a mark
+    // of the molecule could need it.
+    if (moleculesWithMarks.has(molecule.id)) for (const id of atomIdsOnRingsClosedByNewBonds(prior, molecule)) if (sourceOf.has(id)) gained.add(id);
+    work.push({ molecule, prior, atomIds: molecule.atoms.filter(atom => gained.has(atom.id)).map(atom => atom.id) });
   }
   if (!work.length) return nextPage;
-  // Where each mark belongs now: its old atom's partner, `null` for a mark that floated before, or
-  // `undefined` when its atom has no partner (removed, or no accepted pairing): leave that mark alone.
-  const expected = new Map<string, MarkOwner | null>();
-  const marksByOwner = new Map<string, Set<string>>();
-  for (const [markId, owner] of beforeOwners) {
-    const now = owner ? pairOf(owner) : null;
-    if (now === undefined) continue;
-    expected.set(markId, now);
-    if (!now) continue;
-    const owned = marksByOwner.get(markOwnerKey(now)) ?? new Set<string>();
-    owned.add(markId);
-    marksByOwner.set(markOwnerKey(now), owned);
-  }
   const expectedOwner = (markId: string) => expected.has(markId) ? expected.get(markId) : undefined;
   let objects = nextPage.objects;
-  for (const { molecule, sourceOf, oldBonds, atomIds } of work) {
-    let prior: MoleculeObject | undefined;
+  for (const { molecule, prior, atomIds } of work) {
+    // The marks each of those atoms owns, cleared in one pass over the molecule's edit.
+    const ownedByAtom = new Map<string, ReadonlySet<string>>();
     for (const atomId of atomIds) {
-      const owner = { objectId: molecule.id, atomId };
-      const owned = marksByOwner.get(markOwnerKey(owner));
-      if (!owned?.size) continue;
-      prior ??= { ...molecule, atoms: molecule.atoms.filter(atom => sourceOf.has(atom.id)), bonds: oldBonds };
-      const current = objects;
-      const moved = electronMarksClearingNewNeighbors(prior, molecule, atomId, current, nextPage.width, nextPage.height, owned);
-      if (!moved.length) continue;
-      const movedById = new Map(moved.map(mark => [mark.id, mark]));
-      objects = current.map(object => movedById.get(object.id) ?? object);
+      const owned = marksByOwner.get(markOwnerKey({ objectId: molecule.id, atomId }));
+      if (owned?.size) ownedByAtom.set(atomId, owned);
     }
+    if (!ownedByAtom.size) continue;
+    const moved = electronMarksClearingNewStructure(prior, molecule, ownedByAtom, objects, nextPage.width, nextPage.height);
+    if (!moved.length) continue;
+    const movedById = new Map(moved.map(mark => [mark.id, mark]));
+    objects = objects.map(object => movedById.get(object.id) ?? object);
   }
   // Every mark keeps its owner, near the new atoms or not.
   const afterOwners = committedElectronMarkAssignments({ ...nextPage, objects }).anchorByMarkId;
@@ -11698,7 +11712,7 @@ function applyFlippedMoleculeBondStereo(
   return applyPatches(document, [
     { op: "updateObject", objectId: molecule.id, changes },
     ...anchoredElectronMarkTransformPatches(page, molecule.id, movedEnd, reflect, {
-      reflectionAxisDegrees: radiansToDegrees(Math.atan2(dy, dx)), molecules: { before: molecule, after: { ...molecule, ...changes } }
+      reflectionAxisDegrees: radiansToDegrees(Math.atan2(dy, dx))
     })
   ], { now: phase4Timestamp });
 }
@@ -12354,7 +12368,7 @@ export function commitNativeAtomLabelTarget(
       ? `charge ${ownCharge > 0 ? "+" : ""}${ownCharge} removed` : undefined;
     const said = [reason, removed].filter((part): part is string => part !== undefined).join("; ");
     return {
-      document: withElectronMarksKeptOffRelabelledMolecule(document, relabeled, molecule.id), target,
+      document: withElectronMarksKeptOffRelabelledAtom(document, relabeled, molecule.id, atom.id), target,
       ...(said ? { message: `Relabeled ${stored}: ${said}` } : {})
     };
   };
@@ -15586,7 +15600,7 @@ function rotateNativeMoleculeGeometryAroundPointPatches(
     molecule.id,
     new Set(molecule.atoms.map((atom) => atom.id)),
     (point) => rotatePointAround(point, center, markAngleRadians),
-    { rotationDeltaDegrees: angleDegrees, molecules: { before: molecule, after: nextMolecule } }
+    { rotationDeltaDegrees: angleDegrees }
   );
 
   return [{ op: "updateObject", objectId, changes: nextMolecule }, ...markPatches];
@@ -17041,51 +17055,17 @@ export function carryElectronMarksWithMovedAtoms(
  * re-anchored to its atom explicitly (owner ruling 2026-11-21: charge always follows). `frame` mirrors what the direct object transforms do to a
  * mark's own box: scale resizes it, rotate turns it, and a flip mirrors its angle — which is
  * visible on lone-pair dot pairs, whose renderer draws them under `rotationTransform(object)`.
- *
- * With `molecules` (the molecule before and after a Rotate, Flip or reflection), a mark the transform
- * carries onto a label's letters (labels stay upright and can change side: NH3 becomes H3N) turns about
- * its atom, at the same distance, to the nearest side clear of the labels
- * (`electronMarksKeptOffTransformedLabels`). Its anchor and owner are kept as above.
  */
 function anchoredElectronMarkTransformPatches(
   page: DocumentPage,
   moleculeId: string,
   atomIds: ReadonlySet<string>,
   transformPoint: (point: PagePoint) => PagePoint,
-  frame: {
-    rotationDeltaDegrees?: number; scaleX?: number; scaleY?: number; flipAxis?: DocumentFlipAxis; reflectionAxisDegrees?: number;
-    molecules?: { before: MoleculeObject; after: MoleculeObject };
-  } = {}
-): DocumentPatch[] {
-  const owned = atomOwnedMarksForTransform(page.objects, moleculeId, atomIds);
-  const patches = rigidlyCarriedElectronMarkPatches(page, moleculeId, owned, transformPoint, frame);
-  if (!frame.molecules || !owned.length) return patches;
-  const { before, after } = frame.molecules;
-  const others = page.objects.filter((object): object is MoleculeObject => object.type === "molecule" && object.id !== moleculeId);
-  const entries = owned.map(({ mark, atomId }, index) => {
-    const changes = (patches[index] as Extract<DocumentPatch, { op: "updateObject" }>).changes as Partial<ElectronMarkObject>;
-    return { before: mark, carried: { ...mark, ...changes } as ElectronMarkObject, atomId };
-  });
-  const turned = electronMarksKeptOffTransformedLabels(before, after, entries, others);
-  if (!turned.size) return patches;
-  return patches.map((patch, index) => {
-    const placement = turned.get(owned[index]!.mark.id);
-    if (!placement || patch.op !== "updateObject") return patch;
-    return { ...patch, changes: { ...patch.changes, x: placement.x, y: placement.y, rotation: placement.rotation } };
-  });
-}
-
-/** The carry itself: each mark's centre transformed, its frame and anchor as described above. */
-function rigidlyCarriedElectronMarkPatches(
-  page: DocumentPage,
-  moleculeId: string,
-  owned: ReturnType<typeof atomOwnedMarksForTransform>,
-  transformPoint: (point: PagePoint) => PagePoint,
-  frame: { rotationDeltaDegrees?: number; scaleX?: number; scaleY?: number; flipAxis?: DocumentFlipAxis; reflectionAxisDegrees?: number }
+  frame: { rotationDeltaDegrees?: number; scaleX?: number; scaleY?: number; flipAxis?: DocumentFlipAxis; reflectionAxisDegrees?: number } = {}
 ): DocumentPatch[] {
   const scaleX = frame.scaleX ?? 1;
   const scaleY = frame.scaleY ?? 1;
-  return owned.map(({ mark, atomId, resolved }) => {
+  return atomOwnedMarksForTransform(page.objects, moleculeId, atomIds).map(({ mark, atomId, resolved }) => {
     const nextWidth = mark.width * scaleX;
     const nextHeight = mark.height * scaleY;
     const nextCenter = transformPoint(nativeChargeMarkCenter(mark));
@@ -18964,7 +18944,7 @@ function flipNativeMoleculeObjectAroundPointPatches(
     molecule.id,
     new Set(molecule.atoms.map((atom) => atom.id)),
     (point) => flipPointAroundAxis(point, center, axis),
-    { flipAxis: axis, molecules: { before: molecule, after: flipped } }
+    { flipAxis: axis }
   );
 
   return [{ op: "updateObject", objectId, changes: flipped }, ...markPatches];

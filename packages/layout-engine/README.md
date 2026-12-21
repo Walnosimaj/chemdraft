@@ -177,6 +177,20 @@ charge-tool spot, so a separate molecule beside the dot does not change its stan
 planned once per molecule, and only when a label is near; grid cells that cannot be counted exactly
 (coordinates near 1e18 px) are read without the grid, never looped over. A radical dot's first placement is
 unchanged; a radical dot or lone pair moved by clearing keeps its frame off the new bonds as before.
+`electronMarksClearingNewStructure` clears several atoms of one edit in one call (each atom's mark ids,
+in order): the new atoms, bonds and rings, the drawn ink and the atom positions are gathered once, and
+the ring perception `atomIdsOnRingsClosedByNewBonds` made is reused, so closing a 160-atom ring with a
+mark on every eighth atom reads each atom a bounded number of times. The reach is checked, and its bound
+searched, with `electronMarkReachRoundingPx` (1e-6 px) to spare, so a bound on the half-pixel grid of a
+turned molecule (25 px read as 25.00000000000003 px) is not refused. With a `mark` (a direct transfer,
+clearing), `nativeChargePlacementPointForAtom` returns the centre read back from the frame clamped onto
+the page (`electronMarkFrameOnPage`), the centre it judged, so a caller storing `point - frame / 2`
+stores that spot; the charge tool and import clamp it themselves. Import drawing a missing charge passes
+`sign.alreadyCounted`: the atom stores the charge, so its label is judged as drawn, never with the charge
+added again. After a relabel, `electronMarksKeptOffRelabelledAtom` turns the relabelled atom's own marks
+that now meet its label, at the same distance, to the nearest spot on the page, within the association
+radius, clear of the drawing and off every other mark; with none, a mark stays. Rotate and Flip carry
+marks rigidly.
 
 Reaction builders may store explicit editable NaOH, MgBr and H2O atom labels.
 The ordinary abbreviation/spelled-label grammar expands them for chemistry; a drawn label is

@@ -8,6 +8,7 @@ import { projectGraphicObjectPoint } from "@chemdraft/art-engine";
 import { atomDisplayLabel, mechanismArrowGeometry, nativeMoleculeRings, representativeMoleculeBondLength, resolvePageAnchorPoint } from "@chemdraft/layout-engine";
 import * as layoutEngine from "@chemdraft/layout-engine";
 import { doubleBondStereoState } from "./interaction/doubleBondStereo";
+import { signLabelGlyphInkGap, signLabelInkClearancePx } from "../../../packages/layout-engine/src/chargeSignLabelGlyphInk.fixture";
 import {
   aromaticFixtures,
   type AromaticFixture,
@@ -11990,8 +11991,19 @@ describe("Phase 4 document workflow", () => {
     }
 
     expect(withCharge.selection.objectIds).toEqual([chargeMark.id]);
-    expect(pointDistance(nativeChargeMarkCenter(chargeMark), nitrogen)).toBeGreaterThan(nativeChargeMarkSizePx);
-    expect(pointDistance(nativeChargeMarkCenter(chargeMark), nitrogen)).toBeLessThanOrEqual(nativeChargeAssociationRadiusPx);
+    // The sign says which atom is charged (J3): 14 px from N and 19.29 px from either neighbour, never a tie,
+    // its ink 1.97 px clear of the N label (by glyph ink), within the association radius.
+    const signCenter = nativeChargeMarkCenter(chargeMark);
+    const ownDistance = pointDistance(signCenter, nitrogen);
+    const neighborIds = new Set(resolvedMolecule.bonds.flatMap((bond) =>
+      bond.fromAtomId === nitrogen.id ? [bond.toAtomId] : bond.toAtomId === nitrogen.id ? [bond.fromAtomId] : []));
+    expect(neighborIds.size).toBe(4);
+    for (const neighbor of resolvedMolecule.atoms.filter((atom) => neighborIds.has(atom.id))) {
+      expect(pointDistance(signCenter, neighbor) - ownDistance).toBeGreaterThan(0.5);
+    }
+    expect(signLabelGlyphInkGap([resolvedMolecule], signCenter, layoutEngine.electronMarkInkRadius(chargeMark)))
+      .toBeGreaterThanOrEqual(signLabelInkClearancePx);
+    expect(ownDistance).toBeLessThanOrEqual(nativeChargeAssociationRadiusPx);
     expect(chargeMark.anchor).toMatchObject({ kind: "atom", atomId: nitrogen.id });
     expect(resolvedMolecule.atoms.find((atom) => atom.id === nitrogen.id)).toMatchObject({ formalCharge: 1, markCharge: 1 });
     expect(nativeMoleculeInvalidAtomStates(resolvedMolecule)).toEqual([]);
