@@ -161,20 +161,33 @@ record can substitute for an expected commit. Complete the production signature 
    (Windows and Linux use one signing key).
    These updater checks run offline on every platform. It recomputes hashes and sizes, mounts
    every DMG to compare its embedded commit with its record and the expected commit, and checks common
-   source identity against the freshly fetched origin tag. It needs macOS, `hdiutil` and `plutil`, but
-   no npm dependencies. For an already-downloaded complete folder, add `--assets path/to/downloaded`; without
+   source identity against the freshly fetched origin tag. It needs macOS, `hdiutil` and `plutil`.
+   Without `--feeds` it needs no npm dependencies (the Windows and Linux upload jobs run it with none
+   installed); with `--feeds` it needs the repository's dependencies installed (`pnpm install`), since
+   the appcast checks use `jsdom`. For an already-downloaded complete folder, add `--assets path/to/downloaded`; without
    a tag, folder checks require `--version X.Y.Z --commit <full-sha>` and cannot attest tag identity.
 
-   `--feeds path/to/staging` also checks the update feeds, which are not release assets, in the
-   staging directory from [Record the final bytes](#record-the-final-bytes). It requires all five
-   (`appcast.xml`, `appcast-intel.xml`, `latest.json`, `latest-allusers.json` and
-   `latest-linux.json`) and names every one that is missing. Each appcast must pass the macOS appcast
-   checks and hold exactly one item for `X.Y.Z` whose enclosure is that version's release download of
-   the DMG for its architecture (Apple silicon in `appcast.xml`, Intel in `appcast-intel.xml`), so a
-   swapped pair fails. Each JSON feed must carry version `X.Y.Z` and exactly its platform keys, by the
-   same manifest check the asset gate uses, and must be byte-identical to the attached copy. With
-   `--allow-incomplete` the feeds are still all required, and a JSON feed with no attached copy yet is
-   checked on its own. Without `--feeds`, the gate behaves as before and checks no staged feed.
+   `--feeds path/to/staging` also checks the five update feeds in the staging directory from
+   [Record the final bytes](#record-the-final-bytes). The two appcasts are not release assets; the
+   three JSON feeds are also attached to the release, and the staged copies must match them. The
+   staging path is resolved by the filesystem (symbolic links and `..` followed in order). It
+   requires all five (`appcast.xml`, `appcast-intel.xml`, `latest.json`, `latest-allusers.json` and
+   `latest-linux.json`), each a regular file with exactly that name, not a symbolic link, a
+   directory or a name differing only in case. Each appcast must pass the macOS appcast checks and
+   hold exactly one item for `X.Y.Z`, read as Sparkle reads it: exactly one `<sparkle:version>` of
+   `X.Y.Z` directly in the item (not inside `<description>` or elsewhere) and exactly one full
+   `<enclosure>` directly in the item (not inside `<sparkle:deltas>`) whose URL is that version's
+   release download of the DMG for its architecture (Apple silicon in `appcast.xml`, Intel in
+   `appcast-intel.xml`), so a swapped pair fails. Each JSON feed is checked in full on its own, by the
+   same manifest check the asset gate uses: version `X.Y.Z`, exactly its platform keys, and each
+   platform entry an object with that version's release download URL of its own file (the per-user
+   installer in `latest.json`, the all-users installer in `latest-allusers.json`, each Linux package
+   in `latest-linux.json`) and a non-empty signature. It must also be byte-identical to the attached
+   copy when there is one. With `--allow-incomplete` the feeds are still all required and fully
+   checked, even when the matching installers are not attached yet. Every missing or bad feed is
+   reported in one run. `--write-checksums` may not point at a staged feed or anywhere in the staging
+   directory; the checker refuses before writing anything. Without `--feeds`, the gate behaves as
+   before and checks no staged feed.
 3. **Un-draft only after both release verifiers succeed and the strict attached-asset command reports PASS.** Do not change assets
    between that pass and publishing; regenerate and upload sums and rerun verification after any
    replacement. Then land generated feeds (`appcast.xml`, `appcast-intel.xml`, `latest.json`,

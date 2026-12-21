@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { checkReleaseAssets } from "./check-release-assets.mjs";
 import { artifactDigest } from "./record-build.mjs";
 import { expectedReleaseCommit, verifyLinuxUpdateAssets } from "./release-assets.mjs";
 import { loadUpdaterPublicKey } from "./windows-updater.mjs";
+import * as releaseFeedsModule from "./release-feeds.mjs";
 import { verifyReleaseFeeds } from "./release-feeds.mjs";
 import { processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
 import { addLinuxUpdater, allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, stageReleaseFeeds, syntheticAppcast, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
 
-const check = (args, options = {}) => checkReleaseAssets({ tag: `v${version}`, ...args }, { run: fakeReleaseRunner(), platform: "darwin", updaterPublicKey, ...options });
+const check = (args, options = {}) => checkReleaseAssets({ tag: `v${version}`, ...args }, { run: fakeReleaseRunner(), platform: "darwin", updaterPublicKey, releaseFeeds: releaseFeedsModule, ...options });
 
 const buildNames = [arm, intel, installer, allusersInstaller, offlineInstaller, deb, appImage];
 // Every Linux file a published release carries, in the order the checker names them.
@@ -766,13 +770,291 @@ for (const name of ["latest.json", "latest-allusers.json", "latest-linux.json"])
   });
 }
 
-test("--feeds refuses a staged latest-linux.json that differs from the release asset copy", (t) => {
+for (const name of ["latest.json", "latest-allusers.json", "latest-linux.json"]) {
+  test(`--feeds refuses a staged ${name} that differs from the release asset copy`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    // Same version, platform keys, URLs and signatures, so only the byte comparison can catch it.
+    const feed = JSON.parse(readFileSync(join(feeds, name), "utf8"));
+    writeFileSync(join(feeds, name), JSON.stringify({ ...feed, pub_date: "2026-12-19T00:00:00.000Z" }));
+    assert.doesNotThrow(() => verifyReleaseFeeds({ feeds, version }));
+    const pattern = new RegExp(`^${name.replace(".", "\\.")}: the staged feed differs from the release asset .*${name.replace(".", "\\.")}$`);
+    for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(pattern));
+  });
+}
+
+// --- Round 2: startup without npm dependencies, exact feed files, Sparkle's own reading of the
+// release item, checksum output, physical staging paths and standalone JSON feed checks.
+
+const RELEASE_TOOLS = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = dirname(dirname(RELEASE_TOOLS));
+// Static `import … from` and `export … from` specifiers; `import(…)` is dynamic and not matched.
+const staticSpecifiers = (source) => [...source.matchAll(/(?:^|\n)\s*(?:import|export)\s[^"'`;]*?\bfrom\s*["']([^"']+)["']|(?:^|\n)\s*import\s*["']([^"']+)["']/g)]
+  .map((match) => match[1] ?? match[2]);
+
+/** Every module the given entry loads at startup, followed through relative static imports. */
+function startupGraph(entry) {
+  const seen = new Map();
+  const visit = (file) => {
+    if (seen.has(file)) return;
+    const specifiers = staticSpecifiers(readFileSync(file, "utf8"));
+    seen.set(file, specifiers);
+    for (const specifier of specifiers) if (specifier.startsWith(".")) visit(join(dirname(file), specifier));
+  };
+  visit(entry);
+  return seen;
+}
+
+/** Imports `file` in a fresh Node with no NODE_PATH or NODE_OPTIONS; returns the spawn result. */
+const importFresh = (file) => {
+  const env = { ...process.env };
+  delete env.NODE_PATH;
+  delete env.NODE_OPTIONS;
+  return spawnSync(process.execPath, ["--input-type=module", "--eval", "await import(process.env.CHEMDRAFT_IMPORT_URL)"], {
+    encoding: "utf8", env: { ...env, CHEMDRAFT_IMPORT_URL: pathToFileURL(file).href }
+  });
+};
+
+test("check-release-assets.mjs and release-assets.mjs load at startup with only node: built-ins and sibling modules", () => {
+  for (const entry of ["check-release-assets.mjs", "release-assets.mjs"]) {
+    const graph = startupGraph(join(RELEASE_TOOLS, entry));
+    for (const [file, specifiers] of graph) {
+      for (const specifier of specifiers) {
+        assert.ok(specifier.startsWith("node:") || specifier.startsWith("./") || specifier.startsWith("../"),
+          `${relative(REPO_ROOT, file)} imports the npm package "${specifier}" at startup; the upload jobs run ${entry} with no npm dependencies`);
+      }
+    }
+    const names = [...graph.keys()].map((file) => relative(RELEASE_TOOLS, file));
+    assert.ok(!names.includes("release-feeds.mjs") && !names.includes("macos-appcast.mjs"), `${entry} loads the feed checks at startup: ${names.join(", ")}`);
+  }
+  // The feed checks themselves do reach jsdom, which is why they load on demand.
+  assert.ok(startupGraph(join(RELEASE_TOOLS, "release-feeds.mjs")).get(join(RELEASE_TOOLS, "macos-appcast.mjs")).includes("jsdom"));
+});
+
+test("a copy of the release tools with no node_modules anywhere above it runs the checker, and --feeds says what it needs", (t) => {
+  // The real path: the CLI runs its main block only when argv[1] is its own resolved module path.
+  const copy = realpathSync.native(mkdtempSync(join(tmpdir(), "chemdraft-no-deps-")));
+  t.after(() => rmSync(copy, { recursive: true, force: true }));
+  const tools = join(copy, "tools", "release");
+  mkdirSync(tools, { recursive: true });
+  for (const name of readdirSync(RELEASE_TOOLS).filter((file) => file.endsWith(".mjs"))) copyFileSync(join(RELEASE_TOOLS, name), join(tools, name));
+  // Anything the startup graph reaches outside tools/release is copied at the same relative place.
+  for (const file of startupGraph(join(RELEASE_TOOLS, "check-release-assets.mjs")).keys()) {
+    const destination = join(copy, relative(REPO_ROOT, file));
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(file, destination);
+  }
+  // The copy really cannot see jsdom, so the two passing imports below prove the startup graph.
+  const feedsImport = importFresh(join(tools, "release-feeds.mjs"));
+  assert.notEqual(feedsImport.status, 0);
+  assert.match(feedsImport.stderr, /ERR_MODULE_NOT_FOUND[\s\S]*jsdom|jsdom[\s\S]*ERR_MODULE_NOT_FOUND/);
+  for (const entry of ["check-release-assets.mjs", "release-assets.mjs"]) {
+    const result = importFresh(join(tools, entry));
+    assert.equal(result.status, 0, `${entry}: ${result.stderr}`);
+  }
+  // The upload jobs' command line: a real diagnosis, never a module-loading crash.
+  const empty = join(copy, "assets");
+  mkdirSync(empty);
+  const cli = (extra) => spawnSync(process.execPath, [join(tools, "check-release-assets.mjs"), "--version", version, "--commit", commit, "--assets", empty, "--allow-incomplete", "--skip-dmg-provenance", ...extra], { encoding: "utf8", cwd: copy });
+  const plain = cli([]);
+  assert.equal(plain.status, 1);
+  assert.match(plain.stderr, /^Release assets: .*SHA256SUMS\.txt/);
+  assert.doesNotMatch(plain.stderr, /ERR_MODULE_NOT_FOUND|jsdom/);
+  const withFeeds = cli(["--feeds", empty]);
+  assert.equal(withFeeds.status, 1);
+  assert.match(withFeeds.stderr, /^Release assets: --feeds needs the repository's npm dependencies installed \(pnpm install\): .*jsdom/);
+});
+
+test("checkReleaseAssets with feeds needs the loaded release-feeds module, and loadReleaseFeeds supplies it", async (t) => {
+  const { loadReleaseFeeds } = await import("./check-release-assets.mjs");
   const args = releaseFixture(t);
   const feeds = stageReleaseFeeds(args);
-  // Same version and platform keys, so only the byte comparison can catch it.
-  const feed = JSON.parse(readFileSync(join(feeds, "latest-linux.json"), "utf8"));
-  writeFileSync(join(feeds, "latest-linux.json"), JSON.stringify({ ...feed, pub_date: "2026-12-19T00:00:00.000Z" }));
-  for (const allowIncomplete of [false, true]) {
-    assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(/^latest-linux\.json: the staged feed differs from the release asset .*latest-linux\.json$/));
+  assert.throws(() => check({ ...args, feeds }, { releaseFeeds: undefined }), /pass \{ releaseFeeds: await loadReleaseFeeds\(\) \}/);
+  assert.deepEqual(check({ ...args, feeds }, { releaseFeeds: await loadReleaseFeeds() }).complete, true);
+});
+
+// Symbolic links need a privilege on Windows that CI runners and most users lack.
+function trySymlink(t, target, path, type) {
+  try { symlinkSync(target, path, type); return true; }
+  catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") { t.skip("creating symbolic links needs a privilege on this Windows host"); return false; }
+    throw error;
   }
+}
+
+test("--feeds refuses a staged feed that is a symbolic link to a valid feed elsewhere", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const elsewhere = join(args.rootDir, "elsewhere");
+  mkdirSync(elsewhere);
+  renameSync(join(feeds, "appcast.xml"), join(elsewhere, "appcast.xml"));
+  if (!trySymlink(t, join(elsewhere, "appcast.xml"), join(feeds, "appcast.xml"), "file")) return;
+  for (const allowIncomplete of [false, true]) {
+    assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(/^appcast\.xml: a symbolic link, not a regular file; stage the feed itself$/));
+  }
+});
+
+test("--feeds refuses a feed whose name differs only in case, even on a case-insensitive filesystem", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  renameSync(join(feeds, "appcast.xml"), join(feeds, "APPCAST.XML"));
+  assert.throws(() => check({ ...args, feeds }), ({ message }) => message === [
+    `Release feeds are incomplete in ${realpathSync.native(feeds)}: missing appcast.xml.`,
+    "appcast.xml: found APPCAST.XML instead; feed names are exact and case-sensitive"
+  ].join("\n"));
+});
+
+test("--feeds refuses a feed that is a directory", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  unlinkSync(join(feeds, "latest-linux.json"));
+  mkdirSync(join(feeds, "latest-linux.json"));
+  assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), feedsMessage(/^latest-linux\.json: not a regular file \(a directory\)$/));
+});
+
+test("--feeds reports every missing and bad feed together", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  unlinkSync(join(feeds, "appcast-intel.xml"));
+  unlinkSync(join(feeds, "latest-linux.json"));
+  mkdirSync(join(feeds, "latest-linux.json"));
+  const allusers = JSON.parse(readFileSync(join(feeds, "latest-allusers.json"), "utf8"));
+  writeFileSync(join(feeds, "latest-allusers.json"), JSON.stringify({ ...allusers, version: "1.2.2" }));
+  writeFileSync(join(feeds, "latest.json"), "{ not json");
+  writeFileSync(join(feeds, "appcast.xml"), readFileSync(join(feeds, "appcast.xml"), "utf8").replace(`download/v${version}/`, "download/v1.2.2/"));
+  assert.throws(() => check({ ...args, feeds }), ({ message }) => {
+    const lines = message.split("\n");
+    assert.equal(lines.length, 5, message);
+    assert.equal(lines[0], `Release feeds are incomplete in ${realpathSync.native(feeds)}: missing appcast-intel.xml.`);
+    assert.equal(lines[1], "latest-linux.json: not a regular file (a directory)");
+    assert.match(lines[2], /^appcast\.xml: item 1\.2\.3 enclosure: expected .*\/v1\.2\.3\/.* found .*\/v1\.2\.2\//);
+    assert.match(lines[3], /^latest\.json: .*JSON/);
+    assert.equal(lines[4], "latest-allusers.json: version: expected 1.2.3, found 1.2.2");
+    return true;
+  });
+});
+
+/** Rewrites the release item (the first item) of a staged appcast. */
+function editReleaseItem(feeds, name, edit) {
+  const xml = readFileSync(join(feeds, name), "utf8");
+  const [item] = xml.match(/<item\b[\s\S]*?<\/item>/);
+  writeFileSync(join(feeds, name), xml.replace(item, edit(item)));
+}
+
+for (const name of ["appcast.xml", "appcast-intel.xml"]) {
+  const pattern = name.replace(".", "\\.");
+  test(`--feeds refuses ${name} whose release enclosure sits only inside <sparkle:deltas>`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    editReleaseItem(feeds, name, (item) => item.replace(/<enclosure\b[^>]*\/>/, (enclosure) => `<sparkle:deltas>${enclosure}</sparkle:deltas>`));
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(new RegExp(`^${pattern}: item 1\\.2\\.3: expected exactly one full <enclosure> directly in the item, found 0$`)));
+    }
+  });
+
+  test(`--feeds refuses ${name} whose release version is only inside <description>, beside a stale <sparkle:version>`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    editReleaseItem(feeds, name, (item) => item.replace(`<sparkle:version>${version}</sparkle:version>`,
+      `<description><sparkle:version>${version}</sparkle:version></description><sparkle:version>1.2.1</sparkle:version>`));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${pattern}: item 1\\.2\\.3: expected exactly one <sparkle:version>1\\.2\\.3</sparkle:version> directly in the item, found \\["1\\.2\\.1"\\]$`)));
+  });
+
+  test(`--feeds refuses ${name} whose release item has two direct <sparkle:version> elements or a stale enclosure sparkle:version`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    editReleaseItem(feeds, name, (item) => item.replace(`<sparkle:version>${version}</sparkle:version>`, `<sparkle:version>${version}</sparkle:version><sparkle:version>1.2.1</sparkle:version>`));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${pattern}: item 1\\.2\\.3: expected exactly one <sparkle:version>`)));
+    stageReleaseFeeds(args);
+    editReleaseItem(feeds, name, (item) => item.replace("<enclosure ", `<enclosure sparkle:version="1.2.1" `));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${pattern}: item 1\\.2\\.3 enclosure: sparkle:version expected 1\\.2\\.3, found 1\\.2\\.1$`)));
+    stageReleaseFeeds(args);
+    editReleaseItem(feeds, name, (item) => item.replace("<enclosure ", `<enclosure sparkle:version="${version}" `));
+    assert.equal(check({ ...args, feeds }).complete, true);
+  });
+}
+
+test("--write-checksums may not point into the feed staging directory, and nothing is written when it does", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const before = Object.fromEntries(releaseFeeds.map((name) => [name, readFileSync(join(feeds, name))]));
+  const refused = feedsMessage(/^Release feeds: --write-checksums .* is inside the feed staging directory .*; write it elsewhere so no staged feed is overwritten$/);
+  const outputs = [join(feeds, "latest.json"), join(feeds, "appcast.xml"), join(feeds, "SHA256SUMS.txt"), join(feeds, "new", "SHA256SUMS.txt"), feeds,
+    join(args.rootDir, "elsewhere", "..", "feeds", "latest-linux.json")];
+  // Case-insensitively on macOS and Windows, where the filesystem usually is.
+  for (const platform of ["darwin", "win32"]) {
+    assert.throws(() => check({ ...args, feeds, skipDmgProvenance: true, checksumOutput: join(feeds, "LATEST.JSON") }, { platform, log: () => {} }), refused);
+  }
+  const link = join(args.rootDir, "feeds-link");
+  if (trySymlink(t, feeds, link, process.platform === "win32" ? "junction" : "dir")) outputs.push(join(link, "latest.json"));
+  for (const checksumOutput of outputs) {
+    for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, feeds, allowIncomplete, checksumOutput }), refused);
+  }
+  for (const name of releaseFeeds) assert.deepEqual(readFileSync(join(feeds, name)), before[name], `${name} was overwritten`);
+  assert.ok(!existsSync(join(feeds, "SHA256SUMS.txt")) && !existsSync(join(feeds, "new")));
+  // Outside the staging directory, checksums are written as before.
+  const outside = join(args.rootDir, "SHA256SUMS.txt");
+  assert.equal(check({ ...args, feeds, checksumOutput: outside }).complete, true);
+  assert.equal(readFileSync(outside, "utf8"), readFileSync(join(args.assets, "SHA256SUMS.txt"), "utf8"));
+});
+
+test("--feeds follows the staging path physically: alias/../feeds is the alias target's sibling, not ./feeds", (t) => {
+  // Windows resolves ".." by string before it reaches the filesystem, so there both readings agree.
+  if (process.platform === "win32") { t.skip("Windows collapses .. lexically itself"); return; }
+  const args = releaseFixture(t);
+  stageReleaseFeeds(args);
+  const decoy = join(args.rootDir, "decoy");
+  mkdirSync(join(decoy, "sub"), { recursive: true });
+  mkdirSync(join(decoy, "feeds"));
+  symlinkSync(join(decoy, "sub"), join(args.rootDir, "alias"), "dir");
+  const throughAlias = [args.rootDir, "alias", "..", "feeds"].join(sep);
+  assert.throws(() => check({ ...args, feeds: throughAlias }), ({ message }) =>
+    message === `Release feeds are incomplete in ${realpathSync.native(join(decoy, "feeds"))}: missing ${releaseFeeds.join(", ")}.`);
+  // The real staging directory still passes, through the same symlink.
+  for (const name of releaseFeeds) copyFileSync(join(args.rootDir, "feeds", name), join(decoy, "feeds", name));
+  assert.equal(check({ ...args, feeds: throughAlias }).complete, true);
+});
+
+for (const [label, edit, expected] of [
+  ["a download URL on another host", (feed, key) => { feed.platforms[key].url = feed.platforms[key].url.replace("https://github.com/", "https://example.com/"); }, /\.url: expected https:\/\/github\.com\/.*found "https:\/\/example\.com\//],
+  ["a download URL under another tag", (feed, key) => { feed.platforms[key].url = feed.platforms[key].url.replace("/v1.2.3/", "/v1.2.2/"); }, /\.url: expected .*\/v1\.2\.3\/.*found ".*\/v1\.2\.2\//],
+  ["a null platform entry", (feed, key) => { feed.platforms[key] = null; }, /: expected an object, found null$/],
+  ["an empty signature", (feed, key) => { feed.platforms[key].signature = " "; }, /\.signature: expected a non-empty string, found " "$/],
+  ["no signature", (feed, key) => { delete feed.platforms[key].signature; }, /\.signature: expected a non-empty string, found undefined$/]
+]) {
+  for (const name of ["latest.json", "latest-allusers.json", "latest-linux.json"]) {
+    test(`--feeds refuses a staged ${name} with ${label}, standalone and with the updater assets absent`, (t) => {
+      const args = releaseFixture(t);
+      const feeds = stageReleaseFeeds(args);
+      const feed = JSON.parse(readFileSync(join(feeds, name), "utf8"));
+      const key = Object.keys(feed.platforms).sort().at(-1);
+      edit(feed, key);
+      writeFileSync(join(feeds, name), JSON.stringify(feed));
+      const pattern = new RegExp(`^${name.replace(".", "\\.")}: platforms\\.${key}${expected.source}`);
+      assert.throws(() => verifyReleaseFeeds({ feeds, version }), feedsMessage(pattern));
+      // The Windows build deferred under --allow-incomplete: its feeds are still checked in full.
+      if (name !== "latest-linux.json") {
+        for (const file of windowsFiles) unlinkSync(join(args.assets, file));
+        writeReleaseChecksums(args.assets);
+        assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), feedsMessage(pattern));
+      }
+    });
+  }
+}
+
+test("--feeds refuses swapped Windows manifests: the per-user feed in latest-allusers.json and the reverse", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const perUser = readFileSync(join(feeds, "latest.json"));
+  writeFileSync(join(feeds, "latest.json"), readFileSync(join(feeds, "latest-allusers.json")));
+  writeFileSync(join(feeds, "latest-allusers.json"), perUser);
+  for (const file of windowsFiles) unlinkSync(join(args.assets, file));
+  writeReleaseChecksums(args.assets);
+  const swapped = ({ message }) => {
+    assert.match(message, new RegExp(`^latest\\.json: platforms\\.${windowsPlatformKey}\\.url: expected .*/${installer}, found ".*/${allusersInstaller}"$`, "m"));
+    assert.match(message, new RegExp(`^latest-allusers\\.json: platforms\\.${windowsPlatformKey}\\.url: expected .*/${allusersInstaller}, found ".*/${installer}"$`, "m"));
+    return true;
+  };
+  assert.throws(() => verifyReleaseFeeds({ feeds, version }), swapped);
+  assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), swapped);
 });

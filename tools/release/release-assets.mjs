@@ -16,9 +16,19 @@ export const WINDOWS_UPDATE_FEEDS = [
   { suffix: "x64-allusers-setup.exe", feed: "latest-allusers.json" }
 ];
 
+/** The file each platform key of an updater feed must download, by platform key. */
+export function updateFeedFiles(feedName, version) {
+  const windows = WINDOWS_UPDATE_FEEDS.find(({ feed }) => feed === feedName);
+  if (windows) return { [WINDOWS_PLATFORM_KEY]: `ChemDraft_${version}_${windows.suffix}` };
+  if (feedName === LINUX_UPDATE_FEED) return Object.fromEntries(linuxUpdateFiles(version).map(({ package: name, platform }) => [platform, name]));
+  throw new Error(`Unknown updater feed: ${feedName}`);
+}
+
 /**
  * The checks a Tauri updater feed passes on its own, wherever it sits (release assets or the
- * staging directory): valid JSON, the release version, and exactly its platform keys. Returns the
+ * staging directory): valid JSON, the release version, exactly its platform keys, and each platform
+ * entry an object holding this release's download URL for its own file and a non-empty signature.
+ * Whether the signature verifies is the asset gate's job, which needs the file's bytes. Returns the
  * parsed feed.
  */
 export function verifyUpdateFeedManifest(feedName, text, version) {
@@ -32,6 +42,15 @@ export function verifyUpdateFeedManifest(feedName, text, version) {
   const keys = platforms && typeof platforms === "object" && !Array.isArray(platforms) ? Object.keys(platforms).sort() : [];
   if (JSON.stringify(keys) !== JSON.stringify(expectedKeys)) {
     throw new Error(`${feedName}: platforms: expected ${expectedKeys.join(", ")}, found ${keys.join(", ") || JSON.stringify(platforms)}`);
+  }
+  for (const [key, file] of Object.entries(updateFeedFiles(feedName, version))) {
+    const entry = platforms[key];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${feedName}: platforms.${key}: expected an object, found ${JSON.stringify(entry)}`);
+    const expectedUrl = `${RELEASE_DOWNLOAD_BASE}/v${version}/${encodeURIComponent(file)}`;
+    if (entry.url !== expectedUrl) throw new Error(`${feedName}: platforms.${key}.url: expected ${expectedUrl}, found ${JSON.stringify(entry.url)}`);
+    if (typeof entry.signature !== "string" || !entry.signature.trim()) {
+      throw new Error(`${feedName}: platforms.${key}.signature: expected a non-empty string, found ${JSON.stringify(entry.signature)}`);
+    }
   }
   return feed;
 }
