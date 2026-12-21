@@ -14,6 +14,7 @@ import {
   nativeHoverAtomLabelCompletion,
   nativeLabelGroupAttachment,
   nativeLabelReadingDependsOnBondSide,
+  nativeLabelWords,
   nativeRelabelElementAndCharge,
   nativeSingleHeavyElementLabelValence,
   nativeStatedLabelCharge,
@@ -323,5 +324,25 @@ describe("what relabelling an atom with typed text sets (nativeRelabelElementAnd
       const free = nativeElementWithChargeLabel(label)!;
       expect(nativeRelabelElementAndCharge(label, 0), label).toEqual({ element: free.element, formalCharge: free.charge });
     }
+  });
+});
+
+describe("nativeLabelWords", () => {
+  const read = (text: string, counts?: (index: number) => boolean) =>
+    nativeLabelWords(text, counts).map(({ start, end, element }) => [text.slice(start, end), element]);
+
+  it("splits a label into capitalised words, marking those that spell one element in its exact case", () => {
+    expect(read("Ag")).toEqual([["Ag", true]]);
+    expect(read("OH")).toEqual([["O", true], ["H", true]]);
+    expect(read("NMe2")).toEqual([["N", true], ["Me", false]]);
+    expect(read("CH2Cl")).toEqual([["C", true], ["H", true], ["Cl", true]]);
+    expect(read("Boc")).toEqual([["Boc", false]]);
+    expect(read("2+")).toEqual([]);
+  });
+
+  it("skips characters that do not count, which also end a word", () => {
+    // The "N" set as a superscript is no word, and a subscript "l" ends the "C" before it.
+    expect(read("ON", (index) => index !== 1)).toEqual([["O", true]]);
+    expect(read("Cl", (index) => index !== 1)).toEqual([["C", true]]);
   });
 });

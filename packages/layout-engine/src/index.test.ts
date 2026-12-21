@@ -112,7 +112,9 @@ describe("preset colour and handwriting regression coverage", () => {
           const drawing = { ...SketchStylePreset.drawing, atomLabelPaddingPx: 0, atomLabelAlignment: alignment };
           const layout = atomLabelLayout(label, drawing, anchor);
           for (const run of layout.runs) {
-            const size = drawing.atomLabelFontSizePx * (run.script === "normal" ? 1 : run.script === "superscript" ? 0.88 : 0.72);
+            // A charge sign is drawn at 0.75 of the label (#655 b), a mass number at 0.88, a subscript at 0.72.
+            const size = drawing.atomLabelFontSizePx * (run.script === "normal" ? 1
+              : run.script === "superscript" ? (/[+-]/.test(run.text) ? 0.75 : 0.88) : 0.72);
             const advance = [...run.text].reduce((sum, ch) => sum + patrickHandAdvances[ch.codePointAt(0)!]!, 0) * size;
             let cursor = run.x - (run.textAnchor === "middle" ? advance / 2 : run.textAnchor === "end" ? advance : 0);
             for (const ch of run.text) {
@@ -2173,12 +2175,10 @@ describe("layout-engine page SVG planner", () => {
 
     expect(visiblePrimitiveSignature(planPageSvgRender(page).fragments)).toMatchInlineSnapshot(`
       [
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|157|160",
-        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|152.5|164.8",
-        "text|mol_snapshot|molecule|native-atom-label-halo|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-halo|5.8500000000000005|-7.199999999999999|start",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|120|160|155.75|160",
+        "line|mol_snapshot|molecule|bond_001|bond_001|native-bond-line native-bond-double|124.5|164.8|151.25|164.8",
         "text|mol_snapshot|molecule|native-atom-label-run|0|0|middle",
-        "text|mol_snapshot|molecule|native-atom-label-run|5.8500000000000005|-7.199999999999999|start",
+        "text|mol_snapshot|molecule|native-atom-label-run|5.650499999999999|-3.5319374999999997|start",
         "text|text_snapshot|text|220|178|start",
         "tspan|text_snapshot|text|220|178|start",
         "circle|charge_snapshot|electron-mark",
@@ -2475,20 +2475,20 @@ describe("layout-engine page SVG planner", () => {
         "NH3+": {
           "anchor": {
             "x": 0,
-            "y": -19.64,
+            "y": -17.468937500000003,
           },
           "layout": {
             "bounds": {
-              "height": 28.78,
-              "width": 35.650000000000006,
+              "height": 24.437875000000002,
+              "width": 34.675,
               "x": -11.3,
-              "y": -16.064,
+              "y": -11.721875,
             },
             "chargeHitBounds": {
-              "height": 13.728,
-              "width": 7.708799999999999,
+              "height": 11.700000000000001,
+              "width": 6.569999999999999,
               "x": 15.75,
-              "y": -14.064,
+              "y": -9.721875,
             },
             "runs": [
               {
@@ -2510,7 +2510,7 @@ describe("layout-engine page SVG planner", () => {
                 "text": "+",
                 "textAnchor": "start",
                 "x": 15.75,
-                "y": -7.199999999999999,
+                "y": -3.871875,
               },
             ],
           },
@@ -2541,20 +2541,20 @@ describe("layout-engine page SVG planner", () => {
         "OH-": {
           "anchor": {
             "x": 0,
-            "y": -18.332,
+            "y": -15.99096875,
           },
           "layout": {
             "bounds": {
-              "height": 26.164,
-              "width": 30.400000000000002,
+              "height": 21.4819375,
+              "width": 29.489500000000003,
               "x": -11.3,
-              "y": -16.064,
+              "y": -11.3819375,
             },
             "chargeHitBounds": {
-              "height": 13.728,
-              "width": 4.3956,
-              "x": 10.5,
-              "y": -14.064,
+              "height": 11.700000000000001,
+              "width": 3.7462500000000003,
+              "x": 10.5645,
+              "y": -9.3819375,
             },
             "runs": [
               {
@@ -2568,8 +2568,8 @@ describe("layout-engine page SVG planner", () => {
                 "script": "superscript",
                 "text": "-",
                 "textAnchor": "start",
-                "x": 10.5,
-                "y": -7.199999999999999,
+                "x": 10.5645,
+                "y": -3.5319374999999997,
               },
             ],
           },
@@ -2773,6 +2773,10 @@ describe("layout-engine page SVG planner", () => {
       bonds: [{ id: "bond_target", fromAtomId: targetId, toAtomId: "atom_neighbor", order: "single" }],
       style: {
         ...stylePresetToObjectStyle(ChemDraftSyntheticStylePreset),
+        // A margin below its 0.2 em cap and no molecule-wide clearance, so a per-atom bond clearance (a minimum
+        // gap under that cap) shows.
+        bondMarginWidthPx: 1,
+        atomLabelBondClearancePx: 0,
         atomLabelShowTerminalCarbons: true,
         atomLabelHideImplicitHydrogens: false
       }
@@ -3882,7 +3886,17 @@ describe("layout-engine page SVG planner", () => {
         centers[1]!.x - centers[0]!.x,
         centers[1]!.y - centers[0]!.y
       ) - 2;
-    expect(axialWhiteGap).toBeGreaterThanOrEqual(2);
+    // The bond stops one margin (6 px in this style) past N's ink, so the hashed wedge shows 7.74 px of
+    // itself and the planner's two bars split it evenly: white between them, a little under one stroke.
+    const hashedLine = fragments.find((fragment) =>
+      fragment.attrs.class === "native-bond-hit-target" && fragment.attrs["data-bond-id"] === "bond_hash"
+    )!;
+    const visibleLength = Math.hypot(
+      Number(hashedLine.attrs.x2) - Number(hashedLine.attrs.x1),
+      Number(hashedLine.attrs.y2) - Number(hashedLine.attrs.y1)
+    );
+    expect(axialWhiteGap).toBeCloseTo(visibleLength / 2 - 2, 6);
+    expect(axialWhiteGap).toBeGreaterThan(0);
     expect(widths[1]).toBeGreaterThan(widths[0]!);
     expect(widths[1]).toBeCloseTo(5.28, 2);
   });
@@ -3911,11 +3925,20 @@ describe("layout-engine page SVG planner", () => {
 
     expect(junctions.map((fragment) => fragment.attrs["data-atom-id"]))
       .toEqual(["atom_internal_left", "atom_internal_right"]);
-    expect(junctions.every((fragment) =>
-      fragment.tag === "circle" &&
-      fragment.attrs.fill === "#000000" &&
-      Number(fragment.attrs.r) > 1
-    )).toBe(true);
+    // Since #655 b r17 each is the lines' clean join reaching the miter of their outer edges (2 units wide here, so
+    // 1 / sin 60 degrees from the atom), where it was a disc standing past those edges; since r18 one path of convex
+    // pieces (each line's first half-width and the miter quadrilateral), so it stays inside at any widths.
+    const atoms = new Map([["atom_internal_left", { x: 122, y: 148 }], ["atom_internal_right", { x: 144, y: 160 }]]);
+    for (const fragment of junctions) {
+      expect(fragment.tag).toBe("path");
+      expect(fragment.attrs.fill).toBe("#000000");
+      const atom = atoms.get(String(fragment.attrs["data-atom-id"]))!;
+      const numbers = String(fragment.attrs.d).replace(/[MLZ]/g, " ").trim().split(/\s+/).map(Number);
+      const reach = Math.max(...numbers.flatMap((value, index) => index % 2 ? [] : [Math.hypot(value - atom.x, numbers[index + 1]! - atom.y)]));
+      expect(reach).toBeGreaterThan(1 / Math.sin(Math.PI / 3) - 0.1);
+      // Each line's piece reaches half its width along it: its far corners Math.SQRT2 half-widths out.
+      expect(reach).toBeLessThan(Math.SQRT2 + 1e-3);
+    }
   });
 
   it("draws an automatic aldehyde with both centered lines joined to the backbone", () => {
@@ -4307,7 +4330,18 @@ describe("layout-engine page SVG planner", () => {
         fragment.attrs["data-bond-id"] === "bond_margin"
       );
 
-    expect(Number(highLine?.attrs.x2)).toBeLessThan(Number(lowLine?.attrs.x2) - 10);
+    const smallMargin = { ...lowMargin, id: "mol_margin_small", style: { ...lowMargin.style, bondMarginWidthPx: 2 } };
+    const smallLine = planPageSvgRender(pageWithObjects([smallMargin])).fragments
+      .flatMap(elementFragments)
+      .find((fragment) =>
+        String(fragment.attrs.class).includes("native-bond-line") &&
+        fragment.attrs["data-bond-id"] === "bond_margin"
+      );
+
+    // A margin under 0.2 em of the label is kept as set; a wider one clips at 0.2 em (3 units at 15-unit
+    // labels), so a large margin no longer cuts the bond back by its whole width.
+    expect(Number(smallLine?.attrs.x2)).toBeCloseTo(Number(lowLine?.attrs.x2) - 2, 6);
+    expect(Number(highLine?.attrs.x2)).toBeCloseTo(Number(lowLine?.attrs.x2) - 0.2 * ChemDraftSyntheticStylePreset.drawing.atomLabelFontSizePx, 6);
   });
 
   it("renders molecule structure indicators from native and compatibility metadata", () => {

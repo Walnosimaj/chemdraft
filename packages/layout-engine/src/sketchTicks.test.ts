@@ -57,8 +57,10 @@ describe("seeded sketch hash/dash ink", () => {
           `M ${rounded(f.attrs.x1)} ${rounded(f.attrs.y1)} L ${rounded(f.attrs.x2)} ${rounded(f.attrs.y2)}`
         ));
       } else {
+        // Since #655 b r18 the 4.4/3.6 pattern is fitted to the 60-unit line, dash and gap shrunk together so its eighth
+        // dash ends whole at the line's end (it was cut to 4 units): 4.37 and 3.576.
         expect(marks(object).map((f) => f.attrs.d)).toEqual(Array.from({ length: 8 }, (_, i) =>
-          `M ${40 + i * 8} 40 L ${Math.min(100, 40 + i * 8 + 4.4)} 40`
+          `M ${Number((40 + i * 7.946).toFixed(3))} 40 L ${Number((40 + i * 7.946 + 4.37).toFixed(3))} 40`
         ));
       }
       expect(marks(object).every((f) => f.attrs.fill === "none")).toBe(true);
@@ -278,13 +280,21 @@ describe("seeded sketch hash/dash ink", () => {
   });
 
   it("matches render digests with original default Sketch ink and preserves seeded stroke geometry", () => {
-    expect(digest(render(sketchRegressionMolecule(false)))).toBe("dee8f9e869c7490ada2efce7ae5ae3fec5d374da30ac8662b5c0d67a9ee8311a");
+    // #655 b changed these three digests: the N and O labels' bonds end a margin from each glyph's own ink. In
+    // r17 the first changed again, only in its unlabelled carbons' joins (a miter or bevel polygon, not a disc). In
+    // r18 all three changed again: each join is drawn as a path (a bend's one pentagon out to the miter, a branch
+    // point's polygon through the lines' corners), and the dashed bond's pattern is fitted to its line (seven whole
+    // dashes of 3.972 where six of 4.4 ended in a cut one); with seven dashes the sketch's seeded stream, which runs
+    // over every mark of the molecule's base path, gives every stroke new jitter. The third holds marks alone, no
+    // join, so only the dashes changed it.
+    expect(digest(render(sketchRegressionMolecule(false)))).toBe("71d80feda2d8e697126486741609e06c0d783ea1a07c6f86458fe1f4f3b12329");
     const noTicks = sketchRegressionMolecule(true); noTicks.bonds = noTicks.bonds.slice(2);
-    // With no per-bond recolouring, retain the original #111111 Sketch render byte for byte.
-    expect(digest(render(noTicks))).toBe("ba947d3584eb14f936251da4b6b661c93d6eb69e9e680dbbec2a7d77a52d9aa4");
+    // With no per-bond recolouring, retain the original #111111 Sketch render byte for byte (in r17 its carbon joins
+    // alone changed, from discs to miter or bevel polygons; in r18 again those joins alone, now paths).
+    expect(digest(render(noTicks))).toBe("c27f162d077bba879792366c7beeb854b528119e7be238a26cff0689528946de");
     // Ordinary/wedge/double/triple/ring strokes AFTER hashes/dashes retain their random stream.
     const mixed = marks(sketchRegressionMolecule(true)).flatMap((f) => String(f.attrs.d).split("M")
       .filter((p) => p.trim() && Number(p.trim().split(/\s+/)[1]) >= 100).map((p) => "M" + p));
-    expect(digest(mixed)).toBe("bc78d74a2b4e99ddc72f2b374548a5fce2fc627486934420e9a6a1a0e765d4c6");
+    expect(digest(mixed)).toBe("467a22ccfe396f2b57873e1d5a1edb29e036e64035f0b867a0c949bb81060e00");
   });
 });

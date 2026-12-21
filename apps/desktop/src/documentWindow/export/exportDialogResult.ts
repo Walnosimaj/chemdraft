@@ -1,6 +1,7 @@
 import { DOCUMENT_SAVE_EXTENSIONS, collapseRepeatedFileExtension } from "../../repeatedSaveExtension";
 import { CSS_PX_PER_INCH, type ChemDraftDocument } from "@chemdraft/chem-core";
 import type { ExportFormatId, ExportResult } from "@chemdraft/export-engine";
+import { exportPageGrownToContent } from "@chemdraft/document-workflow-core";
 import { copyAsScopedDocument, exportPhase4Cdxml, exportPhase4Pdf, exportPhase4Svg } from "../../documentWorkflow";
 import { exportStructureListSdf, exportStructureListSmi } from "../../structureListExport";
 import { isDesktopRuntime } from "../../window-manager";
@@ -78,9 +79,18 @@ export function formatExportStatus(
 
 // The same identity-keyed frame serves dialog renders, debounced previews and final export.
 // Weak keys release cached frames with their source documents.
+// A Page crop draws the page, grown where the content has outgrown it (`exportPageGrownToContent`): never cropped.
 const exportContentFrames = new WeakMap<ChemDraftDocument, ChemDraftDocument>();
+const exportPageFrames = new WeakMap<ChemDraftDocument, ChemDraftDocument>();
 function exportPresentationDocument(document: ChemDraftDocument, crop: "page" | "content"): ChemDraftDocument {
-  if (crop === "page") return document;
+  if (crop === "page") {
+    let paged = exportPageFrames.get(document);
+    if (!paged) {
+      paged = exportPageGrownToContent(document);
+      exportPageFrames.set(document, paged);
+    }
+    return paged;
+  }
   let framed = exportContentFrames.get(document);
   if (!framed) {
     framed = copyAsScopedDocument({ ...document, selection: { ...document.selection, objectIds: [] } });
@@ -95,7 +105,7 @@ export function exportDialogFrame(document: ChemDraftDocument): ExportFrame {
   const cached = exportFrameCache.get(document);
   if (cached) return cached;
   const content = exportPresentationDocument(document, "content").pages[0];
-  const page = document.pages[0];
+  const page = exportPresentationDocument(document, "page").pages[0];
   const frame = { page: { width: page.width, height: page.height }, content: { width: content.width, height: content.height }, revision: ++exportFrameRevision };
   exportFrameCache.set(document, frame);
   return frame;
@@ -140,11 +150,11 @@ export async function createDialogExportResult(
   title?: string
 ): Promise<ExportResult> {
   const descriptor = getExportFormatDescriptor(state.format);
-  const presentation = state.presentation ?? { width: document.pages[0].width, dpi: 96, crop: "page" as const, background: "white" as const };
   const sized = state.presentation !== undefined;
   if (state.format === "svg" || state.format === "pdf" || rasterExportFormatForDialogFormat(state.format)) {
-    document = exportPresentationDocument(document, presentation.crop);
+    document = exportPresentationDocument(document, state.presentation?.crop ?? "page");
   }
+  const presentation = state.presentation ?? { width: document.pages[0].width, dpi: 96, crop: "page" as const, background: "white" as const };
   if (sized && !preview && (state.format === "svg" || state.format === "pdf" || rasterExportFormatForDialogFormat(state.format))) {
     const error = exportDialogSizeError(state, document.pages[0].height / document.pages[0].width);
     if (error) throw new Error(error);

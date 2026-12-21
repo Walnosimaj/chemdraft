@@ -557,7 +557,8 @@ describe("exportDocumentToSvg", () => {
     expect(result.contents).toContain('data-atom-label-run="normal"');
     expect(result.contents).toContain('text-anchor="middle">N</text>');
     expect(result.contents).toContain('data-atom-label-run="charge"');
-    expect(result.contents).toContain('font-size="13.2"');
+    // The sign at 0.75 of the 15 px label (#655 b round 12; it was 0.88, 13.2).
+    expect(result.contents).toContain('font-size="11.25"');
     expect(result.contents).toContain(">+</text>");
     expect(leftBondMarkup).not.toContain('x2="200"');
     expect(rightBondMarkup).not.toContain('x1="200"');
@@ -638,6 +639,10 @@ describe("exportDocumentToSvg", () => {
     expect(carbonylLineMarkups).toHaveLength(2);
     expect(primaryLineMarkup).not.toBe("");
     expect(secondaryLineMarkup).not.toBe("");
+    // The bond stops 0.2 em (3 px; the style's 6 px margin is capped there) past O's own ink (0.039 em inside its
+    // advance, #655 b round 12), leaving the primary 13.75 px of its 22: past the 13 px a secondary keeps before
+    // it is inset, so the secondary is shorter and inset at both ends.
+    expect(svgLineLength(primaryLineMarkup)).toBeCloseTo(13.75, 3);
     expect(svgLineLength(primaryLineMarkup)).toBeGreaterThan(svgLineLength(secondaryLineMarkup));
     expect(svgLineNumberAttribute(primaryLineMarkup, "x1")).toBeLessThan(svgLineNumberAttribute(secondaryLineMarkup, "x1"));
     expect(svgLineNumberAttribute(primaryLineMarkup, "x2")).toBeGreaterThan(svgLineNumberAttribute(secondaryLineMarkup, "x2"));

@@ -48,7 +48,7 @@ import {
   type UnknownCompatibilityObject,
   statedHydrogenCountNotCountedText
 } from "@chemdraft/chem-core";
-import { importedRingDoubleBondPlacements, measureTextRun, offsetDoubleBondSideTowardPoint, planTableLayout,
+import { importedRingDoubleBondPlacements, measureTextRun, nativeChargeMarkSizePx, offsetDoubleBondSideTowardPoint, planTableLayout,
   textObjectSpansForRendering, transformPointForObject } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning, isGenericAtomLabel } from "@chemdraft/template-library";
 import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
@@ -93,19 +93,30 @@ import {
   CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT, cdxmlFontEntryChars, cdxmlFontEntryTooLong,
   countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont
 } from "./cdxmlFontIndex";
-import { cdxmlDocumentStyleFontNames, cdxmlDocumentStyleHeader, type CdxmlDocumentStyle } from "./documentStyle";
+import {
+  cdxmlDocumentStyleFontNames, cdxmlDocumentStyleFromNativeDrawing, cdxmlDocumentStyleHeader, cdxmlMarginWidthAttributePt,
+  cdxmlMarginWidthFromMoleculeStyle, cdxmlReopenedMoleculeStyle, nativeBondMarginStyleFromCdxmlMarginWidth, readCdxmlOpenedDocumentStyle,
+  sameCdxmlDrawingStyle, type CdxmlDocumentStyle, type CdxmlOpenedDocumentStyle
+} from "./documentStyle";
+import { cdxmlNodeLabelAnchorOffsetPt, cdxmlNodeLabelIsBareElement, type CdxmlNodeLabelRun } from "./cdxmlNodeLabelAnchor";
 import {
   childElements, elementView, parseCdxml, stripByteOrderMark, xmlRootElement,
   type OrderedXmlNode, type OrderedXmlTree, type XmlElementView
 } from "./cdxmlXml";
 
 export {
+  CdxmlOpenedDocumentStylePresetId,
   cdxmlDocumentStyleFontNames,
+  cdxmlDocumentStyleFromNativeDrawing,
   cdxmlDocumentStyleHeader,
+  cdxmlPresetMatchTolerance,
+  cdxmlStyleMatchesPreset,
   nativeDrawingStyleFromCdxmlStyle,
   readCdxmlDocumentStyle,
+  readCdxmlOpenedDocumentStyle,
   type CdxmlDocumentStyle,
-  type CdxmlDocumentStyleReadResult
+  type CdxmlDocumentStyleReadResult,
+  type CdxmlOpenedDocumentStyle
 } from "./documentStyle";
 
 export interface CompatibilityConversionWarning {
@@ -131,7 +142,8 @@ export interface CdxmlExportOptions {
    * case, and without a map, the link is written as stored. */
   electronMarkOwners?: ReadonlyArray<ElectronMarkOwners>;
   /** Document-level drawing settings to declare on the root element. They describe the drawing
-   *  for a reader; they do not restyle it, so the caller styles the molecules to match. */
+   *  for a reader; they do not restyle it, so the caller styles the molecules to match. Without them the
+   *  document's own drawing style is declared (`cdxmlDocumentStyleFromNativeDrawing`), when it states one. */
   documentStyle?: CdxmlDocumentStyle;
 }
 
@@ -370,10 +382,14 @@ interface VisibleExportContext {
   crossingFrontKeysByRefKey: Map<string, { front: number; back: number }>;
   /** Built on the page's first radical-dot check (isStandardAtomRadicalMark), then reused. */
   radicalMarks?: StandardRadicalMarkPageIndex;
-  /** Atom ids of each molecule, built on a molecule's first lone-pair check (moleculeHasAtom). */
-  atomIdSets?: Map<MoleculeObject, Set<string>>;
+  /** Atoms of each molecule by id, built on a molecule's first lone-pair or charge-sign check (moleculeAtom). */
+  atomsById?: Map<MoleculeObject, Map<string, MoleculeAtom>>;
   /** This page's commit owners, when the caller supplied them (CdxmlExportOptions.electronMarkOwners). */
   electronMarkOwners?: ElectronMarkOwners;
+  /** The `MarginWidth` the root element states, as written; a fragment whose margin it is inherits it. */
+  rootMarginWidth?: string;
+  /** The `LineWidth` and `BoldWidth` the root element states, which a reader gives a curve stating none. */
+  rootCurveLineDefaults?: Record<string, string>;
 }
 
 interface UnknownObjectExportDiagnostics {
@@ -584,6 +600,12 @@ interface ImportPageContext {
   /** The document's font table, indexed by id once per document (`importCdxmlFonts`). */
   fonts: CdxmlImportFonts;
   curveLineDefaults: Record<string, string>;
+  /** The `MarginWidth` (points) in force where the importer is: the root's, overridden by the page's and each
+   *  enclosing group's (`inheritedCdxmlMarginWidthPt`); a fragment's own overrides it for that molecule. */
+  marginWidthPt: number | undefined;
+  /** The drawing style the file's root settings give the document (`readCdxmlOpenedDocumentStyle`), which
+   *  every structure takes; undefined when the file states none and structures keep the base style. */
+  documentStyle: CdxmlOpenedDocumentStyle | undefined;
   preserveReactionIds: boolean;
   /** Every node id a lone pair may reference, abbreviation aliases included; undefined when ambiguous. */
   atomAnchorsBySourceId: Map<string, Anchor | undefined>;
@@ -644,7 +666,9 @@ function exportCdxml(
   }
   const nativeJson = JSON.stringify(nativeSave.value);
   const nativePayloadHash = sha256Utf8Hex(nativeJson);
-  const styleFontNames = options.documentStyle === undefined ? [] : cdxmlDocumentStyleFontNames(options.documentStyle);
+  // The root declares the document's drawing style, so a file without the embedded document reopens in it.
+  const documentStyle = options.documentStyle ?? cdxmlDocumentStyleFromNativeDrawing(parsedDocument.styles.drawing);
+  const styleFontNames = documentStyle === undefined ? [] : cdxmlDocumentStyleFontNames(documentStyle);
   const fonts = exportCdxmlFonts(parsedDocument, warnings, styleFontNames);
   // Source compatibility graphics retain their color indices as well as their other attributes.
   const colors: ExportColorTable = [...standardCdxmlColorTable];
@@ -727,6 +751,14 @@ function exportCdxml(
   const unknownObjects: UnknownObjectExportDiagnostics = { embedNativePayload, format, droppedOriginalIds: [], hasDroppedNativeObjects: false };
   const documentBackgroundColor = normalizeRectangleColor(parsedDocument.styles.backgroundColor) ?? defaultCdxmlBackgroundColor;
   let sharedPrintMargins = pagePrintMargins(parsedDocument.pages[0]);
+  // The root's numeric style settings exactly as the header writes them: a fragment's MarginWidth and a curve's
+  // LineWidth and BoldWidth are compared with what a reader takes from the root.
+  const rootStyleNumbers = documentStyle === undefined ? {} : cdxmlDocumentStyleHeader(documentStyle, () => undefined).attributes;
+  // The document's own style on the root: name each structure a reader of it would restyle. A caller's explicit
+  // `documentStyle` is stated with molecules it styled to match (CdxmlExportOptions.documentStyle).
+  if (documentStyle !== undefined && options.documentStyle === undefined) {
+    warnings.push(...restyledOnReopenWarnings(parsedDocument, documentStyle, rootStyleNumbers.MarginWidth, format));
+  }
   const fittedPages = parsedDocument.pages.map((page, pageIndex) => {
     // The page layout schema contains dimensions and margins. Explicit page colors can
     // travel in page compatibility metadata and override the document's style metadata.
@@ -734,7 +766,7 @@ function exportCdxml(
     const fitted = fitVisiblePage(page,
       buildVisiblePageChildren(page, pageBackgroundColor, warnings, fonts, colors,
         preserveReferenceIds ? reactionAllocator : createIdAllocator(pageIndex), unknownObjects,
-        options.electronMarkOwners?.[pageIndex]), warnings,
+        options.electronMarkOwners?.[pageIndex], rootStyleNumbers), warnings,
       parsedDocument.pages.length === 1, sharedPrintMargins);
     // Retain an equivalent source root spelling, and use its exact numbers for later grids.
     if (pageIndex === 0 && equalPrintMargins(fitted.setup.rootAttributes.PrintMargins, sharedPrintMargins)) {
@@ -781,8 +813,8 @@ function exportCdxml(
   // A document style's settings join the page setup on the one root element. The two sets of names
   // are disjoint (pageSetup.ts keeps only page attributes on the root), so neither overrides the other.
   const styleFontId = (name: string) => lookupCdxmlFont(fonts.byName, name)?.id;
-  const styleRoot = options.documentStyle === undefined ? {}
-    : cdxmlDocumentStyleHeader(options.documentStyle, styleFontId).attributes;
+  const styleRoot = documentStyle === undefined ? {}
+    : cdxmlDocumentStyleHeader(documentStyle, styleFontId).attributes;
   const unlistedStyleFonts = styleFontNames.filter(name => styleFontId(name) === undefined);
   if (unlistedStyleFonts.length) warnings.push(warning("cdxml.document_style_font_not_written",
     `${format.toUpperCase()} export: the document style's ${unlistedStyleFonts.map(name => `"${name}"`).join(" and ")} font ` +
@@ -1406,8 +1438,45 @@ function restorePageOffset(page: XmlElementView, warnings: CompatibilityConversi
   }
 }
 
-function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners): string {
+/** How many structures a restyle warning names before it counts the rest. */
+const restyledOnReopenNamedLimit = 20;
+
+/**
+ * A warning naming each structure whose own style is not the one a reader of the document's style on the root gives it
+ * (`cdxmlReopenedMoleculeStyle`, with the fragment margin `exportMoleculeObject` writes): only the margin is written
+ * per fragment, so a file read without ChemDraft's embedded document opens such a structure in the document style
+ * and its look changes. Its chemistry and coordinates do not. None when every structure is in the document style.
+ */
+function restyledOnReopenWarnings(document: ChemDraftDocument, documentStyle: CdxmlDocumentStyle, rootMarginWidth: string | undefined,
+  format: "cdxml" | "cdx"): CompatibilityConversionWarning[] {
+  const reopenedByMargin = new Map<string | undefined, Record<string, unknown> | undefined>();
+  const restyled = document.pages.flatMap((page) => page.objects.filter((object): object is MoleculeObject => object.type === "molecule"))
+    .filter((molecule) => {
+      const ownMarginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
+      const fragmentMarginWidth = ownMarginWidth === rootMarginWidth ? undefined : ownMarginWidth;
+      if (!reopenedByMargin.has(fragmentMarginWidth)) {
+        reopenedByMargin.set(fragmentMarginWidth, cdxmlReopenedMoleculeStyle(documentStyle,
+          fragmentMarginWidth === undefined ? undefined : Number(fragmentMarginWidth)));
+      }
+      const reopened = reopenedByMargin.get(fragmentMarginWidth);
+      return reopened !== undefined && !sameCdxmlDrawingStyle(molecule.style, reopened);
+    });
+  if (!restyled.length) return [];
+  const named = restyled.slice(0, restyledOnReopenNamedLimit).map((molecule) => `"${molecule.id}"`).join(", ");
+  const more = restyled.length > restyledOnReopenNamedLimit ? ` and ${restyled.length - restyledOnReopenNamedLimit} more` : "";
+  const label = format.toUpperCase();
+  return [warning("cdxml.molecule_style_not_document_style",
+    `${label} export: ${restyled.length === 1 ? "structure" : `${restyled.length} structures`} ${named}${more} ` +
+    `${restyled.length === 1 ? "is" : "are"} drawn in a style other than the document style written on the file's root. ` +
+    `${label} states one drawing style for the whole file, so a reader of its settings (another program, or ChemDraft ` +
+    `when the file carries no embedded ChemDraft document) opens ${restyled.length === 1 ? "it" : "them"} in the document ` +
+    "style and their look changes; chemistry and positions do not. Choose one style for the whole document to keep the look.")];
+}
+
+function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics, electronMarkOwners?: ElectronMarkOwners, rootStyleNumbers: Readonly<Record<string, string>> = {}): string {
   const context = createVisibleExportContext(page, pageBackgroundColor, colors, unknownObjects.format === "cdx" ? "CDX" : "CDXML", unknownObjects.embedNativePayload, electronMarkOwners);
+  context.rootMarginWidth = rootStyleNumbers.MarginWidth;
+  context.rootCurveLineDefaults = cdxmlCurveLineDefaults(rootStyleNumbers);
   const objectsById = new Map(page.objects.map((object) => [object.id, object]));
   const preserveSourceIds = page.objects.some(needsSourceGraphicIds);
   for (const object of page.objects) {
@@ -1789,13 +1858,16 @@ function exportReactionSchemes(
   });
 }
 
-/** Whether a molecule has an atom with this id, from a per-molecule id set built once per export
+/** A molecule's (first) atom with this id, from a per-molecule map built once per export
  * (a scan of `molecule.atoms` per lone pair made a fragment of many lone-pair atoms quadratic). */
-function moleculeHasAtom(molecule: MoleculeObject, atomId: string, context: VisibleExportContext): boolean {
-  const cache = context.atomIdSets ??= new Map();
-  let ids = cache.get(molecule);
-  if (!ids) cache.set(molecule, ids = new Set(molecule.atoms.map(atom => atom.id)));
-  return ids.has(atomId);
+function moleculeAtom(molecule: MoleculeObject, atomId: string, context: VisibleExportContext): MoleculeAtom | undefined {
+  const cache = context.atomsById ??= new Map();
+  let atoms = cache.get(molecule);
+  if (!atoms) {
+    cache.set(molecule, atoms = new Map());
+    for (const atom of molecule.atoms) if (!atoms.has(atom.id)) atoms.set(atom.id, atom);
+  }
+  return atoms.get(atomId);
 }
 
 function exportLonePair(
@@ -1808,16 +1880,9 @@ function exportLonePair(
       (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
   let attachment = "";
   if (mark.anchor.kind === "atom") {
-    // An explicit link is written for its commit owner when the caller's owner confirms it. Every other
-    // case (no map, no owner, a different atom) keeps the stored link: today the commit owner of an
-    // explicit link to a live atom is that atom, so the bytes are the same either way.
-    const owner = mark.atomAssociation === "explicit" ? context.electronMarkOwners?.get(mark.id) : undefined;
-    const confirmed = owner && owner.objectId === mark.anchor.objectId && owner.atomId === mark.anchor.atomId;
-    const { objectId, atomId } = confirmed ? owner : mark.anchor;
-    const molecule = objectId && objects.get(objectId);
-    if (!atomId || !molecule || molecule.type !== "molecule" || !moleculeHasAtom(molecule, atomId, context)) return undefined;
-    const nodeId = idFor(atomIdsForMolecule(molecule, context, allocator), atomId, allocator);
-    attachment = `<represent object="${nodeId}" attribute="Radical"/>`;
+    const linked = exportedMarkAtom(mark, context, allocator, objects);
+    if (!linked) return undefined;
+    attachment = `<represent object="${linked.nodeId}" attribute="Radical"/>`;
   } else if (mark.anchor.kind !== "point") return undefined;
   // A symbol's BoundingBox stores the center and a size/orientation handle, in that order.
   // Writing a graphic does not change the atom's count of unpaired electrons.
@@ -1828,6 +1893,55 @@ function exportLonePair(
   const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', 'SymbolType="LonePair"',
     `BoundingBox="${formatPoint(center)} ${formatPoint(handle)}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
   return `<graphic ${attrs.join(" ")}>${attachment}</graphic>`;
+}
+
+/** The atom an atom-anchored mark is written against, and its CDXML node id. */
+function exportedMarkAtom(
+  mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
+  objects: ReadonlyMap<string, DocumentObject>
+): { atom: MoleculeAtom; nodeId: string } | undefined {
+  if (mark.anchor.kind !== "atom") return undefined;
+  // An explicit link is written for its commit owner when the caller's owner confirms it. Every other
+  // case (no map, no owner, a different atom) keeps the stored link: today the commit owner of an
+  // explicit link to a live atom is that atom, so the bytes are the same either way.
+  const owner = mark.atomAssociation === "explicit" ? context.electronMarkOwners?.get(mark.id) : undefined;
+  const confirmed = owner && owner.objectId === mark.anchor.objectId && owner.atomId === mark.anchor.atomId;
+  const { objectId, atomId } = confirmed ? owner : mark.anchor;
+  const molecule = objectId && objects.get(objectId);
+  const atom = atomId && molecule && molecule.type === "molecule" ? moleculeAtom(molecule, atomId, context) : undefined;
+  if (!atom || !molecule || molecule.type !== "molecule") return undefined;
+  return { atom, nodeId: idFor(atomIdsForMolecule(molecule, context, allocator), atom.id, allocator) };
+}
+
+/** The stroke an imported charge sign draws with: the charge tool's default 1.5 px stroke at its default
+ * size, scaled with the mark, so a small source sign keeps its thin strokes. */
+function chargeSignStrokeWidthPx(sizePx: number): number {
+  return 1.5 * sizePx / nativeChargeMarkSizePx;
+}
+
+/** A charge mark that shows its atom's whole charge of exactly +1 or -1 is written as the sign symbol
+ * linked to that atom's Charge (the atom still carries Charge=, so the symbol adds no chemistry). The
+ * symbol's BoundingBox handle sits one mark size from its centre, the size import reads back. Any other
+ * charge mark (a larger charge, part of a charge, a thickness the size does not give) keeps the
+ * payload-only path. */
+function exportChargeSymbol(
+  mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
+  objects: ReadonlyMap<string, DocumentObject>
+): string | undefined {
+  if (mark.markKind !== "charge" || mark.radical || (mark.charge !== 1 && mark.charge !== -1) || mark.rotation !== 0 ||
+      !(mark.width > 0) || !Number.isFinite(mark.width) || mark.width !== mark.height ||
+      Object.entries(mark.style).some(([key, value]) => value !== undefined && !["color", "source", "strokeWidth"].includes(key)) ||
+      (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
+  const stroke = mark.style.strokeWidth ?? 1.5;
+  if (typeof stroke !== "number" || Math.abs(stroke - chargeSignStrokeWidthPx(mark.width)) > 1e-6 * Math.max(1, stroke)) return undefined;
+  const linked = exportedMarkAtom(mark, context, allocator, objects);
+  if (!linked || linked.atom.formalCharge !== mark.charge || (linked.atom.markCharge ?? 0) !== mark.charge) return undefined;
+  const half = mark.width / 2;
+  const center = { x: mark.x + half, y: mark.y + half };
+  const symbol = `${mark.chargeStyle === "plain" ? "" : "Circle"}${mark.charge > 0 ? "Plus" : "Minus"}`;
+  const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', `SymbolType="${symbol}"`,
+    `BoundingBox="${formatPoint(center)} ${formatPoint({ x: center.x - mark.width, y: center.y })}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
+  return `<graphic ${attrs.join(" ")}><represent object="${linked.nodeId}" attribute="Charge"/></graphic>`;
 }
 
 function exportVisibleObject(
@@ -1897,8 +2011,8 @@ function exportVisibleObject(
   }
   if (object.type === "electron-mark") {
     if (isStandardAtomRadicalMark(object, context.page, objectsById, () => context.radicalMarks ??= standardRadicalMarkPageIndex(context.page))) return "";
-    const lonePair = exportLonePair(object, context, allocator, objectsById);
-    if (lonePair) return lonePair;
+    const symbol = exportLonePair(object, context, allocator, objectsById) ?? exportChargeSymbol(object, context, allocator, objectsById);
+    if (symbol) return symbol;
     warnings.push({
       code: "cdxml.electron_mark_appearance_payload_only",
       message: `${unknownObjects.format.toUpperCase()} export: electron mark ${object.compatibility?.originalId ?? object.id}, including its position, size (${object.width} × ${object.height}), thickness (${object.style.strokeWidth ?? 1.5}) and rotation (${object.rotation}°), ${unknownObjects.embedNativePayload
@@ -2684,8 +2798,13 @@ function exportMoleculeObject(
     });
   };
 
+  // The molecule's own bond margin, as import read it from the file's MarginWidth (root, page, group or
+  // fragment), goes back on its fragment, so opening and saving a file keeps it. The root's margin, which
+  // the document style declares, is inherited rather than repeated on every fragment.
+  const ownMarginWidth = cdxmlMarginWidthFromMoleculeStyle(molecule.style);
+  const marginWidth = ownMarginWidth === context.rootMarginWidth ? undefined : ownMarginWidth;
   const contents = [
-    `<fragment id="${fragmentId}" BoundingBox="${formatBoundingBox(molecule)}">`,
+    `<fragment id="${fragmentId}" BoundingBox="${formatBoundingBox(molecule)}"${marginWidth === undefined ? "" : ` MarginWidth="${marginWidth}"`}>`,
     ...atomLines.map((line) => indent(line, 2)),
     ...bondLines.map((line) => indent(line, 2)),
     "</fragment>"
@@ -3079,7 +3198,7 @@ function exportReactionArrowObject(
 
 function exportGraphicObject(
   graphic: GraphicObject,
-  { ids, colors, pageBackgroundColor, format, embedNativePayload }: VisibleExportContext,
+  { ids, colors, pageBackgroundColor, format, embedNativePayload, rootCurveLineDefaults }: VisibleExportContext,
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[]
 ): string {
@@ -3127,7 +3246,7 @@ function exportGraphicObject(
     }
   }
   if (graphic.compatibility?.unknown.cdxmlElementName === "curve") {
-    return exportGraphicAsCdxmlCurve(graphic, graphicId, warnings, colors);
+    return exportGraphicAsCdxmlCurve(graphic, graphicId, warnings, colors, false, rootCurveLineDefaults);
   }
   // Both imported and newly authored arrows use directed Arrow objects. Legacy Graphic lines
   // have readers that ignore Tail3D/Head3D and reverse leftward/upward arrows.
@@ -3135,7 +3254,7 @@ function exportGraphicObject(
     return exportGraphicAsCdxmlArrow(graphic, graphicId, warnings, colors);
   }
   if (curve) return exportGraphicAsCdxmlCurve(curve, graphicId, warnings, colors,
-    graphic.data.artPathKind === "arc" && !graphic.data.pathControlPoint);
+    graphic.data.artPathKind === "arc" && !graphic.data.pathControlPoint, rootCurveLineDefaults);
   if (isSemanticReactionArrowGraphic(graphic)) {
     return exportGraphicAsCdxmlArrow(graphic, graphicId, warnings, colors);
   }
@@ -3662,7 +3781,8 @@ function exportGraphicAsCdxmlCurve(
   graphicId: string,
   warnings: CompatibilityConversionWarning[],
   colors: ExportColorTable,
-  approximateArc = false
+  approximateArc = false,
+  rootLineDefaults: Readonly<Record<string, string>> = {}
 ): string {
   const attributes = preservedCurveAttributes(graphic.compatibility?.unknown.cdxmlCurveAttributes);
   const nativeCurve = graphic.compatibility?.unknown.cdxmlElementName !== "curve";
@@ -3734,7 +3854,10 @@ function exportGraphicAsCdxmlCurve(
       message: `Curve color "${graphic.style.strokeColor}" cannot be represented in the CDXML color table.`, sourceObjectId: graphic.id });
   }
   const sourceStyle = graphicStyleFromCdxmlCurve({ name: "curve", attributes, children: [] }, { colorByIndex: new Map(), warnings: [] });
-  if (graphic.style.strokeWidth !== sourceStyle.strokeWidth) {
+  // The width a reader gives this curve: its own, or the root's LineWidth and BoldWidth when it states none.
+  const readStrokeWidth = graphicStyleFromCdxmlCurve({ name: "curve", attributes: { ...rootLineDefaults, ...attributes }, children: [] },
+    { colorByIndex: new Map(), warnings: [] }).strokeWidth;
+  if (graphic.style.strokeWidth !== readStrokeWidth) {
     attributes.LineWidth = formatNumber(cssPxToCdxml(graphic.style.strokeWidth ?? defaultCdxmlLineWidthPx));
     // Explicit widths take precedence over a Bold line's inherited BoldWidth.
     if (normalizedCdxmlToken(attributes.LineType) === "bold") attributes.BoldWidth = attributes.LineWidth;
@@ -4306,6 +4429,10 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   const root = tree.map(elementView).find(element => element?.name.toLowerCase() === "cdxml");
   const isChemDraftSource = root?.attributes.CreationProgram === chemDraftCreationProgram;
   const curveLineDefaults = cdxmlCurveLineDefaults(root?.attributes ?? {});
+  const rootMarginWidthPt = root ? inheritedCdxmlMarginWidthPt(root, undefined, sourceFormat, warnings) : undefined;
+  // The file's own drawing settings become the document's style, as choosing the matching preset would make
+  // them; the drawing's coordinates stay as the file has them.
+  const documentStyle = root ? readCdxmlOpenedDocumentStyle(root.attributes, fonts.byId, sourceFormat, warnings) : undefined;
   const base = createEmptyDocument({ title: `Imported ${sourceFormat}.chemdraft`, now: nativeImportTimestamp });
   let importedPages: DocumentPage[];
   // One budget for the root page setup every page stores (cdxmlLimits.rootPageAttributeCopyChars).
@@ -4319,7 +4446,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
       const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
-        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget),
+        importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, rootMarginWidthPt, sourceFormat, isChemDraftSource, pictureBudget, bioshapeBudget, documentStyle),
         importTransform
       );
       // Preserve page-local tags on their owning page; document-level tags use the first page.
@@ -4367,6 +4494,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   // a refusal naming the problem, not as an exception dumping the validator's JSON.
   const parsed = ChemDraftDocumentSchema.safeParse({
     ...base,
+    ...(documentStyle ? { styles: { ...base.styles, drawing: { ...documentStyle.drawing }, text: { ...documentStyle.text } } } : {}),
     pages: importedPages,
     selection: { objectIds: [] },
     compatibility: {
@@ -4433,14 +4561,17 @@ function importPageObjects(
   colorTable: CdxmlColorTable,
   fonts: CdxmlImportFonts,
   curveLineDefaults: Record<string, string>,
+  rootMarginWidthPt: number | undefined,
   sourceFormat: "CDXML" | "CDX",
   isChemDraftSource: boolean,
   pictureBudget: EmbeddedPictureCheckBudget,
-  bioshapeBudget: BioshapeDrawingBudget
+  bioshapeBudget: BioshapeDrawingBudget,
+  documentStyle?: CdxmlOpenedDocumentStyle
 ): { objects: DocumentObject[]; crossings: CrossingOverride[] } {
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
   const lonePairRefs = new Map<ElectronMarkObject, string>();
+  const chargeSigns: PendingChargeSign[] = [];
   const context: ImportPageContext = {
     sourceFormat,
     isChemDraftSource,
@@ -4452,6 +4583,8 @@ function importPageObjects(
     colorTable,
     fonts,
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
+    marginWidthPt: inheritedCdxmlMarginWidthPt(pageElement, rootMarginWidthPt, sourceFormat, warnings),
+    documentStyle,
     preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
     atomAnchorsBySourceId: new Map(),
     nodeCountBySourceId: new Map(),
@@ -4475,7 +4608,7 @@ function importPageObjects(
   // whose own position and BoundingBox are both missing or malformed.
   const fragmentFrameForCaption = new Map<XmlElementView, { x: number; y: number; width: number; height: number }>();
   context.preserveReactionIds ||= findElements(pageElement.children, "bracketedgroup").length > 0 ||
-    findElements(pageElement.children, "represent").some(ref => ref.attributes.attribute === "Radical");
+    findElements(pageElement.children, "represent").some(ref => ref.attributes.attribute === "Radical" || ref.attributes.attribute === "Charge");
   if (context.preserveReactionIds) {
     // Lone-pair references are decided over the whole page before any of them resolves: an id
     // carried by two nodes anywhere (another fragment, a skipped one, an abbreviation node) is ambiguous.
@@ -4543,7 +4676,10 @@ function importPageObjects(
         if (ref) lonePairRefs.set(mark, ref);
         return single(mark);
       }
-      return single(importGraphic(element, pageIndex, objectIndex, context));
+      const sign = chargeSignOf(element);
+      const graphic = importGraphic(element, pageIndex, objectIndex, context, sign?.ref !== undefined);
+      if (sign && graphic) chargeSigns.push({ ...sign, object: graphic });
+      return single(graphic);
     }
     if (element.name === "bracketedgroup") {
       bracketGroups.push(element);
@@ -4603,14 +4739,20 @@ function importPageObjects(
   const importGroup = (groupElement: XmlElementView): { objects: DocumentObject[]; rootIds: string[] } => {
     const members: DocumentObject[] = [];
     const memberRootIds: string[] = [];
-    for (const child of groupElement.children) {
-      const element = elementView(child);
-      if (!element || isChemDraftObjectTag(element)) {
-        continue;
+    const enclosingMarginWidthPt = context.marginWidthPt;
+    context.marginWidthPt = inheritedCdxmlMarginWidthPt(groupElement, enclosingMarginWidthPt, sourceFormat, warnings);
+    try {
+      for (const child of groupElement.children) {
+        const element = elementView(child);
+        if (!element || isChemDraftObjectTag(element)) {
+          continue;
+        }
+        const imported = importElement(element);
+        members.push(...imported.objects);
+        memberRootIds.push(...imported.rootIds);
       }
-      const imported = importElement(element);
-      members.push(...imported.objects);
-      memberRootIds.push(...imported.rootIds);
+    } finally {
+      context.marginWidthPt = enclosingMarginWidthPt;
     }
     // A native group needs two members to mean anything (the app's own Group command requires two);
     // with fewer, the lone member simply stands on the page — said, not done silently (§11).
@@ -4663,6 +4805,7 @@ function importPageObjects(
         message: `Lone-pair symbol has no unique atom with id "${ref}"; imported at its drawn position without an atom attachment.` });
     }
   }
+  if (chargeSigns.length) importChargeSigns(chargeSigns, objects, context);
   const objectsById = new Map(objects.map(object => [object.id, object]));
   // Visible export puts standalone steps in standard scheme containers. This supplies no
   // invented links: the same resolver and source step metadata serve both source forms.
@@ -5308,6 +5451,7 @@ function importFragment(
   }
 
   const objectId = `cdxml_molecule_${pageIndex + 1}_${objectIndex}`;
+  const marginWidthPt = inheritedCdxmlMarginWidthPt(fragment, context.marginWidthPt, context.sourceFormat, warnings);
   const atomIdAt = (atomIndex: number) => `atom_${String(atomIndex + 1).padStart(3, "0")}`;
   // One resolution of source ids per fragment, decided before any reference is read and before any
   // atom is built (`resolveCdxmlFragmentSourceIds`). Every consumer below (literal labels, bond
@@ -5719,6 +5863,10 @@ function importFragment(
     height: bounds.height,
     rotation: 0,
     style: {
+      ...context.documentStyle?.moleculeStyle,
+      // A margin the document style does not carry (a page, group or fragment states its own) is this molecule's.
+      ...(marginWidthPt !== undefined && marginWidthPt !== context.documentStyle?.rootMarginWidthPt
+        ? nativeBondMarginStyleFromCdxmlMarginWidth(marginWidthPt) : {}),
       ...(Object.keys(atomLabelColors).length ? { atomLabelColors } : {}),
       ...(Object.keys(bondColors).length ? { bondColors } : {})
     },
@@ -5775,10 +5923,9 @@ function positionRetainedAtomLabel(source: CdxElement, atom: MoleculeAtom): void
   const text = source.kids.find(child => child.name === "t");
   if (!text) return;
   const target = { x: atom.x + (atom.labelOffset?.x ?? 0), y: atom.y + (atom.labelOffset?.y ?? 0) };
-  const box = text.attrs.BoundingBox ? parseBoundingBox(text.attrs.BoundingBox) : undefined;
-  // Match cdxmlAtomLabelPoint: bounds centre takes precedence over the text baseline p.
-  const anchor = box ? { x: box.x + box.width / 2, y: box.y + box.height / 2 }
-    : text.attrs.p ? parseCdxmlPoint(text.attrs.p) : undefined;
+  // Match cdxmlAtomLabelPoint: the text position read through its justification, else the bounds centre,
+  // else the text position itself.
+  const anchor = cdxmlLabelAnchorPoint(text.attrs, () => cdxLabelRuns(text), source.attrs);
   if (!anchor) {
     if (atom.labelOffset) text.attrs.p = formatPoint(target);
     return;
@@ -5798,12 +5945,59 @@ function cdxmlAtomLabelPoint(atomElement: XmlElementView): Point | undefined {
     return undefined;
   }
 
-  if (labelElement.attributes.BoundingBox) {
-    const box = parseBoundingBox(labelElement.attributes.BoundingBox);
+  return cdxmlLabelAnchorPoint(labelElement.attributes, () => xmlLabelRuns(labelElement), atomElement.attributes);
+}
+
+/**
+ * Where a node label's anchor lies (`cdxmlAtomLabelPoint`, and the export of a kept label): none for a label that is
+ * one element symbol with at most a charge on a plain element node of that element (`cdxmlNodeLabelIsBareElement`,
+ * `node` being the `<n>`'s attributes), which is centred on its atom; else its text position read
+ * through a `LabelJustification` (`cdxmlNodeLabelAnchorOffsetPt`) first, so the label's element symbol opens where the
+ * file draws it, as the file intends, and not the centre of a box around the whole label (which a charge sign or
+ * hydrogens pull off the element); else the centre of its `BoundingBox`; else its text position itself.
+ */
+function cdxmlLabelAnchorPoint(
+  attributes: Readonly<Record<string, string | undefined>>,
+  runs: () => readonly CdxmlNodeLabelRun[],
+  node: Readonly<Record<string, string | undefined>>
+): Point | undefined {
+  // One element symbol, charged or not, stands on its atom whatever the file justified it by (#655 b r14).
+  if (cdxmlNodeLabelIsBareElement(runs(), node)) return undefined;
+  const point = attributes.p && parseCdxmlXyPoint(attributes.p) ? parseCdxmlPoint(attributes.p) : undefined;
+  const offset = point ? cdxmlNodeLabelAnchorOffsetPt(attributes, runs()) : undefined;
+  if (point && offset) return { x: point.x + cdxmlToCssPx(offset.x), y: point.y + cdxmlToCssPx(offset.y) };
+  if (attributes.BoundingBox) {
+    const box = parseBoundingBox(attributes.BoundingBox);
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   }
+  return attributes.p ? cdxmlLabelTextAnchor(attributes, runs()) : undefined;
+}
 
-  return labelElement.attributes.p ? parseCdxmlPoint(labelElement.attributes.p) : undefined;
+/**
+ * A node label's anchor from its text position `p` (no BoundingBox): the centre of the symbol the label's
+ * `LabelJustification` stands over its atom (`cdxmlNodeLabelAnchorOffsetPt`), or `p` itself when the label
+ * states no justification read that way. Import and the export of a kept label both read it here, so an
+ * unmoved label writes its source position back unchanged.
+ */
+function cdxmlLabelTextAnchor(attributes: Readonly<Record<string, string | undefined>>, runs: readonly CdxmlNodeLabelRun[]): Point {
+  const point = parseCdxmlPoint(attributes.p);
+  const offset = parseCdxmlXyPoint(attributes.p) ? cdxmlNodeLabelAnchorOffsetPt(attributes, runs) : undefined;
+  return offset ? { x: point.x + cdxmlToCssPx(offset.x), y: point.y + cdxmlToCssPx(offset.y) } : point;
+}
+
+function xmlLabelRuns(labelElement: XmlElementView): CdxmlNodeLabelRun[] {
+  const runs = childElements(labelElement, "s");
+  return runs.length
+    ? runs.map(run => ({ text: textContent(run.children), size: run.attributes.size, face: run.attributes.face }))
+    : [{ text: textContent(labelElement.children) }];
+}
+
+function cdxLabelRuns(text: CdxElement): CdxmlNodeLabelRun[] {
+  const content = (node: CdxElement): string => node.text + node.kids.map(content).join("");
+  const runs = text.kids.filter(child => child.name === "s");
+  return runs.length
+    ? runs.map(run => ({ text: content(run), size: run.attrs.size, face: run.attrs.face }))
+    : [{ text: content(text) }];
 }
 
 function doubleBondSideFromCdxmlDoublePosition(value: string | undefined): DoubleBondSide | undefined {
@@ -6214,7 +6408,9 @@ function importGraphic(
   element: XmlElementView,
   pageIndex: number,
   objectIndex: number,
-  context: ImportPageContext
+  context: ImportPageContext,
+  /** A linked charge sign: its placeholder warning waits until its atom link is checked (importChargeSigns). */
+  chargeSign = false
 ): GraphicObject | ArrowObject | BracketObject | UnknownCompatibilityObject | undefined {
   for (const caption of findElements(element.children, "t")) {
     context.warnings.push({ code: "cdxml.graphic_text_not_imported", sourceObjectId: element.attributes.id,
@@ -6306,14 +6502,136 @@ function importGraphic(
   }
 
   const graphicType = element.attributes.GraphicType;
-  if (graphicType === "Symbol" || graphicType === "Orbital") {
-    // Lone pairs were taken natively before this point; every other symbol, and every orbital, has
+  if ((graphicType === "Symbol" || graphicType === "Orbital") && !chargeSign) {
+    // Lone pairs were taken natively before this point, and charge signs linked to their atom's charge
+    // become charge marks after it (importChargeSigns); every other symbol, and every orbital, has
     // no native shape and is drawn as a labelled placeholder box. Said at import, not only on SVG export.
-    const subtype = graphicType === "Symbol" ? element.attributes.SymbolType : element.attributes.OrbitalType;
-    context.warnings.push({ code: "cdxml.graphic_placeholder", sourceObjectId: element.attributes.id,
-      message: `${context.sourceFormat} ${graphicType} graphic ${element.attributes.id ?? "(unknown)"}${subtype ? ` (${graphicType === "Symbol" ? "SymbolType" : "OrbitalType"} "${subtype}")` : ""} has no native shape; it is shown as a placeholder, and its source attributes are retained for ${context.sourceFormat} export.` });
+    context.warnings.push(graphicPlaceholderWarning(element, context.sourceFormat));
   }
   return importShapeGraphic(element, pageIndex, objectIndex, context, "graphic");
+}
+
+function graphicPlaceholderWarning(element: XmlElementView, sourceFormat: string): CompatibilityConversionWarning {
+  const graphicType = element.attributes.GraphicType;
+  const subtype = graphicType === "Symbol" ? element.attributes.SymbolType : element.attributes.OrbitalType;
+  return { code: "cdxml.graphic_placeholder", sourceObjectId: element.attributes.id,
+    message: `${sourceFormat} ${graphicType} graphic ${element.attributes.id ?? "(unknown)"}${subtype ? ` (${graphicType === "Symbol" ? "SymbolType" : "OrbitalType"} "${subtype}")` : ""} has no native shape; it is shown as a placeholder, and its source attributes are retained for ${sourceFormat} export.` };
+}
+
+const chargeSignSymbols: Readonly<Record<string, { sign: 1 | -1; circled: boolean }>> = {
+  Plus: { sign: 1, circled: false }, Minus: { sign: -1, circled: false },
+  CirclePlus: { sign: 1, circled: true }, CircleMinus: { sign: -1, circled: true }
+};
+
+type PendingChargeSign = { element: XmlElementView; object: DocumentObject; sign: 1 | -1; circled: boolean; ref?: string };
+
+/** A charge-sign symbol (Plus, Minus, CirclePlus, CircleMinus), with the atom its represent link names. */
+function chargeSignOf(element: XmlElementView): Omit<PendingChargeSign, "object"> | undefined {
+  const type = element.attributes.SymbolType;
+  if (element.attributes.GraphicType !== "Symbol" || element.attributes.SupersededBy || type === undefined ||
+      !Object.hasOwn(chargeSignSymbols, type)) return undefined;
+  const symbol = chargeSignSymbols[type];
+  const refs = childElements(element, "represent");
+  const ref = refs.length === 1 && refs[0].attributes.attribute === "Charge" ? refs[0].attributes.object : undefined;
+  return { element, ...symbol, ...(ref ? { ref } : {}) };
+}
+
+/** The attributes a charge-sign symbol may carry and still be imported whole as a charge mark. */
+const chargeSignAttributes = new Set(["id", "BoundingBox", "Z", "GraphicType", "SymbolType", "color"]);
+
+/** What a linked charge sign carries beyond its kept attributes and one represent link: these are
+ * not part of the imported mark. */
+function chargeSignDroppedData(element: XmlElementView): string[] {
+  const dropped = Object.keys(element.attributes).filter(key => !chargeSignAttributes.has(key)).map(key => `attribute ${key}`);
+  for (const child of element.children) {
+    const view = elementView(child);
+    if (!view) {
+      if (String(child["#text"] ?? "").trim().length > 0) dropped.push("text content");
+      continue;
+    }
+    // A linked sign has exactly one represent child (chargeSignOf); it is the link.
+    if (view.name === "represent") {
+      for (const key of Object.keys(view.attributes)) if (key !== "attribute" && key !== "object") dropped.push(`represent attribute ${key}`);
+      if (view.children.some(grandchild => elementView(grandchild) || String(grandchild["#text"] ?? "").trim().length > 0)) {
+        dropped.push("represent content");
+      }
+      continue;
+    }
+    dropped.push(`<${view.name}> element`);
+  }
+  return [...new Set(dropped)];
+}
+
+/**
+ * A charge sign whose represent link names an atom carrying a charge of exactly that sign (+1 for a
+ * plus, -1 for a minus) is that atom's charge drawn: it becomes the charge tool's own attached mark at
+ * the sign's centre, sized from the sign's BoundingBox handle, and the atom's charge, which stays the
+ * chemistry, is credited to it (`markCharge`) without being counted twice. A larger charge is not
+ * what one sign shows, so it is not credited. Every other sign keeps its placeholder and says why.
+ */
+function importChargeSigns(signs: readonly PendingChargeSign[], objects: DocumentObject[], context: ImportPageContext): void {
+  const molecules = new Map<string, { molecule: MoleculeObject; atoms: Map<string, MoleculeAtom> }>();
+  for (const object of objects) if (object.type === "molecule" && !molecules.has(object.id)) {
+    const atoms = new Map<string, MoleculeAtom>();
+    for (const atom of object.atoms) if (!atoms.has(atom.id)) atoms.set(atom.id, atom);
+    molecules.set(object.id, { molecule: object, atoms });
+  }
+  const positions = new Map(objects.map((object, index) => [object, index]));
+  const signed = (value: number) => value > 0 ? `+${value}` : String(value);
+  for (const pending of signs) {
+    const { element, object, sign, circled, ref } = pending;
+    const anchor = ref === undefined ? undefined : context.atomAnchorsBySourceId.get(ref);
+    const entry = anchor?.objectId ? molecules.get(anchor.objectId) : undefined;
+    const molecule = entry?.molecule;
+    const atom = anchor?.atomId ? entry?.atoms.get(anchor.atomId) : undefined;
+    const charge = atom?.formalCharge ?? 0;
+    const points = element.attributes.BoundingBox?.trim().split(/\s+/).map(Number);
+    const [cx, cy, hx, hy] = points?.length === 4 && points.every(Number.isFinite) ? points.map(cdxmlToCssPx) : [];
+    // The handle's distance from the centre is the sign's size: the source draws a sign about 0.53 of
+    // that distance wide, and a plain charge mark draws its bar 0.54 of its size wide, so a mark that
+    // size draws about as wide as the source sign (a 7.5 pt handle draws a 4 pt sign).
+    // Rounded to a thousandth of a pixel, so the 4-decimal points a save writes read back as the same size.
+    const size = cx === undefined ? NaN : Math.round(Math.hypot(cx - hx, cy - hy) * 1000) / 1000;
+    const index = positions.get(object);
+    const placeable = size > 0 && Number.isFinite(size) && index !== undefined;
+    if (molecule && atom && charge === sign && (atom.markCharge ?? 0) === 0 && placeable) {
+      atom.markCharge = charge;
+      const color = colorForCdxmlIndex(element.attributes.color, context.colorTable);
+      // At the charge tool's own size the stroke is its default, which the tool leaves unstated.
+      const stroke = chargeSignStrokeWidthPx(size);
+      const mark: ElectronMarkObject = { id: object.id, type: "electron-mark", markKind: "charge", charge,
+        chargeStyle: circled ? "circled" : "plain",
+        x: cx - size / 2, y: cy - size / 2, width: size, height: size, rotation: 0,
+        style: { source: "chemdraft-native-charge", ...(stroke === 1.5 ? {} : { strokeWidth: stroke }), ...(color ? { color } : {}) },
+        anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id }, atomAssociation: "explicit",
+        compatibility: { sourceFormat: "cdxml", originalId: element.attributes.id, warnings: [], unknown: { cdxmlCoordinateSpace: "xy" } } };
+      objects[index] = mark;
+      const dropped = chargeSignDroppedData(element);
+      if (dropped.length) context.warnings.push({ code: "cdxml.charge_symbol_data_dropped", sourceObjectId: element.attributes.id,
+        message: `${context.sourceFormat} charge sign ${element.attributes.id ?? "(unknown)"} (${element.attributes.SymbolType}) was imported as atom ${ref}'s ` +
+          `charge mark, but its ${dropped.join(", ")} ${dropped.length === 1 ? "has" : "have"} no place on a charge mark; ` +
+          `${dropped.length === 1 ? "it was" : "they were"} not imported and will not be saved. No atom's charge was changed.` });
+      continue;
+    }
+    const symbolId = element.attributes.id ?? "(unknown)";
+    const reason = ref === undefined
+      ? "is not linked to any atom's charge"
+      : !atom
+        ? `is linked to atom ${ref}, which is not one atom of this page`
+        : Math.sign(charge) !== sign
+          ? `is ${sign > 0 ? "+" : "-"} but atom ${ref} has charge ${signed(charge)}`
+          : charge !== sign
+            ? `cannot show atom ${ref}'s whole charge ${signed(charge)}: only a charge of exactly +1 or -1 is imported as a sign's charge mark`
+            : placeable
+              ? `is a second sign for atom ${ref}, whose charge ${signed(charge)} another sign already shows`
+              : `cannot be placed as atom ${ref}'s charge ${signed(charge)} (no usable position or size)`;
+    // An unlinked sign said it was a placeholder on import (importGraphic); a linked one says it here.
+    if (ref !== undefined) context.warnings.push(graphicPlaceholderWarning(element, context.sourceFormat));
+    context.warnings.push({ code: "cdxml.charge_symbol_mismatch",
+      sourceObjectId: element.attributes.id,
+      message: `${context.sourceFormat} charge sign ${symbolId} (${element.attributes.SymbolType}, ${sign > 0 ? "+" : "-"}) ${reason}; ` +
+        "it is kept as a placeholder and no atom's charge was changed." });
+  }
 }
 
 /** Import a CDXML reaction/resonance arrow as an editable art-arrow graphic (the reverse of
@@ -6878,6 +7196,28 @@ function graphicStyleFromCdxmlCurve(element: XmlElementView, colorTable: CdxmlCo
     : parseNumber(element.attributes.LineWidth);
   if (width !== undefined && width > 0) style.strokeWidth = cdxmlToCssPx(width);
   return style;
+}
+
+/**
+ * The `MarginWidth` (points) in force on `element`: its own when it states a usable one, else `inherited`. CDXML
+ * style attributes apply to what an element contains, so the root's reaches every fragment unless a page, group or
+ * fragment between them states its own. An unusable value is reported and the enclosing margin kept.
+ */
+function inheritedCdxmlMarginWidthPt(
+  element: XmlElementView,
+  inherited: number | undefined,
+  sourceFormat: "CDXML" | "CDX",
+  warnings: CompatibilityConversionWarning[]
+): number | undefined {
+  const raw = element.attributes.MarginWidth;
+  if (raw === undefined) return inherited;
+  const value = cdxmlMarginWidthAttributePt(raw);
+  if (value !== undefined) return value;
+  const id = element.attributes.id;
+  warnings.push({ code: "cdxml.margin_width_invalid", ...(id !== undefined ? { sourceObjectId: id } : {}),
+    message: `${sourceFormat} <${element.name}${id !== undefined ? ` id="${id}"` : ""}> has MarginWidth="${raw}", which is not a bond margin ` +
+      `from 0 to 50 points; it was not imported, and ${inherited === undefined ? "ChemDraft's own margin" : `the enclosing ${inherited} pt margin`} applies.` });
+  return inherited;
 }
 
 function cdxmlCurveLineDefaults(attributes: Record<string, string>): Record<string, string> {

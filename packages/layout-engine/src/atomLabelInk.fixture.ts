@@ -1,4 +1,6 @@
-// Test-only reference ink, independent of production layout metrics and host fonts.
+// Test-only reference ink: Adobe's Core14 AFM boxes, read from no host font. Not independent of production: the
+// label glyph ink table (`labelGlyphInk.generated.ts`, by `scripts/generate-label-glyph-ink.mjs`) merges these same
+// Helvetica boxes with Liberation Sans's outlines, so a test checking that table against them checks the merge.
 // Adobe core-14 AFM entries: char:advance,llx,lly,urx,ury in 1/1000 em.
 import type { AtomLabelPlan } from "./index";
 
@@ -97,12 +99,20 @@ const AFM = Object.fromEntries(Object.entries(AFM_SOURCE).map(([font, lines]) =>
 
 export type AtomLabelReferenceFont = keyof typeof AFM_SOURCE;
 
+/** A character's AFM glyph box in `font`, in 1/1000 em from its pen position and baseline (y up); undefined where
+ * the transcription has none. */
+export function atomLabelReferenceGlyphBox(font: AtomLabelReferenceFont, character: string):
+  { llx: number; lly: number; urx: number; ury: number } | undefined {
+  const glyph = AFM[font].get(character);
+  return glyph && { llx: glyph.llx, lly: glyph.lly, urx: glyph.urx, ury: glyph.ury };
+}
+
 /** The union of the ink every run draws, in the label's own coordinates (y down), from the AFM boxes. */
 export function atomLabelReferenceInk(plan: AtomLabelPlan, font: AtomLabelReferenceFont, shear = 0): { left: number; right: number; top: number; bottom: number } {
   const glyphs = AFM[font];
   let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
   for (const run of plan.layout.runs) {
-    const size = atomLabelRunSize(plan, run.script);
+    const size = atomLabelRunSize(plan, run);
     const total = [...run.text].reduce((sum, ch) => sum + glyphs.get(ch)!.advance, 0) / 1000 * size;
     let pen = run.x - (run.textAnchor === "middle" ? total / 2 : run.textAnchor === "end" ? total : 0);
     const baseline = run.y + 0.35 * size;
@@ -122,7 +132,10 @@ export function atomLabelReferenceInk(plan: AtomLabelPlan, font: AtomLabelRefere
   return { left, right, top, bottom };
 }
 
-function atomLabelRunSize(plan: AtomLabelPlan, script: "normal" | "subscript" | "superscript"): number {
+/** A run's drawn size: a charge sign (a superscript holding "+" or "-") at 0.75 of the label, a mass number at
+ * 0.88, a subscript at 0.72. */
+function atomLabelRunSize(plan: AtomLabelPlan, run: { text: string; script: "normal" | "subscript" | "superscript" }): number {
   const base = plan.drawingStyle.atomLabelFontSizePx;
-  return script === "normal" ? base : base * (script === "superscript" ? 0.88 : 0.72);
+  if (run.script === "superscript" && /[+-]/.test(run.text)) return base * 0.75;
+  return run.script === "normal" ? base : base * (run.script === "superscript" ? 0.88 : 0.72);
 }

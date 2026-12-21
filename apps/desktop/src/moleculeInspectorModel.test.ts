@@ -1,9 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type GraphicObject, type MoleculeObject } from "@chemdraft/chem-core";
+import {
+  Acs1996StylePreset,
+  createEmptyDocument,
+  nativeDrawingStyleFromObjectStyle,
+  stylePresetToObjectStyle,
+  type ChemDraftDocument,
+  type GraphicObject,
+  type MoleculeObject
+} from "@chemdraft/chem-core";
 import { structureTemplateMolecule } from "@chemdraft/document-workflow-core";
 import { structureTemplateById } from "@chemdraft/template-library";
-import { applyMoleculeBaseStylePatch, applyMoleculeTargetBondLength } from "./documentWorkflow";
-import { moleculeStructureNumberRanges } from "./commands";
+import { planPageSvgRender } from "@chemdraft/layout-engine";
+import { elementFragments } from "@chemdraft/layout-engine/testing";
+import {
+  applyMoleculeAtomLabelStylePatch,
+  applyMoleculeBaseStylePatch,
+  applyMoleculeTargetBondLength,
+  moleculeBondMarginWidthStylePatch
+} from "./documentWorkflow";
+import {
+  customMoleculeAtomLabelBondClearanceCommandPrefix,
+  moleculeAtomLabelBondClearanceForCommand,
+  moleculeStructureBondMarginWidthCommandId,
+  moleculeStructureBondMarginWidthForCommand,
+  moleculeStructureNumberRanges
+} from "./commands";
 import { createMoleculeInspectorModel, representativeMoleculeBondLengthPx, resolveMoleculeInspectorTargets } from "./moleculeInspectorModel";
 import {
   moleculeInspectorTemplatePatchFromDrawingStyle,
@@ -209,6 +230,44 @@ describe("moleculeInspectorModel", () => {
     expect(model.atomLabels.values.color).toEqual({ value: "#1f5fbf", mixed: false });
     expect(model.atomLabels.values.placement).toEqual({ value: "above", mixed: false });
     expect(model.suggestedTab).toBe("atom-labels");
+  });
+
+  it("reports no label background unless one was set, as the drawing draws none", () => {
+    const labelled = (style: MoleculeObject["style"]) => singleBondMolecule("mol_bg", 100, {
+      atoms: [
+        { id: "atom_o", element: "O", x: 100, y: 100, formalCharge: 0 },
+        { id: "atom_n", element: "N", x: 172, y: 100, formalCharge: 0 }
+      ],
+      bonds: [{ id: "bond_001", fromAtomId: "atom_o", toAtomId: "atom_n", order: "single" }],
+      style
+    });
+    const atomModel = (molecule: MoleculeObject, atomId: string) => createMoleculeInspectorModel(documentWithObjects([molecule]), {
+      selectedObjectIds: [],
+      selectedPart: { objectId: molecule.id, kind: "atom", atomId }
+    }).atomLabels.values.backgroundColor;
+    const moleculeModel = (molecule: MoleculeObject) =>
+      createMoleculeInspectorModel(documentWithObjects([molecule]), { selectedObjectIds: [molecule.id] }).atomLabels.values.backgroundColor;
+
+    // Nothing stored, or the paper white every preset stores: no outline is drawn, so none is reported.
+    for (const style of [{}, { atomLabelBackgroundColor: "#ffffff" }, { atomLabelBackgroundColor: "white" }]) {
+      const molecule = labelled(style);
+      // The style still reads paper white: only what is drawn changed.
+      expect(["#ffffff", "white"]).toContain(nativeDrawingStyleFromObjectStyle(molecule.style).atomLabelBackgroundColor);
+      expect(atomModel(molecule, "atom_o")).toEqual({ value: "transparent", mixed: false });
+      expect(moleculeModel(molecule)).toEqual({ value: "transparent", mixed: false });
+    }
+    // A background set on the atom is kept, paper white included; its neighbour still has none.
+    const perAtom = labelled({ atomLabelBackgroundColors: { atom_o: "#ffffff", atom_n: "transparent" } });
+    expect(atomModel(perAtom, "atom_o")).toEqual({ value: "#ffffff", mixed: false });
+    expect(atomModel(perAtom, "atom_n")).toEqual({ value: "transparent", mixed: false });
+    expect(createMoleculeInspectorModel(documentWithObjects([labelled({ atomLabelBackgroundColors: { atom_o: "#ffeeaa" } })]), {
+      selectedObjectIds: [],
+      selectedPart: { objectId: "mol_bg", kind: "atom", atomId: "atom_n" }
+    }).atomLabels.values.backgroundColor).toEqual({ value: "transparent", mixed: false });
+    // A molecule-wide colour other than paper white is drawn, on every label and the molecule alike.
+    const tinted = labelled({ atomLabelBackgroundColor: "#ffeeaa" });
+    expect(atomModel(tinted, "atom_n")).toEqual({ value: "#ffeeaa", mixed: false });
+    expect(moleculeModel(tinted)).toEqual({ value: "#ffeeaa", mixed: false });
   });
 
   it("keeps selected rings separate from molecule targets and keeps Molecule Inspector on Structure", () => {
@@ -489,3 +548,82 @@ function benzeneMolecule(): MoleculeObject {
     rGroups: []
   };
 }
+
+describe("atom label bond clearance from the Inspector", () => {
+  // The Inspector's clearance command writes the molecule's `atomLabelBondClearancePx` (no atom labels
+  // targeted) or the atoms' own map entries; either must move the bond end away from the label's ink.
+  const acsMolecule = (): MoleculeObject => ({
+    ...singleBondMolecule("mol_clearance", 100),
+    style: stylePresetToObjectStyle(Acs1996StylePreset),
+    atoms: [
+      { id: "mol_clearance_c", element: "C", x: 100, y: 100, formalCharge: 0 },
+      { id: "mol_clearance_n", element: "N", x: 100 + Acs1996StylePreset.drawing.bondLengthPx, y: 100, formalCharge: 0, hydrogenCount: 0 }
+    ],
+    bonds: [{ id: "mol_clearance_bond", fromAtomId: "mol_clearance_c", toAtomId: "mol_clearance_n", order: "single" }]
+  });
+  const bondEndX = (document: ChemDraftDocument): number => {
+    const line = planPageSvgRender(document.pages[0]!).fragments.flatMap(elementFragments).find((fragment) =>
+      fragment.tag === "line" && fragment.attrs["data-bond-id"] === "mol_clearance_bond");
+    return Math.max(Number(line!.attrs.x1), Number(line!.attrs.x2));
+  };
+  const command = (value: number) => moleculeAtomLabelBondClearanceForCommand(`${customMoleculeAtomLabelBondClearanceCommandPrefix}${value}`)!;
+
+  // ACS margin is 1.6 pt (2.133 units) and the 0.2 em cap 2.667 units. The preset stores its margin as the
+  // clearance, so a clearance of 1 (under the margin) changes nothing and a raised one shows from the margin up.
+  const margin = Acs1996StylePreset.drawing.bondMarginWidthPx;
+  const capPx = 0.2 * Acs1996StylePreset.drawing.atomLabelFontSizePx;
+  const lowered = (document: ChemDraftDocument, moleculeId: string) =>
+    applyMoleculeBaseStylePatch(document, [moleculeId], { atomLabelBondClearancePx: command(1).value });
+
+  it("moves the bond end away from the label when the molecule-wide clearance is raised", () => {
+    const molecule = acsMolecule();
+    const document = documentWithObjects([molecule]);
+    const stored = bondEndX(document);
+    const low = lowered(document, molecule.id);
+    const before = bondEndX(low);
+    // The preset's stored clearance is its margin, so lowering it under the margin moves nothing.
+    expect(Acs1996StylePreset.drawing.atomLabelBondClearancePx).toBe(margin);
+    expect(before - stored).toBeCloseTo(0, 6);
+    const { value } = command(2.5);
+    const changed = applyMoleculeBaseStylePatch(low, [molecule.id], { atomLabelBondClearancePx: value });
+    expect(createMoleculeInspectorModel(changed, { selectedObjectIds: [molecule.id] }).atomLabels.values.bondClearancePx)
+      .toEqual({ value: 2.5, mixed: false });
+    // 2.5 is between the margin and the cap, so the end moves by the difference.
+    expect(before - bondEndX(changed)).toBeCloseTo(2.5 - margin, 6);
+    // Back to the preset's value, the drawing is the preset's one again.
+    const restored = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: margin });
+    expect(bondEndX(restored)).toBeCloseTo(stored, 9);
+    // The base style's 7 (what older ACS drawings store) is above the cap, so the bond keeps 0.2 em.
+    const base = applyMoleculeBaseStylePatch(changed, [molecule.id], { atomLabelBondClearancePx: 7 });
+    expect(stored - bondEndX(base)).toBeCloseTo(capPx - margin, 6);
+  });
+
+  it("Margin width sets the margin and the clearance together, so it moves the bond end of a molecule storing clearance 7", () => {
+    // An older or imported molecule on the base style: margin 6, clearance 7, 15 px labels, so its bonds end 0.2 em
+    // (3 px) from the label. The margin alone cannot bring them nearer: the clearance holds the gap at the cap.
+    const molecule = { ...acsMolecule(), style: { atomLabelBondClearancePx: 7 } };
+    const document = documentWithObjects([molecule]);
+    const stored = bondEndX(document);
+    const { value } = moleculeStructureBondMarginWidthForCommand(moleculeStructureBondMarginWidthCommandId(1))!;
+    expect(bondEndX(applyMoleculeBaseStylePatch(document, [molecule.id], { bondMarginWidthPx: value }))).toBeCloseTo(stored, 9);
+    const changed = applyMoleculeBaseStylePatch(document, [molecule.id], moleculeBondMarginWidthStylePatch(value));
+    const style = changed.pages[0]!.objects[0]!.style;
+    expect(style).toMatchObject({ bondMarginWidthPx: 1, atomLabelBondClearancePx: 1 });
+    // One update of the molecule, both fields in it.
+    expect(changed.pages[0]!.objects).toHaveLength(1);
+    const model = createMoleculeInspectorModel(changed, { selectedObjectIds: [molecule.id] });
+    expect(model.structure.values.bondMarginWidthPx).toEqual({ value: 1, mixed: false });
+    expect(model.atomLabels.values.bondClearancePx).toEqual({ value: 1, mixed: false });
+    // The end moves from 0.2 em of the 15 px label to the 1 px margin.
+    expect(bondEndX(changed) - stored).toBeCloseTo(0.2 * 15 - 1, 6);
+  });
+
+  it("moves the bond end when the clearance is set on the atom's own label", () => {
+    const molecule = acsMolecule();
+    const document = lowered(documentWithObjects([molecule]), molecule.id);
+    const before = bondEndX(document);
+    const changed = applyMoleculeAtomLabelStylePatch(document, [{ objectId: molecule.id, atomId: "mol_clearance_n" }],
+      { atomLabelBondClearancePx: command(2.5).value });
+    expect(before - bondEndX(changed)).toBeCloseTo(2.5 - margin, 6);
+  });
+});

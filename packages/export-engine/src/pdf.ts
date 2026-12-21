@@ -14,7 +14,6 @@ import type { BinaryExportResult, ExportWarning } from "./results";
 import { ensureSvgFontsLoaded, exportDocumentToSvg } from "./svg";
 import { jpegPicturePlacement, pdfEmbeddableJpegFrame, readJpegPicture, type JpegOrientation } from "./jpegPicture";
 import { preparePdfFonts } from "./pdfFonts";
-import { preparePdfHaloPaint } from "./pdfHaloPaint";
 import { ensureHandwritingFontLoaded, handwritingFontFaceCss } from "./handwritingFont";
 
 export { pdfEmbeddableJpegFrame } from "./jpegPicture";
@@ -146,9 +145,7 @@ export async function exportSvgToPdf(
     code: "export.pdf.patrick_hand_face_unavailable", severity: "warning",
     message: `Patrick Hand ${face === "bolditalic" ? "bold italic" : face} is unavailable; PDF uses the regular face.`
   }));
-  let releaseHaloPaint = () => {};
   try {
-    releaseHaloPaint = await preparePdfHaloPaint(svgElement, pdf, svg2pdf, widthPt, heightPt);
     const render = (element: Element) => svg2pdf(element, pdf, {
       x: 0, y: 0, width: widthPt, height: heightPt, loadExternalStyleSheets: false
     });
@@ -232,7 +229,6 @@ export async function exportSvgToPdf(
       await flush();
     }
   } finally {
-    releaseHaloPaint();
     releaseFonts();
   }
 

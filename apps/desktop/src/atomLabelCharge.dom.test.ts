@@ -8,7 +8,8 @@ import { createSmilesMolecule, isEditableNativeMoleculeGraph, pastedStructureDep
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
 import {
-  atomDisplayLabel, atomLabelLayout, distanceToSegment, inverseTransformPointForObject, planMoleculeAtomLabels, planPageSvgRender, transformPointForObject
+  atomDisplayLabel, atomLabelBondMarginPx, atomLabelInkBoxes, atomLabelLayout, distanceToSegment, inverseTransformPointForObject,
+  nativeMoleculeBondDrawingStyle, planMoleculeAtomLabels, planPageSvgRender, transformPointForObject
 } from "@chemdraft/layout-engine";
 import { atomLabelGlyphBoxes, elementFragments } from "@chemdraft/layout-engine/testing";
 import { MainWindow } from "./MainWindow";
@@ -876,8 +877,10 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     // NH3 on the bond side. A point there clear of the new sign and of every atom circle is the normal
     // bond or page hit, never a synthetic hit on the nitrogen.
     const plan = planMoleculeAtomLabels(molecule()).find(candidate => candidate.atom.id === nitrogen.id)!;
+    // Where it was drawn then: 0.88 em of the label at y -0.48 em. (#655 b round 12 has since drawn every sign at
+    // 0.75 em, its baseline 0.36 em above the label's; the old place is the one the canvas used to paint.)
     const old = atomLabelLayout("NH3+", plan.drawingStyle);
-    const oldRun = old.runs.find(run => run.script === "superscript")!;
+    const oldRun = { ...old.runs.find(run => run.script === "superscript")!, y: -0.48 * plan.drawingStyle.atomLabelFontSizePx };
     expect(oldRun.text).toBe("+");
     const [oldGlyph] = atomLabelGlyphBoxes([oldRun], plan.drawingStyle);
     const oldSize = plan.drawingStyle.atomLabelFontSizePx * 0.88;
@@ -896,7 +899,10 @@ describe.each(["macos", "windows"] as const)("a terminal NH3+ plus belongs to it
     await click(wrapper(), oldProbe);
     expect(snapshot().selectedNativeMoleculePart).not.toEqual({ objectId: molecule().id, kind: "atom", atomId: nitrogen.id });
 
-    // Atom-first, then bond, as before: the nitrogen's own circle, the carbon, and the bond's middle.
+    // Atom-first, then bond, as before: the nitrogen's own circle, the carbon, and the bond's middle. (The old
+    // place's probe may have picked the bond, 2 px under it on a bond heading right since the new sign no longer
+    // covers that part of the old place, #655 b round 12; start from nothing selected.)
+    await clearSelection();
     await click(wrapper(), nitrogen);
     expect(snapshot().selectedNativeMoleculePart).toEqual({ objectId: molecule().id, kind: "atom", atomId: nitrogen.id });
     await click(wrapper(), carbon);
@@ -1098,9 +1104,12 @@ describe("a terminal NH3+ plus drawn clear of its bond", () => {
     const drawn = ink(cued);
     expect(flat.map(piece => piece.tag)).toEqual(["polygon", "line"]);
     expect(drawn.map(piece => piece.tag)).toEqual(["polygon", "line"]);
-    // The band starts no later than the body's end and keeps the length it has without the depth cue; so
-    // does the pi line.
-    expect(drawn[0]!.start).toBeLessThanOrEqual(bodyEnd + 1e-3);
+    // The band starts no later than one margin past the body's ink (bonds end a margin past a label's
+    // drawn ink, not at its padded box) and keeps the length it has without the depth cue; so does the pi
+    // line.
+    const bodyInkEnd = plan.anchor.x + Math.max(...atomLabelInkBoxes(plan).slice(0, -1).map(box => box.x + box.width));
+    const margin = atomLabelBondMarginPx(nativeMoleculeBondDrawingStyle(cued, cued.bonds[0]!.id), plan.drawingStyle);
+    expect(drawn[0]!.start).toBeLessThanOrEqual(bodyInkEnd + margin + 1e-3);
     drawn.forEach((piece, index) => {
       expect(piece.start).toBeCloseTo(flat[index]!.start, 3);
       expect(piece.end).toBeCloseTo(flat[index]!.end, 3);

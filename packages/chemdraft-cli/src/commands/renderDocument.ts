@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname } from "node:path";
 import { exportDocumentToCdxml } from "@chemdraft/cdx-compat";
 import { isEngineDocument, NativeDocumentBaselineAppVersion, parseDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
-import { assertMolfileHasKnownBondOrders, committedElectronMarkAssignments, nativeMoleculeExportWarnings,
+import { assertMolfileHasKnownBondOrders, committedElectronMarkAssignments, exportPageGrownToContent, nativeMoleculeExportWarnings,
   stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { ensureSvgFontsLoaded, exportDocumentToSvg, type ExportWarning } from "@chemdraft/export-engine";
 import { DocumentStyleScale } from "@chemdraft/layout-engine";
@@ -35,7 +35,8 @@ ${figureStyleHelp}
   --width <px>                       PNG width, 16–4000 (default 600)
   --background white|transparent     SVG/PNG background (default white)
   --padding <px>                     SVG/PNG crop padding (default 24)
-SVG/PNG/PDF render the first page. PDF retains native page size. ChemDraft retains every page.
+SVG/PNG/PDF render the first page. SVG/PNG crop to content; PDF draws the page, grown where content
+reaches past it as the app's Page export grows it. ChemDraft retains every page.
 Input limit: 5 MB, 100 pages, 2000 objects/page, 500 heavy atoms/molecule, 2000 atoms/molecule, 4000 bonds/molecule.
 Result: canonical SMILES and stereo counts per molecule, minAppVersion, documentWarnings and every export warning.
 Unparseable invalid drawings still write; chemistryStatus is unverified and SMILES/stereo counts are null.
@@ -109,7 +110,7 @@ export async function runRenderDocumentCommand(
     }
     validateFigureDpi(figure, format === "png" || format === "both");
     if (figure.style === "document" && (format === "pdf" || format === "chemdraft")) {
-      throw new CliUsageError("--style document requires --format svg, png or both; PDF and ChemDraft exports retain native page size.");
+      throw new CliUsageError("--style document requires --format svg, png or both; PDF draws the document's page and ChemDraft saves keep it.");
     }
     if (requested && format !== "both" && ["svg", "png", "pdf", "chemdraft"].includes(extension) && extension !== format) {
       throw new CliUsageError(`--format ${format} conflicts with the --out extension .${extension}.`);
@@ -156,16 +157,19 @@ export async function runRenderDocumentCommand(
           objectId: warning.sourceObjectId, severity: "warning" as const })));
         await save(extension === format ? out : `${out}.${format}`, saved.contents);
       } else if (format === "pdf") {
+        // The page grown where its content has outgrown it, as the desktop's Page export draws it: never cropped.
+        const paged = exportPageGrownToContent(document);
         const { exportDocumentToPdf } = await import("@chemdraft/export-engine/pdf");
-        const pdf = await withPdfDom((domParser) => exportDocumentToPdf(document, { domParser, rasterizeSvgPicture: rasterizeSvgPictureWithResvg }));
-        warnings.push(...pdf.warnings, ...await headlessSvgPictureWarnings(document, "pdf", pdf.warnings));
+        const pdf = await withPdfDom((domParser) => exportDocumentToPdf(paged, { domParser, rasterizeSvgPicture: rasterizeSvgPictureWithResvg }));
+        warnings.push(...pdf.warnings, ...await headlessSvgPictureWarnings(paged, "pdf", pdf.warnings));
         await save(extension === format ? out : `${out}.${format}`, pdf.bytes);
       } else {
-        await ensureSvgFontsLoaded(document);
-        const exported = exportDocumentToSvg(document, { background: background === "white" ? "#ffffff" : "transparent" });
+        const paged = exportPageGrownToContent(document);
+        await ensureSvgFontsLoaded(paged);
+        const exported = exportDocumentToSvg(paged, { background: background === "white" ? "#ffffff" : "transparent" });
         warnings.push(...exported.warnings);
-        const cropped = document.pages[0]!.objects.length === 0 && figure.style !== "document" ? undefined
-          : cropDocumentSvgToContent(exported.contents, document, padding, background, true, figure.style);
+        const cropped = paged.pages[0]!.objects.length === 0 && figure.style !== "document" ? undefined
+          : cropDocumentSvgToContent(exported.contents, paged, padding, background, true, figure.style);
         const svg = cropped?.svg ?? exported.contents;
         physicalSize = cropped?.viewBox;
         const base = ["svg", "png"].includes(extension) ? out.slice(0, -extname(out).length) : out;
@@ -176,7 +180,7 @@ export async function runRenderDocumentCommand(
           const pixelsPerUnit = figure.style === "document" ? DocumentStyleScale.pointsPerUnit * (figure.dpi ?? DocumentStyleScale.defaultDpi) / 72
             : viewBoxWidth > 0 ? width / viewBoxWidth : 1;
           const flattened = await flattenSvgPictures(svg, pixelsPerUnit, warnings);
-          warnings.push(...await headlessSvgPictureWarnings(document, "png", warnings));
+          warnings.push(...await headlessSvgPictureWarnings(paged, "png", warnings));
           await save(format === "both" ? `${base}.png` : extension === format ? out : `${out}.png`, svgToPng(flattened, width, figure.style, figure.dpi));
         }
       }

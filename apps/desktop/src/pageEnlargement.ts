@@ -1,11 +1,11 @@
 import { applyPatch, createCustomPageLayout, cssPxToPageSize, pageMarginFromLayout, pageLayoutSourceUnit, type ChemDraftDocument } from "@chemdraft/chem-core";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import type { RequestPageSpaceProvider } from "@chemdraft/plugin-host";
-import { moleculeVisualBoundsForArrangement, objectFrameBoundsForPageFit, tableVisualBoundsForArrangement,
-  textVisualBoundsForPageFit, unionLayoutBounds, type LayoutBounds } from "@chemdraft/layout-engine";
+import { unionLayoutBounds, type LayoutBounds } from "@chemdraft/layout-engine";
+import { expectedPageTranslation, pageFitObjectVisualBounds as visualBounds } from "@chemdraft/document-workflow-core";
 import { nativePrompt } from "./nativePrompt";
 import { PAGE_ENLARGEMENT_MESSAGE } from "./dialogs/dialogProtocol";
-import { documentObjectVisualBounds, expectedPageTranslation, translateDocumentPage } from "./documentWorkflow";
+import { translateDocumentPage } from "./documentWorkflow";
 
 export type PageEnlargementDecision = "enlarge" | "keep" | "unanswered";
 
@@ -46,13 +46,6 @@ export interface PageFitPlan {
   keep: ChemDraftDocument;
   growth: { pageId: string; width: number; height: number; shiftX?: number; shiftY?: number; objectIds?: string[] }[];
 }
-
-const visualBounds = (object: ChemDraftDocument["pages"][number]["objects"][number],
-  objects: ChemDraftDocument["pages"][number]["objects"]) =>
-  object.type === "table" ? tableVisualBoundsForArrangement(object)
-    : object.type === "text" ? textVisualBoundsForPageFit(object)
-    : object.type === "graphic" || object.type === "mechanism-arrow" ? documentObjectVisualBounds(object, objects)
-      : object.type === "molecule" ? moleculeVisualBoundsForArrangement(object) : objectFrameBoundsForPageFit(object);
 
 /** Inspect only added or geometrically changed objects. Existing off-page content and explicit
  * Page Setup changes must not turn a selection, deletion or colour edit into a question.

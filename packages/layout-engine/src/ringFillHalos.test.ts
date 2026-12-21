@@ -3,13 +3,22 @@ import { createEmptyDocument } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 import { nativeMoleculeRings, planMoleculeAtomLabels, planPageSvgRender } from "./index";
 import { elementFragments } from "./testing";
+import type { PageSvgElementFragment } from "./index";
 import { ringHaloDocument, ringHaloStyles } from "./ringFillHalos.fixture";
 import { sketchRegressionMolecule } from "./sketchRegression.fixture";
 
-describe("ring fills and glyph halos", () => {
+// Bonds end a margin short of each label's ink, so a label draws no knockout by default: on a ring fill
+// its glyphs sit straight on the fill. Only a background the user set is drawn, as a plain halo of that
+// colour (no composited fill under it).
+describe("ring fills and label backgrounds", () => {
+  const haloStrokes = (group: PageSvgElementFragment) =>
+    group.children.flatMap(elementFragments).filter((f) => f.attrs.class === "native-atom-label-halo");
+  const compositedHalos = (group: PageSvgElementFragment) =>
+    group.children.flatMap(elementFragments).filter((f) => f.attrs["data-label-halo-ring"] || f.attrs["data-label-halo-paint"]);
+
   for (const name of ["pyridinium", "blue-box", "oxathiazinane"] as const) {
     for (const style of ["light", "solid", "vivid"] as const) {
-      it(`${name} ${style}: plain polygons and clipped fill-matched halos without chemistry changes`, () => {
+      it(`${name} ${style}: plain polygons and labels drawn straight on the fill without chemistry changes`, () => {
         const { document, object } = ringHaloDocument(name, style);
         const before = JSON.stringify(object);
         const fragments = planPageSvgRender(document.pages[0]!).fragments.flatMap(elementFragments);
@@ -21,30 +30,16 @@ describe("ring fills and glyph halos", () => {
           expect(fill.attrs["fill-rule"]).toBeUndefined();
           expect(String(fill.attrs.d).match(/M/g)).toHaveLength(1);
         }
-        for (const label of planMoleculeAtomLabels(object)) {
+        expect(fragments.some((f) => f.tag === "pattern")).toBe(false);
+        const labels = planMoleculeAtomLabels(object);
+        expect(labels.length).toBeGreaterThan(0);
+        for (const label of labels) {
+          expect(label.backgroundVisible).toBe(false);
           const group = fragments.find((f) => f.key === `label-${object.id}-${label.atom.id}`)!;
-          const halos = group.children.flatMap(elementFragments).filter((f) => f.attrs["data-label-halo-ring"]);
-          expect(halos.length).toBeGreaterThan(0);
-          for (const ring of rings.filter((r) => r.atomIds.includes(label.atom.id))) {
-            expect(halos.some((halo) => halo.attrs["data-label-halo-ring"] === ring.ringKey)).toBe(true);
-          }
-          const strokes = group.children.flatMap(elementFragments).filter((f) => f.attrs.class === "native-atom-label-halo");
-          expect(strokes).toHaveLength(label.layout.runs.length);
-          expect(strokes.every((stroke) => String(stroke.attrs.stroke).startsWith("url(#label-halo-"))).toBe(true);
-          // The paint server composites paper and clipped fills before glyph antialiasing.
-          expect(group.children.flatMap(elementFragments).some((f) => f.tag === "rect" && f.attrs.fill === "#ffffff")).toBe(true);
-          for (const halo of halos) {
-            const fill = fills.find((f) => f.attrs["data-ring-key"] === halo.attrs["data-label-halo-ring"])!;
-            expect(halo.children.flatMap(elementFragments)[0]!.attrs["fill-opacity"] ?? 1).toBe(ringHaloStyles[style].opacity);
-            const clipId = String(halo.attrs["clip-path"]).slice(5, -1);
-            const clip = fragments.find((f) => f.attrs.id === clipId)!;
-            expect(clip.children.flatMap(elementFragments).find((f) => f.tag === "path")!.attrs.d).toBe(fill.attrs.d);
-            for (const run of halo.children.flatMap(elementFragments)) {
-              expect(run.attrs.fill).toBe(fill.attrs.fill);
-              expect(run.attrs.filter).toBeUndefined();
-              expect(run.attrs.stroke).toBe("none");
-            }
-          }
+          expect(haloStrokes(group)).toHaveLength(0);
+          expect(compositedHalos(group)).toHaveLength(0);
+          expect(group.children.flatMap(elementFragments).filter((f) => f.attrs.class === "native-atom-label-run"))
+            .toHaveLength(label.layout.runs.length);
         }
         expect(JSON.stringify(object)).toBe(before);
       });
@@ -61,7 +56,7 @@ describe("ring fills and glyph halos", () => {
       .every((f) => f.attrs.stroke === "#fff0c2")).toBe(true);
     expect(sulfur.children.flatMap(elementFragments).some((f) => f.attrs["data-label-halo-ring"])).toBe(false);
   });
-  it("keeps an explicitly white ring-atom halo while default halos match the fill", () => {
+  it("keeps an explicitly white ring-atom halo while the other labels draw none", () => {
     const { document, object } = ringHaloDocument("oxathiazinane", "solid"); // C1OCSCN1
     object.style.atomLabelBackgroundColors = { a1: "#ffffff" };
     const fragments = planPageSvgRender(document.pages[0]!).fragments.flatMap(elementFragments);
@@ -69,15 +64,13 @@ describe("ring fills and glyph halos", () => {
     expect(labels.map((label) => label.atom.element)).toEqual(["O", "S", "N"]);
     for (const label of labels) {
       const group = fragments.find((f) => f.key === `label-${object.id}-${label.atom.id}`)!;
-      const children = group.children.flatMap(elementFragments);
-      const strokes = children.filter((f) => f.attrs.class === "native-atom-label-halo");
-      expect(strokes).toHaveLength(label.layout.runs.length);
+      const strokes = haloStrokes(group);
+      expect(compositedHalos(group)).toHaveLength(0);
       if (label.atom.id === "a1") {
+        expect(strokes).toHaveLength(label.layout.runs.length);
         expect(strokes.every((f) => f.attrs.stroke === "#ffffff")).toBe(true);
-        expect(children.some((f) => f.attrs["data-label-halo-ring"])).toBe(false);
       } else {
-        expect(strokes.every((f) => String(f.attrs.stroke).startsWith("url(#label-halo-"))).toBe(true);
-        expect(children.some((f) => f.attrs["data-label-halo-ring"])).toBe(true);
+        expect(strokes).toHaveLength(0);
       }
     }
   });
@@ -99,21 +92,21 @@ describe("ring fills and glyph halos", () => {
     expect(labels.map((label) => label.atom.element)).toEqual(["O", "S", "N"]);
     for (const label of labels) {
       const group = fragments.find((f) => f.key === `label-${object.id}-${label.atom.id}`)!;
-      const children = group.children.flatMap(elementFragments);
-      const strokes = children.filter((f) => f.attrs.class === "native-atom-label-halo");
-      expect(strokes).toHaveLength(label.layout.runs.length);
+      const strokes = haloStrokes(group);
+      expect(compositedHalos(group)).toHaveLength(0);
       if (!isDefault) {
+        // A colour the user chose: a plain halo of it, as before.
         expect(label.backgroundColor).toBe(background);
+        expect(strokes).toHaveLength(label.layout.runs.length);
         expect(strokes.every((f) => f.attrs.stroke === background)).toBe(true);
-        expect(children.some((f) => f.attrs["data-label-halo-ring"])).toBe(false);
-        expect(children.some((f) => f.attrs["data-label-halo-paint"])).toBe(false);
       } else {
-        expect(strokes.every((f) => String(f.attrs.stroke).startsWith("url(#label-halo-"))).toBe(true);
-        expect(children.some((f) => f.attrs["data-label-halo-ring"])).toBe(true);
+        // Paper white is what every preset stores: no halo.
+        expect(label.backgroundVisible).toBe(false);
+        expect(strokes).toHaveLength(0);
       }
     }
   });
-  it.each(["linear-gradient", "radial-gradient"] as const)("keeps %s paint coordinates and ring effects off halos", (kind) => {
+  it.each(["linear-gradient", "radial-gradient"] as const)("keeps %s paint coordinates on the ring and draws no label halo over it", (kind) => {
     const { document, object } = ringHaloDocument("pyridinium", "solid");
     const ring = nativeMoleculeRings(object)[0]!;
     object.style.ringStyles = { [ring.ringKey]: {
@@ -123,28 +116,30 @@ describe("ring fills and glyph halos", () => {
     } };
     const fragments = planPageSvgRender(document.pages[0]!).fragments.flatMap(elementFragments);
     const gradients = fragments.filter((f) => f.tag === (kind === "linear-gradient" ? "linearGradient" : "radialGradient"));
-    expect(gradients).toHaveLength(1); // The pattern reuses the original page-space gradient.
+    expect(gradients).toHaveLength(1);
     expect(gradients[0]!.attrs.gradientUnits).toBe("userSpaceOnUse");
-    const pattern = fragments.find((f) => f.tag === "pattern")!;
-    expect(pattern.children.flatMap(elementFragments).find((f) => f.attrs.transform)!.attrs.transform).toContain("translate(");
-    const paint = pattern.children.flatMap(elementFragments).find((f) => f.tag === "path")!;
-    expect(paint.attrs.fill).toBe(`url(#${gradients[0]!.attrs.id})`);
+    expect(fragments.some((f) => f.tag === "pattern")).toBe(false);
     const fills = fragments.filter((f) => f.attrs["data-molecule-fill-ring"] === "true");
     expect(fills[0]!.attrs.d).toBe(ring.pathD);
-    for (const group of fragments.filter((f) => f.attrs["data-label-halo-ring"])) {
-      expect(group.attrs.filter).toBeUndefined();
-      expect(group.children.flatMap(elementFragments).every((f) => f.attrs.filter === undefined)).toBe(true);
-    }
+    expect(fills[0]!.attrs.fill).toBe(`url(#${gradients[0]!.attrs.id})`);
+    expect(fragments.filter((f) => f.attrs["data-label-halo-ring"] || f.attrs.class === "native-atom-label-halo")).toHaveLength(0);
   });
   it("leaves a carbon-only toluene ring byte-identical to the previous renderer", () => {
     const { document } = ringHaloDocument("toluene", "solid");
     expect(createHash("sha256").update(JSON.stringify(planPageSvgRender(document.pages[0]!))).digest("hex"))
-      .toBe("9639b8f78f402df25723215602f3343e9d6a333067c19d1e8287adcda25f9d7e");
+      .toBe("5b269f59fae88ff73ff00173b696d2f7d1fa98489ade008b49ab4f255d073124");
   });
+  // The digest changed once, in #655 b: the molecule's N and O labels (Arial) now end their bonds a margin from
+  // each glyph's own ink rather than its advance box. Both digests changed again in #655 b r17, and only in the
+  // ring corners and chain bends: each unlabelled carbon's join is a miter (or bevel) polygon where it was a disc
+  // standing past the lines' outer edges; every other element is unchanged. Both changed again in #655 b r18: each
+  // join is a path (a ring corner's or chain bend's one pentagon out to the miter; a branch point's polygon through
+  // the lines' corners; else convex pieces), inside the joined outline at any widths, and the unfilled molecule's
+  // dashed bond is fitted to whole dashes; every other element is unchanged.
   it("leaves the unfilled renderer byte-identical", () => {
     const plan = planPageSvgRender({ ...createEmptyDocument({ now: "2026-01-01T00:00:00.000Z" }).pages[0]!,
       objects: [sketchRegressionMolecule(false)] });
     expect(createHash("sha256").update(JSON.stringify(plan)).digest("hex"))
-      .toBe("dee8f9e869c7490ada2efce7ae5ae3fec5d374da30ac8662b5c0d67a9ee8311a");
+      .toBe("71d80feda2d8e697126486741609e06c0d783ea1a07c6f86458fe1f4f3b12329");
   });
 });

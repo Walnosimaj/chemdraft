@@ -107,7 +107,7 @@ describe("renderer label collision regressions", () => {
     // fallback can be unrelated to Helvetica (including a monospace face on Linux),
     // so its ink measures visible distances, not the model's Helvetica enclosure.
     const glyphs = plans.map(plan => {
-      const runs = plan.layout.runs.map(run => `<text x="${run.x}" y="${run.y}" dy="0.35em" text-anchor="${run.textAnchor}" font-size="${atomLabelRunFontSize(run.script, plan.drawingStyle) ?? plan.fontSizePx}">${run.text}</text>`).join("");
+      const runs = plan.layout.runs.map(run => `<text x="${run.x}" y="${run.y}" dy="0.35em" text-anchor="${run.textAnchor}" font-size="${atomLabelRunFontSize(run, plan.drawingStyle) ?? plan.fontSizePx}">${run.text}</text>`).join("");
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800"><g transform="translate(${plan.anchor.x} ${plan.anchor.y})" font-family="${plan.fontFamily}" font-weight="${plan.fontWeight}" font-style="${plan.fontStyle}">${runs}</g></svg>`;
       const glyph = new Resvg(svg).getBBox()!;
       expect(glyph).not.toBeNull();

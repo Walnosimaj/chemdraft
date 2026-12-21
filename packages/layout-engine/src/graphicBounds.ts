@@ -8,6 +8,15 @@ interface Bounds {
   height: number;
 }
 
+/** A graphic's drawn bounds on the page: its art plan's frame (`planNativeArtVisual` of art-engine, in local
+ *  coordinates) after the plane projection and in-plane rotation (`rotatedGraphicLocalBounds`), at its position.
+ *  The bounds a page fit and a page export measure a graphic by. */
+export function graphicObjectVisualBounds(object: GraphicObject): Bounds {
+  const plan = planNativeArtVisual(object, { coordinateSpace: "local" });
+  const localBounds = rotatedGraphicLocalBounds(object, plan.frameBounds, object.rotation);
+  return { x: object.x + localBounds.x, y: object.y + localBounds.y, width: localBounds.width, height: localBounds.height };
+}
+
 /** Local visual bounds after the graphic's plane projection and in-plane rotation. */
 export function rotatedGraphicLocalBounds(
   object: GraphicObject,

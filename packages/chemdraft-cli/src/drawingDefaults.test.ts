@@ -50,6 +50,8 @@ const legacyDocumentDimensions = {
   multipleBondGapPx: 3.96,
   doubleBondInsetPx: 4.5,
   bondMarginWidthPx: 2.4444444444444446,
+  // Document style stores its own label margin as the molecule-wide label clearance (`styles.ts`).
+  atomLabelBondClearancePx: 2.4444444444444446,
   bondHashSpacingPx: 3.8194444444444446,
   atomLabelFontFamily: "Arial, Helvetica, sans-serif",
   atomLabelFontSizePx: 15.277777777777779

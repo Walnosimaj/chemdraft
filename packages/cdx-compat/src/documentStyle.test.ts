@@ -103,6 +103,8 @@ describe("nativeDrawingStyleFromCdxmlStyle", () => {
       bondBoldWidthPx: 2.6667,
       bondHashSpacingPx: 3.7733,
       bondMarginWidthPx: 1.3333,
+      // The margin is the label's bond clearance too, or the base style's would hide it (#655).
+      atomLabelBondClearancePx: 1.3333,
       chainAngleDegrees: 120,
       bondSpacingMode: "percent",
       bondSpacingPercent: 14,

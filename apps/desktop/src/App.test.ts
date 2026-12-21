@@ -5358,9 +5358,10 @@ describe("ChemDraft desktop shell", () => {
     );
 
     expect(markup).toContain('data-structure="CO"');
-    // Heteroatom labels carry a glyph-hugging paper knockout: a stroked halo text copy painted
-    // under the fill copy (paint-order is ignored by Illustrator-class SVG consumers).
-    expect(markup).toContain('class="native-atom-label-halo"');
+    // Bonds end a margin short of a label's ink, so a heteroatom label draws no paper knockout of its
+    // own: no stroked halo copy under the fill copy unless the user set a label background.
+    expect(markup).not.toContain('class="native-atom-label-halo"');
+    expect(markup).toContain('class="native-atom-label-run"');
     expect(markup).toContain('font-family="Arial, Helvetica, sans-serif"');
     expect(markup).toContain('data-atom-label="OH"');
     expect(markup).toContain('data-atom-label-run="normal"');
@@ -5429,7 +5430,8 @@ describe("ChemDraft desktop shell", () => {
     expect(nLabelMarkup).toContain('data-atom-label-run="normal"');
     expect(nLabelMarkup).toContain('text-anchor="middle">N</text>');
     expect(nLabelMarkup).toContain('data-atom-label-run="charge"');
-    expect(nLabelMarkup).toContain('font-size="13.2"');
+    // A charge sign on an atom label is 0.75 em of the label size (15 x 0.75); isotopes stay at 0.88.
+    expect(nLabelMarkup).toContain('font-size="11.25"');
     expect(nLabelMarkup).toContain(">+</text>");
     expect(markup).not.toContain("native-atom-invalid-marker");
     expect(markup).not.toContain("native-atom-invalid-ring");

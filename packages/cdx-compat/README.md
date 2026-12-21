@@ -162,6 +162,79 @@ label and original source expansion instead of silently flattening it. Original 
 cannot be collapsed safely exports its live graph with `cdxml.superatom_not_collapsed`.
 Synthetic coverage includes biphenyl/Ph, Boc-NH, OTBS, OMe and three independent Me groups.
 
+### Node label positions (`LabelJustification`) and bond margins (`MarginWidth`)
+
+A node label's `<t>` without a `BoundingBox` is placed from its text position `p`, the baseline point of its
+first line at the text's own `Justification`. Its `LabelJustification` says which part stands over the atom:
+the first element symbol for `Left` (the O of `OH`, all of `Ag`), the last for `Right` (the O of `HO`), the
+whole text for `Center` (`cdxmlNodeLabelAnchorOffsetPt`). Element symbols are read by layout-engine's label
+grammar (`nativeLabelWords`): upright capitalised words that spell one element, so `MeO` set `Left` still
+stands its O over the atom; a label spelling none (`Me`, `Ph`) takes its first or last capitalised word, and
+one with none its whole text. Advances and cap height are layout-engine's text metrics (`measureTextRun`,
+`nativeTextMetrics`), the ones ChemDraft draws labels with. A label of several lines is read by its first line
+alone. The label opens at that symbol's centre (the atom's `labelOffset`); atom coordinates and chemistry are
+never changed by it, and a label with no justification read this way keeps `p` itself as its centre. An
+unmoved label writes its source position back unchanged.
+
+`MarginWidth` (points) is the gap between a bond's end and a label. Import takes the one in force for each
+fragment, its own over its enclosing group's, page's and root's, and sets it on the molecule as both its bond
+margin and its label clearance (`bondMarginWidthPx`, `atomLabelBondClearancePx`), from CDXML and binary CDX
+alike. A value that is not a number from 0 to 50 is not imported: `cdxml.margin_width_invalid` names the
+element and its value, and the enclosing margin (or ChemDraft's own, where none is) applies. CDXML export
+writes a molecule's bond margin back as its fragment's `MarginWidth`, so opening and saving a file keeps it; a
+molecule whose style states no margin writes none, and one whose margin is the root's (the document style's, below)
+inherits it rather than repeating it on its fragment.
+
+### Document drawing settings on the root (`BondLength`, `LineWidth`, `LabelSize`, …)
+
+A file's root drawing settings are the opened document's drawing style (`readCdxmlOpenedDocumentStyle`), from CDXML
+and binary CDX alike: `BondLength`, `LineWidth`, `BoldWidth`, `HashSpacing`, `MarginWidth`, `BondSpacing`,
+`ChainAngle`, `LabelFont`, `LabelSize` and `LabelFace` style the structures, and `CaptionFont`, `CaptionSize` and
+`CaptionFace` the document's text default. They apply as choosing a preset applies them: every structure takes the
+style (`stylePresetToObjectStyle`), and the document's drawing and text defaults are set as `setDrawingDefaults`
+stores them. Opening never moves an atom, and never changes chemistry; captions keep the fonts their runs state.
+
+- When every setting the file states matches a core preset (ACS 1996, RSC journal, Document style, ChemDraft
+  Synthetic; `cdxmlPresetMatchTolerance`: lengths within the larger of 0.01 pt and 0.5 % of the preset's value,
+  bond spacing within 0.5 percent points, chain angle within 0.5°, a label font among the preset's font-stack names,
+  the label face's bold and italic bits the preset's), the document gets that preset exactly. A file drawn with ACS
+  1996 settings (14.4 pt bonds, 0.6 pt lines, 10 pt Arial labels) opens in ACS 1996.
+- Otherwise its stated settings apply over the preset with its bond length (its base; Document style when none has
+  it), under the preset id `imported.cdxml` (over Document style) or `imported.cdxml.<base preset id>`
+  (`cdxmlImportedStylePresetId`); a stated setting equal to that preset's keeps the preset's exact value.
+- A page, group or fragment `MarginWidth` that differs from the root's stays that molecule's (see above).
+- A file that states no usable `BondLength` opens as it did before: the scale every other setting is drawn at is
+  missing, and `cdxml.document_style_without_bond_length` names the settings it stated. An unusable value is named
+  by `cdxml.document_style_value_invalid` and left out; the others still apply.
+
+Before #655 b round 21 these settings were read only by the CLI's `--style-reference`, and an opened file's
+structures took the base style (15 px labels, 2 px lines) at the file's own bond length, so an ACS 1996 drawing's
+bonds beside labels had no room.
+
+CDXML and CDX export write the document's own drawing style back on the root (`cdxmlDocumentStyleFromNativeDrawing`,
+from `document.styles.drawing`, which opening a file or choosing a preset for the whole document stores):
+`BondLength`, `LineWidth`, `BoldWidth`, `HashSpacing`, `MarginWidth`, `BondSpacing`, `ChainAngle`, `LabelFont` (the
+font stack's first, plain family), `LabelSize` and `LabelFace` (the formula face, 96, with the style's bold and
+italic bits). So a file exported without the embedded native document reopens in the same style: an ACS 1996
+drawing in ACS 1996, a file's own style as that style. A setting outside the range the reader accepts is left out.
+A document with no drawing style writes none, as before; a `documentStyle` passed to the export is written instead
+of the document's. A curve stating no width of its own writes its width where the root's `LineWidth` or `BoldWidth`
+would otherwise give it another on reopening. Layout-engine draws a file's own style by the rules of its base preset
+(#655 b round 23; `cdxmlImportedStyleBasePresetId`): wedges at its `BoldWidth`; double-bond inner lines at Document
+style's fixed inset over Document style, by the publisher presets' geometric rule over ACS 1996 or RSC journal; and
+bold bonds resized exactly as the base preset resizes them (a `BoldWidth` that is the base's follows the line width
+and bond length, another is kept).
+
+The root states one drawing style for the whole file, and a fragment carries only its margin, so a structure in
+another style than the document's opens in the document style when the file is read without the embedded ChemDraft
+document. When the root states the document's own style, export names each such structure in `cdxml.molecule_style_not_document_style` (one warning, up to 20 ids
+and a count of the rest) instead of restyling it silently; its chemistry and positions do not change. Only the
+settings the root states are compared (`sameCdxmlDrawingStyle`, #655 b round 24): bond length, line, bold and hash
+widths, margin, bond spacing, chain angle, and label font, size and face. A structure that differs only in colours
+(its own or some bonds'), display indicators or effects (a Sketch document) is not named. Per-fragment
+styles are neither written nor read. A caller's explicit `documentStyle` (the CLI's `--style-reference`) is not
+checked: the caller styles its structures to match.
+
 ### Stated hydrogen counts (`NumHydrogens`)
 
 `NumHydrogens` is kept as the atom field `hydrogenCount` where it carries information:

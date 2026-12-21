@@ -69,10 +69,11 @@ picture, and `chemdraft-cli` refuses such a picture before resvg sees it. The DO
 XMLSerializer are injected; CSS is read by one forward-only tokenizer with token and size budgets;
 embedded bitmaps are checked by their magic bytes and header sizes and returned for a decoder.
 
-Filled-ring label halos use the shared SVG composite paint (paper plus clipped ring fills).
-PDF converts that paint to a tiling pattern and applies it through a glyph soft mask, preserving
-gradients and opacity without a white outline. These documents use PDF 1.4 transparency; unfilled
-documents retain their existing path. See [the rendering contract](../../docs/architecture/ring-fill-label-halos.md).
+Atom labels draw no outline by default: bonds end a small gap before each label's letters
+(layout-engine's `labelEndpointClearance`), so SVG, PNG and PDF draw labels straight on paper or on
+a ring fill, with no paint server or soft mask. A label background the user sets is drawn as a
+solid stroked copy of the label's text in that colour, under its letters, which PDF converts as
+ordinary stroked text. See [the rendering contract](../../docs/architecture/ring-fill-label-halos.md).
 
 SVG text elements containing only Latin-1 (U+0000–U+00FF) and the 27 additional
 WinAnsi characters retain the existing standard-font path, including bold/italic
@@ -137,7 +138,7 @@ and ToUnicode maps and compare the extracted text with its original input.
 Font terms, source and hashes are in [src/fonts/README.md](src/fonts/README.md).
 For a hands-on pass on macOS and Windows, export the Unicode fixture and a normal
 ASCII molecule from the app and CLI/MCP. Inspect μ, ₆, ⁻, Greek letters and arrows,
-all four font styles, label halos, centered labels and mixed styled spans. Select
+all four font styles, the gap between bond ends and label letters, centered labels and mixed styled spans. Select
 and copy text into a plain text editor, and search the PDF for the original Unicode
 string. Compare label alignment with the canvas, especially at small sizes.
 

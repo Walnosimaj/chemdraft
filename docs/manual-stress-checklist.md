@@ -532,9 +532,39 @@ unchanged.
 
 Ring-fill labels: fill every ring of pyridinium, CBPQT4+ and 1,3,5-oxathiazinane with light blue
 (25%), solid blue and a vivid alternating palette (90%). Check N+, NH, O and S: each fill reaches
-every bond, without a missing box or white glyph outline. At shared-ring nitrogens each part of the
-halo must match the fill beneath it. Repeat with linear/radial gradients, shadow/glow/sketch, explicit
-label background colors and transparent backgrounds. Compare canvas, PNG, SVG and PDF on both hosts.
+every bond, and each label sits straight on the fill with no outline (no white glyph outline, box or
+halo), every bond ending a small gap before its letters, at shared-ring nitrogens too. Repeat with
+linear/radial gradients, shadow/glow/sketch, explicit label background colors (each draws an outline
+of its own colour around the letters) and transparent backgrounds. Compare canvas, PNG, SVG and PDF
+on both hosts.
+
+Label bond ends and charge signs (macOS and Windows): draw nitrobenzene in the default style and in
+ACS 1996 and turn it in 45-degree steps; also open a CDXML nitrobenzene whose labels carry only a text
+position (no label BoundingBox), so each label sits off its atom, flat and as a rotated 3D projection.
+At every angle no bond runs under a letter or a charge sign, every sign keeps a small gap from every
+bond line and never sits on a bond, and a sign whose usual upper-right place is taken moves to another
+corner (moved a little where that clears it). A sign stays in its usual place beside the letter's upper
+right whenever its ink there keeps at least half a line width from each of its own atom's bonds (and the
+full bond gap from other atoms' bonds): in ACS 1996, with the N's bonds to the =O at -24 degrees, the O-
+at 96 and the ring at -144, the N's "+" sits beside the N's upper right, not lifted above it. Click each moved sign: it selects its atom,
+and its old place selects nothing. Spin it in Spin 3D and release: the signs stay where the overlay
+showed them. Export SVG, PNG and PDF and compare each with the canvas. At every angle both lines of the
+N=O and the N-O- line stay clearly drawn (at least max(3 pt, 20% of the bond length), or, where the letters crowd
+it, everything between them but half a line width at each end), never a dash or a dot, and the N's "+"
+never sits on any of its bonds, the C-N included (turn it to 210 degrees). Repeat with a sulfonate,
+methyl azide (N=N+=N-) and Ca2+ bonded to a carbon at 0, 30 and 60 degrees. Draw a sulfonate whose O-
+carries an Ag+ by a dashed (dative) bond, turn it in 45-degree steps in both styles: the dashed bond
+always shows at least three whole dashes and no cut one, in the canvas and in SVG, PNG and PDF.
+
+Ring corners and chain bends (macOS and Windows): draw benzene, cyclopentane and a zigzag chain in the
+default style and in ACS 1996, export PNG at the largest scale and SVG, and zoom the canvas to its
+maximum. Every corner of an unlabelled carbon is a clean point (or a short flat bevel at very sharp
+bends) where the lines' outer edges meet: no round knob past the edges, no notch, no light seam between
+the lines. Wedge and hashed bonds, ring double bonds' inner lines and bonds ending at labels keep their
+ends. Check a branch point (isobutane, neopentane) the same way. Set the bond line cap to round, then
+square, and look again: round corners stay round with no knob past them, square ones come to a point.
+Spin a chain in Spin 3D and release on a tilted pose, so the bonds' widths differ: no join ink stands
+past the thinner line at any bend.
 
 Document window placement (macOS and Windows): move/resize, quit, and relaunch; the window must
 reopen where it was left, without flashing at the OS cascade position. With no saved frame it

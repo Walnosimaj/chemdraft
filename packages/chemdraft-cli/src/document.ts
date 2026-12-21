@@ -886,6 +886,9 @@ function strokeExpansion(attrs: Record<string, PageSvgAttributeValue>): number {
   return (numericAttribute(attrs, "stroke-width") ?? 0) / 2;
 }
 
+/** The classes of an unlabelled carbon's join, drawn as a path of straight-sided pieces (`includePlannedGeometry`). */
+const JUNCTION_CLASSES = new Set(["native-carbon-junction", "native-carbon-junction-effect-source"]);
+
 function includePointList(bounds: Bounds, points: string, expansion: number): void {
   for (const point of points.trim().split(/\s+/)) {
     const [x, y] = point.split(",").map(Number);
@@ -913,6 +916,10 @@ function includePlannedGeometry(bounds: Bounds, fragment: PageSvgFragment): void
   } else if (fragment.tag === "polygon" || fragment.tag === "polyline") {
     const points = fragment.attrs.points;
     if (typeof points === "string") includePointList(bounds, points, expansion);
+  } else if (fragment.tag === "path" && JUNCTION_CLASSES.has(className) && typeof fragment.attrs.d === "string") {
+    // An unlabelled carbon's join (#655 b r18): straight-sided pieces, "M x y L x y ... Z", whose corners hold its ink.
+    const numbers = fragment.attrs.d.replace(/[MLZ]/g, " ").trim().split(/\s+/).map(Number);
+    for (let index = 0; index + 1 < numbers.length; index += 2) includePoint(bounds, numbers[index]!, numbers[index + 1]!, expansion);
   } else if (fragment.tag === "circle") {
     const cx = numericAttribute(fragment.attrs, "cx");
     const cy = numericAttribute(fragment.attrs, "cy");

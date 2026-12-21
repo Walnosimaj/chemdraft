@@ -16,6 +16,7 @@ import {
   atomDisplayLabel,
   nativeBondOrderResolution,
   nativeMoleculeAtomIndicatorStyle,
+  nativeMoleculeAtomLabelBackgroundColor,
   nativeMoleculeBondDrawingStyle,
   nativeMoleculeRings
 } from "@chemdraft/layout-engine";
@@ -487,9 +488,14 @@ function createAtomLabelsModel(
     return [nativeMoleculeAtomLabelStyle(object, target.atomId)];
   });
   const targetKind = atomEntries.length > 0 ? "atom" : "molecule";
+  // The background is what the label draws (`nativeMoleculeAtomLabelBackgroundColor`): none ("transparent")
+  // unless one was set, though every preset stores paper white.
   const entries = atomEntries.length > 0
     ? atomEntries
-    : targetObjects.map((object) => nativeDrawingStyleFromObjectStyle(object.style));
+    : targetObjects.map((object) => ({
+        ...nativeDrawingStyleFromObjectStyle(object.style),
+        atomLabelBackgroundColor: nativeMoleculeAtomLabelBackgroundColor(object)
+      }));
   const fallback = DefaultNativeDrawingStyle;
 
   return {
@@ -510,7 +516,7 @@ function createAtomLabelsModel(
       backgroundColor: uniformValue(
         entries,
         (style) => normalizeHexString(style.atomLabelBackgroundColor) ?? style.atomLabelBackgroundColor,
-        fallback.atomLabelBackgroundColor
+        "transparent"
       ),
       paddingPx: uniformValue(entries, (style) => style.atomLabelPaddingPx, fallback.atomLabelPaddingPx),
       bondClearancePx: uniformValue(entries, (style) => style.atomLabelBondClearancePx, fallback.atomLabelBondClearancePx),
@@ -920,7 +926,7 @@ function nativeMoleculeAtomLabelStyle(object: MoleculeObject, atomId: string) {
     atomLabelFontWeight: styleNumberMapValue(object.style.atomLabelFontWeights, atomId) ?? base.atomLabelFontWeight,
     atomLabelFontStyle: styleFontStyleMapValue(object.style.atomLabelFontStyles, atomId) ?? base.atomLabelFontStyle,
     atomLabelColor: styleStringMapValue(object.style.atomLabelColors, atomId) ?? base.atomLabelColor,
-    atomLabelBackgroundColor: styleStringMapValue(object.style.atomLabelBackgroundColors, atomId) ?? base.atomLabelBackgroundColor,
+    atomLabelBackgroundColor: nativeMoleculeAtomLabelBackgroundColor(object, atomId),
     atomLabelPaddingPx: styleNumberMapValue(object.style.atomLabelPaddings, atomId) ?? base.atomLabelPaddingPx,
     atomLabelBondClearancePx: styleNumberMapValue(object.style.atomLabelBondClearances, atomId) ?? base.atomLabelBondClearancePx,
     atomLabelAlignment: styleAtomLabelAlignmentMapValue(object.style.atomLabelAlignments, atomId) ?? base.atomLabelAlignment,

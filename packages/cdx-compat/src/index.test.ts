@@ -1738,7 +1738,7 @@ describe("CDXML-compatible ChemDraft envelope", () => {
 <CDXML CreationProgram="ChemDraw 26.0.0.6599">
   <page id="p1" BoundingBox="0 0 540 720">
     <fragment id="vertical" BoundingBox="100 120 100 156">
-      <n id="a1" p="100 120" Element="17"><t p="96 118" BoundingBox="94 112 102 124">Cl</t></n>
+      <n id="a1" p="100 120" Element="8" NumHydrogens="1"><t p="96 118" BoundingBox="94 112 102 124">OH</t></n>
       <n id="a2" p="100 156"/>
       <b id="b1" B="a1" E="a2" Order="1"/>
     </fragment>
@@ -1752,11 +1752,38 @@ describe("CDXML-compatible ChemDraft envelope", () => {
     expect(molecule?.atoms[0]?.y).toBeCloseTo(160);
     expect(molecule?.atoms[1]?.x).toBeCloseTo(133.33333333333334);
     expect(molecule?.atoms[1]?.y).toBeCloseTo(208);
-    // The Cl label box "94 112 102 124" centres at (98, 118), up-and-LEFT of its atom at (100, 120).
-    // The old CCW-90 compensation turned that into +x — the mirror, baked into the expectation.
+    // The OH label box "94 112 102 124" centres at (98, 118), up-and-LEFT of its atom at (100, 120).
+    // The old CCW-90 compensation turned that into +x — the mirror, baked into the expectation. (A bare element
+    // symbol such as "Cl" is centred on its atom whatever its box says since #655 b r14, so this reads "OH"; the Cl
+    // case is the next test's.)
     expect(molecule?.atoms[0]?.labelOffset?.x).toBeCloseTo(-2.666666666666657);
     expect(molecule?.atoms[0]?.labelOffset?.y).toBeCloseTo(-2.666666666666657);
     expect((molecule?.height ?? 0)).toBeGreaterThan(molecule?.width ?? 0);
+  });
+
+  it("reads a Cl label's box offset unmirrored where the Cl is a nickname, and centres a plain Cl element on its atom", () => {
+    const opened = (node: string) => openChemDraftPayload(`<?xml version="1.0" encoding="UTF-8"?>
+<CDXML CreationProgram="ChemDraw 26.0.0.6599">
+  <page id="p1" BoundingBox="0 0 540 720">
+    <fragment id="vertical" BoundingBox="100 120 100 156">
+      <n id="a1" p="100 120" ${node}><t p="96 118" BoundingBox="94 112 102 124">Cl</t></n>
+      <n id="a2" p="100 156"/>
+      <b id="b1" B="a1" E="a2" Order="1"/>
+    </fragment>
+  </page>
+</CDXML>`).document?.pages[0].objects[0] as MoleculeObject | undefined;
+    // The Cl label box "94 112 102 124" centres at (98, 118), up-and-LEFT of its atom at (100, 120): a nickname spelled
+    // "Cl" keeps that offset, the mirror of which the old CCW-90 compensation baked in (#655 b r15: in r14 every
+    // label spelled as one element symbol was centred on its atom, a nickname too).
+    const nickname = opened(`NodeType="Nickname" NickName="Cl"`);
+    expect(nickname?.atoms[0]?.labelOffset?.x).toBeCloseTo(-2.666666666666657);
+    expect(nickname?.atoms[0]?.labelOffset?.y).toBeCloseTo(-2.666666666666657);
+    // A plain chlorine node is one element symbol: centred on its atom whatever its box says (#655 b r14).
+    const chlorine = opened(`Element="17"`);
+    expect(chlorine?.atoms[0]?.element).toBe("Cl");
+    expect(chlorine?.atoms[0]?.x).toBeCloseTo(133.33333333333334);
+    expect(chlorine?.atoms[0]?.y).toBeCloseTo(160);
+    expect(chlorine?.atoms[0]?.labelOffset).toBeUndefined();
   });
 
   it("imports a renamed ChemDraw CDXML file from the visible layer when ChemDraft payload tags are absent", () => {

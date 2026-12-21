@@ -3,13 +3,17 @@ import { saveExportPreviewEnabled } from "./exportPreviewSettings";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { applyPatch, createCustomPageLayout, type ChemDraftDocument, type TextObject } from "@chemdraft/chem-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DocumentStylePreset, applyPatch, applyPatches, createCustomPageLayout, type ChemDraftDocument, type MoleculeObject, type TextObject } from "@chemdraft/chem-core";
+import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
+import { chargeSignShapesOnPage, labelInkShapesOnPage, plannedBondStrokes } from "@chemdraft/layout-engine/testing";
 import { createDefaultExportDialogState, createDialogExportResult, createDialogExportPreview, exportDialogFrame } from "./MainWindow";
 import { ExportForm, updateExportDialogFormat } from "./dialogs/ExportForm";
 import { defaultExportPresentation } from "./dialogs/exportPresentation";
 import type { ExportDialogState } from "./dialogs/exportOptions";
-import { copyAsScopedDocument, createPhase4Document, exportPhase4Pdf, exportPhase4Svg } from "./documentWorkflow";
+import { copyAsScopedDocument, createPhase4Document, exportPhase4Pdf, exportPhase4Svg, openNativeDocument } from "./documentWorkflow";
+import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
+import { acsRootSettings, pictureCdxml, pictureShapes } from "./testSupport/acsPictureShapes";
 import { rasterizeSvgNative, type NativeRasterExportResult } from "./nativeRasterExport";
 
 vi.mock("./window-manager", async (original) => ({
@@ -497,4 +501,121 @@ it("discards a superseded native render before encoding or transporting its prev
   await rejected;
   expect(encode).not.toHaveBeenCalled();
   encode.mockRestore();
+});
+
+// #655 b round 23: a CDXML file saves its page around its drawing. Opened at its ACS 1996 settings and switched to
+// Document style, the flat nitrobenzene is drawn larger (22 px bonds, larger letters) on that same page, and its O−
+// sign reached 115.300 px on the 114.667 px page: a Page export cut the sign off. A page export now grows the page
+// where the content has outgrown it, by the export frame's margin, and never moves or restyles the drawing.
+describe("a Page export never crops a drawing that has outgrown its page", () => {
+  // jsdom has no SVG text measurement, which the PDF writer asks for; the page size under test does not depend on it.
+  let bbox: PropertyDescriptor | undefined;
+  beforeEach(async () => {
+    // The real PDF writer: an earlier test's unconsumed one-off result must not stand in for it.
+    const actual = await vi.importActual<typeof import("./documentWorkflow")>("./documentWorkflow");
+    vi.mocked(exportPhase4Pdf).mockReset().mockImplementation(actual.exportPhase4Pdf);
+    bbox = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+    Object.defineProperty(SVGElement.prototype, "getBBox", { configurable: true, value: () => ({ x: 0, y: 0, width: 20, height: 16 }) });
+  });
+  afterEach(() => {
+    if (bbox) Object.defineProperty(SVGElement.prototype, "getBBox", bbox);
+    else Reflect.deleteProperty(SVGElement.prototype, "getBBox");
+  });
+  /** The flat nitrobenzene at ACS 1996 settings on a page saved around it: 86 × 62 pt. */
+  function openedTight(): ChemDraftDocument {
+    const { atoms, bonds } = pictureShapes["flat nitrobenzene"]!;
+    const opened = openNativeDocument(pictureCdxml(acsRootSettings, atoms, bonds)
+      .replace('<page id="1">', '<page id="1" BoundingBox="0 0 86 62">'));
+    expect(opened.document, JSON.stringify(opened.warnings)).toBeDefined();
+    return opened.document!;
+  }
+  /** The preset command with nothing selected: the whole document. */
+  function switched(document: ChemDraftDocument, presetId: string): ChemDraftDocument {
+    const unselected = { ...document, selection: { ...document.selection, objectIds: [] } };
+    return applyPatches(unselected, nativeStylePresetPatchForSelection(unselected, presetId, []).patches);
+  }
+  const moleculeOf = (document: ChemDraftDocument) =>
+    document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+  const viewBox = (svg: string) => svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!.slice(1).map(Number) as [number, number];
+  /** The PDF page's size in points (an uncompressed PDF, so the page dictionary can be read). */
+  const mediaBox = (bytes: Uint8Array) =>
+    Buffer.from(bytes).toString("latin1").match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/)!.slice(1).map(Number) as [number, number];
+  /** Every bond line the SVG draws, as written, with its stroke width. */
+  const svgBondLines = (svg: string) => [...svg.matchAll(/<line [^>]*>/g)].map(([tag]) => tag)
+    .filter(tag => / data-bond-id="/.test(tag))
+    .map(tag => Object.fromEntries(["data-bond-id", "x1", "y1", "x2", "y2", "stroke-width"]
+      .map(name => [name, tag.match(new RegExp(` ${name}="([^"]+)"`))![1]!])));
+  /** Every letter's and sign's ink box (`labelInkShapesOnPage`) and every bond line's stroke, on the page. */
+  function inkBoxes(molecule: MoleculeObject) {
+    const glyphs = planMoleculeAtomLabels(molecule).flatMap(labelInkShapesOnPage).map(shape => shape.box);
+    const strokes = plannedBondStrokes(molecule).map(stroke => ({
+      x: Math.min(stroke.x1, stroke.x2) - stroke.width / 2, y: Math.min(stroke.y1, stroke.y2) - stroke.width / 2,
+      width: Math.abs(stroke.x2 - stroke.x1) + stroke.width, height: Math.abs(stroke.y2 - stroke.y1) + stroke.width }));
+    return [...glyphs, ...strokes];
+  }
+  const inside = (box: { x: number; y: number; width: number; height: number }, width: number, height: number) =>
+    box.x >= 0 && box.y >= 0 && box.x + box.width <= width + 1e-6 && box.y + box.height <= height + 1e-6;
+
+  it("grows the SVG, PDF and PNG bounds to hold every letter, sign and bond of the switched drawing", async () => {
+    const acs = openedTight();
+    const document = switched(acs, DocumentStylePreset.id);
+    const page = document.pages[0]!;
+    const molecule = moleculeOf(document);
+    // The switch keeps the file's page: 86 × 62 pt.
+    expect([page.width, page.height]).toEqual([86 / 0.75, 62 / 0.75]);
+    const boxes = inkBoxes(molecule);
+    const sign = planMoleculeAtomLabels(molecule).filter(plan => plan.layout.runs.length > 1).flatMap(chargeSignShapesOnPage)
+      .map(shape => shape.box).sort((a, b) => b.x - a.x)[0]!;
+    // Before round 23 the O− sign reached past the page's right edge, so a Page export cut it off.
+    expect(Number((sign.x + sign.width).toFixed(3))).toBe(115.3);
+    expect(sign.x + sign.width).toBeGreaterThan(page.width);
+
+    const state = createDefaultExportDialogState(document);
+    const presentation = defaultExportPresentation(exportDialogFrame(document).page);
+    for (const sized of [false, true]) {
+      const svg = await createDialogExportResult(document, { ...state, format: "svg", ...(sized ? { presentation } : {}) });
+      const contents = svg.kind === "text" ? svg.contents : "";
+      const [width, height] = viewBox(contents);
+      // The bounds are the content's on the sides it outgrew, plus the export frame's 16 px margin.
+      expect([Number(width.toFixed(3)), Number(height.toFixed(3))]).toEqual([135.718, 104.386]);
+      for (const box of [...boxes, sign]) expect(inside(box, width, height), JSON.stringify(box)).toBe(true);
+      // Nothing moved: each bond line is written where layout-engine draws it on the document's own page.
+      const planned = new Map(plannedBondStrokes(molecule).map(stroke => [stroke.bondId, stroke]));
+      const written = svgBondLines(contents);
+      expect(written).toHaveLength(planned.size + molecule.bonds.filter(bond => bond.order === "double").length);
+      for (const line of written) {
+        const strokes = plannedBondStrokes(molecule).filter(stroke => stroke.bondId === line["data-bond-id"]);
+        expect(strokes.some(stroke => [stroke.x1, stroke.y1, stroke.x2, stroke.y2]
+          .every((value, index) => Math.abs(value - Number(line[["x1", "y1", "x2", "y2"][index]!])) < 1e-3))).toBe(true);
+        expect(inside({ x: Math.min(+line.x1!, +line.x2!) - +line["stroke-width"]! / 2, y: Math.min(+line.y1!, +line.y2!) - +line["stroke-width"]! / 2,
+          width: Math.abs(+line.x2! - +line.x1!) + +line["stroke-width"]!, height: Math.abs(+line.y2! - +line.y1!) + +line["stroke-width"]! },
+        width, height)).toBe(true);
+      }
+    }
+    const pdf = await createDialogExportResult(document, { ...state, format: "pdf", pdf: { ...state.pdf, compress: false } });
+    const [pdfWidth, pdfHeight] = mediaBox(pdf.kind === "binary" ? pdf.bytes : new Uint8Array());
+    expect(pdfWidth / 0.75).toBeCloseTo(135.718, 2);
+    expect(pdfHeight / 0.75).toBeCloseTo(104.386, 2);
+    for (const box of [...boxes, sign]) expect(inside(box, pdfWidth / 0.75, pdfHeight / 0.75), JSON.stringify(box)).toBe(true);
+    // PNG rasterizes the same grown SVG.
+    await createDialogExportResult(document, { ...state, format: "png" });
+    expect(viewBox(vi.mocked(rasterizeSvgNative).mock.calls.at(-1)![0]).map(value => Number(value.toFixed(3)))).toEqual([135.718, 104.386]);
+    // The dialog's page frame is the grown page, and the document itself is unchanged.
+    expect(exportDialogFrame(document).page.width).toBeCloseTo(135.718, 3);
+    expect(document.pages[0]).toBe(page);
+    expect(moleculeOf(document)).toBe(molecule);
+  });
+
+  it("exports a drawing that fits its page at exactly the page's size, byte for byte as before", async () => {
+    const document = openedTight();
+    const state = createDefaultExportDialogState(document);
+    const svg = await createDialogExportResult(document, { ...state, format: "svg" });
+    expect(svg.kind === "text" && svg.contents).toBe((await exportPhase4Svg(document, state.svg)).contents);
+    expect(viewBox(svg.kind === "text" ? svg.contents : "")).toEqual([86 / 0.75, 62 / 0.75]);
+    const pdf = await createDialogExportResult(document, { ...state, format: "pdf", pdf: { ...state.pdf, compress: false } });
+    const [pdfWidth, pdfHeight] = mediaBox(pdf.kind === "binary" ? pdf.bytes : new Uint8Array());
+    expect(pdfWidth).toBeCloseTo(86, 6);
+    expect(pdfHeight).toBeCloseTo(62, 6);
+    expect(exportDialogFrame(document).page).toEqual({ width: 86 / 0.75, height: 62 / 0.75 });
+  });
 });

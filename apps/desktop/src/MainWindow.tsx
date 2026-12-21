@@ -824,6 +824,7 @@ import {
   deleteNativeGraphicPathSegment,
   addGraphicObjectGradientStopForSelection,
   applyMoleculeBaseStylePatch,
+  moleculeBondMarginWidthStylePatch,
   applyMoleculeAtomIndicatorStylePatch,
   applyMoleculeAtomLabelStylePatch,
   applyMoleculeBondStylePatch,
@@ -10738,7 +10739,10 @@ export function MainWindow({
 
     const bondMarginWidth = moleculeStructureBondMarginWidthForCommand(commandId);
     if (bondMarginWidth) {
-      return bondStyleResult({ bondMarginWidthPx: bondMarginWidth.value }, "bond margin width");
+      // Selected bonds take their own margin; a whole molecule takes the margin and the same label clearance.
+      return bondTargetCount > 0
+        ? bondStyleResult({ bondMarginWidthPx: bondMarginWidth.value }, "bond margin width")
+        : baseStyleResult(moleculeBondMarginWidthStylePatch(bondMarginWidth.value), "bond margin width");
     }
 
     const bondHashSpacing = moleculeStructureBondHashSpacingForCommand(commandId);

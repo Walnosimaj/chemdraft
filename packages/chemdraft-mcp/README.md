@@ -30,8 +30,8 @@ outer margin. Grid cells grow rather than shrinking molecules. SVG dimensions an
 are in points: **insert SVG at natural size (100%) and never resize it**. For PNG, use the
 reported `widthPt`/`heightPt` as the insertion size (72 pt = 1 inch); its pixel scale comes
 from `dpi` (60 pixels per bond at 300 dpi). JSON results record `style`, figure physical size,
-and PNG `dpi`. `render_document` document style supports SVG/PNG/both; PDF/ChemDraft retain
-native page size. Document style scales the whole first page uniformly, including molecules, object
+and PNG `dpi`. `render_document` document style supports SVG/PNG/both, not PDF or ChemDraft
+saves. Document style scales the whole first page uniformly, including molecules, object
 frames, arrow endpoints/control points, graphics, captions and page size. It uses each molecule’s
 median bond length; if those lengths differ by more than 2%, it uses the median across molecules and
 emits a warning naming that value. Colours, appearance toggles and all per-atom/per-bond style maps
@@ -100,8 +100,9 @@ For styled figures, call `build_document`, edit its returned JSON using the repo
 centers, then call `render_document` with `documentJson`. Ring fills, bold/hashed bonds, sketch
 effects, text and art use the existing native renderer; compare the returned canonical SMILES
 with the build result to confirm chemistry after styling. Ordinary separately written `[H]`
-atoms are removed by existing depiction. SVG/PNG/PDF render the first page (PDF keeps native
-page size); ChemDraft saves retain all pages. Unknown art and omitted reflection effects carry
+atoms are removed by existing depiction. SVG/PNG/PDF render the first page (SVG/PNG are
+cropped to their content; PDF draws the page, grown where its content reaches past it, as the app's
+Page export does); ChemDraft saves retain all pages. Unknown art and omitted reflection effects carry
 export warnings. See the [CLI README](../chemdraft-cli/README.md#render-document) for the native
 style example and limits.
 

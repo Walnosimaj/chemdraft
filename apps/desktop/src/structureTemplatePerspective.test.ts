@@ -113,7 +113,10 @@ describe("calixarene bold depth cues are cosmetic", () => {
     expect(identity(plain)).toEqual(originalIdentity);
 
     const exported = exportDocumentToCdxml(document);
-    expect(exported.warnings).toEqual([]);
+    // The one warning is the template's own look (#655 b round 23): its depth-cue bold width is not the document
+    // style's, which the root states, so a reader of the visible CDXML alone draws those bonds at the style's width.
+    expect(exported.warnings.map(warning => warning.code)).toEqual(["cdxml.molecule_style_not_document_style"]);
+    expect(exported.warnings[0]!.message).toContain(`"${original.id}"`);
     // Exercise visible CDXML too: reopening only the embedded native payload
     // could hide a writer/reader conversion of cosmetic Bold to wedge/hash.
     const visible = canonicalVisibleCdxml(exported.contents);

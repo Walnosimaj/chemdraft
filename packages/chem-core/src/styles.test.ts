@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Acs1996StylePreset, RscJournalStylePreset, SketchStylePreset, NativeStylePresets, DOCUMENT_STYLE_UNITS_PER_PT,
+import { Acs1996StylePreset, ChemDraftSyntheticStylePreset, RscJournalStylePreset, SketchStylePreset, NativeStylePresets, DOCUMENT_STYLE_UNITS_PER_PT,
   DocumentStylePreset, nativeDrawingStyleFromObjectStyle, nativeTextStyleFromObjectStyle, stylePresetToObjectStyle,
   createEmptyDocument, ChemDraftDocumentSchema, DocumentObjectSchema, DocumentSchemaVersion,
   deserializeDocument, serializeDocument, applyPatch } from "./index";
@@ -64,7 +64,8 @@ describe("native style presets", () => {
     expect(DOCUMENT_STYLE_UNITS_PER_PT).toBe(22 / 14.4);
     expect(drawing.bondLengthPx).toBe(19.2);
     for (const [field, points] of Object.entries({ bondLengthPx: 14.4, bondStrokeWidthPx: 0.6,
-      bondBoldWidthPx: 2, bondHashSpacingPx: 2.5, bondMarginWidthPx: 1.6, atomLabelFontSizePx: 10 })) {
+      bondBoldWidthPx: 2, bondHashSpacingPx: 2.5, bondMarginWidthPx: 1.6, atomLabelBondClearancePx: 1.6,
+      atomLabelFontSizePx: 10 })) {
       expect(drawing[field as keyof typeof drawing]).toBe(points * 4 / 3);
     }
     expect(drawing.bondSpacingMode).toBe("percent");
@@ -78,13 +79,27 @@ describe("native style presets", () => {
   it("uses the sourced RSC dimensions and expresses the Document margin in page units", () => {
     const drawing = RscJournalStylePreset.drawing;
     for (const [field, points] of Object.entries({ bondLengthPx: 12.2, bondStrokeWidthPx: 0.5,
-      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, bondMarginWidthPx: 1.6, atomLabelFontSizePx: 7 })) {
+      bondBoldWidthPx: 1.6, bondHashSpacingPx: 1.8, bondMarginWidthPx: 1.6, atomLabelBondClearancePx: 1.6,
+      atomLabelFontSizePx: 7 })) {
       expect(drawing[field as keyof typeof drawing]).toBe(points * 4 / 3);
     }
     expect(drawing.bondSpacingMode).toBe("percent");
     expect(drawing.bondSpacingPercent).toBe(20);
     expect(drawing.atomLabelFontFamily).toBe("Arial, Helvetica, sans-serif");
     expect(drawing.atomLabelFontWeight).toBe(400);
+  });
+
+  it("stores each preset's own label margin as its molecule-wide label bond clearance; the base keeps 7", () => {
+    const base = ChemDraftSyntheticStylePreset.drawing;
+    expect(base.atomLabelBondClearancePx).toBe(7);
+    for (const preset of NativeStylePresets) {
+      const { bondMarginWidthPx, atomLabelBondClearancePx } = preset.drawing;
+      if (bondMarginWidthPx === base.bondMarginWidthPx) expect(atomLabelBondClearancePx, preset.id).toBe(7);
+      else expect(atomLabelBondClearancePx, preset.id).toBe(bondMarginWidthPx);
+    }
+    expect(DocumentStylePreset.drawing.atomLabelBondClearancePx).toBe(DocumentStylePreset.drawing.bondMarginWidthPx);
+    expect(Acs1996StylePreset.drawing.atomLabelBondClearancePx).toBe(Acs1996StylePreset.drawing.bondMarginWidthPx);
+    expect(RscJournalStylePreset.drawing.atomLabelBondClearancePx).toBe(RscJournalStylePreset.drawing.bondMarginWidthPx);
   });
 
   it("updates drawing/text defaults atomically and keeps unrelated document styles", () => {

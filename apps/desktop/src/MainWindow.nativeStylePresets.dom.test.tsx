@@ -6,7 +6,7 @@ import { Acs1996StylePreset, RscJournalStylePreset, SketchStylePreset, createEmp
 import { createSmilesMolecule, createNativeTextObject, nativeChargeAssociationRadiusPx } from "@chemdraft/document-workflow-core";
 import { MainWindow } from "./MainWindow";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
-import { nativeStylePresetCommandId } from "./commands";
+import { moleculeStructureBondMarginWidthCommandId, nativeStylePresetCommandId } from "./commands";
 import { normalizeCommittedDocument } from "./documentWorkflow";
 import { nativeStylePresetPatchForSelection } from "./nativeStylePresetCommand";
 import { applyPatches, type CompatibilityWarning, type MoleculeObject } from "@chemdraft/chem-core";
@@ -167,6 +167,33 @@ describe.each(["macos", "windows"] as const)("MainWindow native style presets (%
     expect(container.querySelector('[role="status"]')?.textContent).toBe(`${preset.name} already matches`);
     await command("edit.undo");
     expect(read()).toEqual(before); // Applying the same preset added no entry.
+  });
+
+  it("sets Margin width and the label clearance in one undo entry, and undo/redo restore both (#655 b)", async () => {
+    const initial = createEmptyDocument();
+    const molecule = createSmilesMolecule(initial, { x: 180, y: 180 }, {
+      atoms: [{ element: "C", x: 0, y: 0, charge: 0 }, { element: "N", x: 1, y: 0, charge: 0 }],
+      bonds: [{ from: 0, to: 1, order: "single", wedge: null }]
+    }, "CN", undefined, { bondLengthPx: 30 });
+    // An older drawing on the base style: its stored clearance 7 holds the bond end at 0.2 em whatever the margin.
+    molecule.style = { ...molecule.style, bondMarginWidthPx: 6, atomLabelBondClearancePx: 7 };
+    initial.pages[0]!.objects.push(molecule);
+    initial.selection = { pageId: initial.pages[0]!.id, objectIds: [molecule.id] };
+    await act(async () => root.render(<MainWindow initialDocument={initial} initialActiveToolCommandId="tool.select"
+      initialPaletteMode="hidden" initialRulersVisible={false} nativePalette={false} shortcutPlatform={platform} />));
+    const styleOf = () => read().pages[0]!.objects.find(object => object.id === molecule.id)!.style;
+    const before = structuredClone(read());
+    expect(styleOf()).toMatchObject({ bondMarginWidthPx: 6, atomLabelBondClearancePx: 7 });
+    await command(moleculeStructureBondMarginWidthCommandId(1.5));
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Updated bond margin width for 1 molecule");
+    expect(styleOf()).toMatchObject({ bondMarginWidthPx: 1.5, atomLabelBondClearancePx: 1.5 });
+    const after = structuredClone(read());
+    await command("edit.undo");
+    expect(read()).toEqual(before);
+    expect(styleOf()).toMatchObject({ bondMarginWidthPx: 6, atomLabelBondClearancePx: 7 });
+    await command("edit.redo");
+    expect(read()).toEqual(after);
+    expect(styleOf()).toMatchObject({ bondMarginWidthPx: 1.5, atomLabelBondClearancePx: 1.5 });
   });
 
   it("uses selection scope when anything is selected and leaves other objects/defaults unchanged", async () => {
