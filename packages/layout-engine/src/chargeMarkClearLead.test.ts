@@ -3,7 +3,8 @@
 // the default 22 px bond), and its drawn ink keeps clear of every bond's drawn ink (every line of a double
 // or triple bond, a wedge, a bold band) and every atom label. That holds for the charge tool
 // (`nativeChargePlacementPointForAtom`) and for a mark moved clear of a new bond
-// (`electronMarksClearingNewNeighbors`). Placement on a bare atom is unchanged.
+// (`electronMarksClearingNewNeighbors`). Placement on a bare atom is unchanged except at a page edge, where
+// the old sign met the atom's label. Every spot stays within the association reach (`electronMarkPlacementReachPx`).
 //
 // The charge tool places its sign on the molecule as it is before the charge: the sign then makes a ring
 // carbon draw its "C". The sign's ink keeps clear of that label too, and of every other label. Where no
@@ -15,7 +16,7 @@ import { describe, expect, it } from "vitest";
 import { createEmptyDocument, type DocumentObject, type ElectronMarkObject, type MoleculeAtom, type MoleculeBond,
   type MoleculeObject } from "@chemdraft/chem-core";
 import {
-  atomIdsOnRingsClosedByNewBonds, atomLabelInkBoxes, distanceToSegment, electronMarkInkRadius, electronMarkOwnLeadBondFraction,
+  atomIdsOnRingsClosedByNewBonds, atomLabelInkBoxes, distanceToSegment, electronMarkInkRadius, electronMarkOwnLeadBondFraction, electronMarkPlacementReachPx,
   electronMarkOwnLeadMarginPx, electronMarksClearingNewNeighbors, ElectronMarkPlacementIndex, nativeChargePlacementPointForAtom,
   nativeLegacyChargeSlotPointForAtom, nativeRadicalPlacementPointForAtom, planMoleculeAtomLabels, planPageSvgRender,
   pointInsideRingsClosedByNewBonds, ringsClosedByNewBondsStorage, type LayoutBounds, type LayoutPoint, type NativeChargePlacementSign,
@@ -644,7 +645,7 @@ describe("the charge tool measures its lead against every molecule on the page",
     }
   });
 
-  it("keeps the sign off another molecule's label even where the spot already leads by the margin", () => {
+  it("keeps the sign off another molecule's label, within the association reach, even where the spot already leads by the margin", () => {
     const kind = rings[1]!;
     const target = ring(kind);
     const alone = nativeChargePlacementPointForAtom(target, "r0", [target], page.width, page.height)!;
@@ -659,7 +660,12 @@ describe("the charge tool measures its lead against every molecule on the page",
     const point = nativeChargePlacementPointForAtom(target, "r0", objects, page.width, page.height)!;
     expect(covered, "the long label covers the scored spot").toBe(true);
     expect(point).not.toEqual(alone);
-    expect(lead([target, label], target.id, "r0", point).lead).toBeGreaterThan(tieTolerance);
+    // Every spot that leads clear of the label lies 36 px or more out, past the association reach (25.3 px
+    // less 0.5 px), where the sign would float and leave the carbon neutral: the sign stays within the
+    // reach, at the clear spot with the largest lead there (one a little nearer a neighbour, which the
+    // tool's atom anchor still gives to the clicked carbon).
+    expect(distance(point, target.atoms[0]!)).toBeLessThanOrEqual(electronMarkPlacementReachPx(target));
+    expect(lead([target, label], target.id, "r0", point).lead).toBeGreaterThan(-margin);
     expectInkClear(chargeMark("charge", point, { objectId: target.id, atomId: "r0" }), [chargedAt(target, "r0"), label], "beside a long label");
     expect(nativeChargePlacementPointForAtom(target, "r0", ElectronMarkPlacementIndex.of(objects), page.width, page.height)).toStrictEqual(point);
   });

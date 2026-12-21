@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentObject, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
 import { chargedByMark, signLabelGlyphInkGap } from "./chargeSignLabelGlyphInk.fixture";
-import { electronMarkInkRadius, electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
+import { electronMarkInkRadius, electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, electronMarkPlacementReachPx, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
 
 describe("lone-pair drag direction", () => {
   const atom = { x: 210, y: 175 };
@@ -342,9 +342,26 @@ describe("mixed charge and radical placement", () => {
         expect(next).toBeDefined();
         const center = { x: Math.max(9, Math.min(next.x, 783)), y: Math.max(9, Math.min(next.y, 603)) };
         const rotatedHalf = half * (Math.abs(Math.cos(37 * Math.PI / 180)) + Math.abs(Math.sin(37 * Math.PI / 180)));
-        expect(Math.abs(center.x - first.x - half) >= 9 + rotatedHalf + 2 - 1e-8 ||
-          Math.abs(center.y - first.y - half) >= 9 + rotatedHalf + 2 - 1e-8,
-          `${firstKind} first, size ${size}, coordinate ${coordinate}`).toBe(true);
+        const clearOfFirst = (at: { x: number; y: number }) => Math.abs(at.x - first.x - half) >= 9 + rotatedHalf + 2 - 1e-8 ||
+          Math.abs(at.y - first.y - half) >= 9 + rotatedHalf + 2 - 1e-8;
+        const context = `${firstKind} first, size ${size}, coordinate ${coordinate}`;
+        let clearSpotInReach = true;
+        if (firstKind === "radical-dot") {
+          // The charge stays where commit normalization still gives it to the nitrogen, and clears the dot
+          // wherever a spot on the page within that reach does (in the corner none does: it overlaps least).
+          const reach = electronMarkPlacementReachPx(molecule);
+          expect(Math.hypot(center.x - coordinate, center.y - coordinate), context).toBeLessThanOrEqual(reach);
+          clearSpotInReach = false;
+          for (let dx = -reach; dx <= reach && !clearSpotInReach; dx += 0.5) for (let dy = -reach; dy <= reach; dy += 0.5) {
+            const at = { x: coordinate + dx, y: coordinate + dy };
+            if (Math.hypot(dx, dy) > reach || at.x < 9 || at.y < 9 || !clearOfFirst(at)) continue;
+            clearSpotInReach = true;
+            break;
+          }
+          // Away from the corner there always is one.
+          if (coordinate !== 9) expect(clearSpotInReach, context).toBe(true);
+        }
+        if (clearSpotInReach) expect(clearOfFirst(center), context).toBe(true);
         expect(JSON.stringify(objects)).toBe(before);
       }
     }

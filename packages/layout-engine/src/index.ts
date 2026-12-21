@@ -4917,6 +4917,37 @@ export function electronMarkOwnLeadMarginPx(molecule: MoleculeObject, atomId: st
   return electronMarkOwnLeadBondFraction * bondLength;
 }
 
+/**
+ * The commit rule's association reach, as a fraction of a bond length: a charge mark (or radical dot)
+ * whose centre lies within this many bond lengths of an atom can be that atom's mark; farther out it
+ * floats and the atom is left neutral. See `electronMarkAssociationRadiusPx`.
+ */
+export const electronMarkAssociationBondFraction = 1.15;
+
+/**
+ * How far from an atom of `molecule` commit normalization still associates a mark with it, in px: the
+ * larger of `electronMarkAssociationBondFraction` of the default style's bond length (25.3 px at 22 px)
+ * and of the molecule's own style bond length (a molecule drawn with longer bonds reaches as far as its
+ * bonds). Placement bounds every charge-tool and clearing spot by this, less
+ * `electronMarkAssociationSafetyMarginPx`; commit normalization reads the same radius.
+ */
+export function electronMarkAssociationRadiusPx(molecule?: Pick<MoleculeObject, "style">): number {
+  const floor = ChemDraftSyntheticStylePreset.drawing.bondLengthPx * electronMarkAssociationBondFraction;
+  return molecule ? Math.max(floor, nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx * electronMarkAssociationBondFraction) : floor;
+}
+
+/**
+ * How far inside `electronMarkAssociationRadiusPx` a placed mark's centre stays, in px: 0.5 px, so
+ * floating-point rounding in a later transform or a stored-coordinate round trip cannot carry it past
+ * the radius. The usual placement radius (24.3 px) stays inside the default bound (24.8 px).
+ */
+export const electronMarkAssociationSafetyMarginPx = 0.5;
+
+/** The farthest a charge-tool or clearing spot's (drawn) centre lies from its owning atom of `molecule`, in px. */
+export function electronMarkPlacementReachPx(molecule: Pick<MoleculeObject, "style">): number {
+  return electronMarkAssociationRadiusPx(molecule) - electronMarkAssociationSafetyMarginPx;
+}
+
 /** Leads within this many px of the best count as equal, so floating-point noise never decides. */
 const electronMarkLeadTolerancePx = 0.5;
 
@@ -5639,7 +5670,9 @@ export function atomIdsOnRingsClosedByNewBonds(before: MoleculeObject, after: Mo
  * gap between bonds an 18 px frame cannot clear both and lead by the margin). Such a charge, ink
  * clear and leading by the margin, is not moved again for its frame. A moved mark whose lead is not
  * clearly positive (at most 0.5 px) gets an explicit anchor on its owning atom, so an exact tie
- * cannot hand it to the neighbour later.
+ * cannot hand it to the neighbour later. No mark is moved farther from its owning atom than
+ * `electronMarkPlacementReachPx` (the radius within which commit normalization still associates it,
+ * less 0.5 px); a mark with no clear place within it keeps its position.
  *
  * A ring closed around an atom that gained no bond: see `atomIdsOnRingsClosedByNewBonds`. */
 export function electronMarksClearingNewNeighbors(
@@ -5757,6 +5790,7 @@ export function electronMarksClearingNewNeighbors(
   };
   const lead = (mark: ElectronMarkObject) => leadAt(electronMarkCenter(mark));
   const margin = electronMarkOwnLeadMarginPx(after, atomId);
+  const placementReach = electronMarkPlacementReachPx(after);
   let working = [...objects];
   const moved: ElectronMarkObject[] = [];
   for (const mark of marks) {
@@ -5772,7 +5806,8 @@ export function electronMarksClearingNewNeighbors(
       const plan = lonePairPlacementPlanForAtom(after, atomId, without, pageWidth, pageHeight, i < 0 ? undefined : i * Math.PI / 12);
       if (plan) candidates.push({ center: plan.center, rotation: mark.markKind === "lone-pair" ? plan.rotation : mark.rotation });
     }
-    // A crowded atom (a spiro centre has four bonds) may leave room only a little further out.
+    // A crowded atom (a spiro centre has four bonds) may leave room only a little further out, never
+    // beyond the association reach (`fits` refuses those).
     const origin = placedById.get(atomId);
     if (origin) {
       const bondLength = nativeDrawingStyleFromObjectStyle(after.style).bondLengthPx;
@@ -5784,10 +5819,15 @@ export function electronMarksClearingNewNeighbors(
         }
       }
     }
-    const fits = (next: ElectronMarkObject, strictly = true) => {
+    // On the page, within the association reach of the owning atom (`electronMarkPlacementReachPx`:
+    // farther out the mark would float at commit and leave its atom's charge behind), clear of the new
+    // structure, and off the other marks, the labels and the other molecules.
+    // `strictly`: its frame and ink off the new structure; false: as `covered` judges it; "ink": its ink alone.
+    const fits = (next: ElectronMarkObject, strictly: boolean | "ink" = true) => {
       const box = frame(next);
       return !(box.left < 0 || box.top < 0 || box.right > pageWidth || box.bottom > pageHeight ||
-        (strictly ? coveredStrictly(next) : covered(next)) ||
+        !(ownPoint && distance(electronMarkCenter(next), ownPoint) <= placementReach) ||
+        (strictly === "ink" ? inkCovered(next) : strictly ? coveredStrictly(next) : covered(next)) ||
         others.some(other => intersects(box, frame(other))) || !clearOfLabelsAndOthers(next));
     };
     // Candidates clear of the new structure, on the page, off the other marks, the atom labels and the
@@ -5812,15 +5852,22 @@ export function electronMarksClearingNewNeighbors(
       // radius), or touching the graph: nearer the atom, between its bonds, when such a spot is clear.
       // First with the frame off the new bonds' paths too; then, for a spot that leads by the margin,
       // with only its ink clear (in a 120° gap an 18 px frame cannot clear both bonds and lead by it).
-      const search = (strictly: boolean) => electronMarkLeadSpot({ molecule: after, atomId, shape: mark, margin, lead: leadAt,
+      const search = (strictly: boolean | "ink") => electronMarkLeadSpot({ molecule: after, atomId, shape: mark, margin, lead: leadAt,
         accept: (center, rotation) => fits(electronMarkAt(mark, center, rotation), strictly) });
       const strict = search(true);
       // Only a charge says which atom it belongs to by where it sits; other marks keep the frame rule.
       const loose = strict?.meetsMargin || mark.markKind !== "charge" ? undefined : search(false);
-      const spot = loose?.meetsMargin ? loose : strict;
+      // Where no spot within the reach keeps its frame off the new bonds (a spiro centre: in a 60° gap
+      // between the two rings an 18 px frame clears both bonds only past 25 px), a charge takes the spot
+      // within it whose ink keeps clear of the whole graph and leads most, rather than stay inside a ring
+      // or move past the reach; it gets an explicit anchor below.
+      // Taken only over nothing, or over a place whose ink meets the graph (inside a ring).
+      const inkOnly = strict || loose || mark.markKind !== "charge"
+        || chosen && !electronMarkInkMeetsMolecule(ink(), electronMarkCenter(chosen), electronMarkInkRadius(chosen)) ? undefined : search("ink");
+      const spot = loose?.meetsMargin ? loose : strict ?? loose ?? inkOnly;
       // A spot clear of the whole graph beats a crowded one; otherwise only a larger lead wins.
       const spotLead = spot ? leadAt(spot.center) : -Infinity;
-      if (spot && (!chosen || !clear.length || spotLead > chosenLead + electronMarkLeadTolerancePx)) {
+      if (spot && (!chosen || !clear.length || spot === inkOnly || spotLead > chosenLead + electronMarkLeadTolerancePx)) {
         chosen = electronMarkAt(mark, spot.center, spot.rotation);
         chosenLead = spotLead;
       }
@@ -6388,26 +6435,45 @@ function placeElectronMarkForAtom(
   const glyphInkAt = (center: LayoutPoint) => moleculeInkObstacles(drawn).labelGlyphInkMeets(center, reach)
     || others.some(other => moleculeInkObstacles(other).labelGlyphInkMeets(center, reach));
   const scoredOnGlyphInk = glyphInkAt(drawnAt(scored));
+  // Commit normalization associates a mark with its atom only within `electronMarkAssociationRadiusPx`
+  // of it: farther out the sign floats and the atom is left neutral (AGENTS.md section 7). Every spot,
+  // the scored one included, is judged where it is drawn and stays within that radius, less the margin.
+  const placementReach = electronMarkPlacementReachPx(molecule);
+  const associable = (center: LayoutPoint) => distance(drawnAt(center), ownPoint) <= placementReach;
+  const scoredAssociable = associable(scored);
   // A spot nearer its own atom by less than the margin (on a ring atom that already has a group, the
   // bond-growth slot is as near the group as the atom) does not say which atom is charged. A spot that
   // leads by it stands as scored (the 1.2.5 slot), so long as its ink, where it is drawn, meets no label
   // (a charged terminal NH3 or O draws its label where the open slot is).
   const scoredLead = lead(scored);
-  if (scoredLead >= margin && !onOtherLabel && !scoredOnGlyphInk) return point;
+  if (scoredLead >= margin && !onOtherLabel && !scoredOnGlyphInk && scoredAssociable) return point;
   const clearance = 2;
   const occupiedFrames = (options.occupiedMarks ?? []).map(mark => ({
     x: mark.x + mark.width / 2, y: mark.y + mark.height / 2, ...electronMarkFrameHalfExtents(mark)
   }));
-  // On the page, off the other marks, and off every other molecule's drawing: its bonds, labels and atoms.
-  const accept = (center: LayoutPoint, rotation: number) => {
+  // How far the mark's frame (with the clearance) overlaps the other marks' frames: their summed overlap area.
+  const marksOverlap = (center: LayoutPoint, rotation: number) => {
+    const { halfWidth, halfHeight } = electronMarkFrameHalfExtents({ ...shape, rotation });
+    let area = 0;
+    for (const frame of occupiedFrames) {
+      const overlapX = halfWidth + frame.halfWidth + clearance - Math.abs(center.x - frame.x);
+      const overlapY = halfHeight + frame.halfHeight + clearance - Math.abs(center.y - frame.y);
+      if (overlapX > 0 && overlapY > 0) area += overlapX * overlapY;
+    }
+    return area;
+  };
+  // On the page and within the association reach.
+  const onPageInReach = (center: LayoutPoint, rotation: number) => {
     const { halfWidth, halfHeight } = electronMarkFrameHalfExtents({ ...shape, rotation });
     if (center.x - halfWidth < 0 || center.y - halfHeight < 0 || center.x + halfWidth > pageWidth || center.y + halfHeight > pageHeight) return false;
-    if (occupiedFrames.some(frame => Math.abs(center.x - frame.x) < halfWidth + frame.halfWidth + clearance
-      && Math.abs(center.y - frame.y) < halfHeight + frame.halfHeight + clearance)) return false;
-    return !meetsOthers(center);
+    return distance(center, ownPoint) <= placementReach;
   };
-  // The searches stay within three bond lengths of the atom (`electronMarkWideLeadSpot`): its labels' glyph
-  // ink there, and the other molecules', are gathered once.
+  // And off the other marks.
+  const acceptPlace = (center: LayoutPoint, rotation: number) => onPageInReach(center, rotation) && marksOverlap(center, rotation) === 0;
+  // And off every other molecule's drawing: its bonds, labels and atoms.
+  const accept = (center: LayoutPoint, rotation: number) => acceptPlace(center, rotation) && !meetsOthers(center);
+  // The searches stay within the association reach, never past three bond lengths of the atom
+  // (`electronMarkWideLeadSpot`): its labels' glyph ink there, and the other molecules', are gathered once.
   const searchReach = 3 * Math.max(nativeDrawingStyleFromObjectStyle(drawn.style).bondLengthPx, nativeChargeMarkSizePx)
     + reach + electronMarkInkClearancePx + 1;
   let nearGlyphs: { meets: (at: LayoutPoint, reach: number) => boolean }[] | undefined;
@@ -6432,16 +6498,45 @@ function placeElectronMarkForAtom(
   // label (by glyph ink) while any clear spot exists. "Clear" is by each label's ink boxes, as before.
   const onLabel = onOtherLabel || scoredOnGlyphInk;
   const blocked = drawn !== molecule ? search(molecule, true) : undefined;
-  if (!onLabel && !blocked?.meetsMargin && scoredLead > electronMarkLeadTolerancePx) return point;
-  const wide = electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin,
-    lead: electronMarkPageLeadNear(molecule, atomId, ownPoint, others, searchReach),
+  if (!onLabel && !blocked?.meetsMargin && scoredLead > electronMarkLeadTolerancePx && scoredAssociable) return point;
+  const pageLead = electronMarkPageLeadNear(molecule, atomId, ownPoint, others, searchReach);
+  const wide = electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin, lead: pageLead, maxRadius: placementReach,
     accept: (center, rotation) => accept(center, rotation) && !onGlyphInk(center) });
   if (wide && wide.lead > electronMarkLeadTolerancePx) return inverseTransformPointForObject(molecule, wide.center);
+  // Within the reach a spot can keep clear of every label by its glyph ink, though not by its ink boxes
+  // (a large label in a page corner): clear of the drawing all the same (bonds, atoms, ring interiors).
+  let glyphClearSearched = false, glyphClearSpot: ReturnType<typeof electronMarkWideLeadSpot>;
+  const glyphClear = () => {
+    if (!glyphClearSearched) {
+      glyphClearSearched = true;
+      glyphClearSpot = electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin, lead: pageLead, maxRadius: placementReach,
+        inkFilter: { labelAtomIds: new Set() }, accept: (center, rotation) => accept(center, rotation) && !onGlyphInk(center) });
+    }
+    return glyphClearSpot;
+  };
+  const glyphLead = !wide ? glyphClear() : undefined;
+  if (glyphLead && glyphLead.lead > electronMarkLeadTolerancePx) return inverseTransformPointForObject(molecule, glyphLead.center);
   // No clear spot anywhere round the atom leads: the scored spot where it meets no label (a tie), else a
-  // clear spot, else (nothing round the atom is clear) the spot the new label blocks, or the scored spot.
-  if (!onLabel) return point;
+  // clear spot, else (nothing round the atom is clear) the spot the new label blocks, or the scored spot;
+  // each only within the association reach.
+  if (!onLabel && scoredAssociable) return point;
   if (wide) return inverseTransformPointForObject(molecule, wide.center);
-  return blocked?.meetsMargin ? inverseTransformPointForObject(molecule, blocked.center) : point;
+  const anyGlyphClear = glyphClear();
+  if (anyGlyphClear) return inverseTransformPointForObject(molecule, anyGlyphClear.center);
+  if (blocked?.meetsMargin) return inverseTransformPointForObject(molecule, blocked.center);
+  if (scoredAssociable) return point;
+  // Nothing clear lies within the reach, and the scored spot lies beyond it (the page edge or the other
+  // marks pushed it out): the best spot within the reach, even one that touches the drawing, never one
+  // beyond it, where the sign would float and leave its atom neutral.
+  // Off the other marks where any such spot lies within the reach; else (a page corner beside a mark)
+  // the spot that overlaps them least.
+  const touching = electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin, lead: pageLead, maxRadius: placementReach,
+    touching: true, accept: acceptPlace })
+    ?? electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin, lead: pageLead, maxRadius: placementReach,
+      touching: true, accept: onPageInReach, cost: marksOverlap });
+  if (touching) return inverseTransformPointForObject(molecule, touching.center);
+  // No spot of the page lies within the reach (a page smaller than the mark): the atom's own centre.
+  return inverseTransformPointForObject(molecule, ownPoint);
 }
 
 /**
@@ -6454,7 +6549,9 @@ function placeElectronMarkForAtom(
  * the molecule (`electronMarkInkMeetsMolecule`: bonds, labels, atoms, ring interiors) and that `accept`
  * takes: the largest lead, counting every lead of at least `margin` as equal; then the direction farthest
  * from any bond; then the radius nearest the usual placement radius; then the earlier spot. The lead is
- * the exact value `lead` gives, so the same page in any order gives the same spot, bit for bit.
+ * the exact value `lead` gives, so the same page in any order gives the same spot, bit for bit. No radius
+ * passes `maxRadius` (the association reach, `electronMarkPlacementReachPx`), so no spot it returns
+ * leaves its atom's charge to float at commit.
  */
 function electronMarkWideLeadSpot(input: {
   molecule: MoleculeObject;
@@ -6463,6 +6560,17 @@ function electronMarkWideLeadSpot(input: {
   margin: number;
   lead: (center: LayoutPoint) => number;
   accept: (center: LayoutPoint, rotation: number) => boolean;
+  /** No spot farther than this from the atom, in px (`electronMarkPlacementReachPx`). */
+  maxRadius: number;
+  /**
+   * The last resort: spots whose ink meets the molecule are taken too, ranked after every spot of the
+   * same lead whose ink keeps clear of it.
+   */
+  touching?: boolean;
+  /** What a spot's ink must keep clear of (`electronMarkInkMeetsMolecule`): the whole molecule when absent. */
+  inkFilter?: MarkInkObstacleFilter;
+  /** With `touching`: of spots alike in lead and clearance, the lower cost first (before direction and radius). */
+  cost?: (center: LayoutPoint, rotation: number) => number;
 }): { center: LayoutPoint; rotation: number; lead: number } | undefined {
   const { molecule, atomId, shape, margin } = input;
   const atom = molecule.atoms.find(candidate => candidate.id === atomId);
@@ -6485,12 +6593,15 @@ function electronMarkWideLeadSpot(input: {
     ? Math.round(Math.min(...neighborAngles.map(neighbor => angularDistance(angle, neighbor))) * 1e9) / 1e9 : Math.PI;
   const step = 0.5;
   const usual = Math.max(nativeChargeMarkSizePx * 1.35, bondLength * 0.55);
-  const inner = Math.floor(bondLength * 0.25 / step), outer = Math.floor(Math.max(usual, bondLength * 1.5) / step);
-  const farthest = Math.max(outer, Math.floor(bondLength * 3 / step));
-  if (!Number.isFinite(farthest) || farthest - inner > 4096) return undefined;
+  // Every radius within the association reach (a half-step grid point at most `maxRadius` out).
+  const reachIndex = Math.floor(input.maxRadius / step);
+  const inner = Math.min(Math.floor(bondLength * 0.25 / step), reachIndex);
+  const outer = Math.min(Math.floor(Math.max(usual, bondLength * 1.5) / step), reachIndex);
+  const farthest = Math.min(Math.max(outer, Math.floor(bondLength * 3 / step)), reachIndex);
+  if (!Number.isFinite(farthest) || !Number.isFinite(inner) || farthest - inner > 4096) return undefined;
   let nearby: MarkInkObstacleSnapshot | undefined;
   const obstacles = () => nearby ??= moleculeInkObstacles(molecule).near(origin, farthest * step + reach + electronMarkInkClearancePx);
-  let best: { center: LayoutPoint; rotation: number; lead: number; score: number; separation: number; offset: number } | undefined;
+  let best: { center: LayoutPoint; rotation: number; lead: number; score: number; clear: number; cost: number; separation: number; offset: number } | undefined;
   for (const [from, to] of [[inner, outer], [outer + 1, farthest]] as const) for (const angle of best && best.lead > electronMarkLeadTolerancePx ? [] : directions) {
     const rounded = separation(angle);
     const rotation = shape.markKind === "lone-pair" ? normalizeAngle(angle + Math.PI / 2) * 180 / Math.PI : shape.rotation;
@@ -6501,11 +6612,18 @@ function electronMarkWideLeadSpot(input: {
       if (!(lead > -Infinity)) continue;
       const score = Math.min(lead, margin);
       const offset = Math.abs(radius - usual);
-      if (best && !(score > best.score || score === best.score && (rounded > best.separation
-        || rounded === best.separation && offset < best.offset))) continue;
-      if (electronMarkInkMeetsMolecule(obstacles(), center, reach)) continue;
+      // Without `touching` every spot taken is clear (1); with it, a clear spot ranks before a touching one.
+      const beats = (clear: number, cost: number) => !best || score > best.score || score === best.score && (clear > best.clear
+        || clear === best.clear && (cost < best.cost || cost === best.cost
+          && (rounded > best.separation || rounded === best.separation && offset < best.offset)));
+      if (!beats(1, 0)) continue;
+      const clear = electronMarkInkMeetsMolecule(obstacles(), center, reach, input.inkFilter) ? 0 : 1;
+      if (!clear && !input.touching || !beats(clear, 0)) continue;
       if (!input.accept(center, rotation)) continue;
-      best = { center, rotation, lead, score, separation: rounded, offset };
+      // Rounded, so floating-point noise in an overlap never decides.
+      const cost = input.cost ? Math.round(input.cost(center, rotation) * 1e6) / 1e6 : 0;
+      if (!beats(clear, cost)) continue;
+      best = { center, rotation, lead, score, clear, cost, separation: rounded, offset };
     }
   }
   return best && { center: best.center, rotation: best.rotation, lead: best.lead };

@@ -125,7 +125,23 @@ drawn bond length (`electronMarkOwnLeadBondFraction`, 5.5 px at 22 px bonds). Wh
 short (a ring atom that already has a group, where the bond-growth slot is as near the group as the
 atom), the mark moves in between the atom's bonds until it leads by the margin, its drawn ink
 (`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare atom
-keeps its spot. The charge
+keeps its spot except where the old sign, drawn kept on the page, met its own label: a bare carbon at
+a page edge then moves (one at (300, 4) on a 792 x 612 page moved from (319.05, 9), where its sign
+met the carbon's label, to (316.97, 20.97)). No spot, the charge tool's or clearing's,
+lies farther from its owning atom than `electronMarkPlacementReachPx`: the radius within which commit
+normalization still gives the mark to that atom (`electronMarkAssociationRadiusPx`, 1.15 bond lengths
+and never less than 25.3 px, the larger of the default style's and the molecule's own bond length),
+less a 0.5 px safety margin (`electronMarkAssociationSafetyMarginPx`), 24.8 px at the default style.
+Farther out the mark would float at commit and leave its atom neutral. Where no spot within that reach
+is clear by label ink boxes, the charge tool takes one clear of every label by glyph ink (and of bonds,
+atoms and ring interiors); failing that, the scored spot where it lies within the reach, even on a label
+(a ring atom at a page edge whose open side is off the page: the spots that cleared the label there lay
+28.5 to 34 px out, where the sign floated); failing that (a page corner beside another mark), the best
+spot within the reach by lead, even one that touches the drawing or another mark (the least overlap
+first). Never one beyond it. Clearing never moves a mark past the reach: at a spiro centre, where no spot
+within it keeps an 18 px frame off the new bonds, a charge takes the spot whose ink is clear of the whole
+graph (in a 60° gap between the rings, nearer a neighbour, so anchored explicitly) rather than sit inside
+a ring; a mark with no such place keeps its position. The charge
 tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
 the same point as the object list, bit for bit, except past the index's scoring cap (a November 2026
 bound that predates this rule): where more than 256 scored marks sit in the cells around one candidate,
@@ -142,7 +158,7 @@ at its own size (a circled 2+ reaches 8.31 px, a +1 6.51 px). Every spot, the sc
 the sign's ink 1 px off every label by its glyph ink (each glyph's ink box, its corners rounded to its
 outline), where the sign is drawn (kept on the page). When no spot clear of the drawing leads by the
 margin at the usual radius, a wider search (every 5°, a quarter bond to one and a half bonds, then to
-three where none of those leads) takes the clear spot with the largest lead (about 4 to 5 px on a
+three where none of those leads, each only within the reach above) takes the clear spot with the largest lead (about 4 to 5 px on a
 benzene or cyclohexane with a group; 5.3 px on Et3NH+). A tie, or a spot nearer a neighbour, is returned
 only when no clear spot round the atom leads, and a spot on a label only when nothing round it is clear.
 A crowded atom's scored spot that leads (by less than the margin) and meets no label stays as scored.
