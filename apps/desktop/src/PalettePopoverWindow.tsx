@@ -5,6 +5,7 @@ import { Icon, ToolbarAssetIcon, type IconName } from "./icons";
 import { toolbarAsset, type ToolbarAssetName } from "./toolbarAssets";
 import { normalizeHexColor, objectCustomColorCommandId, textCustomColorCommandId, objectEffectColorCommandId } from "./commands";
 import { installPaletteInputFocus } from "./plugins/pluginPanelInputFocus";
+import { installPaletteReturnRelease } from "./paletteReturnRelease";
 import { detectDesktopShortcutPlatform } from "./keyboardShortcuts";
 import { preventPaletteCommandPointerFocus } from "./paletteCommandPointerFocus";
 import { observePaletteHitBoxes } from "./commandHitBoxes";
@@ -115,6 +116,9 @@ export function PalettePopoverWindow({
   // in-flight reveal chain cannot show it again after the user has closed it.
   const dismissedRef = useRef(false);
   const keepWindowFocusRef = useRef(false);
+  // The main window's active document (`ToolsetTextStylePayload.documentKey`): an open colour chooser closes when
+  // it changes (bond-color-chooser-recolors-other-tab).
+  const documentKeyRef = useRef<string | undefined>(undefined);
   const hidePopoverWindow = (notify = true) => {
     keepWindowFocusRef.current = false;
     const current = contentRef.current;
@@ -298,7 +302,14 @@ export function PalettePopoverWindow({
 
   useEffect(() => {
     const shell = shellRef.current;
-    if (shell) return installPaletteInputFocus(shell, platform, undefined, () => keepWindowFocusRef.current);
+    if (!shell) return;
+    const uninstallLease = installPaletteInputFocus(shell, platform, undefined, () => keepWindowFocusRef.current);
+    // Return in the colour picker's HEX or channel field commits, then hands the keyboard back.
+    const uninstallReturnRelease = installPaletteReturnRelease(shell);
+    return () => {
+      uninstallReturnRelease();
+      uninstallLease();
+    };
   }, [platform]);
 
   useEffect(() => {
@@ -442,6 +453,16 @@ export function PalettePopoverWindow({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void listenForToolsetTextStyle((payload) => {
+      const previousDocumentKey = documentKeyRef.current;
+      documentKeyRef.current = payload.documentKey;
+      // Another active document (a tab switch, New, Open, a closed tab): an open colour chooser closes without
+      // committing (owner decision, 1.2.6). The main window already rolled its preview back; nothing is sent.
+      const kind = contentRef.current.kind;
+      if (previousDocumentKey !== undefined && previousDocumentKey !== payload.documentKey &&
+          (kind === "artColor" || kind === "textColor") && contentPushedRef.current && !dismissedRef.current) {
+        dismissedRef.current = true;
+        hidePopoverWindow();
+      }
       setArtStyle(payload.currentArtStyle);
       setColorContextKey(payload.colorContextKey);
       setArtStyleTarget(payload.currentArtStyle?.activePaintTarget ?? payload.currentArtStyleTarget ?? "fill");

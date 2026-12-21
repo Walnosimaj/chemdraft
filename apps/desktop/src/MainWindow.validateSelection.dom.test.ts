@@ -376,6 +376,11 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
       await edit(host, moleculeId, molecule => ({
         bonds: molecule.bonds.map((bond, index) => index === 0 ? { ...bond, order: "unknown" } : bond)
       }));
+      // The edit to the validated molecule already put the window out of date (validation-window-keeps-result-
+      // on-tab-switch): the earlier result no longer stands as current before Validate runs again.
+      expect(validationReports()).toHaveLength(2);
+      expect(validationReports()[1]).toContain("Not checked (out of date)");
+      expect(validationReports()[1]).not.toMatch(/C6H12-sentinel|84\.162|84\.0939/);
       const before = readState(host);
       const bondId = molecules(before.document).find(molecule => molecule.id === moleculeId)!.bonds[0]!.id;
       const refusal = `Cannot write SMILES: bond ${bondId} has an unknown bond order.`;
@@ -384,7 +389,7 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
       await settle(host);
 
       expect(readState(host).status).toBe(refusal);
-      expectNotChecked(refusal, 2);
+      expectNotChecked(refusal, 3);
       expect(analysis.pending).toHaveLength(1); // the engine was never asked
       expect(readState(host).document).toEqual(before.document);
       await expectHistory(host, { past: 2, future: 0 });
@@ -410,6 +415,10 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
       });
       expect(committed).toBe(true);
       await settle(host);
+      // Adding brackets on the validated molecule's page already put the window out of date (validation-window-
+      // keeps-result-on-tab-switch): a bracket can change what the result describes.
+      expect(validationReports()).toHaveLength(2);
+      expect(validationReports()[1]).toContain("Not checked (out of date)");
       const before = readState(host);
 
       await host.command("chemistry.validateSelection");
@@ -417,7 +426,7 @@ describe.each(["macos", "windows"] as const)("Validate when the chemistry engine
 
       const status = readState(host).status;
       expect(status).toContain(`Molecule ${moleculeId} is inside a repeat unit n`);
-      expectNotChecked(status, 2);
+      expectNotChecked(status, 3);
       expect(analysis.pending).toHaveLength(1);
       expect(readState(host).document).toEqual(before.document);
       await expectHistory(host, { past: 2, future: 0 });

@@ -143,6 +143,11 @@ export type ToolsetActiveToolPayload = ToolsetCommandPayload;
 export interface ToolsetTextStylePayload {
   currentTable?: ReturnType<typeof tableInspectorSnapshot>;
   colorContextKey?: string;
+  /**
+   * The active document instance (its tab, renewed when New or Open replaces it). An open colour chooser or
+   * popover in a palette closes when it changes (bond-color-chooser-recolors-other-tab).
+   */
+  documentKey?: string;
   currentTextStyle: NativeTextStyle;
   currentTextScript: TextSpan["script"];
   currentArtStyle?: ToolsetArtStylePayload;
@@ -243,13 +248,15 @@ export function createToolsetTextStylePayload(
   molecularInspectorBusy = false,
   molecularInspectorStale = false,
   currentTable?: ReturnType<typeof tableInspectorSnapshot>,
-  colorContextKey?: string
+  colorContextKey?: string,
+  documentKey?: string
 ): ToolsetTextStylePayload {
   return {
     currentTable,
     currentTextStyle,
     currentTextScript,
     ...(colorContextKey !== undefined ? { colorContextKey } : {}),
+    ...(documentKey !== undefined ? { documentKey } : {}),
     ...(currentArtStyle ? { currentArtStyle, currentArtStyleTarget } : {}),
     ...(currentMoleculeInspector ? { currentMoleculeInspector } : {}),
     ...(currentSelection ? { currentSelection } : {}),

@@ -32,6 +32,7 @@ import { installToolsetContextMenu } from "./nativeToolsetContextMenu";
 import { createPaletteTooltipDismissal, dispatchPaletteTooltipDismiss } from "./paletteTooltipDismissal";
 import { pollPlacementAgainstFit, pollWorkAreaChanges, workAreaPlacementKey } from "./window-manager/workAreaPoll";
 import { disabledControlAtPointer, installPaletteInputFocus, isPaletteInputFocusPending, paletteInputFocusControl, PALETTE_INPUT_FOCUS_COMMIT_EVENT } from "./plugins/pluginPanelInputFocus";
+import { installPaletteReturnRelease } from "./paletteReturnRelease";
 import { editHistoryDirection, forceDocumentHistoryCommandId, isCleanPaletteNumberInput, isTextEditingElement } from "./editHistoryRouting";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
 import { useCompoundLayoutSettings } from "./useCompoundLayoutTools";
@@ -444,6 +445,9 @@ export function PaletteWindow({
   const [currentArtStyle, setCurrentArtStyle] = useState<ToolsetArtStylePayload | undefined>();
   const [currentArtStyleTarget, setCurrentArtStyleTarget] = useState<ToolsetArtPaintTarget>("fill");
   const [colorContextKey, setColorContextKey] = useState<string | undefined>();
+  // The main window's active document (`ToolsetTextStylePayload.documentKey`): this palette's open colour
+  // chooser or flyout closes when it changes (bond-color-chooser-recolors-other-tab).
+  const [documentKey, setDocumentKey] = useState<string | undefined>();
   const [currentMoleculeInspector, setCurrentMoleculeInspector] = useState<ToolsetMoleculeInspectorPayload | undefined>();
   const [currentTable, setCurrentTable] = useState<TableInspectorSnapshot | undefined>();
   const [currentSelection, setCurrentSelection] = useState<ToolbarSelectionModel | undefined>();
@@ -747,26 +751,11 @@ export function PaletteWindow({
     if (!shell) return;
     const uninstallLease = installPaletteInputFocus(shell, platform,
       (event) => !!paletteMenuShortcut(event, shortcutRegistryRef.current));
-    // Return in an inspector number field commits (React's handler, which runs first and
-    // prevents the default) and then ends the edit, like Return in a text field (C-00 8c).
-    // Moving focus from the field to the shell is a focus change with a destination, so the
-    // lease finishes synchronously and asks native code to hand the keyboard back to the
-    // document window on macOS and Windows alike. A plain blur would wait for the settled-blur
-    // check, and a one-key tool shortcut already queued behind Return would find the lease
-    // still pending and be dropped. Then leave the shell too, as a settled blur does.
-    const releaseNumberOnReturn = (event: KeyboardEvent) => {
-      const target = event.target;
-      if (event.key !== "Enter" || event.isComposing || !event.defaultPrevented ||
-        !(target instanceof HTMLInputElement) || target.type !== "number" ||
-        !target.hasAttribute("data-palette-number-draft") || !shell.contains(target) ||
-        document.activeElement !== target) return;
-      shell.focus({ preventScroll: true });
-      if (document.activeElement === shell) shell.blur();
-      else target.blur();
-    };
-    window.addEventListener("keydown", releaseNumberOnReturn);
+    // Return in an inspector number field, or a colour picker's HEX or channel field, commits
+    // and then hands the keyboard back to the document window (C-00 8c; paletteReturnRelease.ts).
+    const uninstallReturnRelease = installPaletteReturnRelease(shell);
     return () => {
-      window.removeEventListener("keydown", releaseNumberOnReturn);
+      uninstallReturnRelease();
       uninstallLease();
     };
   }, [platform]);
@@ -1122,6 +1111,7 @@ export function PaletteWindow({
       setCurrentMoleculeInspector(payload.currentMoleculeInspector);
       setCurrentTable(payload.currentTable);
       setColorContextKey(payload.colorContextKey);
+      setDocumentKey(payload.documentKey);
       // Version skew degrades to the pre-variant behavior: an unknown kind reads as no selection
       // model at all rather than freezing the palette on a rejected payload.
       setCurrentSelection(
@@ -1487,6 +1477,17 @@ export function PaletteWindow({
     });
     void dismissToolsetPopovers(toolsetPopoverTimestamp()).catch(() => undefined);
   };
+  // Another active document (a tab switch, New, Open, a closed tab): this palette's popover, a colour chooser
+  // or a flyout, closes without committing (owner decision, 1.2.6). The main window rolled its preview back.
+  const dismissPaletteFlyoutsRef = useRef(dismissPaletteFlyouts);
+  dismissPaletteFlyoutsRef.current = dismissPaletteFlyouts;
+  const previousDocumentKeyRef = useRef(documentKey);
+  useEffect(() => {
+    const previous = previousDocumentKeyRef.current;
+    previousDocumentKeyRef.current = documentKey;
+    if (previous === undefined || previous === documentKey) return;
+    if (lastPopoverPayloadRef.current || pendingPopoverOperationsRef.current > 0) dismissPaletteFlyoutsRef.current();
+  }, [documentKey]);
 
   // Which of this palette's native flyouts is open, as far as the broadcasts and the OS confirm it.
   const openFlyoutsRef = useRef<OpenToolbarFlyouts | undefined>(undefined);
@@ -1836,6 +1837,7 @@ export function PaletteWindow({
         widgetState={{
           commandSpecs: allCommands,
           colorContextKey,
+          documentKey,
           currentZoom,
           currentObjectColor: currentTextStyle.color,
           currentArtStyle,

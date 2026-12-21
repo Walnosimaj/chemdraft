@@ -27,6 +27,8 @@ export interface ToolbarWidgetState {
   commandSpecs?: readonly CommandSpec[];
   /** Selection/document/history boundary for transient native chooser values. */
   colorContextKey?: string;
+  /** The active document instance (`ToolsetTextStylePayload.documentKey`): an open chooser closes when it changes. */
+  documentKey?: string;
   currentTextStyle?: NativeTextStyle;
   currentTextScript?: TextSpan["script"];
   currentObjectColor?: string;

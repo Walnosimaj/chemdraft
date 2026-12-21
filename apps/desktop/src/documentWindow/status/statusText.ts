@@ -165,6 +165,24 @@ export function validationNotCheckedReport(reason: string): PluginPanelReport {
   };
 }
 
+export const VALIDATION_RESULT_OUT_OF_DATE_SENTENCE =
+  "The drawing changed since this result was computed. Select the structure and choose Validate again to check it.";
+
+/**
+ * What the Validation Result window shows once the drawing it was computed for is no longer the one in front
+ * (another tab, another document, the validated structure edited or removed). Not checked, with no numbers:
+ * the earlier formula or masses must never read as belonging to the drawing now showing.
+ */
+export function validationOutOfDateReport(): PluginPanelReport {
+  return {
+    title: "Validation Result",
+    sections: [
+      { kind: "keyValue", title: "Selected structure", rows: [{ label: "Status", value: "Not checked (out of date)" }] },
+      { kind: "text", body: VALIDATION_RESULT_OUT_OF_DATE_SENTENCE }
+    ]
+  };
+}
+
 /** Host-owned presentation of the adapter result; no chemistry is derived at this UI boundary. */
 export function validationResultReport(analysis: StructureAnalysisResult): PluginPanelReport {
   const rows = [
