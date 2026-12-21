@@ -6,8 +6,9 @@ import { checkReleaseAssets } from "./check-release-assets.mjs";
 import { artifactDigest } from "./record-build.mjs";
 import { expectedReleaseCommit, verifyLinuxUpdateAssets } from "./release-assets.mjs";
 import { loadUpdaterPublicKey } from "./windows-updater.mjs";
+import { verifyReleaseFeeds } from "./release-feeds.mjs";
 import { processReleaseChecksums, SUMS_FILE, verifyReleaseChecksums, writeReleaseChecksums } from "./release-checksums.mjs";
-import { addLinuxUpdater, allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
+import { addLinuxUpdater, allusersInstaller, appImage, arm, commit, deb, fakeReleaseRunner, installer, intel, offlineInstaller, releaseFixture, stageReleaseFeeds, syntheticAppcast, updaterPublicKey, updaterSignature, version, windowsFiles, windowsPlatformKey, windowsUpdates } from "./release-test-fixtures.mjs";
 
 const check = (args, options = {}) => checkReleaseAssets({ tag: `v${version}`, ...args }, { run: fakeReleaseRunner(), platform: "darwin", updaterPublicKey, ...options });
 
@@ -674,3 +675,104 @@ for (const [label, edit, pattern] of [
     for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, allowIncomplete }), pattern);
   });
 }
+
+// --feeds: the five update feeds staged for the pull request that lands them after publishing.
+const releaseFeeds = ["appcast.xml", "appcast-intel.xml", "latest.json", "latest-allusers.json", "latest-linux.json"];
+const feedsMessage = (pattern) => ({ message }) => pattern.test(message);
+
+test("--feeds passes a complete staged feed set, in both modes, and is not checked without the flag", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const expected = { complete: true, commit, builds: buildNames };
+  assert.deepEqual(check({ ...args, feeds }), expected);
+  assert.deepEqual(check({ ...args, feeds, allowIncomplete: true }), expected);
+  // Without the flag, an empty staging directory changes nothing.
+  for (const name of releaseFeeds) unlinkSync(join(feeds, name));
+  assert.deepEqual(check(args), expected);
+});
+
+for (const name of releaseFeeds) {
+  test(`--feeds names a missing ${name}, with or without --allow-incomplete`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    unlinkSync(join(feeds, name));
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, feeds, allowIncomplete }), ({ message }) =>
+        message === `Release feeds are incomplete in ${feeds}: missing ${name}.`);
+    }
+  });
+}
+
+test("--feeds names every missing feed at once, and refuses a staging directory that does not exist", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  unlinkSync(join(feeds, "appcast-intel.xml"));
+  unlinkSync(join(feeds, "latest-linux.json"));
+  assert.throws(() => check({ ...args, feeds }), feedsMessage(/^Release feeds are incomplete in .*: missing appcast-intel\.xml, latest-linux\.json\.$/));
+  assert.throws(() => check({ ...args, feeds: join(args.rootDir, "absent") }), feedsMessage(/Release feeds: .*absent is not a directory/));
+  assert.throws(() => check({ ...args, feeds: "" }), feedsMessage(/--feeds needs the staging directory/));
+});
+
+for (const [name, target] of [["appcast.xml", "arm64"], ["appcast-intel.xml", "x86_64"]]) {
+  test(`--feeds refuses ${name} without an item for the release version`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    const dmg = target === "arm64" ? "ChemDraft_1.2.2_aarch64.dmg" : "ChemDraft_1.2.2_x86_64.dmg";
+    writeFileSync(join(feeds, name), syntheticAppcast(target, [{ version: "1.2.2", dmg }]));
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(new RegExp(`^${name.replace(".", "\\.")}: expected one item for version ${version}, found 0$`)));
+    }
+  });
+
+  test(`--feeds refuses ${name} whose release item points at another version's DMG`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    const dmg = target === "arm64" ? "ChemDraft_1.2.2_aarch64.dmg" : "ChemDraft_1.2.2_x86_64.dmg";
+    writeFileSync(join(feeds, name), syntheticAppcast(target, [{ version, dmg }]).replace(`download/v${version}/`, "download/v1.2.2/"));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`${name.replace(".", "\\.")}: item ${version} enclosure: expected .*/v${version}/ChemDraft_${version}_.*\\.dmg, found .*/v1\\.2\\.2/${dmg}`)));
+  });
+}
+
+test("--feeds refuses swapped appcasts: the Intel DMG in appcast.xml and the Apple silicon DMG in appcast-intel.xml", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const armFeed = readFileSync(join(feeds, "appcast.xml"));
+  writeFileSync(join(feeds, "appcast.xml"), readFileSync(join(feeds, "appcast-intel.xml")));
+  writeFileSync(join(feeds, "appcast-intel.xml"), armFeed);
+  assert.throws(() => check({ ...args, feeds }), ({ message }) =>
+    message.includes(`appcast.xml: https://github.com/jgassens/ChemDraft/releases/download/v${version}/${intel}: feed requires arm64 DMGs`) &&
+    message.includes(`appcast-intel.xml: https://github.com/jgassens/ChemDraft/releases/download/v${version}/${arm}: feed requires x86_64 DMGs`));
+});
+
+for (const name of ["latest.json", "latest-allusers.json", "latest-linux.json"]) {
+  test(`--feeds refuses a staged ${name} for the wrong version, in both modes and with no asset copy`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    const feed = JSON.parse(readFileSync(join(feeds, name), "utf8"));
+    writeFileSync(join(feeds, name), JSON.stringify({ ...feed, version: "1.2.2" }));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${name.replace(".", "\\.")}: version: expected ${version}, found 1\\.2\\.2$`)));
+    assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), feedsMessage(new RegExp(`^${name.replace(".", "\\.")}: version: expected ${version}, found 1\\.2\\.2$`)));
+    // With no asset copy to compare against, the staged feed is still checked on its own.
+    assert.throws(() => verifyReleaseFeeds({ feeds, version }), feedsMessage(new RegExp(`^${name.replace(".", "\\.")}: version: expected ${version}, found 1\\.2\\.2$`)));
+  });
+
+  test(`--feeds refuses a staged ${name} with other platform keys`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    const feed = JSON.parse(readFileSync(join(feeds, name), "utf8"));
+    const [key] = Object.keys(feed.platforms);
+    writeFileSync(join(feeds, name), JSON.stringify({ ...feed, platforms: { ...feed.platforms, "linux-x86_64-rpm": feed.platforms[key] } }));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`${name.replace(".", "\\.")}: platforms: expected .*, found .*linux-x86_64-rpm`)));
+  });
+}
+
+test("--feeds refuses a staged latest-linux.json that differs from the release asset copy", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  // Same version and platform keys, so only the byte comparison can catch it.
+  const feed = JSON.parse(readFileSync(join(feeds, "latest-linux.json"), "utf8"));
+  writeFileSync(join(feeds, "latest-linux.json"), JSON.stringify({ ...feed, pub_date: "2026-12-19T00:00:00.000Z" }));
+  for (const allowIncomplete of [false, true]) {
+    assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(/^latest-linux\.json: the staged feed differs from the release asset .*latest-linux\.json$/));
+  }
+});

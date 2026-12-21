@@ -9,10 +9,11 @@ import { parseArgs } from "node:util";
 import { expectedReleaseCommit, missingBuildFiles, releaseBuildFiles, verifyBuildAssets, verifyWindowsUpdateAssets, writeReleaseChecksums } from "./release-assets.mjs";
 import { verifyDmgSourceCommit } from "./macos-dmg.mjs";
 import { verifyReleaseChecksums } from "./release-checksums.mjs";
+import { verifyReleaseFeeds } from "./release-feeds.mjs";
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
-export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), commit, assets, rootDir = ROOT, allowIncomplete = false, skipDmgProvenance = false, checksumOutput }, {
+export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), commit, assets, rootDir = ROOT, allowIncomplete = false, skipDmgProvenance = false, checksumOutput, feeds }, {
   run = spawnSync, makeTemp = () => mkdtempSync(join(tmpdir(), "chemdraft-release-assets-")),
   cleanup = (path) => rmSync(path, { recursive: true, force: true }), platform = process.platform, log = console.log,
   updaterPublicKey
@@ -41,6 +42,8 @@ export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), comm
     });
     // Strict mode validates updater assets in verifyBuildAssets; preserve the partial-upload gate.
     if (allowIncomplete) verifyWindowsUpdateAssets({ assets: folder, version, allowIncomplete }, { updaterPublicKey });
+    // Staged update feeds are never optional once asked for, in either mode.
+    if (feeds !== undefined) verifyReleaseFeeds({ feeds, version, assets: folder });
     const missing = missingBuildFiles(folder, version);
     if (checksumOutput) writeReleaseChecksums(folder, checksumOutput);
     else verifyReleaseChecksums(folder);
@@ -51,9 +54,10 @@ export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), comm
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { values } = parseArgs({ options: { tag: { type: "string" }, version: { type: "string" }, commit: { type: "string" }, assets: { type: "string" }, "allow-incomplete": { type: "boolean", default: false }, "skip-dmg-provenance": { type: "boolean", default: false }, "write-checksums": { type: "string" } } });
+    const { values } = parseArgs({ options: { tag: { type: "string" }, version: { type: "string" }, commit: { type: "string" }, assets: { type: "string" }, "allow-incomplete": { type: "boolean", default: false }, "skip-dmg-provenance": { type: "boolean", default: false }, "write-checksums": { type: "string" }, feeds: { type: "string" } } });
     const result = checkReleaseAssets({ ...values, allowIncomplete: values["allow-incomplete"], skipDmgProvenance: values["skip-dmg-provenance"], checksumOutput: values["write-checksums"] });
-    if (result.complete) console.log(`Release assets PASS: ${result.builds.join(", ")} at ${result.commit}`);
+    const feeds = values.feeds ? ` and all five update feeds in ${resolve(values.feeds)}` : "";
+    if (result.complete) console.log(`Release assets PASS: ${result.builds.join(", ")} at ${result.commit}${feeds}`);
     else console.log(`Release assets INCOMPLETE (not a publishing pass): missing ${result.missing.join(", ")}`);
   } catch (error) { console.error(`Release assets: ${error.message}`); process.exitCode = 1; }
 }

@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appcastConfiguration, emptyAppcast, NOTES_PREFIX } from "./macos-appcast.mjs";
 import { artifactDigest, LINUX_BUILD_TARGET } from "./record-build.mjs";
 import { releaseBuildFiles } from "./release-assets.mjs";
 import { writeReleaseChecksums } from "./release-checksums.mjs";
@@ -132,4 +133,37 @@ export function fakeReleaseRunner({ taggedCommit = commit, embeddedCommit = comm
     }
     assert.fail(`Unexpected native command: ${command} ${args.join(" ")}`);
   };
+}
+
+/**
+ * A synthetic Sparkle appcast the macOS appcast parser accepts: one item per `{ version, dmg }`, in
+ * the feed for `target` ("arm64" for appcast.xml, "x86_64" for appcast-intel.xml). The enclosure is
+ * never verified against bytes here, so its length and signature are placeholders.
+ */
+export function syntheticAppcast(target, items = [{ version, dmg: target === "arm64" ? arm : intel }]) {
+  const { architecture, notesDirectory } = appcastConfiguration(target);
+  const xml = items.map(({ version: itemVersion, dmg }) => `<item>
+            <title>${itemVersion}</title>
+            <sparkle:version>${itemVersion}</sparkle:version>
+            <sparkle:shortVersionString>${itemVersion}</sparkle:shortVersionString>
+            <sparkle:hardwareRequirements>${architecture}</sparkle:hardwareRequirements>
+            <sparkle:releaseNotesLink>${NOTES_PREFIX}${notesDirectory}/${dmg.replace(/\.dmg$/, ".md")}</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/jgassens/ChemDraft/releases/download/v${itemVersion}/${dmg}" length="1" type="application/octet-stream" sparkle:edSignature="${Buffer.alloc(64).toString("base64")}"/>
+        </item>`).join("\n        ");
+  return emptyAppcast(target).replace("</channel>", `    ${xml}\n    </channel>`);
+}
+
+/**
+ * The staging directory of a complete release fixture: both appcasts for the release version (with
+ * one earlier item each, as a real feed keeps), and byte copies of the three JSON feeds.
+ */
+export function stageReleaseFeeds({ rootDir, assets }) {
+  const feeds = join(rootDir, "feeds");
+  mkdirSync(feeds, { recursive: true });
+  for (const [target, name, dmg, previous] of [
+    ["arm64", "appcast.xml", arm, "ChemDraft_1.2.2_aarch64.dmg"],
+    ["x86_64", "appcast-intel.xml", intel, "ChemDraft_1.2.2_x86_64.dmg"]
+  ]) writeFileSync(join(feeds, name), syntheticAppcast(target, [{ version, dmg }, { version: "1.2.2", dmg: previous }]));
+  for (const name of ["latest.json", "latest-allusers.json", "latest-linux.json"]) copyFileSync(join(assets, name), join(feeds, name));
+  return feeds;
 }
