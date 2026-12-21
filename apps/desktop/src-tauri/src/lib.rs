@@ -6486,6 +6486,12 @@ fn reveal_plugin_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(
 #[cfg(not(target_os = "macos"))]
 fn reveal_plugin_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), String> {
     if !window.is_visible().map_err(|error| error.to_string())? {
+        // X11/XWayland: a reshown panel carried a fresh user time, and KWin activated it (greying
+        // the document's title) without the keyboard. Map it as on its first show, unactivated.
+        #[cfg(target_os = "linux")]
+        if let Ok(native) = window.gtk_window() {
+            panel_window::linux::map_without_activation(&native);
+        }
         window.show().map_err(|error| error.to_string())?;
         window
             .set_focusable(false)
