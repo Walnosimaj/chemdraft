@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { expectedReleaseCommit, missingBuildFiles, releaseBuildFiles, verifyBuildAssets, verifyWindowsUpdateAssets, writeReleaseChecksums } from "./release-assets.mjs";
 import { verifyDmgSourceCommit } from "./macos-dmg.mjs";
-import { verifyReleaseChecksums } from "./release-checksums.mjs";
+import { canonicalOutputPath, verifyReleaseChecksums } from "./release-checksums.mjs";
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
@@ -39,6 +39,9 @@ export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), comm
     log(`DMG embedded commit check skipped on ${platform}: mounting DMGs requires macOS.`);
     if (!skipDmgProvenance) throw new Error("Use --skip-dmg-provenance to acknowledge the skipped check; final publishing verification must run on macOS without this flag");
   }
+  // Where --write-checksums lands, resolved once: the feed guard checks and the writer replaces
+  // this same path, the realpath of its directory as given plus its name (release-checksums.mjs).
+  const output = checksumOutput ? canonicalOutputPath(checksumOutput, { label: "--write-checksums" }) : undefined;
   const expectedCommit = expectedReleaseCommit({ commit, tag, rootDir }, { run });
   const temporary = !assets;
   const folder = assets ? resolve(assets) : makeTemp();
@@ -57,10 +60,12 @@ export function checkReleaseAssets({ tag, version = tag?.replace(/^v/, ""), comm
     // Strict mode validates updater assets in verifyBuildAssets; preserve the partial-upload gate.
     if (allowIncomplete) verifyWindowsUpdateAssets({ assets: folder, version, allowIncomplete }, { updaterPublicKey });
     // Staged update feeds are never optional once asked for, in either mode.
-    // It also refuses, before anything is written, a checksum output path in the staging directory.
-    if (feeds !== undefined) releaseFeeds.verifyReleaseFeeds({ feeds, version, assets: folder, checksumOutput, platform });
+    // It also refuses, before anything is written, a checksum output that could replace or write
+    // through a staged feed: in the staging directory, a symbolic link, or a hard link to a feed.
+    if (feeds !== undefined) releaseFeeds.verifyReleaseFeeds({ feeds, version, assets: folder, checksumOutput: output, platform });
     const missing = missingBuildFiles(folder, version);
-    if (checksumOutput) writeReleaseChecksums(folder, checksumOutput);
+    // Written to a new file renamed into place, so a link at the output is replaced, not written through.
+    if (output) writeReleaseChecksums(folder, output);
     else verifyReleaseChecksums(folder);
     if (missing.length) return { complete: false, missing };
     return { complete: true, commit: expectedCommit, builds };

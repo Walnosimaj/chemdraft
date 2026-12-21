@@ -4,11 +4,12 @@
 //
 // This module reaches jsdom through macos-appcast.mjs, so check-release-assets.mjs loads it only
 // for --feeds: the Windows and Linux upload jobs run that checker with no npm dependencies.
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { targetForFeed, verifyAppcast } from "./macos-appcast.mjs";
 import { BUILD_TARGETS, buildFileName } from "./record-build.mjs";
 import { LINUX_UPDATE_FEED, verifyUpdateFeedManifest, WINDOWS_UPDATE_FEEDS } from "./release-assets.mjs";
+import { canonicalOutputPath } from "./release-checksums.mjs";
 import { RELEASE_DOWNLOAD_BASE } from "./windows-updater.mjs";
 
 export const MACOS_FEEDS = ["appcast.xml", "appcast-intel.xml"];
@@ -29,29 +30,41 @@ export function stagingDirectory(feeds) {
   return folder;
 }
 
-/** `path` as the filesystem would resolve it, including a file or directories not created yet. */
-function physicalPath(path) {
-  const absolute = resolve(path);
-  try { return realpathSync.native(absolute); }
-  catch (error) {
-    const parent = dirname(absolute);
-    if (parent === absolute || error.code !== "ENOENT") return absolute;
-    return join(physicalPath(parent), basename(absolute));
-  }
-}
-
 /**
- * Refuses an output path (such as --write-checksums) that would land on a staged feed or anywhere in
- * the staging directory. Case-insensitive where the filesystem usually is (macOS and Windows).
+ * Refuses an output path (such as --write-checksums) that could replace or write through a staged
+ * feed, and returns where it lands. The output is canonicalized as the native realpath of its
+ * directory as given (symbolic links followed before `..`) plus its own name, and refused when that
+ * is the staging directory, inside it, or a staged feed (case-insensitively on macOS and Windows).
+ * An output that already exists is refused when it is a symbolic link, or the same file (device and
+ * inode) as any staged feed, i.e. a hard link to it. The checksum writer then replaces the output
+ * by renaming a new file over it, so it never writes through a link at that path.
  */
 export function refuseOutputInStaging(output, feeds, { platform = process.platform, label = "--write-checksums" } = {}) {
   const fold = (path) => (platform === "darwin" || platform === "win32" ? path.toLowerCase() : path);
   const folder = stagingDirectory(feeds);
-  const target = physicalPath(output);
+  const target = canonicalOutputPath(output, { label: `Release feeds: ${label}` });
   const path = relative(fold(folder), fold(target));
-  if (path === "" || !(path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path))) {
+  if (path === "" || !(path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) ||
+      RELEASE_FEEDS.some((name) => fold(join(folder, name)) === fold(target))) {
     throw new Error(`Release feeds: ${label} ${target} is inside the feed staging directory ${folder}; write it elsewhere so no staged feed is overwritten`);
   }
+  let existing;
+  try { existing = lstatSync(target, { bigint: true }); }
+  catch (error) { if (error.code !== "ENOENT") throw new Error(`Release feeds: ${label} ${target}: ${error.message}`); }
+  if (!existing) return target;
+  if (existing.isSymbolicLink()) {
+    throw new Error(`Release feeds: ${label} ${target} is a symbolic link; remove it or write the checksums elsewhere so no staged feed is overwritten`);
+  }
+  for (const name of RELEASE_FEEDS) {
+    let feed;
+    try { feed = lstatSync(join(folder, name), { bigint: true }); }
+    catch { continue; }
+    // An inode of 0 means the filesystem reports none, and has no hard links to compare.
+    if (feed.ino !== 0n && feed.dev === existing.dev && feed.ino === existing.ino) {
+      throw new Error(`Release feeds: ${label} ${target} is the staged feed ${name} under another name (a hard link); remove it or write the checksums elsewhere`);
+    }
+  }
+  return target;
 }
 
 /** The release item of one appcast, read the way Sparkle reads it. */
@@ -59,8 +72,15 @@ function verifyStagedAppcast(name, xml, version) {
   const target = targetForFeed(name);
   // The appcast's own checks: parse, unique versions, every enclosure's architecture and notes.
   const items = verifyAppcast(xml, target);
-  const candidates = items.filter((item) => item.version === version || item.directVersions.includes(version));
-  if (candidates.length !== 1) throw new Error(`${name}: expected one item for version ${version}, found ${candidates.length}`);
+  // Sparkle takes an item's version from a direct <sparkle:version> child or, the legacy way, from
+  // the sparkle:version attribute of its direct <enclosure>: exactly one item may claim the release
+  // version by either, so an older item cannot shadow the release.
+  const candidates = items.filter((item) => item.version === version || item.directVersions.includes(version) ||
+    item.directEnclosures.some((enclosure) => enclosure.version === version));
+  if (candidates.length !== 1) {
+    const which = candidates.length > 1 ? ` (items ${candidates.map((item) => item.version).join(", ")}; an item claims it by <sparkle:version> or by its enclosure's sparkle:version attribute)` : "";
+    throw new Error(`${name}: expected one item for version ${version}, found ${candidates.length}${which}`);
+  }
   const [item] = candidates;
   if (item.directVersions.length !== 1 || item.directVersions[0] !== version) {
     throw new Error(`${name}: item ${version}: expected exactly one <sparkle:version>${version}</sparkle:version> directly in the item, found ${JSON.stringify(item.directVersions)}`);
@@ -81,8 +101,8 @@ function verifyStagedAppcast(name, xml, version) {
  * Requires all five feeds in `feeds` for `version`, each an exact-name regular file (not a symbolic
  * link, not a directory). Appcasts are checked with the macOS appcast helpers; JSON feeds with the
  * same manifest check the asset gate uses, and must be byte-identical to a copy already in
- * `assets`, when there is one. With `checksumOutput`, refuses first if it would land in the
- * staging directory. Every problem across the five feeds is reported at once.
+ * `assets`, when there is one. With `checksumOutput`, refuses first if it could replace or write
+ * through a staged feed (refuseOutputInStaging). Every problem across the five feeds is reported at once.
  */
 export function verifyReleaseFeeds({ feeds, version, assets, checksumOutput, platform = process.platform }) {
   const folder = stagingDirectory(feeds);

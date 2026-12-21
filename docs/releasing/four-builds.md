@@ -56,7 +56,9 @@ root, with `gh` authenticated for the draft, run (replace the tag and commit and
 node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha> --skip-dmg-provenance --write-checksums path/to/SHA256SUMS.txt && gh release upload vX.Y.Z path/to/SHA256SUMS.txt --clobber
 ```
 
-The combined `SHA256SUMS.txt` covers all other attached assets. Run the final Mac gate below after refreshing it.
+The output's directory must already exist. The checksums are written to a new temporary file in
+that directory and renamed over the output, so an existing file, hard link or symbolic link at the
+output path is replaced, never written through. The combined `SHA256SUMS.txt` covers all other attached assets. Run the final Mac gate below after refreshing it.
 The Windows workflow records source identity in the clean checkout and updates the hash and size
 **after Authenticode signing**, retaining the recorded source identity. The Linux workflow records
 each package after its last change and signs it after that. Any later byte change requires a new
@@ -174,8 +176,12 @@ record can substitute for an expected commit. Complete the production signature 
    requires all five (`appcast.xml`, `appcast-intel.xml`, `latest.json`, `latest-allusers.json` and
    `latest-linux.json`), each a regular file with exactly that name, not a symbolic link, a
    directory or a name differing only in case. Each appcast must pass the macOS appcast checks and
-   hold exactly one item for `X.Y.Z`, read as Sparkle reads it: exactly one `<sparkle:version>` of
-   `X.Y.Z` directly in the item (not inside `<description>` or elsewhere) and exactly one full
+   hold exactly one item for `X.Y.Z`, read as Sparkle reads it. Sparkle takes an item's version from
+   a `<sparkle:version>` directly in the item or, the legacy way, from the `sparkle:version`
+   attribute of its direct `<enclosure>`, so exactly one item in the whole appcast may claim `X.Y.Z`
+   by either (an older item whose enclosure says `sparkle:version="X.Y.Z"` fails). That item needs
+   exactly one `<sparkle:version>` of `X.Y.Z` directly in it (not inside `<description>` or
+   elsewhere), an enclosure `sparkle:version`, when present, that agrees with it, and exactly one full
    `<enclosure>` directly in the item (not inside `<sparkle:deltas>`) whose URL is that version's
    release download of the DMG for its architecture (Apple silicon in `appcast.xml`, Intel in
    `appcast-intel.xml`), so a swapped pair fails. Each JSON feed is checked in full on its own, by the
@@ -185,9 +191,16 @@ record can substitute for an expected commit. Complete the production signature 
    in `latest-linux.json`) and a non-empty signature. It must also be byte-identical to the attached
    copy when there is one. With `--allow-incomplete` the feeds are still all required and fully
    checked, even when the matching installers are not attached yet. Every missing or bad feed is
-   reported in one run. `--write-checksums` may not point at a staged feed or anywhere in the staging
-   directory; the checker refuses before writing anything. Without `--feeds`, the gate behaves as
-   before and checks no staged feed.
+   reported in one run.
+
+   With `--feeds`, the checker also refuses, before writing anything, a `--write-checksums` output
+   that could replace or write through a staged feed. The output is taken as the filesystem resolves
+   its directory as given (each symbolic link followed before `..`, so `alias/../appcast.xml` lands
+   where `alias` really points) plus its file name, and is refused when that is the staging
+   directory itself, anywhere inside it, or one of the five feeds (compared case-insensitively on
+   macOS and Windows). An output that already exists is refused when it is a symbolic link (to
+   anything), or when it is the same file as a staged feed (same device and inode: a hard link to it,
+   wherever it is). Without `--feeds`, the gate behaves as before and checks no staged feed.
 3. **Un-draft only after both release verifiers succeed and the strict attached-asset command reports PASS.** Do not change assets
    between that pass and publishing; regenerate and upload sums and rerun verification after any
    replacement. Then land generated feeds (`appcast.xml`, `appcast-intel.xml`, `latest.json`,

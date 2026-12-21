@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -979,8 +979,13 @@ test("--write-checksums may not point into the feed staging directory, and nothi
   const feeds = stageReleaseFeeds(args);
   const before = Object.fromEntries(releaseFeeds.map((name) => [name, readFileSync(join(feeds, name))]));
   const refused = feedsMessage(/^Release feeds: --write-checksums .* is inside the feed staging directory .*; write it elsewhere so no staged feed is overwritten$/);
-  const outputs = [join(feeds, "latest.json"), join(feeds, "appcast.xml"), join(feeds, "SHA256SUMS.txt"), join(feeds, "new", "SHA256SUMS.txt"), feeds,
+  const outputs = [join(feeds, "latest.json"), join(feeds, "appcast.xml"), join(feeds, "SHA256SUMS.txt"), feeds,
     join(args.rootDir, "elsewhere", "..", "feeds", "latest-linux.json")];
+  // An output whose directory does not exist is refused before anything else, wherever it is.
+  for (const allowIncomplete of [false, true]) {
+    assert.throws(() => check({ ...args, feeds, allowIncomplete, checksumOutput: join(feeds, "new", "SHA256SUMS.txt") }),
+      feedsMessage(/^--write-checksums .*SHA256SUMS\.txt: its directory .*new cannot be resolved \(ENOENT\)$/));
+  }
   // Case-insensitively on macOS and Windows, where the filesystem usually is.
   for (const platform of ["darwin", "win32"]) {
     assert.throws(() => check({ ...args, feeds, skipDmgProvenance: true, checksumOutput: join(feeds, "LATEST.JSON") }, { platform, log: () => {} }), refused);
@@ -1057,4 +1062,156 @@ test("--feeds refuses swapped Windows manifests: the per-user feed in latest-all
   };
   assert.throws(() => verifyReleaseFeeds({ feeds, version }), swapped);
   assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), swapped);
+});
+
+// --- Round 3: checksum outputs that alias a staged feed, the legacy enclosure version, an
+// unreadable feed, and a malformed Linux feed with the Linux build wholly absent.
+
+const refusedInStaging = feedsMessage(/^Release feeds: --write-checksums .* is inside the feed staging directory .*; write it elsewhere so no staged feed is overwritten$/);
+const stagedBytes = (feeds) => Object.fromEntries(releaseFeeds.map((name) => [name, readFileSync(join(feeds, name))]));
+const assertFeedsUntouched = (feeds, before) => {
+  for (const name of releaseFeeds) assert.deepEqual(readFileSync(join(feeds, name)), before[name], `${name} was overwritten`);
+};
+
+test("--write-checksums alias/../appcast.xml, where alias is a symlink into the staging directory, is refused", (t) => {
+  // Windows resolves ".." by string before it reaches the filesystem, so the alias reading cannot arise there.
+  if (process.platform === "win32") { t.skip("Windows collapses .. lexically itself"); return; }
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  mkdirSync(join(feeds, "child"));
+  symlinkSync(join(feeds, "child"), join(args.rootDir, "alias"), "dir");
+  const before = stagedBytes(feeds);
+  // The string reading, rootDir/appcast.xml, is outside staging; the filesystem's is feeds/appcast.xml.
+  for (const name of ["appcast.xml", "latest.json", "SHA256SUMS.txt"]) {
+    const checksumOutput = [args.rootDir, "alias", "..", name].join(sep);
+    for (const allowIncomplete of [false, true]) assert.throws(() => check({ ...args, feeds, allowIncomplete, checksumOutput }), refusedInStaging);
+  }
+  assertFeedsUntouched(feeds, before);
+  assert.ok(!existsSync(join(feeds, "SHA256SUMS.txt")) && !existsSync(join(args.rootDir, "appcast.xml")));
+  assert.deepEqual(readdirSync(join(feeds, "child")), []);
+});
+
+test("--write-checksums outside staging that is a hard link to a staged feed is refused, and the feed is unchanged", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const before = stagedBytes(feeds);
+  for (const name of releaseFeeds) {
+    const checksumOutput = join(args.rootDir, `hardlink-${name}`);
+    linkSync(join(feeds, name), checksumOutput);
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, feeds, allowIncomplete, checksumOutput }), feedsMessage(new RegExp(
+        `^Release feeds: --write-checksums .*hardlink-${name.replace(".", "\\.")} is the staged feed ${name.replace(".", "\\.")} under another name \\(a hard link\\); remove it or write the checksums elsewhere$`)));
+    }
+  }
+  assertFeedsUntouched(feeds, before);
+});
+
+test("--write-checksums that is a symbolic link, to a staged feed or anywhere, is refused", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const before = stagedBytes(feeds);
+  const decoy = join(args.rootDir, "decoy.txt");
+  writeFileSync(decoy, "not a feed");
+  for (const target of [join(feeds, "appcast.xml"), decoy, join(args.rootDir, "dangling")]) {
+    const checksumOutput = join(args.rootDir, "SHA256SUMS-link.txt");
+    rmSync(checksumOutput, { force: true });
+    if (!trySymlink(t, target, checksumOutput, "file")) return;
+    assert.throws(() => check({ ...args, feeds, checksumOutput }), feedsMessage(/^Release feeds: --write-checksums .*SHA256SUMS-link\.txt is a symbolic link; remove it or write the checksums elsewhere so no staged feed is overwritten$/));
+  }
+  assertFeedsUntouched(feeds, before);
+  assert.equal(readFileSync(decoy, "utf8"), "not a feed");
+});
+
+test("--write-checksums replaces an existing file by rename, never writing through it, and leaves no temporary file", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  const out = join(args.rootDir, "out");
+  mkdirSync(out);
+  const checksumOutput = join(out, "SHA256SUMS.txt");
+  writeFileSync(checksumOutput, "stale");
+  // A hard link to the old output elsewhere keeps the old bytes: the output was replaced, not rewritten.
+  const other = join(args.rootDir, "other-name.txt");
+  linkSync(checksumOutput, other);
+  const inode = statSync(checksumOutput).ino;
+  assert.equal(check({ ...args, feeds, checksumOutput }).complete, true);
+  assert.equal(readFileSync(checksumOutput, "utf8"), readFileSync(join(args.assets, SUMS_FILE), "utf8"));
+  assert.equal(readFileSync(other, "utf8"), "stale");
+  if (inode !== 0) assert.notEqual(statSync(checksumOutput).ino, inode);
+  assert.deepEqual(readdirSync(out), ["SHA256SUMS.txt"]);
+});
+
+for (const [name, target] of [["appcast.xml", "arm64"], ["appcast-intel.xml", "x86_64"]]) {
+  const pattern = name.replace(".", "\\.");
+  const previous = `ChemDraft_1.2.2_${target === "arm64" ? "aarch64" : "x86_64"}.dmg`;
+  const releaseDmg = target === "arm64" ? arm : intel;
+
+  test(`--feeds refuses ${name} where an older item claims the release version by its enclosure's sparkle:version`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    // The older item says 1.2.2 only inside <description>; Sparkle reads its enclosure attribute as 1.2.3.
+    const xml = readFileSync(join(feeds, name), "utf8");
+    const items = [...xml.matchAll(/<item\b[\s\S]*?<\/item>/g)].map((match) => match[0]);
+    assert.equal(items.length, 2);
+    const older = items[1]
+      .replace("<sparkle:version>1.2.2</sparkle:version>", "<description><sparkle:version>1.2.2</sparkle:version></description>")
+      .replace("<enclosure ", `<enclosure sparkle:version="${version}" `);
+    writeFileSync(join(feeds, name), xml.replace(items[1], older));
+    for (const allowIncomplete of [false, true]) {
+      assert.throws(() => check({ ...args, feeds, allowIncomplete }), feedsMessage(new RegExp(`^${pattern}: expected one item for version 1\\.2\\.3, found 2 \\(items 1\\.2\\.3, `)));
+    }
+  });
+
+  test(`--feeds refuses ${name} where an older item has both a stale <sparkle:version> and an enclosure claiming the release`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    writeFileSync(join(feeds, name), syntheticAppcast(target, [{ version, dmg: releaseDmg }, { version: "1.2.2", dmg: previous }])
+      .replace(`download/v1.2.2/${previous}"`, `download/v1.2.2/${previous}" sparkle:version="${version}"`));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${pattern}: expected one item for version 1\\.2\\.3, found 2 \\(items 1\\.2\\.3, 1\\.2\\.2;`)));
+  });
+
+  test(`--feeds refuses ${name} whose only release claim is an enclosure attribute disagreeing with its element`, (t) => {
+    const args = releaseFixture(t);
+    const feeds = stageReleaseFeeds(args);
+    // Only one item claims 1.2.3 (by attribute); its own element says otherwise.
+    writeFileSync(join(feeds, name), syntheticAppcast(target, [{ version: "1.2.2", dmg: previous }])
+      .replace("<enclosure ", `<enclosure sparkle:version="${version}" `));
+    assert.throws(() => check({ ...args, feeds }), feedsMessage(new RegExp(`^${pattern}: item 1\\.2\\.3: expected exactly one <sparkle:version>1\\.2\\.3</sparkle:version> directly in the item, found \\["1\\.2\\.2"\\]$`)));
+  });
+}
+
+test("--feeds names a missing, a malformed and an unreadable feed together in one error", (t) => {
+  if (process.platform === "win32") { t.skip("chmod 000 does not make a file unreadable on Windows"); return; }
+  if (process.getuid?.() === 0) { t.skip("root reads files whatever their mode"); return; }
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  unlinkSync(join(feeds, "appcast-intel.xml"));
+  writeFileSync(join(feeds, "latest.json"), "{ not json");
+  const unreadable = join(feeds, "latest-allusers.json");
+  chmodSync(unreadable, 0o000);
+  t.after(() => { try { chmodSync(unreadable, 0o644); } catch { /* already removed with the fixture */ } });
+  for (const allowIncomplete of [false, true]) {
+    assert.throws(() => check({ ...args, feeds, allowIncomplete }), ({ message }) => {
+      const lines = message.split("\n");
+      assert.equal(lines.length, 3, message);
+      assert.equal(lines[0], `Release feeds are incomplete in ${realpathSync.native(feeds)}: missing appcast-intel.xml.`);
+      assert.match(lines[1], /^latest\.json: .*JSON/);
+      assert.match(lines[2], /^latest-allusers\.json: EACCES: permission denied/);
+      return true;
+    });
+  }
+});
+
+test("the full checker with the Linux build wholly absent still fails on a malformed staged latest-linux.json", (t) => {
+  const args = releaseFixture(t);
+  const feeds = stageReleaseFeeds(args);
+  for (const name of linuxFiles) unlinkSync(join(args.assets, name));
+  writeReleaseChecksums(args.assets);
+  // Without --feeds, the absent Linux build is only deferred.
+  assert.equal(check({ ...args, allowIncomplete: true }).complete, false);
+  writeFileSync(join(feeds, "latest-linux.json"), "{ not json");
+  assert.throws(() => check({ ...args, feeds, allowIncomplete: true }), ({ message }) => {
+    assert.match(message, /^latest-linux\.json: .*JSON/m);
+    assert.doesNotMatch(message, /^(appcast|latest\.json|latest-allusers)/m);
+    return true;
+  });
 });
