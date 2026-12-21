@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentObject, ElectronMarkObject, MoleculeObject } from "@chemdraft/chem-core";
-import { electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
+import { chargedByMark, signLabelGlyphInkGap } from "./chargeSignLabelGlyphInk.fixture";
+import { electronMarkInkRadius, electronMarkOwnLeadMarginPx, electronMarkPlacementPointForAtom, lonePairDragDirection, lonePairPlacementPlanForAtom, moleculeLayoutLabelBoxes, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, transformPointForObject } from "./index";
 
 describe("lone-pair drag direction", () => {
   const atom = { x: 210, y: 175 };
@@ -46,6 +47,15 @@ describe("repeated radical placement", () => {
       };
       expect(Math.abs(distances(first).lead)).toBeLessThan(0.1);
       expect(distances(charge).lead).toBeGreaterThanOrEqual(electronMarkOwnLeadMarginPx(molecule, "atom"));
+    } else if (name === "labeled heteroatom") {
+      // Charged, the nitrogen draws "NH2" running right, into the open slot: a sign there (the radical
+      // dot's spot, 22 px out) would put its ink within 1 px of the "2" (0.8 px, by its glyph ink). The charge
+      // moves clear of the label; the radical dot's first placement keeps the slot.
+      const reach = electronMarkInkRadius({ id: "sign", markKind: "charge", charge: 1, x: 0, y: 0, width: 18, height: 18 });
+      const drawn = chargedByMark(molecule, "atom", 1);
+      expect(signLabelGlyphInkGap([drawn], first, reach)).toBeLessThan(1);
+      expect(signLabelGlyphInkGap([drawn], charge, reach)).toBeGreaterThanOrEqual(1);
+      expect(charge).not.toEqual(first);
     } else {
       expect(first).toEqual(charge);
     }

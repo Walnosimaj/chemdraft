@@ -124,8 +124,8 @@ is nearer its own atom than any other atom on the page (every molecule, not only
 drawn bond length (`electronMarkOwnLeadBondFraction`, 5.5 px at 22 px bonds). Where the usual spot falls
 short (a ring atom that already has a group, where the bond-growth slot is as near the group as the
 atom), the mark moves in between the atom's bonds until it leads by the margin, its drawn ink
-(`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare or
-terminal atom keeps its spot, and a crowded atom where no spot leads keeps the one it had. The charge
+(`electronMarkInkRadius`) clear of every bond's drawn ink at full width and every label. A bare atom
+keeps its spot. The charge
 tool keeps its sign off other molecules' labels, and the page index (`ElectronMarkPlacementIndex`) gives
 the same point as the object list, bit for bit, except past the index's scoring cap (a November 2026
 bound that predates this rule): where more than 256 scored marks sit in the cells around one candidate,
@@ -136,10 +136,17 @@ the cap; radical dots count too only where radical placement scores them. An ato
 keeps the sign's ink 1 px off it, which in a 120° gap can hold the lead short of the margin; the clear
 spot with the largest lead is then taken, never a spot that ties with a neighbour (within 0.5 px). The
 charge tool places its sign before the charge is applied, so it judges labels on the molecule as drawn
-with the charge (a ring carbon with a group then draws its "C"): when the only spots that lead by the
-margin touch that label, it takes the clear spot with the largest lead (about 4 to 5 px on a benzene
-or cyclohexane with a group). A spot that already leads by the margin, and a crowded atom's spot where
-no spot would lead even without that label, stay as scored. Clearing also tests each new bond's full
+with the charge it applies (the optional `sign` argument: +1 when omitted; a ring carbon with a group then
+draws its "C", a terminal N its NH3, and a radical ion's dot changes the hydrogens), and measures the sign
+at its own size (a circled 2+ reaches 8.31 px, a +1 6.51 px). Every spot, the scored one included, keeps
+the sign's ink 1 px off every label by its glyph ink (each glyph's ink box, its corners rounded to its
+outline), where the sign is drawn (kept on the page). When no spot clear of the drawing leads by the
+margin at the usual radius, a wider search (every 5°, a quarter bond to one and a half bonds, then to
+three where none of those leads) takes the clear spot with the largest lead (about 4 to 5 px on a
+benzene or cyclohexane with a group; 5.3 px on Et3NH+). A tie, or a spot nearer a neighbour, is returned
+only when no clear spot round the atom leads, and a spot on a label only when nothing round it is clear.
+A crowded atom's scored spot that leads (by less than the margin) and meets no label stays as scored.
+Clearing also tests each new bond's full
 drawn width, and never moves a mark onto a label or another molecule. After a bond closes a ring, `atomIdsOnRingsClosedByNewBonds` names every atom on
 every smallest ring it closed (a diagonal across a four-membered ring closes two triangles: all four
 atoms), so the marks of an atom that gained no bond can be cleared out of the ring too. Tied rings can

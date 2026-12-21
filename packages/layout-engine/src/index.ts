@@ -4972,6 +4972,7 @@ class MoleculeInkObstacles {
   private readonly drawsLabel = new Map<string, boolean>();
   private readonly drawnParts = new Map<number, DrawnBondInk[]>();
   private readonly labelBoxes = new Map<string, LayoutBounds[]>();
+  private readonly glyphShapes = new Map<string, AtomLabelClipShape[]>();
   private resolution?: NativeBondOrderResolution;
   private sides?: Map<string, DoubleBondSide>;
   private ringPolygons?: { atomIds: readonly string[]; points: LayoutPoint[] }[];
@@ -5085,6 +5086,51 @@ class MoleculeInkObstacles {
       nativeMoleculeAtomLabelStyle(this.object, atomId, this.style), this.object.atoms, this.bondOrderResolution()) !== undefined;
     this.drawsLabel.set(atomId, draws);
     return draws;
+  }
+
+  /**
+   * The atom's label glyph ink in the molecule's own unturned frame: each glyph's ink box with its corners
+   * rounded to its outline (`atomLabelRunClipShapes`) where this module knows the glyphs, else each run's
+   * ink box (`atomLabelInkBoxes`). An oval is kept as the box it is inscribed in. None for an atom drawn
+   * without a label.
+   */
+  glyphsOf(atomId: string): AtomLabelClipShape[] {
+    const cached = this.glyphShapes.get(atomId);
+    if (cached) return cached;
+    const plan = this.labelPlan(atomId);
+    const shapes = !plan ? [] : ((plan.fontFamily === plan.drawingStyle.atomLabelFontFamily
+      ? atomLabelRunClipShapes(plan.layout.runs, plan.drawingStyle) : undefined)
+      ?? atomLabelInkBoxes(plan).map((box): AtomLabelClipShape => ({ box, round: false })))
+      .map(shape => ({ ...(shape.radii ? { radii: shape.radii } : {}), round: false,
+        box: { x: plan.anchor.x + shape.box.x, y: plan.anchor.y + shape.box.y, width: shape.box.width, height: shape.box.height } }));
+    this.glyphShapes.set(atomId, shapes);
+    return shapes;
+  }
+
+  /**
+   * Whether a disc of `reach` centred on the page point `center` (a mark's drawn ink, `electronMarkInkRadius`)
+   * comes nearer than `electronMarkInkClearancePx` to any label's glyph ink (`glyphsOf`).
+   */
+  labelGlyphInkMeets(center: LayoutPoint, reach: number): boolean {
+    return this.labelGlyphsNear(center, reach + electronMarkInkClearancePx).meets(center, reach);
+  }
+
+  /**
+   * The label glyph ink (`glyphsOf`) that can lie within `radius` of the page point `center`, gathered once
+   * for many nearby tests: `meets(at, reach)` is `labelGlyphInkMeets` for a disc that stays within `radius`
+   * of `center` (its `reach` and `electronMarkInkClearancePx` included).
+   */
+  labelGlyphsNear(center: LayoutPoint, radius: number): { meets: (at: LayoutPoint, reach: number) => boolean } {
+    const shapes = !Number.isFinite(center.x) || !Number.isFinite(center.y) || !this.mayReach(center, radius) ? []
+      : this.atomsNear(center, radius + this.labelReach).flatMap(({ id }) => this.glyphsOf(id));
+    const object = this.object;
+    return { meets: (at, reach) => {
+      if (!shapes.length || !Number.isFinite(at.x) || !Number.isFinite(at.y)) return false;
+      const gap = reach + electronMarkInkClearancePx;
+      const local = inverseTransformPointForObject(object, at);
+      for (const shape of shapes) if (pointClipShapeDistance(local, shape) < gap) return true;
+      return false;
+    } };
   }
 
   /** The atom's label ink boxes in page coordinates (none for an atom drawn without a label). */
@@ -5205,6 +5251,27 @@ function moleculeInkObstacles(object: MoleculeObject): MoleculeInkObstacles {
   let obstacles = moleculeInkObstacleCache.get(object);
   if (!obstacles) moleculeInkObstacleCache.set(object, obstacles = new MoleculeInkObstacles(object));
   return obstacles;
+}
+
+/**
+ * How far a point is from a label glyph's ink (`MoleculeInkObstacles.glyphsOf`): a box whose corners are
+ * rounded by `radii` (top-left, top-right, bottom-right, bottom-left, each at most half its smaller side),
+ * or a plain box. Below zero, or zero, inside it.
+ */
+function pointClipShapeDistance(point: LayoutPoint, shape: AtomLabelClipShape): number {
+  const { box } = shape;
+  const right = box.x + box.width, bottom = box.y + box.height;
+  if (shape.radii) {
+    const [topLeft, topRight, bottomRight, bottomLeft] = shape.radii;
+    const corners: [number, number, number, boolean][] = [
+      [box.x + topLeft, box.y + topLeft, topLeft, point.x < box.x + topLeft && point.y < box.y + topLeft],
+      [right - topRight, box.y + topRight, topRight, point.x > right - topRight && point.y < box.y + topRight],
+      [right - bottomRight, bottom - bottomRight, bottomRight, point.x > right - bottomRight && point.y > bottom - bottomRight],
+      [box.x + bottomLeft, bottom - bottomLeft, bottomLeft, point.x < box.x + bottomLeft && point.y > bottom - bottomLeft]
+    ];
+    for (const [x, y, r, inCorner] of corners) if (r > 0 && inCorner) return Math.hypot(point.x - x, point.y - y) - r;
+  }
+  return Math.hypot(Math.max(box.x - point.x, 0, point.x - right), Math.max(box.y - point.y, 0, point.y - bottom));
 }
 
 /** How far a point is from a drawn bond part's ink: below zero inside it. */
@@ -5769,18 +5836,29 @@ export function electronMarksClearingNewNeighbors(
   return moved;
 }
 
+/**
+ * The sign the charge tool is about to place (no mark yet): its charge, and its style and radical dot as
+ * the mark will carry them. Its drawn size and the label its atom draws once charged both follow it: a
+ * circled 2+ reaches 8.31 px from its centre where a circled +1 reaches 6.51 px, and a radical ion's dot
+ * changes its atom's hydrogens.
+ */
+export type NativeChargePlacementSign = { charge: number } & Partial<Pick<ElectronMarkObject, "chargeStyle" | "radical">>;
+
 /** The atom tool and import use the same open bond-growth slot and label-placement policy.
  * Keep this module independent of container decoders so importers can reuse it directly.
- * `objects` is the page's object list, or an index of it (the same point, read in less time). */
+ * `objects` is the page's object list, or an index of it (the same point, read in less time).
+ * Without `mark` (the charge tool, or import drawing a missing mark), `sign` is the mark about to be
+ * placed: +1 in the default style when omitted. */
 export function nativeChargePlacementPointForAtom(
   molecule: MoleculeObject,
   atomId: string,
   objects: ElectronMarkPlacementSource,
   pageWidth: number,
   pageHeight: number,
-  mark?: ElectronMarkObject
+  mark?: ElectronMarkObject,
+  sign?: NativeChargePlacementSign
 ): LayoutPoint | undefined {
-  return chargePlacementPointForAtom(molecule, atomId, objects, pageWidth, pageHeight, mark, true);
+  return chargePlacementPointForAtom(molecule, atomId, objects, pageWidth, pageHeight, mark, true, sign);
 }
 
 /**
@@ -5801,11 +5879,13 @@ export function nativeLegacyChargeSlotPointForAtom(
 
 /**
  * `nativeChargePlacementPointForAtom`, with the own-atom lead (`electronMarkOwnLeadMarginPx`) checked
- * for a charge (`leadCheck`): a spot that does not lead its neighbours by the margin is replaced by
- * one that does, near the atom between its bonds, when there is one clear of the drawing. The charge
- * tool (no `mark`) judges labels on the molecule as it will be drawn with its sign
- * (`moleculeWithMarkCharge`), so the sign keeps clear of the "C" a charged ring carbon draws. A radical
- * dot's first placement keeps the scored spot, unchecked.
+ * for a charge (`leadCheck`): a spot that does not lead its neighbours by the margin, or whose ink meets
+ * a label by glyph ink, is replaced by one that does not, near the atom between its bonds, when there
+ * is one clear of the drawing (`placeElectronMarkForAtom`). The charge tool (no `mark`) measures the
+ * sign it applies (`sign`: a 2+ is drawn larger than a +1) and judges labels on the molecule as it will
+ * be drawn with it (`moleculeWithMarkCharge`), so the sign keeps clear of the "C" a charged ring carbon
+ * draws and the NH3 or H2O a charged terminal heteroatom draws. A radical dot's first placement keeps
+ * the scored spot, unchecked.
  */
 function chargePlacementPointForAtom(
   molecule: MoleculeObject,
@@ -5814,7 +5894,8 @@ function chargePlacementPointForAtom(
   pageWidth: number,
   pageHeight: number,
   mark: ElectronMarkObject | undefined,
-  leadCheck: boolean
+  leadCheck: boolean,
+  sign: NativeChargePlacementSign = { charge: 1 }
 ): LayoutPoint | undefined {
   const atom = molecule.atoms.find(candidate => candidate.id === atomId);
   if (!atom) return undefined;
@@ -5839,25 +5920,27 @@ function chargePlacementPointForAtom(
     mark,
     avoidLabelOverlap: mark !== undefined,
     occupiedMarks,
-    // The charge tool (no mark yet) draws a single sign.
-    leadShape: !leadCheck ? undefined : mark ?? { id: "placement", markKind: "charge", charge: 1, x: 0, y: 0,
-      width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx, rotation: 0 },
+    // The charge tool (no mark yet) draws the sign it is about to place, at its own size.
+    leadShape: !leadCheck ? undefined : mark ?? { id: "placement", markKind: "charge", charge: sign.charge,
+      ...(sign.chargeStyle ? { chargeStyle: sign.chargeStyle } : {}), ...(sign.radical ? { radical: true } : {}),
+      x: 0, y: 0, width: nativeChargeMarkSizePx, height: nativeChargeMarkSizePx, rotation: 0 },
     otherMolecules: () => placementMoleculesOtherThan(objects, molecule.id),
     // The charge tool places its sign before the charge is applied: judge labels as they will be drawn.
     // A mark being moved is placed after reconciliation, on the molecule as drawn.
-    drawnMolecule: leadCheck && !mark ? moleculeWithMarkCharge(molecule, atomId, 1) : undefined
+    drawnMolecule: leadCheck && !mark ? moleculeWithMarkCharge(molecule, atomId, sign.charge, sign.radical === true) : undefined
   });
   return localPoint && transformPointForObject(molecule, localPoint);
 }
 
 /**
- * `molecule` with `charge` more on `atomId`, carried by a mark (`formalCharge` and `markCharge` both),
- * as reconciliation records a new charge mark: a ring carbon then draws its "C", with no superscript.
- * The charge tool's sign is taken as +1 (a carbon draws the same label for either sign).
+ * `molecule` with `charge` more on `atomId`, carried by a mark (`formalCharge` and `markCharge` both), and
+ * for a radical ion one more radical electron (`markRadicals`), as reconciliation records a new charge
+ * mark: a ring carbon then draws its "C", with no superscript, and a heteroatom its new hydrogens (NH3, HN).
  */
-function moleculeWithMarkCharge(molecule: MoleculeObject, atomId: string, charge: number): MoleculeObject {
+function moleculeWithMarkCharge(molecule: MoleculeObject, atomId: string, charge: number, radical = false): MoleculeObject {
   return { ...molecule, atoms: molecule.atoms.map(atom => atom.id !== atomId ? atom
-    : { ...atom, formalCharge: atom.formalCharge + charge, markCharge: (atom.markCharge ?? 0) + charge }) };
+    : { ...atom, formalCharge: atom.formalCharge + charge, markCharge: (atom.markCharge ?? 0) + charge,
+      ...(radical ? { markRadicals: (atom.markRadicals ?? 0) + 1 } : {}) }) };
 }
 
 /** A radical keeps the open-angle preference, but must clear any existing mark on its atom.
@@ -6298,40 +6381,134 @@ function placeElectronMarkForAtom(
   const scored = transformPointForObject(molecule, point);
   // The scored spot's ink must keep off the other molecules' labels (the scoring reads its own molecule only).
   const onOtherLabel = meetsOthers(scored, labelsOnly);
+  // Where the mark is drawn: a spot past the page edge is drawn clamped onto the page.
+  const drawnAt = (center: LayoutPoint) => clampElectronMarkCenterToPage(center, pageWidth, pageHeight, electronMarkFrameHalfExtents(shape));
+  // Whether the mark's ink meets a label by its glyph ink: its own atom's label as drawn with the mark (the
+  // charge it applies), every other label of its molecule, and every label of the other molecules.
+  const glyphInkAt = (center: LayoutPoint) => moleculeInkObstacles(drawn).labelGlyphInkMeets(center, reach)
+    || others.some(other => moleculeInkObstacles(other).labelGlyphInkMeets(center, reach));
+  const scoredOnGlyphInk = glyphInkAt(drawnAt(scored));
   // A spot nearer its own atom by less than the margin (on a ring atom that already has a group, the
   // bond-growth slot is as near the group as the atom) does not say which atom is charged. A spot that
-  // leads by it stands as scored (the 1.2.5 slot), so long as no other molecule's label covers it.
+  // leads by it stands as scored (the 1.2.5 slot), so long as its ink, where it is drawn, meets no label
+  // (a charged terminal NH3 or O draws its label where the open slot is).
   const scoredLead = lead(scored);
-  if (scoredLead >= margin && !onOtherLabel) return point;
+  if (scoredLead >= margin && !onOtherLabel && !scoredOnGlyphInk) return point;
   const clearance = 2;
   const occupiedFrames = (options.occupiedMarks ?? []).map(mark => ({
     x: mark.x + mark.width / 2, y: mark.y + mark.height / 2, ...electronMarkFrameHalfExtents(mark)
   }));
+  // On the page, off the other marks, and off every other molecule's drawing: its bonds, labels and atoms.
+  const accept = (center: LayoutPoint, rotation: number) => {
+    const { halfWidth, halfHeight } = electronMarkFrameHalfExtents({ ...shape, rotation });
+    if (center.x - halfWidth < 0 || center.y - halfHeight < 0 || center.x + halfWidth > pageWidth || center.y + halfHeight > pageHeight) return false;
+    if (occupiedFrames.some(frame => Math.abs(center.x - frame.x) < halfWidth + frame.halfWidth + clearance
+      && Math.abs(center.y - frame.y) < halfHeight + frame.halfHeight + clearance)) return false;
+    return !meetsOthers(center);
+  };
+  // The searches stay within three bond lengths of the atom (`electronMarkWideLeadSpot`): its labels' glyph
+  // ink there, and the other molecules', are gathered once.
+  const searchReach = 3 * Math.max(nativeDrawingStyleFromObjectStyle(drawn.style).bondLengthPx, nativeChargeMarkSizePx)
+    + reach + electronMarkInkClearancePx + 1;
+  let nearGlyphs: { meets: (at: LayoutPoint, reach: number) => boolean }[] | undefined;
+  const onGlyphInk = (center: LayoutPoint) => {
+    if (!(distance(center, ownPoint) + reach + electronMarkInkClearancePx < searchReach)) return glyphInkAt(center);
+    nearGlyphs ??= [drawn, ...others].map(object => moleculeInkObstacles(object).labelGlyphsNear(ownPoint, searchReach));
+    return nearGlyphs.some(near => near.meets(center, reach));
+  };
   // Spots whose ink keeps `electronMarkInkClearancePx` off every bond, atom and label of `of` (every
   // label of the molecule as drawn, its own atom's included) and off every other molecule's drawing.
   const search = (of: MoleculeObject, marginOnly: boolean) => electronMarkLeadSpot({ molecule: of, atomId, shape, margin, marginOnly, lead,
-    accept: (center, rotation) => {
-      const { halfWidth, halfHeight } = electronMarkFrameHalfExtents({ ...shape, rotation });
-      if (center.x - halfWidth < 0 || center.y - halfHeight < 0 || center.x + halfWidth > pageWidth || center.y + halfHeight > pageHeight) return false;
-      if (occupiedFrames.some(frame => Math.abs(center.x - frame.x) < halfWidth + frame.halfWidth + clearance
-        && Math.abs(center.y - frame.y) < halfHeight + frame.halfHeight + clearance)) return false;
-      // Off every other molecule's drawing: its bonds, labels and atoms.
-      return !meetsOthers(center);
-    } });
+    accept: (center, rotation) => accept(center, rotation) && !onGlyphInk(center) });
   const spot = search(drawn, true);
   if (spot?.meetsMargin) return inverseTransformPointForObject(molecule, spot.center);
-  // No spot clear of the drawing leads by the margin. A crowded atom where none would even without the
-  // label the new charge brings (eight bonds round it, say) keeps the spot it always had, unless that
-  // spot's ink meets a label. Where only that label is in the way (a ring carbon with a group: in a 120°
-  // gap a spot leading by the margin touches the "C"), or the scored spot meets a label: the clear spot
-  // with the largest lead, as clearing takes it. Never a tie: a clear spot that does not lead by more than
-  // `electronMarkLeadTolerancePx` is not taken; then the spot the label blocks, which leads by the margin.
-  const onLabel = onOtherLabel || electronMarkInkMeetsMolecule(moleculeInkObstacles(drawn), scored, reach, labelsOnly);
+  // No spot clear of the drawing leads by the margin at the usual radius. A crowded atom whose scored spot
+  // meets no label and leads its neighbours (by less than the margin), where no spot would lead by the
+  // margin even without the label the new charge brings, keeps the spot it always had. Otherwise (the
+  // scored spot meets a label, or is a tie, or only the new label blocks a spot that leads by the margin):
+  // the clear spot with the largest lead from a wider search (`electronMarkWideLeadSpot`: every 5°, in to
+  // a quarter bond and out to one and a half bonds, then to three where none of those leads). Never a tie
+  // while any clear spot leads by more than `electronMarkLeadTolerancePx`; never a spot whose ink meets a
+  // label (by glyph ink) while any clear spot exists. "Clear" is by each label's ink boxes, as before.
+  const onLabel = onOtherLabel || scoredOnGlyphInk;
   const blocked = drawn !== molecule ? search(molecule, true) : undefined;
-  if (!onLabel && !blocked?.meetsMargin) return point;
-  const clear = search(drawn, false);
-  if (clear && lead(clear.center) > electronMarkLeadTolerancePx) return inverseTransformPointForObject(molecule, clear.center);
+  if (!onLabel && !blocked?.meetsMargin && scoredLead > electronMarkLeadTolerancePx) return point;
+  const wide = electronMarkWideLeadSpot({ molecule: drawn, atomId, shape, margin,
+    lead: electronMarkPageLeadNear(molecule, atomId, ownPoint, others, searchReach),
+    accept: (center, rotation) => accept(center, rotation) && !onGlyphInk(center) });
+  if (wide && wide.lead > electronMarkLeadTolerancePx) return inverseTransformPointForObject(molecule, wide.center);
+  // No clear spot anywhere round the atom leads: the scored spot where it meets no label (a tie), else a
+  // clear spot, else (nothing round the atom is clear) the spot the new label blocks, or the scored spot.
+  if (!onLabel) return point;
+  if (wide) return inverseTransformPointForObject(molecule, wide.center);
   return blocked?.meetsMargin ? inverseTransformPointForObject(molecule, blocked.center) : point;
+}
+
+/**
+ * The charge tool's wider search, where no spot at the usual radius leads by the margin clear of the
+ * drawing (`electronMarkLeadSpot`): directions at the bisectors of the gaps between the atom's bonds,
+ * then every 5° from straight up; radii from a quarter bond length out to the larger of the usual
+ * placement radius and one and a half bond lengths, in 0.5 px steps, and only where none of those is
+ * clear and leads by more than `electronMarkLeadTolerancePx` (a large label in a page corner, or another
+ * molecule's label over the atom), on out to three bond lengths. Of the spots whose ink keeps clear of
+ * the molecule (`electronMarkInkMeetsMolecule`: bonds, labels, atoms, ring interiors) and that `accept`
+ * takes: the largest lead, counting every lead of at least `margin` as equal; then the direction farthest
+ * from any bond; then the radius nearest the usual placement radius; then the earlier spot. The lead is
+ * the exact value `lead` gives, so the same page in any order gives the same spot, bit for bit.
+ */
+function electronMarkWideLeadSpot(input: {
+  molecule: MoleculeObject;
+  atomId: string;
+  shape: ElectronMarkInkShape & { rotation: number };
+  margin: number;
+  lead: (center: LayoutPoint) => number;
+  accept: (center: LayoutPoint, rotation: number) => boolean;
+}): { center: LayoutPoint; rotation: number; lead: number } | undefined {
+  const { molecule, atomId, shape, margin } = input;
+  const atom = molecule.atoms.find(candidate => candidate.id === atomId);
+  if (!atom) return undefined;
+  const origin = transformPointForObject(molecule, atom);
+  if (!Number.isFinite(origin.x) || !Number.isFinite(origin.y)) return undefined;
+  const bondLength = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx;
+  const reach = electronMarkInkRadius(shape);
+  const neighborAngles = bondedNeighbors(molecule.atoms, molecule.bonds, atomId).map(neighbor => {
+    const point = transformPointForObject(molecule, neighbor);
+    return normalizeAngle(Math.atan2(point.y - origin.y, point.x - origin.x));
+  }).sort((left, right) => left - right);
+  const gaps = neighborAngles.map((angle, index) => {
+    const next = index === neighborAngles.length - 1 ? neighborAngles[0]! + Math.PI * 2 : neighborAngles[index + 1]!;
+    return { gap: next - angle, bisector: normalizeAngle(angle + (next - angle) / 2) };
+  }).sort((left, right) => right.gap - left.gap || left.bisector - right.bisector);
+  const directions = [...gaps.map(gap => gap.bisector), ...Array.from({ length: 72 }, (_, index) => normalizeAngle(-Math.PI / 2 + index * Math.PI / 36))]
+    .filter((angle, index, all) => all.findIndex(other => angularDistance(other, angle) < 1e-9) === index);
+  const separation = (angle: number) => neighborAngles.length
+    ? Math.round(Math.min(...neighborAngles.map(neighbor => angularDistance(angle, neighbor))) * 1e9) / 1e9 : Math.PI;
+  const step = 0.5;
+  const usual = Math.max(nativeChargeMarkSizePx * 1.35, bondLength * 0.55);
+  const inner = Math.floor(bondLength * 0.25 / step), outer = Math.floor(Math.max(usual, bondLength * 1.5) / step);
+  const farthest = Math.max(outer, Math.floor(bondLength * 3 / step));
+  if (!Number.isFinite(farthest) || farthest - inner > 4096) return undefined;
+  let nearby: MarkInkObstacleSnapshot | undefined;
+  const obstacles = () => nearby ??= moleculeInkObstacles(molecule).near(origin, farthest * step + reach + electronMarkInkClearancePx);
+  let best: { center: LayoutPoint; rotation: number; lead: number; score: number; separation: number; offset: number } | undefined;
+  for (const [from, to] of [[inner, outer], [outer + 1, farthest]] as const) for (const angle of best && best.lead > electronMarkLeadTolerancePx ? [] : directions) {
+    const rounded = separation(angle);
+    const rotation = shape.markKind === "lone-pair" ? normalizeAngle(angle + Math.PI / 2) * 180 / Math.PI : shape.rotation;
+    for (let index = from; index <= to; index++) {
+      const radius = index * step;
+      const center = { x: origin.x + Math.cos(angle) * radius, y: origin.y + Math.sin(angle) * radius };
+      const lead = input.lead(center);
+      if (!(lead > -Infinity)) continue;
+      const score = Math.min(lead, margin);
+      const offset = Math.abs(radius - usual);
+      if (best && !(score > best.score || score === best.score && (rounded > best.separation
+        || rounded === best.separation && offset < best.offset))) continue;
+      if (electronMarkInkMeetsMolecule(obstacles(), center, reach)) continue;
+      if (!input.accept(center, rotation)) continue;
+      best = { center, rotation, lead, score, separation: rounded, offset };
+    }
+  }
+  return best && { center: best.center, rotation: best.rotation, lead: best.lead };
 }
 
 /**
@@ -6356,6 +6533,34 @@ function electronMarkPageLead(
       if (!obstacles.mayReach(center, radius)) continue;
       for (const { point } of obstacles.atomsNear(center, radius)) nearest = Math.min(nearest, distance(center, point));
     }
+    return nearest - ownDistance;
+  };
+}
+
+/**
+ * `electronMarkPageLead` for centres within `radius` of the owning atom (`ownPoint`), read from the atoms
+ * gathered once near it: the distance to the nearest of them less the distance to the owning atom. Below
+ * the margin a lead is exact, the same value `electronMarkPageLead` gives (every atom within its reading
+ * radius is gathered); one that is at least the margin may read as any value at least the margin.
+ */
+function electronMarkPageLeadNear(
+  molecule: MoleculeObject, atomId: string, ownPoint: LayoutPoint, others: readonly MoleculeObject[], radius: number
+): (center: LayoutPoint) => number {
+  const margin = electronMarkOwnLeadMarginPx(molecule, atomId);
+  // A centre within `radius` reads atoms within its own distance plus the margin and a pixel.
+  const gather = 2 * radius + Math.max(0, margin) + 2;
+  const points: LayoutPoint[] = [];
+  for (const { id, point } of moleculeInkObstacles(molecule).atomsNear(ownPoint, gather)) if (id !== atomId) points.push(point);
+  for (const other of others) {
+    const obstacles = moleculeInkObstacles(other);
+    if (obstacles.mayReach(ownPoint, gather)) for (const { point } of obstacles.atomsNear(ownPoint, gather)) points.push(point);
+  }
+  const fallback = electronMarkPageLead(molecule, atomId, ownPoint, others, margin);
+  return center => {
+    const ownDistance = distance(center, ownPoint);
+    if (!(ownDistance <= radius)) return fallback(center);
+    let nearest = Infinity;
+    for (const point of points) nearest = Math.min(nearest, distance(center, point));
     return nearest - ownDistance;
   };
 }

@@ -18,8 +18,10 @@ import {
   atomIdsOnRingsClosedByNewBonds, atomLabelInkBoxes, distanceToSegment, electronMarkInkRadius, electronMarkOwnLeadBondFraction,
   electronMarkOwnLeadMarginPx, electronMarksClearingNewNeighbors, ElectronMarkPlacementIndex, nativeChargePlacementPointForAtom,
   nativeLegacyChargeSlotPointForAtom, nativeRadicalPlacementPointForAtom, planMoleculeAtomLabels, planPageSvgRender,
-  pointInsideRingsClosedByNewBonds, ringsClosedByNewBondsStorage, type LayoutBounds, type LayoutPoint, type PageSvgFragment
+  pointInsideRingsClosedByNewBonds, ringsClosedByNewBondsStorage, type LayoutBounds, type LayoutPoint, type NativeChargePlacementSign,
+  type PageSvgFragment
 } from "./index";
+import { chargedByMark, signLabelGlyphInkGap, signMeetsLabelGlyphInk } from "./chargeSignLabelGlyphInk.fixture";
 
 const bondLength = 22;
 const page = { width: 792, height: 612 };
@@ -280,6 +282,165 @@ describe("the charge tool keeps clear of the label its own sign brings", () => {
   }
 });
 
+/** An atom of `element` at `centre` with 22 px single bonds to carbons at `degrees` (page angles, y down). */
+function star(element: string, centre: LayoutPoint, degrees: readonly number[]): MoleculeObject {
+  return molecule([{ id: "a", element, formalCharge: 0, ...centre }, ...degrees.map((angle, index) => ({ id: `n${index}`, element: "C",
+    formalCharge: 0, x: centre.x + bondLength * Math.cos(angle * Math.PI / 180), y: centre.y + bondLength * Math.sin(angle * Math.PI / 180) }))],
+  degrees.map((_, index) => ({ id: `b${index}`, fromAtomId: "a", toAtomId: `n${index}`, order: "single" as const })));
+}
+
+/** The sign the tool places for `sign`, centred on `centre` (as drawn: its frame kept on the page). */
+function toolSign(sign: NativeChargePlacementSign, centre: LayoutPoint): ElectronMarkObject {
+  const shown = { x: Math.min(Math.max(centre.x, 9), page.width - 9), y: Math.min(Math.max(centre.y, 9), page.height - 9) };
+  return { ...chargeMark("sign", shown, { objectId: "molecule", atomId: "a" }), charge: sign.charge,
+    ...(sign.radical ? { radical: true } : {}), ...(sign.chargeStyle ? { chargeStyle: sign.chargeStyle } : {}) };
+}
+
+/**
+ * Whether some spot round atom `a` of `target` (every 5° from straight up; 0.5 px steps from a quarter bond out
+ * to three bonds) leads it by more than the tie tolerance with the sign's ink clear of every drawn bond, label
+ * (by its box) and atom of `drawn`, outside every ring of `ringIds`, and on the page.
+ */
+function clearLeadingSpotExists(target: MoleculeObject, drawn: MoleculeObject, sign: NativeChargePlacementSign, ringIds: readonly string[] = []): boolean {
+  const origin = target.atoms.find(atom => atom.id === "a")!;
+  const reach = electronMarkInkRadius(toolSign(sign, origin));
+  const parts = drawnBonds([drawn]), boxes = labelBoxes([drawn]);
+  const ring = ringIds.map(id => target.atoms.find(atom => atom.id === id)!);
+  for (let step = 0; step < 72; step++) for (let index = 11; index <= 132; index++) {
+    const angle = -Math.PI / 2 + step * Math.PI / 36;
+    const centre = { x: origin.x + Math.cos(angle) * index * 0.5, y: origin.y + Math.sin(angle) * index * 0.5 };
+    if (centre.x < 9 || centre.y < 9 || centre.x > page.width - 9 || centre.y > page.height - 9) continue;
+    if (lead([target], target.id, "a", centre).lead <= tieTolerance || (ring.length && inside(centre, ring))) continue;
+    if (parts.some(part => inkDistance(centre, part) < reach + 1) || boxes.some(box => boxDistance(centre, box) < reach + 1)) continue;
+    if (drawn.atoms.some(atom => distance(centre, atom) < reach)) continue;
+    return true;
+  }
+  return false;
+}
+
+const signs: { name: string; sign: NativeChargePlacementSign }[] = [
+  { name: "+1", sign: { charge: 1 } }, { name: "-1", sign: { charge: -1 } },
+  { name: "2+", sign: { charge: 2 } }, { name: "2-", sign: { charge: -2 } },
+  { name: "radical cation", sign: { charge: 1, radical: true } }, { name: "radical anion", sign: { charge: -1, radical: true } },
+  { name: "plain +1", sign: { charge: 1, chargeStyle: "plain" } }
+];
+
+describe("the charge tool keeps every spot clear of its own atom's label as drawn with the charge", () => {
+  it("a terminal C, N, O or S with its one bond at 285°: the old open slot put the sign on H2C, H3N, H2O, H2S, HN", () => {
+    for (const element of ["C", "N", "O", "S"]) for (const { name, sign } of signs) {
+      const target = star(element, { x: 200, y: 200 }, [285]);
+      const drawn = chargedByMark(target, "a", sign.charge, sign.radical === true);
+      const context = `${element} ${name}`;
+      const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height, undefined, sign)!;
+      const mark = toolSign(sign, point);
+      const reach = electronMarkInkRadius(mark);
+      expect(signLabelGlyphInkGap([drawn], centreOf(mark), reach), `${context}: glyph ink`).toBeGreaterThanOrEqual(1);
+      expectInkClear(mark, [drawn], context);
+      // A terminal atom has room: the sign leads its own atom by the margin.
+      expect(lead([target], target.id, "a", point).lead, context).toBeGreaterThanOrEqual(margin);
+      expect(nativeChargePlacementPointForAtom(target, "a", ElectronMarkPlacementIndex.of([target]), page.width, page.height, undefined, sign))
+        .toStrictEqual(point);
+      // A radical dot's first spot is the scored slot, unchanged.
+      expect(nativeRadicalPlacementPointForAtom(target, "a", [target], page.width, page.height))
+        .toStrictEqual(nativeLegacyChargeSlotPointForAtom(target, "a", [target], page.width, page.height));
+    }
+    // The +1 of the report: the old slot (the radical dot's spot) is the one whose ink met the label.
+    const ammonium = star("N", { x: 200, y: 200 }, [285]);
+    const slot = nativeLegacyChargeSlotPointForAtom(ammonium, "a", [ammonium], page.width, page.height)!;
+    expect(signMeetsLabelGlyphInk([chargedByMark(ammonium, "a", 1)], slot, electronMarkInkRadius(toolSign({ charge: 1 }, slot)))).toBe(true);
+    expect(nativeChargePlacementPointForAtom(ammonium, "a", [ammonium], page.width, page.height)).not.toEqual(slot);
+  });
+
+  it("every bond angle and every sign: a terminal C, N, O or S keeps the sign's ink off every label", () => {
+    for (const element of ["C", "N", "O", "S"]) for (let angle = 0; angle < 360; angle += 15) for (const { name, sign } of signs) {
+      const target = star(element, { x: 200, y: 200 }, [angle]);
+      const drawn = chargedByMark(target, "a", sign.charge, sign.radical === true);
+      const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height, undefined, sign)!;
+      const mark = toolSign(sign, point);
+      expect(signLabelGlyphInkGap([drawn], centreOf(mark), electronMarkInkRadius(mark)), `${element} ${angle}° ${name}`).toBeGreaterThanOrEqual(1);
+      expect(lead([target], target.id, "a", point).lead, `${element} ${angle}° ${name}`).toBeGreaterThanOrEqual(margin);
+    }
+  });
+
+  it("at the page's top edge (C at y = 9, bonds at 0° and 120°): the sign is not drawn inside its own CH", () => {
+    const target = star("C", { x: 200, y: 9 }, [0, 120]);
+    const drawn = chargedByMark(target, "a", 1);
+    const slot = nativeLegacyChargeSlotPointForAtom(target, "a", [target], page.width, page.height)!;
+    const reach = electronMarkInkRadius(toolSign({ charge: 1 }, slot));
+    // The old slot, drawn clamped onto the page, sat 11 px from the atom, inside the label.
+    expect(distance(centreOf(toolSign({ charge: 1 }, slot)), { x: 200, y: 9 })).toBeCloseTo(11, 6);
+    expect(signMeetsLabelGlyphInk([drawn], centreOf(toolSign({ charge: 1 }, slot)), reach)).toBe(true);
+    const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height)!;
+    const mark = toolSign({ charge: 1 }, point);
+    expect(centreOf(mark)).toEqual(point);
+    expect(signLabelGlyphInkGap([drawn], point, reach)).toBeGreaterThanOrEqual(1);
+    expectInkClear(mark, [drawn], "top edge");
+    expect(lead([target], target.id, "a", point).lead).toBeGreaterThan(tieTolerance);
+    expect(nativeChargePlacementPointForAtom(target, "a", ElectronMarkPlacementIndex.of([target]), page.width, page.height)).toStrictEqual(point);
+  });
+});
+
+describe("the charge tool sizes the sign and predicts the label by the charge it applies", () => {
+  it("a circled 2+ on O with bonds at 0°, 135° and 270° clears the OH it draws at its own 8.31 px reach", () => {
+    const target = star("O", { x: 200, y: 200 }, [0, 135, 270]);
+    const sign: NativeChargePlacementSign = { charge: 2 };
+    const mark = toolSign(sign, { x: 0, y: 0 });
+    expect(electronMarkInkRadius(mark)).toBeCloseTo(8.31, 2);
+    const drawn = chargedByMark(target, "a", 2);
+    expect(planMoleculeAtomLabels(drawn).find(plan => plan.atom.id === "a")?.label).toBe("OH");
+    const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height, undefined, sign)!;
+    const placed = toolSign(sign, point);
+    expectInkClear(placed, [drawn], "O 2+");
+    expect(signLabelGlyphInkGap([drawn], point, electronMarkInkRadius(placed))).toBeGreaterThanOrEqual(1);
+    expect(lead([target], target.id, "a", point).lead).toBeGreaterThan(tieTolerance);
+    // The spot a +1 takes is too near the OH for the 2+ (before, the tool placed every sign there).
+    const asSingle = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height)!;
+    expect(labelBoxes([drawn]).some(box => boxDistance(asSingle, box) <= electronMarkInkRadius(placed))).toBe(true);
+    expect(nativeChargePlacementPointForAtom(target, "a", ElectronMarkPlacementIndex.of([target]), page.width, page.height, undefined, sign))
+      .toStrictEqual(point);
+  });
+
+  it("an omitted sign is a +1 in the default style", () => {
+    for (const element of ["C", "N", "O"]) {
+      const target = star(element, { x: 200, y: 200 }, [90, 210, 330]);
+      expect(nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height, undefined, { charge: 1 }))
+        .toStrictEqual(nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height));
+    }
+  });
+});
+
+describe("the charge tool returns a tie only when no clear spot round the atom leads", () => {
+  it("Et3NH+ (N with three bonds at 90°, 210° and 330°): the sign leads N, not 22 / 22 / 22 px", () => {
+    const target = star("N", { x: 200, y: 200 }, [90, 210, 330]);
+    const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height)!;
+    expect(point).not.toEqual({ x: 200, y: 178 });
+    expect(lead([target], target.id, "a", point).lead).toBeGreaterThan(tieTolerance);
+    const drawn = chargedByMark(target, "a", 1);
+    expectInkClear(toolSign({ charge: 1 }, point), [drawn], "Et3NH+");
+    expect(signLabelGlyphInkGap([drawn], point, electronMarkInkRadius(toolSign({ charge: 1 }, point)))).toBeGreaterThanOrEqual(1);
+    expect(nativeChargePlacementPointForAtom(target, "a", ElectronMarkPlacementIndex.of([target]), page.width, page.height)).toStrictEqual(point);
+    // The radical dot keeps the scored slot (the tie).
+    expect(nativeRadicalPlacementPointForAtom(target, "a", [target], page.width, page.height)).toEqual({ x: 200, y: 178 });
+  });
+
+  it("crowded atoms of three, four and five bonds: a lead of more than 0.5 px wherever any clear spot gives one", () => {
+    const layouts = [[90, 210, 330], [0, 90, 180, 270], [30, 120, 210, 300], [0, 72, 144, 216, 288], [0, 60, 120, 180, 240]];
+    for (const element of ["C", "N", "O", "Si"]) for (const degrees of layouts) for (const sign of [{ charge: 1 }, { charge: -1 }, { charge: 2 }]) {
+      const target = star(element, { x: 200, y: 200 }, degrees);
+      const drawn = chargedByMark(target, "a", sign.charge);
+      const context = `${element} ${degrees.join("/")} ${sign.charge}`;
+      const point = nativeChargePlacementPointForAtom(target, "a", [target], page.width, page.height, undefined, sign)!;
+      const placedLead = lead([target], target.id, "a", point).lead;
+      if (placedLead <= tieTolerance) expect(clearLeadingSpotExists(target, drawn, sign), `${context}: a clear spot leads`).toBe(false);
+      // Never on a label while a clear spot exists.
+      const mark = toolSign(sign, point);
+      if (signMeetsLabelGlyphInk([drawn], point, electronMarkInkRadius(mark))) {
+        expect(clearLeadingSpotExists(target, drawn, sign), `${context}: on a label`).toBe(false);
+      }
+    }
+  });
+});
+
 describe("a charge placed first, then a group added at its atom", () => {
   for (const kind of rings) for (const group of groups) {
     it(`${kind.name}, then ${group.name}: the moved charge leads by the margin and clears the drawing`, () => {
@@ -487,10 +648,9 @@ describe("the charge tool measures its lead against every molecule on the page",
     const kind = rings[1]!;
     const target = ring(kind);
     const alone = nativeChargePlacementPointForAtom(target, "r0", [target], page.width, page.height)!;
-    // A long label whose atom, 40 px to the left and 8 px up, is far from the spot (it leads by 18 px) but
-    // whose ink, running right, covers it. (Level with the spot, it would leave no room between it and the
-    // "CH" the charged carbon draws.)
-    const label = molecule([{ id: "far", element: "CH2CH2CH2OH", formalCharge: 0, x: alone.x - 40, y: alone.y - 8 }], [], "other");
+    // A long label whose atom, 40 px to the left, is far from the spot (it leads by 18 px) but whose ink,
+    // running right, covers it.
+    const label = molecule([{ id: "far", element: "CH2CH2CH2OH", formalCharge: 0, x: alone.x - 40, y: alone.y }], [], "other");
     expect(lead([target, label], target.id, "r0", alone).lead).toBeGreaterThanOrEqual(margin);
     const objects: DocumentObject[] = [target, label];
     const boxes = labelBoxes([label]);
