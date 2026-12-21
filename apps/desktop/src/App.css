@@ -2828,6 +2828,26 @@ textarea:focus-visible,
   transform: none;
 }
 
+/* macOS resizable windows (Drawn Structure Settings, Molecular Inspector, plugin and analysis
+   panels): AppKit takes a press for native resizing before the page sees it in a 12x12 pt square at
+   a borderless resizable window's top-left corner and a 3 pt band along every edge (measured with
+   NSWindow's _isPointInResizeRegion: on macOS 27.2.1). The dot at the corner (x 1-11, y 3-13) sat
+   inside that square, so its clicks resized instead of closing. Here it starts 20 px from the
+   corner on one axis (8 pt clear of the square, and clear of the 19 pt corner target reported for
+   titled windows on macOS 26) and at least 3 px in on the other (clear of the edge band). Fixed
+   toolbars, Windows and Linux keep their dot where it was. Panel windows: see
+   .plugin-panel-window-title below. */
+.palette-window-shell > .palette-title .palette-close-button[data-resize-corner-inset="macos"] {
+  z-index: 1;
+  top: 20px;
+  left: 3px;
+}
+
+/* Its grip dots start below the moved dot. */
+.palette-window-shell > .palette-title:has(> .palette-close-button[data-resize-corner-inset="macos"])::after {
+  top: 34px;
+}
+
 .palette-title[data-palette-title-drag-surface="true"] {
   cursor: grab;
 }
@@ -6824,6 +6844,18 @@ body.file-warnings-window {
   font-size: 10px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+/* macOS: the panel is a resizable borderless window, so its close dot moves right along the title
+   strip, out of the native resize corner (see the resizable palettes' dot above for the measured
+   zone). The page is marked by its native builder on macOS only (lib.rs,
+   plugin_panel_page_initialization_script); Windows and Linux panels keep the dot at the left. */
+:root[data-resize-corner-inset="macos"] .plugin-panel-window-title {
+  padding-left: 38px;
+}
+
+:root[data-resize-corner-inset="macos"] .plugin-panel-window-title > .palette-close-button {
+  left: 20px;
 }
 
 /* Plugin panel windows (declarative report surface) */

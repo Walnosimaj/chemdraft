@@ -1306,7 +1306,7 @@ import {
   electronMarkSpecStatusNoun, eyedropperChooseTargetStatusLabel, eyedropperSameTargetStatusLabel, eyedropperStatusLabel,
   formatAnalysisRunStatus, formatAnalysisStatus, formatValidationFailure, freehandArtStatusLabel, nativePlaceholderAtomStatus,
   nativeTextObjectLabel, objectStyleResultStatus, pathArtDrawStatusLabel, scissorsStatusLabel, selectToolStatusLabel,
-  selectedNativeTextObjectLabel, validationNotCheckedReport, validationResultReport
+  selectedNativeTextObjectLabel, validationNotCheckedReport, validationOutOfDateReport, validationResultReport
 } from "./documentWindow/status/statusText";
 import {
   containsRawEngineWording, engineFailureSentence, errorStatusText, errorStatusTextAfterChange, isEngineFailure,
@@ -2821,8 +2821,11 @@ export function MainWindow({
   const moleculeStyleOverridePromptRef = useRef(moleculeStyleOverridePrompt);
   moleculeStyleOverridePromptRef.current = moleculeStyleOverridePrompt;
   const [interactive3dWorkspace, setInteractive3dWorkspace] = useState<Interactive3dWorkspaceState | undefined>();
-  // A save's status outranks the open Interactive 3D workspace's own hint until the next overlay press.
-  const [saveStatusOverWorkspaceId, setSaveStatusOverWorkspaceId] = useState<number | undefined>();
+  // A save's status (saved, canceled or failed) outranks the open Interactive 3D workspace's own text until
+  // the next overlay press, or until that text changes by itself (a poll result, a timeout, an energy update):
+  // the mark holds the workspace and the text it showed when the save message went up.
+  const [saveStatusOverWorkspace, setSaveStatusOverWorkspace] =
+    useState<{ openId: number; workspaceText: string } | undefined>();
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
   const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
@@ -3218,7 +3221,21 @@ export function MainWindow({
   rotationInputRef.current = rotationInput;
   objectResizeInputRef.current = objectResizeInput;
   interactive3dWorkspaceRef.current = interactive3dWorkspace;
-  const workspaceStatus = interactive3dWorkspace?.openId === saveStatusOverWorkspaceId ? undefined : interactive3dWorkspace;
+  const workspaceStatusText = interactive3dWorkspace ? interactive3dWorkspaceStatusText({
+    status: interactive3dWorkspace.status, energyLabel: interactive3dWorkspace.energyLabel,
+    warnings: interactive3dWorkspace.session?.warnings ?? []
+  }) : undefined;
+  const saveStatusShowsOverWorkspace = interactive3dWorkspace !== undefined &&
+    saveStatusOverWorkspace?.openId === interactive3dWorkspace.openId &&
+    saveStatusOverWorkspace.workspaceText === workspaceStatusText;
+  const workspaceStatus = saveStatusShowsOverWorkspace ? undefined : interactive3dWorkspace;
+  // While the save message is up it also goes over an older Spin 3D / Interactive 3D message (a stereo warning).
+  const spin3dStatusMessage = saveStatusShowsOverWorkspace ? undefined : spin3dErrorMessage;
+  // A save message that has yielded stays yielded: the workspace text coming back to what it read never
+  // brings back an old save message.
+  useEffect(() => {
+    if (saveStatusOverWorkspace && !saveStatusShowsOverWorkspace) setSaveStatusOverWorkspace(undefined);
+  }, [saveStatusOverWorkspace, saveStatusShowsOverWorkspace]);
   activeToolCommandIdRef.current = activeToolState.activeCommandId;
   nativePaletteRef.current = nativePalette;
   hoveredNativeDeleteTargetRef.current = hoveredNativeDeleteTarget;
@@ -3470,6 +3487,9 @@ export function MainWindow({
     activeDocumentTabId, document.id, document.selection, selectedNativeMoleculePart,
     selectedNativeMoleculeParts, colorHistoryBoundary.current.revision
   ]);
+  // The active document instance, for the palettes' choosers: an open chooser closes, without committing, when it
+  // changes (a tab switch, New, Open, a closed tab).
+  const chooserDocumentKey = requestDocumentKey(activeDocumentTabId);
 
   const currentToolbarTextStateRef = useRef(
     createToolsetTextStylePayload(
@@ -3483,7 +3503,8 @@ export function MainWindow({
       analysisBusy,
       false,
       currentTable,
-      colorContextKey
+      colorContextKey,
+      chooserDocumentKey
     )
   );
   currentToolbarTextStateRef.current = createToolsetTextStylePayload(
@@ -3497,7 +3518,8 @@ export function MainWindow({
     analysisBusy,
     false,
     currentTable,
-    colorContextKey
+    colorContextKey,
+    chooserDocumentKey
   );
   const activeEditorMolecule =
     selectedMolecule && selectedMolecule.id === activeEditorObjectId ? selectedMolecule : undefined;
@@ -5015,7 +5037,8 @@ export function MainWindow({
         analysisBusy,
         analysisReportIsStale,
         currentTable,
-        colorContextKey
+        colorContextKey,
+        chooserDocumentKey
       )
     ).catch(() => undefined);
     // `analysisReport` reaches this through `analysisReportForBroadcast`, so a detached Molecular
@@ -5032,7 +5055,8 @@ export function MainWindow({
     currentToolbarSelection,
     currentToolbarTextScript,
     currentToolbarTextStyle,
-    colorContextKey
+    colorContextKey,
+    chooserDocumentKey
   ]);
 
   useEffect(() => {
@@ -6255,6 +6279,8 @@ export function MainWindow({
 
   const reportSpin3dError = useCallback((message: string) => {
     setSpin3dErrorMessage(message);
+    // A new 3D message goes over a save message already shown.
+    setSaveStatusOverWorkspace(undefined);
     setStatus(message);
   }, []);
 
@@ -7312,7 +7338,7 @@ export function MainWindow({
   }, [applySpin, settleSpin3dTug]);
 
   const handleSpinOverlayPointerDown = useCallback((event: PointerEvent<SVGSVGElement>) => {
-    setSaveStatusOverWorkspaceId(undefined);
+    setSaveStatusOverWorkspace(undefined);
     event.preventDefault();
     event.stopPropagation();
     const gestures = deferredSpinGesturesRef.current;
@@ -11436,9 +11462,10 @@ export function MainWindow({
   const cancelDocumentTabSessions = useCallback(() => {
     // Whether any preview is in the document now: the dirty rule then settles the flag after the rollback.
     const previewing = interactionSessions.flushBaseDocument() !== undefined;
-    // Roll a chooser's hover preview back first, never commit it: a tab switch, a parked tab and a
-    // prompted quit's snapshot keep only what the user committed. Rolled back before any other write, so
-    // the history boundary (`settlePalettePreviewRef`) finds nothing left to commit.
+    // Roll back any chooser preview still open (a live drag, a system Colors value not yet committed) first,
+    // never commit it: a tab switch, a parked tab and a prompted quit's snapshot keep only what the user
+    // committed, and the open chooser closes with the document change. With both sessions gone, the history
+    // boundary call (`settlePalettePreviewRef`) has nothing left to commit.
     cancelObjectStylePreview();
     cancelMoleculeInspectorPreview();
     settlePalettePreviewRef.current("tab cleanup");
@@ -11538,10 +11565,10 @@ export function MainWindow({
   const tabHoverRollbackRef = useRef(() => { cancelObjectStylePreview(); cancelMoleculeInspectorPreview(); });
   tabHoverRollbackRef.current = () => { cancelObjectStylePreview(); cancelMoleculeInspectorPreview(); };
   const snapshotDocumentTab = useCallback((finishDrafts = true, onRefused?: (message: string) => void) => {
-    // A switch is an edit-ending gesture. Finish drafts while their document is still active. A chooser's
-    // hover preview is rolled back first, never committed: finishing a draft writes, and any write commits
-    // the hover open at that moment (finding 4 of R-HD-03a round 3). New, Open, a tab switch, close and the
-    // prompted quit all snapshot here.
+    // A switch is an edit-ending gesture. Finish drafts while their document is still active. An open chooser
+    // preview (a live drag or a system Colors value not yet committed) is rolled back first, never committed:
+    // finishing a draft writes, and any write commits the preview open at that moment (finding 4 of R-HD-03a
+    // round 3). New, Open, a tab switch, close and the prompted quit all snapshot here.
     if (finishDrafts) tabHoverRollbackRef.current();
     if (finishDrafts) {
       const reportError = (message: string) => {
@@ -11769,7 +11796,8 @@ export function MainWindow({
   }, [installDocumentTab, invalidateRequestDocument, newDocumentTab, snapshotDocumentTab]);
 
   const requestCloseDocumentTab = useCallback((id = activeDocumentTabIdRef.current) => {
-    // A chooser's hover preview is rolled back, not committed, before a close can prompt or save.
+    // Any open chooser preview (a live drag, a system Colors value not yet committed) is rolled back, not
+    // committed, before a close can prompt or save; the settle call below then has no session left.
     cancelObjectStylePreview();
     cancelMoleculeInspectorPreview();
     settlePalettePreviewRef.current("close");
@@ -13053,6 +13081,16 @@ export function MainWindow({
     return false;
   }, keptDrawingsPromptReady ? keptDrawingsPrompt : undefined, true, async () => "cancel");
 
+  // Puts a save's message over the open Interactive 3D workspace's text, as that text reads now.
+  const showSaveStatusOverWorkspace = useCallback(() => {
+    const workspace = interactive3dWorkspaceRef.current;
+    setSaveStatusOverWorkspace(workspace ? {
+      openId: workspace.openId,
+      workspaceText: interactive3dWorkspaceStatusText({
+        status: workspace.status, energyLabel: workspace.energyLabel, warnings: workspace.session?.warnings ?? []
+      })
+    } : undefined);
+  }, []);
   const saveDocumentTabById = useCallback(async (savingTabId: string, forceSaveAs: boolean): Promise<boolean> => {
     const active = savingTabId === activeDocumentTabIdRef.current;
     const snapshot = documentTabSnapshotsRef.current.get(savingTabId);
@@ -13096,7 +13134,7 @@ export function MainWindow({
         const saveStatus = formatSaveStatus(displayName, payload.warnings);
         if (objectDragRef.current) objectDragSaveStatusRef.current = { drag: objectDragRef.current, status: saveStatus };
         setStatus(saveStatus);
-        setSaveStatusOverWorkspaceId(interactive3dWorkspaceRef.current?.openId);
+        showSaveStatusOverWorkspace();
       } else {
         const snapshot = documentTabSnapshotsRef.current.get(savingTabId);
         if (snapshot) documentTabSnapshotsRef.current.set(savingTabId, {
@@ -13129,7 +13167,10 @@ export function MainWindow({
       }
       if (!path) {
         const canceled = `${restoreNotice ? `${restoreNotice} ` : ""}Save canceled. The tab is still open.`;
-        if (savingTabId === activeDocumentTabIdRef.current) setStatus(restoreNotice ? canceled : "Save canceled");
+        if (savingTabId === activeDocumentTabIdRef.current) {
+          setStatus(restoreNotice ? canceled : "Save canceled");
+          showSaveStatusOverWorkspace();
+        }
         if (closeTabPromptRef.current === savingTabId) setCloseTabSaveMessage(canceled);
         return false;
       }
@@ -13143,11 +13184,15 @@ export function MainWindow({
       return true;
     } catch (error) {
       const message = `Save failed: ${error instanceof Error ? error.message : String(error)}`;
-      setStatus(message);
+      // As the success path: the failure belongs to the saving tab. In front, it goes to the status row (over the
+      // Interactive 3D text); parked, into that tab's snapshot status (`setTabStatus`), shown when the user
+      // returns to it, never into the tab in front.
+      setTabStatus(savingTabId, message);
+      if (savingTabId === activeDocumentTabIdRef.current) showSaveStatusOverWorkspace();
       if (closeTabPromptRef.current === savingTabId) setCloseTabSaveMessage(message);
       return false;
     }
-  }, [documentForFlush, shortcutPlatform]);
+  }, [documentForFlush, setTabStatus, shortcutPlatform, showSaveStatusOverWorkspace]);
 
   // The dirty rule around previews, checked after every render: when a preview begins or ends (a gesture's
   // release, Escape or cancel, a typed entry's Keep or Cancel, a hover's commit or cancel), and on every
@@ -13521,6 +13566,23 @@ export function MainWindow({
     },
     []
   );
+  // The drawing the Validation Result window's result (or molecule-specific "Not checked" reason) describes:
+  // its tab, its document, and the validated molecule and its page's brackets as they stood after Validate's own
+  // write (`validationBasisMolecule`: everything but the molecule's style and `chemistry` records, so a colour
+  // change or undoing that write keeps the result, and a move or any other edit does not). Once the drawing in
+  // front no longer matches (another tab, another document, the molecule or a bracket edited, the molecule gone)
+  // the window shows "out of date" instead; nothing is re-validated.
+  // Selection changes keep the result; coming back to the validated tab does not restore it.
+  const validationResultBasisRef = useRef<{ tabId: string; identity: number; moleculeId: string; molecule: string } | undefined>(undefined);
+  useEffect(() => {
+    const basis = validationResultBasisRef.current;
+    if (!basis) return;
+    if (activeDocumentTabIdRef.current === basis.tabId && documentIdentityRef.current === basis.identity &&
+      validationBasisMolecule(document, basis.moleculeId) === basis.molecule) return;
+    validationResultBasisRef.current = undefined;
+    void publishAnalysisWindow(VALIDATION_RESULT_WINDOW_ID, "Validation Result",
+      { kind: "report", report: validationOutOfDateReport() });
+  }, [activeDocumentTabId, document, publishAnalysisWindow]);
 
   insertTableCommandRef.current = (dimensions, tabId = activeDocumentTabIdRef.current, preset = "three-line") => {
     const active = tabId === activeDocumentTabIdRef.current;
@@ -13998,17 +14060,28 @@ export function MainWindow({
             setStatus("No selected structure");
             return;
           }
-          const publishValidationResult = (report: PluginPanelReport) => publishAnalysisWindow(
-            VALIDATION_RESULT_WINDOW_ID,
-            "Validation Result",
-            { kind: "report", report },
-            { open: true, focus: true, width: 500, height: 520 }
-          );
+          const publishValidationResult = (report: PluginPanelReport) => {
+            validationResultBasisRef.current = undefined;
+            return publishAnalysisWindow(
+              VALIDATION_RESULT_WINDOW_ID,
+              "Validation Result",
+              { kind: "report", report },
+              { open: true, focus: true, width: 500, height: 520 }
+            );
+          };
+          // Read after Validate's own write, so that write never makes the result out of date.
+          const markValidationResultBasis = () => {
+            const shown = validationBasisMolecule(documentRef.current, molecule.id);
+            validationResultBasisRef.current = shown === undefined ? undefined
+              : { tabId: validatedTabId, identity: validatedIdentity, moleculeId: molecule.id, molecule: shown };
+          };
           // Every exit that does not check this structure still replaces the window's result: an earlier
           // structure's result must never stand for this one. Nothing is written to the drawing.
+          // The reason is about this structure as drawn, so it goes out of date as a result does.
           const showNotChecked = (reason: string, status: string) => {
             setLastAnalysis(null);
             publishValidationResult(validationNotCheckedReport(reason));
+            markValidationResultBasis();
             setStatus(status);
           };
 
@@ -14075,13 +14148,16 @@ export function MainWindow({
             const unspellableLabels = nativeMoleculeUnspellableLabels(molecule);
             // Applied to the present document, which the check above found equal to the validated one;
             // the check runs again where the commit installs, so nothing else can be overwritten.
-            commitDocumentChange(present => validationResultStillCurrent(present)
-              ? applyAnalysisToSelectedMolecule(present, analysis) : present, "Validate Selected Structure");
+            try {
+              commitDocumentChange(present => validationResultStillCurrent(present)
+                ? applyAnalysisToSelectedMolecule(present, analysis) : present, "Validate Selected Structure");
+            } finally { markValidationResultBasis(); }
             const placeholderNote = nativePlaceholderAtomStatus(unspellableLabels);
             setStatus(placeholderNote ? `Validated with ${placeholderNote}` : formatAnalysisStatus(analysis));
             return;
           }
 
+          markValidationResultBasis();
           setStatus(formatValidationFailure(analysis));
         }
       });
@@ -20209,7 +20285,7 @@ export function MainWindow({
     handleObjectResizeInputKeep();
   };
   rollBackPreviewsBeforeCutRef.current = () => {
-    // As the tab cleanup: the hover previews first, then the typed entries, each to its own start document.
+    // As the tab cleanup: the chooser previews first, then the typed entries, each to its own start document.
     cancelObjectStylePreview();
     cancelMoleculeInspectorPreview();
     if (rotationInputRef.current) handleRotationInputCancel();
@@ -25679,6 +25755,7 @@ export function MainWindow({
                 widgetState={{
                   commandSpecs: shellCommandSpecs,
                   colorContextKey,
+                  documentKey: chooserDocumentKey,
                   currentZoom: viewport,
                   currentObjectColor: currentToolbarObjectColor,
                   currentArtStyle,
@@ -26560,12 +26637,9 @@ export function MainWindow({
           style={rulersVisible ? { paddingLeft: RULER_THICKNESS } : undefined}>
           <div className="status-row-main">
             <span data-status-message role="status" aria-live="polite" className="status-message"
-              title={spin3dErrorMessage ?? (workspaceStatus ? interactive3dWorkspaceStatusText({
-                status: workspaceStatus.status, energyLabel: workspaceStatus.energyLabel,
-                warnings: workspaceStatus.session?.warnings ?? []
-              }) : !hoveredNativeWarning && handoffStatusLines
+              title={spin3dStatusMessage ?? (workspaceStatus ? workspaceStatusText : !hoveredNativeWarning && handoffStatusLines
                 ? status : statusMessageTitle(hoveredNativeWarning ?? status, fileWarningsTooltip(warningReports)))}>
-              {spin3dErrorMessage ?? (workspaceStatus
+              {spin3dStatusMessage ?? (workspaceStatus
                 ? <Interactive3dWorkspaceStatus status={workspaceStatus.status}
                     energyLabel={workspaceStatus.energyLabel} warnings={workspaceStatus.session?.warnings ?? []} />
                 : hoveredNativeWarning ?? (handoffStatusLines ? handoffStatusLines.map((line, index) =>
@@ -26871,4 +26945,24 @@ function projectedPointsPathD(
 
 function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * The validated molecule as the Validation Result window's out-of-date check compares it: the whole molecule
+ * object except its `style` record and the `chemistry` record Validate itself writes (so coordinates, bond
+ * display, label placement, E/Z and every other field count), plus every bracket on its page (a repeat unit's
+ * membership can come from geometry, so any added, changed or removed bracket counts). Keys are sorted, so only a
+ * change of value makes the result out of date; anything more eager only asks the user to validate again.
+ * Undefined when the molecule is gone.
+ */
+function validationBasisMolecule(present: ChemDraftDocument, moleculeId: string): string | undefined {
+  const page = present.pages.find(candidate => candidate.objects.some(object => object.id === moleculeId));
+  const object = page?.objects.find(candidate => candidate.id === moleculeId);
+  if (!page || object?.type !== "molecule") return undefined;
+  return JSON.stringify({
+    molecule: { ...object, style: undefined, chemistry: undefined },
+    brackets: page.objects.filter(candidate => candidate.type === "bracket")
+  }, (_key, value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+    : value);
 }
