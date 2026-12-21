@@ -200,7 +200,8 @@ machines", which the asset check requires to be attached.
    **as the last step before un-drafting on a Mac** run
    `node tools/release/release-checksums.mjs --tag vX.Y.Z` to upload the final combined sums, both
    `verify-macos-app.mjs --release --dmg` checks and
-   `node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha>` against GitHub,
+   `node tools/release/check-release-assets.mjs --tag vX.Y.Z --commit <full-sha> --feeds path/to/staging`
+   against GitHub and the five staged update feeds,
    as listed in [the final checklist](four-builds.md#last-step-before-un-drafting).
    It must report PASS without skip or incomplete flags; then publish the joint release. Only **after** both installer
    URLs are publicly downloadable, commit the generated `latest.json` and `latest-allusers.json`

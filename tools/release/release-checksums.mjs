@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -15,9 +15,38 @@ export function releaseChecksums(directory) {
     .map(({ name }) => `${digest(join(directory, name))}  ${name}`).sort((a, b) => a.slice(66).localeCompare(b.slice(66)));
 }
 
+/**
+ * Where `output` actually lands: the native realpath of its directory as given (so the filesystem
+ * follows each symbolic link before `..`, never a string collapse first), joined with its own name.
+ * The directory must exist; the name must be a file name, not "." or "..".
+ */
+export function canonicalOutputPath(output, { label = "Checksum output" } = {}) {
+  if (typeof output !== "string" || !output) throw new Error(`${label}: expected a file path`);
+  const name = basename(output);
+  if (!name || name === "." || name === "..") throw new Error(`${label} ${output}: expected a file path, not a directory`);
+  let folder;
+  try { folder = realpathSync.native(dirname(output)); }
+  catch (error) { throw new Error(`${label} ${output}: its directory ${dirname(output)} cannot be resolved (${error.code ?? error.message})`); }
+  return join(folder, name);
+}
+
+/**
+ * Writes `content` to a new temporary file beside the canonical `output` and renames it into place,
+ * so whatever is at `output` (a hard link, a symbolic link) is replaced, never written through.
+ */
+export function replaceFile(output, content, { label } = {}) {
+  const target = canonicalOutputPath(output, { label });
+  const temporary = join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  // "wx": never open an existing file (or a link planted at the temporary name).
+  writeFileSync(temporary, content, { encoding: "utf8", flag: "wx" });
+  try { renameSync(temporary, target); }
+  catch (error) { rmSync(temporary, { force: true }); throw error; }
+  return target;
+}
+
 export function writeReleaseChecksums(directory, output = join(directory, SUMS_FILE)) {
   const content = `${releaseChecksums(directory).join("\n")}\n`;
-  writeFileSync(output, content, { encoding: "utf8" });
+  replaceFile(output, content);
   return content;
 }
 
