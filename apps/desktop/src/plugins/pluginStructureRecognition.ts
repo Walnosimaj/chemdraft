@@ -30,8 +30,8 @@ const RESERVED_RECOGNITION_OBJECT_IDS = new Set<string>();
  *
  * `inspectStereo` reads the defined stereo of the reading and of the structure to insert, so that any
  * stereo lost, changed or gained between them is named (see `recognitionStereoLossWarnings`). The
- * check always runs: whichever of the two a caller does not inject is the app's RDKit, loaded once,
- * on first use, for both. */
+ * check always runs: whichever of the two a caller does not inject is RDKit, started once, on first
+ * use, for both (an RDKit loader the caller installed, else the app's; see `appRecognitionChemistry`). */
 export async function preparePluginStructureRecognition(
   outcome: Extract<StructureRecognitionOutcome, { status: "recognized" }>,
   image: PluginProvidedImage,
@@ -283,6 +283,8 @@ interface StereoFindings {
   /** Losses the image shows that cannot be put on an atom. */
   unnamedLost: number;
   changed: string[];
+  /** Configurations that differ from the one the image's wedges and hashes define. */
+  imageChanged: string[];
   gained: string[];
   /** Whole-structure differences no atom or bond above accounts for. */
   overall: string[];
@@ -302,10 +304,12 @@ interface StereoFindings {
  *   double bonds between two atoms MolScribe drew in the image (never one an abbreviation expansion
  *   added and placed). MolScribe has no "either" bond, so such a mark on a drawn E or Z bond is an
  *   E/Z the conversion lost;
- * - each wedge or hash MolScribe read: it marks a stereocentre at one of its two atoms. When neither
- *   atom has a configuration in the structure to insert and one of them could have one (the
- *   narrow end first), that atom's stereo was lost. A wedge at atoms that cannot be stereocentres
- *   says nothing;
+ * - each wedge or hash MolScribe read, at the stereocentre it defines (its narrow end, `begin`):
+ *   lost when that centre has no configuration in the structure to insert, changed when RDKit,
+ *   reading the molfile restated with only the image's wedges at MolScribe's coordinates
+ *   (`rawWedgeMolfile`), gives it another configuration. A configuration kept at the other end says
+ *   nothing about it. Only when the narrow end cannot be a stereocentre is the other end judged, for
+ *   loss alone; a wedge at atoms that cannot be stereocentres says nothing;
  * - the returned SMILES against the structure to insert, as RDKit canonical isomeric SMILES, split
  *   into tetrahedral and E/Z stereo. Its atom order is not the molfile's, so a difference no atom or
  *   bond above accounts for is said as a whole.
@@ -365,8 +369,8 @@ export async function recognitionStereoLossWarnings(
     a !== undefined && b !== undefined && a !== "defined" && b !== "defined" && a !== b;
 
   const findings: Record<StereoKind, StereoFindings> = {
-    atom: { lost: [], unnamedLost: 0, changed: [], gained: [], overall: [] },
-    ez: { lost: [], unnamedLost: 0, changed: [], gained: [], overall: [] }
+    atom: { lost: [], unnamedLost: 0, changed: [], imageChanged: [], gained: [], overall: [] },
+    ez: { lost: [], unnamedLost: 0, changed: [], imageChanged: [], gained: [], overall: [] }
   };
   const wedges = outcome.bonds.filter((bond) =>
     WEDGE_BOND_TYPES.has(bond.bondType.trim().toLowerCase()) &&
@@ -394,15 +398,45 @@ export async function recognitionStereoLossWarnings(
       else if (reported === undefined && kept !== undefined) findings.atom.gained.push(named(index));
       else if (differ(reported, kept)) findings.atom.changed.push(named(index));
     }
-    // The wedges and hashes MolScribe read in the image, each judged at its own atoms.
-    if (image) {
-      for (const wedge of wedges) {
-        const ends = [image.rawToMolfile.get(wedge.begin), image.rawToMolfile.get(wedge.end)]
-          .filter((index): index is number => index !== undefined);
-        if (ends.some((index) => drawn.centres.has(index))) continue;
-        const centre = ends.find((index) => drawn.unspecifiedCentres.has(index));
-        if (centre !== undefined) lostCentres.add(centre);
+    // The wedges and hashes MolScribe read in the image. Each defines the stereocentre at its narrow
+    // end, and is judged there alone: a configuration kept at its other end (a neighbouring centre
+    // with its own wedge) says nothing about it. The configuration the image's wedges define, read by
+    // RDKit from MolScribe's coordinates, is compared with the one the structure to insert has.
+    if (image && wedges.length > 0) {
+      const restated = rawWedgeMolfile(outcome.molfile, outcome.atoms, outcome.bonds, wedges, image);
+      let fromImage: RecognitionStereoReading | undefined;
+      if (restated) {
+        try {
+          const [reading] = await inspect([restated.molfile]);
+          if (!reading || reading.atomicNumbers.length !== molfile.atomicNumbers.length ||
+            reading.atomicNumbers.some((z, index) => molfile.atomicNumbers[index] !== z)) {
+            throw new Error("the wedges read in the image could not be put on the recognized molfile's atoms");
+          }
+          fromImage = reading;
+        } catch (error) {
+          warnings.push({
+            code: "recognition.stereo_unchecked",
+            message: `ChemDraft could not compare the configurations the wedges and hashes read in the image define with the structure to insert (${
+              messageOf(error).replace(/\.$/, "")}); check the stereochemistry.`
+          });
+        }
       }
+      const possible = (index: number) => drawn.centres.has(index) || drawn.unspecifiedCentres.has(index);
+      const imageChanged = new Set<number>();
+      for (const wedge of wedges) {
+        const narrow = image.rawToMolfile.get(wedge.begin);
+        if (narrow !== undefined && possible(narrow)) {
+          const kept = drawn.centres.get(narrow);
+          if (kept === undefined) lostCentres.add(narrow);
+          else if (restated?.centres.has(narrow) && differ(fromImage?.centres.get(narrow), kept)) imageChanged.add(narrow);
+          continue;
+        }
+        // The narrow end cannot be a stereocentre (a wedge drawn the wrong way round, or one that begins
+        // at a label): the other end is the only centre the mark can mean.
+        const wide = image.rawToMolfile.get(wedge.end);
+        if (wide !== undefined && !drawn.centres.has(wide) && drawn.unspecifiedCentres.has(wide)) lostCentres.add(wide);
+      }
+      findings.atom.imageChanged.push(...[...imageChanged].sort((a, b) => a - b).map(named));
     }
     findings.atom.lost.push(...[...lostCentres].sort((a, b) => a - b).map(named));
   } else if (molfile.centres.size + molfile.doubleBonds.size + geometry.doubleBonds.size + wedges.length > 0) {
@@ -424,7 +458,7 @@ export async function recognitionStereoLossWarnings(
   // when it was not compared atom by atom.
   const nameless = (kind: StereoKind) => {
     const found = findings[kind];
-    return found.lost.length + found.unnamedLost + found.changed.length + found.gained.length === 0;
+    return found.lost.length + found.unnamedLost + found.changed.length + found.imageChanged.length + found.gained.length === 0;
   };
   let incomparable = false;
   for (const kind of ["atom", "ez"] as const) {
@@ -472,6 +506,11 @@ export async function recognitionStereoLossWarnings(
           : `${marks(atom.unnamedLost)} (wedge, hash or chirality) could not be kept`]
       : []),
     ...(atom.changed.length > 0 ? [`the configuration at ${atom.changed.join(", ")} differs from the recognized one`] : []),
+    ...(atom.imageChanged.length === 1
+      ? [`the configuration at ${atom.imageChanged[0]} differs from the one the wedge or hash read in the image defines`]
+      : atom.imageChanged.length > 1
+        ? [`the configurations at ${atom.imageChanged.join(", ")} differ from the ones the wedges and hashes read in the image define`]
+        : []),
     ...atom.gained.map((where) => `${where} gains a configuration the recognition did not report`),
     ...atom.overall
   ];
@@ -570,14 +609,212 @@ export function molfileWithoutEitherDoubleBonds(molfile: string): string {
     }
     return lines.join("\n");
   }
-  // V3000 fields are separated by any run of blanks.
+  // V3000 fields are separated by any run of blanks, and a record may go on over continuation lines.
   let inBonds = false;
-  return lines.map((line) => {
+  return molfileRecords(molfile).map((line) => {
     if (/^M\s+V30\s+BEGIN\s+BOND\b/.test(line)) inBonds = true;
     else if (/^M\s+V30\s+END\s+BOND\b/.test(line)) inBonds = false;
     else if (inBonds && /^M\s+V30\s+\d+\s+2\s/.test(line)) return line.replace(/\s+CFG\s*=\s*2(?=\s|$)/, "");
     return line;
   }).join("\n");
+}
+
+type ImageDrawnAtoms = { drawnCount: number; rawToMolfile: ReadonlyMap<number, number> };
+type RawWedge = Extract<StructureRecognitionOutcome, { status: "recognized" }>["bonds"][number];
+
+/** One atom or bond record of a molfile, by line number in `molfileRecords`. */
+interface MolfileTable {
+  version: "V2000" | "V3000";
+  lines: string[];
+  atoms: { line: number; x: number; y: number }[];
+  bonds: { line: number; a: number; b: number; order: number }[];
+}
+
+/** The atom coordinates and bonds of a V2000 or V3000 molfile (0-based atoms), or undefined when its
+ * tables cannot be read. */
+function molfileTable(molfile: string): MolfileTable | undefined {
+  const lines = molfileRecords(molfile);
+  const counts = lines[3] ?? "";
+  if (/V2000\s*$/.test(counts)) {
+    const atomCount = Number.parseInt(counts.slice(0, 3), 10);
+    const bondCount = Number.parseInt(counts.slice(3, 6), 10);
+    if (!Number.isInteger(atomCount) || !Number.isInteger(bondCount) || lines.length < 4 + atomCount + bondCount) return undefined;
+    const atoms = Array.from({ length: atomCount }, (_, index) => {
+      const line = lines[4 + index]!;
+      return { line: 4 + index, x: Number(line.slice(0, 10)), y: Number(line.slice(10, 20)) };
+    });
+    const bonds = Array.from({ length: bondCount }, (_, index) => {
+      const line = lines[4 + atomCount + index]!;
+      return {
+        line: 4 + atomCount + index,
+        a: Number.parseInt(line.slice(0, 3), 10) - 1,
+        b: Number.parseInt(line.slice(3, 6), 10) - 1,
+        order: Number.parseInt(line.slice(6, 9), 10)
+      };
+    });
+    return { version: "V2000", lines, atoms, bonds };
+  }
+  if (!/V3000\s*$/.test(counts)) return undefined;
+  const atoms: MolfileTable["atoms"] = [];
+  const bonds: MolfileTable["bonds"] = [];
+  let block: "atom" | "bond" | undefined;
+  lines.forEach((line, index) => {
+    const begin = /^M\s+V30\s+(BEGIN|END)\s+(ATOM|BOND)\b/.exec(line);
+    if (begin) {
+      block = begin[1] === "BEGIN" ? (begin[2] === "ATOM" ? "atom" : "bond") : undefined;
+      return;
+    }
+    const fields = line.replace(/^M\s+V30\s+/, "").trim().split(/\s+/);
+    if (block === "atom") atoms.push({ line: index, x: Number(fields[2]), y: Number(fields[3]) });
+    else if (block === "bond") {
+      bonds.push({ line: index, a: Number(fields[2]) - 1, b: Number(fields[3]) - 1, order: Number(fields[1]) });
+    }
+  });
+  return { version: "V3000", lines, atoms, bonds };
+}
+
+/** Least-squares `to ≈ scale · from + offset` over the pairs; undefined when `from` does not vary. */
+function axisFit(pairs: readonly (readonly [number, number])[]): { scale: number; offset: number } | undefined {
+  if (pairs.length < 2) return undefined;
+  const meanFrom = pairs.reduce((sum, [from]) => sum + from, 0) / pairs.length;
+  const meanTo = pairs.reduce((sum, [, to]) => sum + to, 0) / pairs.length;
+  let spread = 0;
+  let covariance = 0;
+  for (const [from, to] of pairs) {
+    spread += (from - meanFrom) ** 2;
+    covariance += (from - meanFrom) * (to - meanTo);
+  }
+  if (!(spread > 1e-12)) return undefined;
+  const scale = covariance / spread;
+  return { scale, offset: meanTo - scale * meanFrom };
+}
+
+/**
+ * The returned molfile restated with only the wedges and hashes MolScribe read in the image, so RDKit
+ * can say which configuration each one defines. The drawn atoms stand where MolScribe saw them: its
+ * image coordinates (y down) are put into the molfile's frame (y up) by one scale and offset per
+ * axis, fitted over the drawn atoms, keeping the image's handedness; atoms an expansion added keep the
+ * molfile's coordinates. When the image coordinates do not span both axes the molfile's own (which
+ * are MolScribe's, scaled) are used throughout. Every other single-bond stereo mark is cleared, and
+ * each raw wedge is written from its narrow end (`begin`, as MolScribe builds its molecule) to the
+ * other atom: an expanded label's end goes to the group's first atom when the narrow end has exactly
+ * one such bond. `centres` holds the molfile atoms a wedge was written from.
+ */
+function rawWedgeMolfile(
+  molfile: string,
+  rawAtoms: readonly StructureRecognitionAtom[],
+  rawBonds: readonly RawWedge[],
+  wedges: readonly RawWedge[],
+  image: ImageDrawnAtoms
+): { molfile: string; centres: ReadonlySet<number> } | undefined {
+  const table = molfileTable(molfile);
+  if (!table || table.atoms.some((atom) => !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) return undefined;
+  const lines = [...table.lines];
+  const atomCount = table.atoms.length;
+
+  const located = rawAtoms.flatMap((atom) => {
+    const index = image.rawToMolfile.get(atom.index);
+    return index !== undefined && typeof atom.x === "number" && typeof atom.y === "number" &&
+      Number.isFinite(atom.x) && Number.isFinite(atom.y) ? [{ index, x: atom.x, y: atom.y }] : [];
+  });
+  const fitX = axisFit(located.map(({ index, x }) => [x, table.atoms[index]!.x]));
+  const fitY = axisFit(located.map(({ index, y }) => [y, table.atoms[index]!.y]));
+  if (fitX && fitY) {
+    // The image's handedness is kept whatever the fit says: x to the right, y down in the image.
+    const sx = Math.abs(fitX.scale);
+    const sy = -Math.abs(fitY.scale);
+    const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+    const ox = mean(located.map(({ index }) => table.atoms[index]!.x)) - sx * mean(located.map(({ x }) => x));
+    const oy = mean(located.map(({ index }) => table.atoms[index]!.y)) - sy * mean(located.map(({ y }) => y));
+    for (const { index, x, y } of located) {
+      const atom = table.atoms[index]!;
+      const [nx, ny] = [sx * x + ox, sy * y + oy];
+      const line = lines[atom.line]!;
+      if (table.version === "V2000") {
+        lines[atom.line] = `${nx.toFixed(4).padStart(10)}${ny.toFixed(4).padStart(10)}${line.slice(20)}`;
+      } else {
+        const [head, fields] = v3000Fields(line);
+        fields[2] = nx.toFixed(4);
+        fields[3] = ny.toFixed(4);
+        lines[atom.line] = head + fields.join(" ");
+      }
+    }
+  }
+
+  // Clear every single-bond stereo mark, then write the raw wedges.
+  const writeBond = (bond: MolfileTable["bonds"][number], from: number, to: number, mark: "wedge" | "hash" | "none") => {
+    const line = lines[bond.line]!;
+    if (table.version === "V2000") {
+      const stereo = mark === "wedge" ? 1 : mark === "hash" ? 6 : 0;
+      const field = (value: number) => String(value).padStart(3);
+      lines[bond.line] = `${field(from + 1)}${field(to + 1)}${line.slice(6, 9)}${field(stereo)}${line.slice(12)}`;
+    } else {
+      const [head, fields] = v3000Fields(line);
+      const rest = fields.slice(4).filter((field) => !/^CFG=/i.test(field));
+      const cfg = mark === "wedge" ? ["CFG=1"] : mark === "hash" ? ["CFG=3"] : [];
+      lines[bond.line] = head + [fields[0], fields[1], String(from + 1), String(to + 1), ...cfg, ...rest].join(" ");
+    }
+  };
+  for (const bond of table.bonds) {
+    if (bond.order === 1) writeBond(bond, bond.a, bond.b, "none");
+  }
+  const bondBetween = (a: number, b: number) =>
+    table.bonds.find((bond) => bond.order === 1 && ((bond.a === a && bond.b === b) || (bond.a === b && bond.b === a)));
+  const centres = new Set<number>();
+  for (const wedge of wedges) {
+    const narrow = image.rawToMolfile.get(wedge.begin);
+    if (narrow === undefined) continue;
+    let wide = image.rawToMolfile.get(wedge.end);
+    if (wide === undefined) {
+      // The wide end is a label the expansion replaced: its group's first atom is the narrow end's one
+      // neighbour among the added atoms, when the narrow end has one such label and one such atom.
+      const labels = rawBonds.filter((bond) =>
+        (bond.begin === wedge.begin && !image.rawToMolfile.has(bond.end)) ||
+        (bond.end === wedge.begin && !image.rawToMolfile.has(bond.begin)));
+      const added = table.bonds.flatMap((bond) =>
+        bond.a === narrow && bond.b >= image.drawnCount ? [bond.b] : bond.b === narrow && bond.a >= image.drawnCount ? [bond.a] : []);
+      if (labels.length === 1 && added.length === 1) wide = added[0];
+    }
+    const bond = wide === undefined || wide >= atomCount ? undefined : bondBetween(narrow, wide);
+    if (!bond) continue;
+    writeBond(bond, narrow, wide!, wedge.bondType.trim().toLowerCase() === "solid wedge" ? "wedge" : "hash");
+    centres.add(narrow);
+  }
+  return centres.size > 0 ? { molfile: lines.join("\n"), centres } : undefined;
+}
+
+/** A V3000 record split into its `M  V30 ` head and its fields. */
+function v3000Fields(line: string): [string, string[]] {
+  const head = /^M\s+V30\s+/.exec(line)?.[0] ?? "M  V30 ";
+  return [head, line.slice(head.length).trim().split(/\s+/)];
+}
+
+/** The molfile's lines (LF or CRLF), each V3000 record whole: a `M  V30` line ending in `-` goes on
+ * in the next `M  V30` line, and the two are joined as one. Other lines are left as they are. */
+function molfileRecords(molfile: string): string[] {
+  const records: string[] = [];
+  let pending: string | undefined;
+  for (const line of molfile.split(/\r?\n/)) {
+    if (pending !== undefined) {
+      const rest = /^M {2}V30 ?(.*)$/.exec(line);
+      if (rest) {
+        const joined = pending + rest[1]!;
+        if (joined.endsWith("-")) pending = joined.slice(0, -1);
+        else {
+          records.push(joined);
+          pending = undefined;
+        }
+        continue;
+      }
+      // A continuation with nothing to continue it: keep the line as written.
+      records.push(`${pending}-`);
+      pending = undefined;
+    }
+    if (/^M {2}V30 /.test(line) && line.endsWith("-")) pending = line.slice(0, -1);
+    else records.push(line);
+  }
+  if (pending !== undefined) records.push(`${pending}-`);
+  return records;
 }
 
 interface RdkitStereoJson {
@@ -596,18 +833,31 @@ interface RdkitStereoMolecule {
   delete(): void;
 }
 
-/** The app's RDKit for one recognition: validation and the stereo check share one load through the
- * app loader, made on first use (never at startup, AGENTS.md section 13). */
+/** The app's RDKit for one recognition: validation and the stereo check share one engine, started on
+ * first use (never at startup, AGENTS.md section 13). An RDKit loader a caller has already installed
+ * (a Node test or tool, with the Node build) is used as it is; only when none is installed is the
+ * app's own WASM loader registered, which can start only where the app's bundled engine can be read.
+ * When no engine can start, validation fails and the stereo check reports itself unchecked. */
 function appRecognitionChemistry(): { validate: RecognitionStructureValidator; inspectStereo: RecognitionStereoInspector } {
-  let adapter: Promise<typeof import("@chemdraft/rdkit-adapter/adapter")> | undefined;
-  const load = () => (adapter ??= loadRdkitWithAppLoader(() => import("@chemdraft/rdkit-adapter/adapter")));
+  let engine: Promise<unknown> | undefined;
+  const start = () => (engine ??= (async () => {
+    const rdkit = await import("@chemdraft/rdkit-adapter");
+    try {
+      return await rdkit.ensureRdkit();
+    } catch (error) {
+      if (!(error instanceof rdkit.RdkitNotConfiguredError)) throw error;
+    }
+    await loadRdkitWithAppLoader(async () => undefined);
+    return rdkit.ensureRdkit();
+  })());
   return {
-    validate: async (input) => (await load()).createRdkitAdapter().validateStructure(input),
+    validate: async (input) => {
+      await start();
+      return (await import("@chemdraft/rdkit-adapter/adapter")).createRdkitAdapter().validateStructure(input);
+    },
     inspectStereo: async (structures) => {
-      await load();
-      const { ensureRdkit } = await import("@chemdraft/rdkit-adapter");
-      const module = await ensureRdkit();
-      return structures.map((structure) => readRecognitionStereo(module as unknown as RdkitStereoModule, structure));
+      const module = (await start()) as RdkitStereoModule;
+      return structures.map((structure) => readRecognitionStereo(module, structure));
     }
   };
 }

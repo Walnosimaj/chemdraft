@@ -440,14 +440,27 @@ recognizer reported:
   [The expanded molfile](#the-expanded-molfile)); the host lines MolScribe's raw atoms up with the
   molfile's elements to find which atoms are drawn, so a double bond inside an expanded label (a
   condensed `CH=CHCH3`, whose geometry the expansion chose) is never read as image evidence.
-- **Each wedge or hash MolScribe read**, at its own atoms: when neither atom has a configuration in
-  the structure to insert and one of them could be a stereocentre (RDKit's possible-stereocentre
-  perception; the narrow end is tried first), that atom's stereo was lost and is named. A wedge at
-  atoms that cannot be stereocentres says nothing, however many unspecified centres the molecule
-  has elsewhere. Two centres whose wedges end on the same atom (both ring carbons of an epoxide
-  wedged to the oxygen) are judged separately. This is how a stereocentre carrying two
-  abbreviations, whose stereo the model's own conversion drops before any SMILES is written, is
-  caught.
+- **Each wedge or hash MolScribe read**, at the stereocentre it defines: its narrow end (the bond's
+  `begin`, as MolScribe builds its molecule). A configuration kept at the other end says nothing
+  about it: in 2,3-dichlorobutane drawn with wedges C2→C3 and C3→Cl, losing C2's wedge is named
+  although C3 kept its own. When the narrow end could be a stereocentre (RDKit's
+  possible-stereocentre perception) and has no configuration in the structure to insert, its stereo
+  was lost and is named. When it has one, it is compared with the configuration the image's wedges
+  define: the returned molfile is restated with only MolScribe's raw wedges and hashes (every other
+  single-bond mark cleared, each raw mark written from its narrow end) and with the drawn atoms at
+  MolScribe's image coordinates, put into the molfile's frame by one scale and offset per axis
+  fitted over the drawn atoms, keeping the image's handedness (atoms an expansion added keep the
+  molfile's coordinates; when the image coordinates do not span both axes the molfile's own are
+  used). RDKit reads that restatement, and a CIP label that differs from the structure to insert's
+  (a solid wedge in the image, a hash in the molfile) is named as differing from the one the image's
+  wedge or hash defines. A wedge to an expanded label is written to the group's first atom when the
+  narrow end has exactly one such label and one such atom, and otherwise only judged for loss. Only
+  when the narrow end cannot be a stereocentre (a wedge drawn the wrong way round, or one that
+  begins at a label) is the other end judged, for loss alone. A wedge at atoms that cannot be
+  stereocentres says nothing, however many unspecified centres the molecule has elsewhere. Two
+  centres whose wedges end on the same atom (both ring carbons of an epoxide wedged to the oxygen)
+  are judged separately. This is how a stereocentre carrying two abbreviations, whose stereo the
+  model's own conversion drops before any SMILES is written, is caught.
 - **The returned SMILES, as a whole.** Its atom order is not the molfile's, so it is compared as
   RDKit canonical isomeric SMILES (dummy atoms written as a plain `*`), split into tetrahedral and E/Z
   stereo. A difference no atom or bond above accounts for (a Z in the SMILES drawn E, a centre on
@@ -458,18 +471,24 @@ Findings go under `recognition.stereo_dropped.ez` or `recognition.stereo_dropped
 keeps one warning per code, so warnings sharing a code (the engine's and the host's, for example) are
 merged into one whose message keeps each of theirs, and every lost item stays named.
 `recognition.stereo_unchecked` says when the check could not run (RDKit could not read a side), when
-the molfile's atoms do not line up with the structure to insert, or when the SMILES and the structure
-to insert differ in more than stereo (so the SMILES's stereo cannot be compared). The check runs for
-every recognition, also when a caller injects its own validator (the app's RDKit then reads the
-stereo). It only reads: it never adds or removes stereo, never withholds the result, and the review
-stays mandatory. Validation and the check share one RDKit load per recognition.
+RDKit could not read the image's wedges restated on the molfile, when the molfile's atoms do not line
+up with the structure to insert, or when the SMILES and the structure to insert differ in more than
+stereo (so the SMILES's stereo cannot be compared). The check runs for every recognition, also when a
+caller injects its own validator (RDKit then reads the stereo). It only reads: it never adds or
+removes stereo, never withholds the result, and the review stays mandatory. Validation and the check
+share one RDKit engine per recognition: an RDKit loader the caller already installed (a Node test or
+tool, with the Node build) is used as it is, and only when none is installed is the app's bundled
+WASM loader registered. Where no engine can start, the check says `recognition.stereo_unchecked`.
+The "either"-mark reading joins V3000 continuation lines (a record ending in `-`, LF or CRLF) before
+it reads a bond.
 
 Known limits. When MolScribe's raw atoms are missing or do not line up with the molfile, every
 molfile atom is treated as drawn (an expanded label's E/Z can then be reported falsely, never missed)
 and wedges are counted rather than placed: distinct narrow ends beyond the defined centres, up to the
 number of possible stereocentres left unspecified, reported without atom names. A wedge whose
 stereocentre RDKit does not perceive as possible (for example a ring cis/trans centre that is only
-stereogenic together with another) is not reported. Whole-SMILES differences are not named by atom,
+stereogenic together with another) is not reported. A configuration RDKit gives no CIP label (shown as "defined") is not compared with the image's
+wedges. Whole-SMILES differences are not named by atom,
 and one that a named atom or bond already explains is not repeated unless the SMILES and molfile also
 disagree in that kind. Enhanced stereo (stereo groups) is not compared. Tests:
 `pluginStructureRecognition.stereoLoss.test.ts` (mocked recognitions, real RDKit).

@@ -515,3 +515,115 @@ describe("the stereo check compares configurations, atom by atom where it can", 
     expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe("CC=CCO");
   }, 60_000);
 });
+
+/** MolScribe's raw atoms where the image shows a molfile's atoms: fractions of the image, y down (the
+ * molfile's frame, y up, scaled and moved). */
+const rawAtomsAt = (atoms: readonly Atom[]): Recognized["atoms"] =>
+  atoms.map(([symbol, x, y], index) => ({ index, symbol, x: 0.1 + x / 10, y: 0.5 - y / 10, confidence: 0.95 }));
+const hash = (begin: number, end: number): Recognized["bonds"][number] =>
+  ({ begin, end, bondType: "dashed wedge", confidence: 0.9 });
+
+// 2,3-dichlorobutane drawn with two wedges: C2→C3 and C3→Cl6. Atoms: C1, C2, C3, C4, Cl5 (on C2),
+// Cl6 (on C3). The molfile kept only C3's wedge, so C2 lost its configuration while C3, the other
+// end of C2's wedge, kept its own.
+const dichlorobutaneAtoms: readonly Atom[] = [
+  ["C", 0, 0], ["C", 1.299, 0.75], ["C", 2.598, 0], ["C", 3.897, 0.75], ["Cl", 1.299, 2.25], ["Cl", 2.598, -1.5]
+];
+const dichlorobutaneOneWedgeKept = v2000("Recognized 2,3-dichlorobutane", dichlorobutaneAtoms, [
+  [1, 2, 1], [2, 3, 1], [3, 4, 1], [2, 5, 1], [3, 6, 1, 1]
+]);
+const dichlorobutaneBothKept = v2000("Recognized 2,3-dichlorobutane", dichlorobutaneAtoms, [
+  [1, 2, 1], [2, 3, 1, 1], [3, 4, 1], [2, 5, 1], [3, 6, 1, 1]
+]);
+const dichlorobutaneRaw: Pick<Recognized, "atoms" | "bonds"> = {
+  atoms: rawAtomsAt(dichlorobutaneAtoms),
+  bonds: [...singleBonds([[0, 1], [2, 3], [1, 4]]), wedge(1, 2), wedge(2, 5)]
+};
+
+// Butan-2-ol: the image shows a solid wedge from C2 to C1, the molfile writes a hash there, so the
+// structure to insert is the other enantiomer. Atoms: C1, C2 (the centre), O3, C4, C5.
+const butanolAtoms: readonly Atom[] = [["C", 0, 0], ["C", 1.299, 0.75], ["O", 1.299, 2.25], ["C", 2.598, 0], ["C", 3.897, 0.75]];
+const butanolHashed = v2000("Recognized butan-2-ol", butanolAtoms, [[2, 1, 1, 6], [2, 3, 1], [2, 4, 1], [4, 5, 1]]);
+const butanolWedgeRaw = (mark: typeof wedge): Pick<Recognized, "atoms" | "bonds"> => ({
+  atoms: rawAtomsAt(butanolAtoms),
+  bonds: [mark(1, 0), ...singleBonds([[1, 2], [1, 3], [3, 4]])]
+});
+
+/** (E)-but-2-en-1-ol as V3000 with its double bond's "either" mark on a continuation line. */
+const crotylAlcoholContinued = (eol: string) => crotylAlcoholEzLostV3000
+  .replace("M  V30  2  2  2  3   CFG=2", "M  V30 2 2 2 3 -\nM  V30 CFG=2")
+  .replace(/\n/g, eol);
+
+describe("each wedge or hash MolScribe read is judged at the stereocentre it defines", () => {
+  it("names a centre whose wedge was lost when the centre at the wedge's other end kept its own", async () => {
+    const outcome = recognized(await rdkitSmiles(dichlorobutaneOneWedgeKept), dichlorobutaneOneWedgeKept, dichlorobutaneRaw);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.atom"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.atom")).toBe(
+      "A stereo mark (wedge, hash or chirality) at atom 2 (C) could not be kept; check the stereochemistry."
+    );
+    expect(result.proposedPatch?.warnings).toContainEqual(
+      result.warnings.find((warning) => warning.code === "recognition.stereo_dropped.atom")
+    );
+    expect(result.proposedPatch?.requiresUserApproval).toBe(true);
+    // The drawing has two defined centres, the proposal one: reported, never changed.
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before.charge).toBe(0);
+    expect(before.radicals).toBe(0);
+    expect(before.smiles.match(/@@?/g)).toHaveLength(1);
+    expect((await rdkitSmiles(dichlorobutaneBothKept)).match(/@@?/g)).toHaveLength(2);
+  }, 60_000);
+
+  it("says nothing when both centres keep the configuration their wedges define", async () => {
+    const outcome = recognized(await rdkitSmiles(dichlorobutaneBothKept), dichlorobutaneBothKept, dichlorobutaneRaw);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual([]);
+    expect((await expectInsertedUnchanged(result, outcome)).smiles).toBe(await rdkitSmiles(dichlorobutaneBothKept));
+  }, 60_000);
+
+  it("warns when the image's wedge defines the other enantiomer from the one the molfile's hash gives", async () => {
+    const outcome = recognized(await rdkitSmiles(butanolHashed), butanolHashed, butanolWedgeRaw(wedge));
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.atom"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.atom")).toBe(
+      "The configuration at atom 2 (C) differs from the one the wedge or hash read in the image defines; " +
+        "check the stereochemistry."
+    );
+    expect(result.proposedPatch?.requiresUserApproval).toBe(true);
+    // The structure to insert stays the molfile's enantiomer, which is not the one the image shows.
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before).toEqual({ smiles: await rdkitSmiles(butanolHashed), charge: 0, radicals: 0 });
+    expect(before.smiles).not.toBe(await rdkitSmiles(butanolWedgeKept));
+    expect(before.smiles.replace(/@/g, "")).toBe((await rdkitSmiles(butanolWedgeKept)).replace(/@/g, ""));
+  }, 60_000);
+
+  it("says nothing when the image's mark defines the configuration the structure to insert has", async () => {
+    const hashed = await prepare(recognized(await rdkitSmiles(butanolHashed), butanolHashed, butanolWedgeRaw(hash)));
+    const wedged = await prepare(recognized(await rdkitSmiles(butanolWedgeKept), butanolWedgeKept, butanolWedgeRaw(wedge)));
+
+    expect(stereoCodes(hashed.warnings)).toEqual([]);
+    expect(stereoCodes(wedged.warnings)).toEqual([]);
+  }, 60_000);
+});
+
+describe("V3000 records written over continuation lines", () => {
+  it.each([["LF", "\n"], ["CRLF", "\r\n"]])("reads an \"either\" mark on a continuation line (%s)", async (_label, eol) => {
+    const molfile = crotylAlcoholContinued(eol);
+    expect(molfile).toContain(`M  V30 2 2 2 3 -${eol}M  V30 CFG=2`);
+    expect(molfileWithoutEitherDoubleBonds(molfile)).not.toMatch(/CFG=2/);
+    const outcome = recognized("CC=CCO", molfile);
+
+    const result = await prepare(outcome);
+
+    expect(stereoCodes(result.warnings)).toEqual(["recognition.stereo_dropped.ez"]);
+    expect(messageOf(result.warnings, "recognition.stereo_dropped.ez")).toContain("between atom 2 (C) and atom 3 (C)");
+    const before = await expectInsertedUnchanged(result, outcome);
+    expect(before).toEqual({ smiles: "CC=CCO", charge: 0, radicals: 0 });
+  }, 60_000);
+});
