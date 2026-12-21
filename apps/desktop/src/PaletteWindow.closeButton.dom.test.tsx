@@ -49,17 +49,24 @@ async function renderPalette(platform: ShortcutPlatform, toolsetId = "core.main"
 }
 
 /** A click as the browser sends it: `detail` counts presses for a pointer click, 0 for Enter/Space. */
-function clickWithDetail(target: Element, detail: number) {
-  target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail }));
+function clickWithDetail(target: Element, detail: number, timeStamp?: number) {
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail });
+  if (timeStamp !== undefined) Object.defineProperty(event, "timeStamp", { value: timeStamp });
+  target.dispatchEvent(event);
 }
 
-function press(target: Element, type: "pointerdown" | "mousedown" | "pointerup" | "mouseup") {
+function press(
+  target: Element,
+  type: "pointerdown" | "mousedown" | "pointerup" | "mouseup" | "pointercancel",
+  timeStamp?: number
+) {
   // jsdom has no PointerEvent constructor; React dispatches on the event type, so a MouseEvent works
   // once it carries the pointer fields the handlers read.
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
   if (type.startsWith("pointer")) {
     Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
   }
+  if (timeStamp !== undefined) Object.defineProperty(event, "timeStamp", { value: timeStamp });
   target.dispatchEvent(event);
 }
 
@@ -155,6 +162,58 @@ describe("floating palette close control", () => {
       expect(native.drag).not.toHaveBeenCalled();
     }
   );
+
+  // A press whose click never came (pointercancel, or the window hid before the release) must not
+  // swallow a later, real click: only a click within 1000 ms of the press on the same dot is its own.
+  it.each([
+    ["core.main", false],
+    ["core.molecularInspector", true]
+  ] as const)("on macOS a stale %s press cannot swallow a later real click", async (toolsetId, resizable) => {
+    const { button } = await renderPalette("macos", toolsetId, resizable);
+
+    // Press, then the pointer is cancelled: the press closed once, and no click followed.
+    await act(async () => {
+      press(button, "pointerdown", 10_000);
+      press(button, "pointercancel", 10_050);
+    });
+    expect(native.close).toHaveBeenCalledTimes(1);
+
+    // A real click (detail 1) more than 1000 ms later, with no press of its own, closes.
+    await act(async () => clickWithDetail(button, 1, 11_500));
+    expect(native.close).toHaveBeenCalledTimes(2);
+
+    // The record was cleared by that click: another real click with no press closes too.
+    await act(async () => clickWithDetail(button, 1, 11_600));
+    expect(native.close).toHaveBeenCalledTimes(3);
+
+    // Press then click within the limit: one close, from the press.
+    await act(async () => {
+      press(button, "pointerdown", 20_000);
+      press(button, "pointerup", 20_080);
+      clickWithDetail(button, 1, 20_090);
+    });
+    expect(native.close).toHaveBeenCalledTimes(4);
+
+    // Exactly at the boundary the click still belongs to its press; just past it, it is new.
+    await act(async () => {
+      press(button, "pointerdown", 30_000);
+      clickWithDetail(button, 1, 31_000);
+    });
+    expect(native.close).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      press(button, "pointerdown", 40_000);
+      clickWithDetail(button, 1, 41_001);
+    });
+    expect(native.close).toHaveBeenCalledTimes(7);
+
+    // Keyboard activation right after a press still closes.
+    await act(async () => {
+      press(button, "pointerdown", 50_000);
+      clickWithDetail(button, 0, 50_010);
+    });
+    expect(native.close).toHaveBeenCalledTimes(9);
+    expect(native.drag).not.toHaveBeenCalled();
+  });
 
   it.each([
     ["macos", "core.main", false],
