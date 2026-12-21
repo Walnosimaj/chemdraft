@@ -1946,6 +1946,9 @@ export function PaletteWindow({
             type="button"
             title={`Hide ${toolset.title}`}
             aria-label={`Hide ${toolset.title}`}
+            // macOS takes presses in a resizable window's top-left corner for native resizing
+            // (App.css moves this dot clear of it); fixed toolbars and Linux keep the corner dot.
+            data-resize-corner-inset={platform === "macos" && !fixedToolbar ? "macos" : undefined}
             onPointerDown={hidePaletteWindow}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={hidePaletteWindow}

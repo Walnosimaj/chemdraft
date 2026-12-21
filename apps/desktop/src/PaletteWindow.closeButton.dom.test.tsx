@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,8 +40,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function renderPalette(platform: ShortcutPlatform) {
-  await act(async () => root!.render(createElement(PaletteWindow, { toolsetId: "core.main", platform })));
+async function renderPalette(platform: ShortcutPlatform, toolsetId = "core.main", resizable = false) {
+  await act(async () => root!.render(createElement(PaletteWindow, { toolsetId, platform, resizable })));
   const title = container.querySelector<HTMLElement>(".palette-title")!;
   const button = title.querySelector<HTMLButtonElement>("button.palette-close-button")!;
   expect(button).not.toBeNull();
@@ -108,5 +111,64 @@ describe("floating palette close control", () => {
     await act(async () => press(title.querySelector(".palette-title-label")!, "mousedown"));
     expect(native.drag).toHaveBeenCalledTimes(1);
     expect(native.close).not.toHaveBeenCalled();
+  });
+
+  // macOS 27 takes a press in a 12x12 pt square at a resizable borderless window's top-left corner
+  // (and a 3 pt band along each edge) for native resizing, so the dot moves clear of it there.
+  it.each(["core.drawnStructureSettings", "core.molecularInspector"])(
+    "on macOS moves the %s dot out of the resize corner and still closes on one click",
+    async (toolsetId) => {
+      const { button } = await renderPalette("macos", toolsetId, true);
+
+      expect(button.dataset.resizeCornerInset).toBe("macos");
+      expect(button.className).toBe("palette-close-button");
+
+      await act(async () => press(button, "mousedown"));
+      expect(native.drag).not.toHaveBeenCalled();
+      expect(native.close).not.toHaveBeenCalled();
+
+      await act(async () => button.click());
+      expect(native.close).toHaveBeenCalledTimes(1);
+      expect(native.close).toHaveBeenCalledWith(toolsetId);
+      expect(native.drag).not.toHaveBeenCalled();
+    }
+  );
+
+  it("keeps the corner dot on macOS fixed toolbars and on Linux, and the × on Windows", async () => {
+    expect((await renderPalette("macos", "core.main")).button.dataset.resizeCornerInset).toBeUndefined();
+    for (const platform of ["linux", "windows"] as const) {
+      const { button } = await renderPalette(platform, "core.drawnStructureSettings", true);
+      expect(button.dataset.resizeCornerInset).toBeUndefined();
+      expect(button.classList.contains("palette-close-button--end")).toBe(platform === "windows");
+    }
+  });
+
+  it("places the macOS resizable-window dot 20 px below the corner and outside the 3 pt edge band", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "App.css"), "utf8");
+    const rule = (selector: string) => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start, selector).toBeGreaterThanOrEqual(0);
+      return css.slice(start, css.indexOf("}", start));
+    };
+    const px = (block: string, property: string) => Number(block.match(new RegExp(`\\n\\s*${property}: (\\d+)px;`))?.[1]);
+
+    const palette = rule('.palette-window-shell > .palette-title .palette-close-button[data-resize-corner-inset="macos"]');
+    expect(px(palette, "top")).toBeGreaterThanOrEqual(20);
+    expect(px(palette, "left")).toBeGreaterThanOrEqual(3);
+    // 10 px dot inside the 14 px grip rail (13 px + its 1 px divider).
+    expect(px(palette, "left") + 10).toBeLessThanOrEqual(13);
+    const grip = rule('.palette-window-shell > .palette-title:has(> .palette-close-button[data-resize-corner-inset="macos"])::after');
+    expect(px(grip, "top")).toBeGreaterThanOrEqual(px(palette, "top") + 10);
+
+    // Panel windows (marked on macOS by lib.rs): the dot moves right along the 28 px title strip.
+    const panelTitle = rule(':root[data-resize-corner-inset="macos"] .plugin-panel-window-title');
+    const panelDot = rule(':root[data-resize-corner-inset="macos"] .plugin-panel-window-title > .palette-close-button');
+    expect(px(panelDot, "left")).toBeGreaterThanOrEqual(20);
+    expect(px(panelTitle, "padding-left")).toBeGreaterThanOrEqual(px(panelDot, "left") + 10);
+
+    // The unmarked rules (fixed toolbars, Windows, Linux) keep their corner placement.
+    const base = rule(".palette-window-shell > .palette-title .palette-close-button");
+    expect(px(base, "top")).toBe(3);
+    expect(px(base, "left")).toBe(1);
   });
 });

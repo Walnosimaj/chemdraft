@@ -6362,6 +6362,17 @@ fn resume_deferred_plugin_panels(
     result
 }
 
+/// Marks a plugin or analysis panel page, before it loads, as a macOS window whose top-left corner
+/// belongs to native resizing: macOS 27 takes a press in a 12 pt square there (and a 3 pt band along
+/// each edge) before the page sees it, so App.css moves the panel's close dot clear of the corner
+/// (`:root[data-resize-corner-inset="macos"]`). Windows and Linux pages stay unmarked and unchanged.
+const PLUGIN_PANEL_MACOS_PAGE_SCRIPT: &str =
+    "document.documentElement.setAttribute(\"data-resize-corner-inset\", \"macos\");";
+
+fn plugin_panel_page_initialization_script(macos: bool) -> Option<&'static str> {
+    macos.then_some(PLUGIN_PANEL_MACOS_PAGE_SCRIPT)
+}
+
 fn build_or_show_plugin_panel<R: Runtime>(
     app: &tauri::AppHandle<R>,
     request: OpenPluginPanelRequest,
@@ -6415,6 +6426,9 @@ fn build_or_show_plugin_panel<R: Runtime>(
     // Overlapping panels need a visible edge, matching the palette popover's native shadow.
     .shadow(true)
     .skip_taskbar(true);
+    if let Some(script) = plugin_panel_page_initialization_script(cfg!(target_os = "macos")) {
+        builder = builder.initialization_script(script);
+    }
     // AppKit parent attachment can order a hidden child in before the queued placement runs.
     // Attach at reveal on macOS so a user cannot drag the panel before its initial frame is set.
     if !cfg!(target_os = "macos") && utility_window_has_document_parent(&label) {
@@ -10383,6 +10397,58 @@ fn menu_command_target_label<'a>(command_id: &str, focused_label: Option<&'a str
     }
 }
 
+/// Menu commands that create or open a document. File ▸ Open Recent does not exist in the native
+/// menu; add its id here if it ever does.
+const DOCUMENT_REVEALING_MENU_COMMAND_IDS: &[&str] = &["document.new", "document.open"];
+
+/// Whether a routed menu command must show the document window before it runs. On macOS the
+/// window's close button only hides it (the app lives on in the Dock), yet the menu bar and its
+/// accelerators keep working: Cmd+N then made a tab in the hidden webview and nothing appeared
+/// until a Dock reopen. So a command that creates or opens a document brings the window back, the
+/// way `RunEvent::Reopen` does. Nothing else does (Quit, About, Settings, toolbar toggles, Save),
+/// nor anything once setup has yet to finish or a quit is under way. Elsewhere closing the
+/// document window quits, so this is always false there. `document_on_screen` is read last, and
+/// only for a revealing command.
+fn menu_command_reveals_document_window(
+    macos: bool,
+    command_id: &str,
+    setup_completed: bool,
+    quitting: bool,
+    document_on_screen: impl FnOnce() -> bool,
+) -> bool {
+    macos
+        && DOCUMENT_REVEALING_MENU_COMMAND_IDS.contains(&command_id)
+        && setup_completed
+        && !quitting
+        && !document_on_screen()
+}
+
+fn reveal_document_window_for_menu_command<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    command_id: &str,
+) {
+    let setup_completed = app
+        .try_state::<PendingOpenDocument>()
+        .is_some_and(|state| state.setup_completed.load(Ordering::SeqCst));
+    let reveal = menu_command_reveals_document_window(
+        cfg!(target_os = "macos"),
+        command_id,
+        setup_completed,
+        quit_in_progress(),
+        || {
+            app.get_webview_window(MAIN_WINDOW_LABEL)
+                .is_some_and(|window| window.is_visible().unwrap_or(false))
+        },
+    );
+    // Shows, restores the saved frame and focuses (ensure_main_window_visible), before the
+    // command is delivered, so the new or opened tab lands in a window on screen.
+    if reveal {
+        if let Err(error) = ensure_main_window_visible(app) {
+            eprintln!("Could not show ChemDraft main window for {command_id}: {error}");
+        }
+    }
+}
+
 fn emit_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
@@ -10397,6 +10463,7 @@ fn emit_menu_command<R: Runtime>(
     if target_label == MAIN_WINDOW_LABEL && panel_window::palette_blocks_menu(true, command_id) {
         return Ok(());
     }
+    reveal_document_window_for_menu_command(app, command_id);
     #[cfg(target_os = "linux")]
     if let Some(command) = native_clipboard_edit_command(command_id) {
         let target = app
@@ -22697,6 +22764,146 @@ mod tests {
             expect_true(is_edit_history_command(item.command_id));
         }
         expect_false(is_edit_history_command("edit.selectAll"));
+    }
+
+    /// macOS: with the document window closed (hidden), File ▸ New and Open (and their Cmd+N and
+    /// Cmd+O accelerators) bring it back; nothing else does, and no other platform reveals at all.
+    #[test]
+    fn only_new_and_open_reveal_the_hidden_document_window_on_macos() {
+        for command in ["document.new", "document.open"] {
+            // Routed through the same menu dispatch as every other File item.
+            expect_true(is_routed_menu_command(command));
+            expect_true(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                false,
+                || false,
+            ));
+            // Off macOS closing the document window quits, so a menu command never reveals.
+            expect_false(menu_command_reveals_document_window(
+                false,
+                command,
+                true,
+                false,
+                || false,
+            ));
+            // Already on screen, before setup finishes, or during a quit: leave the window alone.
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                false,
+                || true,
+            ));
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                false,
+                false,
+                || false,
+            ));
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                true,
+                || false,
+            ));
+        }
+        let toolset_toggle = toolset_toggle_command_id("core.drawnStructureSettings");
+        for command in [
+            APP_QUIT_COMMAND_ID,
+            ABOUT_COMMAND_ID,
+            PREFERENCES_TOGGLE_COMMAND_ID,
+            CHECK_FOR_UPDATES_COMMAND_ID,
+            toolset_toggle.as_str(),
+            "view.customizeToolbars",
+            "view.toggleRulers",
+            "document.save",
+            "document.saveAs",
+            "export.open",
+            "edit.undo",
+            "plugins.manage",
+            "help.reportBug",
+            "plugin.example.run",
+        ] {
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                false,
+                || false,
+            ));
+        }
+        // The window's visibility is read only for a revealing command.
+        expect_false(menu_command_reveals_document_window(
+            true,
+            APP_QUIT_COMMAND_ID,
+            true,
+            false,
+            || panic!("visibility read for a command that never reveals"),
+        ));
+    }
+
+    /// Only macOS panel pages are marked for the corner-clear close dot (App.css), before they load.
+    #[test]
+    fn plugin_panel_pages_are_marked_for_the_resize_corner_on_macos_only() {
+        assert_eq!(plugin_panel_page_initialization_script(false), None);
+        let script = plugin_panel_page_initialization_script(true).unwrap();
+        assert_eq!(
+            script,
+            "document.documentElement.setAttribute(\"data-resize-corner-inset\", \"macos\");"
+        );
+        let source = include_str!("lib.rs");
+        let build = source
+            .split("fn build_or_show_plugin_panel<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn current_plugin_panel_geometry<")
+            .next()
+            .unwrap();
+        let mark = build
+            .find("plugin_panel_page_initialization_script(cfg!(target_os = \"macos\"))")
+            .unwrap();
+        assert!(mark < build.find("builder.build()").unwrap());
+        let css = include_str!("../../src/App.css");
+        assert!(css.contains(
+            ":root[data-resize-corner-inset=\"macos\"] .plugin-panel-window-title > .palette-close-button {"
+        ));
+    }
+
+    /// The reveal runs inside the routed dispatch, after the palette key guard and before delivery,
+    /// so a blocked command shows nothing and a delivered one lands in a window on screen.
+    #[test]
+    fn menu_dispatch_reveals_the_document_window_before_delivering_the_command() {
+        let source = include_str!("lib.rs");
+        let emit = source
+            .split("fn emit_menu_command<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn emit_command_to_main<R: Runtime>(")
+            .next()
+            .unwrap();
+        let guard = emit
+            .find("panel_window::palette_blocks_menu(true, command_id)")
+            .unwrap();
+        let reveal = emit
+            .find("reveal_document_window_for_menu_command(app, command_id);")
+            .unwrap();
+        let deliver = emit
+            .find("return emit_command_to_main(app, command_id);")
+            .unwrap();
+        assert!(guard < reveal && reveal < deliver);
+        let helper = source
+            .split("fn reveal_document_window_for_menu_command<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn emit_menu_command<R: Runtime>(")
+            .next()
+            .unwrap();
+        assert!(helper.contains("cfg!(target_os = \"macos\")"));
+        assert!(helper.contains("ensure_main_window_visible(app)"));
     }
 
     /// Text editing actions follow the key window; other routed commands target the document.
