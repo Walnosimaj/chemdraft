@@ -23,7 +23,7 @@ import { moleculeGeometryFromAtoms, nativeElectronMarkAssignments, stereoPercept
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
 import { resetIsoSpecForTesting } from "@chemdraft/isospec-adapter";
 import {
-  carriedMarkLabelDepth, electronMarkInkRadius, moleculeLayoutLabelBoxes, planMoleculeAtomLabels, planPageSvgRender,
+  carriedMarkLabelDepth, electronMarkAssociationRadiusPx, electronMarkInkRadius, moleculeLayoutLabelBoxes, planMoleculeAtomLabels, planPageSvgRender,
   transformPointForObject
 } from "@chemdraft/layout-engine";
 import { depictSmiles2D, ensureOclResources, relayoutMolfile2D } from "@chemdraft/ocl-adapter";
@@ -530,7 +530,9 @@ describe("3D clean-up carries a molecule's marks with its atoms", () => {
 describe("a drawing saved with a stale offset", () => {
   it("is not moved on open, and an explicit re-spin and release puts the mark back beside its atom", async () => {
     const session = await aspirinWithMark({ kind: "charge", charge: -1 }, esterRepro);
-    const flattened = flattenAt(session, session.open);
+    // The charge tool's spot on the acid O keeps its own atom nearer than the opening view's ester O, so
+    // the stale picture is rebuilt from that spot in a view the user drags to (0, -90: one of `drags`).
+    const flattened = flattenAt(session, dragged(session, 0, -90));
     // What 1.2.3 stored: the drawn offset carried unchanged by the atom's move.
     const atom = moleculeOf(flattened).atoms.find(candidate => candidate.id === session.acidOxygen.id)!;
     const stale = normalizeCommittedDocument(applyPatch(flattened, { op: "updateObject", objectId: session.mark.id, changes: {
@@ -740,6 +742,38 @@ describe("a mark keeps off the letters of the label its molecule is committed wi
     expect(committedMark.x).toBeCloseTo(live.placement.x, 6);
     expect(committedMark.y).toBeCloseTo(live.placement.y, 6);
     expect(chemistryOf(committed)).toEqual(chemistry);
+  });
+});
+
+describe("Spin 3D flatten keeps each mark owned by its own atom and its ink off every label (J3 round 9)", () => {
+  // Every mark kind on the carboxylate O, every conformer and drag: once flattened and committed the mark
+  // is still owned by that O (committed assignment, not only its stored anchor), a charge or radical lies
+  // within the association radius of it, and its ink keeps clear of the label boxes the molecule is
+  // committed with (both O labels), in every view that has a free side.
+  it.each(markKinds)("a %s: owned by the carboxylate O and clear of the labels after every flatten", async (_kind, spec) => {
+    for (const conformer of conformers.slice(0, 3)) {
+      const session = await aspirinWithMark(spec, conformer);
+      for (const [dx, dy] of [[0, 0] as const, ...drags]) {
+        const context = `${label(conformer)} drag ${dx},${dy}`;
+        const crowdedBefore = crowdedViews.length;
+        const flattened = flattenAt(session, dx === 0 && dy === 0 ? session.open : dragged(session, dx, dy));
+        expectMarkOnItsAtom(session, flattened, context);
+        const mark = markOf(flattened);
+        const molecule = moleculeOf(flattened);
+        expect(nativeElectronMarkAssignments(flattened.pages[0]).anchorByMarkId.get(mark.id), `${context}: owner`)
+          .toEqual({ objectId: molecule.id, atomId: session.acidOxygen.id });
+        const atom = transformPointForObject(molecule, molecule.atoms.find(candidate => candidate.id === session.acidOxygen.id)!);
+        if (mark.markKind !== "lone-pair") {
+          expect(Math.hypot(centerOf(mark).x - atom.x, centerOf(mark).y - atom.y), `${context}: within the association radius`)
+            .toBeLessThanOrEqual(electronMarkAssociationRadiusPx(molecule));
+        }
+        if (crowdedViews.length !== crowdedBefore) continue;
+        const ink = electronMarkInkRadius(mark);
+        for (const box of moleculeLayoutLabelBoxes(molecule)) {
+          expect(carriedMarkLabelDepth(centerOf(mark), ink, box), `${context}: ink on a label`).toBeLessThanOrEqual(1e-6);
+        }
+      }
+    }
   });
 });
 

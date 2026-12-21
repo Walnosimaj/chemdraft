@@ -1,11 +1,15 @@
 // `committedElectronMarkAssignments` is the commit rule. `nativeElectronMarkAssignments` is its raw first pass.
-import { nativeDrawingStyleFromObjectStyle, type DocumentObject, type DocumentPage, type ElectronMarkObject,
+import { type DocumentObject, type DocumentPage, type ElectronMarkObject,
   type MoleculeAtom, type MoleculeObject, type MoleculeBond } from "@chemdraft/chem-core";
-import { transformPointForObject } from "@chemdraft/layout-engine";
+import { electronMarkAssociationRadiusPx, transformPointForObject } from "@chemdraft/layout-engine";
 import { distance, type PagePoint } from "./shared";
-import { nativeBondLengthPx } from "./molecule";
 
-export const nativeChargeAssociationRadiusPx = nativeBondLengthPx * 1.15;
+/**
+ * The commit rule's association radius at the default style (25.3 px at the 22 px bond). The radius and
+ * its per-molecule form live once, in layout-engine (`electronMarkAssociationRadiusPx`), so placement
+ * and commit normalization cannot drift apart.
+ */
+export const nativeChargeAssociationRadiusPx = electronMarkAssociationRadiusPx();
 /** Stacking the charge tool tops out here — beyond ±9 is a typo, not chemistry. */
 export const nativeChargeMarkMaxMagnitude = 9;
 export const nativeElectronMarkAtomKey = (moleculeId: string, atomId: string) => `${moleculeId}\n${atomId}`;
@@ -57,7 +61,7 @@ export function nativeElectronMarkAssignments(
   // molecule drawn or pasted with longer bonds needs its radius to scale with its own bonds.
   const associationRadiusByMoleculeId = new Map(molecules.map((molecule) => [
     molecule.id,
-    Math.max(nativeChargeAssociationRadiusPx, nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx * 1.15)
+    electronMarkAssociationRadiusPx(molecule)
   ] as const));
   const assignedChargeByAtomKey = new Map<string, number>();
   const assignedRadicalsByAtomKey = new Map<string, number>();
@@ -205,8 +209,7 @@ export function committedElectronMarkAssignments(
       remainder.radicals -= radicals;
       continue;
     }
-    const radius = Math.max(nativeChargeAssociationRadiusPx,
-      nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx * 1.15);
+    const radius = electronMarkAssociationRadiusPx(molecule);
     if (distance(nativeChargeMarkCenter(mark), transformPointForObject(molecule, atom)) <= radius) continue;
 
     assignments.anchorByMarkId.set(mark.id, undefined);

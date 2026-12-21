@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import { Molecule } from "openchemlib";
 import { applyPatch, type ChemDraftDocument, type ElectronMarkObject, type MoleculeObject } from "@chemdraft/chem-core";
 import { committedElectronMarkAssignments } from "@chemdraft/document-workflow-core";
-import { smallestRingAtomIdsByBondId, transformPointForObject } from "@chemdraft/layout-engine";
+import { distanceToSegment, electronMarkAssociationRadiusPx, electronMarkInkRadius, electronMarkPlacementReachPx, smallestRingAtomIdsByBondId,
+  transformPointForObject } from "@chemdraft/layout-engine";
+import { plannedBondStrokes } from "../../../packages/layout-engine/src/chargeSignBondInk.fixture";
+import { signLabelGlyphInkGap } from "../../../packages/layout-engine/src/chargeSignLabelGlyphInk.fixture";
 import { structureEditChemistry } from "./commitChemistryGuard";
 import {
   applyChargeToolAtNativeAtom, applyNativeChainTool, applyNativeTemplatePlacementPlan, carryElectronMarksWithMovedAtoms,
@@ -110,13 +113,43 @@ function atomChemistry(document: ChemDraftDocument) {
   return new Map(moleculesOf(normalized).flatMap(molecule => molecule.atoms.map(atom =>
     [`${atom.element}@${key(transformPointForObject(molecule, atom))}`, [atom.formalCharge ?? 0, atom.markCharge ?? 0, atom.markRadicals ?? 0]] as const)));
 }
+/**
+ * A charge sign judged by its drawn ink (`electronMarkInkRadius` about its centre), as
+ * packages/layout-engine/src/chargeMarkClearLead.test.ts judges it: its centre outside every ring of the
+ * committed molecule, its ink more than clear of every drawn bond line and a pixel clear of every label's
+ * glyph ink, its centre within the association radius of `atomId` (`electronMarkPlacementReachPx`), and the
+ * mark anchored to that atom and given to it by the commit rule.
+ */
+function expectSignInkClear(committed: ChemDraftDocument, mark: ElectronMarkObject, moleculeId: string, atomId: string) {
+  const molecule = moleculesOf(committed).find(candidate => candidate.id === moleculeId)!;
+  const centre = center(mark), reach = electronMarkInkRadius(mark), atom = atomPoint(molecule, atomId);
+  const rings = new Set(smallestRingAtomIdsByBondId(molecule).values());
+  expect(rings.size).toBeGreaterThan(0);
+  for (const ids of rings) expect(inside(centre, ids.map(id => atomPoint(molecule, id))), `inside ring ${ids.join(" ")}`).toBe(false);
+  const strokes = plannedBondStrokes(molecule);
+  expect(strokes.length).toBeGreaterThanOrEqual(molecule.bonds.length);
+  for (const stroke of strokes) {
+    const gap = distanceToSegment(centre, { x: stroke.x1, y: stroke.y1 }, { x: stroke.x2, y: stroke.y2 }) - stroke.width / 2;
+    expect(gap, `ink meets bond ${stroke.bondId}`).toBeGreaterThan(reach);
+  }
+  expect(signLabelGlyphInkGap([molecule], centre, reach), "ink meets a label").toBeGreaterThanOrEqual(1);
+  expect(Math.hypot(centre.x - atom.x, centre.y - atom.y)).toBeLessThanOrEqual(electronMarkPlacementReachPx(molecule));
+  expect(electronMarkPlacementReachPx(molecule)).toBeLessThan(electronMarkAssociationRadiusPx(molecule));
+  expect(mark.anchor).toMatchObject({ kind: "atom", objectId: moleculeId, atomId });
+  expect(committedElectronMarkAssignments(committed.pages[0]).anchorByMarkId.get(mark.id)).toEqual({ objectId: moleculeId, atomId });
+}
 const canonical = (molecule: MoleculeObject) => Molecule.fromSmiles(nativeSingleBondGraphSmiles(molecule.atoms, molecule.bonds)).toIsomericSmiles();
 
-/** The contract every route keeps: the marks that were covered move clear, nothing else moves, every mark keeps its owner and no chemistry changes. */
-function expectCleared(before: ChemDraftDocument, raw: ChemDraftDocument, committed: ChemDraftDocument, movedIds: readonly string[]) {
+/**
+ * The contract every route keeps: the marks that were covered move clear, nothing else moves, every mark keeps
+ * its owner and no chemistry changes. "Clear" is judged by the mark's whole frame, or with `clearBy: "ink"` by
+ * its drawn ink alone (`expectSignInkClear`), where the frame cannot fit within the association radius.
+ */
+function expectCleared(before: ChemDraftDocument, raw: ChemDraftDocument, committed: ChemDraftDocument, movedIds: readonly string[],
+  clearBy: "frame" | "ink" = "frame") {
   for (const mark of marksOf(raw)) {
     const after = markById(committed, mark.id);
-    expect(coveredByNewStructure(before, raw, after), `${mark.id} is clear`).toBe(false);
+    if (clearBy === "frame") expect(coveredByNewStructure(before, raw, after), `${mark.id} is clear`).toBe(false);
     if (movedIds.includes(mark.id)) {
       expect(coveredByNewStructure(before, raw, mark), `${mark.id} was covered`).toBe(true);
       expect(center(after)).not.toEqual(center(mark));
@@ -271,6 +304,9 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
     expectCleared(document, raw, prepare(document, raw), [marksOf(document)[0].id]);
   });
 
+  // A spiro centre leaves two 60° gaps between its rings. Within the association radius no 18 px frame fits
+  // clear of both bonds of a gap, so the sign is judged by its ink, as on the canvas: out of both rings, ink
+  // clear of every bond and label, within the radius and anchored to its atom.
   it("spiro ring placed on the charged atom: the sign leaves the new ring", () => {
     const { document, molecule, target } = ring(undefined, "charge");
     const { plan } = nativeTemplatePlacementResult(document, { point: atomPoint(molecule, target.atomId), target }, "cyclohexane");
@@ -278,21 +314,20 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
     const raw = applyNativeTemplatePlacementPlan(document, plan!);
     expect(moleculesOf(raw)[0].atoms).toHaveLength(11);
     const committed = prepare(document, raw);
-    expectCleared(document, raw, committed, [marksOf(document)[0].id]);
-    // Outside both rings, and off every bond.
-    const after = moleculesOf(committed)[0], mark = marksOf(committed)[0];
-    for (const ids of new Set(smallestRingAtomIdsByBondId(after).values())) {
-      expect(inside(center(mark), ids.map(id => atomPoint(after, id)))).toBe(false);
-    }
-    expect(after.bonds.some(bond => segmentHits(box(mark), atomPoint(after, bond.fromAtomId), atomPoint(after, bond.toAtomId)))).toBe(false);
+    expectCleared(document, raw, committed, [marksOf(document)[0].id], "ink");
+    const mark = marksOf(committed)[0];
+    expect(new Set(smallestRingAtomIdsByBondId(moleculesOf(committed)[0]).values()).size).toBe(2);
+    expectSignInkClear(committed, mark, molecule.id, target.atomId);
   });
 
   it("ring hotkey on the charged atom", () => {
-    const { document, target } = ring(undefined, "charge");
+    const { document, molecule, target } = ring(undefined, "charge");
     const raw = nativeRingHotkeyAttachAtAtomTarget(document, target, "cyclohexane").document;
     expect(moleculesOf(raw)[0].atoms.length).toBeGreaterThan(6);
     const mark = marksOf(document)[0];
-    expectCleared(document, raw, prepare(document, raw), coveredByNewStructure(document, raw, mark) ? [mark.id] : []);
+    const committed = prepare(document, raw);
+    expectCleared(document, raw, committed, coveredByNewStructure(document, raw, mark) ? [mark.id] : [], "ink");
+    expectSignInkClear(committed, markById(committed, mark.id), molecule.id, target.atomId);
   });
 
   it("ring fused on a bond of the charged atom", () => {
@@ -353,7 +388,8 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
 
   it("reads the earlier bonds a number of times in proportion to the molecule, not its square", () => {
     const reads = (length: number) => {
-      // A chain of `length` carbons snaking across the page, its last atom charged; a Bond tool click there.
+      // A chain of `length` carbons snaking across the page, its last atom charged; a Bond tool click there,
+      // with the sign on the new bond (the charge tool's spot keeps clear of where the bond tool grows).
       const { document, molecule } = ring({ x: 60, y: 60 });
       const atoms = Array.from({ length }, (_, index) => {
         const row = Math.floor(index / 25), column = row % 2 ? 24 - index % 25 : index % 25;
@@ -364,8 +400,16 @@ describe("every structure edit clears the marks of an atom that gained a bond", 
       let chain = applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: { atoms, bonds } });
       const last = { objectId: molecule.id, kind: "atom" as const, atomId: atoms.at(-1)!.id, distanceToPointer: 0 };
       chain = selectDocumentObjects(applyChargeToolAtNativeAtom(chain, 1, last), chain.pages[0].id, [molecule.id]);
-      const raw = nativeSingleBondToolAtPoint(chain, atomPoint(moleculesOf(chain)[0]!, last.atomId)).document;
+      let raw = nativeSingleBondToolAtPoint(chain, atomPoint(moleculesOf(chain)[0]!, last.atomId)).document;
       expect(moleculesOf(raw)[0]!.bonds).toHaveLength(length);
+      const grown = moleculesOf(raw)[0]!;
+      const tip = grown.atoms.find(atom => !atoms.some(old => old.id === atom.id))!;
+      const from = atomPoint(grown, last.atomId), to = atomPoint(grown, tip.id);
+      const sign = chain.pages[0].objects.find((object): object is ElectronMarkObject => object.type === "electron-mark")!;
+      const cover = (page: ChemDraftDocument) => applyPatch(page, { op: "updateObject", objectId: sign.id, changes: {
+        x: (from.x + to.x) / 2 - sign.width / 2, y: (from.y + to.y) / 2 - sign.height / 2 } });
+      chain = cover(chain);
+      raw = cover(raw);
       let count = 0;
       const counted = new Proxy(moleculesOf(chain)[0]!.bonds, { get(target, property, receiver) {
         if (typeof property === "string" && /^\d+$/.test(property)) count += 1;
