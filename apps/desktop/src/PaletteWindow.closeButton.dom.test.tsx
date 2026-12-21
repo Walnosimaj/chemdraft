@@ -48,6 +48,11 @@ async function renderPalette(platform: ShortcutPlatform, toolsetId = "core.main"
   return { title, button };
 }
 
+/** A click as the browser sends it: `detail` counts presses for a pointer click, 0 for Enter/Space. */
+function clickWithDetail(target: Element, detail: number) {
+  target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail }));
+}
+
 function press(target: Element, type: "pointerdown" | "mousedown" | "pointerup" | "mouseup") {
   // jsdom has no PointerEvent constructor; React dispatches on the event type, so a MouseEvent works
   // once it carries the pointer fields the handlers read.
@@ -123,16 +128,71 @@ describe("floating palette close control", () => {
       expect(button.dataset.resizeCornerInset).toBe("macos");
       expect(button.className).toBe("palette-close-button");
 
-      await act(async () => press(button, "mousedown"));
-      expect(native.drag).not.toHaveBeenCalled();
-      expect(native.close).not.toHaveBeenCalled();
-
-      await act(async () => button.click());
+      // The real press: the dot closes on pointerdown, and the click ending it closes nothing more.
+      await act(async () => {
+        press(button, "pointerdown");
+        press(button, "mousedown");
+      });
       expect(native.close).toHaveBeenCalledTimes(1);
       expect(native.close).toHaveBeenCalledWith(toolsetId);
+      await act(async () => {
+        press(button, "pointerup");
+        press(button, "mouseup");
+        clickWithDetail(button, 1);
+      });
+      expect(native.close).toHaveBeenCalledTimes(1);
+      expect(native.drag).not.toHaveBeenCalled();
+
+      // A second press closes once again.
+      await act(async () => {
+        press(button, "pointerdown");
+        press(button, "mousedown");
+        press(button, "pointerup");
+        press(button, "mouseup");
+        clickWithDetail(button, 1);
+      });
+      expect(native.close).toHaveBeenCalledTimes(2);
       expect(native.drag).not.toHaveBeenCalled();
     }
   );
+
+  it.each([
+    ["macos", "core.main", false],
+    ["macos", "core.molecularInspector", true],
+    ["linux", "core.drawnStructureSettings", true],
+    ["windows", "core.main", false]
+  ] as const)("on %s closes %s once per keyboard activation", async (platform, toolsetId, resizable) => {
+    const { button } = await renderPalette(platform, toolsetId, resizable);
+
+    // Enter or Space on a focused button is a click with detail 0 and no pointer press.
+    await act(async () => clickWithDetail(button, 0));
+    expect(native.close).toHaveBeenCalledTimes(1);
+    expect(native.close).toHaveBeenCalledWith(toolsetId);
+    await act(async () => clickWithDetail(button, 0));
+    expect(native.close).toHaveBeenCalledTimes(2);
+
+    // Keyboard activation still closes after a press whose click never came (the window hid).
+    if (platform !== "windows") {
+      await act(async () => press(button, "pointerdown"));
+      expect(native.close).toHaveBeenCalledTimes(3);
+      await act(async () => clickWithDetail(button, 0));
+      expect(native.close).toHaveBeenCalledTimes(4);
+    }
+    expect(native.drag).not.toHaveBeenCalled();
+  });
+
+  it("on Windows closes the × once for the full press and click", async () => {
+    const { button } = await renderPalette("windows", "core.molecularInspector", true);
+    await act(async () => {
+      press(button, "pointerdown");
+      press(button, "mousedown");
+      press(button, "pointerup");
+      press(button, "mouseup");
+      clickWithDetail(button, 1);
+    });
+    expect(native.close).toHaveBeenCalledTimes(1);
+    expect(native.drag).not.toHaveBeenCalled();
+  });
 
   it("keeps the corner dot on macOS fixed toolbars and on Linux, and the × on Windows", async () => {
     expect((await renderPalette("macos", "core.main")).button.dataset.resizeCornerInset).toBeUndefined();

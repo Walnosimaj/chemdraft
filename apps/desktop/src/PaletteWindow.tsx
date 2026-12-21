@@ -1703,6 +1703,16 @@ export function PaletteWindow({
   const hidePaletteWindow = (event: ReactMouseEvent<HTMLButtonElement> | PointerEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    // The macOS dot closes on press (pointerdown); the click that ends that same press must not
+    // close a second time. Keyboard activation (Enter or Space) is a click with detail 0 and no
+    // press before it, so it always closes; so does the Windows ×, which closes only on click.
+    const button = event.currentTarget as HTMLButtonElement & { closedOnPress?: boolean };
+    if (event.type === "pointerdown") {
+      button.closedOnPress = true;
+    } else if (button.closedOnPress) {
+      button.closedOnPress = false;
+      if (event.detail > 0) return;
+    }
     void closeToolsetWindow(toolset.id).catch(() => undefined);
   };
 

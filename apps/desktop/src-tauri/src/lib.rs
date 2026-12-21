@@ -386,11 +386,17 @@ impl QuitFlow {
         self.requested.load(Ordering::SeqCst) || self.quitting.load(Ordering::SeqCst)
     }
 
+    /// Any quit-prompt phase (awaiting the document window, showing, flushing) or a requested or
+    /// decided quit. `in_progress` alone is false while the prompt awaits its window or shows.
+    fn prompt_or_quit_under_way(&self) -> bool {
+        self.prompt.lock().unwrap().1 != QuitPromptPhase::Idle || self.in_progress()
+    }
+
     // The user can still use save dialogs while the prompt is up, but a second launch
     // must wait for cancellation or take over after a confirmed quit.
     #[cfg(target_os = "macos")]
     fn refuses_macos_launch(&self) -> bool {
-        self.prompt.lock().unwrap().1 != QuitPromptPhase::Idle || self.in_progress()
+        self.prompt_or_quit_under_way()
     }
 
     const fn new(
@@ -1660,7 +1666,10 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        if !prompt_waits_for_user(&QUIT) {
+                        // A New or Open delivered after Close Window asked for this close (Tao
+                        // drains the menu events first) supersedes it: the window stays shown.
+                        let superseded = MAIN_CLOSE_RACE.close_superseded(Instant::now());
+                        if !superseded && !prompt_waits_for_user(&QUIT) {
                             // Hiding keeps the app alive, so end the window's menu clicks here:
                             // running companion work launches and opens nothing more.
                             // Dock reopen reuses this webview and its synchronized menu.
@@ -10401,27 +10410,93 @@ fn menu_command_target_label<'a>(command_id: &str, focused_label: Option<&'a str
 /// menu; add its id here if it ever does.
 const DOCUMENT_REVEALING_MENU_COMMAND_IDS: &[&str] = &["document.new", "document.open"];
 
-/// Whether a routed menu command must show the document window before it runs. On macOS the
-/// window's close button only hides it (the app lives on in the Dock), yet the menu bar and its
-/// accelerators keep working: Cmd+N then made a tab in the hidden webview and nothing appeared
-/// until a Dock reopen. So a command that creates or opens a document brings the window back, the
-/// way `RunEvent::Reopen` does. Nothing else does (Quit, About, Settings, toolbar toggles, Save),
-/// nor anything once setup has yet to finish or a quit is under way. Elsewhere closing the
-/// document window quits, so this is always false there. `document_on_screen` is read last, and
-/// only for a revealing command.
-fn menu_command_reveals_document_window(
+/// Whether a routed menu command creates or opens a document while the document window may be
+/// shown for it. On macOS the window's close button only hides it (the app lives on in the Dock),
+/// yet the menu bar and its accelerators keep working: Cmd+N then made a tab in the hidden webview
+/// and nothing appeared until a Dock reopen. So a command that creates or opens a document brings
+/// the window back, the way `RunEvent::Reopen` does. Nothing else does (Quit, About, Settings,
+/// toolbar toggles, Save), nor anything before setup finishes or during any phase of a quit,
+/// including the save prompt while it awaits the document window or shows (the test a second
+/// launch uses, `QuitFlow::prompt_or_quit_under_way`). Elsewhere closing the document window
+/// quits, so this is always false there.
+fn menu_command_may_reveal_document_window(
     macos: bool,
     command_id: &str,
     setup_completed: bool,
-    quitting: bool,
-    document_on_screen: impl FnOnce() -> bool,
+    quit: &QuitFlow,
 ) -> bool {
     macos
         && DOCUMENT_REVEALING_MENU_COMMAND_IDS.contains(&command_id)
         && setup_completed
-        && !quitting
+        && !quit.prompt_or_quit_under_way()
+}
+
+/// Whether the command must show the document window now: it may reveal and the window is off
+/// screen. `document_on_screen` is read last, and only for a revealing command.
+fn menu_command_reveals_document_window(
+    macos: bool,
+    command_id: &str,
+    setup_completed: bool,
+    quit: &QuitFlow,
+    document_on_screen: impl FnOnce() -> bool,
+) -> bool {
+    menu_command_may_reveal_document_window(macos, command_id, setup_completed, quit)
         && !document_on_screen()
 }
+
+/// How long a Close Window request on the document window counts as pending. Tao delivers the
+/// queued `CloseRequested` within the same event-loop turn; the bound only keeps a request that
+/// never arrives from swallowing a later close.
+const MAIN_CLOSE_PENDING_LIMIT: Duration = Duration::from_secs(2);
+
+/// macOS: Close Window (Cmd+W) on the last tab sends `performClose:`, which queues the document
+/// window's `CloseRequested`, but Tao drains queued menu events first. Cmd+W then Cmd+N (or Cmd+O)
+/// in one batch delivered New to a window still on screen (no reveal) and then hid it, leaving the
+/// new tab hidden. The close request is recorded here; a New or Open delivered before the close is
+/// processed marks it superseded, and the hide is skipped so the window stays shown.
+struct MainCloseRace {
+    /// When Close Window asked the document window to close, and whether a New or Open has been
+    /// delivered since.
+    pending: Mutex<Option<(Instant, bool)>>,
+}
+
+impl MainCloseRace {
+    const fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Close Window sent `performClose:` to the document window.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn close_requested(&self, now: Instant) {
+        *self.pending.lock().unwrap() = Some((now, false));
+    }
+
+    /// A New or Open that may reveal the document window was delivered.
+    fn revealing_command_delivered(&self, now: Instant) {
+        if let Some((requested, superseded)) = self.pending.lock().unwrap().as_mut() {
+            if now.saturating_duration_since(*requested) <= MAIN_CLOSE_PENDING_LIMIT {
+                *superseded = true;
+            }
+        }
+    }
+
+    /// The document window's `CloseRequested` is being handled: true when a New or Open arrived
+    /// after the close was requested, so the window must stay on screen. Clears the request.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn close_superseded(&self, now: Instant) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|(requested, superseded)| {
+                superseded && now.saturating_duration_since(requested) <= MAIN_CLOSE_PENDING_LIMIT
+            })
+    }
+}
+
+static MAIN_CLOSE_RACE: MainCloseRace = MainCloseRace::new();
 
 fn reveal_document_window_for_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -10430,11 +10505,21 @@ fn reveal_document_window_for_menu_command<R: Runtime>(
     let setup_completed = app
         .try_state::<PendingOpenDocument>()
         .is_some_and(|state| state.setup_completed.load(Ordering::SeqCst));
+    if !menu_command_may_reveal_document_window(
+        cfg!(target_os = "macos"),
+        command_id,
+        setup_completed,
+        &QUIT,
+    ) {
+        return;
+    }
+    // A close queued behind this command must not hide the window it is about to use.
+    MAIN_CLOSE_RACE.revealing_command_delivered(Instant::now());
     let reveal = menu_command_reveals_document_window(
         cfg!(target_os = "macos"),
         command_id,
         setup_completed,
-        quit_in_progress(),
+        &QUIT,
         || {
             app.get_webview_window(MAIN_WINDOW_LABEL)
                 .is_some_and(|window| window.is_visible().unwrap_or(false))
@@ -12049,7 +12134,17 @@ fn close_key_window<R: Runtime>(app: &tauri::AppHandle<R>) {
                 );
             }
         }
-        _ => key_window.performClose(None),
+        (route, window) => {
+            if route == CloseWindowRoute::PerformClose
+                && window
+                    .as_ref()
+                    .is_some_and(|window| window.label() == MAIN_WINDOW_LABEL)
+            {
+                // Its CloseRequested is queued behind any menu events in this batch.
+                MAIN_CLOSE_RACE.close_requested(Instant::now());
+            }
+            key_window.performClose(None);
+        }
     }
 }
 
@@ -13164,6 +13259,21 @@ fn is_routed_menu_command(command_id: &str) -> bool {
 }
 
 const TOOLSET_TITLE_HEIGHT: f64 = 22.0;
+/// macOS resizable palettes (Drawn Structure Settings, Molecular Inspector) move their close dot
+/// out of AppKit's resize corner, to 20-30 px from the top (App.css,
+/// `.palette-close-button[data-resize-corner-inset="macos"]`: top 20 px, 10 px high), below the
+/// 22 px every other palette's title strip needs kept clear of Main.
+const MACOS_RESIZABLE_TOOLSET_TITLE_HEIGHT: f64 = 30.0;
+
+/// How much of a palette, from its top, the Main toolbar must leave uncovered when ChemDraft places
+/// it: its grip rail and close control. Taller only where the dot moved (macOS resizable palettes).
+fn toolset_title_clearance_height(macos: bool, resizable: bool) -> f64 {
+    if macos && resizable {
+        MACOS_RESIZABLE_TOOLSET_TITLE_HEIGHT
+    } else {
+        TOOLSET_TITLE_HEIGHT
+    }
+}
 /// Width of a palette's grip rail, the drag surface on its left edge with the close control at its
 /// top (`.palette-window-shell > .palette-title` in App.css). Palettes have no title row.
 const TOOLSET_GRIP_RAIL_WIDTH: f64 = 14.0;
@@ -13351,7 +13461,7 @@ fn clamp_toolset_frame<R: Runtime>(
         resizable,
         area,
         toolbar,
-        TOOLSET_TITLE_HEIGHT,
+        toolset_title_clearance_height(cfg!(target_os = "macos"), resizable),
         resizable_toolset_zoom::with_state(|zoom| zoom.min_size_of(label)).1,
     );
     (clamped, width, height, true)
@@ -13891,7 +14001,7 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
                     resizable,
                     monitor.work_area,
                     toolbar,
-                    TOOLSET_TITLE_HEIGHT,
+                    toolset_title_clearance_height(cfg!(target_os = "macos"), resizable),
                     // Windows: the page zoom is always 1.
                     resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
                 );
@@ -22770,6 +22880,7 @@ mod tests {
     /// Cmd+O accelerators) bring it back; nothing else does, and no other platform reveals at all.
     #[test]
     fn only_new_and_open_reveal_the_hidden_document_window_on_macos() {
+        let idle = test_quit_flow(NEVER, NEVER);
         for command in ["document.new", "document.open"] {
             // Routed through the same menu dispatch as every other File item.
             expect_true(is_routed_menu_command(command));
@@ -22777,7 +22888,7 @@ mod tests {
                 true,
                 command,
                 true,
-                false,
+                idle,
                 || false,
             ));
             // Off macOS closing the document window quits, so a menu command never reveals.
@@ -22785,29 +22896,22 @@ mod tests {
                 false,
                 command,
                 true,
-                false,
+                idle,
                 || false,
             ));
-            // Already on screen, before setup finishes, or during a quit: leave the window alone.
+            // Already on screen, or before setup finishes: leave the window alone.
             expect_false(menu_command_reveals_document_window(
                 true,
                 command,
                 true,
-                false,
+                idle,
                 || true,
             ));
             expect_false(menu_command_reveals_document_window(
                 true,
                 command,
                 false,
-                false,
-                || false,
-            ));
-            expect_false(menu_command_reveals_document_window(
-                true,
-                command,
-                true,
-                true,
+                idle,
                 || false,
             ));
         }
@@ -22832,7 +22936,7 @@ mod tests {
                 true,
                 command,
                 true,
-                false,
+                idle,
                 || false,
             ));
         }
@@ -22841,9 +22945,220 @@ mod tests {
             true,
             APP_QUIT_COMMAND_ID,
             true,
-            false,
+            idle,
             || panic!("visibility read for a command that never reveals"),
         ));
+    }
+
+    /// No phase of a quit reveals the hidden document window, through the real quit flow: the Ask
+    /// to Save prompt awaiting the window and showing (where `in_progress` is still false), its
+    /// flush after Quit, a plain committed quit, and again once a cancelled prompt is over.
+    #[test]
+    fn no_quit_phase_reveals_the_hidden_document_window() {
+        let reveals = |flow: &QuitFlow, command: &str| {
+            menu_command_reveals_document_window(true, command, true, flow, || false)
+        };
+        for answer_quit in [false, true] {
+            let flow = test_quit_flow(NEVER, NEVER);
+            let host = ControlledQuitHost::new();
+            expect_true(reveals(flow, "document.new"));
+            let id = request_prompted_quit_with(flow, &host).unwrap();
+            assert_eq!(
+                flow.prompt.lock().unwrap().1,
+                QuitPromptPhase::AwaitingWindow
+            );
+            expect_false(flow.in_progress());
+            expect_false(reveals(flow, "document.new"));
+            expect_false(reveals(flow, "document.open"));
+            assert!(acknowledge_quit_prompt(flow, id, true));
+            assert_eq!(flow.prompt.lock().unwrap().1, QuitPromptPhase::Showing);
+            expect_false(flow.in_progress());
+            expect_false(reveals(flow, "document.new"));
+            expect_false(reveals(flow, "document.open"));
+            if answer_quit {
+                assert!(resume_prompted_quit_with(flow, &host, id));
+                assert_eq!(flow.prompt.lock().unwrap().1, QuitPromptPhase::Flushing);
+                expect_false(reveals(flow, "document.new"));
+                expect_false(reveals(flow, "document.open"));
+            } else {
+                assert_eq!(cancel_quit_with(flow, id), QuitCancelOutcome::Cancelled);
+                expect_true(reveals(flow, "document.new"));
+                expect_true(reveals(flow, "document.open"));
+            }
+        }
+        // A quit without the prompt (Ask to Save off) is in progress from its request.
+        let flow = test_quit_flow(NEVER, NEVER);
+        let host = ControlledQuitHost::new();
+        request_quit_with(flow, &host, false);
+        expect_true(flow.in_progress());
+        expect_false(reveals(flow, "document.new"));
+        expect_false(reveals(flow, "document.open"));
+    }
+
+    /// Cmd+W on the last tab then Cmd+N or Cmd+O in one batch: Tao delivers the menu commands
+    /// before the queued CloseRequested, so New finds the window still on screen (no reveal) and
+    /// the close that follows must not hide it. The command itself is delivered once by the
+    /// dispatch whatever this decides.
+    #[test]
+    fn a_new_or_open_queued_ahead_of_a_pending_close_keeps_the_document_window_shown() {
+        let start = Instant::now();
+        let later = |millis| start + Duration::from_millis(millis);
+
+        // Close Window, then New in the same batch, then the queued CloseRequested: kept shown.
+        let race = MainCloseRace::new();
+        race.close_requested(start);
+        race.revealing_command_delivered(later(1));
+        expect_true(race.close_superseded(later(2)));
+        // The request is consumed: a later ordinary close hides the window again.
+        expect_false(race.close_superseded(later(3)));
+
+        // An ordinary close (no New or Open in between) hides.
+        let race = MainCloseRace::new();
+        race.close_requested(start);
+        expect_false(race.close_superseded(later(1)));
+
+        // A New before the close was requested does not supersede it.
+        let race = MainCloseRace::new();
+        race.revealing_command_delivered(start);
+        race.close_requested(later(1));
+        expect_false(race.close_superseded(later(2)));
+
+        // The title bar's close button records no request: nothing to supersede.
+        let race = MainCloseRace::new();
+        race.revealing_command_delivered(start);
+        expect_false(race.close_superseded(later(1)));
+
+        // A request whose CloseRequested never came does not swallow a much later close.
+        let race = MainCloseRace::new();
+        race.close_requested(start);
+        race.revealing_command_delivered(
+            start + MAIN_CLOSE_PENDING_LIMIT + Duration::from_millis(1),
+        );
+        expect_false(
+            race.close_superseded(start + MAIN_CLOSE_PENDING_LIMIT + Duration::from_millis(2)),
+        );
+    }
+
+    /// The race is wired where the decision needs it: Close Window records the document window's
+    /// performClose, New and Open mark it once they may reveal, and the macOS CloseRequested
+    /// handler skips the hide when superseded.
+    #[test]
+    fn the_close_race_is_recorded_by_close_window_and_consulted_before_hiding() {
+        let source = include_str!("lib.rs");
+        let close_key = source
+            .split("fn close_key_window<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn about_menu_item<R: Runtime>(")
+            .next()
+            .unwrap();
+        let record = close_key
+            .find("MAIN_CLOSE_RACE.close_requested(Instant::now());")
+            .unwrap();
+        assert!(record < close_key.find("key_window.performClose(None);").unwrap());
+        let helper = source
+            .split("fn reveal_document_window_for_menu_command<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn emit_menu_command<R: Runtime>(")
+            .next()
+            .unwrap();
+        let may = helper
+            .find("menu_command_may_reveal_document_window(")
+            .unwrap();
+        let mark = helper
+            .find("MAIN_CLOSE_RACE.revealing_command_delivered(Instant::now());")
+            .unwrap();
+        assert!(may < mark);
+        assert!(helper.contains("&QUIT,"));
+        let handler = source
+            .split("WindowEvent::CloseRequested { api, .. } => {")
+            .nth(1)
+            .unwrap()
+            .split("window.hide()")
+            .next()
+            .unwrap();
+        assert!(
+            handler.contains("let superseded = MAIN_CLOSE_RACE.close_superseded(Instant::now());")
+        );
+        assert!(handler.contains("if !superseded && !prompt_waits_for_user(&QUIT) {"));
+    }
+
+    /// The moved macOS dot (20-30 px from the top) stays clear of Main: an inspector fitted at y 100
+    /// with Main stacked from y 122 passed the 22 px check while Main covered 8 of the dot's 10 px.
+    /// Fixed toolbars, and every palette on Windows and Linux, keep the 22 px strip.
+    #[test]
+    fn toolbar_clearance_covers_the_moved_close_dot_on_macos_resizable_palettes_only() {
+        assert_eq!(toolset_title_clearance_height(true, true), 30.0);
+        for (macos, resizable) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(
+                toolset_title_clearance_height(macos, resizable),
+                TOOLSET_TITLE_HEIGHT
+            );
+        }
+        // The clearance reaches the dot's lower edge as App.css places it.
+        let css = include_str!("../../src/App.css");
+        let rule = css
+            .split(".palette-window-shell > .palette-title .palette-close-button[data-resize-corner-inset=\"macos\"] {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        let px = |block: &str, property: &str| -> f64 {
+            block
+                .lines()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix(&format!("{property}: ")))
+                .and_then(|value| value.strip_suffix("px;"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let dot = css.split("\n.palette-close-button {").nth(1).unwrap();
+        let dot = dot.split('}').next().unwrap();
+        assert_eq!(
+            px(rule, "top") + px(dot, "height"),
+            toolset_title_clearance_height(true, true)
+        );
+
+        let area = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+        let main = ScreenRect::new(0.0, 122.0, 800.0, 40.0);
+        let inspector = ToolsetWindowPosition { x: 40.0, y: 100.0 };
+        let size = (280.0, 400.0);
+        let place = |macos| {
+            toolset_fit::frame_clear_of_toolbar(
+                inspector,
+                size,
+                true,
+                area,
+                main,
+                toolset_title_clearance_height(macos, true),
+                resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
+            )
+        };
+        // macOS: moved below Main, dot and all.
+        let (moved, width, height, changed) = place(true);
+        assert!(changed);
+        assert_eq!(
+            (moved.x, moved.y, width, height),
+            (40.0, 162.0, 280.0, 400.0)
+        );
+        // Windows and Linux keep their dot at the corner, so the inspector stays where it was.
+        let (kept, _, _, changed) = place(false);
+        assert!(!changed);
+        assert_eq!((kept.x, kept.y), (40.0, 100.0));
+        // A fixed toolbar at the same spot on macOS keeps the 22 px rule.
+        let (_, _, _, changed) = toolset_fit::frame_clear_of_toolbar(
+            inspector,
+            size,
+            false,
+            area,
+            main,
+            toolset_title_clearance_height(true, false),
+            0.0,
+        );
+        assert!(!changed);
     }
 
     /// Only macOS panel pages are marked for the corner-clear close dot (App.css), before they load.
