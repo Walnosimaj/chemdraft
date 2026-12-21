@@ -1,6 +1,8 @@
 import { PluginHost } from "@chemdraft/plugin-host";
 import type { PluginProvidedImage, RecognitionConfidenceTier, RecognitionWarning } from "@chemdraft/plugin-api";
-import { describe, expect, it, vi } from "vitest";
+import { resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
+import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createPhase4Document } from "../documentWorkflow";
 import { proposalReviewItem } from "./PatchReviewTray";
@@ -25,6 +27,18 @@ const molfile = [
   "  1  2  2  0  0  0  0",
   "M  END"
 ].join("\n");
+
+// Every recognition's stereo is checked with real RDKit, also beside an injected validator. The app
+// would register its bundled WASM loader; a Node test supplies the Node build's loader instead, which
+// the check then uses as it is.
+beforeAll(() => {
+  resetRdkitForTesting();
+  installRealRdkitModuleLoader();
+});
+
+afterAll(() => {
+  resetRdkitForTesting();
+});
 
 const FIRST_PASS = [800, 900, 1000, 1100, 1200];
 const FULL_VOTE = [760, 800, 840, 880, 900, 920, 960, 1000, 1040, 1080, 1100, 1120, 1160, 1200, 1240];

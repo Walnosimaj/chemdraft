@@ -9,6 +9,13 @@ import { preparePluginStructureRecognition, recognitionEngineWarnings } from "./
 import { desktopWriteInspectionContext, inspectMolecule, inspectSmiles } from "./requestWrites/structureIdentity";
 import type { StructureRecognitionOutcome } from "./structureRecognitionEngine";
 
+// An injected validator no longer turns the stereo check off: it reads with the app's RDKit, reached
+// through the app's own loader with only the WASM source swapped for the Node one.
+vi.mock("../rdkitWasmLoader", async () => {
+  const { installRealRdkitModuleLoader } = await import("@chemdraft/rdkit-adapter/testing");
+  return { registerRdkitWasmLoader: vi.fn(() => installRealRdkitModuleLoader()) };
+});
+
 const molfile = [
   "Recognized carbon monoxide",
   "  MolScribe",
