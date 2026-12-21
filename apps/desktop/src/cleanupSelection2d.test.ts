@@ -6,7 +6,7 @@ import { cleanUpMoleculeSelection2d, cleanUpMoleculeSelections2d, cleanupSelecti
   createSmilesMolecule, nativeElectronMarkAssignments, type CleanupMoleculeSelection } from "@chemdraft/document-workflow-core";
 import { exportDocumentToSvg } from "@chemdraft/export-engine";
 import { assertConstrainedLayoutIdentity, depictSmiles2D, relayoutMolfile2D } from "@chemdraft/ocl-adapter";
-import { nativeBondOrderResolution, ringInteriorDoubleBondSides, transformPointForObject } from "@chemdraft/layout-engine";
+import { nativeBondOrderResolution, reconcileRingDoubleBondSides, ringInteriorDoubleBondSides, transformPointForObject } from "@chemdraft/layout-engine";
 import { compositionFromRdkitJson, ensureRdkit, type RdkitJson } from "@chemdraft/rdkit-adapter";
 import { MainWindow } from "./MainWindow";
 import { applyChargeToolAtNativeAtom, cleanUpNativeMolecules2d, normalizeCommittedDocument } from "./documentWorkflow";
@@ -26,6 +26,18 @@ function fixture(smiles = "c1ccccc1CCCC", bondLengthPx = 22) {
 function distorted(molecule: MoleculeObject, indices: readonly number[]) {
   return { ...molecule, atoms: molecule.atoms.map((atom, i) => indices.includes(i)
     ? { ...atom, x: atom.x + 14 * (indices.indexOf(i) + 1), y: atom.y + 11 * (indices.indexOf(i) + 1) } : atom) };
+}
+/** Reflect the given atoms of an engine layout across the line through atoms `p` and `q`. */
+function reflectAtoms<T extends { atoms: ReadonlyArray<{ x: number; y: number }> }>(
+  depiction: T, indices: readonly number[], p: number, q: number
+): T {
+  const a = depiction.atoms[p]!, b = depiction.atoms[q]!;
+  const ux = b.x - a.x, uy = b.y - a.y, uu = ux * ux + uy * uy;
+  return { ...depiction, atoms: depiction.atoms.map((atom, i) => {
+    if (!indices.includes(i)) return atom;
+    const vx = atom.x - a.x, vy = atom.y - a.y, t = (ux * vx + uy * vy) / uu;
+    return { ...atom, x: a.x + 2 * ux * t - vx, y: a.y + 2 * uy * t - vy };
+  }) };
 }
 function selected(molecule: MoleculeObject, indices: readonly number[]): CleanupMoleculeSelection {
   return { atomIds: indices.map(i => molecule.atoms[i]!.id), bondIds: [] };
@@ -116,8 +128,8 @@ describe("constrained 2D cleanup", () => {
   });
 
   it.each([
-    { smiles: "CC1=CC=CC=C1", fused: false },
-    { smiles: "CC1=CC=CC2=CC=CC=C12", fused: true }
+    { smiles: "CC(C)(C)C1=CC=CC=C1", fused: false },
+    { smiles: "CC(C)(C)C1=CC=CC2=CC=CC=C12", fused: true }
   ])("preserves the ring-relative double strokes after reflecting $smiles", ({ smiles, fused }) => {
     const { document, molecule } = fixture(smiles);
     const beforeSides = ringInteriorDoubleBondSides(molecule);
@@ -132,14 +144,16 @@ describe("constrained 2D cleanup", () => {
         ...(bond.id === outsideId ? { doubleBondSideSource: "user" } : {}) } };
     });
     const before = structuredClone(molecule);
-    const depiction = depictSmiles2D(smiles);
+    // The fixed tert-butyl fixes the handedness, so the ring reflected across its attachment
+    // axis is kept as laid out (a whole-layout mirror would be undone by the handedness fit).
     const afterDocument = cleanUpMoleculeSelections2d(document,
-      [{ objectId: molecule.id, atomIds: molecule.atoms.slice(1).map(atom => atom.id), bondIds: [] }], {
-        ...engines, relayout: () => ({ ...depiction, atoms: depiction.atoms.map(atom => ({ ...atom, y: -atom.y })) })
+      [{ objectId: molecule.id, atomIds: molecule.atoms.slice(4).map(atom => atom.id), bondIds: [] }], {
+        ...engines, relayout: (molfile, options) =>
+          reflectAtoms(relayoutMolfile2D(molfile, options), molecule.atoms.slice(4).map((_, i) => i + 4), 1, 4)
       });
     const after = afterDocument.pages[0]!.objects[0] as MoleculeObject;
     expect(molecule).toEqual(before);
-    expect(after.atoms[0]).toEqual(before.atoms[0]);
+    expect(after.atoms.slice(0, 4)).toEqual(before.atoms.slice(0, 4));
     expect(identity(after)).toEqual(identity(before));
     const afterSides = ringInteriorDoubleBondSides(after);
     const canvas = renderToStaticMarkup(createElement(MainWindow, { initialDocument: afterDocument, initialPaletteMode: "hidden" }));
@@ -427,10 +441,13 @@ describe("constrained 2D cleanup", () => {
     const { molecule, document } = fixture("N[C@@H](F)CCCO");
     const selection = selected(molecule, [0, 1, 2, 3]);
     const before = structuredClone(document);
-    // A hostile engine reflects only the selected part; wedges remain native and must fail read-back.
-    const relayout = (molfile: string) => {
-      const depiction = relayoutMolfile2D(molfile);
-      return { ...depiction, atoms: depiction.atoms.map(atom => ({ ...atom, x: -atom.x })) };
+    // A hostile engine swaps two ligands of the selected stereocentre, inverting it with standard
+    // lengths and angles; wedges remain native and must fail read-back.
+    const relayout: typeof engines.relayout = (molfile, options) => {
+      const depiction = relayoutMolfile2D(molfile, options);
+      return { ...depiction, atoms: depiction.atoms.map((atom, i) =>
+        i === 0 ? { ...atom, x: depiction.atoms[2]!.x, y: depiction.atoms[2]!.y }
+          : i === 2 ? { ...atom, x: depiction.atoms[0]!.x, y: depiction.atoms[0]!.y } : atom) };
     };
     expect(() => cleanUpMoleculeSelections2d(document, [{ ...selection, objectId: molecule.id }],
       { ...engines, relayout })).toThrow(/stereochemistry/);
@@ -466,5 +483,170 @@ describe("constrained 2D cleanup", () => {
     const legacy = cleanUpNativeMolecules2d(document, [before.id]);
     expect(cleanUpMoleculeSelections2d(legacy, [{ objectId: before.id, ...selected(before, before.atoms.map((_, i) => i)) }], engines)).toBe(legacy);
     expect(identity(legacy.pages[0]!.objects[0] as MoleculeObject)).toEqual(identity(before));
+  });
+});
+
+describe("constrained 2D cleanup chooses the layout's handedness", () => {
+  const mirroredEngines: typeof engines = { ...engines, relayout: (molfile, options) => {
+    const depiction = relayoutMolfile2D(molfile, options);
+    return { ...depiction, atoms: depiction.atoms.map(atom => ({ ...atom, x: -atom.x })) };
+  } };
+  const orientations = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330]
+    .flatMap(degrees => [false, true].map(flip => ({ degrees, flip })));
+
+  function neighbours(molecule: MoleculeObject) {
+    const index = new Map(molecule.atoms.map((atom, i) => [atom.id, i]));
+    const adjacency = molecule.atoms.map(() => [] as number[]);
+    for (const bond of molecule.bonds) {
+      const a = index.get(bond.fromAtomId)!, b = index.get(bond.toAtomId)!;
+      adjacency[a]!.push(b); adjacency[b]!.push(a);
+    }
+    return adjacency;
+  }
+  /** The first ring of `size` atoms, in cycle order. */
+  function ring(molecule: MoleculeObject, size: number) {
+    const adjacency = neighbours(molecule);
+    const search = (path: number[]): number[] | undefined => {
+      const last = path[path.length - 1]!;
+      for (const next of adjacency[last]!) {
+        if (next === path[0] && path.length === size) return path;
+        if (next > path[0]! && !path.includes(next) && path.length < size) {
+          const found = search([...path, next]);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+    for (let start = 0; start < molecule.atoms.length; start++) {
+      const found = search([start]);
+      if (found) return found;
+    }
+    throw new Error(`no ${size}-membered ring`);
+  }
+  const signedArea = (molecule: MoleculeObject, cycle: readonly number[]) => cycle.reduce((sum, i, k) => {
+    const a = molecule.atoms[i]!, b = molecule.atoms[cycle[(k + 1) % cycle.length]!]!;
+    return sum + a.x * b.y - b.x * a.y;
+  }, 0);
+  /** Turn (and optionally flip) the drawing about its centre, then push one selected atom off its place. */
+  function drawn(smiles: string, degrees: number, flip: boolean, pushed?: number) {
+    const { document, molecule } = fixture(smiles);
+    const original = structuredClone(molecule);
+    const cx = molecule.atoms.reduce((sum, atom) => sum + atom.x, 0) / molecule.atoms.length;
+    const cy = molecule.atoms.reduce((sum, atom) => sum + atom.y, 0) / molecule.atoms.length;
+    const t = degrees * Math.PI / 180;
+    molecule.atoms = molecule.atoms.map((atom, i) => {
+      const x = atom.x - cx, y = (flip ? -1 : 1) * (atom.y - cy);
+      return { ...atom, x: cx + x * Math.cos(t) - y * Math.sin(t) + (i === pushed ? 9 : 0),
+        y: cy + x * Math.sin(t) + y * Math.cos(t) + (i === pushed ? 7 : 0) };
+    });
+    // A flipped drawing keeps its double strokes on the ring side, as a real reflection does.
+    if (flip) molecule.bonds = reconcileRingDoubleBondSides(original, molecule);
+    document.pages[0]!.objects = [molecule];
+    return { document, molecule };
+  }
+  function expectSameResult(a: MoleculeObject, b: MoleculeObject) {
+    for (const [i, atom] of a.atoms.entries()) {
+      expect(b.atoms[i]!.x).toBeCloseTo(atom.x, 6);
+      expect(b.atoms[i]!.y).toBeCloseTo(atom.y, 6);
+    }
+  }
+
+  describe.each([
+    { smiles: "C1CCc2ccccc2CC1", size: 7 },
+    { smiles: "c1ccc2ccccc2c1", size: 6 }
+  ])("re-laying one ring of fused $smiles", ({ smiles, size }) => {
+    it.each(orientations)("cleans up at $degrees degrees (flipped: $flip), whatever the engine's handedness", ({ degrees, flip }) => {
+      const probe = fixture(smiles).molecule, cycle = ring(probe, size);
+      const pushed = cycle.find(i => neighbours(probe)[i]!.length === 2)!;
+      const { molecule } = drawn(smiles, degrees, flip, pushed);
+      const selection = selected(molecule, cycle);
+      const before = structuredClone(molecule);
+      const after = cleanUpMoleculeSelection2d(molecule, selection, engines);
+      expectContract(molecule, after, selection);
+      expect(molecule).toEqual(before);
+      // The new ring stays on the side it was drawn on: its cycle keeps the drawn winding.
+      expect(Math.sign(signedArea(after, cycle))).toBe(Math.sign(signedArea(molecule, cycle)));
+      expectSameResult(after, cleanUpMoleculeSelection2d(molecule, selection, mirroredEngines));
+    });
+  });
+
+  // 2-methyl, 2-ethyl and 2-propyl benzocycloheptene: the bicycle is selected, the chain is not.
+  describe.each([
+    { label: "one fixed atom", smiles: "CC1CCc2ccccc2CC1", fixed: 1, collinear: false },
+    { label: "two fixed atoms", smiles: "CCC1CCc2ccccc2CC1", fixed: 2, collinear: false },
+    { label: "three collinear fixed atoms", smiles: "CCCC1CCc2ccccc2CC1", fixed: 3, collinear: true }
+  ])("with $label", ({ smiles, fixed, collinear }) => {
+    function arrange(degrees: number, flip: boolean) {
+      const { document, molecule } = drawn(smiles, degrees, flip, fixed + 2);
+      if (collinear) {
+        // Straighten the chain: the fixed atoms lie on one line, so they cannot tell the images apart.
+        const root = molecule.atoms[2]!, next = molecule.atoms[1]!;
+        const dx = next.x - root.x, dy = next.y - root.y;
+        molecule.atoms[1] = { ...next, x: root.x + dx, y: root.y + dy };
+        molecule.atoms[0] = { ...molecule.atoms[0]!, x: root.x + 2 * dx, y: root.y + 2 * dy };
+      }
+      return { document, molecule };
+    }
+    it.each(orientations)("keeps the bicycle on its drawn side at $degrees degrees (flipped: $flip)", ({ degrees, flip }) => {
+      const { molecule } = arrange(degrees, flip);
+      const benzene = ring(molecule, 6), cycle = ring(molecule, 7);
+      const selection = selected(molecule, molecule.atoms.slice(fixed).map((_, i) => i + fixed));
+      const after = cleanUpMoleculeSelection2d(molecule, selection, engines);
+      expectContract(molecule, after, selection);
+      for (const loop of [benzene, cycle]) {
+        expect(Math.sign(signedArea(after, loop))).toBe(Math.sign(signedArea(molecule, loop)));
+      }
+      // The choice follows the drawing, not the engine: a mirrored engine gives the same result.
+      expectSameResult(after, cleanUpMoleculeSelection2d(molecule, selection, mirroredEngines));
+    });
+  });
+
+  describe.each([
+    // A methyl-bearing stereocentre inside the re-laid seven-membered ring.
+    { label: "inside the selection", smiles: "C[C@H]1CCCc2ccccc2C1", inside: true },
+    // 1-(benzocycloheptenyl)ethanol: the stereocentre stays fixed beside the re-laid ring.
+    { label: "outside the selection", smiles: "O[C@@H](C)c1ccc2c(c1)CCCCC2", inside: false }
+  ])("with a wedged stereocentre $label", ({ smiles, inside }) => {
+    it.each(orientations)("keeps R/S at $degrees degrees (flipped: $flip)", ({ degrees, flip }) => {
+      const probe = fixture(smiles).molecule, cycle = ring(probe, 7);
+      expect(cycle.includes(1)).toBe(inside);
+      expect(probe.bonds.filter(bond => bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed"))
+        .not.toHaveLength(0);
+      expect(identity(probe).stereo).not.toEqual(identity({ ...probe, atoms: probe.atoms.map(atom => ({ ...atom, x: -atom.x })) }).stereo);
+      const pushed = cycle.find(i => i !== 1 && neighbours(probe)[i]!.length === 2)!;
+      const { molecule } = drawn(smiles, degrees, flip, pushed);
+      const selection = selected(molecule, cycle);
+      // expectContract compares canonical SMILES and stereo tags of the final coordinates.
+      const after = cleanUpMoleculeSelection2d(molecule, selection, engines);
+      expectContract(molecule, after, selection);
+      const mirroredAfter = cleanUpMoleculeSelection2d(molecule, selection, mirroredEngines);
+      expectContract(molecule, mirroredAfter, selection);
+      expectSameResult(after, mirroredAfter);
+    });
+  });
+
+  it("uses a mirrored layout from a stubbed engine, refitting it onto the fixed ring", () => {
+    const { molecule } = drawn("C1CCc2ccccc2CC1", 0, false, 1);
+    const cycle = ring(molecule, 7), selection = selected(molecule, cycle);
+    const relayout = vi.fn(mirroredEngines.relayout);
+    const after = cleanUpMoleculeSelection2d(molecule, selection, { ...engines, relayout });
+    expect(relayout).toHaveBeenCalled();
+    expectContract(molecule, after, selection);
+    expect(Math.sign(signedArea(after, cycle))).toBe(Math.sign(signedArea(molecule, cycle)));
+  });
+
+  it.each([false, true])("still refuses a ring that cannot fit its stretched fixed ring (mirrored engine: %s)", mirror => {
+    const { document, molecule } = drawn("c1ccc2ccccc2c1", 30, false);
+    const cycle = ring(molecule, 6);
+    const fixedAtoms = molecule.atoms.flatMap((_, i) => cycle.includes(i) ? [] : [i]);
+    const cx = fixedAtoms.reduce((sum, i) => sum + molecule.atoms[i]!.x, 0) / fixedAtoms.length;
+    const cy = fixedAtoms.reduce((sum, i) => sum + molecule.atoms[i]!.y, 0) / fixedAtoms.length;
+    molecule.atoms = molecule.atoms.map((atom, i) => cycle.includes(i) ? atom
+      : { ...atom, x: cx + 1.6 * (atom.x - cx), y: cy + 1.6 * (atom.y - cy) });
+    document.pages[0]!.objects = [molecule];
+    const before = structuredClone(document);
+    expect(() => cleanUpMoleculeSelections2d(document, [{ objectId: molecule.id, ...selected(molecule, cycle) }],
+      mirror ? mirroredEngines : engines)).toThrow(/Clean Up Selection refused: .*keeping the unselected atoms fixed/);
+    expect(document).toEqual(before);
   });
 });

@@ -54,7 +54,110 @@ export function cleanUpMoleculeSelection2d(
     !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
     throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
   }
-  const generated = depiction.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+  const returned = depiction.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+  // The inventor may return a component as the mirror image of the drawing. Rotation and scale
+  // cannot undo a reflection, so a mirrored ring would fold back over the fixed ring. Reflecting
+  // the generated coordinates is safe: only selected atoms take generated positions, and every
+  // check below (lengths, angles, overlaps, identity and stereo) runs on the final coordinates.
+  const mirrored = returned.map(point => ({ x: -point.x, y: point.y }));
+  const component = molecule.atoms.map(() => -1);
+  for (let seed = 0, id = 0; seed < component.length; seed++) {
+    if (component[seed] !== -1) continue;
+    const stack = [seed];
+    component[seed] = id;
+    while (stack.length) {
+      for (const next of adjacency[stack.pop()!]!) {
+        if (component[next] === -1) { component[next] = id; stack.push(next); }
+      }
+    }
+    id++;
+  }
+  const components = [...new Set([...movable].map(i => component[i]!))];
+  const placedReturned = placeSelectedFragments(molecule, movable, adjacency, edges, returned);
+  const placedMirrored = placeSelectedFragments(molecule, movable, adjacency, edges, mirrored);
+  const handedness = new Map<number, { mirror: boolean; tied: boolean }>();
+  for (const id of components) {
+    // Three or more fixed atoms off one line determine the handedness: use the mirror only
+    // when its fixed atoms fit the drawing clearly better. One fixed atom, two, or a straight
+    // line of them fit both images equally; then keep the re-laid atoms nearest where they were
+    // drawn, which keeps them on the side of the fixed atoms they were drawn on.
+    const fixed = molecule.atoms.flatMap((_, i) => component[i] === id && !movable.has(i) ? [i] : []);
+    const returnedFit = similarityFit(fixed, returned, molecule.atoms);
+    const mirroredFit = similarityFit(fixed, mirrored, molecule.atoms);
+    if (Math.abs(mirroredFit - returnedFit) > CLEAR_HANDEDNESS_MARGIN) {
+      handedness.set(id, { mirror: mirroredFit > returnedFit, tied: false });
+    } else {
+      const members = [...movable].filter(i => component[i] === id);
+      handedness.set(id, { tied: true, mirror: displacement(members, placedMirrored, molecule.atoms) <
+        displacement(members, placedReturned, molecule.atoms) - 1e-9 });
+    }
+  }
+  const attempt = (flipTied: boolean) => {
+    const mirrorAtom = (i: number) => {
+      const choice = handedness.get(component[i]!);
+      return choice !== undefined && choice.mirror !== (flipTied && choice.tied);
+    };
+    const generated = returned.map((point, i) => mirrorAtom(i) ? mirrored[i]! : point);
+    const points = molecule.atoms.map((atom, i) => !movable.has(i) ? { x: atom.x, y: atom.y }
+      : mirrorAtom(i) ? placedMirrored[i]! : placedReturned[i]!);
+    return finishSelectionCleanup(molecule, movable, adjacency, edges, generated, points, source, engines, ideal);
+  };
+  // Cache the unconstrained template: it is mirror-independent and both attempts may need it.
+  let idealBoundary: { x: number; y: number }[] | undefined;
+  const ideal = () => {
+    if (!idealBoundary) {
+      const layout = engines.relayout(source, { fixedAtomIndices: [] });
+      if (layout.atoms.length !== molecule.atoms.length || layout.atoms.some(atom =>
+        !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
+        throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
+      }
+      idealBoundary = layout.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+    }
+    return idealBoundary;
+  };
+  try {
+    return attempt(false);
+  } catch (error) {
+    // A tie is a guess, not a measurement. If the preferred image is refused (for instance a
+    // wedge would no longer mean the same stereocentre), the other image gets the same checks.
+    if (![...handedness.values()].some(choice => choice.tied)) throw error;
+    try { return attempt(true); } catch { throw error; }
+  }
+}
+
+/** Above this difference in normalised fit, the fixed atoms decide the layout's handedness. */
+const CLEAR_HANDEDNESS_MARGIN = 0.05;
+
+type Point = { x: number; y: number };
+
+/** Best rotation-and-scale agreement (0..1) of `from` onto `to` over `indices`, after centring. */
+function similarityFit(indices: readonly number[], from: readonly Point[], to: readonly Point[]): number {
+  if (indices.length < 2) return 0;
+  const centre = (coords: readonly Point[]) => ({
+    x: indices.reduce((sum, i) => sum + coords[i]!.x, 0) / indices.length,
+    y: indices.reduce((sum, i) => sum + coords[i]!.y, 0) / indices.length
+  });
+  const a = centre(from), b = centre(to);
+  let dot = 0, cross = 0, fromNorm = 0, toNorm = 0;
+  for (const i of indices) {
+    const ex = from[i]!.x - a.x, ey = from[i]!.y - a.y, dx = to[i]!.x - b.x, dy = to[i]!.y - b.y;
+    dot += ex * dx + ey * dy;
+    cross += ex * dy - ey * dx;
+    fromNorm += ex * ex + ey * ey;
+    toNorm += dx * dx + dy * dy;
+  }
+  return fromNorm > 1e-12 && toNorm > 1e-12 ? Math.hypot(dot, cross) / Math.sqrt(fromNorm * toNorm) : 0;
+}
+
+function displacement(indices: readonly number[], points: readonly Point[], drawn: readonly Point[]): number {
+  return indices.reduce((sum, i) => sum + (points[i]!.x - drawn[i]!.x) ** 2 + (points[i]!.y - drawn[i]!.y) ** 2, 0);
+}
+
+/** Fit each connected selected fragment, scaled to the standard bond length, onto the drawing. */
+function placeSelectedFragments(
+  molecule: MoleculeObject, movable: ReadonlySet<number>, adjacency: readonly (readonly number[])[],
+  edges: readonly (readonly [number, number])[], generated: readonly Point[]
+): Point[] {
   const target = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx;
   const points = molecule.atoms.map(atom => ({ x: atom.x, y: atom.y }));
   const remaining = new Set(movable);
@@ -76,7 +179,7 @@ export function cleanUpMoleculeSelection2d(
       generated[a]!.y - generated[b]!.y)).filter(length => length > 1e-8).sort((a, b) => a - b);
     if (!lengths.length) throw new Error("Clean Up Selection refused: the selected bonds have no usable layout.");
     const scale = target / lengths[Math.floor(lengths.length / 2)]!;
-    const centre = (indices: readonly number[], coords: readonly { x: number; y: number }[]) => ({
+    const centre = (indices: readonly number[], coords: readonly Point[]) => ({
       x: indices.reduce((sum, i) => sum + coords[i]!.x, 0) / indices.length,
       y: indices.reduce((sum, i) => sum + coords[i]!.y, 0) / indices.length
     });
@@ -114,7 +217,16 @@ export function cleanUpMoleculeSelection2d(
     }
     for (const i of members) placed.add(i);
   }
+  return points;
+}
 
+/** Project, check and commit one placed candidate. Refuses rather than relaxing any fixed atom. */
+function finishSelectionCleanup(
+  molecule: MoleculeObject, movable: ReadonlySet<number>, adjacency: readonly (readonly number[])[],
+  edges: readonly (readonly [number, number])[], generated: readonly Point[], points: Point[],
+  source: string, engines: ConstrainedCleanupEngines, ideal: () => readonly Point[]
+): MoleculeObject {
+  const target = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx;
   // Several fixed attachments may not admit an ideal template. Project affected bond lengths
   // onto the fixed boundary without ever writing to a fixed point. Refuse incompatible anchors
   // instead of relaxing them, stretching attachment bonds, or changing the rest of the molecule.
@@ -140,12 +252,11 @@ export function cleanUpMoleculeSelection2d(
   // Length projection alone could straighten a zigzag to span incompatible fixed ends.
   // Keep the inventor's chemical/ring angles (within five degrees) rather than calling that
   // a tidy layout. The engine owns the angle choice; this does not re-decide hybridisation.
-  const angleAt = (coords: readonly { x: number; y: number }[], centre: number, a: number, b: number) => {
+  const angleAt = (coords: readonly Point[], centre: number, a: number, b: number) => {
     const ax = coords[a]!.x - coords[centre]!.x, ay = coords[a]!.y - coords[centre]!.y;
     const bx = coords[b]!.x - coords[centre]!.x, by = coords[b]!.y - coords[centre]!.y;
     return Math.atan2(Math.abs(ax * by - ay * bx), ax * bx + ay * by);
   };
-  let idealBoundary: typeof generated | undefined;
   for (let i = 0; i < adjacency.length; i++) {
     const neighbours = adjacency[i]!;
     // High-coordinate fixed centres retain their established coordination drawing. For the
@@ -157,17 +268,9 @@ export function cleanUpMoleculeSelection2d(
         if (!movable.has(i) && !movable.has(neighbours[a]!) && !movable.has(neighbours[b]!)) continue;
         // The marked inventor may preserve an already distorted angle between fixed atoms.
         // Judge the fixed centre against an unconstrained template, never that distortion.
-        if (!movable.has(i) && !idealBoundary) {
-          const ideal = engines.relayout(source, { fixedAtomIndices: [] });
-          if (ideal.atoms.length !== molecule.atoms.length || ideal.atoms.some(atom =>
-            !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
-            throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
-          }
-          idealBoundary = ideal.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
-        }
         const tolerance = movable.has(i) ? Math.PI / 36 : Math.PI / 180;
         if (Math.abs(angleAt(points, i, neighbours[a]!, neighbours[b]!) -
-          angleAt(movable.has(i) ? generated : idealBoundary!, i, neighbours[a]!, neighbours[b]!)) > tolerance) {
+          angleAt(movable.has(i) ? generated : ideal(), i, neighbours[a]!, neighbours[b]!)) > tolerance) {
           throw new Error("Clean Up Selection refused: standard bond angles cannot be reached while keeping the unselected atoms fixed.");
         }
       }
