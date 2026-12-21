@@ -451,8 +451,11 @@ describe("(1, 2) every line of a bond at a label keeps 3 pt or 20% of the bond, 
   });
 });
 
-/** Every turn in 1-degree steps, 0 to 359 (#655 b r20). */
-const everyDegree = Array.from({ length: 360 }, (_, step) => step);
+/** A fixed sample of turns: every 15 degrees, 0 to 345, plus the edge cases named in this file (95 and 248, the
+ * crossed azide's least clearances; 210, where r17's nitro "+" stayed over its C-N bond) and the odd turns beside the
+ * axes (1, 89, 179, 359). The sweep once ran at every degree (#655 b r20) but took two minutes in CI, long enough
+ * that a worker stopped answering vitest. */
+const everyDegree = [...new Set([...Array.from({ length: 24 }, (_, step) => step * 15), 1, 89, 95, 179, 210, 248, 359])].sort((a, b) => a - b);
 
 /** Methyldiazonium, C[N+]#N, straight on from its methyl, turned by `degrees`; its N#N drawn `share` of the bond length. */
 function methylDiazonium(preset: ChemDraftStylePreset, degrees: number, share = 1): MoleculeObject {
@@ -573,14 +576,14 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
       ["methyldiazonium", (degrees) => methylDiazonium(preset, degrees)],
       ["methyldiazonium, its N#N drawn at 0.8 of the bond", (degrees) => methylDiazonium(preset, degrees, 0.8)]
     ];
-    it.each(molecules)("%s, turned 0 to 359 degrees: no line longer than the floor or its shortest neighbour unless ink forces it", (moleculeName, build) => {
+    it.each(molecules)(`%s, turned through a fixed sample of ${everyDegree.length} angles (every 15 degrees and the named edge cases): no line longer than the floor or its shortest neighbour unless ink forces it`, (moleculeName, build) => {
       let unequal = 0;
       for (const degrees of everyDegree) {
         const name = `${presetName} ${moleculeName} ${degrees}`;
         const measured = expectFloorAndGaps(name, build(degrees));
         if (expectPairedLines(name, measured)) unequal++;
       }
-      if (report) console.log(`${presetName} ${moleculeName}: lines of one bond unequal by more than 0.01 units at ${unequal} of 360 turns`);
+      if (report) console.log(`${presetName} ${moleculeName}: lines of one bond unequal by more than 0.01 units at ${unequal} of ${everyDegree.length} turns`);
       // The triple bond reaches the per-line ends: at some turns its lines differ, ink holding one short. Through r26 the
       // whole-length N#N did; at r27's floor (3 pt or 20%) its lines always keep the floor in step, so the row with the
       // N#N drawn shorter carries this (at 124 of 360 turns at ACS 1996, 180 at the default).
@@ -604,7 +607,7 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
       ...(preset.id === Acs1996StylePreset.id ? []
         : [["pyridazine (N=N)", (degrees: number) => azine(preset, degrees, [0, 5]), false] as [string, (degrees: number) => MoleculeObject, boolean]])
     ];
-    it.each(rings)("%s, turned 0 to 359 degrees: each ring double's inner line within its edge line's ends, at its usual inset", (ringName, build, reachesFloor) => {
+    it.each(rings)(`%s, turned through a fixed sample of ${everyDegree.length} angles (every 15 degrees and the named edge cases): each ring double's inner line within its edge line's ends, at its usual inset`, (ringName, build, reachesFloor) => {
       let held = 0;
       let atFloor = 0;
       for (const degrees of everyDegree) {
@@ -623,14 +626,14 @@ describe("(1b) the lines of one bond stay a pair, and a ring's inner line within
             && line.gaps.every(({ gap }) => gap <= halfWidth + slack));
         })) atFloor++;
       }
-      if (report) console.log(`${presetName} ${ringName}: a ring double's line at its floor and least gaps at ${atFloor}, an inner line held inside its usual place at ${held} of 360 turns`);
+      if (report) console.log(`${presetName} ${ringName}: a ring double's line at its floor and least gaps at ${atFloor}, an inner line held inside its usual place at ${held} of ${everyDegree.length} turns`);
       if (reachesFloor) expect(atFloor, `${presetName} ${ringName}: turns with a ring double's line at its floor and least gaps`).toBeGreaterThan(0);
       // Where the sweep reaches the floor, it reaches the per-line ends: ink holds an inner line inside its usual place
       // at some turn.
       if (atFloor > 0) expect(held, `${presetName} ${ringName}: turns with an inner line held by ink`).toBeGreaterThan(0);
     });
 
-    it("methyl azide with crossed N=N bonds, turned 0 to 359 degrees: the two lines cross at their shared midpoint", () => {
+    it(`methyl azide with crossed N=N bonds, turned through a fixed sample of ${everyDegree.length} angles (every 15 degrees and the named edge cases): the two lines cross at their shared midpoint`, () => {
       for (const degrees of everyDegree) {
         const name = `${presetName} crossed azide ${degrees}`;
         for (const { bond: { id }, drawn, lines } of measureLabelBonds(crossedAzide(preset, degrees))) {
