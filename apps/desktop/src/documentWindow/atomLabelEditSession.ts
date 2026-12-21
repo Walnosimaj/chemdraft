@@ -1,5 +1,5 @@
-import { nativeRelabelElementAndCharge, nativeTypedLabelSetsCharge } from "@chemdraft/layout-engine";
-import type { ChemDraftDocument, MoleculeAtom, MoleculeObject } from "@chemdraft/chem-core";
+import { atomDisplayLabel, nativeRelabelElementAndCharge, nativeTypedLabelSetsCharge } from "@chemdraft/layout-engine";
+import { nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeAtom, type MoleculeObject } from "@chemdraft/chem-core";
 import {
   type AtomLabelDraftState, atomLabelDraftChargeChangedOutside, atomLabelDraftChargeChangedStatus, atomLabelDraftWriteCharge,
   documentOwnsAtomLabelDraft, restoreAtomLabelDraft
@@ -52,6 +52,13 @@ export type AtomLabelEditState = AtomLabelDraftState & {
   historyNavigation: number;
   draft: string;
   /**
+   * The atom's label the editor opened showing, selected (`atomLabelEditOpeningText`), while nothing has been typed;
+   * the first keystroke clears it. A close with it still set changes nothing, so Enter on the untouched label keeps
+   * it exactly as Escape does (owner decision 2026-12-18: the label editor reopens showing the current label,
+   * selected). Typing, even the same text again, is typed text as before.
+   */
+  openedText?: string;
+  /**
    * The selection in force before the edit selected the atom. A deliberate hover close restores
    * it exactly; a blur-ended edit excludes the edited molecule to avoid stray single-key hotkeys.
    */
@@ -66,7 +73,7 @@ export type AtomLabelEditState = AtomLabelDraftState & {
  */
 export type AtomLabelFinishReason = "commit" | "blur";
 export type AtomLabelEditOptions = {
-  clearDraft?: boolean;
+  /** The draft the editor opens with; left out, the atom's current label, selected (`atomLabelEditOpeningText`). */
   draft?: string;
   beforeAtom?: MoleculeAtom;
   beforeMolecule?: MoleculeObject;
@@ -85,6 +92,17 @@ export function documentHasAtomLabelDraft(document: ChemDraftDocument, state: At
   return (atom?.labelLiteral === true && (!state.draft.trim() || atom.element === normalizeNativeAtomElementLabel(state.draft) ||
     atom.element === nativeRelabelElementAndCharge(state.draft, state.initialFormalCharge).element)) ||
     (refusedDraft && documentOwnsAtomLabelDraft(document, state));
+}
+
+/**
+ * The text the label editor opens showing on `atom` (owner decision 2026-12-18): its stored label, which is what was
+ * typed for a typed label ("OH", "OMe") and the element symbol otherwise, whenever the drawing shows a label for it.
+ * A plain carbon drawn with no label opens empty, as it always did. The editor sizes itself to this text
+ * (`atomLabelEditorWidth`) and selects all of it, so typing replaces it.
+ */
+export function atomLabelEditOpeningText(molecule: MoleculeObject, atom: MoleculeAtom): string {
+  return atomDisplayLabel(atom, molecule.bonds, nativeDrawingStyleFromObjectStyle(molecule.style), molecule.atoms) === undefined
+    ? "" : atom.element;
 }
 
 /** The session's starting label, without its charge: see `atomLabelEditWriteStart` for the charge. */
@@ -115,8 +133,9 @@ export function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLa
     // Its charge is judged against the document the draft last wrote (`current`), not the baseline.
     return { baseline, document: finishNativeAtomLabelEdit(baseline, target, atomLabelEditWriteStart(current, state)), target };
   }
-  // Ordinary labels still go through the typed relabel decision (C/N can become literal).
-  const unchanged = !state.draft.trim();
+  // Ordinary labels still go through the typed relabel decision (C/N can become literal). An empty draft, or the
+  // label the editor opened showing with nothing typed (`openedText`), leaves the atom as it was.
+  const unchanged = !state.draft.trim() || (state.openedText !== undefined && state.draft === state.openedText);
   // A draft that sets the charge (a typed charge, "Zn2+" or "NH3+", or a spelled group with no charge,
   // "OH", which makes the atom neutral) never writes it over a charge another edit set on the atom since
   // the draft last wrote it: the close is refused and the atom left as Cancel leaves it, its label as
