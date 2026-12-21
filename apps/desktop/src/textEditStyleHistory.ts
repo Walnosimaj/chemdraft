@@ -6,11 +6,23 @@ import { phase4Timestamp } from "@chemdraft/document-workflow-core";
  *
  * Formatting in an open editor amends the edit, as a keystroke does: it is no document Undo entry of its own, and the
  * textarea's native undo holds only characters, so Cmd/Ctrl+Z in the box used to leave a new font size in place
- * until the box was closed. Each formatting change made in the editor is recorded here as the box just before and
- * just after it. Undo in the editor takes the newest one back while the box is still exactly as that change left it
- * (nothing typed, resized or formatted since); otherwise the key goes on to the textarea's own text undo, as before.
- * Redo is the mirror image. The text is never touched: a step applies only while the text is the one it was made on,
- * and it restores the box's frame, style and runs exactly as recorded.
+ * until the box was closed. Each formatting change made in the editor is recorded here, in order, as the box just
+ * before and just after it.
+ *
+ * The steps are ordered against the textarea's own text history by the input events it reports, never by comparing
+ * the box's value (a size change, a character deleted and typed again, matched the box again and let Undo take the
+ * size back over the newer typing):
+ * - Ordinary typing (any input that is not the textarea's own `historyUndo` or `historyRedo`) is a new edit. It
+ *   clears formatting Redo, and it ends in-editor Undo of the formatting made before it: the browser groups typing
+ *   into native undo steps of its own choosing, so no count of input events says when native undo has gone back past
+ *   that typing. Those formatting steps stay in the box, and in the edit's one document Undo entry when it closes.
+ * - The textarea's `historyUndo` and `historyRedo` are one native step each, so they are counted exactly: Undo of a
+ *   formatting step, then Undo of the typing before it (native), then Redo of that typing (native), then Redo of the
+ *   formatting step, in that order. A native step that would cross a formatting step still in effect (or still to be
+ *   redone) means the two histories no longer line up, and the formatting steps are dropped.
+ *
+ * A step applies only while the box is still exactly as that step left it (text, runs, style and frame), and puts it
+ * back exactly as recorded.
  */
 export interface TextEditStyleStep {
   before: TextObject;
@@ -21,8 +33,14 @@ export interface TextEditStyleHistory {
   objectId: string;
   /** The document the edit is in (`documentIdentity`): a document opened or replaced since makes every step stale. */
   documentIdentity: number;
-  undo: readonly TextEditStyleStep[];
-  redo: readonly TextEditStyleStep[];
+  /** The formatting steps in the order they were made; the first `applied` of them are in effect. */
+  steps: readonly TextEditStyleStep[];
+  applied: number;
+  /**
+   * Native text undo steps taken since no formatting step was in effect: the typing before the first step that the
+   * textarea took back. Native Redo gives each back before formatting Redo applies again.
+   */
+  textUndone: number;
 }
 
 function sameValue(left: unknown, right: unknown): boolean {
@@ -56,7 +74,37 @@ export function onlyTextObjectChanged(current: ChemDraftDocument, next: ChemDraf
   });
 }
 
-/** The history with one more formatting step of `objectId`; a new step clears Redo. An unchanged box records nothing. */
+/**
+ * Whether the document a formatting change installed (`installed`, after commit normalization) changes nothing the
+ * change itself (`proposed`, made from `current`) did not: every object the proposal left alone is installed as it
+ * was, except text that only moved with its arrow's conditions stack. A molecule, an electron mark (a loose charge
+ * sign included) or any other object normalization changed means the formatting would also change chemistry or
+ * drawing, and it is refused (formatting-undo-attaches-charge).
+ */
+export function formattingInstalledOnlyItsOwnChanges(
+  current: ChemDraftDocument, proposed: ChemDraftDocument, installed: ChemDraftDocument
+): boolean {
+  if (current.pages.length !== installed.pages.length || current.pages.length !== proposed.pages.length) return false;
+  return installed.pages.every((page, index) => {
+    const before = current.pages[index]!;
+    const asked = proposed.pages[index]!;
+    if (before.objects.length !== page.objects.length || asked.objects.length !== page.objects.length) return false;
+    return page.objects.every((object, at) => {
+      const previous = before.objects[at]!;
+      if (previous.id !== object.id || asked.objects[at]!.id !== object.id) return false;
+      if (asked.objects[at] !== previous || object === previous) return true;
+      if (sameValue(object, previous)) return true;
+      // A reaction's conditions text restacked beside the formatted box: moved, nothing else.
+      const placeless = (text: TextObject) => ({ ...text, x: 0, y: 0, arrowAttachment: undefined });
+      return object.type === "text" && previous.type === "text" && sameValue(placeless(object), placeless(previous));
+    });
+  });
+}
+
+/**
+ * The history with one more formatting step of `objectId`, after the steps now in effect: a new step clears Redo,
+ * and the native undo count. An unchanged box records nothing.
+ */
 export function recordTextEditStyleStep(
   history: TextEditStyleHistory | undefined,
   objectId: string,
@@ -65,13 +113,35 @@ export function recordTextEditStyleStep(
   after: TextObject
 ): TextEditStyleHistory | undefined {
   if (sameTextBoxState(before, after)) return history;
-  const kept = history?.objectId === objectId && history.documentIdentity === documentIdentity ? history.undo : [];
-  return { objectId, documentIdentity, undo: [...kept, { before, after }], redo: [] };
+  const kept = history?.objectId === objectId && history.documentIdentity === documentIdentity
+    ? history.steps.slice(0, history.applied) : [];
+  const steps = [...kept, { before, after }];
+  return { objectId, documentIdentity, steps, applied: steps.length, textUndone: 0 };
 }
 
 /**
- * The box state Undo or Redo in the open editor puts back, and the history after it; undefined when the newest step
- * does not apply to the box as it is now (`present`), so the key belongs to the textarea's own text history.
+ * The history after the open editor of `objectId` reported a change of its text, of input type `inputType`
+ * (`InputEvent.inputType`; a paste the editor inserts itself is ordinary input): see the module comment. Undefined
+ * when no formatting step can apply in the editor any more.
+ */
+export function textEditStyleHistoryAfterInput(
+  history: TextEditStyleHistory | undefined,
+  objectId: string,
+  inputType: string | undefined
+): TextEditStyleHistory | undefined {
+  if (!history || history.objectId !== objectId) return history;
+  if (inputType === "historyUndo") {
+    return history.applied === 0 && history.steps.length > 0 ? { ...history, textUndone: history.textUndone + 1 } : undefined;
+  }
+  if (inputType === "historyRedo") {
+    return history.textUndone > 0 ? { ...history, textUndone: history.textUndone - 1 } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The box state Undo or Redo in the open editor puts back, and the history after it; undefined when the newest
+ * change in that direction is the textarea's own text history (or nothing), so the key belongs to the textarea.
  */
 export function textEditStyleHistoryStep(
   history: TextEditStyleHistory | undefined,
@@ -80,14 +150,14 @@ export function textEditStyleHistoryStep(
   documentIdentity: number,
   present: TextObject | undefined
 ): { restore: TextObject; history: TextEditStyleHistory } | undefined {
-  if (!history || !present || history.objectId !== objectId || history.documentIdentity !== documentIdentity) return undefined;
-  const from = direction === "undo" ? history.undo : history.redo;
-  const step = from.at(-1);
+  if (!history || !present || history.objectId !== objectId || history.documentIdentity !== documentIdentity ||
+    history.textUndone > 0) return undefined;
+  const at = direction === "undo" ? history.applied - 1 : history.applied;
+  const step = history.steps[at];
   if (!step || !sameTextBoxState(present, direction === "undo" ? step.after : step.before)) return undefined;
-  const rest = from.slice(0, -1);
   return direction === "undo"
-    ? { restore: step.before, history: { ...history, undo: rest, redo: [...history.redo, step] } }
-    : { restore: step.after, history: { ...history, redo: rest, undo: [...history.undo, step] } };
+    ? { restore: step.before, history: { ...history, applied: at } }
+    : { restore: step.after, history: { ...history, applied: at + 1 } };
 }
 
 /** `document` with text object `objectId` put back to `state`'s frame, style and runs, exactly. */

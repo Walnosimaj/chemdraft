@@ -105,6 +105,16 @@ export function atomLabelEditOpeningText(molecule: MoleculeObject, atom: Molecul
     ? "" : atom.element;
 }
 
+/**
+ * Nothing has been typed: the editor still shows the label it opened showing (`openedText`). Every close of such a
+ * session (Enter, Escape, blur, and a Save or other flush while it is open) leaves the document exactly as it is: no
+ * restoration of the starting label, no relabel and no normalization, which could re-record a side-dependent label
+ * ("SCN"), attach a loose charge sign to the atom, or rewrite an imported label's stored visibility, with no Undo entry.
+ */
+export function atomLabelEditUntouched(state: AtomLabelEditState): boolean {
+  return state.openedText !== undefined && state.draft === state.openedText;
+}
+
 /** The session's starting label, without its charge: see `atomLabelEditWriteStart` for the charge. */
 function atomLabelEditStart(state: AtomLabelEditState) {
   return { element: state.initialElement, literal: state.initialLiteral, labelBondSide: state.initialLabelBondSide };
@@ -127,15 +137,17 @@ export function atomLabelEditKeepsStartingText(state: AtomLabelEditState): boole
 /** The same close decision for the editor and every flush; never mutates the session. */
 export function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLabelEditState) {
   const target = { objectId: state.objectId, kind: "atom" as const, atomId: state.atomId, distanceToPointer: 0 };
+  // Untouched: before the starting-label restoration below, which an untouched side-dependent label would enter.
+  if (atomLabelEditUntouched(state)) return { baseline: current, document: current, target };
   const baseline = restoreAtomLabelDraft(current, state);
   // The recorded/side-dependent starting label wins before considering an attachment.
   if (atomLabelEditKeepsStartingText(state)) {
     // Its charge is judged against the document the draft last wrote (`current`), not the baseline.
     return { baseline, document: finishNativeAtomLabelEdit(baseline, target, atomLabelEditWriteStart(current, state)), target };
   }
-  // Ordinary labels still go through the typed relabel decision (C/N can become literal). An empty draft, or the
-  // label the editor opened showing with nothing typed (`openedText`), leaves the atom as it was.
-  const unchanged = !state.draft.trim() || (state.openedText !== undefined && state.draft === state.openedText);
+  // Ordinary labels still go through the typed relabel decision (C/N can become literal). An empty draft leaves the
+  // atom as it was.
+  const unchanged = !state.draft.trim();
   // A draft that sets the charge (a typed charge, "Zn2+" or "NH3+", or a spelled group with no charge,
   // "OH", which makes the atom neutral) never writes it over a charge another edit set on the atom since
   // the draft last wrote it: the close is refused and the atom left as Cancel leaves it, its label as
