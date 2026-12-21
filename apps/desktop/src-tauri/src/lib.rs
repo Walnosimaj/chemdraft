@@ -386,11 +386,17 @@ impl QuitFlow {
         self.requested.load(Ordering::SeqCst) || self.quitting.load(Ordering::SeqCst)
     }
 
+    /// Any quit-prompt phase (awaiting the document window, showing, flushing) or a requested or
+    /// decided quit. `in_progress` alone is false while the prompt awaits its window or shows.
+    fn prompt_or_quit_under_way(&self) -> bool {
+        self.prompt.lock().unwrap().1 != QuitPromptPhase::Idle || self.in_progress()
+    }
+
     // The user can still use save dialogs while the prompt is up, but a second launch
     // must wait for cancellation or take over after a confirmed quit.
     #[cfg(target_os = "macos")]
     fn refuses_macos_launch(&self) -> bool {
-        self.prompt.lock().unwrap().1 != QuitPromptPhase::Idle || self.in_progress()
+        self.prompt_or_quit_under_way()
     }
 
     const fn new(
@@ -6362,6 +6368,17 @@ fn resume_deferred_plugin_panels(
     result
 }
 
+/// Marks a plugin or analysis panel page, before it loads, as a macOS window whose top-left corner
+/// belongs to native resizing: macOS 27 takes a press in a 12 pt square there (and a 3 pt band along
+/// each edge) before the page sees it, so App.css moves the panel's close dot clear of the corner
+/// (`:root[data-resize-corner-inset="macos"]`). Windows and Linux pages stay unmarked and unchanged.
+const PLUGIN_PANEL_MACOS_PAGE_SCRIPT: &str =
+    "document.documentElement.setAttribute(\"data-resize-corner-inset\", \"macos\");";
+
+fn plugin_panel_page_initialization_script(macos: bool) -> Option<&'static str> {
+    macos.then_some(PLUGIN_PANEL_MACOS_PAGE_SCRIPT)
+}
+
 fn build_or_show_plugin_panel<R: Runtime>(
     app: &tauri::AppHandle<R>,
     request: OpenPluginPanelRequest,
@@ -6415,6 +6432,9 @@ fn build_or_show_plugin_panel<R: Runtime>(
     // Overlapping panels need a visible edge, matching the palette popover's native shadow.
     .shadow(true)
     .skip_taskbar(true);
+    if let Some(script) = plugin_panel_page_initialization_script(cfg!(target_os = "macos")) {
+        builder = builder.initialization_script(script);
+    }
     // AppKit parent attachment can order a hidden child in before the queued placement runs.
     // Attach at reveal on macOS so a user cannot drag the panel before its initial frame is set.
     if !cfg!(target_os = "macos") && utility_window_has_document_parent(&label) {
@@ -8406,7 +8426,8 @@ struct ToolsetContentFit {
     fitted: bool,
 }
 
-/// The platform a content fit's size rule is for, passed in so every host can test each rule.
+/// The platform a content fit's size rule (or a palette's Main clearance) is for, passed in so every
+/// host can test each rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContentFitPlatform {
     MacOs,
@@ -10383,6 +10404,78 @@ fn menu_command_target_label<'a>(command_id: &str, focused_label: Option<&'a str
     }
 }
 
+/// Menu commands that create or open a document. File ▸ Open Recent does not exist in the native
+/// menu; add its id here if it ever does.
+const DOCUMENT_REVEALING_MENU_COMMAND_IDS: &[&str] = &["document.new", "document.open"];
+
+/// Whether a routed menu command creates or opens a document while the document window may be
+/// shown for it. On macOS the window's close button only hides it (the app lives on in the Dock),
+/// yet the menu bar and its accelerators keep working: Cmd+N then made a tab in the hidden webview
+/// and nothing appeared until a Dock reopen. So a command that creates or opens a document brings
+/// the window back, the way `RunEvent::Reopen` does. Nothing else does (Quit, About, Settings,
+/// toolbar toggles, Save), nor anything before setup finishes or during any phase of a quit,
+/// including the save prompt while it awaits the document window or shows (the test a second
+/// launch uses, `QuitFlow::prompt_or_quit_under_way`). Elsewhere closing the document window
+/// quits, so this is always false there.
+fn menu_command_may_reveal_document_window(
+    macos: bool,
+    command_id: &str,
+    setup_completed: bool,
+    quit: &QuitFlow,
+) -> bool {
+    macos
+        && DOCUMENT_REVEALING_MENU_COMMAND_IDS.contains(&command_id)
+        && setup_completed
+        && !quit.prompt_or_quit_under_way()
+}
+
+/// Whether the command must show the document window now: it may reveal and the window is off
+/// screen. `document_on_screen` is read last, and only for a revealing command.
+fn menu_command_reveals_document_window(
+    macos: bool,
+    command_id: &str,
+    setup_completed: bool,
+    quit: &QuitFlow,
+    document_on_screen: impl FnOnce() -> bool,
+) -> bool {
+    menu_command_may_reveal_document_window(macos, command_id, setup_completed, quit)
+        && !document_on_screen()
+}
+
+fn reveal_document_window_for_menu_command<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    command_id: &str,
+) {
+    let setup_completed = app
+        .try_state::<PendingOpenDocument>()
+        .is_some_and(|state| state.setup_completed.load(Ordering::SeqCst));
+    if !menu_command_may_reveal_document_window(
+        cfg!(target_os = "macos"),
+        command_id,
+        setup_completed,
+        &QUIT,
+    ) {
+        return;
+    }
+    let reveal = menu_command_reveals_document_window(
+        cfg!(target_os = "macos"),
+        command_id,
+        setup_completed,
+        &QUIT,
+        || {
+            app.get_webview_window(MAIN_WINDOW_LABEL)
+                .is_some_and(|window| window.is_visible().unwrap_or(false))
+        },
+    );
+    // Shows, restores the saved frame and focuses (ensure_main_window_visible), before the
+    // command is delivered, so the new or opened tab lands in a window on screen.
+    if reveal {
+        if let Err(error) = ensure_main_window_visible(app) {
+            eprintln!("Could not show ChemDraft main window for {command_id}: {error}");
+        }
+    }
+}
+
 fn emit_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
@@ -10397,6 +10490,7 @@ fn emit_menu_command<R: Runtime>(
     if target_label == MAIN_WINDOW_LABEL && panel_window::palette_blocks_menu(true, command_id) {
         return Ok(());
     }
+    reveal_document_window_for_menu_command(app, command_id);
     #[cfg(target_os = "linux")]
     if let Some(command) = native_clipboard_edit_command(command_id) {
         let target = app
@@ -13097,6 +13191,23 @@ fn is_routed_menu_command(command_id: &str) -> bool {
 }
 
 const TOOLSET_TITLE_HEIGHT: f64 = 22.0;
+/// macOS resizable palettes (Drawn Structure Settings, Molecular Inspector) move their close dot
+/// out of AppKit's resize corner, to 20-30 px from the top (App.css,
+/// `.palette-close-button[data-resize-corner-inset="macos"]`: top 20 px, 10 px high), below the
+/// 22 px every other palette's title strip needs kept clear of Main.
+const MACOS_RESIZABLE_TOOLSET_TITLE_HEIGHT: f64 = 30.0;
+
+/// How much of a palette, from its top, the Main toolbar must leave uncovered when ChemDraft places
+/// it: its grip rail and close control. Taller only where the dot moved (macOS resizable palettes).
+/// Each placement routine passes the platform it places for, so the Windows routine keeps 22 pt
+/// when it runs in a test on a Mac.
+fn toolset_title_clearance_height(platform: ContentFitPlatform, resizable: bool) -> f64 {
+    if platform == ContentFitPlatform::MacOs && resizable {
+        MACOS_RESIZABLE_TOOLSET_TITLE_HEIGHT
+    } else {
+        TOOLSET_TITLE_HEIGHT
+    }
+}
 /// Width of a palette's grip rail, the drag surface on its left edge with the close control at its
 /// top (`.palette-window-shell > .palette-title` in App.css). Palettes have no title row.
 const TOOLSET_GRIP_RAIL_WIDTH: f64 = 14.0;
@@ -13284,7 +13395,8 @@ fn clamp_toolset_frame<R: Runtime>(
         resizable,
         area,
         toolbar,
-        TOOLSET_TITLE_HEIGHT,
+        // macOS or Linux, the platforms this routine places for.
+        toolset_title_clearance_height(ContentFitPlatform::current(), resizable),
         resizable_toolset_zoom::with_state(|zoom| zoom.min_size_of(label)).1,
     );
     (clamped, width, height, true)
@@ -13824,7 +13936,9 @@ fn clamp_toolset_frame_in_physical_space_clear_of(
                     resizable,
                     monitor.work_area,
                     toolbar,
-                    TOOLSET_TITLE_HEIGHT,
+                    // This routine places for Windows, whose dot stays at the corner, even when it
+                    // runs in a test on a Mac.
+                    toolset_title_clearance_height(ContentFitPlatform::Windows, resizable),
                     // Windows: the page zoom is always 1.
                     resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
                 );
@@ -22697,6 +22811,315 @@ mod tests {
             expect_true(is_edit_history_command(item.command_id));
         }
         expect_false(is_edit_history_command("edit.selectAll"));
+    }
+
+    /// macOS: with the document window closed (hidden), File ▸ New and Open (and their Cmd+N and
+    /// Cmd+O accelerators) bring it back; nothing else does, and no other platform reveals at all.
+    #[test]
+    fn only_new_and_open_reveal_the_hidden_document_window_on_macos() {
+        let idle = test_quit_flow(NEVER, NEVER);
+        for command in ["document.new", "document.open"] {
+            // Routed through the same menu dispatch as every other File item.
+            expect_true(is_routed_menu_command(command));
+            expect_true(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                idle,
+                || false,
+            ));
+            // Off macOS closing the document window quits, so a menu command never reveals.
+            expect_false(menu_command_reveals_document_window(
+                false,
+                command,
+                true,
+                idle,
+                || false,
+            ));
+            // Already on screen, or before setup finishes: leave the window alone.
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                idle,
+                || true,
+            ));
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                false,
+                idle,
+                || false,
+            ));
+        }
+        let toolset_toggle = toolset_toggle_command_id("core.drawnStructureSettings");
+        for command in [
+            APP_QUIT_COMMAND_ID,
+            ABOUT_COMMAND_ID,
+            PREFERENCES_TOGGLE_COMMAND_ID,
+            CHECK_FOR_UPDATES_COMMAND_ID,
+            toolset_toggle.as_str(),
+            "view.customizeToolbars",
+            "view.toggleRulers",
+            "document.save",
+            "document.saveAs",
+            "export.open",
+            "edit.undo",
+            "plugins.manage",
+            "help.reportBug",
+            "plugin.example.run",
+        ] {
+            expect_false(menu_command_reveals_document_window(
+                true,
+                command,
+                true,
+                idle,
+                || false,
+            ));
+        }
+        // The window's visibility is read only for a revealing command.
+        expect_false(menu_command_reveals_document_window(
+            true,
+            APP_QUIT_COMMAND_ID,
+            true,
+            idle,
+            || panic!("visibility read for a command that never reveals"),
+        ));
+    }
+
+    /// No phase of a quit reveals the hidden document window, through the real quit flow: the Ask
+    /// to Save prompt awaiting the window and showing (where `in_progress` is still false), its
+    /// flush after Quit, a plain committed quit, and again once a cancelled prompt is over.
+    #[test]
+    fn no_quit_phase_reveals_the_hidden_document_window() {
+        let reveals = |flow: &QuitFlow, command: &str| {
+            menu_command_reveals_document_window(true, command, true, flow, || false)
+        };
+        for answer_quit in [false, true] {
+            let flow = test_quit_flow(NEVER, NEVER);
+            let host = ControlledQuitHost::new();
+            expect_true(reveals(flow, "document.new"));
+            let id = request_prompted_quit_with(flow, &host).unwrap();
+            assert_eq!(
+                flow.prompt.lock().unwrap().1,
+                QuitPromptPhase::AwaitingWindow
+            );
+            expect_false(flow.in_progress());
+            expect_false(reveals(flow, "document.new"));
+            expect_false(reveals(flow, "document.open"));
+            assert!(acknowledge_quit_prompt(flow, id, true));
+            assert_eq!(flow.prompt.lock().unwrap().1, QuitPromptPhase::Showing);
+            expect_false(flow.in_progress());
+            expect_false(reveals(flow, "document.new"));
+            expect_false(reveals(flow, "document.open"));
+            if answer_quit {
+                assert!(resume_prompted_quit_with(flow, &host, id));
+                assert_eq!(flow.prompt.lock().unwrap().1, QuitPromptPhase::Flushing);
+                expect_false(reveals(flow, "document.new"));
+                expect_false(reveals(flow, "document.open"));
+            } else {
+                assert_eq!(cancel_quit_with(flow, id), QuitCancelOutcome::Cancelled);
+                expect_true(reveals(flow, "document.new"));
+                expect_true(reveals(flow, "document.open"));
+            }
+        }
+        // A quit without the prompt (Ask to Save off) is in progress from its request.
+        let flow = test_quit_flow(NEVER, NEVER);
+        let host = ControlledQuitHost::new();
+        request_quit_with(flow, &host, false);
+        expect_true(flow.in_progress());
+        expect_false(reveals(flow, "document.new"));
+        expect_false(reveals(flow, "document.open"));
+    }
+
+    /// The moved macOS dot (20-30 px from the top) stays clear of Main: an inspector fitted at y 100
+    /// with Main stacked from y 122 passed the 22 px check while Main covered 8 of the dot's 10 px.
+    /// Fixed toolbars, and every palette on Windows and Linux, keep the 22 px strip.
+    #[test]
+    fn toolbar_clearance_covers_the_moved_close_dot_on_macos_resizable_palettes_only() {
+        use ContentFitPlatform::{Linux, MacOs, Windows};
+        assert_eq!(toolset_title_clearance_height(MacOs, true), 30.0);
+        for (platform, resizable) in [
+            (MacOs, false),
+            (Windows, true),
+            (Windows, false),
+            (Linux, true),
+            (Linux, false),
+        ] {
+            assert_eq!(
+                toolset_title_clearance_height(platform, resizable),
+                TOOLSET_TITLE_HEIGHT
+            );
+        }
+        // The clearance reaches the dot's lower edge as App.css places it.
+        let css = include_str!("../../src/App.css");
+        let rule = css
+            .split(".palette-window-shell > .palette-title .palette-close-button[data-resize-corner-inset=\"macos\"] {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        let px = |block: &str, property: &str| -> f64 {
+            block
+                .lines()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix(&format!("{property}: ")))
+                .and_then(|value| value.strip_suffix("px;"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let dot = css.split("\n.palette-close-button {").nth(1).unwrap();
+        let dot = dot.split('}').next().unwrap();
+        assert_eq!(
+            px(rule, "top") + px(dot, "height"),
+            toolset_title_clearance_height(MacOs, true)
+        );
+
+        let area = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+        let main = ScreenRect::new(0.0, 122.0, 800.0, 40.0);
+        let inspector = ToolsetWindowPosition { x: 40.0, y: 100.0 };
+        let size = (280.0, 400.0);
+        let place = |platform| {
+            toolset_fit::frame_clear_of_toolbar(
+                inspector,
+                size,
+                true,
+                area,
+                main,
+                toolset_title_clearance_height(platform, true),
+                resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
+            )
+        };
+        // macOS: moved below Main, dot and all.
+        let (moved, width, height, changed) = place(MacOs);
+        assert!(changed);
+        assert_eq!(
+            (moved.x, moved.y, width, height),
+            (40.0, 162.0, 280.0, 400.0)
+        );
+        // Windows and Linux keep their dot at the corner, so the inspector stays where it was.
+        for platform in [Windows, Linux] {
+            let (kept, _, _, changed) = place(platform);
+            assert!(!changed);
+            assert_eq!((kept.x, kept.y), (40.0, 100.0));
+        }
+        // A fixed toolbar at the same spot on macOS keeps the 22 px rule.
+        let (_, _, _, changed) = toolset_fit::frame_clear_of_toolbar(
+            inspector,
+            size,
+            false,
+            area,
+            main,
+            toolset_title_clearance_height(MacOs, false),
+            0.0,
+        );
+        assert!(!changed);
+    }
+
+    /// The Windows placement routine, compiled into every host's tests, keeps the 22 px strip for a
+    /// resizable palette even when the tests run on a Mac: the inspector the macOS rule moves below
+    /// Main (above) stays where the work-area clamp put it.
+    #[test]
+    fn the_windows_placement_keeps_the_22_px_clearance_on_every_test_host() {
+        let area = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1440, 900),
+            },
+            scale: 1.0,
+            work_area: area,
+        };
+        let main = ScreenRect::new(0.0, 122.0, 800.0, 40.0);
+        // Partly off the left edge, so the clamp moves it and Main's clearance is judged.
+        let (placement, adjusted, _) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((-100, 100), 1.0),
+            (280.0, 400.0),
+            true,
+            std::slice::from_ref(&monitor),
+            &monitor,
+            Some(main),
+            None,
+            panel_window_frame::RefitPalette::Other(panel_window_frame::VisibleFrameEdges::NONE),
+        );
+        assert!(adjusted);
+        assert_eq!(placement.position, (0, 100));
+        assert_eq!(placement.size, (280, 400));
+        // The same palette through the macOS rule would go below Main.
+        let (moved, _, _, changed) = toolset_fit::frame_clear_of_toolbar(
+            ToolsetWindowPosition { x: 0.0, y: 100.0 },
+            (280.0, 400.0),
+            true,
+            area,
+            main,
+            toolset_title_clearance_height(ContentFitPlatform::MacOs, true),
+            resizable_toolset_zoom::TOOLSET_INSPECTOR_MIN_SIZE.1,
+        );
+        assert!(changed);
+        assert_eq!(moved.y, 162.0);
+    }
+
+    /// Only macOS panel pages are marked for the corner-clear close dot (App.css), before they load.
+    #[test]
+    fn plugin_panel_pages_are_marked_for_the_resize_corner_on_macos_only() {
+        assert_eq!(plugin_panel_page_initialization_script(false), None);
+        let script = plugin_panel_page_initialization_script(true).unwrap();
+        assert_eq!(
+            script,
+            "document.documentElement.setAttribute(\"data-resize-corner-inset\", \"macos\");"
+        );
+        let source = include_str!("lib.rs");
+        let build = source
+            .split("fn build_or_show_plugin_panel<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn current_plugin_panel_geometry<")
+            .next()
+            .unwrap();
+        let mark = build
+            .find("plugin_panel_page_initialization_script(cfg!(target_os = \"macos\"))")
+            .unwrap();
+        assert!(mark < build.find("builder.build()").unwrap());
+        let css = include_str!("../../src/App.css");
+        assert!(css.contains(
+            ":root[data-resize-corner-inset=\"macos\"] .plugin-panel-window-title > .palette-close-button {"
+        ));
+    }
+
+    /// The reveal runs inside the routed dispatch, after the palette key guard and before delivery,
+    /// so a blocked command shows nothing and a delivered one lands in a window on screen.
+    #[test]
+    fn menu_dispatch_reveals_the_document_window_before_delivering_the_command() {
+        let source = include_str!("lib.rs");
+        let emit = source
+            .split("fn emit_menu_command<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn emit_command_to_main<R: Runtime>(")
+            .next()
+            .unwrap();
+        let guard = emit
+            .find("panel_window::palette_blocks_menu(true, command_id)")
+            .unwrap();
+        let reveal = emit
+            .find("reveal_document_window_for_menu_command(app, command_id);")
+            .unwrap();
+        let deliver = emit
+            .find("return emit_command_to_main(app, command_id);")
+            .unwrap();
+        assert!(guard < reveal && reveal < deliver);
+        let helper = source
+            .split("fn reveal_document_window_for_menu_command<R: Runtime>(")
+            .nth(1)
+            .unwrap()
+            .split("fn emit_menu_command<R: Runtime>(")
+            .next()
+            .unwrap();
+        assert!(helper.contains("cfg!(target_os = \"macos\")"));
+        assert!(helper.contains("ensure_main_window_visible(app)"));
     }
 
     /// Text editing actions follow the key window; other routed commands target the document.
