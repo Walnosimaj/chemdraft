@@ -557,6 +557,70 @@ describe("clearing tests a bond's whole drawn width", () => {
   });
 });
 
+describe("a mark on a spiro centre leaves the new ring for a gap between the rings, within the reach", () => {
+  /** A cyclohexane of 22 px bonds centred on `centre`, its first atom `first` (given its id), the rest `prefix`1..5. */
+  const hexagon = (centre: LayoutPoint, start: number, first: string, prefix: string): MoleculeAtom[] => Array.from({ length: 6 }, (_, index) => ({
+    id: index === 0 ? first : `${prefix}${index}`, element: "C", formalCharge: 0,
+    x: centre.x + bondLength * Math.cos(start + index * Math.PI / 3), y: centre.y + bondLength * Math.sin(start + index * Math.PI / 3) }));
+  const closed = (ids: readonly string[], prefix: string): MoleculeBond[] => ids.map((id, index) => ({
+    id: `${prefix}${index}`, fromAtomId: id, toAtomId: ids[(index + 1) % ids.length]!, order: "single" as const }));
+  /** `before`, and a second cyclohexane drawn on its atom `spiro` at `at`, centred one bond length out along `outward`. */
+  function spiro(before: MoleculeObject, spiroId: string, at: LayoutPoint, outward: number) {
+    const added = hexagon({ x: at.x + bondLength * Math.cos(outward), y: at.y + bondLength * Math.sin(outward) }, outward + Math.PI, spiroId, "s").slice(1);
+    const after = { ...molecule([...before.atoms, ...added], [...before.bonds, ...closed([spiroId, ...added.map(atom => atom.id)], "sb")]), style: before.style };
+    const rings = [before.atoms.slice(0, 6), [at, ...added]];
+    return { after, rings };
+  }
+  const expectInGap = (moved: ElectronMarkObject | undefined, after: MoleculeObject, rings: LayoutPoint[][], atomId: string, at: LayoutPoint, context: string) => {
+    expect(moved, context).toBeDefined();
+    const centre = centreOf(moved!);
+    for (const ring of rings) expect(inside(centre, ring), `${context}: inside a ring`).toBe(false);
+    expect(distance(centre, at), context).toBeLessThanOrEqual(electronMarkPlacementReachPx(after));
+    // Beside the spiro centre, level with it, in one of the two 60° gaps between the rings.
+    expect(Math.abs(centre.y - at.y), context).toBeLessThan(1e-3);
+    expect(Math.abs(centre.x - at.x), context).toBeGreaterThan(bondLength / 2);
+    expectInkClear(moved!, [after], context);
+    // Kept on its atom: every spot there is nearer a ring neighbour, so the owner is stored.
+    expect(moved!.anchor, context).toEqual({ kind: "atom", objectId: after.id, atomId });
+    expect(moved!.atomAssociation, context).toBe("explicit");
+  };
+
+  it("a circled 2+ with 5.6 px bond strokes: the ink-only search reaches the 24.8 px reach, out of both rings", () => {
+    // The old ring below the spiro centre at (300, 300), the new one above it. Clearing's ink-only search once
+    // stopped at 24 px, short of every ink-clear spot in the gaps, and left the sign inside the old ring at (300, 322).
+    const style = { bondStrokeWidthPx: 5.6 };
+    const at = { x: 300, y: 300 };
+    const before = { ...molecule(hexagon({ x: 300, y: 322 }, -Math.PI / 2, "c", "l"), closed(["c", "l1", "l2", "l3", "l4", "l5"], "lb")), style };
+    const { after, rings } = spiro(before, "c", at, -Math.PI / 2);
+    const point = nativeChargePlacementPointForAtom(before, "c", [before], page.width, page.height, undefined, { charge: 2, chargeStyle: "circled" })!;
+    expect(inside(point, rings[1]!)).toBe(true);
+    const mark: ElectronMarkObject = { ...chargeMark("charge", point, { objectId: before.id, atomId: "c" }), charge: 2, chargeStyle: "circled" };
+    const { moved } = clear(before, after, "c", mark);
+    expectInGap(moved, after, rings, "c", at, "circled 2+");
+    // Only past 24 px does a spot clear the 5.6 px strokes of both bonds of a gap.
+    expect(distance(centreOf(moved!), at)).toBeGreaterThan(24);
+  });
+
+  it.each(["radical-dot", "lone-pair"] as const)("a %s on the top atom of a cyclohexane, a spiro ring drawn there", kind => {
+    // The app's cyclohexane at (300, 300), its top atom at (300, 278) carrying the mark the tool puts above it;
+    // a ring is then attached there (spiro placement or the ring hotkey). Bounded by the reach, the mark once
+    // fell back into the original ring at (300, 300); it goes into a gap, as at 1ba1883c, now within the reach.
+    const before = ring(rings[1]!);
+    const at = before.atoms[0]!;
+    expect(at.x).toBeCloseTo(300, 9);
+    expect(at.y).toBeCloseTo(278, 9);
+    const { after, rings: drawn } = spiro(before, "r0", at, -Math.PI / 2);
+    // Where the app's tool puts the mark above the atom (an 18 px frame either way), anchored to it.
+    const centre = { x: 300, y: kind === "lone-pair" ? 253.7 : 256 };
+    const mark: ElectronMarkObject = { id: "mark", type: "electron-mark", markKind: kind, x: centre.x - 9, y: centre.y - 9, width: 18, height: 18,
+      rotation: 0, style: {}, anchor: { kind: "atom", objectId: before.id, atomId: "r0" },
+      ...(kind === "lone-pair" ? { atomAssociation: "explicit" as const } : {}) };
+    const { moved } = clear(before, after, "r0", mark);
+    expectInGap(moved, after, drawn, "r0", at, kind);
+    expect(moved!.markKind).toBe(kind);
+  });
+});
+
 describe("a moved mark never lands on an existing label or another molecule", () => {
   it("steps off another molecule's label and an existing label of its own molecule", () => {
     const kind = rings[0]!;

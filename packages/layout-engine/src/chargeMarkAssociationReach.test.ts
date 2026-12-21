@@ -17,7 +17,7 @@ import {
 } from "../../document-workflow-core/src/electronMarks";
 import {
   electronMarkAssociationRadiusPx, electronMarkAssociationSafetyMarginPx, electronMarkInkRadius, electronMarkPlacementReachPx,
-  electronMarksClearingNewNeighbors, nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, type LayoutPoint
+  electronMarksClearingNewNeighbors, nativeChargeMarkSizePx, nativeChargePlacementPointForAtom, transformPointForObject, type LayoutPoint
 } from "./index";
 import { chargedByMark, signMeetsLabelGlyphInk } from "./chargeSignLabelGlyphInk.fixture";
 
@@ -156,6 +156,80 @@ describe("no charge-tool spot leaves its atom's charge to float", () => {
     expect(signMeetsLabelGlyphInk(drawn, centreOf(mark), ink)).toBe(true);
     expect(distance(centreOf(mark), origin)).toBeLessThanOrEqual(reach);
     expect(committedCharge([target, label, mark], "a0")).toBe(1);
+  });
+});
+
+describe("a spot the app's page clamp carries out of reach is never returned", () => {
+  // The app keeps the sign's 18 px frame on the page (`addChargeMarkAtPoint`, mirrored by `toolMark`). An
+  // unrotated carbon at (-17, 300) has no on-page spot within the reach: its own centre is drawn at
+  // (9, 300), 26 px out, where an isolated carbon's sign would float and a bonded neighbour at (5, 300),
+  // 4 px from it, would take the sign (and a radical ion's radical). So the tool returns nothing and refuses.
+  const signs: { name: string; sign: { charge: number; radical?: boolean } }[] = [
+    { name: "+1", sign: { charge: 1 } },
+    { name: "radical-ion 2+", sign: { charge: 2, radical: true } }
+  ];
+  const cases = [
+    { name: "isolated", build: (at: LayoutPoint) => molecule([carbon("a0", at)], []) },
+    { name: "bonded to a carbon at (5, 300)", build: (at: LayoutPoint) =>
+      molecule([carbon("a0", at), carbon("a1", { x: 5, y: 300 })], [single("b0", "a0", "a1")]) }
+  ];
+  /** What commit normalization gives each atom from the sign the app would draw at `point`: charge and radicals. */
+  function committed(target: MoleculeObject, point: LayoutPoint, sign: { charge: number; radical?: boolean }) {
+    const mark = { ...toolMark(point, sign.charge, "a0"), ...(sign.radical ? { radical: true } : {}) };
+    const sheet = { ...createEmptyDocument({ title: "reach" }).pages[0]!, width: page.width, height: page.height, objects: [target, mark] };
+    const assignments = committedElectronMarkAssignments(sheet);
+    return Object.fromEntries(target.atoms.map(atom => {
+      const key = nativeElectronMarkAtomKey("molecule", atom.id);
+      return [atom.id, { charge: assignments.assignedChargeByAtomKey.get(key) ?? 0, radicals: assignments.assignedRadicalsByAtomKey.get(key) ?? 0 }];
+    }));
+  }
+
+  for (const { name, build } of cases) for (const { name: signName, sign } of signs) {
+    it(`${name}, ${signName}: an unrotated carbon at (-17, 300) on a 792 x 612 page gets no spot`, () => {
+      const target = build({ x: -17, y: 300 });
+      const atom = target.atoms[0]!;
+      // The atom's own centre, as the app would draw a sign there: clamped 26 px out, past the reach.
+      const clamped = centreOf(toolMark(atom, sign.charge, "a0"));
+      expect(clamped).toEqual({ x: 9, y: 300 });
+      expect(distance(clamped, atom)).toBeGreaterThan(electronMarkAssociationRadiusPx(target));
+      // There the commit rule leaves the carbon without the sign: floating, or on the neighbour.
+      const there = committed(target, atom, sign);
+      expect(there.a0).toEqual({ charge: 0, radicals: 0 });
+      if (there.a1) expect(there.a1).toEqual({ charge: sign.charge, radicals: sign.radical ? 1 : 0 });
+      // So the tool refuses: no spot at all.
+      expect(nativeChargePlacementPointForAtom(target, "a0", [target], page.width, page.height, undefined, sign)).toBeUndefined();
+    });
+
+    it(`${name}, ${signName}: a carbon at (-12, 300), its clamped spot within reach, keeps the sign`, () => {
+      const target = build({ x: -12, y: 300 });
+      const point = nativeChargePlacementPointForAtom(target, "a0", [target], page.width, page.height, undefined, sign);
+      expect(point).toBeDefined();
+      expect(distance(centreOf(toolMark(point!, sign.charge, "a0")), target.atoms[0]!)).toBeLessThanOrEqual(electronMarkPlacementReachPx(target));
+      const after = committed(target, point!, sign);
+      expect(after.a0).toEqual({ charge: sign.charge, radicals: sign.radical ? 1 : 0 });
+      if (after.a1) expect(after.a1).toEqual({ charge: 0, radicals: 0 });
+    });
+  }
+});
+
+describe("the reach is compared after the turn back onto the page, within a rounding allowance", () => {
+  it("a 40 px-bond ring turned 220° at the left page edge keeps a spot read 3e-14 px past the reach", () => {
+    // The reach (45.5 px at 40 px bonds) lies on the search's half-pixel grid, so the chosen spot sits on it
+    // exactly in page coordinates; turned into the molecule's frame and back, it reads a few 1e-14 px past.
+    // That rounding (far under the 0.5 px safety margin) must not make the tool refuse the atom.
+    const bl = 40;
+    const atoms = Array.from({ length: 6 }, (_, index) => carbon(`r${index}`, {
+      x: bl * Math.cos(-Math.PI / 2 + index * Math.PI / 3), y: 300 + bl + bl * Math.sin(-Math.PI / 2 + index * Math.PI / 3) }));
+    const target = { ...molecule(atoms, atoms.map((atom, index) => single(`b${index}`, atom.id, atoms[(index + 1) % 6]!.id)), { bondLengthPx: bl }),
+      rotation: 220 };
+    const reach = electronMarkPlacementReachPx(target);
+    expect(reach).toBe(45.5);
+    const point = nativeChargePlacementPointForAtom(target, "r0", [target], page.width, page.height, undefined, { charge: 1 });
+    expect(point).toBeDefined();
+    const excess = distance(centreOf(toolMark(point!, 1, "r0")), transformPointForObject(target, target.atoms[0]!)) - reach;
+    expect(excess).toBeGreaterThan(0);
+    expect(excess).toBeLessThan(1e-6);
+    expect(committedCharge([target, toolMark(point!, 1, "r0")], "r0")).toBe(1);
   });
 });
 
