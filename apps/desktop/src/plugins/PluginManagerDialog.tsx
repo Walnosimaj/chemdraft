@@ -276,6 +276,13 @@ export function PluginManagerDialog({
   // Keep the checkboxes truthful even when a registration changes outside this dialog.
   useEffect(() => runtime.host.subscribe(refreshFromHost), [runtime]);
   useEffect(() => runtime.naming.subscribe(refreshFromHost), [runtime]);
+  // The startup load reports an unreadable installed-plugin list as a diagnostic; it may arrive
+  // after this dialog opened, so re-read when the runtime's panel controller changes.
+  useEffect(() => runtime.panels.subscribe(refreshFromHost), [runtime]);
+  const catalogUnreadable = runtime.panels
+    .getDiagnostics()
+    .filter((diagnostic) => diagnostic.code === "installed-plugin-catalog-unreadable")
+    .at(-1);
   useEffect(() => {
     let current = true;
     void runtime.externalTools.consentList().then(
@@ -717,6 +724,13 @@ export function PluginManagerDialog({
                 Cancel
               </button>
             </div>
+          </div>
+        ) : null}
+
+        {catalogUnreadable ? (
+          <div className="plugin-manager-error" data-testid="installed-plugin-catalog-unreadable" role="alert">
+            Installed plugins could not be loaded: {catalogUnreadable.message} Nothing was changed. Fix the
+            file’s permissions or the disk problem and restart ChemDraft.
           </div>
         ) : null}
 
