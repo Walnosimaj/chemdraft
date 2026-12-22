@@ -1,6 +1,6 @@
 [package]
 name = "chemdraft"
-version = "1.2.5"
+version = "1.2.6"
 description = "ChemDraft desktop shell"
 authors = ["ChemDraft contributors"]
 edition = "2021"
