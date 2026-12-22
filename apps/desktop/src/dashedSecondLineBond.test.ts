@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Molecule } from "openchemlib";
 import {
-  isDativeBond, moleculeToMolfileV2000, undo, type ChemDraftDocument, type MoleculeBond, type MoleculeObject, type ViewMatrix
+  isDativeBond, moleculeToMolfileV2000, moleculeToMolfileV3000, type ChemDraftDocument, type MoleculeBond, type MoleculeObject, type ViewMatrix
 } from "@chemdraft/chem-core";
-import { perceiveDoubleBondStereoFromMolfile } from "@chemdraft/ocl-adapter";
+import { depictSmiles2D, perceiveDoubleBondStereoFromMolfile } from "@chemdraft/ocl-adapter";
+import { openChemDraftPayload } from "@chemdraft/cdx-compat";
+import { moleculeSourceHasAtomMaps } from "@chemdraft/document-workflow-core";
 import { renderedDoubleBondSide } from "@chemdraft/layout-engine";
 import { bondDrawingToolCommandId } from "./commands";
 import { doubleBondGestureCycle } from "./doubleBondCycle";
 import {
-  applyFreeformSingleBondToolAtPoint, applyMoleculeBondStereo, applyNativeBondDisplayStyleTarget,
+  applyClipboardPastePayload, applyFreeformSingleBondToolAtPoint, applyMoleculeBondStereo, insertNativeMolfileMolecule,
+  nativeBondOrderEditIsDisplayOnly, nativeBondStereoAvailability, normalizeCommittedDocument, applyNativeBondDisplayStyleTarget,
   applyNativeMoleculeBondOrderValueTarget, applyNativeTemplateToolAtTarget, applySingleBondToolAtPoint,
   cleanUpNativeMolecules2d, createNativeSavePayload, createPhase4Document, createSelectionClipboardPayload,
   duplicateSelectedDocumentObjects, flattenSpunMolecule, getSelectedMolecule, nativeBondEditStatus, nativeBondOrderEditStatus,
@@ -131,7 +134,7 @@ describe("the one-line-dashed double bond tool", () => {
       expect(bond.display?.doubleBondSide).toBe(before.display?.doubleBondSide);
     }
     expect(moleculeOf(after).chemistry?.formula).toBe("C4H8");
-    expect(undo({ past: [document], present: after, future: [] }).present).toBe(document);
+    // Undo and redo through the app's history: MainWindow.dashedDoubleBond.dom.test.tsx.
     expect(nativeBondOrderEditStatus(document, target(moleculeOf(document), before), "double", style, "Set bond"))
       .toBe("Set bond to a double bond with one line dashed");
   });
@@ -168,7 +171,6 @@ describe("the one-line-dashed double bond tool", () => {
     expect(renderedDoubleBondSide(moleculeOf(plain), bondById(plain, "bond_002")))
       .toBe(renderedDoubleBondSide(moleculeOf(document), bondById(document, "bond_002")));
     expect(nativeBondOrderEditStatus(document, bondTarget, "double", undefined, "Set hovered bond")).toBe("Set hovered bond to a plain double bond");
-    expect(undo({ past: [document], present: plain, future: [] }).present).toBe(document);
     const cycled = doubleBondGestureCycle(plain, target(moleculeOf(plain), bondById(plain, "bond_002")), "double");
     expect(cycled).toBeDefined();
     expect(bondById(cycled!.document, "bond_002").display?.bondStyle).toBeUndefined();
@@ -233,11 +235,15 @@ describe("a double bond with one dashed line keeps its style", () => {
   it("through copy and paste, of the molecule and of a fragment, and duplicate", () => {
     const document = styled();
     const molecule = moleculeOf(document);
-    for (const fragments of [[], [{ objectId: molecule.id, atomIds: molecule.atoms.map(atom => atom.id), bondIds: [] }]]) {
-      const payload = parseSelectionClipboardPayload(serializeSelectionClipboardPayload(createSelectionClipboardPayload(document, fragments)!))!;
-      const pasted = pasteSelectionClipboardPayload(document, payload, { x: 500, y: 500 });
+    // A fragment selection leaves the molecule itself unselected; take three of butane's four atoms.
+    const unselected = { ...document, selection: { ...document.selection, objectIds: [] } };
+    const fragment = { objectId: molecule.id, atomIds: molecule.atoms.slice(0, 3).map(atom => atom.id), bondIds: [] };
+    for (const [source, fragments, atomCount] of [[document, [], 4], [unselected, [fragment], 3]] as const) {
+      const payload = parseSelectionClipboardPayload(serializeSelectionClipboardPayload(createSelectionClipboardPayload(source, fragments)!))!;
+      const pasted = pasteSelectionClipboardPayload(source, payload, { x: 500, y: 500 });
       const copies = pasted.pages[0]!.objects.filter((object): object is MoleculeObject => object.type === "molecule");
       expect(copies).toHaveLength(2);
+      expect(copies.map(copy => copy.atoms.length)).toEqual([4, atomCount]);
       for (const copy of copies) expect(copy.bonds.filter(bond => bond.display?.bondStyle === style)).toHaveLength(1);
     }
     const duplicated = duplicateSelectedDocumentObjects(document);
@@ -272,5 +278,135 @@ describe("a double bond with one dashed line keeps its style", () => {
       expect(after.atoms.length).toBe(8);
       expect(after.bonds.find(candidate => candidate.id === "bond_002")).toMatchObject({ order: "double", display: { bondStyle } });
     }
+  });
+});
+
+describe("adding or removing the style on a double bond changes only that bond's bondStyle", () => {
+  const doubleBondOf = (molecule: MoleculeObject) => molecule.bonds.find(bond => bond.order === "double")!;
+  const withStyle = (document: ChemDraftDocument, bondStyle?: typeof style) => {
+    const molecule = moleculeOf(document);
+    return applyNativeMoleculeBondOrderValueTarget(document, target(molecule, doubleBondOf(molecule)), "double", undefined, bondStyle);
+  };
+  /** The molecule as it was, with only the double bond's bondStyle set (or removed). */
+  const expected = (molecule: MoleculeObject, bondStyle?: typeof style): MoleculeObject => ({ ...molecule,
+    bonds: molecule.bonds.map(bond => {
+      if (bond !== doubleBondOf(molecule)) return bond;
+      const { bondStyle: _old, ...display } = bond.display ?? {};
+      const next = { ...display, ...(bondStyle ? { bondStyle } : {}) };
+      const { display: _display, ...rest } = bond;
+      return Object.keys(next).length ? { ...rest, display: next } : rest;
+    }) });
+  const reopened = (document: ChemDraftDocument) => moleculeOf(openNativeDocument(createNativeSavePayload(document).contents).document!);
+
+  const v3000WithCollection = () => {
+    const drawn = insertNativeMolfileMolecule(createPhase4Document("V3000"), { x: 300, y: 300 }, depictSmiles2D("C[C@H](F)C=C").molfile, "molfile-v2000");
+    const text = moleculeToMolfileV3000(moleculeOf(drawn), { fromDocFrame: true, kekuleBondOrders: new Map() }).contents
+      .replace("M  V30 END CTAB", "M  V30 BEGIN COLLECTION\nM  V30 MDLV30/STERAC1 ATOMS=(1 2)\nM  V30 END COLLECTION\nM  V30 END CTAB");
+    return applyClipboardPastePayload(createPhase4Document("V3000"), { kind: "molfile", text, format: "molfile-v3000", warnings: [] }, { x: 300, y: 300 }).document;
+  };
+  const atomMapped = () => {
+    const lines = depictSmiles2D("C/C=C/C").molfile.split("\n");
+    lines[4] = lines[4]!.slice(0, 60) + "  1" + lines[4]!.slice(63);
+    return insertNativeMolfileMolecule(createPhase4Document("Mapped"), { x: 300, y: 300 }, lines.join("\n"), "molfile-v2000");
+  };
+  const named = () => insertNativeMolfileMolecule(createPhase4Document("Named"), { x: 300, y: 300 },
+    depictSmiles2D("C=CC").molfile.replace(/^[^\n]*/, "Propene sample"), "molfile-v2000");
+
+  it.each([
+    ["a V3000 source with a stereo collection", v3000WithCollection, (molecule: MoleculeObject) => {
+      expect(molecule.structureFormat).toBe("molfile-v3000");
+      expect(molecule.structure).toContain("MDLV30/STERAC1");
+    }],
+    ["an atom-mapped source", atomMapped, (molecule: MoleculeObject) => {
+      expect(moleculeSourceHasAtomMaps(molecule)).toBe(true);
+      const bond = doubleBondOf(molecule);
+      // The E/Z lock that atom maps set stays on.
+      expect(nativeBondStereoAvailability({ ...createPhase4Document("Lock"), pages: [{ ...createPhase4Document("Lock").pages[0]!, objects: [molecule] }] },
+        [{ objectId: molecule.id, bondId: bond.id }]).geometryDisabledReason).toBe("Atom mapping must be removed before changing E/Z");
+    }],
+    ["a named source", named, (molecule: MoleculeObject) => {
+      expect(molecule.structure.split("\n")[0]).toBe("Propene sample");
+    }]
+  ])("on %s, after adding and after removing it, and after save and reopen", (_name, make, check) => {
+    const before = normalizeCommittedDocument(make());
+    const original = moleculeOf(before);
+    check(original);
+    const target0 = target(original, doubleBondOf(original));
+    expect(nativeBondOrderEditIsDisplayOnly(before, target0, "double")).toBe(true);
+    const added = normalizeCommittedDocument(withStyle(before, style));
+    expect(moleculeOf(added)).toEqual(expected(original, style));
+    check(moleculeOf(added));
+    expect(reopened(added)).toEqual(moleculeOf(added));
+    const removed = normalizeCommittedDocument(withStyle(added));
+    expect(moleculeOf(removed)).toEqual(original);
+    check(moleculeOf(removed));
+    expect(reopened(removed)).toEqual(original);
+  });
+
+  it("leaves doubleBondSide and doubleBondSideSource as they are, absent included, both ways", () => {
+    const xml = '<CDXML><page id="1"><fragment id="2"><n id="3" p="0 30"/><n id="4" p="30 30"/><n id="5" p="45 5"/>' +
+      '<b id="6" B="3" E="4" Order="2"/><b id="7" B="4" E="5"/></fragment></page></CDXML>';
+    const opened = openChemDraftPayload(xml).document!;
+    const fromFile = { ...opened, selection: { ...opened.selection, objectIds: [opened.pages[0]!.objects[0]!.id] } };
+    const drawn = withMiddle("double");
+    const userSide = (() => {
+      const molecule = moleculeOf(drawn);
+      return { ...drawn, pages: [{ ...drawn.pages[0]!, objects: [{ ...molecule, bonds: molecule.bonds.map(bond => bond.order !== "double" ? bond
+        : { ...bond, display: { doubleBondSide: "right" as const, doubleBondSideSource: "user" as const } }) }] }] };
+    })();
+    for (const document of [fromFile, drawn, userSide]) {
+      const plain = doubleBondOf(moleculeOf(document));
+      const added = withStyle(document, style);
+      const dashed = doubleBondOf(moleculeOf(added));
+      expect(dashed).toEqual({ ...plain, display: { ...plain.display, bondStyle: style } });
+      expect(renderedDoubleBondSide(moleculeOf(added), dashed)).toBe(renderedDoubleBondSide(moleculeOf(document), plain));
+      const removed = withStyle(added);
+      expect(doubleBondOf(moleculeOf(removed))).toEqual(plain);
+      expect(moleculeOf(removed)).toEqual(moleculeOf(document));
+    }
+    expect(doubleBondOf(moleculeOf(fromFile)).display?.doubleBondSide).toBeUndefined();
+  });
+
+  it("is not display only when the order changes or a crossed bond is cleared", () => {
+    const document = withMiddle("double");
+    const molecule = moleculeOf(document);
+    expect(nativeBondOrderEditIsDisplayOnly(document, target(molecule, molecule.bonds[0]!), "double")).toBe(false);
+    expect(nativeBondOrderEditIsDisplayOnly(document, target(molecule, molecule.bonds[1]!), "single")).toBe(false);
+    expect(nativeBondOrderEditIsDisplayOnly(document, target(molecule, molecule.bonds[1]!), "double", "either")).toBe(false);
+    const crossed = withMiddle("double", undefined, "either");
+    expect(nativeBondOrderEditIsDisplayOnly(crossed, target(moleculeOf(crossed), moleculeOf(crossed).bonds[1]!), "double")).toBe(false);
+  });
+});
+
+describe("a crossed double bond in a molecule that also holds a dative bond", () => {
+  it.each([["the one-line-dashed tool", style], ["the Double Bond tool", undefined]] as const)("refuses %s cleanly", (_name, bondStyle) => {
+    const xml = '<CDXML><page id="1"><fragment id="2"><n id="3" p="0 30"/><n id="4" p="30 30"/><n id="5" p="45 5"/>' +
+      '<b id="6" B="3" E="4" Order="2" Display="Wavy"/><b id="7" B="4" E="5" Order="1" Display="Dash"/></fragment></page></CDXML>';
+    const document = openChemDraftPayload(xml).document!;
+    const molecule = document.pages[0]!.objects[0] as MoleculeObject;
+    expect(molecule.bonds.some(isDativeBond)).toBe(true);
+    const crossed = target(molecule, molecule.bonds.find(bond => bond.stereo === "either")!);
+    expect(applyNativeMoleculeBondOrderValueTarget(document, crossed, "double", undefined, bondStyle)).toBe(document);
+    expect(nativeBondOrderTargetRefusal(document, crossed, "double", bondStyle))
+      .toBe("Bond not changed: E/Z cannot be cleared in a molecule that also holds a dative bond");
+  });
+});
+
+describe("the selection clipboard payload", () => {
+  const header = (document: ChemDraftDocument) => {
+    const raw = JSON.parse(serializeSelectionClipboardPayload(createSelectionClipboardPayload(document)!)) as Record<string, unknown>;
+    return { minAppVersion: raw.minAppVersion, formatVersion: raw.formatVersion };
+  };
+
+  it("carries the version header when it holds the style, so 1.2.5 reads it as a plain double bond", () => {
+    expect(header(clickWithTool(withMiddle("double"), "bond_002"))).toEqual({ minAppVersion: "1.2.6", formatVersion: expect.any(String) });
+  });
+
+  it("is unchanged, byte for byte, for a selection without it", () => {
+    const document = withMiddle("double");
+    const payload = createSelectionClipboardPayload(document)!;
+    expect(payload.nativeSource).toBeUndefined();
+    const { nativeSource: _source, ...rest } = payload;
+    expect(serializeSelectionClipboardPayload(payload)).toBe(JSON.stringify(rest));
   });
 });

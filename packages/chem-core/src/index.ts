@@ -323,6 +323,7 @@ export {
   dashedSecondLineWriterWarning,
   isDashedSecondLineBond,
   isDashedSecondLineWriterWarning,
+  keepDashedSecondLineStyles,
   reportDashedSecondLineBond,
   warningsBesideDashedSecondLine
 } from "./dashedSecondLineBond";

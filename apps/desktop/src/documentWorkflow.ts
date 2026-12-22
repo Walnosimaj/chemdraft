@@ -150,7 +150,9 @@ import {
   PageSizePresets,
   pageMarginFromLayout,
   bondKeepsDashedSecondLine,
+  compareNativeVersions,
   isDashedSecondLineBond,
+  minimumAppVersionForDocument,
   warningsBesideDashedSecondLine,
   nativeDrawingStyleFromObjectStyle,
   nativeTextStyleFromObjectStyle,
@@ -11465,9 +11467,14 @@ export function applyNativeMoleculeBondOrderValueTarget(
 
   const makePlain = order === "single" && nativeBondCanBeMadePlain(bond);
   // This display-only edit keeps the order, so order-change restrictions do not apply.
-  if (!makePlain && ((nativeBondAlreadyDrawnBy(bond, order, stereo, bondStyle)) || !canSetNativeBondOrder(molecule, bond, order))) {
-    return document;
+  if (!makePlain && nativeBondAlreadyDrawnBy(bond, order, stereo, bondStyle)) return document;
+  if (nativeBondStyleEditIsDisplayOnly(bond, order, stereo)) {
+    // Only this bond's line style changes: the stored source, chemistry and side stay as they are.
+    const styled = bondStyle ? nativeBondWithDisplayStyle(bond, bondStyle) : nativeBondWithoutStereoDisplay(bond);
+    const styledBonds = molecule.bonds.map((candidate) => candidate.id === bond.id ? styled : candidate);
+    return applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: { bonds: styledBonds } }, { now: phase4Timestamp });
   }
+  if (!makePlain && !canSetNativeBondOrder(molecule, bond, order)) return document;
 
   const bonds = molecule.bonds.map((candidate) =>
     candidate.id === bond.id
@@ -11481,7 +11488,15 @@ export function applyNativeMoleculeBondOrderValueTarget(
     ? refreshNativeBondToolGraph(molecule, molecule.atoms, bonds, { bondStereo: stereo })
     : refreshNativeSingleBondGraph(molecule, molecule.atoms, bonds);
   if (!refreshed) return document;
-  const nextMolecule = !stereo && bond.stereo === "either" ? withStoredBondStereoMolfile(refreshed) : refreshed;
+  let nextMolecule = refreshed;
+  if (!stereo && bond.stereo === "either") {
+    try {
+      nextMolecule = withStoredBondStereoMolfile(refreshed);
+    } catch {
+      // nativeBondOrderTargetRefusal says why.
+      return document;
+    }
+  }
 
   return applyPatch(
     document,
@@ -11506,6 +11521,30 @@ export function nativeBondOrderEditStatus(
     object.id === target.objectId && object.type === "molecule")?.bonds.find(candidate => candidate.id === target.bondId);
   return order === "double" && bond && isDashedSecondLineBond(bond)
     ? `${subject} to a plain double bond` : `${subject} to ${order}`;
+}
+
+/** A double-bond tool on an uncrossed double bond changes only its line style, never its chemistry. */
+function nativeBondStyleEditIsDisplayOnly(
+  bond: MoleculeBond,
+  order: NativeBondOrderValue,
+  stereo: "either" | undefined
+): boolean {
+  return order === "double" && bond.order === "double" && bond.stereo === undefined && stereo === undefined;
+}
+
+/**
+ * Whether {@link applyNativeMoleculeBondOrderValueTarget} would change only the target bond's line
+ * style, so the commit can keep the default chemistry-preserving policy.
+ */
+export function nativeBondOrderEditIsDisplayOnly(
+  document: ChemDraftDocument,
+  target: NativeBondOrderTarget,
+  order: NativeBondOrderValue,
+  stereo?: "either"
+): boolean {
+  const bond = firstPage(document).objects.find((object): object is MoleculeObject =>
+    object.id === target.objectId && object.type === "molecule")?.bonds.find(candidate => candidate.id === target.bondId);
+  return bond !== undefined && nativeBondStyleEditIsDisplayOnly(bond, order, stereo);
 }
 
 /** Whether the bond is already what this order, stereo and double-bond style would draw. */
@@ -11595,7 +11634,22 @@ export function nativeBondOrderTargetRefusal(
     return `Bond is already ${bondStyle ? "a double bond with one line dashed" : order}`;
   }
   const reason = nativeBondOrderRefusalReason(molecule, bond, order);
-  return reason ? `Bond order not changed: ${reason}` : undefined;
+  if (reason) return `Bond order not changed: ${reason}`;
+  return bond.stereo === "either" ? nativeBondStereoClearRefusal(molecule, bond) : undefined;
+}
+
+/** Clearing a crossed double bond rewrites the stored molfile; refuse when that would lose something. */
+function nativeBondStereoClearRefusal(molecule: MoleculeObject, bond: MoleculeBond): string | undefined {
+  try {
+    withStoredBondStereoMolfile({ ...molecule, bonds: molecule.bonds.map(b => b.id === bond.id ? withoutDoubleBondStereo(b) : b) });
+    return undefined;
+  } catch (error) {
+    if (error instanceof BondStereoAtomMappingError) return `Bond not changed: ${error.message}`;
+    if (bondStereoSourceHasAtomMapping(molecule)) return `Bond not changed: ${atomMappedBondStereoDisabledReason}`;
+    return molecule.bonds.some(isDativeBond)
+      ? "Bond not changed: E/Z cannot be cleared in a molecule that also holds a dative bond"
+      : "Bond not changed: cannot preserve all stored properties while changing E/Z";
+  }
 }
 
 export type BondStereoValue = "either" | "geometry" | "flipped";
@@ -18181,8 +18235,14 @@ function selectionClipboardNativeSource(document: ChemDraftDocument, objects: Do
   const empty = createEmptyDocument({ pageId: firstPage(document).id });
   const scoped = { ...empty, pages: [{ ...empty.pages[0]!, objects }] };
   const copied = copyNativeObjectExtensions(document, scoped, new Map(objects.map(object => [object.id, object.id])));
-  return copied.compatibility.nativeExtensions?.length ? copied : undefined;
+  // A payload needing a newer app than 1.2.5 carries the version header too, so 1.2.5 reads it as it
+  // reads such a file (a one-line-dashed double bond as a plain double) instead of rejecting it.
+  return copied.compatibility.nativeExtensions?.length ||
+    compareNativeVersions(minimumAppVersionForDocument(copied), selectionClipboardUnheadedReaderVersion) > 0 ? copied : undefined;
 }
+
+/** The newest release that reads a selection payload without a version header as its own format. */
+const selectionClipboardUnheadedReaderVersion = "1.2.5";
 
 // Human-readable representation for the public `text/plain` clipboard flavor. External apps (Word,
 // Mail, etc.) receive this, so it must never be the raw selection JSON — that lives only in the
@@ -19739,7 +19799,9 @@ export async function prepareGuardedCleanUpEngineRelayout(
   const after = next === local ? undefined : moleculeOnPage(selectionPage(next), objectId);
   const verdict = after ? await cleanUpStereoVerdict(molecule, after, reader, stereoGuard.verifiedByNativeGraph) : undefined;
   if (verdict) return keepDrawn(verdict);
-  options.warnings?.push(...warnings);
+  // Clean Up moves atoms only: a one-line-dashed double bond still there kept its style, so the
+  // intermediate molfiles' note that they cannot say it is no loss.
+  options.warnings?.push(...warningsBesideDashedSecondLine(warnings, (after ?? molecule).bonds));
   return replaceCleanupPage(document, local, next);
 }
 

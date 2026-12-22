@@ -1,5 +1,5 @@
 import { nativeMoleculeRings } from "@chemdraft/layout-engine";
-import { moleculeBracketWarningMessages } from "@chemdraft/chem-core";
+import { moleculeBracketWarningMessages, warningsBesideDashedSecondLine } from "@chemdraft/chem-core";
 import { stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { assistantScope, requireDocument, type AssistantToolContext } from "./AssistantToolContext";
 
@@ -66,9 +66,10 @@ export async function documentSummary(context: AssistantToolContext, options: {
             const warnings: string[] = [];
             const molfile = stereoPerceptionMolfile(object, warnings);
             const result = await context.chemistry.inspectStructure("molfile", molfile);
-            if (result.valid && warnings.length === 0) {
+            // A one-line-dashed double bond is display only: its writer note keeps the SMILES and formula.
+            if (result.valid && warningsBesideDashedSecondLine(warnings, object.bonds).length === 0) {
               entry.smiles = result.canonicalSmiles; entry.formula = result.formula;
-              entry.warnings = result.warnings;
+              entry.warnings = warnings.length ? [...(result.warnings ?? []), ...warnings] : result.warnings;
             } else entry.warnings = result.valid ? warnings : [result.reason, ...warnings];
           } catch (error) { entry.warnings = [error instanceof Error ? error.message : String(error)]; }
         }

@@ -8,7 +8,7 @@ import type { ExportWarning } from "@chemdraft/export-engine";
 import { exportDocumentToCdxml, openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { admitParsedDocument, applyPatch, BracketObjectSchema, createEmptyDocument, hasObjectIdentity, moleculeToMolfileV2000, objectIdentity, parseDocument, serializeDocument, resolveRepeatUnitAtomMembership,
-  toEngineDocument, type ChemDraftDocument, type DocumentObject, type MoleculeObject, type ReactionObject } from "@chemdraft/chem-core";
+  toEngineDocument, type ChemDraftDocument, type DocumentObject, type MoleculeBond, type MoleculeObject, type ReactionObject } from "@chemdraft/chem-core";
 import { PluginApiVersion, type PluginCommandContext, type PluginPermission, type PluginToolHandler } from "@chemdraft/plugin-api";
 import { PluginHost, type RequestDocument, type PluginPatchApplicationRequest } from "@chemdraft/plugin-host";
 import { describe, expect, it, vi } from "vitest";
@@ -332,6 +332,47 @@ describe("verified request writes", () => {
             changes: { atoms: molecule.atoms.map(atom => ({ ...atom, x: atom.x + 12, y: atom.y + 4 })) } } });
         if (!result.ok) throw new Error(result.error.message);
         expect(styled(f.pinned())).toBe("dashed-second-line");
+      } finally { await f.finish(); }
+    }, 20_000);
+
+    /** The molecule's whole bonds array as a plugin that knows nothing of the style sends it back. */
+    const resubmitted = (molecule: MoleculeObject) => molecule.bonds.map((bond): MoleculeBond => {
+      const { display, ...rest } = structuredClone(bond);
+      const { bondStyle: _style, ...kept } = display ?? {};
+      return Object.keys(kept).length ? { ...rest, display: kept } : rest;
+    });
+
+    it.each(["chemistry edit elsewhere", "coordinate-only update"] as const)(
+      "keeps the style when a %s resubmits the full bonds array without it", async kind => {
+        const molecule = propene("dashed-second-line");
+        const f = setup([molecule.id], undefined, { objects: [molecule] });
+        try {
+          const methyl = molecule.atoms.find(atom => molecule.bonds.filter(bond =>
+            bond.fromAtomId === atom.id || bond.toAtomId === atom.id).every(bond => bond.order === "single"))!;
+          const atoms = kind === "coordinate-only update"
+            ? molecule.atoms.map(atom => ({ ...atom, x: atom.x + 12, y: atom.y + 4 }))
+            : molecule.atoms.map(atom => atom === methyl ? { ...atom, element: "O" } : atom);
+          const requestId = await f.begin();
+          const result = await f.context.documents.applyRequestPatch!({ requestId,
+            patch: { op: "updateObject", objectId: molecule.id, changes: { atoms, bonds: resubmitted(molecule) } },
+            ...(kind === "chemistry edit elsewhere"
+              ? { expectedStructures: [{ kind: "object" as const, pageId: f.pageId, objectId: molecule.id, sourceSmiles: "C=CO" }] } : {}) });
+          if (!result.ok) throw new Error(result.error.message);
+          expect(styled(f.pinned())).toBe("dashed-second-line");
+          expect(f.history).toHaveLength(1);
+        } finally { await f.finish(); }
+      }, 20_000);
+
+    it("lets a plugin that sets another bondStyle explicitly replace it", async () => {
+      const molecule = propene("dashed-second-line");
+      const f = setup([molecule.id], undefined, { objects: [molecule] });
+      try {
+        const requestId = await f.begin();
+        const bonds = resubmitted(molecule).map(bond => bond.order === "double" ? { ...bond, display: { ...bond.display, bondStyle: "bold" as const } } : bond);
+        const result = await f.context.documents.applyRequestPatch!({ requestId,
+          patch: { op: "updateObject", objectId: molecule.id, changes: { bonds } } });
+        if (!result.ok) throw new Error(result.error.message);
+        expect(styled(f.pinned())).toBe("bold");
       } finally { await f.finish(); }
     }, 20_000);
 

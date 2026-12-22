@@ -581,6 +581,7 @@ import {
   nativeBondCanBeMadePlain,
   nativeBondEditStatus,
   nativeBondOrderEditStatus,
+  nativeBondOrderEditIsDisplayOnly,
   applyNativeMoleculeDeleteTarget,
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
@@ -5708,11 +5709,13 @@ export function MainWindow({
     }
     const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, order);
     if (nextDocument === selectedDocument) {
-      setStatus(`Cannot set hovered bond to ${order}`);
+      setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, order) ?? `Cannot set hovered bond to ${order}`);
       return;
     }
 
-    commitDocumentChange(nextDocument, madePlain ? "Made bond plain" : undefined, false, undefined, CHEMISTRY_EDIT);
+    // A double bond losing its one dashed line changes display only, like the position cycle.
+    commitDocumentChange(nextDocument, madePlain ? "Made bond plain" : undefined, false, undefined,
+      nativeBondOrderEditIsDisplayOnly(selectedDocument, target, order) ? PRESERVE_CHEMISTRY : CHEMISTRY_EDIT);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -23178,7 +23181,10 @@ export function MainWindow({
           ?? "Bond order not changed");
         return;
       }
-      commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
+      // Adding or removing one dashed line on a double bond is display only, like the position cycle.
+      commitDocumentChange(nextDocument, undefined, false, undefined,
+        nativeBondOrderEditIsDisplayOnly(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo)
+          ? PRESERVE_CHEMISTRY : CHEMISTRY_EDIT);
       setActiveEditorObjectId(undefined);
       setActiveTextEditObjectId(undefined);
       setActiveAtomLabelEdit(undefined);

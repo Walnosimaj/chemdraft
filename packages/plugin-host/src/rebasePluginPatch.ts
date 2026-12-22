@@ -1,4 +1,4 @@
-import { BatchDocumentPatchSchema, type Anchor, type CompatibilityWarning,
+import { BatchDocumentPatchSchema, keepDashedSecondLineStyles, type Anchor, type CompatibilityWarning,
   type DocumentObject, type DocumentPatch } from "@chemdraft/chem-core";
 import type { ChemDraftDocument, NormalizedProposedDocumentPatch } from "@chemdraft/plugin-api";
 
@@ -91,9 +91,10 @@ export function rebasePluginPatch(
     remappedIds.set(originalId, id);
     return insertion;
   });
-  if (patch.op === "batch") return { ...proposed, patch: { op: "batch", patches: rebasedOps } };
-  if (rebasedOps[0] === patch) return proposed;
-  return { ...proposed, patch: rebasedOps[0]! };
+  const keptOps = rebasedOps.map(op => withDashedSecondLineKept(document, op));
+  if (patch.op === "batch") return { ...proposed, patch: { op: "batch", patches: keptOps } };
+  if (keptOps[0] === patch) return proposed;
+  return { ...proposed, patch: keptOps[0]! };
 
   function rebaseInsertion(patch: Extract<DocumentPatch, { op: "addObject" | "addAnnotation" }>) {
     const object: DocumentObject = patch.op === "addObject" ? patch.object : patch.annotation;
@@ -215,4 +216,16 @@ function centredOnPage(object: DocumentObject, page: ChemDraftDocument["pages"][
     y: object.y + dy,
     atoms: object.atoms.map((atom) => ({ ...atom, x: atom.x + dx, y: atom.y + dy }))
   };
+}
+
+/**
+ * Every accepted plugin write passes here: a molecule update that resubmits its bonds without the
+ * one-line-dashed style on a double bond that keeps it (`keepDashedSecondLineStyles`) keeps the style.
+ */
+function withDashedSecondLineKept(document: ChemDraftDocument, op: DocumentPatch): DocumentPatch {
+  if (op.op !== "updateObject" || !("bonds" in op.changes) || !Array.isArray(op.changes.bonds)) return op;
+  const target = document.pages.flatMap(page => page.objects).find(object => object.id === op.objectId);
+  if (target?.type !== "molecule") return op;
+  const bonds = keepDashedSecondLineStyles(target.bonds, op.changes.bonds);
+  return bonds === op.changes.bonds ? op : { ...op, changes: { ...op.changes, bonds: [...bonds] } };
 }

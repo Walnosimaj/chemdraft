@@ -4,7 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { MainWindow } from "./MainWindow";
-import { applySingleBondToolAtPoint, createPhase4Document } from "./documentWorkflow";
+import {
+  applyNativeBondDisplayStyleTarget, applyNativeMoleculeBondOrderValueTarget, applySingleBondToolAtPoint, createPhase4Document,
+  getSelectedMolecule
+} from "./documentWorkflow";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { bondDrawingToolCommandId } from "./commands";
@@ -93,6 +96,74 @@ describe("MainWindow double bond with one dashed line", () => {
     await click(container.querySelector(".page")!, 260, 260);
     expect(molecule()!.bonds).toEqual([expect.objectContaining({ order: "double", display: expect.objectContaining({ bondStyle: "dashed-second-line" }) })]);
     expect(status()).toBe("Inserted double bond with one line dashed molecule");
+  });
+
+  const twoBonds = () => {
+    const first = applySingleBondToolAtPoint(createPhase4Document("Edit"), { x: 260, y: 260 });
+    return applySingleBondToolAtPoint(first, getSelectedMolecule(first)!.atoms[1]!);
+  };
+  const bondTarget = (document: ChemDraftDocument, index: number) => {
+    const mol = getSelectedMolecule(document)!, bond = mol.bonds[index]!;
+    return { objectId: mol.id, kind: "bond" as const, bondId: bond.id, fromAtomId: bond.fromAtomId, toAtomId: bond.toAtomId, distanceToPointer: 0 };
+  };
+  const firstBondAs = (order: "double" | "triple", stereo?: "either") =>
+    applyNativeMoleculeBondOrderValueTarget(twoBonds(), bondTarget(twoBonds(), 0), order, stereo);
+  /** The molecule with only its first bond's bondStyle changed. */
+  const styledFirst = (mol: MoleculeObject, bondStyle?: string): MoleculeObject => ({ ...mol, bonds: mol.bonds.map((bond, index) => {
+    if (index) return bond;
+    const { bondStyle: _old, ...display } = bond.display ?? {};
+    const next = { ...display, ...(bondStyle ? { bondStyle } : {}) };
+    const { display: _display, ...rest } = bond;
+    return (Object.keys(next).length ? { ...rest, display: next } : rest) as typeof bond;
+  }) });
+
+  it.each([
+    ["plain double", () => firstBondAs("double")],
+    ["bold double", () => { const d = firstBondAs("double"); return applyNativeBondDisplayStyleTarget(d, bondTarget(d, 0), "bold"); }],
+    ["crossed double", () => firstBondAs("double", "either")],
+    ["triple", () => firstBondAs("triple")]
+  ])("gives a clicked %s bond one dashed line, undone and redone through the app's history", async (name, make) => {
+    await mount(make(), toolId);
+    const before = molecule()!;
+    await bondClick();
+    const after = molecule()!;
+    expect(after.bonds[0]).toMatchObject({ order: "double", display: { bondStyle: "dashed-second-line" } });
+    expect(after.bonds[0]).not.toHaveProperty("stereo");
+    // On an uncrossed double bond only that bond's line style changes.
+    if (name !== "crossed double" && name !== "triple") expect(after).toEqual(styledFirst(before, "dashed-second-line"));
+    await command("edit.undo");
+    expect(molecule()).toEqual(before);
+    await command("edit.redo");
+    expect(molecule()).toEqual(after);
+    if (name !== "plain double") return;
+    // 2 on it makes it plain again: display only, and undone and redone the same way.
+    await hoverAndPress("2");
+    expect(molecule()).toEqual(before);
+    expect(status()).toBe("Set hovered bond to a plain double bond");
+    await command("edit.undo");
+    expect(molecule()).toEqual(after);
+    await command("edit.redo");
+    expect(molecule()).toEqual(before);
+  });
+
+  it("refuses a crossed double bond beside a dative bond with a plain status line, for both tools and 2", async () => {
+    const crossed = firstBondAs("double", "either");
+    const document = applyNativeBondDisplayStyleTarget(crossed, bondTarget(crossed, 1), "dashed");
+    expect(getSelectedMolecule(document)!.bonds.map(bond => [bond.order, bond.stereo, bond.display?.bondStyle]))
+      .toEqual([["double", "either", undefined], ["single", undefined, "dashed"]]);
+    await mount(document, toolId);
+    const before = molecule()!;
+    const refusal = "Bond not changed: E/Z cannot be cleared in a molecule that also holds a dative bond";
+    await bondClick();
+    expect(molecule()).toEqual(before);
+    expect(status()).toBe(refusal);
+    await command("tool.doubleBond");
+    await bondClick();
+    expect(molecule()).toEqual(before);
+    expect(status()).toBe(refusal);
+    await hoverAndPress("2");
+    expect(molecule()).toEqual(before);
+    expect(status()).toBe(refusal);
   });
 
   for (const platform of ["MacIntel", "Win32"]) {

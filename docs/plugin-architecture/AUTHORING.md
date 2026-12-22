@@ -164,6 +164,8 @@ API 0.1.30 adds `MoleculeBond.display.bondStyle: "dashed-second-line"`, a double
 second line dashed (for transition states). It is display only: the bond stays an ordinary double
 bond in every chemical sense. It is kept only on a double bond without `stereo: "either"`; the schema
 drops it from any other bond. Analyzers receive a molfile, where it is a plain double bond.
+A write that sends a molecule's bonds back without `bondStyle` keeps the style on any such bond still
+joining the same two atoms as an uncrossed double bond; to change it, set another `bondStyle` explicitly.
 API 0.1.20 adds optional `tableStyle.autoColumnMinEm`, the minimum auto column width in em. API 0.1.19 bounds panel reports: strings, collection sizes, aggregate work and UTF-8 JSON
 size are validated before a report is forwarded to the renderer (see [Panel report limits](#panel-report-limits)).
 API 0.1.17 adds optional `MoleculeBond.stereo: "either"` for an E/Z-unspecified double bond.

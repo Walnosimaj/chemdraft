@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { ChemDraftDocumentSchema as Released111DocumentSchema } from "./__fixtures__/v1.1.1/schemas";
 import { isDativeBond } from "./bondGraph";
 import {
-  dashedSecondLineWriterWarning, isDashedSecondLineBond, isDashedSecondLineWriterWarning, warningsBesideDashedSecondLine
+  dashedSecondLineWriterWarning, isDashedSecondLineBond, isDashedSecondLineWriterWarning, keepDashedSecondLineStyles,
+  warningsBesideDashedSecondLine
 } from "./dashedSecondLineBond";
 import { createEmptyDocument, parseDocument, readSerializedDocument, serializeDocument, validateDocument } from "./document";
 import { minimumAppVersionForDocument, NativeDocumentFeatureVersions, NativeDocumentReaderVersion } from "./documentFeatures";
@@ -150,5 +151,40 @@ describe("double bond with one dashed line (bondStyle dashed-second-line)", () =
       const bothDashed = "Dashed display on a double bond is not a coordination bond; written as bond type 2 (double), dashed style not preserved.";
       expect(warningsBesideDashedSecondLine([own, bothDashed, `${own} `], bonds)).toEqual([bothDashed, `${own} `]);
     });
+  });
+});
+
+describe("a rewrite of a molecule's bonds keeps a one-line-dashed double bond", () => {
+  const before: MoleculeBond[] = [
+    { id: "b1", fromAtomId: "a", toAtomId: "b", order: "double", display: { bondStyle: style, doubleBondSide: "left" } },
+    { id: "b2", fromAtomId: "b", toAtomId: "c", order: "single" }
+  ];
+  const plain = (bond: MoleculeBond): MoleculeBond => {
+    const { bondStyle: _style, ...display } = bond.display ?? {};
+    return { ...bond, display };
+  };
+
+  it("restores the style a resubmitted bond left out, by id or else by its two atoms", () => {
+    const resubmitted = [plain(before[0]!), before[1]!];
+    expect(keepDashedSecondLineStyles(before, resubmitted)).toEqual(before);
+    const renamed = [{ ...plain(before[0]!), id: "new", fromAtomId: "b", toAtomId: "a" }, before[1]!];
+    expect(keepDashedSecondLineStyles(before, renamed)[0]).toMatchObject({ id: "new", display: { bondStyle: style } });
+  });
+
+  it("returns the same array when nothing is kept", () => {
+    const unchanged = [...before];
+    expect(keepDashedSecondLineStyles(before, unchanged)).toBe(unchanged);
+    const cases: MoleculeBond[][] = [
+      [{ ...before[0]!, display: { bondStyle: "bold" } }, before[1]!],
+      [{ ...plain(before[0]!), order: "single" }, before[1]!],
+      [{ ...plain(before[0]!), stereo: "either" }, before[1]!],
+      // Same id, other atoms: a different bond.
+      [{ ...plain(before[0]!), toAtomId: "c" }, { ...before[1]!, id: "b3", fromAtomId: "a", toAtomId: "b", order: "double" }],
+      [before[1]!]
+    ];
+    for (const after of cases) expect(keepDashedSecondLineStyles(before, after)).toBe(after);
+    const noStyle = before.map(plain);
+    const copy = noStyle.map(bond => ({ ...bond }));
+    expect(keepDashedSecondLineStyles(noStyle, copy)).toBe(copy);
   });
 });

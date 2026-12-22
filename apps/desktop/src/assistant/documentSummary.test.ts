@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { documentSummary, SUMMARY_MAX_BYTES } from "./documentSummary";
 import { recordAssistantInsertions } from "./AssistantToolContext";
 import { testContext } from "./tools/testContext";
-import type { BracketObject } from "@chemdraft/chem-core";
+import { dashedSecondLineWriterWarning, type BracketObject } from "@chemdraft/chem-core";
 
 describe("assistant summary", () => {
   it.each(["multiple", "sru"] as const)("declines formula and SMILES for %s groups with a named warning", async bracketUsage => {
@@ -15,6 +15,21 @@ describe("assistant summary", () => {
     expect(entry).not.toHaveProperty("formula");
     expect(entry).not.toHaveProperty("smiles");
     expect(context.chemistry.inspectStructure).not.toHaveBeenCalled();
+  });
+  it("keeps SMILES and formula for a double bond with one dashed line, and says the style is display only", async () => {
+    const { context, molecule } = testContext();
+    const document = context.getDocument()!;
+    document.pages[0]!.objects[0] = { ...molecule, bonds: molecule.bonds.map(bond =>
+      ({ ...bond, order: "double" as const, display: { bondStyle: "dashed-second-line" as const } })) };
+    const entry = (await documentSummary(context)).objects.find(object => object.id === molecule.id)!;
+    expect(entry).toMatchObject({ smiles: "CC", formula: "C2H6" });
+    expect(entry.warnings).toEqual([dashedSecondLineWriterWarning()]);
+    // A both-lines-dashed double bond still withholds them, as before.
+    document.pages[0]!.objects[0] = { ...molecule, bonds: molecule.bonds.map(bond =>
+      ({ ...bond, order: "double" as const, display: { bondStyle: "dashed" as const } })) };
+    const bothDashed = (await documentSummary(context)).objects.find(object => object.id === molecule.id)!;
+    expect(bothDashed).not.toHaveProperty("smiles");
+    expect(bothDashed).not.toHaveProperty("formula");
   });
   it("marks scope from Send plus inserted ids, never the live selection", async () => {
     const { context, molecule, text } = testContext();

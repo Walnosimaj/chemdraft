@@ -47,3 +47,32 @@ export function isDashedSecondLineWriterWarning(warning: string, bonds: readonly
 export function warningsBesideDashedSecondLine(warnings: readonly string[], bonds: readonly BondShape[]): string[] {
   return warnings.filter(warning => !isDashedSecondLineWriterWarning(warning, bonds));
 }
+
+interface StyledBond extends BondShape {
+  id: string;
+  fromAtomId: string;
+  toAtomId: string;
+}
+
+/**
+ * A rewrite of a molecule's bonds (a plugin write) that resubmits a one-line-dashed double bond
+ * without any bondStyle keeps the style: the same bond (by id and its two atoms, or else by the
+ * same two atoms) still an uncrossed double bond. Another explicit bondStyle wins. Returns `after`
+ * itself when nothing is kept.
+ */
+export function keepDashedSecondLineStyles<T extends StyledBond>(before: readonly StyledBond[], after: readonly T[]): readonly T[] {
+  const styled = before.filter(isDashedSecondLineBond);
+  if (!styled.length) return after;
+  const joins = (bond: StyledBond, other: StyledBond) =>
+    (bond.fromAtomId === other.fromAtomId && bond.toAtomId === other.toAtomId) ||
+    (bond.fromAtomId === other.toAtomId && bond.toAtomId === other.fromAtomId);
+  const kept = new Set<T>();
+  for (const old of styled) {
+    const same = after.find(bond => bond.id === old.id && joins(bond, old)) ??
+      (after.some(bond => bond.id === old.id) ? undefined : after.find(bond => joins(bond, old)));
+    if (same && same.display?.bondStyle === undefined && bondKeepsDashedSecondLine(same)) kept.add(same);
+  }
+  if (!kept.size) return after;
+  return after.map(bond => kept.has(bond)
+    ? { ...bond, display: { ...bond.display, bondStyle: DashedSecondLineBondStyle } } : bond);
+}
