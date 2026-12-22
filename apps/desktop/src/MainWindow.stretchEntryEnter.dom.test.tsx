@@ -11,7 +11,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
-import { resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
+import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { createSmilesMolecule } from "@chemdraft/document-workflow-core";
 import { MainWindow } from "./MainWindow";
 import { attachSpin3dModelFromConformer, createPhase4Document, getSelectedMolecule, insertNativeMolfileMolecule } from "./documentWorkflow";
@@ -26,13 +26,14 @@ describe("Enter in the two-field transform entries", () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     const vendor = resolve("packages/rdkit-adapter/vendor");
     const glue = resolve(vendor, "RDKit_minimal.js");
     const wasmBinary = new Uint8Array(readFileSync(resolve(vendor, "RDKit_minimal.wasm")));
     const factory = new Function("require", "__dirname", `${readFileSync(glue, "utf8")}\n;return initRDKitModule;`)(createRequire(glue), vendor);
     setRdkitModuleLoader(() => factory({ wasmBinary }));
-  });
+    await ensureRdkit();
+  }, 60_000);
   afterAll(resetRdkitForTesting);
   beforeEach(() => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
