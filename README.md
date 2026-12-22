@@ -129,7 +129,7 @@ AppImage) and paste what it prints.
 
 - Open and save ChemDraft documents, CDXML and binary CDX.
 - Export SVG, PDF, PNG, JPEG, TIFF, GIF, BMP, CDXML, CDX, SDF and SMILES. To get a molfile, use **Edit ▸ Copy As ▸ MOL Text**.
-- Copy tables into Word, Excel or PowerPoint as real tables. There is no Office add-in in 1.2.5.
+- Copy tables into Word, Excel or PowerPoint as real tables. There is no Office add-in in 1.2.6.
 
 **About CDXML and CDX compatibility.** We claim only what our test fixtures cover. Atoms, bonds,
 coordinates, charges, isotopes, radicals, wedges, E/Z geometry, superatoms, basic R-groups, text,
