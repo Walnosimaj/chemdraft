@@ -696,6 +696,41 @@ function OfficialCatalogHarness({
 }
 
 describe("PluginManagerDialog", () => {
+  it("says why installed plugins are missing when the installed-plugin list could not be read", async () => {
+    const runtime = createRuntime();
+    mount(createElement(Harness, { runtime, onClose: vi.fn(), onPluginsChanged: vi.fn() }));
+    expect(document.querySelector('[data-testid="installed-plugin-catalog-unreadable"]')).toBeNull();
+
+    // Reported after the dialog opened: the dialog must re-read, not only read at mount.
+    await act(async () => {
+      runtime.panels.reportDiagnostic(
+        "installed-plugin-catalog-unreadable",
+        "Cannot read the installed-plugin list: Permission denied (os error 13)"
+      );
+    });
+    const notice = document.querySelector<HTMLElement>('[data-testid="installed-plugin-catalog-unreadable"]');
+    expect(notice?.getAttribute("role")).toBe("alert");
+    expect(notice?.textContent).toContain("Installed plugins could not be loaded");
+    expect(notice?.textContent).toContain("Permission denied (os error 13)");
+    expect(notice?.textContent).toContain("Nothing was changed");
+    expect(notice?.textContent).toContain("restart ChemDraft");
+  });
+
+  it("shows the unreadable-list notice when the diagnostic was reported before the dialog opened", () => {
+    const runtime = createRuntime();
+    runtime.panels.reportDiagnostic("installed-plugin-catalog-unreadable", "Cannot read the installed-plugin list: disk error");
+    mount(createElement(Harness, { runtime, onClose: vi.fn(), onPluginsChanged: vi.fn() }));
+    expect(document.querySelector('[data-testid="installed-plugin-catalog-unreadable"]')?.textContent)
+      .toContain("disk error");
+  });
+
+  it("shows no unreadable-list notice for other diagnostics", async () => {
+    const runtime = createRuntime();
+    runtime.panels.reportDiagnostic("installed-plugin-load-failed", "Installed plugin \"x\" could not be loaded: nope");
+    mount(createElement(Harness, { runtime, onClose: vi.fn(), onPluginsChanged: vi.fn() }));
+    expect(document.querySelector('[data-testid="installed-plugin-catalog-unreadable"]')).toBeNull();
+  });
+
   it("lists an unloadable install whose staged manifest could not be read by its record name and raw message", async () => {
     const message =
       `The staged files for "${installedPluginId}" are missing or incomplete (no manifest.json). Uninstall and reinstall it.`;

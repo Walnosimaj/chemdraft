@@ -96,6 +96,57 @@ export async function writeFileInPieces(
   }
 }
 
+/** The operating systems whose file-error texts {@link isFileNotFoundError} reads. */
+export type StagingFsPlatform = "macos" | "windows" | "linux";
+
+/** The platform this webview runs on, from its user agent. Linux is the fallback for anything else. */
+export function detectStagingFsPlatform(): StagingFsPlatform {
+  const agent = typeof navigator === "undefined" ? "" : `${navigator.userAgent} ${navigator.platform ?? ""}`;
+  if (/windows|win32|win64/i.test(agent)) return "windows";
+  if (/mac/i.test(agent)) return "macos";
+  return "linux";
+}
+
+/**
+ * The one rejection the pinned Tauri fs plugin (tauri-plugin-fs 2.5.1, `resolve_file_in_fs` in
+ * `commands.rs`) produces when `readTextFile` cannot *open* the file:
+ *
+ *     failed to open file at path: <resolved path> with error: <io::Error>
+ *
+ * and a Rust `io::Error` from the OS always displays as `<description> (os error <code>)`. The text is
+ * anchored at both ends: the prefix proves the failure was the open itself (not the scope check, which
+ * rejects with `forbidden path: ...` before any open, nor a read after a successful open, which says
+ * `failed to read file as text at path: ...`), and the trailing code is the error that actually
+ * happened, so a path that merely contains "(os error 2)" cannot decide it. The description is not
+ * matched word for word because Windows localizes it (the code is the same in every language).
+ */
+const TAURI_OPEN_FAILURE = /^failed to open file at path: [\s\S]* with error: [^\n]* \(os error (\d+)\)$/;
+
+/**
+ * Whether a failed read proves the file is not there, judged only from the error itself.
+ *
+ * Only the exact open failure above counts, with ENOENT (`No such file or directory (os error 2)` on
+ * macOS and Linux) or, on Windows, ERROR_FILE_NOT_FOUND (`The system cannot find the file specified.
+ * (os error 2)`) or ERROR_PATH_NOT_FOUND (`The system cannot find the path specified. (os error 3)`, a
+ * missing parent folder). Code 3 is ESRCH ("no such process") on macOS and Linux, so it counts only on
+ * Windows. Anything else (a denied permission, any `forbidden path` scope refusal, a read that failed
+ * after the file opened, an I/O error, a sharing violation, an unrecognized text) is not proof of
+ * absence and returns false. A Node-style error object whose `code` is `ENOENT` also counts, for a
+ * future binding; text that merely mentions ENOENT does not.
+ */
+export function isFileNotFoundError(
+  cause: unknown,
+  platform: StagingFsPlatform = detectStagingFsPlatform()
+): boolean {
+  const text = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+  const match = text === undefined ? null : TAURI_OPEN_FAILURE.exec(text);
+  if (match) {
+    const code = Number(match[1]);
+    return code === 2 || (code === 3 && platform === "windows");
+  }
+  return cause instanceof Error && (cause as { code?: unknown }).code === "ENOENT";
+}
+
 /** Whether this build can stage packages at all (i.e. is running inside the Tauri webview). */
 export function isTauriHost(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -103,8 +154,13 @@ export function isTauriHost(): boolean {
 
 const baseDir = BaseDirectory.AppData;
 
-/** Bind the staging port to the desktop's real app-data directory. */
-export function createTauriPluginStagingFs(): PluginStagingFs {
+/**
+ * Bind the staging port to the desktop's real app-data directory. `platform` decides which read errors
+ * mean "not there" ({@link isFileNotFoundError}); it is a parameter so one test host covers every OS.
+ */
+export function createTauriPluginStagingFs(
+  platform: StagingFsPlatform = detectStagingFsPlatform()
+): PluginStagingFs {
   return {
     async writeFile(path: string, bytes: Uint8Array): Promise<void> {
       const parent = parentOf(path);
@@ -120,12 +176,18 @@ export function createTauriPluginStagingFs(): PluginStagingFs {
       return Number((await stat(path, { baseDir })).size);
     },
     async readTextFile(path: string): Promise<string | undefined> {
-      // `exists`-then-read rather than catching: a read error we did not cause (permissions, a corrupt
-      // volume) must stay loud instead of being flattened into "not installed".
-      if (!(await exists(path, { baseDir }))) {
-        return undefined;
+      // Read first and let the read's own error decide. `exists()` cannot: the pinned plugin answers it
+      // with Rust's `Path::exists()`, which is false on *any* metadata error (a denied permission, a
+      // transient I/O fault), so "false" does not prove the file is missing. Only a not-found error
+      // from the read itself means "absent"; every other failure stays loud, never "not installed".
+      try {
+        return await readTextFile(path, { baseDir });
+      } catch (cause: unknown) {
+        if (isFileNotFoundError(cause, platform)) {
+          return undefined;
+        }
+        throw cause instanceof Error ? cause : new Error(String(cause));
       }
-      return readTextFile(path, { baseDir });
     },
     async writeTextFile(path: string, text: string): Promise<void> {
       const parent = parentOf(path);
