@@ -1,4 +1,5 @@
 import { Resvg } from "@resvg/resvg-js";
+import { rasterFontOptions } from "./rasterFonts";
 import { readSvgInfo, type ChemDraftDocument } from "@chemdraft/chem-core";
 import {
   parseSvgLength, pictureSizeLimitError, sanitizeSvgPicture, type ExportWarning, type SanitizedSvg
@@ -72,7 +73,9 @@ function pixmapSizeError(width: number, height: number): string | undefined {
 
 /** Render an SVG whose root size is the pixmap wanted, refusing before the pixmap exists if that size is out of bounds. */
 function renderBounded(svg: string): Buffer {
-  const resvg = new Resvg(svg);
+  // A stand-in for Arial where it is missing; a picture's text is not refused for want of a font.
+  const font = rasterFontOptions(svg, { refuseWithoutFont: false });
+  const resvg = new Resvg(svg, font ? { font } : undefined);
   const width = Math.ceil(resvg.width), height = Math.ceil(resvg.height);
   const error = pixmapSizeError(width, height);
   if (error) throw new Error(`the picture would render too large: ${error}`);

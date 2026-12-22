@@ -3,7 +3,7 @@ use std::io::{self, Cursor, Read, Write};
 use image::{codecs::jpeg::JpegEncoder, ColorType, DynamicImage, ImageEncoder, ImageFormat};
 use resvg::{tiny_skia, usvg};
 
-use crate::fonts::shared_fontdb;
+use crate::fonts::{shared_fontdb, shared_fontdb_has_text_font};
 
 mod pictures;
 
@@ -136,6 +136,7 @@ fn rasterize_svg_impl(mut request: RasterExportRequest) -> Result<RasterExportRe
         },
     )
     .map_err(|error| format!("Could not parse SVG for raster export: {error}"))?;
+    require_text_font(&document, shared_fontdb_has_text_font(), request.format)?;
     let stand_ins = supplied_pictures.find_stand_ins(&document);
     let over_count_pictures = document
         .descendants()
@@ -217,6 +218,31 @@ fn rasterize_svg_impl(mut request: RasterExportRequest) -> Result<RasterExportRe
         height,
         warnings,
     })
+}
+
+/// Refuse to export text that no installed font can draw rather than drop it silently. This only
+/// happens on a computer with practically no fonts (`fonts::repair_generic_families`).
+fn require_text_font(
+    document: &usvg::roxmltree::Document<'_>,
+    text_font_installed: bool,
+    format: RasterExportFormat,
+) -> Result<(), String> {
+    let has_text = || {
+        document.descendants().any(|node| {
+            node.is_element()
+                && node.tag_name().name() == "text"
+                && node
+                    .descendants()
+                    .any(|child| child.text().is_some_and(|text| !text.trim().is_empty()))
+        })
+    };
+    if text_font_installed || !has_text() {
+        return Ok(());
+    }
+    Err(format!(
+        "Could not export {}: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.",
+        format.label()
+    ))
 }
 
 // Inspect source XML: usvg may discard an image before the renderer sees it.
@@ -1152,6 +1178,60 @@ mod tests {
         assert_eq!(tiff.width, 64);
         assert_eq!(tiff.height, 32);
         assert!(tiff.bytes.starts_with(b"II") || tiff.bytes.starts_with(b"MM"));
+    }
+
+    fn parsed(svg: &str) -> usvg::roxmltree::Document<'_> {
+        usvg::roxmltree::Document::parse(svg).unwrap()
+    }
+
+    #[test]
+    fn text_without_any_usable_font_fails_with_a_specific_message() {
+        let mut db = crate::fonts::test_fontdb(&[("Wingdings", 400)]);
+        let repair = crate::fonts::repair_generic_families(&mut db);
+        let pyridine = parsed(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><g><text x="0" y="10"><tspan>N</tspan></text></g></svg>"#,
+        );
+        assert_eq!(
+            require_text_font(&pyridine, repair.text_font_installed, RasterExportFormat::Png),
+            Err("Could not export PNG: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.".to_string())
+        );
+        assert_eq!(
+            require_text_font(&pyridine, false, RasterExportFormat::Jpeg),
+            Err("Could not export JPEG: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.".to_string())
+        );
+
+        let mut db = crate::fonts::test_fontdb(&[("Wingdings", 400), ("DejaVu Sans", 400)]);
+        let repair = crate::fonts::repair_generic_families(&mut db);
+        assert_eq!(
+            require_text_font(
+                &pyridine,
+                repair.text_font_installed,
+                RasterExportFormat::Png
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn raster_exports_use_the_repaired_shared_database() {
+        assert!(std::sync::Arc::ptr_eq(
+            &export_svg_options().fontdb,
+            &shared_fontdb()
+        ));
+    }
+
+    #[test]
+    fn drawings_without_text_export_without_any_font() {
+        for svg in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L10 10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="10"> <tspan>
+            </tspan></text><text/></svg>"#,
+        ] {
+            assert_eq!(
+                require_text_font(&parsed(svg), false, RasterExportFormat::Png),
+                Ok(())
+            );
+        }
     }
 
     #[test]

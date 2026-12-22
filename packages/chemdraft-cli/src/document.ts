@@ -1,4 +1,5 @@
 import { Resvg } from "@resvg/resvg-js";
+import { rasterFontOptions } from "./rasterFonts";
 
 import {
   applyPatches,
@@ -1062,11 +1063,15 @@ export function svgToPng(svg: string, width: number, style: FigureStyle = "fit",
   if (style === "document") {
     if (!Number.isFinite(dpi) || dpi < DocumentStyleScale.minDpi || dpi > DocumentStyleScale.maxDpi) throw new Error("DPI must be between 72 and 1200.");
     // resvg resolves pt at its configured DPI; no fitTo transform is applied.
-    return new Resvg(svg, { dpi }).render().asPng();
+    const font = rasterFontOptions(svg);
+    return new Resvg(svg, { dpi, ...(font ? { font } : {}) }).render().asPng();
   }
   const pngWidth = validateRasterWidth(width, "PNG width");
+  // A stand-in for Arial where it is missing (rasterFonts.ts); undefined keeps the defaults.
+  const font = rasterFontOptions(svg);
   return new Resvg(svg, {
-    fitTo: { mode: "width", value: Math.round(pngWidth) }
+    fitTo: { mode: "width", value: Math.round(pngWidth) },
+    ...(font ? { font } : {})
   }).render().asPng();
 }
 
@@ -1273,13 +1278,16 @@ export async function renderSmilesToAssets(
     background: background === "white" ? "#ffffff" : "transparent"
   });
   const cropped = cropDocumentSvgToContent(exported.contents, document, padding, background, false, options.style);
-  const png = svgToPng(cropped.svg, width, options.style, options.dpi);
+  // Drawn when first read, so SVG-only output never depends on a font for the PNG (rasterFonts.ts).
+  let png: Uint8Array | undefined;
 
   return {
     name,
     smiles: built.smiles,
     svg: cropped.svg,
-    png,
+    get png() {
+      return png ??= svgToPng(cropped.svg, width, options.style, options.dpi);
+    },
     engine: built.engine,
     layout: built.layout,
     stereoCenters: built.stereoCenters,

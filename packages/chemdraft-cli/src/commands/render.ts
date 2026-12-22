@@ -212,9 +212,11 @@ async function renderJob(
       padding: args.padding
     });
     const files = outputPaths(base, args.format);
-    for (const file of files) {
+    // The PNG is drawn here, only when asked for, and before any file is written.
+    const contents = files.map(file => file.endsWith(".svg") ? rendered.svg : rendered.png);
+    for (const [index, file] of files.entries()) {
       await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, file.endsWith(".svg") ? rendered.svg : rendered.png);
+      await writeFile(file, contents[index]!);
     }
     writeJsonLine(io, {
       name: job.name,
