@@ -11,9 +11,10 @@ import {
 
 import type {
   PluginLinkedFigurePeak,
-  PluginLinkedFigureSpectrum,
-  PluginLinkedFigureStructure
+  PluginLinkedFigureSpectrum
 } from "@chemdraft/plugin-api";
+
+import type { HostLinkedFigureStructure } from "./types";
 
 import {
   copySpectrumToClipboard,
@@ -48,7 +49,8 @@ export async function restoreLinkedFigureWindowFrame(): Promise<void> {
  */
 export interface LinkedFigureViewProps {
   spectrum: PluginLinkedFigureSpectrum;
-  structure?: PluginLinkedFigureStructure;
+  /** Plugin geometry; a bond the host flagged `dative` draws dashed. */
+  structure?: HostLinkedFigureStructure;
   /** Initial rendering field (MHz). */
   defaultSpectrometerMHz?: number;
   /** Initial comparison display mode. */
@@ -877,9 +879,10 @@ export function LinkedFigureView({
                 fill="none" stroke="#8a8f98" strokeWidth={0.6} pointerEvents="none" />
             ))}
             {layout.bonds.map((bond, index) => (
-              <g className="lf-bond" key={`b${index}`}>
+              <g className={bond.dash ? "lf-bond is-dative" : "lf-bond"} key={`b${index}`}>
                 {bond.lines.map((line, lineIndex) => (
-                  <line key={lineIndex} x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />
+                  <line key={lineIndex} x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} strokeDasharray={bond.dash}
+                    strokeDashoffset={bond.dashOffset} />
                 ))}
               </g>
             ))}
@@ -899,7 +902,7 @@ export function LinkedFigureView({
                   {active ? <circle className="lf-atom-halo" cx={atom.sx} cy={atom.sy} r={12 * layout.fitScale} /> : null}
                   {isHetero ? (
                     <>
-                      <circle className="lf-atom-bg" cx={atom.sx} cy={atom.sy} r={8 * layout.fitScale} />
+                      <circle className="lf-atom-bg" cx={atom.sx} cy={atom.sy} r={ATOM_BACKGROUND_RADIUS * layout.fitScale} />
                       <text className="lf-atom-label" x={atom.sx} y={atom.sy} style={{ fontSize: layout.atomFontSize }} textAnchor="middle" dominantBaseline="central">
                         {atom.element}
                       </text>
@@ -973,11 +976,18 @@ interface LaidOutAtom {
 }
 interface LaidOutBond {
   lines: { x1: number; y1: number; x2: number; y2: number }[];
+  /** SVG dash pattern of a dative bond, drawn as one dashed line; undefined for any other bond. */
+  dash?: string;
+  /** Moves the dash pattern to start where the first atom's label background ends. */
+  dashOffset?: number;
 }
+
+/** Radius at full scale of the opaque disc behind a heteroatom label; it covers the bond's end. */
+const ATOM_BACKGROUND_RADIUS = 8;
 
 /** Fit declarative structure geometry with the shared annotation layout. */
 function layoutStructure(
-  structure: PluginLinkedFigureStructure,
+  structure: HostLinkedFigureStructure,
   shifts: ReadonlyMap<number, AtomShiftLabelPart[]>,
   routeLeaders: boolean
 ) {
@@ -998,7 +1008,10 @@ function layoutStructure(
     const a = byIndex.get(bond.from);
     const b = byIndex.get(bond.to);
     if (!a || !b) return [];
-    return [{ lines: annotationBondLines({ x: a.sx, y: a.sy }, { x: b.sx, y: b.sy }, bond.order, placement.fitScale) }];
+    const lines = annotationBondLines({ x: a.sx, y: a.sy }, { x: b.sx, y: b.sy }, bond.dative ? 1 : bond.order, placement.fitScale);
+    if (!bond.dative) return [{ lines }];
+    const covered = (atom: LaidOutAtom) => atom.element === "C" ? 0 : ATOM_BACKGROUND_RADIUS * placement.fitScale;
+    return [{ lines, ...dativeDash(lines[0], placement.fitScale, covered(a), covered(b)) }];
   });
   const labelByIndex = new Map(placement.labels.map((label) => [label.index, label]));
   const routedLeaders = routeLeaders ? routeAtomAnnotationLeaders({
@@ -1024,6 +1037,29 @@ function layoutStructure(
   const left = Math.min(...extents.map(p => p.x)), top = Math.min(...extents.map(p => p.y));
   const right = Math.max(...extents.map(p => p.x)), bottom = Math.max(...extents.map(p => p.y));
   return { ...placement, atoms, bonds, byIndex, labelByIndex, leaders, viewBox: `${left} ${top} ${right - left} ${bottom - top}` };
+}
+
+/**
+ * A dative bond's dash pattern: scaled with the figure like the bond gaps (3 units at full scale),
+ * and fitted to the part of the line left visible between the label backgrounds at its ends
+ * (`start` and `end` long), starting at the first one's edge. At most a sixth of that part, and
+ * never so long that two dashes do not fit, so even a short bond shows at least two.
+ */
+function dativeDash(line: { x1: number; y1: number; x2: number; y2: number } | undefined, fitScale: number,
+  start: number, end: number): { dash: string; dashOffset?: number } {
+  const length = line ? Math.hypot(line.x2 - line.x1, line.y2 - line.y1) : 0;
+  const round = (value: number) => Math.round(value * 100) / 100;
+  const visible = length - start - end;
+  if (!(visible >= 0.1)) {
+    // Nothing useful is visible: the whole line's pattern, as drawn without backgrounds.
+    const dash = Math.max(0.3, Math.min(3 * fitScale, length / 6));
+    return { dash: `${round(dash)} ${round(dash * 0.8)}` };
+  }
+  // Two dashes and the gap between them take 2.8 dashes.
+  const dash = round(Math.max(Math.min(0.3, visible / 2.8), Math.min(3 * fitScale, visible / 6)));
+  const gap = round(dash * 0.8);
+  const period = dash + gap;
+  return { dash: `${dash} ${gap}`, ...(start > 0 && { dashOffset: round((period - start % period) % period) }) };
 }
 
 /** Keep labels near their ppm and stagger vertically, reserving the honesty note and axis. */

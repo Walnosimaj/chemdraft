@@ -1,4 +1,23 @@
-import type { PluginCanvasOverlayContribution, PluginPanelReport } from "@chemdraft/plugin-api";
+import type {
+  PluginCanvasOverlayContribution,
+  PluginLinkedFigureBond,
+  PluginLinkedFigureStructure,
+  PluginPanelReport
+} from "@chemdraft/plugin-api";
+
+/**
+ * A `linkedFigure` bond as the host draws it. `dative` is host-only: the app sets it when it puts a
+ * report's structure back on the drawn positions (reportStructureGeometry.ts) and the bond was drawn
+ * as a dative (coordination) bond, which a V2000 molfile hands to a plugin as plain single.
+ */
+export interface HostLinkedFigureBond extends PluginLinkedFigureBond {
+  dative?: boolean;
+}
+
+/** A `linkedFigure` structure whose bonds may carry the host-only dative flag. */
+export interface HostLinkedFigureStructure extends PluginLinkedFigureStructure {
+  bonds: HostLinkedFigureBond[];
+}
 
 /**
  * Desktop-owned view state for a contributed panel. Plugins never provide UI components; they push a
