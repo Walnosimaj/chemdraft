@@ -565,7 +565,7 @@ describe("PluginPanelWindow (unified renderer, ADR-0030)", () => {
   it("shows Windows panels only while hidden and sets focusability after the show", () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../src-tauri/src/lib.rs"), "utf8");
     const reveal = source.split("fn reveal_plugin_panel<")[2]!.split("fn recover_hidden_plugin_panel_frame<")[0]!;
-    expect(reveal).toMatch(/if !window\.is_visible\(\)[^\n]*\{\s*window\.show\(\)[^\n]*\n\s*window\s*\.set_focusable\(false\)/);
+    expect(reveal).toMatch(/if !window\.is_visible\(\)[^\n]*\{\s*(?:\/\/[^\n]*\n\s*)*#\[cfg\(target_os = "linux"\)\]\s*if let Ok\(native\) = window\.gtk_window\(\) \{\s*panel_window::linux::map_without_activation\(&native\);\s*\}\s*window\.show\(\)[^\n]*\n\s*window\s*\.set_focusable\(false\)/);
   });
 
   it("reattaches visible macOS reports when their document returns", () => {

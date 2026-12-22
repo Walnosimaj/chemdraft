@@ -803,6 +803,149 @@ describe("clipboard-adapter", () => {
     });
   });
 
+  describe("MOL text from rich-text clipboards", () => {
+    const radicalMol = [
+      "Rich text radical",
+      "  ChemDraft",
+      "",
+      "  2  1  0  0  0  0            999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "    1.5000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "M  RAD  1   2   2",
+      "M  END"
+    ].join("\n");
+    const chargedIsotopeMol = [
+      "Rich text charge and isotope",
+      "  ChemDraft",
+      "",
+      "  2  1  0  0  1  0            999 V2000",
+      "    0.0000    0.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0",
+      "    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "M  CHG  1   1   1",
+      "M  ISO  1   2  13",
+      "M  END"
+    ].join("\n");
+    const wedgedMol = [
+      "Rich text stereo",
+      "  ChemDraft",
+      "",
+      "  4  3  0  0  1  0            999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "    1.0000    0.0000    0.0000 F   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   -0.5000    0.8660    0.0000 Cl  0  0  0  0  0  0  0  0  0  0  0  0",
+      "   -0.5000   -0.8660    0.0000 Br  0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  1  0  0  0",
+      "  1  3  1  6  0  0  0",
+      "  1  4  1  0  0  0  0",
+      "M  END"
+    ].join("\n");
+
+    function richTextPayload(mol: string, markupType: string, lineBreak = "\n"): ClipboardReadPayload {
+      const markup = /html/i.test(markupType)
+        ? `<html><body><pre>${mol}</pre></body></html>`
+        : `{\\rtf1\\ansi\n${mol.replace(/\n/g, "\\\n")}\\\n}`;
+      return {
+        types: [markupType, "public.utf8-plain-text"],
+        textItems: [{ type: markupType, text: markup }, { type: "public.utf8-plain-text", text: mol.replace(/\n/g, lineBreak) }]
+      };
+    }
+
+    function expectRichTextGraph(mol: string, lineBreak?: string): void {
+      const expected = parseMolfileGraph(mol);
+      for (const markupType of ["public.rtf", "public.html"]) {
+        const detected = inspectClipboardPayload(richTextPayload(mol, markupType, lineBreak));
+        expect(detected, markupType).toMatchObject({ kind: "molfile", sourceType: "public.utf8-plain-text" });
+        if (detected.kind === "molfile") expect(parseMolfileGraph(detected.text), markupType).toEqual(expected);
+      }
+    }
+
+    it.each([
+      ["radical", radicalMol],
+      ["charge and isotope", chargedIsotopeMol],
+      ["wedge and hash stereo", wedgedMol]
+    ])("keeps every atom and chemical property of the %s MOL through RTF and HTML flavours", (_name, mol) => {
+      expectRichTextGraph(mol);
+    });
+
+    it("accepts the same rich-text MOL with CRLF line endings", () => {
+      expectRichTextGraph(radicalMol, "\r\n");
+    });
+
+    it.each([
+      "text/richtext", "TEXT/RICHTEXT;charset=UTF-8", "text/rtf", "application/rtf", "application/x-rtf",
+      "public.rtf", "com.apple.flat-rtfd", "com.apple.rtfd", "text/html", "public.html",
+      "text/markdown", "TEXT/X-MARKDOWN;charset=UTF-8"
+    ])("prefers plain MOL text with %s listed first", markupType => {
+      const detected = inspectClipboardPayload(richTextPayload(radicalMol, markupType));
+      expect(detected).toMatchObject({ kind: "molfile", sourceType: "public.utf8-plain-text", text: radicalMol });
+    });
+
+    it.each(["bold", "blank lines"])("prefers Writer's plain V3000 MOL over Markdown with %s", style => {
+      const mol = [
+        "Writer V3000",
+        "  ChemDraft",
+        "",
+        "  0  0  0  0  0  0            999 V3000",
+        "M  V30 BEGIN CTAB",
+        "M  V30 COUNTS 2 1 0 0 0",
+        "M  V30 BEGIN ATOM",
+        "M  V30 1 C -0.7500 0.0000 0.0000 0",
+        "M  V30 2 C 0.7500 0.0000 0.0000 0 CHG=-1 MASS=13 RAD=2",
+        "M  V30 END ATOM",
+        "M  V30 BEGIN BOND",
+        "M  V30 1 1 1 2 CFG=1",
+        "M  V30 END BOND",
+        "M  V30 END CTAB",
+        "M  END"
+      ].join("\n");
+      const markdown = style === "bold"
+        ? mol.split("\n").map(line => `**${line}**`).join("\n")
+        : mol.replace(/\n/g, "\n\n");
+      const types = ["text/markdown", "text/html", "text/rtf", "text/plain"];
+      const detected = inspectClipboardPayload({
+        types,
+        textItems: [
+          { type: "text/markdown", text: markdown },
+          { type: "text/html", text: `<pre>${mol}</pre>` },
+          { type: "text/rtf", text: `{\\rtf1\\ansi\n${mol.replace(/\n/g, "\\\n")}\\\n}` },
+          { type: "text/plain", text: mol }
+        ]
+      });
+
+      expect(detected).toMatchObject({ kind: "molfile", sourceType: "text/plain", text: mol });
+    });
+
+    it("retains a MOL that exists only in markup", () => {
+      expect(inspectClipboardPayload({ types: ["public.rtf"], textItems: [{ type: "public.rtf", text: radicalMol }] }))
+        .toMatchObject({ kind: "molfile", sourceType: "public.rtf", text: radicalMol });
+    });
+
+    it("retains a MOL that exists only in Markdown", () => {
+      expect(inspectClipboardPayload({ types: ["text/markdown"], textItems: [{ type: "text/markdown", text: radicalMol }] }))
+        .toMatchObject({ kind: "molfile", sourceType: "text/markdown", text: radicalMol });
+    });
+
+    it("preserves U+2028 inside a V3000 row instead of folding it into another record", () => {
+      const text = etheneV3000.replace(" CHG=-1", " CHG=-1\u2028MASS=13");
+      const detected = inspectClipboardPayload({ types: ["text/plain"], textItems: [{ type: "text/plain", text }] });
+      expect(detected).toMatchObject({ kind: "molfile", sourceType: "text/plain", text });
+    });
+
+    it("keeps explicit chemistry flavours ahead of markup MOL text", () => {
+      const detected = inspectClipboardPayload({
+        types: ["public.html", "text/plain", "chemical/x-mdl-molfile"],
+        textItems: [
+          { type: "public.html", text: radicalMol },
+          { type: "text/plain", text: "ordinary prose" },
+          { type: "chemical/x-mdl-molfile", text: chargedIsotopeMol }
+        ]
+      });
+      expect(detected).toMatchObject({ kind: "molfile", sourceType: "chemical/x-mdl-molfile", text: chargedIsotopeMol });
+    });
+  });
+
   it("decodes ChemDraw Mac length-prefixed MOL clipboard text", () => {
     expect(detectMolfileFormat(chemdrawMacClipboardMolfile)).toBe("molfile-v2000");
 

@@ -414,9 +414,10 @@ unsafe extern "C" {
     ) -> std::os::raw::c_int;
 }
 
-/// The X11 user time of the input that opened each popover, by window label. Recorded when the
-/// open is requested (`record_opening_user_time`) and taken by the reveal that maps the popover
-/// (`stamp_user_time`), so a later press during a cold open can never stand in for the opening one.
+/// The X11 user time of the input that opened each popover or dialog, by window label. Recorded
+/// when the open is requested (`record_opening_user_time`) and taken by the reveal that maps the
+/// popover (`stamp_user_time`) or shows the dialog (`take_opening_user_time`), so a later press
+/// during a cold open can never stand in for the opening one.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct OpeningUserTimes(std::collections::HashMap<String, u32>);
@@ -453,22 +454,45 @@ fn opening_user_times() -> std::sync::MutexGuard<'static, OpeningUserTimes> {
 /// Record the user time of the press or key that is opening the popover `label`, at the moment
 /// the open is requested. The palette or document webview sends the request from that input's own
 /// handler, so the display's latest user time is that input: GDK updated it while delivering the
-/// event, before the webview saw it. X11 only (XWayland included).
+/// event, before the webview saw it. X11 only (XWayland included). Preferences records its
+/// opening the same way (`toggle_preferences_window`).
 #[cfg(target_os = "linux")]
 pub(super) fn record_opening_user_time<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
 ) -> Result<(), String> {
-    let time = super::run_on_main_thread_blocking(app, || {
+    let time = opening_user_time_now(app)?;
+    record_user_time(label, time);
+    Ok(())
+}
+
+/// The display's latest user time, read when an opening is requested; `None` on native Wayland
+/// or before any input. A dialog reads it before its window label exists (`open_dialog`) and
+/// records it under that label with `record_user_time` once it does.
+#[cfg(target_os = "linux")]
+pub(super) fn opening_user_time_now<R: Runtime>(app: &AppHandle<R>) -> Result<Option<u32>, String> {
+    super::run_on_main_thread_blocking(app, || {
         use gtk::{gdk::prelude::DisplayExtManual, glib::translate::ToGlibPtr};
 
         let display = gtk::gdk::Display::default().filter(|display| display.backend().is_x11())?;
         // SAFETY: on the GTK main thread, with a live display that is an X11 object (checked
         // above). The stash keeps it alive for the call.
         Some(unsafe { gdk_x11_display_get_user_time(display.to_glib_none().0) })
-    })?;
+    })
+}
+
+/// Record `time`, read by `opening_user_time_now` when the opening was requested, for `label`.
+#[cfg(target_os = "linux")]
+pub(super) fn record_user_time(label: &str, time: Option<u32>) {
     opening_user_times().record(label, time);
-    Ok(())
+}
+
+/// Take the user time recorded for the opening of `label`, once: a dialog's reveal uses it to
+/// ask for the keyboard (`dialog_focus_linux.rs`), never the display's latest input at reveal
+/// time, which may be a later press in another ChemDraft window.
+#[cfg(target_os = "linux")]
+pub(super) fn take_opening_user_time(label: &str) -> Option<u32> {
+    opening_user_times().take(label)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -1,11 +1,18 @@
 """Check the packaged app's native menu and clipboard on the smoke job's private X server.
 
 Usage:
-  x11-interaction.py --linux-notice <pid> <log directory>      close the first-launch notice
+  x11-interaction.py --linux-notice <pid> <document window> <log directory>
+                                                               close the first-launch notice,
+                                                               then the automatic tour
   x11-interaction.py <pid> <document window> <log directory>   menu and clipboard checks
 
 action.yml runs the --linux-notice form first, right after the document window appears and
-before its readiness screenshot, then this script's menu and clipboard checks.
+before its readiness screenshot, then this script's menu and clipboard checks. The clipboard
+checks type Ctrl+V, Ctrl+A and Ctrl+C, which go to the window with X focus, so the automatic
+"Take the Tour" dialog, which opens by itself after the notice and takes the keyboard, is
+answered in the --linux-notice step too, before them. Focusing the document before that step is
+best effort: the tour can open during the focus request, and an already focused tour is answered
+without first taking its focus away.
 """
 
 import json
@@ -120,6 +127,41 @@ def dismiss_linux_notice(pid, logs):
     linux_notice.dismiss_linux_notice(pid, logs, lambda owner: owner == pid, alive)
 
 
+def focus_document(window):
+    subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=5)
+
+
+def dismiss_guided_tour(pid, window):
+    """Best-effort focus the document, then answer the tour before any clipboard command.
+
+    The native host admits the tour only while the document is focused and idle. Every smoke
+    launch has a fresh profile, so the tour opens by itself after the notice and takes the
+    keyboard, possibly during the focus request. If it never appears within the wait, that is
+    printed and the checks go on; if it appears and does not close, this fails."""
+    def alive():
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            state = "gone"
+        if state in ("gone", "Z", "X"):
+            raise SmokeFailure(f"ChemDraft (pid {pid}) exited while the tour was awaited")
+
+    owns = lambda owner: owner == pid
+    if linux_notice.x_titled_windows(linux_notice.TOUR_TITLE, owns):
+        print(f"The automatic {linux_notice.TOUR_TITLE!r} dialog is already up; leaving its focus "
+              "in place and answering it", flush=True)
+    else:
+        try:
+            focus_document(window)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if not linux_notice.x_titled_windows(linux_notice.TOUR_TITLE, owns):
+                raise
+            print(f"Best-effort document focus before the automatic tour did not complete ({error}); "
+                  f"the {linux_notice.TOUR_TITLE!r} dialog is up, so answering it without retrying "
+                  "focus", flush=True)
+    linux_notice.dismiss_guided_tour(pid, owns, alive)
+
+
 TEXT = "UTF8_STRING"
 SELECTION = "application/x-chemdraft-selection+json"
 
@@ -186,7 +228,7 @@ def copy_selection(atoms):
 
 
 def check_clipboard(window, logs):
-    subprocess.run(["xdotool", "windowactivate", "--sync", window], check=True, timeout=5)
+    focus_document(window)
     # Copy As SMILES writes different bytes from the original host text, proving the app copied.
     paste_from_host(TEXT, b"C-C-C")
     expect_smiles(b"CCC", "Host plain text → ChemDraft Paste → Copy As SMILES → host")
@@ -207,12 +249,14 @@ def check_clipboard(window, logs):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--linux-notice"]:
         try:
-            if len(sys.argv) != 4:
-                raise SmokeFailure("usage: x11-interaction.py --linux-notice <pid> <log directory>")
-            dismiss_linux_notice(int(sys.argv[2]), Path(sys.argv[3]))
+            if len(sys.argv) != 5:
+                raise SmokeFailure(
+                    "usage: x11-interaction.py --linux-notice <pid> <document window> <log directory>")
+            dismiss_linux_notice(int(sys.argv[2]), Path(sys.argv[4]))
+            dismiss_guided_tour(int(sys.argv[2]), sys.argv[3])
         except (ImportError, ValueError, OSError, subprocess.SubprocessError, SmokeFailure,
                 linux_notice.NoticeFailure) as error:
-            sys.exit(f"::error::Linux first-launch notice check failed: {error}")
+            sys.exit(f"::error::Linux first-launch notice or tour check failed: {error}")
         sys.exit(0)
     try:
         check_toolbars_menu(int(sys.argv[1]), sys.argv[2])

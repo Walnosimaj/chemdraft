@@ -144,7 +144,7 @@ describe("drawing edits keep the requested chemistry and diagnose it", () => {
     expect(reconcileNativeChargeMarks(marked)).toBe(marked);
   });
 
-  it("keeps group multiple-bond and dashed dative format guards", () => {
+  it("keeps the group multiple-bond guard and converts a dashed bond to an ordinary double", () => {
     let document = star(1);
     document = applyNativeAtomElementTarget(document, atomTarget(document, "tip0"), "OMe");
     expect(applyNativeMoleculeBondOrderValueTarget(document, bondTarget(document, "bond0"), "double")).toBe(document);
@@ -152,6 +152,8 @@ describe("drawing edits keep the requested chemistry and diagnose it", () => {
     const dashed = applyPatches(plain, [{ op: "updateObject", objectId: molecule(plain).id,
       changes: { bonds: [{ ...molecule(plain).bonds[0], display: { bondStyle: "dashed" } }] }
     }]);
-    expect(applyNativeMoleculeBondOrderValueTarget(dashed, bondTarget(dashed, "bond0"), "double")).toBe(dashed);
+    const changed = molecule(applyNativeMoleculeBondOrderValueTarget(dashed, bondTarget(dashed, "bond0"), "double"));
+    expect(changed.bonds[0]).toMatchObject({ order: "double" });
+    expect(changed.bonds[0]!.display?.bondStyle).toBeUndefined();
   });
 });

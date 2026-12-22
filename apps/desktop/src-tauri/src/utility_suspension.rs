@@ -26,6 +26,10 @@ pub(crate) struct UtilitySuspension {
     /// hidden window's frame (which an X11 window manager no longer manages).
     hidden_positions: HashMap<String, (i32, i32)>,
     deferred_panels: HashMap<String, super::OpenPluginPanelRequest>,
+    /// Windows whose reveal was asked for while the suspension held (`defer_show`), as opposed to
+    /// windows it only hid. Linux shows a requested dialog as a direct reveal does, so it takes the
+    /// keyboard, and a window it only hid without taking the keyboard (`restore_utility_window`).
+    requested: HashSet<String>,
 }
 
 impl UtilitySuspension {
@@ -109,6 +113,12 @@ impl UtilitySuspension {
         self.restore.contains(label)
     }
 
+    /// Whether `label`'s reveal was asked for during the suspension, until it is restored or closed.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn requested(&self, label: &str) -> bool {
+        self.requested.contains(label)
+    }
+
     /// Drain on the creation worker after the main-thread restore transaction. Building on the
     /// main thread deadlocks WebView2; building during a prompt orders macOS children onscreen.
     pub(crate) fn take_deferred_panels(
@@ -123,6 +133,7 @@ impl UtilitySuspension {
     /// Enroll a requested reveal in restoration, without constructing or parenting a window.
     pub(crate) fn defer_show(&mut self, label: String) {
         self.visibility.insert(label.clone(), true);
+        self.requested.insert(label.clone());
         if self.restore.insert(label.clone()) && !self.restore_order.contains(&label) {
             self.restore_order.push(label);
         }
@@ -136,6 +147,7 @@ impl UtilitySuspension {
         self.visibility.remove(label);
         self.hidden_positions.remove(label);
         self.deferred_panels.remove(label);
+        self.requested.remove(label);
     }
 
     /// Keep restoration active after the last prompt ends, including while the owner is minimized.
@@ -151,6 +163,7 @@ impl UtilitySuspension {
             self.recovery_positions.clear();
             self.hidden_positions.clear();
             self.deferred_panels.clear();
+            self.requested.clear();
             return None;
         }
         if self.depth == 0 {
@@ -201,6 +214,7 @@ impl UtilitySuspension {
     pub(crate) fn restored(&mut self, label: &str) {
         self.restore.remove(label);
         self.hidden_positions.remove(label);
+        self.requested.remove(label);
     }
 
     /// Record where `label` was just before this suspension hid it.
@@ -245,6 +259,7 @@ impl UtilitySuspension {
             self.document_children.clear();
             self.restore_order.clear();
             self.hidden_positions.clear();
+            self.requested.clear();
         }
     }
 }
@@ -868,6 +883,40 @@ mod tests {
             "a later user drag back is saved"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reveal_asked_for_during_a_prompt_is_requested_and_one_the_prompt_hid_is_not() {
+        let dialog = "dialog-main-export-1";
+        let hidden_dialog = "dialog-main-reaction-2";
+        let mut state = UtilitySuspension::default();
+        state.begin([(hidden_dialog.into(), true, false, false)], None);
+        // Export reported ready while the file chooser was open: its first reveal was deferred.
+        state.defer_show(dialog.into());
+        let pending = state.release(false).unwrap();
+        assert!(pending.contains(&dialog.to_string()));
+        assert!(pending.contains(&hidden_dialog.to_string()));
+        assert!(state.requested(dialog));
+        // Shown before the chooser and only hidden by it: a passive restore.
+        assert!(!state.requested(hidden_dialog));
+        // A failed show keeps the request for the retry; a successful one ends it.
+        state.start_restore();
+        state.finish_restore();
+        assert!(state.requested(dialog));
+        state.restored(dialog);
+        assert!(!state.requested(dialog));
+        // A request is never carried into a later suspension.
+        state.restored(hidden_dialog);
+        state.finish_restore();
+        state.begin([(dialog.into(), true, false, false)], None);
+        assert!(!state.requested(dialog));
+        // A dialog closed before the restore, or a quit, forgets its request.
+        state.defer_show(hidden_dialog.into());
+        state.closed(hidden_dialog);
+        assert!(!state.requested(hidden_dialog));
+        state.defer_show(hidden_dialog.into());
+        state.release(true);
+        assert!(!state.requested(hidden_dialog));
     }
 
     #[test]

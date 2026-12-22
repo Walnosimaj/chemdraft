@@ -1141,6 +1141,15 @@ textarea:focus-visible,
   max-height: 64px;
 }
 
+/* The 64px cap fits the two-row Style Controls only. Text Style is three 24px rows with two 4px gaps
+   (80px, 87px with the bar's padding) and shares this bar when added through Customize: a fixed
+   toolbar is as tall as its tallest content, so the cap must not clip the third row. The 104px cap of
+   a plain horizontal toolbar still applies, so the window is sized to content, never scrolled. */
+.tool-palette.horizontal.main-style-palette.text-style-palette,
+.tool-palette.floating.horizontal.main-style-palette.text-style-palette {
+  max-height: 104px;
+}
+
 .tool-palette.horizontal.art-style-palette,
 .tool-palette.floating.horizontal.art-style-palette {
   display: grid;

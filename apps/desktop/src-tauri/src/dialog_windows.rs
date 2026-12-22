@@ -8,6 +8,10 @@ use std::{
 };
 use tauri::{ipc::Channel, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+#[cfg(target_os = "linux")]
+#[path = "dialog_focus_linux.rs"]
+pub(crate) mod focus_linux;
+
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
 // Tauri 2.11.2 queues JSON >= 8192 bytes app-wide, outside receiver authentication.
@@ -2071,6 +2075,15 @@ async fn open_dialog(
     {
         return Err("Unknown dialog owner".into());
     }
+    // Linux X11: the user time of the input asking for this dialog, read now, before waiting for
+    // window creation can let a later press through; its reveal asks for the keyboard with it
+    // (dialog_focus_linux.rs). The app handoff question answers no input of the user's: none.
+    #[cfg(target_os = "linux")]
+    let opening_time = if native_handoff.is_none() {
+        super::utility_window::opening_user_time_now(&app)?
+    } else {
+        None
+    };
     let _creation = super::lock_window_creation()?;
     let new_automatic_tour = message.dialog_kind == "guidedTour"
         && message.data["automatic"] == true
@@ -2103,6 +2116,8 @@ async fn open_dialog(
         message.clone(),
         super::quit_in_progress(),
     )?;
+    #[cfg(target_os = "linux")]
+    super::utility_window::record_user_time(&registration.window_label, opening_time);
     let ready = {
         let mut registry = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
         let session = registry
@@ -2811,6 +2826,10 @@ fn show_on_main<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), Stri
             .ok_or("Unknown dialog window")?;
         place_content_window(window, &kind, content_fit, PlacementMode::Reveal)?;
     }
+    // X11/XWayland: accept focus before the map, so the dialog takes the keyboard when the
+    // window manager activates it (dialog_focus_linux.rs). macOS and Windows: not compiled.
+    #[cfg(target_os = "linux")]
+    focus_linux::prepare_show(window, &owner);
     window.show().map_err(|e| e.to_string())?;
     if preferences {
         recover_preferences_frame(window)?;
@@ -2825,6 +2844,68 @@ fn show_on_main<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), Stri
         defer_preferences_raise_on_main(window);
     }
     Ok(())
+}
+
+/// What `dialog_focus_linux::prepare_show` does for a dialog about to be shown on Linux.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum X11DialogShow {
+    /// Native Wayland, where dialogs already take the keyboard: nothing changes.
+    Unchanged,
+    /// Hidden on X11: accept focus before the map, and ask for the keyboard once mapped.
+    AcceptBeforeMap,
+    /// Already shown on X11 (raised from the menu while open): ask for the keyboard now.
+    FocusNow,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn x11_dialog_show(x11: bool, visible: bool) -> X11DialogShow {
+    match (x11, visible) {
+        (false, _) => X11DialogShow::Unchanged,
+        (true, false) => X11DialogShow::AcceptBeforeMap,
+        (true, true) => X11DialogShow::FocusNow,
+    }
+}
+
+/// The X timestamp with which a Linux dialog takes X input focus itself, or `None` to leave focus
+/// alone: on X11 only, for a dialog still shown that lacks the keyboard, while the window that
+/// asked for it holds the keyboard (`requester_has_keyboard`: the document window, never a message
+/// box or another ChemDraft window; a click in the dialog is itself the user's request), and never
+/// with time 0 (no time recorded for the request), which X reads as "now" and so would override a
+/// later move to another application.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn x11_dialog_focus_time(
+    x11: bool,
+    visible: bool,
+    has_keyboard: bool,
+    requester_has_keyboard: bool,
+    time: u32,
+) -> Option<u32> {
+    (x11 && visible && !has_keyboard && requester_has_keyboard && time != 0).then_some(time)
+}
+
+/// What the Linux restore after a native prompt does just before it shows a window again
+/// (lib.rs `prepare_linux_restore`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinuxRestoreShow {
+    /// A dialog the user asked for while the prompt was open (its first reveal deferred, or a
+    /// reopen): prepared as `show_on_main` prepares it, so it takes the keyboard.
+    RequestedDialog,
+    /// A plugin panel: mapped without activation, as `reveal_plugin_panel` maps it.
+    PanelWithoutActivation,
+    /// Anything else, a dialog the prompt only hid included: shown as before. It takes no keyboard
+    /// from the document, and accepts focus as usual when the user goes to it.
+    Unchanged,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_restore_show(dialog: bool, panel: bool, requested: bool) -> LinuxRestoreShow {
+    match (dialog, panel, requested) {
+        (true, _, true) => LinuxRestoreShow::RequestedDialog,
+        (false, true, _) => LinuxRestoreShow::PanelWithoutActivation,
+        _ => LinuxRestoreShow::Unchanged,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -11598,5 +11679,319 @@ mod owned_raise_tests {
         let restore = body(lib, "fn restore_utility_window<R: Runtime>(");
         assert!(!restore.contains("raise_among_owned_windows"));
         assert!(!restore.contains("raise_shown_window"));
+    }
+}
+
+/// Linux dialogs take the keyboard on X11 (XWayland included). The Linux code is not compiled on
+/// other hosts, so its wiring is checked here as text, and its decisions as plain functions.
+#[cfg(test)]
+mod linux_dialog_keyboard_tests {
+    use super::{
+        linux_restore_show, x11_dialog_focus_time, x11_dialog_show, LinuxRestoreShow, X11DialogShow,
+    };
+
+    const DIALOGS: &str = include_str!("dialog_windows.rs");
+    const FOCUS: &str = include_str!("dialog_focus_linux.rs");
+    const PALETTE: &str = include_str!("palette_focus_linux.rs");
+    const LIB: &str = include_str!("lib.rs");
+    const UTILITY: &str = include_str!("utility_window.rs");
+
+    /// The text of the function whose signature starts with `signature`, up to its closing brace.
+    fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let end = source[start..].find("\n}\n").unwrap();
+        &source[start..start + end]
+    }
+
+    fn code_only(text: &str) -> String {
+        text.lines()
+            .map(|line| line.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn position(text: &str, needle: &str) -> usize {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?}"))
+    }
+
+    #[test]
+    fn a_hidden_x11_dialog_accepts_focus_before_its_map_and_a_shown_one_asks_now() {
+        assert_eq!(x11_dialog_show(true, false), X11DialogShow::AcceptBeforeMap);
+        assert_eq!(x11_dialog_show(true, true), X11DialogShow::FocusNow);
+        // Native Wayland already gives dialogs the keyboard: nothing changes there.
+        assert_eq!(x11_dialog_show(false, false), X11DialogShow::Unchanged);
+        assert_eq!(x11_dialog_show(false, true), X11DialogShow::Unchanged);
+    }
+
+    #[test]
+    fn a_dialog_takes_x_focus_only_when_it_lacks_the_keyboard_and_its_requester_holds_it() {
+        let time = 4_242;
+        assert_eq!(
+            x11_dialog_focus_time(true, true, false, true, time),
+            Some(time)
+        );
+        // Native Wayland.
+        assert_eq!(x11_dialog_focus_time(false, true, false, true, time), None);
+        // Closed or hidden meanwhile.
+        assert_eq!(x11_dialog_focus_time(true, false, false, true, time), None);
+        // Already holds the keyboard.
+        assert_eq!(x11_dialog_focus_time(true, true, true, true, time), None);
+        // The document does not hold the keyboard: another application, a message box, or another
+        // ChemDraft window does.
+        assert_eq!(x11_dialog_focus_time(true, true, false, false, time), None);
+        // No time recorded for the request: X would read 0 as "now" and override a later focus
+        // change, so the window manager's activation and a click are left to do it.
+        assert_eq!(x11_dialog_focus_time(true, true, false, true, 0), None);
+    }
+
+    #[test]
+    fn a_restore_prepares_only_a_requested_dialog_and_maps_a_panel_without_activation() {
+        // Export reported ready behind a file chooser: its deferred reveal takes the keyboard.
+        assert_eq!(
+            linux_restore_show(true, false, true),
+            LinuxRestoreShow::RequestedDialog
+        );
+        // A dialog the chooser only hid takes nothing from the document.
+        assert_eq!(
+            linux_restore_show(true, false, false),
+            LinuxRestoreShow::Unchanged
+        );
+        for requested in [false, true] {
+            assert_eq!(
+                linux_restore_show(false, true, requested),
+                LinuxRestoreShow::PanelWithoutActivation
+            );
+            // Palettes, popovers and the tooltip keep their own restore.
+            assert_eq!(
+                linux_restore_show(false, false, requested),
+                LinuxRestoreShow::Unchanged
+            );
+        }
+    }
+
+    #[test]
+    fn every_dialog_show_prepares_linux_focus_just_before_the_show() {
+        assert!(DIALOGS.contains(
+            "#[cfg(target_os = \"linux\")]\n#[path = \"dialog_focus_linux.rs\"]\npub(crate) mod focus_linux;\n"
+        ));
+        let show = body(DIALOGS, "fn show_on_main<R: Runtime>(");
+        let prepared = position(
+            show,
+            "#[cfg(target_os = \"linux\")]\n    focus_linux::prepare_show(window, &owner);\n    window.show().map_err(|e| e.to_string())?;",
+        );
+        // The owner is the document window, after the suspension's deferral.
+        assert!(position(show, ".defer_show(window.label().into());") < prepared);
+        assert!(position(show, ".get_webview_window(super::MAIN_WINDOW_LABEL)") < prepared);
+        // After the placement, before the focus request and the raise.
+        assert!(position(show, "place_content_window(window, &kind") < prepared);
+        assert!(prepared < position(show, "window.set_focus()"));
+        assert!(prepared < position(show, "bring_to_front_on_main(window, true)"));
+        // Two call sites, Linux only: this one and the restore's. macOS and Windows compile none.
+        let production = code_only(&DIALOGS[..position(DIALOGS, "#[cfg(test)]\nmod tests {")]);
+        assert_eq!(production.matches("focus_linux::").count(), 1);
+        assert_eq!(
+            production
+                .matches("\n    focus_linux::prepare_show(window, &owner);")
+                .count(),
+            1
+        );
+        assert_eq!(code_only(LIB).matches("focus_linux::").count(), 1);
+    }
+
+    #[test]
+    fn a_dialog_asked_for_during_a_prompt_is_prepared_when_the_restore_shows_it() {
+        // show_on_main's deferral records the request, and the restore reads it.
+        let suspension = include_str!("utility_suspension.rs");
+        let defer = body(suspension, "    pub(crate) fn defer_show(");
+        assert!(defer.contains("self.requested.insert(label.clone());"));
+        let restored = body(suspension, "    pub(crate) fn restored(");
+        assert!(restored.contains("self.requested.remove(label);"));
+
+        let restore = body(LIB, "fn restore_utility_window<R: Runtime>(");
+        let linux =
+            &restore[position(restore, "#[cfg(not(any(target_os = \"macos\", windows)))]")..];
+        let prepared = position(
+            linux,
+            "#[cfg(target_os = \"linux\")]\n        prepare_linux_restore(window, main);\n        window.show()",
+        );
+        assert!(position(linux, "let _ = (main, anchor, below);") < prepared);
+        // macOS and Windows restores are untouched.
+        let other =
+            &restore[..position(restore, "#[cfg(not(any(target_os = \"macos\", windows)))]")];
+        assert!(!other.contains("prepare_linux_restore"));
+        assert!(!other.contains("map_without_activation"));
+        assert_eq!(code_only(LIB).matches("prepare_linux_restore(").count(), 1);
+
+        assert!(
+            LIB.contains("#[cfg(target_os = \"linux\")]\nfn prepare_linux_restore<R: Runtime>(")
+        );
+        let prepare = body(LIB, "fn prepare_linux_restore<R: Runtime>(");
+        let requested = position(prepare, ".requested(label);");
+        let decided = position(
+            prepare,
+            "dialog_windows::linux_restore_show(\n        dialog_windows::is_dialog_label(label),\n        is_plugin_panel_window_label(label),\n        requested,\n    )",
+        );
+        assert!(requested < decided);
+        assert!(prepare.contains(
+            "dialog_windows::LinuxRestoreShow::RequestedDialog => {\n            dialog_windows::focus_linux::prepare_show(window, main)\n        }"
+        ));
+        assert!(prepare.contains(
+            "dialog_windows::LinuxRestoreShow::PanelWithoutActivation => {\n            if let Ok(native) = window.gtk_window() {\n                panel_window::linux::map_without_activation(&native);\n            }\n        }"
+        ));
+        assert!(prepare.contains("dialog_windows::LinuxRestoreShow::Unchanged => {}"));
+    }
+
+    #[test]
+    fn a_dialog_asks_with_the_time_of_its_request_never_a_later_input() {
+        // Read before the creation lock, recorded under the label once it exists.
+        let open = body(DIALOGS, "async fn open_dialog(");
+        let read = position(
+            open,
+            "#[cfg(target_os = \"linux\")]\n    let opening_time = if native_handoff.is_none() {\n        super::utility_window::opening_user_time_now(&app)?\n    } else {\n        None\n    };",
+        );
+        assert!(position(open, "return Err(\"Unknown dialog owner\".into());") < read);
+        assert!(read < position(open, "super::lock_window_creation()?"));
+        let registered = position(open, "super::quit_in_progress(),\n    )?;");
+        let recorded = position(
+            open,
+            "#[cfg(target_os = \"linux\")]\n    super::utility_window::record_user_time(&registration.window_label, opening_time);",
+        );
+        assert!(registered < recorded);
+        assert!(recorded < position(open, "show_on_main(&target)"));
+        // Preferences records its request the same way, before its creation lock.
+        let preferences = body(LIB, "async fn toggle_preferences_window(");
+        assert!(
+            position(
+                preferences,
+                "utility_window::record_opening_user_time(&app, PREFERENCES_WINDOW_LABEL)?;"
+            ) < position(preferences, "lock_window_creation()?")
+        );
+
+        // The reveal takes the recorded time once; nothing reads the display's latest input.
+        let prepare = body(FOCUS, "pub(crate) fn prepare_show<R: Runtime>(");
+        let taken = position(
+            prepare,
+            "crate::utility_window::take_opening_user_time(window.label())",
+        );
+        assert!(taken < position(prepare, "let Ok(native) = window.gtk_window() else"));
+        let take = body(UTILITY, "pub(super) fn take_opening_user_time(");
+        assert!(take.contains("opening_user_times().take(label)"));
+        for source in [FOCUS, PALETTE] {
+            let code = code_only(source);
+            assert!(!code.contains("gdk_x11_display_get_user_time"));
+            assert!(!code.contains("x11_user_time("));
+        }
+    }
+
+    #[test]
+    fn a_hidden_dialog_accepts_focus_before_the_map_and_asks_once_on_the_map_event() {
+        let prepare = body(FOCUS, "pub(crate) fn prepare_show<R: Runtime>(");
+        assert!(prepare.contains("native.display().backend().is_x11()"));
+        assert!(prepare.contains("super::x11_dialog_show(x11, native.is_visible())"));
+        assert!(prepare.contains(
+            "let document = document\n        .gtk_window()\n        .ok()\n        .map(|document| document.downgrade());"
+        ));
+        let accept = position(prepare, "native.set_accept_focus(true);");
+        let mapped = position(
+            prepare,
+            "focus_once_mapped(&native, window.label(), time, document);",
+        );
+        assert!(accept < mapped);
+        assert!(prepare.contains(
+            "super::X11DialogShow::FocusNow => {\n            focus_without_keyboard(&native, window.label(), \"reshow\", time, document.as_ref())\n        }"
+        ));
+
+        let once = body(FOCUS, "fn focus_once_mapped(");
+        let stale = position(
+            once,
+            "native.steal_data::<glib::SignalHandlerId>(MAP_FOCUS)",
+        );
+        let connect = position(once, "native.connect_map_event(move |native, _| {");
+        let stored = position(once, "native.set_data(MAP_FOCUS, handler)");
+        assert!(stale < connect && connect < stored);
+        // The handler removes itself before it asks, so it runs once per show.
+        let handler = &once[connect..stored];
+        let removed = position(handler, "native.disconnect(handler);");
+        let asked = position(
+            handler,
+            "focus_without_keyboard(native, &label, \"map\", time, document.as_ref());",
+        );
+        assert!(removed < asked);
+
+        // Only while the document window, which asks for every dialog, holds the keyboard: a
+        // focused message box or another ChemDraft window does not count.
+        let focus = body(FOCUS, "fn focus_without_keyboard(");
+        assert!(focus.contains("native.has_toplevel_focus()"));
+        assert!(focus.contains(
+            "document\n            .and_then(|document| document.upgrade())\n            .is_some_and(|w| w.has_toplevel_focus()),\n        time.unwrap_or(0),"
+        ));
+        assert!(!code_only(FOCUS).contains("foreground_belongs_to_app"));
+        let granted = position(focus, "else {\n        return;\n    };");
+        assert!(granted < position(focus, "native.set_accept_focus(true);"));
+        assert!(granted < position(focus, "take_x11_click_focus(native, time)"));
+        // Every dialog is asked for by the document window.
+        assert!(body(DIALOGS, "async fn open_dialog(")
+            .contains("if window.label() != super::MAIN_WINDOW_LABEL"));
+
+        // Event driven: no timer or sleep anywhere in the dialog focus code.
+        let code = code_only(FOCUS);
+        for timer in ["sleep", "timeout_add", "Duration", "Instant"] {
+            assert!(!code.contains(timer), "{timer}");
+        }
+    }
+
+    #[test]
+    fn a_click_in_a_dialog_without_the_keyboard_takes_x_focus_with_its_own_timestamp() {
+        assert!(PALETTE.contains(
+            "pub(crate) fn take_x11_click_focus(native: &gtk::ApplicationWindow, timestamp: u32) -> String {"
+        ));
+        let install = body(PALETTE, "pub(crate) fn install<R: Runtime>(");
+        // Only in the branch for windows outside the palette field lease, and only for dialogs.
+        let other = position(
+            install,
+            "} else {\n            let dialog = crate::dialog_windows::is_dialog_label(&label)",
+        );
+        let clicked = position(
+            install,
+            "take_dialog_click_focus(&native, &label, timestamp);",
+        );
+        let ended = position(&install[other..], "end(&app, \"\", End::Outside, None, 0);") + other;
+        assert!(other < clicked && clicked < ended);
+        assert_eq!(
+            code_only(PALETTE)
+                .matches("take_dialog_click_focus(")
+                .count(),
+            2
+        );
+
+        let click = body(PALETTE, "fn take_dialog_click_focus(");
+        assert!(click.contains(
+            "crate::dialog_windows::x11_dialog_focus_time(\n        x11,\n        native.is_visible(),\n        native.has_toplevel_focus(),\n        true,\n        timestamp,\n    )"
+        ));
+        let granted = position(click, "else {\n        return;\n    };");
+        assert!(granted < position(click, "native.set_accept_focus(true);"));
+        assert!(granted < position(click, "take_x11_click_focus(native, time)"));
+    }
+
+    #[test]
+    fn a_reshown_panel_is_mapped_without_activation_on_x11_only() {
+        let clear = body(PALETTE, "pub(crate) fn map_without_activation(");
+        let x11 = position(clear, "if !window.display().backend().is_x11() {");
+        assert!(x11 < position(clear, "gdk_x11_window_set_user_time(window_ptr, 0)"));
+
+        let mut reveals = LIB.match_indices("fn reveal_plugin_panel<R: Runtime>(");
+        reveals.next().unwrap();
+        let (other_at, _) = reveals.next().unwrap();
+        let reveal = body(&LIB[other_at..], "fn reveal_plugin_panel<R: Runtime>(");
+        let cleared = position(
+            reveal,
+            "#[cfg(target_os = \"linux\")]\n        if let Ok(native) = window.gtk_window() {\n            panel_window::linux::map_without_activation(&native);\n        }\n        window.show()",
+        );
+        assert!(position(reveal, "if !window.is_visible()") < cleared);
+        // The explicit reveal, and the restore after a native prompt (prepare_linux_restore).
+        assert_eq!(code_only(LIB).matches("map_without_activation(").count(), 2);
     }
 }

@@ -26,7 +26,10 @@ Entries carry `sourceType`, `text`, and `kind` (`"smiles"` or `"smiles-list"`). 
 kind, text, and source type describe the first candidate; the host tries candidates in order and
 commits only the first one that yields structures.
 Single candidates use `kind: "smiles"`; lists use the app's `kind: "plain-text"` list-paste path,
-including compact lists without spaces. Both heuristic results carry an optional `fallbackImage`
+including compact lists without spaces. MOL detection tries plain and other non-markup text before
+HTML/RTF, Markdown and other rich-text source, while retaining MOL-only rich-text flavours as a fallback.
+MOL text otherwise keeps the existing newline, Mac record-stream and NUL normalization without
+folding Unicode line separators or non-breaking spaces. Both heuristic results carry an optional `fallbackImage`
 (a `ClipboardImageItem`, like an image result's `image`). If chemistry parsing fails, the host can
 paste that picture through its normal image validation path after exhausting candidates. Explicit
 chemistry flavors do not carry this fallback. An advertised but unreadable chemistry flavor blocks pictures (including SVG-source

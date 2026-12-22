@@ -329,6 +329,10 @@ export function ObjectResizeInputPopover({
     if (event.key === "Escape") {
       event.preventDefault();
       onCancel(input);
+    } else if (event.key === "Enter" && !event.nativeEvent.isComposing && event.target instanceof HTMLInputElement) {
+      // Explicit: a form with two fields and no submit button has no implicit submission.
+      event.preventDefault();
+      onKeep(input);
     }
   };
   const stopPointerPropagation = (event: PointerEvent<HTMLFormElement>) => {

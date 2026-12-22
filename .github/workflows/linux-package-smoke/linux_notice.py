@@ -36,6 +36,24 @@ that button is never clicked.
 Then it waits until no such X window and no such AT-SPI entry remains. If any step fails it
 writes linux-notice-*.txt/.png diagnostics to the log folder and prints which X windows are
 named like ChemDraft.
+
+The automatic tour. Once the notice has closed, a fresh profile also opens "Take the Tour" by
+itself (apps/desktop/src/tour/tourState.ts, useAutomaticTour): it polls every 200 ms and asks
+the dialog host to open the tour once the document window has been idle, with no dialog open,
+for 800 ms (IDLE_DELAY_MS), and only while the profile has not seen the tour. The native host
+also requires the document to be focused (automatic_tour_idle in dialog_windows.rs), so each
+caller makes a best-effort attempt to focus it before waiting here. The tour is a native dialog
+window owned by the document, titled "Take the Tour" (TOUR_TITLE,
+apps/desktop/src/tour/tourCommands.ts, and the "guidedTour" spec in dialog_windows.rs), and it
+takes the keyboard when it opens. It can open during that focus attempt, so an already focused
+tour is left alone and answered. It can also open some seconds after the notice closes and pull
+the focus away from the document in the middle of later Edit commands. dismiss_guided_tour waits
+for it and closes it with its own "Skip tour" button
+(TourForm.tsx), which answers "cancel" and marks the tour seen, so it never opens again in this
+profile; else with Escape, which TourForm maps to the same "cancel"; else with a close request.
+If it never appears within the wait, that is printed and the check goes on, so a build without
+the automatic tour still passes. Weston gives no window focus, so the automatic tour cannot open
+there; its caller makes only an immediate presence check instead of taking the full wait.
 """
 
 import os
@@ -48,6 +66,13 @@ import time
 NOTICE_TITLE = "ChemDraft on Linux"  # LINUX_UNTESTED_NOTICE_TITLE
 NOTICE_OK = "OK"  # LINUX_UNTESTED_NOTICE_OK_LABEL, the cancel slot: only closes the box
 NOTICE_REPORT = "Report an issue…"  # LINUX_UNTESTED_NOTICE_REPORT_LABEL; opens a browser
+TOUR_TITLE = "Take the Tour"  # TOUR_TITLE in apps/desktop/src/tour/tourCommands.ts
+TOUR_SKIP = "Skip tour"  # TourForm.tsx: answers {action: "cancel"}, which marks the tour seen
+# The tour opens after 800 ms of idle document; a slow container (software rendering, a busy
+# WebKit process) can delay that idle state by many seconds.
+TOUR_SECONDS = 30
+# The tour's content is a WebKit page; its accessible tree is deeper than a GTK message box.
+TOUR_ATSPI_DEPTH = 25
 # The box opens 2 s after the first document is restored, which follows WebKit's page load. Under
 # software rendering in a container that load can trail the mapped document window by tens of
 # seconds, so the wait is longer than the 30 s readiness screenshot allows.
@@ -88,14 +113,19 @@ def x_notice_windows(owns):
 
     owns(pid) says whether a _NET_WM_PID belongs to the launch. A window without a readable
     _NET_WM_PID is kept: the display is private to this smoke session."""
-    # The title has no regular-expression metacharacters, so it goes in literally.
-    _, found, _ = _run("xdotool", "search", "--onlyvisible", "--name", f"^{NOTICE_TITLE}$")
+    return x_titled_windows(NOTICE_TITLE, owns)
+
+
+def x_titled_windows(title, owns):
+    """The visible X windows titled exactly title that belong to the launch (see above)."""
+    # Both titles have no regular-expression metacharacters, so they go in literally.
+    _, found, _ = _run("xdotool", "search", "--onlyvisible", "--name", f"^{title}$")
     windows = []
     for window in found.split():
         if not window.isdigit():
             continue
         _, name, _ = _run("xdotool", "getwindowname", window)
-        if name.strip() != NOTICE_TITLE:
+        if name.strip() != title:
             continue
         _, pid, _ = _run("xdotool", "getwindowpid", window)
         pid = pid.strip()
@@ -132,16 +162,16 @@ def _application(Atspi, pid):
     return next((app for app in _children(desktop) if app.get_process_id() == pid), None)
 
 
-def _buttons(Atspi, top):
+def _buttons(Atspi, top, max_depth=8, max_nodes=400):
     buttons = {}
     stack = [(top, 0)]
     visited = 0
-    while stack and visited < 400:
+    while stack and visited < max_nodes:
         node, depth = stack.pop()
         visited += 1
         if node.get_role() == Atspi.Role.PUSH_BUTTON:
             buttons.setdefault(node.get_name(), node)
-        if depth < 8:
+        if depth < max_depth:
             stack.extend((child, depth + 1) for child in _children(node, 100))
     return buttons
 
@@ -175,8 +205,10 @@ def atspi_notice(Atspi, pid):
         return None, f"AT-SPI did not answer: {error}", False
 
 
-def press_escape(window):
-    """Escape on the box answers "OK". Never Return, which would choose "Report an issue…"."""
+def press_escape(window, what="notice"):
+    """Escape on the box answers "OK". Never Return, which would choose "Report an issue…".
+
+    Escape on the tour answers "cancel" (TourForm.tsx), the same as "Skip tour"."""
     # Bounded and without --sync: windowactivate --sync waits for a window manager that may
     # never confirm (it timed out on the document while the notice was up).
     _run("xdotool", "windowactivate", window, timeout=5)
@@ -187,11 +219,11 @@ def press_escape(window):
     focus = focus.strip()
     if status == 0 and focus == window:
         _run("xdotool", "key", "--clearmodifiers", "Escape", timeout=5)
-        print(f"Pressed Escape (XTEST) with the notice window {window} focused", flush=True)
+        print(f"Pressed Escape (XTEST) with the {what} window {window} focused", flush=True)
     else:
         held = focus if status == 0 and focus else f"no window ({error.strip() or 'unknown'})"
         _run("xdotool", "key", "--window", window, "Escape", timeout=5)
-        print(f"Sent Escape to the notice window {window} with XSendEvent; X focus is on {held}, "
+        print(f"Sent Escape to the {what} window {window} with XSendEvent; X focus is on {held}, "
               "so XTEST keys would not reach it", flush=True)
 
 
@@ -248,20 +280,20 @@ xlib.XCloseDisplay(display)
 """
 
 
-def request_close(window):
+def request_close(window, what="notice"):
     """Ask the box to close as the title bar's close button would; GTK answers "OK"."""
     _, protocols, _ = _run("xprop", "-id", window, "WM_PROTOCOLS")
     if "WM_DELETE_WINDOW" not in protocols:
-        print(f"The notice window {window} does not list WM_DELETE_WINDOW in WM_PROTOCOLS "
+        print(f"The {what} window {window} does not list WM_DELETE_WINDOW in WM_PROTOCOLS "
               f"({protocols.strip() or 'xprop gave nothing'}); not sending a close request",
               flush=True)
         return
     status, _, error = _run(sys.executable, "-c", CLOSE_REQUEST, window, timeout=10)
     if status == 0:
-        print(f"Sent the window manager's close request (WM_DELETE_WINDOW) to the notice window "
+        print(f"Sent the window manager's close request (WM_DELETE_WINDOW) to the {what} window "
               f"{window}", flush=True)
     else:
-        print(f"Could not send a close request to the notice window {window}: "
+        print(f"Could not send a close request to the {what} window {window}: "
               f"{error.strip() or f'status {status}'}", flush=True)
 
 
@@ -371,6 +403,153 @@ def dismiss_linux_notice(pid, logs, owns, alive, Atspi=None):
         write_diagnostics(Path(logs), Atspi, pid)
         raise
     print(f"First-launch notice closed with {NOTICE_OK!r} ({how})", flush=True)
+
+
+def atspi_tour(Atspi, pid):
+    """Look for the tour in the process's AT-SPI tree, as atspi_notice does for the notice.
+
+    Returns (found, note, listed): found is None or (description, "Skip tour" button); listed
+    is True when AT-SPI lists a window titled like the tour, False when it does not or AT-SPI is
+    unavailable, and None when a query did not answer. The tour window is matched by its exact
+    title, which GTK gives the window's accessible, and its button is searched inside the WebKit
+    page it hosts."""
+    if Atspi is None:
+        return None, "AT-SPI is unavailable", False
+    try:
+        app = _application(Atspi, pid)
+        if app is None:
+            return None, f"process {pid} is not registered with AT-SPI", False
+        tops = []
+        for top in _children(app):
+            name = top.get_name()
+            tops.append(f"{top.get_role_name()} {name!r}")
+            if name != TOUR_TITLE:
+                continue
+            buttons = _buttons(Atspi, top, TOUR_ATSPI_DEPTH, 3000)
+            if TOUR_SKIP in buttons:
+                return (f"{top.get_role_name()} {name!r}", buttons[TOUR_SKIP]), "listed", True
+            # The window is up but its page has not exposed the button yet.
+            return None, f"{tops[-1]} without {TOUR_SKIP!r} (buttons {sorted(buttons)!r})", True
+        return None, f"no tour among the top-level accessibles {tops!r}", False
+    except NoticeFailure as error:
+        return None, str(error), None
+    except Exception as error:  # GLib.Error while windows register or the bus is slow
+        return None, f"AT-SPI did not answer: {error}", None
+
+
+def _tour_gone(Atspi, pid, owns, alive, seconds, atspi_saw):
+    """Wait until no tour X window and no tour AT-SPI frame remain. Returns (gone, remaining)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        alive()
+        windows = x_titled_windows(TOUR_TITLE, owns)
+        found, note, listed = atspi_tour(Atspi, pid)
+        atspi_saw = atspi_saw or listed is True
+        # If AT-SPI never listed the tour, a silent AT-SPI cannot be holding it either. Once AT-SPI
+        # has listed it, only an answering query that no longer lists it proves the frame is gone.
+        atspi_clear = listed is False or (listed is None and not atspi_saw)
+        if not windows and atspi_clear:
+            return True, ""
+        if time.monotonic() >= deadline:
+            remaining = []
+            if windows:
+                remaining.append(f"X window(s) {', '.join(windows)}")
+            if listed:
+                remaining.append(f"AT-SPI {found[0] if found is not None else note}")
+            elif not atspi_clear:
+                remaining.append(f"AT-SPI unknown ({note})")
+            return False, "; ".join(remaining)
+        time.sleep(0.5)
+
+
+def dismiss_guided_tour(pid, owns, alive, Atspi=None, seconds=TOUR_SECONDS):
+    """Wait for the automatic "Take the Tour" dialog, then close it with "Skip tour".
+
+    Call it right after dismiss_linux_notice, in every session with a fresh profile: the tour
+    opens only once the notice has closed and the document has been idle for 800 ms. Returns
+    True when the tour was closed, False when it never appeared within seconds (printed, not a
+    failure: a build without the automatic tour is still checked). Raises NoticeFailure if the
+    tour appeared and did not close."""
+    if Atspi is None:
+        try:
+            Atspi = atspi_module()
+        except (ImportError, ValueError) as error:
+            print(f"AT-SPI is unavailable ({error}); looking for the tour by X window title only",
+                  flush=True)
+    deadline = time.monotonic() + seconds
+    present_since = None
+    atspi_saw = False
+    while True:
+        alive()
+        windows = x_titled_windows(TOUR_TITLE, owns)
+        found, note, listed = atspi_tour(Atspi, pid)
+        atspi_saw = atspi_saw or listed is True
+        now = time.monotonic()
+        if found is not None:
+            break
+        if windows or listed:
+            # The page inside may take a moment to expose its button over AT-SPI. A listed tour
+            # window is present even when neither its button nor an X window is reachable.
+            present_since = now if present_since is None else present_since
+            if now - present_since >= ATSPI_GRACE_SECONDS + 2 or now >= deadline:
+                break
+        elif present_since is not None:
+            if listed is False:
+                print("Automatic tour closed before its button or a fallback could be used",
+                      flush=True)
+                return True
+            if now >= deadline:
+                break
+        elif now >= deadline:
+            timing = ("in the immediate check" if seconds == 0 else
+                      f"within {seconds} s of the notice closing")
+            print(f"The automatic {TOUR_TITLE!r} dialog did not appear {timing} (no visible X "
+                  f"window titled {TOUR_TITLE!r} on DISPLAY={_display()}; AT-SPI: {note}); "
+                  "going on without it", flush=True)
+            return False
+        time.sleep(0.5)
+
+    atspi_text = found[0] if found is not None else f"button not listed ({note})"
+    print(f"Automatic tour {TOUR_TITLE!r} is up: X window(s) {', '.join(windows) or 'none'} on "
+          f"DISPLAY={_display()}; AT-SPI {atspi_text}", flush=True)
+    attempts = []
+    if found is not None:
+        print(f"Choosing {TOUR_SKIP!r} with AT-SPI's click action", flush=True)
+        try:
+            if not Atspi.Action.do_action(found[1], 0):
+                print(f"The tour's {TOUR_SKIP!r} button refused its click action", flush=True)
+        except Exception as error:  # GLib.Error: no reply in time
+            print(f"The {TOUR_SKIP!r} click action did not reply ({error}); checking that the "
+                  "tour closed", flush=True)
+        attempts.append(f"AT-SPI click on {TOUR_SKIP!r}")
+        gone, remaining = _tour_gone(Atspi, pid, owns, alive, CLICK_CLOSE_SECONDS, atspi_saw)
+        if gone:
+            print(f"Automatic tour closed with {attempts[-1]}", flush=True)
+            return True
+        print(f"The tour is still open {CLICK_CLOSE_SECONDS} s after the click ({remaining})",
+              flush=True)
+    for label, act, wait in (("Escape", press_escape, ESCAPE_CLOSE_SECONDS),
+                             ("the close request (WM_DELETE_WINDOW)", request_close,
+                              REQUEST_CLOSE_SECONDS)):
+        windows = x_titled_windows(TOUR_TITLE, owns) or windows
+        if not windows:
+            break
+        for window in windows:
+            act(window, "tour")
+        attempts.append(label)
+        gone, remaining = _tour_gone(Atspi, pid, owns, alive, wait, atspi_saw)
+        if gone:
+            print(f"Automatic tour closed with {label}", flush=True)
+            return True
+        print(f"The tour is still open {wait} s after {label} ({remaining})", flush=True)
+    gone, remaining = _tour_gone(Atspi, pid, owns, alive, 0, atspi_saw)
+    if gone:
+        how = f"with {attempts[-1]}, closed late" if attempts else "before a fallback could be used"
+        print(f"Automatic tour closed {how}", flush=True)
+        return True
+    raise NoticeFailure(f"The {TOUR_TITLE!r} dialog did not close after "
+                        f"{', then '.join(attempts) or 'no possible action'}: still present: "
+                        f"{remaining or 'nothing reachable to act on'}")
 
 
 def _atspi_tree(Atspi, pid):
