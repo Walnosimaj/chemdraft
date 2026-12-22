@@ -1,12 +1,15 @@
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 
-import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, type Vec3 } from "./rotation3d";
+import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, rotateVectorByQuat, type Quaternion, type Vec3 } from "./rotation3d";
 import {
   bondDepthWeights,
   conformerCentroid,
   drawingFittedViewQuaternion,
+  hornFittedQuaternion,
+  hornQuaternionMatrix,
   initialViewQuaternion,
+  jacobiEigenSymmetric4,
   medianBondLength2d,
   medianBondLength3d,
   orientedOverlayScale,
@@ -308,5 +311,60 @@ describe("spin overlay display consistency", () => {
     expect(centered.children).toHaveLength(1);
     expect(centered.children[0]).toMatchObject({ kind: "element", tag: "line" });
     expect(molecule).toEqual(original);
+  });
+});
+
+describe("hornFittedQuaternion (Horn step alone)", () => {
+  const rotation = quatFromAxisAngle([0.3, -0.8, 0.5], 1.1);
+
+  function centered(points: Vec3[]): Vec3[] {
+    const c = points.reduce<Vec3>((sum, p) => [sum[0] + p[0] / points.length, sum[1] + p[1] / points.length, sum[2] + p[2] / points.length], [0, 0, 0]);
+    return points.map(p => [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
+  }
+
+  function expectSameRotation(actual: Quaternion, expected: Quaternion) {
+    const sign = actual.w * expected.w + actual.x * expected.x + actual.y * expected.y + actual.z * expected.z < 0 ? -1 : 1;
+    expect(Math.abs(sign * actual.w - expected.w)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.x - expected.x)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.y - expected.y)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.z - expected.z)).toBeLessThan(1e-6);
+  }
+
+  function expectDiagonalised(source: Vec3[], target: Vec3[]) {
+    const matrix = hornQuaternionMatrix(source, target);
+    const { values, vectors, offDiagonal } = jacobiEigenSymmetric4(matrix);
+    expect(offDiagonal).toBeLessThan(1e-9);
+    // Each column is a true eigenvector of the original matrix: N v = λ v.
+    for (let column = 0; column < 4; column += 1) {
+      for (let row = 0; row < 4; row += 1) {
+        const nv = matrix[row].reduce((sum, value, k) => sum + value * vectors[k][column], 0);
+        expect(Math.abs(nv - values[column] * vectors[row][column])).toBeLessThan(1e-9);
+      }
+    }
+  }
+
+  it("recovers an exact 3D-to-3D rotation", () => {
+    const source = centered([[0, 0, 0.3], [1.2, 0.2, -0.4], [1.8, 1.4, 0.2], [-0.2, 1.7, -0.3], [-1.1, 0.4, 0.6], [0.7, -1.2, 0.1]]);
+    const target = source.map(point => rotateVectorByQuat(rotation, point));
+    expectDiagonalised(source, target);
+    expectSameRotation(hornFittedQuaternion(source, target), rotation);
+  });
+
+  it("recovers the rotation from a projected drawing (z = 0)", () => {
+    // In the rotated frame the conformer's covariance is diagonal, so the projected (z = 0) Horn
+    // problem has the generating rotation as its unique optimum.
+    const rotated: Vec3[] = [];
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) rotated.push([2 * sx, 1.1 * sy, 0.6 * sz]);
+    rotated.push([1.5, 0, 0], [-1.5, 0, 0], [0, 0.4, 0], [0, -0.4, 0], [0, 0, 0.9], [0, 0, -0.9]);
+    const inverse: Quaternion = { w: rotation.w, x: -rotation.x, y: -rotation.y, z: -rotation.z };
+    const source = rotated.map(point => rotateVectorByQuat(inverse, point));
+    const matrix = quatToViewMatrix(rotation);
+    const target = source.map((point): Vec3 => {
+      const x = matrix[0] * point[0] + matrix[1] * point[1] + matrix[2] * point[2];
+      const y = matrix[4] * point[0] + matrix[5] * point[1] + matrix[6] * point[2];
+      return [x, y, 0];
+    });
+    expectDiagonalised(source, target);
+    expectSameRotation(hornFittedQuaternion(source, target), rotation);
   });
 });

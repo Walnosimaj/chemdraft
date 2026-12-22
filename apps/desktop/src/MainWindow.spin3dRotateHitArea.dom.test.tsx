@@ -70,6 +70,13 @@ function angleDegrees(q: Quaternion): number {
   return 2 * Math.atan2(Math.hypot(q.x, q.y, q.z), q.w) * 180 / Math.PI;
 }
 
+/** Angle in degrees of the rotation taking orientation `a` to orientation `b` (sign-independent). */
+function angleBetweenDegrees(a: Quaternion, b: Quaternion): number {
+  const dot = Math.abs(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z) /
+    (Math.hypot(a.w, a.x, a.y, a.z) * Math.hypot(b.w, b.x, b.y, b.z));
+  return 2 * Math.acos(Math.min(1, dot)) * 180 / Math.PI;
+}
+
 describe("Spin 3D rotate area is sized in screen pixels", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -293,6 +300,8 @@ describe("Spin 3D rotate area is sized in screen pixels", () => {
 
     const rotated = await stepDrag(svg, near.point, { x: 30, y: 0 });
     expect(rotated).toBeDefined();
+    expect(angleBetweenDegrees(turned!, rotated!), "the nearby press started a drag that turned the molecule")
+      .toBeGreaterThan(5);
     expect(overlay(), "the nearby press rotated instead of flattening").not.toBeNull();
     expect(status()).not.toContain("Flattened");
 

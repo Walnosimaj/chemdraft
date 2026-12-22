@@ -207,26 +207,34 @@ export function spinOverlayRotateBox(
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
-/** Largest-eigenvector solution of Horn's 4×4 quaternion fit, by symmetric Jacobi sweeps. */
-function hornFittedQuaternion(source: Vec3[], target: Vec3[]): Quaternion {
-  const s = Array.from({ length: 3 }, () => [0, 0, 0]);
-  for (let i = 0; i < source.length; i += 1) {
-    for (let row = 0; row < 3; row += 1) {
-      for (let column = 0; column < 3; column += 1) s[row][column] += source[i][row] * target[i][column];
-    }
-  }
-  const n = [
-    [s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0]],
-    [s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2]],
-    [s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1]],
-    [s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], -s[0][0] - s[1][1] + s[2][2]]
-  ];
+export interface SymmetricEigen4 {
+  /** Diagonal after the sweeps: the eigenvalues, in column order of `vectors`. */
+  values: number[];
+  /** Row-major 4×4; column j is the eigenvector for values[j]. */
+  vectors: number[][];
+  /** Largest remaining |off-diagonal| element. */
+  offDiagonal: number;
+}
+
+/** Cyclic-by-largest symmetric Jacobi for a 4×4 matrix. Exported for tests only.
+ * Each step applies A' = Jᵀ A J with J = [[c, s], [-s, c]] in the (p, q) plane, i.e. column p becomes
+ * c·p − s·q and column q becomes s·p + c·q. Then a'_pq = ½(a_pp − a_qq)·sin 2θ + a_pq·cos 2θ, which
+ * vanishes for θ = ½·atan2(−2a_pq, a_pp − a_qq). Eigenvectors accumulate as V' = V J. */
+export function jacobiEigenSymmetric4(matrix: readonly (readonly number[])[]): SymmetricEigen4 {
+  const n = matrix.map(row => [...row]);
   const vectors = [
     [1, 0, 0, 0],
     [0, 1, 0, 0],
     [0, 0, 1, 0],
     [0, 0, 0, 1]
   ];
+  const offDiagonal = () => {
+    let largest = 0;
+    for (let row = 0; row < 4; row += 1) {
+      for (let column = row + 1; column < 4; column += 1) largest = Math.max(largest, Math.abs(n[row][column]));
+    }
+    return largest;
+  };
   for (let sweep = 0; sweep < 60; sweep += 1) {
     let p = 0;
     let q = 1;
@@ -241,7 +249,7 @@ function hornFittedQuaternion(source: Vec3[], target: Vec3[]): Quaternion {
       }
     }
     if (largest < 1e-12) break;
-    const angle = 0.5 * Math.atan2(2 * n[p][q], n[p][p] - n[q][q]);
+    const angle = 0.5 * Math.atan2(-2 * n[p][q], n[p][p] - n[q][q]);
     const c = Math.cos(angle);
     const sine = Math.sin(angle);
     for (let k = 0; k < 4; k += 1) {
@@ -263,8 +271,31 @@ function hornFittedQuaternion(source: Vec3[], target: Vec3[]): Quaternion {
       vectors[k][q] = sine * vkp + c * vkq;
     }
   }
+  return { values: [n[0][0], n[1][1], n[2][2], n[3][3]], vectors, offDiagonal: offDiagonal() };
+}
+
+/** Horn's 4×4 quaternion matrix for target ≈ R(q)·source. Exported for tests only. */
+export function hornQuaternionMatrix(source: readonly Vec3[], target: readonly Vec3[]): number[][] {
+  const s = Array.from({ length: 3 }, () => [0, 0, 0]);
+  for (let i = 0; i < source.length; i += 1) {
+    for (let row = 0; row < 3; row += 1) {
+      for (let column = 0; column < 3; column += 1) s[row][column] += source[i][row] * target[i][column];
+    }
+  }
+  return [
+    [s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0]],
+    [s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2]],
+    [s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1]],
+    [s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], -s[0][0] - s[1][1] + s[2][2]]
+  ];
+}
+
+/** Largest-eigenvector solution of Horn's 4×4 quaternion fit, by symmetric Jacobi sweeps.
+ * Exported for tests only. */
+export function hornFittedQuaternion(source: readonly Vec3[], target: readonly Vec3[]): Quaternion {
+  const { values, vectors } = jacobiEigenSymmetric4(hornQuaternionMatrix(source, target));
   let largest = 0;
-  for (let i = 1; i < 4; i += 1) if (n[i][i] > n[largest][largest]) largest = i;
+  for (let i = 1; i < 4; i += 1) if (values[i] > values[largest]) largest = i;
   const fitted = quatNormalize({
     w: vectors[0][largest],
     x: vectors[1][largest],
