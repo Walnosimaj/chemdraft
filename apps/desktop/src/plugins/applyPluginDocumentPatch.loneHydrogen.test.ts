@@ -4,8 +4,9 @@ import {
 } from "@chemdraft/chem-core";
 import { ProposedDocumentPatchSchema } from "@chemdraft/plugin-api";
 import { rebasePluginPatch } from "@chemdraft/plugin-host";
+import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import {
-  impliedRadicalCacheDeclinedLine, normalizeCommittedDocument, refreshNativeSingleBondGraph, type ImpliedRadicalRefreshTarget
+  createNativeMolfileMolecule, impliedRadicalCacheDeclinedLine, normalizeCommittedDocument, refreshNativeSingleBondGraph, type ImpliedRadicalRefreshTarget
 } from "../documentWorkflow";
 import {
   applyAcceptedPluginProposal, applyPluginDocumentPatch, rebaseProposedInsertion, refreshPluginPatchChemistry
@@ -418,6 +419,25 @@ describe("verifying a plugin insert of a lone H's cache", () => {
     expect(warn).not.toHaveBeenCalled();
   }, 60_000);
 
+  // A double bond with one dashed line is written as a plain double with one warning of its own; the CTAB is
+  // still ChemDraft's own writing of the drawing, so it is kept with no warning, as for a plain double.
+  it.each([
+    ["v2000", "dashed-second-line"], ["v3000", "dashed-second-line"], ["v2000", undefined], ["v3000", undefined]
+  ] as const)("keeps ChemDraft's own %s writing of an ethene drawn with bond style %s beside a lone H", async (flavor, bondStyle) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const atoms = [atom("c1", "C", 300), atom("c2", "C", 314, 308), atom("h", "H", 350)];
+    const bonds = [{ ...bond("b1", "c1", "c2", bondStyle ? { bondStyle } : undefined), order: "double" as const }];
+    const drawn = moleculeOf("ethene", atoms, bonds, "", record("C", 0, 0, 0, 0));
+    const write = flavor === "v2000" ? moleculeToMolfileV2000 : moleculeToMolfileV3000;
+    const stored = { ...drawn, ...refreshedAt123(drawn), structureFormat: `molfile-${flavor}` as const,
+      structure: write(drawn, { kekuleBondOrders: new Map() }).contents };
+    const { applied, inserted } = verify(stored, false);
+    expect(applied.warnings).toEqual([]);
+    expect(cacheOf(inserted())).toEqual(cacheOf(stored));
+    expect(inserted().bonds[0]!.display?.bondStyle).toBe(bondStyle);
+    expect(warn).not.toHaveBeenCalled();
+  }, 60_000);
+
   // The verifier compares no radical, so a stored CTAB whose lone H is written with no radical (read as
   // H2: stale) beside a record stating H• must never pass silently: the refresh cannot confirm it, so
   // it keeps it as authored and names it, and the verifier refuses it as on release/1.2.3.
@@ -508,4 +528,44 @@ describe("a plugin batch inserting many lone-H molecules", () => {
     expect(molecules.filter((object) => object.id !== "resident").every((object) => object.chemistry?.radicalCount === 1)).toBe(true);
     expect(molecules.find((object) => object.id === "resident")).toEqual(resident);
   });
+});
+
+// An ordinary command write (documents.applyPatch) that resubmits a molecule's whole bonds array
+// without the one-line-dashed style keeps it on the double bond that is still there.
+describe("a plugin write resubmitting the bonds of a double bond with one dashed line", () => {
+  const style = "dashed-second-line" as const;
+  function propene() {
+    const base = createEmptyDocument();
+    const drawn = createNativeMolfileMolecule(base, { x: 300, y: 250 }, depictSmiles2D("C=CC").molfile, "molfile-v2000");
+    const molecule: MoleculeObject = { ...drawn, id: "propene", bonds: drawn.bonds.map(bond => bond.order === "double"
+      ? { ...bond, display: { ...bond.display, bondStyle: style } } : bond) };
+    return normalizeCommittedDocument({ ...base, pages: [{ ...base.pages[0]!, objects: [molecule] }],
+      selection: { ...base.selection, objectIds: [molecule.id] } });
+  }
+  const propeneOf = (document: ReturnType<typeof createEmptyDocument>) =>
+    document.pages[0]!.objects.find((object): object is MoleculeObject => object.id === "propene")!;
+  const withoutStyle = (bond: MoleculeBond): MoleculeBond => {
+    const { display, ...rest } = structuredClone(bond);
+    const { bondStyle: _style, ...kept } = display ?? {};
+    return Object.keys(kept).length ? { ...rest, display: kept } : rest;
+  };
+
+  it.each(["chemistry edit elsewhere", "coordinate-only update"] as const)("keeps the style through a %s", async kind => {
+    const before = propene();
+    const molecule = propeneOf(before);
+    const methyl = molecule.atoms.find(atom => molecule.bonds.filter(bond =>
+      bond.fromAtomId === atom.id || bond.toAtomId === atom.id).every(bond => bond.order === "single"))!;
+    const atoms = kind === "coordinate-only update"
+      ? molecule.atoms.map(atom => ({ ...atom, x: atom.x + 12, y: atom.y + 4 }))
+      : molecule.atoms.map(atom => atom === methyl ? { ...atom, element: "O" } : atom);
+    const patch = ProposedDocumentPatchSchema.parse({ reason: "Edit structure",
+      patch: { op: "updateObject", objectId: molecule.id, changes: { atoms, bonds: molecule.bonds.map(withoutStyle) } } });
+    const applied = applyPluginDocumentPatch(before, patch);
+    const normalized = normalizeCommittedDocument(applied.document);
+    const verified = await (refreshPluginPatchChemistry(before, normalized, rebasePluginPatch(before, patch), [molecule.id]) ?? normalized);
+    const after = propeneOf(verified);
+    expect(after.bonds.find(bond => bond.order === "double")!.display?.bondStyle).toBe(style);
+    expect(after.atoms.map(atom => atom.element).sort()).toEqual(kind === "coordinate-only update" ? ["C", "C", "C"] : ["C", "C", "O"]);
+    expect(applied.warnings).toEqual([]);
+  }, 60_000);
 });

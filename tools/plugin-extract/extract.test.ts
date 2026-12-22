@@ -10,8 +10,8 @@ import { extractPlugin, parseCliArgs, PluginExtractionError, repositoryRoot } fr
 import { readZipEntryNames } from "./zip";
 import { sdkVersionFrom } from "./gates";
 
-it("extracts the literal 0.1.29 SDK version used by distribution gates", () => {
-  expect(sdkVersionFrom(repositoryRoot, message => new PluginExtractionError(message))).toBe("0.1.29");
+it("extracts the literal 0.1.30 SDK version used by distribution gates", () => {
+  expect(sdkVersionFrom(repositoryRoot, message => new PluginExtractionError(message))).toBe("0.1.30");
 });
 
 // Windows refuses file symlinks without Developer Mode or admin rights. The refusal under test can

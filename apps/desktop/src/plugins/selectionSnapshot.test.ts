@@ -834,3 +834,52 @@ describe("the drawing a plugin was handed", () => {
     expect(pluginHandedDrawing({ ...molecule, atoms: [] }, structure)).toBeUndefined();
   });
 });
+
+describe("a double bond with one dashed line, as a plugin receives it", () => {
+  function propene(bondStyle?: "dashed-second-line"): ChemDraftDocument {
+    const molecule = {
+      id: "m1", type: "molecule", x: 0, y: 0, width: 40, height: 20, rotation: 0, style: {},
+      structureFormat: "smiles", structure: "C=CC", superatoms: [], rGroups: [],
+      atoms: [
+        { id: "a", element: "C", x: 0, y: 0, formalCharge: 0 },
+        { id: "b", element: "C", x: 22, y: 0, formalCharge: 0 },
+        { id: "c", element: "C", x: 33, y: 19, formalCharge: 0 }
+      ],
+      bonds: [
+        { id: "ab", fromAtomId: "a", toAtomId: "b", order: "double", display: { doubleBondSide: "left", ...(bondStyle ? { bondStyle } : {}) } },
+        { id: "bc", fromAtomId: "b", toAtomId: "c", order: "single" }
+      ]
+    } as const;
+    const blank = createEmptyDocument();
+    return applyPatch(blank, { op: "batch", patches: [
+      { op: "addObject", pageId: blank.pages[0]!.id, object: molecule as unknown as MoleculeObject },
+      { op: "setSelection", pageId: blank.pages[0]!.id, objectIds: ["m1"] }
+    ] });
+  }
+
+  it("hands an analyzer the same molfile as for a plain double bond, and says the style was not kept", () => {
+    const warnings: string[] = [];
+    const dashed = pluginFacingStructure(propene("dashed-second-line").pages[0]!.objects[0] as MoleculeObject, warnings);
+    const plain = pluginFacingStructure(propene().pages[0]!.objects[0] as MoleculeObject);
+    expect(dashed).toEqual(plain);
+    expect(dashed.structureFormat).toBe("molfile-v2000");
+    expect(parseMolfileGraph(dashed.structure).bonds.map(bond => bond.order)).toEqual(["double", "single"]);
+    expect(warnings).toEqual(["A double bond with one dashed line has no molfile form; written as bond type 2 (double), dashed style not preserved."]);
+  });
+
+  it("gives an older plugin's selection read the same structure, without a refusal", async () => {
+    const { PluginHost } = await import("@chemdraft/plugin-host");
+    const read = async (document: ChemDraftDocument) => {
+      const host = new PluginHost({ getActiveDocument: () => document, getSelection: warnings => buildPluginSelectionSnapshot(document, warnings) });
+      host.registerPlugin({ id: "org.test.oldnmr", name: "Old NMR", version: "1", apiVersion: "^0.1.0", entry: "index.js",
+        permissions: ["selection.read"], contributes: { commands: [{ id: "plugin.oldnmr.predict", title: "Predict" }] }
+      }, { commandHandlers: { "plugin.oldnmr.predict": async context => context.selection!.getSelection() } });
+      return await host.invokeCommand("plugin.oldnmr.predict") as { molecules: { structure: string; structureFormat: string }[] };
+    };
+    const dashed = await read(propene("dashed-second-line"));
+    const plain = await read(propene());
+    expect(dashed.molecules).toHaveLength(1);
+    expect(dashed.molecules.map(({ structure, structureFormat }) => ({ structure, structureFormat })))
+      .toEqual(plain.molecules.map(({ structure, structureFormat }) => ({ structure, structureFormat })));
+  });
+});

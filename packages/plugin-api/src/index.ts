@@ -70,6 +70,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * Companion builds support bounded coordinate retries, parameters, named XYZ and CGD inputs, candidate batches,
  * persistent workspaces, JSON output paths and an optional workspace-relative filed path from openCompanionOutput.
  * Plugins can share assistant tools and declare a Worker setup hook with scoped storage and a native app chooser.
+ * 0.1.30 adds bondStyle 'dashed-second-line': a double bond with only its second line dashed, display only.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -79,7 +80,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.29" as const;
+export const PluginApiVersion = "0.1.30" as const;
 
 // The public manifest extends the original handoff grammar. The native host compiles the
 // declarations and re-checks every request against the installed manifest before showing consent.

@@ -20,6 +20,7 @@ export function nativeBondToolStatusLabel(bondStyle: NativeBondDisplayStyle | un
   if (bondStyle === "bold") {
     return "bold bond";
   }
+  if (bondStyle === "dashed-second-line") return "double bond with one line dashed";
 
   return "single bond";
 }
@@ -39,7 +40,8 @@ export function nativePlacementStatusLabel(drag: NativePlacementDragState): stri
   }
   return drag.kind === "template" && drag.templateId
     ? `${nativeTemplateStatusLabel(drag.templateId)} template`
-    : `${drag.bondOrder && drag.bondOrder !== "single" ? `${drag.bondOrder} bond` : nativeBondToolStatusLabel(drag.bondStyle)} molecule`;
+    : `${drag.bondOrder && drag.bondOrder !== "single" && drag.bondStyle !== "dashed-second-line"
+      ? `${drag.bondOrder} bond` : nativeBondToolStatusLabel(drag.bondStyle)} molecule`;
 }
 
 export function nativeReactionArrowAriaLabel(arrowKind: ArrowObject["arrowKind"]): string {

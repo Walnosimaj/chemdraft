@@ -57,9 +57,9 @@ describe.each(["macos", "windows"] as const)("native multiple-bond flyout on %s"
     return container.querySelector<HTMLElement>('[role="menu"]')!;
   }
 
-  it.each(["tool.doubleBond", "tool.tripleBond", "tool.doubleBond:either", "tool.wavyBond"])("dispatches %s exactly once from the actual owner request", async id => {
+  it.each(["tool.doubleBond", "tool.tripleBond", "tool.doubleBond:either", "tool.doubleBond:dashed", "tool.wavyBond"])("dispatches %s exactly once from the actual owner request", async id => {
     const menu = await open(false, id === "tool.wavyBond" ? "tool.bond" : "tool.doubleBond");
-    expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(id === "tool.wavyBond" ? 6 : 3);
+    expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(id === "tool.wavyBond" ? 6 : 4);
     const button = menu.querySelector<HTMLButtonElement>(`[data-command-id="${id}"]`)!;
     await act(async () => { button.click(); button.click(); });
     expect(native.command).toHaveBeenCalledExactlyOnceWith(id, {
@@ -72,7 +72,7 @@ describe.each(["macos", "windows"] as const)("native multiple-bond flyout on %s"
   it.each(["tool.doubleBond", "tool.bond"])("never dispatches disabled choices for %s", async ownerId => {
     const menu = await open(true, ownerId);
     const buttons = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    expect(buttons).toHaveLength(ownerId === "tool.bond" ? 6 : 3);
+    expect(buttons).toHaveLength(ownerId === "tool.bond" ? 6 : 4);
     for (const button of buttons) {
       expect(button.disabled).toBe(true);
       await act(async () => button.click());
