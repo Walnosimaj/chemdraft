@@ -186,6 +186,272 @@ export interface ScreenPlacement {
   scale: number;
 }
 
+export interface SpinOverlayBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Ledger interactive3d-press-low-in-view-flattens: the pointer caller passes the live projected
+ * atom centers here, then uses the joined box for its outside-to-flatten hit test. */
+export function spinOverlayRotateBox(
+  selectionBox: SpinOverlayBox,
+  shownAtomPoints: readonly { x: number; y: number }[]
+): SpinOverlayBox {
+  if (shownAtomPoints.length === 0) return { ...selectionBox };
+  const left = Math.min(selectionBox.x, ...shownAtomPoints.map(point => point.x));
+  const top = Math.min(selectionBox.y, ...shownAtomPoints.map(point => point.y));
+  const right = Math.max(selectionBox.x + selectionBox.width, ...shownAtomPoints.map(point => point.x));
+  const bottom = Math.max(selectionBox.y + selectionBox.height, ...shownAtomPoints.map(point => point.y));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+export interface SymmetricEigen4 {
+  /** Diagonal after the sweeps: the eigenvalues, in column order of `vectors`. */
+  values: number[];
+  /** Row-major 4×4; column j is the eigenvector for values[j]. */
+  vectors: number[][];
+  /** Largest remaining |off-diagonal| element. */
+  offDiagonal: number;
+}
+
+/** Cyclic-by-largest symmetric Jacobi for a 4×4 matrix. Exported for tests only.
+ * Each step applies A' = Jᵀ A J with J = [[c, s], [-s, c]] in the (p, q) plane, i.e. column p becomes
+ * c·p − s·q and column q becomes s·p + c·q. Then a'_pq = ½(a_pp − a_qq)·sin 2θ + a_pq·cos 2θ, which
+ * vanishes for θ = ½·atan2(−2a_pq, a_pp − a_qq). Eigenvectors accumulate as V' = V J. */
+export function jacobiEigenSymmetric4(matrix: readonly (readonly number[])[]): SymmetricEigen4 {
+  const n = matrix.map(row => [...row]);
+  const vectors = [
+    [1, 0, 0, 0],
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+    [0, 0, 0, 1]
+  ];
+  const offDiagonal = () => {
+    let largest = 0;
+    for (let row = 0; row < 4; row += 1) {
+      for (let column = row + 1; column < 4; column += 1) largest = Math.max(largest, Math.abs(n[row][column]));
+    }
+    return largest;
+  };
+  for (let sweep = 0; sweep < 60; sweep += 1) {
+    let p = 0;
+    let q = 1;
+    let largest = 0;
+    for (let row = 0; row < 4; row += 1) {
+      for (let column = row + 1; column < 4; column += 1) {
+        if (Math.abs(n[row][column]) > largest) {
+          largest = Math.abs(n[row][column]);
+          p = row;
+          q = column;
+        }
+      }
+    }
+    if (largest < 1e-12) break;
+    const angle = 0.5 * Math.atan2(-2 * n[p][q], n[p][p] - n[q][q]);
+    const c = Math.cos(angle);
+    const sine = Math.sin(angle);
+    for (let k = 0; k < 4; k += 1) {
+      const nkp = n[k][p];
+      const nkq = n[k][q];
+      n[k][p] = c * nkp - sine * nkq;
+      n[k][q] = sine * nkp + c * nkq;
+    }
+    for (let k = 0; k < 4; k += 1) {
+      const npk = n[p][k];
+      const nqk = n[q][k];
+      n[p][k] = c * npk - sine * nqk;
+      n[q][k] = sine * npk + c * nqk;
+    }
+    for (let k = 0; k < 4; k += 1) {
+      const vkp = vectors[k][p];
+      const vkq = vectors[k][q];
+      vectors[k][p] = c * vkp - sine * vkq;
+      vectors[k][q] = sine * vkp + c * vkq;
+    }
+  }
+  return { values: [n[0][0], n[1][1], n[2][2], n[3][3]], vectors, offDiagonal: offDiagonal() };
+}
+
+/** Horn's 4×4 quaternion matrix for target ≈ R(q)·source. Exported for tests only. */
+export function hornQuaternionMatrix(source: readonly Vec3[], target: readonly Vec3[]): number[][] {
+  const s = Array.from({ length: 3 }, () => [0, 0, 0]);
+  for (let i = 0; i < source.length; i += 1) {
+    for (let row = 0; row < 3; row += 1) {
+      for (let column = 0; column < 3; column += 1) s[row][column] += source[i][row] * target[i][column];
+    }
+  }
+  return [
+    [s[0][0] + s[1][1] + s[2][2], s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0]],
+    [s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2]],
+    [s[2][0] - s[0][2], s[0][1] + s[1][0], -s[0][0] + s[1][1] - s[2][2], s[1][2] + s[2][1]],
+    [s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], -s[0][0] - s[1][1] + s[2][2]]
+  ];
+}
+
+/** Largest-eigenvector solution of Horn's 4×4 quaternion fit, by symmetric Jacobi sweeps.
+ * Exported for tests only. */
+export function hornFittedQuaternion(source: readonly Vec3[], target: readonly Vec3[]): Quaternion {
+  const { values, vectors } = jacobiEigenSymmetric4(hornQuaternionMatrix(source, target));
+  let largest = 0;
+  for (let i = 1; i < 4; i += 1) if (values[i] > values[largest]) largest = i;
+  const fitted = quatNormalize({
+    w: vectors[0][largest],
+    x: vectors[1][largest],
+    y: vectors[2][largest],
+    z: vectors[3][largest]
+  });
+  return fitted.w < 0 ? { w: -fitted.w, x: -fitted.x, y: -fitted.y, z: -fitted.z } : fitted;
+}
+
+function solve3(matrix: number[][], rhs: number[]): Vec3 | undefined {
+  const a = matrix.map((row, index) => [...row, rhs[index]]);
+  for (let column = 0; column < 3; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < 3; row += 1) if (Math.abs(a[row][column]) > Math.abs(a[pivot][column])) pivot = row;
+    if (Math.abs(a[pivot][column]) < 1e-12) return undefined;
+    [a[column], a[pivot]] = [a[pivot], a[column]];
+    for (let row = column + 1; row < 3; row += 1) {
+      const factor = a[row][column] / a[column][column];
+      for (let k = column; k < 4; k += 1) a[row][k] -= factor * a[column][k];
+    }
+  }
+  const answer = [0, 0, 0];
+  for (let row = 2; row >= 0; row -= 1) {
+    answer[row] = (a[row][3] - a[row].slice(row + 1, 3).reduce((sum, value, i) => sum + value * answer[row + 1 + i], 0)) / a[row][row];
+  }
+  return [answer[0], answer[1], answer[2]];
+}
+
+type ProjectedFitRow = readonly [number, number, Vec3];
+
+/** Fit the two observed coordinates and an optimal positive uniform page-pixels-per-conformer-unit scale.
+ * Horn's unused z=0 residual and the drawing's absolute pixel size must not distort the rotation. */
+function projectedFit(source: readonly Vec3[], target: readonly Vec3[], quaternion: Quaternion) {
+  const matrix = quatToViewMatrix(quaternion);
+  let rotated = source.map(point => projectPoint(matrix, point));
+  let projectedEnergy = 0;
+  let correlation = 0;
+  for (let index = 0; index < rotated.length; index += 1) {
+    projectedEnergy += rotated[index][0] ** 2 + rotated[index][1] ** 2;
+    correlation += rotated[index][0] * target[index][0] + rotated[index][1] * target[index][1];
+  }
+  let scale = projectedEnergy > 1e-12 ? correlation / projectedEnergy : 1;
+  let fittedQuaternion = quaternion;
+  if (scale <= 0) {
+    fittedQuaternion = quatNormalize(quatMultiply(quatFromAxisAngle([0, 0, 1], Math.PI), quaternion));
+    rotated = rotated.map((point): Vec3 => [-point[0], -point[1], point[2]]);
+    scale = -scale;
+  }
+  const rows: ProjectedFitRow[] = rotated.map((point, index) => {
+    const scaled: Vec3 = [point[0] * scale, point[1] * scale, point[2] * scale];
+    return [scaled[0] - target[index][0], scaled[1] - target[index][1], scaled];
+  });
+  return {
+    quaternion: fittedQuaternion,
+    scale,
+    rows,
+    error: rows.reduce((sum, row) => sum + row[0] ** 2 + row[1] ** 2, 0)
+  };
+}
+
+function refineProjectedFit(initial: Quaternion, source: readonly Vec3[], target: readonly Vec3[]): Quaternion {
+  let quaternion = projectedFit(source, target, initial).quaternion;
+  for (let iteration = 0; iteration < 16; iteration += 1) {
+    const fit = projectedFit(source, target, quaternion);
+    quaternion = fit.quaternion;
+    const { rows, error: before } = fit;
+    const hessian = Array.from({ length: 3 }, () => [0, 0, 0]);
+    const gradient = [0, 0, 0];
+    for (const [rx, ry, point] of rows) {
+      const derivatives = [[0, point[2], -point[1]], [-point[2], 0, point[0]]];
+      for (const [axis, derivative] of derivatives.entries()) {
+        const residual = axis === 0 ? rx : ry;
+        for (let row = 0; row < 3; row += 1) {
+          gradient[row] += derivative[row] * residual;
+          for (let column = 0; column < 3; column += 1) hessian[row][column] += derivative[row] * derivative[column];
+        }
+      }
+    }
+    const step = solve3(hessian, gradient.map(value => -value));
+    if (!step || vlen(step) < 1e-10) break;
+    const length = vlen(step);
+    const capped: Vec3 = length > 0.5
+      ? [step[0] * 0.5 / length, step[1] * 0.5 / length, step[2] * 0.5 / length]
+      : step;
+    let factor = 1;
+    let improved = false;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const delta = quatFromAxisAngle(capped, length > 0.5 ? 0.5 * factor : length * factor);
+      const candidate = projectedFit(source, target, quatNormalize(quatMultiply(delta, quaternion)));
+      if (candidate.scale > 0 && candidate.error < before) {
+        quaternion = candidate.quaternion;
+        improved = true;
+        break;
+      }
+      factor /= 2;
+    }
+    if (!improved) break;
+  }
+  return quaternion;
+}
+
+function nonCollinear(points: readonly Vec3[]): boolean {
+  if (points.length < 3) return false;
+  const origin = points[0];
+  for (let i = 1; i < points.length - 1; i += 1) {
+    const a: Vec3 = [points[i][0] - origin[0], points[i][1] - origin[1], points[i][2] - origin[2]];
+    for (let j = i + 1; j < points.length; j += 1) {
+      const b: Vec3 = [points[j][0] - origin[0], points[j][1] - origin[1], points[j][2] - origin[2]];
+      if (vlen(vcross(a, b)) > 1e-9) return true;
+    }
+  }
+  return false;
+}
+
+/** Ledger spin3d-plain-molecule-opens-turned: swap this for initialViewQuaternion at open. Horn's
+ * absolute-orientation method starts a proper-rotation fit on the 3×2 problem (drawn z = 0), refined
+ * with an optimal uniform scale; page y is negated exactly as in projectSpin. A mirrored drawing selects
+ * the other molecular face through a proper 3D rotation, never a reflection. Fewer than three
+ * non-collinear atoms keeps the old view. */
+export function drawingFittedViewQuaternion(
+  coords3d: ArrayLike<number>,
+  drawnPoints: readonly { x: number; y: number }[]
+): Quaternion {
+  const count = coords3d.length / 3;
+  if (count !== drawnPoints.length || !Number.isInteger(count)) return initialViewQuaternion(coords3d);
+  const sourceCenter = conformerCentroid(coords3d);
+  const targetCenter = drawnPoints.reduce((sum, point) => ({ x: sum.x + point.x / count, y: sum.y + point.y / count }), { x: 0, y: 0 });
+  const source: Vec3[] = [];
+  const target: Vec3[] = [];
+  for (let i = 0; i < count; i += 1) {
+    source.push([coords3d[i * 3] - sourceCenter[0], coords3d[i * 3 + 1] - sourceCenter[1], coords3d[i * 3 + 2] - sourceCenter[2]]);
+    target.push([drawnPoints[i].x - targetCenter.x, -(drawnPoints[i].y - targetCenter.y), 0]);
+  }
+  if (!nonCollinear(source) || !nonCollinear(target)) return initialViewQuaternion(coords3d);
+  const tiltStarts = Array.from({ length: 8 }, (_, index) => {
+    const angle = index * Math.PI / 4;
+    return [Math.cos(angle), Math.sin(angle), 0] as Vec3;
+  }).flatMap(axis => [quatFromAxisAngle(axis, Math.PI / 3), quatFromAxisAngle(axis, -Math.PI / 3)]);
+  const starts = [
+    hornFittedQuaternion(source, target), quatIdentity(), ...tiltStarts,
+    quatFromAxisAngle([1, 0, 0], Math.PI), quatFromAxisAngle([0, 1, 0], Math.PI),
+    quatFromAxisAngle([0, 0, 1], Math.PI), quatFromAxisAngle([1, 1, 0], Math.PI),
+    quatFromAxisAngle([1, -1, 0], Math.PI)
+  ];
+  let best = projectedFit(source, target, starts[0]).quaternion;
+  let bestError = Infinity;
+  for (const start of starts) {
+    const candidate = projectedFit(source, target, refineProjectedFit(start, source, target));
+    if (candidate.scale > 0 && candidate.error < bestError) {
+      best = candidate.quaternion;
+      bestError = candidate.error;
+    }
+  }
+  return best;
+}
+
 export interface SpinAtom {
   index: number;
   sx: number;

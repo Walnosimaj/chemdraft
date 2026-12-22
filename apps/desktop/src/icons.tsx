@@ -20,6 +20,7 @@ export type IconName =
   | "bond"
   | "doubleBond"
   | "eitherDoubleBond"
+  | "dashedDoubleBond"
   | "tripleBond"
   | "wavyBond"
   | "bracket"
@@ -157,6 +158,9 @@ export function Icon({ name, ...props }: IconProps) {
       return <svg {...common}><path d="M4 15 18 5M6 19 20 9" /></svg>;
     case "eitherDoubleBond":
       return <svg {...common}><path d="M4 15 20 9M6 19 18 5" /></svg>;
+    case "dashedDoubleBond":
+      // The double bond's two lines, the second one dashed (butt caps keep the gaps open).
+      return <svg {...common}><path d="M4 15 18 5" /><path d="M6 19 20 9" strokeDasharray="3.4 2.6" strokeLinecap="butt" /></svg>;
     case "tripleBond":
       return <svg {...common}><path d="M3 14 17 4M5 17 19 7M7 20 21 10" /></svg>;
     case "bond":

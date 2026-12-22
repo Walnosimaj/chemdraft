@@ -166,7 +166,8 @@ describe.each(["macos", "windows"] as const)("flyout Escape on %s", platform => 
     if (native) {
       expect(bus.queryVisibility).toHaveBeenCalled();
       expect(bus.hide).toHaveBeenCalled();
-      expect(bus.cancel).toHaveBeenCalledWith("palette.preview.cancel");
+      // The cancel names the document the popover was showing (palette-value-applies-to-other-tab).
+      expect(bus.cancel).toHaveBeenCalledWith("palette.preview.cancel", { documentKey: expect.any(String) });
     }
     else expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector("[data-active-tool]")?.getAttribute("data-active-tool")).toBe("tool.bond");

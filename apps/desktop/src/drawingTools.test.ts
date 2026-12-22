@@ -1,5 +1,8 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { reactionArrowKindForToolCommand } from "./documentWorkflow";
+import { nativeBondOrderForToolCommand, nativeBondStereoForToolCommand, nativeBondStyleForToolCommand, reactionArrowKindForToolCommand } from "./documentWorkflow";
+import { Icon } from "./icons";
 import {
   activateDrawingToolCommand,
   coreDrawingToolDefinitions,
@@ -27,6 +30,46 @@ describe("Phase 7 drawing tool activation", () => {
       activeCommandId: id, activeKind: "bond", lastOutcome: "activated"
     });
   });
+  it("registers the one-line-dashed double bond tool beside the E/Z-unspecified one", () => {
+    const id = bondDrawingToolCommandId("double", "dashed");
+    expect(id).toBe("tool.doubleBond:dashed");
+    expect(() => bondDrawingToolCommandId("single", "dashed")).toThrow();
+    const command = getDrawingToolCommandSpecs(getToolsetCommandSpecs()).find(candidate => candidate.id === id)!;
+    expect(command).toMatchObject({ title: "Double Bond, One Line Dashed", icon: "dashedDoubleBond", enabled: true });
+    expect(getDrawingToolDefinition(id)).toMatchObject({ kind: "bond", category: "structure" });
+    expect(activateDrawingToolCommand(createActiveToolState(), command).state).toMatchObject({
+      activeCommandId: id, activeKind: "bond", lastOutcome: "activated"
+    });
+    expect([nativeBondOrderForToolCommand(id), nativeBondStereoForToolCommand(id), nativeBondStyleForToolCommand(id)])
+      .toEqual(["double", undefined, "dashed-second-line"]);
+    const flyout = getToolsetItemGroups("core.main").flat().find(item => item.id === "tool.doubleBond")!.submenu!.items;
+    const ids = flyout.map(item => item.id);
+    expect(ids.indexOf(id)).toBe(ids.indexOf("tool.doubleBond:either") + 1);
+  });
+
+  it("draws the dashed double bond icon as the double bond's two lines with the second one dashed", () => {
+    const markup = renderToStaticMarkup(createElement(Icon, { name: "dashedDoubleBond" }));
+    const paths = [...markup.matchAll(/<path ([^>]*?)\/?>/g)].map(match => match[1]!);
+    expect(paths).toHaveLength(2);
+    expect(paths[0]).toContain('d="M4 15 18 5"');
+    expect(paths[0]).not.toContain("stroke-dasharray");
+    expect(paths[1]).toContain('d="M6 19 20 9"');
+    expect(paths[1]).toMatch(/stroke-dasharray="[\d. ]+"/);
+    // The plain double bond icon has the same two lines.
+    expect(renderToStaticMarkup(createElement(Icon, { name: "doubleBond" }))).toContain('d="M4 15 18 5M6 19 20 9"');
+  });
+
+  it("titles the fishhook tool as a half-headed arrow and keeps fishhook in its hint and id", () => {
+    const definition = getDrawingToolDefinition("tool.mechanismFishhook")!;
+    expect(definition.title).toBe("Half-Headed Arrow (Radical, One Electron)");
+    expect(formatDrawingToolUsageHint(definition.usageHint!)).toContain("fishhook");
+    expect(getDrawingToolDefinition("tool.mechanismArrow")!.title).toBe("Electron Pair Push Arrow");
+    const labels = getToolsetItemGroups("core.main").flat().flatMap(item => item.submenu?.items ?? [])
+      .filter(item => item.id === "tool.mechanismFishhook").map(item => item.title);
+    expect(labels.length).toBeGreaterThan(0);
+    expect(new Set(labels)).toEqual(new Set(["Half-Headed Arrow (Radical, One Electron)"]));
+  });
+
   it("defines command-backed core drawing tool kinds", () => {
     const commandsForKind = (kind: (typeof coreDrawingToolDefinitions)[number]["kind"]) =>
       coreDrawingToolDefinitions.filter((definition) => definition.kind === kind).map((definition) => definition.commandId);

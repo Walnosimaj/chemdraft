@@ -3,6 +3,7 @@ import { NativeFieldPatternSchema } from "./nativeFieldPatterns";
 import { isNativeRecord, NativeExtensionsSchema, NativeVersionSchema, ownNativeValue } from "./nativeCompatibilityState";
 import { normalizeAtomIsotope } from "./isotopes";
 import { atomicNumberForElementSymbol } from "./elements";
+import { bondKeepsDashedSecondLine } from "./dashedSecondLineBond";
 import { decodeBase64Bytes, imageBase64Error } from "./imageBytes";
 import { imagePixelLimitError, validatePngImage } from "./imageInfo";
 import { compileObjectReferenceCheck, objectReferenceField, type ObjectLink } from "./objectReferenceFields";
@@ -446,8 +447,12 @@ export const MoleculeBondDisplaySchema = z
     doubleBondSide: z.enum(["left", "right", "center", "automatic"]).optional(),
     /** Provenance of an explicit ring-double-bond position, used when the ring is redrawn. */
     doubleBondSideSource: z.enum(["imported", "user"]).optional(),
-    /** Wavy explicitly leaves the stereocentre at fromAtomId unknown; single bonds only. */
-    bondStyle: z.enum(["bold", "wedge", "hashed", "dashed", "wavy"]).optional(),
+    /**
+     * Wavy explicitly leaves the stereocentre at fromAtomId unknown; single bonds only.
+     * "dashed-second-line" dashes only the second line of a double bond (transition states); it is
+     * display only, and dropped from any bond that is not a double bond without stereo "either".
+     */
+    bondStyle: z.enum(["bold", "wedge", "hashed", "dashed", "wavy", "dashed-second-line"]).optional(),
     /** Perspective depth cue baked by the 3D flatten: 0 = farthest bond, 1 = nearest.
      *  Display-only (stroke weight) — never part of chemical identity. */
     depthWeight: z.number().min(0).max(1).optional()
@@ -477,6 +482,11 @@ export const MoleculeBondSchema = z
   })
   .transform((bond) => {
     if (bond.stereo === undefined) delete bond.stereo;
+    // Dropped, never rejected: 1.2.5 writes this style back onto a bond the user has since changed.
+    if (bond.display?.bondStyle === "dashed-second-line" && !bondKeepsDashedSecondLine(bond)) {
+      delete bond.display.bondStyle;
+      if (Object.keys(bond.display).length === 0) delete bond.display;
+    }
     return bond;
   });
 

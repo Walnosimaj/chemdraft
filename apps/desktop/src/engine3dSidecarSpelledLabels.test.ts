@@ -193,6 +193,7 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(input.atomIdByMolfileIndex).toEqual(drawn.atoms.map(a => a.id));
     expect(warnings).toEqual([expect.stringContaining(message)]);
     expect(warnings[0]).toContain("written as a dummy atom (*)");
+    expect(warnings[0]).toContain("Flatten remains blocked until the label is fixed.");
     expect(warnings.join(" ")).not.toMatch(/RDKit|unavailable|OpenChemLib/i);
     // Spin 3D writes the very same text.
     expect(serializeEngine3dMolfile(drawn)).toBe(input.molfile);
@@ -213,7 +214,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
     expect(await rdkitReads(molfile)).toBe(true);
     expect(warnings).toEqual(['Atom label "CH3" puts 4 bonds on C (1 to other atoms + 3 H) and carries 1 radical, more than a neutral C ' +
-      "can hold; written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it."]);
+      "can hold; written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it. " +
+      "Flatten remains blocked until the label is fixed."]);
     // Two radicals: still one bond to another atom.
     const two: string[] = [];
     serializeEngine3dMolfile(ethaneWith("NH2", { markRadicals: 2 }), two);
@@ -284,6 +286,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
     expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
       "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+    // Spin 3D can flatten this drawing (`supportedDativeContact`), so nothing says it is blocked.
+    expect(warnings.join(" ")).not.toContain("Flatten remains blocked");
     // The canvas does not flag a dative NH3, so the warning gives no "fix the label" advice; the writer's dative note stays.
     expect(warnings.join(" ")).not.toContain("Fix the label");
     expect(warnings).toContainEqual(expect.stringContaining("V2000 has no coordination bond type"));
@@ -299,6 +303,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "B", "*"]);
     expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
       "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+    // Spin 3D can flatten this drawing (`supportedDativeContact`), so nothing says it is blocked.
+    expect(warnings.join(" ")).not.toContain("Flatten remains blocked");
     expect(createEngine3dSessionInputFromMolecule(drawn).molfile).toBe(molfile);
     await rdkitEmbeds(molfile, drawn.atoms.length);
   });
@@ -310,6 +316,112 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(molfile)[2]).toEqual({ symbol: "N", valence: 3 });
     expect(warnings.join(" ")).not.toMatch(/Atom label/);
     await rdkitEmbeds(molfile, drawn.atoms.length);
+  });
+
+  // The exact text sent before Spin 3D could flatten these drawings (e9aa2cd3), written out: V2000, the label "*",
+  // the dashed bond a plain single. Leaving the bond out of the stored copy must never reach the engine.
+  it.each<[string, string, boolean, boolean, string[]]>([
+    ["NH3", "C", true, false, [
+      "",
+      "  ChemDraft",
+      "",
+      "  5  4  0  0  0  0  0  0  0  0999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   40.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   80.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  120.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  160.0000    0.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "  2  3  2  0  0  0  0",
+      "  3  4  1  0  0  0  0",
+      "  5  4  1  0  0  0  0",
+      "M  END",
+      ""
+    ]],
+    ["NH3", "C", false, false, [
+      "",
+      "  ChemDraft",
+      "",
+      "  5  4  0  0  0  0  0  0  0  0999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   40.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   80.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  120.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  160.0000    0.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "  2  3  2  0  0  0  0",
+      "  3  4  1  0  0  0  0",
+      "  4  5  1  0  0  0  0",
+      "M  END",
+      ""
+    ]],
+    ["OH2", "B", true, false, [
+      "",
+      "  ChemDraft",
+      "",
+      "  5  4  0  0  0  0  0  0  0  0999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   40.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   80.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  120.0000  -20.0000    0.0000 B   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  160.0000    0.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "  2  3  2  0  0  0  0",
+      "  3  4  1  0  0  0  0",
+      "  5  4  1  0  0  0  0",
+      "M  END",
+      ""
+    ]],
+    ["BH3", "N", false, false, [
+      "",
+      "  ChemDraft",
+      "",
+      "  5  4  0  0  0  0  0  0  0  0999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   40.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   80.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  120.0000  -20.0000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  160.0000    0.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "  2  3  2  0  0  0  0",
+      "  3  4  1  0  0  0  0",
+      "  4  5  1  0  0  0  0",
+      "M  END",
+      ""
+    ]],
+    ["NH3", "O", true, true, [
+      "",
+      "  ChemDraft",
+      "",
+      "  6  5  0  0  0  0  0  0  0  0999 V2000",
+      "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   40.0000  -20.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "   80.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  120.0000  -20.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  160.0000    0.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "    0.0000  -40.0000    0.0000 *   0  0  0  0  0  0  0  0  0  0  0  0",
+      "  1  2  1  0  0  0  0",
+      "  2  3  2  0  0  0  0",
+      "  3  4  1  0  0  0  0",
+      "  5  4  1  0  0  0  0",
+      "  6  1  1  0  0  0  0",
+      "M  END",
+      ""
+    ]]
+  ])("sends CH3-CH=CH-P with a typed %s on P=%s byte for byte as before (donor %s, second label %s)", (label, partner, donor, second, golden) => {
+    const drawn = molecule(
+      [atom("c1", "C", 0, 0), atom("c2", "C", 40, 20), atom("c3", "C", 80, 0), atom("p", partner, 120, 20), typed("x", label, 160, 0),
+        ...(second ? [typed("y", "NH3", 0, 40)] : [])],
+      [bond("b1", "c1", "c2"), bond("b2", "c2", "c3", "double"), bond("b3", "c3", "p"),
+        donor ? dashed("b4", "x", "p") : dashed("b4", "p", "x"), ...(second ? [dashed("b5", "y", "c1")] : [])]
+    );
+    const warnings: string[] = [];
+    const input = createEngine3dSessionInputFromMolecule(drawn, { warnings });
+    expect(input.molfile).toBe(golden.join("\n"));
+    expect(input.format).toBe("molfile-v2000");
+    expect(molfileAtomRows(input.molfile).filter(row => row.symbol === "*")).toHaveLength(second ? 2 : 1);
+    // Only a drawing Spin 3D can flatten drops the "blocked" sentence.
+    expect(warnings.join(" ").includes("Flatten remains blocked until the label is fixed.")).toBe(second);
   });
 
   it("refuses an unknown-order bond, as before", () => {

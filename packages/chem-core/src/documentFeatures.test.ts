@@ -91,7 +91,7 @@ describe("integrated 1.2 native document features", () => {
       expect(() => serializeDocument({ ...document, ignorableFields: [pattern] }))
         .toThrow(/known field pages\.\*\.objects\.\*\[type=molecule\]\.atoms\.\*\.labelAsGroup .*cannot be declared ignorable/);
     }
-    expect(NativeDocumentReaderVersion).toBe("1.2.5");
+    expect(NativeDocumentReaderVersion).toBe("1.2.6");
     // An older file's typed Ac at +1 carries no marker: it needs no newer reader and reads back as stored.
     const { labelAsGroup: _marker, ...older } = atom;
     const olderDocument = documentWithObject(moleculeWith([older]));

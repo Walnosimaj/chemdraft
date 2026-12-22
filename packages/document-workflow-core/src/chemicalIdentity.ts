@@ -1,4 +1,4 @@
-import { moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject } from "@chemdraft/chem-core";
+import { moleculeToMolfileV2000, moleculeToMolfileV3000, warningsBesideDashedSecondLine, type MoleculeObject } from "@chemdraft/chem-core";
 import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "./atoms";
 import type { RdkitJsMol, RdkitJson, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
@@ -263,8 +263,10 @@ export async function assertMoleculeMatchesSmiles(
   if (!source.valid) throw new Error(source.reason);
   if (!source.canonicalSmiles) throw new Error("RDKit did not return a canonical SMILES.");
   const warnings: string[] = [];
-  const molfile = chemicalIdentityMolfile(molecule, warnings);
-  if (warnings.length) throw new Error(warnings.join(" "));
+  const { molfile, molecule: written } = chemicalIdentitySource(molecule, warnings, "v2000");
+  // A double bond with one dashed line is written as the double bond it is; every other loss refuses.
+  const blocking = warningsBesideDashedSecondLine(warnings, written.bonds);
+  if (blocking.length) throw new Error(blocking.join(" "));
   const output = await inspect("molfile", molfile, source.canonicalSmiles);
   if (!output.valid) throw new Error(output.reason);
   if (!output.canonicalSmiles) throw new Error("RDKit did not return a canonical SMILES.");

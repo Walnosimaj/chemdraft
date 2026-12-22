@@ -72,6 +72,7 @@ import {
   applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomPointerFocalPoint, documentZoomStageLayout,
   useDocumentZoomFitReset, type DocumentZoomPointerAnchor
 } from "./zoomAnchor";
+import { scheduleTabScrollRepaint } from "./tabScrollRestore";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { nativeFilePanelOwnsEditCommands, onFileDialogRefused } from "./fileDialogGuard";
@@ -514,6 +515,7 @@ import {
 import {
   interactive3dPhaseLabel,
   interactive3dSessionStatus,
+  spin3dFlattenHistoryLabel,
   spin3dViewCanceledStatus,
   spin3dViewClosedByEditStatus,
   type Interactive3dPhase
@@ -580,6 +582,8 @@ import {
   applyNativeMoleculeBondOrderValueTarget,
   nativeBondCanBeMadePlain,
   nativeBondEditStatus,
+  nativeBondOrderEditStatus,
+  nativeBondOrderEditIsDisplayOnly,
   applyNativeMoleculeDeleteTarget,
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
@@ -922,6 +926,7 @@ import {
   cancelQuit,
   sendToolsetLayoutEdit,
   listenForToolsetCommands,
+  isToolsetCommandForOtherDocument,
   listenForToolsetWindowStates,
   openToolsetWindow,
   setMenuChecked,
@@ -1075,11 +1080,11 @@ import {
   type Quaternion,
   type Vec3
 } from "./interaction/rotation3d";
-import { bondDepthWeights, initialViewQuaternion, medianBondLength3d, projectSpin, orientedOverlayScale, overlayScale, spinJoinedBondFragments, type ScreenPlacement } from "./interaction/spinOverlay";
+import { bondDepthWeights, drawingFittedViewQuaternion, medianBondLength3d, projectSpin, orientedOverlayScale, overlayScale, spinJoinedBondFragments, spinOverlayRotateBox, type ScreenPlacement } from "./interaction/spinOverlay";
 import { applySpinFragmentArrangement, computeSpinFragmentArrangement, type SpinFragmentArrangement } from "./interaction/spinFragmentPlacement";
 import { getConformerWorkerClient } from "./conformerClient";
 import { buildSpin3dFlattenStereoOptions } from "./spin3dFlattenStereoPolicy";
-import { hasSpin3dStereoCandidates, Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { hasSpin3dStereoCandidates, omittedDativeContactStorageWarning, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { outOfPageEntryRefusal, outOfPageTurnRefusal, pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadRdkitWithAppLoader } from "./plugins/rdkitAppLoader";
 import {
@@ -2410,7 +2415,10 @@ export function MainWindow({
     status: string;
     pageFit?: ImportedPageFitPromptState;
   }>());
-  const pendingTabScrollRef = useRef<{ left: number; top: number } | undefined>(undefined);
+  // `resized`: the tab's zoom, pan or page size differs from the tab it replaced, so the scroll range changes with it.
+  const pendingTabScrollRef = useRef<{ left: number; top: number; resized?: boolean } | undefined>(undefined);
+  /** Cancels the frames that re-apply the last tab switch's scroll (tabScrollRestore.ts). */
+  const cancelTabScrollRepaintRef = useRef<() => void>(() => {});
   const [quitPromptOpen, setQuitPromptOpen] = useState<number>();
   const [quitPromptReady, setQuitPromptReady] = useState<number>();
   const quitRequestRef = useRef<number | undefined>(undefined);
@@ -2876,6 +2884,12 @@ export function MainWindow({
     // The tab closed or its document was replaced: a plugin text prompt asked from it ends as cancelled.
     if (key) pluginRuntimeRef.current?.prompts.cancelDocument(key);
   }, []);
+  // A palette value set for one document never lands on another (palette-value-applies-to-other-tab): a command
+  // or commit that names a document (`ToolsetCommandPayload.documentKey`) is dropped once another one is active.
+  // Nothing changes in either tab, and the palette already shows the active document's values. Keyless commands
+  // (tools, menus, shortcuts) always run.
+  const isPaletteCommandForOtherDocument = useCallback((documentKey: string | undefined) =>
+    isToolsetCommandForOtherDocument(documentKey, requestDocumentKey(activeDocumentTabIdRef.current)), [requestDocumentKey]);
   // The open tab whose document has this key (the active tab for no key); undefined once it closed or was replaced.
   const documentTabForKey = useCallback((key: string | undefined) => {
     const tabId = key === undefined ? activeDocumentTabIdRef.current
@@ -3530,6 +3544,8 @@ export function MainWindow({
   const activeNativeBondDisplayStyle = activeNativeBondToolStyle && activeNativeBondToolStyle !== "solid"
     ? activeNativeBondToolStyle
     : undefined;
+  // The one-line-dashed double tool edits a clicked bond like the Double Bond tool, not like a style tool.
+  const activeNativeDoubleBondToolStyle = activeNativeBondDisplayStyle === "dashed-second-line" ? activeNativeBondDisplayStyle : undefined;
   const activeNativeTemplateId = nativeTemplateForToolCommand(activeToolState.activeCommandId);
   const bondToolActive = activeNativeBondToolStyle !== undefined;
   const activeChargeToolValue = chargeValueForToolCommand(activeToolState.activeCommandId);
@@ -5705,18 +5721,21 @@ export function MainWindow({
     }
     const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, order);
     if (nextDocument === selectedDocument) {
-      setStatus(`Cannot set hovered bond to ${order}`);
+      setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, order) ?? `Cannot set hovered bond to ${order}`);
       return;
     }
 
-    commitDocumentChange(nextDocument, madePlain ? "Made bond plain" : undefined, false, undefined, CHEMISTRY_EDIT);
+    // A double bond losing its one dashed line changes display only, like the position cycle.
+    commitDocumentChange(nextDocument, madePlain ? "Made bond plain" : undefined, false, undefined,
+      nativeBondOrderEditIsDisplayOnly(selectedDocument, target, order) ? PRESERVE_CHEMISTRY : CHEMISTRY_EDIT);
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : `Set hovered bond to ${order}`));
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain"
+      : nativeBondOrderEditStatus(selectedDocument, target, order, undefined, "Set hovered bond")));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeBondDisplayStyle = useCallback((bondStyle: NativeBondDisplayStyle) => {
@@ -6350,6 +6369,8 @@ export function MainWindow({
     let state = spin3dStateRef.current;
     if (!state) return;
     const objectId = state.objectId;
+    const historyLabel = spin3dFlattenHistoryLabel(
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId);
     // Capture the session token: the stereo perception below is async, and a cancel-and-restart on
     // the same molecule during that await must not let this stale continuation commit old coords.
     const sessionGeneration = spin3dSessionGenerationRef.current;
@@ -6481,14 +6502,16 @@ export function MainWindow({
     const stereoNote = unrepresentableStereoKinds
       ? ` — note: ${unrepresentableStereoKinds.join(" & ")} stereochemistry isn't captured by the flat drawing (kept in the 3D model; lost on export or a structural edit)`
       : "";
+    const omittedDashedBondNote = stereoReference.omittedContact
+      ? ` — ${omittedDativeContactStorageWarning(flattenTarget, stereoReference.omittedContact)}` : "";
     try {
-      commitDocumentChangeWithPageFit(committedDocument, "Flatten Spin 3D", () => {
+      commitDocumentChangeWithPageFit(committedDocument, historyLabel, () => {
         const flattened = findDocumentObject(documentRef.current, objectId);
         if (flattened?.type === "molecule") {
           spin3dModelCacheRef.current.set(objectId, { signature: conformerGraphSignature(flattened), coords3d, quat, engine });
         }
         if (spin3dSessionGenerationRef.current === sessionGeneration) applySpin(undefined);
-        setStatus(baseStatus + stereoNote);
+        setStatus(baseStatus + stereoNote + omittedDashedBondNote);
       }, present => {
         try {
           assertSpin3dDocumentIdentity(sourceDocument, present, stereoReference);
@@ -6909,7 +6932,8 @@ export function MainWindow({
         return;
       }
       const embeddedCoords = conformer.mapping.coords3dByOriginalAtom;
-      const openingOrientation = initialViewQuaternion(embeddedCoords);
+      const drawnPoints = molecule.atoms.map(atom => ({ x: atom.x, y: atom.y }));
+      const openingOrientation = drawingFittedViewQuaternion(embeddedCoords, drawnPoints);
       const { bondPairs, atomLabels, atomLabelStyles, atoms, placement } = spinPlacementFor(molecule, embeddedCoords);
       const fragmentArrangement = computeSpinFragmentArrangement(molecule.atoms, embeddedCoords, bondPairs, openingOrientation);
       const coords3d = fragmentArrangement ? applySpinFragmentArrangement(embeddedCoords, fragmentArrangement, placement.scale) : embeddedCoords;
@@ -6921,8 +6945,7 @@ export function MainWindow({
       }
       applySpin({
         objectId,
-        // Open at a readable angle (principal plane toward the viewer + gentle tilt),
-        // not the engine's arbitrary — often edge-on — embedding orientation.
+        // A fresh conformer opens fitted to the atom order and orientation of the drawing.
         quat: openingOrientation,
         coords3d,
         bondPairs,
@@ -7226,11 +7249,13 @@ export function MainWindow({
       sendInteractive3dDragCommandRef.current("beginDrag", hit.atomId);
       return;
     }
-    const insideBox = spinOverlayInsideRotateArea(event, documentRef.current.pages[0], state.selectionBox, pageX, pageY);
+    const projection = projectSpin(state.previewCoords3d ?? state.coords3d, state.bondPairs, state.quat, state.placement);
+    const rotateBox = spinOverlayRotateBox(state.selectionBox, projection.atoms.map(atom => ({ x: atom.sx, y: atom.sy })));
+    const insideBox = spinOverlayInsideRotateArea(event, documentRef.current.pages[0], rotateBox, pageX, pageY);
     if (!insideBox) {
-      // Click outside the selection box commits the current orientation. A queued
+      // Click outside the rotate area commits the current orientation. A queued
       // click waits for this asynchronous flatten before replaying another gesture.
-      logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: flatten (outside the selection box)`);
+      logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: flatten (outside the rotate area)`);
       return commitSpinFlatten();
     }
     // Inside the box: grab to rotate. Capture is best-effort.
@@ -11618,6 +11643,8 @@ export function MainWindow({
   const installDocumentTab = useCallback((id: string) => {
     const snapshot = documentTabSnapshotsRef.current.get(id);
     if (!snapshot) return;
+    const leftViewport = viewportRef.current;
+    const leftPage = documentRef.current.pages[0];
     cancelDocumentTabSessions();
     clearDocumentInteractionState({ clearSpin3dModelCache: true });
     documentIdentityRef.current += 1;
@@ -11630,7 +11657,12 @@ export function MainWindow({
     setFileState(snapshot.file);
     viewportRef.current = normalizeDocumentZoomRange(snapshot.viewport);
     setViewport(viewportRef.current);
-    pendingTabScrollRef.current = { left: snapshot.scrollLeft, top: snapshot.scrollTop };
+    const nextPage = snapshot.history.present.pages[0];
+    pendingTabScrollRef.current = { left: snapshot.scrollLeft, top: snapshot.scrollTop,
+      resized: viewportRef.current.scale !== leftViewport.scale
+        || viewportRef.current.translateX !== leftViewport.translateX
+        || viewportRef.current.translateY !== leftViewport.translateY
+        || nextPage?.width !== leftPage?.width || nextPage?.height !== leftPage?.height };
     selectedNativeMoleculePartsRef.current = snapshot.parts;
     selectedNativeMoleculePartRef.current = snapshot.parts.at(-1);
     setSelectedNativeMoleculeParts(snapshot.parts);
@@ -11828,12 +11860,30 @@ export function MainWindow({
     const scroll = pendingTabScrollRef.current;
     const canvas = canvasRegionRef.current;
     if (scroll && canvas) {
+      cancelTabScrollRepaintRef.current();
+      cancelTabScrollRepaintRef.current = () => {};
       canvas.scrollLeft = scroll.left;
       canvas.scrollTop = scroll.top;
       pendingTabScrollRef.current = undefined;
       updateRulerFrame();
+      // WebKit (macOS, Linux) can paint the old tab's scroll when the content grew in this same turn,
+      // although scrollLeft/scrollTop read right: write the position again once the new size is painted.
+      if (scroll.resized) {
+        const tabId = activeDocumentTabIdRef.current;
+        const view = viewportRef.current;
+        cancelTabScrollRepaintRef.current = scheduleTabScrollRepaint(canvas, scroll, {
+          request: callback => window.requestAnimationFrame(callback),
+          cancel: handle => window.cancelAnimationFrame(handle)
+        }, {
+          isCurrent: () => activeDocumentTabIdRef.current === tabId && canvasRegionRef.current === canvas
+            && viewportRef.current.scale === view.scale && viewportRef.current.translateX === view.translateX
+            && viewportRef.current.translateY === view.translateY,
+          onRestored: updateRulerFrame
+        });
+      }
     }
   }, [activeDocumentTabId, document, updateRulerFrame]);
+  useEffect(() => () => cancelTabScrollRepaintRef.current(), []);
 
   const openDocumentContentsNow = useCallback(async (
     contents: DocumentContents,
@@ -17487,7 +17537,10 @@ export function MainWindow({
           !window.document.querySelector('[aria-haspopup="menu"][aria-expanded="true"]')) {
         event.preventDefault();
         cancelObjectStylePreview();
-        void sendPaletteCommandCancel("palette.preview.cancel").catch(() => undefined);
+        // The cancel names this document, as the palette's own do, so it never disarms another document's slider.
+        void sendPaletteCommandCancel("palette.preview.cancel", {
+          documentKey: requestDocumentKey(activeDocumentTabIdRef.current)
+        }).catch(() => undefined);
         return;
       }
       if (tableCellEditRef.current) return;
@@ -17745,6 +17798,7 @@ export function MainWindow({
     heldGestureRefusesEdits,
     isSnapshotSessionActive,
     replacePresentDocument,
+    requestDocumentKey,
     restoreToolAfterEyedropper,
     selectedNativeMoleculePart,
     assignHoveredNativeDeleteTarget,
@@ -18045,7 +18099,8 @@ export function MainWindow({
     let unlistenCommit: (() => void) | undefined;
     let unlistenCancel: (() => void) | undefined;
     let unlistenInspector: (() => void) | undefined;
-    void listenForToolsetCommands((commandId) => {
+    void listenForToolsetCommands((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       invokeCommandRef.current(commandId);
     })
       .then((cleanup) => {
@@ -18115,7 +18170,10 @@ export function MainWindow({
         unlistenTextStyleRequest = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandPreviews((commandId) => {
+    // A preview or cancel made for another document arrives late (after a tab switch): it neither shows a value
+    // on the active document nor cancels that document's own preview.
+    void listenForPaletteCommandPreviews((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.preview(commandId);
     })
       .then((cleanup) => {
@@ -18126,7 +18184,8 @@ export function MainWindow({
         unlistenPreview = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandCommits((commandId) => {
+    void listenForPaletteCommandCommits((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.commit(commandId);
     })
       .then((cleanup) => {
@@ -18137,7 +18196,8 @@ export function MainWindow({
         unlistenCommit = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandCancels(() => {
+    void listenForPaletteCommandCancels((_commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.cancel();
     })
       .then((cleanup) => {
@@ -18500,7 +18560,7 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
     setStatus(atomCount > 2
       ? `Extended carbon chain to ${atomCount} atoms`
-      : `Inserted ${bondOrder === "single" ? nativeBondToolStatusLabel(bondStyle) : `${bondOrder} bond`} molecule`);
+      : `Inserted ${bondOrder === "single" || bondStyle === "dashed-second-line" ? nativeBondToolStatusLabel(bondStyle) : `${bondOrder} bond`} molecule`);
   }, [commitDocumentChange]);
 
   const applyNativeTemplateDocumentAtPoint = useCallback((
@@ -22711,7 +22771,7 @@ export function MainWindow({
       return;
     }
 
-    if (activeNativeBondDisplayStyle && object?.type === "molecule" && point && nativeMoleculeHit?.kind === "bond") {
+    if (activeNativeBondDisplayStyle && !activeNativeDoubleBondToolStyle && object?.type === "molecule" && point && nativeMoleculeHit?.kind === "bond") {
       event.preventDefault();
       event.stopPropagation();
       applyNativeBondDisplayStyleDocumentTarget({ objectId, ...nativeMoleculeHit }, activeNativeBondDisplayStyle);
@@ -23160,26 +23220,33 @@ export function MainWindow({
       event.stopPropagation();
       const target = { objectId, ...nativeMoleculeHit };
       const selectedDocument = selectDocumentObject(document, objectId);
-      const cycled = doubleBondGestureCycle(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo);
+      const cycled = doubleBondGestureCycle(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo,
+        undefined, activeNativeDoubleBondToolStyle);
       if (cycled) {
         // Display-only: the default PRESERVE_CHEMISTRY policy refuses any chemistry change.
         if (commitDocumentChange(cycled.document, cycled.undoLabel)) setStatus(cycled.undoLabel);
         return;
       }
-      const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo);
+      const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, activeNativeBondOrder,
+        activeNativeBondStereo, activeNativeDoubleBondToolStyle);
       if (nextDocument === selectedDocument) {
-        setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, activeNativeBondOrder) ?? "Bond order not changed");
+        setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, activeNativeBondOrder, activeNativeDoubleBondToolStyle)
+          ?? "Bond order not changed");
         return;
       }
-      commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
+      // Adding or removing one dashed line on a double bond is display only, like the position cycle.
+      commitDocumentChange(nextDocument, undefined, false, undefined,
+        nativeBondOrderEditIsDisplayOnly(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo)
+          ? PRESERVE_CHEMISTRY : CHEMISTRY_EDIT);
       setActiveEditorObjectId(undefined);
       setActiveTextEditObjectId(undefined);
       setActiveAtomLabelEdit(undefined);
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
-      setStatus(nativeBondEditStatus(selectedDocument, nextDocument,
-        activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`));
+      setStatus(nativeBondEditStatus(selectedDocument, nextDocument, activeNativeBondStereo
+        ? "Set double bond to E/Z unspecified"
+        : nativeBondOrderEditStatus(selectedDocument, target, activeNativeBondOrder, activeNativeDoubleBondToolStyle, "Set bond")));
       return;
     }
 
@@ -23290,6 +23357,7 @@ export function MainWindow({
     activeNativeBondOrder,
     activeNativeBondStereo,
     activeNativeBondToolStyle,
+    activeNativeDoubleBondToolStyle,
     activeNativeTemplateId,
     addChargeToHoveredNativeAtom,
     assignHoveredNativeDeleteTarget,

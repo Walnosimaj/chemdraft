@@ -1,4 +1,4 @@
-import { type MoleculeObject } from "@chemdraft/chem-core";
+import { dashedSecondLineWriterWarning, type MoleculeObject } from "@chemdraft/chem-core";
 import type { ExportWarning } from "@chemdraft/export-engine";
 
 import { moleculeSmiles, type ComputeStructureIdentifiers } from "./moleculeSmiles";
@@ -59,7 +59,7 @@ export type StructureNameOutcome =
 // - Abbreviation expansion preserves the exact graph; retain its informational warning.
 // - Charge separation is emitted only when elements, hydrogens, radicals, isotopes and total
 //   charge match; the host still verifies the name by exact canonical-SMILES read-back.
-// - Only dashed DISPLAY on a double/triple/aromatic bond is harmless: the chemical order is
+// - Only dashed DISPLAY (both lines or one) on a double/triple/aromatic bond is harmless: the order is
 //   retained, and dashes here carry no charge, H count, isotope, radical, stereo or fragment data.
 // - Dative-to-single, unknown/query or unresolved aromatic orders (with or without literal-atom
 //   H-count loss), omitted literal valences (unknown order or sum >14), and dummy/R-group
@@ -73,7 +73,8 @@ const displayOnlyV2000Warnings = new Set([
   "Dashed display on a triple bond is not a coordination bond; written to SMILES as triple, dashed style not preserved.",
   "Dashed display on an aromatic bond is not a coordination bond; written to SMILES as single, dashed style not preserved.",
   "Dashed display on an aromatic bond is not a coordination bond; written to SMILES as double, dashed style not preserved.",
-  "Dashed display on an aromatic bond is not a coordination bond; written to SMILES as aromatic, dashed style not preserved."
+  "Dashed display on an aromatic bond is not a coordination bond; written to SMILES as aromatic, dashed style not preserved.",
+  dashedSecondLineWriterWarning("SMILES")
 ]);
 
 const controlCharacter = /[\u0000-\u001f\u007f-\u009f]/;

@@ -442,8 +442,10 @@ describe("toolset bridge interactions", () => {
     expect(fillSlider?.disabled).toBe(false);
     await act(async () => {
       if (fillSlider) {
-        fillSlider.value = "42";
-        fillSlider.dispatchEvent(new Event("change", { bubbles: true }));
+        // As a real drag does: the browser sets the value and fires input. A ring slider commits only a value the
+        // user moved it to, so the release alone (with no change React saw) would commit nothing.
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(fillSlider, "42");
+        fillSlider.dispatchEvent(new Event("input", { bubbles: true }));
         fillSlider.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
       }
       await Promise.resolve();

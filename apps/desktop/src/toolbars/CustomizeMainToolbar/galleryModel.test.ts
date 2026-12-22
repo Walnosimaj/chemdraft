@@ -71,8 +71,21 @@ describe("buildGalleryModel", () => {
 });
 
 describe("buildGallerySections", () => {
+  it.each(["fishhook", "half-headed", "Half-Headed Arrow"])("finds the half-headed arrow by %s, once", search => {
+    const found = buildGallerySections(allPaletteCommands(), [], new Set(), search)
+      .flatMap(section => section.entries).filter(entry => entry.commandId === "tool.mechanismFishhook");
+    expect(found).toHaveLength(1);
+    expect(found[0]!.title).toBe("Half-Headed Arrow (Radical, One Electron)");
+  });
+
+  it("files the one-line-dashed double bond tool under Bonds & Chains", () => {
+    const bonds = buildGallerySections(allPaletteCommands(), [], new Set(), "one line dashed")
+      .find(section => section.id === "bonds");
+    expect(bonds?.entries.map(entry => entry.commandId)).toEqual(["tool.doubleBond:dashed"]);
+  });
+
   it("offers all direct bond and chain tools from the shipped catalog in Bonds & Chains", () => {
-    const ids = ["tool.wavyBond", "tool.doubleBond:either", "tool.doubleBond", "tool.tripleBond", "tool.chain", "tool.chainFlexible"];
+    const ids = ["tool.wavyBond", "tool.doubleBond:either", "tool.doubleBond:dashed", "tool.doubleBond", "tool.tripleBond", "tool.chain", "tool.chainFlexible"];
     const catalog = allPaletteCommands();
     const sections = buildGallerySections(catalog, [], new Set(), "");
     const bonds = sections.find(section => section.id === "bonds");

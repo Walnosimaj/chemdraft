@@ -3,7 +3,7 @@
 // Callers own engine loading; this shared writer also serves headless exports.
 
 import { isAssignedStereochemistryLabel } from "@chemdraft/analysis-core";
-import { atomImpliedRadicalCount, atomStatedHydrogenCount, isDativeBond, moleculeToMolfileV2000, moleculeBracketWarningMessages, rGroupNumberFromLabel, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { atomImpliedRadicalCount, atomStatedHydrogenCount, dashedSecondLineWriterWarning, isDashedSecondLineBond, isDativeBond, moleculeToMolfileV2000, moleculeBracketWarningMessages, rGroupNumberFromLabel, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import type { ExportWarning } from "@chemdraft/export-engine";
 import {
   atomDrawnHydrogenCount,
@@ -226,6 +226,10 @@ async function writeMoleculeSmiles(
       engineUnavailable = true;
       // A failed engine load or parse falls back per molecule, without dropping its record.
     }
+  }
+  // Both fallbacks below write a one-line-dashed double bond as a plain double, as the molfile route does.
+  if (molecule.bonds.some(isDashedSecondLineBond)) {
+    warnings.push({ code: "export.smiles_v2000_loss", message: dashedSecondLineWriterWarning("SMILES"), severity: "warning", objectId: molecule.id });
   }
   // A verified record can carry RDKit stereo that the fallback's drawing heuristic cannot see,
   // such as an alkene whose substituent is isotopic hydrogen. Its note for an unassigned centre is

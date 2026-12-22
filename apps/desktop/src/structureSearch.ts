@@ -1,7 +1,7 @@
 // Portions adapted from Octet Draw (https://github.com/SamChemMan/Octet-Draw), Copyright 2026 Sam Ellis, licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Modified for ChemDraft: selected-fragment searches through shared commands, per-site consent and native browser opening.
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { bracketPairs, resolveRepeatUnitAtomMembership, type ChemDraftDocument } from "@chemdraft/chem-core";
+import { bracketPairs, resolveRepeatUnitAtomMembership, warningsBesideDashedSecondLine, type ChemDraftDocument } from "@chemdraft/chem-core";
 import { transformPointForObject } from "@chemdraft/layout-engine";
 import { repeatUnitExportWarnings, repeatUnits } from "@chemdraft/export-engine";
 import type { CommandSpec } from "./commands";
@@ -140,8 +140,10 @@ export function createStructureSearchController(deps: SearchDependencies) {
       }
       const warnings: string[] = [];
       const result = await (deps.serialize ?? copyAsSmiles)(document, warnings);
-      // A lossy clipboard fallback is unsuitable for a structure search: refuse its warnings.
-      if (warnings.length) throw new Error(`Structure search refused: ${warnings.join(" ")}`);
+      // A lossy clipboard fallback is unsuitable for a structure search: refuse its warnings. A double
+      // bond with one dashed line is searched as the double bond it is.
+      const blocking = warningsBesideDashedSecondLine(warnings, molecules.flatMap(molecule => molecule.bonds));
+      if (blocking.length) throw new Error(`Structure search refused: ${blocking.join(" ")}`);
       const smiles = stripSearchCxSmiles(result ?? "");
       if (!smiles) throw new Error(STRUCTURE_SEARCH_SELECTION_REASON);
       const key = `chemdraft.structure-search.consent.${site}.v1`;

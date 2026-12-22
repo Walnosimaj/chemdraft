@@ -51,11 +51,11 @@ beforeAll(async () => {
 });
 afterAll(() => resetRdkitForTesting());
 
-function modeledDrawing() {
+function modeledDrawing(coords3d: Float64Array = seed) {
   const drawing = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 },
     depictSmiles2D("C1CCCCCCC1").molfile, "molfile-v2000");
   return attachSpin3dModelFromConformer(drawing, getSelectedMolecule(drawing)!.id, {
-    coords3d: seed, orientation
+    coords3d, orientation
   });
 }
 
@@ -68,6 +68,13 @@ function pointer(target: Element, type: string, x: number, y: number, shiftKey =
 
 function angleDegrees(q: Quaternion): number {
   return 2 * Math.atan2(Math.hypot(q.x, q.y, q.z), q.w) * 180 / Math.PI;
+}
+
+/** Angle in degrees of the rotation taking orientation `a` to orientation `b` (sign-independent). */
+function angleBetweenDegrees(a: Quaternion, b: Quaternion): number {
+  const dot = Math.abs(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z) /
+    (Math.hypot(a.w, a.x, a.y, a.z) * Math.hypot(b.w, b.x, b.y, b.z));
+  return 2 * Math.acos(Math.min(1, dot)) * 180 / Math.PI;
 }
 
 describe("Spin 3D rotate area is sized in screen pixels", () => {
@@ -164,13 +171,15 @@ describe("Spin 3D rotate area is sized in screen pixels", () => {
     await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
   }
 
-  /** A stepped 100 CSS px drag from `start` (client px); returns the last orientation drawn, if any. */
-  async function stepDrag(svg: SVGSVGElement, start: Point): Promise<Quaternion | undefined> {
+  /** A stepped drag from `start` (client px); returns the last orientation drawn, if any. */
+  async function stepDrag(svg: SVGSVGElement, start: Point, delta: Point = { x: 100, y: 0 }): Promise<Quaternion | undefined> {
     vi.mocked(projectSpin).mockClear();
     await act(async () => {
       pointer(svg, "pointerdown", start.x, start.y);
-      for (let step = 1; step <= 10; step += 1) pointer(svg, "pointermove", start.x + step * 10, start.y);
-      pointer(svg, "pointerup", start.x + 100, start.y);
+      for (let step = 1; step <= 10; step += 1) {
+        pointer(svg, "pointermove", start.x + delta.x * step / 10, start.y + delta.y * step / 10);
+      }
+      pointer(svg, "pointerup", start.x + delta.x, start.y + delta.y);
     });
     await flushFrame();
     const call = vi.mocked(projectSpin).mock.calls.at(-1);
@@ -262,6 +271,46 @@ describe("Spin 3D rotate area is sized in screen pixels", () => {
     const far = candidates.find(point => point.x >= 0 && point.x <= page.width && point.y >= 0 && point.y <= page.height);
     expect(far, "a point 300 px off the box that is still on the page").toBeDefined();
     await expectFlattensAt({ x: far!.x * zoom, y: far!.y * zoom });
+  });
+
+  it("after a 90-degree turn rotates near a shown atom outside the drawn box, and flattens far from both", async () => {
+    const coords = Float64Array.from(seed);
+    coords[2] = 5;
+    const drawing = modeledDrawing(coords);
+    await mount(drawing);
+    const svg = await openSpin();
+    const turned = await stepDrag(svg, outsideBox(drawing, 0), { x: 0, y: 300 });
+    expect(turned).toBeDefined();
+    expect(Math.abs(angleDegrees(turned!) - 90)).toBeLessThanOrEqual(1);
+
+    const shown = vi.mocked(projectSpin).mock.results.at(-1)!.value.atoms as Array<{ sx: number; sy: number }>;
+    const molecule = getSelectedMolecule(drawing)!;
+    const box = { x: molecule.x, y: molecule.y, right: molecule.x + molecule.width, bottom: molecule.y + molecule.height };
+    const candidates = shown.flatMap(atom => [
+      { x: atom.sx + 30, y: atom.sy }, { x: atom.sx - 30, y: atom.sy },
+      { x: atom.sx, y: atom.sy + 30 }, { x: atom.sx, y: atom.sy - 30 }
+    ].map(point => ({
+      point,
+      outsideBy: Math.max(box.x - point.x, point.x - box.right, box.y - point.y, point.y - box.bottom),
+      distance: Math.hypot(point.x - atom.sx, point.y - atom.sy)
+    }))).sort((a, b) => b.outsideBy - a.outsideBy);
+    const near = candidates[0]!;
+    expect(near.distance).toBe(30);
+    expect(near.outsideBy).toBeGreaterThan(48);
+
+    const rotated = await stepDrag(svg, near.point, { x: 30, y: 0 });
+    expect(rotated).toBeDefined();
+    expect(angleBetweenDegrees(turned!, rotated!), "the nearby press started a drag that turned the molecule")
+      .toBeGreaterThan(5);
+    expect(overlay(), "the nearby press rotated instead of flattening").not.toBeNull();
+    expect(status()).not.toContain("Flattened");
+
+    const far = { x: 20, y: 20 };
+    expect(Math.max(box.x - far.x, far.x - box.right, box.y - far.y, far.y - box.bottom)).toBeGreaterThan(48);
+    expect(Math.min(...shown.map(atom => Math.hypot(atom.sx - far.x, atom.sy - far.y)))).toBeGreaterThan(78);
+    await act(async () => pointer(svg, "pointerdown", far.x, far.y));
+    await vi.waitFor(() => expect(overlay()).toBeNull());
+    expect(status()).toContain("Flattened");
   });
 
   it("a press on an atom in Interactive 3D still starts a pull", async () => {

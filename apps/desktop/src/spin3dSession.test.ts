@@ -63,7 +63,7 @@ import {
 import { MainWindow } from "./MainWindow";
 import * as documentWorkflow from "./documentWorkflow";
 import * as fragmentPlacement from "./interaction/spinFragmentPlacement";
-import { initialViewQuaternion, medianBondLength3d, overlayScale, projectSpin } from "./interaction/spinOverlay";
+import { drawingFittedViewQuaternion, medianBondLength3d, overlayScale, projectSpin } from "./interaction/spinOverlay";
 import { quatToViewMatrix } from "./interaction/rotation3d";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 
@@ -260,7 +260,7 @@ describe("Spin 3D session state", () => {
       scale: overlayScale(molecule.atoms, refined, pairs)
     };
     expect(placement.scale).not.toBe(overlayScale(molecule.atoms, embedded, pairs));
-    const orientation = initialViewQuaternion(embedded);
+    const orientation = drawingFittedViewQuaternion(embedded, molecule.atoms);
     const expected = documentWorkflow.flattenSpunMolecule(fixture, molecule.id, refined, quatToViewMatrix(orientation), { placement });
     expect(expected.status).toBe("committed");
     const flatten = vi.spyOn(documentWorkflow, "flattenSpunMolecule");

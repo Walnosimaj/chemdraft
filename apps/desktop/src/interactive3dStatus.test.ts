@@ -14,7 +14,7 @@ import {
   updateEngine3dWorkspaceDrag
 } from "./engine3dSidecar";
 import { createEngine3dTestTransport } from "./engine3dTestTransport";
-import { interactive3dPhaseLabel, interactive3dSessionStatus, spin3dViewCanceledStatus, spin3dViewClosedByEditStatus } from "./interactive3dStatus";
+import { interactive3dPhaseLabel, interactive3dSessionStatus, spin3dFlattenHistoryLabel, spin3dViewCanceledStatus, spin3dViewClosedByEditStatus } from "./interactive3dStatus";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -144,6 +144,11 @@ describe("Interactive 3D status line", () => {
     expect(spin3dViewClosedByEditStatus(false)).toBe("Spin 3D closed without flattening: the drawing changed");
     expect(spin3dViewClosedByEditStatus(true, false)).toBe("Interactive 3D closed without flattening.");
     expect(spin3dViewClosedByEditStatus(false, false)).toBe("Spin 3D closed without flattening.");
+  });
+
+  it("names the flatten undo entry after the active 3D view", () => {
+    expect(spin3dFlattenHistoryLabel(true)).toBe("Flatten Interactive 3D");
+    expect(spin3dFlattenHistoryLabel(false)).toBe("Flatten Spin 3D");
   });
 });
 

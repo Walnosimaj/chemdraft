@@ -1,17 +1,22 @@
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 
-import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, type Vec3 } from "./rotation3d";
+import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, rotateVectorByQuat, type Quaternion, type Vec3 } from "./rotation3d";
 import {
   bondDepthWeights,
   conformerCentroid,
+  drawingFittedViewQuaternion,
+  hornFittedQuaternion,
+  hornQuaternionMatrix,
   initialViewQuaternion,
+  jacobiEigenSymmetric4,
   medianBondLength2d,
   medianBondLength3d,
   orientedOverlayScale,
   overlayScale,
   projectSpin,
-  spinJoinedBondFragments
+  spinJoinedBondFragments,
+  spinOverlayRotateBox
 } from "./spinOverlay";
 
 const Z: Vec3 = [0, 0, 1];
@@ -141,6 +146,122 @@ describe("spinOverlay — projection", () => {
   });
 });
 
+describe("spinOverlayRotateBox", () => {
+  it("joins the drawn box and the atoms as currently shown without mutating either input", () => {
+    const selectionBox = { x: 10, y: 20, width: 30, height: 40 };
+    const points = [{ x: -5, y: 25 }, { x: 70, y: 90 }, { x: 20, y: 30 }];
+    const before = structuredClone({ selectionBox, points });
+    expect(spinOverlayRotateBox(selectionBox, points)).toEqual({ x: -5, y: 20, width: 75, height: 70 });
+    expect({ selectionBox, points }).toEqual(before);
+  });
+
+  it("returns a copy of the drawn box for an empty atom list", () => {
+    const selectionBox = { x: 10, y: 20, width: 30, height: 40 };
+    const joined = spinOverlayRotateBox(selectionBox, []);
+    expect(joined).toEqual(selectionBox);
+    expect(joined).not.toBe(selectionBox);
+  });
+});
+
+describe("drawingFittedViewQuaternion", () => {
+  const coords = [0, 0, 0.1, 1.4, 0.1, -0.05, 2.1, 1.1, 0.1, 0.4, 1.8, -0.1, -0.6, 0.8, 0.15];
+  const bonds: [number, number][] = [[0, 1], [1, 2], [0, 3], [0, 4]];
+  const knownView = quatFromAxisAngle([0.3, 0.8, 0.5], 0.9);
+
+  function drawing(mirror = false) {
+    return projectSpin(coords, bonds, knownView, { centerX: 300, centerY: 200, scale: 22 }).atoms.map(atom => ({
+      x: 300 + (mirror ? -(atom.sx - 300) : atom.sx - 300),
+      y: atom.sy
+    }));
+  }
+
+  function expectScaledFit(
+    source: number[], bondPairs: [number, number][], drawn: { x: number; y: number }[], expectedScale: number
+  ) {
+    const fitted = drawingFittedViewQuaternion(source, drawn);
+    const matrix = quatToViewMatrix(fitted);
+    const determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9]) -
+      matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8]) +
+      matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+    expect(determinant).toBeCloseTo(1, 9);
+    const projected = projectSpin(source, bondPairs, fitted, { centerX: 0, centerY: 0, scale: 1 }).atoms;
+    const drawnCenter = drawn.reduce((center, point) => ({
+      x: center.x + point.x / drawn.length, y: center.y + point.y / drawn.length
+    }), { x: 0, y: 0 });
+    const centered = drawn.map(point => ({ x: point.x - drawnCenter.x, y: point.y - drawnCenter.y }));
+    let projectedEnergy = 0;
+    let correlation = 0;
+    projected.forEach((atom, index) => {
+      projectedEnergy += atom.sx ** 2 + atom.sy ** 2;
+      correlation += atom.sx * centered[index].x + atom.sy * centered[index].y;
+    });
+    const scale = correlation / projectedEnergy;
+    expect(scale).toBeGreaterThan(0);
+    expect(scale).toBeCloseTo(expectedScale, 4);
+    projected.forEach((atom, index) => {
+      expect(Math.hypot(scale * atom.sx - centered[index].x, scale * atom.sy - centered[index].y)).toBeLessThan(2e-5);
+    });
+  }
+
+  function expectFitted(drawn: { x: number; y: number }[]) {
+    expectScaledFit(coords, bonds, drawn, 22);
+  }
+
+  it("fits the drawn projection with a proper rotation", () => expectFitted(drawing()));
+  it("shows the other face for an x-mirrored drawing, still with a proper rotation", () => expectFitted(drawing(true)));
+
+  it("fits a 60-degree tilt and 20-pixel scale instead of choosing the face-on view", () => {
+    const planar = [1, 0, 0, 0, 1, 0, -1, 0, 0, 0, -1, 0];
+    const tilted = quatFromAxisAngle([1, 0, 0], Math.PI / 3);
+    const drawn = projectSpin(planar, [], tilted, { centerX: 0, centerY: 0, scale: 20 }).atoms.map(atom => ({
+      x: atom.sx, y: atom.sy
+    }));
+    [[20, 0], [0, -10], [-20, 0], [0, 10]].forEach(([x, y], index) => {
+      expect(drawn[index].x).toBeCloseTo(x, 12);
+      expect(drawn[index].y).toBeCloseTo(y, 12);
+    });
+    expectScaledFit(planar, [], drawn, 20);
+  });
+
+  it.each([
+    { name: "branched conformer, oblique view", source: coords, view: knownView, scale: 22 },
+    { name: "branched conformer, reverse view", source: coords, view: quatFromAxisAngle([0.2, -0.7, 0.4], -1.3), scale: 17 },
+    {
+      name: "asymmetric planar conformer, face on",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatIdentity(), scale: 20
+    },
+    {
+      name: "asymmetric planar conformer, rolled",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatFromAxisAngle(Z, Math.PI / 4), scale: 13
+    },
+    {
+      name: "asymmetric planar conformer, tilted",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatFromAxisAngle([1, 0, 0], Math.PI / 3), scale: 20
+    },
+    {
+      name: "second nonplanar conformer, turned",
+      source: [0, 0, 0.3, 1.2, 0.2, -0.4, 1.8, 1.4, 0.2, -0.2, 1.7, -0.3, -1.1, 0.4, 0.6, 0.7, -1.2, 0.1],
+      view: quatFromAxisAngle([0.8, 0.1, -0.5], 2.2), scale: 9
+    }
+  ])("fits $name with a positive scale and no 180-degree flip", ({ source, view, scale }) => {
+    const drawn = projectSpin(source, [], view, { centerX: 120, centerY: -40, scale }).atoms.map(atom => ({
+      x: atom.sx, y: atom.sy
+    }));
+    expectScaledFit(source, [], drawn, scale);
+  });
+
+  it("falls back to the existing opening view for collinear atoms", () => {
+    const line = [0, 0, 0, 1, 0, 0, 2, 0, 0];
+    const points = [{ x: 0, y: 0 }, { x: 20, y: 20 }, { x: 40, y: 40 }];
+    expect(drawingFittedViewQuaternion(line, points)).toEqual(initialViewQuaternion(line));
+    expect(drawingFittedViewQuaternion([0, 0, 0, 1, 0, 0], [{ x: 0, y: 0 }, { x: 1, y: 0 }]))
+      .toEqual(initialViewQuaternion([0, 0, 0, 1, 0, 0]));
+  });
+});
+
 describe("spinOverlay — bondDepthWeights (overlay ↔ flatten parity)", () => {
   it("matches the flatten depth-weight recipe for a tilted chain", () => {
     // Same fixture as spinFlatten.test.ts "bakes normalized near/far bond weights":
@@ -190,5 +311,60 @@ describe("spin overlay display consistency", () => {
     expect(centered.children).toHaveLength(1);
     expect(centered.children[0]).toMatchObject({ kind: "element", tag: "line" });
     expect(molecule).toEqual(original);
+  });
+});
+
+describe("hornFittedQuaternion (Horn step alone)", () => {
+  const rotation = quatFromAxisAngle([0.3, -0.8, 0.5], 1.1);
+
+  function centered(points: Vec3[]): Vec3[] {
+    const c = points.reduce<Vec3>((sum, p) => [sum[0] + p[0] / points.length, sum[1] + p[1] / points.length, sum[2] + p[2] / points.length], [0, 0, 0]);
+    return points.map(p => [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
+  }
+
+  function expectSameRotation(actual: Quaternion, expected: Quaternion) {
+    const sign = actual.w * expected.w + actual.x * expected.x + actual.y * expected.y + actual.z * expected.z < 0 ? -1 : 1;
+    expect(Math.abs(sign * actual.w - expected.w)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.x - expected.x)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.y - expected.y)).toBeLessThan(1e-6);
+    expect(Math.abs(sign * actual.z - expected.z)).toBeLessThan(1e-6);
+  }
+
+  function expectDiagonalised(source: Vec3[], target: Vec3[]) {
+    const matrix = hornQuaternionMatrix(source, target);
+    const { values, vectors, offDiagonal } = jacobiEigenSymmetric4(matrix);
+    expect(offDiagonal).toBeLessThan(1e-9);
+    // Each column is a true eigenvector of the original matrix: N v = λ v.
+    for (let column = 0; column < 4; column += 1) {
+      for (let row = 0; row < 4; row += 1) {
+        const nv = matrix[row].reduce((sum, value, k) => sum + value * vectors[k][column], 0);
+        expect(Math.abs(nv - values[column] * vectors[row][column])).toBeLessThan(1e-9);
+      }
+    }
+  }
+
+  it("recovers an exact 3D-to-3D rotation", () => {
+    const source = centered([[0, 0, 0.3], [1.2, 0.2, -0.4], [1.8, 1.4, 0.2], [-0.2, 1.7, -0.3], [-1.1, 0.4, 0.6], [0.7, -1.2, 0.1]]);
+    const target = source.map(point => rotateVectorByQuat(rotation, point));
+    expectDiagonalised(source, target);
+    expectSameRotation(hornFittedQuaternion(source, target), rotation);
+  });
+
+  it("recovers the rotation from a projected drawing (z = 0)", () => {
+    // In the rotated frame the conformer's covariance is diagonal, so the projected (z = 0) Horn
+    // problem has the generating rotation as its unique optimum.
+    const rotated: Vec3[] = [];
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) rotated.push([2 * sx, 1.1 * sy, 0.6 * sz]);
+    rotated.push([1.5, 0, 0], [-1.5, 0, 0], [0, 0.4, 0], [0, -0.4, 0], [0, 0, 0.9], [0, 0, -0.9]);
+    const inverse: Quaternion = { w: rotation.w, x: -rotation.x, y: -rotation.y, z: -rotation.z };
+    const source = rotated.map(point => rotateVectorByQuat(inverse, point));
+    const matrix = quatToViewMatrix(rotation);
+    const target = source.map((point): Vec3 => {
+      const x = matrix[0] * point[0] + matrix[1] * point[1] + matrix[2] * point[2];
+      const y = matrix[4] * point[0] + matrix[5] * point[1] + matrix[6] * point[2];
+      return [x, y, 0];
+    });
+    expectDiagonalised(source, target);
+    expectSameRotation(hornFittedQuaternion(source, target), rotation);
   });
 });

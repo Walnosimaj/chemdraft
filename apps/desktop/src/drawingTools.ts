@@ -112,6 +112,14 @@ export const coreDrawingToolDefinitions = [
     usageHint: usageHint("click canvas or atom", "click bond to leave E/Z unspecified", "Esc exits")
   },
   {
+    commandId: bondDrawingToolCommandId("double", "dashed"),
+    title: "Double Bond, One Line Dashed",
+    kind: "bond",
+    category: "structure",
+    icon: "dashedDoubleBond",
+    usageHint: usageHint("click canvas or atom", "click bond to dash one line", "Esc exits")
+  },
+  {
     commandId: "tool.wedgeBond",
     title: "Solid Wedge Bond",
     kind: "bond",
@@ -334,11 +342,11 @@ export const coreDrawingToolDefinitions = [
   },
   {
     commandId: "tool.mechanismFishhook",
-    title: "Radical Push Arrow",
+    title: "Half-Headed Arrow (Radical, One Electron)",
     kind: "arrow",
     category: "annotation",
     icon: "charge",
-    usageHint: usageHint("drag atom/charge to atom/charge", "drag handles to snake the curve", "Esc exits")
+    usageHint: usageHint("drag atom/charge to atom/charge to draw a fishhook", "drag handles to snake the curve", "Esc exits")
   },
   {
     commandId: "tool.lonePair",

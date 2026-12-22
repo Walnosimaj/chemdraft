@@ -126,7 +126,7 @@ describe("desktop toolset mapping", () => {
       submenu: { id: "multiple-bond-tools", type: "command-grid" },
       tooltip: { title: "Double Bond" }, layout: { colSpan: 1, rowSpan: 1 }
     });
-    expect(double.submenu?.items.map(command => command.id)).toEqual(["tool.doubleBond", "tool.tripleBond", "tool.doubleBond:either"]);
+    expect(double.submenu?.items.map(command => command.id)).toEqual(["tool.doubleBond", "tool.tripleBond", "tool.doubleBond:either", "tool.doubleBond:dashed"]);
   });
   it("maps legacy command items to schema-backed palette items", () => {
     const item = getToolsetItemGroups("core.legacy", registry([legacyToolset]))[0][0];
