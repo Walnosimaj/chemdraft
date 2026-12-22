@@ -274,7 +274,9 @@ runs:
             owner=$(xdotool getwindowpid "$window" 2>/dev/null) || continue
             belongs_to_launch "$owner" || continue
             xprop -id "$window" WM_TRANSIENT_FOR 2>/dev/null | grep -q 'window id' && continue
-            [[ "$(xdotool getwindowname "$window" 2>/dev/null)" == 'ChemDraft on Linux' ]] && continue
+            case "$(xdotool getwindowname "$window" 2>/dev/null)" in
+              'ChemDraft on Linux' | 'Take the Tour') continue ;;
+            esac
             printf '%s\n' "$window"
             return 0
           done
@@ -366,9 +368,14 @@ runs:
           # it with OK, as a user would, before the screenshot looks for the Main Toolbar and
           # before any menu or clipboard check. A missing notice fails: it means it regressed.
           # linux_notice.py finds it by X window title or over AT-SPI; on failure it writes
-          # linux-notice-* files into $logs, which the calling workflow uploads.
-          /usr/bin/python3 "$action_path/x11-interaction.py" --linux-notice "$main_pid" "$logs" \
-            || fail 'The first-launch Linux notice check failed. See the preceding check output'
+          # linux-notice-* files into $logs, which the calling workflow uploads. The same step then
+          # focuses the document and waits for the automatic "Take the Tour" dialog, which the
+          # native host admits only while the document is focused and idle after the notice. It
+          # closes the tour with "Skip tour", so the clipboard checks' keys reach the document.
+          # A tour that never appears is logged, not a failure.
+          document=$(document_window) || fail 'The ChemDraft document window was not found while the first-launch Linux notice was open'
+          /usr/bin/python3 "$action_path/x11-interaction.py" --linux-notice "$main_pid" "$document" "$logs" \
+            || fail 'The first-launch Linux notice or tour check failed. See the preceding check output'
           # Exclude the native menu bar: a blank WebKit surface has few colors. A rendered
           # document includes antialiased rulers, page edges and canvas controls.
           capture=(import)

@@ -27,7 +27,12 @@ The check:
    AT-SPI (linux_notice.py), fails if it never appears, and closes it with the "OK" answer: its
    "OK" button over AT-SPI when AT-SPI lists it, else Escape, else a window close request, all
    of which answer "OK". While it is open it is modal and hides the floating toolbars, so
-   nothing below runs, and no focus is reported, until it has closed;
+   nothing below runs, and no focus is reported, until it has closed. It then focuses the
+   document and waits up to 30 s for the automatic "Take the Tour" dialog, which needs a focused,
+   idle document and takes the keyboard (apps/desktop/src/tour/tourState.ts and
+   automatic_tour_idle in dialog_windows.rs), and closes it with its "Skip tour" button (else
+   Escape, else a close request). A tour that never appears is logged and the check goes on;
+   Weston cannot focus a window, so there it makes only an immediate tour-presence check;
 2. pastes propane with Edit > Paste and records the document's chemistry with Edit > Select All,
    Edit > Copy As > SMILES and Edit > Copy (the native selection JSON);
 3. opens Drawn Structure Settings from View > Toolbars, whose number fields are enabled only
@@ -80,7 +85,7 @@ import time
 
 # The first-launch notice handling shared with x11-interaction.py, from this script's folder.
 import linux_notice
-from linux_notice import NOTICE_TITLE
+from linux_notice import NOTICE_TITLE, TOUR_TITLE
 
 SOCKET = "chemdraft-field-smoke"
 TEXT = "UTF8_STRING"
@@ -432,9 +437,10 @@ class Session:
             if "window id" in transient.stdout.decode(errors="replace"):
                 continue
             # GTK3 ignores the notice's owner, so it is not transient either; only its title
-            # tells it apart from the document.
+            # tells it apart from the document. The tour is owned by the document, so it should
+            # be transient, but its title is excluded too in case a window manager drops that.
             name = run("xdotool", "getwindowname", window, check=False)
-            if name.stdout.decode(errors="replace").strip() == NOTICE_TITLE:
+            if name.stdout.decode(errors="replace").strip() in (NOTICE_TITLE, TOUR_TITLE):
                 continue
             return window
         raise SmokeFailure("no visible ChemDraft document window")
@@ -466,6 +472,29 @@ def copied(target):
     return wait_for(check, f"ChemDraft did not copy {target}", seconds=5)
 
 
+def report_clipboard(Atspi, pid, moment):
+    """Print what the clipboard offers and where the focus is; never raises.
+
+    Called when the ChemDraft selection type could not be read after Edit > Copy, so the log
+    tells the cases apart: an offer from ChemDraft without its own type (the copy event reached
+    the page but ChemDraft's write never landed), text/html or text/plain only (WebKit copied a
+    DOM text selection), or the host sentinel still there (Copy went to another window)."""
+    try:
+        try:
+            targets = read_clipboard("TARGETS").decode(errors="replace").split()
+        except SmokeFailure as error:
+            targets = f"unreadable ({error})"
+        try:
+            text = read_clipboard(TEXT).decode(errors="replace")[:200]
+        except SmokeFailure as error:
+            text = f"unreadable ({error})"
+        print(f"Clipboard {moment}: TARGETS {targets}; {TEXT} (first 200 characters) {text!r}",
+              flush=True)
+        report_focus(Atspi, pid, moment)
+    except Exception as error:  # diagnostics must never hide the real failure
+        print(f"Could not report the clipboard {moment}: {error}", flush=True)
+
+
 def chemistry(Atspi, pid):
     """The whole document's SMILES and a summary of its native selection JSON."""
     choose(Atspi, pid, "Edit", "Select All")
@@ -475,13 +504,20 @@ def chemistry(Atspi, pid):
     host_clipboard(SENTINEL)
     choose(Atspi, pid, "Edit", "Copy")
     try:
-        payload = json.loads(copied(SELECTION))
+        selection = copied(SELECTION)
+    except SmokeFailure:
+        # Explain the failure, then raise it unchanged: no retry here and no weaker check.
+        report_clipboard(Atspi, pid, f"after Edit > Copy gave no {SELECTION}")
+        raise
+    try:
+        payload = json.loads(selection)
         objects = [
             (item["type"], sorted(str(atom.get("element", "")) for atom in item.get("atoms", [])),
              sorted(str(bond.get("order", "")) for bond in item.get("bonds", [])))
             for item in payload["objects"]
         ]
     except (KeyError, TypeError, ValueError) as error:
+        report_clipboard(Atspi, pid, f"after Edit > Copy gave invalid {SELECTION}")
         raise SmokeFailure(f"invalid ChemDraft selection JSON: {error}") from error
     return smiles, sorted(objects)
 
@@ -635,8 +671,15 @@ def report_focus(Atspi, pid, moment):
           flush=True)
 
 
-def require_document_focus(session, Atspi, document):
-    """Edit > Paste, Copy and Select All follow the focused ChemDraft window, if there is one."""
+def require_document_focus(session, Atspi, document, moment="before the Edit menu commands"):
+    """Focus the document and reject focus held by another ChemDraft window.
+
+    The automatic tour needs a focused document, so main() calls this before waiting for it and
+    paste_propane checks again after the tour closes. Edit > Paste, Copy and Select All also
+    follow the focused ChemDraft window, if there is one. This runs once before each group of
+    Edit commands, never inside their retries: handing the document the focus again each time
+    would hide another window taking it between commands.
+    """
     # Under Openbox and KWin this hands the document the focus. Weston's X window manager may
     # undo it.
     run("xdotool", "windowfocus", document, check=False)
@@ -651,7 +694,7 @@ def require_document_focus(session, Atspi, document):
         wait_for(document_or_none, "Another ChemDraft window kept the focus from the document",
                  seconds=10)
     finally:
-        report_focus(Atspi, session.main_pid, "before the Edit menu commands")
+        report_focus(Atspi, session.main_pid, moment)
 
 
 # Points to try for an empty canvas click, as fractions of the document window. Propane is
@@ -709,6 +752,16 @@ def click_document(session, Atspi, document):
     choose(Atspi, session.main_pid, "Edit", "Select All")
 
 
+def session_owns(session):
+    def owns(pid):
+        try:
+            return os.getsid(pid) == session.app.pid
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    return owns
+
+
 def dismiss_linux_notice(session, Atspi):
     """Wait for the first-launch notice, then close it with OK, as a user would.
 
@@ -718,13 +771,21 @@ def dismiss_linux_notice(session, Atspi):
     "Report an issue…" (the default button, which would launch a browser). On failure it
     writes linux-notice-* diagnostics to this compositor's log folder.
     """
-    def owns(pid):
-        try:
-            return os.getsid(pid) == session.app.pid
-        except (ProcessLookupError, PermissionError):
-            return False
+    linux_notice.dismiss_linux_notice(session.main_pid, session.logs, session_owns(session),
+                                      session.alive, Atspi)
 
-    linux_notice.dismiss_linux_notice(session.main_pid, session.logs, owns, session.alive, Atspi)
+
+def dismiss_guided_tour(session, Atspi, document):
+    """Focus the document, then answer the automatic tour before any Edit command."""
+    require_document_focus(session, Atspi, document, "before waiting for the automatic tour")
+    seconds = linux_notice.TOUR_SECONDS
+    if session.compositor == "weston":
+        print("Weston gives no window keyboard focus, and automatic_tour_idle requires a focused "
+              "document, so the automatic tour cannot open here; checking once without the full "
+              f"{seconds} s wait", flush=True)
+        seconds = 0
+    linux_notice.dismiss_guided_tour(session.main_pid, session_owns(session), session.alive, Atspi,
+                                     seconds=seconds)
 
 
 def open_settings_toolbar(Atspi, pid):
@@ -1130,9 +1191,13 @@ def main(bundle, package, logs, compositor):
             # field click) therefore start from the state a user is in once the notice is
             # gone, never from focus held by the box.
             dismiss_linux_notice(session, Atspi)
+            # The automatic tour needs a focused, idle document and takes the keyboard. Focus the
+            # document and answer the tour now, before any Edit command, so it cannot open in the
+            # middle of them. require_document_focus in paste_propane then checks the focus again.
+            dismiss_guided_tour(session, Atspi, document)
             wait_for(lambda: session.window("ChemDraft Main Toolbar"),
                      "The Main Toolbar window did not appear", seconds=30, interval=1)
-            report_focus(Atspi, session.main_pid, "after startup and the Linux notice")
+            report_focus(Atspi, session.main_pid, "after startup, the Linux notice and the tour")
             session.report_input_path("after startup")
             before = paste_propane(session, Atspi, document)
             print(f"Document before typing: {before[0].decode()} {before[1]}", flush=True)
