@@ -1,5 +1,5 @@
 import { BatchDocumentPatchSchema, keepDashedSecondLineStyles, type Anchor, type CompatibilityWarning,
-  type DocumentObject, type DocumentPatch } from "@chemdraft/chem-core";
+  type DocumentObject, type DocumentPatch, type MoleculeBond } from "@chemdraft/chem-core";
 import type { ChemDraftDocument, NormalizedProposedDocumentPatch } from "@chemdraft/plugin-api";
 
 /** Rebase insertions and native references before either scope preflight or application. */
@@ -91,7 +91,7 @@ export function rebasePluginPatch(
     remappedIds.set(originalId, id);
     return insertion;
   });
-  const keptOps = rebasedOps.map(op => withDashedSecondLineKept(document, op));
+  const keptOps = keepDashedSecondLineStylesInBatch(document, rebasedOps);
   if (patch.op === "batch") return { ...proposed, patch: { op: "batch", patches: keptOps } };
   if (keptOps[0] === patch) return proposed;
   return { ...proposed, patch: keptOps[0]! };
@@ -222,10 +222,25 @@ function centredOnPage(object: DocumentObject, page: ChemDraftDocument["pages"][
  * Every accepted plugin write passes here: a molecule update that resubmits its bonds without the
  * one-line-dashed style on a double bond that keeps it (`keepDashedSecondLineStyles`) keeps the style.
  */
-function withDashedSecondLineKept(document: ChemDraftDocument, op: DocumentPatch): DocumentPatch {
-  if (op.op !== "updateObject" || !("bonds" in op.changes) || !Array.isArray(op.changes.bonds)) return op;
-  const target = document.pages.flatMap(page => page.objects).find(object => object.id === op.objectId);
-  if (target?.type !== "molecule") return op;
-  const bonds = keepDashedSecondLineStyles(target.bonds, op.changes.bonds);
+function keepDashedSecondLineStylesInBatch(document: ChemDraftDocument, ops: readonly DocumentPatch[]): DocumentPatch[] {
+  const currentBonds = new Map<string, readonly MoleculeBond[]>(document.pages.flatMap(page => page.objects.flatMap(object =>
+    object.type === "molecule" ? [[object.id, object.bonds] as const] : [])));
+  return ops.map(op => {
+    const kept = withDashedSecondLineKept(op.op === "updateObject" ? currentBonds.get(op.objectId) : undefined, op);
+    if (kept.op === "addObject") {
+      if (kept.object.type === "molecule") currentBonds.set(kept.object.id, kept.object.bonds);
+      else currentBonds.delete(kept.object.id);
+    } else if (kept.op === "removeObject") {
+      currentBonds.delete(kept.objectId);
+    } else if (kept.op === "updateObject" && "bonds" in kept.changes && Array.isArray(kept.changes.bonds)) {
+      currentBonds.set(kept.objectId, kept.changes.bonds);
+    }
+    return kept;
+  });
+}
+
+function withDashedSecondLineKept(before: readonly MoleculeBond[] | undefined, op: DocumentPatch): DocumentPatch {
+  if (!before || op.op !== "updateObject" || !("bonds" in op.changes) || !Array.isArray(op.changes.bonds)) return op;
+  const bonds = keepDashedSecondLineStyles(before, op.changes.bonds);
   return bonds === op.changes.bonds ? op : { ...op, changes: { ...op.changes, bonds: [...bonds] } };
 }

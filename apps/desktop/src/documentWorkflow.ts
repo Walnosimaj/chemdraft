@@ -18237,8 +18237,12 @@ function selectionClipboardNativeSource(document: ChemDraftDocument, objects: Do
   const copied = copyNativeObjectExtensions(document, scoped, new Map(objects.map(object => [object.id, object.id])));
   // A payload needing a newer app than 1.2.5 carries the version header too, so 1.2.5 reads it as it
   // reads such a file (a one-line-dashed double bond as a plain double) instead of rejecting it.
-  return copied.compatibility.nativeExtensions?.length ||
-    compareNativeVersions(minimumAppVersionForDocument(copied), selectionClipboardUnheadedReaderVersion) > 0 ? copied : undefined;
+  return selectionClipboardNeedsNativeSource(copied) ? copied : undefined;
+}
+
+function selectionClipboardNeedsNativeSource(document: ChemDraftDocument): boolean {
+  return !!document.compatibility.nativeExtensions?.length ||
+    compareNativeVersions(minimumAppVersionForDocument(document), selectionClipboardUnheadedReaderVersion) > 0;
 }
 
 /** The newest release that reads a selection payload without a version header as its own format. */
@@ -18297,7 +18301,7 @@ export function parseSelectionClipboardPayload(
       kind: "chemdraft-selection",
       version: 1,
       objects,
-      ...(read.document.compatibility.nativeExtensions?.length ? { nativeSource: read.document } : {}),
+      ...(selectionClipboardNeedsNativeSource(read.document) ? { nativeSource: read.document } : {}),
       ...(Array.isArray(payload.warnings) ? { warnings: payload.warnings.filter((message): message is string => typeof message === "string") } : {}),
       selectionIds: payload.selectionIds.filter((id): id is string => typeof id === "string"),
       bounds: {

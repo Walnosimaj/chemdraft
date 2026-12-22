@@ -21,8 +21,10 @@ describe("assistant summary", () => {
     const document = context.getDocument()!;
     document.pages[0]!.objects[0] = { ...molecule, bonds: molecule.bonds.map(bond =>
       ({ ...bond, order: "double" as const, display: { bondStyle: "dashed-second-line" as const } })) };
+    context.chemistry.inspectStructure = async () => ({ valid: true as const,
+      canonicalSmiles: "C=C", identitySmiles: "C=C", heavyAtoms: 2, formula: "C2H4", warnings: [] });
     const entry = (await documentSummary(context)).objects.find(object => object.id === molecule.id)!;
-    expect(entry).toMatchObject({ smiles: "CC", formula: "C2H6" });
+    expect(entry).toMatchObject({ smiles: "C=C", formula: "C2H4" });
     expect(entry.warnings).toEqual([dashedSecondLineWriterWarning()]);
     // A both-lines-dashed double bond still withholds them, as before.
     document.pages[0]!.objects[0] = { ...molecule, bonds: molecule.bonds.map(bond =>

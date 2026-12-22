@@ -1,6 +1,7 @@
-import { applyPatch, createEmptyDocument, type BracketObject, type DocumentObject, type DocumentPatch } from "@chemdraft/chem-core";
-import { ProposedDocumentPatchSchema } from "@chemdraft/plugin-api";
+import { applyPatch, createEmptyDocument, type BracketObject, type DocumentObject, type DocumentPatch, type MoleculeObject } from "@chemdraft/chem-core";
+import { PluginApiVersion, ProposedDocumentPatchSchema } from "@chemdraft/plugin-api";
 import { describe, expect, it } from "vitest";
+import { PluginHost } from "./index";
 import { rebasePluginPatch } from "./rebasePluginPatch";
 
 const bracket = (id: string, pairId: string, side: "open" | "close"): BracketObject => ({
@@ -86,5 +87,47 @@ describe("shared plugin insertion rebasing", () => {
     } })).toThrow("Refused by host");
     expect(inspected).toBe(true);
     expect(document.pages[0].objects).toEqual([]);
+  });
+
+  describe("one-line-dashed double bonds", () => {
+    const molecule: MoleculeObject = {
+      id: "molecule", type: "molecule", x: 100, y: 100, width: 22, height: 0, rotation: 0, style: {},
+      structureFormat: "smiles", structure: "C=C", superatoms: [], rGroups: [],
+      atoms: [{ id: "a", element: "C", x: 100, y: 100, formalCharge: 0 },
+        { id: "b", element: "C", x: 122, y: 100, formalCharge: 0 }],
+      bonds: [{ id: "bond", fromAtomId: "a", toAtomId: "b", order: "double", display: { bondStyle: "dashed-second-line" } }]
+    };
+    const empty = createEmptyDocument();
+    const pageId = empty.pages[0]!.id;
+    const document = applyPatch(empty, { op: "addObject", pageId, object: molecule });
+    const plainBonds = molecule.bonds.map(({ display: _display, ...bond }) => bond);
+    const update = (bonds: MoleculeObject["bonds"]) => ({ op: "updateObject" as const, objectId: molecule.id, changes: { bonds } });
+    const proposed = (patches: DocumentPatch[]) => ProposedDocumentPatchSchema.parse({
+      reason: "Batch rewrite", patch: { op: "batch", patches }
+    });
+
+    it("does not restore a style removed by an earlier operation in the same batch", () => {
+      const rebased = rebasePluginPatch(document, proposed([update([]), update(plainBonds)]));
+      const result = applyPatch(document, rebased.patch);
+      expect((result.pages[0]!.objects[0] as MoleculeObject).bonds[0]!.display?.bondStyle).toBeUndefined();
+    });
+
+    it("uses a styled insertion as the baseline for its later rebased update", () => {
+      const rebased = rebasePluginPatch(document, proposed([
+        { op: "removeObject", objectId: molecule.id }, { op: "addObject", pageId, object: molecule }, update(plainBonds)
+      ]));
+      const result = applyPatch(document, rebased.patch);
+      expect((result.pages[0]!.objects[0] as MoleculeObject).bonds[0]!.display?.bondStyle).toBe("dashed-second-line");
+    });
+
+    it("keeps the style through default proposal acceptance", () => {
+      const host = new PluginHost({ getActiveDocument: () => document });
+      const pluginId = "org.chemdraft.test.dashed-second-line";
+      host.registerPlugin({ id: pluginId, name: "Test", version: "1.0.0", apiVersion: PluginApiVersion,
+        entry: "index.js", permissions: ["document.proposePatch"] });
+      const queued = host.proposePatch(pluginId, { reason: "Rewrite bonds", patch: update(plainBonds) });
+      const result = host.acceptProposedPatch(queued.id, document);
+      expect((result.pages[0]!.objects[0] as MoleculeObject).bonds[0]!.display?.bondStyle).toBe("dashed-second-line");
+    });
   });
 });

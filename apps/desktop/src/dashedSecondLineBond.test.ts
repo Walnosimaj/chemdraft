@@ -409,4 +409,12 @@ describe("the selection clipboard payload", () => {
     const { nativeSource: _source, ...rest } = payload;
     expect(serializeSelectionClipboardPayload(payload)).toBe(JSON.stringify(rest));
   });
+
+  it.each([true, false])("survives parse then serialize byte for byte (styled: %s)", styledSelection => {
+    const document = withMiddle("double");
+    const source = styledSelection ? clickWithTool(document, "bond_002") : document;
+    const serialized = serializeSelectionClipboardPayload(createSelectionClipboardPayload(source)!);
+    const parsed = parseSelectionClipboardPayload(serialized)!;
+    expect(serializeSelectionClipboardPayload(parsed)).toBe(serialized);
+  });
 });

@@ -3382,7 +3382,8 @@ export class PluginHost {
     // recorder sees the ops of whatever applies the proposal through these options.
     const requested = requestedHydrogenCountRecorder(applyOptions.beforeObjectWrite, applyOptions.beforeObjectTargets);
     const recorded = { ...applyOptions, beforeObjectWrite: requested.beforeObjectWrite, beforeObjectTargets: requested.beforeObjectTargets };
-    const updated = apply ? apply(document, queued.proposal, recorded) : applyPatch(document, queued.proposal.patch, recorded);
+    const updated = apply ? apply(document, queued.proposal, recorded)
+      : applyPatch(document, rebasePluginPatch(document, queued.proposal).patch, recorded);
     assertRepresentableHydrogenCounts(document, updated, requested.counts, droppedHydrogenCountChangesNothing);
     return updated;
   }

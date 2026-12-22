@@ -68,8 +68,7 @@ export function keepDashedSecondLineStyles<T extends StyledBond>(before: readonl
     (bond.fromAtomId === other.toAtomId && bond.toAtomId === other.fromAtomId);
   const kept = new Set<T>();
   for (const old of styled) {
-    const same = after.find(bond => bond.id === old.id && joins(bond, old)) ??
-      (after.some(bond => bond.id === old.id) ? undefined : after.find(bond => joins(bond, old)));
+    const same = after.find(bond => bond.id === old.id && joins(bond, old)) ?? after.find(bond => joins(bond, old));
     if (same && same.display?.bondStyle === undefined && bondKeepsDashedSecondLine(same)) kept.add(same);
   }
   if (!kept.size) return after;

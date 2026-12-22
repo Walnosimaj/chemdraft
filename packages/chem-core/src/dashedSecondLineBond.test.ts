@@ -171,6 +171,14 @@ describe("a rewrite of a molecule's bonds keeps a one-line-dashed double bond", 
     expect(keepDashedSecondLineStyles(before, renamed)[0]).toMatchObject({ id: "new", display: { bondStyle: style } });
   });
 
+  it("does not let an id reused on other atoms block the matching end atoms", () => {
+    const after = [{ ...plain(before[0]!), toAtomId: "c" },
+      { ...before[1]!, id: "b3", fromAtomId: "a", toAtomId: "b", order: "double" as const }];
+    const kept = keepDashedSecondLineStyles(before, after);
+    expect(kept[0]!.display?.bondStyle).toBeUndefined();
+    expect(kept[1]).toMatchObject({ id: "b3", fromAtomId: "a", toAtomId: "b", display: { bondStyle: style } });
+  });
+
   it("returns the same array when nothing is kept", () => {
     const unchanged = [...before];
     expect(keepDashedSecondLineStyles(before, unchanged)).toBe(unchanged);
@@ -178,8 +186,6 @@ describe("a rewrite of a molecule's bonds keeps a one-line-dashed double bond", 
       [{ ...before[0]!, display: { bondStyle: "bold" } }, before[1]!],
       [{ ...plain(before[0]!), order: "single" }, before[1]!],
       [{ ...plain(before[0]!), stereo: "either" }, before[1]!],
-      // Same id, other atoms: a different bond.
-      [{ ...plain(before[0]!), toAtomId: "c" }, { ...before[1]!, id: "b3", fromAtomId: "a", toAtomId: "b", order: "double" }],
       [before[1]!]
     ];
     for (const after of cases) expect(keepDashedSecondLineStyles(before, after)).toBe(after);
