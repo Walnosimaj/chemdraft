@@ -1219,6 +1219,10 @@ struct ToolsetWindowState {
 #[serde(rename_all = "camelCase")]
 struct ToolsetCommandPayload {
     command_id: String,
+    /// The document a palette value was set for (`ToolsetCommandPayload.documentKey` in the window manager). The
+    /// main window drops the command when another document is active by then; tools and menus carry none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_key: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -8958,6 +8962,7 @@ fn set_palette_command_hit_boxes(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn route_toolset_command(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
@@ -8966,6 +8971,7 @@ fn route_toolset_command(
     commit: Option<bool>,
     flyout_opening: Option<ToolsetFlyoutOpening>,
     tool_choice: Option<ToolbarToolChoiceClaim>,
+    document_key: Option<String>,
 ) -> Result<(), String> {
     if utility_windows_suspended() && !commit.unwrap_or(false) {
         return Ok(());
@@ -9020,6 +9026,7 @@ fn route_toolset_command(
             &main,
             &ToolsetCommandPayload {
                 command_id: command_id.to_string(),
+                document_key,
             },
             "chemdraft://palette-command-commit",
         );
@@ -9050,7 +9057,7 @@ fn route_toolset_command(
             deliver_toolbar_tool_choice(&app, window.label(), &choice);
         }
     }
-    emit_command_to_main(&app, command_id)?;
+    emit_document_command_to_main(&app, command_id, document_key)?;
     // Select changes and clean-number undo update the document while the control
     // keeps the keyboard. Button/background clicks release the lease themselves.
     if panel_window::keeps_palette_focus(
@@ -10589,6 +10596,7 @@ fn emit_menu_command<R: Runtime>(
         &target,
         &ToolsetCommandPayload {
             command_id: command_id.to_string(),
+            document_key: None,
         },
     )
 }
@@ -10597,11 +10605,21 @@ fn emit_command_to_main<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
 ) -> Result<(), String> {
+    emit_document_command_to_main(app, command_id, None)
+}
+
+/// A command for the main window, carrying the document a palette value was set for when there is one.
+fn emit_document_command_to_main<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    command_id: &str,
+    document_key: Option<String>,
+) -> Result<(), String> {
     let main = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "Main document window is not available.".to_string())?;
     let payload = ToolsetCommandPayload {
         command_id: command_id.to_string(),
+        document_key,
     };
 
     // Single delivery: dispatch the `native-command` DOM event straight into the main webview, which
@@ -10628,6 +10646,35 @@ fn dispatch_dom_toolset_event<R: Runtime, T: serde::Serialize>(
         "window.dispatchEvent(new CustomEvent({event_json}, {{ detail: {payload_json} }}));"
     ))
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod toolset_command_payload_tests {
+    use super::ToolsetCommandPayload;
+
+    #[test]
+    fn toolset_command_payload_carries_the_document_a_value_was_set_for() {
+        let payload = ToolsetCommandPayload {
+            command_id: "molecule.structure.bondLength:40".into(),
+            document_key: Some("doc-a".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            r#"{"commandId":"molecule.structure.bondLength:40","documentKey":"doc-a"}"#
+        );
+    }
+
+    #[test]
+    fn toolset_command_payload_without_a_document_is_unchanged() {
+        let payload = ToolsetCommandPayload {
+            command_id: "tool.select".into(),
+            document_key: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            r#"{"commandId":"tool.select"}"#
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]

@@ -748,7 +748,7 @@
     "name": "route_toolset_command",
     "async": false,
     "generics": "",
-    "parameters": "app: tauri::AppHandle, window: tauri::WebviewWindow, command_id: String, preserve_input_focus: Option<bool>, commit: Option<bool>, flyout_opening: Option<ToolsetFlyoutOpening>, tool_choice: Option<ToolbarToolChoiceClaim>,",
+    "parameters": "app: tauri::AppHandle, window: tauri::WebviewWindow, command_id: String, preserve_input_focus: Option<bool>, commit: Option<bool>, flyout_opening: Option<ToolsetFlyoutOpening>, tool_choice: Option<ToolbarToolChoiceClaim>, document_key: Option<String>,",
     "returnType": "Result<(), String>"
   },
   {

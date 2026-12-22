@@ -1408,16 +1408,23 @@ export function PaletteWindow({
     toolsetId: () => customizeThisPaletteRef.current ? undefined : contextMenuToolsetIdRef.current,
     onInvoke: commandId => invokeCommandRef.current(commandId)
   }), [platform]);
+  // A preview, commit or cancel carries the document this palette showed when it was made: if another document is
+  // active by the time it reaches the main window, it is dropped there (palette-value-applies-to-other-tab).
+  const forDocument = documentKey !== undefined ? { documentKey } : undefined;
   const previewCommand = (commandId: string) => {
-    void sendPaletteCommandPreview(commandId).catch(() => undefined);
+    void (forDocument ? sendPaletteCommandPreview(commandId, forDocument) : sendPaletteCommandPreview(commandId))
+      .catch(() => undefined);
   };
   const commitPreviewCommand = (commandId: string) => {
     void (settlingBeforeForwardRef.current
-      ? sendPaletteCommandCommit(commandId, { settleBeforeForward: true })
-      : sendPaletteCommandCommit(commandId)).catch(() => undefined);
+      ? sendPaletteCommandCommit(commandId, { settleBeforeForward: true, ...forDocument })
+      : forDocument ? sendPaletteCommandCommit(commandId, forDocument) : sendPaletteCommandCommit(commandId)
+    ).catch(() => undefined);
   };
   const cancelPreviewCommand = () => {
-    void sendPaletteCommandCancel("palette.preview.cancel").catch(() => undefined);
+    void (forDocument
+      ? sendPaletteCommandCancel("palette.preview.cancel", forDocument)
+      : sendPaletteCommandCancel("palette.preview.cancel")).catch(() => undefined);
   };
   // The two Molecular Inspector actions the detached palette never forwarded, so its Copy button
   // reported success onto an empty clipboard and its interpretation select was inert. That is the

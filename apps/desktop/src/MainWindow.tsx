@@ -922,6 +922,7 @@ import {
   cancelQuit,
   sendToolsetLayoutEdit,
   listenForToolsetCommands,
+  isToolsetCommandForOtherDocument,
   listenForToolsetWindowStates,
   openToolsetWindow,
   setMenuChecked,
@@ -2876,6 +2877,12 @@ export function MainWindow({
     // The tab closed or its document was replaced: a plugin text prompt asked from it ends as cancelled.
     if (key) pluginRuntimeRef.current?.prompts.cancelDocument(key);
   }, []);
+  // A palette value set for one document never lands on another (palette-value-applies-to-other-tab): a command
+  // or commit that names a document (`ToolsetCommandPayload.documentKey`) is dropped once another one is active.
+  // Nothing changes in either tab, and the palette already shows the active document's values. Keyless commands
+  // (tools, menus, shortcuts) always run.
+  const isPaletteCommandForOtherDocument = useCallback((documentKey: string | undefined) =>
+    isToolsetCommandForOtherDocument(documentKey, requestDocumentKey(activeDocumentTabIdRef.current)), [requestDocumentKey]);
   // The open tab whose document has this key (the active tab for no key); undefined once it closed or was replaced.
   const documentTabForKey = useCallback((key: string | undefined) => {
     const tabId = key === undefined ? activeDocumentTabIdRef.current
@@ -17487,7 +17494,10 @@ export function MainWindow({
           !window.document.querySelector('[aria-haspopup="menu"][aria-expanded="true"]')) {
         event.preventDefault();
         cancelObjectStylePreview();
-        void sendPaletteCommandCancel("palette.preview.cancel").catch(() => undefined);
+        // The cancel names this document, as the palette's own do, so it never disarms another document's slider.
+        void sendPaletteCommandCancel("palette.preview.cancel", {
+          documentKey: requestDocumentKey(activeDocumentTabIdRef.current)
+        }).catch(() => undefined);
         return;
       }
       if (tableCellEditRef.current) return;
@@ -17745,6 +17755,7 @@ export function MainWindow({
     heldGestureRefusesEdits,
     isSnapshotSessionActive,
     replacePresentDocument,
+    requestDocumentKey,
     restoreToolAfterEyedropper,
     selectedNativeMoleculePart,
     assignHoveredNativeDeleteTarget,
@@ -18045,7 +18056,8 @@ export function MainWindow({
     let unlistenCommit: (() => void) | undefined;
     let unlistenCancel: (() => void) | undefined;
     let unlistenInspector: (() => void) | undefined;
-    void listenForToolsetCommands((commandId) => {
+    void listenForToolsetCommands((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       invokeCommandRef.current(commandId);
     })
       .then((cleanup) => {
@@ -18115,7 +18127,10 @@ export function MainWindow({
         unlistenTextStyleRequest = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandPreviews((commandId) => {
+    // A preview or cancel made for another document arrives late (after a tab switch): it neither shows a value
+    // on the active document nor cancels that document's own preview.
+    void listenForPaletteCommandPreviews((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.preview(commandId);
     })
       .then((cleanup) => {
@@ -18126,7 +18141,8 @@ export function MainWindow({
         unlistenPreview = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandCommits((commandId) => {
+    void listenForPaletteCommandCommits((commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.commit(commandId);
     })
       .then((cleanup) => {
@@ -18137,7 +18153,8 @@ export function MainWindow({
         unlistenCommit = cleanup;
       })
       .catch(() => undefined);
-    void listenForPaletteCommandCancels(() => {
+    void listenForPaletteCommandCancels((_commandId, documentKey) => {
+      if (isPaletteCommandForOtherDocument(documentKey)) return;
       palettePreviewHandlersRef.current.cancel();
     })
       .then((cleanup) => {
