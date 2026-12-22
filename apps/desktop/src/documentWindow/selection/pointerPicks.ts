@@ -1,4 +1,4 @@
-import { inverseTransformPointForObject } from "@chemdraft/layout-engine";
+import { inverseTransformPointForObject, transformPointForObject } from "@chemdraft/layout-engine";
 import { rotatePointAroundCenter } from "../../graphicHandleGeometry";
 import type { ChemDraftDocument, DocumentObject, GroupObject, MoleculeObject, TextObject } from "@chemdraft/chem-core";
 import { moleculeSelectionBounds } from "@chemdraft/layout-engine";
@@ -9,8 +9,8 @@ import {
 import { degreesToRadians } from "../canvasPrimitives";
 import { isNativeMoleculeGraph } from "../documentLookup";
 import type { ClientPoint } from "../types/canvasTypes";
-import type { MoleculeTransformFrame, ObjectTransformPreviewState } from "../types/gestureStateTypes";
-import type { ContextMenuSelection, NativeMoleculeSelectionPart } from "../types/selectionTypes";
+import type { MoleculeTransformFrame, ObjectResizeCorner, ObjectTransformPreviewState } from "../types/gestureStateTypes";
+import type { ContextMenuSelection, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart } from "../types/selectionTypes";
 import { pointInRect } from "./hitGeometry";
 import { nativeRingSelectionItems, nativeSelectionCoveredAtomIds, nativeTransformableSelectionPart } from "./nativeSelectionParts";
 import { objectBounds } from "./regionSelection";
@@ -249,6 +249,31 @@ export function nativeMoleculeObjectAtPoint(
     }
   }
   return undefined;
+}
+
+/**
+ * The point a molecule's corner resize measures its scale about (`objectResizeScaleFromDrag`). The resize scales the
+ * stored frame, or the selected part's `partBounds`, about its centre; the corner the pointer pressed is drawn on the
+ * selection frame, which reaches past that frame to hold a wide atom label (`moleculeSelectionBounds`, #766). That
+ * centre moved by the drawn corner's offset from the scaled frame's corner measures the pointer's travel from where it
+ * pressed as travel of the scaled frame's corner, so the drawn corner keeps up with the pointer as an unlabeled
+ * molecule's does. With no label past the frame it is the frame's centre.
+ */
+export function moleculeResizeScaleCenter(
+  object: MoleculeObject,
+  corner: ObjectResizeCorner,
+  partBounds?: { x: number; y: number; width: number; height: number },
+  part?: NativeMoleculeTransformableSelectionPart
+): ClientPoint {
+  const frame = partBounds ?? object;
+  const center = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
+  const drawn = moleculeSelectionBounds(object, frame, partBounds && part ? new Set(nativeSelectionCoveredAtomIds(object, part)) : undefined);
+  if (drawn === frame) return center;
+  const right = corner.endsWith("right"), bottom = corner.startsWith("bottom");
+  const cornerOf = (box: { x: number; y: number; width: number; height: number }) => transformPointForObject(object,
+    { x: right ? box.x + box.width : box.x, y: bottom ? box.y + box.height : box.y });
+  const from = cornerOf(frame), to = cornerOf(drawn);
+  return { x: center.x + to.x - from.x, y: center.y + to.y - from.y };
 }
 
 export function moleculeTransformFrameForSelection(

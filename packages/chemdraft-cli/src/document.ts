@@ -28,6 +28,7 @@ import {
   nativeBondOrderResolution,
   planMoleculeAtomLabels,
   planPageSvgRender,
+  textVisualBoundsForPageFit,
   type PageSvgAttributeValue,
   type PageSvgFragment
 } from "@chemdraft/layout-engine";
@@ -982,8 +983,10 @@ export function documentVisualBounds(document: ChemDraftDocument, includeObjectF
         );
       });
     } else if (object.type === "text") {
-      includePoint(bounds, object.x, object.y);
-      includePoint(bounds, object.x + object.width, object.y + object.height);
+      // The box, and any line painted past it (#766): text is never clipped to its stored frame.
+      const drawn = textVisualBoundsForPageFit(object);
+      includePoint(bounds, drawn.x, drawn.y);
+      includePoint(bounds, drawn.x + drawn.width, drawn.y + drawn.height);
     }
   }
 

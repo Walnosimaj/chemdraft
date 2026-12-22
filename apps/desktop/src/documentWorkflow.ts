@@ -35,7 +35,7 @@ import { nativeMoleculeLayoutQuality } from "./depiction2d/layoutQuality";
 import { planObjectArrangement, moleculeAnchorForArrangement, moleculeVisualBoundsForArrangement, textVisualBoundsForArrangement, type ArrangementLayout, type ArrangementOptions, type ArrangementItem, type LayoutBounds } from "@chemdraft/layout-engine";
 import { combinedLayoutBounds, planObjectAlignment, planObjectDistribution, type ObjectAlignMode, type ObjectDistributeAxis, type ObjectDistributeMode } from "@chemdraft/layout-engine";
 import { nativeFormattedTextObjectSize, reconcileReactionArrowAttachments } from "@chemdraft/document-workflow-core";
-import { objectFrameBoundsForPageFit, withArrowAttachmentIds } from "@chemdraft/layout-engine";
+import { moleculeDrawnBounds, moleculeDrawnBoundsLimit, objectFrameBoundsForPageFit, textVisualBoundsForPageFit, unionLayoutBounds, withArrowAttachmentIds } from "@chemdraft/layout-engine";
 import {
   copyAsPagePaddingPx, documentObjectInteractionBounds, documentObjectVisualBounds, expectedPageTranslation, mechanismArrowFrameBounds,
   transformGraphicFreehandPoints, transformGraphicPathNodes, translateGraphicObjectData
@@ -25087,9 +25087,34 @@ function reportRepeatUnitExportWarnings(document: ChemDraftDocument, format: str
   return messages;
 }
 
+/** How close a drawing may come to an edge of the stored-frame crop before that edge moves out (`copyAsScopedDocument`). */
+const copyAsInkClearancePx = copyAsPagePaddingPx / 2;
+
+/** What an object draws past its stored frame that a copy must hold (#766): a molecule's labels and bond ink, a text
+ * box's overflowing lines, a table's overflowing cells. Null for every other object, whose crop stays its frame, and
+ * for a molecule that cannot reach past `still`, the area within which the crop does not grow: most of a large
+ * selection, which is then never measured. */
+function copyAsOverflowBounds(object: DocumentObject, still: LayoutBounds): LayoutBounds | null {
+  if (object.type === "molecule") {
+    const limit = moleculeDrawnBoundsLimit(object);
+    const inside = limit && limit.x >= still.x && limit.y >= still.y &&
+      limit.x + limit.width <= still.x + still.width && limit.y + limit.height <= still.y + still.height;
+    return limit && !inside ? moleculeDrawnBounds(object) : null;
+  }
+  if (object.type === "text") return textVisualBoundsForPageFit(object);
+  if (object.type === "table") return tableVisualBoundsForArrangement(object);
+  return null;
+}
+
 /**
  * A temporary document holding only the copy scope, translated onto a page fitted to its bounds —
  * so a copied SVG/PNG/CDXML frames the selection instead of reproducing a mostly-empty page.
+ *
+ * The page is the stored-frame crop (each object's frame, with the corrections below, plus `copyAsPagePaddingPx`),
+ * grown where `copyAsOverflowBounds` would be cut by it (#766: a chain ending in CO2Et was copied to a page 102 px
+ * wide with its label drawn to 116). A side whose overflow stays at least `copyAsInkClearancePx` inside the crop
+ * keeps it exactly, so a copy that fitted keeps its size and position to the bit; a side it comes closer to, or
+ * crosses, moves out to `copyAsPagePaddingPx` past it.
  */
 export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocument {
   const page = firstPage(document);
@@ -25103,8 +25128,7 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
     if (object.type === "graphic" && object.graphicKind === "ellipse") {
       return documentObjectVisualBounds(object, page.objects);
     }
-    // Preserve the exact legacy crop for unrotated objects, including stored frames
-    // that differ from their ink bounds (labels, table overflow and art effects).
+    // An unrotated object's stored frame; `copyAsOverflowBounds` below grows the crop where the drawing outgrows it.
     if (object.type === "bracket") return bracketVisualBounds(object);
     // A charge mark is always drawn upright, so its frame is not turned about the stored rotation,
     // and its ink (a radical ion's dot) reaches past that frame: objectFrameBoundsForPageFit holds
@@ -25135,9 +25159,19 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
   const minY = Math.min(...bounds.map((bound) => bound.y));
   const maxX = Math.max(...bounds.map((bound) => bound.x + bound.width));
   const maxY = Math.max(...bounds.map((bound) => bound.y + bound.height));
+  // How far each side of the stored-frame crop moves out to hold the overflow; 0 (the crop as it was) where the
+  // overflow stays `copyAsInkClearancePx` inside it.
+  const stillReach = copyAsPagePaddingPx - copyAsInkClearancePx;
+  const still = { x: minX - stillReach, y: minY - stillReach, width: maxX - minX + stillReach * 2, height: maxY - minY + stillReach * 2 };
+  const drawn = unionLayoutBounds(objects.flatMap((object) => copyAsOverflowBounds(object, still) ?? []));
+  const grow = (reach: number) => reach > stillReach + 1e-6 ? reach : 0;
+  const growLeft = drawn ? grow(minX - drawn.x) : 0;
+  const growTop = drawn ? grow(minY - drawn.y) : 0;
+  const growRight = drawn ? grow(drawn.x + drawn.width - maxX) : 0;
+  const growBottom = drawn ? grow(drawn.y + drawn.height - maxY) : 0;
 
-  const scopedWidth = maxX - minX + copyAsPagePaddingPx * 2;
-  const scopedHeight = maxY - minY + copyAsPagePaddingPx * 2;
+  const scopedWidth = maxX - minX + copyAsPagePaddingPx * 2 + growLeft + growRight;
+  const scopedHeight = maxY - minY + copyAsPagePaddingPx * 2 + growTop + growBottom;
   const scopedPage: DocumentPage = {
     ...page,
     width: scopedWidth,
@@ -25152,8 +25186,8 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
     pages: [scopedPage],
     selection: { ...document.selection, objectIds: [] }
   };
-  const dx = copyAsPagePaddingPx - minX;
-  const dy = copyAsPagePaddingPx - minY;
+  const dx = copyAsPagePaddingPx - minX + growLeft;
+  const dy = copyAsPagePaddingPx - minY + growTop;
   // One batch. A patch per object re-copied the page's object array and rebuilt its id index each
   // time, so Copy As of a select-all on a 5,000-molecule page took ~13 s. With the anchored-mark
   // cascade off, each object's patches touch only that object, so computing them all against the

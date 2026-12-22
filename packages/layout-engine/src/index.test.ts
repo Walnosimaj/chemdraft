@@ -20,6 +20,8 @@ import {
   atomLabelAnchorOffset,
   atomLabelLayout,
   atomLabelGlyphBounds,
+  moleculeDrawnBounds,
+  moleculeDrawnBoundsLimit,
   moleculeSelectionBounds,
   atomLabelRunAdvance,
   atomLabelHaloWidthPx,
@@ -162,7 +164,8 @@ describe("preset colour and handwriting regression coverage", () => {
     expect(after.some(path => path.attrs.stroke === "#c03080")).toBe(true);
   });
 
-  it.each(presetRenderingCases)("$name keeps selection frames around handwriting ink and leaves other presets unchanged", ({ name, style }) => {
+  it.each(presetRenderingCases)("$name keeps selection frames around every label's ink", ({ style }) => {
+    // #766: the frame ended inside a label in every font but the handwriting one.
     const molecule = presetRenderingMolecule(style);
     molecule.atoms = [
       { id: "c", element: "C", labelLiteral: true, x: 140, y: 160, formalCharge: 0 },
@@ -172,20 +175,51 @@ describe("preset colour and handwriting regression coverage", () => {
     molecule.x = 140; molecule.y = 160; molecule.width = 44; molecule.height = 0;
     const frame = moleculeSelectionBounds(molecule);
     const partFrame = moleculeSelectionBounds(molecule, { x: 184, y: 160, width: 0, height: 0 }, new Set(["hc"]));
-    if (name !== "Sketch") {
-      expect(frame).toBe(molecule);
-      expect(partFrame).toEqual({ x: 184, y: 160, width: 0, height: 0 });
-    } else {
-      for (const plan of planMoleculeAtomLabels(molecule)) {
-        const ink = atomLabelGlyphBounds(plan);
-        for (const bounds of plan.atom.id === "hc" ? [frame, partFrame] : [frame]) {
-          expect(bounds.x).toBeLessThan(plan.anchor.x + ink.x);
-          expect(bounds.x + bounds.width).toBeGreaterThan(plan.anchor.x + ink.x + ink.width);
-          expect(bounds.y).toBeLessThan(plan.anchor.y + ink.y);
-          expect(bounds.y + bounds.height).toBeGreaterThan(plan.anchor.y + ink.y + ink.height);
-        }
+    for (const plan of planMoleculeAtomLabels(molecule)) {
+      const ink = atomLabelGlyphBounds(plan);
+      for (const bounds of plan.atom.id === "hc" ? [frame, partFrame] : [frame]) {
+        expect(bounds.x).toBeLessThanOrEqual(plan.anchor.x + ink.x);
+        expect(bounds.x + bounds.width).toBeGreaterThanOrEqual(plan.anchor.x + ink.x + ink.width);
+        expect(bounds.y).toBeLessThanOrEqual(plan.anchor.y + ink.y);
+        expect(bounds.y + bounds.height).toBeGreaterThanOrEqual(plan.anchor.y + ink.y + ink.height);
       }
-      expect(partFrame.x).toBeGreaterThan(160);
+    }
+    // Only the selected atom's label counts toward a part's frame: the C label at x 140 stays outside it.
+    expect(partFrame.x).toBeGreaterThan(160);
+  });
+
+  it.each(presetRenderingCases)("$name returns the frame itself when every label fits inside it", ({ style }) => {
+    const molecule = presetRenderingMolecule(style);
+    molecule.atoms = [{ id: "n", element: "N", x: 160, y: 160, formalCharge: 0 }];
+    molecule.bonds = [];
+    molecule.x = 100; molecule.y = 100; molecule.width = 120; molecule.height = 120;
+    expect(moleculeSelectionBounds(molecule)).toBe(molecule);
+  });
+
+  // #766: a copy measures a molecule's drawing only where `moleculeDrawnBoundsLimit` could reach its crop's edge.
+  it.each(presetRenderingCases)("$name: the drawn-bounds limit holds every label and bond drawn", ({ style }) => {
+    const base = presetRenderingMolecule(style);
+    const atoms: MoleculeObject["atoms"] = [
+      { id: "r", element: "C", x: 200, y: 200, formalCharge: 0 },
+      { id: "e", element: "CO2CH2CH2OCH3", labelLiteral: true, x: 230, y: 200, formalCharge: 0 },
+      { id: "b", element: "NHBoc", labelLiteral: true, x: 170, y: 200, formalCharge: 0 },
+      { id: "n", element: "N", x: 200, y: 170, formalCharge: 1, isotope: 15 },
+      { id: "s", element: "S", x: 200, y: 230, formalCharge: -1, labelOffset: { x: 12, y: 40 } }
+    ];
+    const bonds: MoleculeObject["bonds"] = [
+      { id: "b0", fromAtomId: "r", toAtomId: "e", order: "double" },
+      { id: "b1", fromAtomId: "r", toAtomId: "b", order: "single", display: { bondStyle: "wedge" } },
+      { id: "b2", fromAtomId: "r", toAtomId: "n", order: "single", display: { bondStyle: "bold" } },
+      { id: "b3", fromAtomId: "r", toAtomId: "s", order: "single" }
+    ];
+    for (const extra of [{}, { rotation: 35 }, { style: { ...base.style, atomLabelPlacements: { n: "above", e: "below" } } }]) {
+      const molecule = { ...base, atoms, bonds, x: 150, y: 160, width: 100, height: 80, ...extra } as MoleculeObject;
+      const drawn = moleculeDrawnBounds(molecule)!, limit = moleculeDrawnBoundsLimit(molecule)!;
+      expect(drawn.width).toBeGreaterThan(60);
+      expect(limit.x).toBeLessThanOrEqual(drawn.x);
+      expect(limit.y).toBeLessThanOrEqual(drawn.y);
+      expect(limit.x + limit.width).toBeGreaterThanOrEqual(drawn.x + drawn.width);
+      expect(limit.y + limit.height).toBeGreaterThanOrEqual(drawn.y + drawn.height);
     }
   });
 });
