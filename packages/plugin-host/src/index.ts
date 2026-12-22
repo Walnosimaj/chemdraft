@@ -28,7 +28,7 @@ export { retainedCtabCompatibility, storedCtabReference, clearStoredCtabReferenc
 export { isLabelEditWriteRefusal, isStaleWriteFailure, LABEL_EDIT_WRITE_REFUSAL_FIELDS, LABEL_EDIT_WRITE_REFUSAL_REASON, LabelEditWriteRefusal, labelEditWriteRefusalMessage, preflightRequestPatch, RequestWriteError, type BoundRequestWrite, type RequestDocument, type RequestHistory,
   type RequestWriteCommit, type RequestPageSpaceProvider } from "./requestWrites";
 export { assertAuthoredBracketReferences, assertPreviewReferences, objectAnchors } from "./requestReferences";
-import { rebasePluginPatch } from "./rebasePluginPatch";
+import { keepDashedSecondLineStylesInPatch, rebasePluginPatch } from "./rebasePluginPatch";
 export { rebasePluginPatch } from "./rebasePluginPatch";
 export { createUserEditLog, earliestWriteBase, queuedWriteChangedTargetIds, queuedWriteTargetChangedMessage, queuedWriteTargetIds,
   queuedWriteUnbasedMessage, type DocumentWriteBase, type UserEditLog } from "./queuedWriteTargets";
@@ -3383,7 +3383,7 @@ export class PluginHost {
     const requested = requestedHydrogenCountRecorder(applyOptions.beforeObjectWrite, applyOptions.beforeObjectTargets);
     const recorded = { ...applyOptions, beforeObjectWrite: requested.beforeObjectWrite, beforeObjectTargets: requested.beforeObjectTargets };
     const updated = apply ? apply(document, queued.proposal, recorded)
-      : applyPatch(document, rebasePluginPatch(document, queued.proposal).patch, recorded);
+      : applyPatch(document, keepDashedSecondLineStylesInPatch(document, queued.proposal).patch, recorded);
     assertRepresentableHydrogenCounts(document, updated, requested.counts, droppedHydrogenCountChangesNothing);
     return updated;
   }

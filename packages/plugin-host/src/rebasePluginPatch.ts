@@ -2,6 +2,19 @@ import { BatchDocumentPatchSchema, keepDashedSecondLineStyles, type Anchor, type
   type DocumentObject, type DocumentPatch, type MoleculeBond } from "@chemdraft/chem-core";
 import type { ChemDraftDocument, NormalizedProposedDocumentPatch } from "@chemdraft/plugin-api";
 
+export function keepDashedSecondLineStylesInPatch(
+  document: ChemDraftDocument,
+  proposed: NormalizedProposedDocumentPatch
+): NormalizedProposedDocumentPatch {
+  const patch = proposed.patch as DocumentPatch;
+  if (patch.op === "batch") BatchDocumentPatchSchema.parse(patch);
+  const ops = (patch.op === "batch" ? patch.patches : [patch]) as Exclude<DocumentPatch, { op: "batch" }>[];
+  const keptOps = keepDashedSecondLineStylesInBatch(document, ops);
+  if (keptOps.every((op, index) => op === ops[index])) return proposed;
+  if (patch.op === "batch") return { ...proposed, patch: { op: "batch", patches: keptOps } };
+  return { ...proposed, patch: keptOps[0]! };
+}
+
 /** Rebase insertions and native references before either scope preflight or application. */
 export function rebasePluginPatch(
   document: ChemDraftDocument,
