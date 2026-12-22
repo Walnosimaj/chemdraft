@@ -795,6 +795,15 @@ export function PalettePopoverWindow({
     else if (itemBox.right > box.right) shell.scrollLeft += itemBox.right - box.right;
   }, [highlightedCommandId]);
 
+  // A cancel names the document the chooser was showing, as its previews and commits do, so a late one never
+  // cancels another document's own preview (palette-value-applies-to-other-tab).
+  const cancelColorPreview = () => {
+    const documentKey = documentKeyRef.current;
+    void (documentKey !== undefined
+      ? sendPaletteCommandCancel("palette.preview.cancel", { documentKey })
+      : sendPaletteCommandCancel("palette.preview.cancel")).catch(() => undefined);
+  };
+
   // Escape dismisses (and cancels any in-flight colour preview).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -804,7 +813,7 @@ export function PalettePopoverWindow({
       event.preventDefault();
       dismissedRef.current = true;
       notifyBondStereoClose();
-      if (contentRef.current.kind !== "textColor") void sendPaletteCommandCancel("palette.preview.cancel").catch(() => undefined);
+      if (contentRef.current.kind !== "textColor") cancelColorPreview();
       hidePopoverWindow();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -843,9 +852,7 @@ export function PalettePopoverWindow({
       const cancelPreview = payload?.reason === "escape" && contentPushedRef.current && !dismissedRef.current;
       dismissedRef.current = true;
       notifyBondStereoClose();
-      if (cancelPreview && contentRef.current.kind !== "textColor") {
-        void sendPaletteCommandCancel("palette.preview.cancel").catch(() => undefined);
-      }
+      if (cancelPreview && contentRef.current.kind !== "textColor") cancelColorPreview();
       hidePopoverWindow();
     })
       .then((cleanup) => {
@@ -857,11 +864,15 @@ export function PalettePopoverWindow({
 
   // Both refuse once the popover is dismissed: hiding it blurs whichever field had focus, and a blur
   // that settles a half-typed value would otherwise apply a colour the user just walked away from.
+  // Both carry the document the chooser was showing, so a value settled just as another document becomes
+  // active is dropped by the main window instead of landing there (palette-value-applies-to-other-tab).
+  const forDocument = () => documentKeyRef.current !== undefined ? { documentKey: documentKeyRef.current } : undefined;
   const applyTextColor = (color: string) => {
     const normalized = normalizeHexColor(color);
     if (!normalized || dismissedRef.current) return;
     setDraft(normalized);
-    void sendPaletteCommand(textCustomColorCommandId(normalized), { preserveInputFocus: true }).catch(() => undefined);
+    void sendPaletteCommand(textCustomColorCommandId(normalized), { preserveInputFocus: true, ...forDocument() })
+      .catch(() => undefined);
   };
 
   const previewColor = (color: string) => {
@@ -870,7 +881,9 @@ export function PalettePopoverWindow({
       return;
     }
     setDraft(normalized);
-    void sendPaletteCommandPreview(effectKind ? objectEffectColorCommandId(effectKind, normalized) : objectCustomColorCommandId(normalized)).catch(() => undefined);
+    const previewId = effectKind ? objectEffectColorCommandId(effectKind, normalized) : objectCustomColorCommandId(normalized);
+    const target = forDocument();
+    void (target ? sendPaletteCommandPreview(previewId, target) : sendPaletteCommandPreview(previewId)).catch(() => undefined);
   };
 
   const commitColor = (color: string) => {
@@ -879,7 +892,9 @@ export function PalettePopoverWindow({
       return;
     }
     setDraft(normalized);
-    void sendPaletteCommandCommit(effectKind ? objectEffectColorCommandId(effectKind, normalized) : objectCustomColorCommandId(normalized)).catch(() => undefined);
+    const commandId = effectKind ? objectEffectColorCommandId(effectKind, normalized) : objectCustomColorCommandId(normalized);
+    const target = forDocument();
+    void (target ? sendPaletteCommandCommit(commandId, target) : sendPaletteCommandCommit(commandId)).catch(() => undefined);
   };
 
   const chooseFlyoutCommand = async (command: ToolsetFlyoutCommandSnapshot) => {

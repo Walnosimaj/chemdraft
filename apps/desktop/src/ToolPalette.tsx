@@ -1049,6 +1049,14 @@ function MoleculeInspectorNumericControl({
     committedValues.current.clear();
     setDraft(null);
   };
+  // Another document: the typed draft, an unreleased slider change and an unanswered commit all belong to the old
+  // one. Drop them, so nothing is applied and the box shows the new document's value.
+  const documentDraft = useDocumentBoundDraft(() => {
+    revert();
+    sliderChanged.current = undefined;
+    sliderPreviewedValues.current.clear();
+    setSliderDraft(null);
+  });
   useEffect(() => {
     const input = inputRef.current;
     const cancel = () => {
@@ -1061,6 +1069,10 @@ function MoleculeInspectorNumericControl({
     return () => input?.removeEventListener(PALETTE_INPUT_FOCUS_CANCEL_EVENT, cancel);
   }, []);
   const commit = (rawValue: string) => {
+    if (dirty.current && documentDraft.isForOtherDocument()) {
+      revert();
+      return;
+    }
     setTypedDraft(false);
     if (rawValue.trim() === "") {
       // Clearing a field or leaving an unedited Mixed field must never apply 0.
@@ -1137,6 +1149,7 @@ function MoleculeInspectorNumericControl({
             event.currentTarget.value = draft ?? modelText;
             return;
           }
+          if (!dirty.current) documentDraft.begin();
           setTypedDraft(true);
           setDraft(event.currentTarget.value);
         }}
@@ -1221,6 +1234,25 @@ function useDocumentChange(onChange: () => void): void {
     previous.current = documentKey;
     latest.current();
   }, [documentKey]);
+}
+
+/**
+ * Binds a typed palette draft (a number, a color channel, a HEX value) to the document it was typed for, the rule
+ * the color choosers follow: a value typed for one document is never applied to another
+ * (palette-value-applies-to-other-tab). When the active document changes, `onDocumentChange` drops the draft so the
+ * box shows the new document's value. `isForOtherDocument` also catches a blur or Return that lands before that
+ * effect has run. A value already sent is checked once more by the main window (`ToolsetCommandPayload.documentKey`).
+ */
+function useDocumentBoundDraft(onDocumentChange: () => void): { begin: () => void; isForOtherDocument: () => boolean } {
+  const { documentKey } = useToolbarWidgetState();
+  const current = useRef(documentKey);
+  current.current = documentKey;
+  const draftDocument = useRef(documentKey);
+  useDocumentChange(onDocumentChange);
+  return {
+    begin: () => { draftDocument.current = current.current; },
+    isForOtherDocument: () => draftDocument.current !== current.current
+  };
 }
 
 /** React's color onChange is a live input notification. Only the native change
@@ -1449,6 +1481,18 @@ function MoleculeInspectorControls({ ringOnly = false }: { ringOnly?: boolean })
     }
     previewCommand(commandId);
   };
+  // A ring slider commits only a value the user moved it to since its last commit (the number control's
+  // `sliderChanged` rule): blurring an untouched slider must not apply its shown value (100% for rings with mixed
+  // values) to the rings. The pending change belongs to the document it was made on and is dropped with it.
+  const ringSliderChanged = useRef<{ label: string; value: number } | undefined>(undefined);
+  const ringSliderDraft = useDocumentBoundDraft(() => { ringSliderChanged.current = undefined; });
+  const commitRingSlider = (label: string, commandId: (value: number) => string) => {
+    const changed = ringSliderChanged.current;
+    if (changed?.label !== label) return;
+    ringSliderChanged.current = undefined;
+    if (ringSliderDraft.isForOtherDocument()) return;
+    commitRingCommand(commandId(changed.value));
+  };
   const applyColor = (color: string, commit: boolean) => {
     const normalized = normalizeHexColor(color);
     if (!normalized) {
@@ -1495,17 +1539,18 @@ function MoleculeInspectorControls({ ringOnly = false }: { ringOnly?: boolean })
           aria-label={`Ring ${label.toLowerCase()}`}
           data-palette-control="true"
           onPointerDown={(event) => event.stopPropagation()}
-          onChange={(event) => previewRingCommand(commandId(Number(event.currentTarget.value) / 100))}
+          onChange={(event) => {
+            const next = Number(event.currentTarget.value) / 100;
+            if (ringSliderChanged.current === undefined) ringSliderDraft.begin();
+            ringSliderChanged.current = { label, value: next };
+            previewRingCommand(commandId(next));
+          }}
           onPointerUp={(event) => {
             event.stopPropagation();
-            commitRingCommand(commandId(Number(event.currentTarget.value) / 100));
+            commitRingSlider(label, commandId);
           }}
-          onKeyUp={(event) => {
-            commitRingCommand(commandId(Number(event.currentTarget.value) / 100));
-          }}
-          onBlur={(event) => {
-            commitRingCommand(commandId(Number(event.currentTarget.value) / 100));
-          }}
+          onKeyUp={() => commitRingSlider(label, commandId)}
+          onBlur={() => commitRingSlider(label, commandId)}
         />
       </label>
     );
@@ -1570,6 +1615,8 @@ function MoleculeInspectorControls({ ringOnly = false }: { ringOnly?: boolean })
       data-selected-ring-keys={selectedRingKeys.length > 0 ? selectedRingKeys.join(",") : undefined}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
+          // Escape ends the change it rolls back: neither its key release nor a later blur commits it.
+          ringSliderChanged.current = undefined;
           onCancel?.();
         }
       }}
@@ -2204,8 +2251,11 @@ function ArtToolbarStyleControls() {
     onArtStylePreview: onPreview,
     onArtStyleCommit: onCommit,
     onArtStyleCancel: onCancel,
-    onInvoke
+    onInvoke,
+    documentKey
   } = useToolbarWidgetState();
+  const documentKeyRef = useRef(documentKey);
+  documentKeyRef.current = documentKey;
   const selectedCount = currentArtStyle?.selectedCount ?? 0;
   const selected = selectedCount > 0;
   const fillSupportedCount = currentArtStyle?.fillSupportedCount ?? 0;
@@ -2255,7 +2305,11 @@ function ArtToolbarStyleControls() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenForPaletteCommandCancels(() => {
+    void listenForPaletteCommandCancels((_commandId, cancelDocumentKey) => {
+      // A late cancel made for another document leaves this document's wave drag armed (its preview stays too).
+      // A keyless cancel, or one reaching a toolbar that does not know its document yet, disarms as before.
+      if (cancelDocumentKey !== undefined && documentKeyRef.current !== undefined &&
+          cancelDocumentKey !== documentKeyRef.current) return;
       if (sliderDragRef.current?.wave) sliderDragRef.current = null;
     }).then((cleanup) => { if (disposed) cleanup(); else unlisten = cleanup; }).catch(() => undefined);
     const cancelWaveDrag = (event: KeyboardEvent) => {
@@ -3693,10 +3747,18 @@ export function ColorPickerPopoverBody({
   // does not settle a half-typed value — Escape abandons the edit; it must never commit it.
   const discardHexOnBlurRef = useRef(false);
 
+  // A HEX value typed for one document is never settled on another (useDocumentBoundDraft).
+  const hexDraft = useRef(false);
+  const hexDocumentDraft = useDocumentBoundDraft(() => {
+    hexDraft.current = false;
+    setHexInput(normalizedValue.toUpperCase());
+  });
   // Live-apply only a complete six-digit value. normalizeHexColor also accepts #RGB shorthand, so
   // applying on every keystroke committed "#1E8" as #11EE88 mid-way through typing "#1E88E5" and
   // rewrote the field under the caret. Shorthand is still honoured, on Enter or blur.
   const updateHexInput = (nextValue: string) => {
+    if (!hexDraft.current) hexDocumentDraft.begin();
+    hexDraft.current = true;
     const cleaned = nextValue.replace(/[^0-9a-f]/gi, "").slice(0, 6);
     const displayValue = `#${cleaned}`.toUpperCase();
     setHexInput(displayValue);
@@ -3706,7 +3768,9 @@ export function ColorPickerPopoverBody({
   };
 
   const settleHexInput = () => {
-    if (discardHexOnBlurRef.current) {
+    const forOtherDocument = hexDraft.current && hexDocumentDraft.isForOtherDocument();
+    hexDraft.current = false;
+    if (discardHexOnBlurRef.current || forOtherDocument) {
       discardHexOnBlurRef.current = false;
       setHexInput(normalizedValue.toUpperCase());
       return;
@@ -3870,8 +3934,11 @@ function ColorChannelInput({
     draftRef.current = next;
     setDraftState(next);
   };
+  const documentDraft = useDocumentBoundDraft(() => setDraft(undefined));
   const settle = (channelValue: string) => {
+    const forOtherDocument = draftRef.current !== undefined && documentDraft.isForOtherDocument();
     setDraft(undefined);
+    if (forOtherDocument) return;
     if (channelValue.trim() !== "" && channelValue !== String(value)) {
       onSettle(channelValue);
     }
@@ -3887,6 +3954,7 @@ function ColorChannelInput({
       onChange={(event) => {
         const inputType = (event.nativeEvent as InputEvent).inputType;
         if (typeof inputType === "string" && inputType !== "") {
+          if (draftRef.current === undefined) documentDraft.begin();
           setDraft(event.currentTarget.value);
         } else {
           settle(event.currentTarget.value);

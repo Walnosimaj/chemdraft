@@ -17,13 +17,14 @@ import { MainWindow } from "./MainWindow";
 import { PaletteWindow } from "./PaletteWindow";
 import { PalettePopoverWindow } from "./PalettePopoverWindow";
 import {
-  createNativeSavePayload, createNativeSingleBondMolecule, createPhase4Document, insertNativeArtGraphicObject, insertNativeTextObject,
+  createNativeArtGraphicObject, createNativeSavePayload, createNativeSingleBondMolecule, createPhase4Document, insertNativeArtGraphicObject, insertNativeTextObject,
   selectDocumentObjects
 } from "./documentWorkflow";
 import { createArtInspectorModel, selectedGraphicObjectsForArtInspector } from "./artInspectorModel";
-import { activateDocumentTabCommandId, textCustomColorCommandId } from "./commands";
+import { activateDocumentTabCommandId, objectCustomColorCommandId, textCustomColorCommandId } from "./commands";
 import {
-  broadcastToolsetTextStyle, createToolsetTextStylePayload, PALETTE_COMMAND_COMMIT_EVENT, TOOLSET_TEXT_STYLE_EVENT
+  broadcastToolsetTextStyle, createToolsetTextStylePayload, PALETTE_COMMAND_CANCEL_EVENT, PALETTE_COMMAND_COMMIT_EVENT,
+  PALETTE_COMMAND_PREVIEW_EVENT, TOOLSET_TEXT_STYLE_EVENT
 } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 
@@ -39,9 +40,11 @@ const native = vi.hoisted(() => ({
   dismiss: vi.fn(async () => { native.visible = false; }),
   popoverClosed: vi.fn(async (_toolsetId: string, _openedAt?: number, _generation?: number) => {}),
   // A palette command, as the desktop build routes it (Rust `route_toolset_command` dispatches it into the main
-  // window as a native command), with the options the palette sent.
-  routed: vi.fn(async (commandId: string, _options?: { preserveInputFocus?: boolean }) => {
-    window.dispatchEvent(new CustomEvent("chemdraft:native-command", { detail: { commandId } }));
+  // window as a native command, with the document the value was set for), with the options the palette sent.
+  routed: vi.fn(async (commandId: string, options?: { preserveInputFocus?: boolean; documentKey?: string }) => {
+    const documentKey = options?.documentKey;
+    window.dispatchEvent(new CustomEvent("chemdraft:native-command",
+      { detail: { commandId, ...(documentKey !== undefined ? { documentKey } : {}) } }));
   })
 }));
 // The shared native popover window, for the art colour chooser (as in PaletteWindow.hoverAndColor).
@@ -346,7 +349,12 @@ describe.each(["macos", "windows"] as const)("the text colour popover (%s)", pla
   let popoverContainer: HTMLDivElement;
   let textId: string;
   let commits: string[];
+  let documentKeys: string[];
   const onCommit = (event: Event) => { commits.push((event as CustomEvent<{ commandId: string }>).detail.commandId); };
+  const onSnapshot = (event: Event) => {
+    const key = (event as CustomEvent<{ documentKey?: string }>).detail?.documentKey;
+    if (key) documentKeys.push(key);
+  };
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot();
   const text = () => snapshot().document.pages[0].objects.find((object): object is TextObject => object.id === textId);
   const textColor = () => String(text()?.style.color ?? "").toLowerCase();
@@ -368,9 +376,10 @@ describe.each(["macos", "windows"] as const)("the text colour popover (%s)", pla
   }
 
   beforeEach(async () => {
-    commits = [];
+    commits = []; documentKeys = [];
     vi.clearAllMocks(); native.visible = false; native.content = undefined;
     window.addEventListener(PALETTE_COMMAND_COMMIT_EVENT, onCommit);
+    window.addEventListener(TOOLSET_TEXT_STYLE_EVENT, onSnapshot);
     vi.stubGlobal("localStorage", new MemoryStorage());
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
     vi.stubGlobal("CSS", { escape: (value: string) => value });
@@ -391,6 +400,7 @@ describe.each(["macos", "windows"] as const)("the text colour popover (%s)", pla
   });
   afterEach(async () => {
     window.removeEventListener(PALETTE_COMMAND_COMMIT_EVENT, onCommit);
+    window.removeEventListener(TOOLSET_TEXT_STYLE_EVENT, onSnapshot);
     await act(async () => popoverRoot.unmount()); popoverContainer.remove();
     await act(async () => root.unmount()); container.remove();
     window.history.replaceState(null, "", "/"); delete window.__CHEMDRAFT_AGENT__;
@@ -400,12 +410,46 @@ describe.each(["macos", "windows"] as const)("the text colour popover (%s)", pla
   it("applies a pick through the command route, keeping the field focused, as one Undo entry", async () => {
     await openPopover();
     await typeHex("#FF0000");
-    expect(native.routed).toHaveBeenCalledWith(textCustomColorCommandId(RED), { preserveInputFocus: true });
+    expect(native.routed).toHaveBeenCalledWith(textCustomColorCommandId(RED),
+      { preserveInputFocus: true, documentKey: documentKeys.at(-1) });
     expect(commits, "no chooser commit message").toEqual([]);
     expect(textColor()).toBe(RED);
     await command("edit.undo");
     expect(textColor()).toBe(BLACK);
     expect(canUndo(), "the pick was one entry").toBe("false");
+  });
+
+  // palette-value-applies-to-other-tab: a HEX value left by a click on another tab settles on the blur, and its
+  // command can reach the main window after that tab is in front. It names the tab it was typed for and is dropped.
+  it("drops a HEX value settled by its blur when it arrives after a tab switch", async () => {
+    const keyA = documentKeys.at(-1);
+    await openPopover();
+    await act(async () => hex()!.focus());
+    await typeHex("#F00"); // Shorthand: not applied until Return or blur.
+    expect(native.routed).not.toHaveBeenCalled();
+    const held: [string, { preserveInputFocus?: boolean; documentKey?: string } | undefined][] = [];
+    native.routed.mockImplementation(async (commandId, options) => { held.push([commandId, options]); });
+    await act(async () => hex()!.blur());
+    expect(held.length, "the blur settled the value").toBeGreaterThan(0);
+    for (const [commandId, options] of held) {
+      expect(commandId).toBe(textCustomColorCommandId(RED));
+      expect(options, "it names the tab it was typed for").toEqual({ preserveInputFocus: true, documentKey: keyA });
+    }
+    native.routed.mockReset();
+
+    await command("document.nextTab");
+    expect(documentKeys.at(-1)).not.toBe(keyA);
+    const front = structuredClone(snapshot().document);
+    // Rust delivers it late, as a native command naming tab A.
+    await act(async () => {
+      for (const [commandId, options] of held) {
+        window.dispatchEvent(new CustomEvent("chemdraft:native-command", { detail: { commandId, documentKey: options?.documentKey } }));
+      }
+    });
+    expect(snapshot().document, "the tab in front is untouched").toEqual(front);
+    await command(activateDocumentTabCommandId("initial"));
+    expect(textColor(), "tab A is untouched").toBe(BLACK);
+    expect(canUndo()).toBe("false");
   });
 
   it.each(["tab switch", "New", "Open"] as const)("closes on a %s, and a later pick in it sends nothing", async change => {
@@ -429,6 +473,177 @@ describe.each(["macos", "windows"] as const)("the text colour popover (%s)", pla
     expect(snapshot().document.pages[0].objects).toEqual(front);
     await command(activateDocumentTabCommandId("initial"));
     expect(textColor(), "tab A is untouched").toBe(BLACK);
+    expect(canUndo()).toBe("false");
+  });
+});
+
+// palette-value-applies-to-other-tab, late previews and cancels. The art colour chooser (a native popover window)
+// settles a shorthand HEX value on blur by sending a preview and then a commit. Both name the tab it was typed for:
+// if they reach the main window after another tab is in front, neither lands there, and that tab's history is
+// unchanged. A cancel the chooser sent on Escape names its tab the same way, so arriving late it never cancels the
+// new tab's own preview. Each tab has a selected black rectangle.
+describe.each(["macos", "windows"] as const)("the art colour popover's late preview, commit and cancel (%s)", platform => {
+  let root: Root;
+  let popoverRoot: Root;
+  let container: HTMLDivElement;
+  let popoverContainer: HTMLDivElement;
+  let documentKeys: string[];
+  const released = new WeakSet<object>();
+  let holding: Set<string>;
+  let held: { type: string; detail: { commandId: string; documentKey?: string } }[];
+  const hold = (event: Event) => {
+    const detail = (event as CustomEvent<{ commandId: string; documentKey?: string }>).detail;
+    if (released.has(detail) || !holding.has(event.type)) return;
+    held.push({ type: event.type, detail });
+    event.stopImmediatePropagation();
+  };
+  async function release() {
+    holding.clear();
+    const pending = held.splice(0);
+    await act(async () => {
+      for (const { type, detail } of pending) {
+        released.add(detail);
+        window.dispatchEvent(new CustomEvent(type, { detail }));
+      }
+    });
+  }
+  const onSnapshot = (event: Event) => {
+    const key = (event as CustomEvent<{ documentKey?: string }>).detail?.documentKey;
+    if (key) documentKeys.push(key);
+  };
+  const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot();
+  const objects = () => snapshot().document.pages[0].objects;
+  const fillColor = () => String((objects()[0] as { style: { fillColor?: string } }).style.fillColor ?? "").toLowerCase();
+  const canUndo = () => container.querySelector("main")?.getAttribute("data-can-undo");
+  async function command(id: string) {
+    await act(async () => { await window.__CHEMDRAFT_AGENT__!.command(id); });
+  }
+  const hex = () => popoverContainer.querySelector<HTMLInputElement>(".color-hex-field input")!;
+  const wheel = () => popoverContainer.querySelector<HTMLInputElement>('input[type="color"][aria-label="System color wheel"]')!;
+  async function openChooser(openedAt: number) {
+    await act(async () => native.content!({ toolsetId: "core.art", kind: "artColor", openedAt } as never));
+    expect(hex(), "the art colour chooser is open").not.toBeNull();
+  }
+  function rectangleDrawing(title: string, id?: string) {
+    let drawing = createPhase4Document(title);
+    if (id) drawing = { ...drawing, id };
+    const rect = createNativeArtGraphicObject(drawing, { x: 120, y: 120 }, "tool.art.rect")!;
+    rect.style.fillColor = BLACK;
+    drawing = applyPatches(drawing, [{ op: "addObject", pageId: drawing.pages[0].id, object: rect }]);
+    return selectDocumentObjects(drawing, drawing.pages[0].id, [rect.id]);
+  }
+
+  beforeEach(async () => {
+    documentKeys = []; holding = new Set(); held = [];
+    vi.clearAllMocks(); native.visible = false; native.content = undefined;
+    // Registered before the main window mounts, so a held event never reaches it until released.
+    for (const type of [PALETTE_COMMAND_PREVIEW_EVENT, PALETTE_COMMAND_COMMIT_EVENT, PALETTE_COMMAND_CANCEL_EVENT]) {
+      window.addEventListener(type, hold);
+    }
+    window.addEventListener(TOOLSET_TEXT_STYLE_EVENT, onSnapshot);
+    vi.stubGlobal("localStorage", new MemoryStorage());
+    vi.stubGlobal("ResizeObserver", TestResizeObserver);
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+    window.history.replaceState(null, "", "/?agentBridge=1");
+    container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+    await act(async () => root.render(<MainWindow initialDocument={rectangleDrawing("Tab A")} initialActiveToolCommandId="tool.select"
+      initialPaletteMode="hidden" initialRulersVisible={false} initialCrosshairsVisible={false}
+      nativePalette={false} shortcutPlatform={platform} />));
+    popoverContainer = document.createElement("div"); document.body.append(popoverContainer);
+    popoverRoot = createRoot(popoverContainer);
+    await act(async () => popoverRoot.render(createElement(PalettePopoverWindow, { toolsetId: "core.art", prewarm: true, platform })));
+    // Tab B: an opened drawing with its own selected rectangle and no history. Then back to tab A.
+    const params = new URLSearchParams({
+      openDocumentText: createNativeSavePayload(rectangleDrawing("Tab B", "doc_opened")).contents, displayName: "B.chemdraft"
+    });
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#${params}`);
+    await act(async () => { window.dispatchEvent(new HashChangeEvent("hashchange")); });
+    for (let turn = 0; turn < 50 && window.location.hash !== ""; turn++) await act(async () => { await Promise.resolve(); });
+    expect(snapshot().document.id).toBe("doc_opened");
+    if (snapshot().document.selection.objectIds.length === 0) await command("edit.selectAll");
+    expect(snapshot().document.selection.objectIds).toHaveLength(1);
+    await command(activateDocumentTabCommandId("initial"));
+    expect(snapshot().document.id, "back on tab A").not.toBe("doc_opened");
+    expect(fillColor()).toBe(BLACK);
+  });
+  afterEach(async () => {
+    for (const type of [PALETTE_COMMAND_PREVIEW_EVENT, PALETTE_COMMAND_COMMIT_EVENT, PALETTE_COMMAND_CANCEL_EVENT]) {
+      window.removeEventListener(type, hold);
+    }
+    window.removeEventListener(TOOLSET_TEXT_STYLE_EVENT, onSnapshot);
+    await act(async () => popoverRoot.unmount()); popoverContainer.remove();
+    await act(async () => root.unmount()); container.remove();
+    window.history.replaceState(null, "", "/"); delete window.__CHEMDRAFT_AGENT__;
+    vi.restoreAllMocks(); vi.unstubAllGlobals();
+  });
+
+  it("drops a shorthand HEX value's late preview and commit: tab B and its Undo history are unchanged", async () => {
+    const keyA = documentKeys.at(-1);
+    await openChooser(9);
+    await act(async () => hex().focus());
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex(), "#F00");
+      hex().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    holding = new Set([PALETTE_COMMAND_PREVIEW_EVENT, PALETTE_COMMAND_COMMIT_EVENT]);
+    await act(async () => hex().blur());
+    expect(held.map(event => event.type), "the blur settled the shorthand value").toEqual(
+      [PALETTE_COMMAND_PREVIEW_EVENT, PALETTE_COMMAND_COMMIT_EVENT]);
+    expect(held.map(event => event.detail.documentKey), "both name tab A").toEqual([keyA, keyA]);
+
+    await command("document.nextTab");
+    expect(snapshot().document.id).toBe("doc_opened");
+    const tabB = structuredClone(objects());
+    expect(canUndo(), "tab B has no history").toBe("false");
+    await release();
+    expect(objects(), "tab B is untouched").toEqual(tabB);
+    expect(canUndo(), "tab B's history is unchanged").toBe("false");
+    // Tab B's next edit records only itself: one Undo returns exactly to tab B as it was.
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(PALETTE_COMMAND_COMMIT_EVENT, { detail: { commandId: objectCustomColorCommandId(BLUE) } }));
+    });
+    expect(fillColor()).toBe(BLUE);
+    await command("edit.undo");
+    expect(objects(), "one Undo restores tab B").toEqual(tabB);
+    expect(canUndo()).toBe("false");
+
+    await command(activateDocumentTabCommandId("initial"));
+    expect(fillColor(), "tab A is untouched").toBe(BLACK);
+    expect(canUndo()).toBe("false");
+  });
+
+  it("a cancel sent on Escape for tab A that arrives late leaves tab B's own preview, which then commits", async () => {
+    const keyA = documentKeys.at(-1);
+    await openChooser(9);
+    holding = new Set([PALETTE_COMMAND_CANCEL_EVENT]);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(held.map(event => event.detail), "Escape sent one cancel naming tab A").toEqual(
+      [{ commandId: "palette.preview.cancel", documentKey: keyA }]);
+
+    await command("document.nextTab");
+    const tabB = structuredClone(objects());
+    await openChooser(10);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(wheel(), RED);
+      wheel().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(fillColor(), "tab B shows its own preview").toBe(RED);
+    await release();
+    expect(fillColor(), "the late cancel left tab B's preview").toBe(RED);
+    await act(async () => wheel().dispatchEvent(new Event("change", { bubbles: true })));
+    expect(fillColor()).toBe(RED);
+    expect(canUndo(), "the pick committed on tab B").toBe("true");
+    await command("edit.undo");
+    expect(objects(), "one Undo restores tab B").toEqual(tabB);
+
+    // On the same tab, a cancel still rolls the preview back.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(wheel(), BLUE);
+      wheel().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(fillColor()).toBe(BLUE);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(objects(), "Escape rolled tab B's preview back").toEqual(tabB);
     expect(canUndo()).toBe("false");
   });
 });

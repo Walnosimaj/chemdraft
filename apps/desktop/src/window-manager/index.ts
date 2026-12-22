@@ -135,6 +135,12 @@ export interface ToolsetWindowState {
 
 export interface ToolsetCommandPayload {
   commandId: string;
+  /**
+   * The document (`ToolsetTextStylePayload.documentKey`) a palette value was set for. The main window drops the
+   * command when another document is active by the time it arrives (palette-value-applies-to-other-tab). Absent
+   * for tools, menus and shortcuts, which always run on the active document.
+   */
+  documentKey?: string;
 }
 
 export type PaletteCommandPayload = ToolsetCommandPayload;
@@ -229,8 +235,16 @@ export function createPaletteCommandPayload(commandId: string): PaletteCommandPa
   return createToolsetCommandPayload(commandId);
 }
 
-export function createToolsetCommandPayload(commandId: string): ToolsetCommandPayload {
-  return { commandId };
+export function createToolsetCommandPayload(commandId: string, documentKey?: string): ToolsetCommandPayload {
+  return documentKey === undefined ? { commandId } : { commandId, documentKey };
+}
+
+/**
+ * Whether a palette command was set for a document that is no longer the active one. A command without a document
+ * key (a tool, a menu, a shortcut, an older caller) is never stale.
+ */
+export function isToolsetCommandForOtherDocument(documentKey: string | undefined, activeDocumentKey: string): boolean {
+  return documentKey !== undefined && documentKey !== activeDocumentKey;
 }
 
 export function createToolsetActiveToolPayload(commandId: string): ToolsetActiveToolPayload {
@@ -1033,23 +1047,36 @@ interface PaletteCommandOptions {
   /** Which of the sending window's own controls a drawing tool was chosen through. Rust credits it
    *  to the sender's toolbar and tells the other toolbar windows before the command lands. */
   toolChoice?: ToolbarToolChoiceClaim;
+  /** The document the value was set for (`ToolsetCommandPayload.documentKey`); omit for tools and menus. */
+  documentKey?: string;
 }
 
 export async function sendPaletteCommand(commandId: string, options?: PaletteCommandOptions): Promise<void> {
   return routeToolsetCommand(commandId, options);
 }
 
-export async function sendPaletteCommandPreview(commandId: string): Promise<void> {
-  return emitToolsetCommandEvent(PALETTE_COMMAND_PREVIEW_EVENT, commandId);
+/** A preview or cancel names the document it was made for, like a commit, so a late one never reaches another. */
+interface PaletteCommandEventOptions {
+  /** The document the preview or cancel was made for (`ToolsetCommandPayload.documentKey`). */
+  documentKey?: string;
 }
 
-export async function sendPaletteCommandCommit(commandId: string, options?: { settleBeforeForward: true }): Promise<void> {
-  if (options?.settleBeforeForward && isDesktopRuntime()) return routeToolsetCommand(commandId, { commit: true });
-  return emitToolsetCommandEvent(PALETTE_COMMAND_COMMIT_EVENT, commandId);
+export async function sendPaletteCommandPreview(commandId: string, options?: PaletteCommandEventOptions): Promise<void> {
+  return emitToolsetCommandEvent(PALETTE_COMMAND_PREVIEW_EVENT, commandId, options?.documentKey);
 }
 
-export async function sendPaletteCommandCancel(commandId: string): Promise<void> {
-  return emitToolsetCommandEvent(PALETTE_COMMAND_CANCEL_EVENT, commandId);
+export async function sendPaletteCommandCommit(
+  commandId: string, options?: { settleBeforeForward?: true; documentKey?: string }
+): Promise<void> {
+  const documentKey = options?.documentKey;
+  if (options?.settleBeforeForward && isDesktopRuntime()) {
+    return routeToolsetCommand(commandId, { commit: true, ...(documentKey !== undefined ? { documentKey } : {}) });
+  }
+  return emitToolsetCommandEvent(PALETTE_COMMAND_COMMIT_EVENT, commandId, documentKey);
+}
+
+export async function sendPaletteCommandCancel(commandId: string, options?: PaletteCommandEventOptions): Promise<void> {
+  return emitToolsetCommandEvent(PALETTE_COMMAND_CANCEL_EVENT, commandId, options?.documentKey);
 }
 
 // Only shortcut-settle commits share this queue with app commands. Ordinary commits stay
@@ -1093,15 +1120,15 @@ export function routeToolsetCommand(
   return next;
 }
 
-function emitToolsetCommandEvent(eventName: string, commandId: string): Promise<void> {
-  const pending = deliverToolsetCommandEvent(eventName, commandId);
+function emitToolsetCommandEvent(eventName: string, commandId: string, documentKey?: string): Promise<void> {
+  const pending = deliverToolsetCommandEvent(eventName, commandId, documentKey);
   pendingPaletteEvents.add(pending);
   void pending.then(() => pendingPaletteEvents.delete(pending), () => pendingPaletteEvents.delete(pending));
   return pending;
 }
 
-async function deliverToolsetCommandEvent(eventName: string, commandId: string): Promise<void> {
-  const payload = createToolsetCommandPayload(commandId);
+async function deliverToolsetCommandEvent(eventName: string, commandId: string, documentKey?: string): Promise<void> {
+  const payload = createToolsetCommandPayload(commandId, documentKey);
   dispatchDomToolsetEvent(eventName, payload);
   if (!isDesktopRuntime()) {
     return;
@@ -1416,26 +1443,29 @@ export async function focusCurrentWindowAndWebview(
   ]);
 }
 
-export async function listenForPaletteCommands(handler: (commandId: string) => void): Promise<Unlisten> {
+/** Receives a command and, for a palette value, the document it was set for (`ToolsetCommandPayload.documentKey`). */
+type ToolsetCommandHandler = (commandId: string, documentKey?: string) => void;
+
+export async function listenForPaletteCommands(handler: ToolsetCommandHandler): Promise<Unlisten> {
   return listenForToolsetCommands(handler);
 }
 
-export async function listenForToolsetCommands(handler: (commandId: string) => void): Promise<Unlisten> {
+export async function listenForToolsetCommands(handler: ToolsetCommandHandler): Promise<Unlisten> {
   // Native palette clicks arrive as the `native-command` DOM event that Rust `route_toolset_command`
   // dispatches into the main window (see `routeToolsetCommand`). That is now the single delivery path,
   // so a plain DOM listener receives each command exactly once — no tauri-bus fan-out, no dedupe.
   return listenForDomToolsetCommands(handler);
 }
 
-export async function listenForPaletteCommandPreviews(handler: (commandId: string) => void): Promise<Unlisten> {
+export async function listenForPaletteCommandPreviews(handler: ToolsetCommandHandler): Promise<Unlisten> {
   return listenForToolsetCommandPayload(PALETTE_COMMAND_PREVIEW_EVENT, handler);
 }
 
-export async function listenForPaletteCommandCommits(handler: (commandId: string) => void): Promise<Unlisten> {
+export async function listenForPaletteCommandCommits(handler: ToolsetCommandHandler): Promise<Unlisten> {
   return listenForToolsetCommandPayload(PALETTE_COMMAND_COMMIT_EVENT, handler);
 }
 
-export async function listenForPaletteCommandCancels(handler: (commandId: string) => void): Promise<Unlisten> {
+export async function listenForPaletteCommandCancels(handler: ToolsetCommandHandler): Promise<Unlisten> {
   return listenForToolsetCommandPayload(PALETTE_COMMAND_CANCEL_EVENT, handler);
 }
 
@@ -2060,7 +2090,7 @@ export async function listenForToolsetTextStyleRequests(handler: () => void): Pr
   };
 }
 
-function listenForDomToolsetCommands(handler: (commandId: string) => void): Unlisten {
+function listenForDomToolsetCommands(handler: ToolsetCommandHandler): Unlisten {
   return listenForDomToolsetCommandPayload(DOM_COMMAND_EVENT, handler);
 }
 
@@ -2076,24 +2106,24 @@ function listenForDomToolsetEvent(eventName: string, handler: (event: CustomEven
   return () => window.removeEventListener(eventName, listener);
 }
 
-function listenForDomToolsetCommandPayload(eventName: string, handler: (commandId: string) => void): Unlisten {
-  return listenForDomToolsetEvent(eventName, (event) => {
-    const payload = event.detail as Partial<ToolsetCommandPayload> | undefined;
-    if (typeof payload?.commandId === "string") {
-      handler(payload.commandId);
-    }
-  });
+function listenForDomToolsetCommandPayload(eventName: string, handler: ToolsetCommandHandler): Unlisten {
+  return listenForDomToolsetEvent(eventName, (event) => deliverToolsetCommandPayload(event.detail, handler));
 }
 
-async function listenForToolsetCommandPayload(eventName: string, handler: (commandId: string) => void): Promise<Unlisten> {
+function deliverToolsetCommandPayload(detail: unknown, handler: ToolsetCommandHandler): void {
+  const payload = detail as Partial<ToolsetCommandPayload> | undefined;
+  if (typeof payload?.commandId !== "string") return;
+  if (typeof payload.documentKey === "string") handler(payload.commandId, payload.documentKey);
+  else handler(payload.commandId);
+}
+
+async function listenForToolsetCommandPayload(eventName: string, handler: ToolsetCommandHandler): Promise<Unlisten> {
   const unlistenDom = listenForDomToolsetCommandPayload(eventName, handler);
   if (!isDesktopRuntime()) {
     return unlistenDom;
   }
   const unlistenTauri = await listenTauriEvent<ToolsetCommandPayload>(eventName, (event) => {
-    if (typeof event.payload?.commandId === "string") {
-      handler(event.payload.commandId);
-    }
+    deliverToolsetCommandPayload(event.payload, handler);
   });
   return () => {
     unlistenDom();
