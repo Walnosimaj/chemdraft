@@ -27,12 +27,14 @@ The check:
    AT-SPI (linux_notice.py), fails if it never appears, and closes it with the "OK" answer: its
    "OK" button over AT-SPI when AT-SPI lists it, else Escape, else a window close request, all
    of which answer "OK". While it is open it is modal and hides the floating toolbars, so
-   nothing below runs, and no focus is reported, until it has closed. It then focuses the
-   document and waits up to 30 s for the automatic "Take the Tour" dialog, which needs a focused,
-   idle document and takes the keyboard (apps/desktop/src/tour/tourState.ts and
-   automatic_tour_idle in dialog_windows.rs), and closes it with its "Skip tour" button (else
-   Escape, else a close request). A tour that never appears is logged and the check goes on;
-   Weston cannot focus a window, so there it makes only an immediate tour-presence check;
+   nothing below runs, and no focus is reported, until it has closed. It then makes a best-effort
+   attempt to focus the document and waits up to 30 s for the automatic "Take the Tour" dialog,
+   which needs a focused, idle document and takes the keyboard (apps/desktop/src/tour/tourState.ts
+   and automatic_tour_idle in dialog_windows.rs). The tour may open during that focus attempt, so
+   an already focused tour is left alone and closed with its "Skip tour" button (else Escape, else
+   a close request). A tour that never appears is logged and the check goes on; Weston cannot focus
+   a window, so there it makes only an immediate tour-presence check, but still answers a tour that
+   is already up;
 2. pastes propane with Edit > Paste and records the document's chemistry with Edit > Select All,
    Edit > Copy As > SMILES and Edit > Copy (the native selection JSON);
 3. opens Drawn Structure Settings from View > Toolbars, whose number fields are enabled only
@@ -674,11 +676,11 @@ def report_focus(Atspi, pid, moment):
 def require_document_focus(session, Atspi, document, moment="before the Edit menu commands"):
     """Focus the document and reject focus held by another ChemDraft window.
 
-    The automatic tour needs a focused document, so main() calls this before waiting for it and
-    paste_propane checks again after the tour closes. Edit > Paste, Copy and Select All also
-    follow the focused ChemDraft window, if there is one. This runs once before each group of
-    Edit commands, never inside their retries: handing the document the focus again each time
-    would hide another window taking it between commands.
+    The automatic tour needs a focused document, so dismiss_guided_tour makes a separate,
+    best-effort focus attempt before waiting for it. paste_propane calls this after the tour
+    closes. Edit > Paste, Copy and Select All also follow the focused ChemDraft window, if there
+    is one. This runs once before each group of Edit commands, never inside their retries: handing
+    the document the focus again each time would hide another window taking it between commands.
     """
     # Under Openbox and KWin this hands the document the focus. Weston's X window manager may
     # undo it.
@@ -776,8 +778,36 @@ def dismiss_linux_notice(session, Atspi):
 
 
 def dismiss_guided_tour(session, Atspi, document):
-    """Focus the document, then answer the automatic tour before any Edit command."""
-    require_document_focus(session, Atspi, document, "before waiting for the automatic tour")
+    """Best-effort focus the document, then answer the automatic tour before any Edit command.
+
+    The tour may open at any point here and take the focus. It is the window this function is
+    about to close, so it is the one focused non-document window that is allowed. Any other
+    focused ChemDraft window still fails the check.
+    """
+    try:
+        # Do not pull the focus away from a tour that is already up. Otherwise ask for the document
+        # exactly once; the tour can open between this request and the focus check below.
+        session.alive()
+        try:
+            others = non_document_windows(Atspi, session.main_pid, document)
+        except RETRY as error:
+            print(f"Focused windows could not be read: {error}; the tour is not known to be up",
+                  flush=True)
+            others = []
+        if linux_notice.TOUR_TITLE not in others:
+            run("xdotool", "windowfocus", document, check=False)
+
+        def document_tour_or_none():
+            session.alive()
+            others = non_document_windows(Atspi, session.main_pid, document)
+            unexpected = [name for name in others if name != linux_notice.TOUR_TITLE]
+            if unexpected:
+                raise SmokeFailure(f"{unexpected} has focus, so Edit menu commands would go there")
+
+        wait_for(document_tour_or_none, "Another ChemDraft window kept the focus from the document",
+                 seconds=10)
+    finally:
+        report_focus(Atspi, session.main_pid, "before waiting for the automatic tour")
     seconds = linux_notice.TOUR_SECONDS
     if session.compositor == "weston":
         print("Weston gives no window keyboard focus, and automatic_tour_idle requires a focused "
@@ -1191,9 +1221,10 @@ def main(bundle, package, logs, compositor):
             # field click) therefore start from the state a user is in once the notice is
             # gone, never from focus held by the box.
             dismiss_linux_notice(session, Atspi)
-            # The automatic tour needs a focused, idle document and takes the keyboard. Focus the
-            # document and answer the tour now, before any Edit command, so it cannot open in the
-            # middle of them. require_document_focus in paste_propane then checks the focus again.
+            # The automatic tour needs a focused, idle document and takes the keyboard. Make a
+            # best-effort focus attempt and answer the tour now, before any Edit command, so it
+            # cannot open in the middle of them. require_document_focus in paste_propane then
+            # strictly checks the focus again.
             dismiss_guided_tour(session, Atspi, document)
             wait_for(lambda: session.window("ChemDraft Main Toolbar"),
                      "The Main Toolbar window did not appear", seconds=30, interval=1)

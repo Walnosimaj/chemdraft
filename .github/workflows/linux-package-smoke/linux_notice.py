@@ -42,11 +42,13 @@ itself (apps/desktop/src/tour/tourState.ts, useAutomaticTour): it polls every 20
 the dialog host to open the tour once the document window has been idle, with no dialog open,
 for 800 ms (IDLE_DELAY_MS), and only while the profile has not seen the tour. The native host
 also requires the document to be focused (automatic_tour_idle in dialog_windows.rs), so each
-caller focuses it before waiting here. The tour is a native dialog window owned by the document,
-titled "Take the Tour" (TOUR_TITLE, apps/desktop/src/tour/tourCommands.ts, and the "guidedTour"
-spec in dialog_windows.rs), and it takes the keyboard when it opens. So it can open some seconds
-after the notice closes and pull the focus away from the document in the middle of later Edit
-commands. dismiss_guided_tour waits for it and closes it with its own "Skip tour" button
+caller makes a best-effort attempt to focus it before waiting here. The tour is a native dialog
+window owned by the document, titled "Take the Tour" (TOUR_TITLE,
+apps/desktop/src/tour/tourCommands.ts, and the "guidedTour" spec in dialog_windows.rs), and it
+takes the keyboard when it opens. It can open during that focus attempt, so an already focused
+tour is left alone and answered. It can also open some seconds after the notice closes and pull
+the focus away from the document in the middle of later Edit commands. dismiss_guided_tour waits
+for it and closes it with its own "Skip tour" button
 (TourForm.tsx), which answers "cancel" and marks the tour seen, so it never opens again in this
 profile; else with Escape, which TourForm maps to the same "cancel"; else with a close request.
 If it never appears within the wait, that is printed and the check goes on, so a build without
@@ -435,14 +437,18 @@ def atspi_tour(Atspi, pid):
         return None, f"AT-SPI did not answer: {error}", None
 
 
-def _tour_gone(Atspi, pid, owns, alive, seconds):
+def _tour_gone(Atspi, pid, owns, alive, seconds, atspi_saw):
     """Wait until no tour X window and no tour AT-SPI frame remain. Returns (gone, remaining)."""
     deadline = time.monotonic() + seconds
     while True:
         alive()
         windows = x_titled_windows(TOUR_TITLE, owns)
         found, note, listed = atspi_tour(Atspi, pid)
-        if not windows and listed is False:
+        atspi_saw = atspi_saw or listed is True
+        # If AT-SPI never listed the tour, a silent AT-SPI cannot be holding it either. Once AT-SPI
+        # has listed it, only an answering query that no longer lists it proves the frame is gone.
+        atspi_clear = listed is False or (listed is None and not atspi_saw)
+        if not windows and atspi_clear:
             return True, ""
         if time.monotonic() >= deadline:
             remaining = []
@@ -450,7 +456,7 @@ def _tour_gone(Atspi, pid, owns, alive, seconds):
                 remaining.append(f"X window(s) {', '.join(windows)}")
             if listed:
                 remaining.append(f"AT-SPI {found[0] if found is not None else note}")
-            elif listed is None:
+            elif not atspi_clear:
                 remaining.append(f"AT-SPI unknown ({note})")
             return False, "; ".join(remaining)
         time.sleep(0.5)
@@ -472,10 +478,12 @@ def dismiss_guided_tour(pid, owns, alive, Atspi=None, seconds=TOUR_SECONDS):
                   flush=True)
     deadline = time.monotonic() + seconds
     present_since = None
+    atspi_saw = False
     while True:
         alive()
         windows = x_titled_windows(TOUR_TITLE, owns)
         found, note, listed = atspi_tour(Atspi, pid)
+        atspi_saw = atspi_saw or listed is True
         now = time.monotonic()
         if found is not None:
             break
@@ -514,7 +522,7 @@ def dismiss_guided_tour(pid, owns, alive, Atspi=None, seconds=TOUR_SECONDS):
             print(f"The {TOUR_SKIP!r} click action did not reply ({error}); checking that the "
                   "tour closed", flush=True)
         attempts.append(f"AT-SPI click on {TOUR_SKIP!r}")
-        gone, remaining = _tour_gone(Atspi, pid, owns, alive, CLICK_CLOSE_SECONDS)
+        gone, remaining = _tour_gone(Atspi, pid, owns, alive, CLICK_CLOSE_SECONDS, atspi_saw)
         if gone:
             print(f"Automatic tour closed with {attempts[-1]}", flush=True)
             return True
@@ -529,12 +537,12 @@ def dismiss_guided_tour(pid, owns, alive, Atspi=None, seconds=TOUR_SECONDS):
         for window in windows:
             act(window, "tour")
         attempts.append(label)
-        gone, remaining = _tour_gone(Atspi, pid, owns, alive, wait)
+        gone, remaining = _tour_gone(Atspi, pid, owns, alive, wait, atspi_saw)
         if gone:
             print(f"Automatic tour closed with {label}", flush=True)
             return True
         print(f"The tour is still open {wait} s after {label} ({remaining})", flush=True)
-    gone, remaining = _tour_gone(Atspi, pid, owns, alive, 0)
+    gone, remaining = _tour_gone(Atspi, pid, owns, alive, 0, atspi_saw)
     if gone:
         how = f"with {attempts[-1]}, closed late" if attempts else "before a fallback could be used"
         print(f"Automatic tour closed {how}", flush=True)

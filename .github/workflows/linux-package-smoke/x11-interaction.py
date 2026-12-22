@@ -10,7 +10,9 @@ action.yml runs the --linux-notice form first, right after the document window a
 before its readiness screenshot, then this script's menu and clipboard checks. The clipboard
 checks type Ctrl+V, Ctrl+A and Ctrl+C, which go to the window with X focus, so the automatic
 "Take the Tour" dialog, which opens by itself after the notice and takes the keyboard, is
-answered in the --linux-notice step too, before them.
+answered in the --linux-notice step too, before them. Focusing the document before that step is
+best effort: the tour can open during the focus request, and an already focused tour is answered
+without first taking its focus away.
 """
 
 import json
@@ -130,12 +132,12 @@ def focus_document(window):
 
 
 def dismiss_guided_tour(pid, window):
-    """Focus the document, then answer the automatic tour before any clipboard command.
+    """Best-effort focus the document, then answer the tour before any clipboard command.
 
     The native host admits the tour only while the document is focused and idle. Every smoke
     launch has a fresh profile, so the tour opens by itself after the notice and takes the
-    keyboard. If it never appears within the wait that is printed and the checks go on; if it
-    appears and does not close, this fails."""
+    keyboard, possibly during the focus request. If it never appears within the wait, that is
+    printed and the checks go on; if it appears and does not close, this fails."""
     def alive():
         try:
             state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
@@ -144,8 +146,20 @@ def dismiss_guided_tour(pid, window):
         if state in ("gone", "Z", "X"):
             raise SmokeFailure(f"ChemDraft (pid {pid}) exited while the tour was awaited")
 
-    focus_document(window)
-    linux_notice.dismiss_guided_tour(pid, lambda owner: owner == pid, alive)
+    owns = lambda owner: owner == pid
+    if linux_notice.x_titled_windows(linux_notice.TOUR_TITLE, owns):
+        print(f"The automatic {linux_notice.TOUR_TITLE!r} dialog is already up; leaving its focus "
+              "in place and answering it", flush=True)
+    else:
+        try:
+            focus_document(window)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if not linux_notice.x_titled_windows(linux_notice.TOUR_TITLE, owns):
+                raise
+            print(f"Best-effort document focus before the automatic tour did not complete ({error}); "
+                  f"the {linux_notice.TOUR_TITLE!r} dialog is up, so answering it without retrying "
+                  "focus", flush=True)
+    linux_notice.dismiss_guided_tour(pid, owns, alive)
 
 
 TEXT = "UTF8_STRING"
