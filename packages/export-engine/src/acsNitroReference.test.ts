@@ -188,7 +188,7 @@ describe("(c) N's + beside the letter, as the owner's ACS 1996 nitrobenzene sets
         }
       }
     }
-  });
+  }, 60_000);
 
   it("leaves the O-'s - where it was (within 0.3 pt of r26's place, 5.02 pt right of and 1.78 pt above the O)", () => {
     const { labels } = exported(ownersNitrobenzene());

@@ -72,6 +72,7 @@ import {
   applyDocumentZoomAnchorLayout, documentZoomAnchorLayout, documentZoomPointerFocalPoint, documentZoomStageLayout,
   useDocumentZoomFitReset, type DocumentZoomPointerAnchor
 } from "./zoomAnchor";
+import { scheduleTabScrollRepaint } from "./tabScrollRestore";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { nativeFilePanelOwnsEditCommands, onFileDialogRefused } from "./fileDialogGuard";
@@ -2414,7 +2415,10 @@ export function MainWindow({
     status: string;
     pageFit?: ImportedPageFitPromptState;
   }>());
-  const pendingTabScrollRef = useRef<{ left: number; top: number } | undefined>(undefined);
+  // `resized`: the tab's zoom, pan or page size differs from the tab it replaced, so the scroll range changes with it.
+  const pendingTabScrollRef = useRef<{ left: number; top: number; resized?: boolean } | undefined>(undefined);
+  /** Cancels the frames that re-apply the last tab switch's scroll (tabScrollRestore.ts). */
+  const cancelTabScrollRepaintRef = useRef<() => void>(() => {});
   const [quitPromptOpen, setQuitPromptOpen] = useState<number>();
   const [quitPromptReady, setQuitPromptReady] = useState<number>();
   const quitRequestRef = useRef<number | undefined>(undefined);
@@ -11639,6 +11643,8 @@ export function MainWindow({
   const installDocumentTab = useCallback((id: string) => {
     const snapshot = documentTabSnapshotsRef.current.get(id);
     if (!snapshot) return;
+    const leftViewport = viewportRef.current;
+    const leftPage = documentRef.current.pages[0];
     cancelDocumentTabSessions();
     clearDocumentInteractionState({ clearSpin3dModelCache: true });
     documentIdentityRef.current += 1;
@@ -11651,7 +11657,12 @@ export function MainWindow({
     setFileState(snapshot.file);
     viewportRef.current = normalizeDocumentZoomRange(snapshot.viewport);
     setViewport(viewportRef.current);
-    pendingTabScrollRef.current = { left: snapshot.scrollLeft, top: snapshot.scrollTop };
+    const nextPage = snapshot.history.present.pages[0];
+    pendingTabScrollRef.current = { left: snapshot.scrollLeft, top: snapshot.scrollTop,
+      resized: viewportRef.current.scale !== leftViewport.scale
+        || viewportRef.current.translateX !== leftViewport.translateX
+        || viewportRef.current.translateY !== leftViewport.translateY
+        || nextPage?.width !== leftPage?.width || nextPage?.height !== leftPage?.height };
     selectedNativeMoleculePartsRef.current = snapshot.parts;
     selectedNativeMoleculePartRef.current = snapshot.parts.at(-1);
     setSelectedNativeMoleculeParts(snapshot.parts);
@@ -11849,12 +11860,30 @@ export function MainWindow({
     const scroll = pendingTabScrollRef.current;
     const canvas = canvasRegionRef.current;
     if (scroll && canvas) {
+      cancelTabScrollRepaintRef.current();
+      cancelTabScrollRepaintRef.current = () => {};
       canvas.scrollLeft = scroll.left;
       canvas.scrollTop = scroll.top;
       pendingTabScrollRef.current = undefined;
       updateRulerFrame();
+      // WebKit (macOS, Linux) can paint the old tab's scroll when the content grew in this same turn,
+      // although scrollLeft/scrollTop read right: write the position again once the new size is painted.
+      if (scroll.resized) {
+        const tabId = activeDocumentTabIdRef.current;
+        const view = viewportRef.current;
+        cancelTabScrollRepaintRef.current = scheduleTabScrollRepaint(canvas, scroll, {
+          request: callback => window.requestAnimationFrame(callback),
+          cancel: handle => window.cancelAnimationFrame(handle)
+        }, {
+          isCurrent: () => activeDocumentTabIdRef.current === tabId && canvasRegionRef.current === canvas
+            && viewportRef.current.scale === view.scale && viewportRef.current.translateX === view.translateX
+            && viewportRef.current.translateY === view.translateY,
+          onRestored: updateRulerFrame
+        });
+      }
     }
   }, [activeDocumentTabId, document, updateRulerFrame]);
+  useEffect(() => () => cancelTabScrollRepaintRef.current(), []);
 
   const openDocumentContentsNow = useCallback(async (
     contents: DocumentContents,
