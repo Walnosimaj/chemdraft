@@ -1,16 +1,13 @@
 /**
  * A typed NH3 on a dative (dashed) bond, in a drawing that has a stereo double bond, with real RDKit.
  *
- * Spin 3D's stereo reference (`Spin3dStereoReference`, interaction/spin3dStereo.ts) reads the drawing as V2000,
- * which has no coordination bond: it writes the dative bond as single, and a typed NH3's explicit valence then
- * counts it, so the N is written with valence 4, which RDKit refuses. That is the same whether the NH3 is the
- * donor (the dashed bond runs from it) or the acceptor (it runs to it). The stereo guard is not widened for
- * this: what is pinned is that the refusal is LOUD. The reference is never built, with the message the open
- * shows ("Spin 3D couldn't verify stereochemistry: ..."), so no open, flatten or store follows from a reading
- * that could not be checked; and nothing here changes the molecule. The engine side (the conformer molfile
- * sends such a label as a dummy atom RDKit embeds, both directions) is pinned in
- * engine3dSidecarSpelledLabels.test.ts. The window-level status and unchanged document are pinned in
- * spin3dOpenStatusLabels.dom.test.tsx.
+ * Written as V2000 the dative bond is a plain single, and a typed NH3's explicit valence would then count
+ * it: N with valence 4, which RDKit refuses. Spin 3D's stereo reference (`Spin3dStereoReference`,
+ * interaction/spin3dStereo.ts) reads the drawing without that one bond instead, whether the NH3 is the donor
+ * (the dashed bond runs from it) or the acceptor (it runs to it, as the bond tool draws it), and compares the
+ * bond itself separately. The engine side still sends such a label as a dummy atom RDKit embeds
+ * (engine3dSidecarSpelledLabels.test.ts). The whole trip, the other labels and partners, and the refusals are in
+ * spin3dDativeStoredMolfile.test.ts; the window's status in spin3dOpenStatusLabels.dom.test.tsx.
  */
 import type { MoleculeAtom, MoleculeBond, MoleculeObject } from "@chemdraft/chem-core";
 import { ensureRdkit, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
@@ -25,8 +22,6 @@ vi.setConfig({ testTimeout: 60_000 });
 
 beforeAll(() => installNodeRdkitModuleLoader());
 afterAll(() => resetRdkitForTesting());
-
-const REFUSAL = 'atom label "NH3" has 1 dative bond and 3 hydrogens on N, more than N allows once its dative bond is written as a single bond. Fix the label or its charge, then flatten.';
 
 function atom(id: string, element: string, x: number, y: number, typed = false): MoleculeAtom {
   return { id, element, x, y, formalCharge: 0, ...(typed ? { labelLiteral: true } : {}) } as MoleculeAtom;
@@ -53,13 +48,17 @@ function butenyl(label: string, donor: boolean): MoleculeObject {
 }
 
 describe("Spin 3D's stereo reference on a typed NH3 with a dative bond and a C=C present", () => {
-  it.each([["donor", true], ["acceptor", false]] as const)("refuses aloud when the NH3 is the dative %s: no reference is built", async (_role, donor) => {
+  it.each([["donor", true], ["acceptor", false]] as const)("reads the drawing when the NH3 is the dative %s, and holds its E/Z", async (_role, donor) => {
     const rdkit = await ensureRdkit();
     const drawn = butenyl("NH3", donor);
     const before = structuredClone(drawn);
     expect(drawn.bonds.filter(candidate => candidate.order === "double")).toHaveLength(1);
-    expect(() => new Spin3dStereoReference(rdkit, drawn)).toThrow(REFUSAL);
-    // Refused, never changed: the molecule is exactly as it was drawn.
+    const reference = new Spin3dStereoReference(rdkit, drawn);
+    expect(reference.specifiedDoubleBondIds).toEqual(new Set(["b2"]));
+    expect(reference.omittedContact).toMatchObject({ bondId: "b4", fromAtomId: donor ? "x" : "c4", toAtomId: donor ? "c4" : "x" });
+    const structure = serializeSpin3dStoredMolfile(drawn, undefined, { omitBondId: "b4" });
+    expect(reference.checkIdentity({ ...drawn, structure })).toBeUndefined();
+    // Read, never changed: the molecule is exactly as it was drawn.
     expect(drawn).toEqual(before);
   });
 
@@ -69,6 +68,8 @@ describe("Spin 3D's stereo reference on a typed NH3 with a dative bond and a C=C
     const graph = butenyl("NH2", donor);
     const drawn = { ...graph, structure: serializeSpin3dStoredMolfile(graph) };
     const reference = new Spin3dStereoReference(rdkit, drawn);
+    // NH2 fits, so nothing is left out: the dashed bond is read as a plain single, as before.
+    expect(reference.omittedContact).toBeUndefined();
     expect(reference.checkIdentity(drawn)).toBeUndefined();
     expect(reference.specifiedDoubleBondIds.has("b2")).toBe(true);
   });

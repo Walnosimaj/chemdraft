@@ -1,10 +1,14 @@
-import { moleculeToMolfileV2000, moleculeToMolfileV3000, type MoleculeObject, type ViewMatrix } from "@chemdraft/chem-core";
+import {
+  atomicNumberForElementSymbol, atomStatedHydrogenCount, isDativeBond, moleculeToMolfileV2000, moleculeToMolfileV3000,
+  type MoleculeObject, type ViewMatrix
+} from "@chemdraft/chem-core";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
-import { nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
+import { atomDerivedHydrogenCount, nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
-import type { RdkitJsMol, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
+import type { RdkitJsMol, RdkitJson, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
+import { readGraph } from "../chemistry3d/model";
 import { parity, stereoGraph, stereoNeighbors } from "../chemistry3d/stereo";
-import { overfilledSpelledLabelFlattenRefusal } from "./overfilledSpelledLabels";
+import { overfilledSpelledLabelFlattenRefusal, supportedDativeContact, type SupportedDativeContact } from "./overfilledSpelledLabels";
 import { projectPoint, type Vec3 } from "./rotation3d";
 
 type Sign = -1 | 0 | 1;
@@ -72,8 +76,16 @@ export function serializeSpin3dMolfile(molecule: MoleculeObject): string {
  * spell ("Ph", "OMe", an unknown "Xyz"). The writer says so in `warnings` for each, and for nothing
  * it writes as an atom. One molfile atom per drawn atom, in order. Never used for a stereo
  * comparison: the stereo checks read the fully written-out live graph (`spin3dExportGraph`).
+ *
+ * `omitBondId` leaves out the dashed bond of a drawing `Spin3dStereoReference` has verified without it
+ * (`omittedContact`), so both its ends keep their hydrogens, and says so in `warnings`. It is refused
+ * for any other bond: no caller may drop a bond nothing has checked.
  */
-export function serializeSpin3dStoredMolfile(molecule: MoleculeObject, warnings?: string[]): string {
+export function serializeSpin3dStoredMolfile(
+  molecule: MoleculeObject, warnings?: string[], { omitBondId }: { omitBondId?: string } = {}
+): string {
+  const omitted = omitBondId === undefined ? undefined : supportedDativeContact(molecule);
+  if (omitted?.bondId !== omitBondId) throw new Error(`bond ${omitBondId} can't be left out of the stored structure`);
   const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
   const { molecule: expanded, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
@@ -98,7 +110,14 @@ export function serializeSpin3dStoredMolfile(molecule: MoleculeObject, warnings?
     placeholderAtoms.set(atomId, `the live structure reads it as the ${meaning ?? `"${label}"`} group, not the element ${label}`);
   }
   const stored = asAtom.size === 0 ? molecule : { ...molecule, atoms: molecule.atoms.map(atom => asAtom.get(atom.id) ?? atom) };
-  return write(stored, {
+  if (omitted) {
+    const ends = `the dashed bond between "${omitted.label}" and ${atomName(molecule, omitted.partnerAtomId)}`;
+    const left = "is left out of the stored copy, which lists them as separate fragments so both keep their hydrogens. " +
+      "The drawing keeps the bond.";
+    warnings?.push(write === moleculeToMolfileV2000
+      ? `V2000 has no coordination bond type: ${ends} ${left}` : `T${ends.slice(1)} ${left}`);
+  }
+  return write(omitted ? withoutBond(stored, omitted.bondId) : stored, {
     fromDocFrame: true,
     warnings,
     spellLabel: nativeSingleHeavyElementLabelValence,
@@ -107,17 +126,43 @@ export function serializeSpin3dStoredMolfile(molecule: MoleculeObject, warnings?
   }).contents;
 }
 
-function spin3dExportGraph(source: MoleculeObject) {
-  const { molecule, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(source);
+function withoutBond(molecule: MoleculeObject, bondId: string): MoleculeObject {
+  return { ...molecule, bonds: molecule.bonds.filter(bond => bond.id !== bondId) };
+}
+
+/** An atom as the stereo messages name it: its element and its 1-based place, "C4". */
+function atomName(molecule: MoleculeObject, atomId: string): string {
+  const index = molecule.atoms.findIndex(atom => atom.id === atomId);
+  return `${molecule.atoms[index]?.element ?? atomId}${index + 1}`;
+}
+
+/** The live reading's graph and molfile. `omitBondId` leaves one bond out after the groups are written
+ * out and the Kekulé orders resolved on the whole graph; every atom keeps its place. */
+function spin3dExportGraph(source: MoleculeObject, omitBondId?: string) {
+  const { molecule: whole, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(source);
+  const molecule = omitBondId === undefined ? whole : withoutBond(whole, omitBondId);
   const options = {
     fromDocFrame: true,
     spellLabel: nativeSingleHeavyElementLabelValence,
-    kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders,
+    kekuleBondOrders: nativeBondOrderResolution(whole.atoms, whole.bonds).kekuleOrders,
     placeholderAtoms
   };
-  const write = molecule.atoms.length > 999 || molecule.bonds.length > 999
+  const write = whole.atoms.length > 999 || whole.bonds.length > 999
     ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
   return { molecule, expansions, options, molfile: write(molecule, options).contents };
+}
+
+/** What tells one placeholder label from another: its text and every atom value the drawing stores. RDKit's
+ * numbered reading keeps only a number, so the number must stand for all of these, not for the text alone. */
+function placeholderIdentity(atom: MoleculeObject["atoms"][number]): string {
+  const signed = (value: number) => `${value > 0 ? "+" : ""}${value}`;
+  const values = [
+    ...(atom.isotope !== undefined ? [`isotope ${atom.isotope}`] : []),
+    ...(atom.formalCharge ? [`charge ${signed(atom.formalCharge)}`] : []),
+    ...(atom.markRadicals ? [`${atom.markRadicals} radical electron${atom.markRadicals === 1 ? "" : "s"}`] : []),
+    ...(atom.hydrogenCount !== undefined ? [`stated H ${atom.hydrogenCount}`] : [])
+  ];
+  return `"${atom.element.trim()}"${values.length ? ` (${values.join(", ")})` : ""}`;
 }
 
 /** RDKit reads the export graph with the drawn atoms still in their original order. Every
@@ -127,7 +172,14 @@ function spin3dExportGraph(source: MoleculeObject) {
  * Stereo is read on the live reading of the atoms (`spin3dExportGraph`: groups written out,
  * one-element labels spelled), and on its R-group spelling when labels neither can be written out
  * nor spelled (`labeled`), both sides alike. So a typed "CH3", a typed "Me" and a drawn methyl carbon
- * are one ligand: an alkene end or a centre carrying two of them has no E/Z or R/S to hold. */
+ * are one ligand: an alkene end or a centre carrying two of them has no E/Z or R/S to hold.
+ *
+ * A typed NH3, OH2 or BH3 on a dashed bond (`supportedDativeContact`) is read without that bond, on
+ * both sides and in the stored copy alike: no molfile RDKit reads keeps the bond and both ends'
+ * hydrogens. The constructor proves nothing is lost by it (`checkOmittedContact`) or refuses; the
+ * bond itself, its ends and its direction are compared by `contactChange`. In such a drawing the R-group
+ * spelling numbers each placeholder by its complete identity (`placeholderIdentity`), so an "R" and a
+ * charged "R", or two isotopes of a typed "Ar", are different ligands in every labeled reading. */
 export class Spin3dStereoReference {
   /** The live reading (`spin3dExportGraph`) of the source. */
   private readonly exported: StereoSnapshot;
@@ -139,19 +191,34 @@ export class Spin3dStereoReference {
   private readonly firstAtomLine: number;
   private readonly hasSpecifiedGeometry: boolean;
   readonly specifiedDoubleBondIds: ReadonlySet<string>;
+  /** The dashed bond every reading here leaves out, verified; undefined when nothing is left out. */
+  readonly omittedContact?: SupportedDativeContact;
+  /** Beside an omitted contact: the R-group label of each atom RDKit reads as a dummy, and of the contact's own, by atom id. */
+  private readonly numbered: ReadonlyMap<string, string>;
 
   constructor(private readonly rdkit: RdkitMinimalModule, readonly source: MoleculeObject) {
     const overfilledRefusal = overfilledSpelledLabelFlattenRefusal(source);
     if (overfilledRefusal) throw new Error(overfilledRefusal);
     // Written from the atoms, never read from `source.structure`: a document saved by 1.2.4 holds a
     // "*" molfile for a typed label, a later one the spelled storage molfile, and both must check alike.
-    const { molecule, expansions, options, molfile } = spin3dExportGraph(source);
-    this.exported = this.read(molfile, molecule);
-    // Remaining placeholders can be distinguished by the existing perception spelling.
-    if (molecule.atoms.some(atom => nativeElementFromAtomLabel(atom.element) === undefined &&
+    const contact = this.omittedContact = supportedDativeContact(source);
+    const { molecule, expansions, options, molfile } = spin3dExportGraph(source, contact?.bondId);
+    const dummies: MoleculeObject["atoms"] = [];
+    this.exported = this.read(molfile, molecule, contact && (json => {
+      this.checkContactEnds(json, contact);
+      dummies.push(...molecule.atoms.filter((atom, i) =>
+        atom.id === contact.labelAtomId || (json.molecules[0].atoms[i].z ?? json.defaults?.atom?.z ?? 6) === 0));
+    }));
+    const labels = [...new Set(dummies.map(placeholderIdentity))];
+    this.numbered = new Map(dummies.map(atom => [atom.id, `R${labels.indexOf(placeholderIdentity(atom)) + 1}`]));
+    // Remaining placeholders can be distinguished by the existing perception spelling. Beside a dashed
+    // bond an element-symbol placeholder ("Ar") is numbered too: the check below adds one more "*".
+    if (dummies.length > 1 ||
+        molecule.atoms.some(atom => nativeElementFromAtomLabel(atom.element) === undefined &&
         !nativeSingleHeavyElementLabelValence(atom.element))) {
-      this.labeled = this.read(moleculeToMolfileV3000(molecule, { ...options, abbreviations: "rgroup" }).contents, molecule);
+      this.labeled = this.read(this.labeledMolfile(molecule, options), molecule);
     }
+    if (contact) this.checkOmittedContact(contact);
     this.geometry = this.labeled ?? this.exported;
     this.geometryGraph = molecule;
     const indices = new Map(molecule.atoms.map((atom, i) => [atom.id, i]));
@@ -175,14 +242,126 @@ export class Spin3dStereoReference {
       bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed"
         ? { ...bond, display: { ...bond.display, bondStyle: undefined } }
         : bond) };
-    this.geometryMolfile = moleculeToMolfileV3000(graph, {
-      ...options, fromDocFrame: false, abbreviations: this.labeled ? "rgroup" : undefined
-    }).contents.split("\n");
+    const geometryOptions = { ...options, fromDocFrame: false };
+    this.geometryMolfile = (this.labeled ? this.labeledMolfile(graph, geometryOptions)
+      : moleculeToMolfileV3000(graph, geometryOptions).contents).split("\n");
     this.geometryMolfile[1] = "  ChemDraft         3D";
     this.firstAtomLine = this.geometryMolfile.indexOf("M  V30 BEGIN ATOM") + 1;
   }
 
-  private read(molfile: string, molecule = this.source): StereoSnapshot {
+  /** The R-group spelling. The numbers of `numbered` replace the labels of the atoms written as
+   * placeholders; the isotope is part of the number, and would otherwise compete with it for the same field. */
+  private labeledMolfile(molecule: MoleculeObject, options: Parameters<typeof moleculeToMolfileV3000>[1]): string {
+    const labelAtomId = this.omittedContact?.labelAtomId;
+    const atoms = this.numbered.size === 0 ? molecule.atoms : molecule.atoms.map(atom => {
+      const label = this.numbered.get(atom.id);
+      return !label || (atom.id === labelAtomId && !options.placeholderAtoms?.has(atom.id)) ? atom
+        : { ...atom, element: label, isotope: undefined };
+    });
+    return moleculeToMolfileV3000({ ...molecule, atoms }, { ...options, abbreviations: "rgroup" }).contents;
+  }
+
+  /**
+   * Refuses unless every centre and double bond that has stereo with the dashed bond in place has it
+   * without the bond too. In place, the bond is written as a plain single and its label as a "*", the
+   * only spelling RDKit reads; where the drawing has other placeholders the numbered spelling is read
+   * as well, so the label is never taken for one of them, nor two of them for each other.
+   * Stereo only the shorter graph has is allowed: the reference then holds more than it must, never less.
+   */
+  private checkOmittedContact(contact: SupportedDativeContact): void {
+    const { molecule, options } = spin3dExportGraph(this.source);
+    const whole = { ...molecule, bonds: molecule.bonds.map(bond => bond.id === contact.bondId
+      ? { ...bond, display: { ...bond.display, bondStyle: undefined } } : bond) };
+    const placeholderAtoms = new Map([...options.placeholderAtoms, [contact.labelAtomId, "its dashed bond is being checked"]]);
+    const write = molecule.atoms.length > 999 || molecule.bonds.length > 999 ? moleculeToMolfileV3000 : moleculeToMolfileV2000;
+    const covers = (kept: StereoSnapshot, molfile: string, inspect?: (json: RdkitJson) => void) => {
+      const read = this.read(molfile, whole, inspect);
+      const dependent = "depends on the dashed bond to";
+      for (const center of read.centers) {
+        if (center.sign && !kept.centers[center.index].sign) {
+          throw new Error(`the stereocenter at ${center.label} ${dependent} "${contact.label}", which Spin 3D can't verify yet`);
+        }
+      }
+      for (const [i, bond] of read.bonds.entries()) {
+        if (bond.sign && !kept.bonds[i].sign) {
+          throw new Error(`the ${bond.label} double bond's E/Z ${dependent} "${contact.label}", which Spin 3D can't verify yet`);
+        }
+      }
+    };
+    // Two different placeholders (label, isotope, charge, radicals, stated hydrogens) RDKit reads as the same
+    // dummy would hide a centre or double bond between them.
+    const distinct = (json: RdkitJson) => {
+      const labels = new Map<number, string>();
+      json.molecules[0].atoms.forEach((atom, i) => {
+        if ((atom.z ?? json.defaults?.atom?.z ?? 6) !== 0) return;
+        const mark = atom.isotope ?? json.defaults?.atom?.isotope ?? 0;
+        const label = placeholderIdentity(whole.atoms[i]);
+        if ((labels.get(mark) ?? label) !== label) {
+          throw new Error(`the dashed bond to "${contact.label}" can't be checked: RDKit can't tell the labels ${labels.get(mark)} and ${label} apart`);
+        }
+        labels.set(mark, label);
+      });
+    };
+    covers(this.exported, write(whole, { ...options, placeholderAtoms }).contents, this.labeled ? undefined : distinct);
+    if (this.labeled) {
+      covers(this.labeled, this.labeledMolfile(whole, { ...options, placeholderAtoms }), distinct);
+    }
+  }
+
+  /** Both ends of the omitted bond, as RDKit reads them without it, against the drawing's own values. */
+  private checkContactEnds(json: RdkitJson, contact: SupportedDativeContact): void {
+    const { atoms, bonds } = this.source;
+    const defaults = json.defaults?.atom;
+    const partnerName = atomName(this.source, contact.partnerAtomId);
+    const count = (value: number, one: string) => `${value} ${one}${value === 1 ? "" : "s"}`;
+    for (const id of [contact.labelAtomId, contact.partnerAtomId]) {
+      const index = atoms.findIndex(atom => atom.id === id);
+      const atom = atoms[index];
+      const found = json.molecules[0].atoms[index];
+      const isLabel = id === contact.labelAtomId;
+      const name = isLabel ? `"${contact.label}"` : partnerName;
+      const refuse = (has: string, drawn: string | number) => {
+        throw new Error(`the dashed bond between "${contact.label}" and ${partnerName} can't be checked: ` +
+          `RDKit would give ${name} ${has} where the drawing has ${drawn}`);
+      };
+      const z = found.z ?? defaults?.z ?? 6;
+      const element = isLabel ? contact.spelled.element : atom.element;
+      if (z !== atomicNumberForElementSymbol(element)) refuse(`atomic number ${z}`, element);
+      const hydrogens = found.impHs ?? defaults?.impHs ?? 0;
+      const drawnHydrogens = isLabel ? contact.spelled.hydrogens
+        : atomStatedHydrogenCount(atom, bonds) ?? atomDerivedHydrogenCount(atom, bonds, atoms);
+      if (hydrogens !== drawnHydrogens) refuse(count(hydrogens, "hydrogen"), drawnHydrogens ?? "no known count");
+      const charge = found.chg ?? defaults?.chg ?? 0;
+      if (charge !== atom.formalCharge) refuse(`charge ${charge}`, atom.formalCharge);
+      const isotope = found.isotope ?? defaults?.isotope ?? 0;
+      if (isotope !== (atom.isotope ?? 0)) refuse(isotope ? `isotope ${isotope}` : "no isotope", atom.isotope ?? "none");
+      const radicals = found.nRad ?? defaults?.nRad ?? 0;
+      if (radicals !== (atom.markRadicals ?? 0)) refuse(count(radicals, "radical electron"), atom.markRadicals ?? 0);
+    }
+  }
+
+  /** The omitted bond is in no snapshot, so it is compared here: still there, dashed, drawn the same way. So are
+   * the numbered placeholders, whose numbers belong to the source's atoms. */
+  private contactChange(molecule: MoleculeObject): string | undefined {
+    const contact = this.omittedContact;
+    if (!contact) return undefined;
+    const found = molecule.bonds.filter(bond => bond.id === contact.bondId);
+    const label = molecule.atoms.find(atom => atom.id === contact.labelAtomId);
+    if (found.length !== 1 || !isDativeBond(found[0]) || found[0].fromAtomId !== contact.fromAtomId ||
+        found[0].toAtomId !== contact.toAtomId || label?.element.trim() !== contact.label) {
+      return `the dashed bond between "${contact.label}" and ${atomName(this.source, contact.partnerAtomId)} would change`;
+    }
+    const atoms = new Map(molecule.atoms.map(atom => [atom.id, atom]));
+    for (const drawn of this.source.atoms) {
+      const atom = atoms.get(drawn.id);
+      if (this.numbered.has(drawn.id) && (!atom || placeholderIdentity(atom) !== placeholderIdentity(drawn))) {
+        return `the atom label ${placeholderIdentity(drawn)} would change`;
+      }
+    }
+    return undefined;
+  }
+
+  private read(molfile: string, molecule = this.source, inspect?: (json: RdkitJson) => void): StereoSnapshot {
     const mol = this.rdkit.get_mol(molfile, JSON.stringify({ removeHs: false }));
     if (!mol) throw new Error("RDKit couldn't verify the drawing's stereochemistry.");
     try {
@@ -190,6 +369,7 @@ export class Spin3dStereoReference {
       if (graph.atoms.length !== molecule.atoms.length) {
         throw new Error("RDKit returned a different atom count during stereo verification.");
       }
+      inspect?.(readGraph(mol));
       const atomIndex = new Map(molecule.atoms.map((atom, i) => [atom.id, i]));
       const atomLabel = (i: number) => `${this.source.atoms[i]?.element ?? molecule.atoms[i].element}${i + 1}`;
       const key = (a: number, b: number) => `${Math.min(a, b)}:${Math.max(a, b)}`;
@@ -236,7 +416,9 @@ export class Spin3dStereoReference {
   }
 
   checkIdentity(molecule: MoleculeObject): string | undefined {
-    const exported = spin3dExportGraph(molecule);
+    const contactChange = this.contactChange(molecule);
+    if (contactChange) return contactChange;
+    const exported = spin3dExportGraph(molecule, this.omittedContact?.bondId);
     const actual = this.read(exported.molfile, exported.molecule);
     const issue = this.compare(molecule, actual)[0];
     if (issue) return issue.message;
@@ -246,15 +428,27 @@ export class Spin3dStereoReference {
 
   /**
    * The stored molfile must be the storage spelling of the graph just verified (or, for a molecule
-   * no flatten has rewritten yet, the 1.2.4 "*" spelling of it, `legacyMolfile`). It is never
+   * no flatten has rewritten yet, the 1.2.4 "*" spelling of it, `legacyMolfile`). Where a dashed bond
+   * is omitted, the "*" spelling loses the label's element and hydrogens, so there it is accepted only as
+   * the copy the source already had: a new commit must store the copy checked here. It is never
    * compared with the source's stereo: the storage spelling leaves a multi-atom group ("Et", "Ph") a
    * "*", which ranks apart from the carbon chain it stands for, so that comparison would refuse an
    * unchanged molecule. Any other stored copy is read and must name the same molecule as the
    * storage spelling, or the stored and drawn copies would disagree.
    */
   private checkStoredCopy(molecule: MoleculeObject, legacyMolfile: string): string | undefined {
-    const storage = serializeSpin3dStoredMolfile(molecule);
-    if (molecule.structure === storage || molecule.structure === legacyMolfile) return undefined;
+    const contact = this.omittedContact;
+    let storage: string;
+    try {
+      storage = serializeSpin3dStoredMolfile(molecule, undefined, { omitBondId: contact?.bondId });
+      // The copy that leaves the dashed bond out must itself read, both ends with the drawing's hydrogens.
+      if (contact) this.read(storage, molecule, json => this.checkContactEnds(json, contact));
+    } catch (error) {
+      if (!contact) throw error;
+      return "the stored structure would not match the drawing";
+    }
+    if (molecule.structure === storage) return undefined;
+    if (molecule.structure === legacyMolfile && (!contact || molecule.structure === this.source.structure)) return undefined;
     let stored: StereoSnapshot;
     try {
       stored = this.read(molecule.structure, molecule);
@@ -267,7 +461,9 @@ export class Spin3dStereoReference {
 
   /** `actual` is the live reading (`spin3dExportGraph`) of `molecule`, from its atoms, never its stored copy. */
   compare(molecule: MoleculeObject, actual?: StereoSnapshot): Spin3dStereoIssue[] {
-    const exported = spin3dExportGraph(molecule);
+    const contactChange = this.contactChange(molecule);
+    if (contactChange) throw new Error(contactChange);
+    const exported = spin3dExportGraph(molecule, this.omittedContact?.bondId);
     if (exported.molecule.atoms.length !== this.geometryGraph.atoms.length ||
         exported.molecule.atoms.some((atom, i) => atom.id !== this.geometryGraph.atoms[i].id ||
           atom.element !== this.geometryGraph.atoms[i].element) ||
@@ -278,7 +474,7 @@ export class Spin3dStereoReference {
     }
     const expanded = this.compareSnapshots(this.exported, actual ?? this.read(exported.molfile, exported.molecule));
     const labeled = this.labeled ? this.compareSnapshots(this.labeled, this.read(
-      moleculeToMolfileV3000(exported.molecule, { ...exported.options, abbreviations: "rgroup" }).contents, exported.molecule
+      this.labeledMolfile(exported.molecule, exported.options), exported.molecule
     )) : [];
     return [...expanded, ...labeled].filter((issue, index, issues) => !issues.slice(0, index).some(other =>
       issue.kind === other.kind && issue.centerIndex === other.centerIndex && issue.bond?.id === other.bond?.id));

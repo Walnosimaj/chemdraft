@@ -61,16 +61,69 @@ function findOverfilledSpelledLabels(molecule: MoleculeObject): Map<string, Over
   return overfilled;
 }
 
+/** A typed label Spin 3D can flatten on its dashed bond, and the bond itself, ends as drawn. */
+export type SupportedDativeContact = {
+  bondId: string;
+  fromAtomId: string;
+  toAtomId: string;
+  labelAtomId: string;
+  partnerAtomId: string;
+  label: string;
+  spelled: { element: string; hydrogens: number };
+};
+
+const supportedDativeLabels: ReadonlySet<string> = new Set(["NH3", "OH2", "BH3"]);
+const supportedDativePartners: ReadonlySet<string> = new Set(["B", "C", "N", "O"]);
+
+/**
+ * The one dashed-bond drawing Spin 3D can check and flatten although its label is listed above: the
+ * molecule's only typed NH3, OH2 or BH3, neutral, terminal, with no radical and no stated count, on
+ * the molecule's only dashed bond, drawn either way round, to a plain neutral B, C, N or O that has
+ * exactly one other bond, an ordinary single. A dashed bond counts zero valence at both ends, so the
+ * graph without it keeps every atom's hydrogens (`Spin3dStereoReference` checks that both ends do).
+ * Undefined for everything else, a label the canvas flags too included.
+ */
+export function supportedDativeContact(
+  molecule: MoleculeObject, overfilled: ReadonlyMap<string, OverfilledSpelledLabel> = findOverfilledSpelledLabels(molecule)
+): SupportedDativeContact | undefined {
+  if (overfilled.size !== 1) return undefined;
+  const [labelAtomId, detail] = [...overfilled][0]!;
+  if (detail.bonds.dative === 0 || detail.canvasFlags) return undefined;
+  const typed = molecule.atoms.filter(atom => atom.labelLiteral === true && supportedDativeLabels.has(atom.element.trim()));
+  const dashed = molecule.bonds.filter(bond => bond.display?.bondStyle === "dashed");
+  const [label] = typed;
+  const [bond] = dashed;
+  if (typed.length !== 1 || dashed.length !== 1 || !label || !bond || label.id !== labelAtomId || !isDativeBond(bond) ||
+      molecule.bonds.filter(other => other.id === bond.id).length !== 1) return undefined;
+  if (label.formalCharge !== 0 || (label.markRadicals ?? 0) !== 0 || label.hydrogenCount !== undefined) return undefined;
+  const bondsOf = (id: string) => molecule.bonds.filter(other => other.fromAtomId === id || other.toAtomId === id);
+  if (bondsOf(label.id).length !== 1) return undefined;
+  const partnerAtomId = bond.fromAtomId === label.id ? bond.toAtomId : bond.fromAtomId;
+  const partner = molecule.atoms.find(atom => atom.id === partnerAtomId);
+  if (!partner || partner.labelLiteral === true || !supportedDativePartners.has(partner.element) ||
+      partner.formalCharge !== 0 || (partner.markRadicals ?? 0) !== 0) return undefined;
+  const ordinary = bondsOf(partner.id).filter(other => other !== bond);
+  if (ordinary.length !== 1 || ordinary[0]!.order !== "single") return undefined;
+  return {
+    bondId: bond.id, fromAtomId: bond.fromAtomId, toAtomId: bond.toAtomId,
+    labelAtomId: label.id, partnerAtomId, label: detail.label, spelled: detail.spelled
+  };
+}
+
 export function overfilledSpelledLabels(molecule: MoleculeObject): Map<string, string> {
-  return new Map([...findOverfilledSpelledLabels(molecule)].map(([id, detail]) => [id,
-    overfilledLabelWarning(detail.label, detail.spelled, detail.formalCharge, detail.bonds, detail.radicals, detail.canvasFlags)]));
+  const overfilled = findOverfilledSpelledLabels(molecule);
+  const flattens = supportedDativeContact(molecule, overfilled) !== undefined;
+  return new Map([...overfilled].map(([id, detail]) => [id, overfilledLabelWarning(
+    detail.label, detail.spelled, detail.formalCharge, detail.bonds, detail.radicals, detail.canvasFlags, flattens)]));
 }
 
 /** Ledger spin3d-flatten-overfilled-label-refuse-upfront: Spin3dStereoReference reports this before
- * asking RDKit to read a valence it cannot represent. One error names every offending drawn label. */
+ * asking RDKit to read a valence it cannot represent. One error names every offending drawn label.
+ * A label Spin 3D reads without its dashed bond (`supportedDativeContact`) is not refused. */
 export function overfilledSpelledLabelFlattenRefusal(molecule: MoleculeObject): string | undefined {
-  const overfilled = [...findOverfilledSpelledLabels(molecule).values()];
-  if (overfilled.length === 0) return undefined;
+  const found = findOverfilledSpelledLabels(molecule);
+  if (found.size === 0 || supportedDativeContact(molecule, found)) return undefined;
+  const overfilled = [...found.values()];
   const labels = overfilled.map(overfilledLabelFlattenDetail);
   return `${labels.join("; ")}. ` +
     (labels.length === 1 ? "Fix the label or its charge, then flatten." : "Fix each label or its charge, then flatten.");
@@ -134,7 +187,8 @@ function writtenBondValences(molecule: MoleculeObject, kekuleOrders: ReadonlyMap
 /**
  * The warning for one overfilled label, each count named for what it is: bonds to other atoms, dative
  * bonds (with why they count), stated hydrogens, and radicals, which are unpaired electrons and never
- * bonds. "Fix the label or its charge" is advised only when the canvas flags the label too.
+ * bonds. "Fix the label or its charge" is advised only when the canvas flags the label too,
+ * and flatten is called blocked only when it is (`flattens`: `supportedDativeContact`).
  */
 function overfilledLabelWarning(
   label: string,
@@ -142,7 +196,8 @@ function overfilledLabelWarning(
   formalCharge: number,
   bonds: { order: number; dative: number },
   radicals: number,
-  canvasFlags: boolean
+  canvasFlags: boolean,
+  flattens: boolean
 ): string {
   const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
   const otherOrder = bonds.order - bonds.dative;
@@ -159,5 +214,5 @@ function overfilledLabelWarning(
     (bonds.dative > 0 ? ` once the 3D engine's molfile writes ${bonds.dative === 1 ? "its dative bond" : "its dative bonds"} as single` : "") +
     "; written as a dummy atom (*), so the 3D engine places it without its hydrogens." +
     (canvasFlags ? " Fix the label or its charge to model it." : "") +
-    " Flatten remains blocked until the label is fixed.";
+    (flattens ? "" : " Flatten remains blocked until the label is fixed.");
 }

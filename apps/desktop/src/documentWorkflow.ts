@@ -22384,7 +22384,7 @@ export function flattenSpunMolecule(
   // has passed, and report only what that storage write could not keep.
   let flattened = verified;
   if (stereo) {
-    const stored = storedFlattenStructure(verified);
+    const stored = storedFlattenStructure(verified, stereo.omittedContact?.bondId);
     flattened = { ...verified, structure: stored.structure, structureFormat: stored.structureFormat };
     outcome.warnings = [...outcome.warnings.filter(warning => warning.code !== "stored-structure-lossy"), ...stored.warnings];
   }
@@ -22865,12 +22865,13 @@ export function specifiedDoubleBondIdsForFlatten(
 }
 
 /** What a committed flatten stores: the storage spelling (`serializeSpin3dStoredMolfile`) of
- * `molecule`, and one stored-structure-lossy warning per thing that write could not keep. */
-function storedFlattenStructure(molecule: MoleculeObject): {
+ * `molecule`, and one stored-structure-lossy warning per thing that write could not keep.
+ * `omitBondId` is the dashed bond the stereo reference verified without (`omittedContact`). */
+function storedFlattenStructure(molecule: MoleculeObject, omitBondId?: string): {
   structure: string; structureFormat: "molfile-v2000" | "molfile-v3000"; warnings: FlattenWarning[];
 } {
   const warnings: string[] = [];
-  const structure = serializeSpin3dStoredMolfile(molecule, warnings);
+  const structure = serializeSpin3dStoredMolfile(molecule, warnings, { omitBondId });
   const useV3000 = molecule.atoms.length > 999 || molecule.bonds.length > 999;
   return {
     structure,
