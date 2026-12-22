@@ -27,6 +27,8 @@ import {
   nativeBondOrderResolution,
   planMoleculeAtomLabels,
   planPageSvgRender,
+  textVisualBoundsForPageFit,
+  transformPointForObject,
   type PageSvgAttributeValue,
   type PageSvgFragment
 } from "@chemdraft/layout-engine";
@@ -967,22 +969,24 @@ export function documentVisualBounds(document: ChemDraftDocument, includeObjectF
       object.atoms.forEach((atom) => includePoint(bounds, atom.x, atom.y));
       planMoleculeAtomLabels(object).forEach((plan) => {
         const halo = plan.backgroundVisible ? atomLabelHaloWidthPx(plan.drawingStyle) / 2 : 0;
-        includePoint(
-          bounds,
-          plan.anchor.x + plan.layout.bounds.x,
-          plan.anchor.y + plan.layout.bounds.y,
-          halo
-        );
-        includePoint(
-          bounds,
-          plan.anchor.x + plan.layout.bounds.x + plan.layout.bounds.width,
-          plan.anchor.y + plan.layout.bounds.y + plan.layout.bounds.height,
-          halo
-        );
+        const left = plan.anchor.x + plan.layout.bounds.x, top = plan.anchor.y + plan.layout.bounds.y;
+        const right = left + plan.layout.bounds.width, bottom = top + plan.layout.bounds.height;
+        // A turned molecule draws its labels turned with it (identity for an unturned one).
+        if (object.rotation === 0) {
+          includePoint(bounds, left, top, halo);
+          includePoint(bounds, right, bottom, halo);
+        } else {
+          for (const corner of [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]) {
+            const point = transformPointForObject(object, corner);
+            includePoint(bounds, point.x, point.y, halo);
+          }
+        }
       });
     } else if (object.type === "text") {
-      includePoint(bounds, object.x, object.y);
-      includePoint(bounds, object.x + object.width, object.y + object.height);
+      // The box, and any line painted past it (#766): text is never clipped to its stored frame.
+      const drawn = textVisualBoundsForPageFit(object);
+      includePoint(bounds, drawn.x, drawn.y);
+      includePoint(bounds, drawn.x + drawn.width, drawn.y + drawn.height);
     }
   }
 

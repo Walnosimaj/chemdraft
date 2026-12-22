@@ -7684,6 +7684,15 @@ function svgEffectPadding(effect: NativeArtEffectPlan): number {
   return 0;
 }
 
+/** How far past its ink an object styled with `style` can paint through a shadow or glow: the reach its SVG
+ *  filter region reserves for each effect (`svgEffectPadding`), 0 with neither. A crop that keeps a styled
+ *  object whole grows its drawn bounds by this on every side. */
+export function visualEffectInkReachPx(style: Record<string, unknown>): number {
+  const effects = visualEffectsForStyle(style);
+  if (!effects.some((effect) => effect.kind === "shadow" || effect.kind === "glow")) return 0;
+  return Math.max(0, ...visualEffectPlansForStyle({ objectId: "effect-reach", style }).map(svgEffectPadding));
+}
+
 function svgEffectFilterRegionForBounds(
   effects: readonly NativeArtEffectPlan[],
   bounds: { x: number; y: number; width: number; height: number }
@@ -10815,24 +10824,23 @@ export function atomProblemBadgeCentre(
   return best?.centre ?? { x: atom.x + 9, y: atom.y - 9 };
 }
 
-/** Selection frames are unrotated page coordinates, like the atoms. Handwriting labels
- * can overhang the stored atom frame; reserve their measured boxes before drawing chrome.
- * Other fonts retain their established selection geometry. */
+/** Selection frames are unrotated page coordinates, like the atoms. An atom label can reach past the
+ * stored atom frame (a CO2Et at a chain's end, #766), in every font, so the frame holds each label box
+ * (`AtomLabelLayout.bounds`, charge, isotope and hydrogen runs included) of the atoms in `atomIds` (every
+ * atom when omitted). A frame whose labels fit inside it is returned as it is. The frame is drawn chrome
+ * only: rotation pivots and resize centres are measured from the atoms and the stored frame, never from it. */
 export function moleculeSelectionBounds(
   object: MoleculeObject,
   frame: LayoutBounds = object,
   atomIds?: ReadonlySet<string>
 ): LayoutBounds {
-  const labels = planMoleculeAtomLabels(object).filter(plan => isPatrickHandFont(plan.fontFamily) &&
-    (!atomIds || atomIds.has(plan.atom.id)));
-  if (!labels.length) return frame;
-  const bounds = [frame, ...labels.map(plan => ({
+  const labels = planMoleculeAtomLabels(object).filter(plan => !atomIds || atomIds.has(plan.atom.id)).map(plan => ({
     x: plan.anchor.x + plan.layout.bounds.x, y: plan.anchor.y + plan.layout.bounds.y,
     width: plan.layout.bounds.width, height: plan.layout.bounds.height
-  }))];
-  const x = Math.min(...bounds.map(box => box.x)), y = Math.min(...bounds.map(box => box.y));
-  return { x, y, width: Math.max(...bounds.map(box => box.x + box.width)) - x,
-    height: Math.max(...bounds.map(box => box.y + box.height)) - y };
+  }));
+  if (labels.every(box => box.x >= frame.x && box.y >= frame.y && box.x + box.width <= frame.x + frame.width &&
+    box.y + box.height <= frame.y + frame.height)) return frame;
+  return unionLayoutBounds([frame, ...labels])!;
 }
 
 /** Page-axis bounds of a caption's stored frame, using the same pivot as text SVG rendering. */
@@ -10974,6 +10982,30 @@ export function moleculeVisualBoundsForArrangement(object: MoleculeObject): Layo
     height: Math.max(...points.map(p=>p.y)) - y
   };
 }
+
+/**
+ * Everything a molecule draws, in page axes, never less than its stored frame: the frame and each label's
+ * layout box, charge, isotope and hydrogen runs included (`moleculeVisualBoundsForArrangement`), the bond and
+ * wedge ink at its stroke width, each label's glyphs and the structure indicators (`measureObjectDepiction`),
+ * a label background's halo, and the reach of a shadow or glow (`visualEffectInkReachPx`). What a crop must
+ * hold so that no part of the molecule is cut off.
+ */
+export function moleculeDrawnBounds(object: MoleculeObject): LayoutBounds {
+  const plans = planMoleculeAtomLabels(object);
+  const halos = plans.filter((plan) => plan.backgroundVisible).map((plan) => {
+    const half = atomLabelHaloWidthPx(plan.drawingStyle) / 2, box = plan.layout.bounds;
+    return rotateInkBounds(object, { x: plan.anchor.x + box.x - half, y: plan.anchor.y + box.y - half,
+      width: box.width + half * 2, height: box.height + half * 2 });
+  });
+  const measured = isNativeMoleculeGraph(object) ? measureObjectDepiction(emptyDepictionPage, object)?.bounds : undefined;
+  const drawn = unionLayoutBounds([moleculeVisualBoundsForArrangement(object), ...(measured ? [measured] : []), ...halos])!;
+  const reach = visualEffectInkReachPx(object.style);
+  return reach > 0 ? { x: drawn.x - reach, y: drawn.y - reach, width: drawn.width + reach * 2, height: drawn.height + reach * 2 }
+    : drawn;
+}
+
+/** `measureObjectDepiction` reads its page only to resolve a mechanism arrow's anchors; a molecule needs none. */
+const emptyDepictionPage = { id: "depiction-page", objects: [] } as unknown as DocumentPage;
 
 /** Reaction spacing measures painted bonds and atom labels, never the padded storage frame. */
 export function moleculeInkBounds(object: MoleculeObject): LayoutBounds {

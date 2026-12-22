@@ -35,9 +35,9 @@ import { nativeMoleculeLayoutQuality } from "./depiction2d/layoutQuality";
 import { planObjectArrangement, moleculeAnchorForArrangement, moleculeVisualBoundsForArrangement, textVisualBoundsForArrangement, type ArrangementLayout, type ArrangementOptions, type ArrangementItem, type LayoutBounds } from "@chemdraft/layout-engine";
 import { combinedLayoutBounds, planObjectAlignment, planObjectDistribution, type ObjectAlignMode, type ObjectDistributeAxis, type ObjectDistributeMode } from "@chemdraft/layout-engine";
 import { nativeFormattedTextObjectSize, reconcileReactionArrowAttachments } from "@chemdraft/document-workflow-core";
-import { objectFrameBoundsForPageFit, withArrowAttachmentIds } from "@chemdraft/layout-engine";
+import { objectFrameBoundsForPageFit, unionLayoutBounds, withArrowAttachmentIds } from "@chemdraft/layout-engine";
 import {
-  copyAsPagePaddingPx, documentObjectInteractionBounds, documentObjectVisualBounds, expectedPageTranslation, mechanismArrowFrameBounds,
+  copyAsPagePaddingPx, documentObjectInteractionBounds, documentObjectVisualBounds, expectedPageTranslation, mechanismArrowFrameBounds, objectDrawnBounds,
   transformGraphicFreehandPoints, transformGraphicPathNodes, translateGraphicObjectData
 } from "@chemdraft/document-workflow-core";
 // Moved to document-workflow-core (#655 b round 24) so a page export measures and moves content as the CLI does.
@@ -25087,9 +25087,21 @@ function reportRepeatUnitExportWarnings(document: ChemDraftDocument, format: str
   return messages;
 }
 
+/** How close a drawing may come to an edge of the stored-frame crop before that edge moves out (`copyAsScopedDocument`). */
+const copyAsInkClearancePx = copyAsPagePaddingPx / 2;
+
 /**
  * A temporary document holding only the copy scope, translated onto a page fitted to its bounds —
  * so a copied SVG/PNG/CDXML frames the selection instead of reproducing a mostly-empty page.
+ *
+ * The page is the stored-frame crop (each object's frame, with the corrections below, plus `copyAsPagePaddingPx`),
+ * grown wherever the drawing would be cut by it (#766): an atom label reaches past its atom and so past the
+ * molecule's frame (a chain ending in CO2Et was copied to a page 102 px wide with its label drawn to 116), a text
+ * box's lines can overflow the box, a table's cells their frame, art its frame by its stroke or a shadow or glow.
+ * Each object's drawing is measured by `objectDrawnBounds`. A side whose drawing stays at least
+ * `copyAsInkClearancePx` inside the stored-frame crop keeps that crop exactly, so a copy whose drawing fits keeps its
+ * size and position to the bit (an OH label 3 px past its frame among them); a side the drawing comes closer to, or
+ * crosses, moves out to `copyAsPagePaddingPx` past the drawing, the margin every other side has.
  */
 export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocument {
   const page = firstPage(document);
@@ -25103,8 +25115,7 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
     if (object.type === "graphic" && object.graphicKind === "ellipse") {
       return documentObjectVisualBounds(object, page.objects);
     }
-    // Preserve the exact legacy crop for unrotated objects, including stored frames
-    // that differ from their ink bounds (labels, table overflow and art effects).
+    // An unrotated object's stored frame, which the drawing can outgrow; `objectDrawnBounds` below measures that.
     if (object.type === "bracket") return bracketVisualBounds(object);
     // A charge mark is always drawn upright, so its frame is not turned about the stored rotation,
     // and its ink (a radical ion's dot) reaches past that frame: objectFrameBoundsForPageFit holds
@@ -25135,9 +25146,17 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
   const minY = Math.min(...bounds.map((bound) => bound.y));
   const maxX = Math.max(...bounds.map((bound) => bound.x + bound.width));
   const maxY = Math.max(...bounds.map((bound) => bound.y + bound.height));
+  // How far each side of the stored-frame crop moves out to hold the drawing; 0 (the crop as it was) where the
+  // drawing stays `copyAsInkClearancePx` inside it.
+  const drawn = unionLayoutBounds(objects.map((object) => objectDrawnBounds(object, page)))!;
+  const grow = (reach: number) => reach > copyAsPagePaddingPx - copyAsInkClearancePx + 1e-6 ? reach : 0;
+  const growLeft = grow(minX - drawn.x);
+  const growTop = grow(minY - drawn.y);
+  const growRight = grow(drawn.x + drawn.width - maxX);
+  const growBottom = grow(drawn.y + drawn.height - maxY);
 
-  const scopedWidth = maxX - minX + copyAsPagePaddingPx * 2;
-  const scopedHeight = maxY - minY + copyAsPagePaddingPx * 2;
+  const scopedWidth = maxX - minX + copyAsPagePaddingPx * 2 + growLeft + growRight;
+  const scopedHeight = maxY - minY + copyAsPagePaddingPx * 2 + growTop + growBottom;
   const scopedPage: DocumentPage = {
     ...page,
     width: scopedWidth,
@@ -25152,8 +25171,8 @@ export function copyAsScopedDocument(document: ChemDraftDocument): ChemDraftDocu
     pages: [scopedPage],
     selection: { ...document.selection, objectIds: [] }
   };
-  const dx = copyAsPagePaddingPx - minX;
-  const dy = copyAsPagePaddingPx - minY;
+  const dx = copyAsPagePaddingPx - minX + growLeft;
+  const dy = copyAsPagePaddingPx - minY + growTop;
   // One batch. A patch per object re-copied the page's object array and rebuilt its id index each
   // time, so Copy As of a select-all on a 5,000-molecule page took ~13 s. With the anchored-mark
   // cascade off, each object's patches touch only that object, so computing them all against the

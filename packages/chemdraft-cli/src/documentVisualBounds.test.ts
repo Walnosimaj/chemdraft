@@ -2,8 +2,8 @@
 // on its atom ("MeO" with its bond on the right) reaches the other way from its atom than the old
 // centred label did, and the rendered image must still hold all of it.
 
-import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument } from "@chemdraft/chem-core";
-import { atomLabelLayout, planMoleculeAtomLabels } from "@chemdraft/layout-engine";
+import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, TextObjectSchema, type ChemDraftDocument } from "@chemdraft/chem-core";
+import { atomLabelLayout, planMoleculeAtomLabels, textVisualBoundsForPageFit, transformPointForObject } from "@chemdraft/layout-engine";
 import { describe, expect, it } from "vitest";
 
 import { documentVisualBounds } from "./document";
@@ -66,5 +66,43 @@ describe("CLI render bounds hold an anchored group label", () => {
     const centred = atomLabelLayout("OMe", nativeDrawingStyleFromObjectStyle(molecule.style)).bounds;
     if (side === "right") expect(left).toBeLessThan(260 + centred.x);
     else expect(right).toBeGreaterThan(260 + centred.x + centred.width);
+  });
+});
+
+// #766: the CLI crop measured a text box by its stored frame, cutting the lines painted past it, and a turned
+// molecule's labels unturned.
+describe("CLI render bounds hold what is drawn past a stored frame", () => {
+  it("holds a text box's overflowing lines, and keeps a fitting box's frame", () => {
+    const document = methoxyDocument(300);
+    const page = document.pages[0]!;
+    const caption = TextObjectSchema.parse({ id: "caption", type: "text", text: "MMMMM\nMMMMM\nMMMMM",
+      x: 100, y: 400, width: 20, height: 20, rotation: 0, spans: [],
+      style: { fontFamily: "Courier New", fontSizePx: 20, lineHeight: 1, paragraphSpacingPx: 0 } });
+    page.objects.push(caption);
+    const drawn = textVisualBoundsForPageFit(caption);
+    expect(drawn.y + drawn.height).toBeGreaterThan(caption.y + caption.height + 20);
+    const bounds = documentVisualBounds(document);
+    expect(bounds.maxY).toBeGreaterThanOrEqual(drawn.y + drawn.height - 1e-9);
+    expect(bounds.maxX).toBeGreaterThanOrEqual(Math.min(drawn.x + drawn.width, 300) - 1e-9);
+    const fitting = { ...caption, text: "M", width: 300, height: 300 };
+    expect(textVisualBoundsForPageFit(fitting)).toEqual({ x: 100, y: 400, width: 300, height: 300 });
+  });
+
+  it("holds a turned molecule's label where it is drawn", () => {
+    const document = methoxyDocument(300);
+    const molecule = document.pages[0]!.objects[0]!;
+    if (molecule.type !== "molecule") throw new Error("Expected the molecule.");
+    Object.assign(molecule, { rotation: 90 });
+    const plan = planMoleculeAtomLabels(molecule).find((candidate) => candidate.atom.id === "ome")!;
+    const box = plan.layout.bounds;
+    const corners = [
+      { x: plan.anchor.x + box.x, y: plan.anchor.y + box.y },
+      { x: plan.anchor.x + box.x + box.width, y: plan.anchor.y + box.y + box.height }
+    ].map((point) => transformPointForObject(molecule, point));
+    const bounds = documentVisualBounds(document);
+    for (const corner of corners) {
+      expect(bounds.minY).toBeLessThanOrEqual(corner.y + 1e-9);
+      expect(bounds.maxY).toBeGreaterThanOrEqual(corner.y - 1e-9);
+    }
   });
 });
