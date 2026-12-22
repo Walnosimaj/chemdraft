@@ -15,6 +15,7 @@ import type { SessionHost } from "./testSupport/sessionDrivers";
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 
 const CANCELED = "Paste canceled: you changed tabs. Paste again.";
+const PROGRESS = /Drawing the pasted SMILES|Parsing SMILES list/;
 type DepictionResult = Awaited<ReturnType<typeof depictionClient.depictSmilesOffThread>>;
 type TabState = { document: ChemDraftDocument; canUndo: boolean; canRedo: boolean };
 
@@ -88,7 +89,10 @@ async function finishCanceledPaste(host: SessionHost, initial: TabState, otherId
     expect(host.status()).toBe(CANCELED);
   });
   await expectTab(host, "initial", initial);
+  // The tab where the paste started shows the cancel, never its progress text saved at the switch.
+  expect(host.status()).toBe(CANCELED);
   await expectTab(host, otherId, other);
+  expect(host.status()).not.toMatch(PROGRESS);
 }
 
 async function mount(run: (host: SessionHost) => Promise<void>) {
@@ -184,6 +188,27 @@ describe("paste after a document tab change", () => {
 
       await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
       await finishCanceledPaste(host, initial, otherId, other);
+    });
+  }, 20_000);
+
+  it("keeps a newer paste's status when a SMILES list canceled by a tab change finishes later", async () => {
+    await mount(async host => {
+      const pending = delayDepiction();
+      await startPaste(host, "CCO\nCCN", true);
+      await host.command("document.new");
+      await dispatchPaste("CCC");
+      await vi.waitFor(async () => {
+        await act(async () => { await Promise.resolve(); });
+        expect(host.status()).toContain("Pasted SMILES structure");
+      });
+      const pasted = host.status();
+
+      await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
+      for (let tick = 0; tick < 20; tick += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(host.status()).toBe(pasted);
+      expect(host.document().pages[0]!.objects.filter(object => object.type === "molecule")).toHaveLength(1);
+      await host.command(activateDocumentTabCommandId("initial"));
+      expect(host.status()).toBe(CANCELED);
     });
   }, 20_000);
 });

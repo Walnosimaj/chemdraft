@@ -8727,12 +8727,35 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
   }, [assignHoveredNativeDeleteTarget]);
 
-  const refusePasteAfterTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>): boolean => {
-    if (activeDocumentTabIdRef.current === anchor.tabId &&
-      requestDocumentKeysRef.current.get(anchor.tabId) === anchor.documentKey) return false;
+  const pasteTabIsCurrent = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>) =>
+    activeDocumentTabIdRef.current === anchor.tabId &&
+      requestDocumentKeysRef.current.get(anchor.tabId) === anchor.documentKey, []);
+  // The notice goes to the tab in front and, in place of the paste's progress text it saved, to the tab
+  // where the paste started, for when it is shown again.
+  const reportPasteTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
+    const snapshot = documentTabSnapshotsRef.current.get(anchor.tabId);
+    if (anchor.tabId !== activeDocumentTabIdRef.current && snapshot) {
+      documentTabSnapshotsRef.current.set(anchor.tabId, { ...snapshot, status: PASTE_TAB_CHANGED_STATUS });
+    }
+    statusRef.current = PASTE_TAB_CHANGED_STATUS;
     setStatus(PASTE_TAB_CHANGED_STATUS);
-    return true;
   }, []);
+  const refusePasteAfterTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>): boolean => {
+    if (pasteTabIsCurrent(anchor)) return false;
+    reportPasteTabChange(anchor);
+    return true;
+  }, [pasteTabIsCurrent, reportPasteTabChange]);
+  // An aborted paste ends silently, so a newer paste's status stands. A tab switch aborts a running list
+  // paste, so the cancel is reported as soon as the switch finishes, before a newer paste can start.
+  const reportPasteTabChangeOnAbort = useCallback((signal: AbortSignal, anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
+    const onAbort = () => queueMicrotask(() => {
+      if (quitInteractionRef.current || activeDocumentTabIdRef.current === anchor.tabId ||
+        !documentTabsRef.current.some(tab => tab.id === anchor.tabId)) return;
+      reportPasteTabChange(anchor);
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    return () => signal.removeEventListener("abort", onAbort);
+  }, [reportPasteTabChange]);
   // A paste is a write (`userEditsRef`) based on the document it is built from: the one showing as it
   // commits (an asynchronous paste first checks that the document is still the one it read). Nothing can
   // commit in between, so the check never refuses it; a refusal would go on the status line.
@@ -8811,14 +8834,15 @@ export function MainWindow({
     outcome: "success" | "no-structure" | "terminal"; reason?: string; failed?: boolean
   }> => {
     const terminalResult = () => {
+      if (signal.aborted) return { outcome: "terminal" as const };
       if (quitInteractionRef.current) {
         setStatus("Paste canceled while quitting");
         return { outcome: "terminal" as const };
       }
       if (refusePasteAfterTabChange(anchor)) return { outcome: "terminal" as const };
-      if (signal.aborted) return { outcome: "terminal" as const };
     };
-    setStatus("Drawing the pasted SMILES…");
+    if (!signal.aborted && pasteTabIsCurrent(anchor)) setStatus("Drawing the pasted SMILES…");
+    const detachAbortReport = reportPasteTabChangeOnAbort(signal, anchor);
     // Atom maps have no native field yet: draw, verify and store the SMILES without them, so the
     // identity check compares like with like and still refuses any other change.
     const { smiles: pasteSmiles, removed: removedAtomMaps } = stripSmilesAtomMaps(smilesText);
@@ -8907,8 +8931,10 @@ export function MainWindow({
       setStatus(reason.startsWith("SMILES paste refused:")
         ? reason : `Clipboard SMILES could not be placed: ${reason}`);
       return { outcome: reason === "The document changed while preparing SMILES paste; paste again." ? "terminal" : "no-structure", failed: true, reason };
+    } finally {
+      detachAbortReport();
     }
-  }, [commitClipboardPaste, refusePasteAfterTabChange, resetPasteUiState]);
+  }, [commitClipboardPaste, pasteTabIsCurrent, refusePasteAfterTabChange, reportPasteTabChangeOnAbort, resetPasteUiState]);
 
   const applyTableClipboardResult = useCallback((parsed: ClipboardTableResult, anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
     smilesListPasteAbortRef.current?.abort();
@@ -8931,25 +8957,26 @@ export function MainWindow({
     Promise<{ outcome: "success" | "no-structure" | "terminal"; pasteAsText: boolean; status?: string }> | undefined => {
     const pasteDocument = documentRef.current;
     const terminalResult = (checkDocument = false) => {
+      if (signal.aborted) return { outcome: "terminal" as const, pasteAsText: false };
       if (quitInteractionRef.current) {
         setStatus("Paste canceled while quitting");
         return { outcome: "terminal" as const, pasteAsText: false };
       }
       if (refusePasteAfterTabChange(anchor)) return { outcome: "terminal" as const, pasteAsText: false };
-      if (signal.aborted) return { outcome: "terminal" as const, pasteAsText: false };
       if (checkDocument && documentRef.current !== pasteDocument) {
         setStatus("No SMILES structures were pasted; 1 item failed: The document changed while preparing SMILES paste; paste again.");
         return { outcome: "terminal" as const, pasteAsText: false };
       }
     };
     const pendingList = depictSmilesListForPaste(text, smilesListCandidates(text), (completed, total) => {
-      setStatus(`Parsing SMILES list: ${completed} of ${total} tokens`);
+      if (!signal.aborted && pasteTabIsCurrent(anchor)) setStatus(`Parsing SMILES list: ${completed} of ${total} tokens`);
     }, {
       signal, inspectInput: verifySmilesPasteInput,
       inspectAtomMapStereo: (mapped, stripped, stereoSignal) => atomMapStereoLossStatus(mapped, stripped, undefined, stereoSignal),
       templatePlacement: { document: pasteDocument, centre: anchor.point }
     });
     if (!pendingList) return undefined;
+    const detachAbortReport = reportPasteTabChangeOnAbort(signal, anchor);
     return pendingList.then(async (parsed) => {
       let terminal = terminalResult(pictureFallback);
       if (terminal) return terminal;
@@ -9003,8 +9030,8 @@ export function MainWindow({
         status: `No SMILES structures were pasted; ` +
         `${failureCount} item${failureCount === 1 ? "" : "s"} failed: ${firstReason}` +
         (error instanceof SmilesListPasteError ? "; pasted as text" : "") };
-    });
-  }, [commitClipboardPaste, refusePasteAfterTabChange, resetPasteUiState]);
+    }).finally(detachAbortReport);
+  }, [commitClipboardPaste, pasteTabIsCurrent, refusePasteAfterTabChange, reportPasteTabChangeOnAbort, resetPasteUiState]);
 
   const applyDetectedClipboardPayload = useCallback((detectedPayload: ClipboardDetectedPayload, anchor: ReturnType<typeof captureClipboardPasteAnchor>, rawPayload?: ClipboardReadPayload) => {
     smilesListPasteAbortRef.current?.abort();
